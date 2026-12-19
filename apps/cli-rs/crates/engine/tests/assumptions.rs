@@ -2748,18 +2748,29 @@ fn flock_wire_chunk_export_splits_large_room_and_converges_on_fresh_replica() {
         .collect();
     src.flock_put_batch(&ws, &meta, &batch).unwrap();
 
-    let exported = src
-        .export_room_delta_wire_chunks(&ws, &meta, None, 16 * 1024)
-        .unwrap()
-        .expect("Flock room supports direct wire chunk export");
+    let mut chunks = Vec::new();
+    let outcome = src
+        .stream_room_delta_wire_chunks(&ws, &meta, None, 16 * 1024, &mut |chunk| {
+            chunks.push(chunk);
+            Ok(())
+        })
+        .unwrap();
+    let lody_ports::WireChunkExportOutcome::Streamed {
+        server_version,
+        chunk_count,
+    } = outcome
+    else {
+        panic!("Flock room supports direct wire chunk streaming");
+    };
+    assert_eq!(chunk_count, chunks.len());
     assert!(
-        exported.chunks.len() >= 2,
+        chunks.len() >= 2,
         "expected multiple chunks, got {}",
-        exported.chunks.len()
+        chunks.len()
     );
-    assert!(exported.server_version.is_some());
+    assert!(server_version.is_some());
 
-    for chunk in &exported.chunks {
+    for chunk in &chunks {
         let bundle: Value = serde_json::from_slice(chunk).expect("valid Flock JSON chunk");
         drop(
             dst.import_room_delta(&ws, &meta, DataPlaneDelta::FlockJson { bundle })
@@ -2779,9 +2790,22 @@ fn flock_wire_chunk_export_splits_large_room_and_converges_on_fresh_replica() {
     }
 
     // Re-exporting with the returned server_version must be an O(1) empty cache hit.
+    let mut noop_chunks = 0usize;
     let noop = src
-        .export_room_delta_wire_chunks(&ws, &meta, exported.server_version.as_deref(), 16 * 1024)
-        .unwrap()
-        .expect("cache hit");
-    assert!(noop.chunks.is_empty());
+        .stream_room_delta_wire_chunks(
+            &ws,
+            &meta,
+            server_version.as_deref(),
+            16 * 1024,
+            &mut |_| {
+                noop_chunks += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        noop,
+        lody_ports::WireChunkExportOutcome::Streamed { chunk_count: 0, .. }
+    ));
+    assert_eq!(noop_chunks, 0);
 }

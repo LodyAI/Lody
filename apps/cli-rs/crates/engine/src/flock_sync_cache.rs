@@ -10,7 +10,8 @@ use crate::data_plane::{encode_flock_vv, merge_hlc_into_vv};
 use crate::hub::wire_to_value;
 use flock::{ExportBundle, ExportRecord, Hlc, VersionVector as FlockVersionVector};
 use lody_ports::{
-    DataPlaneDelta, DataPlaneSyncResult, DataPlaneWireChunks, PortError, PortErrorKind, PortResult,
+    DataPlaneDelta, DataPlaneSyncResult, PortError, PortErrorKind, PortResult,
+    WireChunkExportOutcome,
 };
 use loro_repo_engine::{ClientRequest, RepoEngine, RoomKey, RoomKind, RpcResult};
 use loro_repo_types::{ClientEnvelope, ServerMessage, TxId, WireValue};
@@ -285,16 +286,17 @@ impl FlockSyncCache {
         None
     }
 
-    /// Low-memory variant of [`Self::try_export_delta`] that writes wire Flock JSON chunks
-    /// directly without building a `serde_json::Value` tree.
-    pub(crate) fn try_export_wire_chunks(
+    /// Low-memory variant of [`Self::try_export_delta`] that streams wire Flock JSON chunks
+    /// directly to `on_chunk` without holding all chunks or a `serde_json::Value` tree in RAM.
+    pub(crate) fn try_stream_wire_chunks(
         &self,
         namespace: &str,
         room: &RoomKey,
         current_tx: TxId,
         have_vv: Option<&FlockVersionVector>,
         max_chunk_bytes: usize,
-    ) -> Option<PortResult<DataPlaneWireChunks>> {
+        on_chunk: &mut dyn FnMut(Vec<u8>) -> PortResult<()>,
+    ) -> Option<PortResult<WireChunkExportOutcome>> {
         if current_tx == TxId::ZERO {
             return None;
         }
@@ -335,33 +337,41 @@ impl FlockSyncCache {
                 entry.recent_entries.clear();
                 entry.recent_bytes = 0;
             }
-            return Some(Ok(DataPlaneWireChunks {
+            return Some(Ok(WireChunkExportOutcome::Streamed {
                 server_version: Some(entry.encoded_version.clone()),
-                chunks: Vec::new(),
+                chunk_count: 0,
             }));
         }
         if !entry.recent_overflowed && flock_vv_dominates(hv, &entry.floor_version) {
+            // Snapshot only the delta records under the lock, then release the lock before
+            // invoking `on_chunk` (which may block on a bounded channel).
+            let server_version = Some(entry.encoded_version.clone());
+            let mut pending: Vec<(String, ExportRecord)> = Vec::new();
+            for (k, reg) in &entry.recent_entries {
+                if !hlc_dominated_by(hv, &reg.peer_id, reg.hlc) {
+                    pending.push((k.clone(), reg.record.clone()));
+                }
+            }
+            drop(rooms);
+
             let limit = max_chunk_bytes.max(16 * 1024);
-            let mut chunks: Vec<Vec<u8>> = Vec::new();
             let mut buf: Vec<u8> = Vec::new();
             let mut chunk_entries = 0usize;
-            for (k, reg) in &entry.recent_entries {
-                if hlc_dominated_by(hv, &reg.peer_id, reg.hlc) {
-                    continue;
-                }
+            let mut chunk_count = 0usize;
+            for (k, record) in pending {
                 if chunk_entries == 0 {
                     buf.extend_from_slice(br#"{"version":0,"entries":{"#);
                 } else {
                     buf.push(b',');
                 }
-                if let Err(err) = serde_json::to_writer(&mut buf, k) {
+                if let Err(err) = serde_json::to_writer(&mut buf, &k) {
                     return Some(Err(PortError::new(
                         PortErrorKind::Internal,
                         err.to_string(),
                     )));
                 }
                 buf.push(b':');
-                if let Err(err) = serde_json::to_writer(&mut buf, &reg.record) {
+                if let Err(err) = serde_json::to_writer(&mut buf, &record) {
                     return Some(Err(PortError::new(
                         PortErrorKind::Internal,
                         err.to_string(),
@@ -370,17 +380,23 @@ impl FlockSyncCache {
                 chunk_entries += 1;
                 if buf.len() >= limit {
                     buf.extend_from_slice(b"}}");
-                    chunks.push(std::mem::take(&mut buf));
+                    if let Err(err) = on_chunk(std::mem::take(&mut buf)) {
+                        return Some(Err(err));
+                    }
+                    chunk_count += 1;
                     chunk_entries = 0;
                 }
             }
             if chunk_entries > 0 {
                 buf.extend_from_slice(b"}}");
-                chunks.push(buf);
+                if let Err(err) = on_chunk(buf) {
+                    return Some(Err(err));
+                }
+                chunk_count += 1;
             }
-            return Some(Ok(DataPlaneWireChunks {
-                server_version: Some(entry.encoded_version.clone()),
-                chunks,
+            return Some(Ok(WireChunkExportOutcome::Streamed {
+                server_version,
+                chunk_count,
             }));
         }
         None

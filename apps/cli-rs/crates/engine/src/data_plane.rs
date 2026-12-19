@@ -8,11 +8,12 @@ use flock::{
 };
 use lody_ports::{
     AcpConfigOptionSummary, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
-    DataPlaneSyncResult, DataPlaneWireChunks, LocalMachineRegistration, LoroSessionDocMutation,
-    PortError, PortErrorKind, PortResult, RemoteRoomConnectionSyncStatus, RoostExportFramesBatch,
-    RoostImportFramesOutcome, SessionDocReadSnapshot, WorkspaceBundleApplyRoomRequest,
-    WorkspaceBundleEngineExport, WorkspaceBundleImportPlanRequest, WorkspaceBundleImportPlanResult,
-    WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceSecurityMode, encode_uri_component,
+    DataPlaneSyncResult, LocalMachineRegistration, LoroSessionDocMutation, PortError,
+    PortErrorKind, PortResult, RemoteRoomConnectionSyncStatus, RoostExportFramesBatch,
+    RoostImportFramesOutcome, SessionDocReadSnapshot, WireChunkExportOutcome,
+    WorkspaceBundleApplyRoomRequest, WorkspaceBundleEngineExport, WorkspaceBundleImportPlanRequest,
+    WorkspaceBundleImportPlanResult, WorkspaceCatalogBaselineStatus, WorkspaceId,
+    WorkspaceSecurityMode, encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector as LoroVersionVector};
@@ -528,9 +529,7 @@ fn merge_flock_bundle_value_versions(
 
 fn merge_flock_binary_versions(acc: &mut FlockVersionVector, bytes: &[u8]) -> bool {
     if bytes.starts_with(b"FLK2") || bytes.starts_with(b"FLOK") {
-        if let Ok(mut flock) =
-            Flock::strict_from_file(bytes.to_vec().into(), "merge-vv".to_string())
-        {
+        if let Ok(mut flock) = Flock::from_file(bytes.to_vec().into(), "merge-vv".to_string()) {
             for (peer, hlc) in flock.version() {
                 merge_hlc_into_vv(acc, peer, hlc);
             }
@@ -780,7 +779,9 @@ impl LoroEngineHub {
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             return Ok((room_tx_id, flock));
         }
-        let flock = Flock::strict_from_file(bytes.into(), self.machine_id().0.clone())
+        // Local RepoEngine exports canonical FLK2 bytes; `from_file` opens the V2
+        // container in O(1) without decoding all entries into a temporary Vec.
+        let flock = Flock::from_file(bytes.into(), self.machine_id().0.clone())
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
         Ok((room_tx_id, flock))
     }
@@ -941,9 +942,9 @@ impl LoroEngineHub {
                 let mut cached_entries = None;
                 if is_snapshot {
                     self.flock_sync_cache.detach_watcher(&workspace_id.0, &key);
-                    if let Ok(mut flock) =
-                        Flock::strict_from_file(bytes.into(), "import-vv".to_string())
-                    {
+                    // Read the snapshot's version vector in O(1) via `from_file`; full
+                    // strict validation still runs inside `ImportRoomState`.
+                    if let Ok(mut flock) = Flock::from_file(bytes.into(), "import-vv".to_string()) {
                         for (peer, hlc) in flock.version() {
                             merge_hlc_into_vv(&mut delta_vv, peer, hlc);
                         }
@@ -1052,25 +1053,26 @@ struct BorrowedExportRecord<'a> {
     m: Option<&'a BTreeMap<String, Value>>,
 }
 
-fn export_flock_replica_to_json_chunks(
+fn stream_flock_replica_to_json_chunks(
     replica: &mut Flock,
     have_vv: Option<&FlockVersionVector>,
     max_chunk_bytes: usize,
-) -> PortResult<Vec<Vec<u8>>> {
+    on_chunk: &mut dyn FnMut(Vec<u8>) -> PortResult<()>,
+) -> PortResult<usize> {
     let limit = max_chunk_bytes.max(16 * 1024);
-    let mut chunks: Vec<Vec<u8>> = Vec::new();
     let mut buf: Vec<u8> = Vec::with_capacity(limit.min(512 * 1024));
     let mut chunk_entries = 0usize;
-    let mut encode_err: Option<PortError> = None;
+    let mut chunk_count = 0usize;
+    let mut stream_err: Option<PortError> = None;
 
     let visit_res = replica.visit_export_json(have_vv, None, None, |key, raw| {
-        if encode_err.is_some() {
+        if stream_err.is_some() {
             return;
         }
         let key_json = match serde_json::to_string(&key) {
             Ok(s) => s,
             Err(e) => {
-                encode_err = Some(PortError::new(PortErrorKind::Internal, e.to_string()));
+                stream_err = Some(PortError::new(PortErrorKind::Internal, e.to_string()));
                 return;
             }
         };
@@ -1080,7 +1082,7 @@ fn export_flock_replica_to_json_chunks(
             buf.push(b',');
         }
         if let Err(e) = serde_json::to_writer(&mut buf, &key_json) {
-            encode_err = Some(PortError::new(PortErrorKind::Internal, e.to_string()));
+            stream_err = Some(PortError::new(PortErrorKind::Internal, e.to_string()));
             return;
         }
         buf.push(b':');
@@ -1093,28 +1095,35 @@ fn export_flock_replica_to_json_chunks(
             m: raw.metadata.as_ref(),
         };
         if let Err(e) = serde_json::to_writer(&mut buf, &rec) {
-            encode_err = Some(PortError::new(PortErrorKind::Internal, e.to_string()));
+            stream_err = Some(PortError::new(PortErrorKind::Internal, e.to_string()));
             return;
         }
         chunk_entries += 1;
         if buf.len() >= limit {
             buf.extend_from_slice(b"}}");
-            chunks.push(std::mem::take(&mut buf));
-            chunk_entries = 0;
+            match on_chunk(std::mem::take(&mut buf)) {
+                Ok(()) => {
+                    chunk_count += 1;
+                    chunk_entries = 0;
+                }
+                Err(err) => {
+                    stream_err = Some(err);
+                }
+            }
         }
     });
-    if let Some(err) = encode_err {
+    if let Some(err) = stream_err {
         return Err(err);
     }
     if visit_res.is_err() {
-        chunks.clear();
-        return Ok(chunks);
+        return Ok(chunk_count);
     }
     if chunk_entries > 0 {
         buf.extend_from_slice(b"}}");
-        chunks.push(buf);
+        on_chunk(buf)?;
+        chunk_count += 1;
     }
-    Ok(chunks)
+    Ok(chunk_count)
 }
 
 impl DataPlaneSyncPort for LoroEngineHub {
@@ -1122,37 +1131,40 @@ impl DataPlaneSyncPort for LoroEngineHub {
         LoroEngineHub::set_push_sink(self, sink);
     }
 
-    fn export_room_delta_wire_chunks(
+    fn stream_room_delta_wire_chunks(
         &self,
         workspace_id: &WorkspaceId,
         room: &DataPlaneRoom,
         have_version: Option<&str>,
         max_chunk_bytes: usize,
-    ) -> PortResult<Option<DataPlaneWireChunks>> {
+        on_chunk: &mut dyn FnMut(Vec<u8>) -> PortResult<()>,
+    ) -> PortResult<WireChunkExportOutcome> {
         match room {
             DataPlaneRoom::Meta | DataPlaneRoom::FlockDoc { .. } => {
                 let key = room_key_for(room);
                 self.ensure_room(workspace_id, &key, BTreeMap::new())?;
                 let have_vv = decode_flock_vv(have_version);
                 let (_, current_tx) = self.probe_flock_room_tx(workspace_id, &key)?;
-                if let Some(hit) = self.flock_sync_cache.try_export_wire_chunks(
+                if let Some(hit) = self.flock_sync_cache.try_stream_wire_chunks(
                     &workspace_id.0,
                     &key,
                     current_tx,
                     have_vv.as_ref(),
                     max_chunk_bytes,
+                    on_chunk,
                 ) {
                     self.flock_sync_cache
                         .ensure_watcher(self.engine(), &workspace_id.0, &key);
-                    return hit.map(Some);
+                    return hit;
                 }
                 let (snap_tx, mut replica) = self.load_flock_replica(workspace_id, &key)?;
                 let server_vv = replica.version();
                 let server_version = encode_flock_vv(&server_vv)?;
-                let chunks = export_flock_replica_to_json_chunks(
+                let chunk_count = stream_flock_replica_to_json_chunks(
                     &mut replica,
                     have_vv.as_ref(),
                     max_chunk_bytes,
+                    on_chunk,
                 )?;
                 drop(replica);
                 self.flock_sync_cache.seed_room(
@@ -1164,12 +1176,14 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 );
                 self.flock_sync_cache
                     .ensure_watcher(self.engine(), &workspace_id.0, &key);
-                Ok(Some(DataPlaneWireChunks {
+                Ok(WireChunkExportOutcome::Streamed {
                     server_version: Some(server_version),
-                    chunks,
-                }))
+                    chunk_count,
+                })
             }
-            DataPlaneRoom::Doc { .. } | DataPlaneRoom::RoostStream { .. } => Ok(None),
+            DataPlaneRoom::Doc { .. } | DataPlaneRoom::RoostStream { .. } => {
+                Ok(WireChunkExportOutcome::Unsupported)
+            }
         }
     }
 

@@ -893,12 +893,17 @@ pub struct DataPlaneSyncResult {
     pub payload: Option<DataPlaneDelta>,
 }
 
-/// Chunked raw wire items exported directly from the engine without materializing
-/// an intermediate `serde_json::Value` tree.
+/// Result of [`DataPlaneSyncPort::stream_room_delta_wire_chunks`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DataPlaneWireChunks {
-    pub server_version: Option<String>,
-    pub chunks: Vec<Vec<u8>>,
+pub enum WireChunkExportOutcome {
+    /// Implementation does not support direct wire chunk streaming; callers fall back to
+    /// [`DataPlaneSyncPort::export_room_delta`].
+    Unsupported,
+    /// Streamed `chunk_count` wire items (0 when already up-to-date) via the callback.
+    Streamed {
+        server_version: Option<String>,
+        chunk_count: usize,
+    },
 }
 
 /// Deployment type published in machine metadata. It does not confer permissions.
@@ -1390,18 +1395,18 @@ pub trait DataPlaneSyncPort: Send + Sync {
         have_version: Option<&str>,
     ) -> PortResult<DataPlaneSyncResult>;
 
-    /// Optional low-memory path that exports outbound wire items directly as bounded
-    /// raw JSON/binary chunks without materializing a `serde_json::Value` tree.
-    ///
-    /// Returns `Ok(None)` to instruct callers to fall back to [`Self::export_room_delta`].
-    fn export_room_delta_wire_chunks(
+    /// Optional low-memory path that streams outbound wire items directly as bounded
+    /// raw JSON/binary chunks to `on_chunk` without materializing a `serde_json::Value`
+    /// tree or holding all chunks in memory simultaneously.
+    fn stream_room_delta_wire_chunks(
         &self,
         _workspace_id: &WorkspaceId,
         _room: &DataPlaneRoom,
         _have_version: Option<&str>,
         _max_chunk_bytes: usize,
-    ) -> PortResult<Option<DataPlaneWireChunks>> {
-        Ok(None)
+        _on_chunk: &mut dyn FnMut(Vec<u8>) -> PortResult<()>,
+    ) -> PortResult<WireChunkExportOutcome> {
+        Ok(WireChunkExportOutcome::Unsupported)
     }
 
     fn import_room_delta(
