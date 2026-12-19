@@ -1,6 +1,10 @@
-import { describe, expect, it, afterEach, vi } from 'vitest';
+import { describe, expect, it, afterEach, beforeEach, vi } from 'vitest';
 import type { SessionId } from '@lody/shared';
-import { createTerminalNotificationConsumer } from '../src/lib/terminal-notification-consumer';
+import {
+  createTerminalNotificationConsumer,
+  TERMINAL_NOTIFICATION_MAX_AGE_MS,
+  TERMINAL_NOTIFICATION_MAX_FUTURE_SKEW_MS,
+} from '../src/lib/terminal-notification-consumer';
 import { applyKeyboardSelection } from '../src/components/terminal/terminal-keyboard-selection';
 import {
   TERMINAL_PREVIEW_MAX_BYTES,
@@ -26,7 +30,22 @@ describe('terminal-notification-consumer', () => {
     outcome: 'failed',
     createdAt: 100,
   };
-  function setup(read: () => Promise<unknown> = async () => fact) {
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function setup(
+    read: (
+      id: SessionId,
+      expectedNotificationId: string,
+      signal: AbortSignal
+    ) => Promise<unknown> = async () => fact
+  ) {
     const shown: string[] = [];
     const errors: unknown[] = [];
     const consumer = createTerminalNotificationConsumer({
@@ -34,7 +53,7 @@ describe('terminal-notification-consumer', () => {
       now: () => 200,
       read,
       show: async (_, notification) => {
-        shown.push(notification.outcome);
+        shown.push(`${notification.id}:${notification.outcome}`);
       },
       onError: (error) => {
         errors.push(error);
@@ -42,16 +61,17 @@ describe('terminal-notification-consumer', () => {
     });
     return { consumer, shown, errors };
   }
+
   describe('desktop terminal consumer', () => {
     it('baselines startup and new/restored rows, consumes changed sources once', async () => {
       const { consumer, shown } = setup();
       await consumer.observe([{ id: sessionId }]);
       await consumer.observe([{ id: sessionId, notificationId: first }]);
       await consumer.observe([{ id: sessionId, notificationId: first }]);
-      expect(shown).toEqual(['failed']);
+      expect(shown).toEqual([`${first}:failed`]);
       await consumer.observe([]);
       await consumer.observe([{ id: sessionId, notificationId: first }]);
-      expect(shown).toEqual(['failed']);
+      expect(shown).toEqual([`${first}:failed`]);
       consumer.dispose();
       const restart = setup();
       await restart.consumer.observe([{ id: sessionId, notificationId: first }]);
@@ -63,14 +83,67 @@ describe('terminal-notification-consumer', () => {
       { ...fact, recipientId: 'someone-else' },
       { ...fact, id: second },
       { ...fact, outcome: 'cancelled' },
-      { ...fact, createdAt: -60_000 },
-      { ...fact, createdAt: 300 },
+      { ...fact, createdAt: 200 - TERMINAL_NOTIFICATION_MAX_AGE_MS - 1 },
+      { ...fact, createdAt: 200 + TERMINAL_NOTIFICATION_MAX_FUTURE_SKEW_MS + 1 },
       undefined,
-    ])('skips unauthorized, stale, malformed or mismatched projections', async (value) => {
-      const { consumer, shown } = setup(async () => value);
+    ])(
+      'skips unauthorized, stale, malformed, far-future or never-matching projections',
+      async (value) => {
+        const { consumer, shown } = setup(async () => value);
+        await consumer.observe([{ id: sessionId }]);
+        const pending = consumer.observe([{ id: sessionId, notificationId: first }]);
+        await vi.runAllTimersAsync();
+        await pending;
+        expect(shown).toEqual([]);
+        consumer.dispose();
+      }
+    );
+
+    it('tolerates minor negative clock skew from independent CLI/desktop server-time calibration', async () => {
+      for (const createdAt of [300, 200 + TERMINAL_NOTIFICATION_MAX_FUTURE_SKEW_MS]) {
+        const { consumer, shown } = setup(async () => ({ ...fact, createdAt }));
+        await consumer.observe([{ id: sessionId }]);
+        await consumer.observe([{ id: sessionId, notificationId: first }]);
+        expect(shown).toEqual([`${first}:failed`]);
+        consumer.dispose();
+      }
+    });
+
+    it('retries boundedly when DocMeta notificationId arrives before the session doc syncs', async () => {
+      let reads = 0;
+      const { consumer, shown } = setup(async () => {
+        reads += 1;
+        return reads === 1 ? { ...fact, id: second } : fact;
+      });
       await consumer.observe([{ id: sessionId }]);
-      await consumer.observe([{ id: sessionId, notificationId: first }]);
-      expect(shown).toEqual([]);
+      const pending = consumer.observe([{ id: sessionId, notificationId: first }]);
+      await vi.runAllTimersAsync();
+      await pending;
+      expect(reads).toBe(2);
+      expect(shown).toEqual([`${first}:failed`]);
+      consumer.dispose();
+    });
+
+    it('aborts an in-flight read when a newer notificationId supersedes it', async () => {
+      const signalsById = new Map<string, AbortSignal>();
+      let releaseFirst!: (value: unknown) => void;
+      const { consumer, shown } = setup((_sessionId, expectedId, signal) => {
+        signalsById.set(expectedId, signal);
+        if (expectedId === first) {
+          return new Promise((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return Promise.resolve({ ...fact, id: second, outcome: 'succeeded' });
+      });
+
+      await consumer.observe([{ id: sessionId }]);
+      const firstAttempt = consumer.observe([{ id: sessionId, notificationId: first }]);
+      const secondAttempt = consumer.observe([{ id: sessionId, notificationId: second }]);
+      expect(signalsById.get(first)?.aborted).toBe(true);
+      releaseFirst(fact);
+      await Promise.all([firstAttempt, secondAttempt]);
+      expect(shown).toEqual([`${second}:succeeded`]);
       consumer.dispose();
     });
 
