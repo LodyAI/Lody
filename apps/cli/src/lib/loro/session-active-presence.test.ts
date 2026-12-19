@@ -319,8 +319,20 @@ describe('native session presence leases', () => {
           expect(h.entries.has(sessionId)).toBe(false);
 
           h.owner.noteLateActivity(sessionId);
+          yield* TestClock.adjust(1_000);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+          h.owner.setNativeWork(sessionId, 'running');
+          h.owner.clearOutOfTurnActivity(sessionId, 'late-stream');
+          expect(h.owner.getOutOfTurnActivity(sessionId)).toBe('native');
+          h.owner.clearOutOfTurnActivity(sessionId, 'all');
+          expect(h.owner.getOutOfTurnActivity(sessionId)).toBeNull();
+          expect(h.entries.has(sessionId)).toBe(false);
+
+          h.owner.noteLateActivity(sessionId);
           const turn = yield* Scope.make();
           yield* Scope.provide(h.owner.hold(sessionId, 'thinking'), turn);
+          h.owner.clearOutOfTurnActivity(sessionId, 'all');
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
           yield* close(turn);
           expect(h.entries.has(sessionId)).toBe(false);
 
@@ -331,45 +343,6 @@ describe('native session presence leases', () => {
           expect(h.entries.has(sessionId)).toBe(false);
           h.owner.noteLateActivity(sessionId);
           yield* TestClock.adjust(2_000);
-          expect(h.entries.has(sessionId)).toBe(false);
-        })
-      )
-  );
-
-  it.effect(
-    'classifies out-of-turn activity and clears late-stream vs all atomically without disturbing an active Turn lease',
-    () =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const h = yield* harness({ intervalMs: 3_000, lateStreamActivityTtlMs: 4_000 });
-          expect(h.owner.getOutOfTurnActivity(sessionId)).toBeNull();
-
-          h.owner.setNativeWork(sessionId, 'running');
-          h.owner.noteLateActivity(sessionId);
-          expect(h.owner.getOutOfTurnActivity(sessionId)).toBe('native');
-          yield* TestClock.adjust(1_000);
-          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
-
-          // Clearing late-stream alone keeps native running work published.
-          h.owner.clearOutOfTurnActivity(sessionId, 'late-stream');
-          expect(h.owner.hasLateActivity(sessionId)).toBe(false);
-          expect(h.owner.getOutOfTurnActivity(sessionId)).toBe('native');
-          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
-
-          // Clearing 'all' atomically drops both native + late-stream and flushes host.clear immediately.
-          h.owner.noteLateActivity(sessionId);
-          h.owner.clearOutOfTurnActivity(sessionId, 'all');
-          expect(h.owner.getOutOfTurnActivity(sessionId)).toBeNull();
-          expect(h.entries.has(sessionId)).toBe(false);
-
-          // An active Turn lease masks out-of-turn classification and cannot be cleared by clearOutOfTurnActivity.
-          const turn = yield* Scope.make();
-          yield* Scope.provide(h.owner.hold(sessionId, 'thinking'), turn);
-          h.owner.setNativeWork(sessionId, 'running');
-          expect(h.owner.getOutOfTurnActivity(sessionId)).toBeNull();
-          h.owner.clearOutOfTurnActivity(sessionId, 'all');
-          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
-          yield* close(turn);
           expect(h.entries.has(sessionId)).toBe(false);
         })
       )

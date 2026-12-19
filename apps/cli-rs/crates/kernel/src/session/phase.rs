@@ -164,16 +164,7 @@ impl SessionState {
         }
     }
 
-    fn last_allocated_generation(&self) -> Option<Generation> {
-        self.next_generation
-            .0
-            .checked_sub(1)
-            .filter(|&g| g > 0)
-            .map(Generation)
-    }
-
     /// Generation of the warm agent performing live out-of-turn work, if any.
-    /// Returns `None` for quiet idle sessions and never fabricates `Generation(0)`.
     fn live_out_of_turn_generation(&self, now_ms: u64) -> Option<Generation> {
         if !self.has_live_out_of_turn_work(now_ms) {
             return None;
@@ -186,17 +177,18 @@ impl SessionState {
             SessionPhase::Idle {
                 retained_turn: None,
                 warm_agent: Some(_),
-            } => self.last_allocated_generation(),
+            } => self
+                .next_generation
+                .0
+                .checked_sub(1)
+                .filter(|&g| g > 0)
+                .map(Generation),
             _ => None,
         }
     }
 
-    /// Returns `true` if `requested_turn_id` targets the currently active turn or live
-    /// out-of-turn work.
-    ///
-    /// Invariant: when `Idle { retained_turn: None }` still has live out-of-turn work (for
-    /// example after `SilentNoOutput`), any non-blank target matches because no retained
-    /// turn ID exists; blank/whitespace targets never match in any phase.
+    /// Returns `true` if `requested_turn_id` targets the active turn or live out-of-turn work.
+    /// Blank targets never match; `Idle { retained_turn: None }` accepts any non-blank target while live.
     pub fn cancel_target_matches(&self, requested_turn_id: &str) -> bool {
         match &self.phase {
             SessionPhase::Preparing { invocation, .. } => {
