@@ -43,6 +43,13 @@ function getMobileRuntimeEnv(mode: string): Record<string, string | undefined> {
 
 export default defineConfig(({ mode }) => {
   const runtimeEnv = getMobileRuntimeEnv(mode);
+  const mobileTsconfigPaths = () =>
+    tsconfigPaths({
+      projects: [
+        `${__dirname}/tsconfig.app.json`,
+        `${__dirname}/../../packages/components/tsconfig.json`,
+      ],
+    });
 
   return {
     root: './src',
@@ -94,12 +101,7 @@ export default defineConfig(({ mode }) => {
       pdfAbortCompatPlugin(),
       stylex.vite(componentsStylexOptions),
       stylexEntryGuardPlugin(),
-      tsconfigPaths({
-        projects: [
-          `${__dirname}/tsconfig.app.json`,
-          `${__dirname}/../../packages/components/tsconfig.json`,
-        ],
-      }),
+      mobileTsconfigPaths(),
       // frimousse constructs these JSON URLs at runtime, so Capacitor builds
       // must ship the same bundled dataset as the other app hosts.
       emojibaseAssetsPlugin(),
@@ -115,6 +117,7 @@ export default defineConfig(({ mode }) => {
         preservePdfWorkerExports(),
         mobileWorkerPolyfills(true),
         pdfAbortCompatPlugin(),
+        mobileTsconfigPaths(),
         loroCrdtWasmUrlWorkaround(),
         wasm(),
         topLevelAwait(),

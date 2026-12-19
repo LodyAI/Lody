@@ -1,5 +1,5 @@
 import { createStreamsAttribution } from '@lody/shared/streams-attribution';
-import { rendererStreamsHost } from '@/lib/streams-host';
+import { rendererStreamsHost } from '../lib/streams-host';
 import { requirePlaintextWorkspaceStreamsContent } from '@lody/shared/workspace-streams-content';
 import { createStreamsCrdt } from '@lody/shared/streams-crdt-factory';
 import { configureLoroWasmBudget } from '@lody/shared/loro-wasm-budget';
