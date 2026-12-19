@@ -363,11 +363,7 @@ export interface CreateAgentConfig {
   abortSignal?: AbortSignal;
   onStartupStage?: (event: AcpStartupStageEvent) => void;
   onUpdateMessage: (message: AcpSessionNotification) => void;
-  onRequestPermission: (
-    requestId: string,
-    request: RequestPermissionRequest,
-    signal?: AbortSignal
-  ) => Promise<RequestPermissionResponse>;
+  onRequestPermission: AgentClientOptions['onRequestPermission'];
   onUsageUpdate: (usage: SessionUsageUpdate, accountingId?: string) => void;
   onContextWindowUsageUpdate: (usage: SessionContextWindowUsage) => void;
   onRateLimitUpdate: (snapshot: RateLimitsSnapshot) => void;

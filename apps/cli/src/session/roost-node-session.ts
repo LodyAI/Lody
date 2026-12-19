@@ -67,6 +67,8 @@ import {
   selectTurnOutput,
   selectHistoryActionRows,
   selectAgentHistoryRows,
+  canAttachPermissionToEntry,
+  isActivePermissionEntry,
   type HistoryAction,
   type HistoryQueryRow,
   selectTranscriptHistoryPositions,
@@ -4538,15 +4540,15 @@ const createNodeServicesForLease = async (
           const before = await inspectAtCursor(
             operationCursor!,
             async (index, checkpoint, source) => {
-              const canAttachScalars = (
-                row: RoostDispatchRow,
-                scalars: ReturnType<typeof index.inspection>['scalars']
-              ): boolean =>
-                (scalars.finished !== true && typeof scalars.endedAt !== 'number') ||
-                (action.allowFinalizedTarget === true &&
-                  Boolean(action.targetAssistantEntryId) &&
-                  scalars.role === 'assistant' &&
-                  row.entry.id === action.targetAssistantEntryId);
+              const candidateFor = (row: RoostDispatchRow) => {
+                const scalars = index.inspection(row).scalars;
+                return {
+                  id: row.entry.id,
+                  role: scalars.role,
+                  finished: scalars.finished,
+                  endedAt: scalars.endedAt,
+                };
+              };
               const rawOwners = await index.owners(
                 checkpoint,
                 'tool',
@@ -4556,18 +4558,21 @@ const createNodeServicesForLease = async (
                 ? await filterLocalOwnedDispatchRows(source, rawOwners)
                 : rawOwners;
               const selected = owners.filter((row) =>
-                canAttachScalars(row, index.inspection(row).scalars)
+                canAttachPermissionToEntry(candidateFor(row), action.target)
               );
               if (!selected.length && totalHistoryCount) {
-                if (action.targetAssistantEntryId) {
-                  const candidate = await index.row(action.targetAssistantEntryId, checkpoint);
+                if (action.target) {
+                  const candidate = await index.row(action.target.assistantEntryId, checkpoint);
                   if (candidate) {
                     const allowed = isEncryptedExecutionSession
                       ? (await filterLocalOwnedDispatchRows(source, [candidate]))[0]
                       : candidate;
                     if (allowed) {
-                      const scalars = index.inspection(allowed).scalars;
-                      if (scalars.role === 'assistant' && canAttachScalars(allowed, scalars)) {
+                      const targetCandidate = candidateFor(allowed);
+                      if (
+                        targetCandidate.role === 'assistant' &&
+                        canAttachPermissionToEntry(targetCandidate, action.target)
+                      ) {
                         selected.push(allowed);
                       }
                     }
@@ -4585,8 +4590,7 @@ const createNodeServicesForLease = async (
                       : assistantRows;
                     const latestAssistant = ownedAssistants.at(-1);
                     if (!latestAssistant) continue;
-                    const scalars = index.inspection(latestAssistant).scalars;
-                    if (scalars.finished !== true && typeof scalars.endedAt !== 'number') {
+                    if (isActivePermissionEntry(candidateFor(latestAssistant))) {
                       selected.push(latestAssistant);
                     }
                     break;

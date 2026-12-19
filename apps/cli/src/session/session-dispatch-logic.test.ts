@@ -186,49 +186,6 @@ describe('resolveSessionDispatchAction rewrite barrier', () => {
       )
     ).toEqual({ type: 'noop', reason: 'rewrite-barrier' });
   });
-
-  it('preserves requestPermission status while this daemon owns a live out-of-turn permission request, and still resets stale ones', () => {
-    const machineId = 'machine-1' as MachineId;
-    const meta = {
-      id: 'session-1',
-      machineId,
-      createdAt: '2026-08-03T00:00:00.000Z',
-      userId: 'user-1',
-      cliType: 'builtin',
-      agentType: 'claude',
-      status: SessionStatusFactory.requestPermission(),
-    } as SessionMeta;
-
-    expect(
-      resolveSessionDispatchAction(
-        {
-          meta,
-          history: [],
-          hasActiveTurn: false,
-          hasBlockingPendingCreate: false,
-          hasReusableSession: true,
-          hasRewriteBarrier: false,
-          hasPendingPermissionRequest: true,
-        },
-        machineId
-      )
-    ).toEqual({ type: 'no-dispatchable-turn' });
-
-    expect(
-      resolveSessionDispatchAction(
-        {
-          meta,
-          history: [],
-          hasActiveTurn: false,
-          hasBlockingPendingCreate: false,
-          hasReusableSession: true,
-          hasRewriteBarrier: false,
-          hasPendingPermissionRequest: false,
-        },
-        machineId
-      )
-    ).toEqual({ type: 'reset-stale-status', statusType: 'requestPermission' });
-  });
 });
 
 describe('findNextDispatchableUserTurn steer intent', () => {

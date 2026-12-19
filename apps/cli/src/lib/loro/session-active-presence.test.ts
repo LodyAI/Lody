@@ -336,7 +336,7 @@ describe('native session presence leases', () => {
   );
 
   it.effect(
-    'publishes requestPermission presence for out-of-turn permission waits and restores running or clears when resolved',
+    'scopes out-of-turn permission waits with refcounting, heartbeat persistence, and active-lease shadowing',
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -345,19 +345,33 @@ describe('native session presence leases', () => {
           yield* TestClock.adjust(1_000);
           expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
 
-          h.owner.setOutOfTurnPermissionWaiting(sessionId, true);
+          const wait1 = yield* Scope.make();
+          const wait2 = yield* Scope.make();
+          yield* Scope.provide(h.owner.holdPermissionWait(sessionId), wait1);
+          yield* Scope.provide(h.owner.holdPermissionWait(sessionId), wait2);
           expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
-          expect(h.owner.getStatus(sessionId)).toEqual({ type: 'requestPermission' });
           expect(h.owner.activeSessionCount()).toBe(1);
 
-          h.owner.setOutOfTurnPermissionWaiting(sessionId, false);
-          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
-          expect(h.owner.getStatus(sessionId)).toEqual({ type: 'running' });
-
-          h.owner.setNativeWork(sessionId, null);
-          h.owner.setOutOfTurnPermissionWaiting(sessionId, true);
+          // Reconciler keeps requestPermission heartbeating past intervalMs.
+          const writesBefore = h.writes.length;
+          yield* TestClock.adjust(4_000);
+          expect(h.writes.length).toBeGreaterThan(writesBefore);
           expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
-          h.owner.setOutOfTurnPermissionWaiting(sessionId, false);
+
+          // Closing one overlapping wait preserves requestPermission until the last closes.
+          yield* close(wait1);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+
+          // An active turn lease shadows the out-of-turn wait; releasing it restores requestPermission.
+          const turnLease = yield* Scope.make();
+          yield* Scope.provide(h.owner.hold(sessionId, 'thinking'), turnLease);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+          yield* close(turnLease);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+
+          // Closing the last wait falls back to native work, or clears when idle.
+          h.owner.setNativeWork(sessionId, null);
+          yield* close(wait2);
           expect(h.entries.has(sessionId)).toBe(false);
           expect(h.owner.getStatus(sessionId)).toBeNull();
           expect(h.owner.activeSessionCount()).toBe(0);

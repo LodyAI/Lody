@@ -11,6 +11,7 @@ import type {
 } from '@lody/shared';
 
 import { MessageHandler } from '../src/lib/message-handler';
+import type { SessionTransientStore } from '../src/lib/session-transient-store';
 import { SessionDocument } from '../src/lib/loro/doc';
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
 import type { SessionManager } from '../src/session/session-manager';
@@ -44,7 +45,10 @@ const createSilentLogger = (): Logger => ({
 const originalLodyServerUrl = process.env.LODY_SERVER_URL;
 
 type MessageHandlerHost = {
+  store: SessionTransientStore;
   executionService: SessionExecutionService;
+  getNativeWork(sessionId: SessionId): string | null;
+  getSessionMonitorState(sessionId: SessionId): { status: string; lastActivityAtMs: number | null };
   applyAcpModeAndModel(
     session: AcpSessionConfigTarget,
     config: AcpSessionRunConfig,
@@ -58,7 +62,8 @@ type MessageHandlerHost = {
     requestId: string,
     request: RequestPermissionRequest,
     model: undefined,
-    client: Pick<AgentClient, 'getAutomaticToolPermissionOutcome' | 'subscribeConfigOptions'>
+    client?: Pick<AgentClient, 'getAutomaticToolPermissionOutcome' | 'subscribeConfigOptions'>,
+    signal?: AbortSignal
   ): Promise<RequestPermissionResponse>;
   beginConversationTurn(
     sessionId: SessionId,
@@ -102,6 +107,8 @@ const createHandlerHarness = async (sessionId: SessionId) => {
     isTransportConnected: vi.fn(() => true),
     markMachineFlockDocDirty: vi.fn(),
     registerMachine: vi.fn(),
+    publishSessionPresence: vi.fn(),
+    clearSessionPresence: vi.fn(),
     repo: {
       watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
       getDocMeta: vi.fn(async () => ({
@@ -114,6 +121,7 @@ const createHandlerHarness = async (sessionId: SessionId) => {
     on: vi.fn(),
     setRequestPermissionHandler: vi.fn(),
     getSession: vi.fn(() => null),
+    getPendingSession: vi.fn(() => undefined),
   };
 
   const handler = new MessageHandler(
@@ -131,7 +139,7 @@ const createHandlerHarness = async (sessionId: SessionId) => {
     }
   );
 
-  return { repo, doc, handler: handler as unknown as MessageHandlerHost };
+  return { repo, doc, sessionManager, handler: handler as unknown as MessageHandlerHost };
 };
 
 const userEntry = (id: string): SessionHistoryInput => ({
@@ -519,6 +527,164 @@ describe('MessageHandler turn history gate (RPC fast path ordering)', () => {
         ['user', userTurnId],
         ['assistant', turnId],
       ]);
+    } finally {
+      await destroyRepoOnRealTimers(repo);
+    }
+  });
+
+  it('attaches out-of-turn background permission requests to lateACPUpdateTarget, holds native work past lateActivity TTL, and cleans up on abort', async () => {
+    const sessionId = 's-bg-perm' as SessionId;
+    const { repo, doc, sessionManager, handler } = await createHandlerHarness(sessionId);
+    sessionManager.getSession.mockReturnValue({
+      hasLiveAgentProcess: () => true,
+      agentClient: { reportsSessionActivity: () => false },
+    } as never);
+
+    try {
+      await updateTestHistory(doc, () => [userEntry('u-1')]);
+      const turnId = handler.beginConversationTurn(sessionId, 'u-1', {
+        dispatchSource: 'crdt',
+        sessionDoc: doc,
+      });
+      await handler.createAssistantEntryForTurn(sessionId, doc, turnId, undefined, 'u-1');
+      await doc.sessionData.commands.applyHistoryAction({
+        kind: 'finish-assistant',
+        turnId,
+        endedAt: 100,
+      });
+      handler.store.rememberFinalizedTurnForLateACPUpdates(sessionId, {
+        kind: 'assistant_entry',
+        assistantEntryId: turnId,
+        turnId,
+        turnEpoch: 1,
+        source: 'finalized_turn',
+        userTurnId: 'u-1',
+      });
+      handler.store.clearTurnState(sessionId);
+
+      // Background continuation tool_call + permission request arrive after turn 1 finalized.
+      handler.enqueueACPUpdate(sessionId, {
+        sessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'bg-ask-1',
+          title: 'Ask user',
+          kind: 'other',
+          status: 'pending',
+        },
+      });
+      const abortController = new AbortController();
+      const pending = handler.handleAgentPermissionRequest(
+        sessionId,
+        'req-bg-1',
+        {
+          sessionId,
+          toolCall: { toolCallId: 'bg-ask-1', title: 'Ask user', kind: 'other' },
+          options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+        },
+        undefined,
+        undefined,
+        abortController.signal
+      );
+
+      await vi.waitFor(async () => {
+        expect((await doc.getStatus())?.type).toBe('requestPermission');
+      });
+      // Advance past the 30s lateActivity TTL while awaiting user response:
+      // both presence and native work must stay live so GC cannot evict the session.
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(handler.getSessionMonitorState(sessionId).status).toBe('waiting_permission');
+      expect(handler.getNativeWork(sessionId)).toBe('running');
+
+      abortController.abort();
+      await expect(pending).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+
+      expect((await doc.getStatus())?.type).toBe('idle');
+      expect(handler.getSessionMonitorState(sessionId).status).toBe('idle');
+      expect(handler.getNativeWork(sessionId)).toBeNull();
+      const history = await doc.sessionData.history.readAll();
+      expect(history[1]?.items).toContainEqual(
+        expect.objectContaining({
+          type: 'tool_call',
+          toolCallId: 'bg-ask-1',
+          permissionRequest: expect.objectContaining({
+            requestId: 'req-bg-1',
+            outcome: { outcome: 'cancelled' },
+          }),
+        })
+      );
+    } finally {
+      await destroyRepoOnRealTimers(repo);
+    }
+  });
+
+  it('routes permission to lateACPUpdateTarget while a successor turn defers ACP ownership and cancels if aborted after persist', async () => {
+    const sessionId = 's-bg-defer' as SessionId;
+    const { repo, doc, handler } = await createHandlerHarness(sessionId);
+
+    try {
+      await updateTestHistory(doc, () => [userEntry('u-1')]);
+      const turn1 = handler.beginConversationTurn(sessionId, 'u-1', {
+        dispatchSource: 'crdt',
+        sessionDoc: doc,
+      });
+      await handler.createAssistantEntryForTurn(sessionId, doc, turn1, undefined, 'u-1');
+      await doc.sessionData.commands.applyHistoryAction({
+        kind: 'finish-assistant',
+        turnId: turn1,
+        endedAt: 100,
+      });
+      handler.store.rememberFinalizedTurnForLateACPUpdates(sessionId, {
+        kind: 'assistant_entry',
+        assistantEntryId: turn1,
+        turnId: turn1,
+        turnEpoch: 1,
+        source: 'finalized_turn',
+        userTurnId: 'u-1',
+      });
+      handler.store.clearTurnState(sessionId);
+
+      // Successor turn starts with deferred ACP ownership (`ownsACPUpdates: false`).
+      handler.store.beginTurn(sessionId, {
+        turnId: 'assistant:u-2',
+        userTurnId: 'u-2',
+        ownsACPUpdates: false,
+      });
+
+      // Abort right after history persistence (during setLastMessageAt) to ensure no orphaned card remains.
+      const abortController = new AbortController();
+      const origSetLastMessageAt = doc.setLastMessageAt.bind(doc);
+      vi.spyOn(doc, 'setLastMessageAt').mockImplementation(async () => {
+        abortController.abort();
+        await origSetLastMessageAt();
+      });
+
+      await expect(
+        handler.handleAgentPermissionRequest(
+          sessionId,
+          'req-defer-abort',
+          {
+            sessionId,
+            toolCall: { toolCallId: 'bg-defer-call', title: 'Ask user', kind: 'other' },
+            options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+          },
+          undefined,
+          undefined,
+          abortController.signal
+        )
+      ).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+
+      const history = await doc.sessionData.history.readAll();
+      expect(history[1]?.items).toContainEqual(
+        expect.objectContaining({
+          type: 'tool_call',
+          toolCallId: 'bg-defer-call',
+          permissionRequest: expect.objectContaining({
+            requestId: 'req-defer-abort',
+            outcome: { outcome: 'cancelled' },
+          }),
+        })
+      );
     } finally {
       await destroyRepoOnRealTimers(repo);
     }

@@ -493,36 +493,46 @@ for (const backend of ['loro'] as const)
       });
       data.dispose();
     });
-    it('attaches a permission request to the latest active assistant turn when a queued user turn sits at the history tail', async () => {
+    it('attaches fallback permissions past queued user tail only when latest assistant is active', async () => {
       const data = create();
       await data.commands.appendTurn(row('u1', 'user'));
       await data.commands.appendTurn({ ...row('active-assistant'), items: [] });
       await data.commands.appendTurn({ ...row('u2-queued', 'user'), status: 'pending' });
-
       const request = {
         sessionId: 'acp',
         toolCall: { toolCallId: 'tc-before-stream', title: 'Bash', kind: 'execute' as const },
         options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' as const }],
       };
-      const outcome = await data.commands.applyHistoryAction({
-        kind: 'permission-request',
-        requestId: 'req-queued-tail',
-        request,
-      });
-      expect(outcome.matched).toBe(true);
-      const turns = await data.history.readAll();
-      expect(turns[1]?.items).toMatchObject([
-        {
-          type: 'tool_call',
-          toolCallId: 'tc-before-stream',
-          permissionRequest: { requestId: 'req-queued-tail', options: request.options },
-        },
+      expect(
+        (
+          await data.commands.applyHistoryAction({
+            kind: 'permission-request',
+            requestId: 'req-queued-tail',
+            request,
+          })
+        ).matched
+      ).toBe(true);
+      expect((await data.history.readAll())[1]?.items).toMatchObject([
+        { toolCallId: 'tc-before-stream', permissionRequest: { requestId: 'req-queued-tail' } },
       ]);
-      expect(turns[2]?.id).toBe('u2-queued');
-      expect(turns[2]?.role).toBe('user');
+
+      await data.commands.applyHistoryAction({
+        kind: 'finish-assistant',
+        turnId: 'active-assistant',
+        endedAt: 100,
+      });
+      expect(
+        (
+          await data.commands.applyHistoryAction({
+            kind: 'permission-request',
+            requestId: 'req-after-finish',
+            request: { ...request, toolCall: { ...request.toolCall, toolCallId: 'tc-late' } },
+          })
+        ).matched
+      ).toBe(false);
       data.dispose();
     });
-    it('attaches a permission request to an explicit finalized continuation assistant entry only when allowFinalizedTarget is set', async () => {
+    it('attaches to a finalized assistant only with an explicit finalized-continuation target (existing and fallback tool)', async () => {
       const data = create();
       await data.commands.appendTurn({
         ...row('earlier-finished'),
@@ -536,48 +546,59 @@ for (const backend of ['loro'] as const)
         endedAt: 100,
         items: [{ type: 'tool_call', toolCallId: 'tc-bg', status: 'pending' }],
       });
-
       const request = {
         sessionId: 'acp',
         toolCall: { toolCallId: 'tc-bg', title: 'Run follow-up', kind: 'execute' as const },
         options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' as const }],
       };
+      expect(
+        (
+          await data.commands.applyHistoryAction({
+            kind: 'permission-request',
+            requestId: 'req-active-mode',
+            request,
+            target: { mode: 'active', assistantEntryId: 'continuation-assistant' },
+          })
+        ).matched
+      ).toBe(false);
 
-      const refused = await data.commands.applyHistoryAction({
-        kind: 'permission-request',
-        requestId: 'req-without-flag',
-        request,
-        targetAssistantEntryId: 'continuation-assistant',
-      });
-      expect(refused.matched).toBe(false);
-
-      const attached = await data.commands.applyHistoryAction({
-        kind: 'permission-request',
-        requestId: 'req-bg',
-        request,
-        targetAssistantEntryId: 'continuation-assistant',
-        allowFinalizedTarget: true,
-      });
-      expect(attached.matched).toBe(true);
+      const continuationTarget = {
+        mode: 'finalized-continuation',
+        assistantEntryId: 'continuation-assistant',
+      } as const;
+      expect(
+        (
+          await data.commands.applyHistoryAction({
+            kind: 'permission-request',
+            requestId: 'req-bg',
+            request,
+            target: continuationTarget,
+          })
+        ).matched
+      ).toBe(true);
+      expect(
+        (
+          await data.commands.applyHistoryAction({
+            kind: 'permission-request',
+            requestId: 'req-bg-fallback',
+            request: {
+              ...request,
+              toolCall: { toolCallId: 'tc-bg-new', title: 'Ask follow-up', kind: 'execute' },
+            },
+            target: continuationTarget,
+          })
+        ).matched
+      ).toBe(true);
       const turns = await data.history.readAll();
-      // Unrelated earlier finished entry with the same toolCallId stays untouched.
       expect(turns[0]?.items?.[0]).toEqual({
         type: 'tool_call',
         toolCallId: 'tc-bg',
         status: 'completed',
       });
-      expect(turns[1]).toMatchObject({
-        id: 'continuation-assistant',
-        finished: true,
-        endedAt: 100,
-        items: [
-          {
-            type: 'tool_call',
-            toolCallId: 'tc-bg',
-            permissionRequest: { requestId: 'req-bg', options: request.options },
-          },
-        ],
-      });
+      expect(turns[1]?.items).toMatchObject([
+        { toolCallId: 'tc-bg', permissionRequest: { requestId: 'req-bg' } },
+        { toolCallId: 'tc-bg-new', permissionRequest: { requestId: 'req-bg-fallback' } },
+      ]);
       data.dispose();
     });
     it('finishes only the requested assistant and preserves its original end time', async () => {

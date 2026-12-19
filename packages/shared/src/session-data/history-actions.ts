@@ -8,6 +8,9 @@ import type { RequestPermissionRequest } from '@agentclientprotocol/sdk';
 import {
   mergeToolCallWithPermission,
   buildToolCallFromPermissionRequest,
+  canAttachPermissionToEntry,
+  findFallbackPermissionTargetIndex,
+  type PermissionRequestTarget,
 } from './permission-request';
 import type { MessageContent } from '../ai';
 import type { SessionEntry, SessionTurnStatus } from './domain';
@@ -47,8 +50,7 @@ export type HistoryAction =
       kind: 'permission-request';
       requestId: string;
       request: RequestPermissionRequest;
-      targetAssistantEntryId?: string;
-      allowFinalizedTarget?: boolean;
+      target?: PermissionRequestTarget;
     }
   | { kind: 'assistant-items'; turnId: string; mode: 'append' | 'replace'; items: MessageContent[] }
   | {
@@ -260,18 +262,10 @@ export function applyHistoryAction(
       return { turns: history, matched };
     }
     case 'permission-request': {
-      const isActiveEntry = (entry: SessionEntry): boolean =>
-        entry.finished !== true && typeof entry.endedAt !== 'number';
-      const canAttachToEntry = (entry: SessionEntry): boolean =>
-        isActiveEntry(entry) ||
-        (action.allowFinalizedTarget === true &&
-          Boolean(action.targetAssistantEntryId) &&
-          entry.role === 'assistant' &&
-          entry.id === action.targetAssistantEntryId);
       let ownerFound = false;
       let matched = false;
       for (const entry of history) {
-        if (!canAttachToEntry(entry)) continue;
+        if (!canAttachPermissionToEntry(entry, action.target)) continue;
         entry.items = entry.items?.map((item) => {
           if (item.type !== 'tool_call' || item.toolCallId !== action.request.toolCall.toolCallId)
             return item;
@@ -281,22 +275,8 @@ export function applyHistoryAction(
         });
       }
       if (!ownerFound) {
-        let target: SessionEntry | undefined;
-        if (action.targetAssistantEntryId) {
-          target = history.find(
-            (entry) =>
-              entry.role === 'assistant' &&
-              entry.id === action.targetAssistantEntryId &&
-              canAttachToEntry(entry)
-          );
-        } else {
-          for (let index = history.length - 1; index >= 0; index--) {
-            const candidate = history[index];
-            if (candidate?.role !== 'assistant') continue;
-            if (isActiveEntry(candidate)) target = candidate;
-            break;
-          }
-        }
+        const targetIndex = findFallbackPermissionTargetIndex(history, action.target);
+        const target = targetIndex >= 0 ? history[targetIndex] : undefined;
         if (target) {
           target.items = [
             ...(target.items ?? []),

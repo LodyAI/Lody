@@ -1,5 +1,9 @@
 import type { HistoryAction } from './history-actions';
 import { getOperationProgressTurnId } from './operation-progress';
+import {
+  canAttachPermissionToEntry,
+  findFallbackPermissionTargetIndex,
+} from './permission-request';
 
 /** Fields used to locate records and summarize stored history. */
 export type HistoryQueryRow = {
@@ -199,15 +203,9 @@ export function selectHistoryActionRows(
     row.items?.some(predicate) === true;
   switch (action.kind) {
     case 'permission-request': {
-      const canAttach = (row: HistoryQueryRow) =>
-        (row.finished !== true && typeof row.endedAt !== 'number') ||
-        (action.allowFinalizedTarget === true &&
-          Boolean(action.targetAssistantEntryId) &&
-          row.role === 'assistant' &&
-          row.id === action.targetAssistantEntryId);
       addWhere(
         (row) =>
-          canAttach(row) &&
+          canAttachPermissionToEntry(row, action.target) &&
           has(
             row,
             (item) =>
@@ -215,14 +213,8 @@ export function selectHistoryActionRows(
           )
       );
       if (!result.size) {
-        if (action.targetAssistantEntryId) {
-          addWhere(
-            (row) =>
-              row.role === 'assistant' && row.id === action.targetAssistantEntryId && canAttach(row)
-          );
-        } else {
-          last((row) => row.role === 'assistant');
-        }
+        const targetIndex = findFallbackPermissionTargetIndex(rows, action.target);
+        if (targetIndex >= 0) result.add(targetIndex);
       }
       break;
     }
