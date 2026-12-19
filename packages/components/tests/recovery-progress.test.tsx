@@ -170,6 +170,9 @@ it('prefers known vault unlock methods before an unknown passkey', () => {
   expect(preferredRecoveryUnlock({ ...passwordOnly, hasFile: true }, true)).toBe('file');
   expect(preferredRecoveryUnlock({ ...passwordOnly, hasPasskey: true }, true)).toBe('passkey');
   expect(preferredRecoveryUnlock({ ...passwordOnly, hasPasskey: true }, false)).toBe('password');
+  expect(
+    preferredRecoveryUnlock({ hasFile: false, hasPassword: false, hasPasskey: true }, false)
+  ).toBeUndefined();
 });
 
 it('forwards blocking workspace and step from desktop replacement Pending outcomes', async () => {

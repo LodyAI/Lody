@@ -6954,7 +6954,7 @@
   "e2ee.recovery.eventRecovered": "{{time}}: se restauró un nuevo dispositivo con tu archivo de recuperación, passkey o contraseña de recuperación.",
   "e2ee.recovery.eventReplacing": "{{time}}: comenzó el reemplazo de tu archivo de recuperación.",
   "e2ee.recovery.eventReplaced": "{{time}}: se reemplazó tu archivo de recuperación.",
-  "e2ee.recovery.eventNotMe": "Reemplazar archivo de recuperación",
+  "e2ee.recovery.eventNotMe": "Reemplazar copia de seguridad",
   "e2ee.recovery.exists": "Esta cuenta ya tiene un archivo de recuperación, por lo que no se creó uno nuevo. Sigue usando tu archivo existente.",
   "e2ee.recovery.lastMethod": "Es la única forma que queda de abrir tu copia de seguridad. Añade otra forma primero y luego quita esta.",
   "e2ee.recovery.noneTitle": "Aún no hay copia de recuperación",
@@ -8960,5 +8960,8 @@
   "e2ee.failure.protectionUnavailable.title": "La protección de claves del sistema no está disponible",
   "e2ee.failure.protectionUnavailable.body": "Tus claves de cifrado guardadas están intactas, pero no se pudo acceder a la protección de credenciales de este dispositivo. Desbloquea o comprueba el llavero del sistema y vuelve a intentarlo.",
   "e2ee.audit.networkError": "No se pudo terminar de verificar los registros porque no se pudo contactar con el servidor. Se mantuvieron la identidad guardada y el estado de sincronización. Comprueba tu conexión y vuelve a intentarlo.",
-  "e2ee.audit.mismatch": "El registro reproducido no coincide con el estado verificado de este dispositivo. Se mantuvieron la identidad guardada y el estado de sincronización. No restablezcas este dispositivo; comparte el código de diagnóstico con soporte."
+  "e2ee.audit.mismatch": "El registro reproducido no coincide con el estado verificado de este dispositivo. Se mantuvieron la identidad guardada y el estado de sincronización. No restablezcas este dispositivo; comparte el código de diagnóstico con soporte.",
+  "e2ee.recovery.passkeyOnlyBackupUnavailable": "Esta copia solo se abre con una llave de acceso y este dispositivo no puede usarlas. Haz la copia desde otro dispositivo con esa llave o reemplázala con otro método.",
+  "e2ee.recovery.replaceCompromisedDescription": "Crea una copia nueva con el método que elijas y corta primero la copia anterior. Hasta que termine la configuración, los espacios reemplazados no tendrán una copia de recuperación activa.",
+  "e2ee.recovery.replaceOldBackup": "Para los espacios de trabajo reemplazados, la copia de seguridad anterior ya no puede agregar dispositivos ni recibir nuevas claves. Cualquiera que tenga la copia anterior y tu cuenta aún podrá abrir las claves que ya contiene, incluido el contenido actual hasta la próxima vez que el espacio de trabajo cambie sus claves."
 }

@@ -6953,7 +6953,7 @@
   "e2ee.recovery.eventRecovered": "{{time}}: 복구 파일, Passkey 또는 복구 비밀번호로 새 기기가 복원되었어요.",
   "e2ee.recovery.eventReplacing": "{{time}}: 복구 파일 교체가 시작되었어요.",
   "e2ee.recovery.eventReplaced": "{{time}}: 복구 파일이 교체되었어요.",
-  "e2ee.recovery.eventNotMe": "복구 파일 교체",
+  "e2ee.recovery.eventNotMe": "백업 교체",
   "e2ee.recovery.exists": "이 계정에는 이미 복구 파일이 있어 새 파일을 만들지 않았어요. 기존 파일을 계속 사용하세요.",
   "e2ee.recovery.lastMethod": "백업을 여는 마지막 방법입니다. 다른 방법을 먼저 추가한 후 제거하세요.",
   "e2ee.recovery.noneTitle": "아직 복구 백업이 없어요",
@@ -8960,5 +8960,8 @@
   "e2ee.failure.protectionUnavailable.title": "시스템 키 보호를 사용할 수 없음",
   "e2ee.failure.protectionUnavailable.body": "저장된 암호화 키는 안전하지만 이 기기의 자격 증명 보호에 접근할 수 없습니다. 시스템 키체인의 잠금을 해제하거나 확인한 뒤 다시 시도하세요.",
   "e2ee.audit.networkError": "서버에 연결할 수 없어 레코드 검증을 완료하지 못했습니다. 저장된 ID와 동기화 상태는 유지되었습니다. 연결을 확인하고 다시 시도하세요.",
-  "e2ee.audit.mismatch": "다시 재생한 원장이 이 기기의 검증된 상태와 일치하지 않습니다. 저장된 ID와 동기화 상태는 유지되었습니다. 이 기기를 초기화하지 말고 진단 코드를 지원팀에 공유하세요."
+  "e2ee.audit.mismatch": "다시 재생한 원장이 이 기기의 검증된 상태와 일치하지 않습니다. 저장된 ID와 동기화 상태는 유지되었습니다. 이 기기를 초기화하지 말고 진단 코드를 지원팀에 공유하세요.",
+  "e2ee.recovery.passkeyOnlyBackupUnavailable": "이 백업은 패스키로만 열 수 있지만 이 기기에서는 패스키를 사용할 수 없습니다. 해당 패스키를 사용할 수 있는 다른 기기에서 백업하거나 다른 방법으로 백업을 교체하세요.",
+  "e2ee.recovery.replaceCompromisedDescription": "선택한 방법으로 새 백업을 만들고 기존 백업을 먼저 차단합니다. 설정이 끝날 때까지 교체 대상 워크스페이스에는 작동하는 복구 백업이 없습니다.",
+  "e2ee.recovery.replaceOldBackup": "교체된 워크스페이스의 경우, 기존 백업으로는 더 이상 기기를 추가하거나 새 키를 받을 수 없어요. 다만 기존 백업과 계정을 가진 사람은 이미 보유한 키와 워크스페이스가 다음에 키를 변경하기 전까지의 현재 콘텐츠를 계속 열 수 있어요."
 }

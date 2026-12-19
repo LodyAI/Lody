@@ -6954,7 +6954,7 @@
   "e2ee.recovery.eventRecovered": "{{time}} : un nouvel appareil a été restauré avec votre fichier de récupération, votre passkey ou votre mot de passe de récupération.",
   "e2ee.recovery.eventReplacing": "{{time}} : le remplacement de votre fichier de récupération a commencé.",
   "e2ee.recovery.eventReplaced": "{{time}} : votre fichier de récupération a été remplacé.",
-  "e2ee.recovery.eventNotMe": "Remplacer le fichier de récupération",
+  "e2ee.recovery.eventNotMe": "Remplacer la sauvegarde",
   "e2ee.recovery.exists": "Ce compte possède déjà un fichier de récupération ; aucun nouveau fichier n’a donc été créé. Continuez d’utiliser votre fichier existant.",
   "e2ee.recovery.lastMethod": "C'est le seul moyen restant d'ouvrir votre sauvegarde. Ajoutez-en d'abord un autre, puis supprimez celui-ci.",
   "e2ee.recovery.noneTitle": "Aucune sauvegarde de récupération pour le moment",
@@ -8960,5 +8960,8 @@
   "e2ee.failure.protectionUnavailable.title": "La protection des clés du système est indisponible",
   "e2ee.failure.protectionUnavailable.body": "Vos clés de chiffrement enregistrées sont intactes, mais la protection des identifiants de cet appareil est inaccessible. Déverrouillez ou vérifiez votre trousseau système, puis réessayez.",
   "e2ee.audit.networkError": "La vérification des enregistrements n’a pas pu se terminer car le serveur est inaccessible. L’identité enregistrée et l’état de synchronisation ont été conservés. Vérifiez votre connexion et réessayez.",
-  "e2ee.audit.mismatch": "Le journal rejoué ne correspond pas à l’état vérifié de cet appareil. L’identité enregistrée et l’état de synchronisation ont été conservés. Ne réinitialisez pas cet appareil ; transmettez le code de diagnostic au support."
+  "e2ee.audit.mismatch": "Le journal rejoué ne correspond pas à l’état vérifié de cet appareil. L’identité enregistrée et l’état de synchronisation ont été conservés. Ne réinitialisez pas cet appareil ; transmettez le code de diagnostic au support.",
+  "e2ee.recovery.passkeyOnlyBackupUnavailable": "Cette sauvegarde ne s'ouvre qu'avec une clé d'accès, et cet appareil ne peut pas en utiliser. Sauvegardez depuis un appareil disposant de cette clé, ou remplacez la sauvegarde par une autre méthode.",
+  "e2ee.recovery.replaceCompromisedDescription": "Crée une nouvelle sauvegarde avec la méthode choisie et révoque d'abord l'ancienne. Tant que la configuration n'est pas terminée, les espaces remplacés n'ont plus de sauvegarde de récupération active.",
+  "e2ee.recovery.replaceOldBackup": "Pour les espaces de travail remplacés, l’ancienne sauvegarde ne peut plus ajouter d’appareils ni recevoir de nouvelles clés. Toute personne disposant de l’ancienne sauvegarde et de votre compte peut toujours ouvrir les clés qu’elle contient déjà, y compris le contenu actuel jusqu’au prochain renouvellement des clés de l’espace de travail."
 }

@@ -7191,7 +7191,7 @@
   "e2ee.recovery.eventRecovered": "{{time}}：有新裝置使用你的復原檔案、Passkey 或復原密碼完成了還原。",
   "e2ee.recovery.eventReplacing": "{{time}}：已開始更換你的復原檔案。",
   "e2ee.recovery.eventReplaced": "{{time}}：已更換你的復原檔案。",
-  "e2ee.recovery.eventNotMe": "更換復原檔案",
+  "e2ee.recovery.eventNotMe": "更換備份",
   "e2ee.recovery.exists": "此帳號已有復原檔案，因此未建立新檔案。請繼續使用你現有的檔案。",
   "e2ee.recovery.lastMethod": "這是開啟備份僅剩的方式。請先新增另一種方式，再移除它。",
   "e2ee.recovery.noneTitle": "尚未設定復原備份",
@@ -8960,5 +8960,8 @@
   "e2ee.failure.protectionUnavailable.title": "系統金鑰保護無法使用",
   "e2ee.failure.protectionUnavailable.body": "已儲存的加密金鑰完好無缺，但無法存取此裝置的憑證保護功能。請解鎖或檢查系統鑰匙圈後再試。",
   "e2ee.audit.networkError": "因無法連線至伺服器，記錄驗證未能完成。已保留本機身分與同步狀態。請檢查網路後重試。",
-  "e2ee.audit.mismatch": "重放的帳本與此裝置已驗證的狀態不相符。已保留本機身分與同步狀態。請勿重置此裝置，並將診斷代碼提供給支援人員。"
+  "e2ee.audit.mismatch": "重放的帳本與此裝置已驗證的狀態不相符。已保留本機身分與同步狀態。請勿重置此裝置，並將診斷代碼提供給支援人員。",
+  "e2ee.recovery.passkeyOnlyBackupUnavailable": "這份備份只能用 Passkey 開啟，而此裝置無法使用 Passkey。請在能使用該 Passkey 的裝置上備份，或改用其他方式更換備份。",
+  "e2ee.recovery.replaceCompromisedDescription": "使用所選方式建立新備份，並先停用舊備份。在設定完成前，被更換的工作區將暫時沒有可用的復原備份。",
+  "e2ee.recovery.replaceOldBackup": "對於已更換的工作區，舊備份將無法再新增裝置或接收新金鑰。不過，同時持有舊備份與你帳號的人仍可開啟其中既有的金鑰，包含工作區下次更換金鑰前的現有內容。"
 }

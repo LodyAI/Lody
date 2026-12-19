@@ -7190,7 +7190,7 @@
   "e2ee.recovery.eventRecovered": "{{time}}：有新设备用你的恢复文件、Passkey 或恢复密码完成了恢复。",
   "e2ee.recovery.eventReplacing": "{{time}}：开始更换你的恢复文件。",
   "e2ee.recovery.eventReplaced": "{{time}}：你的恢复文件已更换。",
-  "e2ee.recovery.eventNotMe": "更换恢复文件",
+  "e2ee.recovery.eventNotMe": "更换备份",
   "e2ee.recovery.exists": "这个账号已有恢复文件，所以没有新建。请继续使用现有文件。",
   "e2ee.recovery.lastMethod": "这是打开备份仅剩的方式。请先添加另一种方式，再移除它。",
   "e2ee.recovery.noneTitle": "还没有设置恢复备份",
@@ -8956,5 +8956,8 @@
   "e2ee.failure.protectionUnavailable.title": "系统密钥保护不可用",
   "e2ee.failure.protectionUnavailable.body": "已保存的加密密钥完好无损，但无法访问此设备的凭据保护功能。请解锁或检查系统钥匙串后重试。",
   "e2ee.audit.networkError": "由于无法连接服务器，记录验证未能完成。已保留本地身份和同步状态。请检查网络后重试。",
-  "e2ee.audit.mismatch": "重放的账本与此设备已验证的状态不一致。已保留本地身份和同步状态。请勿重置此设备，并将诊断代码提供给支持人员。"
+  "e2ee.audit.mismatch": "重放的账本与此设备已验证的状态不一致。已保留本地身份和同步状态。请勿重置此设备，并将诊断代码提供给支持人员。",
+  "e2ee.recovery.passkeyOnlyBackupUnavailable": "这份备份只能用 Passkey 打开，而这台设备无法使用 Passkey。请在能使用该 Passkey 的设备上备份，或改用其他方式更换备份。",
+  "e2ee.recovery.replaceCompromisedDescription": "使用所选方式创建新备份，并先停用旧备份。在设置完成前，被更换的工作区将暂时没有可用的恢复备份。",
+  "e2ee.recovery.replaceOldBackup": "对已更换的工作区，旧备份不能再添加设备，也收不到新钥匙。同时拿到旧备份和你账号的人仍能解开它已有的钥匙，包括工作区下次换钥匙之前的当前内容。"
 }
