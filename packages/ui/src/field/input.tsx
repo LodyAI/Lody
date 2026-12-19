@@ -116,6 +116,48 @@ const dimensions = stylex.create({
   height: (height: string | number) => ({ height }),
 });
 
+type ShellOptions = {
+  invalid?: boolean;
+  disabled?: boolean;
+  controlHeight?: CSSProperties['height'];
+  xstyle?: stylex.StyleXStyles;
+};
+
+function shellProps(
+  size: InputSize,
+  leading: ReactNode,
+  trailing: ReactNode,
+  { invalid = false, disabled = false, controlHeight, xstyle }: ShellOptions = {}
+) {
+  return stylex.props(
+    well.shell,
+    sizeStyles[size],
+    shellStyles.shell,
+    leading != null && shellStyles.leadingInset,
+    trailing != null && shellStyles.trailingInset,
+    invalid && well.shellInvalid,
+    disabled && well.dimmed,
+    controlHeight != null && dimensions.height(controlHeight),
+    xstyle
+  );
+}
+
+function LeadingSlot({ size, children }: { size: InputSize; children: ReactNode }) {
+  return (
+    <span {...stylex.props(shellStyles.leading, leadingSizeStyles[size])} data-slot="input-leading">
+      {children}
+    </span>
+  );
+}
+
+function TrailingSlot({ children }: { children: ReactNode }) {
+  return (
+    <span {...stylex.props(shellStyles.trailing)} data-slot="input-trailing">
+      {children}
+    </span>
+  );
+}
+
 export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
   {
     size = 'medium',
@@ -141,17 +183,12 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
         {...rest}
         style={style}
         render={(props, state) => {
-          const shell = stylex.props(
-            well.shell,
-            sizeStyles[size],
-            shellStyles.shell,
-            leading != null && shellStyles.leadingInset,
-            trailing != null && shellStyles.trailingInset,
-            isInvalid(state.valid, ariaInvalid) && well.shellInvalid,
-            state.disabled && well.dimmed,
-            controlHeight != null && dimensions.height(controlHeight),
-            xstyle
-          );
+          const shell = shellProps(size, leading, trailing, {
+            invalid: isInvalid(state.valid, ariaInvalid),
+            disabled: state.disabled,
+            controlHeight,
+            xstyle,
+          });
           return (
             <div
               data-slot="input-shell"
@@ -159,23 +196,12 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
               className={appendClassName(shell.className, className)}
               style={shell.style}
             >
-              {leading != null && (
-                <span
-                  {...stylex.props(shellStyles.leading, leadingSizeStyles[size])}
-                  data-slot="input-leading"
-                >
-                  {leading}
-                </span>
-              )}
+              {leading != null && <LeadingSlot size={size}>{leading}</LeadingSlot>}
               <input
                 {...props}
                 className={appendClassName(stylex.props(well.bare).className, inputClassName)}
               />
-              {trailing != null && (
-                <span {...stylex.props(shellStyles.trailing)} data-slot="input-trailing">
-                  {trailing}
-                </span>
-              )}
+              {trailing != null && <TrailingSlot>{trailing}</TrailingSlot>}
             </div>
           );
         }}
@@ -213,5 +239,41 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
         )
       }
     />
+  );
+});
+
+export interface InputShellProps extends Omit<ComponentProps<'div'>, 'className'> {
+  size?: InputSize;
+  leading?: ReactNode;
+  trailing?: ReactNode;
+  /** Lands on the shell, which is the well: a width or a grid placement. */
+  className?: string;
+}
+
+/**
+ * The well an `Input` with a slot draws, around a value that is not typed: a
+ * recorded key combo shown as caps. It lays out exactly as `Input` does, so a
+ * surface can swap one for the other in place without the edge moving. The
+ * children are the value: they grow, state no edge and take focus themselves,
+ * and the well rings on `:focus-within`.
+ */
+export const InputShell = forwardRef<HTMLDivElement, InputShellProps>(function InputShell(
+  { size = 'medium', leading, trailing, className, children, ...rest },
+  ref
+) {
+  const shell = shellProps(size, leading, trailing);
+  return (
+    <div
+      ref={ref}
+      data-slot="input-shell"
+      data-size={size}
+      {...rest}
+      className={appendClassName(shell.className, className)}
+      style={shell.style}
+    >
+      {leading != null && <LeadingSlot size={size}>{leading}</LeadingSlot>}
+      {children}
+      {trailing != null && <TrailingSlot>{trailing}</TrailingSlot>}
+    </div>
   );
 });

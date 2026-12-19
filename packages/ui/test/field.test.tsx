@@ -6,7 +6,7 @@ import { act, createRef, useState } from 'react';
 import { describe, expect, test } from 'vitest';
 import { Field } from '../src/field/field';
 
-import { Input } from '../src/field/input';
+import { Input, InputShell } from '../src/field/input';
 
 function classesOf(html: string, tag: string): string[] {
   const open = new RegExp(`<${tag}\\b[^>]*>`).exec(html)?.[0] ?? '';
@@ -265,6 +265,44 @@ describe('Input and Textarea', () => {
       expect(view.container.querySelector('output')?.textContent).toBe(
         'https://preview.local/updated'
       );
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  test('an InputShell draws the same well as an Input with the same slots around a non-text value', async () => {
+    const ref = createRef<HTMLDivElement>();
+    const view = await mount(
+      <>
+        <Input leading="/" trailing="x" />
+        <InputShell
+          ref={ref}
+          leading={<span data-lead />}
+          trailing={<button type="button">toggle</button>}
+          className="shell-hook"
+        >
+          <div role="textbox" tabIndex={0} aria-label="Keystroke">
+            Enter
+          </div>
+        </InputShell>
+      </>
+    );
+    try {
+      const shell = ref.current!;
+      const inputShell = view.container.querySelector<HTMLElement>(
+        '[data-slot="input-shell"]:not(.shell-hook)'
+      )!;
+      expect(shell.getAttribute('data-slot')).toBe('input-shell');
+      expect(shell.classList.contains('shell-hook')).toBe(true);
+      expect([...shell.classList].filter((name) => name !== 'shell-hook')).toEqual([
+        ...inputShell.classList,
+      ]);
+      expect(shell.querySelector('input')).toBeNull();
+      const value = shell.querySelector<HTMLElement>('[role="textbox"]')!;
+      expect(value.previousElementSibling?.getAttribute('data-slot')).toBe('input-leading');
+      expect(value.nextElementSibling?.getAttribute('data-slot')).toBe('input-trailing');
+      value.focus();
+      expect(document.activeElement).toBe(value);
     } finally {
       await view.unmount();
     }
