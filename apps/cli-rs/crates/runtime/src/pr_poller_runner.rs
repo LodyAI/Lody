@@ -3,9 +3,10 @@
 use crate::DaemonRuntime;
 use lody_app::{PortErrorKind, PortResult, SessionId, StorageLeaseMode, WorkspaceId};
 use lody_kernel::{
-    PollTargetCandidate, RepoCooldownState, TokenBucketConfig, TokenBucketState,
-    TokenConsumeOutcome, parse_github_pr_url, pull_request_checkpoint_id, record_repo_failure,
-    select_due_targets_fairly, target_due_at_ms, try_consume_scope_token, workflow_checkpoint_id,
+    PollTargetCandidate, PrCheckStatus, PrMergeability, PrStatus, RepoCooldownState,
+    TokenBucketConfig, TokenBucketState, TokenConsumeOutcome, parse_github_pr_url,
+    pull_request_checkpoint_id, record_repo_failure, select_due_targets_fairly, target_due_at_ms,
+    try_consume_scope_token, workflow_checkpoint_id,
 };
 use lody_ports::{
     AutomationReceiptState, AutomationWorkspaceScope, GithubPollError, GithubPullRequestSnapshot,
@@ -141,6 +142,17 @@ pub async fn collect_workspace_pr_poll_targets(
         .wants_read_sessions(&auto_scope, "github.workflowRuns")
     {
         active_pr_sessions.extend(wf_sessions);
+    }
+    if let Ok(delivery_rules) = runtime
+        .deps
+        .automation_store
+        .list_enabled_policy_rules(&auto_scope, "auto-deliver")
+    {
+        for rule in delivery_rules {
+            if let Some(sid) = rule.pointer("/scope/sessionId").and_then(Value::as_str) {
+                active_pr_sessions.insert(SessionId(sid.to_string()));
+            }
+        }
     }
 
     let metas = runtime
@@ -292,13 +304,7 @@ fn record_poll_failure_cooldown(
 }
 
 fn lifecycle_status_rank(status: &str) -> u8 {
-    match status {
-        "draft" => 0,
-        "open" => 1,
-        "closed" => 2,
-        "merged" => 3,
-        _ => 0,
-    }
+    PrStatus::parse(status).map_or(0, PrStatus::lifecycle_rank)
 }
 
 fn reconcile_session_pr_meta(
@@ -579,23 +585,58 @@ pub async fn poll_github_targets(
             workspace_id: spec.workspace_id.clone(),
         };
         let effective_status = effective_pr_status(&pr_snap).to_string();
+        let checks = if pr_snap.merge_queue_failure.is_some() {
+            PrCheckStatus::Failed
+        } else {
+            PrCheckStatus::from_compact_ci_state(pr_snap.ci_state.as_deref())
+        }
+        .as_str();
+        let mergeability = PrMergeability::from_compact_merge_state(
+            pr_snap.queued_for_merge,
+            pr_snap.merge_state.as_deref(),
+        )
+        .as_str();
+        let mq_rev = match pr_snap.merge_queue_failure.as_ref() {
+            Some(mq) => format!(":mqfail:{}", mq.commit_sha.as_deref().unwrap_or("")),
+            None => String::new(),
+        };
         let pr_cp_id = pull_request_checkpoint_id(&spec.session_id.0, &spec.pr_url);
+        let mut pr_data = serde_json::Map::new();
+        pr_data.insert("provider".to_string(), json!("github"));
+        pr_data.insert("url".to_string(), json!(pr_snap.url));
+        pr_data.insert("prUrl".to_string(), json!(pr_snap.url));
+        pr_data.insert("repository".to_string(), json!(pr_snap.repository));
+        pr_data.insert("repoFullName".to_string(), json!(pr_snap.repository));
+        pr_data.insert("prNumber".to_string(), json!(pr_snap.pr_number));
+        pr_data.insert("state".to_string(), json!(pr_snap.state));
+        pr_data.insert("status".to_string(), json!(effective_status));
+        pr_data.insert("draft".to_string(), json!(pr_snap.draft));
+        pr_data.insert("merged".to_string(), json!(pr_snap.merged));
+        pr_data.insert("headSha".to_string(), json!(pr_snap.head_sha));
+        pr_data.insert("branch".to_string(), json!(pr_snap.branch));
+        pr_data.insert("headRepository".to_string(), json!(pr_snap.head_repository));
+        pr_data.insert("updatedAt".to_string(), json!(pr_snap.updated_at_ms));
+        pr_data.insert(
+            "providerUpdatedAt".to_string(),
+            json!(pr_snap.updated_at_ms),
+        );
+        pr_data.insert("checks".to_string(), json!(checks));
+        pr_data.insert("mergeability".to_string(), json!(mergeability));
+        if let Some(ref ci) = pr_snap.ci_state {
+            pr_data.insert("ciState".to_string(), json!(ci));
+        }
+        if let Some(ref ms) = pr_snap.merge_state {
+            pr_data.insert("mergeState".to_string(), json!(ms));
+        }
+        if let Some(ref mq) = pr_snap.merge_queue_failure
+            && let Ok(val) = serde_json::to_value(mq)
+        {
+            pr_data.insert("mergeQueueFailure".to_string(), val);
+        }
         let pr_cp = json!({
-            "revision": format!("{}:{}:{}:{}", effective_status, pr_snap.merged, pr_snap.head_sha, pr_snap.updated_at_ms),
+            "revision": format!("{}:{}:{}:{}:{}:{}{}", effective_status, pr_snap.merged, pr_snap.head_sha, pr_snap.updated_at_ms, checks, mergeability, mq_rev),
             "observedAt": now_ms,
-            "data": {
-                "url": pr_snap.url,
-                "repository": pr_snap.repository,
-                "prNumber": pr_snap.pr_number,
-                "state": pr_snap.state,
-                "status": effective_status,
-                "draft": pr_snap.draft,
-                "merged": pr_snap.merged,
-                "headSha": pr_snap.head_sha,
-                "branch": pr_snap.branch,
-                "headRepository": pr_snap.head_repository,
-                "updatedAt": pr_snap.updated_at_ms,
-            }
+            "data": Value::Object(pr_data),
         });
 
         let same_repo_head = pr_snap

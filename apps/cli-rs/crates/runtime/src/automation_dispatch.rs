@@ -666,15 +666,31 @@ fn verify_receipt_evidence(
     receipt: &AutomationReceiptRecord,
     now_ms: i64,
 ) -> PortResult<EvidenceCheckResult> {
-    let Some(entries) = receipt.evidence.as_ref().filter(|v| !v.is_empty()) else {
-        return Ok(EvidenceCheckResult::Current);
-    };
     if matches!(
         receipt.state,
         AutomationReceiptState::Queued | AutomationReceiptState::Running
     ) {
         return Ok(EvidenceCheckResult::Current);
     }
+
+    if let Some(guard) = crate::delivery_runner::check_delivery_step_guard(runtime, scope, receipt)?
+    {
+        return Ok(match guard {
+            lody_kernel::DeliveryGuardOutcome::Current => EvidenceCheckResult::Current,
+            lody_kernel::DeliveryGuardOutcome::Superseded(reason) => {
+                EvidenceCheckResult::Superseded {
+                    reason: reason.as_guard_wire_str(),
+                }
+            }
+            lody_kernel::DeliveryGuardOutcome::Retry(reason) => EvidenceCheckResult::Retry {
+                reason: reason.as_guard_wire_str(),
+            },
+        });
+    }
+
+    let Some(entries) = receipt.evidence.as_ref().filter(|v| !v.is_empty()) else {
+        return Ok(EvidenceCheckResult::Current);
+    };
 
     for entry in entries {
         let entry_sid = SessionId(entry.session_id.clone());
