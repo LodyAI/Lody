@@ -2711,6 +2711,17 @@ fn flock_incremental_sync_cache_converges_across_local_writes_remote_deltas_and_
             .unwrap(),
         Some(json!("Rebootstrap 011"))
     );
+    let engine = std::sync::Arc::downgrade(hub.engine());
+    drop(hub);
+    rt.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while engine.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Flock watcher must release the engine before runtime teardown");
+    });
 }
 
 #[test]

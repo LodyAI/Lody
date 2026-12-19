@@ -175,11 +175,12 @@ enum WatcherCmd {
 struct CacheInner {
     rooms: Mutex<BTreeMap<RoomCacheKey, FlockRoomCacheEntry>>,
     notify: Condvar,
-    cmd_tx: Mutex<Option<mpsc::UnboundedSender<WatcherCmd>>>,
 }
 
 pub(crate) struct FlockSyncCache {
     inner: Arc<CacheInner>,
+    // The watcher must not retain its own sender or keep the engine alive after hub drop.
+    cmd_tx: Mutex<Option<mpsc::UnboundedSender<WatcherCmd>>>,
 }
 
 impl FlockSyncCache {
@@ -188,8 +189,8 @@ impl FlockSyncCache {
             inner: Arc::new(CacheInner {
                 rooms: Mutex::new(BTreeMap::new()),
                 notify: Condvar::new(),
-                cmd_tx: Mutex::new(None),
             }),
+            cmd_tx: Mutex::new(None),
         }
     }
 
@@ -541,7 +542,7 @@ impl FlockSyncCache {
             })
         };
         if let Some(sub_id) = sub_id {
-            let tx = self.inner.cmd_tx.lock().clone();
+            let tx = self.cmd_tx.lock().clone();
             if let Some(tx) = tx {
                 drop(tx.send(WatcherCmd::Unsubscribe { sub_id }));
             }
@@ -567,7 +568,7 @@ impl FlockSyncCache {
         }
 
         let tx = {
-            let mut slot = self.inner.cmd_tx.lock();
+            let mut slot = self.cmd_tx.lock();
             if let Some(existing) = slot.as_ref().filter(|tx| !tx.is_closed()) {
                 existing.clone()
             } else {
@@ -695,135 +696,144 @@ async fn run_watcher_connection(
     let mut pending_subs: BTreeMap<u64, RoomCacheKey> = BTreeMap::new();
     let mut active_subs: BTreeMap<u64, RoomCacheKey> = BTreeMap::new();
 
-    loop {
-        tokio::select! {
-            cmd = cmd_rx.recv() => {
-                let Some(cmd) = cmd else {
-                    break;
-                };
-                match cmd {
-                    WatcherCmd::Subscribe { namespace, room } => {
-                        let req_id = next_req_id;
-                        next_req_id += 1;
-                        let key = room_cache_key(&namespace, &room);
-                        pending_subs.insert(req_id, key);
-                        let env = ClientEnvelope {
-                            req_id,
-                            request: ClientRequest::FlockSubscribeChanges {
-                                namespace,
-                                room,
-                                prefix: Vec::new(),
-                                skip_snapshot: true,
-                                registers: true,
-                            },
+    'connection: loop {
+        // Keep partially read length and payload bytes when a command wins the select.
+        let msg = {
+            let frame = read_server_message(&mut read);
+            tokio::pin!(frame);
+            loop {
+                tokio::select! {
+                    cmd = cmd_rx.recv() => {
+                        let Some(cmd) = cmd else {
+                            break 'connection;
                         };
-                        if write_envelope(&mut write, &env).await.is_err() {
-                            break;
+                        match cmd {
+                            WatcherCmd::Subscribe { namespace, room } => {
+                                let req_id = next_req_id;
+                                next_req_id += 1;
+                                let key = room_cache_key(&namespace, &room);
+                                pending_subs.insert(req_id, key);
+                                let env = ClientEnvelope {
+                                    req_id,
+                                    request: ClientRequest::FlockSubscribeChanges {
+                                        namespace,
+                                        room,
+                                        prefix: Vec::new(),
+                                        skip_snapshot: true,
+                                        registers: true,
+                                    },
+                                };
+                                if write_envelope(&mut write, &env).await.is_err() {
+                                    break 'connection;
+                                }
+                            }
+                            WatcherCmd::Unsubscribe { sub_id } => {
+                                active_subs.remove(&sub_id);
+                                let req_id = next_req_id;
+                                next_req_id += 1;
+                                let env = ClientEnvelope {
+                                    req_id,
+                                    request: ClientRequest::Unsubscribe { sub_id },
+                                };
+                                if write_envelope(&mut write, &env).await.is_err() {
+                                    break 'connection;
+                                }
+                            }
                         }
                     }
-                    WatcherCmd::Unsubscribe { sub_id } => {
-                        active_subs.remove(&sub_id);
-                        let req_id = next_req_id;
-                        next_req_id += 1;
-                        let env = ClientEnvelope {
-                            req_id,
-                            request: ClientRequest::Unsubscribe { sub_id },
-                        };
-                        if write_envelope(&mut write, &env).await.is_err() {
-                            break;
-                        }
-                    }
+                    msg = &mut frame => break msg,
                 }
             }
-            msg = read_server_message(&mut read) => {
-                let Ok(Some(msg)) = msg else {
-                    break;
+        };
+        let Ok(Some(msg)) = msg else {
+            break;
+        };
+        match msg {
+            ServerMessage::Ok {
+                req_id,
+                data:
+                    RpcResult::Subscribed {
+                        sub_id, room_tx_id, ..
+                    },
+            } => {
+                if let Some(key) = pending_subs.remove(&req_id) {
+                    active_subs.insert(sub_id, key.clone());
+                    let mut rooms = inner.rooms.lock();
+                    if let Some(entry) = rooms.get_mut(&key) {
+                        entry.sub_id = Some(sub_id);
+                        entry.sub_starting = false;
+                        if entry.room_tx_id != room_tx_id {
+                            entry.invalidate_state();
+                        }
+                    }
+                    inner.notify.notify_all();
+                }
+            }
+            ServerMessage::Err { req_id, .. } => {
+                if let Some(key) = pending_subs.remove(&req_id) {
+                    let mut rooms = inner.rooms.lock();
+                    if let Some(entry) = rooms.get_mut(&key) {
+                        entry.sub_starting = false;
+                    }
+                    inner.notify.notify_all();
+                }
+            }
+            ServerMessage::FlockChanges {
+                sub_id,
+                from_room_tx_id,
+                room_tx_id,
+                changes,
+                gap,
+                ..
+            } => {
+                let Some(key) = active_subs.get(&sub_id).cloned() else {
+                    continue;
                 };
-                match msg {
-                    ServerMessage::Ok {
-                        req_id,
-                        data: RpcResult::Subscribed { sub_id, room_tx_id, .. },
-                    } => {
-                        if let Some(key) = pending_subs.remove(&req_id) {
-                            active_subs.insert(sub_id, key.clone());
-                            let mut rooms = inner.rooms.lock();
-                            if let Some(entry) = rooms.get_mut(&key) {
-                                entry.sub_id = Some(sub_id);
-                                entry.sub_starting = false;
-                                if entry.room_tx_id != room_tx_id {
+                let parsed = (!gap).then(|| parse_register_changes(&changes)).flatten();
+                let mut rooms = inner.rooms.lock();
+                if let Some(entry) = rooms.get_mut(&key) {
+                    if gap {
+                        entry.invalidate_state();
+                    } else if entry.room_tx_id == from_room_tx_id {
+                        match parsed {
+                            Some(items) => {
+                                entry.room_tx_id = room_tx_id;
+                                for (k, reg) in items {
+                                    merge_hlc_into_vv(
+                                        &mut entry.version,
+                                        reg.peer_id.clone(),
+                                        reg.hlc,
+                                    );
+                                    entry.insert_recent(k, reg, false);
+                                }
+                                if let Ok(encoded) = encode_flock_vv(&entry.version) {
+                                    entry.encoded_version = encoded;
+                                } else {
                                     entry.invalidate_state();
                                 }
                             }
-                            inner.notify.notify_all();
-                        }
-                    }
-                    ServerMessage::Err { req_id, .. } => {
-                        if let Some(key) = pending_subs.remove(&req_id) {
-                            let mut rooms = inner.rooms.lock();
-                            if let Some(entry) = rooms.get_mut(&key) {
-                                entry.sub_starting = false;
-                            }
-                            inner.notify.notify_all();
-                        }
-                    }
-                    ServerMessage::FlockChanges {
-                        sub_id,
-                        from_room_tx_id,
-                        room_tx_id,
-                        changes,
-                        gap,
-                        ..
-                    } => {
-                        let Some(key) = active_subs.get(&sub_id).cloned() else {
-                            continue;
-                        };
-                        let parsed = (!gap).then(|| parse_register_changes(&changes)).flatten();
-                        let mut rooms = inner.rooms.lock();
-                        if let Some(entry) = rooms.get_mut(&key) {
-                            if gap {
-                                entry.invalidate_state();
-                            } else if entry.room_tx_id == from_room_tx_id {
-                                match parsed {
-                                    Some(items) => {
-                                        entry.room_tx_id = room_tx_id;
-                                        for (k, reg) in items {
-                                            merge_hlc_into_vv(
-                                                &mut entry.version,
-                                                reg.peer_id.clone(),
-                                                reg.hlc,
-                                            );
-                                            entry.insert_recent(k, reg, false);
-                                        }
-                                        if let Ok(encoded) = encode_flock_vv(&entry.version) {
-                                            entry.encoded_version = encoded;
-                                        } else {
-                                            entry.invalidate_state();
-                                        }
-                                    }
-                                    None => {
-                                        entry.invalidate_state();
-                                    }
-                                }
-                            } else if room_tx_id > entry.room_tx_id {
+                            None => {
                                 entry.invalidate_state();
                             }
                         }
-                        inner.notify.notify_all();
+                    } else if room_tx_id > entry.room_tx_id {
+                        entry.invalidate_state();
                     }
-                    ServerMessage::SubError { sub_id, .. } => {
-                        if let Some(key) = active_subs.remove(&sub_id) {
-                            let mut rooms = inner.rooms.lock();
-                            if let Some(entry) = rooms.get_mut(&key) {
-                                entry.sub_id = None;
-                                entry.sub_starting = false;
-                                entry.invalidate_state();
-                            }
-                            inner.notify.notify_all();
-                        }
+                }
+                inner.notify.notify_all();
+            }
+            ServerMessage::SubError { sub_id, .. } => {
+                if let Some(key) = active_subs.remove(&sub_id) {
+                    let mut rooms = inner.rooms.lock();
+                    if let Some(entry) = rooms.get_mut(&key) {
+                        entry.sub_id = None;
+                        entry.sub_starting = false;
+                        entry.invalidate_state();
                     }
-                    _ => {}
+                    inner.notify.notify_all();
                 }
             }
+            _ => {}
         }
     }
 
@@ -836,8 +846,12 @@ async fn run_watcher_connection(
         }
         inner.notify.notify_all();
     }
-    *inner.cmd_tx.lock() = None;
+
     drop(read);
     drop(write);
-    server_task.abort();
+    // Let serve_stream handle EOF and release its reader, writer and subscriptions.
+    lody_telemetry::ResultObserveExt::log_debug_if_err(
+        server_task.await,
+        "engine.flock_sync_watcher_join",
+    );
 }
