@@ -8938,6 +8938,11 @@
   "harness.plugins.toggleExternalAria": "Activer {{name}}",
   "harness.plugins.emptyExternal": "Aucun plugin externe Sorbet ou Pi trouvé sur cet appareil.",
   "harness.plugins.externalReloadNote": "Les modifications de plugins prennent effet lors du démarrage ou du rechargement d’une conversation.",
+  "e2ee.web.refreshTitle": "Actualiser pour continuer",
+  "e2ee.web.joinUpgrade": "Actualisez la page pour obtenir la dernière version de Lody et rejoindre cette équipe chiffrée.",
+  "e2ee.accountPair.upgrade.help": "Mettez à jour Lody pour continuer le jumelage.",
+  "e2ee.accountPair.upgrade.web": "Actualisez la page pour obtenir la dernière version de Lody et continuer le jumelage.",
+  "e2ee.accountPair.copyFailed": "Impossible de copier automatiquement. Sélectionnez et copiez le code manuellement.",
   "e2ee.recovery.passkeyOnlyBackupUnavailable": "Cette sauvegarde ne s'ouvre qu'avec une clé d'accès, et cet appareil ne peut pas en utiliser. Sauvegardez depuis un appareil disposant de cette clé, ou remplacez la sauvegarde par une autre méthode.",
   "e2ee.recovery.replaceCompromisedDescription": "Crée une nouvelle sauvegarde avec la méthode choisie et révoque d'abord l'ancienne. Tant que la configuration n'est pas terminée, les espaces remplacés n'ont plus de sauvegarde de récupération active.",
   "e2ee.recovery.replaceOldBackup": "Pour les espaces de travail remplacés, l’ancienne sauvegarde ne peut plus ajouter d’appareils ni recevoir de nouvelles clés. Toute personne disposant de l’ancienne sauvegarde et de votre compte peut toujours ouvrir les clés qu’elle contient déjà, y compris le contenu actuel jusqu’au prochain renouvellement des clés de l’espace de travail."

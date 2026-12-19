@@ -8935,6 +8935,11 @@
   "harness.plugins.toggleExternalAria": "Enable {{name}}",
   "harness.plugins.emptyExternal": "No external Sorbet or Pi plugins found on this device.",
   "harness.plugins.externalReloadNote": "Plugin changes take effect when starting or reloading a conversation.",
+  "e2ee.web.refreshTitle": "Refresh to continue",
+  "e2ee.web.joinUpgrade": "Refresh to get the latest version of Lody to join this encrypted team.",
+  "e2ee.accountPair.upgrade.help": "Update Lody to continue pairing.",
+  "e2ee.accountPair.upgrade.web": "Refresh to get the latest version of Lody to continue pairing.",
+  "e2ee.accountPair.copyFailed": "Could not copy automatically. Select and copy the code manually.",
   "e2ee.recovery.passkeyOnlyBackupUnavailable": "This backup opens only with a passkey, and this device can't use passkeys. Back up from a device where you can use that passkey, or replace the backup with another method.",
   "e2ee.recovery.replaceCompromisedDescription": "Creates a fresh backup with the method you choose and cuts off the old backup first. Until setup finishes, replaced workspaces have no working recovery backup.",
   "e2ee.recovery.replaceOldBackup": "For the workspaces replaced, the old backup can no longer add devices or receive new keys. Anyone with the old backup and your account can still open the keys it already has, including current content until the workspace next changes its keys."

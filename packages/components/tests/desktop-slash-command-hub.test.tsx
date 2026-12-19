@@ -69,13 +69,19 @@ function makeRole(id: string, name: string, machineId: MachineId, selectable = t
 function resolveView(
   controller: SlashHubController,
   query: string,
-  opts: { scope?: SlashHubScope | null; hasBodyText?: boolean; availableCommands?: Array<{ name: string; description?: string }> } = {}
+  opts: {
+    scope?: SlashHubScope | null;
+    hasBodyText?: boolean;
+    availableCommands?: Array<{ name: string; description?: string }>;
+    promptShortcutSource?: import('../src/components/mentions/mention-registry').MentionCategorySources['promptShortcut'];
+  } = {}
 ) {
   return resolveSlashHubView({
     scope: opts.scope ?? null,
     query,
     controller,
     availableCommands: opts.availableCommands ?? [],
+    promptShortcutSource: opts.promptShortcutSource,
     hasBodyText: opts.hasBodyText ?? false,
     t: testI18n.t,
   });
@@ -414,6 +420,176 @@ describe('slash-hub-items view & gating rules', () => {
     }).items;
     expect(sleepResults[0]?.id).toBe('command:sleep');
     expect(sleepResults.some((i) => i.id === 'cloud:sleep')).toBe(true);
+  });
+
+  it('fuzzy-matches projects, models, branches, agents, machines, roles, keywords, prompts, and commands at root and sub-scopes without matching synthetic scope labels', () => {
+    const roleArchitect: SlashHubRoleItem = {
+      ...makeRole('role-arch', 'System Architect', machineA, true),
+      modelLabel: 'Claude Opus 4.6',
+      machineName: 'MacBook Pro',
+    };
+    const promptShortcutSource = {
+      enabled: true,
+      status: 'ready' as const,
+      getCandidates: (term: string) => {
+        const all = [
+          {
+            value: 'prompt-shortcut:release-notes',
+            label: 'release-notes',
+            insertText: '/release-notes',
+            kind: 'prompt_shortcut' as const,
+            icon: 'prompt_shortcut' as const,
+            title: '/release-notes',
+            hint: 'Draft changelog',
+          },
+        ];
+        if (!term) return all;
+        return term.toLowerCase().includes('rn') ? all : [];
+      },
+    };
+    const controller: SlashHubNewChatController = {
+      surface: 'new-chat',
+      currentMachineId: machineA,
+      roles: {
+        activeRoleId: null,
+        activeRoleName: null,
+        items: [roleArchitect],
+        onSelectRole: vi.fn(),
+      },
+      agent: {
+        currentConfig: null,
+        options: [
+          {
+            config: {
+              id: 'ag-claude' as AgentConfigId,
+              name: 'Claude Code',
+              machineId: machineA,
+              agentType: 'claude',
+              cliType: 'claude-code',
+            },
+            selected: true,
+          },
+          {
+            config: {
+              id: 'ag-codex' as AgentConfigId,
+              name: 'Codex CLI',
+              machineId: machineA,
+              agentType: 'codex',
+              cliType: 'codex-cli',
+            },
+            selected: false,
+          },
+        ],
+        onSelect: vi.fn(),
+      },
+      machines: {
+        options: [
+          { id: machineA, name: 'Studio-Mac-Mini', isLocal: true, online: true, selected: true },
+          { id: machineB, name: 'Linux-Build-Box', isLocal: false, online: true, selected: false },
+        ],
+        onSelect: vi.fn(),
+      },
+      model: {
+        currentId: 'claude-sonnet-4-5',
+        currentLabel: 'Claude Sonnet 4.5',
+        options: [
+          { value: 'claude-opus-4-6', label: 'Claude Opus 4.6', description: 'Deep reasoning' },
+          {
+            value: 'claude-sonnet-4-5',
+            label: 'Claude Sonnet 4.5',
+            description: 'Everyday coding',
+          },
+        ],
+        onSelect: vi.fn(),
+      },
+      project: {
+        currentLabel: null,
+        options: [
+          { id: 'scattered', label: 'alxoxrxoxlxoxrxo', kind: 'github', selected: false },
+          {
+            id: 'loro',
+            label: 'loro-dev/loro',
+            kind: 'github',
+            detail: 'loro-dev/loro',
+            selected: false,
+          },
+          {
+            id: 'local-loro',
+            label: 'local-workspace',
+            kind: 'local',
+            detail: '/Users/dev/loro-dev/loro',
+            selected: false,
+          },
+          {
+            id: 'acme',
+            label: 'acme/web-app',
+            kind: 'github',
+            detail: 'acme/web-app',
+            selected: false,
+          },
+        ],
+        onSelect: vi.fn(),
+      },
+      branch: {
+        currentLabel: 'main',
+        options: [
+          { name: 'main', selected: true },
+          { name: 'feat/slash-fuzzy-search', selected: false },
+        ],
+        onSelect: vi.fn(),
+      },
+    };
+    const commands = [{ name: 'compact', description: 'Compact context' }];
+
+    const rootLoro = resolveView(controller, 'loroloro', { availableCommands: commands });
+    expect(rootLoro.items.map((item) => item.id)).toEqual([
+      'val:project:loro',
+      'val:project:local-loro',
+      'val:project:scattered',
+    ]);
+    expect(rootLoro.topMatchTier).toBe(4);
+
+    const subProjectLoro = resolveView(controller, 'loroloro', { scope: 'project' });
+    expect(subProjectLoro.items.map((item) => item.id)).toEqual([
+      'project:loro',
+      'project:local-loro',
+      'project:scattered',
+    ]);
+
+    expect(resolveView(controller, 'op46').items.map((item) => item.id)).toContain(
+      'val:model:claude-opus-4-6'
+    );
+    expect(resolveView(controller, 'op46').items.map((item) => item.id)).toContain(
+      `role:role-arch:${machineA}`
+    );
+    expect(resolveView(controller, 'fsfs').items.map((item) => item.id)).toContain(
+      'val:branch:feat/slash-fuzzy-search'
+    );
+    expect(resolveView(controller, 'cldc').items.map((item) => item.id)).toContain(
+      `val:agent:ag-claude:${machineA}`
+    );
+    expect(resolveView(controller, 'lbbx').items.map((item) => item.id)).toContain(
+      `val:machine:${machineB}`
+    );
+    expect(resolveView(controller, 'syar').items.map((item) => item.id)).toContain(
+      `role:role-arch:${machineA}`
+    );
+    expect(
+      resolveView(controller, 'cmpt', { availableCommands: commands }).items.map((item) => item.id)
+    ).toContain('command:compact');
+    expect(
+      resolveView(controller, 'rn', { promptShortcutSource }).items.map((item) => item.id)
+    ).toContain('prompt:prompt-shortcut:release-notes');
+
+    const proIds = resolveView(controller, 'pro').items.map((item) => item.id);
+    expect(proIds).toContain('cat:project');
+    expect(proIds).not.toContain('val:project:loro');
+    expect(proIds).not.toContain('val:project:acme');
+
+    const modIds = resolveView(controller, 'mod').items.map((item) => item.id);
+    expect(modIds).toContain('cat:model');
+    expect(modIds).not.toContain('val:model:claude-opus-4-6');
+    expect(modIds).not.toContain('val:model:claude-sonnet-4-5');
   });
 });
 
@@ -841,5 +1017,90 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     expect(getInput().value).toBe('/status ');
     await dispatchKey('Backspace');
     expect(getInput().value).toBe('/session-actions ');
+  });
+
+  it('fuzzy-matches, highlights full org/repo labels, selects on Enter, and guards mid-sentence Enter', async () => {
+    const onSelectProject = vi.fn();
+    const controller: SlashHubNewChatController = {
+      surface: 'new-chat',
+      currentMachineId: machineA,
+      project: {
+        currentLabel: null,
+        options: [
+          { id: 'other', label: 'alxoxrxoxlxoxrxo', kind: 'github', selected: false },
+          {
+            id: 'loro',
+            label: 'loro-dev/loro',
+            kind: 'github',
+            detail: 'loro-dev/loro',
+            selected: false,
+          },
+        ],
+        onSelect: onSelectProject,
+      },
+    };
+
+    const readMatchedChars = (itemId: string) =>
+      Array.from(
+        getHub()!.querySelectorAll(`[data-slash-item-id="${itemId}"] [data-slash-match="hit"]`)
+      )
+        .map((node) => node.textContent)
+        .join('');
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, { key: 'root-fuzzy', initialValue: '/loroloro', controller }),
+          testI18n
+        )
+      );
+    });
+    const rootFirst = getHub()!.querySelector('[data-slash-index="0"]');
+    expect(rootFirst?.getAttribute('data-slash-item-id')).toBe('val:project:loro');
+    expect(rootFirst?.hasAttribute('data-highlighted')).toBe(true);
+    expect(readMatchedChars('val:project:loro')).toBe('loroloro');
+
+    await dispatchKey('Enter');
+    expect(onSelectProject).toHaveBeenCalledWith('loro');
+    expect(getInput().value).toBe('');
+
+    onSelectProject.mockClear();
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'subscope-full-path',
+            initialValue: '/project loro-dev/loro',
+            controller,
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(readMatchedChars('project:loro')).toBe('loro-dev/loro');
+
+    await dispatchKey('Enter');
+    expect(onSelectProject).toHaveBeenCalledWith('loro');
+
+    onSelectProject.mockClear();
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'mid-sentence-fuzzy',
+            initialValue: 'check /loroloro',
+            controller,
+          }),
+          testI18n
+        )
+      );
+    });
+    const midFirst = getHub()!.querySelector('[data-slash-index="0"]');
+    expect(midFirst?.getAttribute('data-slash-item-id')).toBe('val:project:loro');
+    expect(midFirst?.hasAttribute('data-highlighted')).toBe(false);
+
+    await dispatchKey('Enter');
+    expect(onSelectProject).not.toHaveBeenCalled();
+    expect(getInput().value).toBe('check /loroloro');
   });
 });

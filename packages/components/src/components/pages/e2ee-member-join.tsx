@@ -8,6 +8,7 @@ import {
 import { isWasmUnavailableError } from '@/lib/e2ee-control-failure';
 import { isElectronRenderer } from '@/lib/electron';
 import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { isWebE2eeShell } from './e2ee-pairing-shared';
 import { E2eeWasmUnavailableCard } from '../e2ee/e2ee-wasm-unavailable-card';
 import { useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -840,16 +841,20 @@ function JoinSession({
             ) : upgradeRequired ? (
               <div data-testid="e2ee-upgrade-required-panel" {...stylex.props(styles.waitingPanel)}>
                 <p role="status" {...stylex.props(styles.muted)}>
-                  {t('e2ee.team.joinUpgrade')}
+                  {t(isWebE2eeShell() ? 'e2ee.web.joinUpgrade' : 'e2ee.team.joinUpgrade')}
                 </p>
                 <div {...stylex.props(styles.actions)}>
-                  <Button
-                    render={
-                      <a href={DESKTOP_DOWNLOAD_URL} target="_blank" rel="noopener noreferrer" />
-                    }
-                  >
-                    {t('e2ee.team.updateClient', 'Update Lody')}
-                  </Button>
+                  {isWebE2eeShell() ? (
+                    <Button onClick={() => window.location.reload()}>{t('common.refresh')}</Button>
+                  ) : (
+                    <Button
+                      render={
+                        <a href={DESKTOP_DOWNLOAD_URL} target="_blank" rel="noopener noreferrer" />
+                      }
+                    >
+                      {t('e2ee.team.updateClient', 'Update Lody')}
+                    </Button>
+                  )}
                 </div>
               </div>
             ) : budgetExceeded && requestId ? (

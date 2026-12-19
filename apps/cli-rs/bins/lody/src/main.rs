@@ -737,6 +737,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    lody_engine::configure_daemon_loro_memory_budget(
+        host_env.loro_max_heap_mb,
+        lody_runtime::machine_monitor::effective_host_memory_bytes(),
+    );
     let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
     let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
     #[cfg(feature = "connected")]

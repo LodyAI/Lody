@@ -17,6 +17,9 @@ const isHiddenCompletedActivity = (item: MessageContent): boolean =>
   item.status !== 'pending' &&
   item.status !== 'in_progress';
 
+const isBlankThoughtItem = (item: MessageContent): boolean =>
+  item.type === 'thought' && item.text.trim().length === 0;
+
 const withDisplayIndexes = (
   items: readonly AssistantMessageRenderSeed[]
 ): AssistantMessageRenderItem[] =>
@@ -44,7 +47,7 @@ export const buildAssistantMessageRenderItems = (
   items: readonly MessageContent[]
 ): AssistantMessageRenderItem[] => {
   const visibleItems = items.flatMap((content, itemIndex) =>
-    isSubagentTaskItem(content) || isHiddenCompletedActivity(content)
+    isSubagentTaskItem(content) || isHiddenCompletedActivity(content) || isBlankThoughtItem(content)
       ? []
       : [{ content, itemIndex }]
   );

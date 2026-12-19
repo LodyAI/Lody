@@ -429,5 +429,45 @@ describe('assistant-message-render-items', () => {
         'text',
       ]);
     });
+
+    it('drops whitespace-only thoughts from activity groups while preserving item indexes', () => {
+      const bashTool = (toolCallId: string): Extract<MessageContent, { type: 'tool_call' }> => ({
+        type: 'tool_call',
+        toolCallId,
+        kind: 'bash',
+        status: 'completed',
+      });
+      const items: MessageContent[] = [
+        { type: 'thought', text: '\n' },
+        bashTool('command-1'),
+        { type: 'thought', text: '   \n\t  ' },
+        bashTool('command-2'),
+        { type: 'thought', text: '' },
+      ];
+      const layout = buildAssistantTurnRenderLayout('blank-thoughts', items, false);
+      expect(layout.blocks).toHaveLength(1);
+      expect(layout.blocks[0]).toMatchObject({
+        kind: 'activity_group',
+        entries: [
+          { content: items[1], itemIndex: 1 },
+          { content: items[3], itemIndex: 3 },
+        ],
+        summary: { hasThought: false, commandCount: 2 },
+      });
+
+      const onlyBlankThoughts = buildAssistantTurnRenderLayout(
+        'only-blank-thoughts',
+        [
+          { type: 'thought', text: '\n\n' },
+          { type: 'text', text: 'Done' },
+        ],
+        true
+      );
+      expect(onlyBlankThoughts.blocks).toHaveLength(1);
+      expect(onlyBlankThoughts.blocks[0]).toMatchObject({
+        kind: 'content',
+        entry: { content: { type: 'text', text: 'Done' }, itemIndex: 1 },
+      });
+    });
   });
 });
