@@ -40,7 +40,7 @@ use super::{
 };
 use crate::catalog_sync::WorkspaceCatalogCoordinator;
 use crate::e2ee_runtime::{ROOST_WRITER_SEED, turn_execution_content};
-use crate::error::map_client_err;
+use crate::error::{is_streams_http_403_client_err, map_client_err};
 use crate::rooms::{DEFAULT_REMOTE_ID, json_from_wire_value, session_doc_id, session_roost_id};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
@@ -935,7 +935,19 @@ async fn classify_sync_client_error(
     if let Some((reason, _, _)) = terminal_e2ee_sync_state(e2ee_state) {
         return RoostUploadOutcome::Terminal { reason };
     }
+    let is_http_403 = is_streams_http_403_client_err(&raw);
     let mapped = map_client_err(raw);
+    if is_http_403 {
+        let reason = if read_only_role {
+            "workspace_read_only".to_string()
+        } else {
+            mapped.message
+        };
+        return RoostUploadOutcome::WriteBlocked {
+            reason,
+            http_status: Some(403),
+        };
+    }
     if let Ok(statuses) = ns.remote_status(Some(DEFAULT_REMOTE_ID)).await
         && let Some(status) = statuses
             .iter()

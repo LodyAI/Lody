@@ -741,3 +741,95 @@ async fn post_e2ee_refresh_paused_remote_stays_retrying_and_does_not_clear_custo
     hub.stop_all();
     srv_task.abort();
 }
+
+#[tokio::test]
+async fn pull_session_rooms_with_catchup_classifies_http_403_protocol_err_as_terminal_http() {
+    let ws = WorkspaceId("ws-pull-403".to_string());
+    let sid = SessionId("sess-pull-403".to_string());
+    let (client_io, server_io) = duplex(64 * 1024);
+
+    let call_idx = Arc::new(AtomicUsize::new(0));
+    let call_idx_srv = Arc::clone(&call_idx);
+    let srv_task = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            let reply = match env.request {
+                ClientRequest::SyncRooms { .. } => {
+                    let n = call_idx_srv.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Exact HTTP 403 `RepoError::Protocol` shape from `loro-repo-engine` `streams_backend.rs:226`.
+                        ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Protocol(
+                                "durable streams rejected the write: write denied".into(),
+                            ),
+                        }
+                    } else {
+                        // Transient HTTP 503 must remain retrying (`Continue`), NOT `TerminalHttp`.
+                        ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Protocol(
+                                "durable streams transient error: 503".into(),
+                            ),
+                        }
+                    }
+                }
+                _ => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                    },
+                },
+            };
+            let encoded = encode_length_prefixed(&reply).expect("encode");
+            if writer.write_all(&encoded).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
+    let engine = plaintext_stub_for(&ws);
+
+    let outcome_403 =
+        pull_session_rooms_with_catchup(&ns, engine.as_ref(), &ws, &sid, false, false, None).await;
+    match outcome_403 {
+        SessionRoomPullOutcome::TerminalHttp { err, sync_state } => {
+            assert_eq!(err.kind, PortErrorKind::Forbidden);
+            assert_eq!(sync_state.phase, "refused");
+            assert_eq!(sync_state.http_status, Some(403));
+            assert_eq!(sync_state.write_blocked, Some(true));
+        }
+        _ => panic!("expected TerminalHttp(403) on streams HTTP 403"),
+    }
+
+    let outcome_503 =
+        pull_session_rooms_with_catchup(&ns, engine.as_ref(), &ws, &sid, false, false, None).await;
+    match outcome_503 {
+        SessionRoomPullOutcome::Continue {
+            next_sync_state,
+            remote_sync_err,
+            ..
+        } => {
+            assert_eq!(next_sync_state.phase, "retrying");
+            assert!(remote_sync_err.is_some());
+        }
+        _ => panic!("expected Continue(retrying) on transient 503"),
+    }
+
+    srv_task.abort();
+}

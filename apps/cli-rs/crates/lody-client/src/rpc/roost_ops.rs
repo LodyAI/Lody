@@ -43,7 +43,7 @@ use super::{
 };
 use crate::catalog_sync::WorkspaceCatalogCoordinator;
 use crate::e2ee_runtime::SIGN_PERMISSION_RESPONSE;
-use crate::error::map_client_err;
+use crate::error::{is_streams_http_403_client_err, map_client_err};
 use crate::rooms::{
     DEFAULT_REMOTE_ID, json_from_wire_value, session_doc, session_doc_id, session_roost_id,
 };
@@ -796,9 +796,13 @@ pub(crate) async fn pull_room_strict_bounded_raw(
                     return Err(RoostReadError::ReceiveHalted);
                 }
                 Err(raw) => {
+                    let is_http_403 = is_streams_http_403_client_err(&raw);
                     let mapped = map_client_err(raw);
-                    if mapped.kind == PortErrorKind::Forbidden {
-                        return Err(RoostReadError::Port(mapped));
+                    if is_http_403 || mapped.kind == PortErrorKind::Forbidden {
+                        return Err(RoostReadError::Port(PortError::new(
+                            PortErrorKind::Forbidden,
+                            mapped.message,
+                        )));
                     }
                     if attempt < 2 {
                         continue;
@@ -1401,6 +1405,12 @@ pub(crate) async fn find_roost_notice_in_stream(
             Err(err) if err.kind == PortErrorKind::Unavailable => {
                 // `inspectProposal` (`pull_fresh == false`) may still inspect cached local notices
                 // during transient network unavailability while failing closed on E2EE/403.
+            }
+            Err(err) if err.kind == PortErrorKind::Forbidden => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    normalize_proposal_forbidden_reason(err.message),
+                ));
             }
             Err(err) => return Err(err),
         }

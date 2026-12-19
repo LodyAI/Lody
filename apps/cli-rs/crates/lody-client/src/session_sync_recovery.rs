@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::catalog_sync::WorkspaceCatalogCoordinator;
 use crate::e2ee::{ClientE2eeEngine, E2eeStateV2};
-use crate::error::map_client_err;
+use crate::error::{is_streams_http_403_client_err, map_client_err};
 use crate::event_bus::ClientEventBus;
 use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{DEFAULT_REMOTE_ID, session_doc_id, session_roost_id};
@@ -676,7 +676,11 @@ pub(crate) async fn pull_session_rooms_with_catchup(
                                 return SessionRoomPullOutcome::ReceiveHalted;
                             }
                             Err(raw_err) => {
-                                let err = map_client_err(raw_err);
+                                let is_http_403 = is_streams_http_403_client_err(&raw_err);
+                                let mut err = map_client_err(raw_err);
+                                if is_http_403 {
+                                    err.kind = PortErrorKind::Forbidden;
+                                }
                                 if matches!(
                                     err.kind,
                                     PortErrorKind::Forbidden | PortErrorKind::Unauthorized
@@ -726,7 +730,11 @@ pub(crate) async fn pull_session_rooms_with_catchup(
             return SessionRoomPullOutcome::ReceiveHalted;
         }
         Err(raw_err) => {
-            let err = map_client_err(raw_err);
+            let is_http_403 = is_streams_http_403_client_err(&raw_err);
+            let mut err = map_client_err(raw_err);
+            if is_http_403 {
+                err.kind = PortErrorKind::Forbidden;
+            }
             if matches!(
                 err.kind,
                 PortErrorKind::Forbidden | PortErrorKind::Unauthorized

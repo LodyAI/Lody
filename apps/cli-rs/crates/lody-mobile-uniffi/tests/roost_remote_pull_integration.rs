@@ -17,6 +17,12 @@
 //! 5. Class 6 (`#394` P1-4): Non-monotonic `protocolCapabilities`: explicit `Value::Null` in
 //!    `{ws}:mf:{mid}` and removed machine in non-empty live `:meta` both reject Roost writes
 //!    with `roost_input_unsupported` despite stale `:meta` / `catalog_snap` caches.
+//! 6. Class 1 (`#401` P1-1): HTTP 403 (`SimFault::Forbidden`) on GET fails closed with
+//!    `PortErrorKind::Forbidden` across `inspectProposal`, `decideProposal`, `editSession`,
+//!    `checkTurnQuota` (Roost + cold non-Roost Loro), `retryPendingInput`, and `controlTurn(stop)`
+//!    without degrading to `Unavailable`, `proposal_write_unknown`, `session_not_ready`, or stale
+//!    local cache, while a Guest with sticky `WriteDenied` hitting transient GET 503 still returns
+//!    `Unavailable` (never false `Forbidden`).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1415,6 +1421,322 @@ fn legacy_session_command_propagates_meta_receive_halted_instead_of_swallowing()
 
         drop(runtime.stop().await);
         srv.abort();
+        drop(std::fs::remove_dir_all(&dir));
+    });
+}
+
+#[test]
+fn real_http_403_fails_closed_with_forbidden_across_roost_and_loro_consumers() {
+    shared_test_runtime().block_on(async {
+        let dir = make_temp_dir("http-403-fail-closed");
+        let cloud = SimStreamsCloud::new();
+        let ds_url = "http://sim.test".to_string();
+
+        let ws = WorkspaceId("ws-http-403".to_string());
+        let sid_roost = SessionId("sess-roost-403".to_string());
+        let sid_loro = SessionId("sess-loro-403".to_string());
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x53u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let (engine, client, runtime) = start_runtime(
+            &dir,
+            Some(ds_url),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee),
+        )
+        .await;
+
+        let ns = client.namespace(&ws.0, NamespaceConfig::default());
+        seed_machine_and_roost_session(
+            &ns,
+            &ws,
+            &sid_roost,
+            "m-1",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )
+        .await;
+        // Seed a cold non-Roost Loro session in `:meta` (no `historyBackend: "roost"`).
+        let sdoc_loro = session_doc_id(&sid_loro);
+        ns.meta()
+            .batch(
+                vec![
+                    FlockOp::Put {
+                        key: flock_key(&["e", &sdoc_loro]),
+                        value: wire_val(&json!(true)),
+                    },
+                    set_doc_meta_field(&sdoc_loro, "id", wire_val(&json!(sid_loro.0))),
+                    set_doc_meta_field(&sdoc_loro, "machineId", wire_val(&json!("m-1"))),
+                    set_doc_meta_field(&sdoc_loro, "agentConfigId", wire_val(&json!("cfg-codex"))),
+                    set_doc_meta_field(&sdoc_loro, "cliType", wire_val(&json!("builtin"))),
+                    set_doc_meta_field(&sdoc_loro, "agentType", wire_val(&json!("codex"))),
+                ],
+                None,
+            )
+            .await
+            .expect("seed cold non-Roost Loro session meta");
+        let _loro_doc = session_doc(&ns, &sid_loro);
+
+        // Seed cached local Roost turns (a proposal notice + an editable user turn) BEFORE 403
+        // so any fail-open local cache fallback would return `Ok(...)` / `Ready` / `Settled`.
+        let roost = ns.roost(session_roost_id(&ws, &sid_roost));
+        let seed = [0x53u8; 32];
+        let _ = seal_roost_turn(
+            &roost,
+            seed,
+            "message",
+            "a-prop-403",
+            "primary",
+            json!({
+                "id": "a-prop-403",
+                "role": "assistant",
+                "status": "handled",
+                "finished": true,
+                "acpTurnId": "acp-prop-403",
+                "timestamp": "2026-12-18T00:00:01Z",
+                "items": [{
+                    "type": "system_notice",
+                    "itemId": "item-prop-403",
+                    "name": "schedule_edit_proposal",
+                    "meta": {
+                        "proposalId": "prop-403",
+                        "scheduleId": "sched-403",
+                        "patch": { "title": "Updated Title" }
+                    }
+                }]
+            }),
+        )
+        .await;
+        let _ = seal_roost_turn(
+            &roost,
+            seed,
+            "message",
+            "u-edit-403",
+            "primary",
+            json!({
+                "id": "u-edit-403",
+                "role": "user",
+                "status": "handled",
+                "timestamp": "2026-12-18T00:00:02Z",
+                "items": [{ "type": "text", "text": "cached local user turn" }]
+            }),
+        )
+        .await;
+
+        // Attach workspace while remote is healthy so `configure_remote` wires the remote.
+        let _ = runtime
+            .execute(ClientCommand::Workspace {
+                action: "set_active".to_string(),
+                workspace_id: Some(ws.clone()),
+                payload: json!({}),
+            })
+            .await
+            .expect("attach workspace with remote");
+
+        // Inject HTTP 403 (`SimFault::Forbidden`) on BOTH Roost (`:sh:`) and Loro session (`:s:`) streams.
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Ash%3A", Some(SimFault::Forbidden))
+            .await;
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3As%3A", Some(SimFault::Forbidden))
+            .await;
+
+        // 1. `inspectProposal` (`pull_fresh == false`) MUST fail closed with `Forbidden` (NOT serve
+        //    the cached local `schedule_edit_proposal` notice and NOT degrade to Unavailable/NotFound),
+        //    and MUST NOT retry the permanent HTTP 403.
+        cloud.clear_recorded_requests().await;
+        let inspect_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "inspectProposal",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_roost.0,
+                    "entryId": "a-prop-403",
+                    "itemId": "item-prop-403"
+                }),
+            )
+            .await
+            .expect_err("inspectProposal under HTTP 403 must fail closed instead of serving local cache");
+        assert_eq!(inspect_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(inspect_err.message, "workspace_read_only");
+        let recorded = cloud.recorded_requests().await;
+        let sh_read_requests_on_403 = recorded
+            .iter()
+            .filter(|(op, url)| {
+                (op == "read_chunk" || op == "bootstrap") && url.contains("%3Ash%3A")
+            })
+            .count();
+        assert_eq!(
+            sh_read_requests_on_403, 1,
+            "permanent HTTP 403 on GET must NOT be retried by pull_room_strict_bounded_raw; recorded={recorded:?}"
+        );
+
+        // 2. `decideProposal` (`pull_fresh == true`) MUST fail closed with
+        //    `Forbidden("workspace_read_only")` (NOT `Unavailable("proposal_write_unknown")`).
+        let decide_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "decideProposal",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_roost.0,
+                    "entryId": "a-prop-403",
+                    "itemId": "item-prop-403",
+                    "decision": "dismiss"
+                }),
+            )
+            .await
+            .expect_err("decideProposal under HTTP 403 must fail closed with Forbidden");
+        assert_eq!(decide_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(decide_err.message, "workspace_read_only");
+
+        // 3a. Roost `editSession(read)` MUST preserve the HTTP 403 refusal reason in `NotSent`
+        //     (NOT degrade into `NotSent("session_not_ready")` or serve cached local `Ready`).
+        let edit_roost_val = runtime
+            .runtime_call(
+                Some(&ws),
+                "editSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_roost.0,
+                    "action": "read",
+                    "userId": "user-1",
+                    "expectedUserTurnId": "u-edit-403"
+                }),
+            )
+            .await
+            .expect("Roost editSession returns structured NotSent");
+        let edit_roost: EditSessionResult =
+            serde_json::from_value(edit_roost_val).expect("decode Roost editSession");
+        assert!(
+            matches!(
+                edit_roost,
+                EditSessionResult::NotSent { ref reason }
+                    if reason != "session_not_ready"
+                        && (reason.contains("rejected the write") || reason.contains("write denied"))
+            ),
+            "Roost editSession under HTTP 403 must preserve 403 reason instead of session_not_ready, got {edit_roost:?}"
+        );
+
+        // 3b. Cold non-Roost Loro `editSession(read)` MUST fail closed with `Forbidden` (NOT `Unavailable`).
+        let edit_loro_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "editSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_loro.0,
+                    "action": "read",
+                    "userId": "user-1",
+                    "expectedUserTurnId": "u-loro-1"
+                }),
+            )
+            .await
+            .expect_err("cold non-Roost Loro editSession under HTTP 403 must fail closed");
+        assert_eq!(edit_loro_err.kind, PortErrorKind::Forbidden);
+
+        // 4a. Roost `checkTurnQuota` MUST fail closed with `Forbidden` (NOT `Unavailable` or `Allowed`).
+        let quota_roost_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_roost.0,
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect_err("Roost checkTurnQuota under HTTP 403 must fail closed with Forbidden");
+        assert_eq!(quota_roost_err.kind, PortErrorKind::Forbidden);
+
+        // 4b. Cold non-Roost Loro `checkTurnQuota` MUST fail closed with `Forbidden`
+        //     (NOT swallow into `Ok(Allowed)` via `Err(_) => None`!).
+        let quota_loro_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_loro.0,
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect_err("cold non-Roost Loro checkTurnQuota under HTTP 403 must fail closed with Forbidden");
+        assert_eq!(quota_loro_err.kind, PortErrorKind::Forbidden);
+
+        // 5. `retryPendingInput` MUST fail closed with `Forbidden` (NOT fall through to local SQLite
+        //    and return `Settled` for the cached `u-edit-403` turn!).
+        let retry_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "retryPendingInput",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_roost.0,
+                    "inputId": "u-edit-403"
+                }),
+            )
+            .await
+            .expect_err("retryPendingInput under HTTP 403 must fail closed with Forbidden");
+        assert_eq!(retry_err.kind, PortErrorKind::Forbidden);
+
+        // 6. `controlTurn(stop)` MUST fail closed with `Forbidden` (NOT fall back to local cache).
+        let stop_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "controlTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_roost.0,
+                    "action": "stop",
+                    "turnId": "a-prop-403"
+                }),
+            )
+            .await
+            .expect_err("controlTurn(stop) under HTTP 403 must fail closed with Forbidden");
+        assert_eq!(stop_err.kind, PortErrorKind::Forbidden);
+
+        // 7. Non-regression: Guest with sticky `WriteDenied` health (already latched on the remote
+        //    by the 403 above) who now hits a transient GET 503 (`SimFault::Retryable`) MUST receive
+        //    `Unavailable` (NOT a false `Forbidden`!).
+        cloud.clear_faults().await;
+        cloud
+            .set_sticky_fault(SimOp::ReadChunk, "%3Ash%3A", Some(SimFault::Retryable))
+            .await;
+        cloud
+            .set_sticky_fault(SimOp::Bootstrap, "%3Ash%3A", Some(SimFault::Retryable))
+            .await;
+        runtime.set_workspace_read_only_for(&ws, true);
+        let guest_503_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_roost.0,
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect_err("Guest with sticky WriteDenied hitting GET 503 must return Unavailable");
+        assert_eq!(
+            guest_503_err.kind,
+            PortErrorKind::Unavailable,
+            "sticky WriteDenied must NOT turn a transient GET 503 into false Forbidden: {guest_503_err:?}"
+        );
+
+        drop(runtime.stop().await);
+        drop(engine);
         drop(std::fs::remove_dir_all(&dir));
     });
 }
