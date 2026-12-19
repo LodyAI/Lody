@@ -23,10 +23,11 @@ use loro_repo_client::loro_repo_types::{RoomKey, WritePrecondition};
 use serde_json::{Value, json};
 
 use super::roost_access::{
-    RoostReadSync, assert_roost_write_allowed, check_encrypted_e2ee_write_gate,
-    check_workspace_e2ee_read_pregate, find_latest_roost_user_turn, is_roost_session,
-    pregate_workspace_write, read_session_doc_root_strict,
-    resolve_new_session_history_backend_from_sources, roost_read_sync,
+    RoostReadSync, assert_roost_write_allowed, assert_roost_write_allowed_local,
+    check_encrypted_e2ee_write_gate, check_workspace_e2ee_read_pregate,
+    find_latest_roost_user_turn, is_roost_session, pregate_workspace_write,
+    read_session_doc_root_strict, resolve_new_session_history_backend_from_sources,
+    roost_read_sync,
 };
 use super::roost_ops::{
     RoostRespondPermissionArgs, find_loro_permission_item, map_roost_read_error,
@@ -54,9 +55,9 @@ use super::turns_helpers::{
 };
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
-    decode_params, encode_result, load_session_meta_fields_cas, now_epoch_ms, now_iso,
-    read_machine_rows, read_mode, read_session_doc_root, require_user_id, require_writable,
-    resolve_s1_ctx, resolve_s2_ctx, trimmed_str, upsert_meta_fields_cas,
+    decode_params, encode_result, load_session_meta_fields_cas, load_session_meta_fields_strict,
+    now_epoch_ms, now_iso, read_machine_rows, read_mode, read_session_doc_root, require_user_id,
+    require_writable, resolve_s1_ctx, resolve_s2_ctx, trimmed_str, upsert_meta_fields_cas,
     validate_non_empty_session_id,
 };
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
@@ -105,7 +106,7 @@ pub(super) async fn handle_check_turn_quota(
     }
 
     let (ws, ns, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
-    let is_roost = match load_session_meta_fields_cas(runtime, &ws, &sid).await {
+    let is_roost = match load_session_meta_fields_strict(runtime, &ws, &sid).await {
         Ok((_, meta_fields)) => is_roost_session(&meta_fields),
         Err(err) if err.kind == PortErrorKind::NotFound => false,
         Err(err) => return Err(err),
@@ -137,7 +138,7 @@ pub(super) async fn load_session_meta_for_write(
     loro_repo_client::loro_repo_types::TxId,
     BTreeMap<String, Value>,
 )> {
-    match load_session_meta_fields_cas(runtime, ws, sid).await {
+    match load_session_meta_fields_strict(runtime, ws, sid).await {
         Ok(loaded) => Ok(loaded),
         Err(err) => {
             pregate_workspace_write(runtime, ws).await?;
@@ -300,9 +301,7 @@ pub(super) async fn handle_send_turn(
         _ => match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
             Ok((_, root)) => root,
             Err(err) if err.kind == PortErrorKind::NotFound => Value::Null,
-            Err(err)
-                if is_roost || err.kind == PortErrorKind::Forbidden || tracked_doc.is_none() =>
-            {
+            Err(err) => {
                 return encode_result(
                     "sendTurn",
                     SendTurnResult::NotSent {
@@ -311,7 +310,6 @@ pub(super) async fn handle_send_turn(
                     },
                 );
             }
-            Err(_) => tracked_doc.clone().unwrap_or(Value::Null),
         },
     };
     let encrypted = is_encrypted_workspace(runtime, &ws);
@@ -867,7 +865,24 @@ pub(super) async fn handle_retry_pending_input(
     let is_roost = is_roost_session(&meta_fields);
     let encrypted = is_encrypted_workspace(runtime, &ws);
     if is_roost {
-        assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await?;
+        if let Err(err) = assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await {
+            if err.kind == PortErrorKind::Unavailable {
+                assert_roost_write_allowed_local(runtime, &ws, &meta_fields, None).await?;
+                if super::roost_ops::is_local_pending_roost_upload(
+                    runtime, &ns, &ws, &sid, &input_id, encrypted,
+                )
+                .await?
+                {
+                    return encode_result(
+                        "retryPendingInput",
+                        RetryPendingInputResult {
+                            state: RetryPendingInputState::Pending,
+                        },
+                    );
+                }
+            }
+            return Err(err);
+        }
     } else if encrypted {
         check_encrypted_e2ee_write_gate(runtime, &ws).await?;
     }

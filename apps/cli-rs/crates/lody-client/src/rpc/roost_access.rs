@@ -7,7 +7,6 @@
 //!    for encrypted workspaces -> `roost_input_unsupported`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::time::Duration;
 
 use lody_mobile_projection::roost_history::{
     ProjectedRoostEntry, RawRoostTurn, RoostProjectionOptions,
@@ -29,7 +28,7 @@ use crate::e2ee::{
     E2eeStateV2,
 };
 use crate::port::WorkspaceRolePolicy;
-use crate::rooms::{DEFAULT_REMOTE_ID, session_doc, session_doc_id, session_roost_id};
+use crate::rooms::{session_doc, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
     McTurnIndex, McTurnKind, ensure_client_roost_index_caught_up, load_suppressed_turn_ids,
     read_perm_turn_ids_for_assistants, read_state_turn_ids_for_primaries,
@@ -542,6 +541,75 @@ fn fields_satisfy_roost_requirements(
         )
 }
 
+/// Evaluates unified E2EE + role-policy write pre-gate directly against a [`ClientE2eeEngine`]
+/// and [`WorkspaceRolePolicy`] (`Invariant 6`, `REQ-WRITE-24`).
+///
+/// Enforces exact precedence:
+/// `e2ee_upgrade_required` > `e2ee_device_revoked` > `e2ee_workspace_locked`
+/// > `workspace_read_only` > writer-only `SealingHeld` (`e2ee_workspace_locked`).
+pub async fn check_e2ee_write_pregate_for_policy(
+    e2ee: &dyn ClientE2eeEngine,
+    ws: &WorkspaceId,
+    role_policy: WorkspaceRolePolicy,
+) -> PortResult<()> {
+    let security_mode = e2ee.workspace_security_mode(ws);
+    match security_mode {
+        WorkspaceSecurityMode::Unknown => Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_workspace_locked",
+        )),
+        WorkspaceSecurityMode::Plaintext => {
+            if role_policy == WorkspaceRolePolicy::ReadOnlyRole {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "workspace_read_only",
+                ));
+            }
+            Ok(())
+        }
+        WorkspaceSecurityMode::Encrypted { .. } => match resolve_e2ee_custody_state(e2ee, ws).await
+        {
+            CustodyVerdict::Plaintext => {
+                if role_policy == WorkspaceRolePolicy::ReadOnlyRole {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "workspace_read_only",
+                    ));
+                }
+                Ok(())
+            }
+            CustodyVerdict::Terminal { reason, .. } => {
+                Err(PortError::new(PortErrorKind::Forbidden, reason))
+            }
+            CustodyVerdict::Active(state) => {
+                evaluate_roost_write_admission(&security_mode, Some(&state), role_policy, None)
+            }
+        },
+    }
+}
+
+/// Evaluates canonical E2EE custody read pre-gate directly against a [`ClientE2eeEngine`]
+/// (`e2ee_upgrade_required` > `e2ee_device_revoked` > `e2ee_workspace_locked`), while allowing
+/// unlocked `SealingHeld` / guest readers.
+pub async fn check_e2ee_read_pregate_for_engine(
+    e2ee: &dyn ClientE2eeEngine,
+    ws: &WorkspaceId,
+) -> PortResult<()> {
+    match resolve_e2ee_custody_state(e2ee, ws).await {
+        CustodyVerdict::Plaintext => Ok(()),
+        CustodyVerdict::Active(E2eeStateV2::Unlocked { .. } | E2eeStateV2::SealingHeld { .. }) => {
+            Ok(())
+        }
+        CustodyVerdict::Active(_) => Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_workspace_locked",
+        )),
+        CustodyVerdict::Terminal { reason, .. } => {
+            Err(PortError::new(PortErrorKind::Forbidden, reason))
+        }
+    }
+}
+
 /// Evaluates E2EE custody write readiness on an encrypted workspace (`Invariant 6`).
 ///
 /// Enforces exact error precedence:
@@ -563,15 +631,7 @@ pub(crate) async fn check_encrypted_e2ee_write_gate(
     } else {
         runtime.role_policy_for(ws)
     };
-    match resolve_e2ee_custody_state(e2ee.as_ref(), ws).await {
-        CustodyVerdict::Plaintext => Ok(()),
-        CustodyVerdict::Terminal { reason, .. } => {
-            Err(PortError::new(PortErrorKind::Forbidden, reason))
-        }
-        CustodyVerdict::Active(state) => {
-            evaluate_roost_write_admission(&security_mode, Some(&state), role_policy, None)
-        }
-    }
+    check_e2ee_write_pregate_for_policy(e2ee.as_ref(), ws, role_policy).await
 }
 
 /// Pre-gate for write RPCs invoked BEFORE `resolve_s1_ctx` / `open_namespace` so production
@@ -599,7 +659,12 @@ pub(crate) async fn pregate_workspace_write(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
 ) -> PortResult<()> {
-    check_workspace_e2ee_write_pregate(runtime, ws).await?;
+    let role_policy = if runtime.read_only_offline() {
+        WorkspaceRolePolicy::ReadOnlyRole
+    } else {
+        runtime.role_policy_for(ws)
+    };
+    check_e2ee_write_pregate_for_policy(runtime.e2ee_engine().as_ref(), ws, role_policy).await?;
     crate::rpc::require_writable(runtime, ws)
 }
 
@@ -611,19 +676,7 @@ pub(crate) async fn check_workspace_e2ee_read_pregate(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
 ) -> PortResult<()> {
-    match resolve_e2ee_custody_state(runtime.e2ee_engine().as_ref(), ws).await {
-        CustodyVerdict::Plaintext => Ok(()),
-        CustodyVerdict::Active(E2eeStateV2::Unlocked { .. } | E2eeStateV2::SealingHeld { .. }) => {
-            Ok(())
-        }
-        CustodyVerdict::Active(_) => Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "e2ee_workspace_locked",
-        )),
-        CustodyVerdict::Terminal { reason, .. } => {
-            Err(PortError::new(PortErrorKind::Forbidden, reason))
-        }
-    }
+    check_e2ee_read_pregate_for_engine(runtime.e2ee_engine().as_ref(), ws).await
 }
 
 const META_CAPABILITY_SYNC_TIMEOUT_MS: u64 = 2_500;
@@ -635,8 +688,8 @@ const META_CAPABILITY_SYNC_TIMEOUT_MS: u64 = 2_500;
 /// machine `protocolCapabilities` (`sessionHistory >= 5`, and `e2eeRoostStreams >= 1` when
 /// encrypted) using non-monotonic authoritative precedence:
 /// live `{ws}:mf:{mid}` (only when explicitly containing `"protocolCapabilities"`)
+/// > live `:meta` (strictly synced when online; wholesale-replaces stale caches including deletion)
 /// > catalog `machine_rows[mid]` (only when explicitly containing `"protocolCapabilities"`)
-/// > live `:meta` (synced when online)
 /// > catalog `meta_rows`
 /// > caller cached `meta_rows`.
 pub(crate) async fn assert_roost_write_allowed(
@@ -644,6 +697,25 @@ pub(crate) async fn assert_roost_write_allowed(
     ws: &WorkspaceId,
     meta_fields: &BTreeMap<String, Value>,
     meta_rows: Option<&[FlockRow]>,
+) -> PortResult<()> {
+    assert_roost_write_allowed_inner(runtime, ws, meta_fields, meta_rows, true).await
+}
+
+pub(crate) async fn assert_roost_write_allowed_local(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    meta_fields: &BTreeMap<String, Value>,
+    meta_rows: Option<&[FlockRow]>,
+) -> PortResult<()> {
+    assert_roost_write_allowed_inner(runtime, ws, meta_fields, meta_rows, false).await
+}
+
+async fn assert_roost_write_allowed_inner(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    meta_fields: &BTreeMap<String, Value>,
+    meta_rows: Option<&[FlockRow]>,
+    sync_meta_remote: bool,
 ) -> PortResult<()> {
     let e2ee = runtime.e2ee_engine();
     let security_mode = e2ee.workspace_security_mode(ws);
@@ -695,31 +767,8 @@ pub(crate) async fn assert_roost_write_allowed(
             resolved_machine_fields = Some(fields);
         }
 
-        // 3. Live `:meta` room: when online, run bounded pull-only sync of `:meta` so remote
-        // capability downgrades are detected immediately without short-circuiting on stale cache.
-        if !runtime.read_only_offline()
-            && let Ok(ns) = runtime.open_namespace(ws).await
-            && runtime.namespace_has_remote(ws)
-        {
-            drop(
-                tokio::time::timeout(
-                    Duration::from_millis(META_CAPABILITY_SYNC_TIMEOUT_MS),
-                    ns.sync_rooms(vec![RoomKey::meta()], Some(DEFAULT_REMOTE_ID), true),
-                )
-                .await,
-            );
-        }
-        if let Ok(scan) = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await
-            && !scan.rows.is_empty()
-        {
-            let live_meta = map_to_flock_rows(&scan.rows);
-            // Authoritative non-empty live `:meta` replaces older `:meta` caches wholesale,
-            // including `None` when `machine-{mid}` was removed from `:meta` (`REQ-WRITE-12`).
-            resolved_machine_fields = machine_fields_from_rows(&live_meta, mid);
-        }
-
-        // 4. Catalog snapshot `machine_rows[mid]` (overrides `"protocolCapabilities"` ONLY when
-        // explicitly present; real daemons omit `"protocolCapabilities"` from `{ws}:mf:{mid}`).
+        // 3. Catalog snapshot `machine_rows[mid]` (cached `:mf:` fallback strictly below live `:meta`
+        //    so stale catalog machine rows NEVER override freshly synced live `:meta`).
         if let Some(ref snap) = catalog_snap
             && let Some(mrows) = snap.machine_rows.get(mid)
             && let Some(fields) = machine_fields_from_rows(mrows, mid)
@@ -727,8 +776,36 @@ pub(crate) async fn assert_roost_write_allowed(
             merge_machine_fields(&mut resolved_machine_fields, fields, true);
         }
 
+        // 4. Live `:meta` room: when online with a configured remote, run strict bounded pull of
+        //    `RoomKey::meta()` (failing closed on `ReceiveHalted` / `Forbidden` / `blocked_rooms` /
+        //    `Unavailable` / timeout so remote downgrades or 403/503 never pass on stale cache).
+        if sync_meta_remote && !runtime.read_only_offline() && runtime.namespace_has_remote(ws) {
+            let ns = runtime.open_namespace(ws).await?;
+            let meta_sid = SessionId(format!("meta-cap-{mid}"));
+            pull_room_strict_bounded(
+                runtime,
+                &ns,
+                ws,
+                &meta_sid,
+                RoomKey::meta(),
+                encrypted,
+                META_CAPABILITY_SYNC_TIMEOUT_MS,
+                "meta_capability_sync_timeout",
+            )
+            .await?;
+        }
+        if let Ok(scan) = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await
+            && !scan.rows.is_empty()
+        {
+            let live_meta = map_to_flock_rows(&scan.rows);
+            // Authoritative non-empty live `:meta` replaces older `:meta` and stale catalog
+            // `machine_rows` caches wholesale, including `None` when `machine-{mid}` was removed
+            // from `:meta` (`REQ-WRITE-12`).
+            resolved_machine_fields = machine_fields_from_rows(&live_meta, mid);
+        }
+
         // 5. Highest authority: live `{ws}:mf:{mid}` (overrides `"protocolCapabilities"` ONLY when
-        // explicitly present, wholesale-replacing `:meta` capabilities if downgraded/cleared).
+        //    explicitly present, wholesale-replacing `:meta` capabilities if downgraded/cleared).
         if let Some(rows) = read_machine_rows(runtime, ws, mid).await
             && let Some(fields) = machine_fields_from_rows(&rows, mid)
         {

@@ -2155,3 +2155,737 @@ fn real_repo_engine_inv2_unsynced_cached_roost_cold_loro_403_and_legacy_meta_str
         drop(std::fs::remove_dir_all(&dir_c));
     });
 }
+
+#[test]
+fn p1_3_cold_meta_check_turn_quota_inspect_proposal_and_p1_6_cold_catalog_sync() {
+    use loro_repo_client::loro_repo_types::WirePatch;
+    shared_test_runtime().block_on(async {
+        let dir_a = make_temp_dir("p1-3-6-a");
+        let dir_b = make_temp_dir("p1-3-6-b");
+        let dir_c = make_temp_dir("p1-3-6-c");
+        let dir_d = make_temp_dir("p1-3-6-d");
+        let cloud = SimStreamsCloud::new();
+        let ds_url = "http://sim.test".to_string();
+        let ws = WorkspaceId("ws-p1-3-6".to_string());
+        let sid = SessionId("sess-p1-3-6".to_string());
+
+        let e2ee_a = Arc::new(PlaintextE2eeEngine::new([0x61u8; 32]));
+        let e2ee_b = Arc::new(PlaintextE2eeEngine::new([0x62u8; 32]));
+        let e2ee_c = Arc::new(PlaintextE2eeEngine::new([0x63u8; 32]));
+        let e2ee_d = Arc::new(PlaintextE2eeEngine::new([0x64u8; 32]));
+        for eng in [&e2ee_a, &e2ee_b, &e2ee_c, &e2ee_d] {
+            eng.set_plaintext(&ws);
+        }
+
+        let (eng_a, cli_a, rt_a) = start_runtime(
+            &dir_a,
+            Some(ds_url.clone()),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_a),
+        )
+        .await;
+        let (eng_b, _cli_b, rt_b) = start_runtime(
+            &dir_b,
+            Some(ds_url.clone()),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_b),
+        )
+        .await;
+        let (eng_c, _cli_c, rt_c) = start_runtime(
+            &dir_c,
+            Some(ds_url.clone()),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_c),
+        )
+        .await;
+        let (eng_d, _cli_d, rt_d) = start_runtime(
+            &dir_d,
+            Some(ds_url),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_d),
+        )
+        .await;
+
+        // Peer A attaches workspace, seeds machine + Roost session + workspace flock + schedule +
+        // 30 billable user turns + schedule_edit_proposal, and pushes EVERYTHING to SimStreamsCloud.
+        let _ = rt_a
+            .execute(ClientCommand::Workspace {
+                action: "set_active".to_string(),
+                workspace_id: Some(ws.clone()),
+                payload: json!({}),
+            })
+            .await
+            .expect("attach peer A");
+        let ns_a = cli_a.namespace(&ws.0, NamespaceConfig::default());
+        seed_machine_and_roost_session(
+            &ns_a,
+            &ws,
+            &sid,
+            "m-p13",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )
+        .await;
+        ns_a.flock(format!("{}:wf:workspace", ws.0))
+            .batch(
+                vec![FlockOp::Put {
+                    key: flock_key(&["project", "proj-p13"]),
+                    value: wire_val(&json!({ "id": "proj-p13", "name": "Demo" })),
+                }],
+                None,
+            )
+            .await
+            .expect("seed wf");
+        ns_a.flock(format!("{}:sr", ws.0))
+            .batch(
+                vec![FlockOp::Put {
+                    key: flock_key(&["schedule", "sched-p13"]),
+                    value: wire_val(&json!({
+                        "scheduleId": "sched-p13",
+                        "ownerId": "user-1"
+                    })),
+                }],
+                None,
+            )
+            .await
+            .expect("seed sr");
+        let sched_doc = ns_a
+            .doc("schedule-sched-p13".to_string(), None)
+            .with_root_containers(BTreeMap::from([
+                ("definition".to_string(), DocRootContainerKind::Map),
+                ("prompt".to_string(), DocRootContainerKind::Text),
+                ("message".to_string(), DocRootContainerKind::Map),
+                ("timeline".to_string(), DocRootContainerKind::List),
+            ]));
+        let sched_patch: WirePatch = serde_json::from_value(json!([
+            {
+                "op": "set",
+                "path": ["definition"],
+                "value": {
+                    "scheduleId": "sched-p13",
+                    "title": "Daily Standup",
+                    "machineId": "m-p13",
+                    "ownerId": "user-1",
+                    "agent": { "agentConfigId": "cfg-codex" },
+                    "trigger": { "kind": "interval", "everyMs": 3600000 }
+                }
+            },
+            { "op": "set", "path": ["prompt"], "value": "Old standup prompt" }
+        ]))
+        .expect("schedule patch");
+        sched_doc
+            .apply_patch(sched_patch.0, None)
+            .await
+            .expect("apply schedule doc");
+
+        let roost_a = ns_a.roost(session_roost_id(&ws, &sid));
+        let seed_a = [0x61u8; 32];
+        for i in 0..30 {
+            let id = format!("u-p13-{i}");
+            let _ = seal_roost_turn(
+                &roost_a,
+                seed_a,
+                "message",
+                &id,
+                "primary",
+                json!({
+                    "id": id,
+                    "role": "user",
+                    "status": "handled",
+                    "timestamp": format!("2026-12-19T00:00:{:02}Z", i % 60),
+                    "items": [{ "type": "text", "text": format!("turn {i}") }]
+                }),
+            )
+            .await;
+        }
+        let _ = seal_roost_turn(
+            &roost_a,
+            seed_a,
+            "message",
+            "a-prop-p13",
+            "primary",
+            json!({
+                "id": "a-prop-p13",
+                "role": "assistant",
+                "status": "handled",
+                "finished": true,
+                "timestamp": "2026-12-19T00:01:00Z",
+                "items": [{
+                    "type": "system_notice",
+                    "itemId": "item-prop-p13",
+                    "name": "schedule_edit_proposal",
+                    "meta": {
+                        "proposalId": "prop-p13",
+                        "scheduleId": "sched-p13",
+                        "baseActivityId": "",
+                        "patch": { "title": "Updated Standup", "prompt": "New standup prompt" }
+                    }
+                }]
+            }),
+        )
+        .await;
+        let _ = ns_a
+            .sync_all(None)
+            .await
+            .expect("peer A push all rooms to SimStreamsCloud");
+
+        // --- P1-3(a): Cold Client B (ZERO local `:meta` seeding, NO prior `set_active`) ---
+        // Both `checkTurnQuota` and `inspectProposal` MUST pull `:meta` strictly on miss,
+        // detect `historyBackend == "roost"`, and pull `{ws}:sh:{sid}`!
+        let quota_b_val = rt_b
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect("cold client B checkTurnQuota");
+        let quota_b: CheckTurnQuotaResult =
+            serde_json::from_value(quota_b_val).expect("decode quota_b");
+        assert!(
+            matches!(
+                quota_b,
+                CheckTurnQuotaResult::NotSent {
+                    reason: QuotaReason::FreeSessionTurnLimitReached,
+                    ..
+                }
+            ),
+            "cold client B must pull :meta on miss, detect Roost, and hit free-tier limit: {quota_b:?}"
+        );
+
+        let inspect_b = rt_b
+            .runtime_call(
+                Some(&ws),
+                "inspectProposal",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "entryId": "a-prop-p13",
+                    "itemId": "item-prop-p13"
+                }),
+            )
+            .await
+            .expect("cold client B inspectProposal must pull :meta + :sh: cleanly");
+        assert_eq!(
+            inspect_b["state"],
+            json!("ready"),
+            "cold client B inspectProposal must resolve live schedule: {inspect_b}"
+        );
+        assert_eq!(inspect_b["currentTitle"], json!("Daily Standup"));
+
+        // --- P1-3(b): Cold Client C under `%3Ameta` HTTP 503 then HTTP 403 ---
+        // Both `checkTurnQuota` and `inspectProposal` MUST fail closed (NOT NotFound -> Loro)!
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
+            .await;
+        let q503 = rt_c
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect_err("cold client C checkTurnQuota must fail closed on :meta 503");
+        assert_eq!(q503.kind, PortErrorKind::Unavailable);
+        let i503 = rt_c
+            .runtime_call(
+                Some(&ws),
+                "inspectProposal",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "entryId": "a-prop-p13",
+                    "itemId": "item-prop-p13"
+                }),
+            )
+            .await
+            .expect_err("cold client C inspectProposal must fail closed on :meta 503");
+        assert_eq!(i503.kind, PortErrorKind::Unavailable);
+
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Forbidden))
+            .await;
+        let q403 = rt_c
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect_err("cold client C checkTurnQuota must fail closed on :meta 403");
+        assert_eq!(q403.kind, PortErrorKind::Forbidden);
+        let i403 = rt_c
+            .runtime_call(
+                Some(&ws),
+                "inspectProposal",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "entryId": "a-prop-p13",
+                    "itemId": "item-prop-p13"
+                }),
+            )
+            .await
+            .expect_err("cold client C inspectProposal must fail closed on :meta 403");
+        assert_eq!(i403.kind, PortErrorKind::Forbidden);
+
+        // --- P1-6: Cold Client D `catalog_sync.ensure_snapshot(true)` under `:meta` & `{ws}:wf` faults ---
+        // Under `%3Ameta` 503 -> Unavailable (NOT empty latched `is_ready() == true`);
+        // Under `%3Ameta` 403 -> Forbidden;
+        // Under `%3Awf%3A` 503 -> Unavailable;
+        // After clearing faults -> succeeds and returns machine `m-p13` (proving `is_ready()` was NOT latched empty)!
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
+            .await;
+        let cat_503 = rt_d
+            .runtime_call(Some(&ws), "localProjects", json!({ "workspaceId": ws.0 }))
+            .await
+            .expect_err("cold catalog ensure_snapshot under :meta 503 must fail closed");
+        assert_eq!(cat_503.kind, PortErrorKind::Unavailable);
+
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Forbidden))
+            .await;
+        let cat_403 = rt_d
+            .runtime_call(Some(&ws), "localProjects", json!({ "workspaceId": ws.0 }))
+            .await
+            .expect_err("cold catalog ensure_snapshot under :meta 403 must fail closed");
+        assert_eq!(cat_403.kind, PortErrorKind::Forbidden);
+
+        cloud.clear_faults().await;
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Awf%3A", Some(SimFault::Retryable))
+            .await;
+        let wf_503 = rt_d
+            .runtime_call(Some(&ws), "localProjects", json!({ "workspaceId": ws.0 }))
+            .await
+            .expect_err("cold catalog ensure_snapshot under {ws}:wf 503 must fail closed");
+        assert_eq!(wf_503.kind, PortErrorKind::Unavailable);
+
+        cloud.clear_faults().await;
+        let cat_ok = rt_d
+            .runtime_call(Some(&ws), "localProjects", json!({ "workspaceId": ws.0 }))
+            .await
+            .expect("catalog ensure_snapshot succeeds after clearing faults");
+        let machines = cat_ok["machines"].as_array().expect("machines array");
+        assert!(
+            machines.iter().any(|m| m["id"] == json!("m-p13")),
+            "cold catalog must pull remote :meta after faults clear (not latch empty ready): {cat_ok}"
+        );
+
+        drop(rt_a.stop().await);
+        drop(rt_b.stop().await);
+        drop(rt_c.stop().await);
+        drop(rt_d.stop().await);
+        drop(eng_a);
+        drop(eng_b);
+        drop(eng_c);
+        drop(eng_d);
+        drop(std::fs::remove_dir_all(&dir_a));
+        drop(std::fs::remove_dir_all(&dir_b));
+        drop(std::fs::remove_dir_all(&dir_c));
+        drop(std::fs::remove_dir_all(&dir_d));
+    });
+}
+
+#[test]
+fn p1_4_assert_roost_write_allowed_strict_meta_precedence_and_p1_5_unsynced_loro_503() {
+    use loro_repo_client::loro_repo_types::WirePatch;
+    shared_test_runtime().block_on(async {
+        let dir_a = make_temp_dir("p1-4-5-a");
+        let dir_b = make_temp_dir("p1-4-5-b");
+        let cloud = SimStreamsCloud::new();
+        let ds_url = "http://sim.test".to_string();
+        let ws = WorkspaceId("ws-p1-4-5".to_string());
+        let sid_roost = SessionId("sess-p1-4-roost".to_string());
+        let sid_loro = SessionId("sess-p1-5-loro".to_string());
+
+        let e2ee_a = Arc::new(PlaintextE2eeEngine::new([0x71u8; 32]));
+        let e2ee_b = Arc::new(PlaintextE2eeEngine::new([0x72u8; 32]));
+        e2ee_a.set_plaintext(&ws);
+        e2ee_b.set_plaintext(&ws);
+
+        let (eng_a, cli_a, rt_a) = start_runtime(
+            &dir_a,
+            Some(ds_url.clone()),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_a),
+        )
+        .await;
+        let (eng_b, cli_b, rt_b) = start_runtime(
+            &dir_b,
+            Some(ds_url),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_b),
+        )
+        .await;
+
+        for rt in [&rt_a, &rt_b] {
+            let _ = rt
+                .execute(ClientCommand::Workspace {
+                    action: "set_active".to_string(),
+                    workspace_id: Some(ws.clone()),
+                    payload: json!({}),
+                })
+                .await
+                .expect("attach workspace");
+        }
+        let ns_a = cli_a.namespace(&ws.0, NamespaceConfig::default());
+        let ns_b = cli_b.namespace(&ws.0, NamespaceConfig::default());
+
+        // Seed machine m-p14 (`sessionHistory: 5, e2eeRoostStreams: 1`) + Roost session + Loro session.
+        seed_machine_and_roost_session(
+            &ns_a,
+            &ws,
+            &sid_roost,
+            "m-p14",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )
+        .await;
+        let sdoc_loro = session_doc_id(&sid_loro);
+        ns_a.meta()
+            .batch(
+                vec![
+                    FlockOp::Put {
+                        key: flock_key(&["e", &sdoc_loro]),
+                        value: wire_val(&json!(true)),
+                    },
+                    set_doc_meta_field(&sdoc_loro, "id", wire_val(&json!(sid_loro.0))),
+                    set_doc_meta_field(&sdoc_loro, "machineId", wire_val(&json!("m-p14"))),
+                    set_doc_meta_field(&sdoc_loro, "agentConfigId", wire_val(&json!("cfg-codex"))),
+                    set_doc_meta_field(&sdoc_loro, "cliType", wire_val(&json!("builtin"))),
+                    set_doc_meta_field(&sdoc_loro, "agentType", wire_val(&json!("codex"))),
+                ],
+                None,
+            )
+            .await
+            .expect("seed Loro session meta");
+        let loro_patch: WirePatch = serde_json::from_value(json!([
+            {
+                "op": "arr_splice",
+                "path": ["history"],
+                "at": 0,
+                "del": 0,
+                "items": [{
+                    "id": "a-idle-1",
+                    "role": "assistant",
+                    "status": "handled",
+                    "finished": true,
+                    "timestamp": "2026-12-19T00:00:01Z",
+                    "items": [{ "type": "text", "text": "idle" }]
+                }]
+            }
+        ]))
+        .expect("loro patch");
+        session_doc(&ns_a, &sid_loro)
+            .apply_patch(loro_patch.0, None)
+            .await
+            .expect("seed idle Loro history");
+        let _ = ns_a.sync_all(None).await.expect("push initial A state");
+        let _ = ns_b
+            .sync_rooms(
+                vec![
+                    RoomKey::meta(),
+                    RoomKey::flock(machine_flock_id(&ws, "m-p14")),
+                ],
+                Some("default"),
+                true,
+            )
+            .await
+            .expect("pull B meta + mf");
+
+        // --- P1-4(a): Peer B downgrades m-p14 in `:meta` -> Client A pulls `:meta` strictly and rejects! ---
+        let mdoc = "machine-m-p14";
+        ns_b.meta()
+            .batch(
+                vec![set_doc_meta_field(
+                    mdoc,
+                    "protocolCapabilities",
+                    wire_val(&json!({ "sessionHistory": 4 })),
+                )],
+                None,
+            )
+            .await
+            .expect("peer B downgrade :meta");
+        let _ = ns_b.sync_all(None).await.expect("push peer B downgrade");
+
+        let downgraded_val = rt_a
+            .runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_roost.0,
+                    "id": "u-p14-downgrade",
+                    "userId": "user-1",
+                    "text": "must detect peer :meta downgrade",
+                    "billingEntitlement": { "effectivePlanTier": "pro", "checkoutPending": false }
+                }),
+            )
+            .await
+            .expect("downgrade sendTurn returns structured NotSent");
+        let downgraded: SendTurnResult =
+            serde_json::from_value(downgraded_val).expect("decode downgraded");
+        assert!(
+            matches!(
+                downgraded,
+                SendTurnResult::NotSent { ref reason, .. } if reason == "roost_input_unsupported"
+            ),
+            "assert_roost_write_allowed must pull fresh :meta and reject downgrade: {downgraded:?}"
+        );
+
+        // --- P1-4(b): Restore valid local `:meta`, then inject `%3Ameta` HTTP 503 and HTTP 403 ---
+        ns_b.meta()
+            .batch(
+                vec![set_doc_meta_field(
+                    mdoc,
+                    "protocolCapabilities",
+                    wire_val(&json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 })),
+                )],
+                None,
+            )
+            .await
+            .expect("restore m-p14 caps");
+        let _ = ns_b.sync_all(None).await.expect("push restored caps");
+        let _ = ns_a
+            .sync_rooms(vec![RoomKey::meta()], Some("default"), true)
+            .await
+            .expect("A pulls restored caps");
+
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
+            .await;
+        let s503: SendTurnResult = serde_json::from_value(
+            rt_a.runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_roost.0,
+                    "id": "u-p14-503",
+                    "userId": "user-1",
+                    "text": "must fail closed on :meta 503",
+                    "billingEntitlement": { "effectivePlanTier": "pro", "checkoutPending": false }
+                }),
+            )
+            .await
+            .expect("sendTurn 503 returns NotSent"),
+        )
+        .expect("decode s503");
+        assert!(matches!(s503, SendTurnResult::NotSent { .. }), "{s503:?}");
+        let p503 = rt_a
+            .runtime_call(
+                Some(&ws),
+                "respondPermission",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_roost.0,
+                    "requestId": "req-p14-503",
+                    "optionId": "allow"
+                }),
+            )
+            .await
+            .expect_err("respondPermission must fail closed on :meta 503");
+        assert_eq!(p503.kind, PortErrorKind::Unavailable);
+
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Forbidden))
+            .await;
+        let s403: SendTurnResult = serde_json::from_value(
+            rt_a.runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_roost.0,
+                    "id": "u-p14-403",
+                    "userId": "user-1",
+                    "text": "must fail closed on :meta 403",
+                    "billingEntitlement": { "effectivePlanTier": "pro", "checkoutPending": false }
+                }),
+            )
+            .await
+            .expect("sendTurn 403 returns NotSent"),
+        )
+        .expect("decode s403");
+        assert!(matches!(s403, SendTurnResult::NotSent { .. }), "{s403:?}");
+        let p403 = rt_a
+            .runtime_call(
+                Some(&ws),
+                "respondPermission",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_roost.0,
+                    "requestId": "req-p14-403",
+                    "optionId": "allow"
+                }),
+            )
+            .await
+            .expect_err("respondPermission must fail closed on :meta 403");
+        assert_eq!(p403.kind, PortErrorKind::Forbidden);
+
+        // --- P1-4(c): Stale `catalog_snap.machine_rows[mid]` MUST NOT override live `:meta` ---
+        cloud.clear_faults().await;
+        // Put Roost-capable `protocolCapabilities` into `{ws}:mf:m-p14` and populate Engine A's `catalog_snap`!
+        ns_b.flock(machine_flock_id(&ws, "m-p14"))
+            .batch(
+                vec![FlockOp::Put {
+                    key: flock_key(&["protocolCapabilities"]),
+                    value: wire_val(&json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 })),
+                }],
+                None,
+            )
+            .await
+            .expect("seed mf caps");
+        let _ = ns_b.sync_all(None).await.expect("push mf caps");
+        let _ = rt_a
+            .runtime_call(
+                Some(&ws),
+                "creationOptions",
+                json!({ "workspaceId": ws.0, "includeOffline": true }),
+            )
+            .await
+            .expect("populate Engine A catalog_snap.machine_rows with stale v5 caps");
+
+        // Now Peer B removes `protocolCapabilities` from `{ws}:mf:m-p14` (keeping `agentConfig` so
+        // the room is non-empty) AND downgrades `machine-m-p14` in live `:meta` to `sessionHistory: 4`!
+        ns_b.flock(machine_flock_id(&ws, "m-p14"))
+            .batch(
+                vec![FlockOp::Delete {
+                    key: flock_key(&["protocolCapabilities"]),
+                }],
+                None,
+            )
+            .await
+            .expect("delete mf protocolCapabilities");
+        ns_b.meta()
+            .batch(
+                vec![set_doc_meta_field(
+                    mdoc,
+                    "protocolCapabilities",
+                    wire_val(&json!({ "sessionHistory": 4 })),
+                )],
+                None,
+            )
+            .await
+            .expect("downgrade live :meta to v4");
+        let _ = ns_b.sync_all(None).await.expect("push mf delete + meta v4");
+
+        // Engine A does NOT refresh `catalog_snap`, so `catalog_snap.machine_rows["m-p14"]` STILL
+        // holds stale `{ sessionHistory: 5, e2eeRoostStreams: 1 }`! Live `:meta` MUST win!
+        let stale_snap_res: SendTurnResult = serde_json::from_value(
+            rt_a.runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_roost.0,
+                    "id": "u-p14-stale-snap",
+                    "userId": "user-1",
+                    "text": "stale catalog_snap.machine_rows must not override live :meta",
+                    "billingEntitlement": { "effectivePlanTier": "pro", "checkoutPending": false }
+                }),
+            )
+            .await
+            .expect("sendTurn with stale catalog_snap returns NotSent"),
+        )
+        .expect("decode stale_snap_res");
+        assert!(
+            matches!(
+                stale_snap_res,
+                SendTurnResult::NotSent { ref reason, .. } if reason == "roost_input_unsupported"
+            ),
+            "stale catalog_snap.machine_rows MUST NOT override freshly synced live :meta: {stale_snap_res:?}"
+        );
+
+        // --- P1-5: Unsynced cached Loro `sendTurn(guide = true)` under HTTP 503 fails closed ---
+        // 1. Open Loro session while healthy so `tracked_doc = Some(old_idle_doc)` is cached.
+        let _ = rt_a
+            .runtime_call(
+                Some(&ws),
+                "openSession",
+                json!({ "workspaceId": ws.0, "sessionId": sid_loro.0 }),
+            )
+            .await
+            .expect("open Loro session while healthy");
+
+        // 2. Inject `%3As%3A` HTTP 503 and re-open so SessionSync transitions to `retrying`
+        //    (`tracked_synced == false`) while `tracked_doc` remains `Some(old_idle_doc)`.
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3As%3A", Some(SimFault::Retryable))
+            .await;
+        drop(
+            rt_a.runtime_call(
+                Some(&ws),
+                "openSession",
+                json!({ "workspaceId": ws.0, "sessionId": sid_loro.0 }),
+            )
+            .await,
+        );
+
+        // 3. Call `sendTurn(guide = true)` under `%3As%3A` HTTP 503 -> MUST return `NotSent`
+        //    AND leave `:s:<sid_loro>` local `mq` empty (never degrade into regular send/queue)!
+        let loro_guide_503: SendTurnResult = serde_json::from_value(
+            rt_a.runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_loro.0,
+                    "id": "u-p15-guide-503",
+                    "userId": "user-1",
+                    "text": "guide must fail closed on unsynced Loro 503",
+                    "guide": true,
+                    "billingEntitlement": { "effectivePlanTier": "pro", "checkoutPending": false }
+                }),
+            )
+            .await
+            .expect("unsynced Loro guide sendTurn returns structured NotSent"),
+        )
+        .expect("decode loro_guide_503");
+        assert!(
+            matches!(loro_guide_503, SendTurnResult::NotSent { .. }),
+            "unsynced cached Loro sendTurn(guide=true) under HTTP 503 must return NotSent: {loro_guide_503:?}"
+        );
+        let loro_doc_snap = session_doc(&ns_a, &sid_loro)
+            .read(Vec::new(), ReadMode::LocalOnly)
+            .await
+            .expect("read local Loro doc");
+        let loro_doc_val: Value =
+            serde_json::to_value(WireValue(loro_doc_snap.value)).expect("decode loro doc");
+        assert!(
+            loro_doc_val
+                .get("mq")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty),
+            "rejected unsynced Loro sendTurn(guide=true) under 503 must NOT append to mq: {loro_doc_val}"
+        );
+
+        drop(rt_a.stop().await);
+        drop(rt_b.stop().await);
+        drop(eng_a);
+        drop(eng_b);
+        drop(std::fs::remove_dir_all(&dir_a));
+        drop(std::fs::remove_dir_all(&dir_b));
+    });
+}

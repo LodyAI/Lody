@@ -37,8 +37,8 @@ use super::roost_access::{
 use super::roost_ops::map_roost_read_error;
 use super::{
     S3_S4_CAS_RETRIES, batch_session_meta_cas, load_session_meta_fields_cas,
-    read_machine_acp_capability, read_mode, read_session_doc_root, resolve_s1_ctx, resolve_s2_ctx,
-    validate_non_empty_session_id,
+    load_session_meta_fields_strict, read_machine_acp_capability, read_mode, read_session_doc_root,
+    resolve_s1_ctx, resolve_s2_ctx, validate_non_empty_session_id,
 };
 use super::{decode_params, encode_result};
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
@@ -826,7 +826,7 @@ pub(super) async fn handle_conversation_markdown(
     let ws_for_gate = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
     check_workspace_e2ee_read_pregate(runtime, &ws_for_gate).await?;
     let (ws, ns, coord) = resolve_s2_ctx(runtime, Some(ws_for_gate)).await?;
-    let (_tx_id, meta_fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+    let (_tx_id, meta_fields) = load_session_meta_fields_strict(runtime, &ws, &sid).await?;
     let mut history = if is_roost_session(&meta_fields) {
         let encrypted = matches!(
             runtime.e2ee_engine().workspace_security_mode(&ws),
@@ -973,7 +973,7 @@ pub(super) async fn handle_conversation_share_messages(
     let ws_for_gate = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
     check_workspace_e2ee_read_pregate(runtime, &ws_for_gate).await?;
     let (ws, ns, coord) = resolve_s2_ctx(runtime, Some(ws_for_gate)).await?;
-    let (_tx_id, meta_fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+    let (_tx_id, meta_fields) = load_session_meta_fields_strict(runtime, &ws, &sid).await?;
     let is_roost = is_roost_session(&meta_fields);
     let root_val = match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
         Ok((_, root)) => root,

@@ -64,5 +64,8 @@ pub use port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,
     ClientStatus, ConnectivityMode, E2eeState, LodyClientPort, SessionEvent, WorkspaceRolePolicy,
 };
+pub use rpc::roost_access::{
+    check_e2ee_read_pregate_for_engine, check_e2ee_write_pregate_for_policy,
+};
 pub use runtime::{LodyClientRuntime, RuntimeRpcAccessClass, RuntimeRpcMethod};
 pub use today::{MetaSessionTitleResolver, RepoTodayMetaStore};

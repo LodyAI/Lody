@@ -1041,9 +1041,15 @@ impl LodyClientRuntime {
     /// Returns the orthogonal [`WorkspaceRolePolicy`] for `workspace_id`, falling back to the
     /// default policy when no workspace-specific override is recorded (`REQ-SYNC-05`).
     pub fn role_policy_for(&self, workspace_id: &WorkspaceId) -> WorkspaceRolePolicy {
+        let trimmed = workspace_id.0.trim();
+        let lookup = if trimmed.len() == workspace_id.0.len() {
+            workspace_id.clone()
+        } else {
+            WorkspaceId(trimmed.to_string())
+        };
         self.role_policies
             .read()
-            .get(workspace_id)
+            .get(&lookup)
             .copied()
             .unwrap_or_else(|| *self.default_role_policy.read())
     }
@@ -1055,12 +1061,18 @@ impl LodyClientRuntime {
         workspace_id: &WorkspaceId,
         policy: WorkspaceRolePolicy,
     ) {
+        let trimmed = workspace_id.0.trim();
+        let normalized = if trimmed.len() == workspace_id.0.len() {
+            workspace_id.clone()
+        } else {
+            WorkspaceId(trimmed.to_string())
+        };
         self.role_policies
             .write()
-            .insert(workspace_id.clone(), policy);
+            .insert(normalized.clone(), policy);
         let read_only = policy == WorkspaceRolePolicy::ReadOnlyRole;
-        self.catalog_sync.set_read_only_for(workspace_id, read_only);
-        self.session_sync.set_read_only_for(workspace_id, read_only);
+        self.catalog_sync.set_read_only_for(&normalized, read_only);
+        self.session_sync.set_read_only_for(&normalized, read_only);
     }
 
     /// Returns whether writes are blocked by a read-only role on `workspace_id` (`REQ-SYNC-05`).
@@ -1374,7 +1386,7 @@ impl LodyClientRuntime {
         &self.event_bus
     }
 
-    pub(crate) fn read_only_offline(&self) -> bool {
+    pub fn read_only_offline(&self) -> bool {
         self.state.lock().connectivity().is_offline()
     }
 
@@ -2088,17 +2100,31 @@ impl LodyClientPort for LodyClientRuntime {
 
 impl LodyClientRuntime {
     /// Extracts `(target_workspace, is_write)` for `execute()` global E2EE & role-policy
-    /// precedence symmetry (`REQ-E2EE-29`). Returns `None` for exempt commands (`Auth`, `E2ee`,
+    /// precedence symmetry (`REQ-E2EE-29`). Returns `None` for exempt commands (`Auth`,
+    /// allowlisted E2EE custody/read/pairing/key-sync actions,
     /// `Workspace(pin_security_mode | detach | close | status | get)` or `attach` with explicit
     /// mode payload, and `Extended { namespace: "runtime" | "client" | "mobile", .. }` which
-    /// enforce their own gates or are workspace-free control commands).
+    /// enforce their own gates or are workspace-free control commands). Mutating `ClientCommand::E2ee`
+    /// actions (`write_device_note`, `rpc_secret_send`, `agent_config`, and any unknown action)
+    /// are NOT exempt and run the full E2EE + read-only write pre-gate.
     fn command_access_policy(
         &self,
         command: &ClientCommand,
     ) -> Option<(Option<WorkspaceId>, bool)> {
         let is_write = is_read_only_blocked_command(command);
         match command {
-            ClientCommand::Auth { .. } | ClientCommand::E2ee { .. } => None,
+            ClientCommand::Auth { .. } => None,
+            ClientCommand::E2ee {
+                action,
+                workspace_id,
+                ..
+            } => {
+                if is_e2ee_control_or_read_action(action.as_str()) {
+                    None
+                } else {
+                    Some((Some(WorkspaceId(workspace_id.0.trim().to_string())), true))
+                }
+            }
             ClientCommand::Workspace {
                 action,
                 workspace_id,
@@ -2184,13 +2210,55 @@ fn is_workspace_read_only_action(action: &str) -> bool {
     )
 }
 
+/// Explicit allowlist of `ClientCommand::E2ee` read/lifecycle/custody/pairing/key-sync actions
+/// that must remain callable by locked/guest/offline devices (`INV-1`).
+///
+/// Mutating workspace-content / remote-machine-RPC actions (`write_device_note`,
+/// `rpc_secret_send`, `agent_config`) and any unknown action MUST NOT appear here so they default
+/// fail-closed to `is_write = true`.
+fn is_e2ee_control_or_read_action(action: &str) -> bool {
+    matches!(
+        action,
+        "pin_security_mode"
+            | "status"
+            | "get_state"
+            | "create_group"
+            | "sync_ledger"
+            | "sync_envelopes"
+            | "pair_initiate"
+            | "pair_approve"
+            | "pair_complete"
+            | "pair_list_pending"
+            | "pair_withdraw"
+            | "pair_decline"
+            | "invite_member"
+            | "admit_member"
+            | "rotate_epoch"
+            | "resume_pending_rotations"
+            | "revoke_device"
+            | "remove_member"
+            | "list_devices"
+            | "export_notification_keys"
+            | "vault_create"
+            | "vault_unlock"
+            | "vault_add_slot"
+            | "vault_remove_slot"
+            | "rewrap_kek"
+            | "lock"
+            | "unlock"
+            | "complete_pending_wipe"
+            | "security_code"
+    )
+}
+
 /// Fail-closed read-action allowlist for `LodyClientPort::execute()` (`INV-1`).
 ///
 /// Returns `false` ONLY for explicitly verified pure read / workspace-free control actions.
 /// Any mutating action, unlisted action, or unknown namespace defaults to `true` (write-blocked).
 fn is_read_only_blocked_command(command: &ClientCommand) -> bool {
     match command {
-        ClientCommand::Auth { .. } | ClientCommand::E2ee { .. } => false,
+        ClientCommand::Auth { .. } => false,
+        ClientCommand::E2ee { action, .. } => !is_e2ee_control_or_read_action(action.as_str()),
         ClientCommand::Workspace { action, .. } => !is_workspace_read_only_action(action.as_str()),
         ClientCommand::Session { action, .. } => !matches!(
             action.as_str(),

@@ -746,15 +746,19 @@ pub(super) async fn handle_project_settings(
             )
             .await?;
             let wf_id = workspace_flock_id(&ws);
-            if !runtime.read_only_offline() {
-                drop(
-                    ns.sync_rooms(
-                        vec![RoomKey::flock(&wf_id)],
-                        runtime.effective_remote_id_for(&ws).as_deref(),
-                        true,
-                    )
-                    .await,
-                );
+            if !runtime.read_only_offline() && runtime.namespace_has_remote(&ws) {
+                let wf_sid = lody_ports::SessionId("workspace-flock".to_string());
+                super::roost_ops::pull_room_strict_bounded(
+                    runtime,
+                    &ns,
+                    &ws,
+                    &wf_sid,
+                    RoomKey::flock(&wf_id),
+                    false,
+                    super::roost_ops::ROOST_RECOVERY_PULL_TIMEOUT_MS,
+                    "workspace_flock_sync_timeout",
+                )
+                .await?;
             }
             let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
             let ws_scan =
@@ -773,7 +777,7 @@ pub(super) async fn handle_project_settings(
                 .flock(&wf_id)
                 .get(
                     flock_key(&["projectMcpDefault", &key_id]),
-                    read_mode(runtime),
+                    ReadMode::LocalOnly,
                 )
                 .await
                 .map_err(map_client_err)?;

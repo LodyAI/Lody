@@ -1108,3 +1108,547 @@ async fn local_refresh_preserves_remote_sync_health_and_does_not_steal_dirty_pul
     hub.stop_all();
     srv_task.abort();
 }
+
+#[tokio::test]
+async fn p1_1_unsynced_syncing_local_refresh_never_promotes_and_forbidden_sets_refused_state() {
+    use loro_repo_client::loro_repo_types::{
+        ClientEnvelope, ClientRequest, RemoteHealthState, RemoteStatus, RepoError, RpcResult,
+        ServerMessage, TxId, decode_json_body, encode_length_prefixed,
+    };
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+    use std::sync::atomic::AtomicU8;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    let (client_io, server_io) = duplex(256 * 1024);
+    let ws = WorkspaceId("ws-p1-1".to_string());
+    let sid = SessionId("sess-p1-1".to_string());
+    let ws_srv = ws.0.clone();
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let sync_calls_srv = Arc::clone(&sync_calls);
+    // 0 = healthy, 1 = DocRead returns Forbidden (HTTP 403), 2 = RoostRead returns Forbidden (HTTP 403)
+    let read_fault = Arc::new(AtomicU8::new(0));
+    let read_fault_srv = Arc::clone(&read_fault);
+
+    let srv_task = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; len];
+            if reader.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
+                continue;
+            };
+            let msg = match env.request {
+                ClientRequest::SyncRooms { .. } => {
+                    sync_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data: RpcResult::SyncReport {
+                            tx_id: TxId(1),
+                            pushed_frames: 0,
+                            pulled_frames: 0,
+                            blocked_rooms: 0,
+                        },
+                    }
+                }
+                ClientRequest::GetRemoteStatus { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::RemoteStatusSnapshot {
+                        statuses: vec![RemoteStatus {
+                            namespace: ws_srv.clone(),
+                            remote_id: DEFAULT_REMOTE_ID.to_string(),
+                            health: RemoteHealthState::Current,
+                            paused: false,
+                            pending_outbox: 0,
+                            unsealed_outbox: 0,
+                            sealed_outbox: 0,
+                            blocked_rooms: Vec::new(),
+                            last_error: None,
+                        }],
+                    },
+                },
+                ClientRequest::DocRead { .. } => {
+                    if read_fault_srv.load(Ordering::SeqCst) == 1 {
+                        ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Protocol("remote rejected the write (403)".into()),
+                        }
+                    } else {
+                        ServerMessage::Ok {
+                            req_id: env.req_id,
+                            data: RpcResult::DocSnapshot {
+                                tx_id: TxId(1),
+                                room_tx_id: TxId(1),
+                                value: serde_json::from_value(serde_json::json!({ "history": [] }))
+                                    .expect("doc"),
+                            },
+                        }
+                    }
+                }
+                ClientRequest::RoostRead { .. } => {
+                    if read_fault_srv.load(Ordering::SeqCst) == 2 {
+                        ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Protocol("write denied (403)".into()),
+                        }
+                    } else {
+                        ServerMessage::Ok {
+                            req_id: env.req_id,
+                            data: RpcResult::DocSnapshot {
+                                tx_id: TxId(1),
+                                room_tx_id: TxId(1),
+                                value: serde_json::from_value(serde_json::json!({
+                                    "data": { "headers": [], "has_more": false }
+                                }))
+                                .expect("roost"),
+                            },
+                        }
+                    }
+                }
+                _ => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                    },
+                },
+            };
+            if let Ok(frame) = encode_length_prefixed(&msg) {
+                drop(writer.write_all(&frame).await);
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 64));
+    let (role_policies, default_role_policy) = default_role_policies();
+    let hub = SessionSyncHub::new(
+        clock,
+        bus,
+        plaintext_stub_for(&ws),
+        role_policies,
+        default_role_policy,
+    );
+    let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
+    let coord = hub.ensure_workspace(&ws, ns, None, true);
+
+    // Part (a): Track session in initial unsynced `"syncing"` state (before first remote pull).
+    {
+        let mut store = coord.store.lock();
+        let seq = store.bump_order();
+        store
+            .sessions
+            .insert(sid.clone(), TrackedSession::new(seq, None, None, false));
+    }
+    coord
+        .refresh_session(&sid, false, true)
+        .await
+        .expect("local refresh on syncing session");
+    {
+        let store = coord.store.lock();
+        let st = store.sessions.get(&sid).expect("tracked session");
+        assert_eq!(
+            st.roost_sync_state.phase, "syncing",
+            "pull_once=false MUST NEVER promote unsynced syncing session to ready"
+        );
+        assert!(!st.synced, "synced must remain false without remote pull");
+        assert_eq!(st.status, "syncing");
+    }
+    assert_eq!(
+        sync_calls.load(Ordering::SeqCst),
+        0,
+        "pull_once=false must not issue SyncRooms"
+    );
+    assert!(
+        !coord
+            .session_remote_synced_snapshot(&sid)
+            .expect("snapshot")
+            .0,
+        "session_remote_synced_snapshot must report remote_synced=false while still syncing"
+    );
+
+    // Part (b): Perform initial pull -> ready/live, then trigger Forbidden on DocRead AND RoostRead.
+    coord
+        .refresh_session(&sid, true, true)
+        .await
+        .expect("initial online pull succeeds");
+    assert!(
+        coord
+            .session_remote_synced_snapshot(&sid)
+            .expect("snapshot")
+            .0,
+        "after clean pull_once=true, remote_synced must be true"
+    );
+
+    // Forbidden on DocRead -> MUST transition previously synced session to phase="refused", http_status=403!
+    read_fault.store(1, Ordering::SeqCst);
+    let doc_err = coord
+        .refresh_session(&sid, true, true)
+        .await
+        .expect_err("DocRead 403 must fail");
+    assert_eq!(doc_err.kind, PortErrorKind::Forbidden);
+    {
+        let store = coord.store.lock();
+        let st = store.sessions.get(&sid).expect("tracked session");
+        assert_eq!(st.roost_sync_state.phase, "refused");
+        assert_eq!(st.roost_sync_state.http_status, Some(403));
+        assert_eq!(st.roost_sync_state.write_blocked, Some(true));
+    }
+    assert!(
+        !coord
+            .session_remote_synced_snapshot(&sid)
+            .expect("snapshot")
+            .0,
+        "DocRead Forbidden must mark remote_synced=false"
+    );
+
+    // Recover back to ready, then trigger Forbidden on RoostRead!
+    read_fault.store(0, Ordering::SeqCst);
+    coord
+        .refresh_session(&sid, true, true)
+        .await
+        .expect("recover back to ready");
+    read_fault.store(2, Ordering::SeqCst);
+    let roost_err = coord
+        .refresh_session(&sid, true, true)
+        .await
+        .expect_err("RoostRead 403 must fail");
+    assert_eq!(roost_err.kind, PortErrorKind::Forbidden);
+    {
+        let store = coord.store.lock();
+        let st = store.sessions.get(&sid).expect("tracked session");
+        assert_eq!(st.roost_sync_state.phase, "refused");
+        assert_eq!(st.roost_sync_state.http_status, Some(403));
+        assert_eq!(st.roost_sync_state.write_blocked, Some(true));
+    }
+    assert!(
+        !coord
+            .session_remote_synced_snapshot(&sid)
+            .expect("snapshot")
+            .0,
+        "RoostRead Forbidden must mark remote_synced=false"
+    );
+
+    hub.stop_all();
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn p1_2_multi_session_sticky_halt_gates_sibling_local_offline_refresh_and_recovers_siblings()
+{
+    use loro_repo_client::loro_repo_types::{
+        ClientEnvelope, ClientRequest, RemoteHealthState, RemoteStatus, RpcResult, ServerMessage,
+        TxId, decode_json_body, encode_length_prefixed,
+    };
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    struct ToggleEncryptedEngine {
+        ws: WorkspaceId,
+        genesis: String,
+        unlocked: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ClientE2eeEngine for ToggleEncryptedEngine {
+        fn pinned_mode(&self, ws: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+            (*ws == self.ws).then(|| WorkspaceSecurityMode::Encrypted {
+                genesis_hash: self.genesis.clone(),
+            })
+        }
+        fn verify_and_pin_mode(
+            &self,
+            _ws: &WorkspaceId,
+            _next_mode: &WorkspaceSecurityMode,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        async fn seal_outbound_bytes(
+            &self,
+            _ws: &WorkspaceId,
+            plaintext: &[u8],
+        ) -> PortResult<Vec<u8>> {
+            Ok(plaintext.to_vec())
+        }
+        async fn open_inbound_bytes(
+            &self,
+            _ws: &WorkspaceId,
+            payload: &[u8],
+        ) -> PortResult<Vec<u8>> {
+            Ok(payload.to_vec())
+        }
+        async fn state_v2(&self, ws: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
+            if *ws != self.ws {
+                return Ok(None);
+            }
+            if self.unlocked.load(Ordering::SeqCst) {
+                Ok(Some(E2eeStateV2::Unlocked {
+                    workspace_id: ws.clone(),
+                    genesis_hash: self.genesis.clone(),
+                    epoch: Some(1),
+                    can_seal_writes: true,
+                    installed_epochs: vec![1],
+                    write_grace_deadline_ms: None,
+                }))
+            } else {
+                Ok(Some(E2eeStateV2::Locked {
+                    workspace_id: ws.clone(),
+                    genesis_hash: Some(self.genesis.clone()),
+                }))
+            }
+        }
+    }
+
+    let (client_io, server_io) = duplex(256 * 1024);
+    let ws = WorkspaceId("ws-p1-2".to_string());
+    let sid_a = SessionId("sess-p1-2-a".to_string());
+    let sid_b = SessionId("sess-p1-2-b".to_string());
+    let ws_srv = ws.0.clone();
+    let sid_b_doc = crate::rooms::session_doc_id(&sid_b);
+    let (sync_b_tx, mut sync_b_rx) = tokio::sync::watch::channel(0usize);
+
+    let srv_task = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; len];
+            if reader.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
+                continue;
+            };
+            let msg = match env.request {
+                ClientRequest::SyncRooms { rooms, .. } => {
+                    if rooms.iter().any(|r| r.id == sid_b_doc) {
+                        sync_b_tx.send_modify(|c| *c += 1);
+                    }
+                    ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data: RpcResult::SyncReport {
+                            tx_id: TxId(1),
+                            pushed_frames: 0,
+                            pulled_frames: 0,
+                            blocked_rooms: 0,
+                        },
+                    }
+                }
+                ClientRequest::GetRemoteStatus { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::RemoteStatusSnapshot {
+                        statuses: vec![RemoteStatus {
+                            namespace: ws_srv.clone(),
+                            remote_id: DEFAULT_REMOTE_ID.to_string(),
+                            health: RemoteHealthState::Current,
+                            paused: false,
+                            pending_outbox: 0,
+                            unsealed_outbox: 0,
+                            sealed_outbox: 0,
+                            blocked_rooms: Vec::new(),
+                            last_error: None,
+                        }],
+                    },
+                },
+                ClientRequest::DocRead { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::DocSnapshot {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        value: serde_json::from_value(serde_json::json!({ "history": [] }))
+                            .expect("doc"),
+                    },
+                },
+                ClientRequest::RoostRead { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::DocSnapshot {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        value: serde_json::from_value(serde_json::json!({
+                            "data": { "headers": [], "has_more": false }
+                        }))
+                        .expect("roost"),
+                    },
+                },
+                _ => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                    },
+                },
+            };
+            if let Ok(frame) = encode_length_prefixed(&msg) {
+                drop(writer.write_all(&frame).await);
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 64));
+    let e2ee = Arc::new(ToggleEncryptedEngine {
+        ws: ws.clone(),
+        genesis: "ef".repeat(32),
+        unlocked: AtomicBool::new(true),
+    });
+    let (role_policies, default_role_policy) = default_role_policies();
+    let hub = SessionSyncHub::new(
+        clock,
+        bus,
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        role_policies,
+        default_role_policy,
+    );
+    let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
+    let coord = hub.ensure_workspace(&ws, ns, None, true);
+
+    // Open both A and B while unlocked.
+    coord
+        .open_session(
+            OpenSessionParams {
+                session_id: sid_a.0.clone(),
+                history_start: None,
+                history_anchor_id: None,
+            },
+            true,
+        )
+        .await
+        .expect("open A");
+    coord
+        .ensure_session(sid_b.0.clone())
+        .await
+        .expect("ensure B");
+    let before_b_syncs = *sync_b_rx.borrow();
+
+    // Sticky workspace halt marks BOTH A and B halted and aborts all observers.
+    e2ee.unlocked.store(false, Ordering::SeqCst);
+    coord.halt_for_e2ee_with_source(
+        "e2ee_workspace_locked",
+        RoostHistorySyncState {
+            source: "streams".to_string(),
+            phase: "refused".to_string(),
+            http_status: None,
+            write_blocked: Some(true),
+        },
+        true,
+        HaltSource::Custody,
+    );
+    {
+        let store = coord.store.lock();
+        assert!(store.workspace_e2ee_halt.is_some());
+        assert!(store.sessions[&sid_a].e2ee_halted);
+        assert!(store.sessions[&sid_b].e2ee_halted);
+        assert!(store.sessions[&sid_b].tasks.is_empty());
+    }
+
+    // Hold all background recovery permits so when A unhalts the workspace, B's automatically
+    // scheduled recovery task is deterministically parked before it pulls.
+    let mut held_permits = Vec::new();
+    while let Ok(p) = Arc::clone(&coord.background_recovery_permits).try_acquire_owned() {
+        held_permits.push(p);
+    }
+
+    // Unlock and refresh A -> clears workspace_e2ee_halt, unhalts A, and queues recovery for B.
+    e2ee.unlocked.store(true, Ordering::SeqCst);
+    coord
+        .refresh_session(&sid_a, true, true)
+        .await
+        .expect("A pulls cleanly and clears workspace_e2ee_halt");
+    {
+        let store = coord.store.lock();
+        assert!(store.workspace_e2ee_halt.is_none());
+        assert!(!store.sessions[&sid_a].e2ee_halted);
+        assert!(
+            store.sessions[&sid_b].e2ee_halted,
+            "sibling B must remain e2ee_halted until its own online pull completes"
+        );
+        assert!(store.sessions[&sid_b].tasks.is_empty());
+    }
+
+    // (a1) pull_once=false refresh on halted sibling B while workspace_e2ee_halt is None
+    //      MUST fail closed without clearing B.e2ee_halted or spawning observers!
+    let local_err = coord
+        .refresh_session(&sid_b, false, true)
+        .await
+        .expect_err("pull_once=false on halted sibling B must fail closed");
+    assert_eq!(local_err.kind, PortErrorKind::Forbidden);
+    {
+        let store = coord.store.lock();
+        let st_b = &store.sessions[&sid_b];
+        assert!(
+            st_b.e2ee_halted,
+            "B.e2ee_halted must NOT be cleared by pull_once=false"
+        );
+        assert!(
+            st_b.tasks.is_empty(),
+            "B must NOT spawn observers while halted"
+        );
+        assert_eq!(st_b.roost_sync_state.phase, "refused");
+        assert_eq!(st_b.status, "offline");
+    }
+
+    // (a2) Offline refresh (`remote_configured = false`) on halted sibling B MUST also fail closed!
+    coord.remote_configured.store(false, Ordering::Release);
+    let offline_err = coord
+        .refresh_session(&sid_b, true, true)
+        .await
+        .expect_err("offline refresh on halted sibling B must fail closed");
+    assert_eq!(offline_err.kind, PortErrorKind::Forbidden);
+    {
+        let store = coord.store.lock();
+        let st_b = &store.sessions[&sid_b];
+        assert!(
+            st_b.e2ee_halted,
+            "offline refresh must NOT clear B.e2ee_halted"
+        );
+        assert!(
+            st_b.tasks.is_empty(),
+            "offline refresh must NOT spawn B observers"
+        );
+    }
+    coord.remote_configured.store(true, Ordering::Release);
+
+    // (b) Release permits: the recovery task automatically scheduled when A cleared
+    //     `workspace_e2ee_halt` runs online pull for B, unhalts B, and respawns B's observers!
+    drop(held_permits);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        sync_b_rx.wait_for(|&count| count > before_b_syncs),
+    )
+    .await
+    .expect("timed out waiting for automatic sibling B recovery pull")
+    .expect("sync_b watch open");
+
+    let gate_b = coord.session_refresh_gate(&sid_b);
+    let _guard_b = gate_b.lock.lock().await;
+    {
+        let store = coord.store.lock();
+        let st_b = &store.sessions[&sid_b];
+        assert!(
+            !st_b.e2ee_halted,
+            "automatic sibling recovery pull must unhalt B"
+        );
+        assert!(st_b.synced, "sibling B must be synced after recovery");
+        assert_eq!(st_b.roost_sync_state.phase, "ready");
+        assert_eq!(st_b.status, "live");
+        assert!(
+            !st_b.tasks.is_empty(),
+            "sibling B must respawn live observers after clean online pull"
+        );
+    }
+    drop(_guard_b);
+
+    hub.stop_all();
+    srv_task.abort();
+}

@@ -400,28 +400,17 @@ fn classify_single_blocked_room(
     }
 }
 
-/// Classifies a `sync_rooms` `blocked_rooms > 0` outcome using `RemoteStatus` and E2EE state.
-///
-/// Precedence:
-/// 1. Terminal E2EE custody states (`e2ee_upgrade_required` > `e2ee_device_revoked` > `e2ee_workspace_locked`).
-/// 2. Matching `BlockedRoomStatus` entries for this session's rooms (`roost_room`, `doc_room`,
-///    and `RoomKey::meta()` when `include_meta == true`). Terminal failures dominate transient ones.
-/// 3. If `remote_status.blocked_rooms` is non-empty and NONE match this session's rooms:
-///    - Workspace-wide `AuthRequired` still returns `TransientRetrying`.
-///    - Otherwise returns `UnrelatedRoomsOnly` so one stuck session never fails healthy siblings.
-/// 4. Remote health (`AuthRequired` / `Retrying` / `ProtectionBlocked` transient vs `WriteDenied` terminal)
-///    when no per-room breakdown is present.
-/// 5. Fail-closed `Terminal` when `remote_status` is unavailable or yields no transient cause.
+/// Classifies a `sync_rooms` `blocked_rooms > 0` outcome for an arbitrary set of `target_rooms`
+/// using `RemoteStatus` and E2EE state.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn classify_blocked_sync_decision(
+pub(crate) fn classify_blocked_sync_decision_for_rooms(
     workspace_id: &WorkspaceId,
-    session_id: &SessionId,
+    target_rooms: &[RoomKey],
     statuses: &[RemoteStatus],
     e2ee_state: Option<&E2eeStateV2>,
     read_only_role: bool,
     blocked_rooms: usize,
     allow_unauthorized_refresh: bool,
-    include_meta: bool,
 ) -> RoostBlockedSyncDecision {
     if let Some((reason, sync_state, _purge)) = terminal_e2ee_sync_state(e2ee_state) {
         return RoostBlockedSyncDecision::Terminal { reason, sync_state };
@@ -436,19 +425,10 @@ pub(crate) fn classify_blocked_sync_decision(
         .or_else(|| statuses.iter().find(|s| s.namespace == workspace_id.0));
 
     if let Some(remote_status) = status {
-        let roost_room = RoomKey::new(
-            RoomKind::RoostStream,
-            session_roost_id(workspace_id, session_id),
-        );
-        let doc_room = RoomKey::doc(session_doc_id(session_id));
-        let meta_room = RoomKey::meta();
-
         let matching_rooms: Vec<&BlockedRoomStatus> = remote_status
             .blocked_rooms
             .iter()
-            .filter(|b| {
-                b.room == roost_room || b.room == doc_room || (include_meta && b.room == meta_room)
-            })
+            .filter(|b| target_rooms.contains(&b.room))
             .collect();
 
         let mut merged_transient: Option<(String, bool, RoostHistorySyncState)> = None;
@@ -606,6 +586,50 @@ pub(crate) fn classify_blocked_sync_decision(
             write_blocked: Some(true),
         },
     }
+}
+
+/// Classifies a `sync_rooms` `blocked_rooms > 0` outcome using `RemoteStatus` and E2EE state.
+///
+/// Precedence:
+/// 1. Terminal E2EE custody states (`e2ee_upgrade_required` > `e2ee_device_revoked` > `e2ee_workspace_locked`).
+/// 2. Matching `BlockedRoomStatus` entries for this session's rooms (`roost_room`, `doc_room`,
+///    and `RoomKey::meta()` when `include_meta == true`). Terminal failures dominate transient ones.
+/// 3. If `remote_status.blocked_rooms` is non-empty and NONE match this session's rooms:
+///    - Workspace-wide `AuthRequired` still returns `TransientRetrying`.
+///    - Otherwise returns `UnrelatedRoomsOnly` so one stuck session never fails healthy siblings.
+/// 4. Remote health (`AuthRequired` / `Retrying` / `ProtectionBlocked` transient vs `WriteDenied` terminal)
+///    when no per-room breakdown is present.
+/// 5. Fail-closed `Terminal` when `remote_status` is unavailable or yields no transient cause.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_blocked_sync_decision(
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    statuses: &[RemoteStatus],
+    e2ee_state: Option<&E2eeStateV2>,
+    read_only_role: bool,
+    blocked_rooms: usize,
+    allow_unauthorized_refresh: bool,
+    include_meta: bool,
+) -> RoostBlockedSyncDecision {
+    let mut target_rooms = vec![
+        RoomKey::new(
+            RoomKind::RoostStream,
+            session_roost_id(workspace_id, session_id),
+        ),
+        RoomKey::doc(session_doc_id(session_id)),
+    ];
+    if include_meta {
+        target_rooms.push(RoomKey::meta());
+    }
+    classify_blocked_sync_decision_for_rooms(
+        workspace_id,
+        &target_rooms,
+        statuses,
+        e2ee_state,
+        read_only_role,
+        blocked_rooms,
+        allow_unauthorized_refresh,
+    )
 }
 
 pub(crate) async fn fetch_roost_turns_batch(

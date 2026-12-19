@@ -982,3 +982,146 @@ pub(crate) fn prepend_older_roost_turns_into(
     combined.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
     *existing = combined;
 }
+
+/// Maps `Forbidden` / `Unauthorized` refresh errors to a `"refused"` `RoostHistorySyncState`
+/// so previously synced sessions do not stay stuck at `"ready"` / `"live"`.
+pub(crate) fn refused_sync_state_for_auth_error(err: &PortError) -> Option<RoostHistorySyncState> {
+    if matches!(
+        err.kind,
+        PortErrorKind::Forbidden | PortErrorKind::Unauthorized
+    ) {
+        Some(RoostHistorySyncState {
+            source: "streams".to_string(),
+            phase: "refused".to_string(),
+            http_status: Some(if err.kind == PortErrorKind::Unauthorized {
+                401
+            } else {
+                403
+            }),
+            write_blocked: Some(true),
+        })
+    } else {
+        None
+    }
+}
+
+/// Snapshot of sticky workspace/session E2EE halt state at the start of `refresh_session_once`
+/// (`REQ-E2EE-27`), enforcing uniform entry, post-pull, and pre-commit unhalt gates across
+/// workspace halts and halted sibling sessions.
+#[derive(Debug, Clone)]
+pub(crate) struct HaltGateSnapshot {
+    pub(crate) ws_halt: Option<WorkspaceE2eeHalt>,
+    pub(crate) session_halt_gen: Option<u64>,
+    pub(crate) session_halted: bool,
+    pub(crate) session_halt_source: Option<HaltSource>,
+    pub(crate) session_reason: Option<String>,
+}
+
+impl HaltGateSnapshot {
+    pub(crate) fn is_halted(&self) -> bool {
+        self.ws_halt.is_some() || self.session_halted
+    }
+
+    fn effective_source(&self) -> Option<HaltSource> {
+        self.ws_halt
+            .as_ref()
+            .map(|h| h.source)
+            .or(self.session_halt_source)
+    }
+
+    fn halt_reason(&self, fallback: &str) -> String {
+        self.ws_halt
+            .as_ref()
+            .map(|h| h.reason.clone())
+            .or_else(|| self.session_reason.clone())
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
+    pub(crate) fn entry_block_reason(
+        &self,
+        pull_once: bool,
+        remote: bool,
+        e2ee_state: Option<&E2eeStateV2>,
+    ) -> Option<String> {
+        if !self.is_halted() {
+            return None;
+        }
+        if !pull_once || !remote {
+            return Some(self.halt_reason("e2ee_workspace_locked"));
+        }
+        if self.effective_source() != Some(HaltSource::ReceiveHalted)
+            && matches!(e2ee_state, Some(E2eeStateV2::AwaitingKeys { .. }))
+        {
+            return Some(self.halt_reason("e2ee_workspace_locked"));
+        }
+        None
+    }
+
+    pub(crate) fn post_pull_block_reason(
+        &self,
+        has_remote_sync_err: bool,
+        sync_had_zero_blocked_rooms: bool,
+    ) -> Option<String> {
+        if self.is_halted()
+            && self.effective_source() == Some(HaltSource::ReceiveHalted)
+            && (has_remote_sync_err || !sync_had_zero_blocked_rooms)
+        {
+            Some(self.halt_reason("e2ee_upgrade_required"))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn commit_block_reason(
+        &self,
+        has_remote_sync_err: bool,
+        sync_had_zero_blocked_rooms: bool,
+        latest_e2ee_state: Option<&E2eeStateV2>,
+    ) -> Option<String> {
+        if !self.is_halted() {
+            return None;
+        }
+        if has_remote_sync_err
+            || (self.effective_source() == Some(HaltSource::ReceiveHalted)
+                && !sync_had_zero_blocked_rooms)
+            || (self.effective_source() != Some(HaltSource::ReceiveHalted)
+                && matches!(latest_e2ee_state, Some(E2eeStateV2::AwaitingKeys { .. })))
+        {
+            Some(self.halt_reason("e2ee_workspace_locked"))
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn doc_or_roost_is_working_quick(
+    doc_value: Option<&Value>,
+    roost_turns: &[RawRoostTurn],
+    roost_options: &lody_mobile_projection::roost_history::RoostProjectionOptions,
+) -> bool {
+    let empty_doc = Value::Object(serde_json::Map::new());
+    let doc = doc_value.unwrap_or(&empty_doc);
+    let mq = doc
+        .get("mq")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let loro_history = doc
+        .get("history")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if roost_turns.is_empty() {
+        return lody_mobile_projection::session_is_working(&loro_history, mq);
+    }
+    let roost_entries =
+        lody_mobile_projection::roost_history::reconstruct_roost_entries_with_options(
+            roost_turns,
+            roost_options,
+        );
+    let merged = lody_mobile_projection::roost_history::merge_loro_and_roost_entries(
+        &loro_history,
+        &roost_entries,
+    );
+    lody_mobile_projection::session_is_working(&merged, mq)
+}

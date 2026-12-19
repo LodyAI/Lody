@@ -531,6 +531,7 @@ pub(crate) struct WorkspaceCatalogCoordinator {
     event_bus: Arc<ClientEventBus>,
     runtime_gen: Arc<Mutex<u64>>,
     remote_configured: AtomicBool,
+    remote_pulled: AtomicBool,
     data: Mutex<WorkspaceCatalogData>,
     publish_gate: AsyncMutex<()>,
     dirty_notify: Arc<Notify>,
@@ -560,6 +561,7 @@ impl WorkspaceCatalogCoordinator {
             event_bus,
             runtime_gen,
             remote_configured: AtomicBool::new(false),
+            remote_pulled: AtomicBool::new(false),
             data: Mutex::new(WorkspaceCatalogData::default()),
             publish_gate: AsyncMutex::new(()),
             dirty_notify: Arc::new(Notify::new()),
@@ -581,6 +583,7 @@ impl WorkspaceCatalogCoordinator {
             .swap(remote_configured, Ordering::AcqRel);
         *self.ns.write() = ns;
         if !prev_remote && remote_configured {
+            self.remote_pulled.store(false, Ordering::Release);
             self.abort_all();
             self.data.lock().meta.reset_baseline();
         }
@@ -874,39 +877,23 @@ impl WorkspaceCatalogCoordinator {
 
     pub(crate) async fn refresh_from_repo(&self, pull_once: bool) -> PortResult<()> {
         let ns = self.namespace();
-        if pull_once && self.remote_configured.load(Ordering::Acquire) {
-            match ns
-                .sync_rooms(
-                    vec![
-                        RoomKey::meta(),
-                        RoomKey::flock(workspace_flock_id(&self.workspace_id)),
-                    ],
-                    Some(DEFAULT_REMOTE_ID),
-                    true,
-                )
-                .await
+        let ws_flock_id = workspace_flock_id(&self.workspace_id);
+        let online_pull = pull_once && self.remote_configured.load(Ordering::Acquire);
+        if online_pull {
+            let read_only_role = self.data.lock().read_only;
+            if let Err(err) = crate::rpc::roost_ops::pull_catalog_rooms_strict(
+                &ns,
+                &self.workspace_id,
+                &ws_flock_id,
+                read_only_role,
+            )
+            .await
             {
-                Ok(report) => {
-                    if report.blocked_rooms > 0 {
-                        self.emit_sync_error(SyncErrorReason::NetworkOrAuth, "meta");
-                        return Err(PortError::new(
-                            PortErrorKind::Forbidden,
-                            "meta room sync blocked by protector",
-                        ));
-                    }
-                }
-                Err(err) => {
-                    self.emit_sync_error(SyncErrorReason::NetworkOrAuth, "meta");
-                    return Err(map_client_err(err));
-                }
+                self.emit_sync_error(SyncErrorReason::NetworkOrAuth, "meta");
+                return Err(err);
             }
         }
-        let read_mode = if pull_once {
-            ReadMode::PullOnce
-        } else {
-            ReadMode::LocalOnly
-        };
-        if let Err(err) = ns.meta().read(read_mode).await {
+        if let Err(err) = ns.meta().read(ReadMode::LocalOnly).await {
             self.emit_sync_error(SyncErrorReason::NetworkOrAuth, "meta");
             return Err(map_client_err(err));
         }
@@ -920,10 +907,10 @@ impl WorkspaceCatalogCoordinator {
                 }
             };
 
-        let ws_room = RoomKey::flock(workspace_flock_id(&self.workspace_id));
+        let ws_room = RoomKey::flock(ws_flock_id.clone());
         if let Err(err) = ns
-            .flock(workspace_flock_id(&self.workspace_id))
-            .scan(FlockScanQuery::default(), read_mode)
+            .flock(ws_flock_id)
+            .scan(FlockScanQuery::default(), ReadMode::LocalOnly)
             .await
         {
             self.emit_sync_error(SyncErrorReason::NetworkOrAuth, "workspace");
@@ -936,12 +923,20 @@ impl WorkspaceCatalogCoordinator {
             "meta",
             &CatalogLabels::default(),
         );
+        if online_pull {
+            crate::rpc::roost_ops::pull_machine_flocks_best_effort(
+                &ns,
+                &self.workspace_id,
+                &meta_projected.machine_ids,
+            )
+            .await;
+        }
         let mut machine_scans = BTreeMap::new();
         for mid in &meta_projected.machine_ids {
             let flock_id = machine_flock_id(&self.workspace_id, &MachineId(mid.clone()));
             if let Ok(_entries) = ns
                 .flock(flock_id.clone())
-                .scan(FlockScanQuery::default(), read_mode)
+                .scan(FlockScanQuery::default(), ReadMode::LocalOnly)
                 .await
                 && let Ok(scan) = scan_flock_room_all(
                     &self.repo_client,
@@ -975,6 +970,9 @@ impl WorkspaceCatalogCoordinator {
             data.presence_live = true;
             data.last_presence_activity_ms = Some(now_ms);
             data.recompute_presence(now_ms);
+        }
+        if online_pull {
+            self.remote_pulled.store(true, Ordering::Release);
         }
         self.notify_session_observers();
         self.notify_meta_observers();
@@ -1263,7 +1261,10 @@ impl WorkspaceCatalogCoordinator {
 
     pub(crate) async fn ensure_snapshot(&self, pull_once: bool) -> PortResult<CatalogSyncSnapshot> {
         let _gate = self.publish_gate.lock().await;
-        if !self.data.lock().meta.is_ready() {
+        let needs_remote_pull = pull_once
+            && self.remote_configured.load(Ordering::Acquire)
+            && !self.remote_pulled.load(Ordering::Acquire);
+        if needs_remote_pull || !self.data.lock().meta.is_ready() {
             self.refresh_from_repo(pull_once).await?;
         }
         Ok(self.snapshot())
@@ -2066,6 +2067,9 @@ mod tests {
                             examined_rows: 0,
                             examined_bytes: 0,
                         },
+                    },
+                    ClientRequest::GetRemoteStatus { .. } => RpcResult::RemoteStatusSnapshot {
+                        statuses: Vec::new(),
                     },
                     _ => RpcResult::Ack {
                         tx_id: TxId(0),

@@ -44,7 +44,7 @@ use super::turns::load_session_meta_for_write;
 use super::turns_helpers::resolve_turn_quota_reason;
 use super::{
     S3_S4_CAS_RETRIES, batch_session_meta_cas, best_effort_feature_rpc, decode_params,
-    encode_result, load_session_meta_fields_cas, now_epoch_ms, now_iso,
+    encode_result, load_session_meta_fields_strict, now_epoch_ms, now_iso,
     read_machine_acp_capability, read_machine_doc_fields, require_user_id, require_writable,
     resolve_s1_ctx, resolve_s2_ctx, trimmed_str, upsert_meta_fields_cas,
     validate_non_empty_session_id,
@@ -171,7 +171,7 @@ pub(super) async fn handle_fork_session(
         .ensure_snapshot(!runtime.read_only_offline())
         .await?;
 
-    let (_, meta_fields) = match load_session_meta_fields_cas(runtime, &ws, &sid).await {
+    let (_, meta_fields) = match load_session_meta_fields_strict(runtime, &ws, &sid).await {
         Ok(res) => res,
         Err(err) if err.kind == PortErrorKind::NotFound => {
             return encode_result(
@@ -789,7 +789,7 @@ pub(super) async fn handle_generate_session_title(
                 .ensure_snapshot(!runtime.read_only_offline())
                 .await?;
 
-            let (_, meta_fields) = match load_session_meta_fields_cas(runtime, &ws, &sid).await {
+            let (_, meta_fields) = match load_session_meta_fields_strict(runtime, &ws, &sid).await {
                 Ok(res) => res,
                 Err(err) if err.kind == PortErrorKind::NotFound => {
                     return encode_result(
@@ -1934,10 +1934,12 @@ pub(super) async fn handle_inspect_proposal(
         check_workspace_e2ee_read_pregate(runtime, &ws).await?;
         let user_id = super::require_user_id(runtime, None).await?;
         let sid = SessionId(text_of(&params["sessionId"]).trim().to_string());
-        let is_roost = load_session_meta_fields_cas(runtime, &ws, &sid)
-            .await
-            .map(|(_, fields)| is_roost_session(&fields))
-            .unwrap_or(false);
+        let (_ws2, _ns, _coord) = resolve_s2_ctx(runtime, Some(ws.clone())).await?;
+        let is_roost = match load_session_meta_fields_strict(runtime, &ws, &sid).await {
+            Ok((_, fields)) => is_roost_session(&fields),
+            Err(err) if err.kind == PortErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
         let (_, notice) = proposal_notice(runtime, &ws, &params, is_roost, false).await?;
         if notice.name != "schedule_edit_proposal"
             || !proposal_id_ok(&notice.meta["proposalId"])
@@ -1979,7 +1981,14 @@ pub(super) async fn handle_inspect_proposal(
             .unwrap_or_default()
             .trim()
             .to_string();
-        if PROPOSAL_KNOWN_CODES.contains(&code.as_str()) {
+        if matches!(
+            err.kind,
+            PortErrorKind::Forbidden
+                | PortErrorKind::Unauthorized
+                | PortErrorKind::Unavailable
+                | PortErrorKind::Timeout
+        ) || PROPOSAL_KNOWN_CODES.contains(&code.as_str())
+        {
             err
         } else {
             proposal_error("proposal_unavailable")

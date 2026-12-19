@@ -9,8 +9,8 @@ use serde_json::{Map, Value, json};
 
 use super::roost_access::{check_workspace_e2ee_read_pregate, pregate_workspace_write};
 use super::{
-    best_effort_feature_rpc, decode_params, load_session_meta_fields_cas, now_epoch_ms, read_mode,
-    read_session_doc_root, resolve_s1_ctx, validate_non_empty_session_id,
+    best_effort_feature_rpc, decode_params, load_session_meta_fields_strict, now_epoch_ms,
+    read_mode, read_session_doc_root, resolve_s1_ctx, validate_non_empty_session_id,
 };
 use crate::rooms::session_doc;
 use crate::runtime::LodyClientRuntime;
@@ -42,7 +42,7 @@ pub(super) async fn handle_session_preview(
     }
     let (ws, ns, _coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let sid = validate_non_empty_session_id(&p.session_id)?;
-    let (_tx_id, fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+    let (_tx_id, fields) = load_session_meta_fields_strict(runtime, &ws, &sid).await?;
     let machine_id = fields
         .get("machineId")
         .and_then(Value::as_str)

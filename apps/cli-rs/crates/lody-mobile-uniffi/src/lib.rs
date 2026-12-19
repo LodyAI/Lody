@@ -48,6 +48,7 @@ use lody_client::runtime::DEFAULT_REMOTE_ID;
 use lody_client::{
     AtRestKeyRing, ClientCommand, ClientE2eeEngine, ClientEvent, ClientEventKind, ClientHostBridge,
     ClientStartConfig, E2eeStateV2, LodyClientPort, LodyClientRuntime, StreamsRemoteMachineRpc,
+    WorkspaceRolePolicy, check_e2ee_read_pregate_for_engine, check_e2ee_write_pregate_for_policy,
 };
 use lody_core::{
     BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, OFFICIAL_CLOUD_SERVER_ID,
@@ -897,15 +898,31 @@ impl MobileLodyClient {
             .and_then(|st| st.active_workspace.clone())
     }
 
-    pub(crate) fn require_writable_for(&self, workspace_id: &str) -> Result<(), MobileClientError> {
-        let ws = WorkspaceId(workspace_id.to_string());
-        let ro = self
-            .workspace_read_only_by_ws
-            .read()
-            .ok()
-            .and_then(|map| map.get(&ws).copied())
-            .unwrap_or_else(|| self.workspace_read_only.load(Ordering::Acquire));
+    pub(crate) fn effective_role_policy_for(&self, workspace_id: &str) -> WorkspaceRolePolicy {
+        if self.read_only_offline {
+            return WorkspaceRolePolicy::ReadOnlyRole;
+        }
+        let ws = WorkspaceId(workspace_id.trim().to_string());
+        let ro = if let Ok(guard) = self.client_runtime.read()
+            && let Some(ref rt) = *guard
+        {
+            rt.read_only_offline() || rt.workspace_read_only_for(&ws)
+        } else {
+            self.workspace_read_only_by_ws
+                .read()
+                .ok()
+                .and_then(|map| map.get(&ws).copied())
+                .unwrap_or_else(|| self.workspace_read_only.load(Ordering::Acquire))
+        };
         if ro {
+            WorkspaceRolePolicy::ReadOnlyRole
+        } else {
+            WorkspaceRolePolicy::ReadWrite
+        }
+    }
+
+    pub(crate) fn require_writable_for(&self, workspace_id: &str) -> Result<(), MobileClientError> {
+        if self.effective_role_policy_for(workspace_id) == WorkspaceRolePolicy::ReadOnlyRole {
             return Err(MobileClientError::new(
                 lody_ports::ErrorCode::Forbidden.as_str(),
                 "workspace_read_only",
@@ -914,11 +931,19 @@ impl MobileLodyClient {
         Ok(())
     }
 
-    pub(crate) fn check_inbound_gate(
+    /// Runs canonical E2EE read pre-gate (`e2ee_upgrade_required` > `e2ee_device_revoked` >
+    /// `e2ee_workspace_locked`), returning the trimmed `WorkspaceId`.
+    pub(crate) fn pregate_workspace_read(
         &self,
-        ws_id: &WorkspaceId,
-        bytes: &[u8],
-    ) -> Result<Vec<u8>, MobileClientError> {
+        workspace_id: &str,
+    ) -> Result<WorkspaceId, MobileClientError> {
+        let trimmed = workspace_id.trim();
+        if trimmed.is_empty() {
+            return Err(MobileClientError::invalid_input(
+                "workspace_id must not be empty",
+            ));
+        }
+        let ws_id = WorkspaceId(trimmed.to_string());
         let port = self.require_client_port()?;
         let Some(engine) = port.e2ee_engine() else {
             return Err(MobileClientError::unavailable(
@@ -926,8 +951,39 @@ impl MobileLodyClient {
             ));
         };
         self.tokio_runtime
-            .block_on(engine.open_inbound_bytes(ws_id, bytes))
-            .map_err(Into::into)
+            .block_on(check_e2ee_read_pregate_for_engine(engine, &ws_id))?;
+        Ok(ws_id)
+    }
+
+    /// Runs unified E2EE write pre-gate (`e2ee_upgrade_required` > `e2ee_device_revoked` >
+    /// `e2ee_workspace_locked` > `workspace_read_only` > writer-only `SealingHeld`) BEFORE
+    /// `require_writable_for`, returning the trimmed `WorkspaceId`.
+    pub(crate) fn pregate_workspace_write(
+        &self,
+        workspace_id: &str,
+    ) -> Result<WorkspaceId, MobileClientError> {
+        let trimmed = workspace_id.trim();
+        if trimmed.is_empty() {
+            return Err(MobileClientError::invalid_input(
+                "workspace_id must not be empty",
+            ));
+        }
+        let ws_id = WorkspaceId(trimmed.to_string());
+        let port = self.require_client_port()?;
+        let Some(engine) = port.e2ee_engine() else {
+            return Err(MobileClientError::unavailable(
+                "e2ee_engine is not available on attached client_port",
+            ));
+        };
+        let role_policy = self.effective_role_policy_for(trimmed);
+        self.tokio_runtime
+            .block_on(check_e2ee_write_pregate_for_policy(
+                engine,
+                &ws_id,
+                role_policy,
+            ))?;
+        self.require_writable_for(trimmed)?;
+        Ok(ws_id)
     }
 
     fn emit_status_event(&self, status: MobileClientStatus) -> Result<(), MobileClientError> {
@@ -993,7 +1049,8 @@ impl MobileLodyClient {
             &dyn ClientE2eeEngine,
         ) -> lody_ports::PortResult<T>,
     ) -> Result<T, MobileClientError> {
-        if workspace_id.trim().is_empty() {
+        let trimmed = workspace_id.trim();
+        if trimmed.is_empty() {
             return Err(MobileClientError::invalid_input(
                 "workspace_id must not be empty",
             ));
@@ -1005,7 +1062,7 @@ impl MobileLodyClient {
         })?;
         op(
             &self.tokio_runtime,
-            &WorkspaceId(workspace_id.to_string()),
+            &WorkspaceId(trimmed.to_string()),
             engine,
         )
         .map_err(Into::into)
@@ -1631,6 +1688,8 @@ impl MobileLodyClient {
         secret: String,
         payload_json: String,
     ) -> Result<String, MobileClientError> {
+        self.ensure_ready()?;
+        let ws = self.pregate_workspace_write(&workspace_id)?;
         let body: Value = if payload_json.trim().is_empty() {
             json!({})
         } else {
@@ -1641,7 +1700,7 @@ impl MobileLodyClient {
                 "payload_json must be a JSON object",
             ));
         }
-        let data = self.with_ready_e2ee_engine(&workspace_id, |rt, ws, e| {
+        let data = self.with_ready_e2ee_engine(&ws.0, |rt, ws, e| {
             rt.block_on(e.rpc_secret_send_typed(ws, &target_machine_id, &method, &secret, body))
         })?;
         serde_json::to_string(&data).map_err(Into::into)
@@ -1655,6 +1714,8 @@ impl MobileLodyClient {
         operation: String,
         payload_json: String,
     ) -> Result<String, MobileClientError> {
+        self.ensure_ready()?;
+        let ws = self.pregate_workspace_write(&workspace_id)?;
         let body: Value = if payload_json.trim().is_empty() {
             json!({})
         } else {
@@ -1665,7 +1726,7 @@ impl MobileLodyClient {
                 "payload_json must be a JSON object",
             ));
         }
-        let data = self.with_ready_e2ee_engine(&workspace_id, |rt, ws, e| {
+        let data = self.with_ready_e2ee_engine(&ws.0, |rt, ws, e| {
             rt.block_on(e.agent_config_rpc_typed(ws, &machine_id, &operation, body))
         })?;
         serde_json::to_string(&data).map_err(Into::into)
@@ -1749,7 +1810,9 @@ impl MobileLodyClient {
         label: String,
         by: Option<String>,
     ) -> Result<bool, MobileClientError> {
-        self.with_ready_e2ee_engine(&workspace_id, |rt, ws, e| {
+        self.ensure_ready()?;
+        let ws = self.pregate_workspace_write(&workspace_id)?;
+        self.with_ready_e2ee_engine(&ws.0, |rt, ws, e| {
             rt.block_on(e.write_device_note_typed(ws, &target_device_id, &label, by.as_deref()))
         })
     }
@@ -1793,7 +1856,7 @@ impl MobileLodyClient {
         &self,
         workspace_id: String,
     ) -> Result<(), MobileClientError> {
-        let ws_id = WorkspaceId(workspace_id);
+        let ws_id = WorkspaceId(workspace_id.trim().to_string());
         let port = self.require_client_port()?;
         let Some(engine) = port.e2ee_engine() else {
             return Err(MobileClientError::unavailable(
@@ -1908,7 +1971,7 @@ impl MobileLodyClient {
             .ok_or_else(|| {
                 MobileClientError::unavailable("production backend is not attached on this client")
             })?;
-        let ws_id = WorkspaceId(workspace_id);
+        let ws_id = WorkspaceId(workspace_id.trim().to_string());
         let genesis_hash = match engine.workspace_security_mode(&ws_id) {
             WorkspaceSecurityMode::Encrypted { genesis_hash } => genesis_hash,
             WorkspaceSecurityMode::Plaintext => {
