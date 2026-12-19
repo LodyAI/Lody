@@ -2014,20 +2014,25 @@ impl CloudCoordinator {
         let sync_port = Arc::clone(&self.ctx.sync_port);
         let ws = WorkspaceId(workspace_id.to_string());
         let mid = self.ctx.machine_id.clone();
-        let pending_sessions: Vec<(String, bool)> = tokio::task::spawn_blocking(move || {
-            sync_port
-                .list_machine_sessions_needing_dispatch(&ws, &mid)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|info| Self::session_needs_owner_sync(&*sync_port, &ws, info))
-                .map(|info| {
-                    let is_roost = info.history_backend.as_deref() == Some("roost");
-                    (info.session_id, is_roost)
-                })
-                .collect()
+        let Ok(Ok(pending_sessions)) = tokio::task::spawn_blocking(move || {
+            let list = sync_port.list_machine_sessions_needing_dispatch(&ws, &mid)?;
+            Ok::<_, PortError>(
+                list.into_iter()
+                    .filter(|info| Self::session_needs_owner_sync(&*sync_port, &ws, info))
+                    .map(|info| {
+                        (
+                            info.session_id,
+                            info.history_backend.as_deref() == Some("roost"),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
         })
         .await
-        .unwrap_or_default();
+        else {
+            lody_telemetry::tracing::warn!(workspace_id = %workspace_id, "skipping owner sync watcher pruning after meta scan error");
+            return;
+        };
 
         let mut pending_ids = BTreeSet::new();
         let mut roost_pending_ids = BTreeSet::new();

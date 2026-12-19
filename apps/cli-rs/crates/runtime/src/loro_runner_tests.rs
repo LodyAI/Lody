@@ -2490,3 +2490,183 @@ async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_p
     assert_eq!(engine.list_metas_calls.load(Ordering::SeqCst), 0);
     runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn meta_scan_unavailable_preserves_live_session_slot_and_skips_tombstone_worktree_cleanup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ErrWorktree {
+        wt_root: PathBuf,
+        released: Mutex<Vec<String>>,
+    }
+    impl WorktreePort for ErrWorktree {
+        fn supports_git_worktree(&self) -> bool {
+            true
+        }
+        fn resolve_session_worktree_path(
+            &self,
+            repo_key: &str,
+            session_id: &SessionId,
+        ) -> PortResult<PathBuf> {
+            Ok(self.wt_root.join(repo_key).join(&session_id.0))
+        }
+        fn acquire_worktree(
+            &self,
+            pid: &LocalProjectId,
+            root: &Path,
+            sid: &SessionId,
+            base_branch: Option<&str>,
+        ) -> PortResult<WorktreeLease> {
+            Ok(WorktreeLease {
+                project_id: pid.clone(),
+                session_id: sid.clone(),
+                worktree_path: root.to_path_buf(),
+                branch_name: format!("lody/{}", sid.0),
+                base_branch: base_branch.map(ToOwned::to_owned),
+            })
+        }
+        fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()> {
+            self.released.lock().push(lease.session_id.0.clone());
+            Ok(())
+        }
+    }
+
+    struct ErrMetaScanDataPlane {
+        scan_calls: AtomicUsize,
+        scan_attempted_tx: tokio::sync::watch::Sender<usize>,
+    }
+    impl DataPlaneSyncPort for ErrMetaScanDataPlane {
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn scan_machine_session_lifecycle(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+        ) -> PortResult<Option<lody_ports::MachineSessionLifecycleScan>> {
+            let call = self.scan_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.scan_attempted_tx.send_replace(call);
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "injected e/m inconsistency",
+            ))
+        }
+        fn roost_read_raw_entries(&self, _: &WorkspaceId, _: &str) -> PortResult<Vec<Value>> {
+            Ok(Vec::new())
+        }
+        fn roost_append_raw_entry(&self, _: &WorkspaceId, _: &str, _: &Value) -> PortResult<()> {
+            Ok(())
+        }
+        fn roost_upsert_raw_entry(&self, _: &WorkspaceId, _: &str, _: &Value) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    let mid = MachineId("m_err".to_string());
+    let temp = tempfile::tempdir().expect("tempdir");
+    let wt_root = temp.path().join("wt");
+    std::fs::create_dir_all(wt_root.join("proj-live").join("s_live")).expect("wt dir");
+    let wt = Arc::new(ErrWorktree {
+        wt_root,
+        released: Mutex::new(Vec::new()),
+    });
+    let (scan_tx, mut scan_rx) = tokio::sync::watch::channel(0usize);
+    let dp = Arc::new(ErrMetaScanDataPlane {
+        scan_calls: AtomicUsize::new(0),
+        scan_attempted_tx: scan_tx,
+    });
+    let attachments = Arc::new(crate::attachments::LocalSessionAttachmentStore::new(
+        mid.0.clone(),
+        temp.path().join("att"),
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemIdGenerator::new()),
+    ));
+    let deps = Arc::new(DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(StaticMachineIdentity(mid)),
+        default_cwd: temp.path().to_path_buf(),
+        shell_command: ("/bin/sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: StorageLeaseMode::OnlineHost,
+        storage_lease: None,
+        engine: Arc::new(StubEngine),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(UnavailableScheduleLedger),
+        automation_store: Arc::new(UnavailableAutomationStore),
+        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+        acp: Arc::new(NoopAcp),
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::clone(&wt) as Arc<dyn WorktreePort>,
+        backend: None,
+        clock: Arc::new(SystemClock::new()),
+        ids: Arc::new(SystemIdGenerator::new()),
+    });
+    let runner = LoroSessionRunner::new(
+        deps,
+        Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>,
+        attachments,
+        Arc::new(RwLock::new(None)),
+        None,
+        Duration::from_millis(50),
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+    );
+    let ws = WorkspaceId("ws_err".to_string());
+    let actions = runner
+        .handle_kernel_event(
+            &ws,
+            "s_live",
+            KernelEvent::SubmitInput {
+                invocation: FrozenTurnInvocation {
+                    turn_id: "t-live".to_string(),
+                    requester_user_id: "u1".to_string(),
+                    prompt_text: "hello".to_string(),
+                    source: TurnSourceKind::Human,
+                    adapter_id: "codex".to_string(),
+                    mcp_selection_digest: "mcp".to_string(),
+                    signed_intent_verified: true,
+                    from_inbox: false,
+                },
+            },
+        )
+        .await;
+    assert!(!actions.is_empty());
+    assert!(runner.has_session_slot(&ws, "s_live"));
+
+    runner.notify_room_changed(&ws, &DataPlaneRoom::Meta);
+    scan_rx.wait_for(|&c| c >= 1).await.expect("scan called");
+    runner.shutdown().await;
+
+    assert!(
+        runner.has_session_slot(&ws, "s_live"),
+        "Err from scan_machine_session_lifecycle must not evict active slots"
+    );
+    assert!(
+        wt.released.lock().is_empty(),
+        "Err from scan_machine_session_lifecycle must never trigger worktree cleanup"
+    );
+}

@@ -2593,23 +2593,160 @@ mod cases {
                 write_session_meta_entry(&writer_hub, &writer_ws, "bulk-hot", true, &fields)
                     .expect("concurrent writer update");
                 n += 1;
+                std::thread::yield_now();
             }
         });
 
+        let mut ok_count = 0usize;
         for _ in 0..6 {
-            let scan = meta_scan::scan_machine_session_lifecycle(&hub, &ws, "m1").unwrap();
-            let owned_count = scan
-                .active
-                .iter()
-                .filter(|s| s.session_id.starts_with("bulk-") && s.session_id != "bulk-hot")
-                .count();
-            assert_eq!(
-                owned_count, 325,
-                "concurrent writes must never drop sessions"
-            );
+            match meta_scan::scan_machine_session_lifecycle(&hub, &ws, "m1") {
+                Ok(scan) => {
+                    ok_count += 1;
+                    let owned_count = scan
+                        .active
+                        .iter()
+                        .filter(|s| s.session_id.starts_with("bulk-") && s.session_id != "bulk-hot")
+                        .count();
+                    assert_eq!(
+                        owned_count, 325,
+                        "concurrent writes must never drop sessions"
+                    );
+                }
+                Err(err) => {
+                    assert_eq!(
+                        err.kind,
+                        lody_ports::PortErrorKind::Unavailable,
+                        "retry-exhausted scan must fail closed as Unavailable, never return partial data"
+                    );
+                }
+            }
         }
+        assert!(ok_count >= 1, "expected at least one clean concurrent scan");
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         writer.join().expect("writer thread");
+    }
+
+    #[test]
+    fn meta_scan_concurrent_create_between_e_and_m_retries_and_never_tombstones_or_falls_back_to_torn_snapshot()
+     {
+        use std::collections::BTreeMap;
+        let hub = LoroEngineHub::in_memory(MachineId("m1".into()));
+        let ws = WorkspaceId("ws-meta-em-race".into());
+
+        let mut baseline_fields = BTreeMap::new();
+        baseline_fields.insert("machineId".into(), json!("m1"));
+        baseline_fields.insert("userId".into(), json!("u1"));
+        write_session_meta_entry(&hub, &ws, "s-base", true, &baseline_fields).unwrap();
+
+        // Case A: Concurrent session create/restore committed right after `e` scan on attempt 0
+        // (m_tx != e_tx). Attempt 1 must re-scan `e` and `m`, placing `s-restored` in `active`
+        // and NEVER in `tombstoned`.
+        let mut injected = false;
+        let recovered = meta_scan::scan_machine_session_lifecycle_with_after_e_hook(
+            &hub,
+            &ws,
+            "m1",
+            |attempt| {
+                if attempt == 0 && !injected {
+                    injected = true;
+                    let mut restored = BTreeMap::new();
+                    restored.insert("machineId".into(), json!("m1"));
+                    restored.insert("userId".into(), json!("u1"));
+                    restored.insert(
+                        "project".into(),
+                        json!({
+                            "kind": "local",
+                            "localProjectId": "proj-live",
+                            "path": "/tmp/live-repo",
+                            "useWorktree": true,
+                        }),
+                    );
+                    write_session_meta_entry(&hub, &ws, "s-restored", true, &restored)
+                        .expect("inject restored session between e and m");
+                }
+            },
+        )
+        .expect("retry after transient e/m mismatch succeeds");
+        assert!(injected);
+        let active_ids: Vec<&str> = recovered
+            .active
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(active_ids, vec!["s-base", "s-restored"]);
+        assert!(
+            recovered.tombstoned.is_empty(),
+            "restored session created between e and m must never appear in tombstoned"
+        );
+
+        // Case B: Persistent commit between `e` and `m` on EVERY attempt must fail closed with
+        // `Err(Unavailable)` rather than returning a torn final-attempt snapshot.
+        let err = meta_scan::scan_machine_session_lifecycle_with_after_e_hook(
+            &hub,
+            &ws,
+            "m1",
+            |attempt| {
+                let mut f = BTreeMap::new();
+                f.insert("machineId".into(), json!("m1"));
+                f.insert("userId".into(), json!("u1"));
+                f.insert("messageQueueUpdatedAt".into(), json!(5000 + attempt as i64));
+                write_session_meta_entry(&hub, &ws, &format!("s-storm-{attempt}"), true, &f)
+                    .expect("inject commit on every attempt between e and m");
+            },
+        )
+        .expect_err("persistent e/m mismatch must return Err(Unavailable), not torn snapshot");
+        assert_eq!(err.kind, lody_ports::PortErrorKind::Unavailable);
+    }
+
+    #[test]
+    fn hub_paged_scan_exhausting_page_conflicts_returns_unavailable_without_full_flock_scan() {
+        use std::collections::BTreeMap;
+        let hub = LoroEngineHub::in_memory(MachineId("m1".into()));
+        let ws = WorkspaceId("ws-page-conflict".into());
+        let meta_room = RoomKey::meta();
+
+        for idx in 0..40 {
+            let mut f = BTreeMap::new();
+            f.insert("machineId".into(), json!("m1"));
+            f.insert("userId".into(), json!("u1"));
+            write_session_meta_entry(&hub, &ws, &format!("pg-{idx:02}"), true, &f).unwrap();
+        }
+
+        let mut seen = Vec::new();
+        let mut mutation_seq = 0usize;
+        let err = hub
+            .flock_scan_range_raw_paged_with_budget(
+                &ws,
+                &meta_room,
+                crate::hub::session_meta_range_query("m"),
+                loro_repo_types::FlockReadBudget {
+                    max_rows: 16,
+                    max_bytes: 64 * 1024,
+                },
+                3,
+                &mut seen,
+                |rows| rows.clear(),
+                |rows, entry| {
+                    rows.push(entry.key);
+                    Ok(())
+                },
+                || {
+                    mutation_seq += 1;
+                    hub.flock_put(
+                        &ws,
+                        &meta_room,
+                        &["m", "session-pg-00", "messageQueueUpdatedAt"],
+                        &json!(mutation_seq),
+                    )
+                    .expect("mutate between pages");
+                },
+            )
+            .expect_err("exhausted page retries must fail closed without unbounded FlockScan");
+        assert_eq!(err.kind, lody_ports::PortErrorKind::Unavailable);
+        assert!(
+            seen.is_empty(),
+            "failed scan must reset partial buffer so no torn entries leak"
+        );
     }
 }

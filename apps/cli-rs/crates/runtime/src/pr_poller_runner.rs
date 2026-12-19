@@ -217,28 +217,44 @@ pub async fn collect_workspace_pr_poll_targets(
     let mut targets = Vec::new();
     let mut cached_token: Option<Option<String>> = None;
 
-    if let Some(ref plane) = dp
-        && let Ok(Ok(Some(pr_sessions))) = tokio::task::spawn_blocking({
+    if let Some(ref plane) = dp {
+        match tokio::task::spawn_blocking({
             let plane = std::sync::Arc::clone(plane);
             let ws = workspace_id.clone();
             let mid = runtime.deps.machine_id.0.clone();
             move || plane.list_machine_pr_poll_sessions(&ws, &mid)
         })
         .await
-    {
-        for sess in pr_sessions {
-            let is_active_demand = active_pr_sessions.contains(&sess.session_id);
-            append_session_pr_targets(
-                runtime,
-                workspace_id,
-                sess,
-                is_active_demand,
-                &mut cached_token,
-                &mut targets,
-            )
-            .await;
+        {
+            Ok(Ok(Some(pr_sessions))) => {
+                for sess in pr_sessions {
+                    let is_active_demand = active_pr_sessions.contains(&sess.session_id);
+                    append_session_pr_targets(
+                        runtime,
+                        workspace_id,
+                        sess,
+                        is_active_demand,
+                        &mut cached_token,
+                        &mut targets,
+                    )
+                    .await;
+                }
+                return targets;
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                Err::<(), _>(err).log_warn_if_err("pr_poller.list_machine_pr_poll_sessions");
+                return targets;
+            }
+            Err(err) => {
+                Err::<(), _>(lody_app::PortError::new(
+                    PortErrorKind::Internal,
+                    err.to_string(),
+                ))
+                .log_warn_if_err("pr_poller.list_machine_pr_poll_sessions_join");
+                return targets;
+            }
         }
-        return targets;
     }
 
     let metas = runtime

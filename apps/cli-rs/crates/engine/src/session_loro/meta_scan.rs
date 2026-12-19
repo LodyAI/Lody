@@ -11,7 +11,7 @@ use loro_repo_engine::RoomKey;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_E_M_CONSISTENCY_ATTEMPTS: usize = 5;
+const MAX_E_M_CONSISTENCY_ATTEMPTS: usize = 12;
 
 fn wire_json_to_serde(value: &JsonValue) -> PortResult<Value> {
     json_value_to_serde(value, JsonCodecOptions::default())
@@ -171,8 +171,28 @@ fn stream_session_meta_rooms_paged<Out: Default>(
     workspace_id: &WorkspaceId,
     include_tombstoned: bool,
     owner_machine_filter: Option<&str>,
+    field_filter: impl FnMut(&str) -> bool,
+    finalize_session: impl FnMut(&str, bool, &serde_json::Map<String, Value>, &mut Out),
+) -> PortResult<Out> {
+    stream_session_meta_rooms_paged_with_hook(
+        hub,
+        workspace_id,
+        include_tombstoned,
+        owner_machine_filter,
+        field_filter,
+        finalize_session,
+        |_| {},
+    )
+}
+
+fn stream_session_meta_rooms_paged_with_hook<Out: Default>(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    include_tombstoned: bool,
+    owner_machine_filter: Option<&str>,
     mut field_filter: impl FnMut(&str) -> bool,
     mut finalize_session: impl FnMut(&str, bool, &serde_json::Map<String, Value>, &mut Out),
+    mut after_e_scan: impl FnMut(usize),
 ) -> PortResult<Out> {
     if !hub.has_namespace_loaded_or_on_disk(workspace_id) {
         return Ok(Out::default());
@@ -203,6 +223,7 @@ fn stream_session_meta_rooms_paged<Out: Default>(
         let Some(e_tx_id) = e_tx else {
             return Ok(Out::default());
         };
+        after_e_scan(attempt);
         if !include_tombstoned && active_rooms.is_empty() {
             return Ok(Out::default());
         }
@@ -260,6 +281,11 @@ fn stream_session_meta_rooms_paged<Out: Default>(
             },
         )?;
 
+        if m_tx != Some(e_tx_id) {
+            std::thread::yield_now();
+            continue;
+        }
+
         if let Some(last_room) = state.current_room_id.take()
             && let Some(sid) = last_room.strip_prefix("session-")
         {
@@ -273,14 +299,13 @@ fn stream_session_meta_rooms_paged<Out: Default>(
                 }
             }
         }
-
-        if m_tx == Some(e_tx_id) || attempt + 1 == MAX_E_M_CONSISTENCY_ATTEMPTS {
-            return Ok(state.out);
-        }
-        std::thread::yield_now();
+        return Ok(state.out);
     }
 
-    unreachable!("loop always returns on final consistency attempt")
+    Err(PortError::new(
+        PortErrorKind::Unavailable,
+        "meta scan observed concurrent writes between existence and metadata scans",
+    ))
 }
 
 /// Lists all alive (`e["session-<id>"] == true`) session metadata maps using bounded `FlockScanPage`.
@@ -332,7 +357,16 @@ pub(crate) fn scan_machine_session_lifecycle(
     workspace_id: &WorkspaceId,
     machine_id: &str,
 ) -> PortResult<MachineSessionLifecycleScan> {
-    stream_session_meta_rooms_paged(
+    scan_machine_session_lifecycle_with_after_e_hook(hub, workspace_id, machine_id, |_| {})
+}
+
+pub(super) fn scan_machine_session_lifecycle_with_after_e_hook(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+    after_e_scan: impl FnMut(usize),
+) -> PortResult<MachineSessionLifecycleScan> {
+    stream_session_meta_rooms_paged_with_hook(
         hub,
         workspace_id,
         true,
@@ -352,6 +386,7 @@ pub(crate) fn scan_machine_session_lifecycle(
                 out.tombstoned.push(parse_deleted_meta_info(sid, fields));
             }
         },
+        after_e_scan,
     )
 }
 

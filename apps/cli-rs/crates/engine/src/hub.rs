@@ -1102,27 +1102,53 @@ impl LoroEngineHub {
     }
 
     pub(crate) const DEFAULT_FLOCK_PAGE_BUDGET: FlockReadBudget = FlockReadBudget {
-        max_rows: 512,
-        max_bytes: 256 * 1024,
+        max_rows: 1024,
+        max_bytes: 512 * 1024,
     };
 
     /// Streams live Flock entries across `query` via bounded `FlockScanPage` calls, restarting
-    /// cleanly on concurrent-write snapshot conflicts (`PreconditionFailed`).
+    /// cleanly on concurrent-write snapshot conflicts (`PreconditionFailed`) without falling back
+    /// to an unbounded full-room `FlockScan`.
     pub(crate) fn flock_scan_range_raw_paged<S>(
         &self,
         workspace_id: &WorkspaceId,
         room: &RoomKey,
         query: FlockScanQuery,
         state: &mut S,
+        on_reset: impl FnMut(&mut S),
+        on_entry: impl FnMut(&mut S, FlockStateEntry) -> PortResult<()>,
+    ) -> PortResult<Option<TxId>> {
+        const MAX_PAGE_CONFLICT_RETRIES: usize = 16;
+        self.flock_scan_range_raw_paged_with_budget(
+            workspace_id,
+            room,
+            query,
+            Self::DEFAULT_FLOCK_PAGE_BUDGET,
+            MAX_PAGE_CONFLICT_RETRIES,
+            state,
+            on_reset,
+            on_entry,
+            || {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn flock_scan_range_raw_paged_with_budget<S>(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        query: FlockScanQuery,
+        budget: FlockReadBudget,
+        max_conflict_retries: usize,
+        state: &mut S,
         mut on_reset: impl FnMut(&mut S),
         mut on_entry: impl FnMut(&mut S, FlockStateEntry) -> PortResult<()>,
+        mut after_page: impl FnMut(),
     ) -> PortResult<Option<TxId>> {
-        const MAX_PAGE_CONFLICT_RETRIES: usize = 8;
         if query.limit == Some(0) {
             return Ok(None);
         }
-        let budget = Self::DEFAULT_FLOCK_PAGE_BUDGET;
-        for _attempt in 0..MAX_PAGE_CONFLICT_RETRIES {
+        for _attempt in 0..max_conflict_retries.max(1) {
             let mut cursor: Option<FlockPageCursor> = None;
             loop {
                 match self.engine.execute(ClientRequest::FlockScanPage {
@@ -1144,6 +1170,7 @@ impl LoroEngineHub {
                         if page.eof || page.cursor.is_none() {
                             return Ok(Some(room_tx_id));
                         }
+                        after_page();
                         cursor = page.cursor;
                     }
                     Ok(_) => {
@@ -1162,37 +1189,11 @@ impl LoroEngineHub {
                 }
             }
         }
-        // Sustained write storm fallback: `FlockScan` runs atomically under one room lock.
         on_reset(state);
-        match self.engine.execute(ClientRequest::FlockScan {
-            namespace: workspace_id.0.clone(),
-            room: room.clone(),
-            query,
-        }) {
-            Ok(RpcResult::FlockEntries {
-                room_tx_id,
-                entries,
-                ..
-            }) => {
-                for entry in entries {
-                    on_entry(
-                        state,
-                        FlockStateEntry {
-                            key: entry.key,
-                            deleted: false,
-                            value: entry.value,
-                        },
-                    )?;
-                }
-                Ok(Some(room_tx_id))
-            }
-            Ok(_) => Err(PortError::new(
-                PortErrorKind::Internal,
-                "unexpected rpc result for flock_scan",
-            )),
-            Err(RepoError::RoomNotFound(_)) => Ok(None),
-            Err(err) => Err(map_v2_err(err)),
-        }
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "flock scan exceeded bounded page retry budget under concurrent writes",
+        ))
     }
 
     pub(crate) fn flock_scan_prefix_raw_paged<S>(
