@@ -1131,6 +1131,7 @@ impl CloudCoordinator {
             return Ok(());
         }
         let mut pending_push_err = None;
+        let mut skip_owner_sync = false;
         {
             let _guard = entry.lock.lock().await;
             if let Err(err) = self
@@ -1142,6 +1143,8 @@ impl CloudCoordinator {
             let opened_items = self.open_inbound_room_items(workspace_id, room, items)?;
             let deltas = Self::decode_deltas(entry.is_flock, None, &opened_items);
             if !deltas.is_empty() {
+                skip_owner_sync = matches!(room, DataPlaneRoom::Meta)
+                    && remote_dispatch::meta_deltas_skip_owner_sync(&deltas);
                 self.import_deltas_into_local(workspace_id, room, &deltas)
                     .await?;
                 let have_ver = entry.last_pushed_version.lock().clone();
@@ -1168,7 +1171,9 @@ impl CloudCoordinator {
             .notify_room_updated(workspace_id, room.clone());
 
         if matches!(room, DataPlaneRoom::Meta) {
-            self.ensure_machine_sessions_synced(workspace_id).await;
+            if !skip_owner_sync {
+                self.ensure_machine_sessions_synced(workspace_id).await;
+            }
             self.roost.flush_offline_workspace(Arc::clone(link));
         }
         if matches!(
@@ -1638,28 +1643,6 @@ impl CloudCoordinator {
                 }
             }
         });
-    }
-
-    async fn session_belongs_to_local_machine(&self, workspace_id: &str, session_id: &str) -> bool {
-        let sync_port = Arc::clone(&self.ctx.sync_port);
-        let ws = WorkspaceId(workspace_id.to_string());
-        let sid = session_id.to_string();
-        let mid = self.ctx.machine_id.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Ok(Some(fields)) = sync_port.read_session_meta_fields_map(&ws, &sid) {
-                return fields
-                    .get("machineId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    == Some(mid.as_str());
-            }
-            sync_port
-                .list_machine_sessions_needing_dispatch(&ws, &mid)
-                .map(|list| list.into_iter().any(|info| info.session_id == sid))
-                .unwrap_or(false)
-        })
-        .await
-        .unwrap_or(false)
     }
 
     fn signal_watcher_boot(state: &SessionWatcherState, res: PortResult<()>) {
