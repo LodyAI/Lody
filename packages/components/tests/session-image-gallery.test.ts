@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   type SessionHistoryParsed,
   type SessionId,
@@ -6,9 +6,27 @@ import {
   type FileDownloadResponse,
 } from '@lody/shared';
 import { collectSessionImageGalleryEntries } from '../src/lib/session-image-gallery';
-import { OPS } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { OPS, type PDFDocumentProxy } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { createLocalPdfRangeTransport, PDF_RANGE_CHUNK_BYTES } from '../src/lib/pdf-file-preview';
+import { PdfDocumentCache, type PdfDocumentResource } from '../src/lib/pdf-document-cache';
 import { collectFileDownload } from '../src/lib/file-download';
+
+function makePdfDocumentResource() {
+  let handler: ((error: unknown) => void) | null = null;
+  let disposeCalls = 0;
+  const resource: PdfDocumentResource & { emitError(error: unknown): void } = {
+    document: {} as PDFDocumentProxy,
+    setErrorHandler: (next) => {
+      handler = next;
+    },
+    dispose: () => {
+      disposeCalls++;
+      return Promise.resolve();
+    },
+    emitError: (error) => handler?.(error),
+  };
+  return { resource, disposeCalls: () => disposeCalls };
+}
 
 describe('session-image-gallery', () => {
   const sessionId = 'session-1' as SessionId;
@@ -250,6 +268,201 @@ describe('pdf-file-preview', () => {
           return Number(end) - Number(start) + 1 <= PDF_RANGE_CHUNK_BYTES;
         })
       ).toBe(true);
+    });
+
+    it('reuses a released cached document without reading ranges again', async () => {
+      const url = 'lody-resource://file/reused-pdf';
+      const requests: string[] = [];
+      const data = makePaddedPdf();
+      const fetchImpl: typeof fetch = async (_input, init) => {
+        const range = new Headers(init?.headers).get('Range');
+        if (!range) throw new Error('Range header was not sent.');
+        requests.push(range);
+        const match = range.match(/^bytes=(\d+)-(\d+)$/u);
+        if (!match) throw new Error('Range header is invalid.');
+        const begin = Number(match[1]);
+        const end = Math.min(Number(match[2]), data.length - 1);
+        return new Response(data.subarray(begin, end + 1), {
+          status: 206,
+          headers: { 'Content-Range': `bytes ${begin}-${end}/${data.length}` },
+        });
+      };
+      const failure = Promise.withResolvers<never>();
+      const transport = await createLocalPdfRangeTransport({
+        onError: failure.reject,
+        url,
+        signal: new AbortController().signal,
+        fetchImpl,
+      });
+      const loadingTask = transport.open(PDF_RANGE_CHUNK_BYTES);
+      const cache = new PdfDocumentCache();
+      try {
+        const document = await Promise.race([loadingTask.promise, failure.promise]);
+        await Promise.race([(await document.getPage(2)).getOperatorList(), failure.promise]);
+        cache
+          .register(url, {
+            document,
+            setErrorHandler: (handler) => transport.setErrorHandler(handler),
+            dispose: () => loadingTask.destroy(),
+          })
+          .release();
+
+        const requestsAfterClose = requests.length;
+        const reopened = cache.acquire(url);
+        expect(reopened?.document).toBe(document);
+        expect((await reopened!.document.getPage(2)).pageNumber).toBe(2);
+        expect(requests).toHaveLength(requestsAfterClose);
+        reopened?.release();
+      } finally {
+        await cache.dispose();
+        await loadingTask.destroy();
+      }
+    });
+
+    it('invalidates a cached document when a later range read fails and notifies its lease', async () => {
+      const url = 'lody-resource://file/stale-cached-pdf';
+      const requests: string[] = [];
+      const data = makePaddedPdf();
+      let failLaterRange = false;
+      const fetchImpl: typeof fetch = async (_input, init) => {
+        const range = new Headers(init?.headers).get('Range');
+        if (!range) throw new Error('Range header was not sent.');
+        requests.push(range);
+        const match = range.match(/^bytes=(\d+)-(\d+)$/u);
+        if (!match) throw new Error('Range header is invalid.');
+        const begin = Number(match[1]);
+        if (failLaterRange && begin === 2 * PDF_RANGE_CHUNK_BYTES) {
+          return new Response(null, { status: 409 });
+        }
+        const end = Math.min(Number(match[2]), data.length - 1);
+        return new Response(data.subarray(begin, end + 1), {
+          status: 206,
+          headers: { 'Content-Range': `bytes ${begin}-${end}/${data.length}` },
+        });
+      };
+      const transport = await createLocalPdfRangeTransport({
+        onError: () => {},
+        url,
+        signal: new AbortController().signal,
+        fetchImpl,
+      });
+      const loadingTask = transport.open(PDF_RANGE_CHUNK_BYTES);
+      const cache = new PdfDocumentCache();
+      try {
+        const document = await loadingTask.promise;
+        const page = await document.getPage(2);
+        const lease = cache.register(url, {
+          document,
+          setErrorHandler: (handler) => transport.setErrorHandler(handler),
+          dispose: () => loadingTask.destroy(),
+        });
+        const leaseFailure = Promise.withResolvers<never>();
+        leaseFailure.promise.catch(() => {});
+        lease.setErrorHandler(leaseFailure.reject);
+        failLaterRange = true;
+
+        await expect(Promise.race([page.getOperatorList(), leaseFailure.promise])).rejects.toThrow(
+          'PDF resource did not honor a byte range request'
+        );
+        expect(cache.acquire(url)).toBeUndefined();
+        lease.release();
+      } finally {
+        await cache.dispose();
+        await loadingTask.destroy();
+      }
+    });
+  });
+
+  describe('document cache', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('reuses a released document until its idle lifetime expires', () => {
+      vi.useFakeTimers();
+      const cache = new PdfDocumentCache({ ttlMs: 1_000 });
+      const { resource, disposeCalls } = makePdfDocumentResource();
+      const lease = cache.register('lody-resource://file/a', resource);
+      lease.release();
+      expect(disposeCalls()).toBe(0);
+
+      const reopened = cache.acquire('lody-resource://file/a');
+      expect(reopened?.document).toBe(resource.document);
+      reopened?.release();
+
+      vi.advanceTimersByTime(999);
+      expect(disposeCalls()).toBe(0);
+      vi.advanceTimersByTime(1);
+      expect(disposeCalls()).toBe(1);
+      expect(cache.acquire('lody-resource://file/a')).toBeUndefined();
+    });
+
+    it('keeps active documents while trimming the oldest idle entries', () => {
+      vi.useFakeTimers();
+      const cache = new PdfDocumentCache({ ttlMs: 1_000, maxIdleEntries: 1 });
+      const first = makePdfDocumentResource();
+      const second = makePdfDocumentResource();
+      cache.register('lody-resource://file/a', first.resource).release();
+      cache.register('lody-resource://file/b', second.resource).release();
+
+      expect(first.disposeCalls()).toBe(1);
+      expect(second.disposeCalls()).toBe(0);
+      const reopened = cache.acquire('lody-resource://file/b');
+      expect(reopened?.document).toBe(second.resource.document);
+      reopened?.release();
+
+      vi.advanceTimersByTime(1_000);
+      expect(second.disposeCalls()).toBe(1);
+    });
+
+    it('invalidates an entry on failure and reports it to every active lease', () => {
+      const cache = new PdfDocumentCache();
+      const { resource, disposeCalls } = makePdfDocumentResource();
+      const first = cache.register('lody-resource://file/a', resource);
+      const second = cache.register('lody-resource://file/a', resource);
+      const errors: unknown[] = [];
+      first.setErrorHandler((error) => errors.push(error));
+      const failure = new Error('stale resource');
+      resource.emitError(failure);
+
+      expect(errors).toEqual([failure]);
+      expect(cache.acquire('lody-resource://file/a')).toBeUndefined();
+      expect(disposeCalls()).toBe(0);
+
+      first.release();
+      expect(disposeCalls()).toBe(0);
+      second.release();
+      expect(disposeCalls()).toBe(1);
+    });
+
+    it('disposes an idle entry when its transport fails', () => {
+      vi.useFakeTimers();
+      const cache = new PdfDocumentCache({ ttlMs: 1_000 });
+      const { resource, disposeCalls } = makePdfDocumentResource();
+      cache.register('lody-resource://file/a', resource).release();
+
+      resource.emitError(new Error('stale resource'));
+      expect(disposeCalls()).toBe(1);
+      vi.advanceTimersByTime(1_000);
+      expect(disposeCalls()).toBe(1);
+      expect(cache.acquire('lody-resource://file/a')).toBeUndefined();
+    });
+
+    it('does not displace a document that another preview is still using', () => {
+      vi.useFakeTimers();
+      const cache = new PdfDocumentCache({ ttlMs: 1_000 });
+      const first = makePdfDocumentResource();
+      const duplicate = makePdfDocumentResource();
+      const firstLease = cache.register('lody-resource://file/a', first.resource);
+      const duplicateLease = cache.register('lody-resource://file/a', duplicate.resource);
+
+      duplicateLease.release();
+      expect(duplicate.disposeCalls()).toBe(1);
+      firstLease.release();
+      expect(first.disposeCalls()).toBe(0);
+      const reopened = cache.acquire('lody-resource://file/a');
+      expect(reopened?.document).toBe(first.resource.document);
+      reopened?.release();
     });
   });
 
