@@ -688,3 +688,522 @@ async fn evict_workspace_cleans_all_subsystems_avoids_e2ee_reentrancy_and_retrie
     srv_task.abort();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[tokio::test]
+async fn execute_fail_closed_allowlist_blocks_all_mutations_unknowns_and_non_plaintext_shares() {
+    let dir = std::env::temp_dir().join(format!("lody-rt-inv1-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let make_runtime = |read_only_offline: bool| {
+        let (client_io, _server_io) = duplex(8192);
+        let repo_client = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let e2ee = Arc::new(ReentrancyCheckedE2eeEngine::new());
+        let profile = test_profile();
+        let runtime = LodyClientRuntime::new(
+            repo_client,
+            Arc::new(TestBackend {
+                profile: profile.clone(),
+            }),
+            Arc::new(TestBridge),
+            Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+            Arc::new(VirtualClock::new(1_000)),
+        );
+        (runtime, e2ee, profile, _server_io, read_only_offline)
+    };
+
+    let (runtime, e2ee, profile, _srv_online, _) = make_runtime(false);
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start online runtime");
+
+    let (offline_rt, offline_e2ee, offline_profile, _srv_offline, _) = make_runtime(true);
+    offline_rt
+        .start(ClientStartConfig {
+            server_profile: offline_profile,
+            base_data_dir: dir.join("offline"),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        })
+        .await
+        .expect("start offline runtime");
+
+    let ws_plain = WorkspaceId("ws-inv1-plain".to_string());
+    let ws_enc = WorkspaceId("ws-inv1-enc".to_string());
+    let ws_unknown = WorkspaceId("ws-inv1-unknown".to_string());
+    let g = "e".repeat(64);
+
+    e2ee.modes
+        .write()
+        .insert(ws_plain.clone(), WorkspaceSecurityMode::Plaintext);
+    e2ee.modes.write().insert(
+        ws_enc.clone(),
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: g.clone(),
+        },
+    );
+    offline_e2ee
+        .modes
+        .write()
+        .insert(ws_plain.clone(), WorkspaceSecurityMode::Plaintext);
+
+    let mutating_commands = |ws: &WorkspaceId| -> Vec<(&'static str, ClientCommand)> {
+        vec![
+            (
+                "workspace.set_pin_section",
+                ClientCommand::Workspace {
+                    action: "set_pin_section".to_string(),
+                    workspace_id: Some(ws.clone()),
+                    payload: json!({ "sectionId": "sec-1", "value": {} }),
+                },
+            ),
+            (
+                "workspace.delete_pin_section",
+                ClientCommand::Workspace {
+                    action: "delete_pin_section".to_string(),
+                    workspace_id: Some(ws.clone()),
+                    payload: json!({ "sectionId": "sec-1" }),
+                },
+            ),
+            (
+                "workspace.upsert_agent_role",
+                ClientCommand::Workspace {
+                    action: "upsert_agent_role".to_string(),
+                    workspace_id: Some(ws.clone()),
+                    payload: json!({ "roleId": "r-1", "value": {} }),
+                },
+            ),
+            (
+                "workspace.delete_agent_role",
+                ClientCommand::Workspace {
+                    action: "delete_agent_role".to_string(),
+                    workspace_id: Some(ws.clone()),
+                    payload: json!({ "roleId": "r-1" }),
+                },
+            ),
+            (
+                "workspace.upsert_mcp_server",
+                ClientCommand::Workspace {
+                    action: "upsert_mcp_server".to_string(),
+                    workspace_id: Some(ws.clone()),
+                    payload: json!({ "mcpServerId": "m-1", "value": {} }),
+                },
+            ),
+            (
+                "workspace.delete_mcp_server",
+                ClientCommand::Workspace {
+                    action: "delete_mcp_server".to_string(),
+                    workspace_id: Some(ws.clone()),
+                    payload: json!({ "mcpServerId": "m-1" }),
+                },
+            ),
+            (
+                "workspace.unknown_action",
+                ClientCommand::Workspace {
+                    action: "future_mutation".to_string(),
+                    workspace_id: Some(ws.clone()),
+                    payload: json!({}),
+                },
+            ),
+            (
+                "extended.catalog.set_pin_section",
+                ClientCommand::Extended {
+                    namespace: "catalog".to_string(),
+                    action: "set_pin_section".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0, "sectionId": "sec-1", "value": {} }),
+                },
+            ),
+            (
+                "extended.catalog.delete_pin_section",
+                ClientCommand::Extended {
+                    namespace: "catalog".to_string(),
+                    action: "delete_pin_section".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0, "sectionId": "sec-1" }),
+                },
+            ),
+            (
+                "extended.catalog.upsert_agent_role",
+                ClientCommand::Extended {
+                    namespace: "catalog".to_string(),
+                    action: "upsert_agent_role".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspace_id": ws.0, "roleId": "r-1", "value": {} }),
+                },
+            ),
+            (
+                "extended.catalog.delete_agent_role",
+                ClientCommand::Extended {
+                    namespace: "catalog".to_string(),
+                    action: "delete_agent_role".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0, "roleId": "r-1" }),
+                },
+            ),
+            (
+                "extended.catalog.upsert_mcp_server",
+                ClientCommand::Extended {
+                    namespace: "catalog".to_string(),
+                    action: "upsert_mcp_server".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0, "mcpServerId": "m-1", "value": {} }),
+                },
+            ),
+            (
+                "extended.catalog.delete_mcp_server",
+                ClientCommand::Extended {
+                    namespace: "catalog".to_string(),
+                    action: "delete_mcp_server".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0, "mcpServerId": "m-1" }),
+                },
+            ),
+            (
+                "extended.catalog.unknown_action",
+                ClientCommand::Extended {
+                    namespace: "catalog".to_string(),
+                    action: "future_catalog_write".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0 }),
+                },
+            ),
+            (
+                "extended.settings.set",
+                ClientCommand::Extended {
+                    namespace: "settings".to_string(),
+                    action: "set".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0, "key": "k", "value": "v" }),
+                },
+            ),
+            (
+                "extended.settings.delete",
+                ClientCommand::Extended {
+                    namespace: "settings".to_string(),
+                    action: "delete".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0, "key": "k" }),
+                },
+            ),
+            (
+                "extended.settings.register_push_device",
+                ClientCommand::Extended {
+                    namespace: "settings".to_string(),
+                    action: "register_push_device".to_string(),
+                    schema_version: 1,
+                    payload: json!({
+                        "workspaceId": ws.0,
+                        "platform": "ios",
+                        "deviceToken": "tok"
+                    }),
+                },
+            ),
+            (
+                "extended.settings.unknown",
+                ClientCommand::Extended {
+                    namespace: "settings".to_string(),
+                    action: "reset_all".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0 }),
+                },
+            ),
+            (
+                "extended.preview.comments_add",
+                ClientCommand::Extended {
+                    namespace: "preview".to_string(),
+                    action: "comments_add".to_string(),
+                    schema_version: 1,
+                    payload: json!({
+                        "workspaceId": ws.0,
+                        "targetId": "t-1",
+                        "comment": { "text": "hi" }
+                    }),
+                },
+            ),
+            (
+                "extended.preview.unknown",
+                ClientCommand::Extended {
+                    namespace: "preview".to_string(),
+                    action: "comments_delete".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0 }),
+                },
+            ),
+            (
+                "extended.search.define_index",
+                ClientCommand::Extended {
+                    namespace: "search".to_string(),
+                    action: "define_index".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0 }),
+                },
+            ),
+            (
+                "extended.search.drop_index",
+                ClientCommand::Extended {
+                    namespace: "search".to_string(),
+                    action: "drop_index".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0 }),
+                },
+            ),
+            (
+                "extended.search.unknown",
+                ClientCommand::Extended {
+                    namespace: "search".to_string(),
+                    action: "reindex".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0 }),
+                },
+            ),
+            (
+                "extended.message.send",
+                ClientCommand::Extended {
+                    namespace: "message".to_string(),
+                    action: "send".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0, "sessionId": "s-1" }),
+                },
+            ),
+            (
+                "extended.client.unknown",
+                ClientCommand::Extended {
+                    namespace: "client".to_string(),
+                    action: "future_client_write".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0 }),
+                },
+            ),
+            (
+                "extended.mobile.unknown",
+                ClientCommand::Extended {
+                    namespace: "mobile".to_string(),
+                    action: "future_mobile_write".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0 }),
+                },
+            ),
+            (
+                "extended.unknown_namespace",
+                ClientCommand::Extended {
+                    namespace: "future_ns".to_string(),
+                    action: "anything".to_string(),
+                    schema_version: 1,
+                    payload: json!({ "workspaceId": ws.0 }),
+                },
+            ),
+            (
+                "session.unknown_action",
+                ClientCommand::Session {
+                    action: "future_session_write".to_string(),
+                    workspace_id: ws.clone(),
+                    session_id: Some(SessionId("s-1".to_string())),
+                    turn_id: None,
+                    payload: json!({}),
+                },
+            ),
+        ]
+    };
+
+    // 1. Guest (`ReadOnlyRole`) blocks EVERY mutating/unknown command with `workspace_read_only`.
+    runtime.set_workspace_read_only_for(&ws_plain, true);
+    for (label, cmd) in mutating_commands(&ws_plain) {
+        let err = runtime
+            .execute(cmd)
+            .await
+            .expect_err(&format!("Guest must block {label}"));
+        assert_eq!(err.kind, PortErrorKind::Forbidden, "{label}: {err:?}");
+        assert_eq!(err.message, "workspace_read_only", "{label}: {err:?}");
+    }
+
+    // Verified read-only/status commands remain allowed for Guest.
+    assert!(
+        runtime
+            .execute(ClientCommand::Workspace {
+                action: "status".to_string(),
+                workspace_id: Some(ws_plain.clone()),
+                payload: json!({}),
+            })
+            .await
+            .is_ok()
+    );
+    assert!(
+        runtime
+            .execute(ClientCommand::Extended {
+                namespace: "client".to_string(),
+                action: "status".to_string(),
+                schema_version: 1,
+                payload: json!({ "workspaceId": ws_plain.0 }),
+            })
+            .await
+            .is_ok()
+    );
+
+    // 2. `read_only_offline == true` blocks EVERY mutating/unknown command with `workspace_read_only`.
+    for (label, cmd) in mutating_commands(&ws_plain) {
+        let err = offline_rt
+            .execute(cmd)
+            .await
+            .expect_err(&format!("read_only_offline must block {label}"));
+        assert_eq!(err.kind, PortErrorKind::Forbidden, "{label}: {err:?}");
+        assert_eq!(err.message, "workspace_read_only", "{label}: {err:?}");
+    }
+
+    // 3. Encrypted `SealingHeld`, `AwaitingKeys`, and `UpgradeRequired` block EVERY mutating/unknown command.
+    for (state_label, state, expected_msg, as_guest) in [
+        (
+            "SealingHeld",
+            E2eeStateV2::SealingHeld {
+                workspace_id: ws_enc.clone(),
+                epoch: Some(1),
+            },
+            "e2ee_workspace_locked",
+            false,
+        ),
+        (
+            "AwaitingKeys",
+            E2eeStateV2::AwaitingKeys {
+                workspace_id: ws_enc.clone(),
+                epoch: Some(1),
+            },
+            "e2ee_workspace_locked",
+            false,
+        ),
+        (
+            "UpgradeRequired",
+            E2eeStateV2::UpgradeRequired {
+                workspace_id: ws_enc.clone(),
+                upgrade_required: "v99".to_string(),
+            },
+            "e2ee_upgrade_required",
+            true,
+        ),
+    ] {
+        runtime.set_workspace_read_only_for(&ws_enc, as_guest);
+        e2ee.states_v2.write().insert(ws_enc.clone(), state);
+        for (label, cmd) in mutating_commands(&ws_enc) {
+            let err = runtime
+                .execute(cmd)
+                .await
+                .expect_err(&format!("{state_label} must block {label}"));
+            assert_eq!(
+                err.kind,
+                PortErrorKind::Forbidden,
+                "{state_label}/{label}: {err:?}"
+            );
+            assert_eq!(err.message, expected_msg, "{state_label}/{label}: {err:?}");
+        }
+    }
+
+    // 4. `publish_share` & `revoke_share` hard-reject `!Plaintext` (`Encrypted` + `Unlocked`, and `Unknown`).
+    runtime.set_workspace_read_only_for(&ws_enc, false);
+    e2ee.states_v2.write().insert(
+        ws_enc.clone(),
+        E2eeStateV2::Unlocked {
+            workspace_id: ws_enc.clone(),
+            genesis_hash: g,
+            epoch: Some(1),
+            can_seal_writes: true,
+            installed_epochs: vec![1],
+            write_grace_deadline_ms: None,
+        },
+    );
+    for (action, payload) in [
+        ("publish_share", json!({ "sessionId": "s-1" })),
+        ("revoke_share", json!({ "shareId": "sh-1" })),
+    ] {
+        let enc_err = runtime
+            .execute(ClientCommand::Session {
+                action: action.to_string(),
+                workspace_id: ws_enc.clone(),
+                session_id: Some(SessionId("s-1".to_string())),
+                turn_id: None,
+                payload: payload.clone(),
+            })
+            .await
+            .expect_err(&format!("Encrypted Unlocked must reject {action}"));
+        assert_eq!(enc_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(enc_err.message, "e2ee_sharing_disabled");
+
+        let ext_enc_err = runtime
+            .execute(ClientCommand::Extended {
+                namespace: "message".to_string(),
+                action: action.to_string(),
+                schema_version: 1,
+                payload: json!({
+                    "workspaceId": ws_enc.0,
+                    "sessionId": "s-1",
+                    "shareId": "sh-1",
+                }),
+            })
+            .await
+            .expect_err(&format!(
+                "Extended(message, {action}) must reject Encrypted"
+            ));
+        assert_eq!(ext_enc_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(ext_enc_err.message, "e2ee_sharing_disabled");
+
+        let unk_err = runtime
+            .execute(ClientCommand::Session {
+                action: action.to_string(),
+                workspace_id: ws_unknown.clone(),
+                session_id: Some(SessionId("s-1".to_string())),
+                turn_id: None,
+                payload,
+            })
+            .await
+            .expect_err(&format!("Unknown workspace must fail closed on {action}"));
+        assert_eq!(unk_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(unk_err.message, "e2ee_workspace_locked");
+    }
+
+    // 5. `RuntimeRpcMethod::access_class` fail-closed allowlists on `SessionSharing` & `SessionAutomation`.
+    assert_eq!(
+        RuntimeRpcMethod::SessionSharing.access_class(&json!({ "action": "read" })),
+        RuntimeRpcAccessClass::ReadOnly
+    );
+    assert_eq!(
+        RuntimeRpcMethod::SessionSharing.access_class(&json!({ "action": "close" })),
+        RuntimeRpcAccessClass::ReadOnly
+    );
+    assert_eq!(
+        RuntimeRpcMethod::SessionSharing.access_class(&json!({ "action": "publish" })),
+        RuntimeRpcAccessClass::WorkspaceWrite
+    );
+    assert_eq!(
+        RuntimeRpcMethod::SessionSharing.access_class(&json!({ "action": "unknown_share_op" })),
+        RuntimeRpcAccessClass::WorkspaceWrite
+    );
+    assert_eq!(
+        RuntimeRpcMethod::SessionAutomation
+            .access_class(&json!({ "command": { "action": "list" } })),
+        RuntimeRpcAccessClass::ReadOnly
+    );
+    assert_eq!(
+        RuntimeRpcMethod::SessionAutomation
+            .access_class(&json!({ "command": { "action": "settings" } })),
+        RuntimeRpcAccessClass::ReadOnly
+    );
+    assert_eq!(
+        RuntimeRpcMethod::SessionAutomation
+            .access_class(&json!({ "command": { "action": "configure" } })),
+        RuntimeRpcAccessClass::WorkspaceWrite
+    );
+    assert_eq!(
+        RuntimeRpcMethod::SessionAutomation
+            .access_class(&json!({ "command": { "action": "future_op" } })),
+        RuntimeRpcAccessClass::WorkspaceWrite
+    );
+
+    drop(std::fs::remove_dir_all(&dir));
+}

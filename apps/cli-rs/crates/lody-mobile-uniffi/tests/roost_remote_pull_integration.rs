@@ -1740,3 +1740,418 @@ fn real_http_403_fails_closed_with_forbidden_across_roost_and_loro_consumers() {
         drop(std::fs::remove_dir_all(&dir));
     });
 }
+
+#[test]
+fn real_repo_engine_inv2_unsynced_cached_roost_cold_loro_403_and_legacy_meta_strict_pull() {
+    shared_test_runtime().block_on(async {
+        let dir_a = make_temp_dir("inv2-eng-a");
+        let dir_b = make_temp_dir("inv2-eng-b");
+        let dir_c = make_temp_dir("inv2-eng-c");
+        let cloud = SimStreamsCloud::new();
+        let streams_url = "http://sim.test".to_string();
+        let ws = WorkspaceId("ws-inv2".to_string());
+        let seed_a = [0x91u8; 32];
+        let seed_b = [0x92u8; 32];
+
+        let e2ee_a = Arc::new(PlaintextE2eeEngine::new(seed_a));
+        let e2ee_b = Arc::new(PlaintextE2eeEngine::new(seed_b));
+        let e2ee_c = Arc::new(PlaintextE2eeEngine::new([0x93u8; 32]));
+        e2ee_a.set_plaintext(&ws);
+        e2ee_b.set_plaintext(&ws);
+        e2ee_c.set_plaintext(&ws);
+
+        let (eng_a, client_a, rt_a) = start_runtime(
+            &dir_a,
+            Some(streams_url.clone()),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_a),
+        )
+        .await;
+        let (eng_b, client_b, rt_b) = start_runtime(
+            &dir_b,
+            Some(streams_url.clone()),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_b),
+        )
+        .await;
+        let (eng_c, _client_c, rt_c) = start_runtime(
+            &dir_c,
+            Some(streams_url),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_c),
+        )
+        .await;
+
+        for rt in [&rt_a, &rt_b, &rt_c] {
+            let _ = rt
+                .execute(ClientCommand::Workspace {
+                    action: "set_active".to_string(),
+                    workspace_id: Some(ws.clone()),
+                    payload: json!({}),
+                })
+                .await
+                .expect("attach workspace");
+        }
+
+        let ns_a = client_a.namespace(&ws.0, NamespaceConfig::default());
+        let ns_b = client_b.namespace(&ws.0, NamespaceConfig::default());
+
+        // --- Part (a): Unsynced Roost session with 1 cached local turn (`!tracked_synced && !tracked_roost.is_empty()`) ---
+        let sid_cached = SessionId("sess-inv2-cached".to_string());
+        seed_machine_and_roost_session(
+            &ns_a,
+            &ws,
+            &sid_cached,
+            "m-inv2",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )
+        .await;
+        let roost_a = ns_a.roost(session_roost_id(&ws, &sid_cached));
+        let _ = seal_roost_turn(
+            &roost_a,
+            seed_a,
+            "message",
+            "u-cached-1",
+            "primary",
+            json!({
+                "id": "u-cached-1",
+                "role": "user",
+                "status": "handled",
+                "timestamp": "2026-12-18T00:00:01Z",
+                "items": [{ "type": "text", "text": "cached turn 1" }]
+            }),
+        )
+        .await;
+        let _ = ns_a.sync_all(None).await.expect("push initial roost state");
+
+        // Open `sid_cached` on Engine A while remote returns transient 503 on `%3Ash%3A` so
+        // `session_sync` loads the 1 cached local turn (`!tracked_roost.is_empty()`) while leaving
+        // remote sync health `"retrying"` (`remote_synced == false`).
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Ash%3A", Some(SimFault::Retryable))
+            .await;
+        drop(
+            rt_a.runtime_call(
+                Some(&ws),
+                "openSession",
+                json!({ "workspaceId": ws.0, "sessionId": sid_cached.0 }),
+            )
+            .await,
+        );
+
+        // (a1) Under HTTP 503/403 on `%3Ash%3A`, `sendTurn(guide: true, mcpServerIds: [])` MUST
+        //      STILL pull remote and fail closed with `NotSent` (never skip pull just because
+        //      `tracked_roost` is non-empty!).
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Ash%3A", Some(SimFault::Forbidden))
+            .await;
+        let send_403_val = rt_a
+            .runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_cached.0,
+                    "id": "u-guide-403",
+                    "userId": "user-1",
+                    "text": "guide while 403",
+                    "guide": true,
+                    "mcpServerIds": []
+                }),
+            )
+            .await
+            .expect("sendTurn returns structured NotSent");
+        let send_403: SendTurnResult =
+            serde_json::from_value(send_403_val).expect("decode send_403");
+        assert!(
+            matches!(send_403, SendTurnResult::NotSent { .. }),
+            "unsynced cached Roost session must pull remote and return NotSent on 403, got {send_403:?}"
+        );
+        let steer_403_err = rt_a
+            .runtime_call(
+                Some(&ws),
+                "controlTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_cached.0,
+                    "action": "steer",
+                    "turnId": "",
+                    "userId": "user-1",
+                    "text": "steer while 403"
+                }),
+            )
+            .await
+            .expect_err("controlTurn(steer) on unsynced cached Roost session must fail closed on 403");
+        assert_eq!(steer_403_err.kind, PortErrorKind::Forbidden);
+
+        // (a2) Clear fault; Peer Engine B pushes a brand-new active daemon assistant turn into
+        //      `{ws}:sh:{sid_cached}` while Engine A is STILL in unsynced `"retrying"` state!
+        cloud.clear_faults().await;
+        let _ = ns_b.sync_all(None).await.expect("peer B sync initial");
+        let roost_b = ns_b.roost(session_roost_id(&ws, &sid_cached));
+        let _ = seal_roost_turn(
+            &roost_b,
+            seed_b,
+            "message",
+            "asst-remote-active",
+            "primary",
+            json!({
+                "id": "asst-remote-active",
+                "role": "assistant",
+                "userTurnId": "u-cached-1",
+                "status": "running",
+                "finished": false,
+                "timestamp": "2026-12-18T00:00:05Z",
+                "items": [{ "type": "text", "text": "working..." }]
+            }),
+        )
+        .await;
+        let _ = ns_b.sync_all(None).await.expect("peer B push active turn");
+
+        // Now Engine A calls `sendTurn(guide: true, mcpServerIds: [])` — `hydrate_roost_turns_if_cold`
+        // MUST pull remote, discover `asst-remote-active`, and route as a guide turn (`awaitingGuide: true`)
+        // instead of seeing only the stale cached user turn and falling through to direct send!
+        let guide_ok_val = rt_a
+            .runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_cached.0,
+                    "id": "u-guide-live",
+                    "userId": "user-1",
+                    "text": "please refine",
+                    "guide": true,
+                    "mcpServerIds": []
+                }),
+            )
+            .await
+            .expect("guide sendTurn succeeds after pulling new remote active turn");
+        let guide_ok: SendTurnResult =
+            serde_json::from_value(guide_ok_val).expect("decode guide_ok");
+        assert!(
+            matches!(
+                guide_ok,
+                SendTurnResult::Accepted { .. }
+                    | SendTurnResult::Uploaded {
+                        awaiting_guide: Some(true),
+                        ..
+                    }
+            ),
+            "expected guide sendTurn to detect remote active assistant turn, got {guide_ok:?}"
+        );
+        // Confirm `lodySteerLinks["u-guide-live"].targetId == "asst-remote-active"` in `:s:<sid>`!
+        let doc_a = session_doc(&ns_a, &sid_cached);
+        let doc_snap = doc_a
+            .read(Vec::new(), ReadMode::LocalOnly)
+            .await
+            .expect("read local session doc");
+        let doc_json: Value = serde_json::to_value(WireValue(doc_snap.value)).expect("doc json");
+        assert_eq!(
+            doc_json["lodySteerLinks"]["u-guide-live"]["targetId"],
+            json!("asst-remote-active"),
+            "hydrate_roost_turns_if_cold must have pulled peer B's active turn as steer target: {doc_json}"
+        );
+
+        // --- Part (b): Pro-tier cold non-Roost Loro `sendTurn` under HTTP 403 returns `NotSent`
+        //               WITHOUT writing locally to `:s:<sid>` ---
+        let sid_cold_loro = SessionId("sess-inv2-cold-loro".to_string());
+        let sdoc_cold_loro = session_doc_id(&sid_cold_loro);
+        ns_a.meta()
+            .batch(
+                vec![
+                    FlockOp::Put {
+                        key: flock_key(&["e", &sdoc_cold_loro]),
+                        value: wire_val(&json!(true)),
+                    },
+                    set_doc_meta_field(&sdoc_cold_loro, "id", wire_val(&json!(sid_cold_loro.0))),
+                    set_doc_meta_field(&sdoc_cold_loro, "machineId", wire_val(&json!("m-inv2"))),
+                    set_doc_meta_field(
+                        &sdoc_cold_loro,
+                        "agentConfigId",
+                        wire_val(&json!("cfg-codex")),
+                    ),
+                    set_doc_meta_field(&sdoc_cold_loro, "cliType", wire_val(&json!("builtin"))),
+                    set_doc_meta_field(&sdoc_cold_loro, "agentType", wire_val(&json!("codex"))),
+                ],
+                None,
+            )
+            .await
+            .expect("seed cold Loro session meta");
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3As%3A", Some(SimFault::Forbidden))
+            .await;
+
+        let cold_send_val = rt_a
+            .runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_cold_loro.0,
+                    "id": "u-cold-loro-403",
+                    "userId": "user-1",
+                    "text": "must not write locally on 403",
+                    "billingEntitlement": {
+                        "effectivePlanTier": "pro",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect("cold Loro sendTurn returns structured NotSent");
+        let cold_send: SendTurnResult =
+            serde_json::from_value(cold_send_val).expect("decode cold_send");
+        assert!(
+            matches!(cold_send, SendTurnResult::NotSent { .. }),
+            "pro-tier cold Loro sendTurn under HTTP 403 must return NotSent, got {cold_send:?}"
+        );
+        // Verify ZERO local write landed in `:s:<sid_cold_loro>` (`mq` must be absent/empty)!
+        let cold_doc = session_doc(&ns_a, &sid_cold_loro);
+        let cold_doc_val: Value = match cold_doc.read(Vec::new(), ReadMode::LocalOnly).await {
+            Ok(snap) => serde_json::to_value(WireValue(snap.value)).expect("decode cold doc"),
+            Err(_) => Value::Null,
+        };
+        assert!(
+            cold_doc_val
+                .get("mq")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty),
+            "cold Loro sendTurn under HTTP 403 must NOT write locally to mq: {cold_doc_val}"
+        );
+
+        // Also verify sibling cold non-Roost Loro RPCs fail closed with `Forbidden` under HTTP 403!
+        for (method, params) in [
+            (
+                "retryPendingInput",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_cold_loro.0,
+                    "inputId": "u-cold-1"
+                }),
+            ),
+            (
+                "manageMessageQueue",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_cold_loro.0,
+                    "action": "remove",
+                    "itemId": "u-cold-1"
+                }),
+            ),
+            (
+                "respondPermission",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_cold_loro.0,
+                    "requestId": "req-cold-1",
+                    "optionId": "allow"
+                }),
+            ),
+        ] {
+            let err = rt_a
+                .runtime_call(Some(&ws), method, params)
+                .await
+                .expect_err(&format!("cold Loro {method} under HTTP 403 must fail closed"));
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "{method}: {err:?}");
+        }
+
+        // --- Part (c): Two-engine post-first-`:meta`-pull remote Roost session + cold `:meta`
+        //               503/403 in `reject_legacy_session_write_if_roost` ---
+        cloud.clear_faults().await;
+        // 1. Engine A reads `:meta` once via `ReadMode::PullOnce` (populating `cold_pulled`!).
+        let _ = ns_a
+            .meta()
+            .read(ReadMode::PullOnce)
+            .await
+            .expect("populate Engine A cold_pulled for :meta");
+
+        // 2. Peer Engine B creates a brand-new Roost session `sess-peer-roost` and pushes `:meta`!
+        let sid_peer_roost = SessionId("sess-inv2-peer-roost".to_string());
+        seed_machine_and_roost_session(
+            &ns_b,
+            &ws,
+            &sid_peer_roost,
+            "m-inv2",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )
+        .await;
+        let _ = ns_b
+            .sync_all(None)
+            .await
+            .expect("peer B push new Roost session :meta");
+
+        // 3. Engine A calls legacy `ClientCommand::Session` write on `sid_peer_roost` — MUST pull
+        //    fresh `:meta` strictly (ignoring stale `cold_pulled`) and reject with CapabilityUnavailable!
+        for action in ["send_message", "rename", "resolve_permission"] {
+            let legacy_err = rt_a
+                .execute(ClientCommand::Session {
+                    action: action.to_string(),
+                    workspace_id: ws.clone(),
+                    session_id: Some(sid_peer_roost.clone()),
+                    turn_id: None,
+                    payload: json!({
+                        "prompt": "legacy bypass attempt",
+                        "title": "legacy rename",
+                        "requestId": "req-1",
+                        "optionId": "allow"
+                    }),
+                })
+                .await
+                .expect_err(&format!(
+                    "legacy ClientCommand::Session({action}) must pull fresh :meta and reject peer Roost session"
+                ));
+            assert_eq!(
+                legacy_err.kind,
+                PortErrorKind::CapabilityUnavailable,
+                "{action}: {legacy_err:?}"
+            );
+            assert!(
+                legacy_err.message.contains("use unified runtime_call"),
+                "{action}: {legacy_err:?}"
+            );
+        }
+
+        // 4. Cold Engine C (never read `:meta`!) hitting HTTP 503 then HTTP 403 on `%3Ameta`
+        //    MUST fail closed (Unavailable on 503, Forbidden on 403) instead of bypassing!
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
+            .await;
+        let cold_meta_503 = rt_c
+            .execute(ClientCommand::Session {
+                action: "send_message".to_string(),
+                workspace_id: ws.clone(),
+                session_id: Some(sid_peer_roost.clone()),
+                turn_id: None,
+                payload: json!({ "prompt": "bypass on 503" }),
+            })
+            .await
+            .expect_err("cold :meta HTTP 503 must fail closed in reject_legacy_session_write_if_roost");
+        assert_eq!(cold_meta_503.kind, PortErrorKind::Unavailable);
+
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Forbidden))
+            .await;
+        let cold_meta_403 = rt_c
+            .execute(ClientCommand::Session {
+                action: "send_message".to_string(),
+                workspace_id: ws.clone(),
+                session_id: Some(sid_peer_roost.clone()),
+                turn_id: None,
+                payload: json!({ "prompt": "bypass on 403" }),
+            })
+            .await
+            .expect_err("cold :meta HTTP 403 must fail closed in reject_legacy_session_write_if_roost");
+        assert_eq!(cold_meta_403.kind, PortErrorKind::Forbidden);
+
+        drop(rt_a.stop().await);
+        drop(rt_b.stop().await);
+        drop(rt_c.stop().await);
+        drop(eng_a);
+        drop(eng_b);
+        drop(eng_c);
+        drop(std::fs::remove_dir_all(&dir_a));
+        drop(std::fs::remove_dir_all(&dir_b));
+        drop(std::fs::remove_dir_all(&dir_c));
+    });
+}

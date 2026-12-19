@@ -96,8 +96,7 @@ pub(super) async fn resolve_turn_quota_reason(
             None => match read_session_doc_root_strict(runtime, ns, ws, sid).await {
                 Ok((_, root)) => Some(count_billable_from_doc_root(&root)),
                 Err(err) if err.kind == PortErrorKind::NotFound => Some(0),
-                Err(err) if err.kind == PortErrorKind::Forbidden => return Err(err),
-                Err(_) => None,
+                Err(err) => return Err(err),
             },
         },
     };

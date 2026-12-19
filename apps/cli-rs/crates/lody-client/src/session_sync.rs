@@ -559,7 +559,7 @@ impl WorkspaceSessionCoordinator {
                 guard = gate.lock.lock() => guard,
             };
             waiter_guard.release_now();
-            while let Some(next_pull) = gate.take_pending() {
+            while let Some(next_pull) = gate.take_pending_for(true) {
                 let stop = cancel.is_cancelled() || coord.workspace_cancel.is_cancelled() || {
                     let store = coord.store.lock();
                     store.workspace_e2ee_halt.is_some() || !store.sessions.contains_key(&sid)
@@ -1346,15 +1346,16 @@ impl WorkspaceSessionCoordinator {
 
         let gate = self.session_refresh_gate(session_id);
         let _session_guard = gate.lock.lock().await;
-        // Clear any pending dirty flags subsumed by this pass before running.
-        let _cleared_pending = gate.take_pending();
+        // Clear ONLY pending dirty flags subsumed by this pass (`pull_once == false` must NEVER
+        // steal `dirty_pull` owned by `spawn_recovery_task`, `INV-4`).
+        let _cleared_pending = gate.take_pending_for(pull_once);
 
         let result = self
             .refresh_session_once(session_id, pull_once, immediate)
             .await;
 
-        // Run at most ONE coalesced follow-up pass if new pulses arrived while refreshing.
-        if let Some(next_pull) = gate.take_pending()
+        // Run at most ONE coalesced follow-up pass scoped to `pull_once`.
+        if let Some(next_pull) = gate.take_pending_for(pull_once)
             && !cancel.is_cancelled()
             && self.store.lock().workspace_e2ee_halt.is_none()
         {
@@ -1870,21 +1871,30 @@ impl WorkspaceSessionCoordinator {
             let prev_halted = st.e2ee_halted || ws_was_halted;
             st.e2ee_halted = false;
             st.write_blocked_by_e2ee = sealing_held;
-            if next_sync_state.phase == "ready" {
-                st.recovery_backoff_step = 0;
+            let preserve_remote_health = !pull_once
+                && remote
+                && matches!(st.roost_sync_state.phase.as_str(), "retrying" | "refused");
+            if preserve_remote_health {
+                st.roost_sync_state.write_blocked =
+                    (write_blocked || st.roost_sync_state.phase == "refused").then_some(true);
+            } else {
+                if next_sync_state.phase == "ready" {
+                    st.recovery_backoff_step = 0;
+                }
+                st.roost_sync_state = next_sync_state;
+                st.reason = remote_sync_err.map(|e| e.message);
+                st.synced = true;
+                st.status = "live".to_string();
             }
             let cur_epoch = self.current_remote_recovery_epoch();
-            let epoch_catchup = next_sync_state.phase == "retrying"
+            let epoch_catchup = !preserve_remote_health
+                && st.roost_sync_state.phase == "retrying"
                 && cur_epoch > failed_sync_start_epoch
                 && st.last_attempted_epoch < cur_epoch;
             if epoch_catchup {
                 st.last_attempted_epoch = cur_epoch;
             }
             st.presence_entries = ephem;
-            st.roost_sync_state = next_sync_state;
-            st.synced = true;
-            st.status = "live".to_string();
-            st.reason = remote_sync_err.map(|e| e.message);
             if active_ws_halt.is_some() {
                 store.workspace_e2ee_halt = None;
             }
@@ -2818,14 +2828,20 @@ impl WorkspaceSessionCoordinator {
     }
 
     pub(crate) fn billable_turn_count(&self, session_id: &SessionId) -> Option<usize> {
+        let remote = self.remote_configured.load(Ordering::Acquire);
         self.store
             .lock()
             .sessions
             .get(session_id)
-            .filter(|st| st.synced || st.doc_value.is_some() || !st.roost_turns.is_empty())
+            .filter(|st| {
+                !st.e2ee_halted
+                    && (!remote || st.roost_sync_state.phase == "ready")
+                    && (st.synced || st.doc_value.is_some() || !st.roost_turns.is_empty())
+            })
             .and_then(|st| st.billable_turn_count)
     }
 
+    #[cfg(test)]
     pub(crate) fn session_doc_and_roost_snapshot(
         &self,
         session_id: &SessionId,
@@ -2835,6 +2851,24 @@ impl WorkspaceSessionCoordinator {
             .sessions
             .get(session_id)
             .map(|st| (st.synced, st.doc_value.clone(), st.roost_turns.clone()))
+    }
+
+    /// Returns `(remote_synced, doc_value, roost_turns)` for authoritative RPC consumers (`INV-2`).
+    ///
+    /// Unlike `st.synced` (which tracks local UI hydration), `remote_synced` is `false` whenever
+    /// an online workspace session is still in `"retrying"`, `"refused"`, or `"loading"` (or
+    /// `e2ee_halted`), ensuring `sendTurn`, `controlTurn`, and `inspectProposal` run a strict
+    /// remote pull instead of trusting stale local cache.
+    pub(crate) fn session_remote_synced_snapshot(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<(bool, Option<Value>, Vec<RawRoostTurn>)> {
+        let remote = self.remote_configured.load(Ordering::Acquire);
+        self.store.lock().sessions.get(session_id).map(|st| {
+            let remote_synced =
+                st.synced && !st.e2ee_halted && (!remote || st.roost_sync_state.phase == "ready");
+            (remote_synced, st.doc_value.clone(), st.roost_turns.clone())
+        })
     }
 
     pub(crate) fn set_doc_value_and_flush(

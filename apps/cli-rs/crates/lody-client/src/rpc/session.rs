@@ -45,8 +45,8 @@ use super::turns_helpers::resolve_turn_quota_reason;
 use super::{
     S3_S4_CAS_RETRIES, batch_session_meta_cas, best_effort_feature_rpc, decode_params,
     encode_result, load_session_meta_fields_cas, now_epoch_ms, now_iso,
-    read_machine_acp_capability, read_machine_doc_fields, read_mode, require_user_id,
-    require_writable, resolve_s1_ctx, resolve_s2_ctx, trimmed_str, upsert_meta_fields_cas,
+    read_machine_acp_capability, read_machine_doc_fields, require_user_id, require_writable,
+    resolve_s1_ctx, resolve_s2_ctx, trimmed_str, upsert_meta_fields_cas,
     validate_non_empty_session_id,
 };
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
@@ -1700,9 +1700,11 @@ async fn proposal_notice(
 
     let ns = runtime.open_namespace(ws).await?;
     let doc = crate::rooms::session_doc(&ns, &sid);
-    let (_, root) = super::read_session_doc_root(&doc, read_mode(runtime))
-        .await
-        .map_err(|_| proposal_error("session_not_ready"))?;
+    let (_, root) = match read_session_doc_root_strict(runtime, &ns, ws, &sid).await {
+        Ok(pair) => pair,
+        Err(err) if err.kind == PortErrorKind::Forbidden => return Err(err),
+        Err(_) => return Err(proposal_error("session_not_ready")),
+    };
     let history = root["history"].as_array().cloned().unwrap_or_default();
     let found = history.iter().enumerate().find_map(|(i, entry)| {
         if entry["id"] != entry_id && format!("idx:{i}") != entry_id {

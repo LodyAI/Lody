@@ -833,3 +833,278 @@ async fn pull_session_rooms_with_catchup_classifies_http_403_protocol_err_as_ter
 
     srv_task.abort();
 }
+
+#[tokio::test]
+async fn local_refresh_preserves_remote_sync_health_and_does_not_steal_dirty_pull() {
+    let ws = WorkspaceId("ws-inv4-ortho".to_string());
+    let sid = SessionId("sess-inv4-ortho".to_string());
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let sync_calls_srv = Arc::clone(&sync_calls);
+    let (sync_tx, mut sync_rx) = tokio::sync::watch::channel(0usize);
+    let ws_srv = ws.0.clone();
+
+    let (client_io, server_io) = duplex(128 * 1024);
+    let srv_task = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            let reply = match env.request {
+                ClientRequest::SyncRooms { .. } => {
+                    let count = sync_calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    sync_tx.send_replace(count);
+                    ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data: RpcResult::SyncReport {
+                            tx_id: TxId(1),
+                            pushed_frames: 0,
+                            pulled_frames: 1,
+                            blocked_rooms: 0,
+                        },
+                    }
+                }
+                ClientRequest::GetRemoteStatus { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::RemoteStatusSnapshot {
+                        statuses: vec![RemoteStatus {
+                            namespace: ws_srv.clone(),
+                            remote_id: DEFAULT_REMOTE_ID.to_string(),
+                            health: RemoteHealthState::Current,
+                            paused: false,
+                            pending_outbox: 0,
+                            unsealed_outbox: 0,
+                            sealed_outbox: 0,
+                            blocked_rooms: Vec::new(),
+                            last_error: None,
+                        }],
+                    },
+                },
+                ClientRequest::DocRead { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::DocSnapshot {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        value: serde_json::from_value(serde_json::json!({ "history": [] }))
+                            .expect("doc"),
+                    },
+                },
+                ClientRequest::RoostRead { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::DocSnapshot {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        value: serde_json::from_value(serde_json::json!({
+                            "data": { "headers": [], "has_more": false }
+                        }))
+                        .expect("roost"),
+                    },
+                },
+                _ => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                    },
+                },
+            };
+            let encoded = encode_length_prefixed(&reply).expect("encode");
+            if writer.write_all(&encoded).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 64));
+    let (role_policies, default_role_policy) = default_role_policies();
+    let hub = SessionSyncHub::new(
+        clock,
+        bus,
+        plaintext_stub_for(&ws),
+        role_policies,
+        default_role_policy,
+    );
+    let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
+    let coord = hub.ensure_workspace(&ws, ns, None, true);
+    coord
+        .open_session(
+            OpenSessionParams {
+                session_id: sid.0.clone(),
+                history_start: None,
+                history_anchor_id: None,
+            },
+            true,
+        )
+        .await
+        .expect("initial open");
+
+    // --- Repro A1: local refresh MUST preserve `"retrying"`, `http_status`, `reason`, and
+    // `recovery_backoff_step` so `RemoteStatus` recovery stays armed! ---
+    {
+        let mut store = coord.store.lock();
+        let st = store.sessions.get_mut(&sid).expect("tracked session");
+        st.roost_sync_state = RoostHistorySyncState {
+            source: "streams".to_string(),
+            phase: "retrying".to_string(),
+            http_status: Some(503),
+            write_blocked: None,
+        };
+        st.recovery_backoff_step = 2;
+        st.reason = Some("upstream_503".to_string());
+    }
+    coord
+        .refresh_session(&sid, false, true)
+        .await
+        .expect("local refresh during retrying");
+    {
+        let store = coord.store.lock();
+        let st = store.sessions.get(&sid).expect("tracked session");
+        assert_eq!(st.roost_sync_state.phase, "retrying");
+        assert_eq!(st.roost_sync_state.http_status, Some(503));
+        assert_eq!(st.recovery_backoff_step, 2);
+        assert_eq!(st.reason.as_deref(), Some("upstream_503"));
+    }
+    // Verify `evaluate_session_recovery_trigger` STILL fires on `Healthy` transition!
+    let mut armed = HashSet::from([sid.clone()]);
+    let healthy_statuses = vec![RemoteStatus {
+        namespace: ws.0.clone(),
+        remote_id: DEFAULT_REMOTE_ID.to_string(),
+        health: RemoteHealthState::Current,
+        paused: false,
+        pending_outbox: 0,
+        unsealed_outbox: 0,
+        sealed_outbox: 0,
+        blocked_rooms: Vec::new(),
+        last_error: None,
+    }];
+    let ready =
+        coord.collect_sessions_to_recover_on_remote_status(&healthy_statuses, &mut armed, 1);
+    assert_eq!(
+        ready.len(),
+        1,
+        "session must stay armed for recovery after local refresh"
+    );
+    assert_eq!(ready[0].0, sid);
+
+    // --- Repro A2: local refresh MUST preserve non-halted HTTP 403 `"refused"` (and `write_blocked`,
+    // `synced == false`, `status == "error"`)! ---
+    {
+        let mut store = coord.store.lock();
+        let st = store.sessions.get_mut(&sid).expect("tracked session");
+        st.roost_sync_state = RoostHistorySyncState {
+            source: "streams".to_string(),
+            phase: "refused".to_string(),
+            http_status: Some(403),
+            write_blocked: Some(true),
+        };
+        st.reason = Some("write denied".to_string());
+        st.synced = false;
+        st.status = "error".to_string();
+    }
+    coord
+        .refresh_session(&sid, false, true)
+        .await
+        .expect("local refresh during HTTP 403 refused");
+    {
+        let store = coord.store.lock();
+        let st = store.sessions.get(&sid).expect("tracked session");
+        assert_eq!(st.roost_sync_state.phase, "refused");
+        assert_eq!(st.roost_sync_state.http_status, Some(403));
+        assert_eq!(st.roost_sync_state.write_blocked, Some(true));
+        assert_eq!(st.reason.as_deref(), Some("write denied"));
+        assert!(!st.synced);
+        assert_eq!(st.status, "error");
+    }
+
+    // --- Repro B: `refresh_session(sid, false, true)` while recovery waiter is pending MUST NOT
+    // steal `dirty_pull`, so the recovery pull executes once permits free! ---
+    let before_syncs = sync_calls.load(Ordering::SeqCst);
+    let gate = coord.session_refresh_gate(&sid);
+    // Saturate all background recovery permits deterministically so `spawn_recovery_task` marks
+    // `dirty_pull = true`, claims the waiter slot, and parks waiting for a permit (no sleep races).
+    let mut held_permits = Vec::new();
+    while let Ok(permit) = Arc::clone(&coord.background_recovery_permits).try_acquire_owned() {
+        held_permits.push(permit);
+    }
+    coord.spawn_recovery_task(
+        sid.clone(),
+        Duration::ZERO,
+        coord.current_namespace_cancel(),
+    );
+    assert!(
+        gate.dirty_pull.load(Ordering::Acquire),
+        "spawn_recovery_task must set dirty_pull"
+    );
+
+    // Run foreground local refreshes (with and without `dirty_local`) while recovery is parked.
+    gate.mark_dirty(false);
+    coord
+        .refresh_session(&sid, false, true)
+        .await
+        .expect("first local refresh while recovery parked");
+    assert!(
+        gate.dirty_pull.load(Ordering::Acquire),
+        "local refresh must NEVER steal dirty_pull"
+    );
+    assert!(
+        !gate.dirty_local.load(Ordering::Acquire),
+        "local refresh must still consume dirty_local"
+    );
+    coord
+        .refresh_session(&sid, false, true)
+        .await
+        .expect("second local refresh while recovery parked");
+    assert!(
+        gate.dirty_pull.load(Ordering::Acquire),
+        "repeated local refresh must STILL preserve dirty_pull"
+    );
+    assert_eq!(
+        sync_calls.load(Ordering::SeqCst),
+        before_syncs,
+        "local refreshes must not run SyncRooms"
+    );
+
+    // Release permits: parked recovery task wakes, sees `dirty_pull == true`, and executes pull!
+    drop(held_permits);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        sync_rx.wait_for(|&count| count > before_syncs),
+    )
+    .await
+    .expect("timed out waiting for recovery SyncRooms")
+    .expect("sync watch channel stayed open");
+    assert!(
+        sync_calls.load(Ordering::SeqCst) > before_syncs,
+        "recovery task must have called SyncRooms"
+    );
+
+    // Wait for recovery task to finish updating `roost_sync_state` to `"ready"` under `gate.lock`.
+    let _after_guard = gate.lock.lock().await;
+    assert_eq!(
+        coord
+            .store
+            .lock()
+            .sessions
+            .get(&sid)
+            .expect("tracked session")
+            .roost_sync_state
+            .phase,
+        "ready",
+        "completed recovery pull must promote session back to ready"
+    );
+    drop(_after_guard);
+
+    hub.stop_all();
+    srv_task.abort();
+}

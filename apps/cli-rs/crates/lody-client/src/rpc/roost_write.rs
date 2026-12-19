@@ -263,7 +263,7 @@ pub(crate) async fn hydrate_roost_turns_if_cold(
     encrypted: bool,
     local_owner_hex: Option<String>,
 ) -> Result<Vec<RawRoostTurn>, crate::session_sync_roost::RoostReadError> {
-    if is_roost && !tracked_synced && tracked_roost.is_empty() {
+    if is_roost && !tracked_synced {
         super::roost_access::sync_roost_before_index_read(
             super::roost_access::roost_read_sync(runtime, ws),
             ns,
@@ -1506,7 +1506,14 @@ pub(crate) async fn promote_roost_queued_item_to_stream(
     item_id: &str,
     now_ms: u64,
 ) -> PortResult<ManageMessageQueueResult> {
-    let (_, root_val) = read_session_doc_root(doc, mode).await?;
+    let (_, root_val) =
+        match super::roost_access::read_session_doc_root_strict(runtime, ns, ws, sid).await {
+            Ok(pair) => pair,
+            Err(err) if err.kind == PortErrorKind::NotFound => {
+                (loro_repo_client::loro_repo_types::TxId::ZERO, Value::Null)
+            }
+            Err(err) => return Err(err),
+        };
     let mq = root_val
         .get("mq")
         .and_then(Value::as_array)

@@ -854,17 +854,6 @@ pub(crate) async fn read_roost_ui_window(
     .await
 }
 
-fn turn_index_visible_for_owner(
-    info: &McTurnIndex,
-    encrypted: bool,
-    local_owner_lower: Option<&str>,
-) -> bool {
-    if !encrypted || info.sealed {
-        return true;
-    }
-    local_owner_lower.is_some_and(|local| !local.is_empty() && info.owner_hex == local)
-}
-
 /// Reconstructed Roost edit context returned by [`read_roost_tail_for_edit`] (`REQ-CONS-06`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RoostEditContext {
@@ -893,7 +882,6 @@ pub(crate) async fn read_roost_tail_for_edit(
     let roost = ns.roost(session_roost_id(ws, sid));
     let _meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
     let suppressed = load_suppressed_turn_ids(&roost).await?;
-    let local_owner_lower = local_owner_hex.as_deref().map(str::to_ascii_lowercase);
     let proj_opts = RoostProjectionOptions {
         encrypted,
         local_owner_hex,
@@ -915,7 +903,6 @@ pub(crate) async fn read_roost_tail_for_edit(
             && info.has_goal
             && !info.superseded
             && !suppressed.contains(tid)
-            && turn_index_visible_for_owner(info, encrypted, local_owner_lower.as_deref())
         {
             goal_primary_tids.insert(tid.clone());
         } else if info.kind == McTurnKind::State
@@ -936,7 +923,6 @@ pub(crate) async fn read_roost_tail_for_edit(
         if info.kind == McTurnKind::Primary
             && !info.superseded
             && !suppressed.contains(tid)
-            && turn_index_visible_for_owner(info, encrypted, local_owner_lower.as_deref())
             && let Some(role) = info.role.as_deref()
             && matches!(role, "user" | "assistant")
         {
@@ -998,7 +984,6 @@ pub(crate) async fn read_roost_tail_for_edit(
                 && info.kind == McTurnKind::Primary
                 && !info.superseded
                 && !suppressed.contains(p_tid)
-                && turn_index_visible_for_owner(info, encrypted, local_owner_lower.as_deref())
             {
                 if let Some(ref biz) = info.business_id {
                     goal_biz.insert(biz.clone());
@@ -1149,7 +1134,6 @@ pub(crate) async fn find_latest_roost_user_turn(
     let roost = ns.roost(session_roost_id(ws, sid));
     let _meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
     let suppressed = load_suppressed_turn_ids(&roost).await?;
-    let local_owner_lower = local_owner_hex.as_deref().map(str::to_ascii_lowercase);
     let proj_opts = RoostProjectionOptions {
         encrypted,
         local_owner_hex,
@@ -1172,7 +1156,6 @@ pub(crate) async fn find_latest_roost_user_turn(
                 && info.role.as_deref() == Some("user")
                 && !info.superseded
                 && !suppressed.contains(tid)
-                && turn_index_visible_for_owner(info, encrypted, local_owner_lower.as_deref())
             {
                 if let Some(ref biz) = info.business_id {
                     biz_ids.insert(biz.clone());
@@ -1418,11 +1401,7 @@ pub(crate) async fn count_roost_billable_user_turns(
     let mut anonymous_user_count = 0usize;
 
     for (tid, info) in all_turns {
-        if info.kind == McTurnKind::Primary
-            && !info.superseded
-            && !suppressed.contains(&tid)
-            && turn_index_visible_for_owner(&info, encrypted, local_owner_lower.as_deref())
-        {
+        if info.kind == McTurnKind::Primary && !info.superseded && !suppressed.contains(&tid) {
             match &info.business_id {
                 Some(biz) => {
                     if info.role.as_deref() == Some("user") {
@@ -1457,7 +1436,6 @@ pub(crate) async fn count_roost_billable_user_turns(
             && !info.superseded
             && info.role.as_deref() == Some("user")
             && !info.abandoned
-            && turn_index_visible_for_owner(info, encrypted, local_owner_lower.as_deref())
         {
             total = total.saturating_add(1);
         }

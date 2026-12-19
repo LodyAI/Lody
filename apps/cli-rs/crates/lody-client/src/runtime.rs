@@ -385,11 +385,11 @@ impl RuntimeRpcMethod {
             Self::SessionSharing => {
                 if matches!(
                     params.get("action").and_then(serde_json::Value::as_str),
-                    Some("publish" | "revoke")
+                    Some("read" | "reset" | "discard" | "close")
                 ) {
-                    RuntimeRpcAccessClass::WorkspaceWrite
-                } else {
                     RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
                 }
             }
             Self::SessionAutomation => {
@@ -398,11 +398,11 @@ impl RuntimeRpcMethod {
                         .pointer("/command/action")
                         .or_else(|| params.get("action"))
                         .and_then(serde_json::Value::as_str),
-                    Some("configure" | "cancel")
+                    Some("list" | "settings")
                 ) {
-                    RuntimeRpcAccessClass::WorkspaceWrite
-                } else {
                     RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
                 }
             }
             Self::MachineSettings => {
@@ -2142,17 +2142,21 @@ impl LodyClientRuntime {
                 {
                     return None;
                 }
-                let ws = payload
-                    .get("workspaceId")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| WorkspaceId(s.to_string()))
-                    .or_else(|| self.active_workspace());
+                let ws = payload_workspace_id(payload).or_else(|| self.active_workspace());
                 Some((ws, is_write))
             }
         }
     }
+}
+
+pub(crate) fn payload_workspace_id(payload: &serde_json::Value) -> Option<WorkspaceId> {
+    payload
+        .get("workspaceId")
+        .or_else(|| payload.get("workspace_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| WorkspaceId(s.to_string()))
 }
 
 fn is_transient_network_error(err: &PortError) -> bool {
@@ -2162,26 +2166,83 @@ fn is_transient_network_error(err: &PortError) -> bool {
     ) || err.disposition.is_retryable()
 }
 
+fn is_workspace_read_only_action(action: &str) -> bool {
+    matches!(
+        action,
+        "pin_security_mode"
+            | "attach"
+            | "detach"
+            | "close"
+            | "set_active"
+            | "status"
+            | "get"
+            | "sync"
+            | "list_sessions"
+            | "list_catalog"
+            | "snapshot"
+            | "entitlement"
+    )
+}
+
+/// Fail-closed read-action allowlist for `LodyClientPort::execute()` (`INV-1`).
+///
+/// Returns `false` ONLY for explicitly verified pure read / workspace-free control actions.
+/// Any mutating action, unlisted action, or unknown namespace defaults to `true` (write-blocked).
 fn is_read_only_blocked_command(command: &ClientCommand) -> bool {
     match command {
-        ClientCommand::Session { action, .. } => {
-            !matches!(action.as_str(), "get" | "list" | "status" | "summary")
+        ClientCommand::Auth { .. } | ClientCommand::E2ee { .. } => false,
+        ClientCommand::Workspace { action, .. } => !is_workspace_read_only_action(action.as_str()),
+        ClientCommand::Session { action, .. } => !matches!(
+            action.as_str(),
+            "list" | "get" | "read_meta" | "subscribe" | "watch" | "read_presence"
+        ),
+        ClientCommand::History { action, .. } => !matches!(
+            action.as_str(),
+            "read" | "read_turns" | "read_turn" | "list" | "search"
+        ),
+        ClientCommand::Project { action, .. } => {
+            !matches!(action.as_str(), "list" | "get" | "list_local")
         }
-        ClientCommand::History { action, .. } => {
-            !matches!(action.as_str(), "read" | "list" | "page" | "search")
+        ClientCommand::Schedule { action, .. } => !matches!(action.as_str(), "list" | "get"),
+        ClientCommand::Automation { action, .. } => {
+            !matches!(action.as_str(), "list" | "get" | "list_receipts")
         }
-        ClientCommand::Schedule { action, .. } | ClientCommand::Automation { action, .. } => {
-            !matches!(action.as_str(), "list" | "get" | "status")
-        }
-        ClientCommand::Project { action, .. } | ClientCommand::Machine { action, .. } => {
-            !matches!(action.as_str(), "list" | "get" | "status")
-        }
+        ClientCommand::Machine { action, .. } => !matches!(
+            action.as_str(),
+            "verify_access"
+                | "read_agent_configs"
+                | "read_acp_capabilities"
+                | "list_state"
+                | "read_presence"
+        ),
         ClientCommand::Extended {
-            namespace, action, ..
-        } => namespace == "message" && action != "list",
-        ClientCommand::Auth { .. }
-        | ClientCommand::Workspace { .. }
-        | ClientCommand::E2ee { .. } => false,
+            namespace,
+            action,
+            payload,
+            ..
+        } => match namespace.as_str() {
+            "catalog" => action != "sessions" && !is_workspace_read_only_action(action.as_str()),
+            "settings" => action != "get",
+            "preview" => !matches!(action.as_str(), "issue_ice_servers" | "comments_list"),
+            "search" => !matches!(action.as_str(), "query" | "status"),
+            "message" => action != "list",
+            "client" | "mobile" => !matches!(
+                action.as_str(),
+                "capabilities"
+                    | "status"
+                    | "set_foreground_active"
+                    | "diagnostics"
+                    | "remote_status"
+            ),
+            "runtime" => match RuntimeRpcMethod::parse(action.as_str()) {
+                Some(rpc) => matches!(
+                    rpc.access_class(payload),
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                ),
+                None => true,
+            },
+            _ => true,
+        },
     }
 }
 

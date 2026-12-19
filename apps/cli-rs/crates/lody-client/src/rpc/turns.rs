@@ -293,14 +293,16 @@ pub(super) async fn handle_send_turn(
 
     let mut parsed = parsed;
     let (tracked_synced, tracked_doc, tracked_roost) = session_coord
-        .session_doc_and_roost_snapshot(&sid)
+        .session_remote_synced_snapshot(&sid)
         .unwrap_or((false, None, Vec::new()));
     let session_root = match tracked_doc.clone() {
         Some(root) if tracked_synced => root,
         _ => match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
             Ok((_, root)) => root,
             Err(err) if err.kind == PortErrorKind::NotFound => Value::Null,
-            Err(err) if is_roost => {
+            Err(err)
+                if is_roost || err.kind == PortErrorKind::Forbidden || tracked_doc.is_none() =>
+            {
                 return encode_result(
                     "sendTurn",
                     SendTurnResult::NotSent {
@@ -435,7 +437,8 @@ pub(super) async fn handle_send_turn(
     };
 
     let active_target = if parsed.guide == Some(true) {
-        find_active_assistant_turn_id(tracked_doc.as_ref(), &effective_roost, &roost_opts)
+        let guide_doc = (!session_root.is_null()).then_some(&session_root);
+        find_active_assistant_turn_id(guide_doc, &effective_roost, &roost_opts)
     } else {
         None
     };
@@ -546,7 +549,7 @@ pub(super) async fn handle_send_turn(
     if is_roost
         && !should_queue_roost_send_turn(
             &doc,
-            mode,
+            ReadMode::LocalOnly,
             &meta_fields,
             &turn_id,
             parsed.queue == Some(true),
@@ -601,7 +604,7 @@ pub(super) async fn handle_send_turn(
     }
 
     let (updated_doc, queue_had_items_ahead, doc_had_pending) =
-        append_mq_turn_doc_cas(&doc, mode, &turn_id, &mq_item).await?;
+        append_mq_turn_doc_cas(&doc, ReadMode::LocalOnly, &turn_id, &mq_item).await?;
 
     if is_roost {
         publish_send_meta_cas(runtime, &ws, &ns, &sid, &turn_id, now_ms, false).await?;
@@ -746,6 +749,12 @@ pub(super) async fn handle_manage_message_queue(
         require_writable(runtime, &ws)?;
     }
 
+    let initial_doc = match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
+        Ok(pair) => Some(pair),
+        Err(err) if err.kind == PortErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let mut initial_doc = initial_doc;
     let mut applied_state = ManageMessageQueueResultState::Gone;
     let mut reject_reason: Option<String> = None;
     let mut updated_doc_val: Option<Value> = None;
@@ -754,7 +763,10 @@ pub(super) async fn handle_manage_message_queue(
     let mut resolved = false;
 
     for _attempt in 0..S3_S4_CAS_RETRIES {
-        let (room_tx_id, mut root_val) = read_session_doc_root(&doc, mode).await?;
+        let (room_tx_id, mut root_val) = match initial_doc.take() {
+            Some(pair) => pair,
+            None => read_session_doc_root(&doc, ReadMode::LocalOnly).await?,
+        };
         let mq = root_val
             .get("mq")
             .and_then(Value::as_array)
@@ -777,7 +789,8 @@ pub(super) async fn handle_manage_message_queue(
         match apply_doc_patch_cas(&doc, ops, room_tx_id).await? {
             Ok(_) => {
                 mutated = true;
-                if let Ok((_, fresh_root)) = read_session_doc_root(&doc, mode).await {
+                if let Ok((_, fresh_root)) = read_session_doc_root(&doc, ReadMode::LocalOnly).await
+                {
                     root_val = fresh_root;
                 }
                 applied_state = result_state;
@@ -890,8 +903,7 @@ pub(super) async fn handle_retry_pending_input(
         return encode_result("retryPendingInput", RetryPendingInputResult { state });
     }
 
-    let doc = session_doc(&ns, &sid);
-    let (_tx_id, root_val) = read_session_doc_root(&doc, read_mode(runtime)).await?;
+    let (_tx_id, root_val) = read_session_doc_root_strict(runtime, &ns, &ws, &sid).await?;
     let history = root_val
         .get("history")
         .and_then(Value::as_array)
@@ -1735,7 +1747,7 @@ pub(super) async fn handle_control_turn(
         Err(err) => return Err(err),
     };
     let (tracked_synced, _tracked_doc, tracked_roost) = session_coord
-        .session_doc_and_roost_snapshot(&sid)
+        .session_remote_synced_snapshot(&sid)
         .unwrap_or((false, None, Vec::new()));
 
     let roost_opts = session_coord.roost_projection_options();
@@ -1999,11 +2011,25 @@ pub(super) async fn handle_respond_permission(
         Ok(outcome)
     };
     let doc = session_doc(&ns, &sid);
-    let mode = read_mode(runtime);
+    let mut initial_doc = match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
+        Ok(pair) => Some(pair),
+        Err(err) if err.kind == PortErrorKind::NotFound => {
+            return encode_result(
+                "respondPermission",
+                RespondPermissionResult {
+                    state: RespondPermissionResultState::Stale,
+                },
+            );
+        }
+        Err(err) => return Err(err),
+    };
 
     let mut stale_not_found = false;
     for _attempt in 0..S3_S4_CAS_RETRIES {
-        let (room_tx_id, root_val) = read_session_doc_root(&doc, mode).await?;
+        let (room_tx_id, root_val) = match initial_doc.take() {
+            Some(pair) => pair,
+            None => read_session_doc_root(&doc, ReadMode::LocalOnly).await?,
+        };
         let history = root_val
             .get("history")
             .and_then(Value::as_array)
@@ -2062,7 +2088,7 @@ pub(super) async fn handle_respond_permission(
             })];
             match apply_doc_patch_cas(&doc, ops, room_tx_id).await? {
                 Ok(_) => {
-                    if let Ok((_, fresh)) = read_session_doc_root(&doc, mode).await {
+                    if let Ok((_, fresh)) = read_session_doc_root(&doc, ReadMode::LocalOnly).await {
                         session_coord.set_doc_value_and_flush(&sid, fresh);
                     }
                     drop(catalog_coord.flush_after_mutation().await);

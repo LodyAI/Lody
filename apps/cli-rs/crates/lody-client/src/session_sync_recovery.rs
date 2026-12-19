@@ -134,11 +134,22 @@ impl SessionRefreshGate {
         self.waiting_token.store(0, Ordering::Release);
     }
 
-    /// Consumes coalesced pending dirty work, returning `Some(pull_once)` if another pass is needed.
-    pub(crate) fn take_pending(&self) -> Option<bool> {
-        if self.dirty_pull.swap(false, Ordering::AcqRel) {
-            self.dirty_local.store(false, Ordering::Release);
-            Some(true)
+    /// Consumes coalesced pending dirty work scoped to `pull_once` (`INV-4`).
+    ///
+    /// - `pull_once == true` (online pull / recovery task): drains `dirty_pull` (subsuming
+    ///   `dirty_local`), or falls back to `dirty_local`.
+    /// - `pull_once == false` (local-only refresh): drains ONLY `dirty_local` and NEVER steals
+    ///   `dirty_pull` owned by `spawn_recovery_task` or an online pull caller.
+    pub(crate) fn take_pending_for(&self, pull_once: bool) -> Option<bool> {
+        if pull_once {
+            if self.dirty_pull.swap(false, Ordering::AcqRel) {
+                self.dirty_local.store(false, Ordering::Release);
+                Some(true)
+            } else if self.dirty_local.swap(false, Ordering::AcqRel) {
+                Some(false)
+            } else {
+                None
+            }
         } else if self.dirty_local.swap(false, Ordering::AcqRel) {
             Some(false)
         } else {

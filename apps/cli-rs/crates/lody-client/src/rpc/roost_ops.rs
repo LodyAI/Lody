@@ -25,7 +25,7 @@ use lody_mobile_projection::{
 };
 use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
 use loro_repo_client::loro_repo_types::{
-    RemoteHealthState, RepoError, RoomKey, RoomKind, RoostQuery, WireValue,
+    FlockScanQuery, RemoteHealthState, RepoError, RoomKey, RoomKind, RoostQuery, WireValue,
 };
 use loro_repo_client::{ClientError, Namespace, ReadMode};
 use serde_json::{Map, Value, json};
@@ -761,6 +761,36 @@ async fn ensure_room_for_strict_pull_raw(
                 }
             }
         }
+        RoomKind::Flock => {
+            let res = if *room == RoomKey::meta() {
+                ns.meta().read(ReadMode::LocalOnly).await.map(|_| ())
+            } else {
+                ns.flock(room.id.clone())
+                    .scan(
+                        FlockScanQuery {
+                            limit: Some(1),
+                            ..FlockScanQuery::default()
+                        },
+                        ReadMode::LocalOnly,
+                    )
+                    .await
+                    .map(|_| ())
+            };
+            match res {
+                Ok(()) => Ok(()),
+                Err(ClientError::Rpc(RepoError::ReceiveHalted { .. })) => {
+                    Err(RoostReadError::ReceiveHalted)
+                }
+                Err(err) => {
+                    let mapped = map_client_err(err);
+                    if mapped.kind == PortErrorKind::NotFound {
+                        Ok(())
+                    } else {
+                        Err(RoostReadError::Port(mapped))
+                    }
+                }
+            }
+        }
         _ => Ok(()),
     }
 }
@@ -845,7 +875,7 @@ pub(crate) async fn pull_room_strict_bounded_raw(
                         read_only_role,
                         report.blocked_rooms,
                         false,
-                        false,
+                        room == RoomKey::meta(),
                     ) {
                         RoostBlockedSyncDecision::Terminal { reason, .. } => Err(
                             RoostReadError::Port(PortError::new(PortErrorKind::Forbidden, reason)),
@@ -1339,11 +1369,12 @@ pub(crate) async fn find_roost_notice_in_stream(
     roost_opts.encrypted = encrypted;
 
     if !pull_fresh {
-        let (_synced, _doc, tracked_roost) = session_coord
-            .session_doc_and_roost_snapshot(sid)
+        let (synced, _doc, tracked_roost) = session_coord
+            .session_remote_synced_snapshot(sid)
             .unwrap_or((false, None, Vec::new()));
-        if let Some(hit) =
-            find_roost_notice_in_turns(&tracked_roost, entry_id, item_id, &roost_opts)
+        if synced
+            && let Some(hit) =
+                find_roost_notice_in_turns(&tracked_roost, entry_id, item_id, &roost_opts)
         {
             return Ok(Some(hit));
         }

@@ -24,6 +24,7 @@ use lody_core::{
     IntentKind, LodyControlBackend, ServerId, ServerProfile, StreamsTokenPort,
     WellKnownDiscoveryDoc, canonical_intent_digest,
 };
+use lody_mobile_projection::{CheckTurnQuotaResult, EditSessionResult, QuotaReason};
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientStatus, MobileEventListener, MobileProductionConfig,
     open_mobile_lody_client_production,
@@ -35,8 +36,8 @@ use lody_ports::{
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{
-    DocNodeKind, DocRootContainerKind, DocSchema, RoostBatchWrite, RoostQuery, WirePatternSeg,
-    WireValue,
+    DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp, RoostBatchWrite, RoostQuery,
+    WirePatternSeg, WireValue,
 };
 use loro_repo_client::{ClientOptions, Namespace, NamespaceConfig, ReadMode, RoostWriteBatchOpts};
 use loro_repo_engine::RepoEngine;
@@ -1066,4 +1067,405 @@ fn mobile_lody_client_legacy_set_workspace_read_only_tracks_switched_active_work
 
     client.stop().expect("stop mobile client");
     drop(std::fs::remove_dir_all(&dir));
+}
+
+async fn write_unsealed_roost_turn(
+    roost: &loro_repo_client::RoostHandle,
+    seed: [u8; 32],
+    kind: &str,
+    business_id: &str,
+    segment_id: &str,
+    payload: Value,
+) -> String {
+    let key_b64 = STANDARD
+        .encode(serde_json::to_vec(&json!([kind, business_id, segment_id])).expect("key json"));
+    let envelope = json!({
+        "lodyHistory": {
+            "version": "1",
+            "kind": kind,
+            "businessId": business_id,
+            "segmentId": segment_id,
+        },
+        "content": payload,
+    });
+    let res = roost
+        .write_batch(
+            vec![RoostBatchWrite::CreateOnce {
+                key_b64,
+                parents: Vec::new(),
+                content_json: serde_json::to_string(&envelope).expect("envelope json"),
+            }],
+            RoostWriteBatchOpts {
+                writer_seed_b64: STANDARD.encode(seed),
+                ..RoostWriteBatchOpts::default()
+            },
+        )
+        .await
+        .expect("create unsealed roost turn");
+    res.updates[0].turn_id_hex.to_ascii_lowercase()
+}
+
+fn flock_key_str(parts: &[&str]) -> FlockKey {
+    serde_json::from_value(json!(parts)).expect("flock key")
+}
+
+#[test]
+fn encrypted_roost_unsealed_foreign_turns_visible_in_edit_quota_and_latest_user() {
+    shared_test_runtime().block_on(async {
+        let dir = make_temp_dir("inv3-unsealed-foreign");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-inv3-enc".to_string());
+        let seed_mobile = [0x61u8; 32];
+        let seed_daemon = [0x62u8; 32]; // Foreign writer != mobile `local_owner_hex`!
+
+        let e2ee = Arc::new(StaticE2eeEngine::new(seed_mobile));
+        e2ee.set_encrypted(&ws);
+
+        let profile = test_profile();
+        let runtime = Arc::new(LodyClientRuntime::new(
+            client.clone(),
+            Arc::new(TestBackend {
+                profile: profile.clone(),
+            }),
+            Arc::new(TestHostBridge),
+            Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+            Arc::new(VirtualClock::new(1_760_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: profile,
+                base_data_dir: dir.clone(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+
+        let ns = client.namespace(&ws.0, encrypted_ns_config(&ws));
+        let seed_session_meta = |sid: &SessionId| {
+            let sdoc = session_doc_id(sid);
+            vec![
+                FlockOp::Put {
+                    key: flock_key_str(&["e", &sdoc]),
+                    value: wire_val(&json!(true)),
+                },
+                set_doc_meta_field(&sdoc, "id", wire_val(&json!(sid.0))),
+                set_doc_meta_field(&sdoc, "machineId", wire_val(&json!("m-daemon"))),
+                set_doc_meta_field(&sdoc, "agentConfigId", wire_val(&json!("cfg-codex"))),
+                set_doc_meta_field(&sdoc, "cliType", wire_val(&json!("builtin"))),
+                set_doc_meta_field(&sdoc, "agentType", wire_val(&json!("codex"))),
+                set_doc_meta_field(&sdoc, "historyBackend", wire_val(&json!("roost"))),
+            ]
+        };
+
+        let mut meta_ops = vec![
+            FlockOp::Put {
+                key: flock_key_str(&["e", "machine-m-daemon"]),
+                value: wire_val(&json!(true)),
+            },
+            set_doc_meta_field("machine-m-daemon", "id", wire_val(&json!("m-daemon"))),
+            set_doc_meta_field(
+                "machine-m-daemon",
+                "ownerUserId",
+                wire_val(&json!("u-stage1")),
+            ),
+            set_doc_meta_field(
+                "machine-m-daemon",
+                "protocolCapabilities",
+                wire_val(&json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 })),
+            ),
+        ];
+
+        let sid_goal = SessionId("sess-inv3-goal".to_string());
+        let sid_preceding = SessionId("sess-inv3-preceding".to_string());
+        let sid_user = SessionId("sess-inv3-user".to_string());
+        meta_ops.extend(seed_session_meta(&sid_goal));
+        meta_ops.extend(seed_session_meta(&sid_preceding));
+        meta_ops.extend(seed_session_meta(&sid_user));
+        ns.meta().batch(meta_ops, None).await.expect("seed meta");
+        ns.flock(format!("{}:mf:m-daemon", ws.0))
+            .batch(
+                vec![FlockOp::Put {
+                    key: flock_key_str(&["acpCapability", "cfg-codex"]),
+                    value: wire_val(&json!({
+                        "provenance": "runtime",
+                        "sessionFork": true,
+                    })),
+                }],
+                None,
+            )
+            .await
+            .expect("seed machine flock capability");
+
+        // (a) Unsealed foreign daemon turn with `{ type: "goal", status: "active" }` after `user_2`
+        //     MUST block `editSession(read, expectedUserTurnId: "user_2")`!
+        let roost_goal = ns.roost(session_roost_id(&ws, &sid_goal));
+        let _ = seal_roost_turn(
+            &roost_goal,
+            seed_daemon,
+            "message",
+            "asst_1",
+            "primary",
+            json!({
+                "id": "asst_1",
+                "role": "assistant",
+                "status": "handled",
+                "finished": true,
+                "acpTurnId": "acp-1",
+                "timestamp": "2026-12-18T00:00:01Z",
+                "items": [{ "type": "text", "text": "done 1" }]
+            }),
+        )
+        .await;
+        let _ = seal_roost_turn(
+            &roost_goal,
+            seed_mobile,
+            "message",
+            "user_2",
+            "primary",
+            json!({
+                "id": "user_2",
+                "role": "user",
+                "status": "handled",
+                "timestamp": "2026-12-18T00:00:02Z",
+                "items": [{ "type": "text", "text": "prompt 2" }]
+            }),
+        )
+        .await;
+        // Sanity: BEFORE the unsealed foreign goal turn arrives, `user_2` IS editable (`Ready`).
+        let before_goal: EditSessionResult = serde_json::from_value(
+            runtime
+                .runtime_call(
+                    Some(&ws),
+                    "editSession",
+                    json!({
+                        "workspaceId": ws.0,
+                        "sessionId": sid_goal.0,
+                        "action": "read",
+                        "userId": "u-stage1",
+                        "expectedUserTurnId": "user_2"
+                    }),
+                )
+                .await
+                .expect("editSession before active goal"),
+        )
+        .expect("decode before_goal");
+        assert!(
+            matches!(before_goal, EditSessionResult::Ready { ref id, .. } if id == "user_2"),
+            "user_2 should be Ready before unsealed foreign goal turn, got {before_goal:?}"
+        );
+
+        // Daemon (`seed_daemon != seed_mobile`) streams an UNSEALED assistant turn carrying an active goal.
+        let _ = write_unsealed_roost_turn(
+            &roost_goal,
+            seed_daemon,
+            "message",
+            "asst_2_live_goal",
+            "primary",
+            json!({
+                "id": "asst_2_live_goal",
+                "role": "assistant",
+                "status": "handled",
+                "finished": false,
+                "timestamp": "2026-12-18T00:00:03Z",
+                "items": [{ "type": "goal", "status": "active", "title": "Streaming goal" }]
+            }),
+        )
+        .await;
+        let after_goal_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "editSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_goal.0,
+                    "action": "read",
+                    "userId": "u-stage1",
+                    "expectedUserTurnId": "user_2"
+                }),
+            )
+            .await
+            .expect_err("unsealed foreign daemon active goal MUST block editSession");
+        assert_eq!(after_goal_err.kind, lody_ports::PortErrorKind::NotFound);
+        assert_eq!(after_goal_err.message, "turn_not_editable");
+
+        // (b) Unsealed foreign assistant turn (`finished: false`, no `acpTurnId`) preceding `user_2`
+        //     MUST NOT be skipped by `read_roost_tail_for_edit` (so `editSession` does NOT jump
+        //     past it to an older finished `asst_0` and falsely allow editing `user_2`)!
+        let roost_prec = ns.roost(session_roost_id(&ws, &sid_preceding));
+        let _ = seal_roost_turn(
+            &roost_prec,
+            seed_daemon,
+            "message",
+            "asst_0_finished",
+            "primary",
+            json!({
+                "id": "asst_0_finished",
+                "role": "assistant",
+                "status": "handled",
+                "finished": true,
+                "acpTurnId": "acp-0",
+                "timestamp": "2026-12-18T00:00:01Z",
+                "items": [{ "type": "text", "text": "older finished" }]
+            }),
+        )
+        .await;
+        let _ = write_unsealed_roost_turn(
+            &roost_prec,
+            seed_daemon,
+            "message",
+            "asst_1_unsealed_streaming",
+            "primary",
+            json!({
+                "id": "asst_1_unsealed_streaming",
+                "role": "assistant",
+                "status": "handled",
+                "finished": false,
+                "timestamp": "2026-12-18T00:00:02Z",
+                "items": [{ "type": "text", "text": "still streaming" }]
+            }),
+        )
+        .await;
+        let _ = seal_roost_turn(
+            &roost_prec,
+            seed_mobile,
+            "message",
+            "user_2",
+            "primary",
+            json!({
+                "id": "user_2",
+                "role": "user",
+                "status": "handled",
+                "timestamp": "2026-12-18T00:00:03Z",
+                "items": [{ "type": "text", "text": "follow-up prompt" }]
+            }),
+        )
+        .await;
+        let prec_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "editSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_preceding.0,
+                    "action": "read",
+                    "userId": "u-stage1",
+                    "expectedUserTurnId": "user_2"
+                }),
+            )
+            .await
+            .expect_err(
+                "unsealed foreign unfinished assistant preceding user_2 must NOT be skipped",
+            );
+        assert_eq!(prec_err.kind, lody_ports::PortErrorKind::NotFound);
+        assert_eq!(prec_err.message, "turn_not_editable");
+
+        // (c) Unsealed foreign user turn IS counted by `count_roost_billable_user_turns` (30-turn
+        //     quota) AND IS seen by `find_latest_roost_user_turn` (composer.mcpServerIds fallback
+        //     when >40 non-user tail turns push user turns out of the 40-turn UI window)!
+        let roost_user = ns.roost(session_roost_id(&ws, &sid_user));
+        for i in 1..=29u32 {
+            let _ = seal_roost_turn(
+                &roost_user,
+                seed_mobile,
+                "message",
+                &format!("u-sealed-{i:02}"),
+                "primary",
+                json!({
+                    "id": format!("u-sealed-{i:02}"),
+                    "role": "user",
+                    "status": "handled",
+                    "timestamp": format!("2026-12-18T00:00:{i:02}Z"),
+                    "items": [{ "type": "text", "text": format!("turn {i}") }],
+                    "inputConfig": { "mcpServerIds": ["mcp-older"] }
+                }),
+            )
+            .await;
+        }
+        // 30th user turn is written UNSEALED by foreign peer `seed_daemon != seed_mobile`,
+        // carrying a distinct `mcpServerIds: ["mcp-foreign-unsealed"]`.
+        let _ = write_unsealed_roost_turn(
+            &roost_user,
+            seed_daemon,
+            "message",
+            "u-foreign-unsealed-30",
+            "primary",
+            json!({
+                "id": "u-foreign-unsealed-30",
+                "role": "user",
+                "status": "handled",
+                "timestamp": "2026-12-18T00:01:00Z",
+                "items": [{ "type": "text", "text": "foreign unsealed turn 30" }],
+                "inputConfig": { "mcpServerIds": ["mcp-foreign-unsealed"] }
+            }),
+        )
+        .await;
+        // Push 45 non-user turns after it so `openSession` MUST call `find_latest_roost_user_turn`!
+        for j in 1..=45u32 {
+            let _ = seal_roost_turn(
+                &roost_user,
+                seed_daemon,
+                "message",
+                &format!("a-tail-{j:02}"),
+                "primary",
+                json!({
+                    "id": format!("a-tail-{j:02}"),
+                    "role": "assistant",
+                    "status": "handled",
+                    "finished": true,
+                    "timestamp": format!("2026-12-18T00:02:{j:02}Z"),
+                    "items": [{ "type": "text", "text": format!("tail {j}") }]
+                }),
+            )
+            .await;
+        }
+
+        // Verify `count_roost_billable_user_turns` counts the 30th unsealed foreign user turn!
+        let quota_val = runtime
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_user.0,
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect("checkTurnQuota free tier");
+        let quota: CheckTurnQuotaResult = serde_json::from_value(quota_val).expect("decode quota");
+        assert_eq!(
+            quota,
+            CheckTurnQuotaResult::NotSent {
+                reason: QuotaReason::FreeSessionTurnLimitReached,
+            },
+            "29 sealed + 1 unsealed foreign user turn must hit 30-turn free quota"
+        );
+
+        // Verify `find_latest_roost_user_turn` (via `openSession` >40 non-user tail fallback)
+        // sees `u-foreign-unsealed-30` and projects `["mcp-foreign-unsealed"]` (NOT `["mcp-older"]`)!
+        let mut rx = runtime.subscribe_events().await.expect("subscribe events");
+        let _ = runtime
+            .runtime_call(
+                Some(&ws),
+                "openSession",
+                json!({ "workspaceId": ws.0, "sessionId": sid_user.0 }),
+            )
+            .await
+            .expect("openSession");
+        let snap = wait_for_session_event(&mut rx, &sid_user.0).await;
+        assert_eq!(
+            snap["composer"]["mcpServerIds"],
+            json!(["mcp-foreign-unsealed"]),
+            "find_latest_roost_user_turn must see unsealed foreign user turn, got snap={snap}"
+        );
+
+        drop(runtime.stop().await);
+        drop(engine);
+        drop(std::fs::remove_dir_all(&dir));
+    });
 }
