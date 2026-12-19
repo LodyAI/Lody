@@ -394,31 +394,23 @@ impl DaemonRuntime {
         Ok((entries, doc_queued_count))
     }
 
-    /// List summaries use local state. Only explicit history/status reads
-    /// should trigger catch-up of a remote Roost stream.
-    fn list_history_signals(
+    // A queue lookup can load a whole legacy document. Only probe a local
+    // queue with a change signal or a separate Roost history store. Remote
+    // summaries use the published count, never a stale local document.
+    fn list_queue_hint(
         &self,
         dp: &dyn lody_ports::DataPlaneSyncPort,
         workspace_id: &WorkspaceId,
         meta: &NormalizedSessionMeta,
-    ) -> (Vec<Value>, usize) {
-        let queued = usize::from(
-            dp.has_ready_loro_mq_entry(workspace_id, &meta.id)
-                .unwrap_or(false),
-        );
-        let pending = has_pending_user_turn_activation(meta, &retired_turn_ids(meta, &[]));
-        let settled =
-            meta.latest_user_msg_id.is_some() && !pending && meta.processing_user_msg_id.is_none();
-        if settled {
-            return (Vec::new(), queued);
+    ) -> usize {
+        let local = meta.machine_id == self.deps.machine_id.0 || meta.machine_id.is_empty();
+        if local && (meta.history_backend.as_deref() == Some("roost") || meta.queue_updated) {
+            return usize::from(
+                dp.has_ready_loro_mq_entry(workspace_id, &meta.id)
+                    .unwrap_or(meta.queue_pending),
+            );
         }
-        let raw = dp
-            .roost_read_raw_entries(workspace_id, &meta.id)
-            .unwrap_or_default();
-        (
-            normalize_raw_history_entries(raw, &self.deps.clock.now_iso_utc()),
-            queued,
-        )
+        usize::from(meta.queue_pending)
     }
 
     pub(super) async fn resolve_session_live_and_snapshot(
@@ -532,7 +524,11 @@ impl DaemonRuntime {
         }
 
         if !handle_active && let Some(runner) = &self.loro_runner {
-            let runner_status = runner.live_status(workspace_id, &meta.id, true);
+            let runner_status = if matches!(history, HistoryRead::LocalList) {
+                runner.cached_live_status(workspace_id, &meta.id)
+            } else {
+                runner.live_status(workspace_id, &meta.id, true)
+            };
             live.observed_at_ms = i64::try_from(runner_status.observed_at_ms).unwrap_or(now_i64);
             match runner_status.state.as_str() {
                 "initializing" => {
@@ -568,21 +564,21 @@ impl DaemonRuntime {
             }
         }
 
-        let (entries, doc_queued) =
-            match (&history, &self.data_plane, meta.history_backend.as_deref()) {
-                (HistoryRead::None, _, _) => (Vec::new(), 0),
-                (HistoryRead::LocalList, Some(dp), Some("roost")) => {
-                    self.list_history_signals(dp.as_ref(), workspace_id, meta)
-                }
-                _ => self
-                    .read_session_raw_history_entries(
-                        workspace_id,
-                        &meta.id,
-                        meta.history_backend.as_deref(),
-                    )
-                    .await
-                    .unwrap_or_default(),
-            };
+        let (entries, doc_queued) = match (&history, &self.data_plane) {
+            (HistoryRead::None, _) => (Vec::new(), 0),
+            (HistoryRead::LocalList, Some(dp)) => (
+                Vec::new(),
+                self.list_queue_hint(dp.as_ref(), workspace_id, meta),
+            ),
+            _ => self
+                .read_session_raw_history_entries(
+                    workspace_id,
+                    &meta.id,
+                    meta.history_backend.as_deref(),
+                )
+                .await
+                .unwrap_or_default(),
+        };
         let retired = retired_turn_ids(meta, &entries);
         let pending_activation = has_pending_user_turn_activation(meta, &retired);
         if !live.working

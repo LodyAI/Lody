@@ -45,6 +45,9 @@ pub(crate) fn visit_session_meta_snapshot(
     visit: &mut dyn FnMut(&str, &serde_json::Map<String, Value>),
 ) -> PortResult<()> {
     use flock::{ScanBound, ScanBudget, ScanOptions, ScanProjection, ScanRange};
+    // Adjacent pages share compressed blocks. Keep a small decoded window
+    // while walking the immutable snapshot instead of reopening each block.
+    flock.set_read_cache_budget_bytes(1024 * 1024);
     let mut active = std::collections::BTreeSet::new();
     let mut current = None::<String>;
     let mut fields = serde_json::Map::new();

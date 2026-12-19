@@ -1182,7 +1182,7 @@ async fn mcp_read_roost_and_loro_filters_pagination_truncation_and_failures() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_list_keeps_ready_drafts_busy_after_roost_turn_completion() {
+async fn session_list_uses_local_ready_drafts_and_remote_published_queues() {
     let (runtime, hub, _clock) = build_hub_runtime(
         "machine",
         1_760_000_050_000,
@@ -1193,22 +1193,51 @@ async fn session_list_keeps_ready_drafts_busy_after_roost_turn_completion() {
         caller_pid: Some(7),
         account_id: Some(UserId("alice".into())),
     };
-    for sid in ["queued", "done"] {
+    for sid in ["queued", "done", "remote", "stale", "legacy"] {
+        let local = !matches!(sid, "remote" | "stale");
         seed_meta_map(
             &hub,
             &ws,
             sid,
             vec![
                 ("userId", json!("alice")),
-                ("machineId", json!("machine")),
-                ("historyBackend", json!("roost")),
+                ("machineId", json!(if local { "machine" } else { "other" })),
+                ("queuedCount", json!(u64::from(sid == "remote"))),
+                (
+                    "messageQueueUpdatedAt",
+                    if sid == "legacy" {
+                        json!(1_760_000_040_000u64)
+                    } else {
+                        Value::Null
+                    },
+                ),
+                (
+                    "historyBackend",
+                    json!(if sid == "queued" || sid == "done" {
+                        "roost"
+                    } else {
+                        "loro"
+                    }),
+                ),
                 ("latestUserMsgId", json!("turn-1")),
                 ("lastHandledUserMsgId", json!("turn-1")),
             ],
         );
     }
     seed_loro_mq_draft(&hub, &ws, "queued", "turn-2", "alice", "follow up");
-    for (state, id) in [("busy", "queued"), ("idle", "done")] {
+    seed_loro_mq_draft(&hub, &ws, "legacy", "turn-l", "alice", "waiting");
+    seed_loro_mq_draft(
+        &hub,
+        &ws,
+        "stale",
+        "turn-s",
+        "alice",
+        "obsolete cached draft",
+    );
+    for (state, expected) in [
+        ("busy", vec!["legacy", "queued", "remote"]),
+        ("idle", vec!["done", "stale"]),
+    ] {
         let list = unwrap_mcp_json(
             runtime
                 .query_async(
@@ -1224,8 +1253,14 @@ async fn session_list_keeps_ready_drafts_busy_after_roost_turn_completion() {
                 .await
                 .expect("filtered list"),
         );
-        assert_eq!(list["items"].as_array().unwrap().len(), 1);
-        assert_eq!(list["items"][0]["id"], id);
+        let mut ids = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, expected);
     }
     runtime.shutdown().await;
 }
