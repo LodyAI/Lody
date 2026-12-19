@@ -4548,9 +4548,31 @@ const createNodeServicesForLease = async (
                 : rawOwners;
               const selected = owners.filter((row) => {
                 const scalars = index.inspection(row).scalars;
-                return scalars.finished !== true && typeof scalars.endedAt !== 'number';
+                return (
+                  scalars.finished !== true &&
+                  typeof scalars.endedAt !== 'number' &&
+                  (!action.targetTurnId || row.entry.id === action.targetTurnId)
+                );
               });
               if (!selected.length && totalHistoryCount) {
+                if (action.targetTurnId) {
+                  const visible = await lookupVisibleEntry(action.targetTurnId);
+                  if (
+                    visible &&
+                    (!isEncryptedExecutionSession ||
+                      isAuthoritativeExecutionPrimary(visible.primary))
+                  ) {
+                    const [entry] = await projectVisibleEntries(source, [visible]);
+                    if (
+                      entry?.role === 'assistant' &&
+                      entry.finished !== true &&
+                      typeof entry.endedAt !== 'number'
+                    ) {
+                      return [entry];
+                    }
+                  }
+                  return [];
+                }
                 if (isEncryptedExecutionSession) {
                   for (let end = totalHistoryCount; end > 0 && !selected.length; end -= 64) {
                     const start = Math.max(0, end - 64);
@@ -4572,18 +4594,26 @@ const createNodeServicesForLease = async (
                     break;
                   }
                 } else {
-                  const [last] = await index.range(
-                    checkpoint,
-                    totalHistoryCount - 1,
-                    totalHistoryCount
-                  );
-                  const scalars = index.inspection(last!).scalars;
-                  if (
-                    scalars.role === 'assistant' &&
-                    scalars.finished !== true &&
-                    typeof scalars.endedAt !== 'number'
-                  )
-                    selected.push(last!);
+                  for (let end = totalHistoryCount; end > 0; end -= 64) {
+                    const start = Math.max(0, end - 64);
+                    const slice = await index.range(checkpoint, start, end);
+                    let stopped = false;
+                    for (let i = slice.length - 1; i >= 0; i -= 1) {
+                      const row = slice[i]!;
+                      const scalars = index.inspection(row).scalars;
+                      if (scalars.role === 'system') continue;
+                      if (
+                        scalars.role === 'assistant' &&
+                        scalars.finished !== true &&
+                        typeof scalars.endedAt !== 'number'
+                      ) {
+                        selected.push(row);
+                      }
+                      stopped = true;
+                      break;
+                    }
+                    if (stopped) break;
+                  }
                 }
               }
               return readIndexedEntries(source, selected);

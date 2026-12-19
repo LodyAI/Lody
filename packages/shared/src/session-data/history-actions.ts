@@ -43,7 +43,12 @@ export type HistoryAction =
       fallback: SessionEntry;
     }
   | { kind: 'clear-goal'; threadId: string; updatedAt: number }
-  | { kind: 'permission-request'; requestId: string; request: RequestPermissionRequest }
+  | {
+      kind: 'permission-request';
+      requestId: string;
+      request: RequestPermissionRequest;
+      targetTurnId?: string;
+    }
   | { kind: 'assistant-items'; turnId: string; mode: 'append' | 'replace'; items: MessageContent[] }
   | {
       kind: 'user-status';
@@ -258,6 +263,7 @@ export function applyHistoryAction(
       let matched = false;
       for (const entry of history) {
         if (entry.finished === true || typeof entry.endedAt === 'number') continue;
+        if (action.targetTurnId && entry.id !== action.targetTurnId) continue;
         entry.items = entry.items?.map((item) => {
           if (item.type !== 'tool_call' || item.toolCallId !== action.request.toolCall.toolCallId)
             return item;
@@ -266,18 +272,30 @@ export function applyHistoryAction(
           return mergeToolCallWithPermission(item, action.requestId, action.request);
         });
       }
-      const last = history.at(-1);
-      if (
-        !ownerFound &&
-        last?.role === 'assistant' &&
-        last.finished !== true &&
-        typeof last.endedAt !== 'number'
-      ) {
-        last.items = [
-          ...(last.items ?? []),
-          buildToolCallFromPermissionRequest(action.requestId, action.request),
-        ];
-        matched = true;
+      if (!ownerFound) {
+        let fallback: SessionEntry | undefined;
+        if (action.targetTurnId) {
+          fallback = history.find((entry) => entry.id === action.targetTurnId);
+        } else {
+          for (let index = history.length - 1; index >= 0; index--) {
+            const candidate = history[index]!;
+            if (candidate.role !== 'system') {
+              fallback = candidate;
+              break;
+            }
+          }
+        }
+        if (
+          fallback?.role === 'assistant' &&
+          fallback.finished !== true &&
+          typeof fallback.endedAt !== 'number'
+        ) {
+          fallback.items = [
+            ...(fallback.items ?? []),
+            buildToolCallFromPermissionRequest(action.requestId, action.request),
+          ];
+          matched = true;
+        }
       }
       return { turns: history, matched };
     }

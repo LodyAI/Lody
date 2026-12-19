@@ -493,6 +493,143 @@ for (const backend of ['loro'] as const)
       });
       data.dispose();
     });
+    it('attaches a permission request to the active assistant turn when a trailing system entry follows it', async () => {
+      const data = create();
+      await data.commands.appendTurn({ ...row('active-assistant'), items: [], finished: false });
+      await data.commands.appendTurn({
+        ...row('sys-notice', 'system'),
+        items: [{ type: 'system_notice', name: 'agent_warning' }],
+      });
+
+      const request = {
+        sessionId: 'acp',
+        toolCall: {
+          toolCallId: 'q-async',
+          kind: 'think' as const,
+          title: 'Which option?',
+          status: 'pending' as const,
+        },
+        options: [{ optionId: 'answer', name: 'Submit answers', kind: 'allow_once' as const }],
+      };
+      const outcome = await data.commands.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'q-async',
+        request,
+      });
+      expect(outcome.matched).toBe(true);
+      const turns = await data.history.readAll();
+      expect(turns[0]?.items?.[0]).toMatchObject({
+        type: 'tool_call',
+        toolCallId: 'q-async',
+        permissionRequest: { requestId: 'q-async', options: request.options },
+      });
+
+      const direct = applyHistoryAction(
+        [
+          { ...row('a'), items: [], finished: false },
+          {
+            ...row('s', 'system'),
+            items: [{ type: 'system_notice', name: 'agent_warning' }],
+          },
+        ],
+        {
+          kind: 'permission-request',
+          requestId: 'q-direct',
+          request: {
+            ...request,
+            toolCall: { ...request.toolCall, toolCallId: 'q-direct' },
+          },
+        }
+      );
+      expect(direct.matched).toBe(true);
+      expect(direct.turns[0]?.items?.[0]).toMatchObject({
+        permissionRequest: { requestId: 'q-direct' },
+      });
+      data.dispose();
+    });
+    it('rejects permission fallback when the turn before a trailing system entry is finished or superseded by a user turn', async () => {
+      const request = {
+        sessionId: 'acp',
+        toolCall: { toolCallId: 'q-stale', kind: 'think' as const, status: 'pending' as const },
+        options: [{ optionId: 'answer', name: 'Submit', kind: 'allow_once' as const }],
+      };
+
+      const finishedData = create();
+      await finishedData.commands.appendTurn({
+        ...row('done-assistant'),
+        items: [],
+        finished: true,
+        endedAt: 100,
+      });
+      await finishedData.commands.appendTurn({
+        ...row('sys-notice', 'system'),
+        items: [{ type: 'system_notice', name: 'agent_warning' }],
+      });
+      const finishedOutcome = await finishedData.commands.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'q-stale',
+        request,
+      });
+      expect(finishedOutcome.matched).toBe(false);
+      finishedData.dispose();
+
+      const afterUser = applyHistoryAction(
+        [{ ...row('open-assistant'), items: [], finished: false }, row('u2', 'user')],
+        {
+          kind: 'permission-request',
+          requestId: 'q-stale',
+          request,
+        }
+      );
+      expect(afterUser.matched).toBe(false);
+    });
+    it('uses targetTurnId for permission fallback and rejects once targetTurnId finishes even if a newer turn is active', async () => {
+      const request = {
+        sessionId: 'acp',
+        toolCall: { toolCallId: 'q-targeted', kind: 'think' as const, status: 'pending' as const },
+        options: [{ optionId: 'answer', name: 'Submit', kind: 'allow_once' as const }],
+      };
+
+      const data = create();
+      await data.commands.appendTurn({ ...row('owner-turn'), items: [], finished: false });
+      await data.commands.appendTurn({
+        ...row('sys-notice', 'system'),
+        items: [{ type: 'system_notice', name: 'agent_warning' }],
+      });
+      const attached = await data.commands.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'q-targeted',
+        request,
+        targetTurnId: 'owner-turn',
+      });
+      expect(attached.matched).toBe(true);
+      expect((await data.history.readAll())[0]?.items?.[0]).toMatchObject({
+        type: 'tool_call',
+        toolCallId: 'q-targeted',
+        permissionRequest: { requestId: 'q-targeted' },
+      });
+
+      await data.commands.applyHistoryAction({
+        kind: 'finish-assistant',
+        turnId: 'owner-turn',
+        endedAt: 200,
+      });
+      await data.commands.appendTurn(row('u2', 'user'));
+      await data.commands.appendTurn({ ...row('newer-turn'), items: [], finished: false });
+
+      const lateFromOldOwner = await data.commands.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'q-late',
+        request: {
+          ...request,
+          toolCall: { ...request.toolCall, toolCallId: 'q-late' },
+        },
+        targetTurnId: 'owner-turn',
+      });
+      expect(lateFromOldOwner.matched).toBe(false);
+      expect((await data.history.readAll())[3]?.items).toEqual([]);
+      data.dispose();
+    });
     it('finishes only the requested assistant and preserves its original end time', async () => {
       const data = create();
       await seed(data);

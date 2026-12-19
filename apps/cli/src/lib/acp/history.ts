@@ -2009,12 +2009,14 @@ export const ensurePermissionRequestOnToolCall = async (
   requestId: string,
   request: RequestPermissionRequest,
   _model?: ModelInfo,
-  backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>
+  backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>,
+  targetTurnId?: string
 ): Promise<boolean> => {
   const action = {
     kind: 'permission-request',
     requestId,
     request,
+    ...(targetTurnId ? { targetTurnId } : {}),
   } as const;
   const boundBackend = resolveBoundHistoryBackend(doc, backend);
   const result = boundBackend
