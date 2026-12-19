@@ -31,6 +31,7 @@ export type UsageCalendarDay = {
   date: string;
   tokens: number;
   costUSD: number;
+  costIncomplete?: boolean;
   isFuture: boolean;
 };
 

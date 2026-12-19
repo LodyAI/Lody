@@ -4,8 +4,13 @@ import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { StatsSettingsView } from '../src/components/settings/stats-setting-pure';
+import { createUsageCalendarModel } from '../src/components/settings/usage-calendar-model';
 import { UsageCalendarVisualization } from '../src/components/settings/usage-calendar-visualization';
-import type { SettingsUsageTimelineData } from '../src/components/settings/settings-data-cache';
+import { UsageShareCard } from '../src/components/settings/usage-share-card';
+import type {
+  SettingsUsageCalendarData,
+  SettingsUsageTimelineData,
+} from '../src/components/settings/settings-data-cache';
 import {
   createUsageTimelineFormatter,
   formatUsageTimelineBucketLabel,
@@ -181,7 +186,13 @@ class ControlledResizeObserver {
   }
 }
 
-function SelectionHarness({ data }: { data: SettingsUsageTimelineData }) {
+function SelectionHarness({
+  data,
+  calendarDays,
+}: {
+  data: SettingsUsageTimelineData;
+  calendarDays?: SettingsUsageCalendarData['days'];
+}) {
   const [selected, setSelected] = useState<number | null>(null);
   return (
     <>
@@ -192,13 +203,15 @@ function SelectionHarness({ data }: { data: SettingsUsageTimelineData }) {
           timezone: 'UTC',
           startMs: Date.UTC(2026, 8, 30),
           endMs: Date.UTC(2026, 9, 8),
-          days: Array.from({ length: 8 }, (_, index) => ({
-            dayStartMs: Date.UTC(2026, 8, 30) + index * DAY_MS,
-            date: new Date(Date.UTC(2026, 8, 30) + index * DAY_MS).toISOString().slice(0, 10),
-            tokens: 500,
-            costUSD: 1,
-            isFuture: false,
-          })),
+          days:
+            calendarDays ??
+            Array.from({ length: 8 }, (_, index) => ({
+              dayStartMs: Date.UTC(2026, 8, 30) + index * DAY_MS,
+              date: new Date(Date.UTC(2026, 8, 30) + index * DAY_MS).toISOString().slice(0, 10),
+              tokens: 500,
+              costUSD: 1,
+              isFuture: false,
+            })),
         }}
         timeline={data}
         dayDetail={
@@ -252,8 +265,15 @@ describe('usage day selection across ranges', () => {
     vi.useRealTimers();
   });
 
-  async function show(data: SettingsUsageTimelineData) {
-    await act(async () => root.render(withTestI18n(<SelectionHarness data={data} />, testI18n)));
+  async function show(
+    data: SettingsUsageTimelineData,
+    calendarDays?: SettingsUsageCalendarData['days']
+  ) {
+    await act(async () =>
+      root.render(
+        withTestI18n(<SelectionHarness data={data} calendarDays={calendarDays} />, testI18n)
+      )
+    );
   }
 
   async function selectCell(index: number, range?: 'day' | 'week') {
@@ -351,6 +371,160 @@ describe('usage day selection across ranges', () => {
     expect(
       container.querySelector('[aria-label="workspace.usage.skyline.dayDetail"] p')?.textContent
     ).toBe('Wed, Sep 30, 2026 · UTC');
+  });
+
+  it('marks incomplete cost in All time summary and 53-week heatmap cells instead of reporting zero or no usage', async () => {
+    const startMs = Date.UTC(2026, 8, 30);
+    const makeDay = (index: number, overrides: Partial<SettingsUsageCalendarData['days'][number]>) => ({
+      dayStartMs: startMs + index * DAY_MS,
+      date: new Date(startMs + index * DAY_MS).toISOString().slice(0, 10),
+      tokens: 0,
+      costUSD: 0,
+      isFuture: false,
+      ...overrides,
+    });
+    const data = timeline('total');
+    data.totals.unpricedModels = ['synthetic-model'];
+
+    // Pure unpriced usage: All time summary suppresses $0 and the active day does not read "No usage".
+    await show(data, [
+      makeDay(0, { tokens: 500, costUSD: 0, costIncomplete: true }),
+      makeDay(1, { tokens: 0, costUSD: 0 }),
+    ]);
+    const controls = container.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    await act(async () => controls[1]!.click());
+    expect(container.querySelector('dl')!.textContent).toContain('workspace.usage.noEstimate—');
+    expect(container.querySelector('dl')!.textContent).not.toContain('$0');
+    const unpricedCell = container.querySelector<HTMLButtonElement>(
+      '[role="gridcell"][aria-label*="Sep 30, 2026"]'
+    )!;
+    const emptyCell = container.querySelector<HTMLButtonElement>(
+      '[role="gridcell"][aria-label*="Oct 1, 2026"]'
+    )!;
+    expect(unpricedCell.getAttribute('aria-label')).toContain('workspace.usage.noEstimate');
+    expect(unpricedCell.getAttribute('aria-label')).not.toContain('workspace.usage.skyline.noUsage');
+    expect(emptyCell.getAttribute('aria-label')).toContain('workspace.usage.skyline.noUsage');
+
+    // Mixed priced + unpriced usage: All time total and the mixed day label partial cost.
+    await show(
+      { ...data, totals: { ...data.totals, costUSD: 2 } },
+      [
+        makeDay(0, { tokens: 500, costUSD: 2, costIncomplete: true }),
+        makeDay(1, { tokens: 300, costUSD: 0, costIncomplete: true }),
+      ]
+    );
+    expect(container.querySelector('dl')!.textContent).toContain(
+      'workspace.usage.partialCost$2.00'
+    );
+    expect(
+      container
+        .querySelector('[role="gridcell"][aria-label*="Sep 30, 2026"]')!
+        .getAttribute('aria-label')
+    ).toContain('workspace.usage.partialCost');
+    expect(
+      container
+        .querySelector('[role="gridcell"][aria-label*="Oct 1, 2026"]')!
+        .getAttribute('aria-label')
+    ).toContain('workspace.usage.noEstimate');
+
+    // Fully priced / known free usage: preserves standard total and $0.00.
+    await show(
+      { ...data, totals: { ...data.totals, costUSD: 0, unpricedModels: [] } },
+      [makeDay(0, { tokens: 500, costUSD: 0 })]
+    );
+    expect(container.querySelector('dl')!.textContent).toContain(
+      'workspace.usage.skyline.total$0.00'
+    );
+  });
+
+  it('suppresses zero secondary cost stats on UsageShareCard when cost coverage is incomplete', () => {
+    const startMs = Date.UTC(2026, 8, 30);
+    const calendar = createUsageCalendarModel(
+      {
+        startMs,
+        endMs: startMs + DAY_MS,
+        days: [
+          {
+            dayStartMs: startMs,
+            date: '2026-09-30',
+            tokens: 500,
+            costUSD: 0,
+            costIncomplete: true,
+            isFuture: false,
+          },
+        ],
+      },
+      'costUSD'
+    );
+    const renderCard = (overrides: {
+      costIncomplete: boolean;
+      total: number;
+      average: number;
+      peak: number;
+      activeCount?: number;
+      longestStreak?: number;
+    }) =>
+      renderToStaticMarkup(
+        withTestI18n(
+          <UsageShareCard
+            aspect="portrait"
+            backdrop="none"
+            rangeLabel="All time"
+            stats={{
+              trio: 'daily',
+              metric: 'costUSD',
+              costIncomplete: overrides.costIncomplete,
+              total: overrides.total,
+              activeCount: overrides.activeCount ?? 0,
+              longestStreak: overrides.longestStreak ?? 0,
+              average: overrides.average,
+              peak: overrides.peak,
+              litDayStartMs: null,
+              periodMs: { fromMs: startMs, toMs: startMs + DAY_MS },
+            }}
+            calendar={calendar}
+            graphic={{ kind: 'calendar' }}
+            modelSlices={[]}
+            memberSlices={[]}
+            subject="personal"
+          />,
+          testI18n
+        )
+      );
+
+    // Pure unpriced: no $0 anywhere on hero or secondary cells.
+    const pureUnpriced = renderCard({ costIncomplete: true, total: 0, average: 0, peak: 0 });
+    expect(pureUnpriced).toContain('workspace.usage.noEstimate');
+    expect(pureUnpriced).not.toContain('$0');
+
+    // Mixed priced + unpriced where average rounds to $0.00 and peak is 0: secondary cells show — instead of $0.
+    const mixedZeroSecondary = renderCard({
+      costIncomplete: true,
+      total: 2,
+      average: 0.0001,
+      peak: 0,
+    });
+    expect(mixedZeroSecondary).toContain('workspace.usage.partialCost');
+    expect(mixedZeroSecondary).toContain('$2.00');
+    expect(mixedZeroSecondary).not.toContain('$0');
+
+    // Mixed priced + unpriced with positive average/peak keeps known figures under partialCost caption.
+    const mixedPositive = renderCard({
+      costIncomplete: true,
+      total: 10,
+      average: 2,
+      peak: 6,
+      activeCount: 5,
+      longestStreak: 3,
+    });
+    expect(mixedPositive).toContain('workspace.usage.partialCost');
+    expect(mixedPositive).toContain('$2.00');
+    expect(mixedPositive).toContain('$6.00');
+
+    // Known complete free usage preserves $0.00.
+    const freeComplete = renderCard({ costIncomplete: false, total: 0, average: 0, peak: 0 });
+    expect(freeComplete).toContain('workspace.usage.cost');
+    expect(freeComplete).toContain('$0.00');
   });
 
   it('marks an incomplete day even when the displayed range has no missing-price signal', async () => {

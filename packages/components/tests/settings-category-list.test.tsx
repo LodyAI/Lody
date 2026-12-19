@@ -38,7 +38,7 @@ const usageCache = vi.hoisted(() => ({
     workspaceId: string;
     usageTimelineByRange: {
       week?: {
-        totals: { tokens: number; costUSD: number };
+        totals: { tokens: number; costUSD: number; unpricedModels?: string[] };
         buckets?: Array<{
           bucketStartMs: number;
           tokens: number;
@@ -340,6 +340,57 @@ describe('SettingsCategoryList', () => {
     expect(navigateMock).toHaveBeenCalledWith(
       expect.objectContaining({ to: '/$workspaceName/settings/ai-usage' })
     );
+  });
+
+  it('shows incomplete or unavailable cost labels on the folded weekly usage card instead of $0', async () => {
+    const fold = { messageHeight: 300, lowerTop: 450, gapHeight: 40 };
+
+    // Pure unpriced usage must show Cost unavailable · —, never $0.
+    usageCache.value = {
+      workspaceId: 'workspace',
+      usageTimelineByRange: {
+        week: {
+          totals: { tokens: 50000, costUSD: 0, unpricedModels: ['gemini-4-neon'] },
+          buckets: [],
+        },
+      },
+    };
+    await renderList(fold);
+    let usage = container!.querySelector<HTMLElement>('[data-settings-fold-usage]')!;
+    expect(usage.textContent).toContain('Cost unavailable · —');
+    expect(usage.textContent).not.toContain('$0');
+    await act(async () => root?.unmount());
+    container?.remove();
+
+    // Mixed priced + unpriced usage must label the partial cost.
+    usageCache.value = {
+      workspaceId: 'workspace',
+      usageTimelineByRange: {
+        week: {
+          totals: { tokens: 50000, costUSD: 2.5, unpricedModels: ['gemini-4-neon'] },
+          buckets: [],
+        },
+      },
+    };
+    await renderList(fold);
+    usage = container!.querySelector<HTMLElement>('[data-settings-fold-usage]')!;
+    expect(usage.textContent).toContain('Partial cost (USD) · $2.50');
+    await act(async () => root?.unmount());
+    container?.remove();
+
+    // Complete free usage keeps Estimated cost (USD) · $0.00.
+    usageCache.value = {
+      workspaceId: 'workspace',
+      usageTimelineByRange: {
+        week: {
+          totals: { tokens: 50000, costUSD: 0, unpricedModels: [] },
+          buckets: [],
+        },
+      },
+    };
+    await renderList(fold);
+    usage = container!.querySelector<HTMLElement>('[data-settings-fold-usage]')!;
+    expect(usage.textContent).toContain('Estimated cost (USD) · $0.00');
   });
 
   it('shows actual zero usage when a zero-valued snapshot arrives', async () => {

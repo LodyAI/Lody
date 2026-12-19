@@ -90,14 +90,15 @@ export function computeUsageShareStats(
   const pick = (row: { tokens: number; costUSD: number }) =>
     metric === 'tokens' ? row.tokens : row.costUSD;
 
-  const costIncomplete = metric === 'costUSD' && Boolean(timeline?.totals.unpricedModels?.length);
+  const timelineCostIncomplete =
+    metric === 'costUSD' && Boolean(timeline?.totals.unpricedModels?.length);
   if (timeline && (range === 'day' || range === 'week')) {
     const values = timeline.buckets.map(pick);
     const { active, longest } = streaks(values);
     const total = pick(timeline.totals);
     return {
       trio: 'interval',
-      costIncomplete,
+      costIncomplete: timelineCostIncomplete,
       metric,
       total,
       activeCount: active,
@@ -121,6 +122,9 @@ export function computeUsageShareStats(
   const values = window.map(pick);
   const { active, longest } = streaks(values);
   const total = timeline ? pick(timeline.totals) : values.reduce((sum, value) => sum + value, 0);
+  const costIncomplete =
+    timelineCostIncomplete ||
+    (metric === 'costUSD' && window.some((cell) => Boolean(cell.costIncomplete)));
 
   return {
     trio: 'daily',

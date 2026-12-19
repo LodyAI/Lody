@@ -303,6 +303,7 @@ export type UsageCalendar = {
     date: string;
     tokens: number;
     costUSD: number;
+    costIncomplete?: boolean;
     isFuture: boolean;
   }>;
 };

@@ -86,6 +86,7 @@ export type SettingsUsageCalendarData = {
     date: string;
     tokens: number;
     costUSD: number;
+    costIncomplete?: boolean;
     isFuture: boolean;
   }>;
 };
