@@ -1,5 +1,5 @@
 import { LegacyElectronSessionNotifier } from './legacy-electron-session-notifier';
-import { activeWorkspaceRuntimeAtom, type SessionDocStore } from '@/atoms/runtime';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { machineMetaCacheAtom } from '@/atoms/doc-meta';
 import { createTerminalNotificationConsumer } from '@/lib/terminal-notification-consumer';
 import { getServerNow } from '@lody/shared';
@@ -14,81 +14,15 @@ import {
   userAtom,
 } from '@/atoms';
 import { useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
-import { isAppForeground } from '@/lib/session-completion-notification';
-import { getIpcServices, onIpcEvent } from '@/lib/electron-ipc-client';
+import { isElectronRenderer } from '@/lib/electron';
+import {
+  isAppForeground,
+  showDesktopSessionNotification,
+} from '@/lib/session-completion-notification';
+import { onIpcEvent } from '@/lib/electron-ipc-client';
 
 function isNonEmptyString(value: string | undefined | null): value is string {
   return value != null && value !== '';
-}
-
-function hasNotificationId(value: unknown, expectedId: string): boolean {
-  return (
-    typeof value === 'object' && value !== null && (value as { id?: unknown }).id === expectedId
-  );
-}
-
-/**
- * Reads a terminal notification projection for `expectedNotificationId`.
- * DocMeta (`notificationId`) and the session control document sync on
- * independent rooms: if the store is already synced with stale state when
- * DocMeta arrives, hold the sync lease and wait event-driven on `subscribe`
- * until the matching projection lands or `signal` aborts.
- */
-async function readTerminalNotificationFromStore(
-  store: Pick<SessionDocStore, 'acquireSync' | 'waitUntilSynced' | 'getState' | 'subscribe'>,
-  expectedNotificationId: string,
-  signal: AbortSignal
-): Promise<unknown> {
-  signal.throwIfAborted();
-  const initial = store.getState().notification;
-  if (hasNotificationId(initial, expectedNotificationId)) {
-    return initial;
-  }
-
-  const releaseSync = store.acquireSync();
-  try {
-    await store.waitUntilSynced(signal);
-    if (signal.aborted) {
-      return undefined;
-    }
-
-    const afterSync = store.getState().notification;
-    if (hasNotificationId(afterSync, expectedNotificationId)) {
-      return afterSync;
-    }
-
-    return await new Promise<unknown>((resolve) => {
-      let settled = false;
-      let unsubscribe: (() => void) | undefined;
-      const finish = (value: unknown) => {
-        if (settled) return;
-        settled = true;
-        signal.removeEventListener('abort', onAbort);
-        unsubscribe?.();
-        resolve(value);
-      };
-      const onAbort = () => finish(store.getState().notification);
-
-      const unsub = store.subscribe((state) => {
-        if (hasNotificationId(state.notification, expectedNotificationId)) {
-          finish(state.notification);
-        }
-      });
-      if (settled) {
-        unsub();
-        return;
-      }
-      unsubscribe = unsub;
-      signal.addEventListener('abort', onAbort, { once: true });
-
-      const latest = store.getState().notification;
-      if (hasNotificationId(latest, expectedNotificationId) || signal.aborted) {
-        finish(latest);
-      }
-    });
-  } finally {
-    releaseSync();
-  }
 }
 
 export function ElectronSessionCompletionNotifier() {
@@ -102,7 +36,7 @@ export function ElectronSessionCompletionNotifier() {
   const currentUserId = typeof user?.id === 'string' ? user.id.trim() : '';
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const enabled = useAtomValue(electronSessionCompletionNotificationsEnabledAtom);
-  const isElectron = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
+  const isElectron = isElectronRenderer();
   const terminalConsumerRef = useRef<ReturnType<typeof createTerminalNotificationConsumer> | null>(
     null
   );
@@ -128,19 +62,16 @@ export function ElectronSessionCompletionNotifier() {
   };
 
   // Terminal notifications travel over DocMeta (`notificationId`) and the
-  // session control doc, not cloud presence. Keep the consumer lifecycle bound
-  // only to real ownership/scope boundaries so local-only sessions, cloud
-  // presence reconnects, and transient loading/router/i18n churn never tear
-  // down in-flight reads or drop transitions.
+  // session control doc, not cloud presence. Bind consumer lifecycle only to
+  // ownership/scope boundaries so local-only sessions, cloud presence
+  // reconnects, and transient loading/router/i18n churn never dispose
+  // in-flight reads or reset the baseline.
   useEffect(() => {
     if (!owner || !isElectron || !runtime || !currentUserId) return undefined;
     const consumer = createTerminalNotificationConsumer({
       recipientId: currentUserId,
       now: getServerNow,
-      read: (sessionId, expectedNotificationId, signal) =>
-        runtime.withSessionStore(sessionId, (store) =>
-          readTerminalNotificationFromStore(store, expectedNotificationId, signal)
-        ),
+      withStore: (sessionId, fn) => runtime.withSessionStore(sessionId, fn),
       show: async (sessionId, notification) => {
         const latest = latestRef.current;
         const session = latest.allActiveSessions.find((s) => s.id === sessionId && !s.isArchived);
@@ -153,20 +84,12 @@ export function ElectronSessionCompletionNotifier() {
           return;
         const route = `/${encodeURIComponent(latest.workspaceSlug ?? '')}/sessions/${encodeURIComponent(sessionId)}`;
         if (isAppForeground() && latest.router.state.location.pathname === route) return;
-        await getIpcServices()?.notifications.showSessionCompletion({
-          sessionId,
-          workspaceSlug: latest.workspaceSlug ?? undefined,
-          // Notification formatting pulls the session PR/schema helpers, which
-          // reach loro-mirror through @lody/shared/schema. Load it on the show
-          // path so the boot chunk stays free of the loro graph.
-          ...(await import('@lody/shared/notifications').then(
-            ({ formatNotification, resolveNotificationPresentation }) =>
-              formatNotification(
-                notification.outcome,
-                notification.presentation ?? resolveNotificationPresentation(session, []),
-                (key) => latest.t(key)
-              )
-          )),
+        await showDesktopSessionNotification({
+          session,
+          outcome: notification.outcome,
+          presentation: notification.presentation,
+          workspaceSlug: latest.workspaceSlug,
+          translate: (key) => latest.t(key),
           allowWhileForeground: true,
         });
       },
@@ -189,7 +112,7 @@ export function ElectronSessionCompletionNotifier() {
   }, [allActiveSessions, isLoading]);
 
   useEffect(() => {
-    if (!isElectron || typeof window === 'undefined') {
+    if (!isElectron) {
       return undefined;
     }
     return onIpcEvent('app.sessionCompletionClick', (payload) => {

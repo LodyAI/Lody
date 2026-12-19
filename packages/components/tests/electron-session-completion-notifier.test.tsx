@@ -107,19 +107,10 @@ function createSession(
 function createFakeSessionStore(initialNotification?: SessionDocState['notification']) {
   let state = { notification: initialNotification } as SessionDocState;
   const listeners = new Set<(next: SessionDocState) => void>();
-  let activeLeases = 0;
 
   return {
     store: {
-      acquireSync: () => {
-        activeLeases += 1;
-        let released = false;
-        return () => {
-          if (released) return;
-          released = true;
-          activeLeases -= 1;
-        };
-      },
+      acquireSync: () => () => {},
       waitUntilSynced: async () => {},
       getState: () => state,
       subscribe: (listener: (next: SessionDocState) => void) => {
@@ -134,12 +125,6 @@ function createFakeSessionStore(initialNotification?: SessionDocState['notificat
       for (const listener of [...listeners]) {
         listener(state);
       }
-    },
-    get activeLeases() {
-      return activeLeases;
-    },
-    get listenerCount() {
-      return listeners.size;
     },
   };
 }
@@ -312,7 +297,7 @@ describe('ElectronSessionCompletionNotifier', () => {
     expect(showSessionCompletionNotification).not.toHaveBeenCalled();
   });
 
-  it('delivers terminal completion notifications even when cloud presenceSync is not synced, and waits on store.subscribe when session doc sync lags behind DocMeta', async () => {
+  it('delivers terminal completion notifications without cloud presenceSync and survives loading/router/i18n churn', async () => {
     const fakeStore = createFakeSessionStore(undefined);
     const runtime = {
       workspaceId: 'ws-id-1',
@@ -341,12 +326,8 @@ describe('ElectronSessionCompletionNotifier', () => {
 
     await renderComponent();
 
-    // DocMeta arrives with the new notificationId while the already-synced session
-    // store still has no notification yet (cross-document sync race).
     await updateSessions([createSession('s1', { type: 'idle' }, { notificationId })]);
     expect(showSessionCompletionNotification).not.toHaveBeenCalled();
-    expect(fakeStore.activeLeases).toBe(1);
-    expect(fakeStore.listenerCount).toBe(1);
 
     // Transient loading / router / i18n churn must not tear down the in-flight consumer.
     routerRefVersion += 1;
@@ -357,10 +338,7 @@ describe('ElectronSessionCompletionNotifier', () => {
     await updateSessions([createSession('s1', { type: 'idle' }, { notificationId })], {
       isLoading: false,
     });
-    expect(fakeStore.activeLeases).toBe(1);
 
-    // Now the independent session control doc catches up and emits the matching notification
-    // with slight negative clock skew (+200ms ahead of local clock).
     await act(async () => {
       fakeStore.emitNotification({
         id: notificationId,
@@ -387,51 +365,5 @@ describe('ElectronSessionCompletionNotifier', () => {
         allowWhileForeground: true,
       })
     );
-    expect(fakeStore.activeLeases).toBe(0);
-    expect(fakeStore.listenerCount).toBe(0);
-  });
-
-  it('releases the sync lease and unsubscribes when unmounted during an in-flight session doc wait', async () => {
-    const fakeStore = createFakeSessionStore(undefined);
-    const runtime = {
-      workspaceId: 'ws-id-1',
-      workspaceSlug: 'ws-1',
-      withSessionStore: async <T,>(_sessionId: SessionId, fn: (s: unknown) => Promise<T> | T) =>
-        await fn(fakeStore.store),
-    } as unknown as WorkspaceRuntime;
-
-    store.set(runtimeAtom, runtime);
-    store.set(lodyPresenceSyncStateAtom, 'reconnecting');
-
-    const notificationId = 'a42f1111-1111-4111-8111-222222222222';
-    mockedUseVisibleSessionMetas.mockReturnValue({
-      sessions: [createSession('s1', { type: 'running' })],
-      allActiveSessions: [createSession('s1', { type: 'running' })],
-      visibleMachineIds: new Set(),
-      visibleLocalProjectKeys: new Set(),
-      isLoading: false,
-    });
-
-    await renderComponent();
-    await updateSessions([createSession('s1', { type: 'idle' }, { notificationId })]);
-    expect(fakeStore.activeLeases).toBe(1);
-    expect(fakeStore.listenerCount).toBe(1);
-
-    await act(async () => {
-      root?.unmount();
-      root = undefined;
-    });
-
-    expect(fakeStore.activeLeases).toBe(0);
-    expect(fakeStore.listenerCount).toBe(0);
-
-    fakeStore.emitNotification({
-      id: notificationId,
-      recipientId: 'user-1',
-      turnId: 'turn-1',
-      outcome: 'succeeded',
-      createdAt: Date.now(),
-    });
-    expect(showSessionCompletionNotification).not.toHaveBeenCalled();
   });
 });

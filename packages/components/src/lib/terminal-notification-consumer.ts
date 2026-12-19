@@ -1,7 +1,22 @@
 import type { SessionId } from '@lody/shared';
 import { terminalNotificationSchema, type TerminalNotification } from '@lody/shared/notifications';
 
-type Entry = { id: SessionId; notificationId?: string };
+export type TerminalNotificationIndexEntry = {
+  readonly id: SessionId;
+  readonly notificationId?: string;
+};
+
+/**
+ * Minimal session-doc store surface required to wait for a terminal notification
+ * projection. Structurally matches `SessionDocStore` without pulling CRDT/runtime
+ * modules into the boot chunk.
+ */
+export type TerminalNotificationStore = {
+  acquireSync: () => () => void;
+  waitUntilSynced: (signal?: AbortSignal) => Promise<void>;
+  getState: () => { readonly notification?: unknown };
+  subscribe: (listener: (state: { readonly notification?: unknown }) => void) => () => void;
+};
 
 export const TERMINAL_NOTIFICATION_MAX_AGE_MS = 60_000;
 /**
@@ -12,56 +27,109 @@ export const TERMINAL_NOTIFICATION_MAX_AGE_MS = 60_000;
  */
 export const TERMINAL_NOTIFICATION_MAX_FUTURE_SKEW_MS = 5_000;
 export const TERMINAL_NOTIFICATION_READ_TIMEOUT_MS = 10_000;
-const TERMINAL_NOTIFICATION_RETRY_DELAYS_MS = [150, 400, 1_000, 2_000] as const;
 const MAX_CONCURRENT_READS = 4;
 
-function isMatchingNotificationCandidate(value: unknown, expectedId: string): boolean {
+function hasNotificationId(value: unknown, expectedId: string): boolean {
   return (
     typeof value === 'object' && value !== null && (value as { id?: unknown }).id === expectedId
   );
 }
 
-function waitForDelayOrAbort(ms: number, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted) return Promise.resolve(false);
-  return new Promise<boolean>((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve(false);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve(true);
-    }, ms);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
+/**
+ * Reads the terminal notification projection for `expectedId` from a session
+ * control store. Because DocMeta (`notificationId`) and the session control doc
+ * sync on independent rooms, an already-synced store can briefly hold stale or
+ * absent state when DocMeta arrives: hold a sync lease and wait event-driven on
+ * `subscribe` until the matching projection lands or `signal` aborts.
+ */
+async function readProjectionFromStore(
+  store: TerminalNotificationStore,
+  expectedId: string,
+  signal: AbortSignal
+): Promise<unknown> {
+  signal.throwIfAborted();
+  const initial = store.getState().notification;
+  if (hasNotificationId(initial, expectedId)) {
+    return initial;
+  }
+
+  const releaseSync = store.acquireSync();
+  try {
+    await store.waitUntilSynced(signal);
+    if (signal.aborted) {
+      return undefined;
+    }
+
+    const afterSync = store.getState().notification;
+    if (hasNotificationId(afterSync, expectedId)) {
+      return afterSync;
+    }
+
+    return await new Promise<unknown>((resolve) => {
+      let settled = false;
+      let unsubscribe: (() => void) | undefined;
+      const finish = (value: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        unsubscribe?.();
+        resolve(value);
+      };
+      const onAbort = () => finish(store.getState().notification);
+
+      const unsub = store.subscribe((state) => {
+        if (hasNotificationId(state.notification, expectedId)) {
+          finish(state.notification);
+        }
+      });
+      if (settled) {
+        unsub();
+        return;
+      }
+      unsubscribe = unsub;
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      const latest = store.getState().notification;
+      if (hasNotificationId(latest, expectedId) || signal.aborted) {
+        finish(latest);
+      }
+    });
+  } finally {
+    releaseSync();
+  }
 }
 
-/** Watches only changes observed during this consumer's lifetime. Initial rows,
- * restores and reconnect baselines never replay alerts. No history enumeration.
+/**
+ * Consumes desktop terminal notification activations from the session DocMeta
+ * index (`SessionMeta.notificationId`).
+ *
+ * Invariants:
+ * - Initial rows, restores, and reconnect baselines never replay alerts.
+ * - At most 4 concurrent store reads run at once; overload is dropped, not queued.
+ * - Each activation waits event-driven on the session store up to
+ *   `TERMINAL_NOTIFICATION_READ_TIMEOUT_MS`, holding a sync lease only while waiting.
+ * - Superseding a session's `notificationId`, removing the session, or calling
+ *   `dispose()` immediately aborts any in-flight wait and releases its lease/listener.
+ * - Projections must match `expectedId`, `recipientId`, schema, and freshness
+ *   (`-TERMINAL_NOTIFICATION_MAX_FUTURE_SKEW_MS <= age <= TERMINAL_NOTIFICATION_MAX_AGE_MS`).
  */
 export function createTerminalNotificationConsumer(ports: {
-  recipientId: string;
-  now: () => number;
-  read: (sessionId: SessionId, notificationId: string, signal: AbortSignal) => Promise<unknown>;
-  show: (sessionId: SessionId, notification: TerminalNotification) => Promise<void>;
-  onError: (error: unknown) => void;
-  readTimeoutMs?: number;
-  retryDelaysMs?: readonly number[];
-  maxAgeMs?: number;
-  maxFutureSkewMs?: number;
+  readonly recipientId: string;
+  readonly now: () => number;
+  readonly withStore: <T>(
+    sessionId: SessionId,
+    fn: (store: TerminalNotificationStore) => Promise<T>
+  ) => Promise<T>;
+  readonly show: (sessionId: SessionId, notification: TerminalNotification) => Promise<void>;
+  readonly onError: (error: unknown) => void;
 }) {
-  const readTimeoutMs = ports.readTimeoutMs ?? TERMINAL_NOTIFICATION_READ_TIMEOUT_MS;
-  const retryDelaysMs = ports.retryDelaysMs ?? TERMINAL_NOTIFICATION_RETRY_DELAYS_MS;
-  const maxAgeMs = ports.maxAgeMs ?? TERMINAL_NOTIFICATION_MAX_AGE_MS;
-  const maxFutureSkewMs = ports.maxFutureSkewMs ?? TERMINAL_NOTIFICATION_MAX_FUTURE_SKEW_MS;
-
   let previous = new Map<SessionId, string | undefined>();
   const lifetime = new AbortController();
   let initialized = false;
   const activeReads = new Map<SessionId, { notificationId: string; controller: AbortController }>();
 
   return {
-    async observe(entries: readonly Entry[]): Promise<void> {
+    async observe(entries: readonly TerminalNotificationIndexEntry[]): Promise<void> {
       if (lifetime.signal.aborted) return;
       const next = new Map(entries.map((entry) => [entry.id, entry.notificationId]));
 
@@ -83,7 +151,7 @@ export function createTerminalNotificationConsumer(ports: {
         : [];
       previous = next;
       initialized = true;
-      // At most four active reads across observations. Overload is dropped, not queued.
+
       for (let offset = 0; offset < changes.length; offset += MAX_CONCURRENT_READS) {
         await Promise.all(
           changes.slice(offset, offset + MAX_CONCURRENT_READS).map(async (entry) => {
@@ -98,32 +166,17 @@ export function createTerminalNotificationConsumer(ports: {
               return;
             }
             const attemptController = new AbortController();
-            const timeoutId = setTimeout(() => attemptController.abort(), readTimeoutMs);
+            const timeoutId = setTimeout(
+              () => attemptController.abort(),
+              TERMINAL_NOTIFICATION_READ_TIMEOUT_MS
+            );
             const signal = AbortSignal.any([lifetime.signal, attemptController.signal]);
             const active = { notificationId: expectedId, controller: attemptController };
             activeReads.set(entry.id, active);
             try {
-              let raw: unknown;
-              for (let attempt = 0; ; attempt++) {
-                raw = await ports.read(entry.id, expectedId, signal);
-                if (signal.aborted || previous.get(entry.id) !== expectedId) {
-                  return;
-                }
-                if (isMatchingNotificationCandidate(raw, expectedId)) {
-                  break;
-                }
-                // Cross-document sync race: DocMeta (`notificationId`) can arrive
-                // before the independent session control doc finishes syncing.
-                const retryDelayMs = retryDelaysMs[attempt];
-                if (retryDelayMs === undefined) {
-                  return;
-                }
-                const waited = await waitForDelayOrAbort(retryDelayMs, signal);
-                if (!waited || previous.get(entry.id) !== expectedId) {
-                  return;
-                }
-              }
-
+              const raw = await ports.withStore(entry.id, (store) =>
+                readProjectionFromStore(store, expectedId, signal)
+              );
               const parsed = terminalNotificationSchema.safeParse(raw);
               if (!parsed.success || signal.aborted || previous.get(entry.id) !== expectedId) {
                 return;
@@ -133,8 +186,8 @@ export function createTerminalNotificationConsumer(ports: {
               if (
                 fact.id !== expectedId ||
                 fact.recipientId !== ports.recipientId ||
-                age < -maxFutureSkewMs ||
-                age > maxAgeMs
+                age < -TERMINAL_NOTIFICATION_MAX_FUTURE_SKEW_MS ||
+                age > TERMINAL_NOTIFICATION_MAX_AGE_MS
               ) {
                 return;
               }
