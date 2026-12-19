@@ -236,7 +236,9 @@ html.light .landing-home .underwater-footer__inner {
 
 .landing-agents ul {
   display: grid;
-  grid-template-columns: repeat(5, auto);
+  max-width: 920px;
+  margin-inline: auto;
+  grid-template-columns: repeat(3, auto);
   justify-content: space-evenly;
   align-items: center;
   list-style: none;
@@ -245,7 +247,8 @@ html.light .landing-home .underwater-footer__inner {
   gap: 28px 16px;
 }
 
-.landing-agents li {
+.landing-agents li,
+.landing-agents li a {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -259,7 +262,6 @@ html.light .landing-home .underwater-footer__inner {
 
 .landing-agents li a {
   color: inherit;
-  font-weight: 400;
   text-decoration: none;
 }
 
@@ -1516,16 +1518,6 @@ html.light .landing-home {
   }
 }
 
-@media (max-width: 900px) {
-  .landing-agents ul {
-    grid-template-columns: repeat(3, auto);
-  }
-  .landing-agents li:last-child {
-    grid-column: 1 / -1;
-    justify-self: center;
-  }
-}
-
 @media (max-width: 768px) {
   .landing-agents h2 {
     max-width: 94%;
@@ -1656,17 +1648,22 @@ html.light .landing-home {
   }
 
   .landing-agents ul {
-    grid-template-columns: repeat(2, auto);
-    gap: 26px 12px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-items: start;
+    gap: 26px 8px;
   }
 
-  .landing-agents li:last-child {
-    grid-column: auto;
-    justify-self: start;
+  .landing-agents li,
+  .landing-agents li a {
+    flex-direction: column;
+    font-size: clamp(13px, 3.4vw, 15px);
+    line-height: 1.25;
+    white-space: normal;
+    text-wrap: balance;
   }
 
-  .landing-agents li {
-    font-size: clamp(13px, 4.2vw, 17px);
+  .landing-agents .landing-agent-mark {
+    font-size: 17px;
   }
 
   .landing-terminal .landing-terminal__command {

@@ -51,7 +51,7 @@ builds to `site-docs/out/client`. Binding rules live in
   in `SiteViewsPreviewScope` alongside the remaining site-owned primitives.
   They accept synthetic data and a locale and never import the app runtime.
 - components/site-page.tsx shares navigation across subpages. Only the landing page renders SiteFooter.
-  Docs and Blog skip the water header. app/marketing-shell.css styles shared surfaces
+  Docs and Blog skip the header light. app/marketing-shell.css styles shared surfaces
   and typography. app/reading-theme.css adapts the Docs layout.
 - components/changelog.tsx renders six recent summaries and a monthly archive
   of direct links. Release details and posts use the same reading width.

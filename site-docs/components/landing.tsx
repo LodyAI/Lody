@@ -9,6 +9,7 @@ import {
   LockKeyhole,
   MessagesSquare,
   MousePointer2,
+  Plus,
   RotateCcw,
   SkipForward,
   TriangleAlert,
@@ -640,7 +641,8 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
               ))}
               <li>
                 <SiteAnchor href={localizeSitePath('/docs/cli-runtimes', locale)}>
-                  + {t.acp}
+                  <Plus aria-hidden="true" className="landing-agent-mark" />
+                  {t.acp}
                 </SiteAnchor>
               </li>
             </ul>

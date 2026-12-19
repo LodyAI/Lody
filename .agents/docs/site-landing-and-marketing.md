@@ -10,7 +10,7 @@ Capture settings and visual checks live in `site-docs/context/landing-demos.md`.
 ## Shared appearance and rendering cost
 
 SitePage reuses the homepage navigation. Only the homepage has a footer. Docs and Blog skip the
-water header and its preload in both themes. Release details and legal pages
+header light in both themes. Release details and legal pages
 use a shorter fade. Plan and platform cards use static glass highlights. On touch screens only the closed navigation bar uses backdrop blur.
 
 The previous fixed water field sampled and blended textures even while a
@@ -20,7 +20,7 @@ Earlier releases are grouped by month with native disclosures. Every release
 has a normal link and only opening it loads the full article. The article
 compiler adds dimensions and lazy loading to inline screenshots.
 
-Subpages animate only the glint while visible, once on touch devices.
+Subpages animate only the CSS glint while visible, once on touch devices.
 Devices reporting at most four logical processors or 4 GiB of memory skip
 subpage motion. Reduced motion and data saving disable all water animation.
 To check for regressions, profile a fresh page on mobile with normal motion

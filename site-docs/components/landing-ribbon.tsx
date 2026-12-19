@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
 import { canAnimateWater } from '@site/lib/site-effects';
 
-// Subpages keep the water still. Only the translucent light moves.
+// Subpages use only a translucent CSS light.
 function animateGlint(host: HTMLElement) {
   const light = host.querySelector<HTMLElement>('.site-water-glint');
   if (!light?.animate) return;
@@ -83,23 +83,7 @@ export function LightRibbon({ hero = false }: { hero?: boolean }) {
 
   return (
     <span ref={ribbon} className="landing-ribbon" aria-hidden="true">
-      {!hero && (
-        <>
-          <picture>
-            <source type="image/avif" srcSet="/landing/current.avif" />
-            <img
-              src="/landing/current.webp"
-              alt=""
-              width={1920}
-              height={880}
-              loading="eager"
-              fetchPriority="high"
-              decoding="async"
-            />
-          </picture>
-          <span className="site-water-glint" />
-        </>
-      )}
+      {!hero && <span className="site-water-glint" />}
     </span>
   );
 }

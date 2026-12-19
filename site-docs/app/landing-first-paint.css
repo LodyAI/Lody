@@ -219,20 +219,10 @@ html.light .site-frame {
   pointer-events: none;
 }
 
-.landing-ribbon picture,
-.landing-ribbon canvas,
-.landing-ribbon img {
+.landing-ribbon canvas {
   display: block;
   width: 100%;
   height: 100%;
-}
-
-.landing-ribbon img {
-  object-fit: cover;
-  object-position: 50% 0;
-}
-
-.landing-ribbon canvas {
   position: absolute;
   inset: 0;
   opacity: 0;
@@ -252,7 +242,6 @@ html.light .site-frame {
 }
 
 :is(.landing-hero__water, .site-page) > .landing-ribbon {
-  /* Avoid stretching the shallow ripples vertically on portrait screens. */
   inset: 0 0 auto;
   height: min(100% + 320px, 70vw + 260px);
   opacity: 0.85;
@@ -269,8 +258,7 @@ html.light :is(.landing-hero__water, .site-page) > .landing-ribbon {
   opacity: 1;
 }
 
-/* Tint the homepage canvas and the static subpage water consistently. */
-html.light :is(.landing-hero__water, .site-page) > .landing-ribbon :is(picture, canvas) {
+html.light .landing-hero__water > .landing-ribbon canvas {
   filter: grayscale(1) brightness(1.93) contrast(1.42);
 }
 
@@ -427,11 +415,6 @@ html.light :is(.landing-hero__water, .site-page) > .landing-ribbon::after {
 }
 
 @media (max-width: 620px) {
-  /* Keep the bright ripples in the crop on narrow screens. */
-  .site-page > .landing-ribbon img {
-    object-position: left top;
-  }
-
   :is(.landing-hero__water, .site-page) > .landing-ribbon {
     opacity: 0.76;
   }

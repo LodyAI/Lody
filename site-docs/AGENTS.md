@@ -23,7 +23,7 @@ visual checks are in [`README.md`](README.md).
 
 - The homepage and SitePage share navigation and both theme palettes.
   Only the homepage renders SiteFooter.
-  Docs and Blog omit water imagery and preloads. Other subpages animate only
+  Docs and Blog omit the header light. Other subpages animate only
   the light overlay while visible, once on touch screens, without WebGL.
   The homepage shares a water shader across desktop and touch screens.
   Keep its fallback CSS-only. Respect reduced motion, data saving and

@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../..');
-const iconsDir = path.join(repoRoot, 'packages/components/src/components/icons');
+const iconsDir = path.join(repoRoot, 'packages/views/src/icons');
+const registryDir = path.join(repoRoot, 'packages/components/src/components/icons/registry-assets');
 const outputPath = path.resolve(__dirname, '../components/landing-agents.generated.ts');
 
 // Featured agents in BUILTIN_OPTIONS order. Use the same assets as AgentIcon.
@@ -16,7 +17,6 @@ const AGENTS = [
   { id: 'claude', name: 'Claude Code', icon: 'anthropic' },
   { id: 'antigravity', name: 'Antigravity', file: 'antigravity-acp.svg' },
   { id: 'deepseek', name: 'DeepSeek Harness', icon: 'deepseek' },
-  { id: 'grok', name: 'Grok', file: 'grok-build.svg' },
   { id: 'pi', name: 'Pi', file: 'pi-acp.svg' },
   { id: 'kimi', name: 'Kimi Code', file: 'kimi.svg' },
   { id: 'devin', name: 'Devin', file: 'devin.svg' },
@@ -45,7 +45,7 @@ function normalizeSvg(raw) {
 const records = AGENTS.map((agent) => {
   const raw = agent.icon
     ? builtinMark(agent.icon)
-    : readFileSync(path.join(iconsDir, 'registry-assets', agent.file), 'utf8');
+    : readFileSync(path.join(registryDir, agent.file), 'utf8');
   return { id: agent.id, name: agent.name, svg: normalizeSvg(raw) };
 });
 
