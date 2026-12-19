@@ -1590,4 +1590,49 @@ describe('acp history apply', () => {
       expect(resolveEntityForkCursorId(store, childDone, 'm-child')).toBeUndefined();
     });
   });
+
+  it('drops standalone whitespace-only thought chunks while preserving spaces inside active thoughts', () => {
+    const notifications = [
+      makeNotification({
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: '\n' },
+      }),
+      makeNotification({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'bash-1',
+        kind: 'execute',
+        title: 'bash',
+        status: 'completed',
+      }),
+      makeNotification({
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: '  \n\t ' },
+      }),
+      makeNotification({
+        sessionUpdate: 'tool_call',
+        toolCallId: 'bash-2',
+        kind: 'execute',
+        title: 'bash',
+        status: 'completed',
+      }),
+      makeNotification({
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: 'Let me' },
+      }),
+      makeNotification({
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: ' ' },
+      }),
+      makeNotification({
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: 'check' },
+      }),
+    ];
+
+    const history = replayInChunks(notifications, [1]);
+    expect(history).toHaveLength(1);
+    const items = history[0]?.items ?? [];
+    expect(items.map((item) => item.type)).toEqual(['tool_call', 'tool_call', 'thought']);
+    expect(items[2]).toEqual({ type: 'thought', text: 'Let me check' });
+  });
 });
