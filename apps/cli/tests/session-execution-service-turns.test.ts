@@ -18,6 +18,7 @@ import {
 } from '@lody/shared';
 import { type TurnOutcomeFact } from '@lody/shared/notifications';
 import { Effect, Fiber } from 'effect';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -31,6 +32,7 @@ import { Session } from '../src/session/session';
 import { SessionEditAndResendService } from '../src/session/session-edit-and-resend-service';
 import { SessionExecutionService } from '../src/session/session-execution-service';
 import type { SessionManager } from '../src/session/session-manager';
+import { TURN_BUDGETS } from '../src/session/turn-budgets';
 import {
   recordIncompleteStartCleanup,
   type SessionStartStage,
@@ -3635,5 +3637,237 @@ describe('SessionExecutionService', () => {
     expect(upsertDocMeta).toHaveBeenCalledWith('session-session-stale-compaction', {
       lastCanceledTurn: undefined,
     });
+  });
+
+  it('stops out-of-turn late stream activity, keeps a compliant warm agent, and retires an unresponsive one after cancelDrainMs', async () => {
+    vi.useFakeTimers();
+    try {
+      const makeOutOfTurnHarness = (sessionId: SessionId) => {
+        let lateActive = true;
+        const emitter = new EventEmitter();
+        const cancel = vi.fn(async () => {});
+        const session = {
+          sessionId,
+          acpSessionId: `acp-${sessionId}` as ACPSessionId,
+          hasLiveAgentProcess: vi.fn(() => true),
+          agentClient: {
+            isCreated: vi.fn(() => true),
+            cancel,
+            getNativeWork: vi.fn(() => null),
+            reportsSessionActivity: vi.fn(() => false),
+          },
+        };
+        const retireSessionForReconfiguration = vi.fn(async () => {
+          currentSession = null;
+        });
+        let currentSession: typeof session | null = session;
+        const sessionManager = Object.assign(emitter, {
+          getSession: vi.fn(() => currentSession),
+          getPendingSession: vi.fn(() => null),
+          createSession: vi.fn(),
+          setSessionError: vi.fn(),
+          terminateSession: vi.fn(),
+          retireSessionForReconfiguration,
+          validateSessionCredentials: vi.fn(async () => {}),
+        }) as unknown as SessionManager;
+        const sessionDoc = withHistoryPort({
+          getHistory: vi.fn(() => [
+            { id: 'assistant-finished', role: 'assistant', items: [], finished: true },
+          ]),
+          setStatus: vi.fn(async () => {}),
+          updateHistory: vi.fn(async () => {}),
+        });
+        const deps = createBaseDeps({
+          sessionManager,
+          hasLateActivity: () => lateActive,
+          hasOutOfTurnActivePresence: () => lateActive,
+          clearLateActivity: () => {
+            lateActive = false;
+          },
+          clearOrphanedNativeWork: vi.fn(),
+          workspaceDocument: {
+            repo: {
+              upsertDocMeta: vi.fn(async () => {}),
+              getDocMeta: vi.fn(async () => ({ meta: {} })),
+            },
+            getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+            updateAcpCapabilities: vi.fn(async () => {}),
+          } as unknown as LoroDocumentManager,
+        });
+        const service = new SessionExecutionService(deps);
+        return {
+          service,
+          session,
+          cancel,
+          retireSessionForReconfiguration,
+          setLateActive: (value: boolean) => {
+            lateActive = value;
+          },
+          isLateActive: () => lateActive,
+        };
+      };
+
+      // Case 1: Agent honors session/cancel (trailing chunk within 1s grace, silent thereafter) -> warm process preserved.
+      const compliant = makeOutOfTurnHarness('session-oot-compliant' as SessionId);
+      const compliantRes = await compliant.service.cancelSession({
+        type: 'session/cancel',
+        sessionId: 'session-oot-compliant' as SessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId: 'assistant-finished',
+      });
+      expect(compliantRes).toEqual({ success: true });
+      expect(compliant.cancel).toHaveBeenCalledWith('acp-session-oot-compliant');
+      expect(compliant.isLateActive()).toBe(false);
+      // Trailing frame arrives during 1s grace; cleared at 1s boundary.
+      compliant.setLateActive(true);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(compliant.isLateActive()).toBe(false);
+      await vi.advanceTimersByTimeAsync(TURN_BUDGETS.cancelDrainMs);
+      expect(compliant.retireSessionForReconfiguration).not.toHaveBeenCalled();
+
+      // Case 2: Agent ignores session/cancel and keeps streaming past trailing grace -> retired after cancelDrainMs.
+      const unresponsive = makeOutOfTurnHarness('session-oot-unresponsive' as SessionId);
+      const unresponsiveRes = await unresponsive.service.cancelSession({
+        type: 'session/cancel',
+        sessionId: 'session-oot-unresponsive' as SessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId: 'assistant-finished',
+      });
+      expect(unresponsiveRes).toEqual({ success: true });
+      expect(unresponsive.cancel).toHaveBeenCalledWith('acp-session-oot-unresponsive');
+      await vi.advanceTimersByTimeAsync(1_000);
+      // Agent keeps emitting updates after grace window.
+      unresponsive.setLateActive(true);
+      await vi.advanceTimersByTimeAsync(TURN_BUDGETS.cancelDrainMs - 1_000);
+      expect(unresponsive.retireSessionForReconfiguration).toHaveBeenCalledWith(
+        unresponsive.session
+      );
+      expect(unresponsive.isLateActive()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops out-of-turn native running work, clears orphaned presence, and ignores idle warm sessions', async () => {
+    vi.useFakeTimers();
+    try {
+      const sessionId = 'session-oot-native' as SessionId;
+      let nativeWork: 'running' | null = 'running';
+      const emitter = new EventEmitter();
+      const cancel = vi.fn(async () => {});
+      const session = {
+        sessionId,
+        acpSessionId: 'acp-oot-native' as ACPSessionId,
+        hasLiveAgentProcess: vi.fn(() => true),
+        agentClient: {
+          isCreated: vi.fn(() => true),
+          cancel,
+          getNativeWork: vi.fn(() => nativeWork),
+          reportsSessionActivity: vi.fn(() => true),
+        },
+      };
+      const retireSessionForReconfiguration = vi.fn(async () => {});
+      const clearOrphanedNativeWork = vi.fn();
+      const clearSessionActivePresence = vi.fn();
+      const sessionManager = Object.assign(emitter, {
+        getSession: vi.fn(() => session),
+        getPendingSession: vi.fn(() => null),
+        createSession: vi.fn(),
+        setSessionError: vi.fn(),
+        terminateSession: vi.fn(),
+        retireSessionForReconfiguration,
+        validateSessionCredentials: vi.fn(async () => {}),
+      }) as unknown as SessionManager;
+      const sessionDoc = withHistoryPort({
+        getHistory: vi.fn(() => [
+          { id: 'assistant-native-done', role: 'assistant', items: [], finished: true },
+        ]),
+        setStatus: vi.fn(async () => {}),
+        updateHistory: vi.fn(async () => {}),
+      });
+      const service = new SessionExecutionService(
+        createBaseDeps({
+          sessionManager,
+          clearSessionActivePresence,
+          clearOrphanedNativeWork,
+          hasLateActivity: () => false,
+          hasOutOfTurnActivePresence: () => nativeWork === 'running',
+          workspaceDocument: {
+            repo: {
+              upsertDocMeta: vi.fn(async () => {}),
+              getDocMeta: vi.fn(async () => ({ meta: {} })),
+            },
+            getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+            updateAcpCapabilities: vi.fn(async () => {}),
+          } as unknown as LoroDocumentManager,
+        })
+      );
+
+      // Native work stays running past cancelDrainMs -> retires agent.
+      await service.cancelSession({
+        type: 'session/cancel',
+        sessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId: 'assistant-native-done',
+      });
+      expect(cancel).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(TURN_BUDGETS.cancelDrainMs);
+      expect(retireSessionForReconfiguration).toHaveBeenCalledTimes(1);
+      expect(clearOrphanedNativeWork).toHaveBeenCalledWith(sessionId);
+
+      // Ordinary idle warm session (no native work, no late activity, no out-of-turn presence) is untouched.
+      nativeWork = null;
+      await service.cancelSession({
+        type: 'session/cancel',
+        sessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId: 'assistant-native-done',
+      });
+      expect(cancel).toHaveBeenCalledTimes(1);
+
+      // Orphaned out-of-turn presence with no live session clears presence cleanly.
+      const orphanSessionId = 'session-oot-orphan' as SessionId;
+      const orphanClearPresence = vi.fn();
+      const orphanClearNative = vi.fn();
+      const orphanService = new SessionExecutionService(
+        createBaseDeps({
+          sessionManager: {
+            getSession: vi.fn(() => null),
+            getPendingSession: vi.fn(() => null),
+            createSession: vi.fn(),
+            setSessionError: vi.fn(),
+            terminateSession: vi.fn(),
+            retireSessionForReconfiguration: vi.fn(),
+            validateSessionCredentials: vi.fn(async () => {}),
+          } as unknown as SessionManager,
+          clearSessionActivePresence: orphanClearPresence,
+          clearOrphanedNativeWork: orphanClearNative,
+          hasOutOfTurnActivePresence: () => true,
+          workspaceDocument: {
+            repo: {
+              upsertDocMeta: vi.fn(async () => {}),
+              getDocMeta: vi.fn(async () => ({ meta: {} })),
+            },
+            getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+            updateAcpCapabilities: vi.fn(async () => {}),
+          } as unknown as LoroDocumentManager,
+        })
+      );
+      await orphanService.cancelSession({
+        type: 'session/cancel',
+        sessionId: orphanSessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId: orphanSessionId,
+      });
+      expect(orphanClearNative).toHaveBeenCalledWith(orphanSessionId);
+      expect(orphanClearPresence).toHaveBeenCalledWith(orphanSessionId);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

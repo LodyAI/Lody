@@ -187,8 +187,8 @@ impl SessionState {
             SessionPhase::Idle {
                 retained_turn: None,
                 ..
-            }
-            | SessionPhase::Archived => false,
+            } => self.has_live_out_of_turn_work(self.last_observed_clock_ms),
+            SessionPhase::Archived => false,
         }
     }
 
@@ -1776,6 +1776,8 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                 return actions;
             }
             state.inbox.paused |= pause_inbox;
+            let had_live_out_of_turn =
+                state.has_live_out_of_turn_work(state.last_observed_clock_ms);
             if matches!(
                 state.native_activity,
                 NativeSessionActivity::Running | NativeSessionActivity::Background
@@ -1789,6 +1791,13 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                 } => {
                     if let Some(r) = &mut retained_turn {
                         r.late_activity_until_ms = None;
+                    }
+                    if had_live_out_of_turn && warm_agent.is_some() {
+                        let generation = retained_turn
+                            .as_ref()
+                            .map(|r| r.generation)
+                            .unwrap_or(Generation(state.next_generation.0.saturating_sub(1)));
+                        actions.push(KernelAction::InterruptAgent { generation });
                     }
                     actions.push(KernelAction::ClearRunningPresence);
                     state.phase = SessionPhase::Idle {
