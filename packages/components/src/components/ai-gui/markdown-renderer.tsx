@@ -19,6 +19,7 @@ import {
   useContext,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useLayoutEffect,
   useRef,
@@ -104,6 +105,7 @@ import { findSessionSearchOccurrences } from '@/lib/session-chat-search';
 import type { ConversationFontSize } from '@/atoms/settings';
 import { MarkdownFencedCodeBlock } from './markdown-code-block';
 import { GenuiSurface } from './genui/genui-surface';
+import { GenuiSurfaceScopeContext } from './genui/genui-surface-scope-context';
 import {
   GENUI_CATALOG,
   GENUI_INLINE_CONTAINER_SUBTREES,
@@ -1355,7 +1357,11 @@ const readCodeElement = (pre: HastElement | undefined) => {
   };
 };
 
-function MarkdownPre({ node, ...props }: ComponentPropsWithoutRef<'pre'> & ExtraProps) {
+function MarkdownPre({
+  node,
+  genuiScope,
+  ...props
+}: ComponentPropsWithoutRef<'pre'> & ExtraProps & { genuiScope?: string }) {
   const block = readCodeElement(node);
   if (!block) return <pre {...props} />;
   if (block.language === 'mermaid' && !block.isIncomplete) {
@@ -1364,11 +1370,13 @@ function MarkdownPre({ node, ...props }: ComponentPropsWithoutRef<'pre'> & Extra
   if (block.language === 'diff') return <MarkdownDiffBlock {...block} />;
   if (block.language === 'genui') {
     const offset = node?.position?.start.offset;
+    const localId = offset === undefined ? `code:${block.code}` : `genui@${offset}`;
+    const surfaceId = genuiScope ? `${genuiScope}/${localId}` : localId;
     return (
       <GenuiSurface
         code={block.code}
         streaming={block.isIncomplete}
-        surfaceId={offset === undefined ? undefined : `genui@${offset}`}
+        surfaceId={surfaceId}
         fallback={<MarkdownFencedCodeBlock {...block} />}
       />
     );
@@ -1612,6 +1620,7 @@ const createMarkdownComponents = ({
   compact,
   flush,
   partStyles,
+  genuiScope,
 }: {
   partStyles?: MarkdownPartStyles;
   copyAgentFileLabel: string;
@@ -1625,6 +1634,7 @@ const createMarkdownComponents = ({
   headingAnchors: boolean;
   compact: boolean;
   flush: boolean;
+  genuiScope?: string;
 }): Components => ({
   p: ({ children, className, node: _node, ...props }) => (
     <p
@@ -1750,7 +1760,7 @@ const createMarkdownComponents = ({
       )}
     />
   ),
-  pre: (props) => <MarkdownPre {...props} />,
+  pre: (props) => <MarkdownPre {...props} genuiScope={genuiScope} />,
   code: (props: MarkdownCodeProps) => {
     const { className, children, style: _style, node: _node, ...rest } = props;
     return (
@@ -1878,9 +1888,7 @@ const createMarkdownComponents = ({
         const renderer = GENUI_CATALOG[item.tag];
         if (!renderer) return null;
         const renderedChildren = item.children?.map((child, idx) =>
-          typeof child === 'string'
-            ? child
-            : renderTree(child, allowedDescendants, false, idx)
+          typeof child === 'string' ? child : renderTree(child, allowedDescendants, false, idx)
         );
         const element = renderer({ ...item.props, children: renderedChildren });
         return key === undefined ? element : <Fragment key={key}>{element}</Fragment>;
@@ -2167,6 +2175,10 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   }));
   const { t } = useTranslation();
   const readonly = useContext(SessionReadonlyContext);
+  const surfaceScope = useContext(GenuiSurfaceScopeContext);
+  const instanceScopeId = useId();
+  const blockScope = searchBlockId ?? `md:${instanceScopeId}`;
+  const genuiScope = surfaceScope ? `${surfaceScope}/${blockScope}` : blockScope;
   const getAgentFileLinkContextMenuItems = useContext(AgentFileLinkContextMenuItemsContext);
   const containerRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -2216,6 +2228,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
       compact,
       flush,
       partStyles,
+      genuiScope,
     });
     return allowImages
       ? components
@@ -2231,6 +2244,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
     compact,
     flush,
     partStyles,
+    genuiScope,
   ]);
 
   const components = useSelectionStableValue(currentComponents);

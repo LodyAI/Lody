@@ -2942,6 +2942,7 @@
   "sessions.subagentTasks.toolCalls_one": "도구 호출 {{count}}회",
   "sessions.subagentTasks.toolCalls_other": "도구 호출 {{count}}회",
   "sessions.fixPrComment": "PR 코멘트 수정",
+  "sessions.genui.downloadTooLarge": "다운로드 내용이 크기 제한을 초과했습니다",
   "sessions.genui.error": "이 블록을 렌더링할 수 없습니다.",
   "sessions.goal.actions.clear": "지우기",
   "sessions.goal.actions.dismiss": "목표 배너 닫기",

@@ -2942,6 +2942,7 @@
   "sessions.subagentTasks.toolCalls_one": "{{count}}回のツール呼び出し",
   "sessions.subagentTasks.toolCalls_other": "{{count}}回のツール呼び出し",
   "sessions.fixPrComment": "PR コメントを修正",
+  "sessions.genui.downloadTooLarge": "ダウンロード内容がサイズ上限を超えています",
   "sessions.genui.error": "このブロックをレンダリングできませんでした。",
   "sessions.goal.actions.clear": "クリア",
   "sessions.goal.actions.dismiss": "ゴールバナーを閉じる",

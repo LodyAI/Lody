@@ -69,9 +69,16 @@ Evaluation runs synchronously in a zero-ambient sandbox under a per-expression s
 
 ## 5. Host Capabilities (`lody.*`)
 
-Capabilities are injected under `lody` from a fixed release manifest:
+Capabilities are injected under `lody` from a fixed release manifest. Every member is fire-and-forget (synchronous, no returned Promise) and may only be invoked inside a user-triggered event callback (calling `lody.*` passively during render produces an `eval` diagnostic):
 
-- `lody.sendPrompt(text: string)` — Submits `text` as a user turn on the current conversation through the standard composer dispatch path (queuing safely if the assistant is currently busy). Pair with stateful configuration controls so the reader can tailor options and dispatch a concrete next instruction in one click.
+- `lody.sendPrompt(text: string)` — Submits `text` as a user turn on the current conversation through the standard composer dispatch path (queuing safely if the assistant is currently busy).
+- `lody.fillPrompt(text: string)` — Writes `text` into the conversation composer and focuses it without auto-sending, so the reader can review or edit before submitting.
+- `lody.copy(text: string)` — Copies `text` to the clipboard and shows a confirmation toast.
+- `lody.openFile(path: string, options?: { line?: number; endLine?: number })` — Opens a workspace file path (relative or absolute, with optional line range) in Lody's file preview panel. Non-file URI schemes are ignored.
+- `lody.openSession(target: string)` — Navigates to another conversation by bare session ID or `lody://session/...` link.
+- `lody.openToday(target?: string | { date?: string; focus?: string; userId?: string })` — Opens Today: omit `target` for today's page, pass a `lody://today/...` link, a `YYYY-MM-DD` date string, a focus ID, or `{ date, focus, userId }`.
+- `lody.downloadText(filename: string, content: string)` — Triggers a local plain-text file download (`.txt`, `.json`, `.csv`, `.md`, `.yaml`) with a sanitized basename and a 5 MiB content limit.
+- `lody.toast(message: string, tone?: 'neutral' | 'info' | 'success' | 'warning' | 'danger' | 'error')` — Shows a lightweight host toast notification (clipped at 240 characters).
 
 ## 6. Degradation & Diagnostics
 

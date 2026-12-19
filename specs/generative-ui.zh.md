@@ -74,15 +74,19 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
   的成员访问/调用，以及常见的数组回调方法。没有环境全局变量、没有 `import`、没有
   async、没有 `eval`，`__proto__`/`prototype`/`constructor` 访问被拒绝。求值在步数
   和调用深度预算内运行。
-- 事件 prop 是求值结果为函数的普通表达式；宿主能力在 `lody` 命名空间下到达
-  （例如 `lody.copy(...)`），这是 surface 唯一的对外桥梁。能力集合是静态的：一份
-  固定在 skill 里文档化、由同一 Lody 发布版本绑定的清单，绝不按 surface 或按请求
-  协商——调用一个不在清单里的成员会像其他目录违规一样产生诊断。
+- 事件 prop 是求值结果为函数的普通表达式；宿主能力在 `lody` 命名空间下到达，
+  这是 surface 唯一的对外桥梁，且被限定只能在用户触发的事件回调中执行（渲染期
+  被动调用会报 `eval` 诊断）。能力集合是静态的——固定在 skill 里文档化、由同一
+  Lody 发布版本绑定，绝不按 surface 或按请求协商——目前提供 `sendPrompt`、
+  `fillPrompt`、`copy`、`openFile`、`openSession`、`openToday`、`downloadText`
+  和 `toast`。调用一个不在清单里的成员会像其他目录违规一样产生诊断。
 
 ## 保证
 
-- 状态槽位按 `surfaceId` 寻址——流式期间是围栏在文档中的偏移——所以重渲染或被修订
-  的 surface 保留已提交的用户输入；重新声明的槽位保留它的值——初始化只跑一次。
+- 状态槽位按 `surfaceId` 寻址——由 session、消息/块（或渲染器实例）与围栏文档
+  偏移共同限定作用域——所以重渲染或被修订的 surface 保留已提交的用户输入，且不会
+  跨消息或跨会话串状态；重新声明的槽位保留它的值（初始化只跑一次）。内存存储会
+  pin 住已挂载的 surface，并对已卸载条目按有界 LRU 淘汰。
 - 任何失败——解析不了的标记、坏指令、求值错误、未知标签——都会降级，绝不出抛异常
   的渲染或半个 DOM。完全无法挂载的 surface 回退成它自己的围栏代码块：解析诊断
   面向模型（下面的错误反馈回路），绝不面向读者。
@@ -99,16 +103,15 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
 - 是否需要修订补丁（agent 更新一个已挂载的 surface 而不是追加）——前缀流式可以挂载
   新节点，但没有协议去编辑一棵已提交的树。
 - `Slider` 基元应属于 `@lody/ui`；目录目前用一个加了样式的原生 range input。
-- `lody.*` 能力：第一份清单发布 `sendPrompt(text)`，它在会话的普通发送路径上提交
-  一条用户消息（queue/guide/dispatch 路由，与输入框一致）。后续成员（打开文件、
-  复制）会扩展同一份静态清单。
 
 ## 证据
 
 - 运行时：`packages/genui/src/`（`directives.ts`、`jsx.ts`、`jsx-partial.ts`、
   `evaluate.ts`、`state.ts`、`surface.ts`）；测试在
   `packages/genui/test/genui.test.ts`。
-- React 适配器：`packages/components/src/components/ai-gui/genui/`。
+- React 适配器：`packages/components/src/components/ai-gui/genui/`（`genui-surface.tsx`、
+  `genui-surface-scope-context.ts`、`genui-capabilities.ts`、`genui-catalog.tsx`、
+  `genui-visuals.tsx`）。
 - 诊断反馈：`packages/components/src/components/ai-gui/genui/genui-diagnostics.ts`
   以及 `session-chat-interface.tsx` 里的 `GenuiDiagnosticsContext` 接线；测试在
   `packages/components/tests/genui-diagnostics.test.tsx`。

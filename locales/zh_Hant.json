@@ -3180,6 +3180,7 @@
   "sessions.subagentTasks.toolCalls_one": "{{count}} 次工具呼叫",
   "sessions.subagentTasks.toolCalls_other": "{{count}} 次工具呼叫",
   "sessions.fixPrComment": "處理 PR 評論",
+  "sessions.genui.downloadTooLarge": "下載內容超過大小限制",
   "sessions.genui.error": "無法呈現此區塊。",
   "sessions.goal.actions.clear": "清除",
   "sessions.goal.actions.dismiss": "關閉 Goal 橫幅",
