@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto'
+import { chmodSync, mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { Cause, Deferred, Effect } from 'effect'
 import { KEY_DELIVERY_RETRY_DELAYS } from '@lody/e2ee-client/account-requester'
 import { E2eeDeviceRevokedError, E2eeMemberRemovedError } from './e2ee-cloud-errors.mjs'
@@ -46,6 +49,12 @@ const TERMINAL_KEY_DELIVERY = new Set([
   'e2ee_restart-required'
 ])
 const TERMINAL_KEY_DELIVERY_CODES = new Set(['missing-binding', 'restart-required'])
+/** Terminal causes that remain permanent across Desktop restarts (drop persisted state). */
+const PERMANENT_KEY_DELIVERY = new Set([
+  'e2ee_member_removed',
+  'e2ee_device_revoked',
+  'e2ee_missing-binding'
+])
 /** The admission is not in this device's verified ledger yet, so no round targets it. */
 const KEY_DELIVERY_NOT_INGESTED = 'e2ee_admission_not_ingested'
 /** The delivery round ended by an unexpected exception before recording an outcome. */
@@ -109,6 +118,163 @@ export const keyDeliveryView = (requestId: string, delivery: MemberKeyDelivery) 
   ...(delivery.state === 'failed' && delivery.code ? { code: delivery.code } : {})
 })
 
+export type PersistedMemberKeyDelivery = {
+  requestId: string
+  device: string
+  state: 'pending' | 'failed'
+  code?: string
+  attempts: number
+  retryAt: number
+}
+export interface DesktopKeyDeliveryStore {
+  list(accountId: string, workspaceId: string): PersistedMemberKeyDelivery[]
+  upsert(accountId: string, workspaceId: string, entry: PersistedMemberKeyDelivery): void
+  remove(accountId: string, workspaceId: string, requestId: string): void
+  removeWorkspace(workspaceId?: string, accountId?: string): void
+}
+/** SQLite-backed per-account persistence for pending/failed member key deliveries.
+ * Holds only public request ids, recipient device ids, state, retry code and backoff metadata. */
+export function makeSqliteDesktopKeyDeliveryStore(
+  databasePath: (accountId: string) => string
+): DesktopKeyDeliveryStore {
+  const handles = new Map<string, { accountId: string; db: DatabaseSync }>()
+  const open = (accountId: string): DatabaseSync | null => {
+    const path = databasePath(accountId)
+    const existing = handles.get(path)
+    if (existing) return existing.db
+    try {
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+      const db = new DatabaseSync(path)
+      chmodSync(path, 0o600)
+      db.exec(
+        `CREATE TABLE IF NOT EXISTS key_deliveries (
+          account_id TEXT NOT NULL,
+          workspace_id TEXT NOT NULL,
+          request_id TEXT NOT NULL,
+          device TEXT NOT NULL,
+          state TEXT NOT NULL CHECK(state IN ('pending','failed')),
+          code TEXT,
+          attempts INTEGER NOT NULL,
+          retry_at INTEGER NOT NULL,
+          PRIMARY KEY (account_id, workspace_id, request_id)
+        )`
+      )
+      handles.set(path, { accountId, db })
+      return db
+    } catch {
+      return null
+    }
+  }
+  return {
+    list(accountId, workspaceId) {
+      const db = open(accountId)
+      if (!db) return []
+      try {
+        const rows = db
+          .prepare(
+            `SELECT request_id, device, state, code, attempts, retry_at
+             FROM key_deliveries
+             WHERE account_id = ? AND workspace_id = ?`
+          )
+          .all(accountId, workspaceId) as Array<{
+          request_id: unknown
+          device: unknown
+          state: unknown
+          code: unknown
+          attempts: unknown
+          retry_at: unknown
+        }>
+        const result: PersistedMemberKeyDelivery[] = []
+        for (const row of rows) {
+          if (
+            typeof row.request_id !== 'string' ||
+            typeof row.device !== 'string' ||
+            (row.state !== 'pending' && row.state !== 'failed') ||
+            typeof row.attempts !== 'number' ||
+            !Number.isFinite(row.attempts) ||
+            typeof row.retry_at !== 'number' ||
+            !Number.isFinite(row.retry_at)
+          )
+            continue
+          result.push({
+            requestId: row.request_id,
+            device: row.device,
+            state: row.state,
+            ...(typeof row.code === 'string' && row.state === 'failed' ? { code: row.code } : {}),
+            attempts: Math.max(0, Math.trunc(row.attempts)),
+            retryAt: row.state === 'pending' ? 0 : row.retry_at
+          })
+        }
+        return result
+      } catch {
+        return []
+      }
+    },
+    upsert(accountId, workspaceId, entry) {
+      const db = open(accountId)
+      if (!db) return
+      try {
+        db.prepare(
+          `INSERT INTO key_deliveries (account_id, workspace_id, request_id, device, state, code, attempts, retry_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (account_id, workspace_id, request_id) DO UPDATE SET
+             device = excluded.device,
+             state = excluded.state,
+             code = excluded.code,
+             attempts = excluded.attempts,
+             retry_at = excluded.retry_at`
+        ).run(
+          accountId,
+          workspaceId,
+          entry.requestId,
+          entry.device,
+          entry.state,
+          entry.state === 'failed' ? (entry.code ?? null) : null,
+          entry.attempts,
+          entry.state === 'pending' ? 0 : entry.retryAt
+        )
+      } catch {
+        /* Persistence failures never undo admission or break in-memory retries. */
+      }
+    },
+    remove(accountId, workspaceId, requestId) {
+      const db = open(accountId)
+      if (!db) return
+      try {
+        db.prepare(
+          `DELETE FROM key_deliveries WHERE account_id = ? AND workspace_id = ? AND request_id = ?`
+        ).run(accountId, workspaceId, requestId)
+      } catch {
+        /* Ignore transient store failures on cleanup. */
+      }
+    },
+    removeWorkspace(workspaceId, accountId) {
+      const targets =
+        accountId !== undefined
+          ? [open(accountId)].filter((db): db is DatabaseSync => db !== null)
+          : [...handles.values()].map((entry) => entry.db)
+      for (const db of targets) {
+        try {
+          if (workspaceId !== undefined && accountId !== undefined) {
+            db.prepare(`DELETE FROM key_deliveries WHERE account_id = ? AND workspace_id = ?`).run(
+              accountId,
+              workspaceId
+            )
+          } else if (workspaceId !== undefined) {
+            db.prepare(`DELETE FROM key_deliveries WHERE workspace_id = ?`).run(workspaceId)
+          } else if (accountId !== undefined) {
+            db.prepare(`DELETE FROM key_deliveries WHERE account_id = ?`).run(accountId)
+          } else {
+            db.prepare(`DELETE FROM key_deliveries`).run()
+          }
+        } catch {
+          /* Ignore transient store failures on cleanup. */
+        }
+      }
+    }
+  }
+}
+
 export interface DesktopKeyDeliveryPorts {
   /** The signed-in account and its login generation; `undefined` when unavailable. */
   identity(): { userId?: string | null; generation: number } | undefined
@@ -121,6 +287,8 @@ export interface DesktopKeyDeliveryPorts {
   scope(workspaceId: string): KeyDeliveryScope
   cloud: typeof desktopE2eeCloudClient
   run: typeof runDesktopE2eeOperation
+  /** Optional durable store so undelivered/failed tasks survive Desktop restarts. */
+  store?: DesktopKeyDeliveryStore
 }
 
 export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
@@ -153,6 +321,71 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
     Deferred.doneUnsafe(pass, Effect.void)
   }
 
+  const persist = (
+    accountId: string,
+    workspaceId: string,
+    requestId: string,
+    delivery: MemberKeyDelivery
+  ) => {
+    const store = ports.store
+    if (!store) return
+    try {
+      if (delivery.state === 'delivered') {
+        store.remove(accountId, workspaceId, requestId)
+        return
+      }
+      const state: 'pending' | 'failed' =
+        delivery.state === 'delivering' ? 'pending' : delivery.state
+      store.upsert(accountId, workspaceId, {
+        requestId,
+        device: delivery.device,
+        state,
+        ...(state === 'failed' && delivery.code ? { code: delivery.code } : {}),
+        attempts: delivery.attempts,
+        retryAt: state === 'pending' ? 0 : delivery.retryAt
+      })
+    } catch {
+      /* Persistence failures never undo admission or break in-memory retries. */
+    }
+  }
+  const hydrateSlot = (accountId: string, workspaceId: string, slot: KeyDeliverySlot) => {
+    const store = ports.store
+    if (!store) return
+    try {
+      for (const entry of store.list(accountId, workspaceId)) {
+        if (slot.requests.has(entry.requestId)) continue
+        slot.requests.set(entry.requestId, {
+          state: entry.state,
+          device: entry.device,
+          ...(entry.state === 'failed' && entry.code ? { code: entry.code } : {}),
+          attempts: entry.attempts,
+          retryAt: entry.state === 'pending' ? 0 : entry.retryAt
+        })
+      }
+    } catch {
+      /* Corrupt or unavailable persistence leaves fresh memory tracking working. */
+    }
+  }
+  const ensureHydrated = (accountId: string, workspaceId: string): KeyDeliverySlot | undefined => {
+    const key = keyOf(accountId, workspaceId)
+    let slot = slots.get(key)
+    const signedIn = identity()
+    if (slot && slot.generation !== signedIn?.generation) {
+      drop(accountId, workspaceId)
+      slot = undefined
+    }
+    if (slot) return slot
+    if (!ports.store || signedIn?.userId !== accountId) return undefined
+    let persisted: PersistedMemberKeyDelivery[]
+    try {
+      persisted = ports.store.list(accountId, workspaceId)
+    } catch {
+      return undefined
+    }
+    if (persisted.length === 0) return undefined
+    slot = slotFor(accountId, workspaceId)
+    return slot
+  }
   function slotFor(accountId: string, workspaceId: string) {
     const key = keyOf(accountId, workspaceId)
     let slot = slots.get(key)
@@ -170,6 +403,7 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
         autoRetries: 0
       }
       slots.set(key, slot)
+      hydrateSlot(accountId, workspaceId, slot)
     }
     return slot
   }
@@ -200,6 +434,11 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
         (workspaceId === undefined || workspace === workspaceId)
       )
         drop(account!, workspace!)
+    }
+    try {
+      ports.store?.removeWorkspace(workspaceId, accountId)
+    } catch {
+      /* Ignore transient store failures on cleanup. */
     }
   }
   /** Schedules the next round at the earliest retryable failure's `retryAt`, or at once for
@@ -242,7 +481,9 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
     const slot = slotFor(accountId, workspaceId)
     slot.autoRetries = 0
     slot.requests.delete(requestId)
-    slot.requests.set(requestId, { state: 'pending', device, attempts: 0, retryAt: 0 })
+    const entry: MemberKeyDelivery = { state: 'pending', device, attempts: 0, retryAt: 0 }
+    slot.requests.set(requestId, entry)
+    persist(accountId, workspaceId, requestId, entry)
     if (!slot.firstPasses.has(requestId)) slot.firstPasses.set(requestId, Deferred.makeUnsafe())
     logMemberKeys('key-delivery', requestId, { state: 'pending' })
     while (slot.requests.size > KEY_DELIVERY_RETAINED) {
@@ -269,7 +510,7 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
   }
   /** Due polls (admission worker, team settings) start a round for due requests. */
   function retryDue(accountId: string, workspaceId: string) {
-    const slot = slots.get(keyOf(accountId, workspaceId))
+    const slot = ensureHydrated(accountId, workspaceId)
     if (slot && !current(accountId, slot)) {
       drop(accountId, workspaceId)
       return
@@ -298,11 +539,13 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
   ): boolean {
     const owned = () => slots.get(keyOf(accountId, workspaceId)) === slot
     const retry = (delivery: MemberKeyDelivery, code: string) => {
+      const requestId = idOf.get(delivery)!
       delivery.attempts += 1
       delivery.state = 'failed'
       delivery.code = code
-      logMemberKeys('key-delivery', idOf.get(delivery)!, { state: 'failed', code })
+      logMemberKeys('key-delivery', requestId, { state: 'failed', code })
       delivery.retryAt = retryAt(ports.now(), delivery.attempts)
+      persist(accountId, workspaceId, requestId, delivery)
     }
     if (!outcome.ok) {
       ports.remember(outcome.cause)
@@ -311,8 +554,17 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
       const code = ports.code(outcome.cause)
       // Terminal: this device can no longer deliver; drop the slot, never retry.
       if (TERMINAL_KEY_DELIVERY.has(code)) {
-        for (const delivery of covered)
-          logMemberKeys('key-delivery', idOf.get(delivery)!, { state: 'ended', code })
+        for (const delivery of covered) {
+          const requestId = idOf.get(delivery)!
+          logMemberKeys('key-delivery', requestId, { state: 'ended', code })
+          if (PERMANENT_KEY_DELIVERY.has(code)) {
+            try {
+              ports.store?.remove(accountId, workspaceId, requestId)
+            } catch {
+              /* Ignore transient store failures on cleanup. */
+            }
+          }
+        }
         if (owned()) drop(accountId, workspaceId)
         return true
       }
@@ -326,6 +578,7 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
     if (slot.aborted) return true
     // Delivered only on positive per-device evidence; every other outcome retries.
     for (const delivery of covered) {
+      const requestId = idOf.get(delivery)!
       const result = outcome.evidence.get(delivery.device) ?? KEY_DELIVERY_NOT_INGESTED
       if (result !== 'delivered') {
         retry(delivery, result)
@@ -333,7 +586,8 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
       }
       delivery.state = 'delivered'
       delivery.attempts = 0
-      logMemberKeys('key-delivery', idOf.get(delivery)!, { state: 'delivered' })
+      persist(accountId, workspaceId, requestId, delivery)
+      logMemberKeys('key-delivery', requestId, { state: 'delivered' })
     }
     return !slot.again
   }
@@ -415,12 +669,14 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
         delivery.retryAt = 0
         delete delivery.code
         slot.autoRetries = 0
+        persist(accountId, workspaceId, requestId, delivery)
         continue
       }
       delivery.attempts += 1
       delivery.state = 'failed'
       delivery.code = KEY_DELIVERY_INTERRUPTED
       delivery.retryAt = retryAt(now, delivery.attempts)
+      persist(accountId, workspaceId, requestId, delivery)
       try {
         logMemberKeys('key-delivery', requestId, {
           state: 'failed',
@@ -707,14 +963,17 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
   /** An explicit retry skips the backoff wait, never the terminal access-loss result.
    * `null` when the request is unknown to this account's current login. */
   function retryNow(accountId: string, workspaceId: string, requestId: string) {
-    const slot = slots.get(keyOf(accountId, workspaceId))
+    const slot = ensureHydrated(accountId, workspaceId)
     if (slot && !current(accountId, slot)) {
       drop(accountId, workspaceId)
       return null
     }
     const delivery = slot?.requests.get(requestId)
     if (!slot || !delivery) return null
-    if (delivery.state === 'failed') delivery.retryAt = 0
+    if (delivery.state === 'failed') {
+      delivery.retryAt = 0
+      persist(accountId, workspaceId, requestId, delivery)
+    }
     slot.autoRetries = 0
     void run(accountId, workspaceId)
     return keyDeliveryView(requestId, delivery)
@@ -736,6 +995,7 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
     const active = () =>
       slots.get(keyOf(accountId, workspaceId)) === slot && current(accountId, slot) && !slot.aborted
     slot.requests.set(requestId, delivery)
+    persist(accountId, workspaceId, requestId, delivery)
     while (slot.requests.size > KEY_DELIVERY_RETAINED) {
       const removable = [...slot.requests].find(
         ([id, item]) => id !== requestId && item.state === 'delivered'
@@ -749,6 +1009,7 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
       delivered: () => {
         if (!active() || slot.requests.get(requestId) !== delivery) return
         delivery.state = 'delivered'
+        persist(accountId, workspaceId, requestId, delivery)
         settleFirstPass(slot, requestId)
       }
     }

@@ -2657,3 +2657,77 @@ void test('SQLite pairing store retries through brief cross-connection write loc
   const requestEntries = await Effect.runPromise(store2.joined(lookupId))
   assert.equal(requestEntries.has('ws-a'), true)
 })
+
+void test('makeDesktopKeyDelivery persists failed tasks across restarts and clears them once delivered or dropped', async (t) => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { makeDesktopKeyDelivery, makeSqliteDesktopKeyDeliveryStore } =
+    await import('./e2ee-key-delivery.mts')
+  const dir = mkdtempSync(join(tmpdir(), 'lody-e2ee-delivery-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'key-delivery.sqlite')
+  const requestId = 'aa'.repeat(16)
+  const device = 'bb'.repeat(32)
+  let now = 1_000
+  let failRound = true
+  const createDelivery = (generation) => {
+    const clock = fakeKeyDeliveryTimers()
+    return makeDesktopKeyDelivery({
+      identity: () => ({ userId: 'A', generation }),
+      now: () => now,
+      timers: () => clock.timers,
+      remember: () => {},
+      code: () => 'e2ee_network',
+      scope: () => (work) =>
+        Effect.runPromise(
+          work({
+            accountId: 'A',
+            readers: new Map(),
+            bootstrap: { deviceCredential: () => Effect.succeed('cred') },
+            host: {
+              open: () => Effect.void,
+              beginCloseWorkspace: () => Effect.succeed(Effect.void),
+              status: () => Effect.succeed({ hasCurrentKey: true, position: 'p1' }),
+              keyDeliveryTarget: () => Effect.succeed(true),
+              distributeKeys: () =>
+                failRound ? Effect.fail(new Error('e2ee_network')) : Effect.void,
+              keyDeliveryEvidence: () => Effect.succeed('delivered')
+            }
+          })
+        ),
+      cloud: async () => ({
+        accountId: 'A',
+        client: {
+          mailbox: () => ({}),
+          staging: () => ({}),
+          history: () => Effect.succeed({ recordsHex: [], nextCursor: null })
+        }
+      }),
+      run: (_account, effect) => Effect.runPromise(effect),
+      store: makeSqliteDesktopKeyDeliveryStore(() => dbPath)
+    })
+  }
+
+  const first = createDelivery(1)
+  first.track('A', 'team', requestId, device)
+  await first.idle('A', 'team')
+  assert.deepEqual(first.list('A', 'team'), [{ requestId, state: 'failed', code: 'e2ee_network' }])
+
+  // Simulate Desktop restart with a fresh in-memory key delivery owner and a new login generation.
+  const reopened = createDelivery(2)
+  assert.deepEqual(reopened.list('A', 'team'), [
+    { requestId, state: 'failed', code: 'e2ee_network' }
+  ])
+
+  // Manual retry succeeds and removes the task from persistent storage.
+  failRound = false
+  const retried = reopened.retryNow('A', 'team', requestId)
+  assert.equal(retried?.requestId, requestId)
+  await reopened.idle('A', 'team')
+  assert.deepEqual(reopened.list('A', 'team'), [{ requestId, state: 'delivered' }])
+
+  const afterDelivery = createDelivery(3)
+  assert.deepEqual(afterDelivery.list('A', 'team'), [])
+  afterDelivery.dropWorkspace('team', 'A')
+})

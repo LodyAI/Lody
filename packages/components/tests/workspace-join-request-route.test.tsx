@@ -20,7 +20,11 @@ const mocks = vi.hoisted(() => ({
     isRetrying: false,
     isOptimistic: false,
   },
-  authClient: { id: 'auth-client' },
+  authClient: {
+    id: 'auth-client',
+    getSession: vi.fn().mockResolvedValue({ data: { user: { email: 'member@example.com' } } }),
+    sendVerificationEmail: vi.fn().mockResolvedValue({ data: null, error: null }),
+  },
   signOutWithoutRedirect: vi.fn().mockResolvedValue({ ok: true }),
 }));
 
@@ -272,6 +276,57 @@ describe('WorkspaceJoinRequestRoute', () => {
       expect(
         [...container.querySelectorAll('button')].find((b) => b.textContent === 'Open Lody Desktop')
       ).toBeDefined();
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it('starts email verification without signing out on an encrypted join route and never leaks #s= into callbackURL', async () => {
+    await initI18n('en');
+    const offer = {
+      version: 2,
+      workspaceId: 'team-a',
+      genesisHash: '11'.repeat(32),
+      endorser: '22'.repeat(32),
+      token: '33'.repeat(32),
+      mode: 'link',
+      expiresAt: 9_000_000_000_000,
+      checkpointPosition: 0,
+      checkpointHash: '11'.repeat(32),
+    };
+    const secret = 'AbCdEfGhIjKlMnOpQrStUv';
+    mocks.token = offer.token;
+    window.location.hash = `e2ee=${encodeURIComponent(JSON.stringify(offer))}&s=${secret}`;
+    mocks.session = { user: { id: 'user-1', email: 'member@example.com', emailVerified: false } };
+    mocks.sessionFlags = { isPending: false, isRetrying: false, isOptimistic: false };
+    mocks.query.mockReturnValue({
+      status: 'available',
+      offer,
+      workspaceName: 'Encrypted Team',
+      workspaceSlug: 'encrypted-team',
+      recipientEmailMasked: null,
+      matchesRecipient: true,
+    });
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<WorkspaceJoinRequestRoute />));
+      const verifyButton = [...container.querySelectorAll('button')].find(
+        (b) => b.textContent === 'Verify email'
+      )!;
+      expect(verifyButton).toBeDefined();
+      await act(async () => verifyButton.click());
+      expect(mocks.signOutWithoutRedirect).not.toHaveBeenCalled();
+      expect(mocks.authClient.sendVerificationEmail).toHaveBeenCalledOnce();
+      const call = mocks.authClient.sendVerificationEmail.mock.calls[0]![0] as {
+        email: string;
+        callbackURL: string;
+      };
+      expect(call.email).toBe('member@example.com');
+      expect(call.callbackURL).toContain('/email-verified');
+      expect(call.callbackURL).not.toContain(secret);
     } finally {
       await act(async () => root.unmount());
       container.remove();

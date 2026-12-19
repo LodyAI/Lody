@@ -213,6 +213,8 @@ type Props = {
   onRetryPreview?: () => void;
   onSignInRequested: () => void;
   onEmailVerificationRequested: () => void;
+  onSendEmailVerification?: () => Promise<void> | void;
+  onSwitchAccountRequested?: () => void;
   onWorkspaceRequested: (workspaceSlug: string | null, workspaceId?: string) => void;
   onHomeRequested: () => void;
 };
@@ -251,6 +253,8 @@ export function E2eeMemberJoinSurface(
     | 'linkSecret'
     | 'onSignInRequested'
     | 'onEmailVerificationRequested'
+    | 'onSendEmailVerification'
+    | 'onSwitchAccountRequested'
     | 'onWorkspaceRequested'
     | 'onHomeRequested'
   >
@@ -435,11 +439,23 @@ function errorMessage(cause: unknown) {
 function memberJoinFailureKey(cause: unknown) {
   if (isWasmUnavailableError(cause)) return 'e2ee.failure.wasmUnavailable.body';
   if (isLocalStorageFailure(cause)) return localStorageFailureKey('team');
-  if (requestFailureCode(cause) === 'already_member' || errorMessage(cause) === 'already_member')
-    return 'e2ee.team.alreadyMember';
+  const code = requestFailureCode(cause) ?? errorMessage(cause) ?? '';
+  if (code === 'already_member') return 'e2ee.team.alreadyMember';
   if (
-    /^(?:e2ee_)?(?:invite|invitation|member_invitation|member_join)_(?:expired|invalid|not_found|unavailable|rejected)$/.test(
-      requestFailureCode(cause) ?? ''
+    /^(?:e2ee_)?(?:(?:invite|invitation|member[-_]invitation|member[-_]join)[-_])?revoked$/.test(
+      code
+    )
+  )
+    return 'e2ee.team.inviteRevoked';
+  if (
+    /^(?:e2ee_)?(?:(?:invite|invitation|member[-_]invitation|member[-_]join|member[-_]management)[-_])?unauthorized$/.test(
+      code
+    )
+  )
+    return 'e2ee.team.error.unauthorized';
+  if (
+    /^(?:e2ee_)?(?:invite|invitation|member[-_]invitation|member[-_]join)[-_](?:expired|invalid|not[-_]found|unavailable|rejected|used|mismatch)$/.test(
+      code
     )
   )
     return 'e2ee.team.inviteExpired';
@@ -490,11 +506,14 @@ function JoinSession({
   loading,
   onSignInRequested,
   onEmailVerificationRequested,
+  onSendEmailVerification,
+  onSwitchAccountRequested,
   onWorkspaceRequested,
   onHomeRequested,
 }: Props) {
   const { t } = useTranslation();
   const [request, setRequest] = useState<{ requestId: string; state: string } | null>(null);
+  const [verifyState, setVerifyState] = useState<'idle' | 'sending' | 'sent' | 'failed'>('idle');
   // This device's un-admitted request from another invitation for the same workspace.
   const [otherPending, setOtherPending] = useState<{ requestId: string } | null>(null);
   const [ready, setReady] = useState(false);
@@ -756,17 +775,36 @@ function JoinSession({
   const terminal = requestTerminal;
   const previewFailed = Boolean(previewError) && preview === undefined && !request;
   const previewFailure = previewFailed ? memberJoinFailureKey(previewError) : null;
+  const canOpenDesktop = canAttemptDesktopInviteHandoff();
+  const webDesktopOnly = !native && !runtime;
+  const offerReadyForDesktop = Boolean(available && pinMatches);
+  const startEmailVerification = async () => {
+    if (!onSendEmailVerification) {
+      onEmailVerificationRequested();
+      return;
+    }
+    if (verifyState === 'sending') return;
+    setVerifyState('sending');
+    try {
+      await onSendEmailVerification();
+      if (current()) setVerifyState('sent');
+    } catch {
+      if (current()) setVerifyState('failed');
+    }
+  };
   let message = 'e2ee.team.joinHelp';
   if (loading || recovering || (preview === undefined && !previewFailed && !request))
     message = 'e2ee.team.loading';
   else if (previewFailure)
     message =
       previewFailure === 'e2ee.team.error.network' ? 'invite.error.network' : previewFailure;
+  else if (ready) message = 'e2ee.team.ready';
+  else if (alreadyMember && !request) message = 'e2ee.team.alreadyMember';
+  else if (webDesktopOnly && !accountId && offerReadyForDesktop)
+    message = 'e2ee.team.desktopRequired';
   else if (!accountId) message = 'e2ee.team.signInHelp';
   else if (!emailVerified) message = 'e2ee.team.verifyHelp';
   else if (!native) message = runtime ? 'e2ee.team.joinUpgrade' : 'e2ee.team.desktopRequired';
-  else if (ready) message = 'e2ee.team.ready';
-  else if (alreadyMember && !request) message = 'e2ee.team.alreadyMember';
   else if (otherPending && !request) message = 'e2ee.team.previousJoinPending';
   else if (terminal) message = 'e2ee.team.rejected';
   else if (request?.state === 'committed') message = 'e2ee.team.waitingKey';
@@ -777,7 +815,14 @@ function JoinSession({
   const wasmUnavailable =
     (!isElectronRenderer() && !isWebAssemblyCryptoAvailable()) ||
     error === 'e2ee.failure.wasmUnavailable.body';
-  const canOpenDesktop = canAttemptDesktopInviteHandoff();
+  const showDesktopHandoff =
+    !loading &&
+    !previewError &&
+    webDesktopOnly &&
+    canOpenDesktop &&
+    offerReadyForDesktop &&
+    !request &&
+    (!accountId || emailVerified);
   const descriptionText =
     message === 'e2ee.team.wrongEmail' && available?.recipientEmailMasked
       ? t('e2ee.team.wrongEmailFor', { invited: available.recipientEmailMasked })
@@ -822,17 +867,32 @@ function JoinSession({
                   current={ready ? 4 : request?.state === 'committed' ? 2 : request ? 1 : 0}
                 />
               )}
-            {!accountId && !loading && !previewError && !native && !runtime && (
-              <p {...stylex.props(styles.muted)}>
-                {t('e2ee.team.desktopHint')}{' '}
-                <a
-                  href={DESKTOP_DOWNLOAD_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  {...stylex.props(styles.link)}
-                >
-                  {t('e2ee.team.downloadDesktop')}
-                </a>
+            {!accountId &&
+              !loading &&
+              !previewError &&
+              webDesktopOnly &&
+              !showDesktopHandoff &&
+              offerReadyForDesktop && (
+                <p {...stylex.props(styles.muted)}>
+                  {t('e2ee.team.desktopHint')}{' '}
+                  <a
+                    href={DESKTOP_DOWNLOAD_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    {...stylex.props(styles.link)}
+                  >
+                    {t('e2ee.team.downloadDesktop')}
+                  </a>
+                </p>
+              )}
+            {verifyState === 'sent' && email && (
+              <p role="status" {...stylex.props(styles.muted)}>
+                {t('e2ee.team.verifySent', { email })}
+              </p>
+            )}
+            {verifyState === 'failed' && (
+              <p role="status" {...stylex.props(styles.muted)}>
+                {t('e2ee.team.verifyFailed')}
               </p>
             )}
             {wasmUnavailable ? (
@@ -925,13 +985,7 @@ function JoinSession({
               {previewFailed && previewFailure !== 'e2ee.team.unavailable' && onRetryPreview && (
                 <Button onClick={onRetryPreview}>{t('e2ee.team.retry')}</Button>
               )}
-              {!accountId && !loading && !previewError && (
-                <Button onClick={onSignInRequested}>{t('e2ee.team.signIn')}</Button>
-              )}
-              {!loading && accountId && !emailVerified && (
-                <Button onClick={onEmailVerificationRequested}>{t('e2ee.team.verify')}</Button>
-              )}
-              {!loading && accountId && emailVerified && !native && !runtime && canOpenDesktop && (
+              {showDesktopHandoff && (
                 <>
                   <Button
                     onClick={() =>
@@ -949,6 +1003,23 @@ function JoinSession({
                     {t('e2ee.team.downloadDesktop')}
                   </Button>
                 </>
+              )}
+              {!accountId && !loading && !previewError && (
+                <Button
+                  variant={showDesktopHandoff ? 'secondary' : 'primary'}
+                  onClick={onSignInRequested}
+                >
+                  {t('e2ee.team.signIn')}
+                </Button>
+              )}
+              {!loading && accountId && !emailVerified && (
+                <Button
+                  disabled={verifyState === 'sending'}
+                  onClick={() => void startEmailVerification()}
+                >
+                  {verifyState === 'sending' && <Spinner size="small" />}
+                  {t('e2ee.team.verify')}
+                </Button>
               )}
               {!loading &&
                 !wasmUnavailable &&
@@ -1023,7 +1094,10 @@ function JoinSession({
                 emailVerified &&
                 available?.matchesRecipient === false &&
                 !request && (
-                  <Button variant="secondary" onClick={onEmailVerificationRequested}>
+                  <Button
+                    variant="secondary"
+                    onClick={onSwitchAccountRequested ?? onEmailVerificationRequested}
+                  >
                     {t('e2ee.team.switchAccount')}
                   </Button>
                 )}
