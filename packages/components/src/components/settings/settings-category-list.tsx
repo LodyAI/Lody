@@ -26,6 +26,7 @@ import { useOptionalSettingsDataCache, useSettingsUsageTimeline } from './settin
 import { formatCompactNumber, formatUsdTight } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import { computeUsageShareModelSlices } from './usage-share-stats';
+import { costLabelKey, noCostEstimate } from './usage-cost-label';
 import { stripRecommended } from '@/components/shared/acp-selector-options';
 import { WorkspaceAvatar } from '@/components/workspace-avatar';
 import { resolveWorkspaceIdentityLogo } from '@/lib/workspace-identity';
@@ -483,7 +484,16 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
                     </div>
                     <div {...stylex.props(styles.foldUsageCost)}>
                       {weekUsage
-                        ? `${t('workspace.usage.cost')} · ${formatUsdTight(weekUsage.totals.costUSD, locale)}`
+                        ? `${t(
+                            costLabelKey(
+                              weekUsage.totals.costUSD,
+                              Boolean(weekUsage.totals.unpricedModels?.length)
+                            )
+                          )} · ${
+                            noCostEstimate(weekUsage.totals)
+                              ? '—'
+                              : formatUsdTight(weekUsage.totals.costUSD, locale)
+                          }`
                         : (settingsData?.workspaceId ?? activeOrganization?.id)
                           ? t('workspace.usage.loading', 'Loading usage data...')
                           : t('workspace.usage.empty', 'No usage data in this range')}

@@ -236,6 +236,19 @@ describe('usage-share-stats', () => {
       }
     );
 
+    it('detects incomplete cost from calendar days even without a timeline snapshot', () => {
+      const base = createCalendar({ 0: 100 });
+      base.days[0] = { ...base.days[0]!, costUSD: 0, costIncomplete: true };
+      const calendar = createUsageCalendarModel(base, 'costUSD');
+
+      const cost = computeUsageShareStats(calendar, undefined, 'total', 'costUSD');
+      expect(cost.costIncomplete).toBe(true);
+      expect(cost.total).toBe(0);
+      expect(computeUsageShareStats(calendar, undefined, 'total', 'tokens').costIncomplete).toBe(
+        false
+      );
+    });
+
     it('denominates the whole card in the chosen metric', () => {
       const calendar = createUsageCalendarModel(createCalendar({ 0: 100 }), 'costUSD');
       const timeline = createTimeline({

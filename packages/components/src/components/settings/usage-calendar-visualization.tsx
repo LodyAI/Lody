@@ -476,6 +476,9 @@ const styles = stylex.create({
     boxShadow:
       'inset 0 0 0 1px color-mix(in oklab, hsl(var(--foreground)) 45%, transparent), 0 0 0 1px hsl(var(--foreground))',
   },
+  unpricedCell: {
+    boxShadow: 'inset 0 0 0 1px color-mix(in oklab, hsl(var(--muted-foreground)) 45%, transparent)',
+  },
   tooltip: {
     position: 'absolute',
     zIndex: 10,
@@ -1934,6 +1937,7 @@ function UsageHeatmap({
   onSelectDay,
   onMoveDayAnchor,
   windowStartMs,
+  incompleteDayMs,
 }: {
   model: UsageCalendarModel;
   metric: UsageCalendarMetric;
@@ -1945,6 +1949,8 @@ function UsageHeatmap({
    * 30d and all-time are the same skyline with a different day lit.
    */
   windowStartMs?: number;
+  /** UTC day starts known to have missing prices from the active timeline. */
+  incompleteDayMs?: ReadonlySet<number>;
 }) {
   const { t } = useTranslation();
   const formats = useCalendarFormats();
@@ -1971,15 +1977,29 @@ function UsageHeatmap({
   // Roving tabindex: the grid is one tab stop, arrow keys walk days and weeks.
   const [focusIndex, setFocusIndex] = useState(() => Math.max(0, todayIndex));
 
+  const isDayCostIncomplete = useCallback(
+    (cell: UsageCalendarCell) =>
+      metric === 'costUSD' &&
+      !cell.isFuture &&
+      (Boolean(cell.costIncomplete) || Boolean(incompleteDayMs?.has(cell.dayStartMs))),
+    [incompleteDayMs, metric]
+  );
+
   const cellLabel = useCallback(
     (cell: UsageCalendarCell) => {
       const date = formats.day.format(new Date(cell.dayStartMs));
       if (cell.isFuture) return `${date} · ${t('workspace.usage.skyline.future')}`;
-      if (cell.value <= 0) return `${date} · ${t('workspace.usage.skyline.noUsage')}`;
+      const incomplete = isDayCostIncomplete(cell);
+      if (cell.value <= 0) {
+        return `${date} · ${t(
+          incomplete ? 'workspace.usage.noEstimate' : 'workspace.usage.skyline.noUsage'
+        )}`;
+      }
       const suffix = metric === 'tokens' ? ` ${t('workspace.usage.tokens')}` : '';
-      return `${date} · ${formatMetric(cell.value, metric)}${suffix}`;
+      const incompleteSuffix = incomplete ? ` · ${t('workspace.usage.partialCost')}` : '';
+      return `${date} · ${formatMetric(cell.value, metric)}${suffix}${incompleteSuffix}`;
     },
-    [formats.day, metric, t]
+    [formats.day, isDayCostIncomplete, metric, t]
   );
 
   const showDetail = useCallback(
@@ -2143,6 +2163,7 @@ function UsageHeatmap({
             >
               {model.cells.map((cell, index) => {
                 const intensity = cell.isFuture ? 0 : scale.intensity(cell.value);
+                const unpricedOnly = cell.value <= 0 && isDayCostIncomplete(cell);
                 const outsideWindow =
                   windowStartMs !== undefined && cell.dayStartMs < windowStartMs;
                 return (
@@ -2164,7 +2185,9 @@ function UsageHeatmap({
                         ? styles.todaySelectedCell
                         : index === todayIndex
                           ? styles.todayCell
-                          : index === selectedIndex && styles.selectedCell
+                          : index === selectedIndex
+                            ? styles.selectedCell
+                            : unpricedOnly && styles.unpricedCell
                     )}
                     style={{
                       backgroundColor: cell.isFuture
@@ -2199,8 +2222,14 @@ function UsageHeatmap({
             {detailCell.isFuture
               ? t('workspace.usage.skyline.future')
               : detailCell.value > 0
-                ? formatMetric(detailCell.value, metric)
-                : t('workspace.usage.skyline.noUsage')}
+                ? isDayCostIncomplete(detailCell)
+                  ? `${formatMetric(detailCell.value, metric)} · ${t('workspace.usage.partialCost')}`
+                  : formatMetric(detailCell.value, metric)
+                : t(
+                    isDayCostIncomplete(detailCell)
+                      ? 'workspace.usage.noEstimate'
+                      : 'workspace.usage.skyline.noUsage'
+                  )}
           </span>
           <span {...stylex.props(styles.tooltipMuted)}>
             {formats.day.format(new Date(detailCell.dayStartMs))}
@@ -2570,9 +2599,11 @@ function SummaryStat({ label, value, detail }: { label: string; value: string; d
 function UsageSummary({
   model,
   metric,
+  costIncomplete = false,
 }: {
   model: UsageCalendarModel;
   metric: UsageCalendarMetric;
+  costIncomplete?: boolean;
 }) {
   const { t } = useTranslation();
   const formats = useCalendarFormats();
@@ -2585,6 +2616,13 @@ function UsageSummary({
       ),
     [completedCells]
   );
+  if (metric === 'costUSD' && costIncomplete && model.totalValue === 0) {
+    return (
+      <dl {...stylex.props(styles.summaryStats)}>
+        <SummaryStat label={t('workspace.usage.noEstimate')} value="—" />
+      </dl>
+    );
+  }
   const dailyAverage = completedCells.length > 0 ? model.totalValue / completedCells.length : 0;
   const peakDate =
     peakCell && peakCell.value > 0
@@ -2594,7 +2632,11 @@ function UsageSummary({
   return (
     <dl {...stylex.props(styles.summaryStats)}>
       <SummaryStat
-        label={t('workspace.usage.skyline.total')}
+        label={t(
+          metric === 'costUSD' && costIncomplete
+            ? 'workspace.usage.partialCost'
+            : 'workspace.usage.skyline.total'
+        )}
         value={formatMetric(model.totalValue, metric)}
       />
       <SummaryStat
@@ -2853,6 +2895,20 @@ export function UsageCalendarVisualization({
   const costLabel = t(
     costLabelKey(timeline?.totals.costUSD ?? 0, Boolean(timeline?.totals.unpricedModels?.length))
   );
+  const incompleteDayMs = useMemo(() => {
+    const days = new Set<number>();
+    if (timeline?.totals.unpricedModels?.length) {
+      for (const bucket of timeline.buckets) {
+        if (bucketMayLackPrice(timeline, bucket)) {
+          days.add(Math.floor(bucket.bucketStartMs / DAY_MS) * DAY_MS);
+        }
+      }
+    }
+    return days;
+  }, [timeline]);
+  const calendarCostIncomplete =
+    Boolean(timeline?.totals.unpricedModels?.length) ||
+    costModel.cells.some((cell) => !cell.isFuture && cell.costIncomplete);
   const model = metric === 'tokens' ? tokenModel : costModel;
   const reduced = useReducedMotion() ?? false;
   /**
@@ -3013,6 +3069,7 @@ export function UsageCalendarVisualization({
                   onSelectDay={selectDay}
                   onMoveDayAnchor={moveDayAnchor}
                   windowStartMs={windowTimeline?.startMs}
+                  incompleteDayMs={incompleteDayMs}
                 />
               )}
             </motion.div>
@@ -3047,12 +3104,20 @@ export function UsageCalendarVisualization({
         {timeline ? <UsageCompositionSummary timeline={timeline} reduced={reduced} /> : null}
         {timeline ? (
           timeline.range === 'total' ? (
-            <UsageSummary model={model} metric={metric} />
+            <UsageSummary
+              model={model}
+              metric={metric}
+              costIncomplete={calendarCostIncomplete}
+            />
           ) : (
             <UsageTimelineSummary timeline={timeline} metric={metric} />
           )
         ) : (
-          <UsageSummary model={model} metric={metric} />
+          <UsageSummary
+            model={model}
+            metric={metric}
+            costIncomplete={calendarCostIncomplete}
+          />
         )}
       </div>
 

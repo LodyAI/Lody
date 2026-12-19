@@ -815,31 +815,60 @@ export function UsageShareCard({
   const formatTight = (value: number) =>
     metric === 'tokens' ? formatCompactNumber(value, locale) : formatUsdTight(value, locale);
 
+  const noCost = metric === 'costUSD' && Boolean(stats.costIncomplete) && stats.total === 0;
+  const partialCost = metric === 'costUSD' && Boolean(stats.costIncomplete) && stats.total > 0;
+  const zeroTight = metric === 'costUSD' ? formatTight(0) : null;
+  const formatCount = (value: number) => (noCost ? '—' : String(value));
+  const formatSecondary = (value: number) => {
+    if (noCost) return '—';
+    const formatted = formatTight(value);
+    if (partialCost && (value <= 0 || formatted === zeroTight)) return '—';
+    return formatted;
+  };
+
   // Same four facts at every range, only the unit changes: how often, how
   // consistently, how much on a typical unit, how much at the best one.
   const allCells =
     stats.trio === 'interval'
       ? [
-          { label: t('workspace.usage.skyline.activeIntervals'), value: String(stats.activeCount) },
-          { label: t('workspace.usage.skyline.longestStreak'), value: String(stats.longestStreak) },
+          {
+            label: t('workspace.usage.skyline.activeIntervals'),
+            value: formatCount(stats.activeCount),
+          },
+          {
+            label: t('workspace.usage.skyline.longestStreak'),
+            value: formatCount(stats.longestStreak),
+          },
           {
             label: t('workspace.usage.skyline.averagePerInterval'),
-            value: formatTight(stats.average),
+            value: formatSecondary(stats.average),
           },
-          { label: t('workspace.usage.skyline.peakInterval'), value: formatTight(stats.peak) },
+          {
+            label: t('workspace.usage.skyline.peakInterval'),
+            value: formatSecondary(stats.peak),
+          },
         ]
       : [
-          { label: t('workspace.usage.skyline.activeDays'), value: String(stats.activeCount) },
-          { label: t('workspace.usage.skyline.longestStreak'), value: String(stats.longestStreak) },
-          { label: t('workspace.usage.skyline.dailyAverage'), value: formatTight(stats.average) },
-          { label: t('workspace.usage.skyline.peakDay'), value: formatTight(stats.peak) },
+          {
+            label: t('workspace.usage.skyline.activeDays'),
+            value: formatCount(stats.activeCount),
+          },
+          {
+            label: t('workspace.usage.skyline.longestStreak'),
+            value: formatCount(stats.longestStreak),
+          },
+          {
+            label: t('workspace.usage.skyline.dailyAverage'),
+            value: formatSecondary(stats.average),
+          },
+          { label: t('workspace.usage.skyline.peakDay'), value: formatSecondary(stats.peak) },
         ];
   // 16:9 puts the cells on the hero's baseline, where a fourth would not fit.
   const trioCells = wide ? allCells.slice(0, 3) : allCells;
 
   const heroValue = (
     <span {...stylex.props(styles.heroValue, wide ? TEXT.heroWide : TEXT.hero)}>
-      {stats.costIncomplete && stats.total === 0 ? '—' : formatHeadline(stats.total)}
+      {noCost ? '—' : formatHeadline(stats.total)}
     </span>
   );
   const dayFormat = new Intl.DateTimeFormat(locale, {
