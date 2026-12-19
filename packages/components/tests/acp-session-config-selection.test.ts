@@ -508,6 +508,123 @@ describe('ACP session config with declared per-model controls', () => {
   });
 });
 
+describe.each(['custom', 'registry'] as const)('%s legacy model selection', (cliType) => {
+  const configId = 'legacy-model-selection' as AgentConfigId;
+  const target = { cliType, agentType: 'synthetic-agent' };
+  const capability: AcpCapabilityCacheEntry = {
+    ...target,
+    cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+    provenance: 'runtime',
+    fetchedAt: 1,
+    modes: [],
+    models: [
+      { modelId: 'model-a', name: 'Model A' },
+      { modelId: 'model-b', name: 'Model B' },
+    ],
+    configOptions: [],
+    modelReasoningEfforts: {
+      'model-a': ['low', 'high'],
+      'model-b': ['low', 'medium', 'high'],
+    },
+  };
+  const machine = { acpCapabilities: { [configId]: capability } };
+  const build = (
+    selectedModelId: string | null | undefined,
+    configOptionValues?: Record<string, string>
+  ) =>
+    buildAcpSelectorOptions({
+      ...target,
+      configId,
+      selectedModelId,
+      configOptionValues,
+      machine,
+    });
+  const withEffort = (options: ReturnType<typeof buildAcpSelectorOptions>) => {
+    const effortSelector = {
+      configId: 'reasoning_effort',
+      label: 'Reasoning effort',
+      category: 'thought_level',
+      type: 'select' as const,
+      currentValue: 'medium',
+      options: [],
+    };
+    return {
+      ...options,
+      configOptionSelectors: [...options.configOptionSelectors, effortSelector],
+      unnormalizedConfigOptionSelectors: [
+        ...(options.unnormalizedConfigOptionSelectors ?? options.configOptionSelectors),
+        effortSelector,
+      ],
+    };
+  };
+  const effortValues = (options: AcpSessionSelectorOptionsInput) =>
+    options.configOptionSelectors
+      .find((selector) => selector.configId === 'reasoning_effort')
+      ?.options.map((option) => option.value);
+
+  it('initializes the synthesized selector and model-specific effort from the confirmed model', () => {
+    const options = build('model-b');
+    expect(
+      options.configOptionSelectors.find((selector) => selector.category === 'model')?.currentValue
+    ).toBe('model-b');
+
+    const resolved = resolveAcpSessionConfigSelection(
+      {
+        edits: emptyEdits,
+        preferences: {
+          modelId: 'model-b',
+          configOptionValues: { model: 'model-b', reasoning_effort: 'medium' },
+        },
+      },
+      withEffort(options),
+      target
+    );
+    expect(resolved.configOptionValues.model).toBe('model-b');
+    expect(resolved.configOptionValues.reasoning_effort).toBe('medium');
+    expect(effortValues(resolved)).toEqual(['low', 'medium', 'high']);
+  });
+
+  it('keeps the synthesized selector and effort on the model chosen by a switch', () => {
+    const options = build('model-b');
+    const resolved = resolveAcpSessionConfigSelection(
+      {
+        edits: { configOptions: { model: 'model-a' } },
+        preferences: {
+          modelId: 'model-a',
+          configOptionValues: { model: 'model-a', reasoning_effort: 'high' },
+        },
+      },
+      withEffort(options),
+      target
+    );
+    expect(resolved.configOptionValues.model).toBe('model-a');
+    expect(resolved.configOptionValues.reasoning_effort).toBe('high');
+    expect(effortValues(resolved)).toEqual(['low', 'high']);
+  });
+
+  it('restores the confirmed model and its effort from the runtime snapshot', () => {
+    const options = build('model-b');
+    const resolved = resolveAcpSessionConfigSelection(
+      {
+        edits: emptyEdits,
+        preferences: {
+          modelId: 'model-a',
+          configOptionValues: { model: 'model-a', reasoning_effort: 'high' },
+        },
+        runtimePreferences: {
+          modelId: 'model-b',
+          configOptionValues: { model: 'model-b', reasoning_effort: 'medium' },
+        },
+      },
+      withEffort(options),
+      target
+    );
+    expect(resolved.configOptionValues.model).toBe('model-b');
+    expect(resolved.configOptionValues.reasoning_effort).toBe('medium');
+    expect(effortValues(resolved)).toEqual(['low', 'medium', 'high']);
+  });
+});
+
 describe.each(['custom', 'registry'] as const)('%s model-category effort selection', (cliType) => {
   const configId = 'generic-effort' as AgentConfigId;
   const target = { cliType, agentType: 'synthetic-agent' };
