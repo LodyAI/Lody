@@ -550,7 +550,6 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       ...process.env,
       ...configEnv,
       ...extraEnv,
-      FORCE_COLOR: '1',
       TERM: 'xterm-256color',
       PS1: '',
       PROMPT_COMMAND: '',
@@ -584,14 +583,23 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
     // `ANTHROPIC_AUTH_TOKEN` — the exact override the scrub exists to prevent.
     const withLoginShell = mergeLoginShellEnv(merged, loginShellEnv);
 
+    // Preserve explicit NO_COLOR/FORCE_COLOR from any env source. Only inject
+    // the default after the login shell has been merged so an explicit color
+    // setting cannot be silently overridden by this default.
+    const hasExplicitColorEnv =
+      Object.hasOwn(withLoginShell, 'NO_COLOR') || Object.hasOwn(withLoginShell, 'FORCE_COLOR');
+    const withDefaultColor = hasExplicitColorEnv
+      ? withLoginShell
+      : { ...withLoginShell, FORCE_COLOR: '1' };
+
     // For Claude-like builtins, when the user has explicit auth/routing config (preset or
     // manual), strip inherited ANTHROPIC_*/CLAUDE_CODE_* vars (from the host
     // process env *and* the login shell) so e.g. a stray `ANTHROPIC_API_KEY`
     // doesn't override a configured `ANTHROPIC_AUTH_TOKEN`, and
     // `CLAUDE_CODE_USE_BEDROCK=1` doesn't reroute a configured `ANTHROPIC_BASE_URL`.
     const agentEnv = shouldScrubClaudeAuthEnv(this.config.agentCliType, this.config.agentType)
-      ? scrubInheritedClaudeAuthEnv(withLoginShell, { ...configEnv, ...extraEnv })
-      : withLoginShell;
+      ? scrubInheritedClaudeAuthEnv(withDefaultColor, { ...configEnv, ...extraEnv })
+      : withDefaultColor;
     // The child talks to Lody's own loopback services (MCP HTTP host, preview
     // gateway); a proxy inherited from the host process or the login shell
     // must never intercept those. Runs last so a proxy contributed by the
