@@ -2086,7 +2086,7 @@ impl AutomationStorePort for SqliteAutomationStore {
             (
                 "autoDeliver",
                 "auto-deliver",
-                vec!["session.delivery.requested"],
+                vec!["session.delivery.step"],
                 "agent.invoke",
                 false,
                 64,
@@ -2520,7 +2520,144 @@ impl AutomationStorePort for SqliteAutomationStore {
             )
             .optional()
             .map_err(map_sql_err)?;
-        Ok(has_obs.is_some())
+        if has_obs.is_some() {
+            return Ok(true);
+        }
+        Ok(
+            !query_enabled_policy_rules_conn(&conn, &scope.machine_id.0, "auto-deliver", owner)?
+                .is_empty(),
+        )
+    }
+
+    fn list_enabled_policy_rules(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        policy: &str,
+    ) -> PortResult<Vec<Value>> {
+        if !self.has_workspace_db(scope) {
+            return Ok(Vec::new());
+        }
+        let conn_arc = self.connection_for(scope)?;
+        let conn = conn_arc.lock();
+        query_enabled_policy_rules_conn(&conn, &scope.machine_id.0, policy, None)
+    }
+
+    fn find_event_receipts(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        event_source: &str,
+        event_id: &str,
+    ) -> PortResult<Vec<AutomationReceiptRecord>> {
+        if !self.has_workspace_db(scope) {
+            return Ok(Vec::new());
+        }
+        let conn_arc = self.connection_for(scope)?;
+        let conn = conn_arc.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload FROM receipts
+                 WHERE event_source = ?1 AND event_id = ?2
+                 ORDER BY updated_at ASC, id ASC",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![event_source, event_id], |r| r.get::<_, String>(0))
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row.map_err(map_sql_err)?;
+            if let Ok(rec) = serde_json::from_str::<AutomationReceiptRecord>(&raw) {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    fn publish_delivery_step_receipt(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        rule: &Value,
+        event: &Value,
+        prompt: &str,
+        now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        let Some(event_source) = event.get("source").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let Some(event_id) = event.get("id").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let Some(session_id_str) = rule.pointer("/scope/sessionId").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let Some(rule_id) = rule.get("id").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let delivery_id =
+            automation_identity_json(&[json!(event_source), json!(event_id), json!(rule_id)]);
+        let receipt_id = automation_identity_json(&[json!(&delivery_id), json!("auto-deliver")]);
+
+        let conn_arc = self.connection_for(scope)?;
+        let mut conn = conn_arc.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM receipts WHERE id = ?1",
+                params![&receipt_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        if existing.is_some() {
+            return Ok(None);
+        }
+
+        let correlation_key = event
+            .get("correlationId")
+            .and_then(Value::as_str)
+            .unwrap_or(&delivery_id);
+        let intent = json!({
+            "id": receipt_id,
+            "ruleId": rule_id,
+            "correlationKey": correlation_key,
+            "action": {
+                "kind": "agent.invoke",
+                "target": { "sessionId": session_id_str },
+                "parameters": {
+                    "input": { "resumeText": prompt }
+                }
+            }
+        });
+        let prepared = json!({
+            "kind": "resume",
+            "config": { "prompt": prompt }
+        });
+        let receipt = AutomationReceiptRecord {
+            id: receipt_id,
+            delivery_id,
+            intent,
+            event: event.clone(),
+            rule: rule.clone(),
+            state: AutomationReceiptState::Accepted,
+            attempts: 0,
+            session_id: Some(SessionId(session_id_str.to_string())),
+            turn_id: None,
+            prepared: Some(prepared),
+            evidence: None,
+            reason: None,
+            retry_at: Some(now_ms),
+            created_at: now_ms,
+            updated_at: now_ms,
+            capacity_wake_revision: None,
+            causal: None,
+            extra: BTreeMap::new(),
+        };
+        write_receipt_tx(&tx, &receipt)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(Some(receipt))
     }
 
     fn read_source_checkpoint(
@@ -2665,6 +2802,45 @@ impl AutomationStorePort for SqliteAutomationStore {
         }
         Ok(())
     }
+}
+
+fn query_enabled_policy_rules_conn(
+    conn: &Connection,
+    machine_id: &str,
+    policy: &str,
+    owner_user_id: Option<&str>,
+) -> PortResult<Vec<Value>> {
+    let mut stmt = conn
+        .prepare("SELECT payload FROM rules")
+        .map_err(map_sql_err)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(map_sql_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let raw = row.map_err(map_sql_err)?;
+        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if doc.get("enabled").and_then(Value::as_bool) != Some(true)
+            || doc.pointer("/handler/kind").and_then(Value::as_str) != Some("policy")
+            || doc.pointer("/handler/policy").and_then(Value::as_str) != Some(policy)
+            || doc.get("ownerMachineId").and_then(Value::as_str) != Some(machine_id)
+            || doc
+                .pointer("/scope/sessionId")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
+            continue;
+        }
+        if let Some(req_owner) = owner_user_id
+            && doc.get("ownerUserId").and_then(Value::as_str) != Some(req_owner)
+        {
+            continue;
+        }
+        out.push(doc);
+    }
+    Ok(out)
 }
 
 fn read_session_settings_conn(conn: &Connection, session_id: &str) -> PortResult<Value> {

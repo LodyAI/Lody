@@ -12,6 +12,10 @@ import type { PrPollBatchPlan } from './pr-poll-select';
 import type { PrPollerWorkspaceHandle } from './pr-poller-workspace';
 import type { WorkflowRunObservation } from './workflow-runs';
 
+export type PrMergeQueueFailure = {
+  commitSha?: string;
+};
+
 /** One PR/MR observation: lifecycle + head CI rollup + mergeability, from one response. */
 export type PrObservation = {
   number: number;
@@ -26,6 +30,8 @@ export type PrObservation = {
   /** Merge/conflict state; null while the provider is still computing it (or for drafts). */
   mergeState: SessionPullRequestMergeState | null;
   queuedForMerge?: true;
+  /** Present when checks failed in the GitHub Merge Queue (in-queue or after ejection). */
+  mergeQueueFailure?: PrMergeQueueFailure;
 };
 
 export type ParsedPrPollBatch = {

@@ -37,6 +37,7 @@
     "packages/components/src/components/mentions/AGENTS.md": 1300,
     "packages/components/src/components/sessions/AGENTS.md": 1420,
     "packages/shared/src/node/AGENTS.md": 1880,
-    "packages/components/src/components/settings/AGENTS.md": 1400
+    "packages/components/src/components/settings/AGENTS.md": 1400,
+    "apps/cli/src/lib/pr-poller/AGENTS.md": 1260
   }
 }

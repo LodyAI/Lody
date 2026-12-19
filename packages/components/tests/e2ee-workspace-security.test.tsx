@@ -2484,17 +2484,20 @@ describe('encrypted workspace settings', () => {
   });
 });
 
-it.each([true, false])(
+it.each([true, false, undefined])(
   'keeps the last personal device until loss of access is confirmed (recovery available: %s)',
   async (recoveryDeviceAvailable) => {
     const container = document.createElement('div');
     document.body.append(container);
     const root = createRoot(container);
     const revoked: { key: string; confirmed: boolean }[] = [];
+    const openedRecovery: number[] = [];
+    const rotated: string[] = [];
     try {
       await act(async () =>
         root.render(
           <E2eeDevicesPanel
+            workspaceName="Alpha Team"
             state={{
               epoch: 1,
               rotationRequired: false,
@@ -2507,12 +2510,15 @@ it.each([true, false])(
                   machineId: null,
                   self: true,
                   mayRevoke: true,
+                  mayRevokeAndRotate: true,
                   requiresRecoveryConfirmation: true,
                   recoveryDeviceAvailable,
                 },
               ],
             }}
             onRetry={() => {}}
+            onOpenRecovery={() => openedRecovery.push(1)}
+            onRevokeAndRotate={(key) => rotated.push(key)}
             onRevoke={(key, confirmation) => {
               revoked.push({ key, confirmed: confirmation?.confirmedRecoveryOnly === true });
             }}
@@ -2524,25 +2530,71 @@ it.each([true, false])(
       ) as HTMLButtonElement;
       await act(async () => remove.click());
       expect(revoked).toEqual([]);
-      expect(
-        document.querySelector('[data-testid="e2ee-last-personal-confirm"]')?.textContent
-      ).toContain(
-        recoveryDeviceAvailable
+      const dialog = document.querySelector('[data-testid="e2ee-last-personal-confirm"]');
+      expect(dialog?.textContent).toContain(
+        recoveryDeviceAvailable === true
           ? 'e2ee.security.lastPersonalWarning'
           : 'e2ee.security.lastPersonalNoRecovery'
       );
+      expect(document.querySelector('[data-testid="e2ee-device-revoke-rotate-action"]')).toBeNull();
       const cancel = [...document.body.querySelectorAll('button')].find(
         (button) => button.textContent === 'common.cancel'
       )!;
       await act(async () => cancel.click());
       expect(revoked).toEqual([]);
+
       await act(async () => remove.click());
-      await act(async () =>
-        (
-          document.querySelector('[data-testid="e2ee-last-personal-revoke"]') as HTMLButtonElement
-        ).click()
-      );
-      expect(revoked).toEqual([{ key: 'ab'.repeat(32), confirmed: true }]);
+      if (recoveryDeviceAvailable === true) {
+        await act(async () =>
+          (
+            document.querySelector('[data-testid="e2ee-last-personal-revoke"]') as HTMLButtonElement
+          ).click()
+        );
+        expect(revoked).toEqual([{ key: 'ab'.repeat(32), confirmed: true }]);
+      } else {
+        const setupBtn = document.querySelector(
+          '[data-testid="e2ee-last-personal-setup-recovery"]'
+        ) as HTMLButtonElement;
+        expect(setupBtn).not.toBeNull();
+        expect(setupBtn.textContent).toBe('e2ee.security.setupRecoveryFirst');
+        expect(document.querySelector('[data-testid="e2ee-last-personal-revoke"]')).toBeNull();
+
+        await act(async () => setupBtn.click());
+        expect(openedRecovery).toEqual([1]);
+        expect(revoked).toEqual([]);
+
+        await act(async () => remove.click());
+        await act(async () =>
+          (
+            document.querySelector(
+              '[data-testid="e2ee-last-personal-proceed"]'
+            ) as HTMLButtonElement
+          ).click()
+        );
+        const revokeBtn = document.querySelector(
+          '[data-testid="e2ee-last-personal-revoke"]'
+        ) as HTMLButtonElement;
+        const input = document.querySelector(
+          '[data-testid="e2ee-last-personal-workspace-input"]'
+        ) as HTMLInputElement;
+        expect(revokeBtn.disabled).toBe(true);
+
+        const setInputValue = (value: string) => {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+          setter.call(input, value);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        await act(async () => setInputValue('Wrong Name'));
+        expect(revokeBtn.disabled).toBe(true);
+        await act(async () => revokeBtn.click());
+        expect(revoked).toEqual([]);
+
+        await act(async () => setInputValue('Alpha Team'));
+        expect(revokeBtn.disabled).toBe(false);
+        await act(async () => revokeBtn.click());
+        expect(revoked).toEqual([{ key: 'ab'.repeat(32), confirmed: true }]);
+        expect(rotated).toEqual([]);
+      }
     } finally {
       await act(async () => root.unmount());
       container.remove();
