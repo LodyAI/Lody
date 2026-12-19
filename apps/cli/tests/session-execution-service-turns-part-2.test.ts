@@ -14,6 +14,7 @@ import {
   type AcpCommandSummary,
   type AcpConfigOptionSummary,
   type ACPSessionId,
+  type AgentConfigCliType,
   type AgentConfigId,
   type MachineFlockKey,
   type MachineId,
@@ -1465,7 +1466,10 @@ describe('SessionExecutionService', () => {
      */
     const createHarness = (
       options: {
+        cliType?: AgentConfigCliType;
+        agentType?: string;
         env?: Record<string, string>;
+        runtimeOverrides?: AgentConfigMeta['runtimeOverrides'];
         expectedSourceVersion?: () => string | undefined;
         getAcpCapabilities?: () => Promise<AcpCapabilityCacheEntry | undefined>;
         probeConfigOptions?: () => AcpConfigOptionSummary[] | undefined;
@@ -1482,9 +1486,10 @@ describe('SessionExecutionService', () => {
         () => {}
       );
       let launchConfig = createLaunchConfig({
-        cliType: 'registry',
-        agentType: 'opencode',
+        cliType: options.cliType ?? 'registry',
+        agentType: options.agentType ?? 'opencode',
         env: options.env ?? { OPENCODE_API_KEY: secretToken },
+        ...(options.runtimeOverrides ? { runtimeOverrides: options.runtimeOverrides } : {}),
       });
       let probes = 0;
       let probeCommands: Array<{ name: string }> | undefined = [{ name: 'review' }];
@@ -1663,6 +1668,40 @@ describe('SessionExecutionService', () => {
         expect(harness.probes()).toBe(2);
         expect(harness.flock.commits).toBe(commitsAfterFirstProbe);
         expect(harness.storedEntry()?.fetchedAt).toBe(start);
+      }));
+
+    it('invalidates the builtin Pi capability cache when models.json changes in PI_CODING_AGENT_DIR', () =>
+      withClock(async () => {
+        const piDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-pi-catalog-cache-'));
+        try {
+          const modelsPath = path.join(piDir, 'models.json');
+          fs.writeFileSync(
+            modelsPath,
+            JSON.stringify({ providers: { local: { models: [{ id: 'm1' }] } } })
+          );
+          const harness = createHarness({
+            cliType: 'builtin',
+            agentType: 'pi',
+            env: { PI_CODING_AGENT_DIR: piDir },
+            runtimeOverrides: { piPath: '/fixture/pi' },
+          });
+
+          const first = await harness.service.refreshMachineAcpCapabilities(request);
+          expect(first.error).toBeUndefined();
+          expect(first.success).toBe(true);
+          const second = await harness.service.refreshMachineAcpCapabilities(request);
+          expect(second).toMatchObject({ success: true });
+          expect(harness.probes()).toBe(1);
+
+          fs.writeFileSync(
+            modelsPath,
+            JSON.stringify({ providers: { local: { models: [{ id: 'm1' }, { id: 'm2' }] } } })
+          );
+          await harness.service.refreshMachineAcpCapabilities(request);
+          expect(harness.probes()).toBe(2);
+        } finally {
+          fs.rmSync(piDir, { recursive: true, force: true });
+        }
       }));
 
     it('starts the agent after the config environment is edited', () =>

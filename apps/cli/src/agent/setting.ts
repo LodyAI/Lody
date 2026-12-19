@@ -1,5 +1,5 @@
 import { getCliNodeExecutable } from '@/lib/managed-daemon-release';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { prepareMagpieRuntime } from './magpie-runtime';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -416,12 +416,40 @@ const MANAGED_BUILTIN_RUNTIME_OVERRIDE_PATH_KEYS = {
  * substituting the bundled target version would let a cached entry outlive an
  * install that never happened. Callers must treat `undefined` as "probe".
  */
+const PI_MODELS_CATALOG_MAX_BYTES = 2 * 1024 * 1024;
+
+export function readPiModelsCatalogDigest(
+  env?: Record<string, string>,
+  homeDir = homedir()
+): string {
+  const configuredDir = env?.PI_CODING_AGENT_DIR?.trim() || process.env.PI_CODING_AGENT_DIR?.trim();
+  const agentDir = configuredDir
+    ? expandHomePath(configuredDir, homeDir)
+    : join(homeDir, '.pi', 'agent');
+  const catalogPath = join(agentDir, 'models.json');
+  try {
+    const stat = statSync(catalogPath);
+    if (!stat.isFile() || stat.size > PI_MODELS_CATALOG_MAX_BYTES) {
+      return '';
+    }
+    const content = readFileSync(catalogPath);
+    return createHash('sha256').update(content).digest('hex');
+  } catch {
+    return '';
+  }
+}
+
 export async function resolveExpectedAcpCapabilitySourceVersion(
   input: ResolveACPSettingInput
 ): Promise<string | undefined> {
   if (input.cliType === 'builtin' && input.agentType === 'sorbet') {
     // The tag may move without changing the launch spec, and the build stamped into a
     // cached entry is provenance only. Always probe on refresh.
+    return undefined;
+  }
+  if (input.cliType === 'builtin' && input.magpieGatewayUrl) {
+    // Magpie's local /v1/models catalog can change independently of the gateway
+    // URL and installed runtime; normal refresh always starts a new live probe.
     return undefined;
   }
   if (input.cliType !== 'builtin' || !isManagedBuiltinAgentType(input.agentType)) {
