@@ -65,10 +65,7 @@ import {
   parseMarkdownAgentFileHref,
 } from '@/lib/markdown-agent-file-link';
 import { matchWholeFilePath, splitTextIntoFilePathSegments } from '@/lib/linkify-file-paths';
-import {
-  normalizeTexMathDelimiters,
-  remarkSingleDollarTextMath,
-} from '@/lib/markdown-single-dollar-math';
+import { normalizeTexMathDelimiters } from '@/lib/markdown-single-dollar-math';
 import { cn } from '@lody/views/lib/cn';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
@@ -1269,16 +1266,8 @@ const MARKDOWN_REMARK_PLUGINS = [
   [remarkMath, { singleDollarTextMath: false }],
   remarkGenuiInline,
 ] satisfies StreamdownProps['remarkPlugins'];
-const INLINE_MATH_REMARK_PLUGINS = [
-  ...MARKDOWN_REMARK_PLUGINS,
-  remarkSingleDollarTextMath,
-] satisfies StreamdownProps['remarkPlugins'];
 const CACHED_MARKDOWN_REMARK_PLUGINS = [
   ...MARKDOWN_REMARK_PLUGINS,
-  createMarkdownParseCache(),
-] satisfies StreamdownProps['remarkPlugins'];
-const CACHED_INLINE_MATH_REMARK_PLUGINS = [
-  ...INLINE_MATH_REMARK_PLUGINS,
   createMarkdownParseCache(),
 ] satisfies StreamdownProps['remarkPlugins'];
 
@@ -2248,7 +2237,6 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   ]);
 
   const components = useSelectionStableValue(currentComponents);
-  const remarkPlugins = inlineMathEnabled ? INLINE_MATH_REMARK_PLUGINS : MARKDOWN_REMARK_PLUGINS;
   const rehypePlugins = headingAnchors
     ? allowHtml
       ? ANCHORED_HTML_MARKDOWN_REHYPE_PLUGINS
@@ -2281,10 +2269,8 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
       components={components}
       remarkPlugins={
         isStreaming || streamingRendererActive
-          ? remarkPlugins
-          : inlineMathEnabled
-            ? CACHED_INLINE_MATH_REMARK_PLUGINS
-            : CACHED_MARKDOWN_REMARK_PLUGINS
+          ? MARKDOWN_REMARK_PLUGINS
+          : CACHED_MARKDOWN_REMARK_PLUGINS
       }
       rehypePlugins={rehypePlugins}
       urlTransform={markdownUrlTransform}
@@ -2455,7 +2441,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
               content={normalizedText}
               remend={STREAMING_REMEND_OPTIONS}
               components={components}
-              remarkPlugins={remarkPlugins}
+              remarkPlugins={MARKDOWN_REMARK_PLUGINS}
               rehypePlugins={rehypePlugins}
               urlTransform={markdownUrlTransform}
             />

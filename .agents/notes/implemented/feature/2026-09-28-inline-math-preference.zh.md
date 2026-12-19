@@ -13,9 +13,10 @@ Translation: current
 
 `inlineMathEnabledAtom` 使用 `lody-inline-math-enabled` 保存本地偏好。
 `MarkdownRenderer` 在所有共享 Markdown 表面读取它。开启时，
-`normalizeTexMathDelimiters` 也会转换完整的 `\\(...\\)` 配对，渲染器则加入
-已有的单美元 `remarkSingleDollarTextMath` AST 处理。该处理跳过代码、链接、
-已有公式节点和其他非正文节点；块级公式继续沿用原来的归一化和渲染规则。
+`normalizeTexMathDelimiters` 会在 Markdown 解析前将完整的 `\\(...\\)` 和
+单美元 `$...$` 配对归一化为 `remark-math` 的行内双美元形式，避免强调、尖括号、
+反斜杠转义和自动链接拆散或破坏公式。扫描器跳过代码片段/代码块、Markdown 链接、
+裸 URL 及已有 `$$...$$` 公式；块级公式继续沿用原来的归一化和渲染规则。
 
 这是对早期[移除行内公式的简化决策](../simplification/2026-09-16-remove-inline-markdown-math.zh.md)
 的可选后续；那条记录仍然解释默认关闭的原因。
