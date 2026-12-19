@@ -73,6 +73,7 @@ Read parent rules and linked context.
   sessions), captures `useModalContainer()` for mobile Vaul drawers, and closes on runtime
   switch or unmount. `CurrentSessionRelationsChip` hides `Parent…` when `readOnly` is true.
 - Read-only sessions require authoritative root grants matching the current Meta machine. Mount only the independent reader, preserving preferences, Markdown and references. Never expose machine controls or management. [Boundary](../../../../../specs/session-access.md).
+- Read-only views preview pending `ask_question` prompts via `pending-permission-queue.tsx`, never `FloatingPermissionRequest`, `PermissionPrompt`, or `usePermissionResponse`.
 - Window-top history headers reuse the shared drag-region helper and exempt interactive controls, so workspace drag strips cannot cover their buttons.
 - Keep question drafts on navigation and IME Enter; show failures.
 - Markdown copy uses `buildConversationMarkdown`, not `buildReplayPromptFromHistory`:

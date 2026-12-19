@@ -202,6 +202,17 @@ describe('@lody/views standalone rendering and interactions', () => {
       submitButton!.click();
     });
     expect(submitted).toEqual({ q1: '@lody/views' });
+
+    const pendingReadonlySsr = renderToStaticMarkup(
+      <I18nextProvider i18n={i18n}>
+        <AskUserQuestionCard meta={meta} mode={{ kind: 'readonly_pending' }} />
+      </I18nextProvider>
+    );
+    expect(pendingReadonlySsr).toContain('Pick a target package');
+    expect(pendingReadonlySsr).toContain('@lody/views');
+    expect(pendingReadonlySsr).toContain('Waiting for the author');
+    expect(pendingReadonlySsr).not.toContain('Answered');
+    expect(pendingReadonlySsr).not.toContain('<input');
   });
 
   test('WorktreeCheckboxPill and ConversationDropOverlay render cleanly standalone', async () => {
