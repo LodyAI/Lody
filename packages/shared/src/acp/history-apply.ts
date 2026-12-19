@@ -730,7 +730,10 @@ const compactAdjacentTextAndThought = (items: MessageContent[]): MessageContent[
       item.type === 'text' || item.type === 'thought'
         ? ({ ...item, text: sanitizeLodyInternalInstructions(item.text) } as MessageContent)
         : item;
-    if ((nextItem.type === 'text' || nextItem.type === 'thought') && !nextItem.text) {
+    if (
+      (nextItem.type === 'text' && !nextItem.text) ||
+      (nextItem.type === 'thought' && !nextItem.text.trim())
+    ) {
       continue;
     }
 
@@ -746,7 +749,7 @@ const compactAdjacentTextAndThought = (items: MessageContent[]): MessageContent[
       const existing = last as Extract<MessageContent, { type: 'text' | 'thought' }>;
       const next = nextItem as Extract<MessageContent, { type: 'text' | 'thought' }>;
       const text = sanitizeLodyInternalInstructions(existing.text + next.text);
-      if (text) {
+      if (nextItem.type === 'thought' ? text.trim() : text) {
         compacted[compacted.length - 1] = { ...existing, text };
       } else {
         compacted.pop();
@@ -1676,7 +1679,7 @@ class NotificationOnHistoryApplier {
             (last.type !== 'text' || last.messagePhase === messagePhase)
           )
             run.items[run.items.length - 1] = { ...last, text: last.text + update.content.text };
-          else
+          else if (type !== 'thought' || update.content.text.trim().length > 0)
             run.items.push({
               type,
               text: update.content.text,
@@ -1994,6 +1997,8 @@ class NotificationOnHistoryApplier {
       this.changed = true;
       return;
     }
+
+    if (kind === 'thought' && !delta.trim()) return;
 
     items.push({
       type: kind,
@@ -2402,6 +2407,7 @@ export const applyMessageContentsBatch = (
         state.items.pop();
       }
     } else {
+      if (kind === 'thought' && !delta.trim()) return;
       state.items.push({
         type: kind,
         text: delta,
