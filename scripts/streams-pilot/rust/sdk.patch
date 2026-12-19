@@ -1,0 +1,222 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -27,6 +27,7 @@
+ pub mod client;
+ pub mod error;
+ pub mod multipart;
++pub mod pilot;
+ pub mod retry;
+ pub mod sse;
+ pub mod tls;
+--- a/src/ws/mod.rs
++++ b/src/ws/mod.rs
+@@ -12,7 +12,7 @@
+ #[cfg(feature = "ws")]
+ mod mux;
+ #[cfg(feature = "ws")]
+-mod proxy;
++pub(crate) mod proxy;
+ 
+ #[cfg(feature = "ws")]
+ pub use mux::*;
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -108,7 +108,8 @@
+     pub fn new(options: SharedHttpOptions) -> Result<Self, StreamError> {
+         // No client-wide total timeout: it would also cap long-lived SSE
+         // bodies. Every request sets its own deadline in `fetch_authorized`.
+-        let mut builder = crate::tls::http_client_builder();
++        let mut builder =
++            crate::tls::http_client_builder().redirect(reqwest::redirect::Policy::none());
+         if options.connect_timeout_ms > 0 {
+             builder = builder.connect_timeout(Duration::from_millis(options.connect_timeout_ms));
+         }
+@@ -1936,11 +1937,15 @@
+         timeout: RequestTimeout,
+     ) -> Result<reqwest::Response, StreamError> {
+         let started_at = tokio::time::Instant::now();
++        let mut request = request;
++        let post = request.method() == reqwest::Method::POST;
++        let route = crate::pilot::Route::start(request.url_mut(), post);
+         let send = self.http.client.execute(request);
+         let result = if timeout.ms > 0 {
+             tokio::time::timeout(Duration::from_millis(timeout.ms), send)
+                 .await
+                 .map_err(|_| {
++                    route.fail();
+                     let elapsed_ms = started_at.elapsed().as_millis() as u64;
+                     tracing::warn!(
+                         phase = ?timeout.phase,
+@@ -1957,7 +1962,11 @@
+         } else {
+             send.await
+         };
++        if let Ok(response) = &result {
++            route.response(response.status(), response.headers(), started_at.elapsed());
++        }
+         result.map_err(|e| {
++            route.fail();
+             let stream_err = reqwest_to_stream_error_in(e, timeout.phase);
+             if matches!(stream_err, StreamError::Timeout { .. }) {
+                 tracing::warn!(
+--- a/src/ws/mux.rs
++++ b/src/ws/mux.rs
+@@ -571,7 +571,14 @@
+         .timeout(timeout)
+         .build()
+         .map_err(|_| ())?;
+-    let response = client.get(&probe_url).send().await.map_err(|_| ())?;
++    let mut probe = url::Url::parse(&probe_url).map_err(|_| ())?;
++    let route = crate::pilot::Route::start(&mut probe, false);
++    let response = client.get(probe).send().await.map_err(|_| {
++        route.fail();
++    })?;
++    if response.status().is_server_error() {
++        route.fail();
++    }
+     let status = response.status().as_u16();
+     if status == 429 || (status >= 500 && status != 501) {
+         return Err(());
+@@ -1339,6 +1346,7 @@
+ }
+ 
+ struct Conn {
++    route: crate::pilot::Route,
+     id: u64,
+     v1_1: bool,
+     out: mpsc::UnboundedSender<Message>,
+@@ -1558,7 +1566,9 @@
+                 continue;
+             }
+             self.set_state(WsState::Connecting);
++            let (endpoint, route) = crate::pilot::Route::socket(&self.shared.ws_url);
+             let connect = connect_ws(
++                endpoint,
+                 Arc::clone(&self.shared),
+                 self.reauth,
+                 self.last_token.clone(),
+@@ -1569,7 +1579,10 @@
+             let delay = match result {
+                 Ok((socket, token, v1_1)) => {
+                     self.last_token = token;
+-                    let (end, was_ready, ready_for) = self.run_conn(socket, v1_1).await;
++                    let (end, was_ready, ready_for) = self.run_conn(socket, v1_1, route).await;
++                    if matches!(end.code, 1006 | 1011..=1014 | 4202) {
++                        route.fail();
++                    }
+                     if self.shutdown {
+                         continue;
+                     }
+@@ -1607,6 +1620,7 @@
+                     self.next_backoff()
+                 }
+                 Err(ConnectError::Retry) => {
++                    route.fail();
+                     self.failed_connects += 1;
+                     self.next_backoff()
+                 }
+@@ -1749,7 +1763,12 @@
+ 
+     /// Drive one connection. Returns the end, whether it became ready, and
+     /// how long it stayed ready.
+-    async fn run_conn(&mut self, socket: WsStream, v1_1: bool) -> (ConnEnd, bool, Duration) {
++    async fn run_conn(
++        &mut self,
++        socket: WsStream,
++        v1_1: bool,
++        route: crate::pilot::Route,
++    ) -> (ConnEnd, bool, Duration) {
+         bump(&self.shared.counters.connections_opened);
+         let (mut sink, mut stream) = socket.split();
+         let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
+@@ -1771,6 +1790,7 @@
+         let id = self.next_conn;
+         self.next_conn += 1;
+         let mut conn = Conn {
++            route,
+             id,
+             v1_1,
+             out,
+@@ -1792,9 +1812,18 @@
+             renew_reauth: false,
+             renew_inflight: false,
+         };
++        let mut check = tokio::time::interval(Duration::from_secs(5));
++        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+         let end = loop {
+             let deadline = self.next_deadline(&conn);
+             tokio::select! {
++                _ = check.tick() => {
++                    let idle = conn.authed && conn.pending.is_empty();
++                    if conn.route.poll(idle) {
++                        conn.close(1000);
++                        break ConnEnd { code: 1000, terminal: false };
++                    }
++                },
+                 message = stream.next() => {
+                     if let Some(end) = self.on_message(&mut conn, message) {
+                         break end;
+@@ -1931,6 +1960,9 @@
+             let Some(pending) = conn.pending.remove(&req_id) else {
+                 continue;
+             };
++            if matches!(&pending, Pending::Append { .. }) {
++                conn.route.fail();
++            }
+             match pending {
+                 Pending::Append {
+                     reply,
+@@ -2116,8 +2148,10 @@
+                     bind,
+                     bind_gen,
+                     on_ack,
+-                    ..
++                    deadline,
+                 }) => {
++                    let sent = deadline - self.shared.opts.write_timeout;
++                    conn.route.ack(sent.elapsed());
+                     if let Some((producer_id, slot)) = bind {
+                         if let Some(state) = conn.slots.get_mut(&producer_id) {
+                             if state.slot == slot && state.generation == bind_gen {
+@@ -2778,6 +2812,7 @@
+ }
+ 
+ async fn connect_ws(
++    endpoint: String,
+     shared: Arc<Shared>,
+     reauth: bool,
+     previous: Option<String>,
+@@ -2794,8 +2829,7 @@
+         ),
+         None => None,
+     };
+-    let mut request = shared
+-        .ws_url
++    let mut request = endpoint
+         .as_str()
+         .into_client_request()
+         .map_err(|_| ConnectError::Terminal)?;
+@@ -2811,13 +2845,13 @@
+     let config = WebSocketConfig::default()
+         .max_message_size(Some(shared.max_frame))
+         .max_frame_size(Some(shared.max_frame));
+-    let connector = if shared.ws_url.starts_with("wss://") {
++    let connector = if endpoint.starts_with("wss://") {
+         Some(rustls_connector().ok_or(ConnectError::Terminal)?)
+     } else {
+         None
+     };
+     let connect = async {
+-        let transport = super::proxy::connect_transport(&shared.ws_url)
++        let transport = super::proxy::connect_transport(&endpoint)
+             .await
+             .map_err(WsConnectFailure::Proxy)?;
+         tokio_tungstenite::client_async_tls_with_config(request, transport, Some(config), connector)
+@@ -2900,6 +2934,7 @@
+         let (out, out_rx) = mpsc::unbounded_channel();
+         let now = Instant::now();
+         let conn = Conn {
++            route: Default::default(),
+             id: 1,
+             v1_1: true,
+             out,
