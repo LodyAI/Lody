@@ -8,6 +8,8 @@ import * as TypeTableComponents from 'fumadocs-ui/components/type-table';
 import defaultMdxComponents from 'fumadocs-ui/mdx';
 import type { MDXComponents } from 'mdx/types';
 import type { ComponentProps } from 'react';
+import { CookiePreferences } from './cookie-consent-banner';
+
 type StaticImageLike = {
   src: string;
   width?: number;
@@ -46,6 +48,7 @@ export function getMDXComponents(components?: MDXComponents) {
     ...defaultMdxComponents,
     ...AccordionComponents,
     Callout,
+    CookiePreferences,
     ...FilesComponents,
     ...InlineTocComponents,
     ...StepsComponents,

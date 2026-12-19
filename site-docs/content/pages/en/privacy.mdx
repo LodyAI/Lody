@@ -5,7 +5,9 @@ description: How Lody collects, uses, and protects personal data.
 
 # Privacy Policy
 
-Last updated: December 5, 2026
+<CookiePreferences id="cookie-preferences" locale="en" />
+
+Last updated: December 20, 2026
 
 This Privacy Policy explains how LoroHub LLC ("Lody", "we", "us", or "our") collects, uses,
 stores, and protects information when you use our Services, including our website, web app,
@@ -13,122 +15,178 @@ desktop app, mobile apps, and CLI.
 
 ## 1. Data Controller and Contact
 
-- Company: LoroHub LLC
-- Email: contact@lody.ai
+LoroHub LLC is the data controller when it decides how and why to process personal data, including
+for account management and billing. Contact us at [contact@lody.ai](mailto:contact@lody.ai). If your
+organization determines how workspace data is used and we process it on its instructions, you can
+also direct requests to that organization.
+
+The iOS App Store lists Shanghai Zhouchan Information Technology Co., Ltd. as the developer. That
+listing alone does not establish who can access service data.
 
 ## 2. Information We Collect
 
-Based on current product behavior, we collect the following categories of data:
+What we receive depends on your sign-in method, workspace, devices and the features you use.
 
-### 2.1 Account and Authentication Data
+### 2.1 Accounts, sign-in and billing
 
-- Account identifiers, profile basics, and email address provided via GitHub OAuth or email
-  authentication
-- Billing and subscription status metadata (payment card details are processed directly by Stripe
-  and are not stored by Lody)
+We receive identifiers, profile details and email addresses from you or your sign-in provider.
+Teammates may supply your invitation address, role and shared content. We use these details to
+authenticate you and provide access. Without the required details we cannot create your account or
+connect the requested service.
+
+We process plan, seat, payment status, invoice, discount and referral records to manage
+subscriptions. Stripe handles payment details. Lody does not store full card numbers. Paid features
+require billing information.
 
 ### 2.2 Device, Analytics, and Technical Data
 
-- Unless you turn off usage sharing in Settings → About, cloud clients send product usage events
-  (such as sign-ups, message submissions, session starts, and agent runs and failures) with their
-  event details: opaque account, workspace, session, and machine identifiers, coarse platform/OS,
-  agent provider and agent type (including custom agent identifiers), model and mode selections,
-  counts, durations, outcome and reason codes, and redacted error categories. Credentials, email
-  addresses, URLs, file and repository paths, branch names, and error message text are removed
-  before upload; private repository names are sent only as hashes, and conversation content is not
-  sent to product analytics. Local open-source builds disable product analytics entirely.
-- Product analytics resolves coarse country-level region before discarding raw client IP addresses
-  prior to storage.
-- On our public website, optional analytics cookies are disabled by default in the European Economic
-  Area (EEA), the UK, and Switzerland until you accept via the Cookie Consent Banner. Visitors in
-  other regions can disable optional analytics cookies anytime via **Cookie settings** in the
-  website footer.
+Cloud apps share usage data with PostHog by default unless you turn sharing off (section 8). Events
+include sign-ups, message submissions, session starts, agent runs and failures. They can be linked
+to your account. Local open-source builds disable product analytics.
 
-### 2.3 Service Logs
+- Events may include account, workspace, session and machine IDs, platform and OS, agent provider
+  and type (including custom IDs), model and mode, counts, duration, outcome and reason codes and
+  redacted error categories.
+- We exclude conversation content, credentials, emails, URLs, file and repository paths, branch
+  names and raw error messages from these events. Private repository names are sent only as hashes.
+  For product analytics, raw client IP addresses are discarded before storage after deriving the
+  country.
 
-- Operational logs and security logs needed to run, debug, and secure the Services
+[Android Nightly](/docs/mobile) has separate crash reporting. With usage sharing on, it sends full
+reports to Firebase Crashlytics when you reopen the app and the same account is verified. Reports
+can include exception text, paths and device details. Turning sharing off stops new submissions.
+Reports may still be stored locally.
 
-### 2.4 User Content
+### 2.3 Operations, notifications and support
 
-- Conversation content and related workflow context you submit through the Services (workspaces
-  with end-to-end encryption enabled keep conversation content encrypted on your devices)
+- To operate and secure the Services, we process IP addresses, device and connection information,
+  timestamps, service errors and security logs.
+- If you enable notifications, delivery services may process device tokens. In ordinary workspaces,
+  a push may include the project name, session title and up to 200 characters of an agent reply.
+  Previews may appear on a locked screen. Use your device settings to hide previews or disable
+  notifications.
+- When you contact support, we receive your message and any attachments, diagnostics or client and
+  machine logs you choose to send. Check them for sensitive information first.
 
-## 3. Lawful Bases for Processing (GDPR)
+### 2.4 Content and who can access it
 
-Where the EU/UK General Data Protection Regulation (GDPR) applies, we process personal data under
-the following lawful bases:
+- **Workspaces.** In ordinary workspaces, Lody servers and authorized members can read
+  conversations, code, attachments and task context. In
+  [end-to-end encrypted workspaces](/docs/encrypted-workspaces), protected content is encrypted for
+  sync and server storage. Authorized devices and machines can decrypt it. Membership, device IDs,
+  times and connection details remain visible to the service. Local files and caches may contain
+  plaintext. Losing all keys and recovery methods can make content unrecoverable.
+- **Machines.** Personal machines are private by default. Sharing a machine can let teammates start
+  tasks on it. [Cloud Machine](/docs/cloud-machine) currently runs in ordinary workspaces, can clone
+  authorized repositories and retains disk and memory while asleep.
+- **Sharing.** Authorized [team members](/docs/team) can continue a live session. Anyone with a
+  complete public share link can view the published snapshot, which can include messages, reasoning,
+  tool results and images. Revoking the link does not recall saved copies.
+- **Usage.** Members can see per-member model usage, token counts and cost estimates, including in
+  encrypted workspaces. Turning off product analytics does not disable these workspace records or
+  necessary service logs.
+- **Connected services.** The models, agents, repositories and tools you or your team connect
+  (including MCP servers) may receive prompts, code, attachments and tool inputs or results as
+  configured, including from an authorized device in an encrypted workspace.
 
-- **Contract performance (Art. 6(1)(b))**: authenticating your account, providing core workspace
-  and collaboration features, and managing paid subscriptions
-- **Consent (Art. 6(1)(a))**: optional website analytics cookies in the EEA, UK, and Switzerland;
-  you may withdraw consent at any time without affecting prior lawful processing
-- **Legitimate interests (Art. 6(1)(f))**: securing the Services, preventing abuse, diagnosing
-  operational outages, and collecting minimized, cookie-less product usage counts and redacted error
-  categories (which you may turn off anytime via the unified account switch)
-- **Legal obligations (Art. 6(1)(c))**: tax, accounting, and compliance duties required by law
+**Lody does not use your conversations, code, attachments or agent outputs to train models.** The
+providers you connect may have their own retention and training rules. Check their terms and your
+account settings before sending content.
+
+## 3. Purposes and legal bases
+
+Where the EU or UK GDPR applies, we rely on the following bases under Article 6(1).
+
+- **Contract (b)** for sign-in, requested workspace features, synchronization, collaboration,
+  billing, applicable discounts and support.
+- **Consent (a)** for optional website analytics cookies where required and other processing that
+  requires your permission.
+- **Legitimate interests (f)** for service reliability, security, abuse prevention, troubleshooting
+  and limited product analytics where permitted and where your rights do not override those
+  interests.
+- **Legal obligations (c)** for tax, accounting and other duties imposed by law.
+
+Storing or accessing information on a device may also require separate consent under applicable law.
 
 ## 4. Cookies and Local Storage
 
-- **Essential cookies and storage**: required to maintain sign-in sessions, theme/language settings,
-  and core app state.
-- **Website analytics cookies (optional)**: disabled by default in the EEA, UK, and Switzerland
-  until you accept in the Cookie Consent Banner (advertising and ad-personalization storage remain
-  disabled everywhere). Visitors in all regions can change or disable optional analytics cookies
-  anytime via **Cookie settings** in the website footer.
-- **Product analytics storage**: Lody apps do not set product analytics cookies and clear local
-  analytics state immediately when you turn off usage sharing.
+- **Site functions.** Cookies and local storage maintain sign-in, language, theme, cookie choices
+  and app state.
+- **Website analytics.** Google Analytics can receive page URLs, referrers and interactions such as
+  downloads. Analytics cookies are off until accepted in the EEA, UK and Switzerland and on by
+  default elsewhere. Google’s tag may load and send measurement signals without cookies even if you
+  decline. Advertising storage, ad user data and ad personalization stay disabled.
+- **App analytics.** Web app analytics use local storage instead of analytics cookies. Turning off
+  usage sharing clears local analytics state when the change takes effect.
+- **Referrals.** Opening a referral link can store the code and click time in this browser before a
+  cookie choice. The latest valid code can apply for 30 days from the click. The local record may
+  remain after it expires. It may be linked to your account after sign-in and to a workspace at
+  checkout for discounts and rewards. Declining analytics cookies does not remove referral data.
+  Clearing site data removes the local copy and your cookie choice, but does not undo an existing
+  account association or billing record.
 
 ## 5. Third-Party Services and Processing
 
-We use trusted service providers (sub-processors) to run parts of the Services:
+We use service providers for the following functions, subject to applicable processing agreements.
 
-- Cloudflare Pages and Cloudflare R2 (hosting and storage)
-- Convex (backend infrastructure)
-- GitHub (third-party login and repository integration)
-- Stripe (subscription billing and payment processing)
-- Google Analytics (optional public website analytics)
-- PostHog (minimal product analytics and redacted error reporting, configurable in Settings → About)
+- Cloudflare Pages, Cloudflare R2, Convex and hosting or relay providers handle delivery, storage,
+  backend services, cloud machines and connectivity.
+- Resend delivers account email. Stripe processes payments and subscriptions.
+- Google Analytics measures website traffic. PostHog handles app analytics. Firebase Crashlytics
+  receives Android Nightly crash reports as described in section 2.2.
+- Depending on your device and settings, OneSignal, Apple Push Notification service, Firebase Cloud
+  Messaging or browser push services deliver notifications.
 
-These providers process data under their own terms, privacy policies, and applicable data
-processing agreements (DPAs).
+If you sign in with GitHub, Google, Apple or Discord or connect services such as GitHub, GitLab or
+an AI provider, those services also process data under their own policies and your permissions.
 
 ## 6. Cross-Border Transfer
 
-Our cloud infrastructure and service providers (including PostHog, Convex, Cloudflare, Stripe, and
-Google) may process data in the United States or other jurisdictions where they operate. Where
-required by GDPR or other applicable laws, we rely on recognized transfer mechanisms such as
-Standard Contractual Clauses (SCCs), the EU-U.S. Data Privacy Framework (DPF), vendor DPAs, and
-strict data minimization controls.
+We and our providers may process information in the United States and other countries where we
+operate. Where transfer restrictions apply, we rely on a relevant adequacy decision or safeguards
+such as standard contractual clauses, as applicable. The EU–U.S. Data Privacy Framework applies only
+to covered transfers to participating recipients. To ask which safeguards apply or request a copy,
+email [contact@lody.ai](mailto:contact@lody.ai).
 
 ## 7. Data Retention
 
-- **Account and workspace data**: retained while your account remains active; permanently cleared
-  within 30 days after a confirmed deletion request.
-- **Product analytics (PostHog)**: minimal usage events are retained for up to 12 months (or
-  deleted earlier upon account deletion request); raw client IP addresses are discarded before
-  storage.
-- **Operational and security logs**: retained for up to 90 days unless longer retention is required
-  for security investigation or legal compliance.
-- **Billing records**: retained as required by applicable tax and accounting laws.
+We retain account and workspace data while needed to provide the Services. Within **30 days after we
+confirm a deletion request**, we delete or permanently anonymize eligible account and workspace data
+under our control, subject to the retention exceptions described here. We also request deletion from
+processors where applicable. Providers may need time to complete their deletion steps. Independent
+services you connected handle their copies under their own policies.
+
+Content in workspaces with other owners, other people’s copies and offline or exported files may
+remain. We keep only the records necessary for legal duties, disputes, security and fraud
+prevention, including limited identifiers to prevent revoked access or delayed writes from restoring
+deleted data. Backup copies may remain until they are overwritten in the backup cycle.
+
+- PostHog events are kept for up to **12 months**. On account deletion we request earlier deletion
+  of events we can associate with the account. Some machine events may not be identifiable by
+  account.
+- Operational and security logs are kept for up to **90 days** unless an investigation or legal duty
+  requires longer retention.
+- Billing and referral records are kept as needed to apply credits, resolve disputes and meet tax
+  and accounting obligations. Support and crash reports are kept as needed to investigate and
+  resolve issues.
 
 ## 8. Your Choices and Rights
 
-You have the right to:
+- **Website cookies.** Use [Cookie preferences](#cookie-preferences) at the top of this page or
+  follow the link in the homepage footer. You can accept or reject analytics cookies at any time. We
+  save your choice in this browser if storage is available. Repeat on other devices and browsers. To
+  remove existing cookies, use your browser settings.
+- **App usage.** Change **Settings → About → Share app usage data** on desktop or web, or **Settings
+  → Preferences** on native mobile. Your account choice applies across synced clients, including the
+  CLI. For the CLI alone set `LODY_DISABLE_USAGE_SHARING=1` or `DO_NOT_TRACK=1`.
+- **Your data.** Depending on applicable law, you can request access, correction, a portable copy,
+  erasure or restriction, object to processing based on legitimate interests, and complain to your
+  local data protection authority. You can withdraw consent at any time without affecting earlier
+  lawful processing.
 
-- **Control usage data sharing uniformly across your account**: turn usage sharing off or back on
-  anytime in Settings → About → **Share app usage data** (applies across desktop, web, mobile, and
-  synced CLI), or override CLI telemetry via `LODY_DISABLE_USAGE_SHARING=1` or `DO_NOT_TRACK=1`
-- **Manage website cookies**: accept or reject optional analytics cookies via the Cookie Consent
-  Banner or **Cookie settings** in the website footer
-- **Access and export** a copy of your personal data (Art. 15 & Art. 20 data portability)
-- **Rectify** inaccurate personal data (Art. 16)
-- **Erase** your account and personal data (Art. 17)
-- **Restrict or object** to processing based on legitimate interests (Art. 18 & Art. 21)
-- **Withdraw consent** at any time for consent-based processing (Art. 7(3))
-- **Lodge a complaint** with your local data protection supervisory authority (Art. 77)
-
-To make a privacy request, use the [Account and Data Deletion page](/account-deletion) or email
-contact@lody.ai.
+See [Account and Data Deletion](/account-deletion) or email
+[contact@lody.ai](mailto:contact@lody.ai) to exercise your rights. We may need to verify your
+identity.
 
 ## 9. Security
 
@@ -144,9 +202,8 @@ contact@lody.ai so we can delete it.
 
 ## 11. Changes to This Privacy Policy
 
-We may update this Privacy Policy from time to time.
-When we make material changes, we will update the "Last updated" date and may provide additional
-notice.
+We may update this policy. For material changes we will update the date above and provide notice or
+seek consent as required by applicable law.
 
 ## 12. Contact
 
