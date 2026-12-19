@@ -514,8 +514,12 @@ pub(crate) async fn latest_sealed_parent(roost: &RoostHandle) -> Vec<RoostParent
         let body_verified = hdr
             .get("body_verified")
             .and_then(Value::as_bool)
-            .unwrap_or(true);
-        if !sealed || !body_verified {
+            .unwrap_or(false);
+        let hash_verified = hdr
+            .get("hash_verified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !sealed || !body_verified || !hash_verified {
             continue;
         }
         if let (Some(id), Some(hash_hex)) = (

@@ -58,6 +58,94 @@ export function toggleTaskOwnerSelection(
   return { scope: 'team', memberIds: next };
 }
 
+/** Machines the selection admits; `null` admits every machine. */
+export function resolveTaskMachineFilter(
+  selectedMachineIds: readonly string[],
+  knownMachineIds: readonly string[]
+): ReadonlySet<string> | null {
+  if (selectedMachineIds.length === 0) return null;
+  // Machines that disappeared drop out; an unloaded catalog keeps the choice as stored.
+  const known = knownMachineIds.length > 0 ? new Set(knownMachineIds) : null;
+  const chosen = selectedMachineIds.filter((id) => !known || known.has(id));
+  return chosen.length > 0 ? new Set(chosen) : null;
+}
+
+export function isSessionInTaskMachineFilter(
+  session: Pick<SessionMachineRecord, 'machineId'>,
+  filter: ReadonlySet<string> | null
+): boolean {
+  return filter === null || (!!session.machineId && filter.has(session.machineId));
+}
+
+export function toggleTaskMachineSelection(
+  selectedMachineIds: readonly string[],
+  machineId: string
+): string[] {
+  return selectedMachineIds.includes(machineId)
+    ? selectedMachineIds.filter((id) => id !== machineId)
+    : [...selectedMachineIds, machineId];
+}
+
+export type SidebarMachineCandidate = {
+  machineId: string;
+  name: string;
+  online: boolean;
+  isCurrentMachine?: boolean;
+};
+
+/**
+ * Selects machines for the sidebar Machine filter: every online machine plus
+ * offline machines that still have visible sessions. Online machines come
+ * first (this device first when present), followed by offline machines with
+ * sessions, sorted by display name.
+ */
+export function selectSidebarFilterMachines(input: {
+  machines: ReadonlyMap<string, { name?: string | null }>;
+  onlineMachineIds: ReadonlySet<string>;
+  sessions: readonly Pick<SessionMachineRecord, 'machineId'>[];
+  localMachineId?: string | null;
+}): SidebarMachineCandidate[] {
+  const sessionMachineIds = new Set<string>();
+  for (const session of input.sessions) {
+    if (session.machineId) sessionMachineIds.add(session.machineId);
+  }
+
+  const candidates: SidebarMachineCandidate[] = [];
+  const seen = new Set<string>();
+
+  for (const [machineId, meta] of input.machines) {
+    const online = input.onlineMachineIds.has(machineId);
+    if (!online && !sessionMachineIds.has(machineId)) continue;
+    seen.add(machineId);
+    const trimmedName = meta.name?.trim();
+    candidates.push({
+      machineId,
+      name: trimmedName || machineId,
+      online,
+      isCurrentMachine: Boolean(input.localMachineId && machineId === input.localMachineId),
+    });
+  }
+
+  for (const machineId of sessionMachineIds) {
+    if (seen.has(machineId)) continue;
+    const online = input.onlineMachineIds.has(machineId);
+    candidates.push({
+      machineId,
+      name: machineId,
+      online,
+      isCurrentMachine: Boolean(input.localMachineId && machineId === input.localMachineId),
+    });
+  }
+
+  return candidates.sort((a, b) => {
+    if (a.online !== b.online) return a.online ? -1 : 1;
+    if (a.online && a.isCurrentMachine !== b.isCurrentMachine) {
+      return a.isCurrentMachine ? -1 : 1;
+    }
+    return a.name.localeCompare(b.name) || a.machineId.localeCompare(b.machineId);
+  });
+}
+
 /** Assignment may use existing access only; it never changes sharing. */
 export function getSessionOwnerAccessReason(
   session: SessionMachineRecord,

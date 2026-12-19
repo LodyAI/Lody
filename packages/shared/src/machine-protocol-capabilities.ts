@@ -28,6 +28,8 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sorbetProvidersRemote: 'sorbetProvidersRemote',
   sorbetHostSettings: 'sorbetHostSettings',
   sorbetHostSettingsRemote: 'sorbetHostSettingsRemote',
+  sorbetPlugins: 'sorbetPlugins',
+  sorbetPluginsRemote: 'sorbetPluginsRemote',
   sorbetRemoteRpc: 'sorbetRemoteRpc',
   localProjectHistoryProvider: 'localProjectHistoryProvider',
   codexAuthProfiles: 'codexAuthProfiles',
@@ -167,8 +169,14 @@ export const SORBET_HOST_SETTINGS_PROTOCOL_VERSION = 1;
 export const SORBET_HOST_SETTINGS_HARNESS_FEEDBACK_PROTOCOL_VERSION = 2;
 /** Update patches may null `defaultChildModel`/`approvalReviewer` to clear them; older daemons reject null. */
 export const SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION = 3;
+/** Host settings carry optional `locale` (nullable in updates to clear to system locale); older daemons reject it. */
+export const SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION = 4;
 /** The encrypted feature path forwards the same machine-wide host-settings methods. */
 export const SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION = SORBET_HOST_SETTINGS_PROTOCOL_VERSION;
+/** `sorbet/plugins-{scan,config-get,config-update,entry-configure}` over Local Machine RPC. */
+export const SORBET_PLUGINS_PROTOCOL_VERSION = 1;
+/** The encrypted feature path forwards the same machine-wide Sorbet plugins methods. */
+export const SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION = SORBET_PLUGINS_PROTOCOL_VERSION;
 /** Closed Sorbet management operations over encrypted payloads on ordinary workspace RPC. */
 export const SORBET_REMOTE_RPC_PROTOCOL_VERSION = 1;
 export const LOCAL_PROJECT_HISTORY_PROVIDER_PROTOCOL_VERSION = 1;

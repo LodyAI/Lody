@@ -498,6 +498,27 @@ fn runtime_code_collab_enforces_scope_ownership_and_no_home_fallback() {
     assert_eq!(idx.owner_session_id, "s_main");
     assert!(idx.file_index.contains_key("src/hello.ts"));
 
+    // Older clients validate the entire directory response before showing entries.
+    let directory = rpc
+        .dispatch_extended_rpc(
+            &caller,
+            &ws_a,
+            Some("s_main"),
+            "file/list-dir",
+            &json!({"v": 3, "sessionId": "s_main", "path": "src/"}),
+        )
+        .expect("list project directory");
+    assert_eq!(
+        directory,
+        json!({
+            "status": "ok",
+            "v": 3,
+            "path": "src",
+            "entries": [{"name": "hello.ts", "type": "file"}],
+            "truncated": false,
+        })
+    );
+
     let opened = rpc
         .open_text(
             &caller,

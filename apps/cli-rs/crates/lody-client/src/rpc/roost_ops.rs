@@ -36,7 +36,7 @@ use super::roost_write::{
     build_lody_message_envelope, load_roost_writer_identity, roost_binding_key_b64,
     sync_roost_upload_bounded,
 };
-use super::turns::{permission_item_matches, publish_send_meta_cas, same_permission_outcome};
+use super::turns::{publish_send_meta_cas, same_permission_outcome};
 use super::{
     best_effort_feature_rpc, derive_owner_hex_from_seed, load_session_meta_fields_cas,
     now_epoch_ms, read_mode, read_session_doc_root, trimmed_str,
@@ -271,8 +271,215 @@ pub(crate) async fn roost_stream_has_pending_outbox_or_block(
         )
 }
 
+/// Matches a permission item against a projected or raw `itemId`, handling the exact
+/// `toolCallId`/`itemId`/`id` keys as well as `session_items.rs`'s projected fallback
+/// (`idx:{entryId}:{idx}`, `idx:{entryIdx}:{idx}`, `idx:{idx}`) and deduplicated
+/// (`{base}#idx:{entryId}:{idx}`, `{base}#idx:{entryIdx}:{idx}`, `{base}#{idx}`) forms.
+pub(super) fn permission_item_matches(
+    entry_id: &str,
+    entry_index: usize,
+    item_index: usize,
+    item: &Value,
+    target_id: &str,
+) -> bool {
+    let matches_base = |candidate: &str| {
+        ["toolCallId", "itemId", "id"]
+            .iter()
+            .any(|key| item.get(key).and_then(Value::as_str) == Some(candidate))
+    };
+    let matches_idx = |candidate: &str| {
+        candidate == format!("idx:{entry_id}:{item_index}")
+            || candidate == format!("idx:{entry_index}:{item_index}")
+            || candidate == format!("idx:{item_index}")
+    };
+    if matches_base(target_id) || matches_idx(target_id) {
+        return true;
+    }
+    if let Some((base_id, suffix)) = target_id.split_once('#')
+        && (matches_base(base_id) || matches_idx(base_id))
+    {
+        return matches_idx(suffix)
+            || suffix
+                .strip_prefix("idx:")
+                .and_then(|rest| rest.rsplit_once(':'))
+                .is_some_and(|(mid, tail)| {
+                    tail.parse::<usize>().ok() == Some(item_index)
+                        && (mid == entry_id || mid.parse::<usize>().is_ok())
+                })
+            || suffix.parse::<usize>().ok() == Some(item_index);
+    }
+    false
+}
+
+fn derive_locations_from_diff_content(content: &Value) -> Option<Value> {
+    let arr = content.as_array()?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for block in arr {
+        if block.get("type").and_then(Value::as_str) != Some("diff") {
+            continue;
+        }
+        if let Some(path) = block
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            && seen.insert(path)
+        {
+            out.push(json!({ "path": path }));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Array(out))
+}
+
+/// Constructs the canonical merged prompt item (`mergeToolCallWithPermission` semantics) when
+/// a standalone `type == "permission_request"` item shares `toolCallId` with a sibling
+/// `tool_call` in the same assistant entry, ensuring `SIGN_PERMISSION_RESPONSE` signs the
+/// identical prompt digest verified by TS/Rust daemons.
+pub(super) fn merge_standalone_permission_prompt_item(
+    items: &[Value],
+    standalone: &Value,
+) -> Value {
+    let Some(tc_id) = standalone
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return standalone.clone();
+    };
+    let Some(sibling) = items.iter().rev().find(|it| {
+        matches!(
+            it.get("type").and_then(Value::as_str),
+            None | Some("tool_call")
+        ) && it.get("toolCallId").and_then(Value::as_str) == Some(tc_id)
+    }) else {
+        return standalone.clone();
+    };
+    let (Some(mut tc_obj), Some(st_obj)) = (sibling.as_object().cloned(), standalone.as_object())
+    else {
+        return standalone.clone();
+    };
+
+    tc_obj.insert("type".to_string(), json!("tool_call"));
+    tc_obj.insert("toolCallId".to_string(), json!(tc_id));
+
+    if tc_obj.get("title").is_none_or(Value::is_null)
+        && let Some(t) = st_obj.get("title").filter(|v| !v.is_null())
+    {
+        tc_obj.insert("title".to_string(), t.clone());
+    }
+    let is_usable_kind = |v: &&Value| !v.is_null() && v.as_str() != Some("permission_request");
+    if tc_obj.get("kind").is_none_or(Value::is_null)
+        && let Some(k) = st_obj
+            .get("toolKind")
+            .filter(is_usable_kind)
+            .or_else(|| st_obj.get("tool_kind").filter(is_usable_kind))
+            .or_else(|| st_obj.get("kind").filter(is_usable_kind))
+    {
+        tc_obj.insert("kind".to_string(), k.clone());
+    }
+
+    let existing_outcome = tc_obj
+        .get("permissionRequest")
+        .and_then(|pr| pr.get("outcome"))
+        .filter(|v| !v.is_null())
+        .cloned();
+    let mut pr = Map::new();
+    if let Some(req_id) = st_obj.get("requestId") {
+        pr.insert("requestId".to_string(), req_id.clone());
+    }
+    if let Some(opts) = st_obj.get("options") {
+        pr.insert("options".to_string(), opts.clone());
+    }
+    if let Some(meta) = st_obj.get("_meta") {
+        pr.insert("_meta".to_string(), meta.clone());
+    }
+    if let Some(outcome) = st_obj
+        .get("outcome")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .or(existing_outcome)
+    {
+        pr.insert("outcome".to_string(), outcome);
+    }
+
+    let effective_kind = tc_obj.get("kind").and_then(Value::as_str);
+    let is_pending_switch_mode =
+        effective_kind == Some("switch_mode") && pr.get("outcome").is_none_or(Value::is_null);
+    let st_content = st_obj
+        .get("content")
+        .filter(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()));
+    if (is_pending_switch_mode || tc_obj.get("content").is_none_or(Value::is_null))
+        && let Some(ct) = st_content
+    {
+        tc_obj.insert("content".to_string(), ct.clone());
+    }
+    let st_locations = st_obj
+        .get("locations")
+        .filter(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
+        .cloned()
+        .or_else(|| st_content.and_then(derive_locations_from_diff_content));
+    if tc_obj.get("locations").is_none_or(Value::is_null)
+        && let Some(locs) = st_locations
+    {
+        tc_obj.insert("locations".to_string(), locs);
+    }
+    if tc_obj.get("rawInput").is_none_or(Value::is_null)
+        && let Some(ri) = st_obj
+            .get("rawInput")
+            .or_else(|| st_obj.get("raw_input"))
+            .filter(|v| !v.is_null())
+    {
+        tc_obj.insert("rawInput".to_string(), ri.clone());
+    }
+    tc_obj.insert("permissionRequest".to_string(), Value::Object(pr));
+    Value::Object(tc_obj)
+}
+
+/// Locates a matching permission request in Loro `history` (supporting both
+/// `tool_call.permissionRequest` and standalone `type == "permission_request"` items,
+/// with projected `idx:` / `#idx:` itemId matching).
+/// Returns `(history_index, item_index, is_standalone, request_object)`.
+pub(super) fn find_loro_permission_item<'a>(
+    history: &'a [Value],
+    target_entry_id: Option<&str>,
+    target_item_id: Option<&str>,
+    request_id: &str,
+) -> Option<(usize, usize, bool, &'a Value)> {
+    for (h_idx, entry) in history.iter().enumerate() {
+        let entry_id = entry.get("id").and_then(Value::as_str).unwrap_or("");
+        if let Some(eid) = target_entry_id
+            && entry_id != eid
+            && format!("idx:{h_idx}") != eid
+        {
+            continue;
+        }
+        let Some(items) = entry.get("items").and_then(Value::as_array) else {
+            continue;
+        };
+        for (i_idx, item) in items.iter().enumerate() {
+            if let Some(iid) = target_item_id
+                && !permission_item_matches(entry_id, h_idx, i_idx, item, iid)
+            {
+                continue;
+            }
+            if let Some(perm) = item.get("permissionRequest")
+                && perm.get("requestId").and_then(Value::as_str) == Some(request_id)
+            {
+                return Some((h_idx, i_idx, false, perm));
+            }
+            if item.get("type").and_then(Value::as_str) == Some("permission_request")
+                && item.get("requestId").and_then(Value::as_str) == Some(request_id)
+            {
+                return Some((h_idx, i_idx, true, item));
+            }
+        }
+    }
+    None
+}
+
 /// Searches reconstructed Roost turns for a matching permission request (supporting both
-/// `tool_call.permissionRequest` and standalone `type == "permission_request"` items).
+/// `tool_call.permissionRequest` and standalone `type == "permission_request"` items,
+/// with projected `idx:` / `#idx:` itemId matching and sibling `tool_call` prompt merging).
 pub(crate) fn find_roost_permission_turn(
     roost_turns: &[RawRoostTurn],
     target_entry_id: Option<&str>,
@@ -281,7 +488,7 @@ pub(crate) fn find_roost_permission_turn(
     roost_opts: &RoostProjectionOptions,
 ) -> Option<FoundRoostPermission> {
     let entries = reconstruct_roost_entries_with_options(roost_turns, roost_opts);
-    for entry in &entries {
+    for (entry_idx, entry) in entries.iter().enumerate() {
         let Some(entry_id) = entry.get("id").and_then(Value::as_str) else {
             continue;
         };
@@ -293,9 +500,9 @@ pub(crate) fn find_roost_permission_turn(
         let Some(items) = entry.get("items").and_then(Value::as_array) else {
             continue;
         };
-        for item in items {
+        for (item_idx, item) in items.iter().enumerate() {
             if let Some(expected_iid) = target_item_id
-                && !permission_item_matches(item, expected_iid)
+                && !permission_item_matches(entry_id, entry_idx, item_idx, item, expected_iid)
             {
                 continue;
             }
@@ -313,7 +520,7 @@ pub(crate) fn find_roost_permission_turn(
             {
                 return Some(FoundRoostPermission {
                     assistant_id: entry_id.to_string(),
-                    item: item.clone(),
+                    item: merge_standalone_permission_prompt_item(items, item),
                     request: item.clone(),
                 });
             }
@@ -1348,6 +1555,7 @@ pub(crate) async fn lookup_roost_user_turn(
     let roost_opts = RoostProjectionOptions {
         encrypted,
         local_owner_hex: local_owner_hex.clone(),
+        ..Default::default()
     };
 
     let has_superseded_user_match = |turns: &[RawRoostTurn]| -> bool {
@@ -1732,6 +1940,7 @@ mod tests {
             sealed: true,
             sealed_hash: Some("ee".repeat(32)),
             body_verified: true,
+            hash_verified: true,
             parents: Vec::new(),
             content,
         }
@@ -1825,6 +2034,7 @@ mod tests {
         let opts = RoostProjectionOptions {
             encrypted: true,
             local_owner_hex: Some(client_owner),
+            ..Default::default()
         };
         let entries = reconstruct_roost_entries_with_options(&raw_turns, &opts);
         assert_eq!(entries.len(), 1);
@@ -1914,6 +2124,7 @@ mod tests {
             sealed: true,
             sealed_hash: Some("dd".repeat(32)),
             body_verified: true,
+            hash_verified: true,
             parents: vec![(tid_new.clone(), "ff".repeat(32))],
             content: json!({
                 "lodyHistory": {
@@ -2016,6 +2227,7 @@ mod tests {
         let opts = RoostProjectionOptions {
             encrypted: true,
             local_owner_hex: Some("22".repeat(32)),
+            ..Default::default()
         };
         let found = find_roost_notice_in_turns(&turns, "sys-dup-1", "item-1", &opts)
             .expect("must locate authoritative primary");
@@ -2069,6 +2281,7 @@ mod tests {
             sealed: true,
             sealed_hash: Some("cc".repeat(32)),
             body_verified: true,
+            hash_verified: true,
             parents: vec![(dup_tid.clone(), "dd".repeat(32))],
             content: json!({
                 "lodyHistory": {
@@ -2085,6 +2298,7 @@ mod tests {
         let opts = RoostProjectionOptions {
             encrypted: true,
             local_owner_hex: Some(owner.clone()),
+            ..Default::default()
         };
         let (projected, superseded) =
             reconstruct_roost_entries_detailed_with_options(&[live, dup, sup], &opts);
@@ -2092,5 +2306,291 @@ mod tests {
         assert_eq!(projected[0].primary_turn_id, live_tid);
         assert_eq!(projected[0].primary_owner_hex, owner);
         assert!(!superseded.contains(&live_tid));
+    }
+
+    #[test]
+    fn projected_permission_item_ids_match_roost_and_loro_and_merge_sibling_tool_call_for_signing()
+    {
+        use lody_mobile_projection::{
+            SessionProjectionInput, SessionProjectionTracker, project_session_snapshot,
+        };
+        use std::collections::HashMap;
+
+        let owner = "11".repeat(32);
+
+        // Counterexample (A): Canonical assistant entry with sibling `tool_call` (idx 0) +
+        // `text` (idx 1) + standalone `permission_request` (idx 2) sharing `toolCallId: "tc-1"`.
+        let entry_a = json!({
+            "id": "a-ts-1",
+            "role": "assistant",
+            "timestamp": "2026-12-18T00:00:00.000Z",
+            "items": [
+                {
+                    "type": "tool_call",
+                    "toolCallId": "tc-1",
+                    "title": "Edit config",
+                    "kind": "edit",
+                    "status": "pending",
+                    "content": [{ "type": "diff", "path": "src/app.ts", "oldText": null, "newText": "export const x = 1;" }],
+                    "locations": [{ "path": "src/app.ts", "line": 1 }],
+                    "rawInput": { "file": "src/app.ts", "line": null }
+                },
+                { "type": "text", "text": "Requesting permission..." },
+                {
+                    "type": "permission_request",
+                    "requestId": "req-1",
+                    "toolCallId": "tc-1",
+                    "kind": "permission_request",
+                    "title": "Edit config",
+                    "options": [{ "optionId": "allow", "name": "Allow" }],
+                    "_meta": { "claudeCode": { "toolName": "Edit" } }
+                }
+            ]
+        });
+        let turn_a = sample_turn(
+            &"aa".repeat(16),
+            &owner,
+            build_lody_message_envelope("a-ts-1", "primary", &entry_a),
+        );
+
+        // Run real `project_session_snapshot` in Roost mode and read the EXACT projected itemId.
+        let mut tracker_roost = SessionProjectionTracker::default();
+        let empty_receipts = HashMap::new();
+        let empty_delivered = HashSet::new();
+        let roost_snap = project_session_snapshot(
+            &mut tracker_roost,
+            SessionProjectionInput {
+                doc: None,
+                roost_turns: std::slice::from_ref(&turn_a),
+                roost_options: RoostProjectionOptions::default(),
+                session_meta: None,
+                presence_live_status: None,
+                status: "live",
+                reason: None,
+                synced: true,
+                history_loading: false,
+                roost_has_more: Some(false),
+                history_sync: None,
+                history_start: None,
+                history_anchor_id: None,
+                steer_receipts: &empty_receipts,
+                rpc_delivered_turns: &empty_delivered,
+                context_window: None,
+                model_id: None,
+                model_label: None,
+            },
+        );
+        let projected_item_id_a = roost_snap.envelope.entries[0]["items"][2]["itemId"]
+            .as_str()
+            .expect("projected itemId")
+            .to_string();
+        assert_eq!(projected_item_id_a, "tc-1#idx:a-ts-1:2");
+
+        // P1-5A + P1-6B (Roost): `find_roost_permission_turn` MUST match `"tc-1#idx:a-ts-1:2"`
+        // AND merge sibling `tool_call` fields into `found.item` before `SIGN_PERMISSION_RESPONSE`.
+        let found_a = find_roost_permission_turn(
+            std::slice::from_ref(&turn_a),
+            Some("a-ts-1"),
+            Some(&projected_item_id_a),
+            "req-1",
+            &RoostProjectionOptions::default(),
+        )
+        .expect("Roost must match deduplicated projected itemId tc-1#idx:a-ts-1:2");
+        assert_eq!(found_a.assistant_id, "a-ts-1");
+        assert_eq!(found_a.item["type"], "tool_call");
+        assert_eq!(found_a.item["kind"], "edit");
+        assert_eq!(found_a.item["title"], "Edit config");
+        assert_eq!(
+            found_a.item["rawInput"],
+            json!({ "file": "src/app.ts", "line": null })
+        );
+        assert_eq!(
+            found_a.item["locations"],
+            json!([{ "path": "src/app.ts", "line": 1 }])
+        );
+        assert_eq!(found_a.item["permissionRequest"]["requestId"], "req-1");
+        assert_eq!(
+            found_a.item["permissionRequest"]["_meta"],
+            json!({ "claudeCode": { "toolName": "Edit" } })
+        );
+
+        // Binding & response content of merged `found_a.item` MUST equal the canonical merged
+        // `tool_call` + `permissionRequest` object (matching TS `mergeToolCallWithPermission`).
+        let expected_merged_tc = json!({
+            "type": "tool_call",
+            "toolCallId": "tc-1",
+            "title": "Edit config",
+            "kind": "edit",
+            "content": [{ "type": "diff", "path": "src/app.ts", "oldText": null, "newText": "export const x = 1;" }],
+            "locations": [{ "path": "src/app.ts", "line": 1 }],
+            "rawInput": { "file": "src/app.ts", "line": null },
+            "permissionRequest": {
+                "requestId": "req-1",
+                "options": [{ "optionId": "allow", "name": "Allow" }],
+                "_meta": { "claudeCode": { "toolName": "Edit" } }
+            }
+        });
+        let outcome = json!({ "outcome": "selected", "optionId": "allow" });
+        let actual_prompt = lody_core::permission_prompt_binding(&found_a.item).expect("binding");
+        let expected_prompt =
+            lody_core::permission_prompt_binding(&expected_merged_tc).expect("expected binding");
+        assert_eq!(actual_prompt, expected_prompt);
+        // Exact canonical output verified against live Node 24 TS `packages/shared/src/e2ee-execution-intent.ts`:
+        let expected_ts_content = r#"{"outcome":{"optionId":"allow","outcome":"selected"},"prompt":{"_meta":{"claudeCode":{"toolName":"Edit"}},"content":[{"newText":"export const x = 1;","oldText":null,"path":"src/app.ts","type":"diff"}],"kind":"edit","locations":[{"line":1,"path":"src/app.ts"}],"options":[{"name":"Allow","optionId":"allow"}],"rawInput":{"file":"src/app.ts","line":null},"title":"Edit config","toolCallId":"tc-1"},"v":1}"#;
+        assert_eq!(
+            lody_core::permission_response_content(&outcome, &actual_prompt).unwrap(),
+            expected_ts_content
+        );
+        assert_eq!(
+            lody_core::permission_response_content(&outcome, &expected_prompt).unwrap(),
+            expected_ts_content
+        );
+
+        // P1-5A + P1-6B (Loro): `project_session_snapshot` on Loro doc -> `find_loro_permission_item`
+        let mut tracker_loro = SessionProjectionTracker::default();
+        let loro_doc_a = json!({ "history": [entry_a.clone()] });
+        let loro_snap_a = project_session_snapshot(
+            &mut tracker_loro,
+            SessionProjectionInput {
+                doc: Some(&loro_doc_a),
+                roost_turns: &[],
+                roost_options: RoostProjectionOptions::default(),
+                session_meta: None,
+                presence_live_status: None,
+                status: "live",
+                reason: None,
+                synced: true,
+                history_loading: false,
+                roost_has_more: None,
+                history_sync: None,
+                history_start: None,
+                history_anchor_id: None,
+                steer_receipts: &empty_receipts,
+                rpc_delivered_turns: &empty_delivered,
+                context_window: None,
+                model_id: None,
+                model_label: None,
+            },
+        );
+        let loro_item_id_a = loro_snap_a.envelope.entries[0]["items"][2]["itemId"]
+            .as_str()
+            .expect("loro itemId")
+            .to_string();
+        assert_eq!(loro_item_id_a, "tc-1#idx:0:2");
+        let (h_idx, i_idx, is_standalone, perm_a) = find_loro_permission_item(
+            std::slice::from_ref(&entry_a),
+            Some("a-ts-1"),
+            Some(&loro_item_id_a),
+            "req-1",
+        )
+        .expect("Loro must match deduplicated standalone permission itemId");
+        assert_eq!((h_idx, i_idx, is_standalone), (0, 2, true));
+        assert_eq!(perm_a["requestId"], "req-1");
+        let loro_merged = merge_standalone_permission_prompt_item(
+            entry_a["items"].as_array().unwrap(),
+            &entry_a["items"][i_idx],
+        );
+        assert_eq!(
+            lody_core::permission_prompt_binding(&loro_merged).unwrap(),
+            expected_prompt
+        );
+
+        // Counterexample (B): Standalone `permission_request` WITHOUT `toolCallId` (carrying
+        // `"itemId": "perm-503"`): `summarize_item` emits `"idx:asst-503:0"` (Roost) / `"idx:0:0"` (Loro).
+        let entry_b = json!({
+            "id": "asst-503",
+            "role": "assistant",
+            "timestamp": "2026-12-18T00:00:01.000Z",
+            "items": [{
+                "type": "permission_request",
+                "itemId": "perm-503",
+                "requestId": "req-503",
+                "options": [{ "optionId": "allow", "name": "Allow" }]
+            }]
+        });
+        let turn_b = sample_turn(
+            &"bb".repeat(16),
+            &owner,
+            build_lody_message_envelope("asst-503", "primary", &entry_b),
+        );
+        let mut tracker_b_roost = SessionProjectionTracker::default();
+        let roost_snap_b = project_session_snapshot(
+            &mut tracker_b_roost,
+            SessionProjectionInput {
+                doc: None,
+                roost_turns: std::slice::from_ref(&turn_b),
+                roost_options: RoostProjectionOptions::default(),
+                session_meta: None,
+                presence_live_status: None,
+                status: "live",
+                reason: None,
+                synced: true,
+                history_loading: false,
+                roost_has_more: Some(false),
+                history_sync: None,
+                history_start: None,
+                history_anchor_id: None,
+                steer_receipts: &empty_receipts,
+                rpc_delivered_turns: &empty_delivered,
+                context_window: None,
+                model_id: None,
+                model_label: None,
+            },
+        );
+        let projected_item_id_b = roost_snap_b.envelope.entries[0]["items"][0]["itemId"]
+            .as_str()
+            .expect("projected itemId b")
+            .to_string();
+        assert_eq!(projected_item_id_b, "idx:asst-503:0");
+        let found_b = find_roost_permission_turn(
+            std::slice::from_ref(&turn_b),
+            Some("asst-503"),
+            Some(&projected_item_id_b),
+            "req-503",
+            &RoostProjectionOptions::default(),
+        )
+        .expect("Roost must match fallback projected itemId idx:asst-503:0");
+        assert_eq!(found_b.assistant_id, "asst-503");
+        assert_eq!(found_b.request["requestId"], "req-503");
+
+        let mut tracker_b_loro = SessionProjectionTracker::default();
+        let loro_doc_b = json!({ "history": [entry_b.clone()] });
+        let loro_snap_b = project_session_snapshot(
+            &mut tracker_b_loro,
+            SessionProjectionInput {
+                doc: Some(&loro_doc_b),
+                roost_turns: &[],
+                roost_options: RoostProjectionOptions::default(),
+                session_meta: None,
+                presence_live_status: None,
+                status: "live",
+                reason: None,
+                synced: true,
+                history_loading: false,
+                roost_has_more: None,
+                history_sync: None,
+                history_start: None,
+                history_anchor_id: None,
+                steer_receipts: &empty_receipts,
+                rpc_delivered_turns: &empty_delivered,
+                context_window: None,
+                model_id: None,
+                model_label: None,
+            },
+        );
+        let loro_item_id_b = loro_snap_b.envelope.entries[0]["items"][0]["itemId"]
+            .as_str()
+            .expect("loro itemId b")
+            .to_string();
+        assert_eq!(loro_item_id_b, "idx:0:0");
+        let (h_b, i_b, standalone_b, perm_b) = find_loro_permission_item(
+            std::slice::from_ref(&entry_b),
+            Some("asst-503"),
+            Some(&loro_item_id_b),
+            "req-503",
+        )
+        .expect("Loro must match fallback projected itemId idx:0:0");
+        assert_eq!((h_b, i_b, standalone_b), (0, 0, true));
+        assert_eq!(perm_b["requestId"], "req-503");
     }
 }

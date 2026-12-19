@@ -33,6 +33,18 @@ function control(overrides: Record<string, unknown> = {}) {
       get: vi.fn(async () => ({})),
       update: vi.fn(async (patch) => patch),
     },
+    plugins: {
+      scan: vi.fn(async () => ({
+        dataDirectory: '/tmp/sorbet',
+        config: {},
+        sources: [],
+        entries: [],
+        diagnostics: [],
+      })),
+      getConfig: vi.fn(async () => ({})),
+      updateConfig: vi.fn(async (patch) => patch),
+      configureEntry: vi.fn(async () => ({})),
+    },
     close: vi.fn(async () => {}),
     ...overrides,
   };
@@ -397,6 +409,112 @@ describe('daemon Sorbet credentials', () => {
     expect(patches).toHaveLength(1);
     expect('defaultChildModel' in patches[0]).toBe(true);
     expect(patches[0].defaultChildModel).toBeUndefined();
+  });
+
+  it('strips locale for legacy clients, returns it when requested, and translates null to clear', async () => {
+    const document = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };
+    let stored: Record<string, unknown> = { locale: 'zh', sandboxMode: 'workspace-write' };
+    const patches: Record<string, unknown>[] = [];
+    const instance = control({
+      hostSettings: {
+        get: async () => ({ ...stored }),
+        update: async (patch: Record<string, unknown>) => {
+          patches.push(patch);
+          const next = { ...stored, ...patch };
+          for (const [key, value] of Object.entries(next)) {
+            if (value === undefined) delete next[key];
+          }
+          stored = next;
+          return next;
+        },
+      },
+    });
+    openSorbetControl.mockResolvedValue(instance);
+    const handler = createSorbetCredentialsHandler(document, machine);
+
+    expect(await handler.getHostSettings({ includeHarnessFeedback: true })).toEqual({
+      sandboxMode: 'workspace-write',
+      harnessFeedback: { enabled: false },
+    });
+    expect(
+      await handler.getHostSettings({ includeHarnessFeedback: true, includeLocale: true })
+    ).toEqual({
+      locale: 'zh',
+      sandboxMode: 'workspace-write',
+      harnessFeedback: { enabled: false },
+    });
+
+    expect(
+      await handler.updateHostSettings({ sandboxMode: 'disabled' }, undefined, {
+        includeLocale: true,
+      })
+    ).toEqual({
+      locale: 'zh',
+      sandboxMode: 'disabled',
+    });
+
+    expect(
+      await handler.updateHostSettings({ locale: null }, undefined, { includeLocale: true })
+    ).toEqual({
+      sandboxMode: 'disabled',
+    });
+    expect('locale' in patches[1]).toBe(true);
+    expect(patches[1].locale).toBeUndefined();
+    expect(instance.close).toHaveBeenCalledTimes(4);
+  });
+
+  it('forwards Sorbet plugin scan and plugins.json config operations and always closes control', async () => {
+    const document = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };
+    const scanResult = {
+      dataDirectory: '/tmp/sorbet',
+      config: { discovery: { piUser: true, piWorkspace: false } },
+      sources: [],
+      entries: [],
+      diagnostics: [],
+    };
+    const instance = control({
+      plugins: {
+        scan: vi.fn(async () => scanResult),
+        getConfig: vi.fn(async () => ({ discovery: { piUser: true } })),
+        updateConfig: vi.fn(async (patch) => patch),
+        configureEntry: vi.fn(async () => ({ entries: { 'pi:user:demo': { enabled: true } } })),
+      },
+    });
+    openSorbetControl.mockResolvedValue(instance);
+    const handler = createSorbetCredentialsHandler(document, machine);
+
+    expect(await handler.scanPlugins({ workspace: '/repo', skipPiPreflight: true })).toEqual(
+      scanResult
+    );
+    expect(instance.plugins.scan).toHaveBeenCalledWith({
+      workspace: '/repo',
+      skipPiPreflight: true,
+      signal: undefined,
+    });
+    expect(await handler.getPluginsConfig()).toEqual({ discovery: { piUser: true } });
+    expect(await handler.updatePluginsConfig({ discovery: { piUser: false } })).toEqual({
+      discovery: { piUser: false },
+    });
+    expect(await handler.configurePluginEntry({ entryId: 'pi:user:demo', enabled: true })).toEqual({
+      entries: { 'pi:user:demo': { enabled: true } },
+    });
+    expect(document.getAgentConfigForMachineLaunch).not.toHaveBeenCalled();
+    expect(instance.close).toHaveBeenCalledTimes(4);
+
+    const failure = new Error('scan failed');
+    const failing = control({
+      plugins: {
+        scan: vi.fn(async () => {
+          throw failure;
+        }),
+        getConfig: vi.fn(),
+        updateConfig: vi.fn(),
+        configureEntry: vi.fn(),
+      },
+    });
+    openSorbetControl.mockResolvedValueOnce(failing);
+    await expect(handler.scanPlugins()).rejects.toBe(failure);
+    expect(failing.close).toHaveBeenCalledOnce();
   });
 
   it('closes control after an operation failure', async () => {

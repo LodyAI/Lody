@@ -6,8 +6,12 @@ import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { E2eeMachineWindowPill, E2eeOfflineSummary } from '@/components/e2ee-offline-window';
 import { useMySessionScope } from '@/hooks/use-visible-session-metas';
 import {
+  isSessionInTaskMachineFilter,
   isSessionInTaskOwnerFilter,
+  resolveTaskMachineFilter,
   resolveTaskOwnerFilter,
+  selectSidebarFilterMachines,
+  toggleTaskMachineSelection,
   toggleTaskOwnerSelection,
 } from '@/lib/session-visibility';
 import { E2eeDeviceRequestsButton } from '@/components/pages/e2ee-automatic-pairing';
@@ -438,6 +442,7 @@ import {
   useSnoozeSessionWithConfirmation,
 } from '@/components/sessions/session-sub-conversation-confirmation';
 import {
+  taskMachineSelectionAtom,
   taskOwnerSelectionAtom,
   chatsCollapsedAtom,
   githubWorktreesSectionCollapsedAtom,
@@ -486,8 +491,14 @@ import {
   type LoroSidebarLabels,
   type LoroSidebarWorkspace,
 } from '@/components/loro-sidebar';
-import { SidebarFilterMenu, type SidebarFilterMember } from '@/components/sidebar-filter-menu';
+import {
+  SidebarFilterMenu,
+  type SidebarFilterMachine,
+  type SidebarFilterMember,
+} from '@/components/sidebar-filter-menu';
 import { SidebarOwnerFilterBar } from '@/components/sidebar-owner-filter';
+import { SidebarMachineFilterBar } from '@/components/sidebar-machine-filter';
+import { filterChipStyles } from '@/components/sidebar-filter-option-styles';
 import { Button } from '@lody/ui/button';
 import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import { FocusScope, useListKeyboardNavigation } from '@/ui/focus-scope';
@@ -2240,6 +2251,7 @@ export function LoroAppSidebar({
   }, [location.pathname, selectedSessionId, activeNewSessionGroup, workspaceSlug]);
 
   const [taskOwnerSelection, setTaskOwnerSelection] = useAtom(taskOwnerSelectionAtom);
+  const [taskMachineSelection, setTaskMachineSelection] = useAtom(taskMachineSelectionAtom);
   const chatScope = taskOwnerSelection.scope;
   const scope: SessionListScope = chatScope;
   const { currentUserId: myAccountId } = useMySessionScope();
@@ -2298,6 +2310,37 @@ export function LoroAppSidebar({
         Number(!!b.isCurrentUser) - Number(!!a.isCurrentUser) || a.name.localeCompare(b.name)
     );
   }, [membersByUserId, myAccountId]);
+  const filterMachines = useMemo<SidebarFilterMachine[]>(
+    () =>
+      selectSidebarFilterMachines({
+        machines: machineMetaMap,
+        onlineMachineIds,
+        sessions: sessionsListLoading ? [] : sessions,
+        localMachineId: localMachineId ?? lastKnownLocalMachineId,
+      }),
+    [
+      machineMetaMap,
+      onlineMachineIds,
+      sessionsListLoading,
+      sessions,
+      localMachineId,
+      lastKnownLocalMachineId,
+    ]
+  );
+  const canFilterByMachine = filterMachines.length > 1;
+  const knownFilterMachineIds = useMemo(
+    () => (sessionsListLoading ? [] : filterMachines.map((machine) => machine.machineId)),
+    [sessionsListLoading, filterMachines]
+  );
+  // `null` lists every machine: either nothing chosen or workspace has at most one candidate.
+  const taskMachineFilter = useMemo(() => {
+    if (!sessionsListLoading && !canFilterByMachine) return null;
+    return resolveTaskMachineFilter(taskMachineSelection, knownFilterMachineIds);
+  }, [sessionsListLoading, canFilterByMachine, taskMachineSelection, knownFilterMachineIds]);
+  const selectedTaskMachineIds = useMemo<readonly string[]>(
+    () => (canFilterByMachine && taskMachineFilter ? [...taskMachineFilter] : []),
+    [canFilterByMachine, taskMachineFilter]
+  );
   const resolveSessionAuthor = useCallback(
     (session: SessionMeta) =>
       scope === 'team' && isMultiMemberWorkspace
@@ -2324,6 +2367,16 @@ export function LoroAppSidebar({
       setTaskOwnerSelection(toggleTaskOwnerSelection(taskOwnerSelection, userId, myAccountId));
     },
     [setTaskOwnerSelection, taskOwnerSelection, myAccountId]
+  );
+  const handleToggleTaskMachine = useCallback(
+    (machineId: string) => {
+      setTaskMachineSelection(toggleTaskMachineSelection(taskMachineSelection, machineId));
+    },
+    [setTaskMachineSelection, taskMachineSelection]
+  );
+  const handleClearTaskMachines = useCallback(
+    () => setTaskMachineSelection([]),
+    [setTaskMachineSelection]
   );
   const handleOrganizeModeChange = useCallback(
     (nextMode: SidebarOrganizeMode) => {
@@ -2596,6 +2649,7 @@ export function LoroAppSidebar({
         {
           scope,
           ownerIds: taskOwnerFilter,
+          machineIds: taskMachineFilter,
           currentUserId: myAccountId,
           defaultTitle: defaultSessionTitle,
           onlineMachineIds,
@@ -2624,6 +2678,7 @@ export function LoroAppSidebar({
       parentLookup,
       scope,
       taskOwnerFilter,
+      taskMachineFilter,
       sessionSidebarCodeChangesOnly,
       sidebarRowSharingById,
       defaultSessionTitle,
@@ -2872,6 +2927,7 @@ export function LoroAppSidebar({
       // its legacy `project` projection names the first member's folder.
       if (session.projectRun) continue;
       if (!isSessionInTaskOwnerFilter(session, taskOwnerFilter)) continue;
+      if (!isSessionInTaskMachineFilter(session, taskMachineFilter)) continue;
 
       const key = `${session.machineId}:${project.localProjectId}`;
       const existing = map.get(key);
@@ -2891,7 +2947,7 @@ export function LoroAppSidebar({
     }
 
     return map;
-  }, [childSessionsByParent, taskOwnerFilter, sessions, sessionsListLoading]);
+  }, [childSessionsByParent, taskOwnerFilter, taskMachineFilter, sessions, sessionsListLoading]);
   // The ONE session-navigation callback for every sidebar surface (rows,
   // Updated items, keyboard nav). `tabSessionId` restores the precise child Tab
   // that "Go to Opener Session" points at.
@@ -3440,7 +3496,9 @@ export function LoroAppSidebar({
   // is built, so a section holding only them would render as a bare header.
   // Count what the scope hides by the section their pinned root names.
   const scopeHiddenCounts = useMemo(() => {
-    if (taskOwnerFilter === null || sessionsListLoading) return undefined;
+    if ((taskOwnerFilter === null && taskMachineFilter === null) || sessionsListLoading) {
+      return undefined;
+    }
     const listed = new Map<string, SessionMeta>();
     for (const session of selectSidebarTaskSessions(
       sessions,
@@ -3484,6 +3542,7 @@ export function LoroAppSidebar({
     return Object.keys(counts).length > 0 ? counts : undefined;
   }, [
     taskOwnerFilter,
+    taskMachineFilter,
     sessionsListLoading,
     sessions,
     visibleLocalProjectMap,
@@ -3845,6 +3904,10 @@ export function LoroAppSidebar({
       showMyTasks: t('sessions.sidebar.my', 'My Tasks'),
       showAllTasks: t('sessions.sidebar.team', 'All Tasks'),
       memberYou: t('sidebar.filter.memberYou', 'You'),
+      machinesLabel: t('sidebar.filter.machine', 'Machine'),
+      allMachines: t('sidebar.filter.allMachines', 'All Machines'),
+      machineOffline: t('sidebar.filter.machineOffline', 'Offline'),
+      machineThisDevice: t('sidebar.filter.machineThisDevice', 'This device'),
       emptyMyTasks: t('sidebar.filter.emptyMyTasks', 'No tasks match this view'),
       emptyMyTasksHint: t(
         'sidebar.filter.emptyMyTasksHint',
@@ -3870,6 +3933,27 @@ export function LoroAppSidebar({
       empty: t('sidebar.filter.ownerEmpty', 'No matching people'),
       clear: t('sidebar.filter.ownerClear', 'Clear owner filter'),
       you: t('sidebar.filter.memberYou', 'You'),
+      tooltipTitle: t('sidebar.filter.ownerTooltipTitle', 'Only showing tasks by owner'),
+      tooltipEditHint: t('sidebar.filter.tooltipEditHint', 'Click to edit filter'),
+      formatTooltipMore: (count: number) =>
+        t('sidebar.filter.tooltipMore', '+{{count}} more', { count }),
+    }),
+    [t]
+  );
+  const machineFilterLabels = useMemo(
+    () => ({
+      machine: t('sidebar.filter.machine', 'Machine'),
+      is: t('sidebar.filter.ownerIs', 'is'),
+      isAnyOf: t('sidebar.filter.ownerIsAnyOf', 'is any of'),
+      searchPlaceholder: t('sidebar.filter.machineSearch', 'Search machines…'),
+      empty: t('sidebar.filter.machineEmpty', 'No matching machines'),
+      clear: t('sidebar.filter.machineClear', 'Clear machine filter'),
+      offline: t('sidebar.filter.machineOffline', 'Offline'),
+      thisDevice: t('sidebar.filter.machineThisDevice', 'This device'),
+      tooltipTitle: t('sidebar.filter.machineTooltipTitle', 'Only showing tasks by machine'),
+      tooltipEditHint: t('sidebar.filter.tooltipEditHint', 'Click to edit filter'),
+      formatTooltipMore: (count: number) =>
+        t('sidebar.filter.tooltipMore', '+{{count}} more', { count }),
     }),
     [t]
   );
@@ -3878,6 +3962,7 @@ export function LoroAppSidebar({
   const [sidebarFilterOpen, setSidebarFilterOpen] = useState(false);
   const closeFilterOnHide = useCallback(() => setSidebarFilterOpen(false), []);
   const [ownerBarOpen, setOwnerBarOpen] = useState(false);
+  const [machineBarOpen, setMachineBarOpen] = useState(false);
   const handleSidebarFilterOpenChange = useCallback((next: boolean) => {
     setSidebarFilterOpen(next);
   }, []);
@@ -3885,27 +3970,64 @@ export function LoroAppSidebar({
     () => setTaskOwnerSelection({ scope: 'team', memberIds: [] }),
     [setTaskOwnerSelection]
   );
-  // `F`, as in Linear: reopen the applied filter's bar, or open the menu.
+  const handleClearAllSidebarFilters = useCallback(() => {
+    setTaskOwnerSelection({ scope: 'team', memberIds: [] });
+    setTaskMachineSelection([]);
+  }, [setTaskOwnerSelection, setTaskMachineSelection]);
+  // `F`, as in Linear: reopen an applied filter's bar, or open the menu.
   const canFilterByOwner = filterMembers.length > 1;
   const handleFilterShortcut = useCallback(() => {
-    if (!canFilterByOwner) return;
+    if (!canFilterByOwner && !canFilterByMachine) return;
     if (selectedTaskOwnerIds.length > 0) {
       setOwnerBarOpen(true);
       return;
     }
+    if (selectedTaskMachineIds.length > 0) {
+      setMachineBarOpen(true);
+      return;
+    }
     setSidebarFilterOpen(true);
-  }, [canFilterByOwner, selectedTaskOwnerIds.length]);
-  const sidebarOwnerFilterBar =
-    !isMobile && canFilterByOwner ? (
-      <SidebarOwnerFilterBar
-        members={filterMembers}
-        selectedMemberIds={selectedTaskOwnerIds}
-        onToggleMember={handleToggleTaskOwner}
-        onClear={handleClearTaskOwners}
-        labels={ownerFilterLabels}
-        open={ownerBarOpen}
-        onOpenChange={setOwnerBarOpen}
-      />
+  }, [
+    canFilterByOwner,
+    canFilterByMachine,
+    selectedTaskOwnerIds.length,
+    selectedTaskMachineIds.length,
+  ]);
+  const hasOwnerFilterBar = !isMobile && canFilterByOwner && selectedTaskOwnerIds.length > 0;
+  const hasMachineFilterBar = !isMobile && canFilterByMachine && selectedTaskMachineIds.length > 0;
+  const compactFilterChips = hasOwnerFilterBar && hasMachineFilterBar;
+  const sidebarFilterBars =
+    hasOwnerFilterBar || hasMachineFilterBar ? (
+      <Tooltip.Provider delay={300}>
+        <div {...stylex.props(filterChipStyles.row)}>
+          {hasOwnerFilterBar ? (
+            <SidebarOwnerFilterBar
+              members={filterMembers}
+              selectedMemberIds={selectedTaskOwnerIds}
+              onToggleMember={handleToggleTaskOwner}
+              onClear={handleClearTaskOwners}
+              labels={ownerFilterLabels}
+              open={ownerBarOpen}
+              onOpenChange={setOwnerBarOpen}
+              inline
+              compact={compactFilterChips}
+            />
+          ) : null}
+          {hasMachineFilterBar ? (
+            <SidebarMachineFilterBar
+              machines={filterMachines}
+              selectedMachineIds={selectedTaskMachineIds}
+              onToggleMachine={handleToggleTaskMachine}
+              onClear={handleClearTaskMachines}
+              labels={machineFilterLabels}
+              open={machineBarOpen}
+              onOpenChange={setMachineBarOpen}
+              inline
+              compact={compactFilterChips}
+            />
+          ) : null}
+        </div>
+      </Tooltip.Provider>
     ) : null;
   const sidebarFilterMenu = !isMobile ? (
     <SidebarFilterMenu
@@ -3916,6 +4038,10 @@ export function LoroAppSidebar({
       members={filterMembers}
       selectedMemberIds={selectedTaskOwnerIds}
       onToggleMember={handleToggleTaskOwner}
+      machines={filterMachines}
+      selectedMachineIds={selectedTaskMachineIds}
+      onToggleMachine={handleToggleTaskMachine}
+      onClearMachines={handleClearTaskMachines}
       showUpdatedProjectNames={showUpdatedProjectNames}
       onShowUpdatedProjectNamesChange={handleShowUpdatedProjectNamesChange}
       showBranchNames={showBranchNames}
@@ -4043,6 +4169,7 @@ export function LoroAppSidebar({
       selectVisibleLocalProjectSections({
         sections: catalogLocalProjectSections,
         hideEmptyProjects,
+        machineIds: taskMachineFilter,
         sessionCountOf: (machineId, projectId) =>
           workspaceLocalProjectSessionsByKey.get(`${machineId}:${projectId}`)?.length ?? 0,
         projectGroupSessionCountOf: (machineId) =>
@@ -4051,6 +4178,7 @@ export function LoroAppSidebar({
     [
       catalogLocalProjectSections,
       hideEmptyProjects,
+      taskMachineFilter,
       projectGroupPlacement,
       workspaceLocalProjectSessionsByKey,
     ]
@@ -5161,8 +5289,9 @@ export function LoroAppSidebar({
         sessionListProps={sidebarSessionListProps}
         organizeMode={organizeMode}
         chatScope={chatScope}
-        chatScopeNarrowed={selectedTaskOwnerIds.length > 0}
-        desktopFilterBar={sidebarOwnerFilterBar}
+        chatScopeNarrowed={selectedTaskOwnerIds.length > 0 || selectedTaskMachineIds.length > 0}
+        onClearNarrowedFilters={handleClearAllSidebarFilters}
+        desktopFilterBar={sidebarFilterBars}
         onFilterShortcut={handleFilterShortcut}
         pinnedItems={pinnedItems}
         pinnedSectionCollapsed={pinnedSectionCollapsed}

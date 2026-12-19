@@ -54,11 +54,15 @@ import {
 } from './session-local-attachments';
 import {
   isCodeCollabV3Method,
+  type SorbetConfigurePluginEntryInput,
   type SorbetCustomProvider,
   type SorbetCustomProviderEdit,
   type SorbetCustomProviderInput,
   type SorbetHostSettings,
   type SorbetHostSettingsUpdate,
+  type SorbetPluginScanOptions,
+  type SorbetPluginScanResult,
+  type SorbetPluginsConfig,
 } from '@lody/shared/local-machine-rpc';
 import { AndroidEmulatorService } from '@/android-emulator/service';
 import { readLatestUserId, summarizeHistoryQuery } from '@lody/shared/session-data';
@@ -237,7 +241,9 @@ import {
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
+  SORBET_PLUGINS_PROTOCOL_VERSION,
+  SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
   SORBET_PROVIDERS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
@@ -816,13 +822,28 @@ export interface MessageHandlerConfig {
     >;
     /** Machine-wide Sorbet Host settings; not bound to a config. */
     getHostSettings: (
-      includeHarnessFeedback: boolean,
+      options: boolean | { includeHarnessFeedback: boolean; includeLocale?: boolean },
       signal?: AbortSignal
     ) => Promise<SorbetHostSettings>;
     updateHostSettings: (
       patch: SorbetHostSettingsUpdate,
-      signal?: AbortSignal
+      signal?: AbortSignal,
+      options?: { includeLocale?: boolean }
     ) => Promise<SorbetHostSettings>;
+    /** Machine-wide Sorbet/Pi plugin scan and `plugins.json` configuration. */
+    scanPlugins: (
+      options?: SorbetPluginScanOptions,
+      signal?: AbortSignal
+    ) => Promise<SorbetPluginScanResult>;
+    getPluginsConfig: (signal?: AbortSignal) => Promise<SorbetPluginsConfig>;
+    updatePluginsConfig: (
+      patch: SorbetPluginsConfig,
+      signal?: AbortSignal
+    ) => Promise<SorbetPluginsConfig>;
+    configurePluginEntry: (
+      input: SorbetConfigurePluginEntryInput,
+      signal?: AbortSignal
+    ) => Promise<SorbetPluginsConfig>;
   };
   /** Mirrors the machine's Sorbet store into its Flock; runs after every store write. */
   refreshSorbetStoreMirror?: () => Promise<unknown>;
@@ -5324,12 +5345,14 @@ export class MessageHandler {
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
+                sorbetPlugins: SORBET_PLUGINS_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
+                      sorbetPluginsRemote: SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
                     }
                   : {
                       [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
@@ -8222,12 +8245,14 @@ export class MessageHandler {
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
+                sorbetPlugins: SORBET_PLUGINS_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
+                      sorbetPluginsRemote: SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
                     }
                   : {
                       [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
@@ -9983,7 +10008,11 @@ export class MessageHandler {
       case 'sorbet/providers-refresh':
       case 'sorbet/models-list':
       case 'sorbet/host-settings-get':
-      case 'sorbet/host-settings-update': {
+      case 'sorbet/host-settings-update':
+      case 'sorbet/plugins-scan':
+      case 'sorbet/plugins-config-get':
+      case 'sorbet/plugins-config-update':
+      case 'sorbet/plugins-entry-configure': {
         if (
           request.workspaceId !== this.workspaceId ||
           request.machineId !== this.machineId ||
@@ -9991,7 +10020,7 @@ export class MessageHandler {
         )
           throw new Error('Sorbet credentials scope mismatch');
         if (!this.sorbetCredentials) throw new Error('Sorbet credentials unsupported');
-        // Host settings are machine-wide; the rest resolve a builtin Sorbet config first.
+        // Host settings and plugins are machine-wide; the rest resolve a builtin Sorbet config first.
         const isHostSettings =
           request.method === 'sorbet/host-settings-get' ||
           request.method === 'sorbet/host-settings-update';
@@ -10003,7 +10032,10 @@ export class MessageHandler {
               return SorbetHostSettingsResultSchema.parse({
                 type: 'sorbet/host-settings-get',
                 settings: await this.sorbetCredentials.getHostSettings(
-                  request.params.includeHarnessFeedback === true,
+                  {
+                    includeHarnessFeedback: request.params.includeHarnessFeedback === true,
+                    includeLocale: request.params.includeLocale === true,
+                  },
                   signal
                 ),
               });
@@ -10012,11 +10044,49 @@ export class MessageHandler {
               type: 'sorbet/host-settings-update',
               settings: await this.sorbetCredentials.updateHostSettings(
                 request.params.patch,
-                signal
+                signal,
+                { includeLocale: request.params.includeLocale === true }
               ),
             });
           } catch {
             throw new Error('Sorbet host settings operation failed');
+          }
+        }
+        const isPlugins =
+          request.method === 'sorbet/plugins-scan' ||
+          request.method === 'sorbet/plugins-config-get' ||
+          request.method === 'sorbet/plugins-config-update' ||
+          request.method === 'sorbet/plugins-entry-configure';
+        if (isPlugins) {
+          try {
+            const { SorbetPluginsResultSchema } = await import('@lody/shared/local-machine-rpc');
+            if (request.method === 'sorbet/plugins-scan') {
+              return SorbetPluginsResultSchema.parse({
+                type: 'sorbet/plugins-scan',
+                scan: await this.sorbetCredentials.scanPlugins(request.params, signal),
+              });
+            }
+            if (request.method === 'sorbet/plugins-config-get') {
+              return SorbetPluginsResultSchema.parse({
+                type: 'sorbet/plugins-config-get',
+                config: await this.sorbetCredentials.getPluginsConfig(signal),
+              });
+            }
+            if (request.method === 'sorbet/plugins-config-update') {
+              return SorbetPluginsResultSchema.parse({
+                type: 'sorbet/plugins-config-update',
+                config: await this.sorbetCredentials.updatePluginsConfig(
+                  request.params.patch,
+                  signal
+                ),
+              });
+            }
+            return SorbetPluginsResultSchema.parse({
+              type: 'sorbet/plugins-entry-configure',
+              config: await this.sorbetCredentials.configurePluginEntry(request.params, signal),
+            });
+          } catch {
+            throw new Error('Sorbet plugins operation failed');
           }
         }
         if (request.method === 'sorbet/credentials-list') {

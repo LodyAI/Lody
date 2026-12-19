@@ -32,8 +32,9 @@ use super::roost_access::{
     resolve_new_session_history_backend_from_sources,
 };
 use super::roost_ops::{
-    RoostRespondPermissionArgs, map_roost_read_error, meta_marks_missing_history,
-    respond_roost_permission, retry_roost_pending_input,
+    RoostRespondPermissionArgs, find_loro_permission_item, map_roost_read_error,
+    merge_standalone_permission_prompt_item, meta_marks_missing_history, respond_roost_permission,
+    retry_roost_pending_input,
 };
 use super::roost_write::{
     RoostSendTurnContext, dispatch_roost_initial_turn_rpc, hydrate_roost_turns_if_cold,
@@ -1038,6 +1039,7 @@ fn apply_full_run_config(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    cov.remove("$cid");
     if let Some(incoming) = config_option_values {
         for (k, v) in incoming {
             if v.is_null() {
@@ -1307,7 +1309,7 @@ type MqMutationPlan = (
 /// `manageMessageQueue.save` fields the shared params type does not model yet.
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SaveExtras {
+pub(super) struct SaveExtras {
     /// `original:{n}` ids of the queued item's existing attachments to keep.
     #[serde(default)]
     retained_ids: Option<Vec<String>>,
@@ -1340,7 +1342,7 @@ fn retain_queued_attachments(original: Vec<Value>, retained: &[String]) -> PortR
         .collect())
 }
 
-fn plan_mq_mutation(
+pub(super) fn plan_mq_mutation(
     parsed: &ManageMessageQueueParams,
     save_extras: &SaveExtras,
     mq: &[Value],
@@ -1485,7 +1487,7 @@ fn plan_mq_mutation(
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let effective_attachments = match &save_extras.retained_ids {
+            let mut effective_attachments = match &save_extras.retained_ids {
                 Some(retained) => {
                     let mut kept = retain_queued_attachments(original_attachments, retained)?;
                     kept.extend(validated_att);
@@ -1496,6 +1498,11 @@ fn plan_mq_mutation(
                 }
                 None => validated_att,
             };
+            for blk in &mut effective_attachments {
+                lody_mobile_projection::strip_null_optional_attachment_keys(blk);
+            }
+            lody_mobile_projection::check_attachment_limits(&effective_attachments)
+                .map_err(|code| PortError::new(PortErrorKind::InvalidInput, code))?;
             if composed.is_empty() && effective_attachments.is_empty() {
                 return Err(PortError::new(PortErrorKind::InvalidInput, "empty_message"));
             }
@@ -1517,13 +1524,21 @@ fn plan_mq_mutation(
             let current_task = build_queue_task_preview(&composed, &effective_attachments);
 
             if let Some(role) = agent_role_id {
-                cfg.insert(
-                    "agentRoleId".to_string(),
-                    role.as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map_or(Value::Null, |id| Value::String(id.to_string())),
-                );
+                let next_role = role
+                    .as_deref()
+                    .map(lody_core::js_trim)
+                    .filter(|s| !s.is_empty())
+                    .map_or(Value::Null, |id| Value::String(id.to_string()));
+                let role_changed = cfg.get("agentRoleId") != Some(&next_role);
+                cfg.insert("agentRoleId".to_string(), next_role.clone());
+                if role_changed || next_role.is_null() {
+                    cfg.remove("agentRoleRevision");
+                    cfg.remove("agentRoleSnapshot");
+                }
+            }
+            if cfg.get("agentRoleId").is_none_or(Value::is_null) {
+                cfg.remove("agentRoleRevision");
+                cfg.remove("agentRoleSnapshot");
             }
             apply_full_run_config(
                 &mut cfg,
@@ -1929,13 +1944,13 @@ pub(super) async fn handle_create_session(
     if let Some(ref role_id) = parsed
         .agent_role_id
         .as_deref()
-        .map(str::trim)
+        .map(lody_core::js_trim)
         .filter(|s| !s.is_empty())
     {
         meta_map.push(("agentRoleId", json!(role_id)));
-    }
-    if let Some(rev) = parsed.agent_role_revision {
-        meta_map.push(("agentRoleRevision", json!(rev)));
+        if let Some(rev) = parsed.agent_role_revision {
+            meta_map.push(("agentRoleRevision", json!(rev)));
+        }
     }
     let is_roost_backend = history_backend == "roost";
     if let Some(ref tid) = initial_turn_id
@@ -2538,7 +2553,7 @@ pub(super) async fn handle_respond_permission(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
-        if let Some((h_idx, i_idx, existing_perm)) =
+        if let Some((h_idx, i_idx, is_standalone, existing_perm)) =
             find_loro_permission_item(history, target_entry_id, target_item_id, &request_id)
         {
             let outcome_val = outcome_for(existing_perm);
@@ -2564,14 +2579,28 @@ pub(super) async fn handle_respond_permission(
                 ));
             }
 
-            // The daemon stores permissionRequest as a single LoroValue. Replace
-            // it under the read transaction's CAS, preserving the request fields.
+            // The daemon stores permissionRequest (or standalone permission_request) as a single
+            // LoroValue. Replace it under the read transaction's CAS, preserving request fields.
             let mut answered = existing_perm.clone();
-            answered["outcome"] =
-                sign_outcome(&history[h_idx]["items"][i_idx], outcome_val).await?;
+            let prompt_item = if is_standalone {
+                let items = history[h_idx]
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                merge_standalone_permission_prompt_item(items, &history[h_idx]["items"][i_idx])
+            } else {
+                history[h_idx]["items"][i_idx].clone()
+            };
+            answered["outcome"] = sign_outcome(&prompt_item, outcome_val).await?;
+            let path = if is_standalone {
+                json!(["history", h_idx, "items", i_idx])
+            } else {
+                json!(["history", h_idx, "items", i_idx, "permissionRequest"])
+            };
             let ops = vec![json!({
                 "op": "set",
-                "path": ["history", h_idx, "items", i_idx, "permissionRequest"],
+                "path": path,
                 "value": answered,
             })];
             match apply_doc_patch_cas(&doc, ops, room_tx_id).await? {
@@ -2853,45 +2882,6 @@ pub(super) fn same_permission_outcome(a: &Value, b: &Value) -> bool {
         && a.get("optionId") == b.get("optionId")
         && a.get("answers") == b.get("answers")
         && a.get("_meta") == b.get("_meta")
-}
-
-// The mobile projection uses toolCallId for daemon tool calls. Older items may
-// carry itemId or id instead. The enclosing entry and request must also match.
-pub(super) fn permission_item_matches(item: &Value, id: &str) -> bool {
-    ["toolCallId", "itemId", "id"]
-        .iter()
-        .any(|key| item.get(key).and_then(Value::as_str) == Some(id))
-}
-
-fn find_loro_permission_item<'a>(
-    history: &'a [Value],
-    target_entry_id: Option<&str>,
-    target_item_id: Option<&str>,
-    request_id: &str,
-) -> Option<(usize, usize, &'a Value)> {
-    for (h_idx, entry) in history.iter().enumerate() {
-        if let Some(eid) = target_entry_id
-            && entry.get("id").and_then(Value::as_str) != Some(eid)
-        {
-            continue;
-        }
-        let Some(items) = entry.get("items").and_then(Value::as_array) else {
-            continue;
-        };
-        for (i_idx, item) in items.iter().enumerate() {
-            if let Some(iid) = target_item_id
-                && !permission_item_matches(item, iid)
-            {
-                continue;
-            }
-            if let Some(perm) = item.get("permissionRequest")
-                && perm.get("requestId").and_then(Value::as_str) == Some(request_id)
-            {
-                return Some((h_idx, i_idx, perm));
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]

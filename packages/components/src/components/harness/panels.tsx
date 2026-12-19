@@ -34,6 +34,7 @@ import {
   type MachineId,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
+import type { SorbetScannedPluginEntry } from '@lody/shared/local-machine-rpc';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { SearchableSelect } from '@/components/shared/searchable-select';
@@ -85,6 +86,7 @@ import {
   useHarnessMachine,
   useSorbetActions,
   useSorbetManagementTarget,
+  useSorbetPlugins,
   useSorbetState,
   useSorbetTarget,
   type SorbetActions,
@@ -445,7 +447,7 @@ function ProvidersContent() {
               size="sm"
               variant="secondary"
               onClick={() => {
-                void sorbetActions.refresh().catch(() => undefined);
+                void sorbetActions.syncStore().catch(() => undefined);
               }}
             >
               <RefreshCw size={13} /> {t('common.retry', 'Retry')}
@@ -676,8 +678,8 @@ function SignInAction({
         bootstrap?.selectedProvider === provider.id && bootstrap.selectedMethod === method.id
       }
       onAutoStart={bootstrap?.consumeAuthentication}
-      onAuthenticated={sorbetActions.refresh}
-      onAuthenticatedWithoutCapabilities={sorbetActions.refresh}
+      onAuthenticated={sorbetActions.syncStore}
+      onAuthenticatedWithoutCapabilities={() => sorbetActions.refresh(provider.id)}
     />
   );
 }
@@ -1983,6 +1985,8 @@ export function PluginsPanel() {
         )}
       </section>
 
+      <ExternalPluginsSection />
+
       <section {...stylex.props(ps.plugroup)}>
         <header {...stylex.props(ps.plugroupHead)}>
           <h4 {...stylex.props(ps.plugroupTitle)}>
@@ -2014,6 +2018,328 @@ export function PluginsPanel() {
         </div>
       </section>
     </div>
+  );
+}
+
+function pluginSourceLabel(sourceId: string, t: TFunction): string {
+  switch (sourceId) {
+    case 'pi-user':
+      return t('harness.plugins.sourcePiUser', 'Pi user');
+    case 'pi-workspace':
+      return t('harness.plugins.sourcePiWorkspace', 'Pi workspace');
+    case 'primary':
+      return t('harness.plugins.sourcePrimary', 'Sorbet dir');
+    default:
+      return sourceId;
+  }
+}
+
+function pluginFormatDescription(format: SorbetScannedPluginEntry['format'], t: TFunction): string {
+  switch (format) {
+    case 'sorbet-directory':
+      return t('harness.plugins.formatSorbetDir', 'Sorbet directory plugin');
+    case 'pi-package':
+      return t('harness.plugins.formatPiPackage', 'Pi extension package');
+    case 'pi-bare-directory':
+      return t('harness.plugins.formatPiBareDir', 'Pi directory extension');
+    case 'pi-single-file':
+      return t('harness.plugins.formatPiSingleFile', 'Pi single-file extension');
+    case 'pi-skills':
+      return t('harness.plugins.formatPiSkills', 'Pi skills package');
+  }
+}
+
+function ExternalPluginsSection() {
+  const { t } = useTranslation();
+  const { machine } = useHarnessMachine();
+  const plugins = useSorbetPlugins();
+  const [actionError, setActionError] = useState('');
+  const machineName =
+    machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
+
+  const scan = plugins.scan;
+  const piUserEnabled =
+    scan?.sources.find((source) => source.kind === 'pi-user')?.enabled ??
+    scan?.config.discovery?.piUser ??
+    true;
+  const piWorkspaceEnabled =
+    scan?.sources.find((source) => source.kind === 'pi-workspace')?.enabled ??
+    scan?.config.discovery?.piWorkspace ??
+    true;
+
+  const entryIds = useMemo(
+    () => new Set((scan?.entries ?? []).map((entry) => entry.entryId)),
+    [scan?.entries]
+  );
+  const sourceDiagnostics = useMemo(
+    () =>
+      (scan?.diagnostics ?? []).filter(
+        (diagnostic) => !diagnostic.entryId || !entryIds.has(diagnostic.entryId)
+      ),
+    [entryIds, scan?.diagnostics]
+  );
+
+  const toggleDiscovery = async (key: 'piUser' | 'piWorkspace', next: boolean) => {
+    setActionError('');
+    try {
+      await plugins.updateConfig({
+        discovery: {
+          piUser: key === 'piUser' ? next : piUserEnabled,
+          piWorkspace: key === 'piWorkspace' ? next : piWorkspaceEnabled,
+        },
+      });
+    } catch {
+      setActionError(
+        t('harness.plugins.discoveryUpdateFailed', 'Could not update plugin discovery settings.')
+      );
+    }
+  };
+
+  const toggleEntry = async (entry: SorbetScannedPluginEntry, next: boolean) => {
+    setActionError('');
+    try {
+      await plugins.configureEntry({ entryId: entry.entryId, enabled: next });
+    } catch {
+      setActionError(
+        t('harness.plugins.updateFailed', 'Could not update {{name}}.', { name: entry.name })
+      );
+    }
+  };
+
+  return (
+    <section {...stylex.props(ps.plugroup)}>
+      <header {...stylex.props(ps.plugroupHead)}>
+        <h4 {...stylex.props(ps.plugroupTitle)}>
+          {t('harness.plugins.externalTitle', 'External & Pi plugins')}
+        </h4>
+        <span {...stylex.props(ps.plugroupHint)}>
+          {t('harness.plugins.externalHint', 'Scanned on {{device}}', { device: machineName })}
+        </span>
+        {plugins.supported ? (
+          <div {...stylex.props(ps.plugroupActions)}>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={plugins.rescanning || plugins.status === 'loading'}
+              onClick={plugins.rescan}
+            >
+              {plugins.rescanning ? <Spinner size={12} /> : <RefreshCw size={12} />}{' '}
+              {t('harness.plugins.scanAction', 'Scan')}
+            </Button>
+          </div>
+        ) : null}
+      </header>
+
+      {actionError ? (
+        <NoticeBanner tone="danger" role="alert">
+          {actionError}
+        </NoticeBanner>
+      ) : null}
+
+      {plugins.status === 'loading' ? (
+        <SkeletonRows
+          count={2}
+          label={t(
+            'harness.plugins.scanningExternal',
+            'Scanning Sorbet and Pi plugins on {{device}}…',
+            {
+              device: machineName,
+            }
+          )}
+        />
+      ) : !plugins.supported ? (
+        <NoticeBanner tone="neutral">
+          {machine?.name
+            ? t(
+                'harness.plugins.externalUpdateRequired',
+                'Update Lody on {{name}} to scan and configure external Sorbet and Pi plugins.',
+                { name: machine.name }
+              )
+            : t(
+                'harness.plugins.externalUnavailable',
+                'External plugin scanning is unavailable on this device.'
+              )}
+        </NoticeBanner>
+      ) : plugins.status === 'error' && !scan ? (
+        <NoticeBanner
+          tone="danger"
+          action={
+            <Button size="sm" variant="secondary" onClick={plugins.rescan}>
+              <RefreshCw size={12} /> {t('common.retry', 'Retry')}
+            </Button>
+          }
+        >
+          {t('harness.plugins.scanFailed', 'Could not scan external plugins on this device.')}
+        </NoticeBanner>
+      ) : scan ? (
+        <>
+          <div {...stylex.props(parts.rows)}>
+            <Row
+              title={t('harness.plugins.discoverPiUser', 'Discover Pi user extensions')}
+              hint={t(
+                'harness.plugins.discoverPiUserHint',
+                'Scan ~/.pi/agent/extensions for opt-in Pi plugins.'
+              )}
+            >
+              <Switch
+                label={t('harness.plugins.discoverPiUser', 'Discover Pi user extensions')}
+                checked={piUserEnabled}
+                disabled={plugins.saving}
+                onChange={(next) => void toggleDiscovery('piUser', next)}
+              />
+            </Row>
+            <div {...stylex.props(parts.listRuled)}>
+              <Row
+                title={t('harness.plugins.discoverPiWorkspace', 'Discover Pi workspace extensions')}
+                hint={t(
+                  'harness.plugins.discoverPiWorkspaceHint',
+                  'Allow sessions to scan .pi/extensions inside their workspace.'
+                )}
+              >
+                <Switch
+                  label={t(
+                    'harness.plugins.discoverPiWorkspace',
+                    'Discover Pi workspace extensions'
+                  )}
+                  checked={piWorkspaceEnabled}
+                  disabled={plugins.saving}
+                  onChange={(next) => void toggleDiscovery('piWorkspace', next)}
+                />
+              </Row>
+            </div>
+          </div>
+
+          {sourceDiagnostics.length > 0 ? (
+            <NoticeBanner
+              tone={sourceDiagnostics.some((d) => d.severity === 'error') ? 'danger' : 'warning'}
+              title={t('harness.plugins.sourceDiagnosticsTitle', 'Plugin directory diagnostics')}
+            >
+              <div {...stylex.props(ps.plugList)}>
+                {sourceDiagnostics.map((diagnostic, index) => (
+                  <div
+                    key={`${diagnostic.code}-${diagnostic.path ?? index}`}
+                    {...stylex.props(
+                      ps.plugDiagRow,
+                      diagnostic.severity === 'error' ? ps.plugDiagError : ps.plugDiagWarn
+                    )}
+                  >
+                    <span {...stylex.props(ps.plugDiagCode)}>{diagnostic.code}</span>
+                    <span>{diagnostic.message}</span>
+                  </div>
+                ))}
+              </div>
+            </NoticeBanner>
+          ) : null}
+
+          {scan.entries.length > 0 ? (
+            <div {...stylex.props(ps.plugList)}>
+              {scan.entries.map((entry) => {
+                const errors = entry.diagnostics.filter((d) => d.severity === 'error');
+                const warnings = entry.diagnostics.filter((d) => d.severity === 'warning');
+                const isInvalid = entry.status === 'invalid' || errors.length > 0;
+                const checked = entry.configuredEnabled ?? entry.effectiveEnabled;
+                const canToggleEntry = !plugins.saving && (!isInvalid || checked);
+                return (
+                  <div
+                    key={entry.entryId}
+                    {...stylex.props(
+                      ps.plug,
+                      !canToggleEntry && ps.plugStatic,
+                      entry.effectiveEnabled && ps.plugOn,
+                      isInvalid && ps.plugInvalid
+                    )}
+                    onClick={() => {
+                      if (canToggleEntry) void toggleEntry(entry, !checked);
+                    }}
+                  >
+                    <div {...stylex.props(ps.plugText)}>
+                      <b {...stylex.props(ps.plugName)}>
+                        <span>{entry.name}</span>
+                        {entry.version && entry.version !== '0.0.0' ? (
+                          <span {...stylex.props(parts.tag)}>v{entry.version}</span>
+                        ) : null}
+                        <span {...stylex.props(parts.tag)}>
+                          {entry.ecosystem === 'pi' ? 'Pi' : 'Sorbet'}
+                        </span>
+                        <span {...stylex.props(parts.tag)}>
+                          {pluginSourceLabel(entry.sourceId, t)}
+                        </span>
+                        {isInvalid ? (
+                          <span {...stylex.props(parts.tag, parts.tagErr)}>
+                            {t('harness.plugins.statusBlocked', 'Blocked')}
+                          </span>
+                        ) : warnings.length > 0 ? (
+                          <span {...stylex.props(parts.tag, parts.tagWarn)}>
+                            {t('harness.plugins.statusWarning', 'Warning')}
+                          </span>
+                        ) : (
+                          <span {...stylex.props(parts.tag, parts.tagOk)}>
+                            {t('harness.plugins.statusReady', 'Ready')}
+                          </span>
+                        )}
+                      </b>
+                      <span {...stylex.props(ps.plugBody)}>
+                        {entry.description || pluginFormatDescription(entry.format, t)}
+                      </span>
+                      <div {...stylex.props(ps.plugMeta)}>
+                        <span {...stylex.props(ps.plugPath)} title={entry.path}>
+                          {entry.path}
+                        </span>
+                      </div>
+                      {entry.diagnostics.length > 0 ? (
+                        <div {...stylex.props(ps.plugDiags)}>
+                          {entry.diagnostics.map((diagnostic, index) => (
+                            <div
+                              key={`${entry.entryId}-${diagnostic.code}-${index}`}
+                              {...stylex.props(
+                                ps.plugDiagRow,
+                                diagnostic.severity === 'error' ? ps.plugDiagError : ps.plugDiagWarn
+                              )}
+                            >
+                              <span {...stylex.props(ps.plugDiagCode)}>
+                                {diagnostic.severity === 'error'
+                                  ? t('harness.plugins.diagBlocking', 'Blocking')
+                                  : t('harness.plugins.diagWarning', 'Warning')}{' '}
+                                ({diagnostic.code})
+                              </span>
+                              <span>{diagnostic.message}</span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                    <div {...stylex.props(ps.plugSide)}>
+                      <Switch
+                        label={t('harness.plugins.toggleExternalAria', 'Enable {{name}}', {
+                          name: entry.name,
+                        })}
+                        checked={checked}
+                        disabled={!canToggleEntry}
+                        onChange={(next) => void toggleEntry(entry, next)}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div {...stylex.props(parts.emptyInline)}>
+              {t(
+                'harness.plugins.emptyExternal',
+                'No external Sorbet or Pi plugins found on this device.'
+              )}
+            </div>
+          )}
+
+          <p {...stylex.props(parts.footnote)}>
+            {t(
+              'harness.plugins.externalReloadNote',
+              'Plugin changes take effect when starting or reloading a conversation.'
+            )}
+          </p>
+        </>
+      ) : null}
+    </section>
   );
 }
 

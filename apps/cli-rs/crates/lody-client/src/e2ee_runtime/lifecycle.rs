@@ -2,6 +2,7 @@
 //! ledger/epoch operations, and legacy TS cutover detection.
 
 use super::custody::has_valid_account_hash;
+use super::intent::LogoutFenceGuard;
 use super::pins::VerifiedPinProof;
 use super::{DEFAULT_KEK_ID, DEFAULT_WRITER_ID, LoroE2eeRuntimeEngine};
 use crate::e2ee::{
@@ -770,19 +771,15 @@ impl LoroE2eeRuntimeEngine {
         });
     }
 
-    async fn logout_lock_and_purge_workspace(&self, ws: &WorkspaceId, rt: &Arc<E2eeRuntime>) {
-        drop(rt.lock().await);
-        self.mark_workspace_unlocked(ws, false);
-        // Unconditionally emit `E2eeState::Locked` first so `SessionSyncHub` always purges
-        // decrypted transcripts and resets `local_owner_hex` even when `refresh_and_emit_status`
-        // subsequently projects `UpgradeRequired` (which otherwise preserves decrypted cache) or
-        // returns an error.
+    async fn emit_logout_locked_workspace(&self, ws: &WorkspaceId) -> PortResult<Value> {
         self.emit_state(E2eeState::Locked {
             workspace_id: ws.clone(),
         });
-        if self.refresh_and_emit_status(ws).await.is_err() {
+        let state_res = self.refresh_and_emit_status(ws).await;
+        if state_res.is_err() {
             self.emit_logout_locked_fallback(ws).await;
         }
+        state_res
     }
 
     pub(super) async fn handle_lock(
@@ -795,9 +792,12 @@ impl LoroE2eeRuntimeEngine {
             Some("logout" | "sign_out")
         );
         if is_logout {
-            // Clear recovery vault and lock + purge EVERY mounted encrypted workspace before
-            // propagating any `roost_writer_seed.bin` deletion I/O error. Single-workspace
-            // revocation / lock never deletes the installation seed for sibling workspaces.
+            // Step 1: Immediately arm the RAII `LogoutFenceGuard` (incrementing
+            // `logout_in_progress` and bumping `logout_gen`) and execute lock/purge BEFORE waiting
+            // on `seed_lock`: clear recovery vault, lock all mounted encrypted runtimes, mark every
+            // workspace unlocked=false, and fire the synchronous pre-logout hook (halting
+            // session observers + purging decrypted caches & `local_owner_hex`).
+            let logout_fence = LogoutFenceGuard::enter(self);
             *self.cached_recovery_vault.lock().await = None;
             let mounted: Vec<(WorkspaceId, Arc<E2eeRuntime>)> = self
                 .workspaces
@@ -813,47 +813,87 @@ impl LoroE2eeRuntimeEngine {
                     self.workspace_security_mode(workspace_id),
                     WorkspaceSecurityMode::Encrypted { .. }
                 );
+            let mut first_lock_err: Option<PortError> = None;
             for (ws, rt) in &mounted {
                 if !target_is_encrypted || ws != workspace_id {
-                    self.logout_lock_and_purge_workspace(ws, rt).await;
+                    if let Err(err) = rt.lock().await {
+                        let mapped = self.handle_runtime_err(ws, err);
+                        if first_lock_err.is_none() {
+                            first_lock_err = Some(mapped);
+                        }
+                    }
+                    self.mark_workspace_unlocked(ws, false);
+                }
+            }
+            let target_lock_res: Option<PortResult<()>> = if target_is_encrypted {
+                match self.resolve_runtime_for_command(workspace_id, None).await {
+                    Ok(rt) => {
+                        let res = rt
+                            .lock()
+                            .await
+                            .map_err(|e| self.handle_runtime_err(workspace_id, e));
+                        self.mark_workspace_unlocked(workspace_id, false);
+                        Some(res)
+                    }
+                    Err(err) => {
+                        self.mark_workspace_unlocked(workspace_id, false);
+                        Some(Err(err))
+                    }
+                }
+            } else {
+                None
+            };
+            let pre_logout_hook = self.pre_logout_hook.read().clone();
+            if let Some(hook) = pre_logout_hook {
+                hook();
+            }
+
+            // Step 2: Acquire the short-held async `seed_lock` fence (never held across network
+            // I/O because `roost_writer_seed_b64` resolves account outside the lock and checks
+            // `logout_gen` on entry).
+            let _seed_guard = self.seed_lock.lock().await;
+
+            // Step 3: Collect candidate accounts strictly from non-blocking local/cached identity
+            // (`cached_user_id()`, `last_bound_account_id`, `pending_seed_delete_accounts`, and
+            // `payload["accountId"]`) and remove all scoped seed files, legacy
+            // `roost_writer_seed.bin`, and `roost_writer_seed*.tmp` strictly BEFORE broadcasting
+            // any Locked state event. Never deletes E2EE custody.
+            let payload_account = payload.get("accountId").and_then(Value::as_str);
+            let seed_res = self.delete_roost_writer_seeds_under_lock(payload_account);
+
+            // Step 4: Only after Step 3 completes, broadcast `E2eeState::Locked`,
+            // `E2eeStateV2::Locked`, and `E2eeStateEvent` for all mounted encrypted workspaces.
+            for (ws, _) in &mounted {
+                if !target_is_encrypted || ws != workspace_id {
+                    drop(self.emit_logout_locked_workspace(ws).await);
                 }
             }
             if !target_is_encrypted {
-                self.delete_roost_writer_seed()?;
+                logout_fence.finish_under_seed_lock();
+                drop(_seed_guard);
+                if let Some(err) = first_lock_err.or(seed_res.err()) {
+                    return Err(err);
+                }
                 return Ok(json!({
                     "workspaceId": workspace_id.0,
                     "locked": true,
                 }));
             }
-            let (lock_res, state_res) =
-                match self.resolve_runtime_for_command(workspace_id, None).await {
-                    Ok(rt) => {
-                        let lock_res = rt
-                            .lock()
-                            .await
-                            .map_err(|e| self.handle_runtime_err(workspace_id, e));
-                        self.mark_workspace_unlocked(workspace_id, false);
-                        self.emit_state(E2eeState::Locked {
-                            workspace_id: workspace_id.clone(),
-                        });
-                        let state_res = self.refresh_and_emit_status(workspace_id).await;
-                        if state_res.is_err() {
-                            self.emit_logout_locked_fallback(workspace_id).await;
-                        }
-                        (lock_res, state_res)
-                    }
-                    Err(err) => {
-                        self.mark_workspace_unlocked(workspace_id, false);
-                        self.emit_state(E2eeState::Locked {
-                            workspace_id: workspace_id.clone(),
-                        });
-                        self.emit_logout_locked_fallback(workspace_id).await;
-                        (Err(err), Ok(Value::Null))
-                    }
-                };
-            let seed_res = self.delete_roost_writer_seed();
-            lock_res?;
-            seed_res?;
+            let target_lock_err = target_lock_res.and_then(Result::err);
+            let state_res = if target_lock_err.is_none() {
+                self.emit_logout_locked_workspace(workspace_id).await
+            } else {
+                self.emit_state(E2eeState::Locked {
+                    workspace_id: workspace_id.clone(),
+                });
+                self.emit_logout_locked_fallback(workspace_id).await;
+                Ok(Value::Null)
+            };
+            logout_fence.finish_under_seed_lock();
+            drop(_seed_guard);
+            if let Some(err) = first_lock_err.or(target_lock_err).or(seed_res.err()) {
+                return Err(err);
+            }
             let state = state_res?;
             return Ok(json!({
                 "workspaceId": workspace_id.0,
@@ -862,11 +902,13 @@ impl LoroE2eeRuntimeEngine {
             }));
         }
         let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
-        rt.lock()
+        let lock_res = rt
+            .lock()
             .await
-            .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
+            .map_err(|e| self.handle_runtime_err(workspace_id, e));
         self.mark_workspace_unlocked(workspace_id, false);
         *self.cached_recovery_vault.lock().await = None;
+        lock_res?;
         let state = self.refresh_and_emit_status(workspace_id).await?;
         Ok(json!({
             "workspaceId": workspace_id.0,
@@ -897,6 +939,7 @@ impl LoroE2eeRuntimeEngine {
                     ))?;
                 }
                 self.finish_workspace_unlock(workspace_id).await?;
+                self.refresh_bound_account_id();
                 let state = self.refresh_and_emit_status(workspace_id).await?;
                 Ok(json!({
                     "workspaceId": workspace_id.0,

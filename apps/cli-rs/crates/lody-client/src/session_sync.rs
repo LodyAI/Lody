@@ -288,6 +288,7 @@ impl WorkspaceSessionCoordinator {
         RoostProjectionOptions {
             encrypted: self.is_encrypted_workspace(),
             local_owner_hex: self.local_owner_hex.read().clone(),
+            ..Default::default()
         }
     }
 
@@ -295,6 +296,7 @@ impl WorkspaceSessionCoordinator {
         if !self.is_encrypted_workspace() || self.local_owner_hex.read().is_some() {
             return;
         }
+        let halt_gen = self.workspace_halt_gen.load(Ordering::Acquire);
         if let Ok(reply) = self
             .e2ee_engine
             .execute_s5_rpc(
@@ -309,7 +311,12 @@ impl WorkspaceSessionCoordinator {
                 .filter(|s| !s.is_empty())
             && let Ok(owner_hex) = crate::rpc::derive_owner_hex_from_seed(seed_b64)
         {
-            *self.local_owner_hex.write() = Some(owner_hex);
+            // Fence against concurrent `halt_for_logout` / `halt_for_e2ee` so an in-flight
+            // foreground refresh cannot write a stale/deleted owner key back after logout.
+            let mut slot = self.local_owner_hex.write();
+            if self.workspace_halt_gen.load(Ordering::Acquire) == halt_gen {
+                *slot = Some(owner_hex);
+            }
         }
     }
 
@@ -869,6 +876,31 @@ impl WorkspaceSessionCoordinator {
         };
         for sid in sids {
             self.flush_session_now(&sid);
+        }
+    }
+
+    /// Synchronously aborts all observers, purges decrypted caches, and clears
+    /// `local_owner_hex` for every tracked session during logout (before `emit_state`).
+    pub(crate) fn halt_for_logout(&self) {
+        self.workspace_halt_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(task) = self.remote_status_task.lock().take() {
+            task.abort();
+        }
+        *self.local_owner_hex.write() = None;
+        let sync_state = RoostHistorySyncState {
+            source: "streams".to_string(),
+            phase: "refused".to_string(),
+            http_status: None,
+            write_blocked: Some(true),
+        };
+        let mut store = self.store.lock();
+        for st in store.sessions.values_mut() {
+            Self::apply_terminal_halt_to_session(
+                st,
+                "e2ee_workspace_locked",
+                sync_state.clone(),
+                true,
+            );
         }
     }
 
@@ -2467,6 +2499,16 @@ impl SessionSyncHub {
     ) {
         if let Some(coord) = self.get_workspace(workspace_id) {
             coord.halt_for_e2ee(reason, sync_state, purge_decrypted_cache);
+        }
+    }
+
+    /// Pre-logout hook: halts all workspace session coordinators, aborting observers and
+    /// purging decrypted caches + `local_owner_hex` strictly before `E2eeState::Locked` fires.
+    pub(crate) fn halt_all_for_logout(&self) {
+        let coords: Vec<Arc<WorkspaceSessionCoordinator>> =
+            self.workspaces.lock().values().cloned().collect();
+        for coord in coords {
+            coord.halt_for_logout();
         }
     }
 
