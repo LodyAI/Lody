@@ -325,8 +325,9 @@ Capability probes and real new/load/resume session snapshots use the same
 normalizer to project the builtin and legacy Antigravity quota readers. Session
 startup must not erase that declaration while updating the Provider cache;
 native Core declarations remain authoritative. Builtin quota display accepts
-only audited proxy and locale environment overrides. Credential/home overrides,
-unknown environment keys, and Magpie routing remain ineligible.
+the updater opt-out and audited proxy and locale environment overrides. Disabled
+quota windows are omitted. Credential/home overrides, unknown environment keys,
+and Magpie routing remain ineligible.
 
 Native `ask_question` forms use each `qN.title` as the prompt, numbered option
 IDs with labels in `oneOf[].title` / `items.anyOf[].title`, and a `qN_other`
