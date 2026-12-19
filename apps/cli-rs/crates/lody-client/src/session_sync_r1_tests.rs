@@ -152,7 +152,15 @@ async fn halt_for_logout_preserves_workspace_cancel_and_recovery_waiter_never_dr
 
     // Re-login: replace namespace and foreground refresh clears halt and restores live state.
     let ns2 = repo_client.namespace(&ws.0, NamespaceConfig::default());
-    coord.replace_namespace(ns2, None, true);
+    coord.replace_namespace(
+        ns2,
+        NamespaceOpenMeta {
+            encrypted: false,
+            remote_id: Some(DEFAULT_REMOTE_ID.to_string()),
+        },
+        None,
+        true,
+    );
     coord
         .refresh_session(&sid, true, true)
         .await
@@ -829,6 +837,7 @@ async fn pull_session_rooms_with_catchup_classifies_http_403_protocol_err_as_ter
     match outcome_403 {
         SessionRoomPullOutcome::TerminalHttp { err, sync_state } => {
             assert_eq!(err.kind, PortErrorKind::Forbidden);
+            assert_eq!(err.message, "workspace_read_only");
             assert_eq!(sync_state.phase, "refused");
             assert_eq!(sync_state.http_status, Some(403));
             assert_eq!(sync_state.write_blocked, Some(true));
@@ -851,6 +860,183 @@ async fn pull_session_rooms_with_catchup_classifies_http_403_protocol_err_as_ter
     }
 
     srv_task.abort();
+
+    // Also verify the post-`e2eeRefresh` retry `Err(raw_err)` HTTP 403 arm canonicalizes to
+    // `"workspace_read_only"` instead of leaking raw `loro-repo` protocol text (`#473` P1-2).
+    let ws_retry = WorkspaceId("ws-pull-retry-403".to_string());
+    let sid_retry = SessionId("sess-pull-retry-403".to_string());
+    let ws_retry_srv = ws_retry.0.clone();
+    let roost_retry_id = session_roost_id(&ws_retry, &sid_retry);
+    let (client_io2, server_io2) = duplex(64 * 1024);
+    let retry_sync_calls = Arc::new(AtomicUsize::new(0));
+    let retry_sync_calls_srv = Arc::clone(&retry_sync_calls);
+    let srv_task2 = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io2);
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            let reply = match env.request {
+                ClientRequest::DocRead { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::DocSnapshot {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        value: serde_json::from_value(serde_json::json!({})).expect("doc"),
+                    },
+                },
+                ClientRequest::RoostRead { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::DocSnapshot {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        value: serde_json::from_value(serde_json::json!({
+                            "data": { "headers": [], "has_more": false }
+                        }))
+                        .expect("roost"),
+                    },
+                },
+                ClientRequest::SyncRooms { .. } => {
+                    let n = retry_sync_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        ServerMessage::Ok {
+                            req_id: env.req_id,
+                            data: RpcResult::SyncReport {
+                                tx_id: TxId(1),
+                                pushed_frames: 0,
+                                pulled_frames: 0,
+                                blocked_rooms: 1,
+                            },
+                        }
+                    } else {
+                        ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Protocol(
+                                "durable streams rejected the write: write denied".into(),
+                            ),
+                        }
+                    }
+                }
+                ClientRequest::GetRemoteStatus { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::RemoteStatusSnapshot {
+                        statuses: vec![RemoteStatus {
+                            namespace: ws_retry_srv.clone(),
+                            remote_id: DEFAULT_REMOTE_ID.to_string(),
+                            health: RemoteHealthState::ProtectionBlocked,
+                            paused: false,
+                            pending_outbox: 0,
+                            unsealed_outbox: 0,
+                            sealed_outbox: 0,
+                            blocked_rooms: vec![
+                                loro_repo_client::loro_repo_types::BlockedRoomStatus {
+                                    room: loro_repo_client::loro_repo_types::RoomKey::new(
+                                        loro_repo_client::loro_repo_types::RoomKind::RoostStream,
+                                        roost_retry_id.clone(),
+                                    ),
+                                    direction:
+                                        loro_repo_client::loro_repo_types::BlockedDirection::Open,
+                                    writer: None,
+                                    kind:
+                                        loro_repo_client::loro_repo_types::ProtectFailureKind::UnknownKey,
+                                    message: "key pending".to_string(),
+                                    open_failures: 1,
+                                },
+                            ],
+                            last_error: None,
+                        }],
+                    },
+                },
+                _ => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                    },
+                },
+            };
+            let encoded = encode_length_prefixed(&reply).expect("encode");
+            if writer.write_all(&encoded).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    struct RefreshableReadyEngine(WorkspaceId);
+    #[async_trait::async_trait]
+    impl ClientE2eeEngine for RefreshableReadyEngine {
+        fn workspace_security_mode(&self, ws: &WorkspaceId) -> WorkspaceSecurityMode {
+            if ws == &self.0 {
+                WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: "aa".repeat(32),
+                }
+            } else {
+                WorkspaceSecurityMode::Plaintext
+            }
+        }
+        fn pinned_mode(&self, ws: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+            Some(self.workspace_security_mode(ws))
+        }
+        fn verify_and_pin_mode(
+            &self,
+            _: &WorkspaceId,
+            _: &WorkspaceSecurityMode,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        async fn state_v2(&self, ws: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
+            if ws == &self.0 {
+                Ok(Some(E2eeStateV2::Unlocked {
+                    workspace_id: ws.clone(),
+                    genesis_hash: "aa".repeat(32),
+                    epoch: Some(1),
+                    can_seal_writes: true,
+                    installed_epochs: vec![1],
+                    write_grace_deadline_ms: None,
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+        async fn open_inbound_bytes(&self, _: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
+            Ok(bytes.to_vec())
+        }
+        async fn seal_outbound_bytes(&self, _: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
+            Ok(bytes.to_vec())
+        }
+        async fn execute_s5_rpc(&self, _: &str, _: Value) -> PortResult<Value> {
+            Ok(serde_json::json!({ "ok": true }))
+        }
+    }
+
+    let repo_client2 = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io2)),
+        ClientOptions::default(),
+    );
+    let ns2 = repo_client2.namespace(&ws_retry.0, NamespaceConfig::default());
+    let engine2 = RefreshableReadyEngine(ws_retry.clone());
+    let retry_outcome =
+        pull_session_rooms_with_catchup(&ns2, &engine2, &ws_retry, &sid_retry, true, false, None)
+            .await;
+    assert_eq!(retry_sync_calls.load(Ordering::SeqCst), 2);
+    match retry_outcome {
+        SessionRoomPullOutcome::TerminalHttp { err, sync_state } => {
+            assert_eq!(err.kind, PortErrorKind::Forbidden);
+            assert_eq!(err.message, "workspace_read_only");
+            assert_eq!(sync_state.phase, "refused");
+            assert_eq!(sync_state.http_status, Some(403));
+            assert_eq!(sync_state.write_blocked, Some(true));
+        }
+        _ => panic!("expected canonical TerminalHttp(403) on post-e2eeRefresh streams HTTP 403"),
+    }
+
+    srv_task2.abort();
 }
 
 #[tokio::test]

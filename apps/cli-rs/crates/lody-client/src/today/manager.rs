@@ -240,6 +240,7 @@ pub struct TodayManager {
     listeners: Arc<Mutex<(u64, HashMap<u64, TodayEventCallback>)>>,
     repo_binding: Mutex<Option<TodayRepoBinding>>,
     runtime: parking_lot::RwLock<Option<Weak<crate::runtime::LodyClientRuntime>>>,
+    fallback_namespaces: crate::namespace_registry::WorkspaceNamespaceRegistry,
 }
 
 impl TodayManager {
@@ -267,6 +268,7 @@ impl TodayManager {
             listeners: Arc::new(Mutex::new((1u64, HashMap::new()))),
             repo_binding: Mutex::new(None),
             runtime: parking_lot::RwLock::new(None),
+            fallback_namespaces: crate::namespace_registry::WorkspaceNamespaceRegistry::new(),
         }
     }
 
@@ -1452,22 +1454,23 @@ impl TodayManager {
             .as_ref()
             .ok_or_else(|| PortError::capability_unavailable("today_repo_client"))?;
         let ws = WorkspaceId(workspace_id.to_string());
-        let remote_id = self
-            .runtime
-            .read()
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .map_or_else(
-                || binding.remote_id.clone(),
-                |rt| rt.effective_remote_id_for(&ws),
-            );
-        let ns = crate::util::open_guarded_namespace_for_engine(
-            &binding.repo_client,
-            binding.e2ee_engine.as_ref(),
-            &ws,
-            remote_id.clone(),
-            true,
-        )?;
+        let rt = self.runtime.read().as_ref().and_then(Weak::upgrade);
+        let remote_id = rt.as_ref().map_or_else(
+            || binding.remote_id.clone(),
+            |runtime| runtime.effective_remote_id_for(&ws),
+        );
+        let ns = if let Some(runtime) = rt {
+            runtime.reuse_or_open_namespace_sync(&ws, remote_id.clone())?
+        } else {
+            self.fallback_namespaces
+                .reuse_or_open_namespace_for_engine_sync(
+                    &binding.repo_client,
+                    binding.e2ee_engine.as_ref(),
+                    &ws,
+                    remote_id.clone(),
+                    true,
+                )?
+        };
         let handle = ns.doc(doc_id, None);
         Ok((ns, handle, binding.e2ee_engine.clone(), remote_id))
     }

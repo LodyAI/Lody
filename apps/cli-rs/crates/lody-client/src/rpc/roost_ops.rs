@@ -34,8 +34,9 @@ use sha2::{Digest, Sha256};
 
 use super::roost_write::{
     ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostUploadOutcome, atomic_write_and_seal_roost_turn,
-    build_lody_message_envelope, confirm_room_upload_bounded, load_roost_writer_identity,
-    publish_roost_latest_user_msg_cas, roost_binding_key_b64, session_roost_and_doc_rooms,
+    build_lody_message_envelope, clear_roost_unconfirmed_uploads, confirm_room_upload_bounded,
+    load_roost_writer_identity, publish_roost_latest_user_msg_cas, roost_binding_key_b64,
+    session_roost_and_doc_rooms,
 };
 use super::turns::{publish_send_meta_cas, same_permission_outcome};
 use super::{
@@ -549,15 +550,9 @@ pub(crate) async fn map_roost_read_error(
 ) -> PortError {
     match err {
         RoostReadError::ReceiveHalted => {
-            let reason = match super::roost_access::resolve_e2ee_custody_state(
-                runtime.e2ee_engine().as_ref(),
-                ws,
-            )
-            .await
-            {
-                super::roost_access::CustodyVerdict::Terminal { reason, .. } => reason,
-                _ => "e2ee_upgrade_required".to_string(),
-            };
+            runtime.mark_workspace_receive_halted(ws);
+            let reason =
+                super::roost_access::resolve_terminal_receive_halted_reason(runtime, ws).await;
             PortError::new(PortErrorKind::Forbidden, reason)
         }
         RoostReadError::Port(port) => port,
@@ -672,7 +667,12 @@ pub(crate) async fn pull_room_strict_bounded_raw(
     timeout_reason: &'static str,
 ) -> Result<(), RoostReadError> {
     let run = async {
-        ensure_room_for_strict_pull_raw(ns, sid, &room).await?;
+        if let Err(err) = ensure_room_for_strict_pull_raw(ns, sid, &room).await {
+            if matches!(err, RoostReadError::ReceiveHalted) {
+                runtime.mark_workspace_receive_halted(ws);
+            }
+            return Err(err);
+        }
         let mut attempt = 0u8;
         loop {
             attempt += 1;
@@ -681,15 +681,23 @@ pub(crate) async fn pull_room_strict_bounded_raw(
                 .await
             {
                 Err(ClientError::Rpc(RepoError::ReceiveHalted { .. })) => {
+                    runtime.mark_workspace_receive_halted(ws);
                     return Err(RoostReadError::ReceiveHalted);
                 }
                 Err(raw) => {
                     let is_http_403 = is_streams_http_403_client_err(&raw);
                     let mapped = map_client_err(raw);
                     if is_http_403 || mapped.kind == PortErrorKind::Forbidden {
+                        let reason = super::roost_access::resolve_canonical_forbidden_reason(
+                            runtime,
+                            ws,
+                            &mapped.message,
+                            is_http_403,
+                        )
+                        .await;
                         return Err(RoostReadError::Port(PortError::new(
                             PortErrorKind::Forbidden,
-                            mapped.message,
+                            reason,
                         )));
                     }
                     if attempt < 2 {
@@ -712,6 +720,14 @@ pub(crate) async fn pull_room_strict_bounded_raw(
                     .await
                     {
                         super::roost_access::CustodyVerdict::Plaintext => None,
+                        super::roost_access::CustodyVerdict::Active(
+                            crate::e2ee::E2eeStateV2::AwaitingKeys { .. },
+                        ) => {
+                            return Err(RoostReadError::Port(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "e2ee_workspace_locked",
+                            )));
+                        }
                         super::roost_access::CustodyVerdict::Active(state) => Some(state),
                         super::roost_access::CustodyVerdict::Terminal { reason, .. } => {
                             return Err(RoostReadError::Port(PortError::new(
@@ -732,9 +748,20 @@ pub(crate) async fn pull_room_strict_bounded_raw(
                         report.blocked_rooms,
                         false,
                     ) {
-                        RoostBlockedSyncDecision::Terminal { reason, .. } => Err(
-                            RoostReadError::Port(PortError::new(PortErrorKind::Forbidden, reason)),
-                        ),
+                        RoostBlockedSyncDecision::Terminal { reason, sync_state } => {
+                            let canonical =
+                                super::roost_access::resolve_canonical_forbidden_reason(
+                                    runtime,
+                                    ws,
+                                    &reason,
+                                    sync_state.http_status == Some(403),
+                                )
+                                .await;
+                            Err(RoostReadError::Port(PortError::new(
+                                PortErrorKind::Forbidden,
+                                canonical,
+                            )))
+                        }
                         RoostBlockedSyncDecision::TransientRetrying { reason, .. } => {
                             Err(RoostReadError::Port(PortError::new(
                                 PortErrorKind::Unavailable,
@@ -746,6 +773,32 @@ pub(crate) async fn pull_room_strict_bounded_raw(
                     };
                 }
                 Ok(_) => {
+                    // Fail closed on locked/halted/AwaitingKeys E2EE custody even when `sync_rooms`
+                    // observed 0 new remote frames (so `open_with_protector` never ran). Unlocked
+                    // `SealingHeld` / Guest readers stay allowed on reads.
+                    match super::roost_access::resolve_e2ee_custody_state(
+                        runtime.e2ee_engine().as_ref(),
+                        ws,
+                    )
+                    .await
+                    {
+                        super::roost_access::CustodyVerdict::Terminal { reason, .. } => {
+                            return Err(RoostReadError::Port(PortError::new(
+                                PortErrorKind::Forbidden,
+                                reason,
+                            )));
+                        }
+                        super::roost_access::CustodyVerdict::Active(
+                            crate::e2ee::E2eeStateV2::AwaitingKeys { .. },
+                        ) => {
+                            return Err(RoostReadError::Port(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "e2ee_workspace_locked",
+                            )));
+                        }
+                        super::roost_access::CustodyVerdict::Plaintext
+                        | super::roost_access::CustodyVerdict::Active(_) => {}
+                    }
                     // `sync_rooms(..., pull_only: true)` skips pulling and still returns
                     // `Ok(blocked_rooms: 0)` when the remote is `Paused`, and workspace-wide
                     // `AuthRequired` or empty-list `ProtectionBlocked` also prevents trusting
@@ -870,7 +923,11 @@ pub(crate) async fn pull_catalog_rooms_strict(
                 let is_http_403 = is_streams_http_403_client_err(&raw);
                 let mapped = map_client_err(raw);
                 if is_http_403 || mapped.kind == PortErrorKind::Forbidden {
-                    return Err(PortError::new(PortErrorKind::Forbidden, mapped.message));
+                    let reason = super::roost_access::canonicalize_forbidden_code(
+                        &mapped.message,
+                        is_http_403 || read_only_role,
+                    );
+                    return Err(PortError::new(PortErrorKind::Forbidden, reason));
                 }
                 if attempt < 2 {
                     continue;
@@ -891,8 +948,12 @@ pub(crate) async fn pull_catalog_rooms_strict(
                     report.blocked_rooms,
                     false,
                 ) {
-                    RoostBlockedSyncDecision::Terminal { reason, .. } => {
-                        Err(PortError::new(PortErrorKind::Forbidden, reason))
+                    RoostBlockedSyncDecision::Terminal { reason, sync_state } => {
+                        let canonical = super::roost_access::canonicalize_forbidden_code(
+                            &reason,
+                            sync_state.http_status == Some(403) || read_only_role,
+                        );
+                        Err(PortError::new(PortErrorKind::Forbidden, canonical))
                     }
                     RoostBlockedSyncDecision::TransientRetrying { reason, .. } => {
                         Err(PortError::new(PortErrorKind::Unavailable, reason))
@@ -997,7 +1058,9 @@ async fn find_roost_permission_in_stream(
     request_id: &str,
     roost_opts: &RoostProjectionOptions,
 ) -> PortResult<Option<FoundRoostPermission>> {
-    if remote_configured {
+    if remote_configured
+        || super::roost_access::require_attached_remote_if_cloud_online(runtime, ws)?
+    {
         let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
         pull_room_strict_bounded(
             runtime,
@@ -1316,6 +1379,7 @@ pub(crate) async fn respond_roost_permission(
     roost_opts.local_owner_hex = Some(owner_hex.clone());
 
     let remote_configured = args.session_coord.is_remote_configured();
+    let cloud_synced = remote_configured || args.runtime.remote_streams_configured();
     // Always pull fresh stream state strictly before mutating so peer responses or daemon
     // `state:` patches resolving `request_id` are observed accurately (`Conflict` vs `Accepted`)
     // and remote pull errors fail closed instead of sealing a conflicting outbox turn.
@@ -1353,7 +1417,7 @@ pub(crate) async fn respond_roost_permission(
         if !same_permission_outcome(existing, &outcome_val) {
             return Ok(RespondPermissionResultState::Conflict);
         }
-        if remote_configured
+        if cloud_synced
             && roost_stream_has_pending_outbox_or_block(args.ns, args.ws, args.sid).await
         {
             return finish_roost_permission_upload(
@@ -1415,6 +1479,12 @@ pub(crate) async fn respond_roost_permission(
     );
     let key_b64 = roost_binding_key_b64("permission_response", args.request_id, &segment_id);
 
+    if let Some(block_reason) =
+        super::roost_access::check_mid_call_local_write_block_reason(args.runtime, args.ws).await
+    {
+        return Err(PortError::new(PortErrorKind::Forbidden, block_reason));
+    }
+
     let write_res = atomic_write_and_seal_roost_turn(
         args.ns, args.ws, args.sid, &seed_b64, &key_b64, &envelope,
     )
@@ -1463,6 +1533,9 @@ async fn finish_roost_permission_upload(
     .await;
     match upload {
         RoostUploadOutcome::Confirmed => {
+            if remote_configured || runtime.remote_streams_configured() {
+                clear_roost_unconfirmed_uploads(runtime, ns, ws, sid, session_coord).await?;
+            }
             drop(catalog_coord.flush_after_mutation().await);
             drop(session_coord.refresh_session(sid, false, true).await);
             Ok(RespondPermissionResultState::Accepted)
@@ -1621,7 +1694,9 @@ pub(crate) async fn find_roost_notice_in_stream(
 ) -> PortResult<Option<FoundRoostNotice>> {
     let mut transient_pull_err: Option<PortError> = None;
     if pull_fresh {
-        if session_coord.is_remote_configured() {
+        if session_coord.is_remote_configured()
+            || super::roost_access::require_attached_remote_if_cloud_online(runtime, ws)?
+        {
             let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
             if let Err(err) = pull_room_strict_bounded(
                 runtime,
@@ -1644,34 +1719,39 @@ pub(crate) async fn find_roost_notice_in_stream(
                 return Err(err);
             }
         }
-    } else if !runtime.read_only_offline() && runtime.namespace_has_remote(ws) {
-        let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
-        match pull_room_strict_bounded(
-            runtime,
-            ns,
-            ws,
-            sid,
-            roost_room,
-            encrypted,
-            ROOST_RECOVERY_PULL_TIMEOUT_MS,
-            "roost_sync_timeout",
-        )
-        .await
-        {
-            Ok(()) => {}
-            Err(err) if err.kind == PortErrorKind::Unavailable => {
-                // `inspectProposal` (`pull_fresh == false`) may still inspect cached local notices
-                // during transient network unavailability while failing closed on E2EE/403; on a
-                // cold local miss, propagate `Unavailable` instead of false `proposal_unavailable`.
+    } else {
+        match super::roost_access::require_attached_remote_if_cloud_online(runtime, ws) {
+            Ok(true) => {
+                let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
+                match pull_room_strict_bounded(
+                    runtime,
+                    ns,
+                    ws,
+                    sid,
+                    roost_room,
+                    encrypted,
+                    ROOST_RECOVERY_PULL_TIMEOUT_MS,
+                    "roost_sync_timeout",
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(err) if err.kind == PortErrorKind::Unavailable => {
+                        transient_pull_err = Some(err);
+                    }
+                    Err(err) if err.kind == PortErrorKind::Forbidden => {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            normalize_proposal_forbidden_reason(err.message),
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
                 transient_pull_err = Some(err);
             }
-            Err(err) if err.kind == PortErrorKind::Forbidden => {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    normalize_proposal_forbidden_reason(err.message),
-                ));
-            }
-            Err(err) => return Err(err),
         }
     }
 
@@ -2092,6 +2172,14 @@ pub(crate) async fn write_roost_notice_meta(
         notice.item_index,
     )?;
     let key_b64 = roost_binding_key_b64("message", &notice.business_id, &segment_id);
+    if let Some(block_reason) =
+        super::roost_access::check_mid_call_local_write_block_reason(runtime, ws).await
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            normalize_proposal_forbidden_reason(block_reason),
+        ));
+    }
     atomic_write_and_seal_roost_turn(ns, ws, sid, &writer_seed_b64, &key_b64, &envelope).await?;
 
     confirm_roost_notice_upload(runtime, ns, ws, sid, session_coord).await
@@ -2124,6 +2212,7 @@ pub(crate) async fn confirm_roost_notice_upload(
     sid: &SessionId,
     session_coord: &Arc<WorkspaceSessionCoordinator>,
 ) -> PortResult<()> {
+    let remote_configured = session_coord.is_remote_configured();
     let target_rooms = session_roost_and_doc_rooms(ws, sid);
     let upload = confirm_room_upload_bounded(
         runtime,
@@ -2131,12 +2220,15 @@ pub(crate) async fn confirm_roost_notice_upload(
         ws,
         sid,
         &target_rooms,
-        session_coord.is_remote_configured(),
+        remote_configured,
         ROOST_UPLOAD_ACK_TIMEOUT_MS,
     )
     .await;
     match upload {
         RoostUploadOutcome::Confirmed => {
+            if remote_configured || runtime.remote_streams_configured() {
+                clear_roost_unconfirmed_uploads(runtime, ns, ws, sid, session_coord).await?;
+            }
             drop(session_coord.refresh_session(sid, false, true).await);
             Ok(())
         }
@@ -2182,24 +2274,37 @@ pub(crate) async fn lookup_roost_user_turn(
     encrypted: bool,
 ) -> PortResult<RoostUserTurnLookup> {
     let mut pull_err: Option<PortError> = None;
-    if remote_configured && pull_remote {
-        let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
-        if let Err(err) = pull_room_strict_bounded(
-            runtime,
-            ns,
-            ws,
-            sid,
-            roost_room,
-            encrypted,
-            ROOST_RECOVERY_PULL_TIMEOUT_MS,
-            "roost_recovery_sync_timeout",
-        )
-        .await
-        {
-            if err.kind == PortErrorKind::Forbidden {
-                return Err(err);
+    if pull_remote {
+        let pull_gate = if remote_configured {
+            Ok(true)
+        } else {
+            super::roost_access::require_attached_remote_if_cloud_online(runtime, ws)
+        };
+        match pull_gate {
+            Ok(true) => {
+                let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
+                if let Err(err) = pull_room_strict_bounded(
+                    runtime,
+                    ns,
+                    ws,
+                    sid,
+                    roost_room,
+                    encrypted,
+                    ROOST_RECOVERY_PULL_TIMEOUT_MS,
+                    "roost_recovery_sync_timeout",
+                )
+                .await
+                {
+                    if err.kind == PortErrorKind::Forbidden {
+                        return Err(err);
+                    }
+                    pull_err = Some(err);
+                }
             }
-            pull_err = Some(err);
+            Ok(false) => {}
+            Err(err) => {
+                pull_err = Some(err);
+            }
         }
     }
 
@@ -2470,9 +2575,10 @@ pub(crate) async fn lookup_roost_user_turn(
             "handled" | "failed" | "canceled" | "processing" | "seen"
         );
 
+    let cloud_synced = remote_configured || runtime.remote_streams_configured();
     if !server_already_acknowledged
         && (is_unconfirmed_suppressed
-            || (remote_configured
+            || (cloud_synced
                 && authored_locally
                 && (pull_err.is_some()
                     || roost_stream_has_pending_outbox_or_block(ns, ws, sid).await)))
@@ -2527,6 +2633,7 @@ pub(crate) async fn retry_roost_pending_input(
     encrypted: bool,
 ) -> PortResult<RetryPendingInputState> {
     let remote_configured = session_coord.is_remote_configured();
+    let cloud_synced = remote_configured || runtime.remote_streams_configured();
     let initial = lookup_roost_user_turn(
         runtime,
         ns,
@@ -2534,7 +2641,7 @@ pub(crate) async fn retry_roost_pending_input(
         sid,
         input_id,
         remote_configured,
-        remote_configured,
+        cloud_synced,
         encrypted,
     )
     .await?;
@@ -2569,7 +2676,9 @@ pub(crate) async fn retry_roost_pending_input(
     // Check control doc `mq` with strict remote pull before reading locally so transient remote
     // errors or blocked rooms never degrade into a false `NotSaved`.
     let doc = session_doc(ns, sid);
-    if remote_configured {
+    if remote_configured
+        || super::roost_access::require_attached_remote_if_cloud_online(runtime, ws)?
+    {
         pull_room_strict_bounded(
             runtime,
             ns,
@@ -2593,6 +2702,11 @@ pub(crate) async fn retry_roost_pending_input(
         .enumerate()
         .any(|(idx, item)| mq_item_matches_id(item, idx, input_id));
     if in_mq {
+        if let Some(block_reason) =
+            super::roost_access::check_mid_call_local_write_block_reason(runtime, ws).await
+        {
+            return Err(PortError::new(PortErrorKind::Forbidden, block_reason));
+        }
         let now_ms = now_epoch_ms(runtime);
         publish_send_meta_cas(runtime, ws, ns, sid, input_id, now_ms, false).await?;
         let upload = confirm_room_upload_bounded(
@@ -2624,7 +2738,9 @@ pub(crate) async fn retry_roost_pending_input(
     }
 
     // Re-check Roost once when online to close any concurrent daemon `mq -> :sh:` promotion race.
-    if remote_configured {
+    if remote_configured
+        || super::roost_access::require_attached_remote_if_cloud_online(runtime, ws)?
+    {
         let second =
             lookup_roost_user_turn(runtime, ns, ws, sid, input_id, true, true, encrypted).await?;
         let after_meta = load_session_meta_fields_cas(runtime, ws, sid)
@@ -2695,7 +2811,13 @@ async fn classify_roost_recovery_lookup(
             )
             .await;
             match upload {
-                RoostUploadOutcome::Confirmed => (entry, primary_turn_id, false),
+                RoostUploadOutcome::Confirmed => {
+                    if remote_configured || runtime.remote_streams_configured() {
+                        clear_roost_unconfirmed_uploads(runtime, ns, ws, sid, session_coord)
+                            .await?;
+                    }
+                    (entry, primary_turn_id, false)
+                }
                 RoostUploadOutcome::Terminal { reason }
                 | RoostUploadOutcome::WriteBlocked { reason, .. } => {
                     return Err(PortError::new(PortErrorKind::Forbidden, reason));
@@ -2735,6 +2857,11 @@ async fn classify_roost_recovery_lookup(
             && let Ok((_, owner)) = load_roost_writer_identity(runtime).await
         {
             local_owner_hex = Some(owner.to_ascii_lowercase());
+        }
+        if let Some(block_reason) =
+            super::roost_access::check_mid_call_local_write_block_reason(runtime, ws).await
+        {
+            return Err(PortError::new(PortErrorKind::Forbidden, block_reason));
         }
         publish_roost_latest_user_msg_cas(
             runtime,

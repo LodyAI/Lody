@@ -2175,3 +2175,100 @@ fn prod_after() -> usize {
     assert!(!stripped.contains("1.unwrap()"));
     assert_eq!(stripped.lines().count(), sample.lines().count());
 }
+
+fn detect_inv7_namespace_factory_bypass(code_without_tests_or_comments: &str) -> Vec<&'static str> {
+    let compacted = compact_code_for_pattern_matching(code_without_tests_or_comments);
+    let mut hits = Vec::new();
+    if contains_ident_bound_pattern(&compacted, "open_guarded_namespace") {
+        hits.push("open_guarded_namespace");
+    }
+    let needle = ".namespace(";
+    let mut from = 0usize;
+    while let Some(rel) = compacted[from..].find(needle) {
+        let after = from + rel + needle.len();
+        if compacted.as_bytes().get(after) != Some(&b')') {
+            hits.push(".namespace(...)");
+            break;
+        }
+        from = after;
+    }
+    hits
+}
+
+#[test]
+fn inv7_single_authoritative_namespace_factory_in_lody_client() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+
+    for (crate_name, file) in production_src_files(&root) {
+        if crate_name != "lody-client" {
+            continue;
+        }
+        let rel = file.strip_prefix(&root).unwrap_or(&file);
+        if file.file_name().and_then(|n| n.to_str()) == Some("namespace_registry.rs") {
+            continue;
+        }
+        let content = fs::read_to_string(&file).expect("read rs file");
+        let prod = strip_comments_preserve_newlines(&strip_cfg_test_items(&content));
+        let hits = detect_inv7_namespace_factory_bypass(&prod);
+        if !hits.is_empty() {
+            violations.push(format!(
+                "INV-7 violation in {}: direct Namespace construction outside namespace_registry.rs ({hits:?})",
+                rel.display()
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "INV-7 single-Namespace-slot violations:\n{}",
+        violations.join("\n")
+    );
+
+    // Negative checks: catch multiline `.namespace(&ws, cfg)` and `open_guarded_namespace`,
+    // while permitting zero-arg coordinator accessors `self.namespace()`.
+    let allowed_sample = r#"
+fn ok(coord: &Coord) -> Namespace {
+    let a = self.namespace();
+    let b = coord.namespace();
+    let s = "repo_client.namespace(&ws.0, cfg)";
+    // open_guarded_namespace(&repo, &ws, &mode, None)
+    let _ = (a, s);
+    b
+}
+"#;
+    assert!(
+        detect_inv7_namespace_factory_bypass(&strip_comments_preserve_newlines(
+            &strip_cfg_test_items(allowed_sample)
+        ))
+        .is_empty()
+    );
+
+    let bad_ns_call = r#"
+fn bad(repo_client: &RepoClient, ws: &WorkspaceId, cfg: NamespaceConfig) -> Namespace {
+    repo_client
+        .namespace(
+            &ws.0,
+            cfg,
+        )
+}
+"#;
+    assert_eq!(
+        detect_inv7_namespace_factory_bypass(&strip_comments_preserve_newlines(
+            &strip_cfg_test_items(bad_ns_call)
+        )),
+        vec![".namespace(...)"]
+    );
+
+    let bad_guarded_call = r#"
+fn bad2() {
+    open_guarded_namespace_for_engine(&repo, None, &ws, None, false);
+}
+"#;
+    assert_eq!(
+        detect_inv7_namespace_factory_bypass(&strip_comments_preserve_newlines(
+            &strip_cfg_test_items(bad_guarded_call)
+        )),
+        vec!["open_guarded_namespace"]
+    );
+}

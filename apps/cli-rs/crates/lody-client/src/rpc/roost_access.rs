@@ -24,8 +24,9 @@ use sha2::{Digest, Sha256};
 
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::e2ee::{
-    ClientE2eeEngine, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_UPGRADE_REQUIRED,
-    E2eeStateV2,
+    ClientE2eeEngine, E2EE_REASON_AWAITING_APPROVAL, E2EE_REASON_AWAITING_KEYS,
+    E2EE_REASON_PAIRING, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_SEALING_HELD,
+    E2EE_REASON_UPGRADE_REQUIRED, E2eeStateV2,
 };
 use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{machine_flock_id, session_doc, session_doc_id, session_roost_id};
@@ -253,26 +254,53 @@ fn refused_sync_state(http_status: Option<u16>) -> RoostHistorySyncState {
     }
 }
 
+/// Recognizes explicit canonical E2EE custody codes and `E2EE_REASON_*` prefixes without
+/// touching `PortError.message` directly (preserving `I-6 = 0`).
+pub(crate) fn canonical_e2ee_prefix_reason(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed == "e2ee_upgrade_required" || trimmed.starts_with(E2EE_REASON_UPGRADE_REQUIRED) {
+        return Some("e2ee_upgrade_required");
+    }
+    if trimmed == "e2ee_device_revoked"
+        || trimmed.starts_with(E2EE_REASON_PENDING_WIPE)
+        || trimmed.starts_with(E2EE_REASON_REVOKED)
+    {
+        return Some("e2ee_device_revoked");
+    }
+    if trimmed == "e2ee_sealing_held" || trimmed.starts_with(E2EE_REASON_SEALING_HELD) {
+        return Some("e2ee_sealing_held");
+    }
+    if trimmed == "e2ee_workspace_locked"
+        || trimmed.starts_with(E2EE_REASON_AWAITING_KEYS)
+        || trimmed.starts_with(E2EE_REASON_PAIRING)
+        || trimmed.starts_with(E2EE_REASON_AWAITING_APPROVAL)
+    {
+        return Some("e2ee_workspace_locked");
+    }
+    None
+}
+
 /// Classifies a canonical `E2EE_REASON_*` or E2EE error detail string into
 /// `(canonical_reason, http_status, purge_cache)` (`REQ-E2EE-26`) without matching
 /// directly on `PortError.message` (strictly preserving `I-6 = 0`).
 pub(crate) fn classify_e2ee_reason_str(raw: &str) -> (&'static str, Option<u16>, bool) {
-    let trimmed = raw.trim();
-    if trimmed.starts_with(E2EE_REASON_UPGRADE_REQUIRED) || trimmed == "e2ee_upgrade_required" {
-        return ("e2ee_upgrade_required", None, false);
+    if let Some(reason) = canonical_e2ee_prefix_reason(raw) {
+        return match reason {
+            "e2ee_upgrade_required" => ("e2ee_upgrade_required", None, false),
+            "e2ee_device_revoked" => ("e2ee_device_revoked", Some(403), true),
+            "e2ee_sealing_held" => ("e2ee_sealing_held", None, false),
+            "e2ee_workspace_locked" => ("e2ee_workspace_locked", None, true),
+            _ => ("e2ee_workspace_locked", None, true),
+        };
     }
-    if trimmed.starts_with(E2EE_REASON_PENDING_WIPE)
-        || trimmed.starts_with(E2EE_REASON_REVOKED)
-        || trimmed == "e2ee_device_revoked"
-    {
-        return ("e2ee_device_revoked", Some(403), true);
-    }
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = raw.trim().to_ascii_lowercase();
     if lower.contains("upgrade_required") || lower.contains("upgrade required") {
         ("e2ee_upgrade_required", None, false)
     } else if lower.contains("pending_wipe") || lower.contains("revoked") || lower.contains("wiped")
     {
         ("e2ee_device_revoked", Some(403), true)
+    } else if lower.contains("sealing_held") {
+        ("e2ee_sealing_held", None, false)
     } else {
         ("e2ee_workspace_locked", None, true)
     }
@@ -368,6 +396,143 @@ pub(crate) async fn resolve_e2ee_custody_state(
             }
         },
     }
+}
+
+/// Canonicalizes a `Forbidden` / HTTP 403 reason strictly via an exact-match allowlist
+/// (`I-6 = 0`; zero substring matching), ensuring raw `loro-repo` protocol strings never leak
+/// into user-facing RPC results (`REQ-WRITE-01`).
+pub(crate) fn canonicalize_forbidden_code(raw: &str, is_http_403_or_read_only: bool) -> String {
+    match raw.trim() {
+        "workspace_read_only"
+        | "e2ee_upgrade_required"
+        | "e2ee_device_revoked"
+        | "e2ee_workspace_locked"
+        | "e2ee_sealing_held"
+        | "roost_input_unsupported"
+        | "e2ee_rpc_denied"
+        | "remote_rpc_authority_invalid"
+        | "permission_denied"
+        | "unauthenticated"
+        | "unauthorized"
+        | "forbidden" => raw.trim().to_string(),
+        _ if is_http_403_or_read_only => "workspace_read_only".to_string(),
+        _ => "forbidden".to_string(),
+    }
+}
+
+/// Resolves the canonical reason when a workspace is receive-halted, preserving higher-precedence
+/// `CustodyVerdict::Terminal` reasons ahead of `"e2ee_upgrade_required"`.
+pub(crate) async fn resolve_terminal_receive_halted_reason(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+) -> String {
+    runtime.sync_workspace_receive_halted(ws);
+    match resolve_e2ee_custody_state(runtime.e2ee_engine().as_ref(), ws).await {
+        CustodyVerdict::Terminal { reason, .. } => reason,
+        _ => "e2ee_upgrade_required".to_string(),
+    }
+}
+
+fn canonical_block_precedence(code: &str) -> u8 {
+    match code {
+        "e2ee_upgrade_required" => 5,
+        "e2ee_device_revoked" => 4,
+        "e2ee_workspace_locked" => 3,
+        "workspace_read_only" => 2,
+        "e2ee_sealing_held" => 1,
+        _ => 0,
+    }
+}
+
+fn pick_higher_precedence_reason<'a>(a: &'a str, b: &'a str) -> &'a str {
+    if canonical_block_precedence(b) > canonical_block_precedence(a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// Unified post-`.await` precedence resolver for `ReceiveHalted`, E2EE custody, role/offline
+/// policy, and optional E2EE prefix strings (`#543` P1-3):
+/// `ReceiveHalted` (`CustodyVerdict::Terminal` > `e2ee_upgrade_required`)
+/// > `e2ee_upgrade_required` > `e2ee_device_revoked` > `e2ee_workspace_locked`
+/// > `workspace_read_only` > `e2ee_sealing_held`.
+pub(crate) async fn resolve_e2ee_and_role_block_reason(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    raw_prefix_source: Option<&str>,
+) -> Option<String> {
+    let verdict = resolve_e2ee_custody_state(runtime.e2ee_engine().as_ref(), ws).await;
+    if runtime.is_workspace_receive_halted(ws) {
+        runtime.sync_workspace_receive_halted(ws);
+        return Some(match verdict {
+            CustodyVerdict::Terminal { reason, .. } => reason,
+            _ => "e2ee_upgrade_required".to_string(),
+        });
+    }
+    let read_only = runtime.read_only_offline()
+        || runtime.role_policy_for(ws) == WorkspaceRolePolicy::ReadOnlyRole;
+    let custody_reason: Option<String> = match verdict {
+        CustodyVerdict::Terminal { reason, .. } => Some(reason),
+        CustodyVerdict::Active(E2eeStateV2::AwaitingKeys { .. }) => {
+            Some("e2ee_workspace_locked".to_string())
+        }
+        CustodyVerdict::Active(E2eeStateV2::SealingHeld { .. }) => Some(
+            if read_only {
+                "workspace_read_only"
+            } else {
+                "e2ee_sealing_held"
+            }
+            .to_string(),
+        ),
+        CustodyVerdict::Active(E2eeStateV2::Unlocked {
+            can_seal_writes: false,
+            ..
+        }) => Some(
+            if read_only {
+                "workspace_read_only"
+            } else {
+                "e2ee_workspace_locked"
+            }
+            .to_string(),
+        ),
+        CustodyVerdict::Plaintext | CustodyVerdict::Active(_) => {
+            read_only.then(|| "workspace_read_only".to_string())
+        }
+    };
+    let prefix_reason = raw_prefix_source
+        .and_then(canonical_e2ee_prefix_reason)
+        .map(|reason| {
+            if reason == "e2ee_sealing_held" && read_only {
+                "workspace_read_only"
+            } else {
+                reason
+            }
+        });
+    match (custody_reason, prefix_reason) {
+        (Some(c), Some(p)) => Some(pick_higher_precedence_reason(&c, p).to_string()),
+        (Some(c), None) => Some(c),
+        (None, Some(p)) => Some(p.to_string()),
+        (None, None) => None,
+    }
+}
+
+/// Resolves the canonical error code for a `Forbidden` / HTTP 403 pull or upload error:
+/// `ReceiveHalted` (`CustodyVerdict::Terminal` > `e2ee_upgrade_required`) -> E2EE custody halt
+/// (`e2ee_upgrade_required` / `e2ee_device_revoked` / `e2ee_workspace_locked`) -> `AwaitingKeys`
+/// (`e2ee_workspace_locked`) -> Guest/offline `workspace_read_only` vs non-guest
+/// `e2ee_sealing_held` / `Unlocked { can_seal_writes: false }` (`e2ee_workspace_locked`) -> exact
+/// canonical code allowlist -> HTTP 403 / read-only `"workspace_read_only"` -> `"forbidden"`.
+pub(crate) async fn resolve_canonical_forbidden_reason(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    raw_msg: &str,
+    is_http_403: bool,
+) -> String {
+    if let Some(reason) = resolve_e2ee_and_role_block_reason(runtime, ws, Some(raw_msg)).await {
+        return reason;
+    }
+    canonicalize_forbidden_code(raw_msg, is_http_403)
 }
 
 /// Returns `true` when `rows` explicitly carry a `"protocolCapabilities"` entry for `machine_id`.
@@ -643,10 +808,66 @@ pub async fn check_e2ee_read_pregate_for_engine(
     }
 }
 
+fn live_role_policy(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> WorkspaceRolePolicy {
+    if runtime.read_only_offline() {
+        WorkspaceRolePolicy::ReadOnlyRole
+    } else {
+        runtime.role_policy_for(ws)
+    }
+}
+
+fn check_post_await_receive_halted(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    verdict: &CustodyVerdict,
+) -> Option<String> {
+    if runtime.is_workspace_receive_halted(ws) {
+        runtime.sync_workspace_receive_halted(ws);
+        return Some(match verdict {
+            CustodyVerdict::Terminal { reason, .. } => reason.clone(),
+            _ => "e2ee_upgrade_required".to_string(),
+        });
+    }
+    None
+}
+
+fn evaluate_custody_write_verdict(
+    security_mode: &WorkspaceSecurityMode,
+    verdict: CustodyVerdict,
+    role_policy: WorkspaceRolePolicy,
+    enforce_plaintext_role: bool,
+) -> PortResult<()> {
+    match verdict {
+        CustodyVerdict::Plaintext => {
+            if enforce_plaintext_role && role_policy == WorkspaceRolePolicy::ReadOnlyRole {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "workspace_read_only",
+                ));
+            }
+            Ok(())
+        }
+        CustodyVerdict::Terminal { reason, .. } => {
+            Err(PortError::new(PortErrorKind::Forbidden, reason))
+        }
+        CustodyVerdict::Active(state) => {
+            let effective_mode = match security_mode {
+                WorkspaceSecurityMode::Plaintext => WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: String::new(),
+                },
+                other => other.clone(),
+            };
+            evaluate_roost_write_admission(&effective_mode, Some(&state), role_policy, None)
+        }
+    }
+}
+
 /// Evaluates E2EE custody write readiness on an encrypted workspace (`Invariant 6`).
 ///
-/// Enforces exact error precedence:
-/// 1. Hard E2EE custody states (`e2ee_upgrade_required` > `e2ee_device_revoked` > `e2ee_workspace_locked`)
+/// Enforces exact error precedence (sampling `ReceiveHalted`, `read_only_offline`, and
+/// `role_policy_for` strictly post-`.await`):
+/// 1. `ReceiveHalted` (`CustodyVerdict::Terminal` > `e2ee_upgrade_required`) and hard E2EE custody
+///    states (`e2ee_upgrade_required` > `e2ee_device_revoked` > `e2ee_workspace_locked`)
 /// 2. `WorkspaceRolePolicy::ReadOnlyRole` (`workspace_read_only`, including unlocked encrypted guests
 ///    whose ledger reports `SealingHeld` / `can_seal_writes: false`)
 /// 3. Writer-only sealing holds (`SealingHeld` / `can_seal_writes: false`) for `ReadWrite` roles.
@@ -657,14 +878,19 @@ pub(crate) async fn check_encrypted_e2ee_write_gate(
     let e2ee = runtime.e2ee_engine();
     let security_mode = e2ee.workspace_security_mode(ws);
     if !matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. }) {
+        if runtime.is_workspace_receive_halted(ws) {
+            let reason = resolve_terminal_receive_halted_reason(runtime, ws).await;
+            return Err(PortError::new(PortErrorKind::Forbidden, reason));
+        }
         return Ok(());
     }
-    let role_policy = if runtime.read_only_offline() {
-        WorkspaceRolePolicy::ReadOnlyRole
-    } else {
-        runtime.role_policy_for(ws)
-    };
-    check_e2ee_write_pregate_for_policy(e2ee.as_ref(), ws, role_policy).await
+    let verdict = resolve_e2ee_custody_state(e2ee.as_ref(), ws).await;
+    if let Some(reason) = check_post_await_receive_halted(runtime, ws, &verdict) {
+        return Err(PortError::new(PortErrorKind::Forbidden, reason));
+    }
+    let post_mode = e2ee.workspace_security_mode(ws);
+    let role_policy = live_role_policy(runtime, ws);
+    evaluate_custody_write_verdict(&post_mode, verdict, role_policy, false)
 }
 
 /// Pre-gate for write RPCs invoked BEFORE `resolve_s1_ctx` / `open_namespace` so production
@@ -674,31 +900,42 @@ pub(crate) async fn check_workspace_e2ee_write_pregate(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
 ) -> PortResult<()> {
-    match runtime.e2ee_engine().workspace_security_mode(ws) {
-        WorkspaceSecurityMode::Unknown => Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "e2ee_workspace_locked",
-        )),
-        WorkspaceSecurityMode::Encrypted { .. } => {
-            check_encrypted_e2ee_write_gate(runtime, ws).await
-        }
-        WorkspaceSecurityMode::Plaintext => Ok(()),
+    let e2ee = runtime.e2ee_engine();
+    let verdict = resolve_e2ee_custody_state(e2ee.as_ref(), ws).await;
+    if let Some(reason) = check_post_await_receive_halted(runtime, ws, &verdict) {
+        return Err(PortError::new(PortErrorKind::Forbidden, reason));
     }
+    let security_mode = e2ee.workspace_security_mode(ws);
+    let role_policy = live_role_policy(runtime, ws);
+    evaluate_custody_write_verdict(&security_mode, verdict, role_policy, false)
 }
 
-/// Unified workspace write pre-gate (`REQ-WRITE-24`): checks E2EE custody write readiness first,
-/// then per-workspace `require_writable(runtime, ws)` (`read_only_offline` / `ReadOnlyRole`).
+/// Checks whether a mid-call local write/rollback in Branch (c2)/`PreSend` recovery is still
+/// permitted under both E2EE write custody and runtime offline read-only state (`#498` P1-1/P1-2).
+pub(crate) async fn check_mid_call_local_write_block_reason(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+) -> Option<String> {
+    pregate_workspace_write(runtime, ws)
+        .await
+        .err()
+        .map(|err| err.message)
+}
+
+/// Unified workspace write pre-gate (`REQ-WRITE-24`): awaits E2EE custody state first, then
+/// samples `ReceiveHalted`, `read_only_offline`, and `role_policy_for` post-`.await`.
 pub(crate) async fn pregate_workspace_write(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
 ) -> PortResult<()> {
-    let role_policy = if runtime.read_only_offline() {
-        WorkspaceRolePolicy::ReadOnlyRole
-    } else {
-        runtime.role_policy_for(ws)
-    };
-    check_e2ee_write_pregate_for_policy(runtime.e2ee_engine().as_ref(), ws, role_policy).await?;
-    crate::rpc::require_writable(runtime, ws)
+    let e2ee = runtime.e2ee_engine();
+    let verdict = resolve_e2ee_custody_state(e2ee.as_ref(), ws).await;
+    if let Some(reason) = check_post_await_receive_halted(runtime, ws, &verdict) {
+        return Err(PortError::new(PortErrorKind::Forbidden, reason));
+    }
+    let security_mode = e2ee.workspace_security_mode(ws);
+    let role_policy = live_role_policy(runtime, ws);
+    evaluate_custody_write_verdict(&security_mode, verdict, role_policy, true)
 }
 
 /// Pre-gate for read RPCs invoked BEFORE `resolve_s1_ctx` / `open_namespace` so canonical
@@ -709,7 +946,23 @@ pub(crate) async fn check_workspace_e2ee_read_pregate(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
 ) -> PortResult<()> {
-    check_e2ee_read_pregate_for_engine(runtime.e2ee_engine().as_ref(), ws).await
+    let verdict = resolve_e2ee_custody_state(runtime.e2ee_engine().as_ref(), ws).await;
+    if let Some(reason) = check_post_await_receive_halted(runtime, ws, &verdict) {
+        return Err(PortError::new(PortErrorKind::Forbidden, reason));
+    }
+    match verdict {
+        CustodyVerdict::Plaintext => Ok(()),
+        CustodyVerdict::Active(E2eeStateV2::Unlocked { .. } | E2eeStateV2::SealingHeld { .. }) => {
+            Ok(())
+        }
+        CustodyVerdict::Active(_) => Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_workspace_locked",
+        )),
+        CustodyVerdict::Terminal { reason, .. } => {
+            Err(PortError::new(PortErrorKind::Forbidden, reason))
+        }
+    }
 }
 
 const META_CAPABILITY_SYNC_TIMEOUT_MS: u64 = 2_500;
@@ -751,28 +1004,9 @@ async fn assert_roost_write_allowed_inner(
     sync_meta_remote: bool,
 ) -> PortResult<()> {
     let e2ee = runtime.e2ee_engine();
+    pregate_workspace_write(runtime, ws).await?;
     let security_mode = e2ee.workspace_security_mode(ws);
     let encrypted = matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. });
-    if encrypted {
-        check_encrypted_e2ee_write_gate(runtime, ws).await?;
-    } else if matches!(security_mode, WorkspaceSecurityMode::Unknown) {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "e2ee_workspace_locked",
-        ));
-    }
-
-    let effective_role = if runtime.read_only_offline() {
-        WorkspaceRolePolicy::ReadOnlyRole
-    } else {
-        runtime.role_policy_for(ws)
-    };
-    if effective_role == WorkspaceRolePolicy::ReadOnlyRole {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "workspace_read_only",
-        ));
-    }
 
     let machine_id = meta_fields
         .get("machineId")
@@ -816,7 +1050,7 @@ async fn assert_roost_write_allowed_inner(
         //    `RoomKey::meta()` (failing closed on `ReceiveHalted` / `Forbidden` / `blocked_rooms` /
         //    `Unavailable` / timeout so remote downgrades or 403/503 never pass on stale cache).
         let online_remote =
-            sync_meta_remote && !runtime.read_only_offline() && runtime.namespace_has_remote(ws);
+            sync_meta_remote && require_attached_remote_if_cloud_online(runtime, ws)?;
         let meta_ns = if online_remote {
             let ns = runtime.open_namespace(ws).await?;
             let meta_sid = SessionId(format!("meta-cap-{mid}"));
@@ -890,12 +1124,20 @@ async fn assert_roost_write_allowed_inner(
         }
     }
 
+    // Re-check live `ReceiveHalted`, E2EE custody, and role/offline policy after any `:meta`/`:mf:`
+    // pulls/scans so a concurrent halt or role flip cannot pass on stale pre-pull state.
+    if machine_id.is_some() {
+        pregate_workspace_write(runtime, ws).await?;
+    }
+    let final_security_mode = e2ee.workspace_security_mode(ws);
+    let final_role = live_role_policy(runtime, ws);
+
     // Fail closed when target machine metadata is absent or missing `machineId`.
     let empty_fields = BTreeMap::new();
     evaluate_roost_write_admission(
-        &security_mode,
+        &final_security_mode,
         None,
-        effective_role,
+        final_role,
         Some(resolved_machine_fields.as_ref().unwrap_or(&empty_fields)),
     )
 }
@@ -914,12 +1156,53 @@ pub(crate) enum RoostReadSync<'a> {
     StrictOnline(&'a LodyClientRuntime),
 }
 
-/// Returns `StrictOnline(runtime)` when online with a configured remote for `ws`, else `LocalOnly`.
+/// Resolves a post-commit local/Roost error to a canonical reason string so `Forbidden`
+/// errors are always canonicalized (`e2ee_device_revoked`, `workspace_read_only`, etc.)
+/// while non-`Forbidden` errors preserve their message.
+pub(crate) async fn resolve_post_commit_error_reason(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    err: &PortError,
+) -> String {
+    if err.kind == PortErrorKind::Forbidden {
+        resolve_canonical_forbidden_reason(runtime, ws, &err.message, false).await
+    } else {
+        err.message.clone()
+    }
+}
+
+/// Returns `Ok(true)` when `ws` has an attached remote while online, `Ok(false)` when offline
+/// or standalone local-only, and fails closed with `Unavailable("workspace_remote_degraded")`
+/// when online cloud-synced (`remote_streams_configured`) without an attached remote.
+pub(crate) fn require_attached_remote_if_cloud_online(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+) -> PortResult<bool> {
+    if runtime.read_only_offline() {
+        return Ok(false);
+    }
+    if runtime.namespace_has_remote(ws) {
+        return Ok(true);
+    }
+    if runtime.remote_streams_configured() {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "workspace_remote_degraded",
+        ));
+    }
+    Ok(false)
+}
+
+/// Returns `StrictOnline(runtime)` whenever online with an attached remote or online
+/// cloud-synced (so `WorkspaceRemoteState::Degraded` fails closed inside
+/// `sync_roost_before_index_read`), else `LocalOnly`.
 pub(crate) fn roost_read_sync<'a>(
     runtime: &'a LodyClientRuntime,
     ws: &WorkspaceId,
 ) -> RoostReadSync<'a> {
-    if !runtime.read_only_offline() && runtime.namespace_has_remote(ws) {
+    if !runtime.read_only_offline()
+        && (runtime.namespace_has_remote(ws) || runtime.remote_streams_configured())
+    {
         RoostReadSync::StrictOnline(runtime)
     } else {
         RoostReadSync::LocalOnly
@@ -927,8 +1210,8 @@ pub(crate) fn roost_read_sync<'a>(
 }
 
 /// Performs a bounded strict remote pull of `{ws}:sh:{sid}` when `sync_mode` is `StrictOnline`,
-/// surfacing HTTP 503/403/timeout/paused/`ReceiveHalted` failures instead of reading empty local
-/// SQLite, while allowing Guests (`ReadAllowedWriteBlocked`).
+/// surfacing HTTP 503/403/timeout/paused/`ReceiveHalted`/`workspace_remote_degraded` failures
+/// instead of reading empty local SQLite, while allowing Guests (`ReadAllowedWriteBlocked`).
 pub(crate) async fn sync_roost_before_index_read(
     sync_mode: RoostReadSync<'_>,
     ns: &Namespace,
@@ -938,6 +1221,9 @@ pub(crate) async fn sync_roost_before_index_read(
     match sync_mode {
         RoostReadSync::LocalOnly => Ok(()),
         RoostReadSync::StrictOnline(runtime) => {
+            if !require_attached_remote_if_cloud_online(runtime, ws)? {
+                return Ok(());
+            }
             let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
             pull_room_strict_bounded_raw(
                 runtime,
@@ -954,14 +1240,14 @@ pub(crate) async fn sync_roost_before_index_read(
 }
 
 /// Reads the root JSON of `:s:<sid>` after a bounded strict pull when online with a remote,
-/// avoiding `ReadMode::PullOnce` error-swallowing and stale `cold_pulled` caching.
+/// failing closed on `WorkspaceRemoteState::Degraded` instead of silently downgrading to local.
 pub(crate) async fn read_session_doc_root_strict(
     runtime: &LodyClientRuntime,
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
 ) -> PortResult<(TxId, Value)> {
-    if !runtime.read_only_offline() && runtime.namespace_has_remote(ws) {
+    if require_attached_remote_if_cloud_online(runtime, ws)? {
         pull_room_strict_bounded(
             runtime,
             ns,
@@ -2570,5 +2856,36 @@ mod tests {
 
         cache.clear_all();
         assert_eq!(cache.workspace_entry_count(&ws_b), 0);
+    }
+
+    #[test]
+    fn canonicalize_forbidden_code_never_leaks_raw_protocol_strings() {
+        assert_eq!(
+            canonicalize_forbidden_code(
+                "durable streams rejected the write: status 403 Forbidden",
+                true,
+            ),
+            "workspace_read_only"
+        );
+        assert_eq!(
+            canonicalize_forbidden_code(
+                "durable streams rejected the write: status 403 Forbidden",
+                false,
+            ),
+            "forbidden"
+        );
+        for code in [
+            "workspace_read_only",
+            "e2ee_upgrade_required",
+            "e2ee_device_revoked",
+            "e2ee_workspace_locked",
+            "e2ee_sealing_held",
+            "roost_input_unsupported",
+            "forbidden",
+            "unauthorized",
+        ] {
+            assert_eq!(canonicalize_forbidden_code(code, false), code);
+            assert_eq!(canonicalize_forbidden_code(code, true), code);
+        }
     }
 }

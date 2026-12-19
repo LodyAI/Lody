@@ -1607,14 +1607,12 @@ fn real_http_403_fails_closed_with_forbidden_across_roost_and_loro_consumers() {
             .expect("Roost editSession returns structured NotSent");
         let edit_roost: EditSessionResult =
             serde_json::from_value(edit_roost_val).expect("decode Roost editSession");
-        assert!(
-            matches!(
-                edit_roost,
-                EditSessionResult::NotSent { ref reason }
-                    if reason != "session_not_ready"
-                        && (reason.contains("rejected the write") || reason.contains("write denied"))
-            ),
-            "Roost editSession under HTTP 403 must preserve 403 reason instead of session_not_ready, got {edit_roost:?}"
+        assert_eq!(
+            edit_roost,
+            EditSessionResult::NotSent {
+                reason: "workspace_read_only".to_string(),
+            },
+            "Roost editSession under HTTP 403 must canonicalize 403 to workspace_read_only instead of leaking raw protocol strings or session_not_ready"
         );
 
         // 3b. Cold non-Roost Loro `editSession(read)` MUST fail closed with `Forbidden` (NOT `Unavailable`).
@@ -2020,7 +2018,29 @@ fn real_repo_engine_inv2_unsynced_cached_roost_cold_loro_403_and_legacy_meta_str
             "cold Loro sendTurn under HTTP 403 must NOT write locally to mq: {cold_doc_val}"
         );
 
-        // Also verify sibling cold non-Roost Loro RPCs fail closed with `Forbidden` under HTTP 403!
+        // Also verify sibling cold non-Roost Loro RPCs fail closed under HTTP 403!
+        // `manageMessageQueue` encodes all `Forbidden` outcomes as structured `Rejected`
+        // (`INV-6` P1-2 symmetry with Roost); `retryPendingInput` and `respondPermission`
+        // return `Err(PortErrorKind::Forbidden)`.
+        let mq_403 = rt_a
+            .runtime_call(
+                Some(&ws),
+                "manageMessageQueue",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_cold_loro.0,
+                    "action": "remove",
+                    "itemId": "u-cold-1"
+                }),
+            )
+            .await
+            .expect("cold Loro manageMessageQueue under HTTP 403 must return structured Rejected");
+        assert_eq!(mq_403["state"], json!("rejected"), "manageMessageQueue: {mq_403}");
+        assert_eq!(
+            mq_403["reason"],
+            json!("workspace_read_only"),
+            "manageMessageQueue: {mq_403}"
+        );
         for (method, params) in [
             (
                 "retryPendingInput",
@@ -2028,15 +2048,6 @@ fn real_repo_engine_inv2_unsynced_cached_roost_cold_loro_403_and_legacy_meta_str
                     "workspaceId": ws.0,
                     "sessionId": sid_cold_loro.0,
                     "inputId": "u-cold-1"
-                }),
-            ),
-            (
-                "manageMessageQueue",
-                json!({
-                    "workspaceId": ws.0,
-                    "sessionId": sid_cold_loro.0,
-                    "action": "remove",
-                    "itemId": "u-cold-1"
                 }),
             ),
             (

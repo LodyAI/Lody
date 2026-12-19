@@ -37,6 +37,7 @@ use crate::e2ee::{
 };
 use crate::e2ee_adapter::{ControlBackendE2eeAdapter, HostBridgeKekAdapter};
 use crate::host_bridge::{ClientHostBridge, RemoteMachineRpcPort};
+use crate::namespace_registry::WorkspaceNamespaceRegistry;
 use crate::port::{ClientReply, E2eeState};
 use async_trait::async_trait;
 use lifecycle::WorkspaceE2eeSlot;
@@ -152,6 +153,7 @@ pub(super) type E2eeEventSink = Arc<dyn Fn(E2eeState) + Send + Sync>;
 pub(super) type E2eeEventSinkV2 = Arc<dyn Fn(E2eeStateV2) + Send + Sync>;
 pub(super) type E2eeRuntimeEventSink = Arc<dyn Fn(E2eeStateEvent) + Send + Sync>;
 pub(super) type PreLogoutHook = Arc<dyn Fn() + Send + Sync>;
+pub(super) use crate::e2ee::NamespaceResolverHook;
 /// Workspace-scoped factory producing an optional blind [`E2eeBackend`] transport.
 pub type BlindE2eeBackendFactory =
     Arc<dyn Fn(&WorkspaceId) -> Option<Arc<dyn E2eeBackend>> + Send + Sync>;
@@ -175,6 +177,8 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) event_sink_v2: RwLock<Option<E2eeEventSinkV2>>,
     pub(super) runtime_event_sink: RwLock<Option<E2eeRuntimeEventSink>>,
     pub(super) pre_logout_hook: RwLock<Option<PreLogoutHook>>,
+    pub(super) namespace_resolver: RwLock<Option<NamespaceResolverHook>>,
+    pub(super) fallback_namespaces: WorkspaceNamespaceRegistry,
     pub(super) last_unlocked_epoch: RwLock<BTreeMap<WorkspaceId, Option<u32>>>,
     pub(super) pins: WorkspaceModePins,
     pub(super) workspaces: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeSlot>>,
@@ -238,6 +242,8 @@ impl LoroE2eeRuntimeEngine {
             event_sink_v2: RwLock::new(None),
             runtime_event_sink: RwLock::new(None),
             pre_logout_hook: RwLock::new(None),
+            namespace_resolver: RwLock::new(None),
+            fallback_namespaces: WorkspaceNamespaceRegistry::new(),
             last_unlocked_epoch: RwLock::new(BTreeMap::new()),
             pins: WorkspaceModePins::new(),
             workspaces: RwLock::new(BTreeMap::new()),
@@ -337,6 +343,33 @@ impl LoroE2eeRuntimeEngine {
     /// Returns the shared [`RepoClientKeyringSync`] driving `RepoClient`.
     pub fn keyring_sync(&self) -> &Arc<RepoClientKeyringSync> {
         &self.keyring_sync
+    }
+
+    pub(super) fn has_namespace_resolver(&self) -> bool {
+        self.namespace_resolver.read().is_some()
+    }
+
+    /// Resolves a workspace [`loro_repo_client::Namespace`] through the runtime's single
+    /// authoritative [`WorkspaceNamespaceRegistry`] hook when attached, falling back to an
+    /// engine-local registry in isolated unit tests (`INV-7`).
+    pub(super) fn resolve_namespace_sync(
+        &self,
+        workspace_id: &WorkspaceId,
+        mode: &WorkspaceSecurityMode,
+        requested_remote_id: Option<String>,
+    ) -> PortResult<loro_repo_client::Namespace> {
+        if let Some(resolver) = self.namespace_resolver.read().clone() {
+            return resolver(workspace_id, mode, requested_remote_id);
+        }
+        self.fallback_namespaces
+            .reuse_or_open_namespace_with_mode_sync(
+                &self.repo_client,
+                self,
+                workspace_id,
+                mode,
+                requested_remote_id,
+                false,
+            )
     }
 
     pub(super) fn control_adapter(&self, workspace_id: &WorkspaceId) -> ControlBackendE2eeAdapter {
@@ -509,6 +542,10 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
 
     fn attach_pre_logout_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *self.pre_logout_hook.write() = Some(hook);
+    }
+
+    fn attach_namespace_resolver(&self, resolver: NamespaceResolverHook) {
+        *self.namespace_resolver.write() = Some(resolver);
     }
 
     async fn state_v2(&self, workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {

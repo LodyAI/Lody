@@ -45,11 +45,12 @@ use crate::rpc::roost_access::{
 };
 pub(crate) use crate::session_sync_recovery::SessionSyncHub;
 use crate::session_sync_recovery::{
-    HaltGateSnapshot, HaltSource, MAX_BACKGROUND_RECOVERY_PERMITS, RecoveryWaiterGuard,
-    RefreshPriority, RoostWindowMergeOutcome, SessionRefreshGate, SessionRoomPullOutcome,
-    WorkspaceE2eeHalt, doc_or_roost_is_working_quick, evaluate_session_recovery_trigger,
-    extract_context_window_usage, extract_mcp_server_ids_from_entry, merge_latest_roost_turns_into,
-    parse_roost_obs_cursor_value, prepend_older_roost_turns_into, pull_session_rooms_with_catchup,
+    HaltGateSnapshot, HaltSource, MAX_BACKGROUND_RECOVERY_PERMITS, NamespaceOpenMeta,
+    RecoveryWaiterGuard, RefreshPriority, RoostWindowMergeOutcome, SessionRefreshGate,
+    SessionRoomPullOutcome, WorkspaceE2eeHalt, doc_has_meaningful_data,
+    doc_or_roost_is_working_quick, evaluate_session_recovery_trigger, extract_context_window_usage,
+    extract_mcp_server_ids_from_entry, merge_latest_roost_turns_into, parse_roost_obs_cursor_value,
+    prepend_older_roost_turns_into, pull_session_rooms_with_catchup,
     refused_sync_state_for_auth_error, run_remote_status_observer,
     try_drain_and_clear_unconfirmed_uploads,
 };
@@ -61,20 +62,6 @@ use crate::session_sync_roost::{
 pub(crate) const MAX_BACKGROUND_SESSION_SYNCS: usize = 3;
 pub(crate) const STREAM_COALESCE_MS: u64 = 120;
 const BACKGROUND_COALESCE_MS: u64 = 500;
-
-/// Returns `true` only when a `:s:<sid>` snapshot contains at least one non-empty value or
-/// container, ignoring empty schema-initialized root maps/lists created by cold `ensure_room`.
-fn doc_has_meaningful_data(val: &Value) -> bool {
-    let Some(map) = val.as_object() else {
-        return !val.is_null();
-    };
-    map.values().any(|v| match v {
-        Value::Null => false,
-        Value::Array(arr) => !arr.is_empty(),
-        Value::Object(obj) => !obj.is_empty(),
-        _ => true,
-    })
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EmissionEdgeSignature {
@@ -88,19 +75,19 @@ struct EmissionEdgeSignature {
     history_sync_write_blocked: Option<bool>,
 }
 
-struct TrackedSession {
+pub(crate) struct TrackedSession {
     tracker: SessionProjectionTracker,
-    doc_value: Option<Value>,
-    roost_turns: Vec<RawRoostTurn>,
+    pub(crate) doc_value: Option<Value>,
+    pub(crate) roost_turns: Vec<RawRoostTurn>,
     roost_has_more: Option<bool>,
     roost_oldest_cursor: Option<String>,
     roost_window_gen: u64,
     halt_gen: u64,
-    e2ee_halted: bool,
+    pub(crate) e2ee_halted: bool,
     halt_source: Option<HaltSource>,
     write_blocked_by_e2ee: bool,
     roost_loading: bool,
-    roost_sync_state: RoostHistorySyncState,
+    pub(crate) roost_sync_state: RoostHistorySyncState,
     suppressed_turn_ids: HashSet<String>,
     authoritative_primary_by_business_id: HashMap<String, String>,
     roost_total_billable_user_turns: Option<usize>,
@@ -110,28 +97,28 @@ struct TrackedSession {
     recovery_backoff_step: u32,
     history_start: Option<u64>,
     history_anchor_id: Option<String>,
-    synced: bool,
+    pub(crate) synced: bool,
     status: String,
     reason: Option<String>,
     presence_entries: Vec<(String, Value)>,
     presence_expiry: tokio::sync::watch::Sender<Option<u64>>,
     last_edge_sig: Option<EmissionEdgeSignature>,
     has_published: bool,
-    dirty: bool,
+    pub(crate) dirty: bool,
     pending_since_ms: Option<u64>,
     last_publish_ms: Option<u64>,
     is_working: bool,
-    billable_turn_count: Option<usize>,
-    steer_receipts: HashMap<String, SteerReceipt>,
-    rpc_delivered_turns: HashSet<String>,
-    uncertain_inputs: HashSet<String>,
+    pub(crate) billable_turn_count: Option<usize>,
+    pub(crate) steer_receipts: HashMap<String, SteerReceipt>,
+    pub(crate) rpc_delivered_turns: HashSet<String>,
+    pub(crate) uncertain_inputs: HashSet<String>,
     order_seq: u64,
-    tasks: Vec<JoinHandle<()>>,
+    pub(crate) tasks: Vec<JoinHandle<()>>,
     flush_task: Option<JoinHandle<()>>,
 }
 
 impl TrackedSession {
-    fn new(
+    pub(crate) fn new(
         order_seq: u64,
         history_start: Option<u64>,
         history_anchor_id: Option<String>,
@@ -196,13 +183,13 @@ impl TrackedSession {
 }
 
 #[derive(Default)]
-struct WorkspaceSessionStore {
+pub(crate) struct WorkspaceSessionStore {
     current: Option<SessionId>,
     reserved: BTreeSet<SessionId>,
-    sessions: BTreeMap<SessionId, TrackedSession>,
+    pub(crate) sessions: BTreeMap<SessionId, TrackedSession>,
     next_order_seq: u64,
     last_subscriptions_sig: Option<(Vec<String>, Vec<String>)>,
-    workspace_e2ee_halt: Option<WorkspaceE2eeHalt>,
+    pub(crate) workspace_e2ee_halt: Option<WorkspaceE2eeHalt>,
 }
 
 impl WorkspaceSessionStore {
@@ -276,27 +263,29 @@ impl WorkspaceSessionStore {
 }
 
 pub(crate) struct WorkspaceSessionCoordinator {
-    workspace_id: WorkspaceId,
-    ns: RwLock<Namespace>,
+    pub(crate) workspace_id: WorkspaceId,
+    pub(crate) ns: RwLock<(Namespace, NamespaceOpenMeta)>,
     clock: Arc<dyn ClockPort>,
     event_bus: Arc<ClientEventBus>,
-    e2ee_engine: Arc<dyn ClientE2eeEngine>,
+    pub(crate) e2ee_engine: Arc<dyn ClientE2eeEngine>,
     role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
     default_role_policy: Arc<RwLock<WorkspaceRolePolicy>>,
     runtime_gen: Arc<Mutex<u64>>,
-    catalog_coord: RwLock<Option<Arc<WorkspaceCatalogCoordinator>>>,
-    remote_configured: AtomicBool,
-    workspace_halt_gen: AtomicU64,
+    pub(crate) catalog_coord: RwLock<Option<Arc<WorkspaceCatalogCoordinator>>>,
+    pub(crate) remote_configured: AtomicBool,
+    pub(crate) ns_gen: AtomicU64,
+    pub(crate) workspace_halt_gen: AtomicU64,
     remote_recovery_epoch: AtomicU64,
-    local_owner_hex: RwLock<Option<String>>,
+    pub(crate) local_owner_hex: RwLock<Option<String>>,
     workspace_cancel: CancellationToken,
-    namespace_cancel: Mutex<CancellationToken>,
-    remote_status_task: Mutex<Option<JoinHandle<()>>>,
-    recovery_tasks: Mutex<JoinSet<()>>,
-    store: Mutex<WorkspaceSessionStore>,
+    pub(crate) namespace_cancel: Mutex<CancellationToken>,
+    pub(crate) remote_status_task: Mutex<Option<JoinHandle<()>>>,
+    pub(crate) recovery_tasks: Mutex<JoinSet<()>>,
+    pub(crate) store: Mutex<WorkspaceSessionStore>,
     session_refresh_locks: Mutex<HashMap<SessionId, Arc<SessionRefreshGate>>>,
     background_recovery_permits: Arc<Semaphore>,
     in_flight_roost_uploads: Mutex<HashMap<SessionId, HashSet<String>>>,
+    stopped_receive_halted: Arc<Mutex<HashSet<WorkspaceId>>>,
 }
 
 impl WorkspaceSessionCoordinator {
@@ -304,6 +293,7 @@ impl WorkspaceSessionCoordinator {
     pub(crate) fn new(
         workspace_id: WorkspaceId,
         ns: Namespace,
+        ns_meta: NamespaceOpenMeta,
         clock: Arc<dyn ClockPort>,
         event_bus: Arc<ClientEventBus>,
         e2ee_engine: Arc<dyn ClientE2eeEngine>,
@@ -312,12 +302,18 @@ impl WorkspaceSessionCoordinator {
         runtime_gen: Arc<Mutex<u64>>,
         catalog_coord: Option<Arc<WorkspaceCatalogCoordinator>>,
         remote_configured: bool,
+        stopped_receive_halted: Arc<Mutex<HashSet<WorkspaceId>>>,
     ) -> Arc<Self> {
         let workspace_cancel = CancellationToken::new();
         let initial_ns_cancel = workspace_cancel.child_token();
+        let mut initial_store = WorkspaceSessionStore::default();
+        if ns.is_receive_halted() {
+            initial_store.workspace_e2ee_halt =
+                Some(WorkspaceE2eeHalt::receive_halted_placeholder());
+        }
         let coord = Arc::new(Self {
             workspace_id,
-            ns: RwLock::new(ns),
+            ns: RwLock::new((ns, ns_meta)),
             clock,
             event_bus,
             e2ee_engine,
@@ -326,6 +322,7 @@ impl WorkspaceSessionCoordinator {
             runtime_gen,
             catalog_coord: RwLock::new(catalog_coord),
             remote_configured: AtomicBool::new(remote_configured),
+            ns_gen: AtomicU64::new(0),
             workspace_halt_gen: AtomicU64::new(0),
             remote_recovery_epoch: AtomicU64::new(0),
             local_owner_hex: RwLock::new(None),
@@ -333,10 +330,11 @@ impl WorkspaceSessionCoordinator {
             namespace_cancel: Mutex::new(initial_ns_cancel),
             remote_status_task: Mutex::new(None),
             recovery_tasks: Mutex::new(JoinSet::new()),
-            store: Mutex::new(WorkspaceSessionStore::default()),
+            store: Mutex::new(initial_store),
             session_refresh_locks: Mutex::new(HashMap::new()),
             background_recovery_permits: Arc::new(Semaphore::new(MAX_BACKGROUND_RECOVERY_PERMITS)),
             in_flight_roost_uploads: Mutex::new(HashMap::new()),
+            stopped_receive_halted,
         });
         coord.spawn_remote_status_observer();
         coord
@@ -360,7 +358,7 @@ impl WorkspaceSessionCoordinator {
         self.namespace_cancel.lock().clone()
     }
 
-    fn rotate_namespace_cancel(&self) -> CancellationToken {
+    pub(crate) fn rotate_namespace_cancel(&self) -> CancellationToken {
         let mut guard = self.namespace_cancel.lock();
         guard.cancel();
         let next = self.workspace_cancel.child_token();
@@ -389,7 +387,6 @@ impl WorkspaceSessionCoordinator {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn mark_roost_upload_in_flight(
         &self,
         session_id: &SessionId,
@@ -402,7 +399,6 @@ impl WorkspaceSessionCoordinator {
             .insert(physical_turn_id.to_ascii_lowercase());
     }
 
-    #[allow(dead_code)]
     pub(crate) fn unmark_roost_upload_in_flight(
         &self,
         session_id: &SessionId,
@@ -417,7 +413,7 @@ impl WorkspaceSessionCoordinator {
         }
     }
 
-    fn in_flight_uploads_for(&self, session_id: &SessionId) -> HashSet<String> {
+    pub(crate) fn in_flight_uploads_for(&self, session_id: &SessionId) -> HashSet<String> {
         self.in_flight_roost_uploads
             .lock()
             .get(session_id)
@@ -427,6 +423,27 @@ impl WorkspaceSessionCoordinator {
 
     pub(crate) fn is_remote_configured(&self) -> bool {
         self.remote_configured.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_workspace_receive_halted(&self) -> bool {
+        if self.is_ns_receive_halted() {
+            return true;
+        }
+        self.store
+            .lock()
+            .workspace_e2ee_halt
+            .as_ref()
+            .is_some_and(|halt| {
+                halt.source == HaltSource::ReceiveHalted || halt.reason == "e2ee_upgrade_required"
+            })
+    }
+
+    pub(crate) fn is_ns_receive_halted(&self) -> bool {
+        self.ns.read().0.is_receive_halted()
+    }
+
+    pub(crate) fn workspace_e2ee_halt_snapshot(&self) -> Option<WorkspaceE2eeHalt> {
+        self.store.lock().workspace_e2ee_halt.clone()
     }
 
     pub(crate) fn is_encrypted_workspace(&self) -> bool {
@@ -456,7 +473,6 @@ impl WorkspaceSessionCoordinator {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn roost_projection_options_for(
         &self,
         session_id: &SessionId,
@@ -503,6 +519,10 @@ impl WorkspaceSessionCoordinator {
         armed_sessions: &mut HashSet<SessionId>,
         current_epoch: u64,
     ) -> Vec<(SessionId, Duration)> {
+        if self.is_ns_receive_halted() {
+            armed_sessions.clear();
+            return Vec::new();
+        }
         let mut store = self.store.lock();
         if store.workspace_e2ee_halt.is_some() {
             armed_sessions.clear();
@@ -529,7 +549,7 @@ impl WorkspaceSessionCoordinator {
         ready
     }
 
-    fn clear_session_refresh_waiters(&self) {
+    pub(crate) fn clear_session_refresh_waiters(&self) {
         let gates = self.session_refresh_locks.lock();
         for gate in gates.values() {
             gate.clear_waiter();
@@ -542,7 +562,10 @@ impl WorkspaceSessionCoordinator {
         delay: Duration,
         cancel: CancellationToken,
     ) {
-        if cancel.is_cancelled() || tokio::runtime::Handle::try_current().is_err() {
+        if cancel.is_cancelled()
+            || self.workspace_cancel.is_cancelled()
+            || tokio::runtime::Handle::try_current().is_err()
+        {
             return;
         }
         let gate = self.session_refresh_gate(&sid);
@@ -552,6 +575,10 @@ impl WorkspaceSessionCoordinator {
         };
         let coord = Arc::clone(self);
         let mut set = self.recovery_tasks.lock();
+        if cancel.is_cancelled() || self.workspace_cancel.is_cancelled() {
+            gate.release_waiter(waiter_token);
+            return;
+        }
         while set.try_join_next().is_some() {}
         set.spawn(async move {
             let mut waiter_guard = RecoveryWaiterGuard::new(Arc::clone(&gate), waiter_token);
@@ -579,10 +606,13 @@ impl WorkspaceSessionCoordinator {
             };
             waiter_guard.release_now();
             while let Some(next_pull) = gate.take_pending_for(true) {
-                let stop = cancel.is_cancelled() || coord.workspace_cancel.is_cancelled() || {
-                    let store = coord.store.lock();
-                    store.workspace_e2ee_halt.is_some() || !store.sessions.contains_key(&sid)
-                };
+                let stop = cancel.is_cancelled()
+                    || coord.workspace_cancel.is_cancelled()
+                    || coord.is_ns_receive_halted()
+                    || {
+                        let store = coord.store.lock();
+                        store.workspace_e2ee_halt.is_some() || !store.sessions.contains_key(&sid)
+                    };
                 if stop {
                     break;
                 }
@@ -592,22 +622,30 @@ impl WorkspaceSessionCoordinator {
     }
 
     fn spawn_remote_status_observer(self: &Arc<Self>) {
-        let prev = self.remote_status_task.lock().take();
+        let prev = {
+            let store = self.store.lock();
+            let ns = self.ns.read().0.clone();
+            let cancel = self.current_namespace_cancel();
+            let mut remote_slot = self.remote_status_task.lock();
+            let old = remote_slot.take();
+            if ns.is_receive_halted()
+                || store.workspace_e2ee_halt.is_some()
+                || cancel.is_cancelled()
+                || self.workspace_cancel.is_cancelled()
+                || !self.remote_configured.load(Ordering::Acquire)
+                || tokio::runtime::Handle::try_current().is_err()
+            {
+                old
+            } else {
+                let coord = Arc::clone(self);
+                let handle = tokio::spawn(run_remote_status_observer(coord, ns, cancel));
+                *remote_slot = Some(handle);
+                old
+            }
+        };
         if let Some(task) = prev {
             task.abort();
         }
-        let is_halted = self.store.lock().workspace_e2ee_halt.is_some();
-        if is_halted
-            || !self.remote_configured.load(Ordering::Acquire)
-            || tokio::runtime::Handle::try_current().is_err()
-        {
-            return;
-        }
-        let coord = Arc::clone(self);
-        let ns = self.namespace();
-        let cancel = self.current_namespace_cancel();
-        let handle = tokio::spawn(run_remote_status_observer(coord, ns, cancel));
-        *self.remote_status_task.lock() = Some(handle);
     }
 
     fn is_read_only_role(&self) -> bool {
@@ -620,8 +658,19 @@ impl WorkspaceSessionCoordinator {
         policy == WorkspaceRolePolicy::ReadOnlyRole
     }
 
-    fn namespace(&self) -> Namespace {
-        self.ns.read().clone()
+    pub(crate) fn namespace(&self) -> Namespace {
+        self.ns.read().0.clone()
+    }
+
+    pub(crate) fn namespace_with_gen(&self) -> (Namespace, u64) {
+        let guard = self.ns.read();
+        let ns_gen = self.ns_gen.load(Ordering::Acquire);
+        (guard.0.clone(), ns_gen)
+    }
+
+    pub(crate) fn namespace_if_matches(&self, expected: &NamespaceOpenMeta) -> Option<Namespace> {
+        let guard = self.ns.read();
+        (guard.1 == *expected).then(|| guard.0.clone())
     }
 
     /// All-direction namespace rebind (`false->true`, `true->false`, `true->true`, `false->false`)
@@ -631,15 +680,48 @@ impl WorkspaceSessionCoordinator {
     pub(crate) fn replace_namespace(
         self: &Arc<Self>,
         ns: Namespace,
+        ns_meta: NamespaceOpenMeta,
         catalog_coord: Option<Arc<WorkspaceCatalogCoordinator>>,
         remote_configured: bool,
     ) {
-        let next_cancel = self.rotate_namespace_cancel();
-        let old_remote_task = self.remote_status_task.lock().take();
-        let mut old_recovery = std::mem::take(&mut *self.recovery_tasks.lock());
+        if self.workspace_cancel.is_cancelled() {
+            return;
+        }
+        self.sync_receive_halted_state(Some(&ns));
 
-        let (drained_handles, non_halted_ids, recovery_ids, emit_offline_ids) = {
+        // Canonical lock order `store -> ns -> namespace_cancel / remote_status_task / recovery_tasks`:
+        // atomically swap `self.ns` + `remote_configured`, rotate `namespace_cancel`, and drain
+        // `st.tasks` & `remote_status_task` so concurrent observer spawns can NEVER pair `old_ns`
+        // with `next_cancel`.
+        let (
+            next_cancel,
+            prev_remote,
+            old_ns,
+            ns_is_halted,
+            old_remote_task,
+            mut old_recovery,
+            drained_handles,
+            non_halted_ids,
+            recovery_ids,
+            emit_offline_ids,
+        ) = {
             let mut store = self.store.lock();
+            let (old_ns, ns_is_halted) = {
+                let mut ns_guard = self.ns.write();
+                let halted = ns_guard.0.is_receive_halted() || ns.is_receive_halted();
+                if halted {
+                    ns.set_receive_halted(true);
+                }
+                let old = std::mem::replace(&mut *ns_guard, (ns, ns_meta)).0;
+                self.ns_gen.fetch_add(1, Ordering::AcqRel);
+                (old, halted)
+            };
+            let prev_remote = self
+                .remote_configured
+                .swap(remote_configured, Ordering::AcqRel);
+            let next_cancel = self.rotate_namespace_cancel();
+            let old_remote_task = self.remote_status_task.lock().take();
+            let old_recovery = std::mem::take(&mut *self.recovery_tasks.lock());
             let ws_halted = store.workspace_e2ee_halt.is_some();
             let read_only = self.is_read_only_role();
             let mut handles = Vec::new();
@@ -666,7 +748,18 @@ impl WorkspaceSessionCoordinator {
                     recover.push(sid.clone());
                 }
             }
-            (handles, rebind, recover, offline_emit)
+            (
+                next_cancel,
+                prev_remote,
+                old_ns,
+                ns_is_halted,
+                old_remote_task,
+                old_recovery,
+                handles,
+                rebind,
+                recover,
+                offline_emit,
+            )
         };
 
         // Abort all old handles and drop old Namespace strictly outside every mutex.
@@ -679,17 +772,14 @@ impl WorkspaceSessionCoordinator {
         for h in drained_handles {
             h.abort();
         }
-
-        let prev_remote = self
-            .remote_configured
-            .swap(remote_configured, Ordering::AcqRel);
-        let old_ns = {
-            let mut ns_guard = self.ns.write();
-            std::mem::replace(&mut *ns_guard, ns)
-        };
         drop(old_ns);
+
+        let still_halted = ns_is_halted && self.sync_receive_halted_from_ns();
         if catalog_coord.is_some() {
             *self.catalog_coord.write() = catalog_coord;
+        }
+        if still_halted {
+            return;
         }
 
         self.spawn_remote_status_observer();
@@ -963,6 +1053,9 @@ impl WorkspaceSessionCoordinator {
 
         let decision = {
             let mut store = self.store.lock();
+            if self.workspace_cancel.is_cancelled() {
+                return;
+            }
             let is_current = store.current.as_ref() == Some(session_id);
             let Some(st) = store.sessions.get_mut(session_id) else {
                 return;
@@ -1019,7 +1112,9 @@ impl WorkspaceSessionCoordinator {
                     }
                 });
                 let mut store = self.store.lock();
-                if let Some(st) = store.sessions.get_mut(session_id) {
+                if !self.workspace_cancel.is_cancelled()
+                    && let Some(st) = store.sessions.get_mut(session_id)
+                {
                     st.flush_task = Some(handle);
                 } else {
                     handle.abort();
@@ -1078,7 +1173,7 @@ impl WorkspaceSessionCoordinator {
         .await
     }
 
-    fn apply_terminal_halt_to_session(
+    pub(crate) fn apply_terminal_halt_to_session(
         st: &mut TrackedSession,
         reason: &str,
         sync_state: RoostHistorySyncState,
@@ -1115,77 +1210,10 @@ impl WorkspaceSessionCoordinator {
         handles
     }
 
-    pub(crate) fn halt_for_e2ee(
-        self: &Arc<Self>,
-        reason: &str,
-        sync_state: RoostHistorySyncState,
-        purge_decrypted_cache: bool,
-    ) {
-        self.halt_for_e2ee_with_source(
-            reason,
-            sync_state,
-            purge_decrypted_cache,
-            HaltSource::Custody,
-        );
-    }
-
-    pub(crate) fn halt_for_e2ee_with_source(
-        self: &Arc<Self>,
-        reason: &str,
-        sync_state: RoostHistorySyncState,
-        purge_decrypted_cache: bool,
-        source: HaltSource,
-    ) {
-        self.workspace_halt_gen.fetch_add(1, Ordering::AcqRel);
-        drop(self.rotate_namespace_cancel());
-        let old_remote_task = self.remote_status_task.lock().take();
-        let mut old_recovery = std::mem::take(&mut *self.recovery_tasks.lock());
-        if purge_decrypted_cache {
-            *self.local_owner_hex.write() = None;
-        }
-        let (sids, handles): (Vec<SessionId>, Vec<JoinHandle<()>>) = {
-            let mut store = self.store.lock();
-            store.workspace_e2ee_halt = Some(WorkspaceE2eeHalt {
-                reason: reason.to_string(),
-                sync_state: sync_state.clone(),
-                purge_decrypted_cache,
-                source,
-            });
-            let mut ids = Vec::with_capacity(store.sessions.len());
-            let mut drained = Vec::new();
-            for (sid, st) in &mut store.sessions {
-                drained.extend(Self::apply_terminal_halt_to_session(
-                    st,
-                    reason,
-                    sync_state.clone(),
-                    purge_decrypted_cache,
-                    source,
-                ));
-                ids.push(sid.clone());
-            }
-            (ids, drained)
-        };
-        if let Some(task) = old_remote_task {
-            task.abort();
-        }
-        old_recovery.abort_all();
-        drop(old_recovery);
-        self.clear_session_refresh_waiters();
-        for h in handles {
-            h.abort();
-        }
-        for sid in sids {
-            self.flush_session_now(&sid);
-        }
-    }
-
     /// Synchronously aborts all observers, purges decrypted caches, and clears
     /// `local_owner_hex` for every tracked session during logout (before `emit_state`).
     pub(crate) fn halt_for_logout(&self) {
         self.workspace_halt_gen.fetch_add(1, Ordering::AcqRel);
-        drop(self.rotate_namespace_cancel());
-        let old_remote = self.remote_status_task.lock().take();
-        let mut old_recovery = std::mem::take(&mut *self.recovery_tasks.lock());
         *self.local_owner_hex.write() = None;
         let sync_state = RoostHistorySyncState {
             source: "streams".to_string(),
@@ -1193,8 +1221,11 @@ impl WorkspaceSessionCoordinator {
             http_status: None,
             write_blocked: Some(true),
         };
-        let handles: Vec<JoinHandle<()>> = {
+        let (old_remote, mut old_recovery, handles) = {
             let mut store = self.store.lock();
+            drop(self.rotate_namespace_cancel());
+            let old_remote = self.remote_status_task.lock().take();
+            let old_recovery = std::mem::take(&mut *self.recovery_tasks.lock());
             store.workspace_e2ee_halt = Some(WorkspaceE2eeHalt {
                 reason: "e2ee_workspace_locked".to_string(),
                 sync_state: sync_state.clone(),
@@ -1211,7 +1242,7 @@ impl WorkspaceSessionCoordinator {
                     HaltSource::Custody,
                 ));
             }
-            drained
+            (old_remote, old_recovery, drained)
         };
         if let Some(task) = old_remote {
             task.abort();
@@ -1318,34 +1349,6 @@ impl WorkspaceSessionCoordinator {
         self.record_refresh_failure_with_sync(session_id, err, sync_state, false, false, immediate);
     }
 
-    async fn handle_receive_halted(
-        self: &Arc<Self>,
-        _session_id: &SessionId,
-        _immediate: bool,
-    ) -> PortError {
-        let (reason, sync, purge) =
-            match resolve_e2ee_custody_state(self.e2ee_engine.as_ref(), &self.workspace_id).await {
-                CustodyVerdict::Terminal {
-                    reason,
-                    sync_state,
-                    purge_cache,
-                } => (reason, sync_state, purge_cache),
-                _ => (
-                    "e2ee_upgrade_required".to_string(),
-                    RoostHistorySyncState {
-                        source: "streams".to_string(),
-                        phase: "refused".to_string(),
-                        http_status: None,
-                        write_blocked: Some(true),
-                    },
-                    false,
-                ),
-            };
-        let err = PortError::new(PortErrorKind::Forbidden, reason.clone());
-        self.halt_for_e2ee_with_source(&reason, sync, purge, HaltSource::ReceiveHalted);
-        err
-    }
-
     pub(crate) async fn refresh_session(
         self: &Arc<Self>,
         session_id: &SessionId,
@@ -1399,6 +1402,7 @@ impl WorkspaceSessionCoordinator {
         let followup_pull = pull_once && self.remote_configured.load(Ordering::Acquire);
         if let Some(next_pull) = gate.take_pending_for(followup_pull)
             && !cancel.is_cancelled()
+            && !self.is_ns_receive_halted()
             && self.store.lock().workspace_e2ee_halt.is_none()
         {
             drop(
@@ -1415,19 +1419,26 @@ impl WorkspaceSessionCoordinator {
         pull_once: bool,
         immediate: bool,
     ) -> PortResult<()> {
-        let start_ws_halt_gen = self.workspace_halt_gen.load(Ordering::Acquire);
-        let halt_gate = {
+        self.sync_receive_halted_from_ns();
+        let (ns, start_ns_gen) = self.namespace_with_gen();
+        let (start_ws_halt_gen, ns_halted, halt_gate) = {
             let store = self.store.lock();
+            let start_gen = self.workspace_halt_gen.load(Ordering::Acquire);
+            let ns_halted = ns.is_receive_halted();
             let st = store.sessions.get(session_id);
-            HaltGateSnapshot {
-                ws_halt: store.workspace_e2ee_halt.clone(),
+            let gate = HaltGateSnapshot {
+                ws_halt: store
+                    .workspace_e2ee_halt
+                    .clone()
+                    .or_else(|| ns_halted.then(WorkspaceE2eeHalt::receive_halted_placeholder)),
+                ns_halted,
                 session_halt_gen: st.map(|s| s.halt_gen),
                 session_halted: st.is_some_and(|s| s.e2ee_halted),
                 session_halt_source: st.and_then(|s| s.halt_source),
                 session_reason: st.and_then(|s| s.reason.clone()),
-            }
+            };
+            (start_gen, ns_halted, gate)
         };
-        let ns = self.namespace();
         let remote = self.remote_configured.load(Ordering::Acquire);
         let encrypted = self.is_encrypted_workspace();
         let read_only_role = self.is_read_only_role();
@@ -1455,6 +1466,7 @@ impl WorkspaceSessionCoordinator {
         // Strict unhalt gate (`REQ-E2EE-27`): offline / `LocalOnly` refreshes NEVER clear a
         // latched `workspace_e2ee_halt` OR a halted sibling session's `st.e2ee_halted`.
         if let Some(reason) = halt_gate.entry_block_reason(pull_once, remote, e2ee_state.as_ref()) {
+            self.sync_receive_halted_from_ns();
             self.flush_session_now(session_id);
             return Err(PortError::new(PortErrorKind::Forbidden, reason));
         }
@@ -1532,6 +1544,7 @@ impl WorkspaceSessionCoordinator {
         if let Some(reason) =
             halt_gate.post_pull_block_reason(remote_sync_err.is_some(), sync_had_zero_blocked_rooms)
         {
+            self.sync_receive_halted_from_ns();
             self.flush_session_now(session_id);
             return Err(PortError::new(PortErrorKind::Forbidden, reason));
         }
@@ -1673,6 +1686,7 @@ impl WorkspaceSessionCoordinator {
             sync_had_zero_blocked_rooms,
             None,
         ) {
+            self.sync_receive_halted_from_ns();
             self.flush_session_now(session_id);
             return Err(PortError::new(PortErrorKind::Forbidden, reason));
         }
@@ -1765,23 +1779,51 @@ impl WorkspaceSessionCoordinator {
             sync_had_zero_blocked_rooms,
             latest_e2ee_state.as_ref(),
         ) {
+            self.sync_receive_halted_from_ns();
             self.flush_session_now(session_id);
             return Err(PortError::new(PortErrorKind::Forbidden, reason));
         }
 
-        let (was_halted, schedule_epoch_catchup, sibling_halted_ids) = {
+        if !halt_gate.is_halted() && self.sync_receive_halted_from_ns() {
+            self.flush_session_now(session_id);
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_upgrade_required",
+            ));
+        }
+
+        let clear_receive_halted =
+            pull_once && remote && remote_sync_err.is_none() && sync_had_zero_blocked_rooms;
+        let (was_halted, cleared_receive_halted, schedule_epoch_catchup, sibling_halted_ids) = {
             let mut store = self.store.lock();
+            // Lock order is strictly `store -> ns` (no caller acquires `store` while holding `ns`).
+            // Holding `ns_guard` across validation, store commit, and `set_receive_halted(false)`
+            // makes unhalting atomic with respect to `replace_namespace`'s `self.ns.write()`.
+            let ns_guard = self.ns.read();
             let ws_was_halted = store.workspace_e2ee_halt.is_some();
+            let ws_halt_reason = store.workspace_e2ee_halt.as_ref().map(|h| h.reason.clone());
             let Some(st) = store.sessions.get_mut(session_id) else {
                 return Ok(());
             };
-            if self.workspace_halt_gen.load(Ordering::Acquire) != start_ws_halt_gen
+            let cur_ws_halt_gen = self.workspace_halt_gen.load(Ordering::Acquire);
+            if cur_ws_halt_gen != start_ws_halt_gen
                 || halt_gate.session_halt_gen.is_some_and(|g| st.halt_gen != g)
             {
                 let reason = st
                     .reason
                     .clone()
                     .unwrap_or_else(|| "e2ee_workspace_locked".to_string());
+                return Err(PortError::new(PortErrorKind::Forbidden, reason));
+            }
+            let commit_ns_halted = ns_guard.0.is_receive_halted();
+            let ns_rotated = self.ns_gen.load(Ordering::Acquire) != start_ns_gen;
+            let needs_ns_unhalt = halt_gate.requires_zero_blocked_rooms() || commit_ns_halted;
+            if (commit_ns_halted && !ns_halted)
+                || (needs_ns_unhalt && (!clear_receive_halted || ns_rotated))
+            {
+                let reason = ws_halt_reason
+                    .or_else(|| st.reason.clone())
+                    .unwrap_or_else(|| "e2ee_upgrade_required".to_string());
                 return Err(PortError::new(PortErrorKind::Forbidden, reason));
             }
             if let Some(doc_val) = doc_opt {
@@ -1863,9 +1905,30 @@ impl WorkspaceSessionCoordinator {
                 } else {
                     Vec::new()
                 };
-            (prev_halted, epoch_catchup, sibling_halted)
+            let did_clear_receive_halted = if clear_receive_halted
+                && (prev_halted || ns_halted || commit_ns_halted)
+                && cur_ws_halt_gen == start_ws_halt_gen
+                && !ns_rotated
+            {
+                ns_guard.0.set_receive_halted(false);
+                true
+            } else {
+                false
+            };
+            drop(ns_guard);
+            (
+                prev_halted,
+                did_clear_receive_halted,
+                epoch_catchup,
+                sibling_halted,
+            )
         };
 
+        if cleared_receive_halted && !self.is_ns_receive_halted() {
+            self.stopped_receive_halted
+                .lock()
+                .remove(&self.workspace_id);
+        }
         if was_halted {
             self.spawn_remote_status_observer();
             self.spawn_session_observers(session_id);
@@ -1889,7 +1952,11 @@ impl WorkspaceSessionCoordinator {
 
     fn spawn_session_observers(self: &Arc<Self>, session_id: &SessionId) {
         let mut store = self.store.lock();
-        if store.workspace_e2ee_halt.is_some() {
+        // Canonical lock order `store -> ns -> namespace_cancel`: read `self.ns` AFTER locking
+        // `self.store` so this observer spawn can NEVER pair a stale `old_ns` with `next_cancel`
+        // rotated by `replace_namespace`.
+        let ns = self.ns.read().0.clone();
+        if store.workspace_e2ee_halt.is_some() || ns.is_receive_halted() {
             return;
         }
         let Some(st) = store.sessions.get_mut(session_id) else {
@@ -1898,9 +1965,11 @@ impl WorkspaceSessionCoordinator {
         if st.e2ee_halted || !st.tasks.is_empty() {
             return;
         }
-        let mut spawned = Vec::new();
-        let ns = self.namespace();
         let cancel = self.current_namespace_cancel();
+        if cancel.is_cancelled() {
+            return;
+        }
+        let mut spawned = Vec::new();
 
         // 1. Session Doc observer (`session-{sid}`)
         let doc_coord = Arc::clone(self);
@@ -2257,11 +2326,49 @@ impl WorkspaceSessionCoordinator {
         Ok(())
     }
 
+    /// Ensures `session_id` has a tracked entry in `self.store` before recording `input_id` as
+    /// uncertain (e.g. `createSession` when `[doc]` / `[roost]` upload is unconfirmed prior to
+    /// `open_session`), so the uncertain receipt is never silently dropped.
+    pub(crate) fn ensure_tracked_and_mark_uncertain_input(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        input_id: String,
+    ) {
+        let evicted = {
+            let mut store = self.store.lock();
+            if let Some(st) = store.sessions.get_mut(session_id) {
+                st.uncertain_inputs.insert(input_id);
+                Vec::new()
+            } else {
+                let order_seq = store.bump_order();
+                let active_halt = store.workspace_e2ee_halt.clone();
+                let mut created =
+                    TrackedSession::new(order_seq, None, None, self.is_read_only_role());
+                if let Some(ref halt) = active_halt {
+                    drop(Self::apply_terminal_halt_to_session(
+                        &mut created,
+                        &halt.reason,
+                        halt.sync_state.clone(),
+                        halt.purge_decrypted_cache,
+                        halt.source,
+                    ));
+                }
+                created.uncertain_inputs.insert(input_id);
+                store.sessions.insert(session_id.clone(), created);
+                store.trim_background_retained()
+            }
+        };
+        if !evicted.is_empty() {
+            self.prune_session_refresh_gates(&evicted);
+        }
+    }
+
     pub(crate) async fn open_session(
         self: &Arc<Self>,
         params: OpenSessionParams,
         make_current: bool,
     ) -> PortResult<()> {
+        self.sync_receive_halted_from_ns();
         let sid = SessionId(params.session_id.clone());
         let evicted = {
             let mut store = self.store.lock();
@@ -2301,6 +2408,7 @@ impl WorkspaceSessionCoordinator {
         self.prune_session_refresh_gates(&evicted);
 
         self.verify_custody_before_session_access().await?;
+        self.sync_receive_halted_from_ns();
         self.spawn_session_observers(&sid);
         self.emit_subscriptions_if_changed(false);
         self.refresh_session(&sid, true, true).await?;
@@ -2340,6 +2448,7 @@ impl WorkspaceSessionCoordinator {
     }
 
     pub(crate) async fn ensure_session(self: &Arc<Self>, session_id: String) -> PortResult<()> {
+        self.sync_receive_halted_from_ns();
         let sid = SessionId(session_id.clone());
         {
             let mut store = self.store.lock();
@@ -2363,7 +2472,8 @@ impl WorkspaceSessionCoordinator {
             entry.order_seq = order_seq;
         }
         self.verify_custody_before_session_access().await?;
-        let already_synced = {
+        let ns_halted = self.sync_receive_halted_from_ns();
+        let already_synced = !ns_halted && {
             let store = self.store.lock();
             store.workspace_e2ee_halt.is_none()
                 && store
@@ -2442,6 +2552,7 @@ impl WorkspaceSessionCoordinator {
             .and_then(|c| c.session_meta_fields(&sid.0))
             .is_some_and(|m| is_roost_session(&m));
 
+        self.sync_receive_halted_from_ns();
         let mode = {
             let mut store = self.store.lock();
             if let Some(ref halt) = store.workspace_e2ee_halt {
@@ -2816,118 +2927,13 @@ impl WorkspaceSessionCoordinator {
         )
     }
 
-    pub(crate) fn set_steer_receipt(
-        &self,
-        session_id: &SessionId,
-        turn_id: String,
-        target_id: String,
-        state: &str,
-    ) {
-        let mut store = self.store.lock();
-        if let Some(st) = store.sessions.get_mut(session_id) {
-            st.steer_receipts.insert(
-                turn_id,
-                SteerReceipt {
-                    target_id,
-                    state: state.to_string(),
-                },
-            );
-        }
-    }
-
-    pub(crate) fn clear_steer_receipt(&self, session_id: &SessionId, turn_id: &str) {
-        let mut store = self.store.lock();
-        if let Some(st) = store.sessions.get_mut(session_id) {
-            st.steer_receipts.remove(turn_id);
-        }
-    }
-
-    pub(crate) fn mark_rpc_delivered(&self, session_id: &SessionId, turn_id: String) {
-        let mut store = self.store.lock();
-        if let Some(st) = store.sessions.get_mut(session_id) {
-            st.rpc_delivered_turns.insert(turn_id.clone());
-            st.uncertain_inputs.remove(&turn_id);
-        }
-    }
-
-    pub(crate) fn clear_uncertain_input(&self, session_id: &SessionId, input_id: &str) {
-        let mut store = self.store.lock();
-        if let Some(st) = store.sessions.get_mut(session_id) {
-            st.uncertain_inputs.remove(input_id);
-        }
-    }
-
-    pub(crate) fn billable_turn_count(&self, session_id: &SessionId) -> Option<usize> {
-        let remote = self.remote_configured.load(Ordering::Acquire);
-        self.store
-            .lock()
-            .sessions
-            .get(session_id)
-            .filter(|st| {
-                !st.e2ee_halted
-                    && (!remote || st.roost_sync_state.phase == "ready")
-                    && (st.synced || st.doc_value.is_some() || !st.roost_turns.is_empty())
-            })
-            .and_then(|st| st.billable_turn_count)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn session_doc_and_roost_snapshot(
-        &self,
-        session_id: &SessionId,
-    ) -> Option<(bool, Option<Value>, Vec<RawRoostTurn>)> {
-        self.store
-            .lock()
-            .sessions
-            .get(session_id)
-            .map(|st| (st.synced, st.doc_value.clone(), st.roost_turns.clone()))
-    }
-
-    /// Returns `(remote_synced, doc_value, roost_turns)` for authoritative RPC consumers (`INV-2`).
-    ///
-    /// Unlike `st.synced` (which tracks local UI hydration), `remote_synced` is `false` whenever
-    /// an online workspace session is still in `"retrying"`, `"refused"`, or `"loading"` (or
-    /// `e2ee_halted`), ensuring `sendTurn`, `controlTurn`, and `inspectProposal` run a strict
-    /// remote pull instead of trusting stale local cache.
-    pub(crate) fn session_remote_synced_snapshot(
-        &self,
-        session_id: &SessionId,
-    ) -> Option<(bool, Option<Value>, Vec<RawRoostTurn>)> {
-        let remote = self.remote_configured.load(Ordering::Acquire);
-        self.store.lock().sessions.get(session_id).map(|st| {
-            let remote_synced =
-                st.synced && !st.e2ee_halted && (!remote || st.roost_sync_state.phase == "ready");
-            (remote_synced, st.doc_value.clone(), st.roost_turns.clone())
-        })
-    }
-
-    pub(crate) fn set_doc_value_and_flush(
-        self: &Arc<Self>,
-        session_id: &SessionId,
-        doc_value: Value,
-    ) {
-        let present = {
-            let mut store = self.store.lock();
-            if let Some(st) = store.sessions.get_mut(session_id) {
-                st.doc_value = Some(doc_value);
-                st.dirty = true;
-                true
-            } else {
-                false
-            }
-        };
-        if present {
-            self.flush_session_now(session_id);
-        }
-    }
-
     pub(crate) fn abort_all(&self) {
         self.workspace_cancel.cancel();
-        let old_remote = self.remote_status_task.lock().take();
-        let mut old_recovery = std::mem::take(&mut *self.recovery_tasks.lock());
         *self.local_owner_hex.write() = None;
-        let handles: Vec<JoinHandle<()>> = {
+        let (old_remote, mut old_recovery, handles) = {
             let mut store = self.store.lock();
+            let old_remote = self.remote_status_task.lock().take();
+            let old_recovery = std::mem::take(&mut *self.recovery_tasks.lock());
             store.current = None;
             store.reserved.clear();
             let mut drained = Vec::new();
@@ -2935,7 +2941,7 @@ impl WorkspaceSessionCoordinator {
                 drained.extend(st.take_tasks());
                 st.roost_turns.clear();
             }
-            drained
+            (old_remote, old_recovery, drained)
         };
         self.session_refresh_locks.lock().clear();
         self.in_flight_roost_uploads.lock().clear();

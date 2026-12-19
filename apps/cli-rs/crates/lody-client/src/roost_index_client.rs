@@ -1818,7 +1818,6 @@ pub(crate) async fn load_suppressed_turn_ids(
 }
 
 /// Inserts or updates one unconfirmed-upload suppression record in `lody_mc_supp_v1`.
-#[allow(dead_code)]
 pub(crate) async fn upsert_unconfirmed_upload(
     roost: &RoostHandle,
     record: &UnconfirmedUploadRecord,
@@ -1890,7 +1889,6 @@ pub(crate) async fn clear_room_unconfirmed_uploads(
 }
 
 /// Records a burned `CreateOnce` primary in `lody_mc_supp_v1` (`REQ-WRITE-07`).
-#[allow(dead_code)]
 pub(crate) async fn mark_burned_primary(
     roost: &RoostHandle,
     record: &BurnedPrimaryRecord,
@@ -1916,7 +1914,6 @@ pub(crate) async fn mark_burned_primary(
 }
 
 /// Reads a burned primary record without removing it.
-#[allow(dead_code)]
 pub(crate) async fn peek_burned_primary(
     roost: &RoostHandle,
     logical_turn_id: &str,
@@ -1937,7 +1934,6 @@ pub(crate) async fn peek_burned_primary(
 }
 
 /// Atomically reads and removes a burned primary record via CAS (`MAX_CAS_RETRIES = 8`).
-#[allow(dead_code)]
 pub(crate) async fn take_burned_primary(
     roost: &RoostHandle,
     logical_turn_id: &str,

@@ -754,7 +754,7 @@ pub(super) async fn handle_project_settings(
             )
             .await?;
             let wf_id = workspace_flock_id(&ws);
-            if !runtime.read_only_offline() && runtime.namespace_has_remote(&ws) {
+            if super::roost_access::require_attached_remote_if_cloud_online(runtime, &ws)? {
                 let wf_sid = lody_ports::SessionId("workspace-flock".to_string());
                 super::roost_ops::pull_room_strict_bounded(
                     runtime,

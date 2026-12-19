@@ -13,7 +13,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -26,9 +25,8 @@ use lody_ports::{
 };
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{
-    ProtectFailureKind, RemoteHealthState, RepoError, RoomKey, RoomKind, RoostBatchWrite,
-    RoostErrorKind, RoostIndexEntry, RoostIndexKey, RoostIndexPut, RoostParentRef, RoostQuery,
-    WireValue,
+    RepoError, RoomKey, RoomKind, RoostBatchWrite, RoostErrorKind, RoostIndexEntry, RoostIndexKey,
+    RoostIndexPut, RoostParentRef, RoostQuery, WireValue,
 };
 use loro_repo_client::{
     ClientError, DocHandle, Namespace, ReadMode, RoostHandle, RoostWriteBatchOpts,
@@ -38,6 +36,11 @@ use serde_json::{Map, Value, json};
 use super::roost_ops::{
     ROOST_RECOVERY_PULL_TIMEOUT_MS, map_roost_read_error, pull_room_strict_bounded,
 };
+pub(crate) use super::roost_steer_write::send_roost_guide_turn;
+use super::roost_steer_write::{
+    clear_roost_burned_primary, peek_roost_burned_primary, retire_burned_primary_supersession,
+};
+pub(crate) use super::roost_upload_confirm::*;
 use super::steer::{build_human_author, history_items_from_input_config, push_map_entry_set_op};
 use super::turns::{history_entry_in_flight, sign_member_turn};
 use super::{
@@ -47,19 +50,18 @@ use super::{
 };
 use crate::catalog_sync::WorkspaceCatalogCoordinator;
 use crate::e2ee_runtime::{ROOST_WRITER_SEED, turn_execution_content};
-use crate::error::{is_streams_http_403_client_err, map_client_err};
-use crate::rooms::{DEFAULT_REMOTE_ID, json_from_wire_value, session_doc_id, session_roost_id};
+use crate::error::map_client_err;
+use crate::rooms::{json_from_wire_value, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
-    ensure_client_roost_index_caught_up, load_suppressed_turn_ids, read_turn_entries_batch,
-    resolve_authoritative_primary_turn_ids,
+    BurnedPrimaryRecord, McTurnKind, UnconfirmedUploadRecord, clear_room_unconfirmed_uploads,
+    ensure_client_roost_index_caught_up, load_suppressed_turn_ids, mark_burned_primary,
+    read_turn_entries_batch, resolve_authoritative_primary_turn_ids, scan_turn_entries,
+    upsert_unconfirmed_upload,
 };
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
-use crate::session_sync_recovery::find_workspace_remote_status;
-use crate::session_sync_roost::{
-    ROOST_E2EE_CATCHUP_TIMEOUT_MS, RoostBlockedSyncDecision,
-    classify_blocked_sync_decision_for_rooms, fetch_roost_turns_batch, terminal_e2ee_sync_state,
-};
+use crate::session_sync_roost::fetch_roost_turns_batch;
+use crate::util::random_uuid_v4;
 
 /// Bounded wait budget for confirming Roost upload to Loro Streams on direct send.
 pub(crate) const ROOST_UPLOAD_ACK_TIMEOUT_MS: u64 = 15_000;
@@ -139,6 +141,25 @@ pub(crate) fn normalize_roost_input_config(
     Value::Object(normalized)
 }
 
+/// Returns `true` ONLY when `existing_intent` is non-empty and the canonical signed digest
+/// (`turn_execution_content`) of `raw_input_config` matches `normalized_input_config`.
+pub(crate) fn can_reuse_roost_e2ee_intent(
+    raw_input_config: &Value,
+    normalized_input_config: &Value,
+    existing_intent: Option<&str>,
+) -> bool {
+    let Some(_) = existing_intent.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(
+        (
+            turn_execution_content(raw_input_config),
+            turn_execution_content(normalized_input_config),
+        ),
+        (Ok(raw_canon), Ok(norm_canon)) if raw_canon == norm_canon
+    )
+}
+
 /// Resolves an `e2eeIntent` bound to `normalized_input_config` on encrypted workspaces.
 ///
 /// Reuses `existing_intent` ONLY when the canonical signed digest (`turn_execution_content`)
@@ -155,18 +176,21 @@ pub(crate) async fn resolve_roost_e2ee_intent(
     normalized_input_config: &Value,
     existing_intent: Option<String>,
 ) -> PortResult<Option<String>> {
-    if !matches!(
-        runtime.e2ee_engine().workspace_security_mode(ws),
-        WorkspaceSecurityMode::Encrypted { .. }
-    ) {
-        return Ok(None);
+    match runtime.e2ee_engine().workspace_security_mode(ws) {
+        WorkspaceSecurityMode::Plaintext => return Ok(None),
+        WorkspaceSecurityMode::Unknown => {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_workspace_locked",
+            ));
+        }
+        WorkspaceSecurityMode::Encrypted { .. } => {}
     }
-    if let Some(existing) = existing_intent
-        && let (Ok(raw_canon), Ok(norm_canon)) = (
-            turn_execution_content(raw_input_config),
-            turn_execution_content(normalized_input_config),
-        )
-        && raw_canon == norm_canon
+    if can_reuse_roost_e2ee_intent(
+        raw_input_config,
+        normalized_input_config,
+        existing_intent.as_deref(),
+    ) && let Some(existing) = existing_intent
     {
         return Ok(Some(existing));
     }
@@ -188,12 +212,84 @@ pub(crate) async fn resolve_roost_e2ee_intent(
     Ok(signed)
 }
 
+/// Unified caller-authorship takeover assessment for promoting or steering a queued `mq` item.
+///
+/// Member A's `userId`/`author`/`userName`/`e2eeIntent` are preserved ONLY when an unpaused,
+/// unburned, non-`derivedFrom` item already carries a matching `humanInputReceipts[id].userId`
+/// and does not require re-signing `e2eeIntent`. Otherwise, the active caller takes full
+/// authorship (`user_id = caller`, `existing_intent = None`, stale `author`/`userName`/
+/// `derivedFrom` cleared, receipt attributed to caller) so cross-member receipt forgery and
+/// signer/author divergence are impossible.
+pub(crate) struct MqAuthorshipPlan {
+    pub is_paused: bool,
+    pub has_derived_from: bool,
+    pub item_user_id: Option<String>,
+    pub takes_caller_authorship: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_mq_caller_authorship(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    root_val: &Value,
+    item: &Value,
+    base_id: &str,
+    has_burned_primary: bool,
+    raw_input_config: &Value,
+    normalized_input_config: &Value,
+) -> PortResult<MqAuthorshipPlan> {
+    let encrypted = match runtime.e2ee_engine().workspace_security_mode(ws) {
+        WorkspaceSecurityMode::Plaintext => false,
+        WorkspaceSecurityMode::Encrypted { .. } => true,
+        WorkspaceSecurityMode::Unknown => {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_workspace_locked",
+            ));
+        }
+    };
+    let is_paused = item.get("paused").and_then(Value::as_bool) == Some(true);
+    let has_derived_from = item.get("derivedFrom").is_some_and(|v| !v.is_null());
+    let item_user_id = trimmed_str(item.get("userId"));
+    let existing_item_receipt_matches = item_user_id.as_deref().is_some_and(|uid| {
+        root_val
+            .get("humanInputReceipts")
+            .and_then(|m| m.get(base_id))
+            .and_then(|r| r.get("userId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some(uid)
+    });
+    let item_intent = trimmed_str(item.get("e2eeIntent"));
+    let will_resign = encrypted
+        && (is_paused
+            || has_burned_primary
+            || has_derived_from
+            || !can_reuse_roost_e2ee_intent(
+                raw_input_config,
+                normalized_input_config,
+                item_intent.as_deref(),
+            ));
+    let takes_caller_authorship = is_paused
+        || has_burned_primary
+        || has_derived_from
+        || item_user_id.is_none()
+        || !existing_item_receipt_matches
+        || will_resign;
+    Ok(MqAuthorshipPlan {
+        is_paused,
+        has_derived_from,
+        item_user_id,
+        takes_caller_authorship,
+    })
+}
+
 /// Resolved turn identity and authorship when promoting or steering an `mq` entry into Roost.
 ///
 /// Handles P0-3 (paused items after Stop reuse a permanently canceled Operation Inbox ID, so they
 /// MUST mint `queue-resend:{original_turn_id}`, attribute to the resending user with a fresh
-/// timestamp, and force fresh `e2eeIntent` signing) and P1-5 (machine-authored `derivedFrom` items
-/// promoted/steered by a human must drop `derivedFrom` and re-sign with the member key).
+/// timestamp, and force fresh `e2eeIntent` signing) and unified caller-authorship takeover across
+/// paused, burned, `derivedFrom`, unreceipted, missing-`userId`, and re-signed items.
 pub(crate) struct PromotedMqIdentity {
     pub turn_id: String,
     pub user_id: String,
@@ -203,58 +299,72 @@ pub(crate) struct PromotedMqIdentity {
     pub user_name: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_promoted_mq_turn_identity(
     runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    root_val: &Value,
     item: &Value,
     fallback_id: &str,
+    has_burned_primary: bool,
+    raw_input_config: &Value,
+    normalized_input_config: &Value,
     now_ms: u64,
 ) -> PortResult<PromotedMqIdentity> {
     let base_id = mq_item_turn_id(item).unwrap_or(fallback_id);
-    let is_paused = item.get("paused").and_then(Value::as_bool) == Some(true);
-    let has_derived_from = item.get("derivedFrom").is_some_and(|v| !v.is_null());
+    let plan = evaluate_mq_caller_authorship(
+        runtime,
+        ws,
+        root_val,
+        item,
+        base_id,
+        has_burned_primary,
+        raw_input_config,
+        normalized_input_config,
+    )?;
 
-    if is_paused {
-        let turn_id = if base_id.starts_with("queue-resend:") {
-            base_id.to_string()
-        } else {
-            format!("queue-resend:{base_id}")
-        };
+    let turn_id = if has_burned_primary {
+        random_uuid_v4()?
+    } else if plan.is_paused {
+        // An earlier resend can itself have been paused by a later Stop (`INV-8`).
+        // Always derive a fresh `queue-resend:` turn ID so Operation Inbox cancellation
+        // tombstones never silently drop a double-paused resend.
+        format!("queue-resend:{base_id}")
+    } else {
+        base_id.to_string()
+    };
+
+    if plan.takes_caller_authorship {
         let user_id = require_user_id(runtime, None).await?;
+        let timestamp = if plan.is_paused || has_burned_primary {
+            now_iso(now_ms)
+        } else {
+            trimmed_str(item.get("timestamp")).unwrap_or_else(|| now_iso(now_ms))
+        };
         Ok(PromotedMqIdentity {
             turn_id,
             user_id,
-            timestamp: now_iso(now_ms),
+            timestamp,
             existing_intent: None,
             author: None,
             user_name: None,
         })
     } else {
-        let user_id = match trimmed_str(item.get("userId")) {
+        let user_id = match plan.item_user_id {
             Some(id) => id,
             None => require_user_id(runtime, None).await?,
         };
         let timestamp = trimmed_str(item.get("timestamp")).unwrap_or_else(|| now_iso(now_ms));
-        // Never reuse a machine-signed `derivedFrom` intent under a human-promoted entry.
-        let existing_intent = if has_derived_from {
-            None
-        } else {
-            trimmed_str(item.get("e2eeIntent"))
-        };
         Ok(PromotedMqIdentity {
-            turn_id: base_id.to_string(),
+            turn_id,
             user_id,
             timestamp,
-            existing_intent,
-            author: (!has_derived_from)
-                .then(|| item.get("author").cloned())
-                .flatten(),
-            user_name: (!has_derived_from)
-                .then(|| {
-                    item.get("userName")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .flatten(),
+            existing_intent: trimmed_str(item.get("e2eeIntent")),
+            author: item.get("author").cloned(),
+            user_name: item
+                .get("userName")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
         })
     }
 }
@@ -272,8 +382,7 @@ pub(crate) async fn hydrate_roost_turns_if_cold(
     is_roost: bool,
     tracked_synced: bool,
     tracked_roost: Vec<RawRoostTurn>,
-    encrypted: bool,
-    local_owner_hex: Option<String>,
+    roost_opts: &mut RoostProjectionOptions,
 ) -> Result<Vec<RawRoostTurn>, crate::session_sync_roost::RoostReadError> {
     if is_roost && !tracked_synced {
         super::roost_access::sync_roost_before_index_read(
@@ -291,12 +400,16 @@ pub(crate) async fn hydrate_roost_turns_if_cold(
             None,
             8,
             ReadMode::LocalOnly,
-            encrypted,
-            local_owner_hex,
+            roost_opts.encrypted,
+            roost_opts.local_owner_hex.clone(),
             &empty_set,
             &empty_set,
         )
         .await?;
+        roost_opts.suppressed_turn_ids = page.suppressed_turn_ids;
+        roost_opts.authoritative_primary_by_business_id =
+            (!page.authoritative_primary_by_business_id.is_empty())
+                .then_some(page.authoritative_primary_by_business_id);
         Ok(page.turns)
     } else {
         Ok(tracked_roost)
@@ -377,19 +490,23 @@ pub(crate) fn build_roost_user_entry(input: RoostUserEntryInput<'_>) -> Value {
 /// CAS-persists `humanInputReceipts[turn_id]` (and `lodySteerLinks[turn_id]` when steering)
 /// in the `:s:<sid>` Loro session control document WITHOUT touching Loro `history` or `mq`.
 pub(crate) async fn persist_roost_control_receipt(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
     doc: &DocHandle,
-    mode: ReadMode,
     turn_id: &str,
     user_id: &str,
     steer_target_id: Option<&str>,
 ) -> PortResult<Value> {
     let steer_target = steer_target_id.map(str::trim).filter(|s| !s.is_empty());
     for _attempt in 0..S3_S4_CAS_RETRIES {
-        let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
-        let has_receipt = root_val
+        let (room_tx_id, root_val) = read_session_doc_root(doc, ReadMode::LocalOnly).await?;
+        let has_matching_receipt = root_val
             .get("humanInputReceipts")
             .and_then(|m| m.get(turn_id))
-            .is_some();
+            .and_then(|r| r.get("userId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some(user_id.trim());
         let has_link = steer_target.is_none()
             || root_val
                 .get("lodySteerLinks")
@@ -397,7 +514,7 @@ pub(crate) async fn persist_roost_control_receipt(
                 .is_some();
 
         let mut ops = Vec::new();
-        if !has_receipt {
+        if !has_matching_receipt {
             push_map_entry_set_op(
                 &mut ops,
                 &root_val,
@@ -420,8 +537,13 @@ pub(crate) async fn persist_roost_control_receipt(
         if ops.is_empty() {
             return Ok(root_val);
         }
+        if let Some(block_reason) =
+            super::roost_access::check_mid_call_local_write_block_reason(runtime, ws).await
+        {
+            return Err(PortError::new(PortErrorKind::Forbidden, block_reason));
+        }
         if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
-            let (_, fresh) = read_session_doc_root(doc, mode).await?;
+            let (_, fresh) = read_session_doc_root(doc, ReadMode::LocalOnly).await?;
             return Ok(fresh);
         }
     }
@@ -431,9 +553,12 @@ pub(crate) async fn persist_roost_control_receipt(
     ))
 }
 
-/// CAS-removes a queued item matching `item_id` from `:s:<sid>` `mq`, optionally clearing
-/// `meta.queuePaused` when promoting a queued item for immediate Roost execution.
+/// CAS-removes a queued item matching `item_id` from `:s:<sid>` `mq`, atomically clearing
+/// `meta.queuePaused = false` whenever `unpause_queue` is `true` OR no remaining `mq` item
+/// (other than the removed one) has `paused == true` (matching Loro `steer.rs`).
 pub(crate) async fn remove_mq_item_doc_cas(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
     doc: &DocHandle,
     mode: ReadMode,
     item_id: &str,
@@ -442,21 +567,26 @@ pub(crate) async fn remove_mq_item_doc_cas(
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
         let mut ops = Vec::new();
-        if let Some(mq) = root_val.get("mq").and_then(Value::as_array)
-            && let Some(idx) = mq
+        let mut remaining_has_paused = false;
+        if let Some(mq) = root_val.get("mq").and_then(Value::as_array) {
+            let removed_idx = mq
                 .iter()
                 .enumerate()
-                .find_map(|(i, item)| mq_item_matches_id(item, i, item_id).then_some(i))
-        {
-            ops.push(json!({
-                "op": "arr_splice",
-                "path": ["mq"],
-                "at": idx,
-                "del": 1,
-                "items": [],
-            }));
+                .find_map(|(i, item)| mq_item_matches_id(item, i, item_id).then_some(i));
+            if let Some(idx) = removed_idx {
+                ops.push(json!({
+                    "op": "arr_splice",
+                    "path": ["mq"],
+                    "at": idx,
+                    "del": 1,
+                    "items": [],
+                }));
+            }
+            remaining_has_paused = mq.iter().enumerate().any(|(i, item)| {
+                Some(i) != removed_idx && item.get("paused").and_then(Value::as_bool) == Some(true)
+            });
         }
-        if unpause_queue
+        if (unpause_queue || !remaining_has_paused)
             && root_val
                 .get("meta")
                 .and_then(|m| m.get("queuePaused"))
@@ -472,6 +602,11 @@ pub(crate) async fn remove_mq_item_doc_cas(
         if ops.is_empty() {
             return Ok(root_val);
         }
+        if let Some(block_reason) =
+            super::roost_access::check_mid_call_local_write_block_reason(runtime, ws).await
+        {
+            return Err(PortError::new(PortErrorKind::Forbidden, block_reason));
+        }
         if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
             let (_, fresh) = read_session_doc_root(doc, mode).await?;
             return Ok(fresh);
@@ -483,8 +618,130 @@ pub(crate) async fn remove_mq_item_doc_cas(
     ))
 }
 
-fn is_hex_bytes(s: &str, expected_bytes: usize) -> bool {
+pub(crate) fn is_hex_bytes(s: &str, expected_bytes: usize) -> bool {
     s.len() == expected_bytes * 2 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// RAII guard ensuring a physical Roost turn marked in-flight in `session_coord` is always
+/// unmarked on exit or cancellation (`REQ-GATE-10`).
+pub(crate) struct InFlightUploadGuard<'a> {
+    session_coord: &'a WorkspaceSessionCoordinator,
+    sid: &'a SessionId,
+    physical_turn_id: Option<String>,
+}
+
+impl<'a> InFlightUploadGuard<'a> {
+    pub(crate) fn new(
+        session_coord: &'a WorkspaceSessionCoordinator,
+        sid: &'a SessionId,
+        physical_turn_id: Option<&str>,
+    ) -> Self {
+        let tid = physical_turn_id.map(str::to_ascii_lowercase);
+        if let Some(ref t) = tid {
+            session_coord.mark_roost_upload_in_flight(sid, t);
+        }
+        Self {
+            session_coord,
+            sid,
+            physical_turn_id: tid,
+        }
+    }
+
+    pub(crate) fn finish(mut self) {
+        if let Some(tid) = self.physical_turn_id.take() {
+            self.session_coord
+                .unmark_roost_upload_in_flight(self.sid, &tid);
+        }
+    }
+}
+
+impl Drop for InFlightUploadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tid) = self.physical_turn_id.take() {
+            self.session_coord
+                .unmark_roost_upload_in_flight(self.sid, &tid);
+        }
+    }
+}
+
+/// Persists (or updates) an `UnconfirmedUpload` suppression record in `lody_mc_supp_v1`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_roost_unconfirmed_upload(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    physical_turn_id: Option<&str>,
+    kind: &str,
+    business_id: &str,
+    now_ms: u64,
+    last_error_403: bool,
+) -> PortResult<()> {
+    let Some(tid) = physical_turn_id.filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let roost = ns.roost(session_roost_id(ws, sid));
+    let record = UnconfirmedUploadRecord {
+        physical_turn_id: tid.to_ascii_lowercase(),
+        kind: Some(kind.to_string()),
+        business_id: Some(business_id.to_string()),
+        item_index: None,
+        request_id: None,
+        outcome_hash: None,
+        last_error_403,
+        created_at_ms: i64::try_from(now_ms).unwrap_or(i64::MAX),
+    };
+    match upsert_unconfirmed_upload(&roost, &record).await {
+        Ok(()) => Ok(()),
+        Err(err) => Err(map_roost_read_error(runtime, ws, err).await),
+    }
+}
+
+/// Clears all non-in-flight `UnconfirmedUpload` suppression records for this session's Roost room.
+pub(crate) async fn clear_roost_unconfirmed_uploads(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    session_coord: &WorkspaceSessionCoordinator,
+) -> PortResult<()> {
+    let roost = ns.roost(session_roost_id(ws, sid));
+    let in_flight = session_coord.in_flight_uploads_for(sid);
+    match clear_room_unconfirmed_uploads(&roost, &in_flight).await {
+        Ok(_) => Ok(()),
+        Err(err) => Err(map_roost_read_error(runtime, ws, err).await),
+    }
+}
+
+/// Records a burned `CreateOnce` primary in `lody_mc_supp_v1` keyed by the stable `mq` item ID
+/// (`REQ-WRITE-07`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_roost_burned_primary(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    stable_mq_key: &str,
+    write_res: &AtomicRoostWriteResult,
+    now_ms: u64,
+) -> PortResult<()> {
+    let (Some(physical_turn_id), Some(sealed_hash)) = (
+        write_res.turn_id_hex.as_deref(),
+        write_res.sealed_hash.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    let roost = ns.roost(session_roost_id(ws, sid));
+    let record = BurnedPrimaryRecord {
+        logical_turn_id: stable_mq_key.to_string(),
+        physical_turn_id: physical_turn_id.to_ascii_lowercase(),
+        sealed_hash: sealed_hash.to_ascii_lowercase(),
+        burned_at_ms: i64::try_from(now_ms).unwrap_or(i64::MAX),
+    };
+    match mark_burned_primary(&roost, &record).await {
+        Ok(()) => Ok(()),
+        Err(err) => Err(map_roost_read_error(runtime, ws, err).await),
+    }
 }
 
 /// Reads the newest locally sealed, body-verified Roost turn to chain causal `parents`
@@ -628,15 +885,17 @@ async fn read_roost_turn_sealed_hash(
 }
 
 /// Atomically creates and seals one Roost turn in a single `write_batch` transaction
-/// (`CreateOnce` + `SealOnce { expected_next_seq: 1 }`) with an idempotency receipt so
-/// crashes can never leave an unsealed orphan turn and duplicate retries are idempotent no-ops.
-pub(crate) async fn atomic_write_and_seal_roost_turn(
+/// (`CreateOnce` + `SealOnce { expected_next_seq: 1 }`) with explicit causal `parents` and
+/// idempotency receipts so crashes never leave orphan turns and retries are idempotent no-ops.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn atomic_write_and_seal_roost_turn_with_parents(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
     writer_seed_b64: &str,
     key_b64: &str,
     envelope: &Value,
+    parents: Vec<RoostParentRef>,
 ) -> PortResult<AtomicRoostWriteResult> {
     let content_json = serde_json::to_string(envelope).map_err(|err| {
         PortError::new(
@@ -645,7 +904,6 @@ pub(crate) async fn atomic_write_and_seal_roost_turn(
         )
     })?;
     let roost = ns.roost(session_roost_id(ws, sid));
-    let parents = latest_sealed_parent(&roost).await;
     let marker_b64 = STANDARD.encode(SEALED_RECEIPT_MARKER);
 
     let writes = vec![
@@ -724,472 +982,36 @@ pub(crate) async fn atomic_write_and_seal_roost_turn(
     }
 }
 
+/// Atomically creates and seals one Roost turn in a single `write_batch` transaction
+/// chaining causal `parents` from the newest locally sealed turn when present.
+pub(crate) async fn atomic_write_and_seal_roost_turn(
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    writer_seed_b64: &str,
+    key_b64: &str,
+    envelope: &Value,
+) -> PortResult<AtomicRoostWriteResult> {
+    let roost = ns.roost(session_roost_id(ws, sid));
+    let parents = latest_sealed_parent(&roost).await;
+    atomic_write_and_seal_roost_turn_with_parents(
+        ns,
+        ws,
+        sid,
+        writer_seed_b64,
+        key_b64,
+        envelope,
+        parents,
+    )
+    .await
+}
+
 /// Returns the pair of session rooms `[roost_room, doc_room]` for a Roost-backed session.
 pub(crate) fn session_roost_and_doc_rooms(ws: &WorkspaceId, sid: &SessionId) -> [RoomKey; 2] {
     [
         RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid)),
         RoomKey::doc(session_doc_id(sid)),
     ]
-}
-
-/// Result of a bounded Roost cloud upload synchronization check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RoostUploadOutcome {
-    /// Remote confirmed upload (or no remote is configured in local-only mode).
-    Confirmed,
-    /// Local Roost write is durable in outbox, but remote upload timed out or is offline/transient.
-    OfflineOrTimeout { reason: Option<String> },
-    /// Remote explicitly refused writes (403/read-only/invalid-frame).
-    WriteBlocked {
-        reason: String,
-        http_status: Option<u16>,
-    },
-    /// Terminal E2EE custody failure (`e2ee_upgrade_required`, `e2ee_device_revoked`,
-    /// `e2ee_workspace_locked`).
-    Terminal { reason: String },
-}
-
-enum VerifyUploadStep {
-    Done(RoostUploadOutcome),
-    RetryAfterE2eeRefresh,
-}
-
-async fn resolve_terminal_receive_halted_reason(
-    runtime: &LodyClientRuntime,
-    ws: &WorkspaceId,
-) -> String {
-    match super::roost_access::resolve_e2ee_custody_state(runtime.e2ee_engine().as_ref(), ws).await
-    {
-        super::roost_access::CustodyVerdict::Terminal { reason, .. } => reason,
-        _ => "e2ee_upgrade_required".to_string(),
-    }
-}
-
-fn outcome_from_blocked_decision(
-    decision: RoostBlockedSyncDecision,
-    remote_paused: bool,
-    last_error: Option<&str>,
-) -> RoostUploadOutcome {
-    match decision {
-        RoostBlockedSyncDecision::UnrelatedRoomsOnly => {
-            if remote_paused {
-                RoostUploadOutcome::OfflineOrTimeout {
-                    reason: last_error
-                        .map(ToOwned::to_owned)
-                        .or_else(|| Some("sync_paused".to_string())),
-                }
-            } else {
-                RoostUploadOutcome::Confirmed
-            }
-        }
-        RoostBlockedSyncDecision::Terminal { reason, sync_state } => {
-            if matches!(
-                reason.as_str(),
-                "e2ee_upgrade_required" | "e2ee_device_revoked" | "e2ee_workspace_locked"
-            ) {
-                RoostUploadOutcome::Terminal { reason }
-            } else {
-                RoostUploadOutcome::WriteBlocked {
-                    reason,
-                    http_status: sync_state.http_status,
-                }
-            }
-        }
-        RoostBlockedSyncDecision::TransientRetrying { reason, .. } => {
-            RoostUploadOutcome::OfflineOrTimeout {
-                reason: Some(reason),
-            }
-        }
-        RoostBlockedSyncDecision::ReadAllowedWriteBlocked { reason, .. } => {
-            RoostUploadOutcome::WriteBlocked {
-                reason,
-                http_status: Some(403),
-            }
-        }
-    }
-}
-
-/// Runs a bounded `ns.sync_rooms(target_rooms, Some(DEFAULT_REMOTE_ID), false)` upload check
-/// aligned with Electron `native-roost-client.ts` (`REQ-WRITE-22`), failing closed on
-/// `remote_status` errors, missing remote status, paused remote, unattributed blocks,
-/// `ReceiveHalted`, or target-room blocks while isolating unrelated blocked sibling rooms.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn confirm_room_upload_bounded(
-    runtime: &LodyClientRuntime,
-    ns: &Namespace,
-    ws: &WorkspaceId,
-    sid: &SessionId,
-    target_rooms: &[RoomKey],
-    remote_configured: bool,
-    timeout_ms: u64,
-) -> RoostUploadOutcome {
-    if !remote_configured {
-        return RoostUploadOutcome::Confirmed;
-    }
-    if runtime.read_only_offline() {
-        return RoostUploadOutcome::OfflineOrTimeout {
-            reason: Some("offline".to_string()),
-        };
-    }
-
-    let encrypted = matches!(
-        runtime.e2ee_engine().workspace_security_mode(ws),
-        WorkspaceSecurityMode::Encrypted { .. }
-    );
-    let read_only_role =
-        runtime.role_policy_for(ws) == crate::port::WorkspaceRolePolicy::ReadOnlyRole;
-    let mut e2ee_state =
-        match super::roost_access::resolve_e2ee_custody_state(runtime.e2ee_engine().as_ref(), ws)
-            .await
-        {
-            super::roost_access::CustodyVerdict::Plaintext => None,
-            super::roost_access::CustodyVerdict::Active(state) => Some(state),
-            super::roost_access::CustodyVerdict::Terminal { reason, .. } => {
-                return RoostUploadOutcome::Terminal { reason };
-            }
-        };
-    if ns.is_receive_halted() {
-        let reason = resolve_terminal_receive_halted_reason(runtime, ws).await;
-        return RoostUploadOutcome::Terminal { reason };
-    }
-
-    for attempt in 0..2u8 {
-        let allow_e2ee_refresh = encrypted && attempt == 0;
-        let sync_res = tokio::time::timeout(
-            Duration::from_millis(timeout_ms.max(1)),
-            ns.sync_rooms(target_rooms.to_vec(), Some(DEFAULT_REMOTE_ID), false),
-        )
-        .await;
-
-        match sync_res {
-            Err(_elapsed) => {
-                return RoostUploadOutcome::OfflineOrTimeout {
-                    reason: Some("roost_upload_timeout".to_string()),
-                };
-            }
-            Ok(Err(ClientError::Rpc(RepoError::ReceiveHalted { .. }))) => {
-                let reason = resolve_terminal_receive_halted_reason(runtime, ws).await;
-                return RoostUploadOutcome::Terminal { reason };
-            }
-            Ok(Err(raw)) => {
-                return classify_sync_client_error(
-                    runtime,
-                    ns,
-                    ws,
-                    target_rooms,
-                    e2ee_state.as_ref(),
-                    read_only_role,
-                    raw,
-                )
-                .await;
-            }
-            Ok(Ok(report)) => {
-                match verify_remote_upload_confirmed(
-                    runtime,
-                    ns,
-                    ws,
-                    target_rooms,
-                    e2ee_state.as_ref(),
-                    read_only_role,
-                    report.blocked_rooms,
-                    allow_e2ee_refresh,
-                )
-                .await
-                {
-                    VerifyUploadStep::Done(outcome) => return outcome,
-                    VerifyUploadStep::RetryAfterE2eeRefresh => {
-                        match tokio::time::timeout(
-                            Duration::from_millis(ROOST_E2EE_CATCHUP_TIMEOUT_MS),
-                            runtime
-                                .e2ee_engine()
-                                .execute_s5_rpc("e2eeRefresh", json!({ "workspaceId": ws.0 })),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => {}
-                            Ok(Err(err)) => {
-                                lody_telemetry::tracing::debug!(
-                                    workspace_id = %ws.0,
-                                    session_id = %sid.0,
-                                    error = %err.message,
-                                    "bounded e2eeRefresh during upload confirmation failed"
-                                );
-                            }
-                            Err(_elapsed) => {
-                                lody_telemetry::tracing::debug!(
-                                    workspace_id = %ws.0,
-                                    session_id = %sid.0,
-                                    "bounded e2eeRefresh during upload confirmation timed out"
-                                );
-                            }
-                        }
-                        e2ee_state = match super::roost_access::resolve_e2ee_custody_state(
-                            runtime.e2ee_engine().as_ref(),
-                            ws,
-                        )
-                        .await
-                        {
-                            super::roost_access::CustodyVerdict::Plaintext => None,
-                            super::roost_access::CustodyVerdict::Active(state) => Some(state),
-                            super::roost_access::CustodyVerdict::Terminal { reason, .. } => {
-                                return RoostUploadOutcome::Terminal { reason };
-                            }
-                        };
-                    }
-                }
-            }
-        }
-    }
-
-    RoostUploadOutcome::OfflineOrTimeout {
-        reason: Some("roost_upload_unconfirmed".to_string()),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn classify_sync_client_error(
-    runtime: &LodyClientRuntime,
-    ns: &Namespace,
-    ws: &WorkspaceId,
-    target_rooms: &[RoomKey],
-    e2ee_state: Option<&crate::e2ee::E2eeStateV2>,
-    read_only_role: bool,
-    raw: ClientError,
-) -> RoostUploadOutcome {
-    if ns.is_receive_halted() {
-        let reason = resolve_terminal_receive_halted_reason(runtime, ws).await;
-        return RoostUploadOutcome::Terminal { reason };
-    }
-    if let Some((reason, _, _)) = terminal_e2ee_sync_state(e2ee_state) {
-        return RoostUploadOutcome::Terminal { reason };
-    }
-    if let ClientError::Rpc(RepoError::ProtectionBlocked {
-        kind: ProtectFailureKind::UnknownKey | ProtectFailureKind::MissingProvider,
-        message,
-        ..
-    }) = raw
-    {
-        return RoostUploadOutcome::OfflineOrTimeout {
-            reason: Some(message),
-        };
-    }
-    let is_http_403 = is_streams_http_403_client_err(&raw);
-    let mapped = map_client_err(raw);
-    if is_http_403 || mapped.kind == PortErrorKind::Forbidden {
-        let reason = if read_only_role {
-            "workspace_read_only".to_string()
-        } else {
-            mapped.message
-        };
-        return RoostUploadOutcome::WriteBlocked {
-            reason,
-            http_status: Some(403),
-        };
-    }
-    if let Ok(statuses) = ns.remote_status(Some(DEFAULT_REMOTE_ID)).await
-        && let Some(status) = find_workspace_remote_status(ws, &statuses)
-    {
-        if status.health == RemoteHealthState::WriteDenied {
-            let reason = if read_only_role {
-                "workspace_read_only".to_string()
-            } else {
-                status
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| mapped.message.clone())
-            };
-            return RoostUploadOutcome::WriteBlocked {
-                reason,
-                http_status: Some(403),
-            };
-        }
-        let target_blocked = status
-            .blocked_rooms
-            .iter()
-            .any(|b| target_rooms.contains(&b.room));
-        if target_blocked {
-            return outcome_from_blocked_decision(
-                classify_blocked_sync_decision_for_rooms(
-                    ws,
-                    target_rooms,
-                    &statuses,
-                    e2ee_state,
-                    read_only_role,
-                    status.blocked_rooms.len().max(1),
-                    false,
-                ),
-                status.paused,
-                status.last_error.as_deref(),
-            );
-        }
-        if status.paused
-            || matches!(
-                status.health,
-                RemoteHealthState::AuthRequired
-                    | RemoteHealthState::Retrying
-                    | RemoteHealthState::Paused
-            )
-        {
-            return RoostUploadOutcome::OfflineOrTimeout {
-                reason: Some(
-                    status
-                        .last_error
-                        .clone()
-                        .unwrap_or_else(|| mapped.message.clone()),
-                ),
-            };
-        }
-    }
-    // HTTP 401 / expired sync token and non-403 transport/retry errors are transient
-    // (token refresh / backoff recovers them), matching Invariant 5 and `session_sync_roost.rs`.
-    RoostUploadOutcome::OfflineOrTimeout {
-        reason: Some(mapped.message),
-    }
-}
-
-/// Fail-closed Electron-aligned verification (`native-roost-client.ts:1716-1757`) executed after
-/// every `sync_rooms(..., false)` `Ok(report)` result regardless of `report.blocked_rooms`.
-#[allow(clippy::too_many_arguments)]
-async fn verify_remote_upload_confirmed(
-    runtime: &LodyClientRuntime,
-    ns: &Namespace,
-    ws: &WorkspaceId,
-    target_rooms: &[RoomKey],
-    e2ee_state: Option<&crate::e2ee::E2eeStateV2>,
-    read_only_role: bool,
-    report_blocked_rooms: usize,
-    allow_e2ee_refresh: bool,
-) -> VerifyUploadStep {
-    if ns.is_receive_halted() {
-        let reason = resolve_terminal_receive_halted_reason(runtime, ws).await;
-        return VerifyUploadStep::Done(RoostUploadOutcome::Terminal { reason });
-    }
-    let statuses = match ns.remote_status(Some(DEFAULT_REMOTE_ID)).await {
-        Ok(statuses) => statuses,
-        Err(err) => {
-            return VerifyUploadStep::Done(RoostUploadOutcome::OfflineOrTimeout {
-                reason: Some(map_client_err(err).message),
-            });
-        }
-    };
-    let Some(status) = find_workspace_remote_status(ws, &statuses) else {
-        return VerifyUploadStep::Done(RoostUploadOutcome::OfflineOrTimeout {
-            reason: Some("remote_status_missing".to_string()),
-        });
-    };
-    if status.paused || status.health == RemoteHealthState::Paused {
-        return VerifyUploadStep::Done(RoostUploadOutcome::OfflineOrTimeout {
-            reason: status
-                .last_error
-                .clone()
-                .or_else(|| Some("sync_paused".to_string())),
-        });
-    }
-    let target_blocked = status
-        .blocked_rooms
-        .iter()
-        .any(|b| target_rooms.contains(&b.room));
-    if target_blocked {
-        let allow_unauth_refresh =
-            allow_e2ee_refresh && status.health != RemoteHealthState::WriteDenied;
-        let decision = classify_blocked_sync_decision_for_rooms(
-            ws,
-            target_rooms,
-            &statuses,
-            e2ee_state,
-            read_only_role,
-            report_blocked_rooms.max(status.blocked_rooms.len()).max(1),
-            allow_unauth_refresh,
-        );
-        if matches!(
-            decision,
-            RoostBlockedSyncDecision::TransientRetrying {
-                should_refresh_e2ee: true,
-                ..
-            }
-        ) && allow_e2ee_refresh
-        {
-            return VerifyUploadStep::RetryAfterE2eeRefresh;
-        }
-        return VerifyUploadStep::Done(outcome_from_blocked_decision(
-            decision,
-            status.paused,
-            status.last_error.as_deref(),
-        ));
-    }
-    match status.health {
-        RemoteHealthState::WriteDenied => {
-            let reason = if read_only_role {
-                "workspace_read_only".to_string()
-            } else {
-                status
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| "write_denied".to_string())
-            };
-            return VerifyUploadStep::Done(RoostUploadOutcome::WriteBlocked {
-                reason,
-                http_status: Some(403),
-            });
-        }
-        RemoteHealthState::AuthRequired => {
-            return VerifyUploadStep::Done(RoostUploadOutcome::OfflineOrTimeout {
-                reason: status
-                    .last_error
-                    .clone()
-                    .or_else(|| Some("auth_required".to_string())),
-            });
-        }
-        RemoteHealthState::Retrying => {
-            return VerifyUploadStep::Done(RoostUploadOutcome::OfflineOrTimeout {
-                reason: status
-                    .last_error
-                    .clone()
-                    .or_else(|| Some("sync_retrying".to_string())),
-            });
-        }
-        RemoteHealthState::Paused => {
-            return VerifyUploadStep::Done(RoostUploadOutcome::OfflineOrTimeout {
-                reason: status
-                    .last_error
-                    .clone()
-                    .or_else(|| Some("sync_paused".to_string())),
-            });
-        }
-        RemoteHealthState::ProtectionBlocked if status.blocked_rooms.is_empty() => {
-            if allow_e2ee_refresh
-                && matches!(
-                    e2ee_state,
-                    Some(
-                        crate::e2ee::E2eeStateV2::AwaitingKeys { .. }
-                            | crate::e2ee::E2eeStateV2::SealingHeld { .. }
-                    )
-                )
-            {
-                return VerifyUploadStep::RetryAfterE2eeRefresh;
-            }
-            return VerifyUploadStep::Done(RoostUploadOutcome::OfflineOrTimeout {
-                reason: status
-                    .last_error
-                    .clone()
-                    .or_else(|| Some("e2ee_key_pending".to_string())),
-            });
-        }
-        RemoteHealthState::Idle
-        | RemoteHealthState::CatchingUp
-        | RemoteHealthState::Current
-        | RemoteHealthState::ProtectionBlocked => {}
-    }
-    if report_blocked_rooms > 0 && status.blocked_rooms.is_empty() {
-        return VerifyUploadStep::Done(RoostUploadOutcome::OfflineOrTimeout {
-            reason: Some("roost_upload_blocked_unattributed".to_string()),
-        });
-    }
-    if ns.is_receive_halted() {
-        let reason = resolve_terminal_receive_halted_reason(runtime, ws).await;
-        return VerifyUploadStep::Done(RoostUploadOutcome::Terminal { reason });
-    }
-    VerifyUploadStep::Done(RoostUploadOutcome::Confirmed)
 }
 
 /// Monotonically publishes `:meta.latestUserMsgId` (and monotonic `messageQueueUpdatedAt` /
@@ -1262,7 +1084,7 @@ pub(crate) async fn publish_roost_latest_user_msg_cas(
             .get("messageQueueUpdatedAt")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let next_updated = prev_updated.max(now_ms);
+        let next_updated = now_ms.max(prev_updated.saturating_add(1));
         let cur_activity = fields
             .get("lastUserActivityAt")
             .and_then(Value::as_u64)
@@ -1303,9 +1125,17 @@ pub(crate) async fn publish_roost_latest_user_msg_cas(
                 let missing_locally = !resolved.authoritative.contains_key(&other_biz)
                     && !resolved.eliminated_business_ids.contains(&other_biz);
                 let mut unverified_missing = false;
-                if missing_locally && remote_configured {
+                let cloud_synced = remote_configured || runtime.remote_streams_configured();
+                if missing_locally && cloud_synced {
                     if runtime.read_only_offline() {
                         unverified_missing = true;
+                    } else if !remote_configured {
+                        if super::roost_access::require_attached_remote_if_cloud_online(runtime, ws)
+                            .is_err()
+                        {
+                            pull_failed = true;
+                            unverified_missing = true;
+                        }
                     } else if !pulled_roost_once {
                         pulled_roost_once = true;
                         pulled_for_biz = Some(other_biz.clone());
@@ -1426,6 +1256,11 @@ pub(crate) async fn publish_roost_latest_user_msg_cas(
                 wire_value_from_json(&Value::String(turn_id.to_string()))?,
             ));
         }
+        if let Some(block_reason) =
+            super::roost_access::check_mid_call_local_write_block_reason(runtime, ws).await
+        {
+            return Err(PortError::new(PortErrorKind::Forbidden, block_reason));
+        }
         if (batch_session_meta_cas(ns, room_tx_id, ops).await?).is_ok() {
             return Ok(should_set_latest);
         }
@@ -1437,6 +1272,243 @@ pub(crate) async fn publish_roost_latest_user_msg_cas(
     ))
 }
 
+/// Returns `true` when a user turn `status` indicates the turn has already reached the daemon
+/// or terminated (`handled`, `failed`, `canceled`, `cancelled`, `completed`, `done`, `error`,
+/// `processing`, or `seen`).
+pub(crate) fn user_turn_status_settled_or_in_progress(status: &str) -> bool {
+    matches!(
+        status,
+        "handled"
+            | "failed"
+            | "canceled"
+            | "cancelled"
+            | "completed"
+            | "done"
+            | "error"
+            | "processing"
+            | "seen"
+    )
+}
+
+/// Returns `true` when `:meta` explicitly marks exact `turn_id` as settled, canceled, applied,
+/// preserved, or retired for missing history. Never uses unordered `latestUserMsgId != turn_id`.
+pub(crate) fn meta_turn_settled_exact(
+    meta_fields: &BTreeMap<String, Value>,
+    turn_id: &str,
+) -> bool {
+    if trimmed_str(meta_fields.get("lastHandledUserMsgId")).as_deref() == Some(turn_id)
+        || trimmed_str(meta_fields.get("settledActivationUserMsgId")).as_deref() == Some(turn_id)
+        || trimmed_str(meta_fields.get("lastCanceledTurn")).as_deref() == Some(turn_id)
+        || super::roost_ops::meta_marks_missing_history(meta_fields, turn_id)
+    {
+        return true;
+    }
+    if meta_fields
+        .get("steerTurnStatuses")
+        .and_then(|m| m.get(turn_id))
+        .and_then(|v| trimmed_str(Some(v)))
+        .is_some_and(|st| user_turn_status_settled_or_in_progress(&st))
+    {
+        return true;
+    }
+    let op_id = format!("steer:{turn_id}");
+    meta_fields
+        .get("steerOperationLedger")
+        .and_then(|ledger| ledger.get(&op_id))
+        .is_some_and(|entry| {
+            trimmed_str(entry.get("delivery")).as_deref() == Some("applied")
+                || trimmed_str(entry.get("cancellationPolicy")).as_deref() == Some("preserve")
+        })
+}
+
+/// Returns `true` when `:meta` records `delivery_unknown` / `delivery == "unknown"` for exact
+/// `turn_id`, requiring fail-closed `Unknown("steer_outcome_unknown")` on duplicate-ID replay.
+pub(crate) fn meta_turn_delivery_unknown(
+    meta_fields: &BTreeMap<String, Value>,
+    turn_id: &str,
+) -> bool {
+    if meta_fields
+        .get("steerTurnStatuses")
+        .and_then(|m| m.get(turn_id))
+        .and_then(|v| trimmed_str(Some(v)))
+        .as_deref()
+        == Some("delivery_unknown")
+    {
+        return true;
+    }
+    let op_id = format!("steer:{turn_id}");
+    meta_fields
+        .get("steerOperationLedger")
+        .and_then(|ledger| ledger.get(&op_id))
+        .and_then(|entry| trimmed_str(entry.get("delivery")))
+        .as_deref()
+        == Some("unknown")
+}
+
+/// Pre-send duplicate-ID classification for Roost `sendTurn` (`INV-6` symmetry with Loro).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RoostSendExistingTurn {
+    /// Absent from Roost history (and not settled in `:meta`) — proceed normally.
+    Proceed,
+    /// Already present & settled/superseded in Roost history (or settled in `:meta`) —
+    /// short-circuit with zero Roost/`mq`/`lody_mc_supp_v1`/`:meta` writes and zero
+    /// `session/dispatch-turn`, returning `Accepted { id, rpc_accepted: Some(false) }`.
+    AlreadySettledOrSuperseded,
+    /// Already present in Roost history with `status == "delivery_unknown"` — fail closed with
+    /// zero writes and zero RPCs, returning `Unknown { id, reason: Some("steer_outcome_unknown") }`.
+    AlreadyDeliveryUnknown,
+    /// Already confirmed in Roost history as an active non-superseded primary — never seal
+    /// a duplicate primary or suppress it in `lody_mc_supp_v1`, and never append it to `mq`.
+    AlreadyConfirmedActive {
+        primary_turn_id: String,
+        is_pending_apply: bool,
+    },
+    /// Already sealed locally in `{ws}:sh:{sid}` with an unconfirmed pending upload — never
+    /// fall through to `should_queue_roost_send_turn` / `:s:<sid>.mq` append.
+    AlreadyPendingUploadActive {
+        primary_turn_id: String,
+        is_pending_apply: bool,
+    },
+}
+
+async fn roost_turn_followed_by_later_entry(
+    roost: &RoostHandle,
+    primary_turn_id: &str,
+    turn_id: &str,
+    suppressed: &HashSet<String>,
+) -> Result<bool, crate::session_sync_roost::RoostReadError> {
+    let mut cursor = primary_turn_id.to_ascii_lowercase();
+    loop {
+        let (page, used_limit) = scan_turn_entries(roost, false, 64, Some(&cursor)).await?;
+        let page_len = page.len();
+        let mut last_tid = None;
+        for (tid, info) in page {
+            last_tid = Some(tid.clone());
+            if info.superseded || suppressed.contains(&tid) || info.kind != McTurnKind::Primary {
+                continue;
+            }
+            let role = info.role.as_deref();
+            if role == Some("assistant")
+                || (role == Some("user") && info.business_id.as_deref() != Some(turn_id))
+            {
+                return Ok(true);
+            }
+        }
+        if page_len < used_limit {
+            return Ok(false);
+        }
+        let Some(next) = last_tid else {
+            return Ok(false);
+        };
+        cursor = next;
+    }
+}
+
+/// Inspects the caught-up Roost client index + `:meta` settlement pointers BEFORE direct/queued
+/// branching so replayed `sendTurn(id = ...)` matches Loro `INV-6` semantics.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn inspect_roost_existing_user_turn_for_send(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    turn_id: &str,
+    meta_fields: &BTreeMap<String, Value>,
+    remote_configured: bool,
+    encrypted: bool,
+) -> PortResult<RoostSendExistingTurn> {
+    let meta_settled = meta_turn_settled_exact(meta_fields, turn_id);
+    let meta_delivery_unknown = meta_turn_delivery_unknown(meta_fields, turn_id);
+
+    let lookup = super::roost_ops::lookup_roost_user_turn(
+        runtime,
+        ns,
+        ws,
+        sid,
+        turn_id,
+        remote_configured,
+        false,
+        encrypted,
+    )
+    .await?;
+
+    match lookup {
+        super::roost_ops::RoostUserTurnLookup::NotFound => {
+            if meta_settled {
+                Ok(RoostSendExistingTurn::AlreadySettledOrSuperseded)
+            } else if meta_delivery_unknown {
+                Ok(RoostSendExistingTurn::AlreadyDeliveryUnknown)
+            } else {
+                Ok(RoostSendExistingTurn::Proceed)
+            }
+        }
+        super::roost_ops::RoostUserTurnLookup::PendingUpload {
+            entry,
+            primary_turn_id,
+        } => {
+            let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
+            if meta_settled || user_turn_status_settled_or_in_progress(status) {
+                Ok(RoostSendExistingTurn::AlreadySettledOrSuperseded)
+            } else if meta_delivery_unknown || status == "delivery_unknown" {
+                Ok(RoostSendExistingTurn::AlreadyDeliveryUnknown)
+            } else {
+                Ok(RoostSendExistingTurn::AlreadyPendingUploadActive {
+                    primary_turn_id,
+                    is_pending_apply: status == "pending_apply",
+                })
+            }
+        }
+        super::roost_ops::RoostUserTurnLookup::Superseded => {
+            Ok(RoostSendExistingTurn::AlreadySettledOrSuperseded)
+        }
+        super::roost_ops::RoostUserTurnLookup::Confirmed {
+            entry,
+            primary_turn_id,
+            has_assistant_reply,
+        } => {
+            let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
+            if user_turn_status_settled_or_in_progress(status)
+                || has_assistant_reply
+                || meta_settled
+            {
+                return Ok(RoostSendExistingTurn::AlreadySettledOrSuperseded);
+            }
+            if meta_delivery_unknown || status == "delivery_unknown" {
+                return Ok(RoostSendExistingTurn::AlreadyDeliveryUnknown);
+            }
+            if status == "pending_apply" {
+                return Ok(RoostSendExistingTurn::AlreadyConfirmedActive {
+                    primary_turn_id,
+                    is_pending_apply: true,
+                });
+            }
+            let roost = ns.roost(session_roost_id(ws, sid));
+            let suppressed = match load_suppressed_turn_ids(&roost).await {
+                Ok(set) => set,
+                Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
+            };
+            let followed = match roost_turn_followed_by_later_entry(
+                &roost,
+                &primary_turn_id,
+                turn_id,
+                &suppressed,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
+            };
+            if followed {
+                return Ok(RoostSendExistingTurn::AlreadySettledOrSuperseded);
+            }
+            Ok(RoostSendExistingTurn::AlreadyConfirmedActive {
+                primary_turn_id,
+                is_pending_apply: false,
+            })
+        }
+    }
+}
+
 /// Parameters for direct Roost `sendTurn` (normal or `guide=true` steer) orchestration.
 pub(crate) struct RoostSendTurnContext<'a> {
     pub runtime: &'a LodyClientRuntime,
@@ -1444,7 +1516,6 @@ pub(crate) struct RoostSendTurnContext<'a> {
     pub ns: &'a Namespace,
     pub sid: &'a SessionId,
     pub doc: &'a DocHandle,
-    pub mode: ReadMode,
     pub catalog_coord: &'a Arc<WorkspaceCatalogCoordinator>,
     pub session_coord: &'a Arc<WorkspaceSessionCoordinator>,
     pub meta_fields: &'a BTreeMap<String, Value>,
@@ -1457,142 +1528,36 @@ pub(crate) struct RoostSendTurnContext<'a> {
     pub input_config: &'a Value,
     pub e2ee_intent: Option<&'a str>,
     pub background_task_id: Option<&'a str>,
+    pub existing_confirmed_primary: Option<String>,
 }
 
-/// Executes a Roost `sendTurn(guide=true)` steer turn without touching Loro `history` or `mq`.
-pub(crate) async fn send_roost_guide_turn(
-    ctx: RoostSendTurnContext<'_>,
-    target_assistant_id: &str,
-) -> PortResult<SendTurnResult> {
-    let (writer_seed_b64, _owner_hex) = load_roost_writer_identity(ctx.runtime).await?;
-    let receipt_doc = persist_roost_control_receipt(
-        ctx.doc,
-        ctx.mode,
-        &ctx.turn_id,
-        ctx.user_id,
-        Some(target_assistant_id),
-    )
-    .await?;
-    let normalized_cfg =
-        normalize_roost_input_config(ctx.input_config, ctx.composed_text, ctx.meta_fields);
-    let roost_entry = build_roost_user_entry(RoostUserEntryInput {
-        turn_id: &ctx.turn_id,
-        user_id: ctx.user_id,
-        timestamp: ctx.iso,
-        input_config: &normalized_cfg,
-        fallback_prompt: ctx.composed_text,
-        author: None,
-        user_name: None,
-        e2ee_intent: ctx.e2ee_intent,
-        derived_from: None,
-        background_task_id: ctx.background_task_id,
-        is_steer: true,
-        meta_fields: ctx.meta_fields,
-    });
-    let envelope = build_lody_message_envelope(&ctx.turn_id, "primary", &roost_entry);
-    let key_b64 = roost_binding_key_b64("message", &ctx.turn_id, "primary");
-    atomic_write_and_seal_roost_turn(
-        ctx.ns,
-        ctx.ws,
-        ctx.sid,
-        &writer_seed_b64,
-        &key_b64,
-        &envelope,
-    )
-    .await?;
-
-    // Never write daemon-owned `:meta` `steerTurnStatuses` from the client: `steerTurnStatuses`
-    // is an LWW map where `"pending"` authorizes daemon fallback re-dispatch and would violate
-    // Stop containment or clobber daemon updates (`admission.rs:132-137`).
-    ctx.session_coord.set_steer_receipt(
-        ctx.sid,
-        ctx.turn_id.clone(),
-        target_assistant_id.to_string(),
-        "pending",
-    );
-    ctx.session_coord
-        .set_doc_value_and_flush(ctx.sid, receipt_doc);
-
-    let remote_configured = ctx.session_coord.is_remote_configured();
-    let rpc_fut = async {
-        if ctx.target_machine_id.is_empty() {
-            return false;
-        }
-        matches!(
-            best_effort_feature_rpc(
-                ctx.runtime,
-                ctx.ws,
-                ctx.target_machine_id,
-                "session/steer",
-                json!({
-                    "sessionId": ctx.sid.0,
-                    "expectedTurnId": target_assistant_id,
-                    "userTurnId": ctx.turn_id,
-                    "userId": ctx.user_id,
-                    "timestamp": ctx.iso,
-                    "inputConfig": normalized_cfg,
-                }),
-            )
-            .await,
-            Ok(reply)
-                if reply.get("applied").and_then(Value::as_bool) == Some(true)
-                    || reply.get("accepted").and_then(Value::as_bool) == Some(true)
-        )
-    };
-    let target_rooms = session_roost_and_doc_rooms(ctx.ws, ctx.sid);
-    let upload_fut = confirm_room_upload_bounded(
-        ctx.runtime,
-        ctx.ns,
-        ctx.ws,
-        ctx.sid,
-        &target_rooms,
-        remote_configured,
-        ROOST_UPLOAD_ACK_TIMEOUT_MS,
-    );
-    let (rpc_applied, upload) = tokio::join!(rpc_fut, upload_fut);
-    if rpc_applied {
-        ctx.session_coord.set_steer_receipt(
-            ctx.sid,
-            ctx.turn_id.clone(),
-            target_assistant_id.to_string(),
-            "accepted",
-        );
-        ctx.session_coord
-            .mark_rpc_delivered(ctx.sid, ctx.turn_id.clone());
-    }
-
-    drop(
-        ctx.session_coord
-            .refresh_session(ctx.sid, false, true)
-            .await,
-    );
-
-    if !rpc_applied
-        && let RoostUploadOutcome::Terminal { reason }
-        | RoostUploadOutcome::WriteBlocked { reason, .. } = upload
-    {
-        return Ok(SendTurnResult::Unknown {
-            id: ctx.turn_id,
-            reason: Some(reason),
-        });
-    }
-
-    Ok(SendTurnResult::Uploaded {
-        id: ctx.turn_id,
-        reason: None,
-        awaiting_guide: Some(true),
-    })
-}
-
-fn meta_indicates_roost_session_busy(meta_fields: &BTreeMap<String, Value>, turn_id: &str) -> bool {
+pub(crate) fn meta_indicates_roost_session_busy(
+    meta_fields: &BTreeMap<String, Value>,
+    turn_id: &str,
+) -> bool {
     let status_type = meta_fields
         .get("status")
         .and_then(|s| s.get("type"))
         .and_then(Value::as_str);
     if matches!(
         status_type,
-        Some("working" | "running" | "pending" | "processing" | "streaming")
+        Some(
+            "working"
+                | "running"
+                | "pending"
+                | "processing"
+                | "streaming"
+                | "initializing"
+                | "requestPermission"
+        )
     ) {
+        return true;
+    }
+    if let Some(processing) = trimmed_str(meta_fields.get("processingUserMsgId"))
+        && processing != turn_id
+        && trimmed_str(meta_fields.get("lastHandledUserMsgId")).as_deref()
+            != Some(processing.as_str())
+    {
         return true;
     }
     let Some(latest) = trimmed_str(meta_fields.get("latestUserMsgId")) else {
@@ -1619,7 +1584,6 @@ fn meta_indicates_roost_session_busy(meta_fields: &BTreeMap<String, Value>, turn
 /// Returns `true` when a non-guide Roost `sendTurn` must queue behind existing work in `:s:<sid>` `mq`.
 pub(crate) async fn should_queue_roost_send_turn(
     doc: &DocHandle,
-    mode: ReadMode,
     meta_fields: &BTreeMap<String, Value>,
     turn_id: &str,
     explicit_queue: bool,
@@ -1632,15 +1596,20 @@ pub(crate) async fn should_queue_roost_send_turn(
     if meta_indicates_roost_session_busy(meta_fields, turn_id) {
         return Ok(true);
     }
-    let (_, current_doc) = read_session_doc_root(doc, mode).await?;
-    let queue_had_items_ahead = current_doc
+    let (_, current_doc) = read_session_doc_root(doc, ReadMode::LocalOnly).await?;
+    let mq_items = current_doc
         .get("mq")
         .and_then(Value::as_array)
-        .is_some_and(|mq| {
-            mq.iter()
-                .enumerate()
-                .any(|(i, item)| !mq_item_matches_id(item, i, turn_id))
-        });
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if mq_items
+        .iter()
+        .enumerate()
+        .any(|(i, item)| mq_item_matches_id(item, i, turn_id))
+    {
+        return Ok(true);
+    }
+    let queue_had_items_ahead = !mq_items.is_empty();
     let doc_had_pending = current_doc
         .get("history")
         .and_then(Value::as_array)
@@ -1664,59 +1633,234 @@ pub(crate) async fn should_queue_roost_send_turn(
     Ok(queue_had_items_ahead || doc_had_pending || paused_queue || roost_busy)
 }
 
-/// Executes a direct (non-queued) Roost `sendTurn` write into `{ws}:sh:{sid}`.
+/// Executes a direct (non-queued) Roost `sendTurn` write into `{ws}:sh:{sid}` (`REQ-WRITE-08`).
 ///
-/// Ordering invariant (P0-2):
-/// 1. Seal turn into local `{ws}:sh:{sid}` + persist `humanInputReceipts` in `:s:<sid>`.
-/// 2. Sync `[roost_room, doc_room]` FIRST (`include_meta = false`).
-/// 3. Publish `:meta` `latestUserMsgId` ONLY after `RoostUploadOutcome::Confirmed`, so the daemon
-///    never retires `missingHistoryUserMsgIds` and iOS `OutboxDispatcher` never deletes its recovery
-///    record before the Roost stream upload is confirmed.
-/// 4. Once locally sealed in SQLite outbox, never claim `NotSent` — surface `Unknown` on refusal
-///    or `Uploaded` on offline/timeout.
+/// Ordering invariant:
+/// 1. Persist `humanInputReceipts` in `:s:<sid>` and seal turn into local `{ws}:sh:{sid}`.
+/// 2. Record `UnconfirmedUpload` in `lody_mc_supp_v1`, mark upload in-flight and `uncertain_input`.
+/// 3. Confirm `[roost_room, doc_room]` FIRST (`include_meta = false`).
+/// 4. On `WriteBlocked`/`Terminal` set `last_error_403 = true`, keep `uncertain_input`, skip `:meta`,
+///    and return `Unknown`; on `OfflineOrTimeout` keep `UnconfirmedUpload` + `uncertain_input`,
+///    skip `:meta`, and return `Unknown`.
+/// 5. On `Confirmed` clear room `UnconfirmedUpload`, monotonically update `:meta.latestUserMsgId`,
+///    confirm `[:meta]` upload (returning `Unknown` with `uncertain_input` if unconfirmed), then
+///    clear `uncertain_input`, send best-effort `session/dispatch-turn`, and return `Accepted`.
 pub(crate) async fn send_roost_direct_turn(
     ctx: RoostSendTurnContext<'_>,
 ) -> PortResult<SendTurnResult> {
-    let (writer_seed_b64, owner_hex) = load_roost_writer_identity(ctx.runtime).await?;
-    let receipt_doc =
-        persist_roost_control_receipt(ctx.doc, ctx.mode, &ctx.turn_id, ctx.user_id, None).await?;
+    let (writer_seed_b64, owner_hex) = match load_roost_writer_identity(ctx.runtime).await {
+        Ok(id) => id,
+        Err(err) if err.kind == PortErrorKind::Forbidden => {
+            let reason = super::roost_access::resolve_canonical_forbidden_reason(
+                ctx.runtime,
+                ctx.ws,
+                &err.message,
+                false,
+            )
+            .await;
+            return Ok(SendTurnResult::NotSent {
+                reason,
+                id: Some(ctx.turn_id),
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    if let Some(block_reason) =
+        super::roost_access::check_mid_call_local_write_block_reason(ctx.runtime, ctx.ws).await
+    {
+        return Ok(SendTurnResult::NotSent {
+            reason: block_reason,
+            id: Some(ctx.turn_id),
+        });
+    }
+    let already_confirmed_primary = ctx.existing_confirmed_primary.is_some();
+    let receipt_doc = if already_confirmed_primary {
+        let (_, existing_doc) = read_session_doc_root(ctx.doc, ReadMode::LocalOnly).await?;
+        let has_any_receipt = existing_doc
+            .get("humanInputReceipts")
+            .and_then(|m| m.get(&ctx.turn_id))
+            .is_some();
+        if has_any_receipt {
+            existing_doc
+        } else {
+            match persist_roost_control_receipt(
+                ctx.runtime,
+                ctx.ws,
+                ctx.doc,
+                &ctx.turn_id,
+                ctx.user_id,
+                None,
+            )
+            .await
+            {
+                Ok(doc) => doc,
+                Err(err) if err.kind == PortErrorKind::Forbidden => {
+                    let reason = super::roost_access::resolve_canonical_forbidden_reason(
+                        ctx.runtime,
+                        ctx.ws,
+                        &err.message,
+                        false,
+                    )
+                    .await;
+                    return Ok(SendTurnResult::NotSent {
+                        reason,
+                        id: Some(ctx.turn_id),
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    } else {
+        match persist_roost_control_receipt(
+            ctx.runtime,
+            ctx.ws,
+            ctx.doc,
+            &ctx.turn_id,
+            ctx.user_id,
+            None,
+        )
+        .await
+        {
+            Ok(doc) => doc,
+            Err(err) if err.kind == PortErrorKind::Forbidden => {
+                let reason = super::roost_access::resolve_canonical_forbidden_reason(
+                    ctx.runtime,
+                    ctx.ws,
+                    &err.message,
+                    false,
+                )
+                .await;
+                return Ok(SendTurnResult::NotSent {
+                    reason,
+                    id: Some(ctx.turn_id),
+                });
+            }
+            Err(err) => return Err(err),
+        }
+    };
     let normalized_cfg =
         normalize_roost_input_config(ctx.input_config, ctx.composed_text, ctx.meta_fields);
-    let roost_entry = build_roost_user_entry(RoostUserEntryInput {
-        turn_id: &ctx.turn_id,
-        user_id: ctx.user_id,
-        timestamp: ctx.iso,
-        input_config: &normalized_cfg,
-        fallback_prompt: ctx.composed_text,
-        author: None,
-        user_name: None,
-        e2ee_intent: ctx.e2ee_intent,
-        derived_from: None,
-        background_task_id: ctx.background_task_id,
-        is_steer: false,
-        meta_fields: ctx.meta_fields,
+    let write_res = if let Some(confirmed_tid) = ctx.existing_confirmed_primary {
+        AtomicRoostWriteResult {
+            turn_id_hex: Some(confirmed_tid),
+            sealed_hash: None,
+            replayed: true,
+        }
+    } else {
+        let roost_entry = build_roost_user_entry(RoostUserEntryInput {
+            turn_id: &ctx.turn_id,
+            user_id: ctx.user_id,
+            timestamp: ctx.iso,
+            input_config: &normalized_cfg,
+            fallback_prompt: ctx.composed_text,
+            author: None,
+            user_name: None,
+            e2ee_intent: ctx.e2ee_intent,
+            derived_from: None,
+            background_task_id: ctx.background_task_id,
+            is_steer: false,
+            meta_fields: ctx.meta_fields,
+        });
+        let envelope = build_lody_message_envelope(&ctx.turn_id, "primary", &roost_entry);
+        let key_b64 = roost_binding_key_b64("message", &ctx.turn_id, "primary");
+        if let Some(block_reason) =
+            super::roost_access::check_mid_call_local_write_block_reason(ctx.runtime, ctx.ws).await
+        {
+            return Ok(SendTurnResult::NotSent {
+                reason: block_reason,
+                id: Some(ctx.turn_id),
+            });
+        }
+        match atomic_write_and_seal_roost_turn(
+            ctx.ns,
+            ctx.ws,
+            ctx.sid,
+            &writer_seed_b64,
+            &key_b64,
+            &envelope,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(err) if err.kind == PortErrorKind::Forbidden => {
+                let reason = super::roost_access::resolve_canonical_forbidden_reason(
+                    ctx.runtime,
+                    ctx.ws,
+                    &err.message,
+                    false,
+                )
+                .await;
+                return Ok(SendTurnResult::NotSent {
+                    reason,
+                    id: Some(ctx.turn_id),
+                });
+            }
+            Err(err) => return Err(err),
+        }
+    };
+
+    let remote_configured = ctx.session_coord.is_remote_configured();
+    let cloud_synced = remote_configured || ctx.runtime.remote_streams_configured();
+    let should_track_unconfirmed = if !cloud_synced || already_confirmed_primary {
+        false
+    } else if !write_res.replayed {
+        true
+    } else {
+        let already_suppressed = match write_res.turn_id_hex.as_deref() {
+            Some(tid) => {
+                let roost = ctx.ns.roost(session_roost_id(ctx.ws, ctx.sid));
+                load_suppressed_turn_ids(&roost)
+                    .await
+                    .map(|set| set.contains(&tid.to_ascii_lowercase()))
+                    .unwrap_or(false)
+            }
+            None => false,
+        };
+        already_suppressed
+            || super::roost_ops::roost_stream_has_pending_outbox_or_block(ctx.ns, ctx.ws, ctx.sid)
+                .await
+    };
+    let in_flight_guard = should_track_unconfirmed.then(|| {
+        InFlightUploadGuard::new(ctx.session_coord, ctx.sid, write_res.turn_id_hex.as_deref())
     });
-    let envelope = build_lody_message_envelope(&ctx.turn_id, "primary", &roost_entry);
-    let key_b64 = roost_binding_key_b64("message", &ctx.turn_id, "primary");
-    let write_res = atomic_write_and_seal_roost_turn(
-        ctx.ns,
-        ctx.ws,
-        ctx.sid,
-        &writer_seed_b64,
-        &key_b64,
-        &envelope,
-    )
-    .await?;
+    if should_track_unconfirmed
+        && let Err(err) = record_roost_unconfirmed_upload(
+            ctx.runtime,
+            ctx.ns,
+            ctx.ws,
+            ctx.sid,
+            write_res.turn_id_hex.as_deref(),
+            "user_turn",
+            &ctx.turn_id,
+            ctx.now_ms,
+            false,
+        )
+        .await
+    {
+        drop(in_flight_guard);
+        ctx.session_coord
+            .mark_uncertain_input(ctx.sid, ctx.turn_id.clone());
+        ctx.session_coord
+            .set_doc_value_and_flush(ctx.sid, receipt_doc);
+        let reason =
+            super::roost_access::resolve_post_commit_error_reason(ctx.runtime, ctx.ws, &err).await;
+        drop(Box::pin(ctx.session_coord.refresh_session(ctx.sid, false, true)).await);
+        return Ok(SendTurnResult::Unknown {
+            id: ctx.turn_id,
+            reason: Some(reason),
+        });
+    }
+    ctx.session_coord
+        .mark_uncertain_input(ctx.sid, ctx.turn_id.clone());
     ctx.session_coord
         .set_doc_value_and_flush(ctx.sid, receipt_doc);
 
-    let remote_configured = ctx.session_coord.is_remote_configured();
     let encrypted = matches!(
         ctx.runtime.e2ee_engine().workspace_security_mode(ctx.ws),
         WorkspaceSecurityMode::Encrypted { .. }
     );
     let target_rooms = session_roost_and_doc_rooms(ctx.ws, ctx.sid);
-    let upload = confirm_room_upload_bounded(
+    let upload = Box::pin(confirm_room_upload_bounded(
         ctx.runtime,
         ctx.ns,
         ctx.ws,
@@ -1724,35 +1868,82 @@ pub(crate) async fn send_roost_direct_turn(
         &target_rooms,
         remote_configured,
         ROOST_UPLOAD_ACK_TIMEOUT_MS,
-    )
+    ))
     .await;
+    if let Some(guard) = in_flight_guard {
+        guard.finish();
+    }
+
     match upload {
         RoostUploadOutcome::Terminal { reason }
         | RoostUploadOutcome::WriteBlocked { reason, .. } => {
-            drop(
-                ctx.session_coord
-                    .refresh_session(ctx.sid, false, true)
-                    .await,
-            );
+            if should_track_unconfirmed
+                && let Err(err) = record_roost_unconfirmed_upload(
+                    ctx.runtime,
+                    ctx.ns,
+                    ctx.ws,
+                    ctx.sid,
+                    write_res.turn_id_hex.as_deref(),
+                    "user_turn",
+                    &ctx.turn_id,
+                    ctx.now_ms,
+                    true,
+                )
+                .await
+            {
+                lody_telemetry::tracing::warn!(
+                    session_id = %ctx.sid.0,
+                    error = %err.message,
+                    "record_roost_unconfirmed_upload(403) failed in send_roost_direct_turn"
+                );
+            }
+            drop(Box::pin(ctx.session_coord.refresh_session(ctx.sid, false, true)).await);
             Ok(SendTurnResult::Unknown {
                 id: ctx.turn_id,
                 reason: Some(reason),
             })
         }
         RoostUploadOutcome::OfflineOrTimeout { reason } => {
-            drop(
-                ctx.session_coord
-                    .refresh_session(ctx.sid, false, true)
-                    .await,
-            );
-            Ok(SendTurnResult::Uploaded {
+            drop(Box::pin(ctx.session_coord.refresh_session(ctx.sid, false, true)).await);
+            Ok(SendTurnResult::Unknown {
                 id: ctx.turn_id,
                 reason,
-                awaiting_guide: None,
             })
         }
         RoostUploadOutcome::Confirmed => {
-            publish_roost_latest_user_msg_cas(
+            if cloud_synced
+                && let Err(err) = clear_roost_unconfirmed_uploads(
+                    ctx.runtime,
+                    ctx.ns,
+                    ctx.ws,
+                    ctx.sid,
+                    ctx.session_coord,
+                )
+                .await
+            {
+                let reason = super::roost_access::resolve_post_commit_error_reason(
+                    ctx.runtime,
+                    ctx.ws,
+                    &err,
+                )
+                .await;
+                drop(Box::pin(ctx.session_coord.refresh_session(ctx.sid, false, true)).await);
+                return Ok(SendTurnResult::Unknown {
+                    id: ctx.turn_id,
+                    reason: Some(reason),
+                });
+            }
+            if let Some(block_reason) =
+                super::roost_access::check_mid_call_local_write_block_reason(ctx.runtime, ctx.ws)
+                    .await
+            {
+                drop(Box::pin(ctx.session_coord.refresh_session(ctx.sid, false, true)).await);
+                return Ok(SendTurnResult::Unknown {
+                    id: ctx.turn_id,
+                    reason: Some(block_reason),
+                });
+            }
+            let published_latest = match Box::pin(publish_roost_latest_user_msg_cas(
                 ctx.runtime,
                 ctx.ws,
                 ctx.ns,
@@ -1763,9 +1954,31 @@ pub(crate) async fn send_roost_direct_turn(
                 remote_configured,
                 encrypted,
                 Some(owner_hex.as_str()),
-            )
-            .await?;
-            let meta_upload = confirm_room_upload_bounded(
+            ))
+            .await
+            {
+                Ok(published) => published,
+                Err(err) => {
+                    if err.kind == PortErrorKind::Forbidden {
+                        let reason = super::roost_access::resolve_canonical_forbidden_reason(
+                            ctx.runtime,
+                            ctx.ws,
+                            &err.message,
+                            false,
+                        )
+                        .await;
+                        drop(
+                            Box::pin(ctx.session_coord.refresh_session(ctx.sid, false, true)).await,
+                        );
+                        return Ok(SendTurnResult::Unknown {
+                            id: ctx.turn_id,
+                            reason: Some(reason),
+                        });
+                    }
+                    return Err(err);
+                }
+            };
+            let meta_upload = Box::pin(confirm_room_upload_bounded(
                 ctx.runtime,
                 ctx.ns,
                 ctx.ws,
@@ -1773,18 +1986,14 @@ pub(crate) async fn send_roost_direct_turn(
                 &[RoomKey::meta()],
                 remote_configured,
                 ROOST_UPLOAD_ACK_TIMEOUT_MS,
-            )
+            ))
             .await;
             match meta_upload {
                 RoostUploadOutcome::Confirmed => {}
                 RoostUploadOutcome::Terminal { reason }
                 | RoostUploadOutcome::WriteBlocked { reason, .. } => {
                     drop(ctx.catalog_coord.flush_after_mutation().await);
-                    drop(
-                        ctx.session_coord
-                            .refresh_session(ctx.sid, false, true)
-                            .await,
-                    );
+                    drop(Box::pin(ctx.session_coord.refresh_session(ctx.sid, false, true)).await);
                     return Ok(SendTurnResult::Unknown {
                         id: ctx.turn_id,
                         reason: Some(reason),
@@ -1792,19 +2001,34 @@ pub(crate) async fn send_roost_direct_turn(
                 }
                 RoostUploadOutcome::OfflineOrTimeout { reason } => {
                     drop(ctx.catalog_coord.flush_after_mutation().await);
-                    drop(
-                        ctx.session_coord
-                            .refresh_session(ctx.sid, false, true)
-                            .await,
-                    );
+                    drop(Box::pin(ctx.session_coord.refresh_session(ctx.sid, false, true)).await);
                     return Ok(SendTurnResult::Unknown {
                         id: ctx.turn_id,
                         reason,
                     });
                 }
             }
-            let mut rpc_accepted = None;
-            if !ctx.target_machine_id.is_empty()
+            ctx.session_coord
+                .clear_uncertain_input(ctx.sid, &ctx.turn_id);
+            let should_dispatch = if published_latest {
+                true
+            } else if let Ok((_, fresh_meta)) =
+                load_session_meta_fields_cas(ctx.runtime, ctx.ws, ctx.sid).await
+            {
+                trimmed_str(fresh_meta.get("latestUserMsgId")).as_deref()
+                    == Some(ctx.turn_id.as_str())
+                    && trimmed_str(fresh_meta.get("lastHandledUserMsgId")).as_deref()
+                        != Some(ctx.turn_id.as_str())
+                    && trimmed_str(fresh_meta.get("settledActivationUserMsgId")).as_deref()
+                        != Some(ctx.turn_id.as_str())
+                    && trimmed_str(fresh_meta.get("lastCanceledTurn")).as_deref()
+                        != Some(ctx.turn_id.as_str())
+            } else {
+                false
+            };
+            let mut rpc_accepted = (!should_dispatch).then_some(false);
+            if should_dispatch
+                && !ctx.target_machine_id.is_empty()
                 && let Ok(reply) = best_effort_feature_rpc(
                     ctx.runtime,
                     ctx.ws,
@@ -1827,12 +2051,12 @@ pub(crate) async fn send_roost_direct_turn(
                 }
                 rpc_accepted = Some(accepted);
             }
-            ctx.catalog_coord.flush_after_mutation().await?;
-            drop(
-                ctx.session_coord
-                    .refresh_session(ctx.sid, false, true)
-                    .await,
-            );
+            super::flush_catalog_after_mutation_best_effort(
+                ctx.catalog_coord,
+                "sendTurn.roost_direct",
+            )
+            .await;
+            drop(Box::pin(ctx.session_coord.refresh_session(ctx.sid, false, true)).await);
             Ok(SendTurnResult::Accepted {
                 id: ctx.turn_id,
                 rpc_accepted,
@@ -1841,7 +2065,8 @@ pub(crate) async fn send_roost_direct_turn(
     }
 }
 
-/// Promotes a queued `:s:<sid>` `mq` item into the session's Roost stream for `manageMessageQueue(send)`.
+/// Promotes a queued `:s:<sid>` `mq` item into the session's Roost stream for
+/// `manageMessageQueue(send)` (`REQ-WRITE-10`, `REQ-WRITE-07`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn promote_roost_queued_item_to_stream(
     runtime: &LodyClientRuntime,
@@ -1849,7 +2074,6 @@ pub(crate) async fn promote_roost_queued_item_to_stream(
     ns: &Namespace,
     sid: &SessionId,
     doc: &DocHandle,
-    mode: ReadMode,
     meta_fields: &BTreeMap<String, Value>,
     catalog_coord: &Arc<WorkspaceCatalogCoordinator>,
     session_coord: &Arc<WorkspaceSessionCoordinator>,
@@ -1861,6 +2085,19 @@ pub(crate) async fn promote_roost_queued_item_to_stream(
             Ok(pair) => pair,
             Err(err) if err.kind == PortErrorKind::NotFound => {
                 (loro_repo_client::loro_repo_types::TxId::ZERO, Value::Null)
+            }
+            Err(err) if err.kind == PortErrorKind::Forbidden => {
+                let reason = super::roost_access::resolve_canonical_forbidden_reason(
+                    runtime,
+                    ws,
+                    &err.message,
+                    false,
+                )
+                .await;
+                return Ok(ManageMessageQueueResult {
+                    state: ManageMessageQueueResultState::Rejected,
+                    reason: Some(reason),
+                });
             }
             Err(err) => return Err(err),
         };
@@ -1880,7 +2117,26 @@ pub(crate) async fn promote_roost_queued_item_to_stream(
         });
     };
 
-    let identity = resolve_promoted_mq_turn_identity(runtime, item, item_id, now_ms).await?;
+    let stable_mq_key = mq_item_turn_id(item).unwrap_or(item_id).to_string();
+    let burned_primary = match peek_roost_burned_primary(runtime, ns, ws, sid, &stable_mq_key).await
+    {
+        Ok(rec) => rec,
+        Err(err) if err.kind == PortErrorKind::Forbidden => {
+            let reason = super::roost_access::resolve_canonical_forbidden_reason(
+                runtime,
+                ws,
+                &err.message,
+                false,
+            )
+            .await;
+            return Ok(ManageMessageQueueResult {
+                state: ManageMessageQueueResultState::Rejected,
+                reason: Some(reason),
+            });
+        }
+        Err(err) => return Err(err),
+    };
+
     let raw_input_config = item
         .get("acpSessionConfig")
         .cloned()
@@ -1889,6 +2145,36 @@ pub(crate) async fn promote_roost_queued_item_to_stream(
     let machine_id = trimmed_str(meta_fields.get("machineId")).unwrap_or_default();
     let input_config =
         normalize_roost_input_config(&raw_input_config, fallback_prompt, meta_fields);
+
+    let identity = match resolve_promoted_mq_turn_identity(
+        runtime,
+        ws,
+        &root_val,
+        item,
+        item_id,
+        burned_primary.is_some(),
+        &raw_input_config,
+        &input_config,
+        now_ms,
+    )
+    .await
+    {
+        Ok(identity) => identity,
+        Err(err) if err.kind == PortErrorKind::Forbidden => {
+            let reason = super::roost_access::resolve_canonical_forbidden_reason(
+                runtime,
+                ws,
+                &err.message,
+                false,
+            )
+            .await;
+            return Ok(ManageMessageQueueResult {
+                state: ManageMessageQueueResultState::Rejected,
+                reason: Some(reason),
+            });
+        }
+        Err(err) => return Err(err),
+    };
 
     let e2ee_intent = match resolve_roost_e2ee_intent(
         runtime,
@@ -1903,21 +2189,153 @@ pub(crate) async fn promote_roost_queued_item_to_stream(
     .await
     {
         Ok(intent) => intent,
-        Err(err) => {
+        Err(err) if err.kind == PortErrorKind::Forbidden => {
+            let reason = super::roost_access::resolve_canonical_forbidden_reason(
+                runtime,
+                ws,
+                &err.message,
+                false,
+            )
+            .await;
+            return Ok(ManageMessageQueueResult {
+                state: ManageMessageQueueResultState::Rejected,
+                reason: Some(reason),
+            });
+        }
+        Err(err) if err.kind == PortErrorKind::InvalidInput => {
             return Ok(ManageMessageQueueResult {
                 state: ManageMessageQueueResultState::Rejected,
                 reason: Some(err.message),
             });
         }
+        Err(err) => return Err(err),
     };
 
-    let (writer_seed_b64, owner_hex) = load_roost_writer_identity(runtime).await?;
-    drop(
-        persist_roost_control_receipt(doc, mode, &identity.turn_id, &identity.user_id, None)
-            .await?,
+    let (writer_seed_b64, owner_hex) = match load_roost_writer_identity(runtime).await {
+        Ok(id) => id,
+        Err(err) if err.kind == PortErrorKind::Forbidden => {
+            let reason = super::roost_access::resolve_canonical_forbidden_reason(
+                runtime,
+                ws,
+                &err.message,
+                false,
+            )
+            .await;
+            return Ok(ManageMessageQueueResult {
+                state: ManageMessageQueueResultState::Rejected,
+                reason: Some(reason),
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    let remote_configured = session_coord.is_remote_configured();
+    let encrypted = matches!(
+        runtime.e2ee_engine().workspace_security_mode(ws),
+        WorkspaceSecurityMode::Encrypted { .. }
     );
 
+    // Step A: Persist `humanInputReceipts` in `:s:<sid>` and confirm `[doc]` BEFORE writing Roost
+    // so workspace-level 403 / offline exits cleanly with 0 Roost writes.
+    if let Some(block_reason) =
+        super::roost_access::check_mid_call_local_write_block_reason(runtime, ws).await
+    {
+        return Ok(ManageMessageQueueResult {
+            state: ManageMessageQueueResultState::Rejected,
+            reason: Some(block_reason),
+        });
+    }
+    let receipt_doc = match persist_roost_control_receipt(
+        runtime,
+        ws,
+        doc,
+        &identity.turn_id,
+        &identity.user_id,
+        None,
+    )
+    .await
+    {
+        Ok(doc) => doc,
+        Err(err) if err.kind == PortErrorKind::Forbidden => {
+            let reason = super::roost_access::resolve_canonical_forbidden_reason(
+                runtime,
+                ws,
+                &err.message,
+                false,
+            )
+            .await;
+            return Ok(ManageMessageQueueResult {
+                state: ManageMessageQueueResultState::Rejected,
+                reason: Some(reason),
+            });
+        }
+        Err(err) => return Err(err),
+    };
+    session_coord.set_doc_value_and_flush(sid, receipt_doc);
+    let doc_room = RoomKey::doc(session_doc_id(sid));
+    let doc_pre_upload = Box::pin(confirm_room_upload_bounded(
+        runtime,
+        ns,
+        ws,
+        sid,
+        std::slice::from_ref(&doc_room),
+        remote_configured,
+        ROOST_UPLOAD_ACK_TIMEOUT_MS,
+    ))
+    .await;
+    match doc_pre_upload {
+        RoostUploadOutcome::Confirmed => {}
+        RoostUploadOutcome::Terminal { reason }
+        | RoostUploadOutcome::WriteBlocked { reason, .. } => {
+            drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+            return Ok(ManageMessageQueueResult {
+                state: ManageMessageQueueResultState::Unknown,
+                reason: Some(reason),
+            });
+        }
+        RoostUploadOutcome::OfflineOrTimeout { reason } => {
+            drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+            return Ok(ManageMessageQueueResult {
+                state: ManageMessageQueueResultState::Unknown,
+                reason,
+            });
+        }
+    }
+
+    // Step B: ONLY AFTER Step A `[doc]` upload confirms and custody/stop/role remain writable,
+    // write & seal any idempotent `T_sup` retiring a burned primary, then atomically write & seal
+    // `T_new`, track `UnconfirmedUpload`, and confirm `[roost]`.
     // Human promotion drops `derivedFrom` so member-signed entries pass TS/Rust E2EE verification.
+    if let Some(block_reason) =
+        super::roost_access::check_mid_call_local_write_block_reason(runtime, ws).await
+    {
+        drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+        return Ok(ManageMessageQueueResult {
+            state: ManageMessageQueueResultState::Unknown,
+            reason: Some(block_reason),
+        });
+    }
+    if let Some(ref burned) = burned_primary {
+        if let Err(err) =
+            retire_burned_primary_supersession(ns, ws, sid, &writer_seed_b64, burned).await
+        {
+            let reason =
+                super::roost_access::resolve_post_commit_error_reason(runtime, ws, &err).await;
+            drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+            return Ok(ManageMessageQueueResult {
+                state: ManageMessageQueueResultState::Unknown,
+                reason: Some(reason),
+            });
+        }
+        if let Some(block_reason) =
+            super::roost_access::check_mid_call_local_write_block_reason(runtime, ws).await
+        {
+            drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+            return Ok(ManageMessageQueueResult {
+                state: ManageMessageQueueResultState::Unknown,
+                reason: Some(block_reason),
+            });
+        }
+    }
     let roost_entry = build_roost_user_entry(RoostUserEntryInput {
         turn_id: &identity.turn_id,
         user_id: &identity.user_id,
@@ -1935,90 +2353,329 @@ pub(crate) async fn promote_roost_queued_item_to_stream(
     let envelope = build_lody_message_envelope(&identity.turn_id, "primary", &roost_entry);
     let key_b64 = roost_binding_key_b64("message", &identity.turn_id, "primary");
     let write_res =
-        atomic_write_and_seal_roost_turn(ns, ws, sid, &writer_seed_b64, &key_b64, &envelope)
-            .await?;
+        match atomic_write_and_seal_roost_turn(ns, ws, sid, &writer_seed_b64, &key_b64, &envelope)
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let reason =
+                    super::roost_access::resolve_post_commit_error_reason(runtime, ws, &err).await;
+                drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+                return Ok(ManageMessageQueueResult {
+                    state: ManageMessageQueueResultState::Unknown,
+                    reason: Some(reason),
+                });
+            }
+        };
 
-    // Sync `[roost_room, doc_room]` BEFORE deleting from `mq` or publishing `:meta` `latestUserMsgId`.
-    // Because `atomic_write_and_seal_roost_turn` is idempotent, leaving `mq` intact on upload failure
-    // prevents queue data loss and allows clean retries without creating duplicate Roost turns.
-    let remote_configured = session_coord.is_remote_configured();
-    let encrypted = matches!(
-        runtime.e2ee_engine().workspace_security_mode(ws),
-        WorkspaceSecurityMode::Encrypted { .. }
-    );
-    let target_rooms = session_roost_and_doc_rooms(ws, sid);
-    let upload = confirm_room_upload_bounded(
+    let cloud_synced = remote_configured || runtime.remote_streams_configured();
+    let in_flight_guard = cloud_synced
+        .then(|| InFlightUploadGuard::new(session_coord, sid, write_res.turn_id_hex.as_deref()));
+    if cloud_synced
+        && let Err(err) = record_roost_unconfirmed_upload(
+            runtime,
+            ns,
+            ws,
+            sid,
+            write_res.turn_id_hex.as_deref(),
+            "user_turn",
+            &identity.turn_id,
+            now_ms,
+            false,
+        )
+        .await
+    {
+        drop(in_flight_guard);
+        session_coord.mark_uncertain_input(sid, identity.turn_id.clone());
+        let reason = super::roost_access::resolve_post_commit_error_reason(runtime, ws, &err).await;
+        drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+        return Ok(ManageMessageQueueResult {
+            state: ManageMessageQueueResultState::Unknown,
+            reason: Some(reason),
+        });
+    }
+
+    let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
+    let roost_upload = Box::pin(confirm_room_upload_bounded(
         runtime,
         ns,
         ws,
         sid,
-        &target_rooms,
+        &[roost_room],
         remote_configured,
         ROOST_UPLOAD_ACK_TIMEOUT_MS,
-    )
+    ))
     .await;
-    match upload {
+    if let Some(guard) = in_flight_guard {
+        guard.finish();
+    }
+
+    match roost_upload {
         RoostUploadOutcome::Terminal { reason }
         | RoostUploadOutcome::WriteBlocked { reason, .. } => {
-            drop(session_coord.refresh_session(sid, false, true).await);
+            // Roost-only 403: keep `mq`, mark `last_error_403 = true`, and record burned primary
+            // keyed by stable `mq` item ID so subsequent save/remove/send/steer retires `T_old`.
+            if let Err(err) = record_roost_unconfirmed_upload(
+                runtime,
+                ns,
+                ws,
+                sid,
+                write_res.turn_id_hex.as_deref(),
+                "user_turn",
+                &identity.turn_id,
+                now_ms,
+                true,
+            )
+            .await
+            {
+                lody_telemetry::tracing::warn!(
+                    session_id = %sid.0,
+                    error = %err.message,
+                    "record_roost_unconfirmed_upload(403) failed in promote_roost_queued_item_to_stream"
+                );
+            }
+            if let Err(err) = record_roost_burned_primary(
+                runtime,
+                ns,
+                ws,
+                sid,
+                &stable_mq_key,
+                &write_res,
+                now_ms,
+            )
+            .await
+            {
+                lody_telemetry::tracing::warn!(
+                    session_id = %sid.0,
+                    error = %err.message,
+                    "record_roost_burned_primary failed in promote_roost_queued_item_to_stream"
+                );
+            }
+            drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
             Ok(ManageMessageQueueResult {
                 state: ManageMessageQueueResultState::Unknown,
                 reason: Some(reason),
             })
         }
         RoostUploadOutcome::OfflineOrTimeout { reason } => {
-            drop(session_coord.refresh_session(sid, false, true).await);
+            // `T_new` (`status: "pending"`) is already in local SQLite outbox; mark uncertain
+            // input first, skip local SQLite `mq`/burn mutations if custody/stop/role blocked
+            // writes mid-call, and otherwise clear any retired burn entry + CAS-remove `mq`.
+            session_coord.mark_uncertain_input(sid, identity.turn_id.clone());
+            if let Some(block_reason) =
+                super::roost_access::check_mid_call_local_write_block_reason(runtime, ws).await
+            {
+                drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+                return Ok(ManageMessageQueueResult {
+                    state: ManageMessageQueueResultState::Unknown,
+                    reason: Some(block_reason),
+                });
+            }
+            if burned_primary.is_some()
+                && let Err(err) =
+                    clear_roost_burned_primary(runtime, ns, ws, sid, &stable_mq_key).await
+            {
+                let fail_reason =
+                    super::roost_access::resolve_post_commit_error_reason(runtime, ws, &err).await;
+                drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+                return Ok(ManageMessageQueueResult {
+                    state: ManageMessageQueueResultState::Unknown,
+                    reason: Some(fail_reason),
+                });
+            }
+            match remove_mq_item_doc_cas(runtime, ws, doc, ReadMode::LocalOnly, item_id, false)
+                .await
+            {
+                Ok(post_mq_doc) => {
+                    session_coord.set_doc_value_and_flush(sid, post_mq_doc);
+                }
+                Err(err) => {
+                    let final_reason = if err.kind == PortErrorKind::Forbidden {
+                        Some(
+                            super::roost_access::resolve_canonical_forbidden_reason(
+                                runtime,
+                                ws,
+                                &err.message,
+                                false,
+                            )
+                            .await,
+                        )
+                    } else {
+                        reason.or(Some(err.message))
+                    };
+                    drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+                    return Ok(ManageMessageQueueResult {
+                        state: ManageMessageQueueResultState::Unknown,
+                        reason: final_reason,
+                    });
+                }
+            }
+            drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
             Ok(ManageMessageQueueResult {
                 state: ManageMessageQueueResultState::Unknown,
                 reason,
             })
         }
         RoostUploadOutcome::Confirmed => {
-            let post_mq_doc = remove_mq_item_doc_cas(doc, mode, item_id, true).await?;
-            publish_roost_latest_user_msg_cas(
-                runtime,
-                ws,
-                ns,
-                sid,
-                &identity.turn_id,
-                write_res.turn_id_hex.as_deref(),
-                now_ms,
-                remote_configured,
-                encrypted,
-                Some(owner_hex.as_str()),
-            )
-            .await?;
+            session_coord.mark_uncertain_input(sid, identity.turn_id.clone());
+            if cloud_synced
+                && let Err(err) =
+                    clear_roost_unconfirmed_uploads(runtime, ns, ws, sid, session_coord).await
+            {
+                let fail_reason =
+                    super::roost_access::resolve_post_commit_error_reason(runtime, ws, &err).await;
+                drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+                return Ok(ManageMessageQueueResult {
+                    state: ManageMessageQueueResultState::Unknown,
+                    reason: Some(fail_reason),
+                });
+            }
+            if let Some(block_reason) =
+                super::roost_access::check_mid_call_local_write_block_reason(runtime, ws).await
+            {
+                drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+                return Ok(ManageMessageQueueResult {
+                    state: ManageMessageQueueResultState::Unknown,
+                    reason: Some(block_reason),
+                });
+            }
+            if burned_primary.is_some()
+                && let Err(err) =
+                    clear_roost_burned_primary(runtime, ns, ws, sid, &stable_mq_key).await
+            {
+                let fail_reason =
+                    super::roost_access::resolve_post_commit_error_reason(runtime, ws, &err).await;
+                drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+                return Ok(ManageMessageQueueResult {
+                    state: ManageMessageQueueResultState::Unknown,
+                    reason: Some(fail_reason),
+                });
+            }
+
+            // `[roost]` is ALREADY `Confirmed` on cloud and `v2_sync_outbox` has zero `:meta`
+            // rows: CAS-remove `mq` and confirm `[doc_room]` upload BEFORE writing `:meta` so a
+            // `:meta`-only failure can never head-of-line block cloud `mq` deletion (`REQ-WRITE-10`).
+            let post_mq_doc =
+                match remove_mq_item_doc_cas(runtime, ws, doc, ReadMode::LocalOnly, item_id, true)
+                    .await
+                {
+                    Ok(doc_val) => doc_val,
+                    Err(err) => {
+                        let fail_reason = if err.kind == PortErrorKind::Forbidden {
+                            super::roost_access::resolve_canonical_forbidden_reason(
+                                runtime,
+                                ws,
+                                &err.message,
+                                false,
+                            )
+                            .await
+                        } else {
+                            err.message
+                        };
+                        drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+                        return Ok(ManageMessageQueueResult {
+                            state: ManageMessageQueueResultState::Unknown,
+                            reason: Some(fail_reason),
+                        });
+                    }
+                };
             session_coord.set_doc_value_and_flush(sid, post_mq_doc);
-            let post_upload = confirm_room_upload_bounded(
+
+            let doc_post_upload = Box::pin(confirm_room_upload_bounded(
                 runtime,
                 ns,
                 ws,
                 sid,
-                &[RoomKey::doc(session_doc_id(sid)), RoomKey::meta()],
+                &[doc_room],
                 remote_configured,
                 ROOST_UPLOAD_ACK_TIMEOUT_MS,
-            )
+            ))
             .await;
-            match post_upload {
+            match doc_post_upload {
                 RoostUploadOutcome::Confirmed => {}
                 RoostUploadOutcome::Terminal { reason }
                 | RoostUploadOutcome::WriteBlocked { reason, .. } => {
-                    drop(catalog_coord.flush_after_mutation().await);
-                    drop(session_coord.refresh_session(sid, false, true).await);
+                    drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
                     return Ok(ManageMessageQueueResult {
                         state: ManageMessageQueueResultState::Unknown,
                         reason: Some(reason),
                     });
                 }
                 RoostUploadOutcome::OfflineOrTimeout { reason } => {
-                    drop(catalog_coord.flush_after_mutation().await);
-                    drop(session_coord.refresh_session(sid, false, true).await);
+                    drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
                     return Ok(ManageMessageQueueResult {
                         state: ManageMessageQueueResultState::Unknown,
                         reason,
                     });
                 }
             }
+
+            if let Some(block_reason) =
+                super::roost_access::check_mid_call_local_write_block_reason(runtime, ws).await
+            {
+                drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+                return Ok(ManageMessageQueueResult {
+                    state: ManageMessageQueueResultState::Unknown,
+                    reason: Some(block_reason),
+                });
+            }
+
+            let meta_failure: Option<Option<String>> =
+                match Box::pin(publish_roost_latest_user_msg_cas(
+                    runtime,
+                    ws,
+                    ns,
+                    sid,
+                    &identity.turn_id,
+                    write_res.turn_id_hex.as_deref(),
+                    now_ms,
+                    remote_configured,
+                    encrypted,
+                    Some(owner_hex.as_str()),
+                ))
+                .await
+                {
+                    Ok(_) => {
+                        let meta_upload = Box::pin(confirm_room_upload_bounded(
+                            runtime,
+                            ns,
+                            ws,
+                            sid,
+                            &[RoomKey::meta()],
+                            remote_configured,
+                            ROOST_UPLOAD_ACK_TIMEOUT_MS,
+                        ))
+                        .await;
+                        match meta_upload {
+                            RoostUploadOutcome::Confirmed => None,
+                            RoostUploadOutcome::Terminal { reason }
+                            | RoostUploadOutcome::WriteBlocked { reason, .. } => Some(Some(reason)),
+                            RoostUploadOutcome::OfflineOrTimeout { reason } => Some(reason),
+                        }
+                    }
+                    Err(err) => Some(Some(if err.kind == PortErrorKind::Forbidden {
+                        super::roost_access::resolve_canonical_forbidden_reason(
+                            runtime,
+                            ws,
+                            &err.message,
+                            false,
+                        )
+                        .await
+                    } else {
+                        err.message
+                    })),
+                };
+
+            if let Some(reason) = meta_failure {
+                drop(catalog_coord.flush_after_mutation().await);
+                drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
+                return Ok(ManageMessageQueueResult {
+                    state: ManageMessageQueueResultState::Unknown,
+                    reason,
+                });
+            }
+
+            session_coord.clear_uncertain_input(sid, &identity.turn_id);
             if !machine_id.is_empty()
                 && let Ok(reply) = best_effort_feature_rpc(
                     runtime,
@@ -2038,8 +2695,12 @@ pub(crate) async fn promote_roost_queued_item_to_stream(
             {
                 session_coord.mark_rpc_delivered(sid, identity.turn_id.clone());
             }
-            catalog_coord.flush_after_mutation().await?;
-            drop(session_coord.refresh_session(sid, false, true).await);
+            super::flush_catalog_after_mutation_best_effort(
+                catalog_coord,
+                "manageMessageQueue.roost_send",
+            )
+            .await;
+            drop(Box::pin(session_coord.refresh_session(sid, false, true)).await);
             Ok(ManageMessageQueueResult {
                 state: ManageMessageQueueResultState::Ok,
                 reason: None,
@@ -2048,16 +2709,15 @@ pub(crate) async fn promote_roost_queued_item_to_stream(
     }
 }
 
+/// Outcome of writing and confirming a `createSession` initial Roost turn (`REQ-WRITE-11`).
+pub(crate) enum InitialTurnWriteOutcome {
+    Confirmed { normalized_cfg: Value },
+    Unconfirmed,
+}
+
 /// Persists `humanInputReceipts`, atomically writes & seals the initial Roost `primary` turn,
-/// and confirms upload of `[roost_room, doc_room]` BEFORE `:meta` (`latestUserMsgId`) is published.
-///
-/// Never allows `:meta` to be published with zero activation signals when an initial prompt failed
-/// to confirm upload (which would permanently strand the turn from both Rust and TS daemons):
-/// - `Ok(normalized_cfg)`: remote upload confirmed; caller includes `latestUserMsgId` in `:meta`
-///   and invokes `dispatch_roost_initial_turn_rpc`.
-/// - `Err(Unavailable(reason))`: transient offline/timeout/paused; caller aborts before `:meta`
-///   so retries with the same `(sessionId, turnId)` remain idempotent.
-/// - `Err(Forbidden(reason))`: terminal/write-blocked refusal; caller aborts before `:meta`.
+/// tracks `UnconfirmedUpload` in `lody_mc_supp_v1`, and confirms upload of `[roost_room, doc_room]`
+/// BEFORE `:meta` (`latestUserMsgId`) is published (`REQ-WRITE-11`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_and_sync_roost_initial_turn(
     runtime: &LodyClientRuntime,
@@ -2065,19 +2725,21 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
     ns: &Namespace,
     sid: &SessionId,
     doc: &DocHandle,
-    mode: ReadMode,
+    session_coord: &Arc<WorkspaceSessionCoordinator>,
     remote_configured: bool,
     machine_id: &str,
     turn_id: &str,
     user_id: &str,
+    now_ms: u64,
     iso: &str,
     composed_text: &str,
     raw_input_config: &Value,
     existing_intent: Option<String>,
     meta_kv: &BTreeMap<String, Value>,
-) -> PortResult<Value> {
+    writer_seed_b64: &str,
+) -> PortResult<InitialTurnWriteOutcome> {
     let normalized_cfg = normalize_roost_input_config(raw_input_config, composed_text, meta_kv);
-    let intent_opt = resolve_roost_e2ee_intent(
+    let intent_opt = match resolve_roost_e2ee_intent(
         runtime,
         ws,
         machine_id,
@@ -2087,9 +2749,27 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
         &normalized_cfg,
         existing_intent,
     )
-    .await?;
-    let (writer_seed_b64, _owner_hex) = load_roost_writer_identity(runtime).await?;
-    drop(persist_roost_control_receipt(doc, mode, turn_id, user_id, None).await?);
+    .await
+    {
+        Ok(intent) => intent,
+        Err(err) if err.kind == PortErrorKind::Forbidden => {
+            return Ok(InitialTurnWriteOutcome::Unconfirmed);
+        }
+        Err(err) => return Err(err),
+    };
+    if super::roost_access::check_mid_call_local_write_block_reason(runtime, ws)
+        .await
+        .is_some()
+    {
+        return Ok(InitialTurnWriteOutcome::Unconfirmed);
+    }
+    match persist_roost_control_receipt(runtime, ws, doc, turn_id, user_id, None).await {
+        Ok(_) => {}
+        Err(err) if err.kind == PortErrorKind::Forbidden => {
+            return Ok(InitialTurnWriteOutcome::Unconfirmed);
+        }
+        Err(err) => return Err(err),
+    }
     let roost_entry = build_roost_user_entry(RoostUserEntryInput {
         turn_id,
         user_id,
@@ -2106,7 +2786,47 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
     });
     let envelope = build_lody_message_envelope(turn_id, "primary", &roost_entry);
     let key_b64 = roost_binding_key_b64("message", turn_id, "primary");
-    atomic_write_and_seal_roost_turn(ns, ws, sid, &writer_seed_b64, &key_b64, &envelope).await?;
+    if super::roost_access::check_mid_call_local_write_block_reason(runtime, ws)
+        .await
+        .is_some()
+    {
+        return Ok(InitialTurnWriteOutcome::Unconfirmed);
+    }
+    let write_res =
+        match atomic_write_and_seal_roost_turn(ns, ws, sid, writer_seed_b64, &key_b64, &envelope)
+            .await
+        {
+            Ok(res) => res,
+            Err(err) if err.kind == PortErrorKind::Forbidden => {
+                return Ok(InitialTurnWriteOutcome::Unconfirmed);
+            }
+            Err(err) => return Err(err),
+        };
+
+    let cloud_synced = remote_configured || runtime.remote_streams_configured();
+    let in_flight_guard = cloud_synced
+        .then(|| InFlightUploadGuard::new(session_coord, sid, write_res.turn_id_hex.as_deref()));
+    if cloud_synced {
+        match record_roost_unconfirmed_upload(
+            runtime,
+            ns,
+            ws,
+            sid,
+            write_res.turn_id_hex.as_deref(),
+            "user_turn",
+            turn_id,
+            now_ms,
+            false,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(err) if err.kind == PortErrorKind::Forbidden => {
+                return Ok(InitialTurnWriteOutcome::Unconfirmed);
+            }
+            Err(err) => return Err(err),
+        }
+    }
 
     let target_rooms = session_roost_and_doc_rooms(ws, sid);
     let upload = confirm_room_upload_bounded(
@@ -2119,21 +2839,54 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
         ROOST_UPLOAD_ACK_TIMEOUT_MS,
     )
     .await;
+    if let Some(guard) = in_flight_guard {
+        guard.finish();
+    }
+
     match upload {
-        RoostUploadOutcome::Confirmed => Ok(normalized_cfg),
-        RoostUploadOutcome::OfflineOrTimeout { reason } => Err(PortError::new(
-            PortErrorKind::Unavailable,
-            reason.unwrap_or_else(|| "roost_upload_unavailable".to_string()),
-        )),
-        RoostUploadOutcome::Terminal { reason }
-        | RoostUploadOutcome::WriteBlocked { reason, .. } => {
-            Err(PortError::new(PortErrorKind::Forbidden, reason))
+        RoostUploadOutcome::Confirmed => {
+            if cloud_synced {
+                match clear_roost_unconfirmed_uploads(runtime, ns, ws, sid, session_coord).await {
+                    Ok(()) => {}
+                    Err(err) if err.kind == PortErrorKind::Forbidden => {
+                        return Ok(InitialTurnWriteOutcome::Unconfirmed);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(InitialTurnWriteOutcome::Confirmed { normalized_cfg })
+        }
+        RoostUploadOutcome::OfflineOrTimeout { .. } => Ok(InitialTurnWriteOutcome::Unconfirmed),
+        RoostUploadOutcome::Terminal { .. } | RoostUploadOutcome::WriteBlocked { .. } => {
+            match record_roost_unconfirmed_upload(
+                runtime,
+                ns,
+                ws,
+                sid,
+                write_res.turn_id_hex.as_deref(),
+                "user_turn",
+                turn_id,
+                now_ms,
+                true,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(err) if err.kind == PortErrorKind::Forbidden => {
+                    return Ok(InitialTurnWriteOutcome::Unconfirmed);
+                }
+                Err(err) => return Err(err),
+            }
+            Ok(InitialTurnWriteOutcome::Unconfirmed)
         }
     }
 }
 
 /// Confirms remote `:meta` upload and dispatches the fast-path `session/dispatch-turn` wake RPC
-/// after `:meta` is published for an uploaded `createSession` Roost initial turn.
+/// after `:meta` is published for an uploaded `createSession` initial turn.
+///
+/// Returns `(upload_outcome, rpc_accepted)` so the caller can invoke
+/// `session_coord.mark_rpc_delivered` strictly AFTER `session_coord.open_session(...)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_roost_initial_turn_rpc(
     runtime: &LodyClientRuntime,
@@ -2146,7 +2899,7 @@ pub(crate) async fn dispatch_roost_initial_turn_rpc(
     user_id: &str,
     iso: &str,
     input_config: &Value,
-) -> RoostUploadOutcome {
+) -> (RoostUploadOutcome, bool) {
     let meta_upload = confirm_room_upload_bounded(
         runtime,
         ns,
@@ -2158,10 +2911,11 @@ pub(crate) async fn dispatch_roost_initial_turn_rpc(
     )
     .await;
     if meta_upload != RoostUploadOutcome::Confirmed {
-        return meta_upload;
+        return (meta_upload, false);
     }
-    if !machine_id.is_empty()
-        && let Ok(reply) = best_effort_feature_rpc(
+    session_coord.clear_uncertain_input(sid, turn_id);
+    let rpc_accepted = !machine_id.is_empty()
+        && best_effort_feature_rpc(
             runtime,
             ws,
             machine_id,
@@ -2175,11 +2929,10 @@ pub(crate) async fn dispatch_roost_initial_turn_rpc(
             }),
         )
         .await
-        && reply.get("accepted").and_then(Value::as_bool) == Some(true)
-    {
-        session_coord.mark_rpc_delivered(sid, turn_id.to_string());
-    }
-    RoostUploadOutcome::Confirmed
+        .ok()
+        .and_then(|reply| reply.get("accepted").and_then(Value::as_bool))
+            == Some(true);
+    (RoostUploadOutcome::Confirmed, rpc_accepted)
 }
 
 #[cfg(test)]

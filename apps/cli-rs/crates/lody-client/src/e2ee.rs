@@ -237,6 +237,18 @@ pub trait E2eeCloudRpcPort: Send + Sync {
     async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value>;
 }
 
+/// Synchronous resolver hook returning `LodyClientRuntime`'s single authoritative
+/// [`loro_repo_client::Namespace`] per workspace (`INV-7`).
+pub type NamespaceResolverHook = Arc<
+    dyn Fn(
+            &WorkspaceId,
+            &WorkspaceSecurityMode,
+            Option<String>,
+        ) -> PortResult<loro_repo_client::Namespace>
+        + Send
+        + Sync,
+>;
+
 /// Client-side E2EE content engine contract with workspace security-mode pinning.
 #[async_trait]
 pub trait ClientE2eeEngine: Send + Sync {
@@ -316,6 +328,11 @@ pub trait ClientE2eeEngine: Send + Sync {
     /// before broadcasting `E2eeState::Locked` / `E2eeStateV2::Locked` / `E2eeStateEvent`
     /// (used by `LodyClientRuntime` to halt session observers and purge decrypted caches).
     fn attach_pre_logout_hook(&self, _hook: Arc<dyn Fn() + Send + Sync>) {}
+
+    /// Registers a synchronous namespace resolver hook so E2EE device-note reads/writes reuse
+    /// `LodyClientRuntime`'s single authoritative [`loro_repo_client::Namespace`] per workspace
+    /// (`INV-7`) instead of creating temporary namespaces that overwrite `RepoClient`'s live slot.
+    fn attach_namespace_resolver(&self, _resolver: NamespaceResolverHook) {}
 
     /// Returns the current strongly typed V2 E2EE state snapshot for `workspace_id`, if known.
     async fn state_v2(&self, _workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {

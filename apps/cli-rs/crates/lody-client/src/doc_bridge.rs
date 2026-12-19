@@ -1,12 +1,14 @@
 use crate::e2ee::ClientE2eeEngine;
 use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
+use crate::namespace_registry::WorkspaceNamespaceRegistry;
 use crate::port::{ClientEventKind, E2eeState};
+use crate::session_sync::SessionSyncHub;
 use async_trait::async_trait;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
 use loro_repo_client::loro_repo_types::TxId;
 use loro_repo_client::{
-    DocHandle, DocRawBaseline, DocUpdatesDelta, Observation, Observed, RepoClient,
+    DocHandle, DocRawBaseline, DocUpdatesDelta, Namespace, Observation, Observed, RepoClient,
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,6 +37,13 @@ pub trait ExternalDocBridgePort: Send + Sync {
 
 const DOC_UPDATE_CHANNEL_CAPACITY: usize = 128;
 
+/// Resolves the effective Streams remote ID for `workspace_id` under `lifecycle_commit_lock`.
+///
+/// Fails closed with `Unavailable("runtime_stopped")` when the runtime is stopped, and returns
+/// `Some("default")` ONLY when the workspace's remote state is `Attached` while online.
+pub(crate) type WorkspaceRemoteResolver =
+    Arc<dyn Fn(&WorkspaceId) -> PortResult<Option<String>> + Send + Sync>;
+
 struct OpenDocEntry {
     workspace_id: WorkspaceId,
     raw_doc_id: String,
@@ -45,8 +54,8 @@ struct OpenDocEntry {
 
 struct DocBridgeState {
     active_workspace: Option<WorkspaceId>,
-    remote_id: Option<String>,
     degraded_remotes: BTreeSet<WorkspaceId>,
+    workspace_epochs: BTreeMap<WorkspaceId, u64>,
     open_docs: BTreeMap<String, OpenDocEntry>,
     raw_pins: BTreeMap<String, WorkspaceId>,
 }
@@ -60,23 +69,36 @@ pub struct LodyExternalDocBridge {
     repo_client: Arc<RepoClient>,
     e2ee_engine: Arc<dyn ClientE2eeEngine>,
     event_bus: Arc<ClientEventBus>,
+    namespaces: Arc<WorkspaceNamespaceRegistry>,
+    session_sync: Arc<SessionSyncHub>,
+    lifecycle_commit_lock: Arc<Mutex<()>>,
+    remote_resolver: WorkspaceRemoteResolver,
     state: Mutex<DocBridgeState>,
 }
 
 impl LodyExternalDocBridge {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         repo_client: Arc<RepoClient>,
         e2ee_engine: Arc<dyn ClientE2eeEngine>,
         event_bus: Arc<ClientEventBus>,
+        namespaces: Arc<WorkspaceNamespaceRegistry>,
+        session_sync: Arc<SessionSyncHub>,
+        lifecycle_commit_lock: Arc<Mutex<()>>,
+        remote_resolver: WorkspaceRemoteResolver,
     ) -> Self {
         Self {
             repo_client,
             e2ee_engine,
             event_bus,
+            namespaces,
+            session_sync,
+            lifecycle_commit_lock,
+            remote_resolver,
             state: Mutex::new(DocBridgeState {
                 active_workspace: None,
-                remote_id: None,
                 degraded_remotes: BTreeSet::new(),
+                workspace_epochs: BTreeMap::new(),
                 open_docs: BTreeMap::new(),
                 raw_pins: BTreeMap::new(),
             }),
@@ -85,10 +107,6 @@ impl LodyExternalDocBridge {
 
     pub(crate) fn set_active_workspace(&self, workspace_id: Option<WorkspaceId>) {
         self.state.lock().active_workspace = workspace_id;
-    }
-
-    pub(crate) fn set_remote_id(&self, remote_id: Option<String>) {
-        self.state.lock().remote_id = remote_id;
     }
 
     pub(crate) fn set_workspace_remote_degraded(&self, workspace_id: &WorkspaceId, degraded: bool) {
@@ -100,11 +118,61 @@ impl LodyExternalDocBridge {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn workspace_rebind_epoch(&self, workspace_id: &WorkspaceId) -> u64 {
+        self.state
+            .lock()
+            .workspace_epochs
+            .get(workspace_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Rebinds all open external-doc forwarders for `workspace_id` onto the newly active
+    /// `Namespace` (`INV-7`), aborting old forwarders outside the state mutex so no
+    /// `Observation` ever stays pinned to an orphaned `Namespace`.
+    pub(crate) fn rebind_workspace(&self, workspace_id: &WorkspaceId, ns: &Namespace) {
+        let mut old_tasks = Vec::new();
+        {
+            let mut state = self.state.lock();
+            let epoch = state
+                .workspace_epochs
+                .entry(workspace_id.clone())
+                .or_insert(0);
+            *epoch = epoch.saturating_add(1);
+            for entry in state.open_docs.values_mut() {
+                if &entry.workspace_id != workspace_id {
+                    continue;
+                }
+                let obs = ns.doc(&entry.raw_doc_id, None).observe_updates(None);
+                let new_task = self.spawn_forwarder_task(
+                    workspace_id,
+                    &entry.raw_doc_id,
+                    entry.updates_tx.clone(),
+                    obs,
+                    false,
+                    entry.last_tx_id,
+                    Vec::new(),
+                );
+                let prev = std::mem::replace(&mut entry.forwarder_task, new_task);
+                old_tasks.push(prev);
+            }
+        }
+        for task in old_tasks {
+            task.abort();
+        }
+    }
+
     /// Closes all external document subscriptions and clears state scoped to `workspace_id`
     /// (`REQ-SYNC-07`), aborting forwarder tasks strictly outside the state mutex.
     pub(crate) fn close_workspace(&self, workspace_id: &WorkspaceId) {
         let drained: Vec<OpenDocEntry> = {
             let mut state = self.state.lock();
+            let epoch = state
+                .workspace_epochs
+                .entry(workspace_id.clone())
+                .or_insert(0);
+            *epoch = epoch.saturating_add(1);
             state.degraded_remotes.remove(workspace_id);
             if state.active_workspace.as_ref() == Some(workspace_id) {
                 state.active_workspace = None;
@@ -133,6 +201,9 @@ impl LodyExternalDocBridge {
     pub(crate) fn close_all(&self) {
         let drained = {
             let mut state = self.state.lock();
+            for epoch in state.workspace_epochs.values_mut() {
+                *epoch = epoch.saturating_add(1);
+            }
             state.degraded_remotes.clear();
             state.raw_pins.clear();
             std::mem::take(&mut state.open_docs)
@@ -267,18 +338,43 @@ impl LodyExternalDocBridge {
     }
 
     fn doc_handle(&self, workspace_id: &WorkspaceId, raw_doc_id: &str) -> PortResult<DocHandle> {
-        let remote_id = {
+        self.doc_handle_with_fence(workspace_id, raw_doc_id)
+            .map(|(handle, _, _)| handle)
+    }
+
+    fn doc_handle_with_fence(
+        &self,
+        workspace_id: &WorkspaceId,
+        raw_doc_id: &str,
+    ) -> PortResult<(DocHandle, (u64, u64), u64)> {
+        let _commit_guard = self.lifecycle_commit_lock.lock();
+        let resolved_remote = (self.remote_resolver)(workspace_id)?;
+        let (remote_id, start_epoch) = {
             let state = self.state.lock();
-            if state.degraded_remotes.contains(workspace_id) {
+            let remote_id = if state.degraded_remotes.contains(workspace_id) {
                 None
             } else {
-                state.remote_id.clone()
-            }
+                resolved_remote
+            };
+            let epoch = state
+                .workspace_epochs
+                .get(workspace_id)
+                .copied()
+                .unwrap_or(0);
+            (remote_id, epoch)
         };
-        let mode = self.e2ee_engine.workspace_security_mode(workspace_id);
-        let ns =
-            crate::util::open_guarded_namespace(&self.repo_client, workspace_id, &mode, remote_id)?;
-        Ok(ns.doc(raw_doc_id, None))
+        let start_gen = self.namespaces.generation_of(workspace_id);
+        let halted = self
+            .session_sync
+            .is_ns_or_stopped_receive_halted(workspace_id);
+        let ns = self.namespaces.reuse_or_open_namespace_sync(
+            &self.repo_client,
+            self.e2ee_engine.as_ref(),
+            workspace_id,
+            remote_id,
+            halted,
+        )?;
+        Ok((ns.doc(raw_doc_id, None), start_gen, start_epoch))
     }
 
     async fn open_inbound_checked(
@@ -362,7 +458,8 @@ impl LodyExternalDocBridge {
         pin_raw_target: bool,
     ) -> PortResult<Vec<u8>> {
         drop(self.open_inbound_checked(workspace_id, &[]).await?);
-        let handle = self.doc_handle(workspace_id, raw_doc_id)?;
+        let (handle, start_gen, start_epoch) =
+            self.doc_handle_with_fence(workspace_id, raw_doc_id)?;
 
         // If already open & pinned under the same `(workspace_id, raw_doc_id)`, export current snapshot.
         let already_open = {
@@ -423,7 +520,7 @@ impl LodyExternalDocBridge {
                 .await?
         };
 
-        self.install_forwarder_from_observation(
+        drop(self.install_forwarder_from_observation(
             workspace_id,
             raw_doc_id,
             key,
@@ -431,43 +528,29 @@ impl LodyExternalDocBridge {
             obs,
             Some(initial_tx_id),
             buffered_deltas,
-        );
+            start_gen,
+            start_epoch,
+        )?);
         Ok(snapshot)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn install_forwarder_from_observation(
+    fn spawn_forwarder_task(
         &self,
         workspace_id: &WorkspaceId,
         raw_doc_id: &str,
-        key: &str,
-        pin_raw_target: bool,
+        tx_clone: broadcast::Sender<Vec<u8>>,
         mut obs: Observation<Observed<DocRawBaseline, DocUpdatesDelta>>,
-        initial_tx_id: Option<TxId>,
+        already_consumed_initial: bool,
+        skip_snapshot_tx_id: Option<TxId>,
         buffered_deltas: Vec<DocUpdatesDelta>,
-    ) -> broadcast::Receiver<Vec<u8>> {
-        let mut state = self.state.lock();
-        if let Some(entry) = state.open_docs.get_mut(key) {
-            if let Some(tx_id) = initial_tx_id {
-                entry.last_tx_id = Some(tx_id);
-            }
-            let rx = entry.updates_tx.subscribe();
-            if pin_raw_target {
-                state
-                    .raw_pins
-                    .insert(raw_doc_id.to_string(), workspace_id.clone());
-            }
-            return rx;
-        }
-
-        let (updates_tx, rx) = broadcast::channel(DOC_UPDATE_CHANNEL_CAPACITY);
-        let tx_clone = updates_tx.clone();
+    ) -> JoinHandle<()> {
         let e2ee = Arc::clone(&self.e2ee_engine);
         let ws_clone = workspace_id.clone();
         let bus_clone = Arc::clone(&self.event_bus);
         let doc_label = raw_doc_id.to_string();
 
-        let forwarder_task = tokio::spawn(async move {
+        tokio::spawn(async move {
             for delta in buffered_deltas {
                 for frame in delta.updates {
                     match e2ee.open_inbound_bytes(&ws_clone, &frame).await {
@@ -488,7 +571,7 @@ impl LodyExternalDocBridge {
                     }
                 }
             }
-            let mut seen_initial = initial_tx_id.is_some();
+            let mut seen_initial = already_consumed_initial;
             let mut reload_pending = false;
             while let Some(ev) = obs.next().await {
                 match ev {
@@ -498,7 +581,7 @@ impl LodyExternalDocBridge {
                     Observed::Snapshot(baseline) => {
                         if !seen_initial && !reload_pending {
                             seen_initial = true;
-                            if initial_tx_id.is_none()
+                            if skip_snapshot_tx_id != Some(baseline.tx_id)
                                 && !baseline.bytes.is_empty()
                                 && let Ok(bytes) =
                                     e2ee.open_inbound_bytes(&ws_clone, &baseline.bytes).await
@@ -566,7 +649,73 @@ impl LodyExternalDocBridge {
                     }
                 }
             }
-        });
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_forwarder_from_observation(
+        &self,
+        workspace_id: &WorkspaceId,
+        raw_doc_id: &str,
+        key: &str,
+        pin_raw_target: bool,
+        mut obs: Observation<Observed<DocRawBaseline, DocUpdatesDelta>>,
+        initial_tx_id: Option<TxId>,
+        mut buffered_deltas: Vec<DocUpdatesDelta>,
+        start_gen: (u64, u64),
+        start_epoch: u64,
+    ) -> PortResult<broadcast::Receiver<Vec<u8>>> {
+        let _commit_guard = self.lifecycle_commit_lock.lock();
+        drop((self.remote_resolver)(workspace_id)?);
+        if self.namespaces.generation_of(workspace_id) != start_gen {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "workspace evicted or runtime stopped during external doc open",
+            ));
+        }
+        let mut state = self.state.lock();
+        if let Some(entry) = state.open_docs.get_mut(key) {
+            if let Some(tx_id) = initial_tx_id {
+                entry.last_tx_id = Some(tx_id);
+            }
+            let rx = entry.updates_tx.subscribe();
+            if pin_raw_target {
+                state
+                    .raw_pins
+                    .insert(raw_doc_id.to_string(), workspace_id.clone());
+            }
+            return Ok(rx);
+        }
+
+        let current_epoch = state
+            .workspace_epochs
+            .get(workspace_id)
+            .copied()
+            .unwrap_or(0);
+        let (already_consumed_initial, skip_snapshot_tx_id) = if current_epoch != start_epoch {
+            let Some(live) = self.namespaces.get(workspace_id) else {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "workspace evicted or runtime stopped during external doc open",
+                ));
+            };
+            obs = live.ns.doc(raw_doc_id, None).observe_updates(None);
+            buffered_deltas.clear();
+            (false, initial_tx_id)
+        } else {
+            (initial_tx_id.is_some(), None)
+        };
+
+        let (updates_tx, rx) = broadcast::channel(DOC_UPDATE_CHANNEL_CAPACITY);
+        let forwarder_task = self.spawn_forwarder_task(
+            workspace_id,
+            raw_doc_id,
+            updates_tx.clone(),
+            obs,
+            already_consumed_initial,
+            skip_snapshot_tx_id,
+            buffered_deltas,
+        );
 
         state.open_docs.insert(
             key.to_string(),
@@ -584,7 +733,7 @@ impl LodyExternalDocBridge {
                 .insert(raw_doc_id.to_string(), workspace_id.clone());
         }
 
-        rx
+        Ok(rx)
     }
 
     fn ensure_forwarder(
@@ -600,9 +749,10 @@ impl LodyExternalDocBridge {
                 return Ok(entry.updates_tx.subscribe());
             }
         }
-        let handle = self.doc_handle(workspace_id, raw_doc_id)?;
+        let (handle, start_gen, start_epoch) =
+            self.doc_handle_with_fence(workspace_id, raw_doc_id)?;
         let obs = handle.observe_updates(None);
-        Ok(self.install_forwarder_from_observation(
+        self.install_forwarder_from_observation(
             workspace_id,
             raw_doc_id,
             key,
@@ -610,7 +760,9 @@ impl LodyExternalDocBridge {
             obs,
             None,
             Vec::new(),
-        ))
+            start_gen,
+            start_epoch,
+        )
     }
 }
 

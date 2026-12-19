@@ -2,14 +2,24 @@
 
 mod catalog;
 mod collab;
+mod loro_mq_write;
+mod loro_steer_write;
 pub(crate) mod roost_access;
+#[cfg(test)]
+#[path = "roost_inv6_inv7_r3_tests.rs"]
+mod roost_inv6_inv7_r3_tests;
+#[cfg(test)]
+#[path = "roost_inv6_inv7_tests.rs"]
+mod roost_inv6_inv7_tests;
 pub(crate) mod roost_ops;
+pub(crate) mod roost_steer_write;
+pub(crate) mod roost_upload_confirm;
 pub(crate) mod roost_write;
 mod session;
 mod session_preview;
 mod settings;
 mod steer;
-mod turns;
+pub(crate) mod turns;
 mod turns_helpers;
 
 pub(crate) use crate::util::{decode_params, encode_result};
@@ -136,19 +146,57 @@ pub(crate) async fn handle_runtime_call(
         "checkTurnQuota" => {
             turns::handle_check_turn_quota(runtime, effective_workspace, params).await
         }
-        "sendTurn" => turns::handle_send_turn(runtime, effective_workspace, params).await,
+        "sendTurn" => {
+            Box::pin(turns::handle_send_turn(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
         "manageMessageQueue" => {
-            turns::handle_manage_message_queue(runtime, effective_workspace, params).await
+            Box::pin(turns::handle_manage_message_queue(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         "retryPendingInput" => {
-            turns::handle_retry_pending_input(runtime, effective_workspace, params).await
+            Box::pin(turns::handle_retry_pending_input(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         "forgetPendingInput" => {
             turns::handle_forget_pending_input(runtime, effective_workspace, params).await
         }
-        "createSession" => turns::handle_create_session(runtime, effective_workspace, params).await,
-        "createTab" => turns::handle_create_tab(runtime, effective_workspace, params).await,
-        "controlTurn" => turns::handle_control_turn(runtime, effective_workspace, params).await,
+        "createSession" => {
+            Box::pin(turns::handle_create_session(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
+        "createTab" => {
+            Box::pin(turns::handle_create_tab(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
+        "controlTurn" => {
+            Box::pin(turns::handle_control_turn(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
         "respondPermission" => {
             turns::handle_respond_permission(runtime, effective_workspace, params).await
         }
@@ -280,7 +328,37 @@ pub(crate) async fn resolve_s1_ctx(
             "invalid_params: workspaceId is required",
         ));
     };
-    runtime.ensure_s1_workspace(&ws).await
+    match runtime.ensure_s1_workspace(&ws).await {
+        Ok(ctx) => Ok(ctx),
+        Err(err) => {
+            roost_access::check_workspace_e2ee_read_pregate(runtime, &ws).await?;
+            Err(err)
+        }
+    }
+}
+
+pub(crate) async fn resolve_s1_s2_ctx(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+) -> PortResult<(
+    WorkspaceId,
+    Namespace,
+    Arc<WorkspaceCatalogCoordinator>,
+    Arc<WorkspaceSessionCoordinator>,
+)> {
+    let Some(ws) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    match runtime.ensure_s1_s2_workspace(&ws).await {
+        Ok(ctx) => Ok(ctx),
+        Err(err) => {
+            roost_access::check_workspace_e2ee_read_pregate(runtime, &ws).await?;
+            Err(err)
+        }
+    }
 }
 
 pub(crate) async fn resolve_s2_ctx(
@@ -293,7 +371,13 @@ pub(crate) async fn resolve_s2_ctx(
             "invalid_params: workspaceId is required",
         ));
     };
-    runtime.ensure_s2_workspace(&ws).await
+    match runtime.ensure_s2_workspace(&ws).await {
+        Ok(ctx) => Ok(ctx),
+        Err(err) => {
+            roost_access::check_workspace_e2ee_read_pregate(runtime, &ws).await?;
+            Err(err)
+        }
+    }
 }
 
 pub(crate) fn read_mode(runtime: &LodyClientRuntime) -> ReadMode {
@@ -386,7 +470,7 @@ pub(crate) async fn load_session_meta_fields_strict(
                 return Err(err);
             }
             let ns = runtime.open_namespace(ws).await?;
-            if !runtime.namespace_has_remote(ws) {
+            if !roost_access::require_attached_remote_if_cloud_online(runtime, ws)? {
                 return Err(err);
             }
             let encrypted = matches!(
@@ -407,6 +491,19 @@ pub(crate) async fn load_session_meta_fields_strict(
             load_session_meta_fields_cas(runtime, ws, sid).await
         }
         Err(err) => Err(err),
+    }
+}
+
+pub(crate) async fn flush_catalog_after_mutation_best_effort(
+    catalog_coord: &Arc<crate::catalog_sync::WorkspaceCatalogCoordinator>,
+    context: &'static str,
+) {
+    if let Err(err) = catalog_coord.flush_after_mutation().await {
+        lody_telemetry::tracing::warn!(
+            context,
+            error = %err.message,
+            "catalog flush_after_mutation failed after mutation; preserving structured result"
+        );
     }
 }
 
@@ -445,6 +542,11 @@ pub(super) async fn upsert_meta_fields_cas(
                 *key,
                 wire_value_from_json(val)?,
             ));
+        }
+        if let Some(block_reason) =
+            roost_access::check_mid_call_local_write_block_reason(runtime, ws).await
+        {
+            return Err(PortError::new(PortErrorKind::Forbidden, block_reason));
         }
         if (batch_session_meta_cas(ns, room_tx_id, ops).await?).is_ok() {
             return Ok(fields);

@@ -106,6 +106,7 @@ impl ClientHostBridge for TestHostBridge {
 struct ConfigurableE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     states: Mutex<BTreeMap<WorkspaceId, E2eeStateV2>>,
+    sign_override: Mutex<Option<PortResult<Value>>>,
     writer_seed_b64: String,
     refresh_calls: AtomicUsize,
 }
@@ -115,9 +116,21 @@ impl ConfigurableE2eeEngine {
         Self {
             modes: Mutex::new(BTreeMap::new()),
             states: Mutex::new(BTreeMap::new()),
+            sign_override: Mutex::new(None),
             writer_seed_b64: STANDARD.encode([0x42u8; 32]),
             refresh_calls: AtomicUsize::new(0),
         }
+    }
+
+    fn set_unknown(&self, ws: &WorkspaceId) {
+        self.modes
+            .lock()
+            .insert(ws.clone(), WorkspaceSecurityMode::Unknown);
+        self.states.lock().remove(ws);
+    }
+
+    fn set_sign_override(&self, reply: Option<PortResult<Value>>) {
+        *self.sign_override.lock() = reply;
     }
 
     fn set_plaintext(&self, ws: &WorkspaceId) {
@@ -188,6 +201,9 @@ impl ClientE2eeEngine for ConfigurableE2eeEngine {
         match method {
             ROOST_WRITER_SEED => Ok(json!({ "seedB64": self.writer_seed_b64 })),
             SIGN_MEMBER_TURN => {
+                if let Some(override_reply) = self.sign_override.lock().clone() {
+                    return override_reply;
+                }
                 let ws = WorkspaceId(
                     params["workspaceId"]
                         .as_str()
@@ -204,6 +220,13 @@ impl ClientE2eeEngine for ConfigurableE2eeEngine {
             }
             "e2eeRefresh" => {
                 self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(ws_id) = params.get("workspaceId").and_then(Value::as_str) {
+                    let ws = WorkspaceId(ws_id.to_string());
+                    let mut states = self.states.lock();
+                    if matches!(states.get(&ws), Some(E2eeStateV2::AwaitingKeys { .. })) {
+                        states.insert(ws.clone(), unlocked_state(&ws));
+                    }
+                }
                 Ok(json!({ "ok": true }))
             }
             _ => Err(PortError::capability_unavailable("e2ee_engine")),
@@ -1883,4 +1906,985 @@ async fn publish_roost_latest_user_msg_cas_exhausts_8_retries_and_preserves_unkn
         ops_str.contains("5000"),
         "lastUserActivityAt must keep monotonic max(5000, 2000): {ops_str}"
     );
+}
+
+#[test]
+fn classify_steer_rpc_error_distinguishes_pre_send_terminal_and_post_send_fail_closed() {
+    use crate::rpc::roost_steer_write::{SteerRpcErrorClass, classify_steer_rpc_error};
+
+    for code in [
+        "rpc_pre_send_timeout",
+        "rpc_unavailable",
+        "machine_unavailable",
+        "machine_offline",
+        "e2ee_peer_missing",
+    ] {
+        assert_eq!(
+            classify_steer_rpc_error(&PortError::new(PortErrorKind::Unavailable, code)),
+            SteerRpcErrorClass::PreSend {
+                reason: code.to_string(),
+            },
+            "pre-send error {code} must classify as PreSend"
+        );
+    }
+    assert_eq!(
+        classify_steer_rpc_error(&PortError::new(
+            PortErrorKind::Timeout,
+            "rpc_pre_send_timeout"
+        )),
+        SteerRpcErrorClass::PreSend {
+            reason: "rpc_pre_send_timeout".to_string(),
+        }
+    );
+    assert_eq!(
+        classify_steer_rpc_error(&PortError::capability_unavailable("remote_machine_rpc")),
+        SteerRpcErrorClass::PreSend {
+            reason: "rpc_unavailable".to_string(),
+        }
+    );
+
+    for term in [
+        "archived",
+        "session_archived",
+        "session_owner_changed",
+        "canceled",
+        "cancelled",
+    ] {
+        assert_eq!(
+            classify_steer_rpc_error(&PortError::new(PortErrorKind::Unavailable, term)),
+            SteerRpcErrorClass::TerminalRefusal {
+                reason: term.to_string(),
+                is_forbidden_err: false,
+            }
+        );
+        assert_eq!(
+            classify_steer_rpc_error(&PortError::new(PortErrorKind::Forbidden, term)),
+            SteerRpcErrorClass::TerminalRefusal {
+                reason: term.to_string(),
+                is_forbidden_err: false,
+            }
+        );
+    }
+    for term in [
+        "workspace_read_only",
+        "forbidden",
+        "permission_denied",
+        "e2ee_rpc_denied",
+        "remote_rpc_authority_invalid",
+    ] {
+        assert_eq!(
+            classify_steer_rpc_error(&PortError::new(PortErrorKind::Unavailable, term)),
+            SteerRpcErrorClass::TerminalRefusal {
+                reason: term.to_string(),
+                is_forbidden_err: false,
+            }
+        );
+    }
+    for raw_forbidden in [
+        "custom_denied",
+        "pending_wipe:device_revoked",
+        "sealing_held:epoch=2",
+        "awaiting_keys:epoch=2",
+        "rpc_stream_http_403",
+    ] {
+        assert_eq!(
+            classify_steer_rpc_error(&PortError::new(PortErrorKind::Forbidden, raw_forbidden)),
+            SteerRpcErrorClass::TerminalRefusal {
+                reason: raw_forbidden.to_string(),
+                is_forbidden_err: true,
+            }
+        );
+    }
+
+    for ambiguous in [
+        PortError::new(PortErrorKind::Timeout, "rpc_timeout"),
+        PortError::new(PortErrorKind::Timeout, "timeout"),
+        PortError::new(PortErrorKind::Unavailable, "delivery-unknown"),
+        PortError::new(PortErrorKind::Unavailable, "remote_rpc_failed"),
+        PortError::new(PortErrorKind::Unavailable, "invalid_remote_rpc_response"),
+        PortError::new(PortErrorKind::Internal, "unexpected_error"),
+    ] {
+        assert_eq!(
+            classify_steer_rpc_error(&ambiguous),
+            SteerRpcErrorClass::PostSendAmbiguous,
+            "ambiguous/post-send error {ambiguous:?} must fail closed to PostSendAmbiguous"
+        );
+    }
+}
+
+#[test]
+fn mq_save_context_normalizes_kept_ids_memory_clear_role_v1_v2_derived_from_and_rotation() {
+    use crate::rpc::turns_helpers::{
+        MqSaveContext, ResolvedRoleForSave, SaveExtras, parse_agent_role_for_save,
+        plan_mq_mutation_with_context,
+    };
+    use lody_mobile_projection::ManageMessageQueueParams;
+
+    // 1. Validate v1 & v2 role parsing, visibility, target binding, default emoji, and memory.
+    let v1_private = json!({
+        "v": 1,
+        "id": "role-v1",
+        "ownerUserId": "u-owner",
+        "visibility": "private",
+        "name": "Reviewer",
+        "machineId": "m-1",
+        "agentConfigId": "cfg-1",
+        "runConfig": { "memory": { "providerId": "mem-p", "memoryId": "mem-1" } },
+        "revision": 3,
+        "createdAt": 100,
+        "updatedAt": 200
+    });
+    assert!(
+        parse_agent_role_for_save(&v1_private, "role-v1", "u-other", "m-1", "cfg-1").is_none(),
+        "private role must be unreadable by another user"
+    );
+    assert!(
+        parse_agent_role_for_save(&v1_private, "role-v1", "u-owner", "m-2", "cfg-1").is_none(),
+        "role bound to m-1 must reject m-2"
+    );
+    let parsed_v1 = parse_agent_role_for_save(&v1_private, "role-v1", "u-owner", "m-1", "cfg-1")
+        .expect("owner reads matching v1 role");
+    assert_eq!(
+        parsed_v1,
+        ResolvedRoleForSave {
+            id: "role-v1".to_string(),
+            revision: 3,
+            name: "Reviewer".to_string(),
+            emoji: "🪼".to_string(),
+            memory: Some(json!({ "providerId": "mem-p", "memoryId": "mem-1" })),
+        }
+    );
+
+    let v2_workspace = json!({
+        "v": 2,
+        "id": "role-v2",
+        "ownerUserId": "u-owner",
+        "visibility": "workspace",
+        "name": "Architect",
+        "emoji": "🧠",
+        "targets": [
+            { "machineId": "m-1", "agentConfigId": "cfg-a", "runConfig": {} },
+            { "machineId": "m-2", "agentConfigId": "cfg-b", "runConfig": { "memory": { "providerId": "p2", "memoryId": "m2" } } }
+        ],
+        "revision": 7,
+        "createdAt": 100,
+        "updatedAt": 300
+    });
+    let parsed_v2 = parse_agent_role_for_save(&v2_workspace, "role-v2", "u-other", "m-2", "cfg-b")
+        .expect("workspace v2 role matches second target");
+    assert_eq!(parsed_v2.emoji, "🧠");
+    assert_eq!(parsed_v2.revision, 7);
+    assert_eq!(
+        parsed_v2.memory,
+        Some(json!({ "providerId": "p2", "memoryId": "m2" }))
+    );
+
+    // 2. Save with `kept:0`, dirty steer keys, missing cliType/agentType, `derivedFrom`,
+    //    burned rotation, and clearing role (`agentRoleId: { value: null }`) clears `memory` too.
+    let mq = vec![json!({
+        "userTurnId": "q-burned",
+        "task": "old",
+        "derivedFrom": { "source": "automation", "automationId": "auto-1" },
+        "acpSessionConfig": {
+            "prompt": "old",
+            "_lodyDeliveryKind": "steer",
+            "_lodySteerTarget": "asst-1",
+            "_lodySteerMode": "native",
+            "e2eeIntent": "leaked-inner",
+            "agentRoleId": "role-v1",
+            "agentRoleRevision": 3,
+            "agentRoleSnapshot": { "id": "role-v1", "revision": 3, "name": "Reviewer", "emoji": "🪼" },
+            "memory": { "providerId": "mem-p", "memoryId": "mem-1" },
+            "inputBlocks": [
+                { "type": "text", "text": "old" },
+                { "type": "image", "imageId": "img-0", "mimeType": "image/png", "sizeBytes": 100 },
+                { "type": "image", "imageId": "img-1", "mimeType": "image/png", "sizeBytes": 200 }
+            ]
+        }
+    })];
+    let root = json!({ "mq": mq });
+    let meta = BTreeMap::from([
+        ("cliType".to_string(), json!("builtin")),
+        ("agentType".to_string(), json!("codex")),
+    ]);
+    let params_clear: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-burned",
+        "userId": "u-1",
+        "userName": "Alice",
+        "text": "edited text",
+        "retainedIds": ["kept:1"],
+        "agentRoleId": { "value": null }
+    }))
+    .expect("parse save with kept:1");
+    let extras = SaveExtras::default();
+    let ctx = MqSaveContext {
+        meta_fields: Some(&meta),
+        resolved_role: None,
+        rotated_turn_id: Some("11111111-1111-4111-8111-111111111111"),
+        caller_user_id: Some("u-1"),
+    };
+    let (ops, _, _, _) =
+        plan_mq_mutation_with_context(&params_clear, &extras, &mq, 2_000, &root, &ctx)
+            .expect("plan save");
+    let cfg = &ops[1]["value"];
+    assert_eq!(cfg["cliType"], json!("builtin"));
+    assert_eq!(cfg["agentType"], json!("codex"));
+    for dirty in [
+        "_lodyDeliveryKind",
+        "_lodySteerTarget",
+        "_lodySteerMode",
+        "e2eeIntent",
+        "agentRoleRevision",
+        "agentRoleSnapshot",
+        "memory",
+    ] {
+        assert!(cfg.get(dirty).is_none(), "save must strip/clear {dirty}");
+    }
+    let blocks = cfg["inputBlocks"].as_array().expect("inputBlocks");
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[1]["imageId"], json!("img-1"));
+    assert!(
+        ops.iter()
+            .any(|op| op["op"] == "unset" && op["path"] == json!(["mq", 0, "derivedFrom"])),
+        "save must unset derivedFrom: {ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| {
+            op["path"] == json!(["mq", 0, "userTurnId"])
+                && op["value"] == json!("11111111-1111-4111-8111-111111111111")
+        }),
+        "save must rotate userTurnId when burned: {ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| {
+            op["path"] == json!(["humanInputReceipts"])
+                && op["value"]["11111111-1111-4111-8111-111111111111"]["userId"] == json!("u-1")
+        }),
+        "save must write humanInputReceipts for rotated effective_turn_id: {ops:?}"
+    );
+
+    // 3. `#497` P1-3: `manageMessageQueue(save)` unsets stale `author` and cross-user /
+    //    `derivedFrom` stale `userName` when caller `userName` is omitted, while preserving
+    //    same-user `userName` on non-`derivedFrom` self-edits.
+    let member_a_mq = vec![json!({
+        "userTurnId": "q-member-a",
+        "userId": "user-a",
+        "author": { "v": 1, "kind": "human", "userId": "user-a", "name": "Alice" },
+        "userName": "Alice",
+        "task": "old",
+        "acpSessionConfig": { "prompt": "old" }
+    })];
+    let member_a_root = json!({ "mq": member_a_mq });
+    let cross_user_no_name: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-member-a",
+        "userId": "user-b",
+        "text": "edited by B"
+    }))
+    .expect("parse cross-user save without userName");
+    let ctx_b = MqSaveContext {
+        meta_fields: Some(&meta),
+        resolved_role: None,
+        rotated_turn_id: None,
+        caller_user_id: Some("user-b"),
+    };
+    let (ops_b_noname, _, _, _) = plan_mq_mutation_with_context(
+        &cross_user_no_name,
+        &extras,
+        &member_a_mq,
+        2_100,
+        &member_a_root,
+        &ctx_b,
+    )
+    .expect("plan cross-user save");
+    assert!(
+        ops_b_noname
+            .iter()
+            .any(|op| op["op"] == "unset" && op["path"] == json!(["mq", 0, "author"])),
+        "cross-user save must unset stale author: {ops_b_noname:?}"
+    );
+    assert!(
+        ops_b_noname
+            .iter()
+            .any(|op| op["op"] == "unset" && op["path"] == json!(["mq", 0, "userName"])),
+        "cross-user save without userName must unset stale userName: {ops_b_noname:?}"
+    );
+
+    let cross_user_with_name: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-member-a",
+        "userId": "user-b",
+        "userName": "Bob",
+        "text": "edited by Bob"
+    }))
+    .expect("parse cross-user save with userName");
+    let (ops_b_name, _, _, _) = plan_mq_mutation_with_context(
+        &cross_user_with_name,
+        &extras,
+        &member_a_mq,
+        2_200,
+        &member_a_root,
+        &ctx_b,
+    )
+    .expect("plan cross-user save with name");
+    assert!(
+        ops_b_name
+            .iter()
+            .any(|op| op["op"] == "unset" && op["path"] == json!(["mq", 0, "author"])),
+        "cross-user save with userName must still unset stale author: {ops_b_name:?}"
+    );
+    assert!(
+        ops_b_name.iter().any(|op| op["op"] == "set"
+            && op["path"] == json!(["mq", 0, "userName"])
+            && op["value"] == json!("Bob")),
+        "cross-user save with userName must set caller userName: {ops_b_name:?}"
+    );
+
+    let agent_derived_mq = vec![json!({
+        "userTurnId": "q-agent",
+        "userId": "user-b",
+        "author": { "v": 1, "kind": "agent", "name": "Planner" },
+        "userName": "Planner",
+        "derivedFrom": { "sessionId": "s-parent", "userTurnId": "u-parent" },
+        "task": "agent task",
+        "acpSessionConfig": { "prompt": "agent task" }
+    })];
+    let agent_derived_root = json!({ "mq": agent_derived_mq });
+    let agent_save: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-agent",
+        "userId": "user-b",
+        "text": "human takeover"
+    }))
+    .expect("parse derivedFrom save");
+    let (ops_agent, _, _, _) = plan_mq_mutation_with_context(
+        &agent_save,
+        &extras,
+        &agent_derived_mq,
+        2_300,
+        &agent_derived_root,
+        &ctx_b,
+    )
+    .expect("plan derivedFrom save");
+    assert!(
+        ops_agent
+            .iter()
+            .any(|op| op["op"] == "unset" && op["path"] == json!(["mq", 0, "derivedFrom"])),
+        "derivedFrom save must unset derivedFrom: {ops_agent:?}"
+    );
+    assert!(
+        ops_agent
+            .iter()
+            .any(|op| op["op"] == "unset" && op["path"] == json!(["mq", 0, "author"])),
+        "derivedFrom save must unset stale agent author: {ops_agent:?}"
+    );
+    assert!(
+        ops_agent
+            .iter()
+            .any(|op| op["op"] == "unset" && op["path"] == json!(["mq", 0, "userName"])),
+        "derivedFrom save without userName must unset stale agent userName even when userId matches: {ops_agent:?}"
+    );
+
+    let self_save_no_name: ManageMessageQueueParams = serde_json::from_value(json!({
+        "action": "save",
+        "workspaceId": "ws-1",
+        "sessionId": "s-1",
+        "itemId": "q-member-a",
+        "userId": "user-a",
+        "text": "self edit"
+    }))
+    .expect("parse self save");
+    let ctx_a = MqSaveContext {
+        meta_fields: Some(&meta),
+        resolved_role: None,
+        rotated_turn_id: None,
+        caller_user_id: Some("user-a"),
+    };
+    let (ops_self, _, _, _) = plan_mq_mutation_with_context(
+        &self_save_no_name,
+        &extras,
+        &member_a_mq,
+        2_400,
+        &member_a_root,
+        &ctx_a,
+    )
+    .expect("plan self save");
+    assert!(
+        ops_self
+            .iter()
+            .any(|op| op["op"] == "unset" && op["path"] == json!(["mq", 0, "author"])),
+        "self save must still unset stale author snapshot: {ops_self:?}"
+    );
+    assert!(
+        !ops_self
+            .iter()
+            .any(|op| op["op"] == "unset" && op["path"] == json!(["mq", 0, "userName"])),
+        "self save without userName on non-derivedFrom item must preserve same-user userName: {ops_self:?}"
+    );
+}
+
+#[test]
+fn outcome_from_blocked_decision_canonicalizes_terminal_raw_reasons() {
+    use crate::session_sync_roost::RoostBlockedSyncDecision;
+    use lody_mobile_projection::RoostHistorySyncState;
+
+    let refused_403 = RoostHistorySyncState {
+        source: "streams".to_string(),
+        phase: "refused".to_string(),
+        http_status: Some(403),
+        write_blocked: Some(true),
+    };
+    for raw in [
+        "session room seal unauthorized",
+        "write_denied",
+        "HTTP 403 Forbidden: stream write rejected by server",
+        "session room sync blocked (2 blocked rooms)",
+    ] {
+        let out = outcome_from_blocked_decision_sync(
+            RoostBlockedSyncDecision::Terminal {
+                reason: raw.to_string(),
+                sync_state: refused_403.clone(),
+            },
+            false,
+            None,
+            false,
+        );
+        assert_eq!(
+            out,
+            RoostUploadOutcome::WriteBlocked {
+                reason: "workspace_read_only".to_string(),
+                http_status: Some(403),
+            },
+            "raw 403 terminal reason {raw:?} must canonicalize to workspace_read_only"
+        );
+    }
+
+    let refused_no_status = RoostHistorySyncState {
+        source: "streams".to_string(),
+        phase: "refused".to_string(),
+        http_status: None,
+        write_blocked: Some(true),
+    };
+    assert_eq!(
+        outcome_from_blocked_decision_sync(
+            RoostBlockedSyncDecision::Terminal {
+                reason: "session room sync blocked: invalid frame".to_string(),
+                sync_state: refused_no_status.clone(),
+            },
+            false,
+            None,
+            false,
+        ),
+        RoostUploadOutcome::WriteBlocked {
+            reason: "forbidden".to_string(),
+            http_status: None,
+        }
+    );
+    assert_eq!(
+        outcome_from_blocked_decision_sync(
+            RoostBlockedSyncDecision::Terminal {
+                reason: "session room sync blocked: invalid frame".to_string(),
+                sync_state: refused_no_status.clone(),
+            },
+            false,
+            None,
+            true,
+        ),
+        RoostUploadOutcome::WriteBlocked {
+            reason: "workspace_read_only".to_string(),
+            http_status: None,
+        }
+    );
+
+    for e2ee_code in [
+        "e2ee_upgrade_required",
+        "e2ee_device_revoked",
+        "e2ee_workspace_locked",
+    ] {
+        assert_eq!(
+            outcome_from_blocked_decision_sync(
+                RoostBlockedSyncDecision::Terminal {
+                    reason: e2ee_code.to_string(),
+                    sync_state: refused_no_status.clone(),
+                },
+                false,
+                None,
+                false,
+            ),
+            RoostUploadOutcome::Terminal {
+                reason: e2ee_code.to_string(),
+            }
+        );
+    }
+
+    assert_eq!(
+        outcome_from_blocked_decision_sync(
+            RoostBlockedSyncDecision::ReadAllowedWriteBlocked {
+                reason: "workspace_read_only".to_string(),
+                sync_state: RoostHistorySyncState {
+                    source: "streams".to_string(),
+                    phase: "ready".to_string(),
+                    http_status: None,
+                    write_blocked: Some(true),
+                },
+            },
+            false,
+            None,
+            true,
+        ),
+        RoostUploadOutcome::WriteBlocked {
+            reason: "workspace_read_only".to_string(),
+            http_status: Some(403),
+        }
+    );
+}
+
+#[tokio::test]
+async fn signing_helpers_fail_closed_on_unknown_mode_empty_intent_and_canonicalize_custody() {
+    let ws = WorkspaceId("ws-sign-guard".to_string());
+    let sid = SessionId("55555555-5555-4555-8555-555555555501".to_string());
+    let (client_io, _server_io) = tokio::io::duplex(4096);
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ConfigurableE2eeEngine::new());
+    let profile = test_profile(true);
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestHostBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    let dir = make_temp_dir("sign-guard");
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+    let cfg = json!({ "prompt": "hello", "cliType": "builtin", "agentType": "claude" });
+
+    // 1. `WorkspaceSecurityMode::Unknown` MUST fail closed in all 3 signing helpers.
+    e2ee.set_unknown(&ws);
+    let err_sign = sign_member_turn(&runtime, &ws, "m-1", &sid, "t-1", &cfg)
+        .await
+        .expect_err("sign_member_turn must fail closed on Unknown");
+    assert_eq!(err_sign.kind, PortErrorKind::Forbidden);
+    assert_eq!(err_sign.message, "e2ee_workspace_locked");
+
+    let err_resolve =
+        resolve_roost_e2ee_intent(&runtime, &ws, "m-1", &sid, "t-1", &cfg, &cfg, None)
+            .await
+            .expect_err("resolve_roost_e2ee_intent must fail closed on Unknown");
+    assert_eq!(err_resolve.kind, PortErrorKind::Forbidden);
+    assert_eq!(err_resolve.message, "e2ee_workspace_locked");
+
+    let mut ops = vec![json!({
+        "op": "set",
+        "path": ["mq", 0, "acpSessionConfig"],
+        "value": cfg.clone(),
+    })];
+    let mq = vec![json!({ "userTurnId": "t-1" })];
+    let err_saved =
+        crate::rpc::turns_helpers::sign_saved_queue_input(&runtime, &ws, &sid, &mq, None, &mut ops)
+            .await
+            .expect_err("sign_saved_queue_input must fail closed on Unknown");
+    assert_eq!(err_saved.kind, PortErrorKind::Forbidden);
+    assert_eq!(err_saved.message, "e2ee_workspace_locked");
+
+    // 2. Encrypted `Ok(None)` (`{}` without `e2eeIntent`) MUST fail closed.
+    e2ee.set_encrypted(&ws, unlocked_state(&ws));
+    e2ee.set_sign_override(Some(Ok(json!({}))));
+    let err_empty = sign_member_turn(&runtime, &ws, "m-1", &sid, "t-1", &cfg)
+        .await
+        .expect_err("missing e2eeIntent on encrypted workspace must fail closed");
+    assert_eq!(err_empty.kind, PortErrorKind::Forbidden);
+    assert_eq!(err_empty.message, "e2ee_workspace_locked");
+
+    // 3. `Unlocked` transient `Unavailable` stays `Unavailable` (retryable `"session_not_ready"`).
+    e2ee.set_sign_override(Some(Err(PortError::new(
+        PortErrorKind::Unavailable,
+        "transient_signer_busy",
+    ))));
+    let err_transient = sign_member_turn(&runtime, &ws, "m-1", &sid, "t-1", &cfg)
+        .await
+        .expect_err("Unlocked transient error must surface");
+    assert_eq!(err_transient.kind, PortErrorKind::Unavailable);
+
+    // 4. Mid-call `SealingHeld`, `AwaitingKeys`, and `Locked` canonicalize to `Forbidden("e2ee_*")`.
+    e2ee.set_encrypted(
+        &ws,
+        E2eeStateV2::SealingHeld {
+            workspace_id: ws.clone(),
+            epoch: Some(1),
+        },
+    );
+    let err_held = sign_member_turn(&runtime, &ws, "m-1", &sid, "t-1", &cfg)
+        .await
+        .expect_err("SealingHeld must canonicalize to e2ee_sealing_held");
+    assert_eq!(err_held.kind, PortErrorKind::Forbidden);
+    assert_eq!(err_held.message, "e2ee_sealing_held");
+
+    e2ee.set_encrypted(
+        &ws,
+        E2eeStateV2::AwaitingKeys {
+            workspace_id: ws.clone(),
+            epoch: Some(1),
+        },
+    );
+    let err_awaiting = sign_member_turn(&runtime, &ws, "m-1", &sid, "t-1", &cfg)
+        .await
+        .expect_err("AwaitingKeys must canonicalize to e2ee_workspace_locked");
+    assert_eq!(err_awaiting.kind, PortErrorKind::Forbidden);
+    assert_eq!(err_awaiting.message, "e2ee_workspace_locked");
+
+    e2ee.set_encrypted(
+        &ws,
+        E2eeStateV2::Locked {
+            workspace_id: ws.clone(),
+            genesis_hash: Some("aa".repeat(32)),
+        },
+    );
+    let err_locked = sign_member_turn(&runtime, &ws, "m-1", &sid, "t-1", &cfg)
+        .await
+        .expect_err("Locked must canonicalize to e2ee_workspace_locked");
+    assert_eq!(err_locked.kind, PortErrorKind::Forbidden);
+    assert_eq!(err_locked.message, "e2ee_workspace_locked");
+
+    // 5. Prefixed `E2EE_REASON_*` errors canonicalize in `canonical_e2ee_prefix_reason`,
+    // `classify_e2ee_reason_str`, `sign_member_turn`, and `resolve_canonical_forbidden_reason`
+    // even before `state_v2` catches up.
+    e2ee.set_encrypted(&ws, unlocked_state(&ws));
+    for (raw, expected, expected_details) in [
+        (
+            format!("{}device_revoked", crate::e2ee::E2EE_REASON_PENDING_WIPE),
+            "e2ee_device_revoked",
+            ("e2ee_device_revoked", Some(403), true),
+        ),
+        (
+            format!("{}device_revoked", crate::e2ee::E2EE_REASON_REVOKED),
+            "e2ee_device_revoked",
+            ("e2ee_device_revoked", Some(403), true),
+        ),
+        (
+            format!(
+                "{}workspace upgrade required",
+                crate::e2ee::E2EE_REASON_UPGRADE_REQUIRED
+            ),
+            "e2ee_upgrade_required",
+            ("e2ee_upgrade_required", None, false),
+        ),
+        (
+            format!("{}epoch=2", crate::e2ee::E2EE_REASON_SEALING_HELD),
+            "e2ee_sealing_held",
+            ("e2ee_sealing_held", None, false),
+        ),
+        (
+            format!("{}epoch=2", crate::e2ee::E2EE_REASON_AWAITING_KEYS),
+            "e2ee_workspace_locked",
+            ("e2ee_workspace_locked", None, true),
+        ),
+        (
+            format!("{}ch-1", crate::e2ee::E2EE_REASON_PAIRING),
+            "e2ee_workspace_locked",
+            ("e2ee_workspace_locked", None, true),
+        ),
+        (
+            format!("{}ch-1", crate::e2ee::E2EE_REASON_AWAITING_APPROVAL),
+            "e2ee_workspace_locked",
+            ("e2ee_workspace_locked", None, true),
+        ),
+    ] {
+        assert_eq!(
+            crate::rpc::roost_access::canonical_e2ee_prefix_reason(&raw),
+            Some(expected)
+        );
+        assert_eq!(
+            crate::rpc::roost_access::classify_e2ee_reason_str(&raw),
+            expected_details
+        );
+        e2ee.set_sign_override(Some(Err(PortError::new(
+            PortErrorKind::Forbidden,
+            raw.clone(),
+        ))));
+        let err_pref = sign_member_turn(&runtime, &ws, "m-1", &sid, "t-1", &cfg)
+            .await
+            .expect_err("prefixed custody error must fail");
+        assert_eq!(err_pref.kind, PortErrorKind::Forbidden);
+        assert_eq!(err_pref.message, expected);
+
+        let canon = crate::rpc::roost_access::resolve_canonical_forbidden_reason(
+            &runtime, &ws, &raw, false,
+        )
+        .await;
+        assert_eq!(canon, expected);
+    }
+    assert_eq!(
+        crate::rpc::roost_access::resolve_canonical_forbidden_reason(
+            &runtime,
+            &ws,
+            "rpc_stream_http_403",
+            true,
+        )
+        .await,
+        "workspace_read_only"
+    );
+
+    // 6. `#498` P1-3: `resolve_canonical_forbidden_reason` maps `AwaitingKeys` ->
+    // `"e2ee_workspace_locked"` and Guest/`read_only_offline` `SEALING_HELD` ->
+    // `"workspace_read_only"` (matching `evaluate_roost_write_admission` precedence).
+    e2ee.set_encrypted(
+        &ws,
+        E2eeStateV2::AwaitingKeys {
+            workspace_id: ws.clone(),
+            epoch: Some(2),
+        },
+    );
+    assert_eq!(
+        crate::rpc::roost_access::resolve_canonical_forbidden_reason(
+            &runtime,
+            &ws,
+            "remote_rpc_authority_invalid",
+            false,
+        )
+        .await,
+        "e2ee_workspace_locked"
+    );
+    assert_eq!(
+        crate::rpc::roost_access::resolve_canonical_forbidden_reason(
+            &runtime,
+            &ws,
+            "rpc_stream_http_403",
+            true,
+        )
+        .await,
+        "e2ee_workspace_locked"
+    );
+
+    e2ee.set_encrypted(
+        &ws,
+        E2eeStateV2::SealingHeld {
+            workspace_id: ws.clone(),
+            epoch: Some(2),
+        },
+    );
+    let sealing_held_raw = format!("{}epoch=2", crate::e2ee::E2EE_REASON_SEALING_HELD);
+    // Writer (`ReadWrite`): `SealingHeld` -> `"e2ee_sealing_held"`.
+    assert_eq!(
+        crate::rpc::roost_access::resolve_canonical_forbidden_reason(
+            &runtime,
+            &ws,
+            &sealing_held_raw,
+            false,
+        )
+        .await,
+        "e2ee_sealing_held"
+    );
+    // Guest (`ReadOnlyRole`): `SealingHeld` -> `"workspace_read_only"`.
+    runtime.set_workspace_role_policy(&ws, crate::WorkspaceRolePolicy::ReadOnlyRole);
+    assert_eq!(
+        crate::rpc::roost_access::resolve_canonical_forbidden_reason(
+            &runtime,
+            &ws,
+            &sealing_held_raw,
+            false,
+        )
+        .await,
+        "workspace_read_only"
+    );
+    assert_eq!(
+        crate::rpc::roost_access::resolve_canonical_forbidden_reason(
+            &runtime,
+            &ws,
+            "remote_rpc_authority_invalid",
+            false,
+        )
+        .await,
+        "workspace_read_only"
+    );
+    // Offline read-only (`runtime.stop()`): `SealingHeld` prefix -> `"workspace_read_only"`.
+    runtime.set_workspace_role_policy(&ws, crate::WorkspaceRolePolicy::ReadWrite);
+    runtime.stop().await.expect("stop runtime");
+    assert_eq!(
+        crate::rpc::roost_access::resolve_canonical_forbidden_reason(
+            &runtime,
+            &ws,
+            &sealing_held_raw,
+            false,
+        )
+        .await,
+        "workspace_read_only"
+    );
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn pull_room_strict_bounded_raw_fails_closed_on_zero_frame_locked_or_revoked_and_allows_sealing_held()
+ {
+    let (client_io, server_io) = duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; len];
+            if reader.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
+                break;
+            };
+            let data = match env.request {
+                ClientRequest::SyncRooms { .. } => RpcResult::SyncReport {
+                    tx_id: TxId(1),
+                    pushed_frames: 0,
+                    pulled_frames: 0,
+                    blocked_rooms: 0,
+                },
+                ClientRequest::GetRemoteStatus { .. } => RpcResult::RemoteStatusSnapshot {
+                    statuses: Vec::new(),
+                },
+                ClientRequest::DocRead { .. } => RpcResult::DocSnapshot {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    value: wire_value_from_json(&json!({})).expect("wire value"),
+                },
+                _ => RpcResult::Ack {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                },
+            };
+            let reply = ServerMessage::Ok {
+                req_id: env.req_id,
+                data,
+            };
+            if let Ok(frame) = encode_length_prefixed(&reply)
+                && (writer.write_all(&frame).await.is_err() || writer.flush().await.is_err())
+            {
+                break;
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let ws = WorkspaceId("ws-zero-frame-pull".to_string());
+    let sid = SessionId("56565656-5656-4565-8565-565656565601".to_string());
+    let e2ee = Arc::new(ConfigurableE2eeEngine::new());
+    let profile = test_profile(true);
+    let runtime = LodyClientRuntime::new(
+        repo_client.clone(),
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestHostBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    let dir = make_temp_dir("zero-frame-pull");
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+    let ns = repo_client.namespace(&ws.0, loro_repo_client::NamespaceConfig::default());
+    let room = RoomKey::doc(crate::rooms::session_doc_id(&sid));
+
+    // Locked / AwaitingKeys / PendingWipe / UpgradeRequired MUST fail closed even on 0-frame Ok(_).
+    for (state, expected) in [
+        (
+            E2eeStateV2::Locked {
+                workspace_id: ws.clone(),
+                genesis_hash: Some("aa".repeat(32)),
+            },
+            "e2ee_workspace_locked",
+        ),
+        (
+            E2eeStateV2::AwaitingKeys {
+                workspace_id: ws.clone(),
+                epoch: Some(2),
+            },
+            "e2ee_workspace_locked",
+        ),
+        (
+            E2eeStateV2::PendingWipe {
+                workspace_id: ws.clone(),
+                wiped_reason: "device_revoked".to_string(),
+            },
+            "e2ee_device_revoked",
+        ),
+        (
+            E2eeStateV2::UpgradeRequired {
+                workspace_id: ws.clone(),
+                upgrade_required: "upgrade".to_string(),
+            },
+            "e2ee_upgrade_required",
+        ),
+    ] {
+        e2ee.set_encrypted(&ws, state);
+        let err = crate::rpc::roost_ops::pull_room_strict_bounded_raw(
+            &runtime,
+            &ns,
+            &ws,
+            &sid,
+            room.clone(),
+            500,
+            "sync_timeout",
+        )
+        .await
+        .expect_err("zero-frame pull must fail closed on halted/locked/AwaitingKeys");
+        match err {
+            crate::session_sync_roost::RoostReadError::Port(port) => {
+                assert_eq!(port.kind, PortErrorKind::Forbidden);
+                assert_eq!(port.message, expected);
+            }
+            other => panic!("expected Port Forbidden({expected}), got {other:?}"),
+        }
+    }
+
+    // Unlocked Guest `SealingHeld` MUST remain allowed on reads.
+    e2ee.set_encrypted(
+        &ws,
+        E2eeStateV2::SealingHeld {
+            workspace_id: ws.clone(),
+            epoch: Some(2),
+        },
+    );
+    crate::rpc::roost_ops::pull_room_strict_bounded_raw(
+        &runtime,
+        &ns,
+        &ws,
+        &sid,
+        room,
+        500,
+        "sync_timeout",
+    )
+    .await
+    .expect("unlocked SealingHeld must stay allowed on reads");
+
+    server.abort();
+    drop(std::fs::remove_dir_all(&dir));
 }

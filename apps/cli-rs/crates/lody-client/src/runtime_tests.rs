@@ -15,7 +15,7 @@ use loro_repo_client::loro_repo_types::{
 };
 use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig};
 use serde_json::json;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 struct TestBackend {
@@ -1215,6 +1215,7 @@ async fn execute_fail_closed_allowlist_blocks_all_mutations_unknowns_and_non_pla
 struct ProdLikeCustodyE2eeEngine {
     modes: RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     states_v2: RwLock<BTreeMap<WorkspaceId, PortResult<Option<E2eeStateV2>>>>,
+    lock_on_next_open_inbound: Mutex<std::collections::HashSet<WorkspaceId>>,
 }
 
 impl ProdLikeCustodyE2eeEngine {
@@ -1222,6 +1223,7 @@ impl ProdLikeCustodyE2eeEngine {
         Self {
             modes: RwLock::new(BTreeMap::new()),
             states_v2: RwLock::new(BTreeMap::new()),
+            lock_on_next_open_inbound: Mutex::new(std::collections::HashSet::new()),
         }
     }
 }
@@ -1252,6 +1254,19 @@ impl ClientE2eeEngine for ProdLikeCustodyE2eeEngine {
     }
 
     async fn open_inbound_bytes(&self, ws: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
+        if self.lock_on_next_open_inbound.lock().remove(ws) {
+            self.states_v2.write().insert(
+                ws.clone(),
+                Ok(Some(E2eeStateV2::Locked {
+                    workspace_id: ws.clone(),
+                    genesis_hash: Some("gen-mid-call-lock".to_string()),
+                })),
+            );
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "e2ee workspace is locked",
+            ));
+        }
         match self.workspace_security_mode(ws) {
             WorkspaceSecurityMode::Plaintext => Ok(bytes.to_vec()),
             WorkspaceSecurityMode::Unknown => Err(PortError::new(
@@ -1658,5 +1673,1122 @@ async fn open_ensure_load_older_session_custody_routing_warm_and_cold_canonical_
 
     drop(runtime.stop().await);
     srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Regression for `#524` #1 (P0):
+/// (a) `Plaintext -> Encrypted` mode upgrade MUST NOT reuse a stale `Plaintext` `Namespace` on
+///     `open_namespace` or `attach_workspace(ws, Some(Encrypted))`;
+/// (b) Cold online `attach_workspace` MUST install a `Namespace` opened with
+///     `remote_id: Some("default")` (NOT `remote: None`) into `session_sync` and `open_namespace`.
+#[tokio::test]
+async fn r11_p0_1_open_namespace_and_attach_workspace_match_exact_encryption_and_remote() {
+    let dir = std::env::temp_dir().join(format!("lody-rt-r11-p0-1-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let created_rooms: Arc<Mutex<Vec<(String, EncryptionPolicy)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let sync_remotes: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let created_rooms_srv = Arc::clone(&created_rooms);
+    let sync_remotes_srv = Arc::clone(&sync_remotes);
+
+    let (client_io, server_io) = duplex(65_536);
+    let srv = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        loop {
+            let mut len_buf = [0u8; 4];
+            if reader.read_exact(&mut len_buf).await.is_err() {
+                break;
+            }
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                break;
+            };
+            let reply = match env.request {
+                ClientRequest::CreateRoom {
+                    room, encryption, ..
+                } => {
+                    created_rooms_srv.lock().push((room.id, encryption));
+                    ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data: RpcResult::Ack {
+                            tx_id: TxId(1),
+                            room_tx_id: TxId(1),
+                        },
+                    }
+                }
+                ClientRequest::SyncRooms { remote_id, .. } => {
+                    sync_remotes_srv.lock().push(remote_id);
+                    ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data: RpcResult::SyncReport {
+                            tx_id: TxId(1),
+                            pushed_frames: 0,
+                            pulled_frames: 0,
+                            blocked_rooms: 0,
+                        },
+                    }
+                }
+                ClientRequest::DocRead { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::DocSnapshot {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        value: serde_json::from_value(json!({})).expect("doc"),
+                    },
+                },
+                _ => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                    },
+                },
+            };
+            if let Ok(frame) = encode_length_prefixed(&reply) {
+                drop(writer.write_all(&frame).await);
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ProdLikeCustodyE2eeEngine::new());
+    let mut profile = test_profile();
+    profile.discovery.streams_sync_url = Some("https://streams.test.local".to_string());
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start online runtime");
+
+    let ws = WorkspaceId("ws-r11-p0-1".to_string());
+    let root_path = crate::rooms::wire_path_from_segments(&[])
+        .expect("root path")
+        .0;
+
+    // (b) Cold online `attach_workspace` MUST store a `remote: Some("default")` `Namespace`.
+    runtime
+        .attach_workspace(&ws, Some(WorkspaceSecurityMode::Plaintext))
+        .await
+        .expect("attach plaintext online");
+    let coord = runtime
+        .get_s2_workspace(&ws)
+        .expect("session coordinator attached");
+    assert!(
+        coord
+            .namespace_if_matches(&NamespaceOpenMeta {
+                encrypted: false,
+                remote_id: Some(DEFAULT_REMOTE_ID.to_string()),
+            })
+            .is_some(),
+        "cold online attach_workspace must install remote=Some(default) Namespace"
+    );
+    assert!(
+        coord
+            .namespace_if_matches(&NamespaceOpenMeta {
+                encrypted: false,
+                remote_id: None,
+            })
+            .is_none(),
+        "cold online attach_workspace must never keep remote=None Namespace"
+    );
+
+    let ns_plain = runtime
+        .open_namespace(&ws)
+        .await
+        .expect("open plaintext ns");
+    sync_remotes.lock().clear();
+    created_rooms.lock().clear();
+    let _ = ns_plain
+        .doc("doc-plain-cold", None)
+        .read(root_path.clone(), loro_repo_client::ReadMode::PullOnce)
+        .await
+        .expect("pull once plaintext");
+    assert!(
+        created_rooms
+            .lock()
+            .iter()
+            .any(|(id, enc)| id == "doc-plain-cold" && *enc == EncryptionPolicy::Plaintext),
+        "expected Plaintext CreateRoom, got {:?}",
+        *created_rooms.lock()
+    );
+    assert!(
+        sync_remotes
+            .lock()
+            .iter()
+            .any(|r| r.as_deref() == Some(DEFAULT_REMOTE_ID)),
+        "PullOnce on reused Namespace must issue SyncRooms with remote_id=Some(default), got {:?}",
+        *sync_remotes.lock()
+    );
+
+    // (a) Upgrade `ws` from `Plaintext` -> `Encrypted`: both `open_namespace` (before re-attach)
+    //     and `attach_workspace(ws, Some(Encrypted))` MUST return an `Encrypted` `Namespace`!
+    let gen_hash = "a".repeat(64);
+    let enc_mode = WorkspaceSecurityMode::Encrypted {
+        genesis_hash: gen_hash.clone(),
+    };
+    e2ee.states_v2.write().insert(
+        ws.clone(),
+        Ok(Some(E2eeStateV2::Unlocked {
+            workspace_id: ws.clone(),
+            genesis_hash: gen_hash,
+            epoch: Some(1),
+            can_seal_writes: true,
+            installed_epochs: vec![1],
+            write_grace_deadline_ms: None,
+        })),
+    );
+    runtime
+        .pin_workspace_mode(&ws, &enc_mode)
+        .expect("upgrade pin to Encrypted");
+
+    created_rooms.lock().clear();
+    let ns_upgraded = runtime
+        .open_namespace(&ws)
+        .await
+        .expect("open upgraded encrypted ns");
+    let _ = ns_upgraded
+        .doc("doc-after-pin-upgrade", None)
+        .read(root_path.clone(), loro_repo_client::ReadMode::LocalOnly)
+        .await
+        .expect("read upgraded doc");
+    assert!(
+        created_rooms
+            .lock()
+            .iter()
+            .any(|(id, enc)| id == "doc-after-pin-upgrade" && *enc == EncryptionPolicy::Encrypted),
+        "open_namespace after Plaintext->Encrypted upgrade MUST use EncryptionPolicy::Encrypted, got {:?}",
+        *created_rooms.lock()
+    );
+
+    runtime
+        .attach_workspace(&ws, Some(enc_mode))
+        .await
+        .expect("re-attach encrypted");
+    assert!(
+        coord
+            .namespace_if_matches(&NamespaceOpenMeta {
+                encrypted: true,
+                remote_id: Some(DEFAULT_REMOTE_ID.to_string()),
+            })
+            .is_some(),
+        "attach_workspace(Encrypted) must update coordinator NamespaceOpenMeta to encrypted=true"
+    );
+    created_rooms.lock().clear();
+    sync_remotes.lock().clear();
+    let ns_reattached = runtime
+        .open_namespace(&ws)
+        .await
+        .expect("open reattached encrypted ns");
+    let _ = ns_reattached
+        .doc("doc-after-attach-encrypted", None)
+        .read(root_path, loro_repo_client::ReadMode::PullOnce)
+        .await
+        .expect("pull once encrypted");
+    assert!(
+        created_rooms.lock().iter().any(|(id, enc)| {
+            id == "doc-after-attach-encrypted" && *enc == EncryptionPolicy::Encrypted
+        }),
+        "reused Namespace after attach_workspace(Encrypted) MUST use EncryptionPolicy::Encrypted, got {:?}",
+        *created_rooms.lock()
+    );
+    assert!(
+        sync_remotes
+            .lock()
+            .iter()
+            .any(|r| r.as_deref() == Some(DEFAULT_REMOTE_ID)),
+        "reused Namespace after attach_workspace(Encrypted) MUST retain remote_id=Some(default), got {:?}",
+        *sync_remotes.lock()
+    );
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Regression for `#525` #1: deterministic `pregate_workspace_write -> resolve_s1_s2_ctx` lock
+/// window MUST normalize `Unavailable("e2ee workspace is locked")` to canonical
+/// `Forbidden("e2ee_workspace_locked")` and return structured `NotSent`/`Rejected` for
+/// `sendTurn`, `manageMessageQueue`, and `editSession` (and canonical `Forbidden` for
+/// non-structured write RPCs like `renameSession`).
+#[tokio::test]
+async fn r11_p1_5_mid_call_lock_between_pregate_and_resolve_s1_s2_ctx_maps_to_structured_results() {
+    let dir = std::env::temp_dir().join(format!("lody-rt-r11-p1-5-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let (client_io, server_io) = duplex(65_536);
+    let srv = spawn_minimal_session_repo_server(server_io);
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ProdLikeCustodyE2eeEngine::new());
+    let profile = test_profile();
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    let ws = WorkspaceId("ws-r11-p1-5-lock".to_string());
+    let gen_hash = "b".repeat(64);
+    let enc_mode = WorkspaceSecurityMode::Encrypted {
+        genesis_hash: gen_hash.clone(),
+    };
+    e2ee.verify_and_pin_mode(&ws, &enc_mode)
+        .expect("pin encrypted");
+    let arm_unlocked_then_lock = |e2ee: &ProdLikeCustodyE2eeEngine, ws: &WorkspaceId| {
+        e2ee.states_v2.write().insert(
+            ws.clone(),
+            Ok(Some(E2eeStateV2::Unlocked {
+                workspace_id: ws.clone(),
+                genesis_hash: gen_hash.clone(),
+                epoch: Some(1),
+                can_seal_writes: true,
+                installed_epochs: vec![1],
+                write_grace_deadline_ms: None,
+            })),
+        );
+        e2ee.lock_on_next_open_inbound.lock().insert(ws.clone());
+    };
+
+    // 1. `sendTurn` -> structured `SendTurnResult::NotSent { reason: "e2ee_workspace_locked" }`.
+    arm_unlocked_then_lock(&e2ee, &ws);
+    let send_raw = runtime
+        .runtime_call(
+            Some(&ws),
+            "sendTurn",
+            json!({
+                "sessionId": "s-r11-lock",
+                "id": "t-r11-lock",
+                "machineId": "m-1",
+                "text": "hello",
+                "mcpServerIds": []
+            }),
+        )
+        .await
+        .expect("sendTurn must return structured NotSent, not raw Unavailable");
+    let send_out: lody_mobile_projection::SendTurnResult =
+        serde_json::from_value(send_raw).expect("decode SendTurnResult");
+    assert_eq!(
+        send_out,
+        lody_mobile_projection::SendTurnResult::NotSent {
+            reason: "e2ee_workspace_locked".to_string(),
+            id: Some("t-r11-lock".to_string()),
+        }
+    );
+
+    // 2. `manageMessageQueue` -> structured `ManageMessageQueueResult::Rejected`.
+    arm_unlocked_then_lock(&e2ee, &ws);
+    let mq_raw = runtime
+        .runtime_call(
+            Some(&ws),
+            "manageMessageQueue",
+            json!({
+                "sessionId": "s-r11-lock",
+                "userId": "u-test",
+                "action": "save",
+                "itemId": "q-1",
+                "text": "updated"
+            }),
+        )
+        .await
+        .expect("manageMessageQueue must return structured Rejected, not raw Unavailable");
+    let mq_out: lody_mobile_projection::ManageMessageQueueResult =
+        serde_json::from_value(mq_raw).expect("decode ManageMessageQueueResult");
+    assert_eq!(
+        mq_out,
+        lody_mobile_projection::ManageMessageQueueResult {
+            state: lody_mobile_projection::ManageMessageQueueResultState::Rejected,
+            reason: Some("e2ee_workspace_locked".to_string()),
+        }
+    );
+
+    // 3. `editSession` -> structured `EditSessionResult::NotSent`.
+    arm_unlocked_then_lock(&e2ee, &ws);
+    let edit_raw = runtime
+        .runtime_call(
+            Some(&ws),
+            "editSession",
+            json!({
+                "sessionId": "s-r11-lock",
+                "userId": "u-test",
+                "action": "read",
+                "expectedUserTurnId": "u-1"
+            }),
+        )
+        .await
+        .expect("editSession must return structured NotSent, not raw Unavailable");
+    let edit_out: lody_mobile_projection::EditSessionResult =
+        serde_json::from_value(edit_raw).expect("decode EditSessionResult");
+    assert_eq!(
+        edit_out,
+        lody_mobile_projection::EditSessionResult::NotSent {
+            reason: "e2ee_workspace_locked".to_string(),
+        }
+    );
+
+    // 4. Non-structured write RPC (`renameSession`) -> canonical `Forbidden("e2ee_workspace_locked")`.
+    arm_unlocked_then_lock(&e2ee, &ws);
+    let rename_err = runtime
+        .runtime_call(
+            Some(&ws),
+            "renameSession",
+            json!({
+                "sessionId": "s-r11-lock",
+                "title": "blocked"
+            }),
+        )
+        .await
+        .expect_err("renameSession must fail closed on mid-call lock");
+    assert_eq!(rename_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(rename_err.message, "e2ee_workspace_locked");
+
+    // 5. `forkSession` (`read` and `send`) -> canonical `Err(Forbidden("e2ee_workspace_locked"))`
+    //    (NEVER `EditSessionResult::NotSent` with `"state": "not_sent"`).
+    for action in ["read", "send"] {
+        arm_unlocked_then_lock(&e2ee, &ws);
+        let fork_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "forkSession",
+                json!({
+                    "sourceSessionId": "s-r11-lock",
+                    "sourceTurnId": "t-1",
+                    "action": action
+                }),
+            )
+            .await
+            .expect_err("forkSession must fail with Forbidden on mid-call lock, never NotSent");
+        assert_eq!(fork_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(fork_err.message, "e2ee_workspace_locked");
+    }
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Regression for `#531` P1-3: S2 RPCs on an already-attached workspace MUST NOT trigger
+/// redundant `replace_namespace` (live `namespace_cancel` token & coordinator stay intact),
+/// while explicit `attach_workspace` still rebinds when opening a fresh `Namespace`.
+#[tokio::test]
+async fn r12_p1_3_s2_rpcs_do_not_thrash_replace_namespace() {
+    let dir = std::env::temp_dir().join(format!("lody-rt-r12-p1-3-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let (client_io, server_io) = duplex(65_536);
+    let srv = spawn_minimal_session_repo_server(server_io);
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ProdLikeCustodyE2eeEngine::new());
+    let mut profile = test_profile();
+    profile.discovery.streams_sync_url = Some("https://streams.test.local".to_string());
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start online runtime");
+
+    let ws = WorkspaceId("ws-r12-p1-3-no-thrash".to_string());
+    runtime
+        .attach_workspace(&ws, Some(WorkspaceSecurityMode::Plaintext))
+        .await
+        .expect("attach plaintext online");
+    let coord = runtime
+        .get_s2_workspace(&ws)
+        .expect("session coordinator attached");
+    let cancel_before = coord.namespace_cancel.lock().clone();
+    assert!(!cancel_before.is_cancelled());
+
+    // Repeated `ensure_s1_s2_workspace` and S2 RPCs MUST reuse the existing coordinator and
+    // Namespace WITHOUT rotating `namespace_cancel` (`replace_namespace`).
+    for _ in 0..3 {
+        let (_, _, _, coord_after) = runtime
+            .ensure_s1_s2_workspace(&ws)
+            .await
+            .expect("ensure_s1_s2_workspace");
+        assert!(Arc::ptr_eq(&coord, &coord_after));
+        assert!(
+            !cancel_before.is_cancelled(),
+            "ensure_s1_s2_workspace must not trigger redundant replace_namespace"
+        );
+    }
+    drop(
+        runtime
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({ "sessionId": "s-r12-no-thrash" }),
+            )
+            .await,
+    );
+    assert!(
+        !cancel_before.is_cancelled(),
+        "S2 RPC on attached workspace must preserve live namespace_cancel & observers"
+    );
+
+    // Explicit `attach_workspace` (which opens a fresh Namespace) STILL rebinds.
+    runtime
+        .attach_workspace(&ws, Some(WorkspaceSecurityMode::Plaintext))
+        .await
+        .expect("explicit re-attach");
+    assert!(
+        cancel_before.is_cancelled(),
+        "explicit attach_workspace with fresh Namespace must still run replace_namespace"
+    );
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Regression for `#531` P1-4: `resolve_cold_send_not_sent_reason` MUST handle
+/// `Unlocked { can_seal_writes: false }` and Guest/`read_only_offline` `SealingHeld` ->
+/// `"workspace_read_only"` in lockstep with `resolve_canonical_forbidden_reason`.
+#[tokio::test]
+async fn r12_p1_4_resolve_cold_send_not_sent_reason_handles_unlocked_no_seal_and_guest_sealing_held()
+ {
+    let dir = std::env::temp_dir().join(format!("lody-rt-r12-p1-4-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let (client_io, server_io) = duplex(65_536);
+    let srv = spawn_minimal_session_repo_server(server_io);
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ProdLikeCustodyE2eeEngine::new());
+    let profile = test_profile();
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile.clone(),
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    let ws = WorkspaceId("ws-r12-p1-4".to_string());
+    let gen_hash = "c".repeat(64);
+    e2ee.verify_and_pin_mode(
+        &ws,
+        &WorkspaceSecurityMode::Encrypted {
+            genesis_hash: gen_hash.clone(),
+        },
+    )
+    .expect("pin encrypted");
+
+    // 1. `Unlocked { can_seal_writes: false }`: ReadWrite -> `e2ee_workspace_locked`, Guest -> `workspace_read_only`.
+    e2ee.states_v2.write().insert(
+        ws.clone(),
+        Ok(Some(E2eeStateV2::Unlocked {
+            workspace_id: ws.clone(),
+            genesis_hash: gen_hash.clone(),
+            epoch: Some(1),
+            can_seal_writes: false,
+            installed_epochs: vec![1],
+            write_grace_deadline_ms: None,
+        })),
+    );
+    runtime.set_workspace_role_policy(&ws, WorkspaceRolePolicy::ReadWrite);
+    assert_eq!(
+        crate::rpc::turns::resolve_cold_send_not_sent_reason(
+            &runtime,
+            &ws,
+            PortError::new(PortErrorKind::Unavailable, "pull_failed"),
+        )
+        .await,
+        "e2ee_workspace_locked"
+    );
+    runtime.set_workspace_role_policy(&ws, WorkspaceRolePolicy::ReadOnlyRole);
+    assert_eq!(
+        crate::rpc::turns::resolve_cold_send_not_sent_reason(
+            &runtime,
+            &ws,
+            PortError::new(PortErrorKind::Unavailable, "pull_failed"),
+        )
+        .await,
+        "workspace_read_only"
+    );
+
+    // 2. `SealingHeld`: Guest -> `workspace_read_only`, ReadWrite -> `e2ee_sealing_held`,
+    //    for both `Unavailable` custody fallback AND raw `Forbidden("e2ee_sealing_held...")`.
+    e2ee.states_v2.write().insert(
+        ws.clone(),
+        Ok(Some(E2eeStateV2::SealingHeld {
+            workspace_id: ws.clone(),
+            epoch: Some(1),
+        })),
+    );
+    assert_eq!(
+        crate::rpc::turns::resolve_cold_send_not_sent_reason(
+            &runtime,
+            &ws,
+            PortError::new(PortErrorKind::Unavailable, "pull_failed"),
+        )
+        .await,
+        "workspace_read_only"
+    );
+    assert_eq!(
+        crate::rpc::turns::resolve_cold_send_not_sent_reason(
+            &runtime,
+            &ws,
+            PortError::new(PortErrorKind::Forbidden, "e2ee_sealing_held: epoch held"),
+        )
+        .await,
+        "workspace_read_only"
+    );
+    runtime.set_workspace_role_policy(&ws, WorkspaceRolePolicy::ReadWrite);
+    assert_eq!(
+        crate::rpc::turns::resolve_cold_send_not_sent_reason(
+            &runtime,
+            &ws,
+            PortError::new(PortErrorKind::Unavailable, "pull_failed"),
+        )
+        .await,
+        "e2ee_sealing_held"
+    );
+    assert_eq!(
+        crate::rpc::turns::resolve_cold_send_not_sent_reason(
+            &runtime,
+            &ws,
+            PortError::new(PortErrorKind::Forbidden, "e2ee_sealing_held: epoch held"),
+        )
+        .await,
+        "e2ee_sealing_held"
+    );
+
+    // 3. `read_only_offline: true` with `Unlocked { can_seal_writes: false }` -> `workspace_read_only`.
+    runtime.stop().await.expect("stop");
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        })
+        .await
+        .expect("start offline");
+    e2ee.states_v2.write().insert(
+        ws.clone(),
+        Ok(Some(E2eeStateV2::Unlocked {
+            workspace_id: ws.clone(),
+            genesis_hash: gen_hash,
+            epoch: Some(1),
+            can_seal_writes: false,
+            installed_epochs: vec![1],
+            write_grace_deadline_ms: None,
+        })),
+    );
+    assert_eq!(
+        crate::rpc::turns::resolve_cold_send_not_sent_reason(
+            &runtime,
+            &ws,
+            PortError::new(PortErrorKind::Unavailable, "offline"),
+        )
+        .await,
+        "workspace_read_only"
+    );
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Regression for `#531` P1-5: cold online `open_namespace` and failed `attach_workspace` MUST
+/// leave `WorkspaceRemoteState::Degraded` (NEVER `Attached`) and `remote_configured_for == false`
+/// so `try_promote_degraded_remote` can recover once `configure_workspace_remote` succeeds.
+#[tokio::test]
+async fn r12_p1_5_open_namespace_and_failed_attach_leave_degraded_for_promotion() {
+    let dir = std::env::temp_dir().join(format!("lody-rt-r12-p1-5-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let fail_configure_remote = Arc::new(AtomicBool::new(false));
+    let fail_flag_srv = Arc::clone(&fail_configure_remote);
+    let (client_io, server_io) = duplex(65_536);
+    let srv = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        loop {
+            let mut len_buf = [0u8; 4];
+            if reader.read_exact(&mut len_buf).await.is_err() {
+                break;
+            }
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                break;
+            };
+            let reply = match env.request {
+                ClientRequest::ConfigureRemote { .. } if fail_flag_srv.load(Ordering::Acquire) => {
+                    ServerMessage::Err {
+                        req_id: env.req_id,
+                        error: RepoError::Storage("injected_configure_remote_error".into()),
+                    }
+                }
+                ClientRequest::SyncRooms { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::SyncReport {
+                        tx_id: TxId(1),
+                        pushed_frames: 0,
+                        pulled_frames: 0,
+                        blocked_rooms: 0,
+                    },
+                },
+                _ => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                    },
+                },
+            };
+            if let Ok(frame) = encode_length_prefixed(&reply) {
+                drop(writer.write_all(&frame).await);
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ProdLikeCustodyE2eeEngine::new());
+    let mut profile = test_profile();
+    profile.discovery.streams_sync_url = Some("https://streams.test.local".to_string());
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start online runtime");
+
+    // (a) Unattached workspace MUST report `remote_configured_for == false`.
+    let ws1 = WorkspaceId("ws-r12-p1-5-cold".to_string());
+    e2ee.verify_and_pin_mode(&ws1, &WorkspaceSecurityMode::Plaintext)
+        .expect("pin ws1 plaintext");
+    assert!(!runtime.namespace_has_remote(&ws1));
+    assert_eq!(runtime.effective_remote_id_for(&ws1), None);
+
+    // Cold online `open_namespace` BEFORE `attach_workspace` MUST insert `Degraded` (not `Attached`).
+    let _ns1 = runtime.open_namespace(&ws1).await.expect("open cold ns");
+    {
+        let guard = runtime.state.lock();
+        let RuntimePhase::Running { workspaces, .. } = &*guard else {
+            panic!("runtime must be running");
+        };
+        assert_eq!(
+            workspaces.get(&ws1).map(|w| w.remote),
+            Some(WorkspaceRemoteState::Degraded)
+        );
+    }
+    assert!(!runtime.namespace_has_remote(&ws1));
+    assert_eq!(runtime.effective_remote_id_for(&ws1), None);
+
+    // `ensure_s1_workspace` attaches and promotes `ws1` to `Attached`.
+    let _ = runtime
+        .ensure_s1_workspace(&ws1)
+        .await
+        .expect("ensure_s1_workspace promotes cold ws1");
+    assert!(runtime.namespace_has_remote(&ws1));
+    assert_eq!(
+        runtime.effective_remote_id_for(&ws1).as_deref(),
+        Some(DEFAULT_REMOTE_ID)
+    );
+
+    // (b) Cold online `attach_workspace` whose `configure_workspace_remote` fails MUST leave
+    //     `Degraded` so `try_promote_degraded_remote` can recover once the fault clears.
+    let ws2 = WorkspaceId("ws-r12-p1-5-fail-attach".to_string());
+    fail_configure_remote.store(true, Ordering::Release);
+    let attach_err = runtime
+        .attach_workspace(&ws2, Some(WorkspaceSecurityMode::Plaintext))
+        .await
+        .expect_err("attach_workspace must fail when ConfigureRemote errors");
+    assert!(
+        attach_err
+            .message
+            .contains("injected_configure_remote_error"),
+        "expected injected ConfigureRemote error, got {attach_err:?}"
+    );
+    {
+        let guard = runtime.state.lock();
+        let RuntimePhase::Running { workspaces, .. } = &*guard else {
+            panic!("runtime must be running");
+        };
+        assert_eq!(
+            workspaces.get(&ws2).map(|w| w.remote),
+            Some(WorkspaceRemoteState::Degraded),
+            "failed attach_workspace must leave Degraded, never Attached"
+        );
+    }
+    assert!(!runtime.namespace_has_remote(&ws2));
+    assert_eq!(runtime.effective_remote_id_for(&ws2), None);
+
+    fail_configure_remote.store(false, Ordering::Release);
+    let ns2 = runtime.open_namespace(&ws2).await.expect("open ws2 ns");
+    let (_promoted_ns, promoted_cat) = runtime
+        .try_promote_degraded_remote(&ws2, ns2)
+        .await
+        .expect("try_promote_degraded_remote must recover ws2");
+    assert!(
+        promoted_cat.is_some(),
+        "try_promote_degraded_remote must promote ws2 from Degraded -> Attached"
+    );
+    assert!(runtime.namespace_has_remote(&ws2));
+    assert_eq!(
+        runtime.effective_remote_id_for(&ws2).as_deref(),
+        Some(DEFAULT_REMOTE_ID)
+    );
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[tokio::test]
+async fn e2ee_sinks_guard_plaintext_locked_and_handle_local_data_incompatible_and_encrypted_guest_role()
+ {
+    use crate::e2ee::{ClientE2eeEngine, E2eeStateV2};
+    use crate::port::E2eeState;
+    use lody_mobile_projection::{E2eeStateEvent, E2eeWorkspaceStateKind, OpenSessionParams};
+    use loro_repo_client::NamespaceConfig;
+    use loro_repo_client::loro_repo_types::{
+        ClientEnvelope, ClientRequest, RpcResult, ServerMessage, TxId, decode_json_body,
+        encode_length_prefixed,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    type V1Sink = Arc<dyn Fn(E2eeState) + Send + Sync>;
+    type RtSink = Arc<dyn Fn(E2eeStateEvent) + Send + Sync>;
+
+    struct ControllableE2eeEngine {
+        modes: Mutex<std::collections::HashMap<WorkspaceId, WorkspaceSecurityMode>>,
+        states_v2: Mutex<std::collections::HashMap<WorkspaceId, E2eeStateV2>>,
+        v1_sink: Mutex<Option<V1Sink>>,
+        rt_sink: Mutex<Option<RtSink>>,
+    }
+
+    #[async_trait]
+    impl ClientE2eeEngine for ControllableE2eeEngine {
+        fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+            self.modes.lock().get(workspace_id).cloned()
+        }
+        fn verify_and_pin_mode(
+            &self,
+            workspace_id: &WorkspaceId,
+            next_mode: &WorkspaceSecurityMode,
+        ) -> PortResult<()> {
+            self.modes
+                .lock()
+                .insert(workspace_id.clone(), next_mode.clone());
+            Ok(())
+        }
+        async fn seal_outbound_bytes(
+            &self,
+            _workspace_id: &WorkspaceId,
+            plaintext: &[u8],
+        ) -> PortResult<Vec<u8>> {
+            Ok(plaintext.to_vec())
+        }
+        async fn open_inbound_bytes(
+            &self,
+            _workspace_id: &WorkspaceId,
+            payload: &[u8],
+        ) -> PortResult<Vec<u8>> {
+            Ok(payload.to_vec())
+        }
+        fn attach_event_sink(&self, sink: Arc<dyn Fn(E2eeState) + Send + Sync>) {
+            *self.v1_sink.lock() = Some(sink);
+        }
+        fn attach_runtime_event_sink(&self, sink: Arc<dyn Fn(E2eeStateEvent) + Send + Sync>) {
+            *self.rt_sink.lock() = Some(sink);
+        }
+        async fn state_v2(&self, workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
+            Ok(self.states_v2.lock().get(workspace_id).cloned())
+        }
+    }
+
+    let (client_io, server_io) = duplex(128 * 1024);
+    let srv_task = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            let data = match env.request {
+                ClientRequest::DocRead { .. } => RpcResult::DocSnapshot {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    value: serde_json::from_value(json!({
+                        "history": [{
+                            "id": "u-1",
+                            "role": "user",
+                            "status": "complete",
+                            "finished": true,
+                            "items": [{ "type": "text", "text": "hello" }]
+                        }]
+                    }))
+                    .expect("doc"),
+                },
+                ClientRequest::RoostRead { .. } => RpcResult::DocSnapshot {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                    value: serde_json::from_value(json!({
+                        "data": { "headers": [], "has_more": false }
+                    }))
+                    .expect("roost"),
+                },
+                _ => RpcResult::Ack {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                },
+            };
+            let msg = ServerMessage::Ok {
+                req_id: env.req_id,
+                data,
+            };
+            if let Ok(frame) = encode_length_prefixed(&msg) {
+                drop(writer.write_all(&frame).await);
+            }
+        }
+    });
+
+    let ws_plain = WorkspaceId("ws-plain-sink".to_string());
+    let ws_enc = WorkspaceId("ws-enc-sink".to_string());
+    let sid = lody_ports::SessionId("s-1".to_string());
+
+    let e2ee = Arc::new(ControllableE2eeEngine {
+        modes: Mutex::new(std::collections::HashMap::from([
+            (ws_plain.clone(), WorkspaceSecurityMode::Plaintext),
+            (
+                ws_enc.clone(),
+                WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: "c".repeat(64),
+                },
+            ),
+        ])),
+        states_v2: Mutex::new(std::collections::HashMap::from([(
+            ws_enc.clone(),
+            E2eeStateV2::SealingHeld {
+                workspace_id: ws_enc.clone(),
+                epoch: Some(1),
+            },
+        )])),
+        v1_sink: Mutex::new(None),
+        rt_sink: Mutex::new(None),
+    });
+
+    let profile = test_profile();
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let dir = std::env::temp_dir().join(format!("lody-sink-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let runtime = LodyClientRuntime::new(
+        Arc::clone(&repo_client),
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    let ns_plain = repo_client.namespace(&ws_plain.0, NamespaceConfig::default());
+    let coord_plain = runtime
+        .session_sync
+        .ensure_workspace(&ws_plain, ns_plain, None, false);
+    coord_plain
+        .open_session(
+            OpenSessionParams {
+                session_id: sid.0.clone(),
+                history_start: None,
+                history_anchor_id: None,
+            },
+            true,
+        )
+        .await
+        .expect("open plaintext session");
+
+    // 1. V1 `E2eeState::Locked` on a Plaintext workspace MUST NOT halt or purge the session.
+    let v1_sink = e2ee.v1_sink.lock().clone().expect("v1 sink attached");
+    v1_sink(E2eeState::Locked {
+        workspace_id: ws_plain.clone(),
+    });
+    let (plain_synced, plain_doc, _) = coord_plain
+        .session_doc_and_roost_snapshot(&sid)
+        .expect("plaintext session still tracked");
+    assert!(
+        plain_synced,
+        "V1 Locked must not halt a Plaintext workspace"
+    );
+    assert!(
+        plain_doc.is_some(),
+        "V1 Locked must not purge a Plaintext workspace cache"
+    );
+
+    // 2. Runtime event `Error { reason: "local_data_incompatible" }` MUST halt & purge encrypted sessions.
+    let ns_enc = repo_client.namespace(&ws_enc.0, NamespaceConfig::default());
+    let coord_enc = runtime
+        .session_sync
+        .ensure_workspace(&ws_enc, ns_enc, None, false);
+    coord_enc
+        .open_session(
+            OpenSessionParams {
+                session_id: sid.0.clone(),
+                history_start: None,
+                history_anchor_id: None,
+            },
+            true,
+        )
+        .await
+        .expect("open encrypted session");
+    let rt_sink = e2ee.rt_sink.lock().clone().expect("rt sink attached");
+    rt_sink(E2eeStateEvent {
+        workspace_id: ws_enc.0.clone(),
+        state: E2eeWorkspaceStateKind::Error,
+        genesis_hash: None,
+        epoch: None,
+        device_id: None,
+        safety_number: None,
+        reason: Some("local_data_incompatible".to_string()),
+        requires_recovery: None,
+    });
+    let (enc_synced, enc_doc, enc_roost) = coord_enc
+        .session_doc_and_roost_snapshot(&sid)
+        .expect("encrypted session tracked");
+    assert!(
+        !enc_synced && enc_doc.is_none() && enc_roost.is_empty(),
+        "local_data_incompatible runtime event must halt and purge encrypted cache"
+    );
+
+    // 3. Unlocked encrypted Guest (`SealingHeld` + `ReadOnlyRole`) receives `workspace_read_only`,
+    //    whereas `UpgradeRequired` still precedes `workspace_read_only`.
+    runtime.set_role_policy(WorkspaceRolePolicy::ReadOnlyRole);
+    let guest_err = runtime
+        .runtime_call(
+            Some(&ws_enc),
+            "renameSession",
+            json!({ "workspaceId": ws_enc.0, "sessionId": "s-1", "title": "x" }),
+        )
+        .await
+        .expect_err("encrypted guest write must be refused");
+    assert_eq!(guest_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(guest_err.message, "workspace_read_only");
+
+    e2ee.states_v2.lock().insert(
+        ws_enc.clone(),
+        E2eeStateV2::UpgradeRequired {
+            workspace_id: ws_enc.clone(),
+            upgrade_required: "v99".to_string(),
+        },
+    );
+    let upgrade_err = runtime
+        .runtime_call(
+            Some(&ws_enc),
+            "renameSession",
+            json!({ "workspaceId": ws_enc.0, "sessionId": "s-1", "title": "x" }),
+        )
+        .await
+        .expect_err("upgrade_required must win over workspace_read_only");
+    assert_eq!(upgrade_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(upgrade_err.message, "e2ee_upgrade_required");
+
+    runtime.session_sync.stop_all();
+    srv_task.abort();
     drop(std::fs::remove_dir_all(&dir));
 }

@@ -152,6 +152,10 @@ async fn refresh_session_fails_closed_on_blocked_sync_without_clobbering_cache()
     let coord = WorkspaceSessionCoordinator::new(
         ws.clone(),
         ns,
+        NamespaceOpenMeta {
+            encrypted: false,
+            remote_id: Some(DEFAULT_REMOTE_ID.to_string()),
+        },
         clock,
         bus,
         plaintext_stub_for(&ws),
@@ -160,6 +164,7 @@ async fn refresh_session_fails_closed_on_blocked_sync_without_clobbering_cache()
         Arc::new(Mutex::new(1)),
         None,
         true,
+        Arc::new(Mutex::new(HashSet::new())),
     );
 
     // 1. Local empty + blocked remote sync -> must error and never mark synced/live/sendReady=true.
@@ -332,6 +337,10 @@ async fn refresh_session_reads_local_history_on_transport_error_and_restore_cont
     let coord = WorkspaceSessionCoordinator::new(
         ws.clone(),
         ns,
+        NamespaceOpenMeta {
+            encrypted: false,
+            remote_id: Some(DEFAULT_REMOTE_ID.to_string()),
+        },
         clock,
         bus,
         plaintext_stub_for(&ws),
@@ -340,6 +349,7 @@ async fn refresh_session_reads_local_history_on_transport_error_and_restore_cont
         Arc::new(Mutex::new(1)),
         None,
         true,
+        Arc::new(Mutex::new(HashSet::new())),
     );
 
     // `s-empty-fail` has no local data + transport error -> fails closed (`error`, `sendReady=false`).
@@ -2459,7 +2469,15 @@ async fn req_e2ee_27_28_sync_04_05_sticky_halt_replace_namespace_sealing_held_an
 
     // 5. REQ-SYNC-04 + REQ-E2EE-27: replace_namespace preserves workspace_e2ee_halt & st.e2ee_halted.
     let ns2 = repo_client.namespace(&ws.0, NamespaceConfig::default());
-    coord.replace_namespace(ns2, None, true);
+    coord.replace_namespace(
+        ns2,
+        NamespaceOpenMeta {
+            encrypted: false,
+            remote_id: Some(DEFAULT_REMOTE_ID.to_string()),
+        },
+        None,
+        true,
+    );
     {
         let store = coord.store.lock();
         assert!(
@@ -2695,6 +2713,10 @@ async fn last_heartbeat_expires_without_another_room_event() {
     let coord = WorkspaceSessionCoordinator::new(
         ws.clone(),
         repo.namespace("expiry", NamespaceConfig::default()),
+        NamespaceOpenMeta {
+            encrypted: false,
+            remote_id: None,
+        },
         clock.clone(),
         bus.clone(),
         plaintext_stub_for(&ws),
@@ -2703,6 +2725,7 @@ async fn last_heartbeat_expires_without_another_room_event() {
         Arc::new(Mutex::new(1)),
         None,
         false,
+        Arc::new(Mutex::new(HashSet::new())),
     );
     let sid = SessionId("silent".into());
     let mut tracked = TrackedSession::new(1, None, None, false);

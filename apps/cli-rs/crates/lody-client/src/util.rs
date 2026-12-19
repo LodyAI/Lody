@@ -1,13 +1,9 @@
-//! Shared internal utilities for `lody-client` RPC decoding, hex/CSPRNG helpers,
-//! and verified-mode guarded [`Namespace`] opening.
+//! Shared internal utilities for `lody-client` RPC decoding and hex/CSPRNG helpers.
 
-use crate::e2ee::{ClientE2eeEngine, VerifiedNamespaceEncryption};
-use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
-use loro_repo_client::{Namespace, RepoClient};
+use lody_ports::{PortError, PortErrorKind, PortResult};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::sync::Arc;
 
 /// Generates `N` cryptographically secure random bytes via `getrandom`.
 pub(crate) fn random_bytes<const N: usize>() -> PortResult<[u8; N]> {
@@ -119,44 +115,4 @@ pub(crate) fn encode_result<T: Serialize>(method: &str, value: T) -> PortResult<
             err,
         )
     })
-}
-
-/// Opens a [`Namespace`] strictly gated by [`VerifiedNamespaceEncryption`] for `security_mode`.
-pub(crate) fn open_guarded_namespace(
-    repo_client: &RepoClient,
-    workspace_id: &WorkspaceId,
-    security_mode: &WorkspaceSecurityMode,
-    remote_id: Option<String>,
-) -> PortResult<Namespace> {
-    let config = VerifiedNamespaceEncryption::from_security_mode(workspace_id, security_mode)?
-        .into_namespace_config(remote_id);
-    Ok(repo_client.namespace(&workspace_id.0, config))
-}
-
-/// Opens a [`Namespace`] gated by an optional [`ClientE2eeEngine`] (failing closed when
-/// unverified unless `allow_unattached_plaintext` is explicitly set).
-pub(crate) fn open_guarded_namespace_for_engine(
-    repo_client: &RepoClient,
-    e2ee_engine: Option<&Arc<dyn ClientE2eeEngine>>,
-    workspace_id: &WorkspaceId,
-    remote_id: Option<String>,
-    allow_unattached_plaintext: bool,
-) -> PortResult<Namespace> {
-    match e2ee_engine {
-        Some(engine) => {
-            let mode = engine.workspace_security_mode(workspace_id);
-            open_guarded_namespace(repo_client, workspace_id, &mode, remote_id)
-        }
-        None if allow_unattached_plaintext => {
-            let config = VerifiedNamespaceEncryption::Plaintext.into_namespace_config(remote_id);
-            Ok(repo_client.namespace(&workspace_id.0, config))
-        }
-        None => Err(PortError::new(
-            PortErrorKind::Forbidden,
-            format!(
-                "workspace '{}' security mode is unverified (no E2EE engine); access blocked",
-                workspace_id.0
-            ),
-        )),
-    }
 }

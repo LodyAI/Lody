@@ -27,10 +27,11 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 use super::roost_access::{
-    RoostReadSync, assert_roost_write_allowed, check_encrypted_e2ee_write_gate,
+    RoostReadSync, assert_roost_write_allowed, canonical_e2ee_prefix_reason,
+    check_e2ee_read_pregate_for_engine, check_encrypted_e2ee_write_gate,
     check_workspace_e2ee_read_pregate, find_latest_roost_user_turn, find_roost_turn_by_id,
     is_roost_session, pregate_workspace_write, read_roost_tail_for_edit,
-    read_session_doc_root_strict, roost_read_sync,
+    read_session_doc_root_strict, resolve_canonical_forbidden_reason, roost_read_sync,
 };
 use super::roost_ops::{
     FoundRoostNotice, confirm_roost_notice_upload, find_roost_notice_in_stream,
@@ -41,12 +42,12 @@ use super::settings::{
     save_schedule, schedule_machine, schedule_project_ref, schedule_trigger_of, text_of,
 };
 use super::turns::load_session_meta_for_write;
-use super::turns_helpers::resolve_turn_quota_reason;
+use super::turns_helpers::{resolve_cold_send_not_sent_reason, resolve_turn_quota_reason};
 use super::{
     S3_S4_CAS_RETRIES, batch_session_meta_cas, best_effort_feature_rpc, decode_params,
     encode_result, load_session_meta_fields_strict, now_epoch_ms, now_iso,
     read_machine_acp_capability, read_machine_doc_fields, require_user_id, require_writable,
-    resolve_s1_ctx, resolve_s2_ctx, trimmed_str, upsert_meta_fields_cas,
+    resolve_s1_ctx, resolve_s1_s2_ctx, resolve_s2_ctx, trimmed_str, upsert_meta_fields_cas,
     validate_non_empty_session_id,
 };
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
@@ -136,7 +137,11 @@ pub(super) async fn handle_set_collaboration_stopped(
             ));
         }
         if (batch_session_meta_cas(&ns, scan.room_tx_id, ops).await?).is_ok() {
-            catalog_coord.flush_after_mutation().await?;
+            super::flush_catalog_after_mutation_best_effort(
+                &catalog_coord,
+                "setCollaborationStopped",
+            )
+            .await;
             return Ok(json!({}));
         }
     }
@@ -165,8 +170,8 @@ pub(super) async fn handle_fork_session(
     } else {
         pregate_workspace_write(runtime, ws_for_gate).await?;
     }
-    let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
-    let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
+    let (ws, ns, catalog_coord, session_coord) =
+        resolve_s1_s2_ctx(runtime, effective_workspace).await?;
     let snap = catalog_coord
         .ensure_snapshot(!runtime.read_only_offline())
         .await?;
@@ -393,7 +398,7 @@ pub(super) async fn handle_fork_session(
                 let reason = map_fork_error_code(code, destination);
                 return encode_result("forkSession", ForkSessionResult::Rejected { reason });
             }
-            catalog_coord.flush_after_mutation().await?;
+            super::flush_catalog_after_mutation_best_effort(&catalog_coord, "forkSession").await;
             encode_result("forkSession", ForkSessionResult::Created)
         }
         Err(_) => encode_result("forkSession", ForkSessionResult::Unknown),
@@ -423,8 +428,17 @@ pub(super) async fn handle_edit_session(
             },
         );
     }
-    let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
-    let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
+    let (ws, ns, catalog_coord, session_coord) =
+        match resolve_s1_s2_ctx(runtime, effective_workspace).await {
+            Ok(ctx) => ctx,
+            Err(err) if err.kind == PortErrorKind::Forbidden => {
+                let reason =
+                    resolve_canonical_forbidden_reason(runtime, &ws_for_gate, &err.message, false)
+                        .await;
+                return encode_result("editSession", EditSessionResult::NotSent { reason });
+            }
+            Err(err) => return Err(err),
+        };
     let encrypted = matches!(
         runtime.e2ee_engine().workspace_security_mode(&ws),
         WorkspaceSecurityMode::Encrypted { .. }
@@ -438,40 +452,32 @@ pub(super) async fn handle_edit_session(
                 PortErrorKind::Forbidden | PortErrorKind::CapabilityUnavailable
             ) =>
         {
-            return encode_result(
-                "editSession",
-                EditSessionResult::NotSent {
-                    reason: err.message,
-                },
-            );
+            let reason = if err.kind == PortErrorKind::Forbidden {
+                resolve_canonical_forbidden_reason(runtime, &ws, &err.message, false).await
+            } else {
+                err.message
+            };
+            return encode_result("editSession", EditSessionResult::NotSent { reason });
         }
         Err(err) => return Err(err),
     };
     let is_roost = is_roost_session(&meta_fields);
     if is_roost {
         if let Err(err) = assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await {
-            return encode_result(
-                "editSession",
-                EditSessionResult::NotSent {
-                    reason: err.message,
-                },
-            );
+            let reason = if err.kind == PortErrorKind::Forbidden {
+                resolve_canonical_forbidden_reason(runtime, &ws, &err.message, false).await
+            } else {
+                err.message
+            };
+            return encode_result("editSession", EditSessionResult::NotSent { reason });
         }
-    } else if encrypted && let Err(err) = check_encrypted_e2ee_write_gate(runtime, &ws).await {
-        return encode_result(
-            "editSession",
-            EditSessionResult::NotSent {
-                reason: err.message,
-            },
-        );
-    }
-    if let Err(err) = require_writable(runtime, &ws) {
-        return encode_result(
-            "editSession",
-            EditSessionResult::NotSent {
-                reason: err.message,
-            },
-        );
+    } else if let Err(err) = pregate_workspace_write(runtime, &ws).await {
+        let reason = if err.kind == PortErrorKind::Forbidden {
+            resolve_canonical_forbidden_reason(runtime, &ws, &err.message, false).await
+        } else {
+            err.message
+        };
+        return encode_result("editSession", EditSessionResult::NotSent { reason });
     }
 
     if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
@@ -496,6 +502,14 @@ pub(super) async fn handle_edit_session(
     } else {
         match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
             Ok((_, root)) => root,
+            Err(err)
+                if err.kind == PortErrorKind::Forbidden
+                    && canonical_e2ee_prefix_reason(&err.message).is_some() =>
+            {
+                let reason =
+                    resolve_canonical_forbidden_reason(runtime, &ws, &err.message, false).await;
+                return encode_result("editSession", EditSessionResult::NotSent { reason });
+            }
             Err(err) => return Err(err),
         }
     };
@@ -671,12 +685,8 @@ pub(super) async fn handle_edit_session(
             {
                 Ok(reason) => reason,
                 Err(err) => {
-                    return encode_result(
-                        "editSession",
-                        EditSessionResult::NotSent {
-                            reason: err.message,
-                        },
-                    );
+                    let reason = resolve_cold_send_not_sent_reason(runtime, &ws, err).await;
+                    return encode_result("editSession", EditSessionResult::NotSent { reason });
                 }
             };
             if let Some(reason) = quota_reason {
@@ -1005,7 +1015,7 @@ pub(super) async fn handle_set_parent_conversation(
             "setParentConversation conflicted after CAS retries",
         ));
     }
-    catalog_coord.flush_after_mutation().await?;
+    super::flush_catalog_after_mutation_best_effort(&catalog_coord, "setParentConversation").await;
     encode_result("setParentConversation", StatusViewCommandResult { writes })
 }
 
@@ -1042,7 +1052,7 @@ pub(super) async fn handle_set_session_owner(
         ],
     )
     .await?;
-    catalog_coord.flush_after_mutation().await?;
+    super::flush_catalog_after_mutation_best_effort(&catalog_coord, "setSessionOwner").await;
     Ok(json!({}))
 }
 
@@ -1069,7 +1079,7 @@ pub(super) async fn handle_set_tab_closed(
         vec![("isTabClosed", Value::Bool(parsed.closed))],
     )
     .await?;
-    catalog_coord.flush_after_mutation().await?;
+    super::flush_catalog_after_mutation_best_effort(&catalog_coord, "setTabClosed").await;
     Ok(json!({}))
 }
 
@@ -1145,10 +1155,10 @@ async fn resolve_session_coord(
     if let Some(coord) = runtime.get_s2_workspace(&ws) {
         return Ok(coord);
     }
-    // Cold workspace: enforce canonical E2EE read pre-gate before `ensure_s2_workspace`
-    // so locked/upgrade/revoked/unknown/corrupt workspaces return canonical `Forbidden("e2ee_*")`
-    // without emitting spurious `E2eeStateEvent(Error)`.
-    check_workspace_e2ee_read_pregate(runtime, &ws).await?;
+    // Cold workspace: enforce canonical E2EE custody read pre-gate (exempting `ReceiveHalted`
+    // just like `runtime.rs` so `openSession`/`ensureSession`/`loadOlderSession` can run online
+    // `REQ-E2EE-27` recovery after `stop() -> start()`) without emitting spurious `E2eeStateEvent(Error)`.
+    check_e2ee_read_pregate_for_engine(runtime.e2ee_engine().as_ref(), &ws).await?;
     let (_, _, coord) = runtime.ensure_s2_workspace(&ws).await?;
     Ok(coord)
 }
@@ -1807,7 +1817,7 @@ async fn confirm_existing_notice_if_pending(
         session_coord,
         ..
     } = storage
-        && session_coord.is_remote_configured()
+        && (session_coord.is_remote_configured() || runtime.remote_streams_configured())
         && roost_stream_has_pending_outbox_or_block(ns, ws, sid).await
     {
         confirm_roost_notice_upload(runtime, ns, ws, sid, session_coord).await?;

@@ -592,7 +592,7 @@ async fn execute_workspace(
         }
         "detach" => {
             let ws_id = require_workspace_id(runtime, workspace_id)?;
-            runtime.detach_workspace(&ws_id)?;
+            runtime.detach_workspace_async(&ws_id).await?;
             Ok(ClientReply::Accepted)
         }
         "set_active" => {
