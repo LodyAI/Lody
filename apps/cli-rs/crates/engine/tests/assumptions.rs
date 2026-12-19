@@ -2808,4 +2808,18 @@ fn flock_wire_chunk_export_splits_large_room_and_converges_on_fresh_replica() {
         lody_ports::WireChunkExportOutcome::Streamed { chunk_count: 0, .. }
     ));
     assert_eq!(noop_chunks, 0);
+
+    // Mid-stream consumer failure must propagate Err and stop exporting immediately.
+    let mut seen_before_fail = 0usize;
+    let err = src
+        .stream_room_delta_wire_chunks(&ws, &meta, None, 16 * 1024, &mut |_| {
+            seen_before_fail += 1;
+            Err(lody_ports::PortError::retryable(
+                "simulated upload error",
+                None,
+            ))
+        })
+        .expect_err("mid-stream chunk error must fail export");
+    assert_eq!(seen_before_fail, 1);
+    assert!(err.message.contains("simulated upload error"));
 }

@@ -1116,7 +1116,10 @@ fn stream_flock_replica_to_json_chunks(
         return Err(err);
     }
     if visit_res.is_err() {
-        return Ok(chunk_count);
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "flock visit_export_json storage scan failed",
+        ));
     }
     if chunk_entries > 0 {
         buf.extend_from_slice(b"}}");
