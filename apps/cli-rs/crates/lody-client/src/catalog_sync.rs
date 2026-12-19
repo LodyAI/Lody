@@ -1550,7 +1550,11 @@ impl WorkspaceCatalogCoordinator {
                     let ns = sweep_coord.namespace();
                     let probe = tokio::time::timeout(
                         Duration::from_millis(PRESENCE_PROBE_TIMEOUT_MS),
-                        ns.sync_rooms(vec![RoomKey::meta()], Some(DEFAULT_REMOTE_ID), true),
+                        async {
+                            ns.meta().read(ReadMode::LocalOnly).await?;
+                            ns.sync_rooms(vec![RoomKey::meta()], Some(DEFAULT_REMOTE_ID), true)
+                                .await
+                        },
                     )
                     .await;
                     let now_ms = sweep_coord.clock.now_epoch_ms().as_u64();

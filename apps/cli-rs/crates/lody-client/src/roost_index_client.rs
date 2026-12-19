@@ -1384,11 +1384,13 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                 }
             } else {
                 // Single event producing > 499 idempotent key updates (e.g. mega-supersession):
-                // write non-meta chunks of `<= 500` keys guarded by `expected_meta`, then commit
-                // the final chunk together with `new_meta_bytes`.
-                let max_prefix_chunk = MAX_CAS_KEYS;
+                // write non-meta prefix chunks of `<= 499` keys guarded by `expected_meta`,
+                // leaving `>= 1` trailing key so the final chunk (`<= 499` data keys +
+                // `new_meta_bytes` = `<= 500` keys) ALWAYS commits `lody_mc_meta_v1`.
+                let max_prefix_chunk = MAX_CAS_KEYS - 1;
                 let mut idx = 0usize;
                 let total = data_changes.len();
+                let mut meta_committed = false;
                 while idx < total {
                     let remaining = total.saturating_sub(idx);
                     if remaining.saturating_add(1) <= MAX_CAS_KEYS {
@@ -1404,6 +1406,7 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                         if !cas_index(roost, expected.clone(), final_chunk).await? {
                             continue 'cas_retry;
                         }
+                        meta_committed = true;
                         idx = total;
                     } else {
                         let end = idx.saturating_add(max_prefix_chunk).min(total);
@@ -1416,6 +1419,20 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                         }
                         idx = end;
                     }
+                }
+                if !meta_committed
+                    && !cas_index(
+                        roost,
+                        expected,
+                        vec![index_entry(
+                            MC_IDX_META_TABLE,
+                            MC_IDX_META_KEY,
+                            Some(&new_meta_bytes),
+                        )],
+                    )
+                    .await?
+                {
+                    continue 'cas_retry;
                 }
             }
 

@@ -25,9 +25,9 @@ use serde_json::{Value, json};
 use super::roost_access::{
     RoostReadSync, assert_roost_write_allowed, assert_roost_write_allowed_local,
     check_encrypted_e2ee_write_gate, check_workspace_e2ee_read_pregate,
-    find_latest_roost_user_turn, is_roost_session, pregate_workspace_write,
-    read_session_doc_root_strict, resolve_new_session_history_backend_from_sources,
-    roost_read_sync,
+    find_latest_roost_user_turn, is_roost_session, machine_rows_declare_protocol_capabilities,
+    pregate_workspace_write, read_session_doc_root_strict,
+    resolve_new_session_history_backend_from_sources, roost_read_sync,
 };
 use super::roost_ops::{
     RoostRespondPermissionArgs, find_loro_permission_item, map_roost_read_error,
@@ -1133,7 +1133,34 @@ pub(super) async fn handle_create_session(
         );
     }
 
-    let fresh_rows = read_machine_rows(runtime, &ws, &machine_id).await;
+    let security_mode = runtime.e2ee_engine().workspace_security_mode(&ws);
+    let encrypted = matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. });
+    let mut fresh_rows = read_machine_rows(runtime, &ws, &machine_id).await;
+    if parsed.prefer_roost == Some(true)
+        && !runtime.read_only_offline()
+        && runtime.namespace_has_remote(&ws)
+        && fresh_rows
+            .as_deref()
+            .is_some_and(|rows| machine_rows_declare_protocol_capabilities(rows, &machine_id))
+    {
+        let mf_sid = SessionId(format!("mf-cap-{machine_id}"));
+        let mf_room = RoomKey::flock(crate::rooms::machine_flock_id(
+            &ws,
+            &lody_ports::MachineId(machine_id.clone()),
+        ));
+        super::roost_ops::pull_room_strict_bounded(
+            runtime,
+            &ns,
+            &ws,
+            &mf_sid,
+            mf_room,
+            encrypted,
+            super::roost_ops::ROOST_RECOVERY_PULL_TIMEOUT_MS,
+            "meta_capability_sync_timeout",
+        )
+        .await?;
+        fresh_rows = read_machine_rows(runtime, &ws, &machine_id).await;
+    }
     let rows = fresh_rows
         .as_ref()
         .or_else(|| snap.machine_rows.get(&machine_id));
@@ -1147,8 +1174,6 @@ pub(super) async fn handle_create_session(
             },
         );
     };
-    let security_mode = runtime.e2ee_engine().workspace_security_mode(&ws);
-    let encrypted = matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. });
     let history_backend = resolve_new_session_history_backend_from_sources(
         rows.map(Vec::as_slice),
         &meta_rows,

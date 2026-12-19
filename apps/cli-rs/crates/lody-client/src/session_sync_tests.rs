@@ -858,9 +858,13 @@ async fn halt_for_e2ee_fences_inflight_refresh_against_stale_cache_writeback() {
                 },
                 ClientRequest::RoostRead { query, .. } => {
                     let val = match query {
-                        loro_repo_client::loro_repo_types::RoostQuery::Headers { .. } => {
-                            entered_roost_srv.notify_one();
-                            release_roost_srv.notified().await;
+                        loro_repo_client::loro_repo_types::RoostQuery::Headers {
+                            limit, ..
+                        } => {
+                            if limit > 1 {
+                                entered_roost_srv.notify_one();
+                                release_roost_srv.notified().await;
+                            }
                             serde_json::json!({ "data": { "headers": [], "has_more": false } })
                         }
                         loro_repo_client::loro_repo_types::RoostQuery::IndexScan { .. } => {
@@ -1440,7 +1444,7 @@ async fn remote_status_recovery_auto_refreshes_retrying_session_to_ready() {
                                         "content": {
                                             "lodyHistory": {
                                                 "version": "1",
-                                                "kind": "turn",
+                                                "kind": "message",
                                                 "businessId": "u-1",
                                                 "segmentId": "primary"
                                             },
@@ -1617,7 +1621,6 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
             }
         });
 
-        let mut roost_read_attempt = 0usize;
         let mut len_buf = [0u8; 4];
         while reader.read_exact(&mut len_buf).await.is_ok() {
             let len = u32::from_be_bytes(len_buf) as usize;
@@ -1652,7 +1655,9 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                 }
                 ClientRequest::SyncRooms { .. } => {
                     sync_calls_srv.fetch_add(1, Ordering::SeqCst);
-                    // Simulate loro-repo-engine emitting `CatchingUp -> Current` on every sync_rooms.
+                    // Simulate loro-repo-engine emitting `CatchingUp -> Current` while the initial
+                    // sync returns a transient transport failure so the cached session opens in
+                    // `retrying` (`INV-2`).
                     for health in [RemoteHealthState::CatchingUp, RemoteHealthState::Current] {
                         drop(outbound_tx_srv.send(ServerMessage::RemoteStatusPatch {
                             sub_id: 9,
@@ -1669,14 +1674,9 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                             }],
                         }));
                     }
-                    ServerMessage::Ok {
+                    ServerMessage::Err {
                         req_id,
-                        data: RpcResult::SyncReport {
-                            tx_id: TxId(1),
-                            pushed_frames: 0,
-                            pulled_frames: 0,
-                            blocked_rooms: 0,
-                        },
+                        error: RepoError::Storage("transient_sync_503".into()),
                     }
                 }
                 ClientRequest::DocRead { .. } => ServerMessage::Ok {
@@ -1696,27 +1696,17 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
                         .expect("doc"),
                     },
                 },
-                ClientRequest::RoostRead { .. } => {
-                    roost_read_attempt += 1;
-                    if roost_read_attempt % 2 == 1 {
-                        ServerMessage::Err {
-                            req_id,
-                            error: RepoError::Storage("read_pull_failed".into()),
-                        }
-                    } else {
-                        ServerMessage::Ok {
-                            req_id,
-                            data: RpcResult::DocSnapshot {
-                                tx_id: TxId(1),
-                                room_tx_id: TxId(1),
-                                value: serde_json::from_value(serde_json::json!({
-                                    "data": { "headers": [], "has_more": false }
-                                }))
-                                .expect("roost"),
-                            },
-                        }
-                    }
-                }
+                ClientRequest::RoostRead { .. } => ServerMessage::Ok {
+                    req_id,
+                    data: RpcResult::DocSnapshot {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        value: serde_json::from_value(serde_json::json!({
+                            "data": { "headers": [], "has_more": false }
+                        }))
+                        .expect("roost"),
+                    },
+                },
                 _ => ServerMessage::Ok {
                     req_id,
                     data: RpcResult::Ack {
@@ -1760,7 +1750,7 @@ async fn catching_up_to_current_status_patches_do_not_loop_retrying_session() {
             true,
         )
         .await
-        .expect("cached doc opens in retrying after PullOnce RoostRead error");
+        .expect("cached doc opens in retrying after transient SyncRooms error");
 
     // Pump additional `CatchingUp -> Current` patches and yield so observer processes them.
     for health in [

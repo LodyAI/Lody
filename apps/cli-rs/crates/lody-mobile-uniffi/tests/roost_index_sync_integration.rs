@@ -36,8 +36,8 @@ use lody_ports::{
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{
-    DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp, RoostBatchWrite, RoostQuery,
-    WirePatternSeg, WireValue,
+    DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp, RoostBatchWrite,
+    RoostIndexKey, RoostParentRef, RoostQuery, WirePatternSeg, WireValue,
 };
 use loro_repo_client::{ClientOptions, Namespace, NamespaceConfig, ReadMode, RoostWriteBatchOpts};
 use loro_repo_engine::RepoEngine;
@@ -1462,6 +1462,368 @@ fn encrypted_roost_unsealed_foreign_turns_visible_in_edit_quota_and_latest_user(
             snap["composer"]["mcpServerIds"],
             json!(["mcp-foreign-unsealed"]),
             "find_latest_roost_user_turn must see unsealed foreign user turn, got snap={snap}"
+        );
+
+        drop(runtime.stop().await);
+        drop(engine);
+        drop(std::fs::remove_dir_all(&dir));
+    });
+}
+
+async fn read_mc_index_meta_json(roost: &loro_repo_client::RoostHandle) -> Option<Value> {
+    let wire = roost
+        .read(
+            RoostQuery::IndexRead {
+                keys: vec![RoostIndexKey {
+                    table: "lody_mc_meta_v1".to_string(),
+                    key_b64: STANDARD.encode(b"state"),
+                }],
+            },
+            ReadMode::LocalOnly,
+        )
+        .await
+        .expect("read lody_mc_meta_v1");
+    let val = serde_json::to_value(WireValue(wire)).expect("decode meta response");
+    let root = val.get("data").unwrap_or(&val);
+    let b64 = root["values_b64"][0].as_str()?;
+    let bytes = STANDARD.decode(b64).expect("decode meta bytes");
+    Some(serde_json::from_slice(&bytes).expect("parse McIndexMeta json"))
+}
+
+async fn seed_n_sealed_other_turns(
+    roost: &loro_repo_client::RoostHandle,
+    seed: [u8; 32],
+    prefix: &str,
+    count: usize,
+) -> Vec<(String, String)> {
+    let mut writes = Vec::with_capacity(count * 2);
+    for i in 0..count {
+        let key_b64 = STANDARD
+            .encode(serde_json::to_vec(&json!(["other", prefix, i])).expect("other key json"));
+        let content_json = serde_json::to_string(&json!({ "note": format!("{prefix}-{i}") }))
+            .expect("other content json");
+        writes.push(RoostBatchWrite::CreateOnce {
+            key_b64: key_b64.clone(),
+            parents: Vec::new(),
+            content_json,
+        });
+        writes.push(RoostBatchWrite::SealOnce {
+            key_b64,
+            expected_next_seq: 1,
+        });
+    }
+    let batch = roost
+        .write_batch(
+            writes,
+            RoostWriteBatchOpts {
+                writer_seed_b64: STANDARD.encode(seed),
+                ..RoostWriteBatchOpts::default()
+            },
+        )
+        .await
+        .expect("batch-seed sealed turns");
+    let mut ids: Vec<String> = batch
+        .updates
+        .iter()
+        .map(|u| u.turn_id_hex.to_ascii_lowercase())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), count);
+
+    let mut targets = Vec::with_capacity(count);
+    for chunk in ids.chunks(128) {
+        let wire = roost
+            .read(
+                RoostQuery::Turns {
+                    turn_ids: chunk.to_vec(),
+                },
+                ReadMode::LocalOnly,
+            )
+            .await
+            .expect("read sealed turns for hashes");
+        let val = serde_json::to_value(WireValue(wire)).expect("decode turns");
+        let root = val.get("data").unwrap_or(&val);
+        for item in root["turns"].as_array().expect("turns array") {
+            let turn = &item["turn"];
+            let id = turn["turn_id"]
+                .as_str()
+                .expect("turn_id")
+                .to_ascii_lowercase();
+            let hash = turn["hash"]
+                .as_str()
+                .or_else(|| turn["sealed_hash"].as_str())
+                .expect("turn hash")
+                .to_ascii_lowercase();
+            targets.push((id, hash));
+        }
+    }
+    targets.sort_by(|a, b| a.0.cmp(&b.0));
+    targets
+}
+
+async fn seal_supersession_for_targets(
+    roost: &loro_repo_client::RoostHandle,
+    seed: [u8; 32],
+    business_id: &str,
+    targets: &[(String, String)],
+) {
+    let parents: Vec<RoostParentRef> = targets
+        .iter()
+        .map(|(id, hash)| RoostParentRef {
+            id: id.clone(),
+            hash_hex: hash.clone(),
+        })
+        .collect();
+    let supersedes: Vec<&str> = targets.iter().map(|(id, _)| id.as_str()).collect();
+    let key_b64 = STANDARD.encode(
+        serde_json::to_vec(&json!(["supersession", business_id, "supersession"]))
+            .expect("key json"),
+    );
+    let envelope = json!({
+        "lodyHistory": {
+            "version": "1",
+            "kind": "supersession",
+            "businessId": business_id,
+            "segmentId": "supersession",
+        },
+        "content": {
+            "version": "1",
+            "supersedes": supersedes,
+        },
+        "attachments": [],
+    });
+    roost
+        .write_batch(
+            vec![
+                RoostBatchWrite::CreateOnce {
+                    key_b64: key_b64.clone(),
+                    parents,
+                    content_json: serde_json::to_string(&envelope).expect("envelope json"),
+                },
+                RoostBatchWrite::SealOnce {
+                    key_b64,
+                    expected_next_seq: 1,
+                },
+            ],
+            RoostWriteBatchOpts {
+                writer_seed_b64: STANDARD.encode(seed),
+                ..RoostWriteBatchOpts::default()
+            },
+        )
+        .await
+        .expect("seal mega-supersession turn");
+}
+
+#[test]
+fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multipage() {
+    shared_test_runtime().block_on(async {
+        let dir = make_temp_dir("exact-500-cas-meta");
+        let engine = RepoEngine::open_dir(&dir).expect("open real RepoEngine");
+        let client = engine.connect_in_process(ClientOptions::default());
+        let ws = WorkspaceId("ws-cas-500".to_string());
+        let sid_tail = SessionId("sess-cas-500-tail".to_string());
+        let sid_multi = SessionId("sess-cas-500-multi".to_string());
+        let seed = [0x61u8; 32];
+
+        let e2ee = Arc::new(StaticE2eeEngine::new(seed));
+        e2ee.set_plaintext(&ws);
+        let profile = test_profile();
+        let runtime = Arc::new(LodyClientRuntime::new(
+            client.clone(),
+            Arc::new(TestBackend {
+                profile: profile.clone(),
+            }),
+            Arc::new(TestHostBridge),
+            Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+            Arc::new(VirtualClock::new(1_760_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: profile,
+                base_data_dir: dir.clone(),
+                initial_workspace_id: None,
+                read_only_offline: true,
+            })
+            .await
+            .expect("start runtime");
+
+        let ns = client.namespace(&ws.0, NamespaceConfig::default());
+        for sid in [&sid_tail, &sid_multi] {
+            ns.meta()
+                .batch(
+                    vec![
+                        set_doc_meta_field(
+                            session_doc_id(sid),
+                            "historyBackend",
+                            wire_val(&json!("roost")),
+                        ),
+                        set_doc_meta_field(session_doc_id(sid), "machineId", wire_val(&json!("m-1"))),
+                    ],
+                    None,
+                )
+                .await
+                .expect("seed meta");
+            let _doc = session_doc(&ns, sid);
+        }
+
+        // Case 1 (`!has_more`): seed 499 sealed turns, catch up index, then append a single
+        // 499-target supersession -> 1 turn + 499 superseded flips = EXACTLY 500 data keys!
+        let roost_tail = ns.roost(session_roost_id(&ws, &sid_tail));
+        let tail_targets = seed_n_sealed_other_turns(&roost_tail, seed, "tail", 499).await;
+        let _ = runtime
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_tail.0,
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect("baseline index catch-up before 499-target supersession");
+        let meta_tail_before = read_mc_index_meta_json(&roost_tail)
+            .await
+            .expect("baseline lody_mc_meta_v1");
+        let cursor_tail_before = meta_tail_before["event_cursor"]
+            .as_u64()
+            .expect("baseline event_cursor");
+        let gen_tail_before = meta_tail_before["generation"]
+            .as_u64()
+            .expect("baseline generation");
+
+        seal_supersession_for_targets(&roost_tail, seed, "sup-tail-499", &tail_targets).await;
+
+        let _ = runtime
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_tail.0,
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect("checkTurnQuota on 499-target tail supersession");
+
+        let meta_tail_after = read_mc_index_meta_json(&roost_tail)
+            .await
+            .expect("lody_mc_meta_v1 MUST be persisted in SQLite for exact-500 !has_more CAS");
+        let cursor_tail_after = meta_tail_after["event_cursor"]
+            .as_u64()
+            .expect("after event_cursor");
+        let gen_tail_after = meta_tail_after["generation"]
+            .as_u64()
+            .expect("after generation");
+        assert!(
+            cursor_tail_after > cursor_tail_before,
+            "event_cursor must advance past exact-500 tail supersession: before={cursor_tail_before}, after={cursor_tail_after}"
+        );
+        assert_eq!(
+            gen_tail_after, gen_tail_before,
+            "generation must stay stable across exact-500 CAS commit (no rebuild churn)"
+        );
+
+        // Case 2 (`has_more == true`): seed 499 + 999 sealed turns, catch up baseline index, then
+        // append a 499-target supersession (500 keys), a 999-target supersession (1000 keys), and
+        // 30 user turns before catching up so `has_more == true` runs consecutive exact-500 and
+        // exact-1000 chunked CAS batches without CAS retry exhaustion!
+        let roost_multi = ns.roost(session_roost_id(&ws, &sid_multi));
+        let multi_targets_499 = seed_n_sealed_other_turns(&roost_multi, seed, "multi-a", 499).await;
+        let multi_targets_999 = seed_n_sealed_other_turns(&roost_multi, seed, "multi-b", 999).await;
+        let _ = runtime
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_multi.0,
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect("baseline index catch-up before multipage mega-supersessions");
+        let meta_multi_before = read_mc_index_meta_json(&roost_multi)
+            .await
+            .expect("baseline multi lody_mc_meta_v1");
+        let cursor_multi_before = meta_multi_before["event_cursor"]
+            .as_u64()
+            .expect("baseline multi cursor");
+        let gen_multi_before = meta_multi_before["generation"]
+            .as_u64()
+            .expect("baseline multi gen");
+
+        seal_supersession_for_targets(&roost_multi, seed, "sup-multi-499", &multi_targets_499)
+            .await;
+        seal_supersession_for_targets(&roost_multi, seed, "sup-multi-999", &multi_targets_999)
+            .await;
+        for i in 1..=30u32 {
+            let _ = seal_roost_turn(
+                &roost_multi,
+                seed,
+                "message",
+                &format!("u-after-mega-{i:02}"),
+                "primary",
+                json!({
+                    "id": format!("u-after-mega-{i:02}"),
+                    "role": "user",
+                    "status": "handled",
+                    "timestamp": format!("2026-12-18T00:00:{i:02}Z"),
+                    "items": [{ "type": "text", "text": format!("after mega {i}") }]
+                }),
+            )
+            .await;
+        }
+
+        let quota_multi: CheckTurnQuotaResult = serde_json::from_value(
+            runtime
+                .runtime_call(
+                    Some(&ws),
+                    "checkTurnQuota",
+                    json!({
+                        "workspaceId": ws.0,
+                        "sessionId": sid_multi.0,
+                        "billingEntitlement": {
+                            "effectivePlanTier": "free",
+                            "checkoutPending": false
+                        }
+                    }),
+                )
+                .await
+                .expect("checkTurnQuota across has_more exact-500 & exact-1000 CAS batches"),
+        )
+        .expect("decode quota_multi");
+        assert_eq!(
+            quota_multi,
+            CheckTurnQuotaResult::NotSent {
+                reason: QuotaReason::FreeSessionTurnLimitReached,
+            },
+            "all 30 post-supersession user turns must be indexed after has_more 500/1000 CAS batches"
+        );
+        let meta_multi_after = read_mc_index_meta_json(&roost_multi)
+            .await
+            .expect("lody_mc_meta_v1 MUST persist after has_more exact-500 & exact-1000 batches");
+        let cursor_multi_after = meta_multi_after["event_cursor"]
+            .as_u64()
+            .expect("after multi cursor");
+        assert!(
+            cursor_multi_after >= cursor_multi_before + 32,
+            "event_cursor must advance past 2 supersessions + 30 user turns: before={cursor_multi_before}, after={cursor_multi_after}"
+        );
+        assert_eq!(
+            meta_multi_after["generation"].as_u64(),
+            Some(gen_multi_before)
         );
 
         drop(runtime.stop().await);

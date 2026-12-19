@@ -55,12 +55,26 @@ use crate::session_sync_recovery::{
 };
 use crate::session_sync_roost::{
     RoostReadError, collect_roost_paging_seeds, e2ee_sealing_is_held, healthy_roost_sync_state,
-    read_visible_roost_page, retrying_roost_sync_state,
+    read_visible_roost_page,
 };
 
 pub(crate) const MAX_BACKGROUND_SESSION_SYNCS: usize = 3;
 pub(crate) const STREAM_COALESCE_MS: u64 = 120;
 const BACKGROUND_COALESCE_MS: u64 = 500;
+
+/// Returns `true` only when a `:s:<sid>` snapshot contains at least one non-empty value or
+/// container, ignoring empty schema-initialized root maps/lists created by cold `ensure_room`.
+fn doc_has_meaningful_data(val: &Value) -> bool {
+    let Some(map) = val.as_object() else {
+        return !val.is_null();
+    };
+    map.values().any(|v| match v {
+        Value::Null => false,
+        Value::Array(arr) => !arr.is_empty(),
+        Value::Object(obj) => !obj.is_empty(),
+        _ => true,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EmissionEdgeSignature {
@@ -1240,10 +1254,7 @@ impl WorkspaceSessionCoordinator {
                 return;
             };
             let has_local = st.synced
-                || st
-                    .doc_value
-                    .as_ref()
-                    .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                || st.doc_value.as_ref().is_some_and(doc_has_meaningful_data)
                 || !st.roost_turns.is_empty();
             if force_offline {
                 let sync = sync_state.unwrap_or_else(|| RoostHistorySyncState {
@@ -1516,41 +1527,17 @@ impl WorkspaceSessionCoordinator {
             return Err(PortError::new(PortErrorKind::Forbidden, reason));
         }
 
-        let initial_read_mode = if pull_once && remote && remote_sync_err.is_none() {
-            ReadMode::PullOnce
-        } else {
-            ReadMode::LocalOnly
-        };
-
-        let doc_opt = match self.read_doc_snapshot(session_id, initial_read_mode).await {
+        // Online pulls already ran strictly via `pull_session_rooms_with_catchup` above (which
+        // ensures both rooms exist in local SQLite before `sync_rooms(..., pull_only: true)`).
+        // Always read `LocalOnly` here so `ReadMode::PullOnce` never swallows HTTP 403/503 (`INV-2`).
+        let doc_opt = match self
+            .read_doc_snapshot(session_id, ReadMode::LocalOnly)
+            .await
+        {
             Ok(doc) => doc,
             Err(RoostReadError::ReceiveHalted) => {
                 let err = self.handle_receive_halted(session_id, immediate).await;
                 return Err(err);
-            }
-            Err(RoostReadError::Port(err))
-                if initial_read_mode == ReadMode::PullOnce
-                    && !matches!(
-                        err.kind,
-                        PortErrorKind::Forbidden | PortErrorKind::Unauthorized
-                    ) =>
-            {
-                next_sync_state = retrying_roost_sync_state(write_blocked, None);
-                remote_sync_err.get_or_insert(err);
-                match self
-                    .read_doc_snapshot(session_id, ReadMode::LocalOnly)
-                    .await
-                {
-                    Ok(doc) => doc,
-                    Err(RoostReadError::ReceiveHalted) => {
-                        let err = self.handle_receive_halted(session_id, immediate).await;
-                        return Err(err);
-                    }
-                    Err(RoostReadError::Port(local_err)) => {
-                        self.record_refresh_failure(session_id, &local_err, immediate);
-                        return Err(local_err);
-                    }
-                }
             }
             Err(RoostReadError::Port(err)) => {
                 self.record_refresh_failure(session_id, &err, immediate);
@@ -1558,18 +1545,13 @@ impl WorkspaceSessionCoordinator {
             }
         };
 
-        let roost_read_mode = if remote_sync_err.is_some() {
-            ReadMode::LocalOnly
-        } else {
-            initial_read_mode
-        };
         let empty_set = HashSet::new();
         let mut roost_page = match self
             .read_roost_page(
                 session_id,
                 None,
                 DEFAULT_ROOST_WINDOW,
-                roost_read_mode,
+                ReadMode::LocalOnly,
                 &empty_set,
                 &empty_set,
             )
@@ -1579,37 +1561,6 @@ impl WorkspaceSessionCoordinator {
             Err(RoostReadError::ReceiveHalted) => {
                 let err = self.handle_receive_halted(session_id, immediate).await;
                 return Err(err);
-            }
-            Err(RoostReadError::Port(err))
-                if roost_read_mode == ReadMode::PullOnce
-                    && !matches!(
-                        err.kind,
-                        PortErrorKind::Forbidden | PortErrorKind::Unauthorized
-                    ) =>
-            {
-                next_sync_state = retrying_roost_sync_state(write_blocked, None);
-                remote_sync_err.get_or_insert(err);
-                match self
-                    .read_roost_page(
-                        session_id,
-                        None,
-                        DEFAULT_ROOST_WINDOW,
-                        ReadMode::LocalOnly,
-                        &empty_set,
-                        &empty_set,
-                    )
-                    .await
-                {
-                    Ok(page) => page,
-                    Err(RoostReadError::ReceiveHalted) => {
-                        let err = self.handle_receive_halted(session_id, immediate).await;
-                        return Err(err);
-                    }
-                    Err(RoostReadError::Port(local_err)) => {
-                        self.record_refresh_failure(session_id, &local_err, immediate);
-                        return Err(local_err);
-                    }
-                }
             }
             Err(RoostReadError::Port(err)) => {
                 self.record_refresh_failure(session_id, &err, immediate);
@@ -1721,16 +1672,11 @@ impl WorkspaceSessionCoordinator {
             let store = self.store.lock();
             let in_mem = store.sessions.get(session_id).is_some_and(|st| {
                 st.synced
-                    || st
-                        .doc_value
-                        .as_ref()
-                        .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                    || st.doc_value.as_ref().is_some_and(doc_has_meaningful_data)
                     || !st.roost_turns.is_empty()
             });
             in_mem
-                || doc_opt
-                    .as_ref()
-                    .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                || doc_opt.as_ref().is_some_and(doc_has_meaningful_data)
                 || (roost_non_empty && !latest_roost.is_empty())
         };
         if !has_local_data && let Some(err) = remote_sync_err {

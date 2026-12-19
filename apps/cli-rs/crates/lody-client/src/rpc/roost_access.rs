@@ -14,7 +14,7 @@ use lody_mobile_projection::roost_history::{
 };
 use lody_mobile_projection::{FlockRow, RoostHistorySyncState, doc_fields_from_meta};
 use lody_ports::{
-    PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
+    MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
 };
 use loro_repo_client::loro_repo_types::{RoomKey, RoomKind, TxId};
 use loro_repo_client::{Namespace, ReadMode};
@@ -28,7 +28,7 @@ use crate::e2ee::{
     E2eeStateV2,
 };
 use crate::port::WorkspaceRolePolicy;
-use crate::rooms::{session_doc, session_doc_id, session_roost_id};
+use crate::rooms::{machine_flock_id, session_doc, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
     McTurnIndex, McTurnKind, ensure_client_roost_index_caught_up, load_suppressed_turn_ids,
     read_perm_turn_ids_for_assistants, read_state_turn_ids_for_primaries,
@@ -349,8 +349,18 @@ pub(crate) async fn resolve_e2ee_custody_state(
     }
 }
 
+/// Returns `true` when `rows` explicitly carry a `"protocolCapabilities"` entry for `machine_id`.
+pub(crate) fn machine_rows_declare_protocol_capabilities(
+    rows: &[FlockRow],
+    machine_id: &str,
+) -> bool {
+    machine_fields_from_rows(rows, machine_id)
+        .is_some_and(|fields| fields.contains_key("protocolCapabilities"))
+}
+
 /// Resolves the `historyBackend` for a newly created session or tab from separate machine-flock
-/// and `:meta` rows, letting fresher `machine_rows` capabilities override stale `:meta` rows.
+/// and `:meta` rows, letting fresher `machine_rows` capabilities override stale `:meta` rows
+/// without resurrecting a machine omitted from non-empty `:meta`.
 pub(crate) fn resolve_new_session_history_backend_from_sources(
     machine_rows: Option<&[FlockRow]>,
     meta_rows: &[FlockRow],
@@ -361,11 +371,13 @@ pub(crate) fn resolve_new_session_history_backend_from_sources(
     if !prefer_roost {
         return "loro";
     }
+    let meta_present = !meta_rows.is_empty();
     let mut merged: Option<BTreeMap<String, Value>> = None;
     if let Some(fields) = machine_fields_from_rows(meta_rows, machine_id) {
         merge_machine_fields(&mut merged, fields, false);
     }
-    if let Some(mrows) = machine_rows
+    if (!meta_present || merged.is_some())
+        && let Some(mrows) = machine_rows
         && let Some(fields) = machine_fields_from_rows(mrows, machine_id)
     {
         merge_machine_fields(&mut merged, fields, true);
@@ -756,20 +768,23 @@ async fn assert_roost_write_allowed_inner(
             resolved_machine_fields = Some(fields);
         }
 
-        // 2. Catalog snapshot `:meta` rows (wholesale-replaces cached `:meta` for this machine).
+        // 2. Catalog snapshot `:meta` rows (wholesale-replaces cached `:meta` for this machine,
+        //    including `None` when non-empty catalog `:meta` omits `machine-{mid}`).
         let catalog_snap = runtime
             .catalog_sync()
             .get_workspace(ws)
             .map(|cat| cat.snapshot());
         if let Some(ref snap) = catalog_snap
-            && let Some(fields) = machine_fields_from_rows(&snap.meta_rows, mid)
+            && !snap.meta_rows.is_empty()
         {
-            resolved_machine_fields = Some(fields);
+            resolved_machine_fields = machine_fields_from_rows(&snap.meta_rows, mid);
         }
 
         // 3. Catalog snapshot `machine_rows[mid]` (cached `:mf:` fallback strictly below live `:meta`
-        //    so stale catalog machine rows NEVER override freshly synced live `:meta`).
+        //    so stale catalog machine rows NEVER resurrect a machine omitted from `:meta` or
+        //    override freshly synced live `:meta`).
         if let Some(ref snap) = catalog_snap
+            && (snap.meta_rows.is_empty() || resolved_machine_fields.is_some())
             && let Some(mrows) = snap.machine_rows.get(mid)
             && let Some(fields) = machine_fields_from_rows(mrows, mid)
         {
@@ -779,7 +794,9 @@ async fn assert_roost_write_allowed_inner(
         // 4. Live `:meta` room: when online with a configured remote, run strict bounded pull of
         //    `RoomKey::meta()` (failing closed on `ReceiveHalted` / `Forbidden` / `blocked_rooms` /
         //    `Unavailable` / timeout so remote downgrades or 403/503 never pass on stale cache).
-        if sync_meta_remote && !runtime.read_only_offline() && runtime.namespace_has_remote(ws) {
+        let online_remote =
+            sync_meta_remote && !runtime.read_only_offline() && runtime.namespace_has_remote(ws);
+        let meta_ns = if online_remote {
             let ns = runtime.open_namespace(ws).await?;
             let meta_sid = SessionId(format!("meta-cap-{mid}"));
             pull_room_strict_bounded(
@@ -793,10 +810,15 @@ async fn assert_roost_write_allowed_inner(
                 "meta_capability_sync_timeout",
             )
             .await?;
-        }
+            Some(ns)
+        } else {
+            None
+        };
+        let mut live_meta_present = false;
         if let Ok(scan) = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await
             && !scan.rows.is_empty()
         {
+            live_meta_present = true;
             let live_meta = map_to_flock_rows(&scan.rows);
             // Authoritative non-empty live `:meta` replaces older `:meta` and stale catalog
             // `machine_rows` caches wholesale, including `None` when `machine-{mid}` was removed
@@ -806,10 +828,44 @@ async fn assert_roost_write_allowed_inner(
 
         // 5. Highest authority: live `{ws}:mf:{mid}` (overrides `"protocolCapabilities"` ONLY when
         //    explicitly present, wholesale-replacing `:meta` capabilities if downgraded/cleared).
-        if let Some(rows) = read_machine_rows(runtime, ws, mid).await
-            && let Some(fields) = machine_fields_from_rows(&rows, mid)
+        //    - If non-empty live `:meta` omitted `machine-{mid}`, skip Step 5 so stale local
+        //      `{ws}:mf:{mid}` CANNOT resurrect a deleted machine (`REQ-WRITE-12`).
+        //    - When online with a remote AND local `{ws}:mf:{mid}` carries `"protocolCapabilities"`,
+        //      strictly pull `{ws}:mf:{mid}` before re-scanning so stale local `:mf:` cannot
+        //      override a live `:meta` downgrade (0 extra HTTP calls for standard daemons whose
+        //      `:mf:` omits `"protocolCapabilities"`).
+        if !(live_meta_present && resolved_machine_fields.is_none())
+            && let Some(local_rows) = read_machine_rows(runtime, ws, mid).await
+            && let Some(local_fields) = machine_fields_from_rows(&local_rows, mid)
         {
-            merge_machine_fields(&mut resolved_machine_fields, fields, true);
+            let effective_fields =
+                if online_remote && local_fields.contains_key("protocolCapabilities") {
+                    let ns = match meta_ns {
+                        Some(ns) => ns,
+                        None => runtime.open_namespace(ws).await?,
+                    };
+                    let mf_sid = SessionId(format!("mf-cap-{mid}"));
+                    let mf_room = RoomKey::flock(machine_flock_id(ws, &MachineId(mid.to_string())));
+                    pull_room_strict_bounded(
+                        runtime,
+                        &ns,
+                        ws,
+                        &mf_sid,
+                        mf_room,
+                        encrypted,
+                        META_CAPABILITY_SYNC_TIMEOUT_MS,
+                        "meta_capability_sync_timeout",
+                    )
+                    .await?;
+                    read_machine_rows(runtime, ws, mid)
+                        .await
+                        .and_then(|rows| machine_fields_from_rows(&rows, mid))
+                } else {
+                    Some(local_fields)
+                };
+            if let Some(fields) = effective_fields {
+                merge_machine_fields(&mut resolved_machine_fields, fields, true);
+            }
         }
     }
 
@@ -2406,6 +2462,27 @@ mod tests {
                 Some(&machine_rows_null_caps),
                 &meta_rows,
                 "m-1",
+                true,
+                true,
+            ),
+            "loro"
+        );
+
+        // 6. Non-empty `:meta` omitting `machine-{mid}` MUST NOT be resurrected by stale `:mf:`.
+        let other_machine_meta = vec![machine_row(
+            "m-other",
+            "protocolCapabilities",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )];
+        let stale_mf_v5 = vec![FlockRow {
+            key: vec![json!("protocolCapabilities")],
+            value: Some(json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 })),
+        }];
+        assert_eq!(
+            resolve_new_session_history_backend_from_sources(
+                Some(&stale_mf_v5),
+                &other_machine_meta,
+                "m-deleted",
                 true,
                 true,
             ),

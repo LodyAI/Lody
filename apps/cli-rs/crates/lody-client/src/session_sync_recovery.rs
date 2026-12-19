@@ -11,9 +11,9 @@ use lody_mobile_projection::RoostHistorySyncState;
 use lody_mobile_projection::roost_history::RawRoostTurn;
 use lody_ports::{ClockPort, PortError, PortErrorKind, SessionId, WorkspaceId};
 use loro_repo_client::loro_repo_types::{
-    RemoteHealthState, RemoteStatus, RepoError, RoomKey, RoomKind,
+    RemoteHealthState, RemoteStatus, RepoError, RoomKey, RoomKind, RoostQuery,
 };
-use loro_repo_client::{ClientError, Namespace};
+use loro_repo_client::{ClientError, Namespace, ReadMode};
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
@@ -24,7 +24,7 @@ use crate::e2ee::{ClientE2eeEngine, E2eeStateV2};
 use crate::error::{is_streams_http_403_client_err, map_client_err};
 use crate::event_bus::ClientEventBus;
 use crate::port::WorkspaceRolePolicy;
-use crate::rooms::{DEFAULT_REMOTE_ID, session_doc_id, session_roost_id};
+use crate::rooms::{DEFAULT_REMOTE_ID, session_doc, session_doc_id, session_roost_id};
 use crate::roost_index_client::clear_room_unconfirmed_uploads;
 use crate::rpc::roost_access::{CustodyVerdict, resolve_e2ee_custody_state};
 use crate::session_sync::WorkspaceSessionCoordinator;
@@ -556,6 +556,59 @@ pub(crate) async fn pull_session_rooms_with_catchup(
         }
     };
 
+    // Ensure both session rooms exist in local SQLite (`storage.room_meta`) BEFORE calling
+    // `ns.sync_rooms(..., pull_only: true)` because `loro-repo-engine` skips rooms absent from
+    // `storage.room_meta` and returns `Ok(SyncReport { pulled_frames: 0, blocked_rooms: 0 })`
+    // without issuing any HTTP request (`INV-2`, `REQ-SYNC-06`).
+    let doc_handle = session_doc(ns, session_id);
+    match doc_handle.read(Vec::new(), ReadMode::LocalOnly).await {
+        Ok(_) => {}
+        Err(ClientError::Rpc(RepoError::ReceiveHalted { .. })) => {
+            return SessionRoomPullOutcome::ReceiveHalted;
+        }
+        Err(err) => {
+            let mapped = map_client_err(err);
+            if mapped.kind != PortErrorKind::NotFound {
+                return SessionRoomPullOutcome::Continue {
+                    sealing_held,
+                    write_blocked,
+                    next_sync_state: retrying_roost_sync_state(write_blocked, None),
+                    remote_sync_err: Some(mapped),
+                    sync_had_zero_blocked_rooms: false,
+                };
+            }
+        }
+    }
+    let roost_handle = ns.roost(session_roost_id(workspace_id, session_id));
+    match roost_handle
+        .read(
+            RoostQuery::Headers {
+                before: None,
+                after: None,
+                limit: 1,
+            },
+            ReadMode::LocalOnly,
+        )
+        .await
+    {
+        Ok(_) => {}
+        Err(ClientError::Rpc(RepoError::ReceiveHalted { .. })) => {
+            return SessionRoomPullOutcome::ReceiveHalted;
+        }
+        Err(err) => {
+            let mapped = map_client_err(err);
+            if mapped.kind != PortErrorKind::NotFound {
+                return SessionRoomPullOutcome::Continue {
+                    sealing_held,
+                    write_blocked,
+                    next_sync_state: retrying_roost_sync_state(write_blocked, None),
+                    remote_sync_err: Some(mapped),
+                    sync_had_zero_blocked_rooms: false,
+                };
+            }
+        }
+    }
+
     match ns
         .sync_rooms(sync_rooms_list(), Some(DEFAULT_REMOTE_ID), true)
         .await
@@ -763,7 +816,12 @@ pub(crate) async fn pull_session_rooms_with_catchup(
                 return SessionRoomPullOutcome::TerminalHttp { err, sync_state };
             }
             next_sync_state = retrying_roost_sync_state(write_blocked, None);
-            remote_sync_err = Some(err);
+            let retry_kind = if err.kind == PortErrorKind::Timeout {
+                PortErrorKind::Timeout
+            } else {
+                PortErrorKind::Unavailable
+            };
+            remote_sync_err = Some(PortError::new(retry_kind, err.message));
         }
     }
 

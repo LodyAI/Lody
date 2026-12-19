@@ -1558,6 +1558,7 @@ pub(crate) async fn find_roost_notice_in_stream(
         };
     }
 
+    let mut transient_pull_err: Option<PortError> = None;
     if !runtime.read_only_offline() && runtime.namespace_has_remote(ws) {
         let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
         match pull_room_strict_bounded(
@@ -1575,7 +1576,9 @@ pub(crate) async fn find_roost_notice_in_stream(
             Ok(()) => {}
             Err(err) if err.kind == PortErrorKind::Unavailable => {
                 // `inspectProposal` (`pull_fresh == false`) may still inspect cached local notices
-                // during transient network unavailability while failing closed on E2EE/403.
+                // during transient network unavailability while failing closed on E2EE/403; on a
+                // cold local miss, propagate `Unavailable` instead of false `proposal_unavailable`.
+                transient_pull_err = Some(err);
             }
             Err(err) if err.kind == PortErrorKind::Forbidden => {
                 return Err(PortError::new(
@@ -1591,7 +1594,13 @@ pub(crate) async fn find_roost_notice_in_stream(
     })
     .await
     {
-        Ok(outcome) => Ok(extract(outcome)),
+        Ok(outcome) => match extract(outcome) {
+            Some(found) => Ok(Some(found)),
+            None => match transient_pull_err {
+                Some(err) => Err(err),
+                None => Ok(None),
+            },
+        },
         Err(err) => Err(map_roost_read_error(runtime, ws, err).await),
     }
 }

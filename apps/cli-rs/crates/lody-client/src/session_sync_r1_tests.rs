@@ -275,7 +275,7 @@ async fn sticky_receive_halted_not_cleared_on_local_fallback_or_blocked_rooms_an
                 ClientRequest::RoostRead { .. } => {
                     let n = roost_read_count_srv.fetch_add(1, Ordering::SeqCst);
                     if mode == 1 && n == 0 {
-                        // First attempt (`PullOnce`) fails transiently -> triggers `LocalOnly` fallback!
+                        // First attempt (`LocalOnly` ensure) fails transiently -> keeps halt latched!
                         ServerMessage::Err {
                             req_id: env.req_id,
                             error: RepoError::Storage("transient_pull_err".to_string()),
@@ -347,7 +347,7 @@ async fn sticky_receive_halted_not_cleared_on_local_fallback_or_blocked_rooms_an
         HaltSource::ReceiveHalted,
     );
 
-    // Case (a): sync_rooms passes, but RoostRead(PullOnce) falls back to LocalOnly -> halt MUST stay latched!
+    // Case (a): transient pull/ensure error -> halt MUST stay latched!
     let err1 = coord
         .refresh_session(&sid, true, true)
         .await
@@ -763,6 +763,25 @@ async fn pull_session_rooms_with_catchup_classifies_http_403_protocol_err_as_ter
                 continue;
             };
             let reply = match env.request {
+                ClientRequest::DocRead { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::DocSnapshot {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        value: serde_json::from_value(serde_json::json!({})).expect("doc"),
+                    },
+                },
+                ClientRequest::RoostRead { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::DocSnapshot {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        value: serde_json::from_value(serde_json::json!({
+                            "data": { "headers": [], "has_more": false }
+                        }))
+                        .expect("roost"),
+                    },
+                },
                 ClientRequest::SyncRooms { .. } => {
                     let n = call_idx_srv.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
