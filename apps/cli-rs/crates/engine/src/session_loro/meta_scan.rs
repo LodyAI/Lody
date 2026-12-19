@@ -1,5 +1,5 @@
 use super::parse_meta_session_info;
-use crate::hub::{LoroEngineHub, flock_key_str, session_meta_range_query, wire_to_value};
+use crate::hub::{LoroEngineHub, flock_key_str, session_meta_range_query};
 use lody_ports::{
     LocalProjectId, LoroMetaSessionInfo, MachineId, MachinePrPollSessionMeta,
     MachineSessionLifecycleScan, PortError, PortErrorKind, PortResult, SessionId,
@@ -94,10 +94,23 @@ fn is_pr_poll_meta_field(field: &str) -> bool {
         || field.starts_with("prLifecycle:")
 }
 
+fn raw_fields_owner_machine_id(raw_fields: &[(String, JsonValue)]) -> &str {
+    for (k, v) in raw_fields.iter().rev() {
+        if k == "machineId" {
+            return match v {
+                JsonValue::String(s) => s.as_str(),
+                _ => "",
+            };
+        }
+    }
+    ""
+}
+
 struct SessionStreamState<Out> {
     active_rooms: BTreeMap<String, bool>,
     current_room_id: Option<String>,
     current_is_active: bool,
+    raw_fields: Vec<(String, JsonValue)>,
     current_fields: serde_json::Map<String, Value>,
     out: Out,
 }
@@ -108,6 +121,7 @@ impl<Out: Default> SessionStreamState<Out> {
             active_rooms,
             current_room_id: None,
             current_is_active: false,
+            raw_fields: Vec::new(),
             current_fields: serde_json::Map::new(),
             out: Out::default(),
         }
@@ -119,8 +133,34 @@ impl<Out: Default> SessionStreamState<Out> {
         }
         self.current_room_id = None;
         self.current_is_active = false;
+        self.raw_fields.clear();
         self.current_fields.clear();
         self.out = Out::default();
+    }
+
+    fn flush_current(
+        &mut self,
+        sid: &str,
+        owner_machine_filter: Option<&str>,
+        finalize_session: &mut impl FnMut(&str, bool, &serde_json::Map<String, Value>, &mut Out),
+    ) -> PortResult<()> {
+        if let Some(target_mid) = owner_machine_filter
+            && raw_fields_owner_machine_id(&self.raw_fields) != target_mid
+        {
+            self.raw_fields.clear();
+            return Ok(());
+        }
+        self.current_fields.clear();
+        for (k, v) in self.raw_fields.drain(..) {
+            self.current_fields.insert(k, wire_json_to_serde(&v)?);
+        }
+        finalize_session(
+            sid,
+            self.current_is_active,
+            &self.current_fields,
+            &mut self.out,
+        );
+        Ok(())
     }
 }
 
@@ -130,6 +170,7 @@ fn stream_session_meta_rooms_paged<Out: Default>(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     include_tombstoned: bool,
+    owner_machine_filter: Option<&str>,
     mut field_filter: impl FnMut(&str) -> bool,
     mut finalize_session: impl FnMut(&str, bool, &serde_json::Map<String, Value>, &mut Out),
 ) -> PortResult<Out> {
@@ -194,14 +235,9 @@ fn stream_session_meta_rooms_paged<Out: Default>(
                     if let Some(prev_room) = st.current_room_id.take()
                         && let Some(sid) = prev_room.strip_prefix("session-")
                     {
-                        finalize_session(
-                            sid,
-                            st.current_is_active,
-                            &st.current_fields,
-                            &mut st.out,
-                        );
+                        st.flush_current(sid, owner_machine_filter, &mut finalize_session)?;
                     }
-                    st.current_fields.clear();
+                    st.raw_fields.clear();
                     st.current_room_id = Some(room_id.to_string());
                     st.current_is_active = is_active;
                 }
@@ -210,7 +246,7 @@ fn stream_session_meta_rooms_paged<Out: Default>(
                     if let JsonValue::Object(obj) = &entry.value.0 {
                         for (k, v) in obj.iter() {
                             if field_filter(k) {
-                                st.current_fields.insert(k.clone(), wire_json_to_serde(v)?);
+                                st.raw_fields.push((k.clone(), v.clone()));
                             }
                         }
                     }
@@ -218,8 +254,7 @@ fn stream_session_meta_rooms_paged<Out: Default>(
                     && let Some(field) = flock_key_str(&entry.key, 2)
                     && field_filter(field)
                 {
-                    st.current_fields
-                        .insert(field.to_string(), wire_to_value(&entry.value)?);
+                    st.raw_fields.push((field.to_string(), entry.value.0));
                 }
                 Ok(())
             },
@@ -228,17 +263,14 @@ fn stream_session_meta_rooms_paged<Out: Default>(
         if let Some(last_room) = state.current_room_id.take()
             && let Some(sid) = last_room.strip_prefix("session-")
         {
-            finalize_session(
-                sid,
-                state.current_is_active,
-                &state.current_fields,
-                &mut state.out,
-            );
+            state.flush_current(sid, owner_machine_filter, &mut finalize_session)?;
         }
-        let empty = serde_json::Map::new();
-        for (room_id, seen) in &state.active_rooms {
-            if !*seen && let Some(sid) = room_id.strip_prefix("session-") {
-                finalize_session(sid, true, &empty, &mut state.out);
+        if owner_machine_filter.is_none_or(|mid| mid.is_empty()) {
+            let empty = serde_json::Map::new();
+            for (room_id, seen) in &state.active_rooms {
+                if !*seen && let Some(sid) = room_id.strip_prefix("session-") {
+                    finalize_session(sid, true, &empty, &mut state.out);
+                }
             }
         }
 
@@ -260,6 +292,7 @@ pub(crate) fn list_active_session_meta_fields_paged(
         hub,
         workspace_id,
         false,
+        None,
         |_| true,
         |sid, _is_active, fields, out: &mut Vec<(String, serde_json::Map<String, Value>)>| {
             out.push((sid.to_string(), fields.clone()));
@@ -279,6 +312,7 @@ pub(crate) fn list_machine_sessions_needing_dispatch(
         hub,
         workspace_id,
         false,
+        Some(machine_id),
         is_lifecycle_meta_field,
         |sid, _is_active, fields, out: &mut Vec<LoroMetaSessionInfo>| {
             let owner_mid = fields
@@ -302,6 +336,7 @@ pub(crate) fn scan_machine_session_lifecycle(
         hub,
         workspace_id,
         true,
+        Some(machine_id),
         is_lifecycle_meta_field,
         |sid, is_active, fields, out: &mut MachineSessionLifecycleScan| {
             let owner_mid = fields
@@ -329,6 +364,7 @@ pub(crate) fn list_session_meta_snapshots_paged(
         hub,
         workspace_id,
         false,
+        None,
         is_snapshot_meta_field,
         |sid, _is_active, fields, out: &mut Vec<SessionMetaSnapshot>| {
             out.push(meta_fields_to_snapshot(workspace_id, sid, fields));
@@ -346,6 +382,7 @@ pub(crate) fn list_machine_pr_poll_sessions(
         hub,
         workspace_id,
         false,
+        Some(machine_id),
         is_pr_poll_meta_field,
         |sid, _is_active, fields, out: &mut Vec<MachinePrPollSessionMeta>| {
             let owner_mid = fields

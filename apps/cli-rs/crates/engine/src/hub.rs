@@ -296,8 +296,6 @@ impl LoroEngineHub {
             Arc::clone(&at_rest_keys) as Arc<dyn loro_repo_engine::AtRestKeyProvider>,
         )
         .map_err(map_v2_err)?;
-        engine.set_max_idle_loaded_bytes(16 * 1024 * 1024);
-        engine.set_max_loaded_bytes(24 * 1024 * 1024);
         let session_peer_id = derive_session_peer_id(&machine_id);
         let roost_writer_seed_b64 = derive_roost_writer_seed_b64(&machine_id);
         Ok(Arc::new(Self {
