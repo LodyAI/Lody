@@ -2043,7 +2043,7 @@ void test('every management command that publishes an epoch distributes it to re
 })
 
 void test('real preload bridge admits only confirmed trusted reset IPC and archives native originals', async (t) => {
-  const { api } = await nativeAccountFixture(t)
+  const { api, identity } = await nativeAccountFixture(t)
   const first = await createAccountWorkspace(api, 'workspace')
   const sender = Object.assign(new EventEmitter(), {
     id: 18,
@@ -2054,6 +2054,7 @@ void test('real preload bridge admits only confirmed trusted reset IPC and archi
   const { E2eeIpc } = await load('../ipc/services/e2ee-ipc.ts', {
     '../ipc-service-deps': {
       getIpcServiceDeps: () => ({
+        authService: { getCachedSessionIdentity: () => ({ ...identity }) },
         cliService: {
           getLocalMachineId: async () => 'machine',
           resetLocalE2eeIdentity: async () => {}
