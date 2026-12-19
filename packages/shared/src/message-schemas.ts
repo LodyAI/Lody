@@ -3036,6 +3036,16 @@ const LocalProjectDirectoryListResultSchema = z
   })
   .strict();
 
+const ProjectSkillLockfileMetaSchema = z
+  .object({
+    source: SharedStringSchema,
+    sourceType: SharedStringSchema,
+    ref: SharedOptionalStringSchema,
+    commit: SharedOptionalStringSchema,
+    skillPath: SharedOptionalStringSchema,
+  })
+  .strict();
+
 const ProjectSkillSchema = z
   .object({
     id: SharedStringSchema,
@@ -3049,6 +3059,7 @@ const ProjectSkillSchema = z
     isSymlink: z.boolean(),
     symlinkTarget: SharedOptionalStringSchema,
     content: SharedOptionalStringSchema,
+    lockfile: ProjectSkillLockfileMetaSchema.optional(),
   })
   .strict();
 
@@ -3056,6 +3067,7 @@ const ProjectSkillGroupSchema = z
   .object({
     scope: z.enum(['project', 'global', 'system']),
     dir: SharedStringSchema,
+    sourceKind: z.enum(['directory', 'lockfile']).optional(),
     skills: z.array(ProjectSkillSchema),
     truncated: z.boolean(),
     skippedExternalSymlinks: z.number().int().nonnegative().optional(),
