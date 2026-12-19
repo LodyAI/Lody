@@ -146,11 +146,16 @@ export function useCloudMachineDeveloperAccess({
   workspaceId: string | null | undefined;
 }) {
   const cloudAccountAvailable = usePlatformCapability('cloudAccount');
+  const legacyQueryStatus = useLegacyWorkspaceQueryStatus(workspaceId);
+  const legacyQueriesEnabled = legacyQueryStatus === 'allowed';
   const convexAuth = useOptionalAuthenticatedConvex();
   const isAuthenticated = convexAuth?.isAuthenticated ?? false;
   const isConvexAuthLoading = convexAuth?.isLoading ?? false;
   const canQuery =
-    enabled && cloudAccountAvailable && canRunAuthedWorkspaceQuery(workspaceId, isAuthenticated);
+    enabled &&
+    legacyQueriesEnabled &&
+    cloudAccountAvailable &&
+    canRunAuthedWorkspaceQuery(workspaceId, isAuthenticated);
 
   const { data, error, retry } = useCloudQueryState(
     cloudOperations.cloudMachines.getWorkspaceAccess,

@@ -33,12 +33,16 @@ function watchNetwork() {
   timer.unref?.();
 }
 
+function vitePilotEnabled() {
+  try {
+    return import.meta.env?.VITE_LODY_STREAMS_PILOT === '1';
+  } catch {
+    return false;
+  }
+}
+
 function pilot(target) {
-  if (
-    globalThis.process?.env?.LODY_STREAMS_PILOT !== '1' &&
-    import.meta.env?.VITE_LODY_STREAMS_PILOT !== '1'
-  )
-    return;
+  if (globalThis.process?.env?.LODY_STREAMS_PILOT !== '1' && !vitePilotEnabled()) return;
   if (typeof WebSocket !== 'function' || target.username || target.password || target.hash) return;
   const ws = target.protocol === 'wss:' && target.pathname === '/ds/ws' && !target.search;
   if (

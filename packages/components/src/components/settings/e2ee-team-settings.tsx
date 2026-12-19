@@ -686,9 +686,6 @@ function TeamSession({
                             'explicit'
                           );
                           admitted = result.admitted;
-                          if (result.admitted && request.offer?.token) {
-                            deleteMemberInviteLinkSecret(workspaceId, request.offer.token);
-                          }
                           if (current()) {
                             setMessage(
                               t(result.admitted ? 'e2ee.team.admitted' : 'e2ee.team.reconciling')
@@ -938,7 +935,8 @@ function TeamSession({
                 offer.mode === 'link'
                   ? (readMemberInviteLinkSecret(workspaceId, offer.token) ?? undefined)
                   : undefined;
-              const inviteUrl = memberInvitationUrl(offer, storedSecret);
+              const missingLinkSecret = offer.mode === 'link' && !storedSecret;
+              const inviteUrl = missingLinkSecret ? null : memberInvitationUrl(offer, storedSecret);
               return (
                 <div key={offer.token} {...stylex.props(styles.listRow)}>
                   <span {...stylex.props(styles.identity, styles.label)}>
@@ -950,23 +948,34 @@ function TeamSession({
                     · {formatExpiry(offer.expiresAt)}
                     {offer.email && <> · {offer.email}</>}
                     {offer.needsReissue && <> · {t('e2ee.team.invitationNeedsReissue')}</>}
+                    {missingLinkSecret && (
+                      <>
+                        {' '}
+                        ·{' '}
+                        <span data-testid="e2ee-invitation-secret-missing">
+                          {t('e2ee.team.linkSecretMissing')}
+                        </span>
+                      </>
+                    )}
                   </span>
                   <div {...stylex.props(styles.actionGroup)}>
                     <Button
                       data-testid="e2ee-invitation-copy"
                       variant="secondary"
                       size="small"
-                      disabled={busy}
-                      onClick={() => void copyLink(offer.token, inviteUrl)}
+                      disabled={busy || missingLinkSecret}
+                      onClick={() => {
+                        if (inviteUrl) void copyLink(offer.token, inviteUrl);
+                      }}
                     >
                       {t(copiedKey === offer.token ? 'e2ee.team.copied' : 'e2ee.team.copyLink')}
                     </Button>
                     <Button
                       variant="ghost"
                       size="small"
-                      disabled={busy}
+                      disabled={busy || missingLinkSecret}
                       onClick={() => {
-                        setLink(inviteUrl);
+                        if (inviteUrl) setLink(inviteUrl);
                       }}
                     >
                       {t('e2ee.team.showLink')}

@@ -7,7 +7,7 @@ import {
   requestId as sharingRequestId,
   sharingChangeSchema
 } from '@lody/e2ee-machine-sharing/schemas'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync, readdirSync } from 'node:fs'
 import { open as openFile, readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
@@ -134,7 +134,11 @@ import type {
   E2eeWorkspaceHistoryRequest
 } from '@lody/cloud-api'
 import { MemberOfferSchema, decodeMemberKeyPackage } from '../../services/e2ee-member-join.mjs'
-import { logMemberKeys, makeDesktopKeyDelivery } from '../../services/e2ee-key-delivery.mjs'
+import {
+  logMemberKeys,
+  makeDesktopKeyDelivery,
+  makeSqliteDesktopKeyDeliveryStore
+} from '../../services/e2ee-key-delivery.mjs'
 import { makeDesktopOpenKeyRound } from '../../services/e2ee-open-key-round.mjs'
 import { makeDesktopAgentPairing } from '../../services/e2ee-agent-pairing-service.mjs'
 
@@ -550,7 +554,14 @@ export class E2eeIpc extends ProductWindowIpcService {
     code: keyDeliveryCode,
     scope: (workspaceId) => this.memberScope(workspaceId),
     cloud: desktopE2eeCloudClient,
-    run: runDesktopE2eeOperation
+    run: runDesktopE2eeOperation,
+    store: makeSqliteDesktopKeyDeliveryStore((accountId) => {
+      const pairing = desktopAccountPairingDatabase(accountId)
+      const hash = createHash('sha256').update(accountId).digest('hex').slice(0, 16)
+      return pairing.endsWith('account-pairing.sqlite')
+        ? join(dirname(pairing), 'key-delivery.sqlite')
+        : join(dirname(pairing), `key-delivery-${hash}.sqlite`)
+    })
   })
   private readonly openKeyRound = makeDesktopOpenKeyRound({
     identity: () => getIpcServiceDeps().authService.getCachedSessionIdentity(),
@@ -3047,8 +3058,10 @@ export class E2eeIpc extends ProductWindowIpcService {
       (input.workspaceId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(input.workspaceId))
     )
       throw new Error('e2ee_invalid-input')
+    const { userId: accountId } = getIpcServiceDeps().authService.getCachedSessionIdentity()
+    if (!accountId) throw new Error('e2ee_account_unavailable')
     // A reset identity cannot deliver; its pending deliveries end and never reopen it.
-    this.dropKeyDeliveryWorkspace(input.workspaceId)
+    this.dropKeyDeliveryWorkspace(input.workspaceId, accountId)
     return resetDesktopE2eeIdentity({ workspaceId: input.workspaceId, resetId: input.resetId })
   }
   @IpcMethod()

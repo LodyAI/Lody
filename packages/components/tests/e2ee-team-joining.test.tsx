@@ -16,6 +16,7 @@ import type { E2eeMemberOffer, E2eeMemberReplies } from '@lody/cloud-api';
 import { SeatInvitePreviewSchema } from '@lody/cloud-api/seat-invite-preview';
 import type { E2eeWorkspaceRuntime } from '@lody/platform';
 import { E2eeMemberJoin } from '../src/components/pages/e2ee-member-join';
+import { useMemberJoinAttention } from '../src/components/settings/e2ee/security-state';
 import {
   E2eeTeamSettings,
   E2eeTeamSettingsHost,
@@ -1778,7 +1779,8 @@ describe('encrypted team joining', () => {
       },
     ];
 
-    // Creating admin device refreshes and sees Verified via link, approves, and clears local secret.
+    // Creating admin device refreshes and sees Verified via link, approves, and keeps the secret
+    // so the reusable link still verifies subsequent joiners until revoked or expired.
     await render(
       <E2eeTeamSettings
         key="after-submit"
@@ -1805,6 +1807,17 @@ describe('encrypted team joining', () => {
     });
     await settle();
     expect(approvedIds).toEqual(['11'.repeat(16)]);
+    expect(readMemberInviteLinkSecret(linkOffer.workspaceId, linkOffer.token)).toBe(savedSecret);
+
+    // Revoking the invitation clears its locally stored secret.
+    const revokeBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent === 'e2ee.team.revoke'
+    );
+    expect(revokeBtn).toBeTruthy();
+    await act(async () => {
+      revokeBtn!.click();
+    });
+    await settle();
     expect(readMemberInviteLinkSecret(linkOffer.workspaceId, linkOffer.token)).toBeNull();
   });
 
@@ -2006,5 +2019,202 @@ describe('encrypted team joining', () => {
     });
     await settle();
     expect(approvedIds).toEqual(['cc'.repeat(16)]);
+  });
+
+  it('blocks copying or showing an active link invitation whose local #s= secret is missing', async () => {
+    window.localStorage.clear();
+    const clipboard = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: clipboard },
+    });
+    const linkOffer: E2eeMemberOffer = {
+      ...offer,
+      token: '77'.repeat(32),
+      mode: 'link',
+      expiresAt: Date.now() + 60_000,
+    };
+    const teamRuntime = {
+      createMemberInvitation: async () => linkOffer,
+      memberJoinRequests: async () => ({
+        invitations: [linkOffer],
+        items: [],
+        hasMore: false,
+        seatPreview: { status: 'not_billed' as const, reason: 'free' as const },
+      }),
+      approveMemberJoin: async () => ({ admitted: true, keyPending: false }),
+      rejectMemberJoin: async () => ({ state: 'rejected' as const }),
+      revokeMemberInvitation: async () => ({ revoked: true as const }),
+      setMemberRole: async () => {},
+    };
+    await render(<E2eeTeamSettings runtime={teamRuntime} workspaceId={linkOffer.workspaceId} />);
+    await settle();
+
+    expect(
+      container.querySelector('[data-testid="e2ee-invitation-secret-missing"]')?.textContent
+    ).toBe('e2ee.team.linkSecretMissing');
+    const copyBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="e2ee-invitation-copy"]'
+    )!;
+    const showBtn = button('e2ee.team.showLink');
+    const revokeBtn = button('e2ee.team.revoke');
+    expect(copyBtn.disabled).toBe(true);
+    expect(showBtn.disabled).toBe(true);
+    expect(revokeBtn.disabled).toBe(false);
+    await act(async () => {
+      copyBtn.click();
+      showBtn.click();
+    });
+    expect(clipboard).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="e2ee-invitation-link"]')).toBeNull();
+  });
+
+  it('reports attention for pending email join requests in useMemberJoinAttention', async () => {
+    const runtime = {
+      memberJoinRequests: async () => ({
+        ...empty,
+        items: [application('email-req', 'email')],
+      }),
+    } as unknown as E2eeWorkspaceRuntime;
+    function Probe() {
+      const attention = useMemberJoinAttention(runtime, 'team', 'account', true);
+      return <span data-testid="attention">{String(attention)}</span>;
+    }
+    await render(<Probe />);
+    await settle();
+    expect(container.querySelector('[data-testid="attention"]')?.textContent).toBe('true');
+  });
+
+  it('offers desktop handoff before web sign-in and keeps sign-in secondary for unauthenticated users', async () => {
+    const prevElectron = (window as unknown as { __LODY_ELECTRON__?: boolean }).__LODY_ELECTRON__;
+    (window as unknown as { __LODY_ELECTRON__?: boolean }).__LODY_ELECTRON__ = false;
+    try {
+      await render(
+        <E2eeMemberJoin
+          offer={offer}
+          accountId={null}
+          preview={{
+            status: 'available',
+            offer,
+            workspaceName: 'Team',
+            workspaceSlug: 'team',
+            recipientEmailMasked: null,
+            matchesRecipient: null,
+          }}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={() => {}}
+          onHomeRequested={() => {}}
+        />
+      );
+      await settle();
+      expect(container.textContent).toContain('e2ee.team.desktopRequired');
+      expect(button('e2ee.team.openDesktop')).toBeDefined();
+      expect(button('e2ee.team.signIn')).toBeDefined();
+
+      // Even when Web injects a browser runtime, unauthenticated Web users can hand off to Desktop.
+      const browserRuntime = {
+        prepareMemberJoin: async () => ({ requestId: 'r1', state: 'pending' as const }),
+        pendingMemberJoin: async () => null,
+        claimMemberJoin: async () => ({ state: 'pending' as const, ready: false }),
+      };
+      await render(
+        <E2eeMemberJoin
+          key="with-browser-runtime"
+          offer={offer}
+          runtime={browserRuntime}
+          accountId={null}
+          preview={{
+            status: 'available',
+            offer,
+            workspaceName: 'Team',
+            workspaceSlug: 'team',
+            recipientEmailMasked: null,
+            matchesRecipient: null,
+          }}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={() => {}}
+          onHomeRequested={() => {}}
+        />
+      );
+      await settle();
+      expect(button('e2ee.team.openDesktop')).toBeDefined();
+      expect(
+        Array.from(container.querySelectorAll('a')).find(
+          (a) => a.textContent === 'e2ee.team.downloadDesktop'
+        )
+      ).toBeDefined();
+      expect(button('e2ee.team.signIn')).toBeDefined();
+    } finally {
+      (window as unknown as { __LODY_ELECTRON__?: boolean }).__LODY_ELECTRON__ = prevElectron;
+    }
+  });
+
+  it('starts email verification without signing out when clicking Verify email and keeps Switch account separate', async () => {
+    const onEmailVerificationRequested = vi.fn();
+    const onSendEmailVerification = vi.fn().mockResolvedValue(undefined);
+    const onSwitchAccountRequested = vi.fn();
+    await render(
+      <E2eeMemberJoin
+        offer={offer}
+        accountId="u1"
+        email="alice@synthetic.test"
+        emailVerified={false}
+        preview={{
+          status: 'available',
+          offer,
+          workspaceName: 'Team',
+          workspaceSlug: 'team',
+          recipientEmailMasked: null,
+          matchesRecipient: true,
+        }}
+        onSignInRequested={() => {}}
+        onEmailVerificationRequested={onEmailVerificationRequested}
+        onSendEmailVerification={onSendEmailVerification}
+        onSwitchAccountRequested={onSwitchAccountRequested}
+        onWorkspaceRequested={() => {}}
+        onHomeRequested={() => {}}
+      />
+    );
+    await settle();
+    await act(async () => button('e2ee.team.verify').click());
+    await settle();
+    expect(onSendEmailVerification).toHaveBeenCalledOnce();
+    expect(onEmailVerificationRequested).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('e2ee.team.verifySent');
+  });
+
+  it('maps hyphenated, underscored, revoked, and unauthorized join error codes instead of retryOriginal', async () => {
+    const cases: Array<[string, string]> = [
+      ['invitation-expired', 'e2ee.team.inviteExpired'],
+      ['invitation_expired', 'e2ee.team.inviteExpired'],
+      ['e2ee_invitation-used', 'e2ee.team.inviteExpired'],
+      ['e2ee_invitation-mismatch', 'e2ee.team.inviteExpired'],
+      ['e2ee_member_invitation_used', 'e2ee.team.inviteExpired'],
+      ['revoked', 'e2ee.team.inviteRevoked'],
+      ['e2ee_invitation_revoked', 'e2ee.team.inviteRevoked'],
+      ['invitation-revoked', 'e2ee.team.inviteRevoked'],
+      ['unauthorized', 'e2ee.team.error.unauthorized'],
+      ['e2ee_member_join_unauthorized', 'e2ee.team.error.unauthorized'],
+    ];
+    for (const [code, expected] of cases) {
+      await render(
+        <E2eeMemberJoin
+          key={code}
+          offer={offer}
+          accountId="u1"
+          emailVerified
+          previewError={Object.assign(new Error(code), { code })}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={() => {}}
+          onHomeRequested={() => {}}
+        />
+      );
+      await settle();
+      expect(container.textContent).toContain(expected);
+      expect(container.textContent).not.toContain('e2ee.team.retryOriginal');
+    }
   });
 });
