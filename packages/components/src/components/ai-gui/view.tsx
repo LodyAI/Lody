@@ -12025,10 +12025,11 @@ const PlanExitBlock = ({
 };
 
 /**
- * A permission request's place in the turn. While it is pending the answer is
- * given in the prompt that stands in for the composer — the one live surface —
- * so this line only says the turn is waiting there. Once answered it is the
- * record: what was chosen, on one line.
+ * A permission request's place in the turn. In editable sessions a pending
+ * request is answered in `FloatingPermissionRequest` (the one live surface), so
+ * this row only says the turn is waiting there; read-only surfaces have no
+ * composer prompt and preview pending `ask_question` cards inline as
+ * unselectable (`readonly_pending`). Once answered it renders the record.
  */
 const PermissionRequestBlock = ({ toolCall }: { toolCall: ToolCallMessage }) => {
   const readonly = useContext(SessionReadonlyContext);
@@ -12069,6 +12070,9 @@ const PermissionRequestBlock = ({ toolCall }: { toolCall: ToolCallMessage }) => 
   }
 
   if (record.kind === 'pending') {
+    if (readonly && askQuestionMeta) {
+      return <AskUserQuestionCard meta={askQuestionMeta} mode={{ kind: 'readonly_pending' }} />;
+    }
     return (
       <div
         {...withClassName(stylex.props(viewStyles.toolPermissionRow), ACTIVITY_PROCESS_TEXT_CLASS)}
