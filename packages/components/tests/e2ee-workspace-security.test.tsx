@@ -1129,12 +1129,19 @@ describe('recovery vault settings actions', () => {
       expect(
         document.body.querySelector('[data-testid="e2ee-recovery-file-unlock-notice"]')
       ).toBeNull();
+      expect(
+        document.body.querySelector('[data-testid="e2ee-recovery-replace-old-backup-warning"]')
+          ?.textContent
+      ).toContain('e2ee.recovery.replaceOldBackup');
       expect(dialogButton('e2ee.recovery.switchReplaceSubmit')).toBeDefined();
 
       const addRadio = document.body.querySelector<HTMLButtonElement>(
         '[data-testid="e2ee-recovery-choice-add"]'
       )!;
       await act(async () => addRadio.click());
+      expect(
+        document.body.querySelector('[data-testid="e2ee-recovery-replace-old-backup-warning"]')
+      ).toBeNull();
       expect(
         document.body.querySelector('[data-testid="e2ee-recovery-file-unlock-notice"]')
       ).not.toBeNull();
@@ -1455,6 +1462,10 @@ describe('recovery vault settings actions', () => {
 
       // Security Activity "Wasn't you?" opens unified replacement with compromised: true.
       await view.click('e2ee.recovery.eventNotMe');
+      expect(
+        document.body.querySelector('[data-testid="e2ee-recovery-replace-old-backup-warning"]')
+          ?.textContent
+      ).toContain('e2ee.recovery.replaceOldBackup');
       await typeInput('e2ee-recovery-new-password', 'new-secure-password-123');
       await typeInput('e2ee-recovery-confirm-password', 'new-secure-password-123');
       await act(async () => dialogButton('e2ee.recovery.switchReplaceSubmit')!.click());
@@ -1497,6 +1508,10 @@ describe('recovery vault settings actions', () => {
     const revokedView = await mount(undefined, {}, revokedPort, { workspaceId: 'a' });
     try {
       await revokedView.clickId('e2ee-recovery-replace-here');
+      expect(
+        document.body.querySelector('[data-testid="e2ee-recovery-replace-old-backup-warning"]')
+          ?.textContent
+      ).toContain('e2ee.recovery.replaceOldBackup');
       await typeInput('e2ee-recovery-new-password', 'fresh-password-4567');
       await typeInput('e2ee-recovery-confirm-password', 'fresh-password-4567');
       await act(async () => dialogButton('e2ee.recovery.switchReplaceSubmit')!.click());

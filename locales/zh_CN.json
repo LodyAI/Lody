@@ -8935,5 +8935,6 @@
   "harness.plugins.emptyExternal": "此设备上未找到外部 Sorbet 或 Pi 插件。",
   "harness.plugins.externalReloadNote": "插件配置更改将在新建或重新加载会话时生效。",
   "e2ee.recovery.passkeyOnlyBackupUnavailable": "这份备份只能用 Passkey 打开，而这台设备无法使用 Passkey。请在能使用该 Passkey 的设备上备份，或改用其他方式更换备份。",
-  "e2ee.recovery.replaceCompromisedDescription": "使用所选方式创建新备份，并先停用旧备份。在设置完成前，被更换的工作区将暂时没有可用的恢复备份。"
+  "e2ee.recovery.replaceCompromisedDescription": "使用所选方式创建新备份，并先停用旧备份。在设置完成前，被更换的工作区将暂时没有可用的恢复备份。",
+  "e2ee.recovery.replaceOldBackup": "对已更换的工作区，旧备份不能再添加设备，也收不到新钥匙。同时拿到旧备份和你账号的人仍能解开它已有的钥匙，包括工作区下次换钥匙之前的当前内容。"
 }

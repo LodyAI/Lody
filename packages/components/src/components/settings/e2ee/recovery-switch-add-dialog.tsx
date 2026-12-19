@@ -227,6 +227,11 @@ export function RecoverySwitchAddDialog({
             </AlertDialog.Description>
           </AlertDialog.Header>
           <div {...stylex.props(styles.body)}>
+            {effectiveChoice === 'replace' && (
+              <Alert.Root tone="warning" data-testid="e2ee-recovery-replace-old-backup-warning">
+                <Alert.Description>{t('e2ee.recovery.replaceOldBackup')}</Alert.Description>
+              </Alert.Root>
+            )}
             {uncoveredWorkspaces.length > 0 && (
               <Alert.Root tone="warning" data-testid="e2ee-recovery-replace-uncovered-warning">
                 <Alert.Description>

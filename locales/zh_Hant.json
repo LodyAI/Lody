@@ -8939,5 +8939,6 @@
   "harness.plugins.emptyExternal": "此裝置上找不到外部 Sorbet 或 Pi 外掛。",
   "harness.plugins.externalReloadNote": "外掛設定變更將在開始或重新載入對話時生效。",
   "e2ee.recovery.passkeyOnlyBackupUnavailable": "這份備份只能用 Passkey 開啟，而此裝置無法使用 Passkey。請在能使用該 Passkey 的裝置上備份，或改用其他方式更換備份。",
-  "e2ee.recovery.replaceCompromisedDescription": "使用所選方式建立新備份，並先停用舊備份。在設定完成前，被更換的工作區將暫時沒有可用的復原備份。"
+  "e2ee.recovery.replaceCompromisedDescription": "使用所選方式建立新備份，並先停用舊備份。在設定完成前，被更換的工作區將暫時沒有可用的復原備份。",
+  "e2ee.recovery.replaceOldBackup": "對於已更換的工作區，舊備份將無法再新增裝置或接收新金鑰。不過，同時持有舊備份與你帳號的人仍可開啟其中既有的金鑰，包含工作區下次更換金鑰前的現有內容。"
 }

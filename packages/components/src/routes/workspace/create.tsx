@@ -283,18 +283,17 @@ function CreateWorkspaceAuthed({
         ? activeRequests.find((item) => item.requestId === submitted.requestId)
         : undefined;
     const shouldAutoReconcile =
-      Boolean(matchedSubmitted) ||
-      (creationEnabled &&
-        !allowExisting &&
-        !userEditedFormRef.current &&
-        activeRequests.length > 0);
+      !userEditedFormRef.current &&
+      (Boolean(matchedSubmitted) ||
+        (creationEnabled && !allowExisting && activeRequests.length > 0));
     if (!shouldAutoReconcile) return undefined;
     let active = true;
     const isStillCurrent = () =>
       active &&
       accountRef.current === accountId &&
       !submitInFlight.current &&
-      (Boolean(matchedSubmitted) || (creationEnabled && !userEditedFormRef.current));
+      !userEditedFormRef.current &&
+      (Boolean(matchedSubmitted) || creationEnabled);
     const task = matchedSubmitted
       ? createPreparedE2eeWorkspace(port, localStorage, matchedSubmitted).catch((err: unknown) => {
           if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return null;
@@ -459,44 +458,6 @@ function CreateWorkspaceAuthed({
   // Once saved, the new workspace makes its own slug "taken" until navigation.
   if (creating && organizationsLoading) return null;
 
-  if (hidesBillingUi && paidRequired && !hasSavedRequests) {
-    // This replaces the whole form, including its way back, so it carries both
-    // exits itself: the previous workspace when there is one, and the account.
-    return (
-      <RouteMessage
-        gate={null}
-        title={t('organization.mobileWorkspaceLimitReachedTitle')}
-        description={t('organization.mobileWorkspaceLimitReachedDescription')}
-        actionLabel={t('organization.backToPreviousWorkspace')}
-        onRetry={
-          workspaceReturnSlug
-            ? () => {
-                void navigate({
-                  to: '/$workspaceName/chat',
-                  params: { workspaceName: workspaceReturnSlug },
-                  replace: true,
-                });
-              }
-            : undefined
-        }
-        secondaryAction={{
-          label: t('organization.signOut'),
-          onClick: () => {
-            void signOut();
-          },
-        }}
-      />
-    );
-  }
-
-  const captureCreateFailed = (reason: WorkspaceCreateFailureReason, startMs: number) => {
-    capturePostHogEvent(postHog, 'workspace/create_failed', {
-      reason_code: reason,
-      is_first_workspace: !hasExistingWorkspaces,
-      duration_ms: getDurationSinceMs(startMs),
-    });
-  };
-
   const formatE2eeCreateError = (err: unknown) => {
     const refusalReasonKey = e2eeCreateRefusalReasonKey(e2eeCreationErrorCode(err), i18n);
     const refusalReason = refusalReasonKey ? t(refusalReasonKey) : undefined;
@@ -528,6 +489,7 @@ function CreateWorkspaceAuthed({
     setResumingRequestId(pending.requestId);
     setSavedRequestError(null);
     setError(null);
+    userEditedFormRef.current = false;
     lastSubmittedIntentRef.current = pending;
     try {
       const result = await createPreparedE2eeWorkspace(port, localStorage, pending);
@@ -608,6 +570,65 @@ function CreateWorkspaceAuthed({
     }
   };
 
+  const savedRequestsNode = hasSavedRequests ? (
+    <E2eeSavedCreationRequests
+      lists={pendingLists}
+      busy={creating}
+      resumingRequestId={resumingRequestId}
+      deletingRequestId={deletingRequestId}
+      error={savedRequestError}
+      canResume={accountConfirmed && Boolean(platform.e2eeWorkspaces?.prepareCreation)}
+      canDelete={accountConfirmed && Boolean(platform.e2eeWorkspaces?.prepareCreation)}
+      onResume={(pending) => {
+        void handleResumePending(pending);
+      }}
+      onArchive={handleArchivePending}
+      onDelete={(pending) => {
+        void handleDeletePending(pending);
+      }}
+    />
+  ) : undefined;
+
+  if (hidesBillingUi && paidRequired) {
+    // This replaces the whole form, including its way back, so it carries both
+    // exits itself: the previous workspace when there is one, and the account.
+    return (
+      <RouteMessage
+        gate={null}
+        title={t('organization.mobileWorkspaceLimitReachedTitle')}
+        description={t('organization.mobileWorkspaceLimitReachedDescription')}
+        actionLabel={t('organization.backToPreviousWorkspace')}
+        onRetry={
+          workspaceReturnSlug
+            ? () => {
+                void navigate({
+                  to: '/$workspaceName/chat',
+                  params: { workspaceName: workspaceReturnSlug },
+                  replace: true,
+                });
+              }
+            : undefined
+        }
+        secondaryAction={{
+          label: t('organization.signOut'),
+          onClick: () => {
+            void signOut();
+          },
+        }}
+      >
+        {savedRequestsNode}
+      </RouteMessage>
+    );
+  }
+
+  const captureCreateFailed = (reason: WorkspaceCreateFailureReason, startMs: number) => {
+    capturePostHogEvent(postHog, 'workspace/create_failed', {
+      reason_code: reason,
+      is_first_workspace: !hasExistingWorkspaces,
+      duration_ms: getDurationSinceMs(startMs),
+    });
+  };
+
   const handleCreateWorkspace = async () => {
     if (!accountId || !accountConfirmed || submitInFlight.current || creating) return;
     const startMs = getPerformanceNowMs();
@@ -662,6 +683,7 @@ function CreateWorkspaceAuthed({
         };
         submittedIntent = intent;
         isFreshIntent = !resumableMatchingPending;
+        userEditedFormRef.current = false;
         lastSubmittedIntentRef.current = intent;
         if (isFreshIntent) {
           savePendingE2eeWorkspace(localStorage, intent);
@@ -810,26 +832,7 @@ function CreateWorkspaceAuthed({
       }
       hasExistingWorkspaces={hasExistingWorkspaces}
       paidRequired={paidRequired && !useEncryption}
-      savedRequests={
-        hasSavedRequests ? (
-          <E2eeSavedCreationRequests
-            lists={pendingLists}
-            busy={creating}
-            resumingRequestId={resumingRequestId}
-            deletingRequestId={deletingRequestId}
-            error={savedRequestError}
-            canResume={accountConfirmed && Boolean(platform.e2eeWorkspaces?.prepareCreation)}
-            canDelete={accountConfirmed && Boolean(platform.e2eeWorkspaces?.prepareCreation)}
-            onResume={(pending) => {
-              void handleResumePending(pending);
-            }}
-            onArchive={handleArchivePending}
-            onDelete={(pending) => {
-              void handleDeletePending(pending);
-            }}
-          />
-        ) : undefined
-      }
+      savedRequests={savedRequestsNode}
       creationOptions={
         creationEnabled ? (
           <E2eeWorkspaceCreationOption
@@ -838,7 +841,10 @@ function CreateWorkspaceAuthed({
             disabled={creating}
             paidRequired={effectivePaidRequired}
             onChange={(next) => {
-              userEditedFormRef.current = !next;
+              if (!next) {
+                userEditedFormRef.current = true;
+                lastSubmittedIntentRef.current = null;
+              }
               setEncrypted(next);
               setError(null);
             }}
@@ -866,11 +872,13 @@ function CreateWorkspaceAuthed({
       canResetSlug={canResetSlug}
       onWorkspaceNameChange={(value) => {
         userEditedFormRef.current = true;
+        lastSubmittedIntentRef.current = null;
         setWorkspaceName(value);
         setError(null);
       }}
       onWorkspaceSlugChange={(value) => {
         userEditedFormRef.current = true;
+        lastSubmittedIntentRef.current = null;
         setWorkspaceSlug(value);
         setError(null);
       }}

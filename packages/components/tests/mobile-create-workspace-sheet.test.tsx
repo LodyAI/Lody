@@ -423,4 +423,38 @@ describe('mobile encrypted workspace sheet', () => {
     expect(container.textContent).not.toContain('e2ee.create.failed');
     expect(nameField().value).toBe('');
   });
+
+  it('does not auto-reconcile or hijack navigation after a timed-out request once the user edits the sheet', async () => {
+    state.createPrepared.mockRejectedValue(new E2eeActionTimeoutError('create', 30_000));
+    state.reconcilePending.mockResolvedValue({
+      workspaceId: 'ws-alpha',
+      slug: 'alpha',
+    });
+    await renderSheet();
+    await typeInto(nameField(), 'Alpha');
+    await typeInto(slugField(), 'alpha');
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="mobile-create-workspace-encrypted"]')!
+        .click();
+    });
+    await act(async () => {
+      button('Create')!.click();
+      await Promise.resolve();
+    });
+    expect(state.createPrepared).toHaveBeenCalledTimes(1);
+
+    // User switches to creating Beta; session check recovery must not auto-resume Alpha.
+    await typeInto(nameField(), 'Beta');
+    await typeInto(slugField(), 'beta');
+    account.sessionError = new Error('temporary network drop');
+    await renderSheet();
+    account.sessionError = null;
+    await renderSheet();
+    expect(state.createPrepared).toHaveBeenCalledTimes(1);
+    expect(state.reconcilePending).not.toHaveBeenCalled();
+    expect(state.onCreated).not.toHaveBeenCalled();
+    expect(nameField().value).toBe('Beta');
+    expect(container.querySelector('[data-testid="e2ee-creation-requests"]')).not.toBeNull();
+  });
 });

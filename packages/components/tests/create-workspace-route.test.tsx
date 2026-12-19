@@ -452,6 +452,47 @@ describe('what the user entered survives background account work', () => {
 describe('create workspace route encrypted creation (zero draft UI + silent reconciliation)', () => {
   const hash = 'bb'.repeat(32);
 
+  it('does not auto-reconcile or hijack navigation after a timed-out request once the user edits the form', async () => {
+    fixture.creationEnabled = true;
+    const navigate = vi.fn(async () => {});
+    fixture.router = { navigate } as unknown as AnyRouter;
+    const seenRequestIds: string[] = [];
+    fixture.create = vi.fn(async (request) => {
+      seenRequestIds.push(request.requestId);
+      if (seenRequestIds.length === 1) throw new E2eeActionTimeoutError('create', 30_000);
+      return {
+        workspaceId: 'ws-alpha',
+        name: request.name,
+        slug: request.slug,
+        contentMode: 'e2ee' as const,
+        contentModeVersion: 1 as const,
+        genesisHash: hash,
+        cryptoOrgId: hash,
+        activation: 'control-only' as const,
+      };
+    });
+    await render();
+    await typeInto('workspace-name', 'Alpha');
+    await typeInto('workspace-slug', 'alpha');
+    await act(async () =>
+      container!.querySelector<HTMLButtonElement>('[data-testid="e2ee-workspace-create"]')!.click()
+    );
+    await click('organization.createWorkspace');
+    expect(seenRequestIds).toHaveLength(1);
+
+    // User starts creating Beta instead; session recovery must not auto-resume Alpha.
+    await typeInto('workspace-name', 'Beta');
+    await typeInto('workspace-slug', 'beta');
+    fixture.liveSession = { isPending: false, isRetrying: true, error: null };
+    await rerender();
+    fixture.liveSession = { isPending: false, isRetrying: false, error: null };
+    await rerender();
+    expect(seenRequestIds).toHaveLength(1);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(input('workspace-name').value).toBe('Beta');
+    expect(container!.querySelector('[data-testid="e2ee-creation-requests"]')).not.toBeNull();
+  });
+
   it('preserves pending intent on create timeout, unlocks the form, and reuses the same requestId on retry', async () => {
     fixture.creationEnabled = true;
     const seenRequestIds: string[] = [];
@@ -813,6 +854,20 @@ describe('mobile workspace limit', () => {
     expect(button('organization.backToPreviousWorkspace')).toBeUndefined();
     await click('organization.signOut');
     expect(fixture.signedOut).toBe(1);
+  });
+
+  it('keeps the mobile limit view intact without paid checkout when saved requests exist', async () => {
+    savePendingE2eeWorkspace(localStorage, pending);
+    const navigate = vi.fn(async () => {});
+    fixture.router = { navigate } as unknown as AnyRouter;
+    await render();
+    expect(container!.textContent).toContain('organization.mobileWorkspaceLimitReachedTitle');
+    expect(container!.textContent).not.toContain('organization.createPlusWorkspaceTitle');
+    expect(container!.textContent).not.toContain('organization.continueToCheckout');
+    expect(input('workspace-name')).toBeNull();
+    expect(container!.querySelector('[data-testid="e2ee-creation-requests"]')).not.toBeNull();
+    expect(container!.textContent).toContain(pending.name);
+    expect(button('e2ee.create.resume')).toBeDefined();
   });
 });
 

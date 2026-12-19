@@ -272,15 +272,16 @@ export function MobileCreateWorkspaceSheet({
         ? activeRequests.find((item) => item.requestId === submitted.requestId)
         : undefined;
     const shouldAutoReconcile =
-      Boolean(matchedSubmitted) ||
-      (creationEnabled && !userEditedFormRef.current && activeRequests.length > 0);
+      !userEditedFormRef.current &&
+      (Boolean(matchedSubmitted) || (creationEnabled && activeRequests.length > 0));
     if (!shouldAutoReconcile) return undefined;
     let active = true;
     const isStillCurrent = () =>
       active &&
       accountRef.current === accountId &&
       !submitInFlight.current &&
-      (Boolean(matchedSubmitted) || (creationEnabled && !userEditedFormRef.current));
+      !userEditedFormRef.current &&
+      (Boolean(matchedSubmitted) || creationEnabled);
     const task = matchedSubmitted
       ? createPreparedE2eeWorkspace(port, localStorage, matchedSubmitted).catch((err: unknown) => {
           if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return null;
@@ -390,6 +391,7 @@ export function MobileCreateWorkspaceSheet({
     setResumingRequestId(pending.requestId);
     setSavedRequestError(null);
     setCreateError(null);
+    userEditedFormRef.current = false;
     lastSubmittedIntentRef.current = pending;
     try {
       const created = await createPreparedE2eeWorkspace(port, localStorage, pending);
@@ -480,6 +482,7 @@ export function MobileCreateWorkspaceSheet({
         };
         submitted = intent;
         isFreshIntent = !resumableMatchingPending;
+        userEditedFormRef.current = false;
         lastSubmittedIntentRef.current = intent;
         if (isFreshIntent) {
           savePendingE2eeWorkspace(localStorage, intent);
@@ -596,6 +599,7 @@ export function MobileCreateWorkspaceSheet({
                         value={name}
                         onChange={(event) => {
                           userEditedFormRef.current = true;
+                          lastSubmittedIntentRef.current = null;
                           setName(event.target.value);
                           setCreateError(null);
                         }}
@@ -633,6 +637,7 @@ export function MobileCreateWorkspaceSheet({
                         value={slug}
                         onChange={(event) => {
                           userEditedFormRef.current = true;
+                          lastSubmittedIntentRef.current = null;
                           setSlug(event.target.value);
                           setCreateError(null);
                         }}
@@ -672,7 +677,10 @@ export function MobileCreateWorkspaceSheet({
                         disabled={creating || !accountId}
                         paidRequired={false}
                         onChange={(next) => {
-                          userEditedFormRef.current = !next;
+                          if (!next) {
+                            userEditedFormRef.current = true;
+                            lastSubmittedIntentRef.current = null;
+                          }
                           setEncrypted(next);
                           setCreateError(null);
                         }}
