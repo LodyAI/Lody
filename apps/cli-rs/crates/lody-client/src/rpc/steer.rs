@@ -462,7 +462,7 @@ pub(super) async fn interrupt_queued_input(
         "session/cancel",
         json!({"sessionId":sid.0,"turnId": parsed.turn_id.trim(),"pauseInbox":false}),
     );
-    match tokio::time::timeout(Duration::from_secs(5), cancel).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(5), cancel).await {
         Ok(Ok(reply))
             if reply["success"] == true && reply.get("sessionId").is_none_or(|v| v == &sid.0) =>
         {
