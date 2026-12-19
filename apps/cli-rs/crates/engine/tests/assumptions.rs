@@ -2748,6 +2748,66 @@ fn flock_wire_chunk_export_splits_large_room_and_converges_on_fresh_replica() {
         .collect();
     src.flock_put_batch(&ws, &meta, &batch).unwrap();
 
+    // Also test tombstone deletion, same-key overwrite, and explicit metadata/clock preservation.
+    let mut meta_entries = std::collections::BTreeMap::new();
+    let mut record_meta = std::collections::BTreeMap::new();
+    record_meta.insert("source".to_string(), json!("chunk-test"));
+    meta_entries.insert(
+        "[\"m\",\"session-chunk-0005\",\"metaField\"]".to_string(),
+        flock::ExportRecord {
+            c: "1700900000000,7,peer-meta".to_string(),
+            d: Some(json!("with-metadata")),
+            m: Some(record_meta.clone()),
+        },
+    );
+    drop(
+        src.import_room_delta(
+            &ws,
+            &meta,
+            DataPlaneDelta::FlockJson {
+                bundle: serde_json::to_value(flock::ExportBundle {
+                    version: 0,
+                    entries: meta_entries,
+                })
+                .unwrap(),
+            },
+        )
+        .unwrap(),
+    );
+    // Pre-seed dst with an older live value for session-chunk-0003 so tombstone propagation is verified.
+    let mut stale_dst = std::collections::BTreeMap::new();
+    stale_dst.insert(
+        "[\"m\",\"session-chunk-0003\",\"title\"]".to_string(),
+        flock::ExportRecord {
+            c: "1000,0,peer-old".to_string(),
+            d: Some(json!("stale-before-delete")),
+            m: None,
+        },
+    );
+    drop(
+        dst.import_room_delta(
+            &ws,
+            &meta,
+            DataPlaneDelta::FlockJson {
+                bundle: serde_json::to_value(flock::ExportBundle {
+                    version: 0,
+                    entries: stale_dst,
+                })
+                .unwrap(),
+            },
+        )
+        .unwrap(),
+    );
+    src.flock_delete_key(&ws, &meta, &["m", "session-chunk-0003", "title"])
+        .unwrap();
+    let overwritten = json!("overwritten-title-0004");
+    src.flock_put_batch(
+        &ws,
+        &meta,
+        &[(&["m", "session-chunk-0004", "title"][..], &overwritten)],
+    )
+    .unwrap();
+
     let mut chunks = Vec::new();
     let outcome = src
         .stream_room_delta_wire_chunks(&ws, &meta, None, 16 * 1024, &mut |chunk| {
@@ -2770,13 +2830,57 @@ fn flock_wire_chunk_export_splits_large_room_and_converges_on_fresh_replica() {
     );
     assert!(server_version.is_some());
 
+    let mut saw_metadata_record = false;
+    let mut saw_tombstone_record = false;
     for chunk in &chunks {
         let bundle: Value = serde_json::from_slice(chunk).expect("valid Flock JSON chunk");
+        if let Some(rec) = bundle
+            .get("entries")
+            .and_then(|e| e.get("[\"m\",\"session-chunk-0005\",\"metaField\"]"))
+        {
+            assert_eq!(rec["c"], json!("1700900000000,7,peer-meta"));
+            assert_eq!(rec["d"], json!("with-metadata"));
+            assert_eq!(rec["m"], json!({ "source": "chunk-test" }));
+            saw_metadata_record = true;
+        }
+        if let Some(rec) = bundle
+            .get("entries")
+            .and_then(|e| e.get("[\"m\",\"session-chunk-0003\",\"title\"]"))
+        {
+            assert!(
+                rec.get("d").is_none(),
+                "tombstone must omit `d` in wire JSON"
+            );
+            saw_tombstone_record = true;
+        }
         drop(
             dst.import_room_delta(&ws, &meta, DataPlaneDelta::FlockJson { bundle })
                 .unwrap(),
         );
     }
+    assert!(
+        saw_metadata_record,
+        "metadata + clock record must be exported"
+    );
+    assert!(saw_tombstone_record, "tombstone record must be exported");
+
+    assert_eq!(
+        dst.flock_get_value(&ws, &meta, &["m", "session-chunk-0003", "title"])
+            .unwrap(),
+        None,
+        "tombstone must delete stale live value on peer"
+    );
+    assert_eq!(
+        dst.flock_get_value(&ws, &meta, &["m", "session-chunk-0004", "title"])
+            .unwrap(),
+        Some(json!("overwritten-title-0004")),
+        "same-key overwrite must converge to newest value"
+    );
+    assert_eq!(
+        dst.flock_get_value(&ws, &meta, &["m", "session-chunk-0005", "metaField"])
+            .unwrap(),
+        Some(json!("with-metadata"))
+    );
 
     for i in [0, 79, 159] {
         let room_id = format!("session-chunk-{i:04}");

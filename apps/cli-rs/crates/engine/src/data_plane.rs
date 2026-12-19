@@ -530,6 +530,7 @@ fn merge_flock_bundle_value_versions(
 fn merge_flock_binary_versions(acc: &mut FlockVersionVector, bytes: &[u8]) -> bool {
     if bytes.starts_with(b"FLK2") || bytes.starts_with(b"FLOK") {
         if let Ok(mut flock) = Flock::from_file(bytes.to_vec().into(), "merge-vv".to_string()) {
+            flock.set_read_cache_budget_bytes(0);
             for (peer, hlc) in flock.version() {
                 merge_hlc_into_vv(acc, peer, hlc);
             }
@@ -780,9 +781,11 @@ impl LoroEngineHub {
             return Ok((room_tx_id, flock));
         }
         // Local RepoEngine exports canonical FLK2 bytes; `from_file` opens the V2
-        // container in O(1) without decoding all entries into a temporary Vec.
-        let flock = Flock::from_file(bytes.into(), self.machine_id().0.clone())
+        // container in O(1) without decoding all entries into a temporary Vec, and
+        // disabling the 32 MiB read cache avoids caching pages on a one-shot scan.
+        let mut flock = Flock::from_file(bytes.into(), self.machine_id().0.clone())
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        flock.set_read_cache_budget_bytes(0);
         Ok((room_tx_id, flock))
     }
 
@@ -945,6 +948,7 @@ impl LoroEngineHub {
                     // Read the snapshot's version vector in O(1) via `from_file`; full
                     // strict validation still runs inside `ImportRoomState`.
                     if let Ok(mut flock) = Flock::from_file(bytes.into(), "import-vv".to_string()) {
+                        flock.set_read_cache_budget_bytes(0);
                         for (peer, hlc) in flock.version() {
                             merge_hlc_into_vv(&mut delta_vv, peer, hlc);
                         }
@@ -1061,6 +1065,7 @@ fn stream_flock_replica_to_json_chunks(
 ) -> PortResult<usize> {
     let limit = max_chunk_bytes.max(16 * 1024);
     let mut buf: Vec<u8> = Vec::with_capacity(limit.min(512 * 1024));
+    let mut chunk_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut chunk_entries = 0usize;
     let mut chunk_count = 0usize;
     let mut stream_err: Option<PortError> = None;
@@ -1076,6 +1081,23 @@ fn stream_flock_replica_to_json_chunks(
                 return;
             }
         };
+        // If `visit_export_json` emits the same key again (e.g. multi-table overlay),
+        // flush the current chunk first so every chunk is a canonical duplicate-free JSON
+        // object and the later emission cleanly overwrites the earlier one on CRDT import.
+        if chunk_entries > 0 && chunk_seen.contains(&key_json) {
+            buf.extend_from_slice(b"}}");
+            match on_chunk(std::mem::take(&mut buf)) {
+                Ok(()) => {
+                    chunk_count += 1;
+                    chunk_entries = 0;
+                    chunk_seen.clear();
+                }
+                Err(err) => {
+                    stream_err = Some(err);
+                    return;
+                }
+            }
+        }
         if chunk_entries == 0 {
             buf.extend_from_slice(br#"{"version":0,"entries":{"#);
         } else {
@@ -1085,6 +1107,7 @@ fn stream_flock_replica_to_json_chunks(
             stream_err = Some(PortError::new(PortErrorKind::Internal, e.to_string()));
             return;
         }
+        chunk_seen.insert(key_json);
         buf.push(b':');
         let rec = BorrowedExportRecord {
             c: format!(
@@ -1105,6 +1128,7 @@ fn stream_flock_replica_to_json_chunks(
                 Ok(()) => {
                     chunk_count += 1;
                     chunk_entries = 0;
+                    chunk_seen.clear();
                 }
                 Err(err) => {
                     stream_err = Some(err);
