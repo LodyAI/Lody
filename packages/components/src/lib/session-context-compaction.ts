@@ -14,19 +14,46 @@ export const isSessionContextCompacting = (
   return false;
 };
 
-export type CanStopAgentOptions = {
-  activeAssistantTurnId: string | null;
-  isGoalActive: boolean;
-  canPauseGoal: boolean;
-};
+export type SessionStopAction<
+  TGoal extends { turnId?: string | null } = { turnId?: string | null },
+> =
+  | { readonly kind: 'cancel'; readonly cancelTurnId: string; readonly pauseGoal: TGoal | null }
+  | { readonly kind: 'pause_goal'; readonly pauseGoal: TGoal };
 
 /**
- * Stop is exposed exactly while the last assistant turn is unfinished (or a goal
- * can be paused), never from live activity: a turn whose agent died stays
- * stoppable, and the daemon closes it.
+ * Single source of truth for Stop availability (`action !== null`) and target turnId.
+ * Keeps dead unfinished turns stoppable without presence, and targets the latest
+ * finalized assistant turn first while live presence reports out-of-turn activity.
  */
-export const canStopAgentEnabled = ({
+export const resolveSessionStopAction = <TGoal extends { turnId?: string | null }>({
   activeAssistantTurnId,
-  isGoalActive,
-  canPauseGoal,
-}: CanStopAgentOptions): boolean => activeAssistantTurnId != null || (isGoalActive && canPauseGoal);
+  isSessionActive = false,
+  pausableGoal = null,
+  history,
+  fallbackSessionId,
+}: {
+  activeAssistantTurnId: string | null | undefined;
+  isSessionActive?: boolean;
+  pausableGoal?: TGoal | null;
+  history: ReadonlyArray<Pick<SessionHistory, 'id' | 'role'> | undefined>;
+  fallbackSessionId: string;
+}): SessionStopAction<TGoal> | null => {
+  const activeTurnId = activeAssistantTurnId?.trim() || null;
+  if (activeTurnId) return { kind: 'cancel', cancelTurnId: activeTurnId, pauseGoal: pausableGoal };
+
+  const goalTurnId = pausableGoal?.turnId?.trim() || null;
+  if (isSessionActive) {
+    let latestAssistantId: string | null = null;
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      if (history[i]?.role === 'assistant') {
+        latestAssistantId = history[i]?.id?.trim() || null;
+        if (latestAssistantId) break;
+      }
+    }
+    const cancelTurnId = latestAssistantId ?? goalTurnId ?? (fallbackSessionId.trim() || null);
+    if (cancelTurnId) return { kind: 'cancel', cancelTurnId, pauseGoal: pausableGoal };
+  }
+
+  if (goalTurnId) return { kind: 'cancel', cancelTurnId: goalTurnId, pauseGoal: pausableGoal };
+  return pausableGoal ? { kind: 'pause_goal', pauseGoal: pausableGoal } : null;
+};

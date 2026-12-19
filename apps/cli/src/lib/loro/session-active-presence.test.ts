@@ -314,12 +314,25 @@ describe('native session presence leases', () => {
           yield* TestClock.adjust(1_000);
           expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
           h.owner.clearLateActivity(sessionId);
+          expect(h.entries.has(sessionId)).toBe(false);
           yield* TestClock.adjust(1_000);
+          expect(h.entries.has(sessionId)).toBe(false);
+
+          h.owner.noteLateActivity(sessionId);
+          yield* TestClock.adjust(1_000);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+          h.owner.setNativeWork(sessionId, 'running');
+          h.owner.clearOutOfTurnActivity(sessionId, 'late-stream');
+          expect(h.owner.getOutOfTurnActivity(sessionId)).toBe('native');
+          h.owner.clearOutOfTurnActivity(sessionId, 'all');
+          expect(h.owner.getOutOfTurnActivity(sessionId)).toBeNull();
           expect(h.entries.has(sessionId)).toBe(false);
 
           h.owner.noteLateActivity(sessionId);
           const turn = yield* Scope.make();
           yield* Scope.provide(h.owner.hold(sessionId, 'thinking'), turn);
+          h.owner.clearOutOfTurnActivity(sessionId, 'all');
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
           yield* close(turn);
           expect(h.entries.has(sessionId)).toBe(false);
 

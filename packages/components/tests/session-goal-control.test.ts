@@ -9,8 +9,8 @@ import {
 } from '../src/components/sessions/session-continuation';
 import type { SessionHistory, SessionId } from '@lody/shared';
 import {
-  canStopAgentEnabled,
   isSessionContextCompacting,
+  resolveSessionStopAction,
 } from '../src/lib/session-context-compaction';
 import { getSessionDetailInitialTabState } from '../src/lib/session-detail-initial-state';
 import type { PersistedLastActiveTabState } from '../src/lib/session-draft-tabs';
@@ -96,39 +96,62 @@ describe('session-context-compaction', () => {
     });
   });
 
-  describe('canStopAgentEnabled', () => {
-    const base = {
-      activeAssistantTurnId: null,
-      isGoalActive: false,
-      canPauseGoal: false,
-    };
+  it('resolveSessionStopAction keeps dead turns and live out-of-turn sessions stoppable and prioritizes latest finalized turn over an older goal', () => {
+    const history = [
+      { id: 'assistant:turn-1', role: 'assistant' as const },
+      { id: 'assistant:turn-2', role: 'assistant' as const },
+      { id: 'system-notice-1', role: 'system' as const },
+    ];
+    const olderGoal = { threadId: 'goal-1', turnId: 'assistant:turn-1' };
+    const turnlessGoal = { threadId: 'goal-2', turnId: null };
 
-    it('exposes Stop exactly while an assistant turn is unfinished', () => {
-      // No live-activity input exists: a turn whose agent died is still
-      // unfinished and must stay stoppable.
-      expect(canStopAgentEnabled({ ...base, activeAssistantTurnId: 'turn-1' })).toBe(true);
-      expect(canStopAgentEnabled(base)).toBe(false);
-    });
+    // Dead unfinished turn without presence stays stoppable; blank/quiescent returns null.
+    expect(
+      resolveSessionStopAction({
+        activeAssistantTurnId: 'assistant:dead',
+        isSessionActive: false,
+        history,
+        fallbackSessionId: 'session-1',
+      })
+    ).toEqual({ kind: 'cancel', cancelTurnId: 'assistant:dead', pauseGoal: null });
+    expect(
+      resolveSessionStopAction({
+        activeAssistantTurnId: '   ',
+        isSessionActive: false,
+        history,
+        fallbackSessionId: 'session-1',
+      })
+    ).toBeNull();
 
-    it('exposes Stop for a pausable goal', () => {
-      expect(
-        canStopAgentEnabled({
-          ...base,
-          isGoalActive: true,
-          canPauseGoal: true,
-        })
-      ).toBe(true);
-    });
+    // Live out-of-turn prefers latest finalized assistant turn over an older goal turnId (and falls back to sessionId).
+    expect(
+      resolveSessionStopAction({
+        activeAssistantTurnId: null,
+        isSessionActive: true,
+        pausableGoal: olderGoal,
+        history,
+        fallbackSessionId: 'session-1',
+      })
+    ).toEqual({ kind: 'cancel', cancelTurnId: 'assistant:turn-2', pauseGoal: olderGoal });
+    expect(
+      resolveSessionStopAction({
+        activeAssistantTurnId: null,
+        isSessionActive: true,
+        history: [],
+        fallbackSessionId: 'session-1',
+      })
+    ).toEqual({ kind: 'cancel', cancelTurnId: 'session-1', pauseGoal: null });
 
-    it('does not expose Stop for an unpausable goal', () => {
-      expect(
-        canStopAgentEnabled({
-          ...base,
-          isGoalActive: true,
-          canPauseGoal: false,
-        })
-      ).toBe(false);
-    });
+    // Quiescent turnless goal pauses directly without cancel RPC.
+    expect(
+      resolveSessionStopAction({
+        activeAssistantTurnId: null,
+        isSessionActive: false,
+        pausableGoal: turnlessGoal,
+        history,
+        fallbackSessionId: 'session-1',
+      })
+    ).toEqual({ kind: 'pause_goal', pauseGoal: turnlessGoal });
   });
 });
 

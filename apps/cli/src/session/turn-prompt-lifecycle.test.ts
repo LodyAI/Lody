@@ -22,6 +22,7 @@ import {
   createPromptHandoffRun,
   drainCancelledPromptEffect,
   resolveOperationBatchDeliveryStatus,
+  stopOutOfTurnActivityEffect,
 } from './turn-prompt-lifecycle';
 
 describe('turn-prompt-lifecycle (L5 Effect v4)', () => {
@@ -218,5 +219,67 @@ describe('turn-prompt-lifecycle (L5 Effect v4)', () => {
     );
 
     expect(result).toEqual(['active:turn-1', 'handoff:turn-1->turn-2', 'abortSteerWait', 'drain']);
+  });
+
+  it('stops out-of-turn activity with TestClock: preserves compliant agents, retires unresponsive or cancel-timed-out ones, and respects interruption', async () => {
+    const run = (opts: {
+      stillActiveAfterGrace?: boolean;
+      sendCancel?: () => Effect.Effect<void, unknown>;
+      interruptAtMs?: number;
+    }) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          let active = true;
+          let retired = 0;
+          const clears: Array<'late-stream' | 'all'> = [];
+          const fiber = yield* Effect.forkChild(
+            stopOutOfTurnActivityEffect({
+              cancelDrainMs: 5_000,
+              agentCleanupMs: 5_000,
+              isStillActive: () => active,
+              clearOutOfTurn: (scope) => {
+                clears.push(scope);
+                active = false;
+              },
+              sendCancel: opts.sendCancel ?? (() => Effect.void),
+              retire: () =>
+                Effect.sync(() => {
+                  retired += 1;
+                }),
+            })
+          );
+          if (opts.interruptAtMs !== undefined) {
+            yield* TestClock.adjust(Duration.millis(opts.interruptAtMs));
+            yield* Fiber.interrupt(fiber);
+            return { outcome: 'interrupted' as const, retired, clears };
+          }
+          yield* Effect.yieldNow;
+          active = true; // trailing frame within 1s grace
+          yield* TestClock.adjust(Duration.millis(1_000));
+          if (opts.stillActiveAfterGrace) active = true;
+          yield* TestClock.adjust(Duration.millis(4_000));
+          return { outcome: yield* Fiber.join(fiber), retired, clears };
+        }).pipe(Effect.provide(TestClock.layer()))
+      );
+
+    expect(await run({})).toEqual({
+      outcome: 'settled',
+      retired: 0,
+      clears: ['late-stream', 'late-stream', 'all'],
+    });
+    expect(await run({ stillActiveAfterGrace: true })).toEqual({
+      outcome: 'retired',
+      retired: 1,
+      clears: ['late-stream', 'late-stream', 'all'],
+    });
+    expect(await run({ sendCancel: () => Effect.never })).toEqual({
+      outcome: 'retired',
+      retired: 1,
+      clears: ['late-stream', 'all'],
+    });
+    expect(await run({ stillActiveAfterGrace: true, interruptAtMs: 1_500 })).toMatchObject({
+      outcome: 'interrupted',
+      retired: 0,
+    });
   });
 });

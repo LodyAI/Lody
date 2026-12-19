@@ -127,6 +127,48 @@ export const drainCancelledPromptEffect = Effect.fnUntraced(function* (
   }
 });
 
+/**
+ * Stop out-of-turn agent activity on Effect `Clock` (`TestClock`-deterministic):
+ * sends ACP cancel, clears trailing wire noise after a short grace, and retires
+ * the process only if cancel fails/times out or activity persists past `cancelDrainMs`.
+ */
+export const stopOutOfTurnActivityEffect = Effect.fnUntraced(function* (hooks: {
+  readonly cancelDrainMs: number;
+  readonly agentCleanupMs: number;
+  readonly isStillActive: () => boolean;
+  readonly clearOutOfTurn: (scope: 'late-stream' | 'all') => void;
+  readonly sendCancel: () => Effect.Effect<void, unknown>;
+  readonly retire: () => Effect.Effect<void, unknown>;
+}): Effect.fn.Return<'settled' | 'retired'> {
+  const budgetMs = Math.max(0, hooks.cancelDrainMs);
+  const graceMs = Math.min(1_000, budgetMs);
+  const bounded = <A, E>(eff: Effect.Effect<A, E>, ms: number) =>
+    Effect.raceFirst(
+      Effect.exit(eff),
+      Effect.sleep(Duration.millis(Math.max(0, ms))).pipe(Effect.as('timed_out' as const))
+    );
+  const retireNow = Effect.fnUntraced(function* () {
+    yield* bounded(hooks.retire(), hooks.agentCleanupMs);
+    hooks.clearOutOfTurn('all');
+    return 'retired' as const;
+  });
+
+  hooks.clearOutOfTurn('late-stream');
+  const cancelRes = yield* bounded(hooks.sendCancel(), budgetMs);
+  if (cancelRes === 'timed_out' || Exit.isFailure(cancelRes)) {
+    return yield* retireNow();
+  }
+
+  yield* Effect.sleep(Duration.millis(graceMs));
+  hooks.clearOutOfTurn('late-stream');
+  yield* Effect.sleep(Duration.millis(Math.max(0, budgetMs - graceMs)));
+  if (hooks.isStillActive()) {
+    return yield* retireNow();
+  }
+  hooks.clearOutOfTurn('all');
+  return 'settled';
+});
+
 /** Outcome of one logical prompt promise tracked by `PromptHandoffRun`. */
 export type PromptRunOutcome =
   | { readonly status: 'fulfilled'; readonly stopReason: TurnStopReason }
