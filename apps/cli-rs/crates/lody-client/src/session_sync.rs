@@ -162,7 +162,7 @@ impl TrackedSession {
     }
 
     fn take_tasks(&mut self) -> Vec<JoinHandle<()>> {
-        let mut drained: Vec<JoinHandle<()>> = self.tasks.drain(..).collect();
+        let mut drained = std::mem::take(&mut self.tasks);
         if let Some(flush) = self.flush_task.take() {
             drained.push(flush);
         }
