@@ -1846,7 +1846,7 @@ pub(super) async fn handle_control_turn(
 
     let doc = session_doc(&ns, &sid);
     let mode = read_mode(runtime);
-    let (_tx_id, root_val) = match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
+    let (control_tx, root_val) = match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
         Ok(pair) => pair,
         Err(err)
             if parsed.action != ControlTurnAction::Steer
@@ -1885,6 +1885,24 @@ pub(super) async fn handle_control_turn(
         }
         Err(err) => return Err(map_roost_read_error(runtime, &ws, err).await),
     };
+    if parsed.action == ControlTurnAction::Steer && parsed.interrupt == Some(true) {
+        let current = find_active_assistant_turn_id(Some(&root_val), &effective_roost, &roost_opts);
+        let out = super::steer::interrupt_queued_input(
+            runtime,
+            &ws,
+            &ns,
+            &sid,
+            &doc,
+            control_tx,
+            &root_val,
+            &meta_fields,
+            &parsed,
+            current.as_deref(),
+        )
+        .await?;
+        drop(session_coord.refresh_session(&sid, false, true).await);
+        return encode_result("controlTurn", out);
+    }
     let active_turn_id = Some(parsed.turn_id.trim())
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)

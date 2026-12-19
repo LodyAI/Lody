@@ -3027,6 +3027,7 @@
   "sessions.messageQueue.guideAction": "Направить",
   "sessions.messageQueue.interruptAndSend": "Прервать текущий ответ и отправить это сообщение",
   "sessions.messageQueue.interruptAndSendAction": "Прервать и отправить",
+  "sessions.messageQueue.interruptUnconfirmed": "Прерывание не подтверждено. Проверьте подключение машины и повторите попытку, если сообщение ещё в очереди.",
   "sessions.messageQueue.sendAction": "Отправить",
   "sessions.messageQueue.attachmentOnly": "[Вложение]",
   "sessions.messageQueue.imageOnly": "[Сообщение с изображением]",

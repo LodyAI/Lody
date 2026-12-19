@@ -50,8 +50,9 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 - Never replay late history; recovery is a new send. Use last row per ID; stop no-progress repairs.
 - `hasPendingUserTurnActivation` is the ONLY pending-turn predicate; consumers never compare
   pointers.
-- Cancel data (Stop/interrupt): control doc; meta: pointer (`sessionCancelPolicy` gates durable interrupt). Never scan old docs for work or change active presence
-  here (`../lib/loro/session-active-presence.ts`).
+- Store cancel data in control, pointers in meta (`sessionCancelPolicy` gates durable interrupt).
+  Interrupt rechecks queues on release. Stop pauses. Avoid scans and presence writes
+  (`../lib/loro/session-active-presence.ts`).
 - Bound reconciliation per README (no per-trigger scans/throttles); close
   [dead turns](README.md#dead-turns); ack empty queues only with causal proof.
 

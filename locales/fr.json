@@ -3025,6 +3025,7 @@
   "sessions.messageQueue.guideAction": "Orienter",
   "sessions.messageQueue.interruptAndSend": "Interrompre la réponse en cours et envoyer ce message",
   "sessions.messageQueue.interruptAndSendAction": "Interrompre et envoyer",
+  "sessions.messageQueue.interruptUnconfirmed": "Interruption non confirmée. Vérifiez la connexion de la machine et réessayez si le message est toujours en attente.",
   "sessions.messageQueue.sendAction": "Envoyer",
   "sessions.messageQueue.attachmentOnly": "[Pièce jointe]",
   "sessions.messageQueue.imageOnly": "[Message avec image]",

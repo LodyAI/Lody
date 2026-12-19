@@ -3025,6 +3025,7 @@
   "sessions.messageQueue.guideAction": "Dirigir",
   "sessions.messageQueue.interruptAndSend": "Interrumpe la respuesta activa y envía este mensaje",
   "sessions.messageQueue.interruptAndSendAction": "Interrumpir y enviar",
+  "sessions.messageQueue.interruptUnconfirmed": "No se confirmó la interrupción. Comprueba la conexión de la máquina y vuelve a intentarlo si el mensaje sigue en la cola.",
   "sessions.messageQueue.sendAction": "Enviar",
   "sessions.messageQueue.attachmentOnly": "[Archivo adjunto]",
   "sessions.messageQueue.imageOnly": "[Mensaje con imagen]",

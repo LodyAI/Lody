@@ -68,6 +68,12 @@ describe('session-dispatch-state', () => {
       ).toBe(false);
     });
 
+    it('does not hold the composer busy for a future-dated send', () => {
+      expect(
+        isUnstartedTrailingDispatchPreStart([userTurnAt('2026-07-24T00:00:00Z')], dispatchedAt)
+      ).toBe(false);
+    });
+
     it('never shows pre-start for a turn without a usable timestamp', () => {
       expect(isUnstartedTrailingDispatchPreStart([userTurn('pending')], dispatchedAt)).toBe(false);
     });

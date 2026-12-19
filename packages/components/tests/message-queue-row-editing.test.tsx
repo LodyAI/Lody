@@ -111,8 +111,8 @@ describe('queued message editing commits', () => {
       items: [makeItem(), second],
       nativeSteerAvailable: true,
       sendWhileIdle: false,
-      onSteer: (item) => {
-        steered.push(item.$cid);
+      onSteer: (item, force) => {
+        steered.push(force ? 'interrupt:' + item.$cid : item.$cid);
       },
     });
     const actions = [
@@ -123,6 +123,12 @@ describe('queued message editing commits', () => {
     expect(actions.map((button) => button.textContent)).toEqual(['Steer', 'Steer']);
     await act(async () => actions[1]!.click());
     expect(steered).toEqual(['cid-1']);
+    const interrupts = view.querySelectorAll<HTMLButtonElement>(
+      '[aria-label="Interrupt the active response and send this message"]'
+    );
+    expect(interrupts).toHaveLength(1);
+    await act(async () => interrupts[0]!.click());
+    expect(steered).toEqual(['cid-1', 'interrupt:cid-0']);
   });
 
   it('labels the interrupt-and-send fallback when native steering is unavailable', async () => {

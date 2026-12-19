@@ -115,7 +115,13 @@ describe('SessionExecutionService', () => {
           updateAcpCapabilities: vi.fn(async () => {}),
         } as unknown as LoroDocumentManager,
       });
-      return { service: new SessionExecutionService(deps), history, upsertDocMeta, sessionDoc };
+      return {
+        service: new SessionExecutionService(deps),
+        history,
+        upsertDocMeta,
+        sessionDoc,
+        deps,
+      };
     };
 
     it('Stop closes an ordinary turn whose agent process is gone', async () => {
@@ -142,6 +148,26 @@ describe('SessionExecutionService', () => {
       });
     });
 
+    it('wakes the queue after an explicit interrupt closes an orphan', async () => {
+      const { service, history, deps } = setup('processing');
+      const released: boolean[] = [];
+      deps.processMessageQueue = async (id) => {
+        released.push(
+          history[1]?.finished === true && !service.getExecutionSnapshot(id).hasActiveTurn
+        );
+      };
+      await service.cancelSession({
+        type: 'session/cancel',
+        sessionId: 'session-dead' as SessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId: 'assistant:user-dead',
+        pauseInbox: false,
+      });
+      expect(history[0]?.status).toBe('canceled');
+      expect(released).toEqual([true]);
+    });
+
     it('closes automatically only after the user input settled', async () => {
       const owed = setup('processing');
       // A processing input still owes its crash-recovery run on this entry.
@@ -165,102 +191,111 @@ describe('SessionExecutionService', () => {
     });
   });
 
-  it('keeps a newer queued turn pending when cancelling the currently running turn', async () => {
-    const upsertDocMeta = vi.fn(async () => {});
-    const promptStarted = createDeferred<void>();
-    const finishPrompt = createDeferred<void>();
-    const sessionDoc = withHistoryPort({
-      getMetaState: vi.fn(async () => ({ isArchived: false })),
-      setBaseBranch: vi.fn(async () => {}),
-      getHistory: vi.fn(() => []),
-      setStatus: vi.fn(async () => {}),
-      updateHistory: vi.fn(async () => {}),
-      waitUntilSynced: vi.fn(async () => {}),
-    });
-    const session = {
-      sessionId: 'session-queued-cancel' as SessionId,
-      acpSessionId: 'acp-queued-cancel' as ACPSessionId,
-      agentClient: {
-        isCreated: vi.fn(() => true),
-        prompt: vi.fn(async () => {
-          promptStarted.resolve();
-          await finishPrompt.promise;
-          return { stopReason: 'cancelled' };
-        }),
-        cancel: vi.fn(async () => {
-          finishPrompt.resolve();
-        }),
-      },
-      getWorkdir: () => '/tmp',
-      getHostWorkdir: () => '/tmp',
-      getGitHubCredentials: () => nativeSessionCredentials,
-      getParentSessionId: () => undefined,
-      exec: vi.fn(async () => ''),
-      terminate: vi.fn(async () => {}),
-      createAgent: vi.fn(async () => 'acp-queued-cancel'),
-      updateGitIdentity: vi.fn(),
-      applyExecutionPlaneLimits: vi.fn(async () => {}),
-    };
-    const sessionManager = {
-      getSession: vi.fn(() => session),
-      getPendingSession: vi.fn(() => null),
-      createSession: vi.fn(),
-      setSessionError: vi.fn(),
-      terminateSession: vi.fn(),
-      validateSessionCredentials: vi.fn(async () => {}),
-    } as unknown as SessionManager;
-    const deps = createBaseDeps({
-      sessionManager,
-      beginConversationTurn: vi.fn(() => 'assistant-turn-1'),
-      workspaceDocument: {
-        repo: {
-          upsertDocMeta,
-          getDocMeta: vi.fn(async () => ({
-            meta: {
-              latestUserMsgId: 'turn-queued-2',
-              processingUserMsgId: 'turn-running-1',
-            },
-          })),
+  it.each([true, false])(
+    'keeps a newer queued turn and wakes it only on interrupt (pause=%s)',
+    async (pause) => {
+      const upsertDocMeta = vi.fn(async () => {});
+      const promptStarted = createDeferred<void>();
+      const finishPrompt = createDeferred<void>();
+      const sessionDoc = withHistoryPort({
+        getMetaState: vi.fn(async () => ({ isArchived: false })),
+        setBaseBranch: vi.fn(async () => {}),
+        getHistory: vi.fn(() => []),
+        setStatus: vi.fn(async () => {}),
+        updateHistory: vi.fn(async () => {}),
+        waitUntilSynced: vi.fn(async () => {}),
+      });
+      const session = {
+        sessionId: 'session-queued-cancel' as SessionId,
+        acpSessionId: 'acp-queued-cancel' as ACPSessionId,
+        agentClient: {
+          isCreated: vi.fn(() => true),
+          prompt: vi.fn(async () => {
+            promptStarted.resolve();
+            await finishPrompt.promise;
+            return { stopReason: 'cancelled' };
+          }),
+          cancel: vi.fn(async () => {
+            finishPrompt.resolve();
+          }),
         },
-        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
-        updateAcpCapabilities: vi.fn(async () => {}),
-      } as unknown as LoroDocumentManager,
-    });
+        getWorkdir: () => '/tmp',
+        getHostWorkdir: () => '/tmp',
+        getGitHubCredentials: () => nativeSessionCredentials,
+        getParentSessionId: () => undefined,
+        exec: vi.fn(async () => ''),
+        terminate: vi.fn(async () => {}),
+        createAgent: vi.fn(async () => 'acp-queued-cancel'),
+        updateGitIdentity: vi.fn(),
+        applyExecutionPlaneLimits: vi.fn(async () => {}),
+      };
+      const sessionManager = {
+        getSession: vi.fn(() => session),
+        getPendingSession: vi.fn(() => null),
+        createSession: vi.fn(),
+        setSessionError: vi.fn(),
+        terminateSession: vi.fn(),
+        validateSessionCredentials: vi.fn(async () => {}),
+      } as unknown as SessionManager;
+      const deps = createBaseDeps({
+        sessionManager,
+        beginConversationTurn: vi.fn(() => 'assistant-turn-1'),
+        workspaceDocument: {
+          repo: {
+            upsertDocMeta,
+            getDocMeta: vi.fn(async () => ({
+              meta: {
+                latestUserMsgId: 'turn-queued-2',
+                processingUserMsgId: 'turn-running-1',
+              },
+            })),
+          },
+          getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+          updateAcpCapabilities: vi.fn(async () => {}),
+        } as unknown as LoroDocumentManager,
+      });
 
-    const service = new SessionExecutionService(deps);
-    const running = service.continueSession({
-      type: 'session/chat',
-      sessionId: 'session-queued-cancel' as SessionId,
-      machineId: 'machine-1',
-      workspaceId: 'workspace-1' as WorkspaceId,
-      project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
-      acpSessionConfig: { prompt: 'hello', cliType: 'builtin', agentType: 'codex' },
-      userTurnId: 'turn-running-1',
-      userId: 'user-1',
-      userName: 'User',
-      userEmail: 'user@example.com',
-    });
-    await promptStarted.promise;
+      const service = new SessionExecutionService(deps);
+      const queueChecks: boolean[] = [];
+      deps.processMessageQueue = async (id) => {
+        queueChecks.push(service.getExecutionSnapshot(id).hasActiveTurn);
+      };
+      const running = service.continueSession({
+        type: 'session/chat',
+        sessionId: 'session-queued-cancel' as SessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+        acpSessionConfig: { prompt: 'hello', cliType: 'builtin', agentType: 'codex' },
+        userTurnId: 'turn-running-1',
+        userId: 'user-1',
+        userName: 'User',
+        userEmail: 'user@example.com',
+      });
+      await promptStarted.promise;
 
-    const result = await service.cancelSession({
-      type: 'session/cancel',
-      sessionId: 'session-queued-cancel' as SessionId,
-      machineId: 'machine-1',
-      workspaceId: 'workspace-1' as WorkspaceId,
-      turnId: 'assistant-turn-1',
-    });
-    await running;
+      const result = await service.cancelSession({
+        type: 'session/cancel',
+        sessionId: 'session-queued-cancel' as SessionId,
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        turnId: 'assistant-turn-1',
+        ...(pause ? {} : { pauseInbox: false }),
+      });
+      await running;
+      expect(queueChecks).toEqual(pause ? [] : [false]);
 
-    expect(result).toEqual({ success: true });
-    expect(session.agentClient.cancel).toHaveBeenCalledWith('acp-queued-cancel');
-    expect(upsertDocMeta).toHaveBeenCalledWith('session-session-queued-cancel', {
-      lastHandledUserMsgId: 'turn-running-1',
-      processingUserMsgId: undefined,
-    });
-    expect(upsertDocMeta).toHaveBeenCalledWith('session-session-queued-cancel', {
-      lastCanceledTurn: undefined,
-    });
-  });
+      expect(result).toEqual({ success: true });
+      expect(session.agentClient.cancel).toHaveBeenCalledWith('acp-queued-cancel');
+      expect(upsertDocMeta).toHaveBeenCalledWith('session-session-queued-cancel', {
+        lastHandledUserMsgId: 'turn-running-1',
+        processingUserMsgId: undefined,
+      });
+      expect(upsertDocMeta).toHaveBeenCalledWith('session-session-queued-cancel', {
+        lastCanceledTurn: undefined,
+      });
+    }
+  );
 
   it('does not cancel a newer latestUserMsgId when cancelling a turn with no processingUserMsgId', async () => {
     let meta: Partial<SessionMeta> = {

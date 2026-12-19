@@ -272,33 +272,29 @@ pub(super) fn find_active_assistant_turn_id(
     roost_turns: &[RawRoostTurn],
     roost_opts: &RoostProjectionOptions,
 ) -> Option<String> {
-    if let Some(history) = doc.and_then(|d| d.get("history")).and_then(Value::as_array) {
-        for entry in history.iter().rev() {
-            if entry.get("role").and_then(Value::as_str) == Some("assistant")
-                && entry.get("finished").and_then(Value::as_bool) != Some(true)
-                && entry.get("endedAt").is_none_or(Value::is_null)
-                && let Some(id) = trimmed_str(entry.get("id"))
-            {
-                return Some(id);
-            }
-        }
-    }
-    if !roost_turns.is_empty() {
+    let history = doc
+        .and_then(|d| d.get("history"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let merged;
+    let entries = if roost_turns.is_empty() {
+        history
+    } else {
         let reconstructed = reconstruct_roost_entries_with_options(roost_turns, roost_opts);
-        for payload in reconstructed.iter().rev() {
-            let role = payload.get("role").and_then(Value::as_str);
-            let finished = payload.get("finished").and_then(Value::as_bool) == Some(true);
-            let has_ended = payload.get("endedAt").is_some_and(Value::is_number);
-            if role == Some("assistant")
-                && !finished
-                && !has_ended
-                && let Some(id) = trimmed_str(payload.get("id"))
-            {
-                return Some(id);
-            }
-        }
-    }
-    None
+        merged = lody_mobile_projection::roost_history::merge_loro_and_roost_entries(
+            history,
+            &reconstructed,
+        );
+        merged.as_slice()
+    };
+    // A terminal newer assistant supersedes any older abandoned entry.
+    entries
+        .iter()
+        .rev()
+        .find(|entry| entry["role"] == "assistant")
+        .filter(|entry| history_entry_in_flight(entry))
+        .and_then(|entry| trimmed_str(entry.get("id")))
 }
 
 /// A user turn the agent has not finished with, or an assistant turn still running.

@@ -82,6 +82,9 @@ pub struct SessionCreateArgs {
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct SessionChatArgs {
+    /// Queue normally, or interrupt the observed turn after accepting this input.
+    #[arg(long, default_value = "queue", value_parser = ["queue", "interrupt"])]
+    pub delivery_mode: String,
     #[arg(long, value_name = "ID")]
     pub workspace: Option<String>,
     #[arg(long, value_name = "MODE")]
@@ -160,6 +163,8 @@ struct SessionCreateOutput<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionChatOutput<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery: Option<&'static str>,
     ok: bool,
     session_id: &'a str,
     workspace_id: &'a str,
@@ -1202,6 +1207,80 @@ pub(crate) fn execute_live_create(
     }
 }
 
+/// Bind cancellation before admission, but send it only after the daemon
+/// accepts the new turn. Never retarget a successor or replay accepted input.
+fn submit_chat(
+    req: &Value,
+    interrupt: bool,
+    mut post: impl FnMut(&Value) -> PortResult<Value>,
+) -> PortResult<Option<&'static str>> {
+    if !interrupt {
+        drop(post(req)?);
+        return Ok(None);
+    }
+    let ws = &req["workspaceId"];
+    let sid = &req["sessionId"];
+    #[derive(Serialize)]
+    #[serde(tag = "type", rename_all_fields = "camelCase")]
+    enum ChatControl<'a> {
+        #[serde(rename = "session/status")]
+        Status {
+            workspace_id: &'a Value,
+            session_id: &'a Value,
+        },
+        #[serde(rename = "session/cancel")]
+        Cancel {
+            workspace_id: &'a Value,
+            session_id: &'a Value,
+            turn_id: &'a str,
+            pause_inbox: bool,
+        },
+    }
+    let status = post(
+        &serde_json::to_value(ChatControl::Status {
+            workspace_id: ws,
+            session_id: sid,
+        })
+        .map_err(ipc_json_err)?,
+    )?;
+    let value = &status["value"];
+    let target = value["execution"]["activeTurnId"]
+        .as_str()
+        .or_else(|| value["activeTurnId"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let ack = post(req)?;
+    if ack["sessionId"] != *sid || ack["userTurnId"] != req["userTurnId"] || ack["success"] == false
+    {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "Session chat admission unconfirmed",
+        ));
+    }
+    let Some(turn) = target else {
+        return Ok(Some("dispatched"));
+    };
+    let cancel = post(
+        &serde_json::to_value(ChatControl::Cancel {
+            workspace_id: ws,
+            session_id: sid,
+            turn_id: turn,
+            pause_inbox: false,
+        })
+        .map_err(ipc_json_err)?,
+    );
+    Ok(Some(match cancel {
+        Ok(reply)
+            if reply["sessionId"] == *sid
+                && reply["success"] == true
+                && reply["applied"] == true =>
+        {
+            "interrupt_requested"
+        }
+        _ => "queued",
+    }))
+}
+
 pub(crate) fn execute_live_chat(
     meta: &DaemonRunMetadata,
     args: &SessionChatArgs,
@@ -1244,10 +1323,15 @@ pub(crate) fn execute_live_chat(
     );
     req.insert("acpSessionConfig".to_string(), acp_cfg);
 
-    drop(post_session_control(meta, &Value::Object(req))?);
+    let delivery = submit_chat(
+        &Value::Object(req),
+        args.delivery_mode == "interrupt",
+        |message| post_session_control(meta, message),
+    )?;
 
     if args.json {
         serde_json::to_string_pretty(&SessionChatOutput {
+            delivery,
             ok: true,
             session_id: &args.session_id,
             workspace_id: &workspace_id,
@@ -1255,10 +1339,11 @@ pub(crate) fn execute_live_chat(
         })
         .map_err(ipc_json_err)
     } else {
-        Ok(format!(
-            "Sent turn {user_turn_id} to session {}",
-            args.session_id
-        ))
+        let mut receipt = format!("Sent turn {user_turn_id} to session {}", args.session_id);
+        if let Some(mode) = delivery {
+            receipt.push_str(&format!("\ndelivery: {mode}"));
+        }
+        Ok(receipt)
     }
 }
 
@@ -1432,6 +1517,53 @@ mod tests {
     use super::*;
     use crate::{DispatchPlan, OneShotAction, parse_cli_args};
 
+    #[test]
+    fn interrupt_binds_the_prior_turn_and_requires_admission() {
+        let plan = parse_cli_args(&[
+            "session".into(),
+            "chat".into(),
+            "s".into(),
+            "continue".into(),
+            "--delivery-mode".into(),
+            "interrupt".into(),
+        ])
+        .unwrap();
+        assert!(
+            matches!(plan, DispatchPlan::OneShot(OneShotAction::SessionChat(args))
+            if args.delivery_mode == "interrupt")
+        );
+        let req =
+            json!({"type":"session/chat","workspaceId":"w","sessionId":"s","userTurnId":"new"});
+        for admitted in [false, true] {
+            let mut calls = Vec::new();
+            let result = submit_chat(&req, true, |message| {
+                calls.push(message.clone());
+                match message["type"].as_str() {
+                    Some("session/status") => {
+                        Ok(json!({"value":{"execution":{"activeTurnId":"old"}}}))
+                    }
+                    Some("session/chat") => {
+                        Ok(json!({"sessionId":"s","userTurnId":"new","success":admitted}))
+                    }
+                    Some("session/cancel") => {
+                        Ok(json!({"sessionId":"s","success":true,"applied":true}))
+                    }
+                    _ => unreachable!(),
+                }
+            });
+            assert_eq!(calls[1], req);
+            if admitted {
+                assert_eq!(result.unwrap(), Some("interrupt_requested"));
+                assert_eq!(
+                    calls[2],
+                    json!({"type":"session/cancel","sessionId":"s","workspaceId":"w","turnId":"old","pauseInbox":false})
+                );
+            } else {
+                assert!(result.is_err());
+                assert_eq!(calls.len(), 2);
+            }
+        }
+    }
     #[test]
     fn parse_session_history_supports_workspace_limit_offline_and_json() {
         let plan = parse_cli_args(&[

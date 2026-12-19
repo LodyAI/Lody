@@ -781,7 +781,7 @@ export async function cancelSessionTurn(
   runtime: SessionSendRuntime,
   sessionId: SessionId,
   turnId: string,
-  options: { mode: 'stop' | 'interrupt'; machineId?: MachineId | null }
+  options: { mode: 'stop' | 'interrupt'; machineId?: MachineId | null; confirm?: boolean }
 ): Promise<void> {
   const roomId = getSessionRoomId(sessionId);
   const existing = await runtime.repo.getDocMeta(roomId);
@@ -802,12 +802,13 @@ export async function cancelSessionTurn(
     cancelId && (!isInterrupt || machineSupportsSessionCancelPolicy(machine?.meta))
   );
 
+  let acknowledgement: Promise<boolean> | undefined;
   if (resolvedMachineId && runtime.requestSessionCancel) {
-    void runtime
+    acknowledgement = runtime
       .requestSessionCancel(resolvedMachineId, sessionId, turnId, {
         timeoutMs: 2_000,
         ...(cancelId ? { cancelId } : {}),
-        ...(isInterrupt && supportsInbox ? { pauseInbox: false } : {}),
+        ...(isInterrupt && (supportsInbox || options.confirm) ? { pauseInbox: false } : {}),
       })
       .then((response) => {
         if (response && !response.success) {
@@ -819,9 +820,11 @@ export async function cancelSessionTurn(
             response.error
           );
         }
+        return response?.success === true;
       })
       .catch((error) => {
         log('session %s rpc threw for %s/%s: %o', options.mode, sessionId, turnId, error);
+        return false;
       });
   }
 
@@ -845,6 +848,11 @@ export async function cancelSessionTurn(
       lastCanceledTurn:
         persistControlRequest && cancelId ? getSessionCancelRequestMarker(cancelId) : turnId,
     } as Partial<SessionMeta>);
+  }
+  if (isInterrupt && options.confirm && !(await acknowledgement)) {
+    const fallback =
+      'Interrupt unconfirmed. Check the machine and retry if the message is still queued.';
+    throw new Error(i18next.t('sessions.messageQueue.interruptUnconfirmed', fallback) || fallback);
   }
 }
 

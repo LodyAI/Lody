@@ -592,21 +592,21 @@ fn builtin_mcp_tool_definitions() -> Value {
         {
             "name": "lody_session_chat",
             "title": "Send a prompt to a Lody session",
-            "description": "Send work to an existing conversation; queues behind active turns by default, or steers with deliveryMode=\"steer\".",
+            "description": "Send work to an existing conversation. Queue by default, steer, or explicitly interrupt the active turn.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "mcpServerIds": {"description":"Workspace MCP ids for this turn. Omit for project defaults on create or the target conversation selection on chat; [] selects none.","maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},
-                    "deliveryMode": {"description":"queue (default): safely wait behind any active turn without interrupting it. steer: redirect a busy target active turn immediately when supported.","type":"string","enum":["queue","steer"]},
+                    "deliveryMode": {"description":"queue (default) waits. steer redirects a supported active turn. interrupt queues first and explicitly requests a stop of the observed turn.","type":"string","enum":["queue","steer","interrupt"]},
                     "operationId": {"description":"Caller-chosen durable Operation id. Required unless using the temporary wait=true compatibility adapter.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9._-]+$"},
                     "deadlineSeconds": {"type":"integer","minimum":60,"maximum":604800},
                     "sessionId": {"description":"Target session ID, @mention, lody:// link, or ID prefix (single mode).","type":"string","minLength":1},
                     "prompt": {"description":"User prompt; optional with attachments.","type":"string"},
                     "quotes": {"description":"Messages to quote verbatim, e.g. the human instruction you are relaying. Lody appends each original text with its recorded author; sessionId defaults to the current Session. An unreadable message is marked unverified instead of failing the chat.","maxItems":3,"type":"array","items":{"type":"object","properties":{"sessionId":{"type":"string","minLength":1},"messageId":{"type":"string","minLength":1}},"required":["messageId"],"additionalProperties":false}},
                     "attachments": {"description":"Caller-machine files; absolute or session-workspace-relative paths. Uploaded as target input.","maxItems":8,"type":"array","items":{"type":"string","minLength":1}},
-                    "defaults": {"description":"Batch mode: item defaults; items override fields shallowly.","type":"object","properties":{"mcpServerIds":{"maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},"deliveryMode":{"type":"string","enum":["queue","steer"]},"sessionId":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},"label":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false},
-                    "items": {"description":"Batch mode: 1-20 chats in one Operation; only operationId, deadlineSeconds and defaults may accompany it. Keep per-item prompts concise; send long custom prompts one call each or in small batches.","maxItems":20,"type":"array","items":{"type":"object","properties":{"mcpServerIds":{"maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},"deliveryMode":{"type":"string","enum":["queue","steer"]},"sessionId":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},"label":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false}}
+                    "defaults": {"description":"Batch mode: item defaults; items override fields shallowly.","type":"object","properties":{"mcpServerIds":{"maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},"deliveryMode":{"type":"string","enum":["queue","steer","interrupt"]},"sessionId":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},"label":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false},
+                    "items": {"description":"Batch mode: 1-20 chats in one Operation; only operationId, deadlineSeconds and defaults may accompany it. Keep per-item prompts concise; send long custom prompts one call each or in small batches.","maxItems":20,"type":"array","items":{"type":"object","properties":{"mcpServerIds":{"maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},"deliveryMode":{"type":"string","enum":["queue","steer","interrupt"]},"sessionId":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},"label":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false}}
                 }
             }
         },
@@ -2081,6 +2081,25 @@ mod tests {
     use super::*;
     use lody_app::{ClockPort, SequentialIdGenerator, VirtualClock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn chat_discovery_offers_interrupt_in_single_and_batch_requests() {
+        let chat = builtin_tool_definitions()
+            .iter()
+            .find(|tool| tool["name"] == "lody_session_chat")
+            .unwrap();
+        let properties = &chat["inputSchema"]["properties"];
+        for scope in [
+            properties,
+            &properties["defaults"]["properties"],
+            &properties["items"]["items"]["properties"],
+        ] {
+            assert_eq!(
+                scope["deliveryMode"]["enum"],
+                json!(["queue", "steer", "interrupt"])
+            );
+        }
+    }
 
     struct RecordingMcpAppService {
         ids: Arc<SequentialIdGenerator>,

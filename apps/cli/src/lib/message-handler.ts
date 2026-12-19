@@ -9056,7 +9056,7 @@ export class MessageHandler {
    */
   private withDaemonCommandScope<T>(run: () => T): T {
     const localSessionHost = {
-      cancelSession: async (sessionId, turnId) => {
+      cancelSession: async (sessionId, turnId, mode) => {
         const targetTurnId =
           turnId ?? this.executionService.getExecutionSnapshot(sessionId).activeTurnId;
         if (!targetTurnId) return { success: false, error: 'Session has no active turn' };
@@ -9067,6 +9067,7 @@ export class MessageHandler {
             workspaceId: this.workspaceId,
             sessionId,
             turnId: targetTurnId,
+            ...(mode === 'interrupt' ? { pauseInbox: false } : {}),
           },
           { pendingInput: 'preserve', prePromptSession: 'discard', pauseInbox: false }
         );
@@ -15326,9 +15327,8 @@ export class MessageHandler {
   }
 
   /**
-   * Process queued messages after a conversation round completes naturally.
-   * This is NOT called when the session is cancelled - cancellation means the user
-   * wants to pause, so we should not automatically process the next message.
+   * Recheck after natural completion or explicit interrupt-and-send.
+   * Ordinary Stop leaves the queue paused.
    */
   private async processMessageQueue(sessionId: SessionId): Promise<void> {
     void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);

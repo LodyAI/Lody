@@ -233,7 +233,6 @@ import {
   resolveSessionConversationSourceFence,
   stripInlineAttachmentSpansFromInputBlocks,
   resolveVisibleSessionGoal,
-  resolveActiveAssistantTurnId,
   resolveBaseBranchPreference,
   resolveProjectGitHubRepo,
   resolveProjectRepoLabel,
@@ -549,6 +548,7 @@ import {
 import { sessionLivePresenceAtomFamily } from '@/atoms/presence';
 import {
   resolveUnstartedTrailingDispatchAtMs,
+  isUnstartedTrailingDispatchPreStart,
   UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS,
 } from '@/lib/session-dispatch-state';
 import {
@@ -586,6 +586,7 @@ import {
   isLatestAssistantForkBlockedByAgentSwitch,
   resolveInFlightTurnAgentConfigId,
   resolveLastAssistantTurnIds,
+  resolveActiveAssistantTurnIdFromIndex,
 } from '@/lib/conversation-view';
 import {
   useOptimisticForkChatSurface,
@@ -4180,7 +4181,7 @@ export const SessionChatInterface = memo(
       return null;
     }, [liveSessionStatus, session.createdAt, t]);
 
-    /** The hydrated tail; every reader below that scans backwards for the latest turn uses it. */
+    /** The contiguous hydrated tail. Use the index for Stop even when bodies are missing. */
     const sessionHistory = sessionTailHistory;
     useObserveWakeTurn(session.id, sessionHistory);
     usePluginTurnEvents(
@@ -4332,26 +4333,33 @@ export const SessionChatInterface = memo(
     // "Starting…" showing forever, reading as a stuck-busy agent. Anchoring on
     // the durable timestamp (not mount time) makes a stalled turn report its
     // full age immediately after a reload instead of restarting the clock.
-    const pendingDispatchAtMs = useMemo(
-      () => resolveUnstartedTrailingDispatchAtMs(sessionHistory),
-      [sessionHistory]
-    );
-    const [dispatchNowMs, setDispatchNowMs] = useState(() => getServerNow());
+    // A gap in the hydrated bodies must neither resurrect an older pending
+    // user turn nor hide a new one. Keep the legacy read flag when available.
+    const tailIndex = (conversationView?.turnCount ?? 0) - 1;
+    const lastTurn =
+      tailIndex >= 0
+        ? (conversationView?.turn(tailIndex) ?? conversationView?.index(tailIndex))
+        : undefined;
+    const dispatchTail = lastTurn ? [lastTurn] : undefined;
+    const pendingDispatchAtMs = resolveUnstartedTrailingDispatchAtMs(dispatchTail);
+    const [expiredDispatch, setExpiredDispatch] = useState<number | null>(null);
     useEffect(() => {
-      if (pendingDispatchAtMs == null) return undefined;
-      const tick = () => setDispatchNowMs(getServerNow());
+      if (pendingDispatchAtMs == null) return;
       const remaining =
         pendingDispatchAtMs + UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS - getServerNow();
-      if (remaining <= 0) {
-        tick();
-        return undefined;
+      if (remaining <= 0 || remaining > UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS) {
+        setExpiredDispatch(pendingDispatchAtMs);
+        return;
       }
-      const timer = setTimeout(tick, remaining);
+      // A timer can fire slightly early or after a clock correction. Its
+      // completion must still retire this dispatch without another event.
+      const timer = setTimeout(() => setExpiredDispatch(pendingDispatchAtMs), remaining);
       return () => clearTimeout(timer);
     }, [pendingDispatchAtMs]);
     const hasPendingDispatch =
       pendingDispatchAtMs != null &&
-      dispatchNowMs - pendingDispatchAtMs < UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS;
+      expiredDispatch !== pendingDispatchAtMs &&
+      isUnstartedTrailingDispatchPreStart(dispatchTail, getServerNow());
     const isSessionWorking = isSessionActive || hasPendingDispatch;
 
     useAppStoreReviewPrompt({
@@ -4375,9 +4383,14 @@ export const SessionChatInterface = memo(
       return resolveActivityFromHistory(sessionHistory);
     }, [liveSessionStatus, sessionHistory]);
 
-    const activeAssistantTurnId = useMemo(() => {
-      return resolveActiveAssistantTurnId(sessionHistory);
-    }, [sessionHistory]);
+    // An earlier body may still be loading. Stop and send must target the
+    // actual last assistant, even if the contiguous hydrated tail ends earlier.
+    const activeAssistantTurnId = useMemo(
+      () =>
+        conversationView ? resolveActiveAssistantTurnIdFromIndex(conversationView) : undefined,
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [conversationView, conversationVersion]
+    );
     const messageQueue = useMemo(
       () => (sessionDoc?.mq ?? []) as MessageQueueItem[],
       [sessionDoc?.mq]
@@ -5995,7 +6008,8 @@ export const SessionChatInterface = memo(
           isPromptBusy: isAgentBusy,
           hasUnfinishedAssistantTurn: activeAssistantTurnId != null,
           queuedMessageBehavior,
-          nativeSteerSupport,
+          // Dispatch optimism can require queuing, but cannot identify a live target.
+          nativeSteerSupport: isSessionActive ? nativeSteerSupport : 'unknown',
           steerForceInterrupt,
         });
         const startedAtMs = getPerformanceNowMs();
@@ -6142,6 +6156,7 @@ export const SessionChatInterface = memo(
         queueInputBlocks,
         queuedMessageBehavior,
         nativeSteerSupport,
+        isSessionActive,
         sessionDocReady,
         selectedModeId,
         selectedModelId,
@@ -8010,19 +8025,35 @@ export const SessionChatInterface = memo(
     ]);
 
     const handleSteerQueuedMessage = useCallback(
-      async (item: MessageQueueItem) => {
+      async (item: MessageQueueItem, forceInterrupt = false) => {
         if (isExternalHistoryRefreshing || steeringQueueItemIdsRef.current.has(item.$cid)) return;
         const targetTurnId = activeAssistantTurnId;
-        const guide = Boolean(isSessionActive && targetTurnId && nativeSteerAvailable);
+        const guide = Boolean(
+          !forceInterrupt && isSessionActive && targetTurnId && nativeSteerAvailable
+        );
         if (targetTurnId && !guide && !item.paused && messageQueue[0]?.$cid !== item.$cid) return;
         steeringQueueItemIdsRef.current.add(item.$cid);
         try {
           if (runtime) {
-            const current = await runtime.sendResources.withSessionStore(session.id, (store) =>
-              store.getState().mq?.find((row) => row.$cid === item.$cid)
-            );
+            const current = await runtime.sendResources.withSessionStore(session.id, (store) => {
+              const queue = store.getState().mq ?? [];
+              const row = queue.find((candidate) => candidate.$cid === item.$cid);
+              if (targetTurnId && !guide && !row?.paused && queue[0]?.$cid !== item.$cid) return;
+              return row;
+            });
             if (!current) return;
             item = current as MessageQueueItem;
+          }
+          if (targetTurnId && !guide && !item.paused) {
+            // The head is already durable. Leave it available for retry if the
+            // machine is offline or never confirms release. Only the owner
+            // promotes this row, using the same ID, after the old turn exits.
+            void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+            await requestSessionCancel(session.id, targetTurnId, {
+              interrupt: true,
+              confirm: true,
+            });
+            return;
           }
           const inputConfig = normalizeSessionTurnInputConfig(item.acpSessionConfig);
           if (!inputConfig) throw new Error('Queued message input config is invalid');
