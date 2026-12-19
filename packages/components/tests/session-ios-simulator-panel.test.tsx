@@ -1076,6 +1076,111 @@ describe('SessionDevicePreviewPanel cache & shutdown', () => {
     }
   );
 
+  it.each(['ios', 'android'] as const)(
+    'destroys cached %s preview iframe and MessagePort when demoted to E2EE guest',
+    async (platform) => {
+      testDom.reconfigure({ url: 'file:///app/index.html' });
+      const proto = HTMLElement.prototype as HTMLElement & {
+        moveBefore?: (n: Node, c: Node | null) => void;
+      };
+      const orig = proto.moveBefore;
+      proto.moveBefore = function (n: Node, c: Node | null) {
+        this.insertBefore(n, c);
+      };
+      stubMessageChannel();
+      try {
+        let role: 'write' | 'read' = 'write';
+        const listeners = new Set<() => void>();
+        const store = createStore();
+        store.set(userAtom, { id: 'user-1', name: 'Sim User', email: 'sim@example.com' } as never);
+        store.set(runtimeAtom, {
+          workspaceId: WORKSPACE,
+          workspaceSlug: 'sim',
+          contentMode: 'e2ee',
+          protectedCodeCollabRole: {
+            get: () => role,
+            subscribe: (listener: () => void) => {
+              listeners.add(listener);
+              return () => listeners.delete(listener);
+            },
+          },
+          requestIosSimulatorControl: async ({ sessionId, command }) =>
+            answer({
+              sessionId,
+              devices:
+                command.action === 'list'
+                  ? [device({ udid: 'phone', name: 'iPhone 16', state: 'Booted' })]
+                  : undefined,
+              preview:
+                command.action !== 'list'
+                  ? preview({ operationId: 'op-demote', phase: 'ready', viewerUrl: VIEWER_URL })
+                  : undefined,
+            }),
+          requestAndroidEmulatorControl: makeAndroidControl({
+            devices: [androidDevice({ id: 'Pixel_9', name: 'Pixel 9' })],
+            onCommand: (_sid, cmd) =>
+              cmd.action !== 'list'
+                ? {
+                    operationId: 'op-demote',
+                    id: 'Pixel_9',
+                    phase: 'ready',
+                    viewerUrl: VIEWER_URL,
+                    transport: 'remote',
+                  }
+                : undefined,
+          }),
+        } as unknown as WorkspaceRuntime);
+        store.set(machineMetaCacheAtom, {
+          [getMachineRoomId(MACHINE)]: macMeta({
+            iosSimulator: 1,
+            iosSimulatorControls: 2,
+            androidEmulator: 1,
+          }),
+        });
+        store.set(lodyPresenceSyncStateAtom, 'idle');
+        container = document.createElement('div');
+        document.body.appendChild(container);
+        root = createRoot(container);
+        await act(async () => {
+          root?.render(
+            <Provider store={store}>
+              <SessionDevicePreviewPanel platform={platform} session={SESSION} active />
+            </Provider>
+          );
+        });
+        await flush();
+        const frame = container.querySelector('iframe')!;
+        const ports: MockPort[] = [];
+        vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(((
+          msg: unknown,
+          _t: string,
+          tr?: MockPort[]
+        ) => {
+          if ((msg as { type?: string })?.type === 'lody:ios-simulator:init' && tr?.[0]) {
+            ports.push(tr[0]);
+          }
+        }) as never);
+        await act(async () => frame.dispatchEvent(new Event('load')));
+        const port = ports[0]!;
+        expect(frame.isConnected).toBe(true);
+        expect(port.peer?.closed).not.toBe(true);
+
+        await act(async () => {
+          role = 'read';
+          for (const listener of listeners) listener();
+        });
+        await flush();
+        expect(container.querySelector('iframe')).toBeNull();
+        expect(frame.isConnected).toBe(false);
+        expect(port.peer?.closed).toBe(true);
+        expect(text()).toContain('cannot create, renew or revoke remote previews');
+      } finally {
+        if (orig) proto.moveBefore = orig;
+        else delete proto.moveBefore;
+      }
+    }
+  );
+
   it('offers split Stop preview shutdown only when iosSimulatorShutdown is advertised', async () => {
     const m = createFakeMachine({
       devices: [device({ udid: 'dev-1', name: 'iPhone 16', state: 'Booted' })],

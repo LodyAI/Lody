@@ -10,7 +10,7 @@ import type { LoroDocumentManager } from '../loro/doc';
 import { exportWorkspaceData } from './export-service';
 import { toExportSessionSummary } from './formatters';
 import { buildTranscriptMarkdown } from './markdown';
-import { prepareExportOutputDir } from './output-dir';
+import { ensureExportDir, prepareExportOutputDir } from './output-dir';
 
 vi.mock('@/utils/const', () => ({ LODY_SERVER_URL: 'https://api.example.test' }));
 
@@ -268,5 +268,63 @@ describe('prepareExportOutputDir', () => {
 
     await prepareExportOutputDir(target, { encrypted: true });
     expect((await stat(target)).mode & 0o777).toBe(0o700);
+  });
+
+  it('preserves existing parent directory permissions on encrypted export success and failure', async () => {
+    if (process.platform === 'win32') return;
+    const parent = await mkdtemp(path.join(tmpdir(), 'lody-export-parent-'));
+    tempDirs.push(parent);
+    await chmod(parent, 0o775);
+
+    // ensureExportDir only tightens newly created subdirectories.
+    const nested = path.join(parent, 'new-workspace', 'sessions');
+    await ensureExportDir(nested, { encrypted: true });
+    expect((await stat(parent)).mode & 0o777).toBe(0o775);
+    expect((await stat(path.join(parent, 'new-workspace'))).mode & 0o777).toBe(0o700);
+    expect((await stat(nested)).mode & 0o777).toBe(0o700);
+
+    // Full encrypted export into a fresh workspace subdir preserves parent mode on success.
+    const repo = await LoroRepo.create({});
+    await repo.upsertDocMeta('session-synthetic', {
+      id: 'synthetic',
+      title: 'Private export',
+      createdAt: '2026-01-01T00:00:00Z',
+    });
+    const successDir = path.join(parent, 'ws-ok');
+    const failDir = path.join(parent, 'ws-fail');
+    try {
+      await exportWorkspaceData({
+        manager: {
+          repo,
+          getSessionHistorySnapshot: async () => [],
+        } as unknown as LoroDocumentManager,
+        workspace: { id: 'ws-ok', slug: 'ws-ok', name: 'Protected', contentMode: 'e2ee' },
+        cliToken: 'synthetic',
+        outputDir: successDir,
+        downloadImages: false,
+      });
+      expect((await stat(parent)).mode & 0o777).toBe(0o775);
+      expect((await stat(successDir)).mode & 0o777).toBe(0o700);
+      expect((await stat(path.join(successDir, 'manifest.json'))).mode & 0o777).toBe(0o600);
+
+      // Failed export also leaves the existing parent directory untouched.
+      await expect(
+        exportWorkspaceData({
+          manager: {
+            repo,
+            getSessionHistorySnapshot: async () => {
+              throw new Error('synthetic export failure');
+            },
+          } as unknown as LoroDocumentManager,
+          workspace: { id: 'ws-fail', slug: 'ws-fail', name: 'Protected', contentMode: 'e2ee' },
+          cliToken: 'synthetic',
+          outputDir: failDir,
+          downloadImages: false,
+        })
+      ).rejects.toThrow('synthetic export failure');
+      expect((await stat(parent)).mode & 0o777).toBe(0o775);
+    } finally {
+      await repo.destroy();
+    }
   });
 });

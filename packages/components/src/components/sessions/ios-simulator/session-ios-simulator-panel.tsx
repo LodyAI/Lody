@@ -1458,8 +1458,9 @@ function PanelController(p: PanelProps) {
       if (was === 'preparing' && st.status.phase !== 'preparing' && live)
         void refs.current.refreshCatalog();
     }
-    if (st.status.phase !== 'ready') cache.clearDevicePreviewFrame(cacheKey);
-  }, [cacheKey, live, operationId, st.status.phase]);
+    if (st.status.phase !== 'ready' || blocker === 'read-only')
+      cache.clearDevicePreviewFrame(cacheKey);
+  }, [blocker, cacheKey, live, operationId, st.status.phase]);
 
   useEffect(() => {
     const { catalog, status, viewerState, viewerDiagnostics, chosenUdid, turns, viewMode } = st;

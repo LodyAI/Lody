@@ -20,17 +20,20 @@ export async function ensureExportDir(
   options?: ExportPermissionOptions
 ): Promise<void> {
   const encrypted = options?.encrypted === true;
-  await fs.mkdir(dirPath, { recursive: true, ...(encrypted ? { mode: 0o700 } : {}) });
-  if (!encrypted || process.platform === 'win32') return;
+  const firstCreated = await fs.mkdir(dirPath, {
+    recursive: true,
+    ...(encrypted ? { mode: 0o700 } : {}),
+  });
+  if (!encrypted || process.platform === 'win32' || !firstCreated) return;
   const resolvedTarget = path.resolve(dirPath);
-  const resolvedRoot = options?.rootDir ? path.resolve(options.rootDir) : resolvedTarget;
+  const resolvedFirstCreated = path.resolve(firstCreated);
   let current = resolvedTarget;
   while (true) {
     await fs.chmod(current, 0o700);
-    if (current === resolvedRoot) break;
+    if (current === resolvedFirstCreated) break;
     const parent = path.dirname(current);
     if (parent === current) break;
-    const rel = path.relative(resolvedRoot, parent);
+    const rel = path.relative(resolvedFirstCreated, parent);
     if (rel.startsWith('..') || path.isAbsolute(rel)) break;
     current = parent;
   }

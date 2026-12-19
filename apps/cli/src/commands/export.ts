@@ -16,7 +16,6 @@ import {
 } from '@/lib/command-runtime';
 import { exportWorkspaceData } from '@/lib/session-export';
 import { mapWithConcurrency } from '@/lib/session-export/concurrency';
-import { ensureExportDir } from '@/lib/session-export/output-dir';
 import { collectTodayExportPages, writeTodayExportToDirectory } from '@/lib/today/today-service';
 import type { WorkspaceSummary } from '@/lib/workspace';
 import { workspaceSupports } from '@lody/shared/workspace-streams-content';
@@ -102,13 +101,6 @@ export const exportCommand = new Command('export')
       const workspaces = options.allWorkspace
         ? await listWorkspaceCandidates(auth, offline)
         : [await resolveWorkspaceOrThrow(auth, options.workspace, offline)];
-
-      const hasEncryptedWorkspace = workspaces.some(
-        (workspace) => workspace.contentMode === 'e2ee'
-      );
-      if (hasEncryptedWorkspace) {
-        await ensureExportDir(outputDir, { encrypted: true });
-      }
 
       let totalSessions = 0;
       const warnings: string[] = [];
