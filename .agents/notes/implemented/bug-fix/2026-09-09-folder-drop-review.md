@@ -34,6 +34,15 @@ drive roots. The preload exposes a dedicated path bridge for dropped files.
   `apps/electron/src/preload/index.ts` now exposes only
   `__LODY_WEB_UTILS__.getPathForFile` in both context-isolation branches, and the
   preload test asserts it, so the renderer never depends on toolkit `window.electron`.
+- Unreadable drops: macOS guards another app's sandboxed data (WeChat, WeCom)
+  with a per-app "data from other apps" consent that never prompts. Until it is
+  granted under Privacy & Security › Files & Folders, the first read of the dropped
+  `File` fails with `NotReadableError` (TCC logs, 2026-12-12); a repeated drag
+  sometimes succeeds, for reasons the logs do not show. The drag pasteboard is no
+  substitute: WeChat sends only a file URL, and WeCom's full-size TIFF covers images
+  only. The desktop composer therefore reads one byte of each dropped file, attaches
+  the readable ones, and a toast names the rest with an
+  `app.openFilesAndFoldersSettings` shortcut.
 
 The product intent remains absolute-path directory mentions, with regular files
 still attached and unavailable browser/mobile paths ignored. No cloud or IPC
@@ -49,3 +58,6 @@ roots. Manual native drag-and-drop has not been exercised.
 The path bridge is pinned by the preload assertion in
 `apps/electron/src/main/ipc/ipc-channel-list.test.mjs` and the dropped-file send
 in `packages/components/tests/session-attachment-preparation.test.ts`.
+`packages/components/tests/file-drop.test.ts` and
+`packages/components/tests/chat-composer-focus.test.tsx` cover the unreadable split
+and the hint.

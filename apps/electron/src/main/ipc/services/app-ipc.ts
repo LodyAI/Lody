@@ -102,6 +102,10 @@ import {
   setHideWindowOnAutoLaunchEnabled
 } from '../../auto-launch-settings'
 
+const FILES_AND_FOLDERS_SETTINGS_URLS = [
+  'x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders',
+  'x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders'
+]
 const autoLaunchSupported = process.platform === 'darwin' || process.platform === 'win32'
 
 const CUTOVER_MODULE_KEYS = [
@@ -712,6 +716,23 @@ export class AppIpc extends ProductWindowIpcService {
     } catch (error) {
       return { opened: false, url: externalUrl, error: formatUnknownError(error) }
     }
+  }
+
+  /** Privacy & Security › Files & Folders, where macOS keeps per-app data access. */
+  @IpcMethod()
+  async openFilesAndFoldersSettings() {
+    if (process.platform !== 'darwin')
+      return { opened: false as const, error: 'unsupported_platform' }
+    let lastError = 'open_failed'
+    for (const target of FILES_AND_FOLDERS_SETTINGS_URLS) {
+      try {
+        await shell.openExternal(target)
+        return { opened: true as const }
+      } catch (error) {
+        lastError = formatUnknownError(error)
+      }
+    }
+    return { opened: false as const, error: lastError }
   }
 
   @IpcMethod()
