@@ -29,15 +29,17 @@ describe.skipIf(process.platform === 'win32')('terminal PTY termination', () => 
     await rm(root, { recursive: true, force: true });
   });
 
-  it('keeps human terminal Session context without inheriting Agent restrictions', async () => {
+  it('keeps human terminal Session context without inheriting Agent restrictions or broker credential context files', async () => {
     const shell = path.join(root, 'human-shell');
     await writeFile(
       shell,
-      '#!/bin/sh\nprintf \'LODY_ENV={"LODY_SESSION_ID":"%s","LODY_AGENT_SESSION_ID":"%s"}\\n\' "$LODY_SESSION_ID" "$LODY_AGENT_SESSION_ID"\n',
+      '#!/bin/sh\nprintf \'LODY_ENV={"LODY_SESSION_ID":"%s","LODY_AGENT_SESSION_ID":"%s","LODY_GIT_CRED_CONTEXT_FILE":"%s","LODY_GIT_CRED_CONTEXT_TOKEN":"%s"}\\n\' "$LODY_SESSION_ID" "$LODY_AGENT_SESSION_ID" "$LODY_GIT_CRED_CONTEXT_FILE" "$LODY_GIT_CRED_CONTEXT_TOKEN"\n',
       { mode: 0o700 }
     );
     vi.stubEnv('SHELL', shell);
     vi.stubEnv('LODY_AGENT_SESSION_ID', 'daemon-agent-session');
+    vi.stubEnv('LODY_GIT_CRED_CONTEXT_FILE', '/tmp/stale-broker.json.contexts/old.json');
+    vi.stubEnv('LODY_GIT_CRED_CONTEXT_TOKEN', 'stale-token');
     const service = makeTerminalPtyService({ logger, resolveSessionWorkdir: async () => root });
     const observed = Promise.withResolvers<NodeJS.ProcessEnv>();
     const exited = Promise.withResolvers<void>();
@@ -55,7 +57,12 @@ describe.skipIf(process.platform === 'win32')('terminal PTY termination', () => 
       await service.open({ sessionId: 'human-session', cols: 80, rows: 24 });
       const env = await observed.promise;
       await exited.promise;
-      expect(env).toEqual({ LODY_SESSION_ID: 'human-session', LODY_AGENT_SESSION_ID: '' });
+      expect(env).toEqual({
+        LODY_SESSION_ID: 'human-session',
+        LODY_AGENT_SESSION_ID: '',
+        LODY_GIT_CRED_CONTEXT_FILE: '',
+        LODY_GIT_CRED_CONTEXT_TOKEN: '',
+      });
       expect(scheduleRequesterSessionId(undefined, env)).toBeUndefined();
     } finally {
       service.closeAll();

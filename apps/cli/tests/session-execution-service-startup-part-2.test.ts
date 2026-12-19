@@ -542,6 +542,11 @@ describe('SessionExecutionService', () => {
       current: { fingerprint: 'config-a' },
       reuse: true,
     },
+    {
+      scenario: 'stale or unreadable GitHub credential context',
+      live: true,
+      githubCredentialsNeedRefresh: true,
+    },
   ] as Array<{
     scenario: string;
     live: boolean;
@@ -551,10 +556,21 @@ describe('SessionExecutionService', () => {
     mcp?: string[];
     mounted?: { fingerprint: string | undefined; authRevisions?: Record<string, number> };
     current?: { fingerprint: string | undefined; authRevisions?: Record<string, number> };
+    githubCredentialsNeedRefresh?: boolean;
     reuse?: boolean;
   }>)(
     'restores ACP with frozen configuration after $scenario',
-    async ({ live, starting, memory, previousMcp, mcp, mounted, current, reuse }) => {
+    async ({
+      live,
+      starting,
+      memory,
+      previousMcp,
+      mcp,
+      mounted,
+      current,
+      githubCredentialsNeedRefresh,
+      reuse,
+    }) => {
       const mcpServerIds = mcp as SessionConfig['mcpServerIds'] | undefined;
       const events: string[] = [];
       const codexAuth = {
@@ -635,6 +651,9 @@ describe('SessionExecutionService', () => {
       };
       const sessionManager = {
         getSession: vi.fn(() => (retired ? null : oldSession)),
+        githubCredentialsNeedRefresh: vi.fn(
+          (session: unknown) => session === oldSession && Boolean(githubCredentialsNeedRefresh)
+        ),
         retireSessionForReconfiguration: async (session: unknown) => {
           expect(session).toBe(oldSession);
           retired = true;
@@ -2429,9 +2448,11 @@ describe('SessionExecutionService', () => {
     });
 
     it('preserves pendingAcpFork without fallback when authentication is required', async () => {
-      const createSession = vi.fn().mockRejectedValueOnce(
-        new Error('[ACP_FORK_FAILED] Authentication required: please run /login')
-      );
+      const createSession = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new Error('[ACP_FORK_FAILED] Authentication required: please run /login')
+        );
       const harness = createDeferredForkHarness({
         sessionId: 'session-lazy-fork-auth' as SessionId,
         history: baseForkHistory,

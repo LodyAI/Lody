@@ -13,7 +13,7 @@ import {
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import os from 'os';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { Session } from '../src/session/session';
 
@@ -26,7 +26,10 @@ import type { LoroDocumentManager } from '../src/lib/loro/doc';
 import type { Logger } from '../src/utils/logger';
 import type { SessionSandbox, SessionSandboxLimits } from '../src/session/session-sandbox';
 import type { GitHubTokenManager } from '../src/lib/github-token-manager';
-import { GitCredentialBroker } from '../src/lib/git-credential-broker';
+import {
+  GitCredentialBroker,
+  isGitCredentialLeaseContextReadable,
+} from '../src/lib/git-credential-broker';
 import { createTestCloudPort } from './test-cloud-port';
 
 // Sessions borrow the same explicit application owner as production launchers.
@@ -359,6 +362,111 @@ describe('SessionManager sandbox rebalance', () => {
         await expect(session.exec('git', ['status'], directory, false)).rejects.toThrow(
           'not running'
         );
+      } finally {
+        await broker.shutdown();
+        vi.unstubAllEnvs();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.each([
+    { reason: 'missing context file', expectedError: 'github_runtime_context_unreadable' },
+    { reason: 'corrupted context file', expectedError: 'github_runtime_context_unreadable' },
+    { reason: 'revoked lease', expectedError: 'github_runtime_context_invalid' },
+  ] as const)(
+    'retires a mounted session before prompt submission on $reason so old sessions do not stay stuck on context_unreadable',
+    async ({ reason, expectedError }) => {
+      const directory = mkdtempSync(path.join(os.tmpdir(), 'lody-stale-context-'));
+      vi.stubEnv('LODY_DATA_DIR', directory);
+      const document = createWorkspaceDocument();
+      vi.mocked(document.repo.getDocMeta).mockResolvedValue({
+        meta: { userId: 'user-1' },
+      } as never);
+      const sandbox = createSandbox();
+      const manager = new SessionManager(
+        createSilentLogger(),
+        'token',
+        'machine-1',
+        'workspace-1',
+        document,
+        { cloudPort: createTestCloudPort(), sessionSandboxFactory: async () => sandbox }
+      );
+      const tokenManager = {} as GitHubTokenManager;
+      const broker = new GitCredentialBroker({
+        tokenManager,
+        logger: createSilentLogger(),
+        workspaceId: 'workspace-1',
+        ownerUserId: 'user-1',
+      });
+      const credentials = acquireSessionCredentialsLegacy(broker, {
+        sessionId: 'session-1',
+        requesterUserId: 'user-1',
+        machineId: 'machine-1',
+      });
+      Object.assign(manager, { githubTokenManager: tokenManager, gitCredentialBroker: broker });
+      const config: SessionConfig = {
+        ...createConfig('session-1'),
+        githubRepo: 'owner/repo',
+      };
+      const internals = manager as unknown as {
+        createSessionInner(
+          config: SessionConfig,
+          credentials: SessionCredentials
+        ): Promise<Session>;
+        prepareGitHubRepoSessionConfig(config: SessionConfig): Promise<SessionCredentials>;
+      };
+      const session = await internals.createSessionInner(
+        { ...config, workdir: directory },
+        credentials
+      );
+      let terminated = false;
+      session.on('terminated', () => {
+        terminated = true;
+      });
+      try {
+        expect(credentials.mode).toBe('managed');
+        if (credentials.mode !== 'managed') throw new Error('Expected managed credentials');
+        expect(credentials.lease.contextFilePath).toBeTruthy();
+        expect(manager.githubCredentialsNeedRefresh(session)).toBe(false);
+
+        if (reason === 'missing context file') {
+          unlinkSync(credentials.lease.contextFilePath!);
+        } else if (reason === 'corrupted context file') {
+          writeFileSync(credentials.lease.contextFilePath!, '{not-valid-json', 'utf8');
+        } else {
+          credentials.lease.revoke();
+        }
+
+        expect(manager.githubCredentialsNeedRefresh(session)).toBe(true);
+        // Steer/non-replaceable callers fail closed without crossing a runtime handoff.
+        await expect(manager.validateSessionCredentials(session, 'user-1')).rejects.toThrow(
+          expectedError
+        );
+        expect(manager.getSession(config.sessionId!)).toBe(session);
+        expect(terminated).toBe(false);
+
+        // Before prompt submission, the mounted session is retired so the next turn restores fresh credentials.
+        await expect(
+          manager.validateSessionCredentials(session, 'user-1', 'replace-before-prompt')
+        ).resolves.toBe('retired');
+        expect(manager.getSession(config.sessionId!)).toBeNull();
+        expect(credentials.lease.active).toBe(false);
+        expect(terminated).toBe(true);
+
+        const replacement = await internals.prepareGitHubRepoSessionConfig({
+          ...config,
+          resume: true,
+        });
+        try {
+          if (replacement.mode !== 'managed') throw new Error('Expected managed credentials');
+          expect(replacement.lease.active).toBe(true);
+          expect(replacement.lease.contextToken).not.toBe(credentials.lease.contextToken);
+          expect(replacement.lease.contextFilePath).toBeTruthy();
+          expect(isGitCredentialLeaseContextReadable(replacement.lease)).toBe(true);
+        } finally {
+          await replacement.release();
+        }
       } finally {
         await broker.shutdown();
         vi.unstubAllEnvs();

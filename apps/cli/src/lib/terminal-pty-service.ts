@@ -20,7 +20,10 @@ import {
 } from '@lody/shared';
 import { getCachedLoginShellEnvSyncLegacy } from '@/agent/login-shell-env';
 import { mergeLoginShellEnv, withDefaultAcpPathEntries } from '@/agent/setting';
-import { LODY_GIT_CRED_CONTEXT_TOKEN_ENV } from '@/lib/git-credential-broker';
+import {
+  LODY_GIT_CRED_CONTEXT_FILE_ENV,
+  LODY_GIT_CRED_CONTEXT_TOKEN_ENV,
+} from '@/lib/git-credential-broker';
 import { clearManagedGhTokenEnv, LODY_MANAGED_GH_TOKEN_SHA256_ENV } from '@/lib/gh-token-env';
 import { applyRyugiHostsConfigEnv } from '@/lib/ryugi-host';
 import type { Logger } from '@/utils/logger';
@@ -46,6 +49,7 @@ const TERMINAL_ENV_BLOCKLIST = new Set([
   'LODY_GIT_CRED_BROKER_STATE_FILE',
   'LODY_GIT_CRED_BROKER_TOKEN',
   'LODY_GIT_CRED_BROKER_URL',
+  LODY_GIT_CRED_CONTEXT_FILE_ENV,
   LODY_GIT_CRED_CONTEXT_TOKEN_ENV,
   LODY_MANAGED_GH_TOKEN_SHA256_ENV,
 ]);
