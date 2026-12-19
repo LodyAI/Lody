@@ -4,6 +4,7 @@ import {
   canReadWorkspaceBot,
   verifyWorkspaceBotOwnership,
   type BotCollabRequestDoc,
+  type BotCollabRequestKind,
   type BotId,
   type MessageTextSpan,
   type SessionId,
@@ -106,7 +107,23 @@ export function extractDirectColleagueBotRequest(args: {
 }
 
 /**
- * Deterministically submits a direct `@ColleaguePrimaryBot <question>` request:
+ * Matches a leading `@<slug>` token in raw composer draft text against mentionable
+ * colleague Primary Bots so the composer can display the Notify / Request toggle
+ * only when the user is addressing a colleague directly.
+ */
+export function findLeadingColleagueBotMention<
+  T extends { readonly slug: string; readonly isColleaguePrimary: boolean },
+>(text: string, items: readonly T[]): T | null {
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith('@') || items.length === 0) return null;
+  const end = trimmed.search(/\s/);
+  const token = (end === -1 ? trimmed.slice(1) : trimmed.slice(1, end)).toLowerCase();
+  if (!token) return null;
+  return items.find((item) => item.isColleaguePrimary && item.slug.toLowerCase() === token) ?? null;
+}
+
+/**
+ * Deterministically submits a direct `@ColleaguePrimaryBot <text>` notification or request:
  * 1. Writes a `pending` `BotCollabRequestDoc` into Workspace Flock (zero wake on target Bot).
  * 2. Appends the requester's user turn + live `bot_collab_request` notice into `fromSessionId`
  *    so the requester tracks pending/approved/rejected state and reads the reply inline.
@@ -114,18 +131,29 @@ export function extractDirectColleagueBotRequest(args: {
 export async function submitDirectColleagueBotRequest(args: {
   runtime: WorkspaceRuntime;
   match: DirectColleagueBotRequestMatch;
+  kind?: BotCollabRequestKind;
   fromUserId: string;
   fromUserName?: string;
   fromSessionId: SessionId;
   fromBotId?: BotId;
   toOwnerName?: string;
 }): Promise<BotCollabRequestDoc> {
-  const { runtime, match, fromUserId, fromUserName, fromSessionId, fromBotId, toOwnerName } = args;
+  const {
+    runtime,
+    match,
+    kind = 'notify',
+    fromUserId,
+    fromUserName,
+    fromSessionId,
+    fromBotId,
+    toOwnerName,
+  } = args;
   const now = Date.now();
   const requestId = `req_${uuidv4()}`;
   const doc: BotCollabRequestDoc = {
     v: 1,
     id: requestId,
+    ...(kind === 'notify' ? { kind: 'notify' as const } : {}),
     toBotId: match.targetBot.id,
     toOwnerUserId: match.targetBot.ownerUserId,
     toBotName: match.targetBot.name,
@@ -177,6 +205,7 @@ export async function submitDirectColleagueBotRequest(args: {
             name: 'bot_collab_request',
             meta: {
               requestId,
+              ...(kind === 'notify' ? { kind: 'notify' as const } : {}),
               toBotId: doc.toBotId,
               toBotName: doc.toBotName,
               toOwnerUserId: doc.toOwnerUserId,

@@ -1,5 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  resolveBotCollabRequestKind,
   toRequesterVisibleCollabStatus,
   type BotCollabRequestDoc,
   type WorkspaceBot,
@@ -97,12 +98,15 @@ export function CollabOutcomeDetailView({
 }) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
+  const requestKind = resolveBotCollabRequestKind(request);
   const visibleStatus = toRequesterVisibleCollabStatus(request.status);
+  const replyText = request.status === 'completed' ? request.replyText : undefined;
   const outcomeCopy = formatCollabOutcomeCopy({
     status: visibleStatus,
+    kind: requestKind,
     isIncoming: false,
     targetName: targetOwnerName,
-    replyText: request.status === 'completed' ? request.replyText : undefined,
+    replyText,
     rejectionReason: request.status === 'rejected' ? request.rejectionReason : undefined,
     errorText: request.status === 'failed' ? request.error : undefined,
     t,
@@ -131,7 +135,11 @@ export function CollabOutcomeDetailView({
         <div {...stylex.props(styles.outcomeBody)}>{outcomeCopy}</div>
       ) : null}
       <div {...stylex.props(styles.footer)}>
-        <BotCollabStatusBadge status={visibleStatus} />
+        <BotCollabStatusBadge
+          status={visibleStatus}
+          kind={requestKind}
+          hasReply={Boolean(replyText)}
+        />
         {onMarkRead ? (
           <Button size="small" variant="secondary" disabled={busy} onClick={handleMarkRead}>
             {t('inbox.session.markRead', 'Mark read')}

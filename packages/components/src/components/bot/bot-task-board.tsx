@@ -10,6 +10,7 @@ import {
   findPrimaryWorkspaceBot,
   getServerNow,
   readSessionBotId,
+  resolveBotCollabRequestKind,
   toRequesterVisibleCollabStatus,
   type BotCollabRequestDoc,
   type SessionId,
@@ -831,6 +832,8 @@ function BotTaskBoardCollabSection({
   const HistoryChevron = historyExpanded ? ChevronDown : ChevronRight;
   const renderCollabCard = (item: BotTaskBoardCollabItem) => {
     const { request, targetOwnerName, targetAvatarUrl, visibleStatus } = item;
+    const requestKind = resolveBotCollabRequestKind(request);
+    const isNotify = requestKind === 'notify';
     const isIncoming = item.direction === 'incoming';
     const isSettledReceipt =
       visibleStatus === 'completed' || visibleStatus === 'rejected' || visibleStatus === 'failed';
@@ -838,11 +841,13 @@ function BotTaskBoardCollabSection({
     const canJump = Boolean(onJumpToCollabRequest && (!isIncoming || isSettledReceipt));
     const relTime = formatCompactRelativeTime(request.updatedAt || request.createdAt, nowMs);
     const isCancelling = cancellingCollabId === request.id;
+    const replyText = request.status === 'completed' ? request.replyText : undefined;
     const outcomePreview = formatCollabOutcomeCopy({
       status: visibleStatus,
+      kind: requestKind,
       isIncoming,
       targetName: targetOwnerName,
-      replyText: request.status === 'completed' ? request.replyText : undefined,
+      replyText,
       rejectionReason: request.status === 'rejected' ? request.rejectionReason : undefined,
       errorText: request.status === 'failed' ? request.error : undefined,
       includeDefaults: false,
@@ -852,6 +857,7 @@ function BotTaskBoardCollabSection({
       <div
         key={request.id}
         data-bot-task-board-collab-id={request.id}
+        data-bot-task-board-collab-kind={requestKind}
         data-bot-task-board-collab-direction={isIncoming ? 'incoming' : 'outgoing'}
         data-bot-task-board-collab-status={visibleStatus}
         {...stylex.props(styles.collabCard)}
@@ -871,15 +877,27 @@ function BotTaskBoardCollabSection({
             />
             <span {...stylex.props(styles.collabTitle)}>
               {isIncoming
-                ? t('bot.collab.incomingReceiptTitle', 'Request from {{name}}', {
-                    name: targetOwnerName,
-                  })
-                : t('bot.collab.cardTitle', "Request to {{name}}'s assistant", {
-                    name: targetOwnerName,
-                  })}
+                ? isNotify
+                  ? t('bot.collab.incomingNotifyTitle', 'Message from {{name}}', {
+                      name: targetOwnerName,
+                    })
+                  : t('bot.collab.incomingReceiptTitle', 'Request from {{name}}', {
+                      name: targetOwnerName,
+                    })
+                : isNotify
+                  ? t('bot.collab.notifyCardTitle', 'Message to {{name}}', {
+                      name: targetOwnerName,
+                    })
+                  : t('bot.collab.cardTitle', 'Request to {{name}}', {
+                      name: targetOwnerName,
+                    })}
             </span>
           </div>
-          <BotCollabStatusBadge status={visibleStatus} />
+          <BotCollabStatusBadge
+            status={visibleStatus}
+            kind={requestKind}
+            hasReply={Boolean(replyText)}
+          />
         </div>
 
         <div {...stylex.props(styles.collabPrompt)}>{request.prompt}</div>
@@ -926,7 +944,7 @@ function BotTaskBoardCollabSection({
     <section {...stylex.props(styles.section)} data-bot-task-board-collab="">
       <div {...stylex.props(styles.headingRow)}>
         <h3 {...stylex.props(styles.heading)}>
-          <span>{t('bot.collab.boardSectionTitle', 'Colleague requests')}</span>
+          <span>{t('bot.collab.boardSectionTitle', 'Colleague messages')}</span>
           {activeItems.length > 0 ? (
             <span {...stylex.props(styles.headingCount)}>{activeItems.length}</span>
           ) : null}
@@ -1176,7 +1194,7 @@ export function BotTaskBoardView({
           {activeCollabCount > 0 ? (
             <span {...stylex.props(styles.summaryItem)}>
               <span {...stylex.props(styles.summaryDot, styles.dotAccent)} />
-              {t('bot.collab.boardSectionTitle', 'Colleague requests')} {activeCollabCount}
+              {t('bot.collab.boardSectionTitle', 'Colleague messages')} {activeCollabCount}
             </span>
           ) : null}
           {BOT_TASK_BOARD_BUCKETS.map((bucket) => {

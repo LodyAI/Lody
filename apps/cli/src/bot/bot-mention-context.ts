@@ -189,7 +189,7 @@ export async function resolveBotMentionsPromptHeader(args: {
 
     if (bot.kind === 'primary') {
       lines.push(
-        `- [Bot: ${displayLabel} (botId: ${bot.id})] — Colleague's Primary Bot (bot name: "${botName}"${ownerPart}). Private conversation is not directly accessible. Reach via \`lody_bot_request\` with \`action: "send"\`, \`targetBotId: "${bot.id}"\`, and \`prompt\` (runs only after the owner approves; inspect replies with \`action: "status"\` or \`"list"\`).`
+        `- [Bot: ${displayLabel} (botId: ${bot.id})] — Colleague's Primary Bot (bot name: "${botName}"${ownerPart}). Private conversation is not directly accessible. Reach via \`lody_bot_request\` with \`action: "send"\`, \`targetBotId: "${bot.id}"\`, \`prompt\`, and optional \`kind\` (\`"notify"\` delivers a notice without starting their assistant; \`"request"\` runs only after the owner allows it).`
       );
       continue;
     }
@@ -203,7 +203,7 @@ export async function resolveBotMentionsPromptHeader(args: {
       ? `; or \`lody_session_chat\` with \`sessionId: "${memberSession.id}"\``
       : '';
     lines.push(
-      `- [Bot: ${displayLabel} (botId: ${bot.id})] — Shared Team Bot (name: "${botName}"${ownerPart})${descPart}. Reach via \`lody_bot_request\` with \`action: "send"\`, \`targetBotId: "${bot.id}"\`, and \`prompt\`${memberSessionPart}.`
+      `- [Bot: ${displayLabel} (botId: ${bot.id})] — Shared Team Bot (name: "${botName}"${ownerPart})${descPart}. Reach via \`lody_bot_request\` with \`action: "send"\`, \`targetBotId: "${bot.id}"\`, \`prompt\`, and optional \`kind\` (\`"notify"\` or \`"request"\`)${memberSessionPart}.`
     );
   }
 

@@ -1045,7 +1045,7 @@ export function BotDetail({ botId }: BotDetailProps) {
         })}
         description={t(
           'bot.collab.primaryGuardDescription',
-          'Direct chat with another member’s personal Bot is not available. Mention @{{name}} from your own conversation to send a request — their Bot only runs after they approve.',
+          'You can’t open a colleague’s personal chat directly. Mention @{{name}} from your own assistant to send a message or request help.',
           { name: colleagueName }
         )}
         actionLabel={
@@ -1118,10 +1118,7 @@ export function BotDetail({ botId }: BotDetailProps) {
             <div {...stylex.props(styles.sharedIntroPrivacyNote)}>
               <ShieldCheck size={14} aria-hidden="true" />
               <span>
-                {t(
-                  'bot.shared.privateChatHint',
-                  'Your chat history with this Bot is isolated and visible only to you.'
-                )}
+                {t('bot.shared.privateChatHint', 'Your chat history here is visible only to you.')}
               </span>
             </div>
             <Button

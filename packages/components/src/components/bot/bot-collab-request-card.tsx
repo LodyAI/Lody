@@ -1,6 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
 import {
   findPrimaryWorkspaceBot,
+  resolveBotCollabRequestKind,
   toRequesterVisibleCollabStatus,
   type BotCollabRequestNoticeMeta,
 } from '@lody/shared';
@@ -163,6 +164,8 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
     isIncoming && senderUserId ? findPrimaryWorkspaceBot(allBots, senderUserId) : null;
   const avatarUrl = isIncoming ? requesterBot?.avatarUrl : targetBot?.avatarUrl;
 
+  const requestKind = resolveBotCollabRequestKind(liveRequest ?? meta);
+  const isNotify = requestKind === 'notify';
   const visibleStatus = toRequesterVisibleCollabStatus(
     liveRequest?.status ?? meta.status ?? 'pending'
   );
@@ -178,6 +181,7 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
     visibleStatus === 'rejected' || visibleStatus === 'failed' || visibleStatus === 'cancelled'
       ? formatCollabOutcomeCopy({
           status: visibleStatus,
+          kind: requestKind,
           isIncoming,
           targetName,
           rejectionReason,
@@ -198,6 +202,7 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
     <div
       data-testid="bot-collab-request-card"
       data-request-id={meta.requestId}
+      data-request-kind={requestKind}
       data-request-direction={isIncoming ? 'incoming' : 'outgoing'}
       data-request-status={visibleStatus}
       {...stylex.props(styles.card)}
@@ -214,14 +219,22 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
           />
           <span {...stylex.props(styles.title)}>
             {isIncoming
-              ? t('bot.collab.incomingReceiptTitle', 'Request from {{name}}', { name: senderName })
-              : t('bot.collab.cardTitle', "Request to {{name}}'s assistant", {
-                  name: targetName,
-                })}
+              ? isNotify
+                ? t('bot.collab.incomingNotifyTitle', 'Message from {{name}}', { name: senderName })
+                : t('bot.collab.incomingReceiptTitle', 'Request from {{name}}', {
+                    name: senderName,
+                  })
+              : isNotify
+                ? t('bot.collab.notifyCardTitle', 'Message to {{name}}', { name: targetName })
+                : t('bot.collab.cardTitle', 'Request to {{name}}', { name: targetName })}
           </span>
         </div>
 
-        <BotCollabStatusBadge status={visibleStatus} />
+        <BotCollabStatusBadge
+          status={visibleStatus}
+          kind={requestKind}
+          hasReply={Boolean(replyText)}
+        />
       </div>
 
       {isIncoming ? <div {...stylex.props(styles.promptSnippet)}>{meta.prompt}</div> : null}
@@ -231,12 +244,16 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
           <div {...stylex.props(styles.replySection)}>
             {isIncoming ? (
               <span {...stylex.props(styles.replyLabel)}>
-                {t('bot.collab.sentReplyLabel', 'Reply sent on your behalf')}
+                {t('bot.collab.sentReplyLabel', 'Replied')}
               </span>
             ) : null}
             <div {...stylex.props(styles.replyBody)}>
               <MarkdownRenderer text={replyText} />
             </div>
+          </div>
+        ) : isIncoming && isNotify ? (
+          <div {...stylex.props(styles.statusNote)}>
+            {t('bot.collab.incomingAcknowledgedDefault', 'Marked as seen.')}
           </div>
         ) : null
       ) : outcomeCopy !== null ? (
@@ -247,16 +264,14 @@ export function BotCollabRequestCard({ meta }: BotCollabRequestCardProps) {
           <div {...stylex.props(styles.footerRow)}>
             <span {...stylex.props(styles.statusNote)}>
               {visibleStatus === 'pending'
-                ? t(
-                    'bot.collab.pendingHint',
-                    '{{name}} must approve before their assistant reads anything or replies.',
-                    { name: targetName }
-                  )
-                : t(
-                    'bot.collab.runningHint',
-                    '{{name}} approved your request. Waiting for their assistant to reply…',
-                    { name: targetName }
-                  )}
+                ? isNotify
+                  ? t('bot.collab.notifyPendingHint', 'Sent to {{name}}', { name: targetName })
+                  : t('bot.collab.pendingHint', 'Waiting for {{name}} to respond', {
+                      name: targetName,
+                    })
+                : t('bot.collab.runningHint', '{{name}} allowed this. Working on a reply…', {
+                    name: targetName,
+                  })}
             </span>
             {canCancel && liveRequest ? (
               <Button

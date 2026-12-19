@@ -14,6 +14,7 @@ import {
   pickBotCollabRequestBase,
   readSessionBotContextKind,
   readSessionBotId,
+  resolveBotCollabRequestKind,
   verifyWorkspaceBotOwnership,
   type BotCollabRequestAction,
   type BotCollabRequestDoc,
@@ -404,6 +405,8 @@ export class BotCollabRequestService {
       }
 
       switch (action.kind) {
+        case 'acknowledge':
+          return await this.handleAcknowledge(sessionId, targetBot, existing, action.replyText);
         case 'reject':
           return await this.handleReject(sessionId, targetBot, existing, action.reason);
         case 'approve':
@@ -425,12 +428,57 @@ export class BotCollabRequestService {
     }
   }
 
+  private async handleAcknowledge(
+    sessionId: SessionId,
+    targetBot: WorkspaceBot,
+    existing: BotCollabRequestDoc,
+    replyText?: string
+  ): Promise<SessionBotRequestsResponse> {
+    if (resolveBotCollabRequestKind(existing) !== 'notify') {
+      return this.reply(sessionId, {
+        ok: false,
+        requestId: existing.id,
+        status: existing.status,
+        error: 'Only notifications can be acknowledged',
+      });
+    }
+    if (existing.status !== 'pending') {
+      return this.reply(sessionId, {
+        ok: false,
+        requestId: existing.id,
+        status: existing.status,
+        error: `Notification is already ${existing.status}`,
+      });
+    }
+    const now = this.now();
+    const cleanedReply = replyText?.trim()
+      ? boundText(replyText, BOT_COLLAB_REQUEST_REPLY_MAX_CHARS)
+      : undefined;
+    await this.settleRequest(targetBot, {
+      ...pickBotCollabRequestBase(existing),
+      status: 'completed',
+      ...(cleanedReply ? { replyText: cleanedReply } : {}),
+      decidedAt: now,
+      completedAt: now,
+      updatedAt: now,
+    });
+    return this.reply(sessionId, { ok: true, requestId: existing.id, status: 'completed' });
+  }
+
   private async handleReject(
     sessionId: SessionId,
     targetBot: WorkspaceBot,
     existing: BotCollabRequestDoc,
     reason?: string
   ): Promise<SessionBotRequestsResponse> {
+    if (resolveBotCollabRequestKind(existing) === 'notify') {
+      return this.reply(sessionId, {
+        ok: false,
+        requestId: existing.id,
+        status: existing.status,
+        error: 'Notifications cannot be declined; acknowledge instead',
+      });
+    }
     if (existing.status !== 'pending') {
       return this.reply(sessionId, {
         ok: false,
@@ -471,6 +519,14 @@ export class BotCollabRequestService {
     existing: BotCollabRequestDoc,
     reviewBeforeSend: boolean
   ): Promise<SessionBotRequestsResponse> {
+    if (resolveBotCollabRequestKind(existing) === 'notify') {
+      return this.reply(sessionId, {
+        ok: false,
+        requestId: existing.id,
+        status: existing.status,
+        error: 'Notifications do not require approval; acknowledge instead',
+      });
+    }
     if (existing.status !== 'pending') {
       return this.reply(sessionId, {
         ok: false,
@@ -955,6 +1011,7 @@ export class BotCollabRequestService {
     const now = this.now();
     const candidates = allRequests.filter((req): req is SettledWakeCollabRequest => {
       if (req.wakeOnSettle !== true) return false;
+      if (resolveBotCollabRequestKind(req) === 'notify') return false;
       if (req.fromUserId !== this.deps.userId) return false;
       if (!isSettledWakeRequest(req)) return false;
       if (this.wokenResultIds.has(req.id) || this.inFlightWakes.has(req.id)) return false;
@@ -1045,7 +1102,11 @@ export class BotCollabRequestService {
       };
       const prompt = buildBotCollabResultWakePrompt(
         req.status === 'completed'
-          ? { ...wakeBase, status: 'completed', replyText: req.replyText }
+          ? {
+              ...wakeBase,
+              status: 'completed',
+              ...(req.replyText ? { replyText: req.replyText } : {}),
+            }
           : req.status === 'rejected'
             ? {
                 ...wakeBase,
@@ -1125,6 +1186,7 @@ export class BotCollabRequestService {
               meta: {
                 direction: 'incoming',
                 requestId: settled.id,
+                ...(settled.kind === 'notify' ? { kind: 'notify' as const } : {}),
                 toBotId: settled.toBotId,
                 toBotName: settled.toBotName,
                 toOwnerUserId: settled.toOwnerUserId,
@@ -1133,7 +1195,9 @@ export class BotCollabRequestService {
                 ...(fromUserName ? { fromUserName } : {}),
                 prompt: settled.prompt,
                 status: settled.status,
-                ...(settled.status === 'completed' ? { replyText: settled.replyText } : {}),
+                ...(settled.status === 'completed' && settled.replyText
+                  ? { replyText: settled.replyText }
+                  : {}),
                 ...(settled.status === 'rejected' && settled.rejectionReason
                   ? { rejectionReason: settled.rejectionReason }
                   : {}),

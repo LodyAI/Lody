@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BotCollabRequestActionSchema,
   buildBotCollabResultWakePrompt,
+  normalizeBotCollabRequestDoc,
   parseBotCollabResultWakePrompt,
+  resolveBotCollabRequestKind,
   type BotId,
 } from '../src/bot-requests';
 
@@ -53,5 +56,59 @@ describe('bot collaboration result wake prompts', () => {
       toOwnerUserId: 'alice',
       status: 'completed',
     });
+  });
+
+  it('normalizes notify vs request completion semantics and validates acknowledge actions', () => {
+    const base = {
+      v: 1,
+      id: 'req-notify-1',
+      toBotId,
+      toOwnerUserId: 'alice',
+      toBotName: 'Alice Assistant',
+      fromUserId: 'bob',
+      fromSessionId: 'sess-bob',
+      prompt: 'Release pushed back 1 hour',
+      createdAt: 100,
+      updatedAt: 200,
+    };
+    expect(resolveBotCollabRequestKind(undefined)).toBe('request');
+    expect(resolveBotCollabRequestKind({ kind: 'notify' })).toBe('notify');
+
+    expect(
+      normalizeBotCollabRequestDoc({ ...base, status: 'completed', completedAt: 200 })
+    ).toBeUndefined();
+    expect(
+      normalizeBotCollabRequestDoc({
+        ...base,
+        kind: 'notify',
+        status: 'completed',
+        completedAt: 200,
+      })
+    ).toMatchObject({ kind: 'notify', status: 'completed', completedAt: 200 });
+    expect(
+      normalizeBotCollabRequestDoc({
+        ...base,
+        kind: 'notify',
+        status: 'completed',
+        replyText: 'Thanks!',
+        completedAt: 200,
+      })
+    ).toMatchObject({ kind: 'notify', status: 'completed', replyText: 'Thanks!' });
+
+    expect(
+      BotCollabRequestActionSchema.safeParse({
+        kind: 'acknowledge',
+        toBotId,
+        requestId: 'req-notify-1',
+      }).success
+    ).toBe(true);
+    expect(
+      BotCollabRequestActionSchema.safeParse({
+        kind: 'acknowledge',
+        toBotId,
+        requestId: 'req-notify-1',
+        replyText: 'Got it, thanks',
+      }).success
+    ).toBe(true);
   });
 });

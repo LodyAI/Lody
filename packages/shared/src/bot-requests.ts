@@ -19,6 +19,14 @@ const BOT_COLLAB_REQUEST_ERROR_MAX_CHARS = 500;
 /** Max settled requests kept per target Bot in Workspace Flock so the catalog stays bounded. */
 export const BOT_COLLAB_REQUEST_RETENTION_LIMIT = 50;
 
+export const BOT_COLLAB_REQUEST_KINDS = ['request', 'notify'] as const;
+
+export type BotCollabRequestKind = (typeof BOT_COLLAB_REQUEST_KINDS)[number];
+
+export const resolveBotCollabRequestKind = (
+  req?: { readonly kind?: BotCollabRequestKind } | null
+): BotCollabRequestKind => (req?.kind === 'notify' ? 'notify' : 'request');
+
 export const BOT_COLLAB_REQUEST_STATUSES = [
   'pending',
   'running',
@@ -50,6 +58,8 @@ export const toRequesterVisibleCollabStatus = (
 export type BotCollabRequestBase = {
   readonly v: 1;
   readonly id: string;
+  /** `'notify'` delivers a message/FYI without approval or starting an agent session; omitted/`'request'` asks for approval before running. */
+  readonly kind?: BotCollabRequestKind;
   readonly toBotId: BotId;
   readonly toOwnerUserId: string;
   readonly toBotName: string;
@@ -88,8 +98,8 @@ export type BotCollabRequestDoc = BotCollabRequestBase &
       }
     | {
         readonly status: 'completed';
-        /** Final owner-approved reply returned to the requester. */
-        readonly replyText: string;
+        /** Final owner-approved reply returned to the requester (optional for acknowledged notifications). */
+        readonly replyText?: string;
         readonly completedAt: number;
         readonly decidedAt?: number;
         readonly executionSessionId?: SessionId;
@@ -120,6 +130,7 @@ export type BotCollabRequestDoc = BotCollabRequestBase &
 export const pickBotCollabRequestBase = (req: BotCollabRequestDoc): BotCollabRequestBase => ({
   v: req.v,
   id: req.id,
+  ...(req.kind === 'notify' ? { kind: 'notify' as const } : {}),
   toBotId: req.toBotId,
   toOwnerUserId: req.toOwnerUserId,
   toBotName: req.toBotName,
@@ -172,6 +183,14 @@ export const BotCollabRequestActionSchema = z.discriminatedUnion('kind', [
       toBotId: BotIdFieldSchema,
       requestId: z.string().trim().min(1).max(BOT_COLLAB_REQUEST_ID_MAX_CHARS),
       replyText: z.string().trim().min(1).max(BOT_COLLAB_REQUEST_REPLY_MAX_CHARS),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('acknowledge'),
+      toBotId: BotIdFieldSchema,
+      requestId: z.string().trim().min(1).max(BOT_COLLAB_REQUEST_ID_MAX_CHARS),
+      replyText: z.string().max(BOT_COLLAB_REQUEST_REPLY_MAX_CHARS).optional(),
     })
     .strict(),
   z
@@ -245,9 +264,11 @@ export const normalizeBotCollabRequestDoc = (
   const decidedAt = normalizeNonNegativeTimestamp(raw.decidedAt);
   const completedAt = normalizeNonNegativeTimestamp(raw.completedAt);
 
+  const kind: BotCollabRequestKind | undefined = raw.kind === 'notify' ? 'notify' : undefined;
   const base: BotCollabRequestBase = {
     v: 1,
     id,
+    ...(kind ? { kind } : {}),
     toBotId: toBotId as BotId,
     toOwnerUserId,
     toBotName,
@@ -276,11 +297,11 @@ export const normalizeBotCollabRequestDoc = (
         decidedAt,
       };
     case 'completed':
-      if (!replyText || completedAt === undefined) return undefined;
+      if (completedAt === undefined || (kind !== 'notify' && !replyText)) return undefined;
       return {
         ...base,
         status,
-        replyText,
+        ...(replyText ? { replyText } : {}),
         completedAt,
         ...(decidedAt !== undefined ? { decidedAt } : {}),
         ...(executionSessionId ? { executionSessionId: executionSessionId as SessionId } : {}),
@@ -341,7 +362,7 @@ type BotCollabResultWakePayload = {
   readonly toOwnerName?: string;
   readonly prompt: string;
 } & (
-  | { readonly status: 'completed'; readonly replyText: string }
+  | { readonly status: 'completed'; readonly replyText?: string }
   | { readonly status: 'rejected'; readonly rejectionReason?: string }
   | { readonly status: 'failed'; readonly error: string }
 );
@@ -387,7 +408,7 @@ export function buildBotCollabResultWakePrompt(payload: BotCollabResultWakePaylo
     escapeXmlTagNames(payload.prompt, COLLAB_WAKE_TAG_RE),
     '</original_prompt>',
   ];
-  if (payload.status === 'completed' && payload.replyText.trim()) {
+  if (payload.status === 'completed' && payload.replyText?.trim()) {
     lines.push(
       '<colleague_reply>',
       escapeXmlTagNames(payload.replyText, COLLAB_WAKE_TAG_RE),

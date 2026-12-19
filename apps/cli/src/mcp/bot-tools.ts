@@ -11,6 +11,7 @@ import {
   BOT_CARD_SUMMARY_MAX_CHARS,
   BOT_CARD_TITLE_MAX_CHARS,
   BOT_CLIENT_COMMANDS,
+  BOT_COLLAB_REQUEST_KINDS,
   BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS,
   BOT_LINKED_SESSIONS_MAX_COUNT,
   BOT_WORK_ITEMS_MAX_COUNT,
@@ -49,6 +50,7 @@ import {
   readMessageAuthor,
   readSessionBotContextKind,
   readSessionBotId,
+  resolveBotCollabRequestKind,
   resolveGitHubTriggerRepos,
   toRequesterVisibleCollabStatus,
   validateScheduleTrigger,
@@ -118,7 +120,13 @@ const BotRequestToolInputSchema = z
     action: z
       .enum(['send', 'status', 'list'])
       .describe(
-        'send: send a cross-member request to a colleague Primary Bot (requires owner approval before running); status: check one request by requestId; list: list recent requests you sent.'
+        'send: deliver a notification or collaboration request to a colleague Bot; status: check one item by requestId; list: list recent items.'
+      ),
+    kind: z
+      .enum(BOT_COLLAB_REQUEST_KINDS)
+      .optional()
+      .describe(
+        'For action="send": "notify" sends a notification directly without approval or starting the colleague’s assistant; "request" (default) waits for the colleague to allow or decline before their assistant runs.'
       ),
     targetBotId: z
       .string()
@@ -140,9 +148,7 @@ const BotRequestToolInputSchema = z
       .min(1)
       .max(BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS)
       .optional()
-      .describe(
-        'Question or request text to deliver for owner approval (required for action="send").'
-      ),
+      .describe('Notification text or request prompt to deliver (required for action="send").'),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -668,6 +674,7 @@ const buildTriggerEnableAction = (spec: {
 
 const formatCollabRequestSummary = (req: BotCollabRequestDoc) => ({
   requestId: req.id,
+  kind: resolveBotCollabRequestKind(req),
   toBotId: req.toBotId,
   toBotName: req.toBotName,
   toOwnerUserId: req.toOwnerUserId,
@@ -675,7 +682,7 @@ const formatCollabRequestSummary = (req: BotCollabRequestDoc) => ({
   ...(req.fromUserName ? { fromUserName: req.fromUserName } : {}),
   status: toRequesterVisibleCollabStatus(req.status),
   prompt: req.prompt,
-  ...(req.status === 'completed' ? { replyText: req.replyText } : {}),
+  ...(req.status === 'completed' && req.replyText ? { replyText: req.replyText } : {}),
   ...((req.status === 'rejected' || req.status === 'cancelled') && req.rejectionReason
     ? { rejectionReason: req.rejectionReason }
     : {}),
@@ -1422,10 +1429,10 @@ export function registerBotTools(deps: BotToolsDeps): void {
       BOT_REQUEST_TOOL_NAME,
       {
         summary:
-          'Send a cross-member request to a colleague Bot (requires owner approval) or inspect the status/reply of sent requests.',
-        title: 'Request colleague Bot',
+          'Send a notification or approval-gated request to a colleague Bot, or inspect sent status/replies.',
+        title: 'Message colleague Bot',
         description:
-          'Send a single-use collaboration request to another workspace member’s Bot (e.g. from a [Bot: <name> (botId: <id>)] mention or lody_catalog action:"bots") or inspect replies. The colleague’s owner must approve before their Bot executes; rejection or approved reply returns to this conversation. Actions: "send" (requires targetBotId and prompt), "status" (requires requestId), "list" (optional targetBotId filter). Ready to call directly without lody_help.',
+          'Send a notification (kind="notify") or single-use collaboration request (kind="request", default) to another workspace member’s Bot (from a [Bot: <name> (botId: <id>)] mention or lody_catalog action:"bots"), or inspect status/replies. Use kind="notify" for FYI messages that should not require approval or start their assistant. Use kind="request" when their assistant needs to run after the owner allows it. Actions: "send" (requires targetBotId and prompt), "status" (requires requestId), "list" (optional targetBotId filter). Ready to call directly without lody_help.',
         inputSchema: BotRequestToolInputSchema,
         exemptFromHelp: true,
       },
@@ -1499,9 +1506,11 @@ export function registerBotTools(deps: BotToolsDeps): void {
             fromUserName = resolvedFromName?.trim() || undefined;
             const toOwnerName = resolvedToOwnerName?.trim() || undefined;
 
+            const requestKind = args.kind === 'notify' ? 'notify' : 'request';
             const requestDoc: BotCollabRequestDoc = {
               v: 1,
               id: requestId,
+              ...(requestKind === 'notify' ? { kind: 'notify' as const } : {}),
               toBotId: targetBot.id,
               toOwnerUserId: targetBot.ownerUserId,
               toBotName: targetBot.name,
@@ -1512,7 +1521,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
               ...(fromBotId ? { fromBotId } : {}),
               prompt: args.prompt,
               status: 'pending',
-              wakeOnSettle: true,
+              ...(requestKind === 'request' ? { wakeOnSettle: true } : {}),
               createdAt: now,
               updatedAt: now,
             };
@@ -1544,6 +1553,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
                       name: 'bot_collab_request',
                       meta: {
                         requestId,
+                        ...(requestKind === 'notify' ? { kind: 'notify' as const } : {}),
                         toBotId: targetBot.id,
                         toBotName: targetBot.name,
                         toOwnerUserId: targetBot.ownerUserId,
@@ -1560,12 +1570,16 @@ export function registerBotTools(deps: BotToolsDeps): void {
             return jsonTextResult({
               ok: true,
               requestId,
+              kind: requestKind,
               status: 'pending',
               targetBotId: targetBot.id,
               targetBotName: targetBot.name,
               toOwnerUserId: targetBot.ownerUserId,
               ...(toOwnerName ? { toOwnerName } : {}),
-              note: 'Request sent. Waiting for the Bot owner to approve or reject before any execution occurs.',
+              note:
+                requestKind === 'notify'
+                  ? 'Notification sent. No assistant session was started on the colleague’s side.'
+                  : 'Request sent. Waiting for the owner to allow or decline before any execution occurs.',
             });
           }
 

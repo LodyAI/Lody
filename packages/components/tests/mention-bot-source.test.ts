@@ -10,7 +10,10 @@ import {
   type WorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
-import { extractDirectColleagueBotRequest } from '../src/components/bot/bot-collab-request-send';
+import {
+  extractDirectColleagueBotRequest,
+  findLeadingColleagueBotMention,
+} from '../src/components/bot/bot-collab-request-send';
 import {
   buildBotMentionItems,
   buildBotMentionRewrites,
@@ -135,5 +138,12 @@ describe('Bot mention source and direct colleague request routing', () => {
         workspaceId: wsId,
       })
     ).toBeNull();
+    expect(findLeadingColleagueBotMention('@Alice deploy at 4pm', itemsForBob)).toMatchObject({
+      value: alicePrimary.id,
+      isColleaguePrimary: true,
+    });
+    expect(findLeadingColleagueBotMention('  @alice', itemsForBob)?.value).toBe(alicePrimary.id);
+    expect(findLeadingColleagueBotMention('ping @Alice later', itemsForBob)).toBeNull();
+    expect(findLeadingColleagueBotMention('@Release-Bot check build', itemsForBob)).toBeNull();
   });
 });

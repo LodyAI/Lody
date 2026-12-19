@@ -4551,6 +4551,7 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
     meta: z
       .object({
         requestId: SharedTrimmedNonEmptyStringSchema,
+        kind: z.enum(['request', 'notify']).optional(),
         toBotId: BotIdSchema,
         toBotName: SharedStringSchema,
         toOwnerUserId: SharedTrimmedNonEmptyStringSchema,

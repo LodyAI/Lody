@@ -3,6 +3,8 @@ import {
   normalizeSessionInputBlocks,
   resolveActiveAssistantTurnId,
   toBotProfile,
+  type BotCollabRequestKind,
+  type BotId,
   type BotReplyRef,
   type MessageQueueItem,
   type SessionInputBlock,
@@ -114,11 +116,13 @@ import { BotConversationEmptyState } from './bot-conversation-empty-state';
 import { BotMessageStream, type BotMessageStreamHandle } from './bot-message-stream';
 import { usePendingBotDecisions } from './use-pending-bot-decisions';
 import { useRegisterActiveBotInboxDecisions } from '../../inbox';
+import { useBotMentionItems } from '@/components/mentions/mention-bot-source';
 import { BotComposerReplyBanner } from './bot-reply-ui';
 import { BotCollabApprovalBanner } from './bot-collab-approval-banner';
-import { isOwnPrimaryBotSession } from './bot-collab-shared';
+import { BotCollabSendModeBanner, isOwnPrimaryBotSession } from './bot-collab-shared';
 import {
   extractDirectColleagueBotRequest,
+  findLeadingColleagueBotMention,
   resolveWorkspaceMemberDisplayName,
   submitDirectColleagueBotRequest,
 } from './bot-collab-request-send';
@@ -276,10 +280,18 @@ export const BotChatSurface = memo(
     const inputAreaRef = useRef<SessionChatInputAreaHandle>(null);
     const directDispatchInFlightRef = useRef(false);
     const [inputActionState, setInputActionState] = useState<'ready' | 'dispatching'>('ready');
+    const [leadingColleagueBotId, setLeadingColleagueBotId] = useState<BotId | null>(null);
+    const leadingColleagueBotIdRef = useRef<BotId | null>(null);
+    const [directCollabKind, setDirectCollabKind] = useState<BotCollabRequestKind>('notify');
+    const directCollabKindRef = useRef<BotCollabRequestKind>('notify');
+    directCollabKindRef.current = directCollabKind;
 
     useEffect(() => {
       directDispatchInFlightRef.current = false;
       setInputActionState('ready');
+      leadingColleagueBotIdRef.current = null;
+      setLeadingColleagueBotId(null);
+      setDirectCollabKind('notify');
     }, [session.id]);
 
     const {
@@ -722,6 +734,21 @@ export const BotChatSurface = memo(
     );
 
     const isOwnPrimaryBot = isOwnPrimaryBotSession(bot, session.id, pendingSenderUserId);
+    const botMentionItems = useBotMentionItems({
+      enabled: isOwnPrimaryBot,
+      excludeBotId: bot?.id ?? null,
+    });
+    const handleComposerInputChange = useCallback(
+      (value: string) => {
+        const matched = findLeadingColleagueBotMention(value, botMentionItems);
+        const nextId = matched?.value ?? null;
+        if (leadingColleagueBotIdRef.current === nextId) return;
+        leadingColleagueBotIdRef.current = nextId;
+        setLeadingColleagueBotId(nextId);
+        setDirectCollabKind('notify');
+      },
+      [botMentionItems]
+    );
 
     const handleSendMessage = useCallback(
       async (
@@ -752,12 +779,16 @@ export const BotChatSurface = memo(
             await submitDirectColleagueBotRequest({
               runtime,
               match: directCollabMatch,
+              kind: directCollabKindRef.current,
               fromUserId: pendingSenderUserId,
               fromUserName,
               fromSessionId: session.id,
               fromBotId: bot?.id,
               toOwnerName,
             });
+            leadingColleagueBotIdRef.current = null;
+            setLeadingColleagueBotId(null);
+            setDirectCollabKind('notify');
             return true;
           } catch (error) {
             toast.error(
@@ -899,6 +930,19 @@ export const BotChatSurface = memo(
       </Suspense>
     ) : null;
 
+    const leadingColleagueItem =
+      isOwnPrimaryBot && leadingColleagueBotId
+        ? (botMentionItems.find(
+            (item) => item.isColleaguePrimary && item.value === leadingColleagueBotId
+          ) ?? null)
+        : null;
+    const collabSendModeBannerNode = leadingColleagueItem ? (
+      <BotCollabSendModeBanner
+        targetName={leadingColleagueItem.ownerName || leadingColleagueItem.label}
+        kind={directCollabKind}
+        onChange={setDirectCollabKind}
+      />
+    ) : null;
     const replyBannerNode =
       replyDraft && onClearReplyDraft ? (
         <BotComposerReplyBanner
@@ -906,6 +950,13 @@ export const BotChatSurface = memo(
           onClear={onClearReplyDraft}
           onOpenThread={onOpenThread}
         />
+      ) : null;
+    const composerBannerNode =
+      collabSendModeBannerNode || replyBannerNode ? (
+        <>
+          {collabSendModeBannerNode}
+          {replyBannerNode}
+        </>
       ) : null;
 
     const showInitialSkeleton =
@@ -1074,7 +1125,8 @@ export const BotChatSurface = memo(
                   onRemoveQueueItem={handleRemoveQueueItem}
                   composerAgent={composerAgent}
                   messageHistory={conversationView}
-                  replyBanner={replyBannerNode}
+                  onInputValueChange={isOwnPrimaryBot ? handleComposerInputChange : undefined}
+                  replyBanner={composerBannerNode}
                   replyTo={replyDraft}
                   onReplySubmitted={onClearReplyDraft}
                 />

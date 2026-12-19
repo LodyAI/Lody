@@ -994,7 +994,7 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
             term,
             {
               personalAssistantHint: (ownerName) =>
-                t('mention.bot.personalAssistantHint', '{{name}}’s Bot · Approval required', {
+                t('mention.bot.personalAssistantHint', '{{name}}’s assistant', {
                   name: ownerName,
                 }),
               teamBotHint: (ownerName) =>
@@ -1004,7 +1004,7 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
                     })
                   : t('mention.bot.teamBotHint', 'Team Bot'),
               myBotHint: t('mention.bot.myBotHint', 'My Bot'),
-              requiresApproval: t('mention.bot.requiresApproval', 'Requires owner approval'),
+              requiresApproval: t('mention.bot.requiresApproval', 'Notify or request help'),
               directChatAvailable: t('mention.bot.directChatAvailable', 'Team shared'),
               ownerRowLabel: t('mention.bot.ownerLabel', 'Owner'),
               botNameRowLabel: t('mention.bot.botNameLabel', 'Assistant'),

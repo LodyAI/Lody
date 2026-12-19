@@ -3,6 +3,7 @@ import {
   canManageWorkspaceBot,
   type BotCollabRequestAction,
   type BotCollabRequestDoc,
+  type BotCollabRequestKind,
   type BotCollabRequestStatus,
   type LocalSessionControlRequest,
   type LocalSessionControlResponse,
@@ -11,10 +12,11 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { Spinner } from '@lody/ui/spinner';
-import { radius, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { corner, radius, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
 import type { TFunction } from 'i18next';
 import { useAtomValue } from 'jotai';
-import { AlertCircle, CheckCircle2, Clock, XCircle } from 'lucide-react';
+import { AlertCircle, Bell, CheckCircle2, Clock, Sparkles, XCircle } from 'lucide-react';
 import { useCallback, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
@@ -37,6 +39,64 @@ const styles = stylex.create({
     lineHeight: textScale.captionLeading,
     fontWeight: 600,
     flexShrink: 0,
+  },
+  sendModeBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    flexWrap: 'wrap',
+    paddingBlock: 6,
+    paddingInline: 10,
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: colors.secondaryBackground,
+    fontSize: textScale.captionSize,
+    lineHeight: textScale.captionLeading,
+    color: colors.secondaryLabel,
+  },
+  sendModeLeft: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    minWidth: 0,
+  },
+  sendModeTarget: {
+    fontWeight: 600,
+    color: colors.label,
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+  },
+  sendModeGroup: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    flexShrink: 0,
+  },
+  sendModePill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    height: 24,
+    paddingInline: 8,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+    borderRadius: radius.full,
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    color: colors.secondaryLabel,
+    fontFamily: 'inherit',
+    fontSize: textScale.captionSize,
+    lineHeight: textScale.captionLeading,
+    fontWeight: 500,
+    cursor: 'pointer',
+  },
+  sendModePillActive: {
+    backgroundColor: colors.elevatedBackground,
+    borderColor: colors.separator,
+    color: colors.label,
+    fontWeight: 600,
   },
 });
 
@@ -168,28 +228,94 @@ export function useCancelBotCollabRequest(): {
   return { cancelRequest, cancellingId, canCancel: Boolean(runtime) };
 }
 
-export function BotCollabStatusBadge({ status }: { status: RequesterVisibleCollabStatus }) {
+export function BotCollabSendModeBanner({
+  targetName,
+  kind,
+  onChange,
+}: {
+  targetName: string;
+  kind: BotCollabRequestKind;
+  onChange: (next: BotCollabRequestKind) => void;
+}) {
+  const { t } = useTranslation();
+  const isNotify = kind === 'notify';
+  return (
+    <div {...stylex.props(styles.sendModeBanner)} data-bot-collab-send-mode={kind}>
+      <div {...stylex.props(styles.sendModeLeft)}>
+        <span {...stylex.props(styles.sendModeTarget)}>
+          {t('bot.collab.sendModeTo', 'To {{name}}', { name: targetName })}
+        </span>
+        <span>
+          {isNotify
+            ? t('bot.collab.sendModeNotifyHint', 'Notice only')
+            : t('bot.collab.sendModeRequestHint', 'Needs approval')}
+        </span>
+      </div>
+      <div {...stylex.props(styles.sendModeGroup)} role="group">
+        <button
+          type="button"
+          aria-pressed={isNotify}
+          data-bot-collab-mode="notify"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => onChange('notify')}
+          {...stylex.props(styles.sendModePill, isNotify && styles.sendModePillActive)}
+        >
+          <Bell size={11} aria-hidden="true" />
+          {t('bot.collab.sendModeNotify', 'Notify')}
+        </button>
+        <button
+          type="button"
+          aria-pressed={!isNotify}
+          data-bot-collab-mode="request"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => onChange('request')}
+          {...stylex.props(styles.sendModePill, !isNotify && styles.sendModePillActive)}
+        >
+          <Sparkles size={11} aria-hidden="true" />
+          {t('bot.collab.sendModeRequest', 'Request help')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function BotCollabStatusBadge({
+  status,
+  kind = 'request',
+  hasReply = true,
+}: {
+  status: RequesterVisibleCollabStatus;
+  kind?: BotCollabRequestKind;
+  hasReply?: boolean;
+}) {
   const { t } = useTranslation();
   switch (status) {
     case 'pending':
-      return (
+      return kind === 'notify' ? (
+        <span {...stylex.props(styles.statusBadge, botSurface.toneAccent)}>
+          <Bell size={11} aria-hidden="true" />
+          {t('bot.collab.statusNotifyPending', 'Sent')}
+        </span>
+      ) : (
         <span {...stylex.props(styles.statusBadge, botSurface.toneWarning)}>
           <Clock size={11} aria-hidden="true" />
-          {t('bot.collab.statusPending', 'Waiting for approval')}
+          {t('bot.collab.statusPending', 'Pending')}
         </span>
       );
     case 'running':
       return (
         <span {...stylex.props(styles.statusBadge, botSurface.toneAccent)}>
           <Spinner size="small" />
-          {t('bot.collab.statusRunning', 'Approved · Processing')}
+          {t('bot.collab.statusRunning', 'In progress')}
         </span>
       );
     case 'completed':
       return (
         <span {...stylex.props(styles.statusBadge, botSurface.toneSuccess)}>
           <CheckCircle2 size={11} aria-hidden="true" />
-          {t('bot.collab.statusCompleted', 'Replied')}
+          {kind === 'notify' && !hasReply
+            ? t('bot.collab.statusAcknowledged', 'Seen')
+            : t('bot.collab.statusCompleted', 'Replied')}
         </span>
       );
     case 'rejected':
@@ -217,6 +343,7 @@ export function BotCollabStatusBadge({ status }: { status: RequesterVisibleColla
 
 export function formatCollabOutcomeCopy(args: {
   status: RequesterVisibleCollabStatus;
+  kind?: BotCollabRequestKind;
   isIncoming: boolean;
   targetName: string;
   replyText?: string | null;
@@ -227,6 +354,7 @@ export function formatCollabOutcomeCopy(args: {
 }): string | null {
   const {
     status,
+    kind = 'request',
     isIncoming,
     targetName,
     replyText,
@@ -236,10 +364,12 @@ export function formatCollabOutcomeCopy(args: {
     t,
   } = args;
   if (status === 'completed') {
-    if (!replyText) return null;
-    return isIncoming
-      ? `${t('bot.collab.sentReplyLabel', 'Reply sent on your behalf')}: ${replyText}`
-      : replyText;
+    if (!replyText) {
+      return kind === 'notify' && isIncoming && includeDefaults
+        ? t('bot.collab.incomingAcknowledgedDefault', 'Marked as seen.')
+        : null;
+    }
+    return isIncoming ? `${t('bot.collab.sentReplyLabel', 'Replied')}: ${replyText}` : replyText;
   }
   if (status === 'rejected') {
     if (isIncoming) {
@@ -254,11 +384,7 @@ export function formatCollabOutcomeCopy(args: {
           name: targetName,
           reason: rejectionReason,
         })
-      : t(
-          'bot.collab.rejectedDefault',
-          '{{name}} declined this request. Their assistant did not run or read any private data.',
-          { name: targetName }
-        );
+      : t('bot.collab.rejectedDefault', '{{name}} declined this request.', { name: targetName });
   }
   if (status === 'failed') {
     return (
@@ -269,7 +395,7 @@ export function formatCollabOutcomeCopy(args: {
     );
   }
   if (status === 'cancelled' && includeDefaults) {
-    return t('bot.collab.cancelledDefault', 'You cancelled this request before approval.');
+    return t('bot.collab.cancelledDefault', 'You cancelled this.');
   }
   return null;
 }

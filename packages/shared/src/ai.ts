@@ -1806,6 +1806,7 @@ export type BotTriggerReceiptMeta = {
 
 export type BotCollabRequestNoticeMeta = {
   readonly requestId: string;
+  readonly kind?: import('./bot-requests').BotCollabRequestKind;
   readonly toBotId: import('./ids').BotId;
   readonly toBotName: string;
   readonly toOwnerUserId: string;

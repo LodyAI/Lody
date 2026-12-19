@@ -800,4 +800,103 @@ describe('BotCollabRequestService', () => {
     expect(restartedEnqueue).not.toHaveBeenCalled();
     expect(await fixture.readQueue(bobPrimarySessionId)).toHaveLength(0);
   });
+
+  it('acknowledges notifications without spawning an execution session, blocks approve/reject, and skips wakeOnSettle', async () => {
+    const fixture = await createTestHarness();
+    await seedAlicePrimary(fixture);
+    seedRequest(fixture, 'req-notify-plain', {
+      kind: 'notify',
+      prompt: 'Deploy window moved to 16:00.',
+      wakeOnSettle: true,
+    });
+    seedRequest(fixture, 'req-notify-reply', {
+      kind: 'notify',
+      prompt: 'Staging is back online.',
+    });
+    seedRequest(fixture, 'req-task-only', {
+      prompt: 'Please check the Q4 report.',
+    });
+
+    const enqueueSessionCheck = vi.fn();
+    const service = createService(fixture, { now: () => 5000, enqueueSessionCheck });
+
+    expect(
+      await service.handleAction(alicePrimarySessionId, {
+        kind: 'approve',
+        toBotId: alicePrimaryBotId,
+        requestId: 'req-notify-plain',
+      })
+    ).toMatchObject({ ok: false });
+    expect(
+      await service.handleAction(alicePrimarySessionId, {
+        kind: 'reject',
+        toBotId: alicePrimaryBotId,
+        requestId: 'req-notify-plain',
+      })
+    ).toMatchObject({ ok: false });
+    expect(
+      await service.handleAction(alicePrimarySessionId, {
+        kind: 'acknowledge',
+        toBotId: alicePrimaryBotId,
+        requestId: 'req-task-only',
+      })
+    ).toMatchObject({ ok: false });
+
+    const readRequest = (id: string) =>
+      readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[id];
+    const ackPlain = await service.handleAction(alicePrimarySessionId, {
+      kind: 'acknowledge',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-notify-plain',
+    });
+    expect(ackPlain).toMatchObject({ ok: true, status: 'completed' });
+    const plainStored = readRequest('req-notify-plain');
+    expect(plainStored).toMatchObject({
+      kind: 'notify',
+      status: 'completed',
+      completedAt: 5000,
+    });
+    expect(plainStored?.status === 'completed' ? plainStored.replyText : undefined).toBeUndefined();
+
+    const ackReply = await service.handleAction(alicePrimarySessionId, {
+      kind: 'acknowledge',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-notify-reply',
+      replyText: '  Thanks for the heads-up!  ',
+    });
+    expect(ackReply).toMatchObject({ ok: true, status: 'completed' });
+    expect(readRequest('req-notify-reply')).toMatchObject({
+      kind: 'notify',
+      status: 'completed',
+      replyText: 'Thanks for the heads-up!',
+    });
+
+    // Zero execution sessions created and owner queue remains empty.
+    expect(enqueueSessionCheck).not.toHaveBeenCalled();
+    const nonFlockDocIds = (await fixture.repo.listDoc())
+      .map((entry) => entry.docId)
+      .filter((docId) => docId !== flockDocId);
+    expect(nonFlockDocIds).toEqual([getSessionRoomId(alicePrimarySessionId)]);
+    expect(await fixture.readQueue(alicePrimarySessionId)).toHaveLength(0);
+
+    const receipt = await fixture.readReceipt(alicePrimarySessionId, 'req-notify-plain');
+    expect(receipt).toMatchObject({
+      state: 'ready',
+      turn: {
+        role: 'assistant',
+        items: [
+          {
+            type: 'system_notice',
+            name: 'bot_collab_request',
+            meta: {
+              direction: 'incoming',
+              requestId: 'req-notify-plain',
+              kind: 'notify',
+              status: 'completed',
+            },
+          },
+        ],
+      },
+    });
+  });
 });

@@ -1,5 +1,6 @@
 import {
   canManageWorkspaceBot,
+  resolveBotCollabRequestKind,
   toRequesterVisibleCollabStatus,
   type BotCollabRequestAction,
   type BotCollabRequestDoc,
@@ -142,69 +143,92 @@ export function BotCollabInboxSource() {
             };
 
             const itemId = `bot-collab:${req.id}:${req.status}`;
+            const isNotify = resolveBotCollabRequestKind(req) === 'notify';
             const actions: InboxAction[] =
-              req.status === 'pending'
+              req.status === 'pending' && isNotify
                 ? [
                     {
-                      id: 'approve',
-                      label: t('bot.collab.approveAndReplyAction', 'Approve & reply'),
+                      id: 'acknowledge',
+                      label: t('bot.collab.acknowledgeAction', 'Got it'),
                       tone: 'primary',
                       onExecute: () =>
                         sendCollabAction(ownedBot, {
-                          kind: 'approve',
+                          kind: 'acknowledge',
                           toBotId: ownedBot.id,
                           requestId: req.id,
-                          reviewBeforeSend: false,
                         }),
                     },
                     {
-                      id: 'draft',
-                      label: t('bot.collab.draftFirstAction', 'Draft for me first'),
-                      tone: 'secondary',
-                      onExecute: () =>
-                        sendCollabAction(ownedBot, {
-                          kind: 'approve',
-                          toBotId: ownedBot.id,
-                          requestId: req.id,
-                          reviewBeforeSend: true,
-                        }),
-                    },
-                    {
-                      id: 'decline',
-                      label: t('bot.collab.declineAction', 'Decline'),
+                      id: 'reply',
+                      label: t('bot.collab.replyAction', 'Reply'),
                       tone: 'ghost',
-                      onExecute: () =>
-                        sendCollabAction(ownedBot, {
-                          kind: 'reject',
-                          toBotId: ownedBot.id,
-                          requestId: req.id,
-                        }),
-                    },
-                  ]
-                : [
-                    {
-                      id: 'review-draft',
-                      label: t('inbox.collab.reviewDraft', 'Review draft'),
-                      tone: 'primary',
                       onExecute: () => focusItem(itemId),
                     },
-                    {
-                      id: 'discard-draft',
-                      label: t('bot.collab.discardDraftAction', 'Discard & decline'),
-                      tone: 'ghost',
-                      onExecute: () =>
-                        sendCollabAction(ownedBot, {
-                          kind: 'cancel_draft',
-                          toBotId: ownedBot.id,
-                          requestId: req.id,
-                        }),
-                    },
-                  ];
+                  ]
+                : req.status === 'pending'
+                  ? [
+                      {
+                        id: 'approve',
+                        label: t('bot.collab.approveAndReplyAction', 'Allow'),
+                        tone: 'primary',
+                        onExecute: () =>
+                          sendCollabAction(ownedBot, {
+                            kind: 'approve',
+                            toBotId: ownedBot.id,
+                            requestId: req.id,
+                            reviewBeforeSend: false,
+                          }),
+                      },
+                      {
+                        id: 'draft',
+                        label: t('bot.collab.draftFirstAction', 'Draft first'),
+                        tone: 'secondary',
+                        onExecute: () =>
+                          sendCollabAction(ownedBot, {
+                            kind: 'approve',
+                            toBotId: ownedBot.id,
+                            requestId: req.id,
+                            reviewBeforeSend: true,
+                          }),
+                      },
+                      {
+                        id: 'decline',
+                        label: t('bot.collab.declineAction', 'Decline'),
+                        tone: 'ghost',
+                        onExecute: () =>
+                          sendCollabAction(ownedBot, {
+                            kind: 'reject',
+                            toBotId: ownedBot.id,
+                            requestId: req.id,
+                          }),
+                      },
+                    ]
+                  : [
+                      {
+                        id: 'review-draft',
+                        label: t('inbox.collab.reviewDraft', 'Review draft'),
+                        tone: 'primary',
+                        onExecute: () => focusItem(itemId),
+                      },
+                      {
+                        id: 'discard-draft',
+                        label: t('bot.collab.discardDraftAction', 'Discard & decline'),
+                        tone: 'ghost',
+                        onExecute: () =>
+                          sendCollabAction(ownedBot, {
+                            kind: 'cancel_draft',
+                            toBotId: ownedBot.id,
+                            requestId: req.id,
+                          }),
+                      },
+                    ];
 
             const statusEyebrow =
               req.status === 'draft_ready'
                 ? t('inbox.collab.draftReadyEyebrow', 'Draft ready')
-                : t('bot.collab.toastEyebrow', 'Approval request');
+                : isNotify
+                  ? t('bot.collab.notifyEyebrow', 'Notice')
+                  : t('bot.collab.toastEyebrow', 'Request');
 
             out.push({
               id: itemId,
@@ -213,7 +237,6 @@ export function BotCollabInboxSource() {
               urgency: 'action',
               eyebrow: `${ownedBot.name} · ${statusEyebrow}`,
               title: `${senderLabel}: ${req.prompt}`,
-              subtitle: t('bot.collab.singleUseLabel', 'One-time approval'),
               timestamp: req.updatedAt || req.createdAt,
               visual: {
                 kind: 'avatar',
@@ -262,10 +285,13 @@ export function BotCollabInboxSource() {
         };
 
         if (req.status === 'pending' || req.status === 'running' || req.status === 'draft_ready') {
+          const isNotify = resolveBotCollabRequestKind(req) === 'notify';
           const statusLabel =
             req.status === 'pending'
-              ? t('bot.collab.statusPending', 'Waiting for approval')
-              : t('bot.collab.statusRunning', 'Approved · Processing');
+              ? isNotify
+                ? t('bot.collab.statusNotifyPending', 'Sent')
+                : t('bot.collab.statusPending', 'Pending')
+              : t('bot.collab.statusRunning', 'In progress');
           const actions: InboxAction[] =
             req.status === 'pending' && runtime
               ? [
@@ -287,7 +313,9 @@ export function BotCollabInboxSource() {
             title: req.prompt,
             badge:
               req.status === 'pending'
-                ? t('bot.collab.badgePending', 'Pending')
+                ? isNotify
+                  ? t('bot.collab.badgeNotifyPending', 'Sent')
+                  : t('bot.collab.badgePending', 'Pending')
                 : t('bot.collab.badgeRunning', 'Processing'),
             timestamp: req.updatedAt || req.createdAt,
             visual,
@@ -295,6 +323,15 @@ export function BotCollabInboxSource() {
             actions: actions.length > 0 ? actions : undefined,
             onOpen: openPrimaryBot,
           });
+          continue;
+        }
+
+        // Plain acknowledgements on notifications do not need an urgent Dynamic Island alert.
+        if (
+          resolveBotCollabRequestKind(req) === 'notify' &&
+          req.status === 'completed' &&
+          !req.replyText
+        ) {
           continue;
         }
 
@@ -311,18 +348,16 @@ export function BotCollabInboxSource() {
               : t('bot.collab.statusFailed', 'Failed');
         const outcomeTitle =
           req.status === 'completed'
-            ? firstMarkdownLine(req.replyText, 120) || req.replyText.trim()
+            ? firstMarkdownLine(req.replyText ?? '', 120) || (req.replyText ?? '').trim()
             : req.status === 'rejected'
               ? req.rejectionReason
                 ? t('bot.collab.rejectedWithReason', '{{name}} declined: {{reason}}', {
                     name: targetOwnerName,
                     reason: req.rejectionReason,
                   })
-                : t(
-                    'bot.collab.rejectedDefault',
-                    '{{name}} declined this request. Their assistant did not run or read any private data.',
-                    { name: targetOwnerName }
-                  )
+                : t('bot.collab.rejectedDefault', '{{name}} declined this request.', {
+                    name: targetOwnerName,
+                  })
               : req.error || t('bot.collab.failedDefault', 'The request could not be completed.');
 
         const markOutcomeRead = primaryBotSession

@@ -5,9 +5,10 @@ const COLLEAGUE_USER_ID = 'user-colleague-1';
 const COLLEAGUE_SPECIALIST_NAME = 'Release Helper';
 const COLLEAGUE_SPECIALIST_DESC = 'Handles release checklists.';
 const COLLEAGUE_PRIMARY_NAME = 'Alice Bot';
-const SHARED_PRIVACY_NOTE = 'Your chat history with this Bot is isolated and visible only to you.';
+const SHARED_PRIVACY_NOTE = 'Your chat history here is visible only to you.';
 const OUTGOING_REQUEST_ID = 'req-out-004';
 const INCOMING_REQUEST_ID = 'req-in-004';
+const INCOMING_NOTIFY_ID = 'req-notify-004';
 
 test(
   'review Team Bots isolation and decline an incoming cross-member Bot collaboration request',
@@ -106,6 +107,19 @@ test(
       prompt: 'Can you confirm the staging freeze?',
       status: 'pending',
     });
+    await desktop.seedBotCollabRequest({
+      id: INCOMING_NOTIFY_ID,
+      kind: 'notify',
+      toBotId: ownPrimary.id,
+      toOwnerUserId: localUserId,
+      toBotName: ownPrimary.name,
+      fromUserId: COLLEAGUE_USER_ID,
+      fromUserName: 'Alice',
+      fromSessionId: colleaguePrimary.activeSessionId,
+      fromBotId: colleaguePrimary.id,
+      prompt: 'Release window moved to 4 PM.',
+      status: 'pending',
+    });
 
     const collabSection = desktop.page.locator('[data-bot-task-board-collab]');
     const outgoingCard = collabSection.locator(
@@ -119,11 +133,28 @@ test(
       `[data-testid="bot-collab-approval-banner"] [data-testid="bot-collab-approval-card"][data-request-id="${INCOMING_REQUEST_ID}"]`
     );
     await expect(approvalCard).toBeVisible({ timeout: 15_000 });
+    await expect(approvalCard).toHaveAttribute('data-request-kind', 'request');
     await expect(approvalCard).toHaveAttribute('data-request-status', 'pending');
+    await expect(approvalCard).not.toContainText(/isolated/i);
+    await expect(approvalCard.getByRole('button', { name: 'Allow', exact: true })).toBeVisible();
     await expect(globalInboxAlertTrigger(desktop.page)).toBeVisible({ timeout: 15_000 });
+
+    const notifyCard = desktop.page.locator(
+      `[data-testid="bot-collab-approval-banner"] [data-testid="bot-collab-approval-card"][data-request-id="${INCOMING_NOTIFY_ID}"]`
+    );
+    await expect(notifyCard).toBeVisible({ timeout: 15_000 });
+    await expect(notifyCard).toHaveAttribute('data-request-kind', 'notify');
+    await expect(notifyCard.getByRole('button', { name: 'Allow', exact: true })).toHaveCount(0);
+    await expect(notifyCard.getByRole('button', { name: 'Decline', exact: true })).toHaveCount(0);
+    await expect(notifyCard.getByRole('button', { name: 'Reply', exact: true })).toBeVisible();
+    await notifyCard.getByRole('button', { name: 'Got it', exact: true }).click();
+    await expect(notifyCard).toHaveCount(0, { timeout: 15_000 });
 
     await approvalCard.getByRole('button', { name: 'Decline', exact: true }).click();
     await expect(approvalCard).toHaveCount(0, { timeout: 15_000 });
+
+    // Neither acknowledging a notification nor declining a request spawns an ACP turn.
+    expect(acp.events.filter((event) => event.event === 'prompt-start')).toHaveLength(0);
 
     const incomingBoardCard = collabSection.locator(
       `[data-bot-task-board-collab-id="${INCOMING_REQUEST_ID}"]`
@@ -138,6 +169,12 @@ test(
       { timeout: 15_000 }
     );
     await expect(incomingBoardCard).toContainText('Declined');
+    const notifyBoardCard = collabSection.locator(
+      `[data-bot-task-board-collab-id="${INCOMING_NOTIFY_ID}"]`
+    );
+    await expect(notifyBoardCard).toHaveAttribute('data-bot-task-board-collab-kind', 'notify');
+    await expect(notifyBoardCard).toHaveAttribute('data-bot-task-board-collab-status', 'completed');
+    await expect(notifyBoardCard).toContainText('Seen');
     await expect(globalInboxAlertTrigger(desktop.page)).toHaveCount(0, { timeout: 15_000 });
 
     await desktop.deleteAgentConfig(seededAgent.id);

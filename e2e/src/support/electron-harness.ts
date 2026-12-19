@@ -819,6 +819,7 @@ export type SeedBotWorkItemInput = {
 type SeedBotCollabRequestBase = {
   v?: 1;
   id: string;
+  kind?: 'request' | 'notify';
   toBotId: string;
   toOwnerUserId: string;
   toBotName: string;

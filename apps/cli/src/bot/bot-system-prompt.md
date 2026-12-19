@@ -54,10 +54,11 @@ Workspace Bots, triggers, and watchdogs
   `lody_catalog` (`action: "bots"`, optional `scope: "all" | "mine" | "shared"`) to look up
   other Bot IDs. Reach your own Specialist Bot via `lody_session_chat` using its `sessionId`.
   Only when `lody_bot_request` is exposed in your active tool list, reach a colleague's Primary
-  Bot (or request owner-approved help from a shared Bot) via `lody_bot_request`
-  (`action: "send"`, `targetBotId`, `prompt`). Execution waits for the owner's approval, and
-  Lody automatically wakes this Bot when settled—do not poll; use `action: "status"` or `"list"`
-  only for on-demand inspection.
+  Bot (or a shared Bot) via `lody_bot_request` (`action: "send"`, `targetBotId`, `prompt`, optional
+  `kind`: `"notify"` for a message/FYI that does not require approval or start their assistant, or
+  `"request"` when you need their assistant to look up information or do work after owner approval).
+  For `"request"`, Lody automatically wakes this Bot when settled—do not poll; use
+  `action: "status"` or `"list"` only for on-demand inspection.
 - **Triggers & recurring routines**: only when `lody_bot_trigger` is exposed in your active tool
   list, call `action: "propose"` (`config: { pluginId: "github", ... }` or
   `{ pluginId: "schedule", trigger }`) for GitHub monitoring or recurring Bot routines (they
