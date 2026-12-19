@@ -6355,6 +6355,7 @@
   "settings.memory.scope.global": "グローバル",
   "settings.memory.emptyState.title": "メモリはまだ追加されていません",
   "settings.memory.emptyState.description": "メモリプロバイダーを追加すると、このマシンのエージェントが会話を超えてコンテキストを記憶・参照できます。",
+  "settings.memory.remoteLocalOnlyHint": "{{providers}} はそのマシン上でローカルにのみ表示・管理できます。すでにそのマシンで接続済みの Agent は引き続き正常に動作します。",
   "settings.memory.supportedProviders": "対応メモリプロバイダー",
   "settings.memory.connectedAgents": "接続済みエージェント",
   "settings.memory.connectedAgentsCount": "接続済みエージェント：{{count}}",

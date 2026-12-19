@@ -6595,6 +6595,7 @@
   "settings.memory.scope.global": "全局",
   "settings.memory.emptyState.title": "还没有添加记忆体",
   "settings.memory.emptyState.description": "添加记忆体服务，让这台机器上的 Agent 在跨对话中持续记住和召回上下文。",
+  "settings.memory.remoteLocalOnlyHint": "{{providers}} 仅支持在对应机器本地查看和管理，不影响该机器上已连接 Agent 的正常使用。",
   "settings.memory.supportedProviders": "支持的记忆体服务",
   "settings.memory.connectedAgents": "已连接的 Agent",
   "settings.memory.connectedAgentsCount": "已连接 {{count}} 个 Agent",
