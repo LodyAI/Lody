@@ -112,10 +112,10 @@ Read parent rules and linked context.
 - Presence owns Working/Waiting UI, not `SessionMeta.status`, `lastRunningSeen`,
   or CLI dispatch pointers.
 - Only derived activity: dispatched-but-not-started; use durable turn time, stop at 30s.
-- Without presence, queue behind unfinished turns and keep Stop available from the index. Never relight Working.
+- Without presence, queue behind unfinished turns. Keep index-based Stop available. Never relight Working.
 - Busy composer without authoritative steer uses Queue.
-- Offer Interrupt & Send for the head or paused drafts independently of Steer.
-  Preserve the head ID. Only explicit actions reissue paused drafts.
+- Offer Interrupt & Send (`interrupt: true`) for queue head or paused drafts regardless of Steer.
+  Preserve head ID. Reissue paused drafts only explicitly.
 - Uploads: [contract](../../../../../specs/composer-send-during-upload.md).
 
 ## [Composer info bar](../../../../../.agents/docs/sessions-info-bar.md)
