@@ -1754,6 +1754,20 @@ export class SessionDispatchWatcher {
       }
 
       const dispatchSource = this.peekTurnSourceHint(sessionId, nextUserTurn.id);
+      // Promotion released its rewrite lease. Only a queue handoff on this
+      // machine pays for the tail read. Preserve outstanding crash recovery.
+      if (dispatchSource === 'queue') {
+        await this.deps.executionService
+          .closeDeadAssistantTurn?.(sessionId, {
+            requireSettledUserTurn: true,
+          })
+          .catch((error: unknown) => {
+            this.deps.logger.warn(
+              `[${sessionId}] Failed to close previous assistant: ${formatErrorMessage(error)}`
+            );
+          });
+        ensureActive();
+      }
       this.deps.tonboHold?.markActivity('user-turn');
       outcome = `dispatch-prepared-${dispatchAction.mode}-${dispatchSource}`;
       ensureActive();

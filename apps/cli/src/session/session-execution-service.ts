@@ -527,6 +527,8 @@ type TurnRuntimeState = {
   workHoldActive: boolean;
   readonly awaitingPermissionRequestIds: Set<string>;
   releaseFailure?: unknown;
+  /** An explicit interrupt keeps queued input eligible, unlike ordinary Stop. */
+  resumeQueueAfterInterrupt?: boolean;
   releaseParentAdmission?: () => void;
   rawPromptCompletion?: Promise<void>;
   /** Authoritative L3 submission verdict (`inserted` | `rejected_before_insert` | `transport_ambiguous`). */
@@ -3910,6 +3912,12 @@ export class SessionExecutionService {
       }
       if (this.canContinueAfterRelease(runtime)) this.releasedTurnBySession.set(sessionId, runtime);
       else this.releasedTurnBySession.delete(sessionId);
+      // A queue signal may already have been observed while this turn owned
+      // the session. Re-check after releasing this exact handle, even on
+      // legacy hosts without an Inbox wake or another document event.
+      if (runtime.resumeQueueAfterInterrupt) {
+        void this.ownBookkeeping(sessionId, this.deps.processMessageQueue(sessionId));
+      }
       daemonLossObserver.changed();
     }
     // Safety net: drop per-turn analytics state if the turn ended without a
@@ -4144,9 +4152,28 @@ export class SessionExecutionService {
           }),
         terminateSessionForce: () =>
           Effect.tryPromise({
-            try: () => session.terminate(true),
+            try: () =>
+              withTimeout(
+                session.terminate(true),
+                TURN_BUDGETS.agentCleanupMs,
+                'Cancelled Agent termination timed out'
+              ),
             catch: (cause) => cause,
-          }),
+          }).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                // Normal native handoffs also drain older requests here.
+                // Only a cancelled owner may unwind without its prompt callback.
+                if (
+                  runtime?.cancelRequested &&
+                  this.getTurnRuntime(runtime.sessionId, runtime.turnId) === runtime
+                ) {
+                  this.deps.sessionManager.detachSession(session);
+                  this.requestTurnInterrupt(runtime);
+                }
+              })
+            )
+          ),
         onTerminateFailed: (error) =>
           Effect.sync(() => {
             this.deps.logger.warn(
@@ -4273,7 +4300,13 @@ export class SessionExecutionService {
           options.sessionId,
           'Failed to terminate session after stop request',
           self
-            .tryPromise(() => sessionToTerminate.terminate(true))
+            .tryPromise(() =>
+              withTimeout(
+                sessionToTerminate.terminate(true),
+                TURN_BUDGETS.agentCleanupMs,
+                'Cancelled Agent termination timed out'
+              )
+            )
             .pipe(
               Effect.tapError((error) =>
                 Effect.sync(() => {
@@ -9981,6 +10014,7 @@ export class SessionExecutionService {
     const pendingInput = options.pendingInput ?? 'preserve';
     const prePromptSession = options.prePromptSession ?? 'discard';
     const shouldPauseLegacyDrafts = options.pauseInbox !== false && message.pauseInbox !== false;
+    const interrupt = message.pauseInbox === false && !message.subagentTaskId;
     // Legacy clients cannot send trusted human receipts to resume a persistent pause.
     // Their Stop still cancels this execution, without opting into Inbox pause.
     const pauseInbox =
@@ -10093,6 +10127,8 @@ export class SessionExecutionService {
           applyActiveStop: (handle, phase, firstStop, reason) =>
             Effect.sync(() => {
               const runtime = handle.data;
+              if (interrupt) runtime.resumeQueueAfterInterrupt = true;
+              else if (shouldPauseLegacyDrafts) runtime.resumeQueueAfterInterrupt = false;
               this.pendingGoalTurnBySession.delete(sessionId);
               if (firstStop && !runtime.promptStarted && reason.prePromptSession !== 'keep') {
                 // Config calls already sent to ACP can outlive the owner interruption.
@@ -10191,6 +10227,9 @@ export class SessionExecutionService {
                 this.deps.logger.debug(
                   `[${targetSessionId}] Ignoring stop request for stale turn ${targetTurnId} (current=${currentTurnId ?? 'none'})`
                 );
+              }
+              if (interrupt && !this.turnControl.get(targetSessionId)) {
+                await this.deps.processMessageQueue(targetSessionId);
               }
               return { _tag: 'NotLive' };
             }),

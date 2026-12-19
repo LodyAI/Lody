@@ -381,7 +381,7 @@ export type SessionActions = {
   requestSessionCancel: (
     sessionId: SessionId,
     turnId: string,
-    options?: { interrupt?: boolean }
+    options?: { interrupt?: boolean; confirm?: boolean }
   ) => Promise<void>;
   requestSessionSteer: (
     sessionId: SessionId,
@@ -760,13 +760,18 @@ export function useSessionActions(): SessionActions {
   );
 
   const requestSessionCancel = useCallback(
-    async (sessionId: SessionId, turnId: string, options?: { interrupt?: boolean }) => {
+    async (
+      sessionId: SessionId,
+      turnId: string,
+      options?: { interrupt?: boolean; confirm?: boolean }
+    ) => {
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
       await assertCanManageSessions([sessionId]);
       await cancelSessionTurn(runtime, sessionId, turnId, {
         mode: options?.interrupt === true ? 'interrupt' : 'stop',
+        confirm: options?.confirm,
       });
     },
     [runtime, assertCanManageSessions]

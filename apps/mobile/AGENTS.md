@@ -19,6 +19,7 @@ both platform indexes link them.
   implementation, credentials, or captured user transcripts.
 - Nested iOS GitHub workflows are retained as upstream references, not active CI.
   Root checks do not replace native build and platform verification.
+- Only live session presence establishes ongoing work. Keep unfinished turns stoppable without presence, and queue follow-ups behind them.
 - Historical turn diff requests preserve unavailable results, matching Web. Never
   silently substitute the current workspace diff for a requested turn.
 

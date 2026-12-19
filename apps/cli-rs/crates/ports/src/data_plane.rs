@@ -1664,6 +1664,20 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(LoroSessionControlSnapshot::default())
     }
 
+    /// Publish a targeted, non-pausing cancellation only while the admitted
+    /// input is still ready and the observed control has not been superseded.
+    fn interrupt_queued_turn(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _user_turn_id: &str,
+        _assistant_turn_id: &str,
+        _previous_request_id: Option<&str>,
+        _request_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
     /// Atomically publish a diff summary only while the owner metadata still matches.
     /// Unsupported writers must skip the refresh instead of replacing a stale projectRun.
     fn compare_and_update_diff_stats(
