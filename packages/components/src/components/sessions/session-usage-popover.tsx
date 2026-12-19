@@ -30,6 +30,9 @@ import {
   formatRateLimitWindowShortLabel,
   getContextWindowUsageData,
   resolveAgentQuotaSummary,
+  resolveDesktopStripUsagePlan,
+  type DesktopComposerFooterBudget,
+  type DesktopStripQuotaPill,
   type MachineRateLimits,
   type QuotaTone,
 } from '@/lib/session-usage';
@@ -47,6 +50,8 @@ export type SessionUsagePopoverProps = {
   showRateLimitWithoutContext?: boolean;
   /** `desktop-strip` shows explicit Ctx / 5h / Weekly rings side by side on desktop. */
   displayMode?: 'compact' | 'desktop-strip';
+  /** Measured footer space for adaptive desktop-strip visibility. */
+  stripLayoutBudget?: DesktopComposerFooterBudget;
   className?: string;
   xstyle?: stylex.StyleXStyles;
 };
@@ -62,6 +67,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
   isContextCompacting = false,
   showRateLimitWithoutContext = false,
   displayMode = 'compact',
+  stripLayoutBudget,
   className,
   xstyle,
 }: SessionUsagePopoverProps) {
@@ -124,17 +130,12 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
     [quotaSummary?.isGemini, t]
   );
 
+  const contextShortLabel = t('sessions.usage.contextShort', 'Ctx');
   const showStripQuota = Boolean(context || showRateLimitWithoutContext);
-  const stripPills: Array<{
-    key: string;
-    kind: 'five-hour' | 'weekly' | 'other';
-    label: string;
-    usedPercent: number;
-    tone: QuotaTone;
-  }> = [];
+  const candidateStripPills: DesktopStripQuotaPill[] = [];
   if (displayMode === 'desktop-strip' && showStripQuota && quotaSummary) {
     if (quotaSummary.fiveHour) {
-      stripPills.push({
+      candidateStripPills.push({
         key: 'five-hour',
         kind: 'five-hour',
         label: t('sessions.usage.fiveHourShort', '5h'),
@@ -143,7 +144,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
       });
     }
     if (quotaSummary.weekly) {
-      stripPills.push({
+      candidateStripPills.push({
         key: 'weekly',
         kind: 'weekly',
         label: t('sessions.usage.weekly', 'Weekly'),
@@ -151,9 +152,9 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
         tone: quotaSummary.weekly.tone,
       });
     }
-    if (stripPills.length === 0 && quotaSummary.windows[0]) {
+    if (candidateStripPills.length === 0 && quotaSummary.windows[0]) {
       const fallback = quotaSummary.windows[0];
-      stripPills.push({
+      candidateStripPills.push({
         key: 'fallback',
         kind: 'other',
         label: formatRateLimitWindowShortLabel(fallback.windowDurationSeconds),
@@ -163,22 +164,40 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
     }
   }
 
-  const hasStripTrigger = displayMode === 'desktop-strip' && (Boolean(context) || stripPills.length > 0);
-  if (!isContextCompacting && triggerValue === undefined && !hasStripTrigger) return null;
+  const stripPlan =
+    displayMode === 'desktop-strip'
+      ? resolveDesktopStripUsagePlan({
+          contextLabel: contextShortLabel,
+          contextPercent: context?.usedPercentage ?? null,
+          quotaPills: candidateStripPills,
+          budget: stripLayoutBudget,
+        })
+      : null;
 
-  const roundedTriggerValue = Math.round(triggerValue ?? 0);
-  const stripSummaryParts: string[] = [];
-  if (context) {
-    stripSummaryParts.push(
-      `${t('sessions.usage.contextShort', 'Ctx')} ${Math.round(context.usedPercentage)}%`
-    );
+  if (displayMode === 'desktop-strip') {
+    if (!isContextCompacting && stripPlan?.mode === 'hidden') return null;
+  } else if (!isContextCompacting && triggerValue === undefined) {
+    return null;
   }
-  for (const pill of stripPills) {
-    stripSummaryParts.push(`${pill.label} ${Math.round(pill.usedPercent)}%`);
+
+  const effectiveDisplayMode: 'compact' | 'desktop-strip' =
+    stripPlan?.mode === 'compact-fallback' ? 'compact' : displayMode;
+  const displayPercent =
+    stripPlan?.mode === 'compact-fallback' ? stripPlan.percent : (triggerValue ?? 0);
+  const displayTone: QuotaTone = stripPlan?.mode === 'compact-fallback' ? stripPlan.tone : 'normal';
+  const roundedTriggerValue = Math.round(displayPercent);
+  const stripSummaryParts: string[] = [];
+  if (stripPlan?.mode === 'strip') {
+    if (stripPlan.showContext && context) {
+      stripSummaryParts.push(`${contextShortLabel} ${Math.round(context.usedPercentage)}%`);
+    }
+    for (const pill of stripPlan.pills) {
+      stripSummaryParts.push(`${pill.label} ${Math.round(pill.usedPercent)}%`);
+    }
   }
   const triggerLabel = isContextCompacting
     ? t('sessions.usage.compactingContext', 'Compacting context')
-    : displayMode === 'desktop-strip' && stripSummaryParts.length > 0
+    : stripPlan?.mode === 'strip' && stripSummaryParts.length > 0
       ? t('sessions.usage.openStripAria', 'Open usage details ({{summary}})', {
           summary: stripSummaryParts.join(' · '),
         })
@@ -200,11 +219,15 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
             type="button"
             variant="ghost"
             size="small"
-            xstyle={[styles.trigger, displayMode === 'desktop-strip' && styles.stripTrigger, xstyle]}
+            xstyle={[
+              styles.trigger,
+              effectiveDisplayMode === 'desktop-strip' && styles.stripTrigger,
+              xstyle,
+            ]}
             className={className}
             aria-label={triggerLabel}
             title={triggerLabel}
-            data-usage-display={displayMode}
+            data-usage-display={effectiveDisplayMode}
           >
             {isContextCompacting ? (
               <>
@@ -213,25 +236,23 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
                   {t('sessions.usage.compacting', 'Compacting')}
                 </span>
               </>
-            ) : displayMode === 'desktop-strip' ? (
+            ) : stripPlan?.mode === 'strip' ? (
               <span {...stylex.props(styles.strip)}>
-                {context ? (
+                {stripPlan.showContext && context ? (
                   <span {...stylex.props(styles.stripPill)} data-usage-pill="context">
                     <QuotaRing percent={context.usedPercentage} tone="normal" size={13} />
                     <span {...stylex.props(styles.stripPair)}>
-                      <span {...stylex.props(styles.stripLabel)}>
-                        {t('sessions.usage.contextShort', 'Ctx')}
-                      </span>
+                      <span {...stylex.props(styles.stripLabel)}>{contextShortLabel}</span>
                       <span {...stylex.props(styles.stripValue)}>
                         {Math.round(context.usedPercentage)}%
                       </span>
                     </span>
                   </span>
                 ) : null}
-                {context && stripPills.length > 0 ? (
+                {stripPlan.showContext && context && stripPlan.pills.length > 0 ? (
                   <span {...stylex.props(styles.stripSep)} aria-hidden="true" />
                 ) : null}
-                {stripPills.map((pill) => (
+                {stripPlan.pills.map((pill) => (
                   <span
                     key={pill.key}
                     {...stylex.props(styles.stripPill)}
@@ -256,8 +277,17 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
               </span>
             ) : (
               <>
-                <QuotaRing percent={triggerValue ?? 0} size={14} strokeWidth={2} />
-                <span {...stylex.props(styles.mono, styles.tiny)}>{roundedTriggerValue}%</span>
+                <QuotaRing percent={displayPercent} tone={displayTone} size={14} strokeWidth={2} />
+                <span
+                  {...stylex.props(
+                    styles.mono,
+                    styles.tiny,
+                    displayTone === 'warning' && styles.toneWarning,
+                    displayTone === 'critical' && styles.toneCritical
+                  )}
+                >
+                  {roundedTriggerValue}%
+                </span>
               </>
             )}
           </Button>
@@ -403,14 +433,10 @@ function UsageMeter({
   const valueLabel = t('sessions.usage.usedPercent', '{{percent}}% used', {
     percent: roundedValue,
   });
-  const progressTone =
-    tone === 'critical' ? 'danger' : tone === 'warning' ? 'warning' : 'neutral';
+  const progressTone = tone === 'critical' ? 'danger' : tone === 'warning' ? 'warning' : 'neutral';
 
   return (
-    <div
-      className={cn(stylex.props(styles.meter).className, className)}
-      data-usage-tone={tone}
-    >
+    <div className={cn(stylex.props(styles.meter).className, className)} data-usage-tone={tone}>
       <div {...stylex.props(styles.meterRow)}>
         <span {...stylex.props(styles.meterLabel)}>{label}</span>
         <span

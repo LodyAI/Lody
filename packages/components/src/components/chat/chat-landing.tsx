@@ -382,7 +382,25 @@ const landingStyles = stylex.create({
   },
   topSelectorRowEmbedded: { display: 'contents' },
   footerSlot: { display: 'contents' },
-  desktopUsagePushEnd: { marginInlineStart: 'auto' },
+  footerDesktopRow: {
+    display: 'flex',
+    width: '100%',
+    minWidth: 0,
+    flex: '1 1 auto',
+    flexWrap: 'nowrap',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1.5)',
+    overflow: 'hidden',
+  },
+  footerDesktopControls: {
+    display: 'flex',
+    minWidth: 0,
+    flex: '1 1 0%',
+    flexWrap: 'nowrap',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1.5)',
+    overflow: 'hidden',
+  },
   glyph14: { width: themeSpace[3.5], height: themeSpace[3.5] },
   glyph14Muted: {
     width: themeSpace[3.5],
@@ -582,6 +600,7 @@ import {
   DesktopRunConfigMenu,
 } from '@/components/sessions/desktop-run-config-menu';
 import { SessionUsagePopover } from '@/components/sessions/session-usage-popover';
+import { useDesktopComposerFooterBudget } from '@/components/sessions/use-desktop-composer-footer-budget';
 import {
   canOpenDesktopSlashHubForElement,
   openDesktopSlashHubForElement,
@@ -5160,6 +5179,64 @@ function WorkspaceChatLanding({
     </ErrorBoundary>
   );
 
+  const desktopFooterBudget = useDesktopComposerFooterBudget(!isMobile && !isEmbedded);
+  const footerRunConfigControls = (
+    <>
+      <DesktopRunConfigMenu
+        agentSelection={selectedAgent}
+        allowedMachineIds={desktopAgentMachineIds}
+        disabledReason={
+          scopedMachineId
+            ? undefined
+            : selectedMachineState === 'offline'
+              ? t('chat.machineSelector.offline', 'Offline')
+              : t('chat.machineSelector.selectFirst', 'Select a machine first')
+        }
+        fallbackAgent={{
+          cliType: selectedConfig?.cliType,
+          agentType: selectedConfig?.agentType,
+        }}
+        onAgentConfigChange={setSelectedAgent}
+        offerAgentRefresh
+        modelOptions={modelOptions}
+        selectedModelId={selectedModelId}
+        onModelChange={setSelectedModelName}
+        configOptionSelectors={configOptionSelectors}
+        configOptionValues={configOptionValues}
+        onConfigOptionChange={handleConfigOptionChange}
+        recentRunConfigs={recentRunConfigItems}
+        onRecentRunConfigSelect={handleRecentRunConfigSelect}
+        modeOptions={modeOptions}
+        selectedModeId={selectedModeId}
+        agentRoles={{
+          items: composerAgentRoleItems,
+          selectedRoleId: activeAgentRole?.id ?? null,
+          onSelect: handleAgentRoleSelect,
+          onCreate: handleAgentRoleCreate,
+          onEdit: handleAgentRoleEdit,
+          machine: scopedMachineId ? (machines.get(scopedMachineId) ?? null) : null,
+        }}
+        menuSide={isEmbedded ? 'top' : undefined}
+      />
+      {/* Permission is part of what a Role pins, so behind one it stops being
+          a separate control and is stated in the Role's own face instead. It
+          stays a button when the Role pins nothing there — an agent with no
+          permission control leaves a Role nothing to own, and hiding the knob
+          then would take away one the Role never had. */}
+      {agentRolePinsPermissionMode ? null : (
+        <DesktopPermissionModeButton
+          modeOptions={modeOptions}
+          selectedModeId={selectedModeId}
+          onModeChange={setSelectedModeId}
+          configOptionSelectors={configOptionSelectors}
+          configOptionValues={configOptionValues}
+          onConfigOptionChange={handleConfigOptionChange}
+          menuSide={isEmbedded ? 'top' : undefined}
+          permissionDefault={permissionDefault}
+        />
+      )}
+    </>
+  );
   const footerSelectorNode = (
     <ErrorBoundary
       name="ChatLandingFooterSelector"
@@ -5167,72 +5244,41 @@ function WorkspaceChatLanding({
       resetKeys={[workspaceId, selectedAgent?.agentId]}
       fallback={null}
     >
-      <div {...stylex.props(landingStyles.footerSlot)}>
-        <DesktopRunConfigMenu
-          agentSelection={selectedAgent}
-          allowedMachineIds={desktopAgentMachineIds}
-          disabledReason={
-            scopedMachineId
-              ? undefined
-              : selectedMachineState === 'offline'
-                ? t('chat.machineSelector.offline', 'Offline')
-                : t('chat.machineSelector.selectFirst', 'Select a machine first')
-          }
-          fallbackAgent={{
-            cliType: selectedConfig?.cliType,
-            agentType: selectedConfig?.agentType,
-          }}
-          onAgentConfigChange={setSelectedAgent}
-          offerAgentRefresh
-          modelOptions={modelOptions}
-          selectedModelId={selectedModelId}
-          onModelChange={setSelectedModelName}
-          configOptionSelectors={configOptionSelectors}
-          configOptionValues={configOptionValues}
-          onConfigOptionChange={handleConfigOptionChange}
-          recentRunConfigs={recentRunConfigItems}
-          onRecentRunConfigSelect={handleRecentRunConfigSelect}
-          modeOptions={modeOptions}
-          selectedModeId={selectedModeId}
-          agentRoles={{
-            items: composerAgentRoleItems,
-            selectedRoleId: activeAgentRole?.id ?? null,
-            onSelect: handleAgentRoleSelect,
-            onCreate: handleAgentRoleCreate,
-            onEdit: handleAgentRoleEdit,
-            machine: scopedMachineId ? (machines.get(scopedMachineId) ?? null) : null,
-          }}
-          menuSide={isEmbedded ? 'top' : undefined}
-        />
-        {/* Permission is part of what a Role pins, so behind one it stops being
-            a separate control and is stated in the Role's own face instead. It
-            stays a button when the Role pins nothing there — an agent with no
-            permission control leaves a Role nothing to own, and hiding the knob
-            then would take away one the Role never had. */}
-        {agentRolePinsPermissionMode ? null : (
-          <DesktopPermissionModeButton
-            modeOptions={modeOptions}
-            selectedModeId={selectedModeId}
-            onModeChange={setSelectedModeId}
-            configOptionSelectors={configOptionSelectors}
-            configOptionValues={configOptionValues}
-            onConfigOptionChange={handleConfigOptionChange}
-            menuSide={isEmbedded ? 'top' : undefined}
-            permissionDefault={permissionDefault}
+      {isEmbedded ? (
+        <div {...stylex.props(landingStyles.footerSlot)}>
+          {footerRunConfigControls}
+          <SessionUsagePopover
+            onRefreshQuota={refreshQuota}
+            rateLimits={selectedRateLimits}
+            agentType={selectedConfig?.agentType ?? ''}
+            agentConfigId={selectedConfig?.id}
+            modelId={selectedModelId}
+            modelLabel={selectedModelLabel}
+            showRateLimitWithoutContext
+            displayMode="compact"
           />
-        )}
-        <SessionUsagePopover
-          onRefreshQuota={refreshQuota}
-          rateLimits={selectedRateLimits}
-          agentType={selectedConfig?.agentType ?? ''}
-          agentConfigId={selectedConfig?.id}
-          modelId={selectedModelId}
-          modelLabel={selectedModelLabel}
-          showRateLimitWithoutContext
-          displayMode={isEmbedded ? 'compact' : 'desktop-strip'}
-          xstyle={!isEmbedded && landingStyles.desktopUsagePushEnd}
-        />
-      </div>
+        </div>
+      ) : (
+        <div ref={desktopFooterBudget.rowRef} {...stylex.props(landingStyles.footerDesktopRow)}>
+          <div
+            ref={desktopFooterBudget.controlsRef}
+            {...stylex.props(landingStyles.footerDesktopControls)}
+          >
+            {footerRunConfigControls}
+          </div>
+          <SessionUsagePopover
+            onRefreshQuota={refreshQuota}
+            rateLimits={selectedRateLimits}
+            agentType={selectedConfig?.agentType ?? ''}
+            agentConfigId={selectedConfig?.id}
+            modelId={selectedModelId}
+            modelLabel={selectedModelLabel}
+            showRateLimitWithoutContext
+            displayMode="desktop-strip"
+            stripLayoutBudget={desktopFooterBudget.budget}
+          />
+        </div>
+      )}
     </ErrorBoundary>
   );
 

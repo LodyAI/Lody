@@ -1025,7 +1025,11 @@ export function DesktopRunConfigMenu({
   const configFaceParts: ReactNode[] = [];
   if (modelLabel) {
     configFaceParts.push(
-      <span key="model" {...stylex.props(surface.faceText, styles.modelName)}>
+      <span
+        key="model"
+        data-run-config-truncate=""
+        {...stylex.props(surface.faceText, styles.modelName)}
+      >
         <span dir="ltr">{modelLabel}</span>
       </span>
     );
@@ -1146,11 +1150,13 @@ export function DesktopRunConfigMenu({
           configuration, so its values belong beside the button rather than
           crowding the one thing there is to click. */}
       {selectedRole ? (
-        <span {...stylex.props(surface.faceText, styles.roleName)}>{selectedRole.name}</span>
+        <span data-run-config-truncate="" {...stylex.props(surface.faceText, styles.roleName)}>
+          {selectedRole.name}
+        </span>
       ) : (
         <>
           {showAgentNameInTrigger ? (
-            <span {...stylex.props(surface.faceText, styles.agentName)}>
+            <span data-run-config-truncate="" {...stylex.props(surface.faceText, styles.agentName)}>
               {selectedAgentConfig?.name ?? emptyAgentLabel ?? agentLabel}
             </span>
           ) : null}
