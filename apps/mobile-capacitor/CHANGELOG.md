@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.113.2-next](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.113.1...lody-mobile-v0.113.2-next) (2026-12-19)
+
+
+### Features
+
+* **components:** adopt TanStack Query v5 for Machine RPCs and refactor Sorbet harness ([#4686](https://github.com/LodyAI/Lody/issues/4686)) ([f60be86](https://github.com/LodyAI/Lody/commit/f60be864ca44bb7299094251b3dc9f7fb1fabd97))
+* **e2ee:** [risk:high] name devices from encrypted workspace notes ([#4124](https://github.com/LodyAI/Lody/issues/4124)) ([2fc9f2a](https://github.com/LodyAI/Lody/commit/2fc9f2af660abe38c4deb33b651463913bf51eab))
+* **e2ee:** [risk:medium] manage encryption in Settings instead of a separate console ([#4125](https://github.com/LodyAI/Lody/issues/4125)) ([c5c4336](https://github.com/LodyAI/Lody/commit/c5c4336f6bfef24ff8cf7d2b4b937bf2093b8b87))
+* **e2ee:** checkpoint joins in core (5B) ([#3891](https://github.com/LodyAI/Lody/issues/3891)) ([aac6c01](https://github.com/LodyAI/Lody/commit/aac6c01897d6e1bf43fc8b53f5a2224101239139))
+* **e2ee:** credential bindings to P-384 v2; recovery identity without Ed25519 signer (4G) ([#3894](https://github.com/LodyAI/Lody/issues/3894)) ([3e6d788](https://github.com/LodyAI/Lody/commit/3e6d788ac1ba94a8ffb3c8b723b9f6819c76595f))
+* **e2ee:** switch member invitations and account pairing to checkpoint joins (5C-2) ([#3928](https://github.com/LodyAI/Lody/issues/3928)) ([8fdb284](https://github.com/LodyAI/Lody/commit/8fdb2841018dfe1c2e5a9092ec38ab447df8ad48))
+* **e2ee:** wire snapshotRoutes and LedgerJoinSource across client-e2ee, Electron, and mobile (5C-1) ([#3914](https://github.com/LodyAI/Lody/issues/3914)) ([749b575](https://github.com/LodyAI/Lody/commit/749b5750c264d7a89eff5067fd818d78bd441dcd))
+* **views:** extract pure @lody/views package and render live views in site-docs ([#4400](https://github.com/LodyAI/Lody/issues/4400)) ([6e56b65](https://github.com/LodyAI/Lody/commit/6e56b6597f3f18c4540df2f4ae8803f06cebc860))
+
+
+### Bug Fixes
+
+* **e2ee:** [risk:medium] recovery follow-up for web and desktop ([#4132](https://github.com/LodyAI/Lody/issues/4132)) ([bbbbdd0](https://github.com/LodyAI/Lody/commit/bbbbdd0b94f085d12be97216dfc98a7bbedca23a))
+* **e2ee:** show key replacement progress and clarify encryption settings ([#4116](https://github.com/LodyAI/Lody/issues/4116)) ([6c72966](https://github.com/LodyAI/Lody/commit/6c72966cb4ed34d4ede34d972ccd2930be34915f))
+* **mobile,ci:** stabilize iOS startup smoke and parallelize simulator/emulator boot ([#3956](https://github.com/LodyAI/Lody/issues/3956)) ([60a5754](https://github.com/LodyAI/Lody/commit/60a5754f35e08b6ca2b88ec64ee8b83deb006a21))
+* **mobile:** keep touch queue menu in landscape and integrate quote selection menu ([#4020](https://github.com/LodyAI/Lody/issues/4020)) ([3e2fb06](https://github.com/LodyAI/Lody/commit/3e2fb061c3d1310c79afd8576852f7afa2ae2311))
+* **mobile:** link entry stylesheet so StyleX never falls back to a lazy chunk ([#3939](https://github.com/LodyAI/Lody/issues/3939)) ([ed4c453](https://github.com/LodyAI/Lody/commit/ed4c45326599557a188d167007c2daeaa7f1a596))
+
+
+### Performance
+
+* **ci:** accelerate E2EE/Roost suites, static checks, ARM64 runners, and merge queue ([#4716](https://github.com/LodyAI/Lody/issues/4716)) ([c719411](https://github.com/LodyAI/Lody/commit/c71941159cc1e3a9f0fc57fbb6298b19f3bb16f0))
+
+
+### Refactors
+
+* **e2ee:** simplify account pairing for high availability and remove persistent upgrade-halt poison pills ([#3949](https://github.com/LodyAI/Lody/issues/3949)) ([8047105](https://github.com/LodyAI/Lody/commit/8047105796a425a0bee2fbee5b89f2fafb7a7ecb))
+
+
+### Documentation
+
+* prune obsolete and redundant repository documentation ([#3917](https://github.com/LodyAI/Lody/issues/3917)) ([b39dd4e](https://github.com/LodyAI/Lody/commit/b39dd4e4644ba64b9742e9783a1d5a94d401fa68))
+* recommend the official installer over npx for machine installs ([#4171](https://github.com/LodyAI/Lody/issues/4171)) ([3996a74](https://github.com/LodyAI/Lody/commit/3996a74e2d05ac295f41ff3df2d870092f8a6aa3))
+
 ## [0.112.0](https://github.com/loro-dev/lody/compare/lody-mobile-v0.111.1...lody-mobile-v0.112.0) (2026-11-12)
 
 ### Features
