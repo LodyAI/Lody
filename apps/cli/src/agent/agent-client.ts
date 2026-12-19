@@ -92,6 +92,8 @@ import {
   parseSteerAppliedParams,
   type AcknowledgedSteerCapability,
 } from './acknowledged-steer';
+import { getCachedLoginShellEnvSyncLegacy } from './login-shell-env';
+import { mergeLoginShellEnv, withDefaultAcpPathEntries } from './setting';
 import type { SessionMcpCatalogSelector, SessionMcpMount } from './session-mcp-resolver';
 import { WorkspaceSyncUnavailableError } from '@/lib/command-runtime';
 import { isAntigravityServer } from './antigravity-background';
@@ -1316,6 +1318,19 @@ export class AgentClient {
     return this.sessionRuntime.isKnownSessionSync(asAgentWireSessionId(wireSessionId));
   }
 
+  private resolveStdioMcpEnv(): NodeJS.ProcessEnv {
+    let shellEnv: NodeJS.ProcessEnv | undefined;
+    try {
+      shellEnv = getCachedLoginShellEnvSyncLegacy();
+    } catch {
+      shellEnv = undefined;
+    }
+    return withDefaultAcpPathEntries(
+      mergeLoginShellEnv(process.env, shellEnv),
+      this.options.agentConfig?.agentType
+    );
+  }
+
   private convertAcpMcpServersToDomain(
     servers: readonly acp.McpServer[]
   ): readonly DomainMcpServerConfig[] {
@@ -2437,6 +2452,11 @@ export class AgentClient {
         capabilities,
         lodyCapabilities,
         supportsSystemPrompt: sessionCaps?.systemPrompt != null,
+        resolveStdioMcpEnv: () => this.resolveStdioMcpEnv(),
+        onMcpWarning: (message) => {
+          this.logger.warn(`[${this.options.sessionId}] ${message}`);
+          this.options.onAgentWarning?.({ message, source: 'configWarning' });
+        },
       });
       this.transport = {
         kind: 'v2',

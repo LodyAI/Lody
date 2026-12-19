@@ -512,11 +512,13 @@ export function MemoryAssociationList({
 export function MemoryEmptyState({
   probing = false,
   canAdd = true,
+  localOnlyProviders,
   onSelectProvider,
   onAdd,
 }: {
   probing?: boolean;
   canAdd?: boolean;
+  localOnlyProviders?: readonly string[];
   onSelectProvider: (providerId: string) => void;
   onAdd: () => void;
 }) {
@@ -547,6 +549,13 @@ export function MemoryEmptyState({
             ? t('settings.memory.everme.checking')
             : t('settings.memory.emptyState.description')}
         </p>
+        {localOnlyProviders && localOnlyProviders.length > 0 ? (
+          <p {...stylex.props(surface.emptyStateDescription)}>
+            {t('settings.memory.remoteLocalOnlyHint', {
+              providers: localOnlyProviders.join(t('settings.memory.assignedSeparator')),
+            })}
+          </p>
+        ) : null}
         <div {...stylex.props(surface.emptyStateAction)}>
           <Button type="button" size="small" variant="secondary" disabled={!canAdd} onClick={onAdd}>
             <Plus {...stylex.props(catalog.icon)} />
@@ -911,6 +920,15 @@ function MachineMemories({
   const shownItems = searchable ? filterMemoryListItems(items, query) : items;
   const probing = controllers.some((controller) => controller.stage.kind === 'loading');
   const canOpenDialog = online && supported;
+  const localOnlyProviders = useMemo(
+    () =>
+      online && supported
+        ? controllers
+            .filter((controller) => controller.stage.kind === 'local_only')
+            .map((controller) => controller.provider.name)
+        : [],
+    [controllers, online, supported]
+  );
 
   const addButton = (
     <Button
@@ -959,6 +977,7 @@ function MachineMemories({
         <MemoryEmptyState
           probing={probing}
           canAdd={canOpenDialog}
+          localOnlyProviders={localOnlyProviders}
           onSelectProvider={(providerId) => setDialog({ kind: 'add', providerId })}
           onAdd={() => setDialog({ kind: 'add' })}
         />
@@ -981,6 +1000,14 @@ function MachineMemories({
           onAssociateRole={synced ? () => openSettings('agent-roles', { machineId }) : undefined}
         />
       )}
+
+      {items.length > 0 && localOnlyProviders.length > 0 ? (
+        <p {...stylex.props(catalog.meta)}>
+          {t('settings.memory.remoteLocalOnlyHint', {
+            providers: localOnlyProviders.join(t('settings.memory.assignedSeparator')),
+          })}
+        </p>
+      ) : null}
 
       {dialog ? (
         <MemoryProviderDialog
