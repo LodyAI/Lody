@@ -1327,4 +1327,92 @@ describe('SessionBrowserPanel controller', () => {
       }
     }
   });
+
+  it('keeps long-domain PublicBrowserSessionMenu actions inspectable via title and clears site data cleanly', async () => {
+    const [{ PublicBrowserSessionMenu }, ipc] = await Promise.all([
+      import('../src/components/sessions/public-browser-session-menu'),
+      import('../src/lib/electron-ipc-client'),
+    ]);
+
+    const prevElectron = window.__LODY_ELECTRON__;
+    const longHost = '8092d635-local-ai.88137956.workers.dev';
+    const longUrl = `https://${longHost}/dashboard/preview`;
+    const browserId = 'public-browser-long-host-test';
+    const clearedCalls: Array<{ browserId: string; url: string }> = [];
+    const profile: S.ElectronPublicBrowserExternalProfile = {
+      source: 'chrome',
+      profileId: 'Profile 1',
+      browserName: 'Google Chrome Enterprise',
+      profileName: 'very.long.account.name@8092d635-local-ai.88137956.workers.dev',
+    };
+
+    const host = document.body.appendChild(document.createElement('div'));
+    const menuRoot = createRoot(host);
+    const flushAsync = async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    };
+
+    window.__LODY_ELECTRON__ = true;
+    ipc.setElectronIpcBridgeOverride({
+      invoke: async (channel, payload) => {
+        if (channel === 'publicBrowser.listExternalProfiles') {
+          return { ok: true, profiles: [profile] };
+        }
+        if (channel === 'publicBrowser.clearSiteData') {
+          clearedCalls.push(payload as { browserId: string; url: string });
+          return { ok: true, domain: longHost };
+        }
+        return { ok: true };
+      },
+      on: () => () => {},
+    });
+
+    try {
+      await act(async () => {
+        menuRoot.render(<PublicBrowserSessionMenu browserId={browserId} url={longUrl} />);
+        await flushAsync();
+      });
+
+      const trigger = q<HTMLButtonElement>(host, '[data-testid="public-browser-session-button"]');
+      expect(trigger).not.toBeNull();
+      await act(async () => {
+        trigger!.click();
+        await flushAsync();
+      });
+
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"][data-open]');
+      expect(dialog).not.toBeNull();
+      expect(dialog!.textContent).toContain(longHost);
+
+      const expectedProfileTitle = `${profile.browserName} (${profile.profileName})`;
+      const profileButton = dialog!.querySelector<HTMLButtonElement>(
+        `button[title="${expectedProfileTitle}"]`
+      );
+      expect(profileButton).not.toBeNull();
+
+      const expectedClearLabel = `Clear cookies & data for ${longHost}`;
+      const clearButton = dialog!.querySelector<HTMLButtonElement>(
+        `button[title="${expectedClearLabel}"]`
+      );
+      expect(clearButton).not.toBeNull();
+      const clearLabelSpan = clearButton!.querySelector('span');
+      expect(clearLabelSpan?.textContent).toBe(expectedClearLabel);
+      expect(clearButton!.querySelector('svg')).not.toBeNull();
+
+      await act(async () => {
+        clearButton!.click();
+        await flushAsync();
+      });
+
+      expect(clearedCalls).toEqual([{ browserId, url: longUrl }]);
+      expect(document.querySelector('[role="dialog"][data-open]')).toBeNull();
+    } finally {
+      await act(async () => {
+        menuRoot.unmount();
+      });
+      host.remove();
+      ipc.setElectronIpcBridgeOverride(null);
+      window.__LODY_ELECTRON__ = prevElectron;
+    }
+  });
 });
