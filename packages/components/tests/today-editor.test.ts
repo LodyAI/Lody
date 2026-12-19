@@ -1615,6 +1615,42 @@ describe('Today to-dos and the selection bar', () => {
     expect(ctx.rows()).toEqual([['abc', undefined]]);
     ctx.done();
   });
+
+  it('Backspace at the start of a to-do or done node makes it plain text before merging', async () => {
+    const ctx = await render('a\n- [x] b\n- [ ] c');
+    const [, done, todo] = ctx.store.getSnapshot().visible.map((node) => node.id);
+    const backspace = async (id: string) => {
+      await act(async () => ctx.controller.activate(ctx.store, id, 0));
+      await act(async () => {
+        const editable = ctx.surface.querySelector<HTMLElement>('[contenteditable]')!;
+        window.getSelection()?.removeAllRanges();
+        editable.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true })
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+    await backspace(done!);
+    expect(ctx.rows()).toEqual([
+      ['a', undefined],
+      ['b', undefined],
+      ['c', 'todo'],
+    ]);
+    expect(ctx.controller.isActive(ctx.store, done!)).toBe(true);
+    await backspace(todo!);
+    expect(ctx.rows()).toEqual([
+      ['a', undefined],
+      ['b', undefined],
+      ['c', undefined],
+    ]);
+    await backspace(todo!);
+    expect(ctx.rows()).toEqual([
+      ['a', undefined],
+      ['bc', undefined],
+    ]);
+    ctx.done();
+  });
 });
 
 describe('Today focus view', () => {

@@ -2778,6 +2778,12 @@ export class TodayEditorController {
     const { store, nodeId } = active;
     const outline = store.outline;
     const keepCaret = () => this.activate(store, nodeId, offset);
+    // Backspace at the start of a to-do (open or done) first makes it plain
+    // text; only the next press merges.
+    if (intent.type === 'merge-previous' && outline.getNode(nodeId)?.todo) {
+      store.undo.structural(() => outline.setTodo([nodeId], undefined));
+      return keepCaret();
+    }
     const root = this.zoomRoot(store);
     if (root && nodeId === root) {
       if (intent.type === 'split' || intent.type === 'enter-empty') {
