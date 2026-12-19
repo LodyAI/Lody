@@ -3,7 +3,46 @@ use super::{CustodyProtection, E2eeMachineLifecycleController, map_remote_pairin
 use lody_core::e2ee::machine_pairing::{
     E2eeMachinePairingClaimRequest, RemoteMachineCommandV2, RemoteMachinePairingState,
 };
-use lody_ports::{PortError, PortErrorKind, PortResult};
+use lody_ports::{ErrorCode, PortError, PortErrorKind, PortResult};
+
+/// Maximum in-process retries when a `pairing_claim` request fails with a transient
+/// transport timeout, reusing the identical signed `claim_req` so a lost response
+/// after the server accepted the claim does not regenerate device keys and conflict.
+const PAIRING_CLAIM_TIMEOUT_RETRIES: u32 = 3;
+
+fn is_transient_pairing_timeout(err: &PortError) -> bool {
+    !err.message()
+        .contains("e2ee_pairing_expired_create_new_command")
+        && err.code == ErrorCode::Timeout
+}
+
+async fn claim_with_timeout_retries<'a, R: ?Sized, T, F, Fut>(
+    claim_req: &'a R,
+    claimed: bool,
+    backoff: std::time::Duration,
+    mut submit: F,
+) -> PortResult<T>
+where
+    F: FnMut(&'a R) -> Fut,
+    Fut: std::future::Future<Output = PortResult<T>>,
+{
+    let mut retries = 0u32;
+    loop {
+        match submit(claim_req).await {
+            Ok(status) => return Ok(status),
+            Err(err)
+                if is_transient_pairing_timeout(&err)
+                    && retries < PAIRING_CLAIM_TIMEOUT_RETRIES =>
+            {
+                retries += 1;
+                if !backoff.is_zero() {
+                    tokio::time::sleep(backoff.saturating_mul(retries)).await;
+                }
+            }
+            Err(err) => return Err(map_remote_pairing_error(err, claimed)),
+        }
+    }
+}
 
 /// Public fields the claimant can compare with the approving device before admission.
 pub struct PairingConfirmation<'a> {
@@ -60,13 +99,14 @@ impl E2eeMachineLifecycleController {
 
         // Re-submit the identical signed claim until admission, checking every reply.
         let max_polls = self.cfg.remote_pair_max_polls.max(1);
+        let timeout_backoff =
+            std::time::Duration::from_millis(self.cfg.remote_pair_poll_interval_ms.min(500));
         let mut claimed = false;
         for attempt in 0..max_polls {
-            let status = self
-                .machine_backend
-                .pairing_claim(claim_base, claim_req)
-                .await
-                .map_err(|err| map_remote_pairing_error(err, claimed))?;
+            let status = claim_with_timeout_retries(claim_req, claimed, timeout_backoff, |req| {
+                self.machine_backend.pairing_claim(claim_base, req)
+            })
+            .await?;
             if status
                 .material
                 .as_ref()
@@ -278,5 +318,90 @@ mod custody_prepare_tests {
             std::fs::read_to_string(&protection_file).expect("read protection"),
             "os-keystore"
         );
+    }
+}
+
+#[cfg(test)]
+mod timeout_retry_tests {
+    use super::{PAIRING_CLAIM_TIMEOUT_RETRIES, claim_with_timeout_retries};
+    use lody_ports::{ErrorCode, PortError, PortErrorKind};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SyntheticClaim<'a> {
+        device_id: &'a str,
+        token: &'a str,
+    }
+
+    #[tokio::test]
+    async fn retries_identical_claim_req_on_transient_timeout_then_succeeds() {
+        let req = SyntheticClaim {
+            device_id: "dev-1",
+            token: "tok-1",
+        };
+        let calls = Cell::new(0u32);
+        let result = claim_with_timeout_retries(&req, false, Duration::ZERO, |seen| {
+            assert!(std::ptr::eq(seen, &req));
+            let n = calls.get() + 1;
+            calls.set(n);
+            async move {
+                if n <= 2 {
+                    Err(PortError::new(PortErrorKind::Timeout, "response lost"))
+                } else {
+                    Ok("claimed")
+                }
+            }
+        })
+        .await
+        .expect("should succeed on third attempt with same claim_req");
+        assert_eq!(result, "claimed");
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn stops_after_bounded_retries_and_does_not_retry_explicit_expiry() {
+        let req = SyntheticClaim {
+            device_id: "dev-1",
+            token: "tok-1",
+        };
+        let calls = Cell::new(0u32);
+        let err = claim_with_timeout_retries(&req, false, Duration::ZERO, |seen| {
+            assert!(std::ptr::eq(seen, &req));
+            calls.set(calls.get() + 1);
+            async move { Err::<(), _>(PortError::new(PortErrorKind::Timeout, "timed out")) }
+        })
+        .await
+        .expect_err("persistent timeout must fail after bounded retries");
+        assert_eq!(calls.get(), 1 + PAIRING_CLAIM_TIMEOUT_RETRIES);
+        assert_eq!(err.message(), "e2ee_pairing_unavailable_retry_same_command");
+
+        let calls = Cell::new(0u32);
+        let err = claim_with_timeout_retries(&req, true, Duration::ZERO, |seen| {
+            assert!(std::ptr::eq(seen, &req));
+            calls.set(calls.get() + 1);
+            async move { Err::<(), _>(PortError::new(PortErrorKind::Timeout, "timed out")) }
+        })
+        .await
+        .expect_err("post-claim persistent timeout must fail");
+        assert_eq!(calls.get(), 1 + PAIRING_CLAIM_TIMEOUT_RETRIES);
+        assert_eq!(err.message(), "e2ee_pairing_conflict_create_new_command");
+
+        let calls = Cell::new(0u32);
+        let err = claim_with_timeout_retries(&req, false, Duration::ZERO, |seen| {
+            assert!(std::ptr::eq(seen, &req));
+            calls.set(calls.get() + 1);
+            async move {
+                Err::<(), _>(PortError::with_code(
+                    ErrorCode::Timeout,
+                    "e2ee_pairing_expired_create_new_command",
+                ))
+            }
+        })
+        .await
+        .expect_err("explicit expiry must fail immediately");
+        assert_eq!(calls.get(), 1);
+        assert_eq!(err.kind, PortErrorKind::InvalidInput);
+        assert_eq!(err.message(), "e2ee_pairing_expired_create_new_command");
     }
 }
