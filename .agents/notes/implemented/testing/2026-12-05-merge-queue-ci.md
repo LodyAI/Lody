@@ -29,7 +29,10 @@ native and browser coverage outside the queue.
   same required checks on main adds work but no new integration coverage. Ready
   PRs still run affected checks. Drafts defer tests until `ready_for_review`; the
   required `Tests` name still reports a conclusion and the queue always runs full.
-- Plan once and fail open to all seven groups. Static checks start independently.
+- Plan once and fail open to all six groups. Static checks start independently.
+  On `merge_group`, only strict docs-only diffs against `merge_group.base_sha`
+  may skip tests and static typecheck/lint; any code, test, config, site-docs
+  content, or unreadable diff runs full checks.
   The [test-group and pnpm cache decision](2026-09-26-ci-test-groups-and-pnpm-store-cache.md)
   still explains why combining the CPU-bound shards on one runner is slower.
   Strict up-to-date branch checks would also retest against the current base, but

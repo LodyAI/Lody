@@ -451,7 +451,7 @@ async fn sample_runtime_and_project(
 
     let initialized = !local_data_incompatible
         && (snap.persisted_revision.is_some()
-            || (!snap.locked && snap.scope.is_some())
+            || (!snap.locked && (ledger_snap.is_some() || !snap.installed_epochs.is_empty()))
             || persisted_ckpt.is_some());
     let effective_revoked = snap.wiped_reason.or(entry_revoked_reason);
     let upgrade_detail = snap.upgrade_required.as_ref().map(|halt| {

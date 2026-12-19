@@ -1564,6 +1564,7 @@ function MachineAgentSettingsView({
       refreshCapabilities({
         machineId: config.machineId,
         configId: config.id,
+        runtimeOverrides: config.runtimeOverrides,
         readModelOptions: true,
         onModelOptionsProgress: options?.onModelOptionsProgress,
       }),

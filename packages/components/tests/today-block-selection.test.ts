@@ -14,6 +14,14 @@ import {
   todayMentionMarkdown,
   topLevelSelection,
 } from '../src/components/today/editor/block-selection';
+import {
+  isTodayImageOnlyCopy,
+  readTodayCopyHtmlPayload,
+  serializeTodayCopyHtml,
+  todayCopyImages,
+  todayCopyNodes,
+} from '../src/components/today/editor/today-clipboard-html';
+import { createTodayAssetId, type TodayFragment, type TodayImageRef } from '@lody/shared';
 
 function outline(text: string) {
   const model = openTodayOutline(new LoroDoc());
@@ -207,6 +215,72 @@ describe('Today convert-to-task prompt', () => {
   });
 });
 
+describe('Today convert-to-task prompt with blocks and images', () => {
+  const chart = (seed: number, alt?: string): TodayImageRef => ({
+    assetId: createTodayAssetId(seed, (bytes) => bytes.fill(seed)),
+    transport: 'cloud',
+    mime: 'image/png',
+    bytes: 10,
+    width: 8,
+    height: 4,
+    ...(alt ? { alt } : {}),
+  });
+
+  it('keeps the node and its children whole: to-dos, code, tables and image links', async () => {
+    const { buildConvertPrompt, TODAY_CONVERT_IMAGE_HINT } = await import(
+      '../src/components/today/editor/block-selection'
+    );
+    const fragment: TodayFragment = {
+      text: 'Fix [the] chart',
+      todo: 'todo',
+      image: chart(1, 'p95 [week]'),
+      children: [
+        { text: 'retry()\n  .run()', block: { kind: 'code', lang: 'ts' }, children: [] },
+        {
+          text: '| A | B |\n| --- | --- |\n| 1 | 2 |',
+          block: { kind: 'table' },
+          children: [],
+        },
+        { text: '', image: chart(2), children: [] },
+      ],
+    };
+    const links = new Map([
+      [chart(1).assetId, 'https://lody.ai/acme/today?member=u&date=2026-12-18&workspace=ws&focus=1%400'],
+      [chart(2).assetId, 'lody://today/u/2026-12-18?workspace=ws&focus=3%400'],
+    ]);
+    const prompt = buildConvertPrompt(fragment, () => '', [], (image) => links.get(image.assetId) ?? null);
+    expect(prompt).toBe(
+      [
+        '[ ] Fix [the] chart',
+        '![p95 week](https://lody.ai/acme/today?member=u&date=2026-12-18&workspace=ws&focus=1%400)',
+        '```ts',
+        'retry()',
+        '  .run()',
+        '```',
+        '| A | B |',
+        '| --- | --- |',
+        '| 1 | 2 |',
+        '- ![](lody://today/u/2026-12-18?workspace=ws&focus=3%400)',
+        '',
+        TODAY_CONVERT_IMAGE_HINT,
+      ].join('\n')
+    );
+    expect(TODAY_CONVERT_IMAGE_HINT).toContain('lody_today');
+    expect(TODAY_CONVERT_IMAGE_HINT).toContain('getImage');
+    expect(TODAY_CONVERT_IMAGE_HINT).toContain('lody today image get');
+  });
+
+  it('writes a code or table node itself as its block, and adds no hint without images', async () => {
+    const { buildConvertPrompt } = await import('../src/components/today/editor/block-selection');
+    const code: TodayFragment = {
+      text: 'a < b',
+      block: { kind: 'code', lang: 'sh' },
+      children: [{ text: 'run it', children: [] }],
+    };
+    expect(buildConvertPrompt(code, () => '')).toBe('```sh\na < b\n```\n- run it');
+  });
+});
+
 describe('Today Mod+A on a block selection', () => {
   it('climbs one ancestor per press, to the common ancestor of several, then the whole day, then stops', async () => {
     const { escalateSelection } = await import('../src/components/today/editor/block-selection');
@@ -259,5 +333,97 @@ describe('Today block selection keyboard extension', () => {
     expect(extendFocus(visible, id('s'), id('p'), 1)).toBe(id('c1'));
     expect(extendFocus(visible, id('s'), id('s'), 1)).toBeNull();
     expect(extendFocus(visible, id('p'), id('p'), -1)).toBeNull();
+  });
+});
+
+describe('Today copied blocks as HTML for other editors', () => {
+  const chart: TodayImageRef = {
+    assetId: createTodayAssetId(1, (bytes) => bytes.fill(1)),
+    transport: 'cloud',
+    mime: 'image/png',
+    bytes: 10,
+    width: 1200,
+    height: 600,
+    displayWidth: 320,
+    alt: 'p95 <week>',
+  };
+  const fragments: TodayFragment[] = [
+    {
+      text: `Plan with ${TODAY_MENTION_CHAR}`,
+      mentions: [{ start: 10, kind: 'session', id: 's1' }],
+      children: [
+        { text: 'Ship', todo: 'todo', children: [] },
+        { text: 'Tests', todo: 'done', children: [] },
+        { text: 'a < b && c', block: { kind: 'code', lang: 'ts' }, children: [] },
+      ],
+    },
+    {
+      text: '| Name | Value |\n| --- | ---: |\n| p95 | 42 ms |',
+      block: { kind: 'table' },
+      children: [],
+    },
+    { text: 'Chart', image: chart, children: [] },
+    { text: '', image: { ...chart, alt: undefined }, children: [] },
+  ];
+  const nodes = todayCopyNodes({ childIds: () => [] }, [], fragments);
+  const html = (image: 'data' | 'link') =>
+    serializeTodayCopyHtml(nodes, {
+      payload: '{"v":2,"x":"<&>"}',
+      mention: (mention) => ({ label: `@Title ${mention.id}`, href: 'https://lody.ai/w/sessions/s1' }),
+      image: (_node, ref) =>
+        image === 'data'
+          ? { kind: 'data', src: 'data:image/jpeg;base64,AAAA' }
+          : { kind: 'link', label: `Image: ${ref.alt ?? 'Image'} (Open in Lody)`, href: 'lody://today/n' },
+    });
+
+  it('writes lists, to-dos, code, tables, mentions and inline images', () => {
+    expect(html('data')).toBe(
+      '<meta charset="utf-8"><div data-lody-today="{&quot;v&quot;:2,&quot;x&quot;:&quot;&lt;&amp;&gt;&quot;}">' +
+        '<ul><li>Plan with <a href="https://lody.ai/w/sessions/s1">@Title s1</a>' +
+        '<ul><li>☐ Ship</li><li>☑ Tests</li></ul>' +
+        '<pre style="white-space:pre;font-family:monospace"><code class="language-ts">a &lt; b &amp;&amp; c</code></pre>' +
+        '</li></ul>' +
+        '<table style="border-collapse:collapse"><thead><tr>' +
+        '<th style="border:1px solid #d0d7de;padding:4px 8px">Name</th>' +
+        '<th style="border:1px solid #d0d7de;padding:4px 8px;text-align:right">Value</th>' +
+        '</tr></thead><tbody><tr>' +
+        '<td style="border:1px solid #d0d7de;padding:4px 8px">p95</td>' +
+        '<td style="border:1px solid #d0d7de;padding:4px 8px;text-align:right">42 ms</td>' +
+        '</tr></tbody></table>' +
+        '<ul><li>Chart<br><img src="data:image/jpeg;base64,AAAA" alt="p95 &lt;week&gt;" width="320"></li>' +
+        '<li><img src="data:image/jpeg;base64,AAAA" alt="" width="320"></li></ul></div>'
+    );
+  });
+
+  it('writes an image that is not inline as a link line to its node', () => {
+    expect(html('link')).toContain(
+      '<li>Chart<br><a href="lody://today/n">Image: p95 &lt;week&gt; (Open in Lody)</a></li>'
+    );
+  });
+
+  it('carries the structured payload so a Today paste of the HTML alone is exact', () => {
+    expect(readTodayCopyHtmlPayload(html('link'))).toBe('{"v":2,"x":"<&>"}');
+    expect(readTodayCopyHtmlPayload('<p>elsewhere</p>')).toBeNull();
+  });
+
+  it('finds images in document order and tells an image-only copy from one with text', () => {
+    expect(todayCopyImages(nodes).map(({ node }) => node.fragment.text)).toEqual(['Chart', '']);
+    expect(isTodayImageOnlyCopy(nodes)).toBe(false);
+    expect(isTodayImageOnlyCopy(nodes.slice(3))).toBe(true);
+    expect(isTodayImageOnlyCopy(nodes.slice(2, 3))).toBe(false);
+  });
+
+  it('pairs copied fragments with their node ids only when the shapes agree', () => {
+    const { model, id } = outline('a\n  a1\nb');
+    const ids = [id('a'), id('b')];
+    const copied = todayCopyNodes(model, ids, model.extract(ids));
+    expect(copied.map((node) => node.id)).toEqual(ids);
+    expect(copied[0]!.children[0]!.id).toBe(id('a1'));
+    const two = [
+      { text: 'x', children: [] },
+      { text: 'y', children: [] },
+    ];
+    const mismatched = todayCopyNodes(model, [id('a')], [{ text: 'a', children: two }]);
+    expect(mismatched[0]!.children.map((node) => node.id)).toEqual([null, null]);
   });
 });

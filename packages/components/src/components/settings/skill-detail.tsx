@@ -1,7 +1,7 @@
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
 import type { MouseEvent } from 'react';
-import { User } from 'lucide-react';
+import { Folder, GitCommitHorizontal, Package, User } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import type { ProjectSkill, ProjectSkillScope } from '@lody/shared';
 import { Dialog } from '@/ui/dialog';
@@ -9,6 +9,8 @@ import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { SkillMarkdownFallback } from '@/components/settings/skill-markdown';
 import {
+  SkillLockRefBadge,
+  SkillLockfileBadge,
   SkillScopeBadge,
   SkillSymlinkBadge,
   SkillVersionBadge,
@@ -92,12 +94,19 @@ export function SkillDetailContent({
   className?: string;
 }) {
   const { t } = useTranslation();
+  const shortCommit = skill.lockfile?.commit ? skill.lockfile.commit.slice(0, 7) : undefined;
+  const showPath = !skill.lockfile || skill.relativePath !== skill.lockfile.source;
   return (
     <div {...withClassName(stylex.props(styles.root), className)}>
       <div {...stylex.props(styles.head)}>
         <div {...stylex.props(styles.badges)}>
-          {scope ? <SkillScopeBadge scope={scope} /> : null}
+          {skill.lockfile ? (
+            <SkillLockfileBadge />
+          ) : scope ? (
+            <SkillScopeBadge scope={scope} />
+          ) : null}
           {skill.version ? <SkillVersionBadge version={skill.version} /> : null}
+          {skill.lockfile ? <SkillLockRefBadge lockfile={skill.lockfile} /> : null}
           {skill.isSymlink ? <SkillSymlinkBadge symlinkTarget={skill.symlinkTarget} /> : null}
         </div>
         {skill.description ? (
@@ -110,10 +119,26 @@ export function SkillDetailContent({
               {skill.author}
             </span>
           ) : null}
+          {skill.lockfile ? (
+            <span {...stylex.props(styles.author)}>
+              {skill.lockfile.sourceType === 'local' ? (
+                <Folder {...stylex.props(styles.authorIcon)} />
+              ) : (
+                <Package {...stylex.props(styles.authorIcon)} />
+              )}
+              <span {...stylex.props(styles.path)}>{skill.lockfile.source}</span>
+            </span>
+          ) : null}
+          {skill.lockfile?.ref && shortCommit ? (
+            <span {...stylex.props(styles.author)} title={skill.lockfile.commit}>
+              <GitCommitHorizontal {...stylex.props(styles.authorIcon)} />
+              <span {...stylex.props(styles.path)}>{shortCommit}</span>
+            </span>
+          ) : null}
           {skill.displayName && skill.displayName !== skill.name ? (
             <code {...stylex.props(styles.path)}>{skill.name}</code>
           ) : null}
-          <span {...stylex.props(styles.path)}>{skill.relativePath}</span>
+          {showPath ? <span {...stylex.props(styles.path)}>{skill.relativePath}</span> : null}
         </div>
       </div>
 
@@ -135,6 +160,13 @@ export function SkillDetailContent({
           >
             <MarkdownRenderer text={skill.content} size="sm" headingAnchors />
           </ErrorBoundary>
+        ) : skill.lockfile ? (
+          <p {...stylex.props(styles.empty)}>
+            {t(
+              'workspace.projects.skills.lockfileDetailNoContent',
+              'This skill is declared in skills-lock.json and is not stored in this repository. Install skills during Worktree setup to make it available in sessions.'
+            )}
+          </p>
         ) : (
           <p {...stylex.props(styles.empty)}>
             {t(

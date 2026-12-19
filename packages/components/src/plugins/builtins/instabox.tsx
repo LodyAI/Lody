@@ -13,7 +13,7 @@ import {
   type MachineSettingsProps,
   type SidebarItemProps,
 } from '@lody/plugin-sdk/client';
-import { defineMutation, defineQuery, type MachineSummary } from '@lody/plugin-sdk';
+import { defineMutation, defineQuery } from '@lody/plugin-sdk';
 import { Alert, Badge, Button } from '@lody/ui';
 import { Input } from '@lody/ui/input';
 import { Select } from '@lody/ui/select';
@@ -159,21 +159,57 @@ function describeResultError(result: { status: string; message?: string }): stri
   return result.status === 'error' ? (result.message ?? 'Unavailable') : null;
 }
 
+function instaboxMachineInstallations(
+  items: ReadonlyArray<{
+    pluginId: string;
+    enabled: boolean;
+    clientDigest?: string;
+    machine?: MachineRef;
+  }>
+): { installed: Set<string>; enabled: Map<string, MachineRef> } {
+  const installed = new Set<string>();
+  const enabled = new Map<string, MachineRef>();
+  for (const item of items) {
+    if (
+      item.pluginId !== 'instabox' ||
+      !item.machine ||
+      item.clientDigest?.startsWith('builtin:')
+    ) {
+      continue;
+    }
+    installed.add(item.machine.machineId);
+    if (item.enabled) enabled.set(item.machine.machineId, item.machine);
+  }
+  return { installed, enabled };
+}
+
 function InstaboxSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine'>) {
   const { t } = useTranslation();
   const machines = useLodyQuery(workspace, lodyQueries.machines);
+  const installed = useLodyQuery(workspace, lodyQueries.plugins);
   const rows = machines.status === 'ready' ? machines.data.items : [];
-  const [chosenMachine, setChosenMachine] = useState<string | null>(null);
-  const target = useMemo(
+  const { installed: installedMachines, enabled: enabledMachines } = useMemo(
     () =>
-      rows.find((row) => row.machine.machineId === chosenMachine)?.machine ??
-      rows.find((row) => row.presence === 'online')?.machine ??
-      rows[0]?.machine ??
+      installed.status === 'ready'
+        ? instaboxMachineInstallations(installed.data.items)
+        : { installed: new Set<string>(), enabled: new Map<string, MachineRef>() },
+    [installed]
+  );
+  const [chosenMachine, setChosenMachine] = useState<string | null>(null);
+  const targetRow = useMemo(
+    () =>
+      rows.find((row) => row.machine.machineId === chosenMachine) ??
+      rows.find((row) => row.presence === 'online' && enabledMachines.has(row.machine.machineId)) ??
+      rows.find(
+        (row) => row.presence === 'online' && installedMachines.has(row.machine.machineId)
+      ) ??
+      rows.find((row) => row.presence === 'online') ??
+      rows[0] ??
       null,
-    [chosenMachine, rows]
+    [chosenMachine, enabledMachines, installedMachines, rows]
   );
   if (machines.status === 'loading') return null;
-  if (!target) {
+  if (!targetRow) {
     return (
       <Alert.Root tone="warning">
         <Alert.Description>
@@ -182,7 +218,68 @@ function InstaboxSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine
       </Alert.Root>
     );
   }
-  return <InstaboxMachinePanel machine={target} rows={rows} onChooseMachine={setChosenMachine} />;
+  const machineItems = rows.map((row) => ({
+    value: row.machine.machineId,
+    label:
+      row.presence === 'online'
+        ? row.name
+        : t('extensions.instabox.machineOfflineLabel', '{{name}} (offline)', { name: row.name }),
+  }));
+  return (
+    <>
+      <CompactSection boxed>
+        <CompactRow
+          label={t('extensions.instabox.machine', 'Machine')}
+          helper={t(
+            'extensions.instabox.machineHint',
+            'The API key, template and sandbox settings are stored on {{name}}.',
+            { name: targetRow.name }
+          )}
+        >
+          {rows.length > 1 ? (
+            <Select.Root
+              items={machineItems}
+              value={targetRow.machine.machineId}
+              onValueChange={(next) => {
+                if (next) setChosenMachine(next);
+              }}
+            >
+              <Select.Trigger aria-label={t('extensions.instabox.machine', 'Machine')}>
+                <Select.Value />
+              </Select.Trigger>
+              <Select.Content>
+                {machineItems.map((item) => (
+                  <Select.Item key={item.value} value={item.value}>
+                    {item.label}
+                  </Select.Item>
+                ))}
+              </Select.Content>
+            </Select.Root>
+          ) : null}
+        </CompactRow>
+      </CompactSection>
+
+      {targetRow.presence !== 'online' ? (
+        <Alert.Root tone="warning">
+          <Alert.Description>
+            {t(
+              'extensions.instabox.machineOffline',
+              '{{name}} is offline. Connect it to configure or manage InstaBox sandboxes.',
+              { name: targetRow.name }
+            )}
+          </Alert.Description>
+        </Alert.Root>
+      ) : (
+        <InstaboxMachinePanel
+          key={targetRow.machine.machineId}
+          machine={targetRow.machine}
+          machineName={targetRow.name}
+          machineInstalled={installedMachines.has(targetRow.machine.machineId)}
+          machineEnabled={enabledMachines.has(targetRow.machine.machineId)}
+        />
+      )}
+    </>
+  );
 }
 
 /**
@@ -192,12 +289,14 @@ function InstaboxSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine
  */
 function InstaboxMachinePanel({
   machine,
-  rows,
-  onChooseMachine,
+  machineName,
+  machineInstalled,
+  machineEnabled,
 }: {
   machine: MachineRef;
-  rows: readonly MachineSummary[];
-  onChooseMachine: (machineId: string) => void;
+  machineName: string;
+  machineInstalled: boolean;
+  machineEnabled: boolean;
 }) {
   const { t } = useTranslation();
   const status = useQuery(machine, statusDescriptor, {});
@@ -237,53 +336,28 @@ function InstaboxMachinePanel({
     });
   };
 
-  const machineName =
-    rows.find((row) => row.machine.machineId === machine.machineId)?.name ?? machine.machineId;
-  const machineItems = rows.map((row) => ({ value: row.machine.machineId, label: row.name }));
   const templateItems = templateRows.map((row) => ({ value: row.id, label: row.id }));
 
   return (
     <>
-      <CompactSection boxed>
-        <CompactRow
-          label={t('extensions.instabox.machine', 'Machine')}
-          helper={t(
-            'extensions.instabox.machineHint',
-            'The API key, template and sandbox settings are stored on {{name}}.',
-            { name: machineName }
-          )}
-        >
-          {rows.length > 1 ? (
-            <Select.Root
-              items={machineItems}
-              value={machine.machineId}
-              onValueChange={(next) => {
-                if (next) onChooseMachine(next);
-              }}
-            >
-              <Select.Trigger aria-label={t('extensions.instabox.machine', 'Machine')}>
-                <Select.Value />
-              </Select.Trigger>
-              <Select.Content>
-                {machineItems.map((item) => (
-                  <Select.Item key={item.value} value={item.value}>
-                    {item.label}
-                  </Select.Item>
-                ))}
-              </Select.Content>
-            </Select.Root>
-          ) : null}
-        </CompactRow>
-      </CompactSection>
-
       <PluginConfigForm scope="machine" target={machine} />
 
-      {status.status === 'error' && (
+      {machineInstalled && !machineEnabled ? (
+        <Alert.Root tone="warning">
+          <Alert.Description>
+            {t(
+              'extensions.instabox.machineDisabled',
+              'Enable InstaBox sandboxes on {{name}} under Machine Workflows to manage sandboxes.',
+              { name: machineName }
+            )}
+          </Alert.Description>
+        </Alert.Root>
+      ) : machineEnabled && status.status === 'error' ? (
         <Alert.Root tone="danger">
           <Alert.Description>{describeResultError(status)}</Alert.Description>
         </Alert.Root>
-      )}
-      {!configured && (
+      ) : null}
+      {status.status === 'ready' && !configured && (
         <Alert.Root tone="warning">
           <Alert.Description>
             {t(
@@ -299,7 +373,8 @@ function InstaboxMachinePanel({
         </Alert.Root>
       )}
 
-      <CompactSection boxed title={t('extensions.instabox.sandbox', 'Sandbox')}>
+      {status.status === 'ready' ? (
+        <CompactSection boxed title={t('extensions.instabox.sandbox', 'Sandbox')}>
         {sandbox ? (
           <CompactRow
             label={sandbox.name ?? sandbox.sandboxId}
@@ -451,7 +526,8 @@ function InstaboxMachinePanel({
             </Button>
           </CompactRow>
         ) : null}
-      </CompactSection>
+        </CompactSection>
+      ) : null}
     </>
   );
 }
@@ -500,11 +576,7 @@ function InstaboxStatusChip({
 function InstaboxStatusBarItem({ workspace }: SidebarItemProps) {
   const installed = useLodyQuery(workspace, lodyQueries.plugins);
   if (installed.status !== 'ready') return null;
-  const targets = new Map<string, MachineRef>();
-  for (const item of installed.data.items) {
-    if (item.pluginId !== 'instabox' || !item.enabled || !item.machine) continue;
-    targets.set(item.machine.machineId, item.machine);
-  }
+  const targets = instaboxMachineInstallations(installed.data.items).enabled;
   return (
     <>
       {[...targets.values()].map((machine) => (

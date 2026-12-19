@@ -673,6 +673,8 @@ async fn mcp_dispatcher_routes_lody_catalog_and_enforces_contracts() {
                         trigger: json!({ "kind": "cron", "expr": "0 * * * *" }),
                         destination: ScheduleDestination::default(),
                         agent_config_id: "cfg_1".to_string(),
+                        agent_role_id: None,
+                        agent_role_snapshot: None,
                         definition_fingerprint: "fp_1".to_string(),
                         elevated_permissions: false,
                         created_at: None,

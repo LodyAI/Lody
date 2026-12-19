@@ -52,4 +52,4 @@ Screen 使用 `/$workspaceName/p/$pluginId/$screenId`；`nav: "sidebar"` 同时�
 
 `composer.inlineAttachments.configure` 在开启 **Beta → 内部扩展** 且在 **设置 → 插件** 中手动打开 **Inline Attachments**（默认关闭）后，启用输入框段落内的内联附件定位芯片；偏好设置位于 **设置 → 插件 → Inline Attachments**（`enabled`、`autoInsert`、`chipDetail`、`atMenuMode`），禁用扩展或关闭内部扩展时随 `AbortSignal` 即时回退为原有无位置附件行为。
 
-`builtins/pulse`（默认关闭，需在 **设置 → 插件** 中手动开启）贡献 `/$workspaceName/p/pulse/overview` 可观测性页面（周期复盘与设置体检、跨机器活跃运行编排树、单会话 Trace 瀑布流）、可选的侧栏顶部入口及会话顶栏 Trace 抽屉，基于受并发上限约束的 `lodyQueries` 本地读取；偏好设置位于 **设置 → 插件 → Pulse**（`showSidebarEntry`、`showSessionHeaderAction`、`defaultRange`、`sampleLimit`）。
+`builtins/pulse`（默认关闭，需在 **设置 → 插件** 中手动开启）贡献 `/$workspaceName/p/pulse/overview` 可观测性页面（周期复盘与设置体检、跨机器活跃运行编排树、单会话 Trace 瀑布流）、可选的侧栏顶部入口及会话顶栏 Trace 抽屉，基于受并发上限约束的 `lodyQueries` 本地读取；偏好设置位于 **设置 → 插件 → Pulse**（`showSidebarEntry`、`showSessionHeaderAction`、`defaultRange`、`sampleLimit`）。复盘的轮次采样按 `turnId` 合并多次拉取的页并抑制活跃会话的重验证，见[采样合并决策](../../../../.agents/notes/implemented/bug-fix/2026-12-29-pulse-sampler-turn-merge.zh.md)。

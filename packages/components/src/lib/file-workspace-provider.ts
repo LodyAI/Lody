@@ -81,6 +81,23 @@ export type FileWorkspaceHostLivenessSnapshot = {
   readonly ageMs?: number;
 };
 
+export type FileWorkspaceDirectoryPagingState = {
+  readonly hasMore: boolean;
+  readonly loadingMore: boolean;
+  readonly coverage: 'partial' | 'complete' | 'limited';
+  readonly limitedReason?: string;
+  readonly error?: string;
+};
+
+export type FileWorkspaceSearchPagingState = {
+  readonly query: string;
+  readonly hasMore: boolean;
+  readonly loadingMore: boolean;
+  readonly coverage: 'partial' | 'complete' | 'limited';
+  readonly limitedReason?: string;
+  readonly error?: string;
+};
+
 export interface FileWorkspaceProvider {
   readonly kind: CodeCollabProviderKind;
   readonly supportsOnDemandQueries?: boolean;
@@ -88,11 +105,19 @@ export interface FileWorkspaceProvider {
   listFiles(): Promise<readonly FileWorkspaceProviderEntry[]>;
   subscribeFiles?(callback: (files: readonly FileWorkspaceProviderEntry[]) => void): () => void;
   initializeDirectory?(directoryId: string): Promise<void>;
+  loadMoreDirectory?(directoryId: string): Promise<void>;
+  getDirectoryPagingState?(directoryId: string): FileWorkspaceDirectoryPagingState | null;
+  refreshVisibleDirectories?(
+    expandedDirectoryIds: readonly string[],
+    signal?: AbortSignal
+  ): Promise<void>;
   checkPaths?(paths: readonly string[]): Promise<{
     readonly existing: readonly string[];
     readonly directories?: readonly string[];
   } | null>;
   searchFiles(query: string): Promise<readonly FileWorkspaceProviderEntry[]>;
+  loadMoreSearchFiles?(query: string): Promise<readonly FileWorkspaceProviderEntry[]>;
+  getSearchPagingState?(query: string): FileWorkspaceSearchPagingState | null;
   getFile(pathOrFileId: string): Promise<FileWorkspaceProviderEntry | null>;
   openFile(pathOrFileId: string): Promise<FileWorkspaceOpenResult>;
   downloadFile?(path: string, signal?: AbortSignal): Promise<Uint8Array | null>;

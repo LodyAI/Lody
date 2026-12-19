@@ -514,6 +514,44 @@ describe('generated gh command boundary', () => {
     expect(await h.execute(['pr', 'view', '1', '-R', 'owner/repo'])).toBe(0);
     expect(h.identities).toEqual(['personal:owner/repo', 'native-token']);
   });
+  it.each([
+    'Unknown JSON field: "isInMergeQueue"\n',
+    'no pull requests found for branch "feature"\n',
+    'error connecting to api.github.com\n',
+  ])(
+    'a read that fails for a reason another identity cannot fix (%s) returns gh’s own error instead of credentials_exhausted',
+    async (stderr) => {
+      const h = harness({
+        personal: true,
+        localToken: 'native-token',
+        executions: [
+          { code: 1, stderr },
+          { code: 1, stderr },
+          { code: 1, stderr },
+        ],
+      });
+      expect(await h.execute(['pr', 'view', '1', '-R', 'owner/repo', '--json', 'state'])).toBe(1);
+      expect(h.identities).toEqual(['personal:owner/repo']);
+      const diagnostics = h.stderr.mock.calls.map((args: unknown[]) => args.join(' ')).join('\n');
+      expect(diagnostics).not.toContain('credentials_exhausted');
+    }
+  );
+  it('a read denied by every identity keeps gh’s exit status and does not report credentials_exhausted', async () => {
+    const h = harness({
+      personal: true,
+      localToken: 'native-token',
+      executions: [
+        { code: 4, stderr: 'HTTP 404: Not Found' },
+        { code: 4, stderr: 'HTTP 404: Not Found' },
+        { code: 4, stderr: 'HTTP 404: Not Found' },
+      ],
+    });
+    expect(await h.execute(['pr', 'view', '1', '-R', 'owner/repo'])).toBe(4);
+    expect(h.identities).toEqual(['personal:owner/repo', 'native-token', 'app:owner/repo']);
+    const diagnostics = h.stderr.mock.calls.map((args: unknown[]) => args.join(' ')).join('\n');
+    expect(diagnostics).not.toContain('credentials_exhausted');
+    expect(diagnostics).toContain('personal, local, app');
+  });
   it.each(['HTTP 403: Forbidden', 'connection reset'])(
     'never replays a compound write after %s',
     async (stderr) => {

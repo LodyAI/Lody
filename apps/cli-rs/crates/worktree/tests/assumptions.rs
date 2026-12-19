@@ -886,3 +886,174 @@ fn restore_uses_recorded_branch_name_at_original_commit_and_fails_explicitly_whe
     .to_string();
     assert_eq!(fresh_head, commit_b);
 }
+
+#[test]
+fn project_skills_ignore_gitignore_while_preserving_git_symlink_and_file_browse_guards() {
+    let temp = tempfile::tempdir().unwrap();
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(outside.join("external-skill")).unwrap();
+    fs::write(
+        outside.join("external-skill/SKILL.md"),
+        "---\nname: outside-skill\n---\nMust stay skipped.\n",
+    )
+    .unwrap();
+
+    let repo = temp.path().join("skills-gitignore-repo");
+    init_git_repo(&repo);
+    fs::write(
+        repo.join(".gitignore"),
+        ".agents/skills/\n.claude/skills/\n.env\n",
+    )
+    .unwrap();
+    fs::write(repo.join(".env"), "SECRET=value\n").unwrap();
+
+    fs::create_dir_all(repo.join(".agents/skills/installed")).unwrap();
+    fs::write(
+        repo.join(".agents/skills/installed/SKILL.md"),
+        "---\nname: installed-skill\n---\nInstalled via postinstall.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join(".claude/skills/direct")).unwrap();
+    fs::write(
+        repo.join(".claude/skills/direct/SKILL.md"),
+        "---\nname: direct-skill\n---\nDirect Claude skill.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join("tracked-skills/shared")).unwrap();
+    fs::write(
+        repo.join("tracked-skills/shared/SKILL.md"),
+        "---\nname: shared-skill\n---\nTracked target.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join(".git/skills/leak")).unwrap();
+    fs::write(
+        repo.join(".git/skills/leak/SKILL.md"),
+        "---\nname: git-leak\n---\nMust stay blocked.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join(".git/hidden-skill")).unwrap();
+    fs::write(
+        repo.join(".git/hidden-skill/SKILL.md"),
+        "---\nname: git-symlink-leak\n---\nMust stay blocked.\n",
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            repo.join(".agents/skills/installed"),
+            repo.join(".claude/skills/from-ignored"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            repo.join("tracked-skills/shared"),
+            repo.join(".claude/skills/from-tracked"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            repo.join(".git/hidden-skill"),
+            repo.join(".agents/skills/git-escape"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("external-skill"),
+            repo.join(".agents/skills/external"),
+        )
+        .unwrap();
+    }
+
+    let mgr = GitWorktreeManager::new(temp.path().join("repos"));
+    let listed = mgr
+        .list_project_skills(
+            &repo,
+            &[
+                ".agents/skills".to_string(),
+                ".claude/skills".to_string(),
+                ".git/skills".to_string(),
+            ],
+            None,
+        )
+        .unwrap();
+
+    let dirs: Vec<&str> = listed.groups.iter().map(|g| g.dir.as_str()).collect();
+    assert_eq!(dirs, vec![".agents/skills", ".claude/skills"]);
+
+    let agents = listed
+        .groups
+        .iter()
+        .find(|g| g.dir == ".agents/skills")
+        .unwrap();
+    let agent_paths: Vec<&str> = agents
+        .skills
+        .iter()
+        .map(|s| s.relative_path.as_str())
+        .collect();
+    assert_eq!(agent_paths, vec![".agents/skills/installed/SKILL.md"]);
+    #[cfg(unix)]
+    assert_eq!(agents.skipped_external_symlinks, Some(1));
+
+    let claude = listed
+        .groups
+        .iter()
+        .find(|g| g.dir == ".claude/skills")
+        .unwrap();
+    let mut claude_paths: Vec<&str> = claude
+        .skills
+        .iter()
+        .map(|s| s.relative_path.as_str())
+        .collect();
+    claude_paths.sort_unstable();
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            claude_paths,
+            vec![
+                ".claude/skills/direct/SKILL.md",
+                ".claude/skills/from-ignored/SKILL.md",
+                ".claude/skills/from-tracked/SKILL.md",
+            ]
+        );
+        let from_ignored = claude
+            .skills
+            .iter()
+            .find(|s| s.relative_path == ".claude/skills/from-ignored/SKILL.md")
+            .unwrap();
+        assert_eq!(from_ignored.name, "installed-skill");
+        assert!(from_ignored.is_symlink);
+        assert_eq!(
+            from_ignored.symlink_target.as_deref(),
+            Some(".agents/skills/installed")
+        );
+        let from_tracked = claude
+            .skills
+            .iter()
+            .find(|s| s.relative_path == ".claude/skills/from-tracked/SKILL.md")
+            .unwrap();
+        assert_eq!(from_tracked.name, "shared-skill");
+        assert!(from_tracked.is_symlink);
+        assert_eq!(
+            from_tracked.symlink_target.as_deref(),
+            Some("tracked-skills/shared")
+        );
+    }
+    #[cfg(not(unix))]
+    assert_eq!(claude_paths, vec![".claude/skills/direct/SKILL.md"]);
+
+    // General file browsing/reading must still respect .gitignore and block .git.
+    assert!(
+        mgr.read_project_file(&repo, ".env", 4096, true)
+            .unwrap()
+            .is_none()
+    );
+    let root_dir = mgr.list_project_directory(&repo, "", 100).unwrap();
+    assert!(!root_dir.entries.iter().any(|e| e.name == ".env"));
+    assert!(!root_dir.entries.iter().any(|e| e.name == ".git"));
+    let all_files = mgr.list_project_files(&repo, 1000).unwrap();
+    assert!(!all_files.paths.iter().any(|p| p == ".env"));
+    assert!(
+        !all_files
+            .paths
+            .iter()
+            .any(|p| p == ".agents/skills/installed/SKILL.md")
+    );
+}

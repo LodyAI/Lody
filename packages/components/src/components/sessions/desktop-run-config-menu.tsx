@@ -36,10 +36,7 @@ import {
   AgentQuotaHoverCard,
   AgentWeeklyQuotaChip,
 } from '@/components/sessions/agent-quota-indicator';
-import {
-  resolveAgentConfigQuotaSummary,
-  type AgentQuotaSummary,
-} from '@/lib/session-usage';
+import { resolveAgentConfigQuotaSummary, type AgentQuotaSummary } from '@/lib/session-usage';
 import { RefreshGlyph } from '@/components/shared/refresh-glyph';
 import { useAgentConfigRefresh } from '@/hooks/use-agent-config-refresh';
 import { getModeIcon as getPermissionModeIcon } from '@/components/chat/chat-landing-selectors';
@@ -394,7 +391,7 @@ function AgentOptionItem({
     weekly || selected || reserveCheckSlot ? (
       <span {...stylex.props(styles.agentRowEnd)}>
         {weekly ? (
-          <AgentWeeklyQuotaChip remainingPercent={weekly.remainingPercent} tone={weekly.tone} />
+          <AgentWeeklyQuotaChip usedPercent={weekly.usedPercent} tone={weekly.tone} />
         ) : null}
         {reserveCheckSlot || selected ? (
           <span {...stylex.props(styles.agentCheckSlot)}>
@@ -821,9 +818,9 @@ export type DesktopRunConfigMenuProps = {
   onRecentRunConfigSelect?: (id: string) => void;
   /**
    * Agent Roles, shown above Agent. The caller scopes them to what this
-   * surface can apply: full configuration on new chats, run configuration
-   * only in existing sessions. Omit for non-Role surfaces such as schedules
-   * and review-policy settings.
+   * surface can apply: full configuration on new chats and schedules, run
+   * configuration only in existing sessions. Omit for non-Role surfaces such
+   * as review-policy settings.
    */
   agentRoles?: {
     items: ReadonlyArray<ComposerAgentRoleItem>;
@@ -1028,7 +1025,11 @@ export function DesktopRunConfigMenu({
   const configFaceParts: ReactNode[] = [];
   if (modelLabel) {
     configFaceParts.push(
-      <span key="model" {...stylex.props(surface.faceText, styles.modelName)}>
+      <span
+        key="model"
+        data-run-config-truncate=""
+        {...stylex.props(surface.faceText, styles.modelName)}
+      >
         <span dir="ltr">{modelLabel}</span>
       </span>
     );
@@ -1149,11 +1150,13 @@ export function DesktopRunConfigMenu({
           configuration, so its values belong beside the button rather than
           crowding the one thing there is to click. */}
       {selectedRole ? (
-        <span {...stylex.props(surface.faceText, styles.roleName)}>{selectedRole.name}</span>
+        <span data-run-config-truncate="" {...stylex.props(surface.faceText, styles.roleName)}>
+          {selectedRole.name}
+        </span>
       ) : (
         <>
           {showAgentNameInTrigger ? (
-            <span {...stylex.props(surface.faceText, styles.agentName)}>
+            <span data-run-config-truncate="" {...stylex.props(surface.faceText, styles.agentName)}>
               {selectedAgentConfig?.name ?? emptyAgentLabel ?? agentLabel}
             </span>
           ) : null}

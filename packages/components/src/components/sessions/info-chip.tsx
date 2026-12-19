@@ -288,7 +288,11 @@ export function ClusterChip({
 }
 
 export type StageDetail =
-  | { kind: 'popover'; content: ReactNode; ariaLabel: string }
+  | {
+      kind: 'popover';
+      content: ReactNode | ((close: () => void) => ReactNode);
+      ariaLabel: string;
+    }
   | { kind: 'action'; onAction: () => void; ariaLabel: string };
 
 /**
@@ -403,7 +407,9 @@ export function StageChip({
           maxWidth="min(24rem, 90vw)"
           xstyle={styles.stagePopover}
         >
-          {detail.content}
+          {typeof detail.content === 'function'
+            ? detail.content(() => setPopoverOpen(false))
+            : detail.content}
         </Popover.Content>
       </Popover.Root>
     );

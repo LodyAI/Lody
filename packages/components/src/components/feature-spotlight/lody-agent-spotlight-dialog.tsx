@@ -94,7 +94,6 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
   const [tab, setTab] = useState<StageTab>('providers');
   const [deviceId, setDeviceId] = useState<'mac' | 'server'>('mac');
   const [openaiPhase, setOpenaiPhase] = useState<OpenAIPhase>('idle');
-  const [scope, setScope] = useState<'profile' | 'device'>('profile');
   const [modelKey, setModelKey] = useState<'opus' | 'gpt'>('opus');
   const [effort, setEffort] = useState<'low' | 'medium' | 'high' | 'xhigh'>('high');
   const [autonomy, setAutonomy] = useState<Autonomy>('ask');
@@ -131,12 +130,11 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
 
     at(3400, () => {
       setTab('models');
-      setScope('profile');
       setModelKey('opus');
       setEffort('high');
     });
-    at(4350, () => setScope('device'));
-    at(5150, () => setEffort('xhigh'));
+    at(4400, () => setModelKey('gpt'));
+    at(5250, () => setEffort('xhigh'));
 
     at(6800, () => {
       setTab('permissions');
@@ -339,39 +337,6 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
               exit={{ opacity: 0, y: -4 }}
               transition={stageTransition}
             >
-              <div {...stylex.props(styles.scopeBar)}>
-                <span {...stylex.props(styles.scopeLabel)}>
-                  {t('harness.scope.editing', 'Editing')}
-                </span>
-                <Segmented
-                  size="sm"
-                  label={t('harness.scope.ariaLabel', 'Editing scope')}
-                  value={scope}
-                  onChange={(next) => {
-                    setInteracted(true);
-                    setScope(next);
-                  }}
-                  options={[
-                    { id: 'profile', label: t('harness.scope.allDevices', 'All devices') },
-                    {
-                      id: 'device',
-                      label: (
-                        <>
-                          <DeviceGlyph kind={activeDevice.kind} size={13} /> {activeDevice.name}
-                        </>
-                      ),
-                    },
-                  ]}
-                />
-                {scope === 'device' ? (
-                  <span {...stylex.props(styles.scopeMeta)}>
-                    {t('spotlight.lodyAgent.scopeDeviceNamed', 'Only on {{device}}', {
-                      device: activeDevice.name,
-                    })}
-                  </span>
-                ) : null}
-              </div>
-
               <div {...stylex.props(styles.card)}>
                 <div {...stylex.props(styles.settingRow)}>
                   <div {...stylex.props(styles.settingTitle)}>
@@ -394,19 +359,6 @@ export function LodyAgentSpotlightStage({ paused }: { paused: boolean }) {
                 <div {...stylex.props(styles.settingRow, styles.ruled)}>
                   <div {...stylex.props(styles.settingTitle)}>
                     <span>{t('harness.models.effortTitle', 'Reasoning effort')}</span>
-                    <AnimatePresence initial={false}>
-                      {scope === 'device' ? (
-                        <motion.span
-                          {...stylex.props(styles.overridePill)}
-                          initial={{ opacity: 0, scale: 0.92 }}
-                          animate={{ opacity: 1, scale: 1 }}
-                          exit={{ opacity: 0, scale: 0.92 }}
-                          transition={stageTransition}
-                        >
-                          {t('spotlight.lodyAgent.deviceOverride', 'Device override')}
-                        </motion.span>
-                      ) : null}
-                    </AnimatePresence>
                   </div>
                   <Segmented
                     size="sm"

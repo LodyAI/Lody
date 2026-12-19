@@ -11,6 +11,7 @@
 pub mod account_id;
 pub mod encrypted_attachment;
 pub mod execution_intent;
+mod execution_intent_normalize;
 pub mod machine_custody;
 pub mod machine_pairing;
 pub mod machine_sharing;
@@ -35,7 +36,10 @@ pub use execution_intent::{
     EXECUTION_INTENT_MAX_FIELD_BYTES, EXECUTION_INTENT_MAX_LEDGER_POSITION,
     EXECUTION_INTENT_V2_BASE64URL_LEN, EXECUTION_INTENT_V2_BYTES, EXECUTION_INTENT_V2_DOMAIN,
     EXECUTION_INTENT_V2_VERSION, ExecutionIntentSubject, ExecutionIntentV2, IntentKind,
-    canonical_intent_digest, canonical_intent_json, format_ecma_number,
+    canonical_intent_digest, canonical_intent_json, canonicalize_permission_response_prompt,
+    format_ecma_number, has_unsafe_proto_key, is_js_whitespace, is_member_signable_input, js_trim,
+    js_trim_start, permission_prompt_binding, permission_response_content, strip_mirror_metadata,
+    turn_execution_content,
 };
 #[cfg(any(test, feature = "dev-custody"))]
 pub use machine_custody::DeterministicDevCustody;
@@ -91,20 +95,26 @@ pub use retained_binding::{
     read_retained_binding, validate_workspace_id_component, write_retained_binding,
 };
 pub use rpc_secret::{
-    E2EE_LOCAL_ONLY_METHODS, E2EE_RPC_POLICIES, E2eeFeatureTarget, E2eeLocalOnlyMethod,
-    E2eeRpcLane, E2eeRpcPolicy, E2eeRpcScope, RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
-    RPC_SECRET_ENVELOPE_V2_TYPE, RPC_SECRET_KEY_ID_MAX_CHARS, RPC_SECRET_PUBLIC_KEY_V2_TYPE,
-    RPC_SECRET_V2_ALGORITHM, RPC_SECRET_V2_INFO, RPC_SECRET_V2_MAX_SEALED_CHARS,
-    RPC_SECRET_V2_MIN_SEALED_CHARS, RpcSecretEnvelopeV2, RpcSecretPublicKeyV2,
-    RpcSecretRecipientV2, RpcSecretV2, XWING_PUBLIC_KEY_BASE64URL_LENGTH,
-    XWING_SEALED_BOX_OVERHEAD_BYTES, agent_config_exchange_context,
-    android_emulator_viewer_secret_context, authorize_remote_e2ee_rpc,
-    automation_response_secret_context, build_rpc_secret_v2_aad,
-    e2ee_acp_interaction_input_context, e2ee_acp_interaction_response_context, e2ee_feature_target,
-    e2ee_rpc_policy, encrypt_rpc_secret_v2, encrypt_rpc_secret_v2_with_entropy,
+    CODE_COLLAB_V3_E2EE_METHODS, E2EE_CODE_COLLAB_V3_CONTENT_FRAME_OVERHEAD_BYTES,
+    E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES, E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES,
+    E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES, E2EE_CODE_COLLAB_V3_PART_HEADER_BYTES,
+    E2EE_CODE_COLLAB_V3_REQUEST_HEADER_BASE_BYTES, E2EE_CODE_COLLAB_V3_RESPONSE_HEADER_BYTES,
+    E2EE_CODE_COLLAB_V3_STREAMS_ENVELOPE_OVERHEAD_BYTES, E2EE_LOCAL_ONLY_METHODS,
+    E2EE_RPC_POLICIES, E2eeFeatureTarget, E2eeLocalOnlyMethod, E2eeRpcLane, E2eeRpcPolicy,
+    E2eeRpcScope, RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RPC_SECRET_ENVELOPE_V2_TYPE,
+    RPC_SECRET_KEY_ID_MAX_CHARS, RPC_SECRET_PUBLIC_KEY_V2_TYPE, RPC_SECRET_V2_ALGORITHM,
+    RPC_SECRET_V2_INFO, RPC_SECRET_V2_MAX_SEALED_CHARS, RPC_SECRET_V2_MIN_SEALED_CHARS,
+    RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretRecipientV2, RpcSecretV2,
+    XWING_PUBLIC_KEY_BASE64URL_LENGTH, XWING_SEALED_BOX_OVERHEAD_BYTES,
+    agent_config_exchange_context, android_emulator_viewer_secret_context,
+    authorize_remote_e2ee_rpc, automation_response_secret_context, build_rpc_secret_v2_aad,
+    e2ee_acp_interaction_input_context, e2ee_acp_interaction_response_context,
+    e2ee_code_collab_v3_request_envelope_bytes, e2ee_code_collab_v3_response_envelope_bytes,
+    e2ee_code_collab_v3_sealed_envelope_bytes, e2ee_feature_target, e2ee_rpc_policy,
+    encrypt_rpc_secret_v2, encrypt_rpc_secret_v2_with_entropy,
     encrypt_rpc_secret_v2_with_max_chars, ios_simulator_viewer_secret_context,
-    is_e2ee_feature_method, is_e2ee_local_only_method, is_e2ee_project_scoped_method,
-    is_e2ee_read_query, is_e2ee_remote_control_method,
+    is_code_collab_v3_e2ee_method, is_e2ee_feature_method, is_e2ee_local_only_method,
+    is_e2ee_project_scoped_method, is_e2ee_read_query, is_e2ee_remote_control_method,
     machine_acp_authentication_input_secret_context, machine_acp_authorization_code_secret_context,
     open_xwing_sealed_box, seal_xwing_sealed_box, seal_xwing_sealed_box_with_entropy,
 };

@@ -229,6 +229,11 @@ function annotateAndSortGroups(
       if (left.scope !== right.scope) {
         return compareProjectSkillScope(left.scope, right.scope);
       }
+      const leftIsLockfile = left.sourceKind === 'lockfile';
+      const rightIsLockfile = right.sourceKind === 'lockfile';
+      if (leftIsLockfile !== rightIsLockfile) {
+        return leftIsLockfile ? 1 : -1;
+      }
       if (left.registration !== right.registration) {
         return left.registration === 'registered' ? -1 : 1;
       }

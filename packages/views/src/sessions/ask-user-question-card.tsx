@@ -429,12 +429,19 @@ type AskUserQuestionInteractiveMode = {
   onCancel: () => void;
 };
 
-type AskUserQuestionReadonlyMode = {
+type AskUserQuestionAnsweredReadonlyMode = {
   kind: 'readonly';
   answers: AskUserQuestionAnswers;
 };
 
-export type AskUserQuestionCardMode = AskUserQuestionInteractiveMode | AskUserQuestionReadonlyMode;
+type AskUserQuestionPendingReadonlyMode = {
+  kind: 'readonly_pending';
+};
+
+export type AskUserQuestionCardMode =
+  | AskUserQuestionInteractiveMode
+  | AskUserQuestionAnsweredReadonlyMode
+  | AskUserQuestionPendingReadonlyMode;
 
 export interface AskUserQuestionCardProps {
   meta: AskUserQuestionPermissionMeta;
@@ -539,15 +546,17 @@ export function AskUserQuestionCard({
 }: AskUserQuestionCardProps) {
   const { t } = useTranslation();
   const isInteractive = mode.kind === 'interactive';
-  const initialAnswers = mode.kind === 'readonly' ? mode.answers : undefined;
+  const isReadonly = !isInteractive;
+  const isPendingReadonly = mode.kind === 'readonly_pending';
+  const readonlyAnswers = mode.kind === 'readonly' ? mode.answers : undefined;
   const swipeStateRef = useRef<SwipeState | null>(null);
   const suppressClickUntilRef = useRef(0);
 
   const [drafts, setDrafts] = useState<DraftAnswer[]>(() =>
-    buildDraftsFromAnswers(meta, initialAnswers)
+    buildDraftsFromAnswers(meta, readonlyAnswers)
   );
   const [pageIndex, setPageIndex] = useState<number>(() =>
-    isInteractive ? findFirstIncompleteIndex(meta, buildDraftsFromAnswers(meta, initialAnswers)) : 0
+    isInteractive ? findFirstIncompleteIndex(meta, buildDraftsFromAnswers(meta, undefined)) : 0
   );
   // Description + preview live behind this modal so option rows stay one line.
   // Tracking the option object (not just an id) makes the dialog content
@@ -562,32 +571,30 @@ export function AskUserQuestionCard({
     return () => window.clearInterval(interval);
   }, [isInteractive, meta.autoResolveAt, now]);
 
-  // Readonly: always mirror the latest streamed answers.
-  // Interactive: skip the sync — re-deriving on every meta ref change would
-  // clobber the user's in-progress input when streams emit identical _meta refs.
-  useEffect(() => {
-    if (mode.kind !== 'readonly') return;
-    setDrafts(buildDraftsFromAnswers(meta, mode.answers));
-    setPageIndex((current) =>
-      Math.min(Math.max(0, current), Math.max(0, meta.questions.length - 1))
-    );
-  }, [meta, mode]);
+  // Readonly: derive directly from props so transitions between pending and
+  // answered render without a stale frame, without re-deriving on inline mode literals.
+  // Interactive: keep local draft state — re-deriving on every meta ref change
+  // would clobber the user's in-progress input when streams emit identical _meta refs.
+  const effectiveDrafts = useMemo(
+    () => (isReadonly ? buildDraftsFromAnswers(meta, readonlyAnswers) : drafts),
+    [drafts, isReadonly, meta, readonlyAnswers]
+  );
 
   const total = meta.questions.length;
   const currentIndex = Math.min(Math.max(0, pageIndex), Math.max(0, total - 1));
   const question = meta.questions[currentIndex];
-  const draft = drafts[currentIndex] ?? { selectedLabels: [], customAnswer: '' };
+  const draft = effectiveDrafts[currentIndex] ?? { selectedLabels: [], customAnswer: '' };
 
   const canSubmit = useMemo(() => {
     if (meta.questions.length === 0) return false;
     for (let i = 0; i < meta.questions.length; i += 1) {
       const q = meta.questions[i];
-      const d = drafts[i];
+      const d = effectiveDrafts[i];
       if (!q || !d) return false;
       if (!isDraftComplete(q, d)) return false;
     }
     return true;
-  }, [meta, drafts]);
+  }, [meta, effectiveDrafts]);
 
   const autoResolveSeconds =
     meta.autoResolveAt === undefined
@@ -595,13 +602,12 @@ export function AskUserQuestionCard({
       : Math.max(0, Math.ceil((meta.autoResolveAt - autoResolveNow) / 1000));
   const isAutoResolveExpired = autoResolveSeconds === 0;
   const disabled =
-    mode.kind === 'readonly' ||
+    mode.kind !== 'interactive' ||
     mode.disabled ||
     mode.isPendingSubmit ||
     mode.isPendingCancel ||
     !mode.isReady ||
     isAutoResolveExpired;
-  const isReadonly = mode.kind === 'readonly';
   const isLast = currentIndex === total - 1;
   const isFirst = currentIndex === 0;
   const isCurrentComplete = question ? isDraftComplete(question, draft) : false;
@@ -611,6 +617,7 @@ export function AskUserQuestionCard({
   const isSwipeDisabled = mode.kind === 'interactive' && disabled;
 
   const allowCustomAnswer = question?.allowCustomAnswer ?? meta.allowCustomAnswer;
+  const showCustomAnswer = allowCustomAnswer && !isPendingReadonly;
   const customAnswerActive = draft.customAnswer.trim().length > 0;
 
   const submit = useCallback(
@@ -628,7 +635,7 @@ export function AskUserQuestionCard({
   }, []);
 
   const goNext = useCallback(() => {
-    setPageIndex((idx) => Math.min(total - 1, idx + 1));
+    setPageIndex((idx) => Math.min(Math.max(0, total - 1), idx + 1));
   }, [total]);
 
   const handleSwipePointerDown = useCallback(
@@ -828,7 +835,7 @@ export function AskUserQuestionCard({
           const isCurrent = idx === currentIndex;
           const isAnswered = isDraftComplete(
             meta.questions[idx]!,
-            drafts[idx] ?? { selectedLabels: [], customAnswer: '' }
+            effectiveDrafts[idx] ?? { selectedLabels: [], customAnswer: '' }
           );
           return (
             <button
@@ -904,9 +911,15 @@ export function AskUserQuestionCard({
             </span>
           ) : null}
           {isReadonly ? (
-            <Badge tone="success" icon={<Check {...stylex.props(styles.glyphFill)} />}>
-              {t('sessions.askQuestion.answered', 'Answered')}
-            </Badge>
+            isPendingReadonly ? (
+              <Badge tone="warning" icon={<Clock3 {...stylex.props(styles.glyphFill)} />}>
+                {t('sharing.permissionPending', 'Waiting for the author')}
+              </Badge>
+            ) : (
+              <Badge tone="success" icon={<Check {...stylex.props(styles.glyphFill)} />}>
+                {t('sessions.askQuestion.answered', 'Answered')}
+              </Badge>
+            )
           ) : null}
           {!isReadonly && mode.kind === 'interactive' ? (
             <Button
@@ -929,7 +942,7 @@ export function AskUserQuestionCard({
         </div>
       </div>
 
-      {question.options.length > 0 || allowCustomAnswer ? (
+      {question.options.length > 0 || showCustomAnswer ? (
         <div {...stylex.props(styles.choices)}>
           {question.options.map((option) => {
             const isSelected = draft.selectedLabels.includes(option.label);
@@ -952,8 +965,10 @@ export function AskUserQuestionCard({
               </Button>
             );
             // A replayed answer reads at full strength and the choices it did
-            // not take recede; a live row that cannot be pressed dims whole.
-            const isDimmed = isReadonly ? !isSelected : isOptionDisabled;
+            // not take recede; a pending read-only preview keeps every choice
+            // legible while remaining unselectable; a live row that cannot be
+            // pressed dims whole.
+            const isDimmed = isReadonly ? !isPendingReadonly && !isSelected : isOptionDisabled;
             // Option container is a div with role="button", not a real
             // <button>, so the inline info button can nest next to the label
             // text. Nesting a real <button> inside <button> is invalid HTML;
@@ -1011,7 +1026,7 @@ export function AskUserQuestionCard({
               </div>
             );
           })}
-          {allowCustomAnswer ? (
+          {showCustomAnswer ? (
             <div {...stylex.props(styles.customRow)}>
               <ChoiceMark multiple={false} checked={customAnswerActive} centered />
               <Input
@@ -1032,7 +1047,7 @@ export function AskUserQuestionCard({
         </div>
       ) : null}
 
-      {question.note ? (
+      {question.note && !isPendingReadonly ? (
         <label {...stylex.props(styles.note)}>
           <span {...stylex.props(styles.noteHeading)}>
             <span {...stylex.props(styles.noteTitle)}>

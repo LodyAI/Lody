@@ -113,16 +113,21 @@ export const buildFixCiRequest = (target: PrPromptTarget): string =>
 export const buildResolveConflictsRequest = (target: PrPromptTarget): string =>
   `Resolve the merge conflicts of ${prSubject(target)}`;
 
+const ghAuthSuffix = (provider?: PrPromptProvider): string =>
+  !provider || provider === 'github' ? ` ${GH_AUTH_FACT}` : '';
+
+/** Auto delivery's request to convert a draft PR/MR to ready for review. */
+export const buildMarkReadyPrRequest = (target: PrPromptTarget): string =>
+  `Mark ${prSubject(target)} as ready for review.${ghAuthSuffix(target.provider)}`;
+
 /**
  * Auto delivery's merge request: the request plus the commit whose checks Lody
  * observed passing, which the agent cannot otherwise tie to this message.
  */
 export const buildMergePrRequest = (
   target: PrPromptTarget & { headSha: string; mergeMethod?: MergePrMethod }
-): string => {
-  const authNote = !target.provider || target.provider === 'github' ? ` ${GH_AUTH_FACT}` : '';
-  return `Merge ${prSubject(target)}${mergeMethodPhrase(target.mergeMethod)}. Its checks passed on head commit ${target.headSha}.${authNote}`;
-};
+): string =>
+  `Merge ${prSubject(target)}${mergeMethodPhrase(target.mergeMethod)}. Its checks passed on head commit ${target.headSha}.${ghAuthSuffix(target.provider)}`;
 
 /** Origin line of every request Auto delivery sends, like the Info Bar's button lines. */
 export const AUTO_DELIVERY_ORIGIN_PROMPT =

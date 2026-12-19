@@ -58,7 +58,7 @@ export function buildMachineAgentQuotaSummaryText({
     const label = shortAgentDisplayName(config);
     if (seen.has(label.toLowerCase())) continue;
     seen.add(label.toLowerCase());
-    parts.push(`${label} ${Math.round(weekly.remainingPercent)}%`);
+    parts.push(`${label} ${Math.round(weekly.usedPercent)}%`);
     if (parts.length >= 2) break;
   }
   return parts.length > 0 ? parts.join(' · ') : null;

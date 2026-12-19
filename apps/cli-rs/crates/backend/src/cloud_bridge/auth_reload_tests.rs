@@ -338,6 +338,8 @@ fn build_coordinator(
             session_control: None,
             preview_control: None,
             provider_check: None,
+            code_collab_rpc: None,
+            code_collab_streams_auth: None,
             data_dir: data_dir.to_path_buf(),
             machine_id: "m_test".to_string(),
             default_machine_name: "TestBox".to_string(),

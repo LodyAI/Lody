@@ -19,6 +19,7 @@ import {
 } from 'lexical';
 import {
   buildTodayLink,
+  createTodayAssetId,
   createTodayLinkedHistory,
   followTodayRedirects,
   TODAY_REDIRECT_MAX_HOPS,
@@ -39,7 +40,12 @@ import {
   type TodayTableEdit,
   type TodayImageRef,
 } from '@lody/shared';
-import { buildTodayWebUrl, parseTodayLink, type TodayLink } from '@lody/shared/session-link';
+import {
+  buildSessionLink,
+  buildTodayWebUrl,
+  parseTodayLink,
+  type TodayLink,
+} from '@lody/shared/session-link';
 import type { TodayPageStore } from '@/lib/today/today-page-store';
 import type { TodayPageStoreCache } from '../../../providers/today-page-store-cache';
 import { MentionDecoratorNode } from '@/ui/mention/mention-node';
@@ -70,6 +76,7 @@ import {
 import { MENTION_KEYS, resolveMentionKey } from './mention-keys';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import {
+  buildAppSessionUrl,
   getAppSessionUrlOrigins,
   isPlainLinkPasteShortcut,
   readPastedWorkspaceSessionLink,
@@ -87,7 +94,31 @@ import { $readTodayEditorRich, bindLoroText } from './loro-lexical-binding';
 import { isImeKey, resolveOutlineKey, type OutlineIntent } from './outline-keys';
 import { isMac } from '@/lib/commands/platform';
 import { openTodayDeepLink } from '@/lib/session-deep-link';
-import { uploadTodayImage, type TodayImageEnvironment } from '../today-image-assets';
+import {
+  isTodayImageElsewhere,
+  prepareTodayImage,
+  resolveTodayImage,
+  storeTodayImage,
+  type PreparedTodayImage,
+  type TodayImageEnvironment,
+  type TodayImageStoreOptions,
+} from '../today-image-assets';
+import { TodayImageUploads } from './today-image-uploads';
+import {
+  TODAY_COPY_MAX_BYTES,
+  TODAY_COPY_MAX_IMAGES,
+  createTodayCopyImages,
+  type TodayCopyImages,
+} from '../today-copy-images';
+import {
+  isTodayImageOnlyCopy,
+  readTodayCopyHtmlPayload,
+  serializeTodayCopyHtml,
+  todayCopyImages,
+  todayCopyNodes,
+  type TodayCopyImage,
+  type TodayCopyNode,
+} from './today-clipboard-html';
 
 import {
   paintTodayLinks,
@@ -103,6 +134,35 @@ export function todayImageFiles(data: DataTransfer | null | undefined): File[] {
 }
 
 export type TodayActiveNode = { store: TodayPageStore; nodeId: TodayNodeId };
+
+/** The web custom clipboard format carrying the structured payload. */
+export const TODAY_WEB_CLIPBOARD_MIME = 'web application/x-lody-today';
+/** How long a copy waits for its images before writing link lines instead. */
+export const TODAY_COPY_IMAGE_TIMEOUT_MS = 10_000;
+/** A copy says it is adding images only once that takes longer than this. */
+export const TODAY_COPY_PROGRESS_DELAY_MS = 300;
+
+/**
+ * What a block copy reports (.agents/docs/today-rich-nodes.md §5). `preparing`:
+ * the text is on the clipboard and images are still being added. `copied`:
+ * done, with `images` inline and `linked` written as link lines. `skipped`: the
+ * user chose text only. `aborted`: the window lost focus first, so the images
+ * were left out. `superseded`: a later copy replaced this one.
+ */
+export type TodayCopyStatus =
+  | { kind: 'preparing'; images: number }
+  | { kind: 'copied'; images: number; linked: number }
+  | { kind: 'skipped' }
+  | { kind: 'aborted' }
+  | { kind: 'superseded' };
+
+/** The words of a copied image's link line (set by the host for the UI language). */
+export type TodayCopyLabels = {
+  /** `Image: <alt>`; an image without alt text gets the generic word. */
+  image(alt: string | undefined): string;
+  /** `(Open in Lody)`, after the label in HTML. */
+  open: string;
+};
 export type TodayBlockSelection = { store: TodayPageStore; ids: TodayNodeId[] };
 export type TodayDropIndicator =
   | {
@@ -200,10 +260,14 @@ type CaretTarget =
 export function todayTypedTableHeader(text: string): string[] | null {
   const line = text.trim();
   if (line.includes('\n') || !/^\|.*\|$/u.test(line) || line.length < 3) return null;
-  const cells = line
-    .slice(1, -1)
-    .split(/(?<!\\)\|/u)
-    .map((cell) => cell.trim().replaceAll('\\|', '|'));
+  // Split only unescaped pipes without requiring RegExp lookbehind in Safari.
+  const cells: string[] = [];
+  let start = 1;
+  for (let i = 1; i < line.length; i++) {
+    if (line[i] !== '|' || (i < line.length - 1 && line[i - 1] === '\\')) continue;
+    cells.push(line.slice(start, i).trim().replaceAll('\\|', '|'));
+    start = i + 1;
+  }
   return cells.length >= 2 && cells.some((cell) => cell) ? cells : null;
 }
 
@@ -272,9 +336,42 @@ export class TodayEditorController {
   imageEnv: TodayImageEnvironment | null = null;
   /** Reports an image that could not be inserted (set by the host). */
   onImageError: ((error: unknown) => void) | null = null;
-  /** Stores one picked image and returns its ref (replaced in tests). */
-  uploadImage: (env: TodayImageEnvironment, file: Blob) => Promise<TodayImageRef> =
-    uploadTodayImage;
+  /** Reports how a block copy with images went (set by the host). */
+  onCopyStatus: ((status: TodayCopyStatus) => void) | null = null;
+  copyLabels: TodayCopyLabels = {
+    image: (alt) => `Image: ${alt?.trim() || 'image'}`,
+    open: '(Open in Lody)',
+  };
+  /** Reads an image's bytes for a copy (replaced in stories). */
+  copyImageSource: ((image: TodayImageRef) => Promise<Blob>) | null = null;
+  private copyImageCache: { env: TodayImageEnvironment; images: TodayCopyImages } | null = null;
+  /** Bumped by every copy; an upgrade still running for an older one gives up. */
+  private copyGeneration = 0;
+  /** Ends the running upgrade's listeners and timers. */
+  private endCopyUpgrade: ((reason?: 'skipped' | 'aborted' | 'superseded') => void) | null = null;
+  private prefetchTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Compresses a picked image and computes its ThumbHash (replaced in stories and tests). */
+  prepareImage: (file: Blob) => Promise<PreparedTodayImage> = (file) => prepareTodayImage(file);
+  /** Stores prepared bytes under the given asset id, reporting progress (replaced in stories and tests). */
+  storeImage: (
+    env: TodayImageEnvironment,
+    prepared: PreparedTodayImage,
+    options: TodayImageStoreOptions
+  ) => Promise<TodayImageRef> = storeTodayImage;
+  /** How long an upload shows "Uploaded ✓" before the image is written (0 in tests). */
+  uploadStoredHoldMs = 700;
+  /**
+   * Images on their way into a page: shown with their progress where they will
+   * go, and written (one undo step per paste, drop or pick) only once stored.
+   */
+  readonly uploads = new TodayImageUploads({
+    env: () => this.imageEnv,
+    prepare: (file) => this.prepareImage(file),
+    store: (env, prepared, options) => this.storeImage(env, prepared, options),
+    commit: (store, anchor, refs) => this.placeImages(store, anchor, refs),
+    onError: (error) => this.onImageError?.(error),
+    storedHoldMs: () => this.uploadStoredHoldMs,
+  });
   private pendingCaret: CaretTarget = 'end';
   private root: HTMLElement | null = null;
   private binding: { dispose(): void } | null = null;
@@ -1264,6 +1361,7 @@ export class TodayEditorController {
     store.undo.setSelection({ blockSelect: ids });
     this.surface?.ownerDocument.getSelection()?.removeAllRanges();
     this.surface?.focus({ preventScroll: true });
+    this.schedulePrefetch();
     this.notify();
   }
 
@@ -1440,15 +1538,274 @@ export class TodayEditorController {
     if (!selection || !event.clipboardData) return false;
     const { store } = selection;
     const roots = topLevelSelection(this.rowsOf(store), selection.ids);
-    const fragments = store.outline.extract(roots);
     event.preventDefault();
-    event.clipboardData.setData('text/plain', serializeTodayFragments(fragments, this.mentionText));
-    event.clipboardData.setData(
-      TODAY_CLIPBOARD_MIME,
-      JSON.stringify({ v: TODAY_CLIPBOARD_VERSION, fragments })
-    );
+    this.writeBlockCopy(event.clipboardData, store, roots, true);
     if (cut) this.deleteBlocks(store, roots);
     return true;
+  }
+
+  /** The images a copy can put inline: prepared per workspace, null without an image store. */
+  private copyImages(): TodayCopyImages | null {
+    const env = this.imageEnv;
+    if (!env) return null;
+    if (this.copyImageCache?.env !== env) {
+      const source =
+        this.copyImageSource ??
+        (async (image: TodayImageRef) => {
+          const response = await fetch(await resolveTodayImage(env, image));
+          if (!response.ok) throw new Error('Image unavailable');
+          return response.blob();
+        });
+      this.copyImageCache = {
+        env,
+        images: createTodayCopyImages((image) => {
+          if (isTodayImageElsewhere(env, image)) {
+            return Promise.reject(new Error('Image held by another machine'));
+          }
+          return source(image);
+        }),
+      };
+    }
+    return this.copyImageCache.images;
+  }
+
+  /** Prepare the selection's images shortly after it settles, so a copy finds them ready. */
+  private schedulePrefetch() {
+    if (this.prefetchTimer) clearTimeout(this.prefetchTimer);
+    this.prefetchTimer = setTimeout(() => {
+      this.prefetchTimer = null;
+      void this.prepareSelectionImages();
+    }, 100);
+  }
+
+  /** Prepare the images a copy of the selection would inline; settles when they are done. */
+  async prepareSelectionImages(): Promise<void> {
+    const selection = this.selection;
+    const images = this.copyImages();
+    if (!selection || !images) return;
+    const { outline } = selection.store;
+    const work: Promise<unknown>[] = [];
+    const walk = (ids: readonly TodayNodeId[]) => {
+      for (const id of ids) {
+        if (work.length >= TODAY_COPY_MAX_IMAGES) return;
+        const image = outline.getNode(id)?.image;
+        if (image) work.push(images.prepare(image));
+        walk(outline.childIds(id));
+      }
+    };
+    walk(topLevelSelection(this.rowsOf(selection.store), selection.ids));
+    await Promise.allSettled(work);
+  }
+
+  /** A mention in copied HTML: its label, linked to its address where it has one. */
+  private copyMention = (mention: TodayMentionTarget): { label: string; href: string | null } => {
+    const title = this.mentionTitle(mention).trim();
+    const slug = this.webLinks ? this.workspaceSlug?.trim() : '';
+    if (mention.kind === 'session') {
+      const label = `@${title || mention.id}`;
+      if (slug) return { label, href: buildAppSessionUrl(slug, mention.id) || null };
+      if (!this.workspaceId) return { label, href: null };
+      try {
+        return {
+          label,
+          href: buildSessionLink({ sessionId: mention.id, workspaceId: this.workspaceId }),
+        };
+      } catch {
+        return { label, href: null };
+      }
+    }
+    if (mention.kind === 'today') {
+      const label = title || mention.label || 'Today';
+      const link = parseTodayLink(mention.id);
+      if (!link || !slug) return { label, href: link ? mention.id : null };
+      try {
+        return { label, href: buildTodayWebUrl(getAppShareOrigin(), slug, link) };
+      } catch {
+        return { label, href: mention.id };
+      }
+    }
+    return { label: `@${title || mention.id}`, href: null };
+  };
+
+  /**
+   * Put copied blocks on the clipboard (.agents/docs/today-rich-nodes.md §5):
+   * Markdown text, the structured payload, and HTML with prepared images
+   * inline, all at once. Images still being prepared are link lines for now;
+   * an asynchronous write then replaces the clipboard with them added, unless
+   * the user skips, the window loses focus, or a later copy happens first.
+   */
+  private writeBlockCopy(
+    data: DataTransfer,
+    store: TodayPageStore,
+    roots: TodayNodeId[],
+    withImages: boolean
+  ): { images: number } {
+    this.cancelCopyUpgrade('superseded');
+    const generation = ++this.copyGeneration;
+    const fragments = store.outline.extract(roots);
+    const nodes = todayCopyNodes(store.outline, roots, fragments);
+    const images = todayCopyImages(nodes);
+    const json = JSON.stringify({ v: TODAY_CLIPBOARD_VERSION, fragments });
+    const links = new Map<TodayCopyNode, string | null>();
+    for (const { node } of images) {
+      links.set(node, node.id ? (this.nodeLink(store, node.id)?.url ?? null) : null);
+    }
+    const linkByAsset = new Map(images.map(({ node, image }) => [image.assetId, links.get(node)]));
+    const labels = this.copyLabels;
+    const plain = serializeTodayFragments(
+      fragments,
+      this.mentionText,
+      0,
+      undefined,
+      (image) => {
+        const label = labels.image(image.alt).replace(/[[\]\\]/g, '\\$&');
+        const href = linkByAsset.get(image.assetId);
+        return href ? `[${label}](${href})` : label;
+      }
+    );
+    const prepared = withImages ? this.copyImages() : null;
+    const render = () => {
+      let inlined = 0;
+      let bytes = 0;
+      let linked = 0;
+      const html = serializeTodayCopyHtml(nodes, {
+        mention: this.copyMention,
+        payload: json,
+        image: (node, image): TodayCopyImage => {
+          const ready = prepared?.peek(image.assetId);
+          if (
+            ready &&
+            inlined < TODAY_COPY_MAX_IMAGES &&
+            bytes + ready.bytes <= TODAY_COPY_MAX_BYTES
+          ) {
+            inlined += 1;
+            bytes += ready.bytes;
+            return { kind: 'data', src: ready.dataUrl };
+          }
+          linked += 1;
+          return {
+            kind: 'link',
+            label: `${labels.image(image.alt)} ${labels.open}`,
+            href: links.get(node) ?? null,
+          };
+        },
+      });
+      return { html, inlined, linked };
+    };
+    const now = render();
+    data.setData('text/plain', plain);
+    data.setData(TODAY_CLIPBOARD_MIME, json);
+    data.setData('text/html', now.html);
+    if (images.length === 0) return { images: 0 };
+    if (!prepared) {
+      this.onCopyStatus?.({ kind: 'copied', images: 0, linked: now.linked });
+      return { images: images.length };
+    }
+    const pending = images
+      .slice(0, TODAY_COPY_MAX_IMAGES)
+      .map(({ image }) => image)
+      .filter((image) => !prepared.peek(image.assetId));
+    const imageOnly = isTodayImageOnlyCopy(nodes);
+    const view = this.surface?.ownerDocument.defaultView ?? globalThis.window;
+    const Item = view?.ClipboardItem;
+    const clipboard = view?.navigator.clipboard;
+    if ((pending.length === 0 && !imageOnly) || !Item || !clipboard?.write) {
+      this.onCopyStatus?.({ kind: 'copied', images: now.inlined, linked: now.linked });
+      return { images: images.length };
+    }
+
+    let finished = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    let gaveUp: (() => void) | null = null;
+    const stopped = new Promise<never>((_, reject) => {
+      gaveUp = () => reject(new Error('Copy upgrade cancelled'));
+    });
+    stopped.catch(() => {});
+    const live = () => generation === this.copyGeneration && !finished;
+    const settled = Promise.race([
+      Promise.allSettled(pending.map((image) => prepared.prepare(image))),
+      new Promise((resolve) => timers.push(setTimeout(resolve, TODAY_COPY_IMAGE_TIMEOUT_MS))),
+      stopped,
+    ]).then(() => {
+      if (!live()) throw new Error('Copy upgrade cancelled');
+      return render();
+    });
+    settled.catch(() => {});
+    const items: Record<string, Blob | Promise<Blob>> = {
+      'text/plain': new Blob([plain], { type: 'text/plain' }),
+      'text/html': settled.then((result) => new Blob([result.html], { type: 'text/html' })),
+    };
+    if (typeof Item.supports === 'function' && Item.supports(TODAY_WEB_CLIPBOARD_MIME)) {
+      items[TODAY_WEB_CLIPBOARD_MIME] = new Blob([json], { type: TODAY_WEB_CLIPBOARD_MIME });
+    }
+    if (imageOnly) {
+      const first = images[0]!.image;
+      items['image/png'] = Promise.race([prepared.png(first), stopped]).then((blob) => {
+        if (!live()) throw new Error('Copy upgrade cancelled');
+        return blob;
+      });
+    }
+
+    const end = (status: TodayCopyStatus | null) => {
+      if (finished) return;
+      finished = true;
+      for (const timer of timers) clearTimeout(timer);
+      view.removeEventListener('blur', onBlur);
+      view.document.removeEventListener('visibilitychange', onHidden);
+      view.document.removeEventListener('copy', onLaterCopy, true);
+      view.document.removeEventListener('cut', onLaterCopy, true);
+      view.document.removeEventListener('keydown', onKey, true);
+      if (this.endCopyUpgrade === cancel) this.endCopyUpgrade = null;
+      gaveUp?.();
+      if (status) this.onCopyStatus?.(status);
+    };
+    const cancel = (reason?: 'skipped' | 'aborted' | 'superseded') =>
+      end(reason ? { kind: reason } : null);
+    const onBlur = () => cancel('aborted');
+    const onHidden = () => {
+      if (view.document.visibilityState === 'hidden') cancel('aborted');
+    };
+    const onLaterCopy = () => cancel('superseded');
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || this.active) return;
+      cancel('skipped');
+    };
+    this.endCopyUpgrade = cancel;
+    view.addEventListener('blur', onBlur);
+    view.document.addEventListener('visibilitychange', onHidden);
+    view.document.addEventListener('copy', onLaterCopy, true);
+    view.document.addEventListener('cut', onLaterCopy, true);
+    view.document.addEventListener('keydown', onKey, true);
+    timers.push(
+      setTimeout(() => {
+        if (live() && pending.length > 0) {
+          this.onCopyStatus?.({ kind: 'preparing', images: pending.length });
+        }
+      }, TODAY_COPY_PROGRESS_DELAY_MS)
+    );
+    clipboard.write([new Item(items)]).then(
+      () => settled.then((result) => end({ kind: 'copied', images: result.inlined, linked: result.linked })),
+      () => {
+        // The text payload stays on the clipboard; a cancelled upgrade already reported.
+        if (live()) end({ kind: 'aborted' });
+      }
+    );
+    return { images: images.length };
+  }
+
+  /** Whether the selected blocks hold an image (offers "Copy without images"). */
+  selectionHasImages(): boolean {
+    const selection = this.selection;
+    if (!selection) return false;
+    const { outline } = selection.store;
+    const has = (ids: readonly TodayNodeId[]): boolean =>
+      ids.some((id) => Boolean(outline.getNode(id)?.image) || has(outline.childIds(id)));
+    return has(topLevelSelection(this.rowsOf(selection.store), selection.ids));
+  }
+
+  /** Stop a running image upgrade, leaving the text payload on the clipboard. */
+  cancelCopyUpgrade(reason: 'skipped' | 'aborted' | 'superseded' = 'skipped') {
+    this.endCopyUpgrade?.(reason);
   }
 
   cycleSelectionTodo() {
@@ -1466,21 +1823,40 @@ export class TodayEditorController {
     );
   }
 
-  copySelection() {
-    if (!this.selection || !this.surface) return;
-    this.surface.focus({ preventScroll: true });
+  /**
+   * Copy the selected blocks from a button. `images: false` writes the text
+   * payload only, with image link lines, and never prepares an image. Resolves
+   * the number of images in the copy.
+   */
+  copySelection(options: { images?: boolean } = {}): number {
+    const selection = this.selection;
+    if (!selection || !this.surface) return 0;
+    const { store } = selection;
+    const roots = topLevelSelection(this.rowsOf(store), selection.ids);
+    let images = 0;
+    const onCopy = (event: ClipboardEvent) => {
+      if (!event.clipboardData) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      images = this.writeBlockCopy(event.clipboardData, store, roots, options.images !== false).images;
+      copied = true;
+    };
     let copied = false;
+    const doc = this.surface.ownerDocument;
+    this.surface.focus({ preventScroll: true });
+    doc.addEventListener('copy', onCopy, true);
     try {
-      copied = this.surface.ownerDocument.execCommand('copy');
+      doc.execCommand('copy');
     } catch {
       copied = false;
+    } finally {
+      doc.removeEventListener('copy', onCopy, true);
     }
     if (!copied) {
-      const { store } = this.selection;
-      const roots = topLevelSelection(this.rowsOf(store), this.selection.ids);
       const fragments = store.outline.extract(roots);
       void writeTextToClipboard(serializeTodayFragments(fragments, this.mentionText));
     }
+    return images;
   }
 
   deleteSelection() {
@@ -1503,7 +1879,10 @@ export class TodayEditorController {
   /** Paste after the selected blocks. */
   onBlockPaste(event: ClipboardEvent): boolean {
     const selection = this.selection;
-    const images = todayImageFiles(event.clipboardData);
+    const images =
+      event.clipboardData && todayClipboardJson(event.clipboardData)
+        ? []
+        : todayImageFiles(event.clipboardData);
     if (selection && images.length > 0 && this.imageEnv) {
       event.preventDefault();
       const after = topLevelSelection(this.rowsOf(selection.store), selection.ids).at(-1);
@@ -1661,7 +2040,7 @@ export class TodayEditorController {
    */
   private readPastedFragments(data: DataTransfer, plainLinkPaste = false): TodayFragment[] | null {
     const fragments = readClipboard(data);
-    if (!fragments || data.getData(TODAY_CLIPBOARD_MIME) || plainLinkPaste) return fragments;
+    if (!fragments || todayClipboardJson(data) || plainLinkPaste) return fragments;
     return linkifyTodayFragments(fragments, (link, label) => this.resolvePastedLink(link, label));
   }
 
@@ -1669,13 +2048,14 @@ export class TodayEditorController {
     const active = this.active;
     if (!active || !event || !('clipboardData' in event) || !event.clipboardData) return false;
     const data = event.clipboardData;
-    const images = todayImageFiles(data);
+    const structured = todayClipboardJson(data);
+    // A Today copy pastes as itself, even when it also carries its picture.
+    const images = structured ? [] : todayImageFiles(data);
     if (images.length > 0 && this.imageEnv) {
       event.preventDefault();
       void this.insertImages(active.store, active.nodeId, images);
       return true;
     }
-    const structured = data.getData(TODAY_CLIPBOARD_MIME);
     const text = data.getData('text/plain');
     const plainLinkPaste = isPlainLinkPasteShortcut(event);
     let fragments: TodayFragment[] | null;
@@ -1951,6 +2331,8 @@ export class TodayEditorController {
     if (!range || range.start === range.end) return false;
     const rich = sliceTodayRich($readTodayEditorRich(), range.start, range.end);
     event.preventDefault();
+    this.cancelCopyUpgrade('superseded');
+    this.copyGeneration += 1;
     event.clipboardData.setData('text/plain', todayRichToPlain(rich, this.mentionText));
     event.clipboardData.setData(
       TODAY_CLIPBOARD_MIME,
@@ -2196,24 +2578,19 @@ export class TodayEditorController {
   /**
    * Upload picked, pasted or dropped images, then place them as one undo step:
    * the first fills an empty `nodeId`, the rest (or all) become siblings after
-   * it. A node is written only once its bytes are stored; nothing is inlined.
+   * it. Until then they are pending uploads, shown at `nodeId` with their
+   * progress; a node is written only once its bytes are stored, nothing inlined.
    */
-  async insertImages(
+  insertImages(
     store: TodayPageStore,
     nodeId: TodayNodeId | null,
     files: readonly Blob[]
   ): Promise<void> {
-    const env = this.imageEnv;
-    if (!env) return;
-    const refs: TodayImageRef[] = [];
-    for (const file of files) {
-      try {
-        refs.push(await this.uploadImage(env, file));
-      } catch (error) {
-        this.onImageError?.(error);
-      }
-    }
-    if (refs.length === 0) return;
+    if (!this.imageEnv) return Promise.resolve();
+    return this.uploads.start(store, nodeId, files);
+  }
+
+  private placeImages(store: TodayPageStore, nodeId: TodayNodeId | null, refs: TodayImageRef[]) {
     const outline = store.outline;
     const target = nodeId ? outline.getNode(nodeId) : undefined;
     // The page may have closed while uploading; the stored assets stay unreferenced.
@@ -2264,7 +2641,9 @@ export class TodayEditorController {
     if (!env) return;
     let next: TodayImageRef;
     try {
-      next = await this.uploadImage(env, file);
+      next = await this.storeImage(env, await this.prepareImage(file), {
+        assetId: createTodayAssetId(),
+      });
     } catch (error) {
       this.onImageError?.(error);
       return;
@@ -2399,6 +2778,12 @@ export class TodayEditorController {
     const { store, nodeId } = active;
     const outline = store.outline;
     const keepCaret = () => this.activate(store, nodeId, offset);
+    // Backspace at the start of a to-do (open or done) first makes it plain
+    // text; only the next press merges.
+    if (intent.type === 'merge-previous' && outline.getNode(nodeId)?.todo) {
+      store.undo.structural(() => outline.setTodo([nodeId], undefined));
+      return keepCaret();
+    }
     const root = this.zoomRoot(store);
     if (root && nodeId === root) {
       if (intent.type === 'split' || intent.type === 'enter-empty') {
@@ -2603,6 +2988,9 @@ export class TodayEditorController {
   }
 
   dispose() {
+    this.uploads.dispose();
+    this.cancelCopyUpgrade('superseded');
+    if (this.prefetchTimer) clearTimeout(this.prefetchTimer);
     this.stopPointer?.();
     this.cancelSettle?.();
     this.deactivate(false);
@@ -2614,9 +3002,21 @@ export class TodayEditorController {
   }
 }
 
+/**
+ * The structured payload of a Today copy: its own format, or the copy embedded
+ * in the HTML (an image upgrade replaces the clipboard without the format).
+ */
+export function todayClipboardJson(data: DataTransfer): string {
+  return (
+    data.getData(TODAY_CLIPBOARD_MIME) ||
+    readTodayCopyHtmlPayload(data.getData('text/html') || '') ||
+    ''
+  );
+}
+
 function readClipboard(data: DataTransfer) {
   return parseTodayClipboard({
-    json: data.getData(TODAY_CLIPBOARD_MIME) || undefined,
+    json: todayClipboardJson(data) || undefined,
     text: data.getData('text/plain') || undefined,
   });
 }

@@ -211,7 +211,7 @@ pub async fn execute_session_call_tool(
     if req
         .arguments
         .as_object()
-        .is_some_and(|obj| obj.contains_key("attachments"))
+        .is_some_and(|obj| obj.get("attachments").is_some_and(|v| !v.is_null()))
         && resolved.workdir.is_none()
     {
         return Err(PortError::with_code(

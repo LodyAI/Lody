@@ -32,6 +32,8 @@ pub mod keys {
     pub const LODY_ELECTRON_SESSION_TOKEN: &str = "LODY_ELECTRON_SESSION_TOKEN";
     pub const LODY_AUTH_SITE_URL: &str = "LODY_AUTH_SITE_URL";
     pub const LODY_SERVER_URL: &str = "LODY_SERVER_URL";
+    pub const LODY_CODE_COLLAB_V3_STREAMS_SAVE: &str = "LODY_CODE_COLLAB_V3_STREAMS_SAVE";
+    pub const LODY_CODE_COLLAB_V3_STREAMS_READ: &str = "LODY_CODE_COLLAB_V3_STREAMS_READ";
     pub const LODY_LORO_STREAMS_WS_ENABLED: &str = "LODY_LORO_STREAMS_WS_ENABLED";
     pub const LODY_MCP_HTTP_DISABLED: &str = "LODY_MCP_HTTP_DISABLED";
     pub const LODY_MCP_SOCKET_PATH: &str = "LODY_MCP_SOCKET_PATH";
@@ -236,6 +238,29 @@ pub fn electron_session_token() -> Option<String> {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+/// Explicit data directory and credential locations excluded from remote file listings.
+pub fn remote_sensitive_paths() -> (Option<PathBuf>, Vec<PathBuf>) {
+    const VARS: &[&str] = &[
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONFIG_FILE",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "KUBECONFIG",
+        "DOCKER_CONFIG",
+        "GNUPGHOME",
+        "SOPS_AGE_KEY_FILE",
+        "GH_CONFIG_DIR",
+        "PI_CODING_AGENT_DIR",
+    ];
+    let data_dir = std::env::var_os(keys::LODY_DATA_DIR)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut paths = Vec::new();
+    for value in VARS.iter().filter_map(std::env::var_os) {
+        paths.extend(std::env::split_paths(&value).filter(|p| !p.as_os_str().is_empty()));
+    }
+    (data_dir, paths)
 }
 
 pub fn home_dir() -> Option<PathBuf> {
@@ -891,6 +916,22 @@ impl TonboHoldEnv {
     }
 }
 
+/// Ordinary remote reads default on. An explicit value other than 1 disables them.
+pub fn code_collab_v3_streams_read_enabled() -> bool {
+    streams_read_enabled(std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_READ).as_deref())
+}
+
+fn streams_read_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v == "1")
+}
+
+/// Saves additionally require an explicit opt-in on a read-enabled host.
+pub fn code_collab_v3_streams_save_enabled() -> bool {
+    code_collab_v3_streams_read_enabled()
+        && std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_SAVE).as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+}
+
 /// Managed hosts opt in explicitly. A cloud account or a Tonbo socket alone is insufficient.
 pub fn is_managed_cloud_host() -> bool {
     managed_cloud_host(std::env::var(keys::LODY_MACHINE_HOST_TYPE).ok().as_deref())
@@ -944,6 +985,15 @@ pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_streams_reads_default_on_but_respect_explicit_disable() {
+        assert!(streams_read_enabled(None));
+        assert!(streams_read_enabled(Some("1".as_ref())));
+        for value in ["0", "", " 1", "true", "invalid"] {
+            assert!(!streams_read_enabled(Some(value.as_ref())));
+        }
+    }
 
     #[test]
     fn managed_cloud_host_requires_explicit_ts_compatible_opt_in() {

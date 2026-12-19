@@ -209,17 +209,16 @@ fn slice_utf16(s: &str, start_u16: usize, end_u16: usize) -> Option<String> {
     if u16_pos == start_u16 && start_byte.is_none() {
         start_byte = Some(s.len());
     }
-    Some(s[start_byte?..end_byte?].to_string())
+    s.get(start_byte?..end_byte?).map(ToOwned::to_owned)
 }
 
 fn read_message_quote(text: &str, version: Option<u64>) -> Option<String> {
-    if version != Some(MESSAGE_QUOTE_VERSION)
-        || !text.starts_with(QUOTE_HEADER)
-        || !text.ends_with(QUOTE_FOOTER)
-    {
+    if version != Some(MESSAGE_QUOTE_VERSION) {
         return None;
     }
-    let inner = &text[QUOTE_HEADER.len()..text.len() - QUOTE_FOOTER.len()];
+    let inner = text
+        .strip_prefix(QUOTE_HEADER)
+        .and_then(|s| s.strip_suffix(QUOTE_FOOTER))?;
     let mut lines = Vec::new();
     for line in inner.split('\n') {
         let stripped = line.strip_prefix("> ")?;
@@ -244,10 +243,18 @@ fn message_quote_spans(
         if obj.get("kind").and_then(Value::as_str) != Some("message_quote") {
             continue;
         }
-        let Some(start) = obj.get("start").and_then(Value::as_u64).map(|v| v as usize) else {
+        let Some(start) = obj
+            .get("start")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
             continue;
         };
-        let Some(end) = obj.get("end").and_then(Value::as_u64).map(|v| v as usize) else {
+        let Some(end) = obj
+            .get("end")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
             continue;
         };
         if end <= start || end > text_u16_len {
@@ -1008,7 +1015,7 @@ pub(crate) fn summarize_item(
     parent_item_id: Option<&str>,
 ) -> Value {
     let item_type = raw.get("type").and_then(Value::as_str).unwrap_or("unknown");
-    let local_id = if item_type == "tool_call"
+    let local_id = if matches!(item_type, "tool_call" | "permission_request")
         && let Some(tcid) = raw
             .get("toolCallId")
             .and_then(Value::as_str)
@@ -1293,12 +1300,13 @@ pub(crate) fn summarize_item(
                 "file": file_val,
             })
         }
-        "tool_call" => {
+        "tool_call" | "permission_request" => {
             let diff = count_diff(raw.get("content"));
             let kind = raw
                 .get("kind")
                 .or_else(|| raw.get("toolKind"))
                 .and_then(Value::as_str)
+                .filter(|s| *s != "tool_call" && *s != "permission_request")
                 .unwrap_or("other");
             let plan = if kind == "switch_mode" {
                 plan_exit_markdown(raw)
@@ -1309,13 +1317,18 @@ pub(crate) fn summarize_item(
                 .get("activityKind")
                 .and_then(Value::as_str)
                 .filter(|s| matches!(*s, "context_compaction" | "codex_retry"));
-            let pr = raw.get("permissionRequest").filter(|v| v.is_object());
+            let pr = if item_type == "permission_request" {
+                Some(raw)
+            } else {
+                raw.get("permissionRequest").filter(|v| v.is_object())
+            };
             let permission = if parent_item_id.is_none()
                 && let Some(pr_val) = pr
             {
                 let question_meta = parse_question_meta(pr_val.get("_meta"));
                 let is_question = question_meta.is_some()
-                    || pr_val.get("kind").and_then(Value::as_str) == Some("ask_user_question")
+                    || (item_type != "permission_request"
+                        && pr_val.get("kind").and_then(Value::as_str) == Some("ask_user_question"))
                     || kind == "ask_user_question";
                 let outcome = pr_val.get("outcome").filter(|v| !v.is_null());
                 let mut pm = Map::new();
@@ -1895,7 +1908,10 @@ fn entry_has_segment_blocker(entry: &Value) -> bool {
             items.iter().any(|i| {
                 i.get("name").and_then(Value::as_str) == Some("chat_failed")
                     || i.get("permissionRequest")
-                        .is_some_and(|pr| pr.get("outcome").is_some_and(Value::is_null))
+                        .filter(|pr| pr.is_object())
+                        .is_some_and(|pr| pr.get("outcome").is_none_or(Value::is_null))
+                    || (i.get("type").and_then(Value::as_str) == Some("permission_request")
+                        && i.get("outcome").is_none_or(Value::is_null))
             })
         })
 }
@@ -2063,6 +2079,15 @@ pub fn resolve_session_composer_state(
     message_queue: &[Value],
     acp_runtime_config: Option<&Value>,
 ) -> (Option<SessionComposerProjection>, Option<String>) {
+    resolve_session_composer_state_with_fallback(history, message_queue, acp_runtime_config, None)
+}
+
+pub fn resolve_session_composer_state_with_fallback(
+    history: &[Value],
+    message_queue: &[Value],
+    acp_runtime_config: Option<&Value>,
+    last_known_user_mcp_server_ids: Option<&[String]>,
+) -> (Option<SessionComposerProjection>, Option<String>) {
     let mut landed_user_ids = HashSet::new();
     let mut latest_landed_user_turn: Option<&Value> = None;
     for entry in history {
@@ -2170,8 +2195,22 @@ pub fn resolve_session_composer_state(
             break;
         }
     }
-    if mcp_server_ids.is_none() && !sources.is_empty() {
-        mcp_server_ids = Some(Vec::new());
+    if mcp_server_ids.is_none() {
+        if latest_landed_user_turn.is_none()
+            && let Some(fallback) = last_known_user_mcp_server_ids
+        {
+            let mut seen = HashSet::new();
+            let mut ids = Vec::new();
+            for s in fallback {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                    ids.push(trimmed.to_string());
+                }
+            }
+            mcp_server_ids = Some(ids);
+        } else if !sources.is_empty() {
+            mcp_server_ids = Some(Vec::new());
+        }
     }
 
     let runtime_raw = acp_runtime_config.and_then(Value::as_object);

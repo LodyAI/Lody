@@ -1,4 +1,8 @@
-import { isSessionInMyScope, isSessionInTaskOwnerFilter } from '@/lib/session-visibility';
+import {
+  isSessionInMyScope,
+  isSessionInTaskMachineFilter,
+  isSessionInTaskOwnerFilter,
+} from '@/lib/session-visibility';
 import {
   getEffectiveSessionLastMessageAt,
   sessionHasUnreadMessages,
@@ -18,7 +22,7 @@ import type {
   SessionMeta,
   SessionStatus,
 } from '@lody/shared';
-import { resolveProjectGitHubRepo, resolveSessionHistoryBackendKind } from '@lody/shared';
+import { resolveProjectRepoLabel, resolveSessionHistoryBackendKind } from '@lody/shared';
 import type { SessionListRow, SessionListRowOwner } from '@/components/session-list';
 import { getLineChangeDeltaForScope, type LineChangeScope } from '@/lib/file-change-category';
 import {
@@ -60,6 +64,8 @@ export type BuildSessionListRowsOptions = {
   scope: SessionListScope;
   /** Team scope only: the owners whose tasks to list; omitted or `null` lists every owner. */
   ownerIds?: ReadonlySet<string> | null;
+  /** Machines whose tasks to list; omitted or `null` lists every machine. */
+  machineIds?: ReadonlySet<string> | null;
   currentUserId: string | null | undefined;
   defaultTitle: string;
   /** Set of online machine IDs - sessions with machines not in this set are considered offline */
@@ -396,12 +402,10 @@ export function mapSessionMetaToSessionListRow(
   parentLookup?: SidebarParentLookup
 ): SessionListRow {
   const title = normalizeString(session.title) || defaultTitle;
-  // Align with the info bar (`getSessionGitHubState`): the GitHub repo identity
-  // lives on `session.project` for current writes; the legacy top-level
-  // `repoFullName` is only a fallback. Reading just the legacy field
-  // misclassifies GitHub sessions as chats and hides their PR from the sidebar.
-  const repoFullNameRaw =
-    resolveProjectGitHubRepo(session.project) ?? normalizeString(session.repoFullName);
+  // Align with the info bar (`getSessionGitHubState`): the repository identity
+  // lives on `session.project` for current writes (GitHub, GitLab, or local
+  // linked remote); legacy top-level `repoFullName` is only a fallback.
+  const repoFullNameRaw = resolveProjectRepoLabel(session.project, session.repoFullName) ?? '';
   const branchName = normalizeString(session.branchName);
   const latestMessageAt =
     typeof session.lastMessageAt === 'number'
@@ -514,6 +518,7 @@ export function buildSessionListRows(
   const {
     scope,
     ownerIds,
+    machineIds,
     currentUserId,
     defaultTitle,
     onlineMachineIds,
@@ -575,13 +580,21 @@ export function buildSessionListRows(
       return [];
     }
     return sessions
-      .filter((session) => isSessionInMyScope(session, currentUserId))
+      .filter(
+        (session) =>
+          isSessionInMyScope(session, currentUserId) &&
+          isSessionInTaskMachineFilter(session, machineIds ?? null)
+      )
       .map((session) => mapAndAggregate(session));
   }
 
   // For team scope, include owner info
   return sessions
-    .filter((session) => isSessionInTaskOwnerFilter(session, ownerIds ?? null))
+    .filter(
+      (session) =>
+        isSessionInTaskOwnerFilter(session, ownerIds ?? null) &&
+        isSessionInTaskMachineFilter(session, machineIds ?? null)
+    )
     .map((session) => mapAndAggregate(session, getOwner(session.userId)));
 }
 

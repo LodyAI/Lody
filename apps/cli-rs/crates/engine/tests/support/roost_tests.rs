@@ -1626,3 +1626,124 @@ fn non_envelope_legacy_lody_turn_id_preserves_state_updates_across_projection_an
             .all(|p| p["path"] != json!([{ "key": "id" }]))
     );
 }
+
+#[test]
+fn engine_roost_proto_guard_allows_constructor_and_prototype_payloads_while_blocking_dunder_proto()
+{
+    let valid_payload = json!({
+        "rawInput": {
+            "constructor": "Widget",
+            "prototype": { "render": true }
+        }
+    });
+    assert!(!has_unsafe_proto_keys(&valid_payload));
+
+    let bad_payload: Value =
+        serde_json::from_str(r#"{"rawInput":{"__proto__":{"polluted":true}}}"#).expect("json");
+    assert!(has_unsafe_proto_keys(&bad_payload));
+
+    // PatchSegment::Key allows "constructor" and "prototype" (round-trip parity with
+    // `build_roost_message_state_content` & TS `applyRoostStatePatch`) while rejecting "__proto__".
+    let pid = "0123456789abcdef0123456789abcdef";
+    let primary = json!({
+        "id": "t1",
+        "role": "assistant",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "finished": false,
+        "items": [{
+            "type": "tool_call",
+            "toolCallId": "tc1",
+            "rawOutput": { "constructor": "old", "prototype": "p1", "x": 1 }
+        }]
+    });
+    let next = json!({
+        "id": "t1",
+        "role": "assistant",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "finished": true,
+        "items": [
+            {
+                "type": "tool_call",
+                "toolCallId": "tc1",
+                "rawOutput": { "constructor": "new", "prototype": "p2", "x": 1 }
+            },
+            { "type": "text", "text": "All done!" }
+        ]
+    });
+    let delta = build_roost_message_state_content(&primary, pid, Some("t1"), &next);
+    assert_eq!(delta["format"], "lody-message-state");
+    let reconstructed = apply_roost_message_state(&primary, pid, &delta)
+        .expect("round-trip delta touching constructor/prototype keys must succeed");
+    assert_eq!(reconstructed, next);
+
+    let patch_dunder_proto = json!({
+        "format": "lody-message-state",
+        "version": 1,
+        "primaryTurnId": pid,
+        "patches": [{
+            "kind": "set",
+            "path": [{ "key": "items" }, { "index": 0 }, { "key": "rawOutput" }, { "key": "__proto__" }],
+            "contentJson": "\"Polluted\""
+        }]
+    });
+    assert!(apply_roost_message_state(&primary, pid, &patch_dunder_proto).is_err());
+}
+
+#[test]
+fn engine_roost_chained_deep_set_patches_reject_cleanly_on_512kb_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let pid = "0123456789abcdef0123456789abcdef";
+            let primary = json!({ "id": "u-dos", "role": "assistant", "items": [] });
+            let mut deep_chunk = json!({});
+            for _ in 0..50 {
+                deep_chunk = json!({ "a": deep_chunk });
+            }
+            let chunk_str = deep_chunk.to_string();
+            let mut patches = Vec::with_capacity(120);
+            let mut path = vec![json!({ "key": "payload" })];
+            for _ in 0..120 {
+                patches.push(json!({
+                    "kind": "set",
+                    "path": path.clone(),
+                    "contentJson": chunk_str,
+                }));
+                for _ in 0..50 {
+                    path.push(json!({ "key": "a" }));
+                }
+            }
+            let dos_delta = json!({
+                "format": "lody-message-state",
+                "version": 1,
+                "primaryTurnId": pid,
+                "patches": patches,
+            });
+            assert!(
+                apply_roost_message_state(&primary, pid, &dos_delta).is_err(),
+                "engine apply_roost_message_state must cleanly reject 120x50-deep Set patches"
+            );
+
+            let too_many: Vec<Value> = (0..4097)
+                .map(|i| {
+                    json!({
+                        "kind": "set",
+                        "path": [{ "key": format!("k{i}") }],
+                        "contentJson": "1"
+                    })
+                })
+                .collect();
+            let many_delta = json!({
+                "format": "lody-message-state",
+                "version": 1,
+                "primaryTurnId": pid,
+                "patches": too_many,
+            });
+            assert!(
+                apply_roost_message_state(&primary, pid, &many_delta).is_err(),
+                "engine apply_roost_message_state must reject >4096 patches"
+            );
+        })
+        .expect("spawn 512KB worker thread");
+    handle.join().expect("512KB thread must not overflow stack");
+}

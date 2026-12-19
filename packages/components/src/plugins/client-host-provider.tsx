@@ -143,15 +143,23 @@ export class WorkspaceClientPlugins {
   /**
    * Resolves the installation that owns one machine's behavior for an extension.
    * A workspace installation of the same extension names a machine too, and it comes
-   * first in the catalog, but it has no port; preferring the installation that has one
-   * is what makes machine calls and machine-scoped configuration reach the daemon.
+   * first in the catalog, but it has no port; only a machine installation owns that
+   * daemon's calls and machine-scoped configuration.
    */
-  resolveMachine(plugin: string, machine: string) {
+  resolveMachine(
+    plugin: string,
+    machine: string,
+    { allowDisabled = false }: { allowDisabled?: boolean } = {}
+  ) {
     if (this.disposed || pluginSafeMode()) throw Error('Extension unavailable');
     if (!this.online.has(machine))
       throw Object.assign(Error('Machine offline'), { code: 'machine_offline' });
     const candidates = this.catalog.filter(
-      (entry) => entry.pluginId === plugin && entry.dev.machineId === machine && entry.enabled
+      (entry) =>
+        entry.pluginId === plugin &&
+        entry.sourceKey !== 'workspace' &&
+        entry.dev.machineId === machine &&
+        (allowDisabled || entry.enabled)
     );
     const entry = candidates.find((candidate) => candidate.machinePort) ?? candidates[0];
     if (!entry)

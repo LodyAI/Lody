@@ -1,321 +1,468 @@
-// @vitest-environment jsdom
+/**
+ * @vitest-environment jsdom
+ */
 import { act, createElement, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AGENT_ROLE_VERSION,
-  getRateLimitEntryKey,
   type AgentConfigId,
-  type AgentConfigMeta,
-  type AgentRole,
   type AgentRoleId,
   type MachineId,
   type McpServerId,
-  type WorkspaceMcpServerMeta,
+  type StatusViewTier,
 } from '@lody/shared';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-import { DesktopSlashCommandHub } from '../src/components/mentions/desktop-slash-command-hub';
-import type { SlashHubController, SlashHubRoleItem } from '../src/components/mentions/slash-hub-types';
+import {
+  canOpenDesktopSlashHubForElement,
+  DesktopSlashCommandHub,
+  openDesktopSlashHubForElement,
+} from '../src/components/mentions/desktop-slash-command-hub';
+import {
+  buildCloudMachinePowerItems,
+  resolveSlashHubView,
+} from '../src/components/mentions/slash-hub-items';
+import type {
+  SlashHubController,
+  SlashHubNewChatController,
+  SlashHubRoleItem,
+  SlashHubSessionController,
+} from '../src/components/mentions/slash-hub-types';
+import { getCommandKeybindings, useCommand } from '../src/lib/commands';
+import { CommandShortcutHost } from '../src/lib/commands/shortcut-host';
+import { enterPreviewFocus, leavePreviewFocus } from '../src/lib/commands/preview-focus-capture';
 import {
   detectSlashHubTrigger,
-  shouldAutoDismissZeroMatches,
   shouldDefaultHighlightSlashMatch,
+  shouldTriggerGlobalSlashComposer,
   stripSlashTriggerSpan,
+  type SlashHubScope,
 } from '../src/lib/slash-hub-trigger';
-import {
-  isWhatsNewUnread,
-  WHATS_NEW_CURRENT_VERSION,
-  WHATS_NEW_DWELL_MS,
-  WHATS_NEW_STORAGE_KEY,
-} from '../src/lib/slash-hub-whats-new';
-import { resolveAgentQuotaSummary, type MachineRateLimits } from '../src/lib/session-usage';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
-
-(
-  globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
-).IS_REACT_ACT_ENVIRONMENT = true;
-
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
+  true;
 const machineA = 'machine-a' as MachineId;
 const machineB = 'machine-b' as MachineId;
 
-const claudeConfig: AgentConfigMeta = {
-  id: 'cfg-claude' as AgentConfigId,
-  machineId: machineA,
-  name: 'Claude Code',
-  cliType: 'builtin',
-  agentType: 'claude',
-  env: {},
-};
-
-const codexConfig: AgentConfigMeta = {
-  id: 'cfg-codex' as AgentConfigId,
-  machineId: machineA,
-  name: 'Codex',
-  cliType: 'builtin',
-  agentType: 'codex',
-  env: {},
-};
-
-const sampleRateLimits: MachineRateLimits = {
-  [getRateLimitEntryKey('claude', 'claude', claudeConfig.id)]: {
-    limitId: 'claude',
-    scope: { providerId: 'claude' },
-    planName: 'Claude Max',
-    windows: [
-      { usedPercent: 36, windowDurationSeconds: 5 * 60 * 60, resetsAtEpochSeconds: null },
-      { usedPercent: 22, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null },
-    ],
-  },
-  [getRateLimitEntryKey('codex', 'codex', codexConfig.id)]: {
-    limitId: 'codex',
-    scope: { providerId: 'codex' },
-    planName: 'ChatGPT Pro',
-    windows: [
-      { usedPercent: 72, windowDurationSeconds: 5 * 60 * 60, resetsAtEpochSeconds: null },
-      { usedPercent: 86, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null },
-    ],
-  },
-};
-
-function makeRole(id: string, name: string, machineId: MachineId): AgentRole {
+function makeRole(id: string, name: string, machineId: MachineId, selectable = true): SlashHubRoleItem {
   return {
-    v: AGENT_ROLE_VERSION,
-    id: id as AgentRoleId,
-    ownerUserId: 'user-1',
-    visibility: 'private',
-    name,
-    emoji: '🔍',
+    role: {
+      id: id as AgentRoleId,
+      version: AGENT_ROLE_VERSION,
+      name,
+      description: '',
+      instructions: '',
+      machineId,
+      agentConfigId: 'cfg-1' as AgentConfigId,
+      createdAt: 1,
+      updatedAt: 1,
+    },
     machineId,
-    agentConfigId: claudeConfig.id,
-    runConfig: { modelId: 'claude-opus-4-6' },
-    revision: 1,
-    createdAt: 1,
-    updatedAt: 1,
+    machineName: machineId === machineA ? 'MacBook' : 'Cloud',
+    quotaSummary: null,
+    selectable,
+    isCrossMachine: machineId !== machineA,
   };
 }
 
+function resolveView(
+  controller: SlashHubController,
+  query: string,
+  opts: { scope?: SlashHubScope | null; hasBodyText?: boolean; availableCommands?: Array<{ name: string; description?: string }> } = {}
+) {
+  return resolveSlashHubView({
+    scope: opts.scope ?? null,
+    query,
+    controller,
+    availableCommands: opts.availableCommands ?? [],
+    hasBodyText: opts.hasBodyText ?? false,
+    t: testI18n.t,
+  });
+}
+
 describe('slash-hub-trigger pure rules', () => {
-  it('triggers at start or after whitespace for / and 、, never inside URLs or paths', () => {
+  it('triggers at start or after whitespace for / and 、, never inside URLs or paths, and restricts mid-sentence inline scopes to colon', () => {
     expect(detectSlashHubTrigger('/', 1)).toMatchObject({
       trigger: '/',
-      triggerIndex: 0,
       query: '',
-      hasBodyText: false,
       isMidSentence: false,
+      hasBodyText: false,
     });
-    expect(detectSlashHubTrigger('、mo', 3)).toMatchObject({
+    expect(detectSlashHubTrigger('、model', 6)).toMatchObject({
       trigger: '、',
-      triggerIndex: 0,
-      query: 'mo',
-      hasBodyText: false,
+      query: 'model',
       isMidSentence: false,
     });
-    expect(detectSlashHubTrigger('帮我查一下 /rev', 10)).toMatchObject({
+    expect(detectSlashHubTrigger('hello /mod', 10)).toMatchObject({
       trigger: '/',
       triggerIndex: 6,
-      query: 'rev',
+      query: 'mod',
+      isMidSentence: true,
       hasBodyText: true,
+    });
+    expect(detectSlashHubTrigger('/model opus', 11)).toMatchObject({
+      inlineScope: 'model',
+      query: 'opus',
+    });
+    expect(detectSlashHubTrigger('hello /model opus', 17)).toBeNull();
+    expect(detectSlashHubTrigger('hello /model:opus', 17)).toMatchObject({
+      inlineScope: 'model',
+      query: 'opus',
       isMidSentence: true,
     });
-
     expect(detectSlashHubTrigger('https://example.com', 19)).toBeNull();
-    expect(detectSlashHubTrigger('check https://', 14)).toBeNull();
     expect(detectSlashHubTrigger('src/app.tsx', 11)).toBeNull();
-    expect(detectSlashHubTrigger('edit src/app', 12)).toBeNull();
     expect(detectSlashHubTrigger('/usr/local', 10)).toBeNull();
     expect(detectSlashHubTrigger('/foo.ts', 7)).toBeNull();
+    expect(
+      detectSlashHubTrigger('/status ', 8, null, {
+        blockedInlineTokens: new Set(['status', 'fork', 'copy']),
+      })
+    ).toBeNull();
+    expect(
+      detectSlashHubTrigger('/status ', 8, null, {
+        blockedRanges: [{ start: 0, end: 7 }],
+      })
+    ).toBeNull();
+    expect(
+      detectSlashHubTrigger('/status ', 8, 'status', {
+        blockedInlineTokens: new Set(['status']),
+      })
+    ).toMatchObject({ inlineScope: 'status', query: '' });
   });
 
-  it('enforces mid-sentence anti-hijacking and >2 consecutive zero-match auto-dismiss', () => {
+  it('enforces mid-sentence default-highlight threshold', () => {
     expect(
-      shouldDefaultHighlightSlashMatch({ isMidSentence: true, query: 'rev', topMatchTier: 1 })
+      shouldDefaultHighlightSlashMatch({ isMidSentence: true, query: 'mod', topMatchTier: 2 })
     ).toBe(true);
     expect(
-      shouldDefaultHighlightSlashMatch({ isMidSentence: true, query: 'rev', topMatchTier: 2 })
-    ).toBe(true);
-    expect(
-      shouldDefaultHighlightSlashMatch({ isMidSentence: true, query: 'rv', topMatchTier: 4 })
+      shouldDefaultHighlightSlashMatch({ isMidSentence: true, query: 'mod', topMatchTier: 4 })
     ).toBe(false);
     expect(
-      shouldDefaultHighlightSlashMatch({ isMidSentence: false, query: 'rv', topMatchTier: 4 })
+      shouldDefaultHighlightSlashMatch({
+        isMidSentence: true,
+        query: 'x',
+        topMatchTier: 4,
+        inSubScope: true,
+      })
     ).toBe(true);
-
-    expect(shouldAutoDismissZeroMatches(0)).toBe(false);
-    expect(shouldAutoDismissZeroMatches(2)).toBe(false);
-    expect(shouldAutoDismissZeroMatches(3)).toBe(true);
   });
 
-  it('strips slash trigger spans cleanly without leaving stray trailing spaces', () => {
-    expect(stripSlashTriggerSpan('/model', 0, 6)).toEqual({ nextValue: '', nextCaret: 0 });
-    expect(stripSlashTriggerSpan('fix auth /model', 9, 15)).toEqual({
-      nextValue: 'fix auth',
+  it('strips slash trigger spans without leaving stray spaces', () => {
+    expect(stripSlashTriggerSpan('fix this /mod', 9, 13)).toEqual({
+      nextValue: 'fix this',
       nextCaret: 8,
     });
+    expect(stripSlashTriggerSpan('fix /mod now', 4, 8)).toEqual({
+      nextValue: 'fix now',
+      nextCaret: 3,
+    });
+    expect(stripSlashTriggerSpan('/model opus', 0, 11)).toEqual({
+      nextValue: '',
+      nextCaret: 0,
+    });
+  });
+
+  it('blocks global / across IME, modifiers, prevented events, preview focus, inputs, editors, and open modals', () => {
+    expect(
+      shouldTriggerGlobalSlashComposer(new KeyboardEvent('keydown', { key: '/' }), document)
+    ).toBe(true);
+
+    for (const ev of [
+      new KeyboardEvent('keydown', { key: '/', metaKey: true }),
+      new KeyboardEvent('keydown', { key: '/', ctrlKey: true }),
+      new KeyboardEvent('keydown', { key: '/', altKey: true }),
+      new KeyboardEvent('keydown', { key: '/', isComposing: true }),
+    ]) {
+      expect(shouldTriggerGlobalSlashComposer(ev, document)).toBe(false);
+    }
+
+    const prevented = new KeyboardEvent('keydown', { key: '/', cancelable: true });
+    prevented.preventDefault();
+    expect(shouldTriggerGlobalSlashComposer(prevented, document)).toBe(false);
+
+    enterPreviewFocus('test-preview', { source: 'managed-iframe' });
+    try {
+      expect(
+        shouldTriggerGlobalSlashComposer(new KeyboardEvent('keydown', { key: '/' }), document)
+      ).toBe(false);
+    } finally {
+      leavePreviewFocus('test-preview');
+    }
+
+    const host = document.createElement('div');
+    host.innerHTML = `
+      <input id="t-input" />
+      <div id="t-edit" contenteditable="true" tabindex="0"></div>
+      <div class="monaco-editor"><div id="t-monaco" tabindex="0"></div></div>
+      <div data-today-node=""><div id="t-today" tabindex="0"></div></div>
+    `;
+    document.body.appendChild(host);
+    try {
+      for (const id of ['t-input', 't-edit', 't-monaco', 't-today']) {
+        const el = host.querySelector<HTMLElement>(`#${id}`)!;
+        el.focus();
+        expect(
+          shouldTriggerGlobalSlashComposer(new KeyboardEvent('keydown', { key: '/' }), document)
+        ).toBe(false);
+      }
+      (document.activeElement as HTMLElement | null)?.blur?.();
+
+      const modal = document.createElement('div');
+      modal.setAttribute('role', 'dialog');
+      modal.setAttribute('data-open', '');
+      host.appendChild(modal);
+      expect(
+        shouldTriggerGlobalSlashComposer(new KeyboardEvent('keydown', { key: '/' }), document)
+      ).toBe(false);
+    } finally {
+      host.remove();
+    }
   });
 });
 
-describe('DesktopSlashCommandHub component behavior', () => {
+describe('slash-hub-items view & gating rules', () => {
+  it('enforces surface root ordering, bottom-sorts disabled Roles, and hides ACP commands when body text is present', () => {
+    const roleSame = makeRole('role-1', 'Reviewer', machineA, true);
+    const roleCross = makeRole('role-2', 'Cloud Builder', machineB, false);
+    const model = {
+      currentId: 'm1',
+      currentLabel: 'Model 1',
+      options: [{ value: 'm1', label: 'Model 1' }],
+      onSelect: vi.fn(),
+    };
+
+    const newChat: SlashHubNewChatController = {
+      surface: 'new-chat',
+      currentMachineId: machineA,
+      model,
+      roles: { activeRoleId: null, activeRoleName: null, items: [roleCross, roleSame], onSelectRole: vi.fn() },
+    };
+    const newChatIds = resolveView(newChat, '').items.map((i) => i.id);
+    expect(newChatIds[0]).toBe('cat:role');
+
+    const session: SlashHubSessionController = {
+      surface: 'session',
+      currentMachineId: machineA,
+      model,
+      roles: { activeRoleId: null, activeRoleName: null, items: [roleCross, roleSame], onSelectRole: vi.fn() },
+      sessionActions: {
+        isArchived: false,
+        getStatusGroup: () => 'focus',
+        onSettle: vi.fn(),
+        onRename: vi.fn(),
+      },
+    };
+    const sessionIds = resolveView(session, '').items.map((i) => i.id);
+    expect(sessionIds[0]).toBe('cat:model');
+    expect(sessionIds).toContain('cat:session-actions');
+    expect(sessionIds).not.toContain('action:session-settle');
+    expect(sessionIds.indexOf('cat:role')).toBeGreaterThan(sessionIds.indexOf('cat:session-actions'));
+
+    const roleScopeItems = resolveView(session, '', { scope: 'role' }).items;
+    expect(roleScopeItems.map((i) => ({ id: i.id, disabled: Boolean(i.disabled) }))).toEqual([
+      { id: `role:role-1:${machineA}`, disabled: false },
+      { id: `role:role-2:${machineB}`, disabled: true },
+    ]);
+
+    const commands = [{ name: 'compact', description: 'Compact' }];
+    expect(resolveView(session, '', { hasBodyText: false, availableCommands: commands }).items.some((i) => i.id === 'cat:commands')).toBe(true);
+    expect(resolveView(session, '', { hasBodyText: true, availableCommands: commands }).items.some((i) => i.id === 'cat:commands')).toBe(false);
+    expect(resolveView(session, 'compact', { hasBodyText: true, availableCommands: commands }).items.some((i) => i.id === 'command:compact')).toBe(false);
+  });
+
+  it('gates active vs archived session actions, evaluates live snooze expiry, and supports English/Chinese/Pinyin root search', () => {
+    let liveStatus: StatusViewTier = 'later';
+    const session: SlashHubSessionController = {
+      surface: 'session',
+      currentMachineId: machineA,
+      sessionActions: {
+        isArchived: false,
+        getStatusGroup: () => liveStatus,
+        onSettle: vi.fn(),
+        onMoveToFocus: vi.fn(),
+        snooze: { onSnooze: vi.fn(), onOpenCustom: vi.fn() },
+        parent: { onOpenPicker: vi.fn() },
+        aiRename: { status: 'unavailable', reason: 'Machine is offline.' },
+        autoDelivery: { status: 'disabled', enabled: false, reason: 'No open PR.' },
+        copy: {
+          onCopyMarkdown: vi.fn(),
+          path: { status: 'unavailable', reason: 'Workspace path unavailable' },
+        },
+        share: { image: { status: 'available', onRun: vi.fn() } },
+      },
+    };
+
+    expect(resolveView(session, '', { scope: 'snooze' }).items[0]?.id).toBe('snooze:cancel');
+    expect(resolveView(session, '', { scope: 'session-actions' }).items.some((i) => i.id === 'action:session-focus')).toBe(true);
+
+    liveStatus = 'focus';
+    expect(resolveView(session, '', { scope: 'snooze' }).items.some((i) => i.id === 'snooze:cancel')).toBe(false);
+    expect(resolveView(session, '', { scope: 'session-actions' }).items.some((i) => i.id === 'action:session-focus')).toBe(false);
+
+    expect(resolveView(session, 'detach').items.some((i) => i.id === 'action:session-detach-parent')).toBe(false);
+    expect(resolveView(session, 'ai-rename').items.find((i) => i.id === 'action:session-ai-rename')).toMatchObject({
+      disabled: true,
+      description: 'Machine is offline.',
+    });
+    expect(resolveView(session, 'auto-delivery').items.find((i) => i.id === 'action:session-auto-delivery')).toMatchObject({
+      disabled: true,
+      description: 'No open PR.',
+    });
+
+    expect(resolveView(session, 'settle').items.some((i) => i.id === 'action:session-settle')).toBe(true);
+    expect(resolveView(session, '稍后').items.some((i) => i.id === 'cat:session-snooze')).toBe(true);
+    expect(resolveView(session, 'fuzhilujing').items.some((i) => i.id === 'copy:path')).toBe(true);
+    expect(resolveView(session, 'jietu').items.some((i) => i.id === 'share:image')).toBe(true);
+
+    const archived: SlashHubSessionController = {
+      surface: 'session',
+      currentMachineId: machineA,
+      sessionActions: {
+        isArchived: true,
+        onCopyMarkdown: vi.fn(),
+        onUnarchive: vi.fn(),
+        onDelete: vi.fn(),
+      },
+    };
+    expect(resolveView(archived, '', { scope: 'session-actions' }).items.map((i) => i.id)).toEqual([
+      'action:session-copy-markdown',
+      'action:session-unarchive',
+      'action:session-delete',
+    ]);
+  });
+
+  it('delegates cloud Shut down to sleep, enforces admin sleep gate, and surfaces shutdown at root', () => {
+    const onWake = vi.fn();
+    const onSleep = vi.fn();
+    const awakeAdminItems = buildCloudMachinePowerItems(
+      {
+        machineId: machineA,
+        machineName: 'Cloud Box',
+        displayState: 'awake',
+        lifecycleState: 'ready',
+        canSleep: true,
+        onWake,
+        onSleep,
+      },
+      testI18n.t
+    );
+    const stopItem = awakeAdminItems.find((i) => i.id === 'cloud:stop');
+    expect(stopItem?.disabled).toBeFalsy();
+    if (stopItem && stopItem.kind === 'action' && !stopItem.disabled) {
+      stopItem.onExecute();
+    }
+    expect(onSleep).toHaveBeenCalledTimes(1);
+
+    const nonAdminItems = buildCloudMachinePowerItems(
+      {
+        machineId: machineA,
+        machineName: 'Cloud Box',
+        displayState: 'awake',
+        lifecycleState: 'ready',
+        canSleep: false,
+        onWake,
+      },
+      testI18n.t
+    );
+    expect(nonAdminItems.find((i) => i.id === 'cloud:sleep')?.disabled).toBe(true);
+    expect(nonAdminItems.find((i) => i.id === 'cloud:stop')?.disabled).toBe(true);
+
+    const controller: SlashHubSessionController = {
+      surface: 'session',
+      currentMachineId: machineA,
+      cloudMachine: {
+        machineId: machineA,
+        machineName: 'Cloud Box',
+        displayState: 'awake',
+        lifecycleState: 'ready',
+        canSleep: true,
+        onWake,
+        onSleep,
+      },
+    };
+    expect(resolveView(controller, 'shutdown').items.some((i) => i.id === 'cloud:stop')).toBe(true);
+
+    const withConflictingCommands: SlashHubSessionController = {
+      surface: 'session',
+      currentMachineId: machineA,
+      cloudMachine: {
+        machineId: machineA,
+        machineName: 'Cloud Box',
+        displayState: 'awake',
+        lifecycleState: 'ready',
+        canSleep: true,
+        onWake,
+        onSleep,
+      },
+      sessionActions: {
+        isArchived: false,
+        getStatusGroup: () => 'settled',
+        onMoveToFocus: vi.fn(),
+        snooze: { onSnooze: vi.fn() },
+      },
+    };
+    const statusResults = resolveView(withConflictingCommands, 'status', {
+      availableCommands: [{ name: 'status', description: 'Show Codex status' }],
+    }).items;
+    expect(statusResults[0]?.id).toBe('command:status');
+    expect(statusResults.some((i) => i.id === 'cat:session-status')).toBe(true);
+
+    const sleepResults = resolveView(withConflictingCommands, 'sleep', {
+      availableCommands: [{ name: 'sleep', description: 'Agent sleep command' }],
+    }).items;
+    expect(sleepResults[0]?.id).toBe('command:sleep');
+    expect(sleepResults.some((i) => i.id === 'cloud:sleep')).toBe(true);
+  });
+});
+
+describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
   let root: Root;
   let container: HTMLDivElement;
 
   beforeEach(() => {
-    window.localStorage.clear();
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
   });
 
   afterEach(async () => {
-    vi.useRealTimers();
     await act(async () => root.unmount());
     container.remove();
   });
 
-  function createController(overrides: Partial<SlashHubController> = {}): SlashHubController {
-    const claudeSummary = resolveAgentQuotaSummary({
-      rateLimits: sampleRateLimits,
-      agentType: 'claude',
-      agentConfigId: claudeConfig.id,
-    });
-    const codexSummary = resolveAgentQuotaSummary({
-      rateLimits: sampleRateLimits,
-      agentType: 'codex',
-      agentConfigId: codexConfig.id,
-    });
-
-    const roleSameMachine: SlashHubRoleItem = {
-      role: makeRole('role-1', 'Code Reviewer', machineA),
-      machineId: machineA,
-      machineName: 'MacBook Pro',
-      machineResources: { cp: 340, cc: 10, mu: 142, mt: 320, df: 2180, dt: 10000 },
-      agentConfig: claudeConfig,
-      modelLabel: 'Opus 4.6',
-      quotaSummary: claudeSummary,
-      selectable: true,
-      isCrossMachine: false,
-      mentionInsertText: '@code-reviewer',
-      mentionValue: 'role-1',
-    };
-    const roleCrossMachine: SlashHubRoleItem = {
-      role: makeRole('role-2', 'Release Ops', machineB),
-      machineId: machineB,
-      machineName: 'Mac Studio',
-      machineResources: { cp: 220, cc: 10, mu: 486, mt: 1280, df: 7600, dt: 20000 },
-      agentConfig: codexConfig,
-      modelLabel: 'Codex',
-      quotaSummary: codexSummary,
-      selectable: overrides.surface !== 'session',
-      isCrossMachine: true,
-      unavailableReason:
-        overrides.surface === 'session' ? 'Different machine (unavailable)' : undefined,
-      mentionInsertText: '@release-ops',
-      mentionValue: 'role-2',
-    };
-
-    const mcpServers: WorkspaceMcpServerMeta[] = [
-      {
-        id: 'mcp-1' as McpServerId,
-        name: 'GitHub',
-        transport: 'http',
-        url: 'https://mcp.github.example',
-        createdAt: 1,
-        updatedAt: 1,
-      },
-      {
-        id: 'mcp-2' as McpServerId,
-        name: 'Linear',
-        transport: 'http',
-        url: 'https://mcp.linear.example',
-        createdAt: 1,
-        updatedAt: 1,
-      },
-    ];
-
-    return {
-      surface: 'new-chat',
-      currentMachineId: machineA,
-      currentMachineName: 'MacBook Pro',
-      currentMachineResources: { cp: 340, cc: 10, mu: 142, mt: 320, df: 2180, dt: 10000 },
-      agent: {
-        currentConfig: claudeConfig,
-        options: [
-          {
-            config: claudeConfig,
-            selected: true,
-            machineName: 'MacBook Pro',
-            machineResources: { cp: 340, cc: 10, mu: 142, mt: 320, df: 2180, dt: 10000 },
-            quotaSummary: claudeSummary,
-          },
-          {
-            config: codexConfig,
-            selected: false,
-            machineName: 'MacBook Pro',
-            machineResources: { cp: 340, cc: 10, mu: 142, mt: 320, df: 2180, dt: 10000 },
-            quotaSummary: codexSummary,
-          },
-        ],
-        onSelect: vi.fn(),
-      },
-      model: {
-        currentId: 'claude-opus-4-6',
-        currentLabel: 'Claude Opus 4.6',
-        options: [
-          { value: 'claude-opus-4-6', label: 'Claude Opus 4.6' },
-          { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
-        ],
-        onSelect: vi.fn(),
-      },
-      usage: {
-        summary: claudeSummary,
-        onRefresh: vi.fn(async () => true),
-      },
-      roles: {
-        activeRoleId: null,
-        activeRoleName: null,
-        items: [roleSameMachine, roleCrossMachine],
-        onSelectRole: vi.fn((item) =>
-          item.isCrossMachine ? { clearedLocalProject: true, machineName: item.machineName } : undefined
-        ),
-      },
-      mcp: {
-        servers: mcpServers,
-        selectedIds: ['mcp-1' as McpServerId],
-        onSelectedIdsChange: vi.fn(),
-      },
-      plan: {
-        enabled: false,
-        onToggle: vi.fn(),
-      },
-      ...overrides,
-    };
-  }
-
   function Harness({
     initialValue,
     controller,
-    availableCommands = [
-      { name: 'compact', description: 'Compact conversation history' },
-      { name: 'clear', description: 'Clear session' },
-    ],
+    availableCommands,
+    committedMentionRanges,
+    testId = 'hub-input',
+    onInputElement,
     onInsertAgentRoleMention,
   }: {
     initialValue: string;
     controller: SlashHubController;
     availableCommands?: Array<{ name: string; description?: string }>;
+    committedMentionRanges?: ReadonlyArray<{ start: number; end: number }>;
+    testId?: string;
+    onInputElement?: (el: HTMLTextAreaElement | null) => void;
     onInsertAgentRoleMention?: (item: SlashHubRoleItem, start: number, end: number) => boolean;
   }) {
     const [value, setValue] = useState(initialValue);
     const [el, setEl] = useState<HTMLTextAreaElement | null>(null);
-    const hubRef = { current: null as null | import('../src/components/mentions/desktop-slash-command-hub').DesktopSlashCommandHubHandle };
-    const [refObj] = useState(() => hubRef);
+    const [refObj] = useState(() => ({
+      current: null as null | import('../src/components/mentions/desktop-slash-command-hub').DesktopSlashCommandHubHandle,
+    }));
 
     return (
       <div data-mention-frame="">
         <textarea
-          ref={setEl}
-          data-testid="hub-input"
+          ref={(node) => {
+            setEl(node);
+            onInputElement?.(node);
+          }}
+          data-testid={testId}
           value={value}
           onChange={(e) => setValue(e.target.value)}
           onKeyDown={(e) => {
@@ -329,6 +476,7 @@ describe('DesktopSlashCommandHub component behavior', () => {
           onPromptChange={setValue}
           promptElement={el}
           availableCommands={availableCommands}
+          committedMentionRanges={committedMentionRanges}
           onInsertAgentRoleMention={onInsertAgentRoleMention}
         />
       </div>
@@ -337,198 +485,361 @@ describe('DesktopSlashCommandHub component behavior', () => {
 
   const getHub = () => document.body.querySelector('[data-testid="desktop-slash-command-hub"]');
   const getInput = () => container.querySelector<HTMLTextAreaElement>('[data-testid="hub-input"]')!;
-
   const dispatchKey = async (
     key: string,
     mods: { shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean; altKey?: boolean } = {}
   ) => {
-    const input = getInput();
     await act(async () => {
-      input.dispatchEvent(
+      getInput().dispatchEvent(
         new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...mods })
       );
     });
   };
 
-  it('pins What’s New with unread dot on empty / and marks read only after 1.5s dwell or entering', async () => {
-    vi.useFakeTimers();
-    const controller = createController();
-    await act(async () => {
-      root.render(withTestI18n(createElement(Harness, { initialValue: '/', controller }), testI18n));
-    });
+  it('routes global / strictly to the host-selected active composer and never lets a mounted side composer or other document hijack it', async () => {
+    const controller: SlashHubNewChatController = { surface: 'new-chat', currentMachineId: machineA };
 
-    const hub = getHub();
-    expect(hub).not.toBeNull();
-    const firstRow = hub?.querySelector('[data-slash-index="0"]');
-    expect(firstRow?.getAttribute('data-slash-item-id')).toBe('cat:whats-new');
-    expect(firstRow?.hasAttribute('data-highlighted')).toBe(true);
-    expect(hub?.querySelector('[data-testid="whats-new-unread-dot"]')).not.toBeNull();
+    function Host({ enabled }: { enabled: boolean }) {
+      const [primaryEl, setPrimaryEl] = useState<HTMLTextAreaElement | null>(null);
+      useCommand(
+        {
+          id: 'session.openSlashHub',
+          title: 'Open Slash Command Hub',
+          category: 'Editor',
+          keybindings: getCommandKeybindings('session.openSlashHub'),
+          when: () => canOpenDesktopSlashHubForElement(primaryEl),
+          run: () => {
+            openDesktopSlashHubForElement(primaryEl);
+          },
+        },
+        enabled
+      );
+      return (
+        <>
+          <CommandShortcutHost />
+          <input data-testid="other-input" />
+          <Harness
+            initialValue=""
+            controller={controller}
+            testId="hub-input"
+            onInputElement={setPrimaryEl}
+          />
+          <Harness initialValue="side" controller={controller} testId="side-input" />
+        </>
+      );
+    }
 
     await act(async () => {
-      vi.advanceTimersByTime(WHATS_NEW_DWELL_MS - 300);
+      root.render(withTestI18n(createElement(Host, { enabled: false }), testI18n));
     });
-    await dispatchKey('ArrowDown');
-    expect(isWhatsNewUnread()).toBe(true);
-
-    await dispatchKey('ArrowUp');
+    const disabledEv = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true });
     await act(async () => {
-      vi.advanceTimersByTime(WHATS_NEW_DWELL_MS + 50);
+      document.body.dispatchEvent(disabledEv);
     });
-    expect(window.localStorage.getItem(WHATS_NEW_STORAGE_KEY)).toBe(WHATS_NEW_CURRENT_VERSION);
-    expect(getHub()?.querySelector('[data-testid="whats-new-unread-dot"]')).toBeNull();
+    expect(disabledEv.defaultPrevented).toBe(false);
+    expect(getHub()).toBeNull();
+
+    await act(async () => {
+      root.render(withTestI18n(createElement(Host, { enabled: true }), testI18n));
+    });
+    const other = container.querySelector<HTMLInputElement>('[data-testid="other-input"]')!;
+    const side = container.querySelector<HTMLTextAreaElement>('[data-testid="side-input"]')!;
+    other.focus();
+    const blockedEv = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true });
+    await act(async () => {
+      other.dispatchEvent(blockedEv);
+    });
+    expect(blockedEv.defaultPrevented).toBe(false);
+    expect(getHub()).toBeNull();
+
+    other.blur();
+    const openEv = new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true });
+    await act(async () => {
+      document.body.dispatchEvent(openEv);
+    });
+    expect(openEv.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(getInput());
+    expect(getInput().value).toBe('/');
+    expect(side.value).toBe('side');
+    expect(getHub()).not.toBeNull();
+
+    const foreignDoc = document.implementation.createHTMLDocument('detached');
+    const foreignTextarea = foreignDoc.createElement('textarea');
+    foreignDoc.body.appendChild(foreignTextarea);
+    expect(canOpenDesktopSlashHubForElement(foreignTextarea)).toBe(false);
   });
 
-  it('hides ACP Agent Commands when composer has body text while keeping config items and Roles', async () => {
-    const controller = createController();
-    await act(async () => {
-      root.render(withTestI18n(createElement(Harness, { initialValue: '/com', controller }), testI18n));
-    });
-    expect(getHub()?.querySelector('[data-slash-item-id="command:compact"]')).not.toBeNull();
+  it('keeps hub closed after picking an ACP command whose name matches a local scope (/status)', async () => {
+    const onMoveToFocus = vi.fn();
+    const controller: SlashHubSessionController = {
+      surface: 'session',
+      currentMachineId: machineA,
+      sessionActions: {
+        isArchived: false,
+        getStatusGroup: () => 'settled',
+        onMoveToFocus,
+        snooze: { onSnooze: vi.fn() },
+      },
+    };
+    const availableCommands = [{ name: 'status', description: 'Show Codex status' }];
 
     await act(async () => {
       root.render(
         withTestI18n(
-          createElement(Harness, { key: 'body-text', initialValue: '帮我分析一下 /com', controller }),
+          createElement(Harness, {
+            initialValue: '/status',
+            controller,
+            availableCommands,
+          }),
           testI18n
         )
       );
     });
-    expect(getHub()).not.toBeNull();
-    expect(getHub()?.querySelector('[data-slash-item-id="command:compact"]')).toBeNull();
-  });
+    await dispatchKey('Enter');
+    expect(getInput().value).toBe('/status ');
+    expect(getHub()).toBeNull();
 
-  it('switches cross-machine Role in new chat, clears local folder, and supports ⌘/ open + Esc cleanup', async () => {
-    const restoreSnapshot = vi.fn();
-    const onSelectRole = vi.fn((item: SlashHubRoleItem) =>
-      item.isCrossMachine ? { clearedLocalProject: true, machineName: item.machineName } : undefined
-    );
-    const controller = createController({
-      surface: 'new-chat',
-      captureUndoSnapshot: () => restoreSnapshot,
+    await dispatchKey('Enter');
+    expect(onMoveToFocus).not.toHaveBeenCalled();
+    expect(getInput().value).toBe('/status ');
+
+    const onFork = vi.fn();
+    const onSleep = vi.fn();
+    const restoredController: SlashHubSessionController = {
+      surface: 'session',
+      currentMachineId: machineA,
+      cloudMachine: {
+        machineId: machineA,
+        machineName: 'Cloud Box',
+        displayState: 'awake',
+        lifecycleState: 'ready',
+        canSleep: true,
+        onWake: vi.fn(),
+        onSleep,
+      },
+      sessionActions: {
+        isArchived: false,
+        getStatusGroup: () => 'focus',
+        fork: {
+          isForking: false,
+          options: [{ id: 'current', label: 'Current branch' }],
+          onFork,
+        },
+      },
+    };
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'restored-fork',
+            initialValue: '/fork ',
+            controller: restoredController,
+            availableCommands: [],
+            committedMentionRanges: [{ start: 0, end: 5 }],
+          }),
+          testI18n
+        )
+      );
     });
-    controller.roles = { ...controller.roles!, onSelectRole };
+    expect(getHub()).toBeNull();
+    await dispatchKey('Enter');
+    expect(onFork).not.toHaveBeenCalled();
+    expect(getInput().value).toBe('/fork ');
 
     await act(async () => {
       root.render(
-        withTestI18n(createElement(Harness, { initialValue: '', controller }), testI18n)
+        withTestI18n(
+          createElement(Harness, {
+            key: 'restored-sleep',
+            initialValue: '/sleep',
+            controller: restoredController,
+            availableCommands: [],
+            committedMentionRanges: [{ start: 0, end: 6 }],
+          }),
+          testI18n
+        )
       );
     });
-
     expect(getHub()).toBeNull();
+    await dispatchKey('Enter');
+    expect(onSleep).not.toHaveBeenCalled();
+    expect(getInput().value).toBe('/sleep');
+  });
+
+  it('supports Tab safe nav, ⇧Enter chaining, ⌘/ + Esc strip vs typed Esc preserve, and ⌘Z undo invalidation on edit', async () => {
+    const onSelectModel = vi.fn();
+    const restoreUndo = vi.fn();
+    const controller: SlashHubNewChatController = {
+      surface: 'new-chat',
+      currentMachineId: machineA,
+      model: {
+        currentId: 'm1',
+        currentLabel: 'M1',
+        options: [
+          { value: 'm1', label: 'M1' },
+          { value: 'm2', label: 'M2' },
+        ],
+        onSelect: onSelectModel,
+      },
+      captureUndoSnapshot: () => restoreUndo,
+    };
+
+    await act(async () => {
+      root.render(withTestI18n(createElement(Harness, { initialValue: '', controller }), testI18n));
+    });
     await dispatchKey('/', { metaKey: true });
-    expect(getHub()).not.toBeNull();
     expect(getInput().value).toBe('/');
     await dispatchKey('Escape');
-    expect(getHub()).toBeNull();
     expect(getInput().value).toBe('');
 
     await act(async () => {
       root.render(
         withTestI18n(
-          createElement(Harness, { key: 'role-new-chat', initialValue: '/role ', controller }),
+          createElement(Harness, { key: 'chain', initialValue: '/model ', controller }),
           testI18n
         )
       );
     });
     await dispatchKey('ArrowDown');
-    await dispatchKey('Enter');
-    expect(onSelectRole).toHaveBeenCalledWith(
-      expect.objectContaining({ machineId: machineB, isCrossMachine: true })
-    );
-    expect(getInput().value).toBe('');
+    await dispatchKey('Tab');
+    expect(onSelectModel).not.toHaveBeenCalled();
+
+    await dispatchKey('Enter', { shiftKey: true });
+    expect(onSelectModel).toHaveBeenCalledWith('m2');
+    expect(getInput().value).toBe('/');
+
+    await dispatchKey('Escape');
+    expect(getInput().value).toBe('/');
+    expect(getHub()).toBeNull();
 
     await dispatchKey('z', { metaKey: true });
-    expect(restoreSnapshot).toHaveBeenCalledTimes(1);
+    expect(restoreUndo).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, { key: 'undo-invalidate', initialValue: '/model ', controller }),
+          testI18n
+        )
+      );
+    });
+    await dispatchKey('Enter');
+    expect(restoreUndo).toHaveBeenCalledTimes(1);
+    const input = getInput();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(input, 'typed after config');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await dispatchKey('z', { metaKey: true });
+    expect(restoreUndo).toHaveBeenCalledTimes(1);
   });
 
-  it('marks cross-machine Roles disabled & bottom-sorted in existing sessions and supports ⌥Enter @mention', async () => {
-    const onInsertAgentRoleMention = vi.fn(() => true);
-    const controller = createController({ surface: 'session' });
+  it('supports ⌥Enter Role @mention, MCP multi-select, inline fork onPrepare, and 3-level scope back stack', async () => {
+    const onSelectRole = vi.fn();
+    const onInsertMention = vi.fn(() => true);
+    const onSelectedIdsChange = vi.fn();
+    const onPrepareFork = vi.fn();
+
+    const controller: SlashHubSessionController = {
+      surface: 'session',
+      currentMachineId: machineA,
+      roles: {
+        activeRoleId: null,
+        activeRoleName: null,
+        items: [makeRole('r1', 'Reviewer', machineA, true)],
+        onSelectRole,
+      },
+      mcp: {
+        servers: [{ id: 's1' as McpServerId, name: 'Linear', type: 'http', url: 'https://linear.app' }],
+        selectedIds: [],
+        onSelectedIdsChange,
+      },
+      sessionActions: {
+        isArchived: false,
+        getStatusGroup: () => 'focus',
+        onSettle: vi.fn(),
+        snooze: { onSnooze: vi.fn() },
+        fork: {
+          isForking: false,
+          options: [{ id: 'current', label: 'Current branch' }],
+          onPrepare: onPrepareFork,
+          onFork: vi.fn(),
+        },
+      },
+    };
+
     await act(async () => {
       root.render(
         withTestI18n(
           createElement(Harness, {
             initialValue: '/role ',
             controller,
-            onInsertAgentRoleMention,
+            onInsertAgentRoleMention: onInsertMention,
           }),
           testI18n
         )
       );
     });
-
-    const rows = Array.from(getHub()?.querySelectorAll('[role="option"]') ?? []);
-    expect(rows.map((r) => r.getAttribute('data-slash-item-id'))).toEqual([
-      `role:role-1:${machineA}`,
-      `role:role-2:${machineB}`,
-    ]);
-    expect(rows[0]?.getAttribute('aria-disabled')).toBeNull();
-    expect(rows[1]?.getAttribute('aria-disabled')).toBe('true');
-    expect(rows[0]?.textContent).toContain('CPU');
-    expect(rows[0]?.textContent).toContain('5h 64%');
-
     await dispatchKey('Enter', { altKey: true });
-    expect(onInsertAgentRoleMention).toHaveBeenCalledTimes(1);
-    expect(controller.roles?.onSelectRole).not.toHaveBeenCalled();
-  });
-
-  it('supports MCP multi-select (Enter stays open, ⌘Enter finishes, Esc cleans /mcp)', async () => {
-    const onSelectedIdsChange = vi.fn();
-    const controller = createController();
-    controller.mcp = {
-      ...controller.mcp!,
-      onSelectedIdsChange,
-    };
+    expect(onInsertMention).toHaveBeenCalledTimes(1);
+    expect(onSelectRole).not.toHaveBeenCalled();
 
     await act(async () => {
       root.render(
-        withTestI18n(createElement(Harness, { initialValue: '/mcp ', controller }), testI18n)
+        withTestI18n(
+          createElement(Harness, { key: 'mcp', initialValue: '/mcp ', controller }),
+          testI18n
+        )
       );
     });
-
-    expect(getHub()?.getAttribute('data-slash-scope')).toBe('mcp');
     await dispatchKey('Enter');
-    expect(onSelectedIdsChange).toHaveBeenCalledWith([]);
-    expect(getHub()).not.toBeNull();
+    expect(onSelectedIdsChange).toHaveBeenCalledWith(['s1']);
     expect(getInput().value).toBe('/mcp ');
-
     await dispatchKey('Enter', { metaKey: true });
-    expect(onSelectedIdsChange).toHaveBeenCalledTimes(2);
-    expect(getHub()).toBeNull();
     expect(getInput().value).toBe('');
-  });
-
-  it('supports Tab safe navigation, ⇧Enter chained config, and ⌘Z config undo', async () => {
-    const restoreSnapshot = vi.fn();
-    const onModelSelect = vi.fn();
-    const controller = createController({
-      captureUndoSnapshot: () => restoreSnapshot,
-    });
-    controller.model = {
-      ...controller.model!,
-      onSelect: onModelSelect,
-    };
 
     await act(async () => {
       root.render(
-        withTestI18n(createElement(Harness, { initialValue: '/model ', controller }), testI18n)
+        withTestI18n(
+          createElement(Harness, { key: 'fork', initialValue: '/fork ', controller }),
+          testI18n
+        )
       );
     });
+    expect(onPrepareFork).toHaveBeenCalledTimes(1);
 
-    await dispatchKey('Tab');
-    expect(onModelSelect).not.toHaveBeenCalled();
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'stack',
+            initialValue: '/session-actions ',
+            controller,
+          }),
+          testI18n
+        )
+      );
+    });
+    const statusRow = Array.from(getHub()!.querySelectorAll('[data-slash-item-id]')).find(
+      (el) => el.getAttribute('data-slash-item-id') === 'cat:session-status'
+    ) as HTMLElement;
+    await act(async () => {
+      statusRow.click();
+    });
+    expect(getInput().value).toBe('/status ');
 
-    await dispatchKey('ArrowDown');
-    await dispatchKey('Enter', { shiftKey: true });
-    expect(onModelSelect).toHaveBeenCalledWith('claude-sonnet-4-6');
-    expect(getInput().value).toBe('/');
-    expect(getHub()?.getAttribute('data-slash-scope')).toBe('root');
+    const snoozeRow = Array.from(getHub()!.querySelectorAll('[data-slash-item-id]')).find(
+      (el) => el.getAttribute('data-slash-item-id') === 'status:snooze'
+    ) as HTMLElement;
+    await act(async () => {
+      snoozeRow.click();
+    });
+    expect(getInput().value).toBe('/snooze ');
 
-    await dispatchKey('Escape');
-    expect(getHub()).toBeNull();
-    expect(getInput().value).toBe('/');
-
-    await dispatchKey('z', { metaKey: true });
-    expect(restoreSnapshot).toHaveBeenCalledTimes(1);
+    await dispatchKey('Backspace');
+    expect(getInput().value).toBe('/status ');
+    await dispatchKey('Backspace');
+    expect(getInput().value).toBe('/session-actions ');
   });
 });

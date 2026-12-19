@@ -521,7 +521,7 @@ fn normalize_project_relative_path(raw: &str) -> String {
 }
 
 fn has_blocked_git_segment(rel: &str) -> bool {
-    rel.split('/').any(|s| s == ".git")
+    rel.split('/').any(|s| s.eq_ignore_ascii_case(".git"))
 }
 
 fn resolve_safe_lexical_subpath(
@@ -1210,6 +1210,11 @@ fn add_skill_from_dir(
     else {
         return Ok("external-symlink");
     };
+    if to_project_relative_string(root_real, &real_path)
+        .is_some_and(|rel| has_blocked_git_segment(&rel))
+    {
+        return Ok("missing");
+    }
     if !meta.is_file() {
         return Ok("missing");
     }
@@ -1246,13 +1251,10 @@ fn scan_skill_group(
     root_real: &Path,
     scope: &str,
     skill_dir: &str,
-    rules: Option<&[SimpleGitignoreRule]>,
     fp_parts: &mut Vec<SkillFingerprintPart>,
 ) -> PortResult<Option<ScannedSkillGroup>> {
     let group_dir = normalize_skill_scan_dir(skill_dir)?;
-    if let Some(r) = rules
-        && is_excluded_by_rules(&group_dir, r)
-    {
+    if has_blocked_git_segment(&group_dir) {
         return Ok(None);
     }
     let Some(group_path) = resolve_safe_lexical_subpath(root_real, &group_dir, false) else {
@@ -1278,9 +1280,8 @@ fn scan_skill_group(
     if !group_meta.is_dir() {
         return Ok(None);
     }
-    if let Some(r) = rules
-        && let Some(rel) = to_project_relative_string(root_real, &group_real)
-        && is_excluded_by_rules(&rel, r)
+    if let Some(rel) = to_project_relative_string(root_real, &group_real)
+        && has_blocked_git_segment(&rel)
     {
         return Ok(None);
     }
@@ -1319,9 +1320,7 @@ fn scan_skill_group(
             continue;
         }
         let display_dir = normalize_project_relative_path(&format!("{group_dir}/{name}"));
-        if let Some(r) = rules
-            && is_excluded_by_rules(&display_dir, r)
-        {
+        if has_blocked_git_segment(&display_dir) {
             continue;
         }
         let Some(resolved_child) = resolve_entry_within_root(root_real, &group_real.join(&name))?
@@ -1340,9 +1339,8 @@ fn scan_skill_group(
         if !child_meta.is_dir() {
             continue;
         }
-        if let Some(r) = rules
-            && let Some(rel) = to_project_relative_string(root_real, &child_real)
-            && is_excluded_by_rules(&rel, r)
+        if let Some(rel) = to_project_relative_string(root_real, &child_real)
+            && has_blocked_git_segment(&rel)
         {
             continue;
         }
@@ -1387,9 +1385,7 @@ fn scan_skill_group(
             }
             let nested_display =
                 normalize_project_relative_path(&format!("{display_dir}/{nested_name}"));
-            if let Some(r) = rules
-                && is_excluded_by_rules(&nested_display, r)
-            {
+            if has_blocked_git_segment(&nested_display) {
                 continue;
             }
             let Some(resolved_nested) =
@@ -1409,9 +1405,8 @@ fn scan_skill_group(
             if !nested_meta.is_dir() {
                 continue;
             }
-            if let Some(r) = rules
-                && let Some(rel) = to_project_relative_string(root_real, &nested_real)
-                && is_excluded_by_rules(&rel, r)
+            if let Some(rel) = to_project_relative_string(root_real, &nested_real)
+                && has_blocked_git_segment(&rel)
             {
                 continue;
             }
@@ -1829,7 +1824,6 @@ pub fn list_project_skills(
     known_fingerprint: Option<&str>,
 ) -> PortResult<ProjectSkillsListing> {
     let (_, _, canonical_root) = prepare_project_root(root)?;
-    let rules = load_root_gitignore_rules(&canonical_root);
     let mut unique_dirs = BTreeSet::new();
     for raw_dir in skill_dirs {
         unique_dirs.insert(normalize_skill_scan_dir(raw_dir)?);
@@ -1838,13 +1832,7 @@ pub fn list_project_skills(
     let mut fp_parts = Vec::new();
     let mut outcomes = Vec::new();
     for dir in unique_dirs {
-        match scan_skill_group(
-            &canonical_root,
-            "project",
-            &dir,
-            Some(&rules),
-            &mut fp_parts,
-        ) {
+        match scan_skill_group(&canonical_root, "project", &dir, &mut fp_parts) {
             Ok(Some(group)) => outcomes.push(ScannedGroupOutcome::Scanned {
                 root_real: canonical_root.clone(),
                 group,
@@ -1891,7 +1879,7 @@ pub fn list_global_skills(
             }
         }
         for (display_dir, rel_dir) in unique {
-            match scan_skill_group(&home_real, scope, &rel_dir, None, &mut fp_parts) {
+            match scan_skill_group(&home_real, scope, &rel_dir, &mut fp_parts) {
                 Ok(Some(group)) => outcomes.push(ScannedGroupOutcome::Scanned {
                     root_real: home_real.clone(),
                     group,

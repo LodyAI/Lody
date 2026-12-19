@@ -58,6 +58,7 @@ export const COMMAND_ICONS: Record<string, PaletteIcon> = {
   'session.toggleCurrentPinned': Pin,
   'session.searchCurrent': TextSearch,
   'session.focusInput': TextCursorInput,
+  'session.openSlashHub': Command,
   'session.toggleExplorerSidebar': PanelRight,
   'session.copyCurrentBranch': GitBranch,
   'session.copyUrl': Link,

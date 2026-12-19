@@ -243,6 +243,44 @@ describe('TurnPostProcessingService', () => {
     });
   });
 
+  it('records workspaceDirty and workspaceUnpushed for single-repo GitLab projects', async () => {
+    const logger = createLogger();
+    const gitlabProject: ProjectRef = {
+      kind: 'gitlab',
+      branch: 'main',
+      remoteRepo: {
+        provider: 'gitlab',
+        baseUrl: 'https://gitlab.com',
+        repoPath: 'team/service',
+      },
+    };
+    const sessionDoc = {
+      getMetaState: vi.fn(async () => ({ project: gitlabProject })),
+    } as unknown as SessionDocument;
+    const upsertDocMeta = vi.fn(async () => {});
+    const workspaceDocument = {
+      getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+      repo: { upsertDocMeta },
+    } as unknown as LoroDocumentManager;
+    const service = createService({ logger, workspaceDocument });
+    const session = {
+      getWorkdir: () => '/repo',
+      exec: vi.fn(async (_command: string, args: string[]) => {
+        const key = args.join(' ');
+        if (key === 'status --porcelain') return '';
+        if (key === 'rev-list @{u}..HEAD --count') return '1\n';
+        throw new Error(`Unexpected git args: ${key}`);
+      }),
+    } as unknown as ISession;
+
+    await service.syncWorkspaceGitState(sessionId, session);
+
+    expect(upsertDocMeta).toHaveBeenCalledWith('session-session-1', {
+      workspaceDirty: false,
+      workspaceUnpushed: true,
+    });
+  });
+
   it('keeps the two probes independent when only one is inconclusive', async () => {
     // No upstream configured makes `@{u}` throw. That must not suppress the
     // dirty answer, and must not publish a stale `workspaceUnpushed: false`.

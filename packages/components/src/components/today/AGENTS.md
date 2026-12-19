@@ -75,11 +75,21 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
 - A row's handlers ignore presses whose target is outside the row's DOM: React bubbles presses
   in portaled popups (a cell's menu, the language list) through the row, and handling them
   remounts the popup before its click lands.
-- An image is written to a node only after its bytes are stored, through `insertImages` (one paste
-  commit), `replaceNodeImage` (same node, one undo step) or `setNodeImageWidth` on release (a drag
+- An image is written to a node only after its bytes are stored, through `insertImages` (pending in
+  `TodayImageUploads` with its progress until then, never in the page; one commit per paste), `replaceNodeImage` (same node, one undo step) or `setNodeImageWidth` on release (a drag
   changes only local state until then); alt text changes through `setNodeImageAlt`, once per save.
   The image toolbar is absolutely placed and never moves the row; a ref never carries bytes, and an image held by
   another machine's daemon store renders a placeholder, never a remote file read.
+- Convert to task builds its prompt only through `buildConvertPrompt`: images are `![alt](<node link>)`
+  lines from the controller's `nodeLink`, never re-uploaded, plus `TODAY_CONVERT_IMAGE_HINT` once when
+  there are images. The dialog's image strip (`TodayConvertImages`) warns about local images on another
+  machine and only offers to switch machine; it never moves bytes ([why](../../../../../.agents/notes/implemented/feature/2026-12-18-today-convert-images-by-link.md)).
+- A block copy writes Markdown text, the structured payload and HTML in the `copy` event, with
+  prepared images inline as data URLs and the rest as link lines; an image is never written as an
+  asset URL. Images still preparing are added by one `navigator.clipboard.write` whose
+  `ClipboardItem` is created inside the gesture, and that upgrade stops on skip, focus loss,
+  a hidden page or any later copy, so it never replaces something copied elsewhere. Only an
+  image-only copy adds `image/png` ([contract §5](../../../../../.agents/docs/today-rich-nodes.md)).
 - Reuse `@lody/shared`'s `renderTodayRichText`, `serializeTodayOutlineMarkdown`, and
   `topLevelTodaySelection` in `editor/block-selection.ts` so UI clipboard/export and headless
   CLI/MCP stay single-source.

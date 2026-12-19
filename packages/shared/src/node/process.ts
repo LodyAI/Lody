@@ -14,7 +14,7 @@ import {
   type SpawnSyncOptions,
   type SpawnSyncReturns,
 } from 'node:child_process';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -143,6 +143,47 @@ const isFile = (filePath: string): boolean => {
   } catch {
     return false;
   }
+};
+
+const isPosixExecutableFile = (filePath: string): boolean => {
+  try {
+    if (!statSync(filePath).isFile()) return false;
+    accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Resolves a bare command name (no path separators) to an absolute executable
+ * path through absolute `PATH` entries only, never searching the working
+ * directory or relative `PATH` entries.
+ */
+export const resolveCommandFromPath = (
+  command: string,
+  options?: {
+    readonly env?: NodeJS.ProcessEnv;
+    readonly platform?: NodeJS.Platform;
+    /** Optional executable check override for deterministic tests. */
+    readonly isExecutable?: (filePath: string) => boolean;
+  }
+): string | null => {
+  const trimmed = command.trim();
+  if (!trimmed || trimmed.includes('\0') || /[\\/]/u.test(trimmed)) return null;
+  const env = options?.env ?? process.env;
+  const platform = options?.platform ?? process.platform;
+  if (platform === 'win32') {
+    return resolveWindowsCommand(trimmed, { env }, options?.isExecutable ?? isFile);
+  }
+  const checkExecutable = options?.isExecutable ?? isPosixExecutableFile;
+  for (const entry of (env.PATH ?? '').split(':')) {
+    const directory = entry.trim();
+    if (!directory || !path.posix.isAbsolute(directory)) continue;
+    const candidate = path.posix.join(directory, trimmed);
+    if (checkExecutable(candidate)) return candidate;
+  }
+  return null;
 };
 
 /**

@@ -75,7 +75,7 @@ fn every_listed_resource_is_exactly_the_manifested_utf8_content() {
         }
     }
     let catalog = resources["resources"].as_array().unwrap();
-    assert_eq!(catalog.len(), 23);
+    assert_eq!(catalog.len(), 24);
     assert_eq!(
         uris,
         catalog.iter().map(|r| r["uri"].as_str().unwrap()).collect()

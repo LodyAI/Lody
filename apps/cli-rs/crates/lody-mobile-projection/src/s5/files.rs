@@ -49,6 +49,10 @@ pub struct ListDirParams {
     pub session_id: String,
     pub relative_path: String,
     pub user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +75,14 @@ pub struct DirectoryListingEntry {
 pub struct DirectoryListing {
     pub entries: Vec<DirectoryListingEntry>,
     pub truncated: bool,
+    #[serde(
+        default,
+        rename = "nextCursor",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<MobilePageCoverage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,7 +109,12 @@ pub enum FileContent {
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base64: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            rename = "mimeType",
+            alias = "mime_type",
+            skip_serializing_if = "Option::is_none"
+        )]
         mime_type: Option<String>,
         bytes: usize,
     },
@@ -174,6 +191,8 @@ pub struct FileDiffParams {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<DiffScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +207,14 @@ pub enum DiffResult {
         add: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         del: Option<u64>,
+        #[serde(
+            default,
+            rename = "nextCursor",
+            skip_serializing_if = "Option::is_none"
+        )]
+        next_cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coverage: Option<MobilePageCoverage>,
     },
     Unavailable {
         base: DiffBase,
@@ -204,6 +231,10 @@ pub struct WorkspaceChangesParams {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<DiffScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +263,14 @@ pub enum WorkspaceChanges {
     Ok {
         base: String,
         files: Vec<WorkspaceChangesFileItem>,
+        #[serde(
+            default,
+            rename = "nextCursor",
+            skip_serializing_if = "Option::is_none"
+        )]
+        next_cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coverage: Option<MobilePageCoverage>,
     },
     Unavailable {
         reason: String,
@@ -246,4 +285,15 @@ pub struct TurnDiffParams {
     pub session_id: String,
     pub entry_id: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// A limited page may still have a continuation, but never proves completeness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MobilePageCoverage {
+    Complete,
+    Partial,
+    Limited,
 }

@@ -143,6 +143,9 @@ workspace member may read and write (Today is workspace-shared):
   opaque encrypted chunks for encrypted workspaces (4 MB, at most 3 chunks). The
   service never sees keys and makes no thumbnails.
 - Deleting a workspace or account deletes its Today assets.
+- Progress (Web/desktop): a plaintext upload reports request bytes sent through XHR upload
+  events (`fetch` cannot); an encrypted upload reports each stored chunk's plaintext share;
+  a local-only store completes at once.
 
 Size limit and client compression (Web/desktop and Rust daemon; the Node CLI refuses
 instead, §6). TS `planTodayImageUpload` is the reference; Rust mirrors its numbers.
@@ -241,8 +244,23 @@ UniFFI.
   ⋯ with Replace image, Copy image, Reset width and Remove image. Replace uploads through the
   same prepare/upload pipeline and swaps the ref on the same node in one undo step, keeping
   `alt`, and keeping `displayWidth` only when the new aspect ratio is within 5 % of the old.
+- Convert to task (desktop/Web, mobile Web): the prompt holds the node and its subtree with
+  their to-dos, code fences and GFM tables; each image is the line `![alt](<node link>)`, the
+  node's https link when the workspace has one, else its `lody://today` link with `focus`. Only
+  when the prompt has images, one fixed note ends it naming `lody_today` `getImage` and
+  `lody today image get <link> --out <path>` (owner-approved agent text). The dialog shows the
+  included images as thumbnails with a count, and warns when the chosen machine cannot read a
+  local-only image held by another machine, offering to choose that machine; it never uploads.
 - Editing (desktop/Web): paste or drop of image files inserts into an empty current node or
-  new sibling nodes.
+  new sibling nodes. Until stored, each image is a pending upload held by the controller
+  (`editor/today-image-uploads.ts`), never in the page: its row shows the picked file as a
+  preview in the final box with the phase (compressing, uploading NN %, uploaded ✓ briefly),
+  or a failure with Retry (same asset id; the routes are idempotent) and Remove. A paste,
+  drop or pick is written in one undo step once all of its images are stored or failed; a
+  retried image is written alone. The same bytes pasted again in a session reuse the stored
+  asset. While uploads are pending, unload and in-app navigation ask first, and Convert to
+  task on a node with a pending image is refused with a notice. A stored image's toolbar
+  carries a quiet mark of where it is kept (cloud, readable by agents; or one machine).
   Typing ` ``` ` + Enter in an empty node, or a fenced paste, makes a code node; in a
   code node Enter inserts a line and Tab indents. Leaving it (the common pattern of block
   editors: Tiptap `exitOnTripleEnter` / `exitOnArrowDown`, ProseMirror `exitCode` on
@@ -278,7 +296,7 @@ Rules:
 - Inline formatting markers are removed (`**a**` → `a`, `` `a` `` → `a`); links keep
   `text (url)` unless text equals url; images `![alt](url)` stay as text `alt (url)`.
 
-Export (copy, `lody today export`, MCP `markdown`) writes code as fenced blocks (`math`
+Export (`lody today export`, MCP `markdown`, and block copy with the image line below) writes code as fenced blocks (`math`
 as `$$`), tables as the GFM projection of their structure, images as `![alt](<webUrl or lody asset link>)`, all indented under their
 list item. A code or table node is written as its block alone at the node's indent, without a
 `- ` bullet, so the parser nests it under the item above again (TS:
@@ -288,6 +306,48 @@ list item. A code or table node is written as its block alone at the node's inde
   into the node's text. It fills the node when that node is an empty text node without
   children or image, and otherwise lands as siblings after it (`TodayOutline.paste`), in
   one commit. Inserted images use the same rule.
+
+### Block copy for other apps (Web and desktop)
+
+A block copy or cut writes three formats at once in the `copy` event:
+
+- `text/plain`: the Markdown export above, except that an image is the line
+  `[Image: <alt or "Image">](<node link>)` (labels in the UI language; the node link is its
+  https address in cloud workspaces, `lody://` otherwise). A plain-text copy never mints an
+  asset URL.
+- `application/x-lody-today+json`: the structured payload, unchanged, for a lossless paste
+  into Today.
+- `text/html` (`today-clipboard-html.ts`): nested `<ul>`, to-dos as a `☐`/`☑` prefix, code as
+  `<pre style="white-space:pre"><code class="language-x">`, tables as `<table><thead>`, mentions as
+  `<a href>` with their label, and images as `<img src="data:…" alt width=displayWidth>`. Today
+  stores no heading level, so the HTML has none. The root element carries the structured
+  payload in `data-lody-today`, and Today paste reads it when the clipboard only kept HTML.
+
+Images go in as bytes, never URLs, the same in cloud, encrypted (decrypted into the
+clipboard; the owner accepted that it becomes plaintext there) and local-only workspaces.
+Each is read through the normal image resolve path, scaled to a 2048 px long edge and
+written as JPEG q0.85, or PNG when it has transparency, as a data URL cached by asset id.
+Selecting blocks prepares their images in the background (`prepareSelectionImages`), so a
+copy usually finds them ready. One copy inlines at most 20 images and 20 MB of them; the
+rest, and any image that cannot be read, are link lines `Image: <alt> (Open in Lody)`.
+
+When a copy finds images not ready, the text payload (with link lines) is on the clipboard
+at once. In the same gesture the client calls `navigator.clipboard.write` with a
+`ClipboardItem` created synchronously (WebKit bug 222262) whose `text/html` resolves once the
+images are ready (at most 10 s; late ones stay links), plus `text/plain` and, where
+`ClipboardItem.supports` it, `web application/x-lody-today`. A copy with only images also
+puts the first as `image/png` (Notion, Slack, Obsidian take only a picture); a copy with
+text never does, because Notion would then drop the text. Today paste prefers its own
+payload over a picture on the clipboard.
+
+The upgrade stops, leaving the text payload, when the user skips it (the progress toast's
+"Skip images" action, or Esc outside a node being edited), when the window loses focus or
+the page is hidden, or when any later copy or cut happens in Lody: a late write must never
+replace something copied elsewhere. Toasts: after 300 ms "Text copied. Adding N images…";
+then "Copied with images", "Copied; N images as links", "Copied (images as links)" after a
+skip, or "Images were not added. Copy again to include them" after focus loss. "Copy
+without images" (selection bar, node menu, mobile menu) writes the text payload with link
+lines and never prepares an image. Native iOS and Android clients follow later.
 
 ## 6. Agent surface (Node CLI and Rust daemon, identical JSON)
 
@@ -304,7 +364,8 @@ Read node JSON adds `kind` (`'text' | 'code' | 'table'`), `lang`, `image`
   `editImage {target, alt?, displayWidth?}` changes the image in place (same asset): an empty
   `alt` removes it, `displayWidth: null` goes back to auto, and a width write drops any
   `displayHeight`, as the editors do. At least one of the two is required.
-- `getImage {target, out?}` downloads the original to a file path and returns it. MCP also
+- `getImage {target, out?}` downloads the original to a file path and returns it. `target` takes
+  the node's https webUrl or its `lody://today` link, the forms read output and task prompts write. MCP also
   returns an inline image content block only when a copy scaled to a 1568 px long side
   encodes to ≤ 1 MB (larger inline images cost agents far more tokens than they help);
   otherwise only the path.
@@ -313,7 +374,8 @@ Read node JSON adds `kind` (`'text' | 'code' | 'table'`), `lang`, `image`
 - Every node reference that points at a node moved to another day resolves through §2
   redirects: targets, `todo`/`rm`/`move` refs, the anchors of `add` and `move`, and
   `read`'s `under` (owner decision). A reply about one node (`edit`, `cell`, the image
-  actions, `read` with `under`) carries `moved: true` and the node's current `link`. A
+  actions, `read` with `under`) carries `moved: true` and the node's current `link` (the
+  reply's `node.link`, or its top-level `link` for `getImage` and `read`; no extra field). A
   reply for several refs (`add`, `todo`, `move`, `rm`) carries
   `movedRefs: [{ref, link}]`, one entry per moved ref in input order (`ref` as given,
   `link` the current `lody://today` link), omitted when none moved. Resolved refs keep
@@ -354,6 +416,13 @@ Details the Node implementation (`apps/cli`, unit E) fixed; the Rust daemon foll
 - `webUrl` uses the configured app origin (`SITE_URL`, default `https://lody.ai`) and the
   workspace slug; it is omitted for local-only workspaces and workspaces without a slug.
   Markdown writes an image as `![alt](<node webUrl, else node lody:// link>)`.
+- The read reply carries `webUrl` only on nodes, not on the page.
+- Parity is checked against the self-host backend (`apps/cli-rs/parity-e2e/mobile-selfhost-server.mts`,
+  whose today-assets routes mirror the hosted ones): `today-rich-selfhost-parity.test.mts`
+  compares the reply shapes of both surfaces on a cloud workspace, and
+  `today-cloud-sync-and-e2ee.test.mts` compares the image actions on an encrypted one.
+  Read `markdown` still differs: the Node CLI tags every node with its `[id]`, the daemon
+  does not.
 
 ## 7. Work split
 

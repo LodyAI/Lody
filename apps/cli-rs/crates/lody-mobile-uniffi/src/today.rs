@@ -14,7 +14,7 @@ use lody_client::today::{
     TodaySyncState, TodayTitleResolverPort, TodayTodoState,
 };
 use lody_client::{ClientE2eeEngine, LodyClientRuntime};
-use lody_ports::{ClockPort, WorkspaceId};
+use lody_ports::ClockPort;
 use loro_repo_client::RepoClient;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
@@ -756,22 +756,6 @@ impl MobileTodayState {
     }
 }
 
-impl MobileLodyClient {
-    fn require_plaintext_today_workspace(
-        &self,
-        workspace_id: &str,
-    ) -> Result<(), MobileClientError> {
-        if workspace_id.trim().is_empty() {
-            return Err(MobileClientError::invalid_input(
-                "workspace_id must not be empty",
-            ));
-        }
-        let ws_id = WorkspaceId(workspace_id.to_string());
-        drop(self.check_inbound_gate(&ws_id, &[])?);
-        Ok(())
-    }
-}
-
 #[uniffi::export]
 impl MobileLodyClient {
     /// Registers or clears the listener for `TodayPageUpdated` and `TodayDatesChanged` events.
@@ -790,10 +774,10 @@ impl MobileLodyClient {
         user_id: String,
     ) -> Result<MobileTodayListDatesResult, MobileClientError> {
         self.ensure_ready()?;
-        self.require_plaintext_today_workspace(&workspace_id)?;
+        let ws = self.pregate_workspace_read(&workspace_id)?;
         let _rt = self.tokio_runtime.enter();
         self.today.manager.start_meta_watcher();
-        let res = self.today.manager.list_dates(&workspace_id, &user_id)?;
+        let res = self.today.manager.list_dates(&ws.0, &user_id)?;
         Ok(res.into())
     }
 
@@ -806,36 +790,31 @@ impl MobileLodyClient {
         cached_snapshot_base64: Option<String>,
     ) -> Result<MobileTodayPageSnapshotPayload, MobileClientError> {
         self.ensure_ready()?;
-        self.require_plaintext_today_workspace(&workspace_id)?;
+        let ws = self.pregate_workspace_read(&workspace_id)?;
         let payload = if self.today.manager.has_repo_client() {
             let seeded = if let Some(ref b64) = cached_snapshot_base64 {
                 drop(
                     self.today
                         .manager
-                        .open_page(&workspace_id, &user_id, &date, Some(b64))?,
+                        .open_page(&ws.0, &user_id, &date, Some(b64))?,
                 );
                 true
             } else {
                 false
             };
             let mgr = Arc::clone(&self.today.manager);
-            let synced = self.tokio_runtime.block_on(mgr.open_page_synced(
-                &workspace_id,
-                &user_id,
-                &date,
-            ))?;
-            if seeded {
-                self.tokio_runtime.block_on(self.today.manager.sync_page(
-                    &workspace_id,
-                    &user_id,
-                    &date,
-                ))?
+            let synced = self
+                .tokio_runtime
+                .block_on(mgr.open_page_synced(&ws.0, &user_id, &date))?;
+            if seeded && self.pregate_workspace_write(&ws.0).is_ok() {
+                self.tokio_runtime
+                    .block_on(self.today.manager.sync_page(&ws.0, &user_id, &date))?
             } else {
                 synced
             }
         } else {
             self.today.manager.open_page(
-                &workspace_id,
+                &ws.0,
                 &user_id,
                 &date,
                 cached_snapshot_base64.as_deref(),
@@ -853,7 +832,7 @@ impl MobileLodyClient {
     ) -> Result<(), MobileClientError> {
         self.today
             .manager
-            .close_page(&workspace_id, &user_id, &date)?;
+            .close_page(workspace_id.trim(), &user_id, &date)?;
         Ok(())
     }
 
@@ -872,11 +851,11 @@ impl MobileLodyClient {
         root_id: String,
     ) -> Result<MobileTodaySubtreePayload, MobileClientError> {
         self.ensure_ready()?;
-        self.require_plaintext_today_workspace(&workspace_id)?;
+        let ws = self.pregate_workspace_read(&workspace_id)?;
         let payload = self
             .today
             .manager
-            .get_subtree(&workspace_id, &user_id, &date, &root_id)?;
+            .get_subtree(&ws.0, &user_id, &date, &root_id)?;
         payload.try_into()
     }
 
@@ -889,23 +868,21 @@ impl MobileLodyClient {
         command: MobileTodayCommand,
     ) -> Result<MobileTodayCommandResult, MobileClientError> {
         self.ensure_ready()?;
-        self.require_writable()?;
-        self.require_plaintext_today_workspace(&workspace_id)?;
-        let result =
-            self.today
-                .manager
-                .run_command(&workspace_id, &user_id, &date, command.into())?;
+        let ws = self.pregate_workspace_write(&workspace_id)?;
+        let result = self
+            .today
+            .manager
+            .run_command(&ws.0, &user_id, &date, command.into())?;
         if result.changed && self.today.manager.has_repo_client() {
-            self.tokio_runtime
-                .block_on(
-                    self.today
-                        .manager
-                        .flush_page_updates(&workspace_id, &user_id, &date),
-                )?;
+            self.tokio_runtime.block_on(
+                self.today
+                    .manager
+                    .flush_page_updates(&ws.0, &user_id, &date),
+            )?;
             if let Some(ref other) = result.other_page {
                 self.tokio_runtime
                     .block_on(self.today.manager.flush_page_updates(
-                        &workspace_id,
+                        &ws.0,
                         &user_id,
                         &other.date,
                     ))?;
@@ -924,11 +901,11 @@ impl MobileLodyClient {
         include_ancestors: bool,
     ) -> Result<MobileTodayExtractResult, MobileClientError> {
         self.ensure_ready()?;
-        self.require_plaintext_today_workspace(&workspace_id)?;
-        let result =
-            self.today
-                .manager
-                .extract(&workspace_id, &user_id, &date, &ids, include_ancestors)?;
+        let ws = self.pregate_workspace_read(&workspace_id)?;
+        let result = self
+            .today
+            .manager
+            .extract(&ws.0, &user_id, &date, &ids, include_ancestors)?;
         Ok(result.into())
     }
 
@@ -942,12 +919,11 @@ impl MobileLodyClient {
         cached_snapshot_base64: Option<String>,
     ) -> Result<MobileTodayAppendSessionResult, MobileClientError> {
         self.ensure_ready()?;
-        self.require_writable()?;
-        self.require_plaintext_today_workspace(&workspace_id)?;
+        let ws = self.pregate_workspace_write(&workspace_id)?;
         let result = if self.today.manager.has_repo_client() {
             let mgr = Arc::clone(&self.today.manager);
             self.tokio_runtime.block_on(mgr.append_session_synced(
-                &workspace_id,
+                &ws.0,
                 &user_id,
                 &date,
                 &session_id,
@@ -955,7 +931,7 @@ impl MobileLodyClient {
             ))?
         } else {
             self.today.manager.append_session(
-                &workspace_id,
+                &ws.0,
                 &user_id,
                 &date,
                 &session_id,

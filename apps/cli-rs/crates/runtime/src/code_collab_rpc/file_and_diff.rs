@@ -376,6 +376,8 @@ impl RuntimeCodeCollabRpc {
                     .collect();
                 Ok(json!({
                     "status": "ok",
+                    "v": FILE_PREVIEW_PROTOCOL_VERSION,
+                    "path": page.path,
                     "entries": entries,
                     "truncated": page.truncated,
                 }))

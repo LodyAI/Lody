@@ -59,11 +59,19 @@ import {
   resolveAgentQuotaSummary,
 } from '@/lib/session-usage';
 import {
+  canOpenDesktopSlashHubForElement,
+  openDesktopSlashHubForElement,
+} from '@/components/mentions/desktop-slash-command-hub';
+import {
   buildSlashHubAgentOptions,
   buildSlashHubRoleItems,
   buildSlashHubRunConfigParts,
 } from '@/components/mentions/slash-hub-controller-helpers';
-import type { SlashHubController } from '@/components/mentions/slash-hub-types';
+import type {
+  SlashHubCloudMachinePower,
+  SlashHubController,
+  SlashHubSessionActions,
+} from '@/components/mentions/slash-hub-types';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { onlineMachineResourcesAtom } from '@/atoms/presence';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
@@ -120,12 +128,11 @@ import type { AcpSessionSelectOption } from '@/components/shared/acp-session-sel
 import { useSessionAgentRole, type SessionAgentRoleControl } from '@/hooks/use-session-agent-role';
 import { buildAgentRoleFormValueFromRunConfig } from '@/lib/agent-role-form';
 import {
-  doesAgentRolePinPermissionMode,
+  isPermissionModePinnedByRole,
   resolveTurnAgentRoleForRunConfig,
   type ComposerRunConfigOverrides,
   type SessionTurnAgentRoleSelection as ComposerTurnAgentRoleSelection,
 } from '@/lib/composer-agent-roles';
-import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import {
   AgentRoleEditorDialog,
   openAgentRoleEditorForCreate,
@@ -239,6 +246,7 @@ import {
   sanitizeConfigOptionValues,
 } from '@/lib/recent-run-configs';
 import { SessionUsagePopover } from './session-usage-popover';
+import { useDesktopComposerFooterBudget } from './use-desktop-composer-footer-budget';
 import type { MachineRateLimits } from '@/lib/session-usage';
 import {
   type ComposerInputElement,
@@ -900,6 +908,8 @@ export interface SessionChatInputAreaProps {
   onVisualAnnotationReferencesSubmitted?: (
     references: VisualAnnotationReferencePayload[]
   ) => void | Promise<void>;
+  slashHubSessionActions?: SlashHubSessionActions;
+  slashHubCloudMachine?: SlashHubCloudMachinePower;
 }
 
 export type SessionTurnAgentRoleSelection = ComposerTurnAgentRoleSelection;
@@ -924,6 +934,8 @@ export type SessionChatInputAreaHandle = {
   addDocumentSelection: (selection: DocumentSelection) => boolean;
   setInputText: (text: string) => void;
   focusInput: () => void;
+  canOpenSlashHub: () => boolean;
+  openSlashHub: () => boolean;
   addCommentReference: (reference: CommentReferencePayload) => boolean;
   toggleCommentReference: (reference: CommentReferencePayload) => boolean;
   addVisualAnnotationReference: (reference: VisualAnnotationReferencePayload) => boolean;
@@ -1019,6 +1031,8 @@ export const SessionChatInputArea = memo(
       onCommentReferencesChange,
       onVisualAnnotationReferencesChange,
       onVisualAnnotationReferencesSubmitted,
+      slashHubSessionActions,
+      slashHubCloudMachine,
     }: SessionChatInputAreaProps,
     ref: React.ForwardedRef<SessionChatInputAreaHandle>
   ) {
@@ -1379,6 +1393,9 @@ export const SessionChatInputArea = memo(
         if (!arePersistedMentionRangesEqual(getSessionMentionRanges(session.id), next)) {
           setSessionMentionRanges(session.id, next);
           setDraftMentionRevision((revision) => revision + 1);
+        }
+        if (next.length === 0) {
+          setPersistedMentionRanges((current) => (current.length === 0 ? current : []));
         }
       },
       [session.id, submissionPending]
@@ -2411,6 +2428,8 @@ export const SessionChatInputArea = memo(
         focusInput: () => {
           textareaRef.current?.focus();
         },
+        canOpenSlashHub: () => canOpenDesktopSlashHubForElement(textareaRef.current),
+        openSlashHub: () => openDesktopSlashHubForElement(textareaRef.current),
         addCommentReference,
         toggleCommentReference,
         addVisualAnnotationReference,
@@ -3236,14 +3255,12 @@ export const SessionChatInputArea = memo(
       const selectedRole = effectiveAgentRoleControl.items.find(
         (item) => item.role.id === effectiveAgentRoleControl.selectedRoleId
       )?.role;
-      if (!selectedRole) return false;
-      const { source } = resolvePermissionModeFace({
+      return isPermissionModePinnedByRole(selectedRole, {
         modeOptions,
         selectedModeId,
         configOptionSelectors,
         configOptionValues,
       });
-      return doesAgentRolePinPermissionMode(selectedRole, source);
     }, [
       configOptionSelectors,
       configOptionValues,
@@ -3323,12 +3340,17 @@ export const SessionChatInputArea = memo(
       configOptionSelectors,
       configOptionValues,
     });
+    const desktopFooterBudget = useDesktopComposerFooterBudget(!isMobile);
     const footerSelectorNode = (
-      <div {...stylex.props(styles.footerSelectors)}>
+      <div
+        ref={isMobile ? undefined : desktopFooterBudget.rowRef}
+        {...stylex.props(styles.footerSelectors)}
+      >
         {/* Mobile: run-config button is w-full inside this flex-1 slot so the
             model label can shrink. Desktop: two trigger buttons sit natural-
             width with gap (fragment children of this flex row). */}
         <div
+          ref={isMobile ? undefined : desktopFooterBudget.controlsRef}
           {...stylex.props(isMobile ? styles.footerSelectorMobile : styles.footerSelectorDesktop)}
         >
           {mobileFooterSelectorNode ?? desktopFooterSelectorNode}
@@ -3344,6 +3366,7 @@ export const SessionChatInputArea = memo(
           isContextCompacting={isContextCompacting}
           showRateLimitWithoutContext
           displayMode={isMobile ? 'compact' : 'desktop-strip'}
+          stripLayoutBudget={isMobile ? undefined : desktopFooterBudget.budget}
           xstyle={isMobile && styles.mobileUsage}
         />
       </div>
@@ -3613,12 +3636,15 @@ export const SessionChatInputArea = memo(
           },
         },
         mcp,
+        sessionActions: slashHubSessionActions,
+        cloudMachine: slashHubCloudMachine,
         onAttach: attachmentAddEnabled ? handleAttachmentAddClick : undefined,
-        onSchedule:
+        schedule:
           (scheduled.available || scheduled.featureUnavailable) && !isArchived && !queueEdit
-            ? scheduled.openPicker
+            ? scheduled.disabledReason
+              ? { status: 'unavailable', reason: scheduled.disabledReason }
+              : { status: 'available', onRun: scheduled.openPicker }
             : undefined,
-        scheduleDisabledReason: scheduled.disabledReason,
         captureUndoSnapshot,
       };
     }, [
@@ -3658,6 +3684,8 @@ export const SessionChatInputArea = memo(
       session.machineId,
       sessionMachineMetaMap,
       sessionOnlineMachineResources,
+      slashHubCloudMachine,
+      slashHubSessionActions,
       submissionPending,
       t,
     ]);

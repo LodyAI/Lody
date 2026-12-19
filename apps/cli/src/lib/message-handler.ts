@@ -52,12 +52,17 @@ import {
   resolveLocalAttachment,
   downloadLocalAttachment,
 } from './session-local-attachments';
-import type {
-  SorbetCustomProvider,
-  SorbetCustomProviderEdit,
-  SorbetCustomProviderInput,
-  SorbetHostSettings,
-  SorbetHostSettingsUpdate,
+import {
+  isCodeCollabV3Method,
+  type SorbetConfigurePluginEntryInput,
+  type SorbetCustomProvider,
+  type SorbetCustomProviderEdit,
+  type SorbetCustomProviderInput,
+  type SorbetHostSettings,
+  type SorbetHostSettingsUpdate,
+  type SorbetPluginScanOptions,
+  type SorbetPluginScanResult,
+  type SorbetPluginsConfig,
 } from '@lody/shared/local-machine-rpc';
 import { AndroidEmulatorService } from '@/android-emulator/service';
 import { readLatestUserId, summarizeHistoryQuery } from '@lody/shared/session-data';
@@ -197,7 +202,6 @@ import {
   formatCommentReferenceForPrompt,
   formatVisualAnnotationReferenceForPrompt,
   ACPSessionId,
-  getCodeCollabFileIndexSignalFlockDocId,
   type SessionContextWindowUsage,
   type SessionHistoryInput,
   type SessionHistoryReadResponse,
@@ -237,7 +241,9 @@ import {
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
+  SORBET_PLUGINS_PROTOCOL_VERSION,
+  SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
   SORBET_PROVIDERS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
@@ -301,7 +307,6 @@ import {
   isSessionActiveWithHeartbeat,
   type LiveActivityConversationItem,
   type LiveActivityStatusCounts,
-  getCodeCollabFileIndexFlockDocId,
   shouldBypassSessionQuota,
   normalizeSessionTurnInputConfig,
   hasAgentRunConfigSelection,
@@ -327,10 +332,6 @@ import type {
   RequestPermissionRequest,
   RequestPermissionResponse,
 } from '@/agent/drivers/protocol-driver';
-import {
-  publishCodeCollabFileIndexFlock,
-  publishCodeCollabFileIndexSignalFlock,
-} from './code-collab/code-collab-flock-publish';
 import type { ModelInfo, SessionActiveInvocationContextResult } from '@lody/shared';
 import type {
   CloudNotificationsPort,
@@ -490,6 +491,8 @@ import {
   type AcpSessionRunConfigApplyResult,
 } from '@/session/acp-session-config-applier';
 import type { MachineAccessVerification } from '@/session/session-access-retry';
+import { CodeCollabV3Reader } from './code-collab/v3-reader';
+import { createStreamsReadHost } from './code-collab/streams-v3-read';
 import {
   CodeCollabV2Service,
   CodeCollabV2ServiceError,
@@ -821,13 +824,28 @@ export interface MessageHandlerConfig {
     >;
     /** Machine-wide Sorbet Host settings; not bound to a config. */
     getHostSettings: (
-      includeHarnessFeedback: boolean,
+      options: boolean | { includeHarnessFeedback: boolean; includeLocale?: boolean },
       signal?: AbortSignal
     ) => Promise<SorbetHostSettings>;
     updateHostSettings: (
       patch: SorbetHostSettingsUpdate,
-      signal?: AbortSignal
+      signal?: AbortSignal,
+      options?: { includeLocale?: boolean }
     ) => Promise<SorbetHostSettings>;
+    /** Machine-wide Sorbet/Pi plugin scan and `plugins.json` configuration. */
+    scanPlugins: (
+      options?: SorbetPluginScanOptions,
+      signal?: AbortSignal
+    ) => Promise<SorbetPluginScanResult>;
+    getPluginsConfig: (signal?: AbortSignal) => Promise<SorbetPluginsConfig>;
+    updatePluginsConfig: (
+      patch: SorbetPluginsConfig,
+      signal?: AbortSignal
+    ) => Promise<SorbetPluginsConfig>;
+    configurePluginEntry: (
+      input: SorbetConfigurePluginEntryInput,
+      signal?: AbortSignal
+    ) => Promise<SorbetPluginsConfig>;
   };
   /** Mirrors the machine's Sorbet store into its Flock; runs after every store write. */
   refreshSorbetStoreMirror?: () => Promise<unknown>;
@@ -1216,6 +1234,7 @@ export class MessageHandler {
   private readonly codeCollabV2TurnPersistChains = new Map<string, Promise<void>>();
   private readonly codeCollabV2TurnRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly codeCollabV2TurnRetryFailures = new Map<string, number>();
+  private readonly collabReads?: CodeCollabV3Reader;
   private codeCollabV2Service: CodeCollabV2Service;
   // File Preview v3. Separate from Code Collab on purpose: previewing a file must
   // not start a workspace watcher or publish a file index.
@@ -4179,18 +4198,6 @@ export class MessageHandler {
       workspaceId: this.workspaceId,
       workspaceWatchCoordinator: config.workspaceWatchCoordinator,
       publishFileIndex: async (state) => {
-        const publishStartedAtMs = Date.now();
-        const pathCount = Object.keys(state.fileIndex).length;
-        const result = await publishCodeCollabFileIndexFlock({
-          repo: this.workspaceDocument.repo,
-          signal: state.signal,
-          flockDocId: getCodeCollabFileIndexFlockDocId(this.workspaceId, state.ownerSessionId),
-          fileIndex: state.fileIndex,
-          updatedAtMs: state.updatedAtMs,
-          reconcileRemote: state.reconcileRemote,
-          resetDiffGenerations: state.resetDiffGenerations,
-          bumpDiffPaths: state.bumpDiffPaths,
-        });
         state.signal?.throwIfAborted();
         if (state.persistAllChangesDiffStats) {
           try {
@@ -4203,33 +4210,6 @@ export class MessageHandler {
             );
           }
         }
-        this.logger.info(
-          `[code-collab-v2] file-index flock publish completed ownerSessionId=${
-            state.ownerSessionId
-          } paths=${pathCount} changed=${result.changed} reconcileRemote=${
-            state.reconcileRemote
-          } durationMs=${Date.now() - publishStartedAtMs}`
-        );
-        return result;
-      },
-      publishFileIndexSignal: async (state) => {
-        const publishStartedAtMs = Date.now();
-        const result = await publishCodeCollabFileIndexSignalFlock({
-          repo: this.workspaceDocument.repo,
-          signal: state.signal,
-          flockDocId: getCodeCollabFileIndexSignalFlockDocId(
-            this.workspaceId,
-            state.ownerSessionId
-          ),
-          updatedAtMs: state.updatedAtMs,
-        });
-        this.logger.info(
-          `[code-collab-v2] file-index signal publish completed ownerSessionId=${
-            state.ownerSessionId
-          } revision=${result.revision} changed=${result.changed} durationMs=${
-            Date.now() - publishStartedAtMs
-          }`
-        );
       },
     });
     this.filePreviewService = new FilePreviewService({
@@ -4635,6 +4615,14 @@ export class MessageHandler {
         } satisfies Partial<SessionMeta>);
       },
     });
+    if (!config.encryptedWorkspace && process.env.LODY_CODE_COLLAB_V3_STREAMS_READ === '1') {
+      this.collabReads = new CodeCollabV3Reader({
+        now: getServerNow,
+        writer: this.codeCollabV2Service,
+        diffStore: this.diffBlobStoreReader,
+        resolveWorkspace: this.resolveEncryptedCodeCollabV2Workspace,
+      });
+    }
     const streamsTokens = config.encryptedWorkspace ? null : this.cloudPort.streamsTokens;
     if (streamsTokens || config.encryptedWorkspace) {
       const cliHttpFetch = getCliHttpFetch({ logger: this.logger });
@@ -4682,7 +4670,22 @@ export class MessageHandler {
       this.machineRpcJsonStreamClient = jsonStreamClient ?? null;
       const fileReader = this.encryptedFileReader ?? this.filePreviewService;
       const codeReader = this.encryptedCodeCollabReader ?? this.codeCollabV2Service;
+      const authorize = this.cloudPort.access.authorizeCollabRead;
+      const serveCollabRead =
+        jsonStreamClient && this.collabReads && authorize
+          ? createStreamsReadHost({
+              workspaceId: this.workspaceId,
+              machineId: this.machineId,
+              userId: this.userId,
+              now: getServerNow,
+              reader: this.collabReads,
+              authorize,
+              active: () => !this.cleanedUp && this.machineAccessRegistrationEnabled,
+              target: this.resolveV3ReadTarget,
+            })
+          : undefined;
       const queryServer = new LoroStreamsMachineRpcServer({
+        serveCollabRead,
         logger: this.logger,
         workspaceId: this.workspaceId,
         machineId: this.machineId,
@@ -5368,12 +5371,14 @@ export class MessageHandler {
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
+                sorbetPlugins: SORBET_PLUGINS_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
+                      sorbetPluginsRemote: SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
                     }
                   : {
                       [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
@@ -8193,6 +8198,11 @@ export class MessageHandler {
     const startedAtMs = now;
     const registration = this.cloudPort.access
       .registerMachineAccess({
+        ...(this.collabReads &&
+        this.machineRpcJsonStreamClient &&
+        this.cloudPort.access.authorizeCollabRead
+          ? { codeCollabV3StreamsContext: this.collabReads.streams }
+          : {}),
         workspaceId: this.workspaceId,
         machineId: this.machineId,
       })
@@ -8266,12 +8276,14 @@ export class MessageHandler {
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
+                sorbetPlugins: SORBET_PLUGINS_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_CLEAR_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
+                      sorbetPluginsRemote: SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
                     }
                   : {
                       [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
@@ -8916,6 +8928,29 @@ export class MessageHandler {
       return { ok: true, ownerSessionId, workspaceRoot: null };
     }
     return resolved;
+  };
+
+  private readonly resolveV3ReadTarget = async (sessionId: SessionId, rootId: string) => {
+    const workspace = await this.resolveEncryptedCodeCollabV2Workspace(sessionId, { rootId });
+    if (!workspace.ok) throw new Error('permission_denied');
+    const ownerSessionId = workspace.ownerSessionId;
+    const meta = await this.resolveCodeCollabOwnerSessionMeta(ownerSessionId);
+    if (!meta || meta.machineId !== this.machineId || meta.isArchived || meta.parentSessionId)
+      throw new Error('permission_denied');
+    if (sessionId !== ownerSessionId) {
+      const child = await this.resolveCodeCollabOwnerSessionMeta(sessionId);
+      if (
+        !child ||
+        !isContainedSession({ ...child, id: sessionId }, { ...meta, id: ownerSessionId })
+      )
+        throw new Error('permission_denied');
+    }
+    return {
+      ownerSessionId,
+      workspaceRoot: workspace.workspaceRoot,
+      sessionOwnerUserId: meta.userId,
+      localProjectId: meta.project?.kind === 'local' ? meta.project.localProjectId : undefined,
+    };
   };
 
   private readonly resolveEncryptedCodeCollabOwnerSessionId = async (
@@ -9721,6 +9756,46 @@ export class MessageHandler {
     request: LocalMachineRpcRequestValidated,
     signal?: AbortSignal
   ): Promise<LocalMachineRpcResponse> {
+    if (!isPluginMachineRequest(request) && isCodeCollabV3Method(request.method)) {
+      const reader = this.collabReads;
+      const { method, params } = request;
+      if (
+        reader &&
+        !this.cleanedUp &&
+        request.workspaceId === this.workspaceId &&
+        request.machineId === this.machineId &&
+        method !== 'code-collab/v3-save'
+      ) {
+        try {
+          const rootId =
+            'rootId' in params && typeof params.rootId === 'string' ? params.rootId : 'main';
+          if (!('sessionId' in params) || typeof params.sessionId !== 'string')
+            throw new Error('invalid_request');
+          const sessionId = params.sessionId as SessionId;
+          signal?.throwIfAborted();
+          const target = await this.resolveV3ReadTarget(sessionId, rootId);
+          const result =
+            method === 'code-collab/v3-context'
+              ? reader.local
+              : await reader.run(method, params, 'local', target);
+          if (
+            signal?.aborted ||
+            this.cleanedUp ||
+            JSON.stringify(target) !==
+              JSON.stringify(await this.resolveV3ReadTarget(sessionId, rootId))
+          )
+            throw new Error('permission_denied');
+          return { ok: true, result };
+        } catch {
+          return { ok: true, result: { status: 'error', code: 'permission_denied' } };
+        }
+      }
+      return {
+        ok: false,
+        code: 'method_unavailable',
+        error: 'method_unavailable',
+      };
+    }
     return await this.getTonboHold().withWork(
       `local-rpc:${request.method}:${uuidV4()}`,
       async () => {
@@ -9766,6 +9841,13 @@ export class MessageHandler {
     signal?: AbortSignal,
     deadlineAtMs?: number
   ): Promise<LocalMachineRpcResponse> {
+    if (!isPluginMachineRequest(request) && isCodeCollabV3Method(request.method)) {
+      return {
+        ok: false,
+        code: 'method_unavailable',
+        error: 'method_unavailable',
+      };
+    }
     if (
       this.cleanedUp ||
       this.hostsEncryptedWorkspace?.() ||
@@ -10013,7 +10095,11 @@ export class MessageHandler {
       case 'sorbet/providers-refresh':
       case 'sorbet/models-list':
       case 'sorbet/host-settings-get':
-      case 'sorbet/host-settings-update': {
+      case 'sorbet/host-settings-update':
+      case 'sorbet/plugins-scan':
+      case 'sorbet/plugins-config-get':
+      case 'sorbet/plugins-config-update':
+      case 'sorbet/plugins-entry-configure': {
         if (
           request.workspaceId !== this.workspaceId ||
           request.machineId !== this.machineId ||
@@ -10021,7 +10107,7 @@ export class MessageHandler {
         )
           throw new Error('Sorbet credentials scope mismatch');
         if (!this.sorbetCredentials) throw new Error('Sorbet credentials unsupported');
-        // Host settings are machine-wide; the rest resolve a builtin Sorbet config first.
+        // Host settings and plugins are machine-wide; the rest resolve a builtin Sorbet config first.
         const isHostSettings =
           request.method === 'sorbet/host-settings-get' ||
           request.method === 'sorbet/host-settings-update';
@@ -10033,7 +10119,10 @@ export class MessageHandler {
               return SorbetHostSettingsResultSchema.parse({
                 type: 'sorbet/host-settings-get',
                 settings: await this.sorbetCredentials.getHostSettings(
-                  request.params.includeHarnessFeedback === true,
+                  {
+                    includeHarnessFeedback: request.params.includeHarnessFeedback === true,
+                    includeLocale: request.params.includeLocale === true,
+                  },
                   signal
                 ),
               });
@@ -10042,11 +10131,49 @@ export class MessageHandler {
               type: 'sorbet/host-settings-update',
               settings: await this.sorbetCredentials.updateHostSettings(
                 request.params.patch,
-                signal
+                signal,
+                { includeLocale: request.params.includeLocale === true }
               ),
             });
           } catch {
             throw new Error('Sorbet host settings operation failed');
+          }
+        }
+        const isPlugins =
+          request.method === 'sorbet/plugins-scan' ||
+          request.method === 'sorbet/plugins-config-get' ||
+          request.method === 'sorbet/plugins-config-update' ||
+          request.method === 'sorbet/plugins-entry-configure';
+        if (isPlugins) {
+          try {
+            const { SorbetPluginsResultSchema } = await import('@lody/shared/local-machine-rpc');
+            if (request.method === 'sorbet/plugins-scan') {
+              return SorbetPluginsResultSchema.parse({
+                type: 'sorbet/plugins-scan',
+                scan: await this.sorbetCredentials.scanPlugins(request.params, signal),
+              });
+            }
+            if (request.method === 'sorbet/plugins-config-get') {
+              return SorbetPluginsResultSchema.parse({
+                type: 'sorbet/plugins-config-get',
+                config: await this.sorbetCredentials.getPluginsConfig(signal),
+              });
+            }
+            if (request.method === 'sorbet/plugins-config-update') {
+              return SorbetPluginsResultSchema.parse({
+                type: 'sorbet/plugins-config-update',
+                config: await this.sorbetCredentials.updatePluginsConfig(
+                  request.params.patch,
+                  signal
+                ),
+              });
+            }
+            return SorbetPluginsResultSchema.parse({
+              type: 'sorbet/plugins-entry-configure',
+              config: await this.sorbetCredentials.configurePluginEntry(request.params, signal),
+            });
+          } catch {
+            throw new Error('Sorbet plugins operation failed');
           }
         }
         if (request.method === 'sorbet/credentials-list') {
@@ -10480,6 +10607,13 @@ export class MessageHandler {
       case 'machine/list-fork-conflicts': {
         throw new Error(`${request.method} requires an encrypted workspace RPC channel`);
       }
+      case 'code-collab/v3-context':
+      case 'code-collab/v3-query':
+      case 'code-collab/v3-read':
+      case 'code-collab/v3-diff':
+      case 'code-collab/v3-diff-read':
+      case 'code-collab/v3-save':
+        throw new Error('method_unavailable');
       default: {
         const exhaustive: never = request;
         throw new Error(`Unsupported local Machine RPC method: ${String(exhaustive)}`);
@@ -14921,6 +15055,7 @@ export class MessageHandler {
     this.encryptedQueryServer?.stop();
     this.sessionDispatchWatcher.stop();
     this.diffBlobReader?.dispose();
+    this.collabReads?.dispose();
     this.codeCollabV2Service.dispose();
     for (const handle of this.sessionLifecycleWatchHandles) handle.unsubscribe();
     this.sessionLifecycleWatchHandles = [];

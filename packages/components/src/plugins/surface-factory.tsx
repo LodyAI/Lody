@@ -26,7 +26,7 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
 
   const bindings: ClientHostBindings = {
     ...hooks,
-    ...settingsFields(entry, signal, hooks.resolveMachine),
+    ...settingsFields(entry, signal, hooks.resolveMachineConfig ?? hooks.resolveMachine),
     SidebarRow: ({ icon, label, trailing, onClick, selected }) => (
       <NavButton
         isMobile={useIsMobile()}

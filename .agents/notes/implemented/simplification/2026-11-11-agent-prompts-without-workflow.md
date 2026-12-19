@@ -60,7 +60,9 @@ Later owner-approved exceptions — one sentence recommending Lody-managed runs 
 commands in [managed long runs](../feature/2026-11-16-managed-long-runs.md), and one-sentence
 MCP help guidance on preferring native subagents for quick read-only research and settling
 finished sub-conversations in
-[orchestration hierarchy and unread](../feature/2026-12-06-orchestration-hierarchy-and-unread.md) —
+[orchestration hierarchy and unread](../feature/2026-12-06-orchestration-hierarchy-and-unread.md), and one
+sentence on fetching Today images in task prompts in
+[Today images by link](../feature/2026-12-18-today-convert-images-by-link.md) —
 are recorded in their owning notes.
 `lody_session_create` guidance states facts about delegated prompts (history is not
 copied) instead of prescribing their content. Native iOS and Android clients keep

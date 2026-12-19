@@ -21,7 +21,11 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
+mod diff_list_v3;
 mod files;
+mod v3_browse;
+mod v3_diff_read;
+mod v3_files;
 pub use files::LocalCodeCollabFiles;
 
 pub const CODE_COLLAB_MAX_SUPPORTED_FILES: usize = 100_000;

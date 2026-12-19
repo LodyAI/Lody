@@ -92,9 +92,12 @@ import {
   registerSessionMentionPointerTarget,
 } from '@/lib/session-mention-drag';
 import { useTodayEditor } from './editor/today-editor-context';
+import { TodayUploadGuard } from './today-upload-guard';
 import { TodayEditorContext } from './editor/today-editor-context';
 import { TodayEditorController, todayImageFiles } from './editor/today-editor-controller';
-import { pickTodayImageFiles } from './today-image-assets';
+import { pickTodayImageFiles, type TodayImageEnvironment } from './today-image-assets';
+import { reportTodayCopy } from './today-copy-toast';
+import { todayCopyImages, todayCopyNodes } from './editor/today-clipboard-html';
 
 /** A drag that carries files whose type is an image (names are unknown until drop). */
 const hasDraggedImageFiles = (data: DataTransfer | null) =>
@@ -143,7 +146,7 @@ import {
 } from './today-mobile-chrome';
 import { buildConvertPrompt, todayMentionMarkdown } from './editor/block-selection';
 import type { TodayPageStore } from '@/lib/today/today-page-store';
-import { TodayAssetError, type TodayNodeId } from '@lody/shared';
+import { TodayAssetError, type TodayImageRef, type TodayNodeId } from '@lody/shared';
 import { buildDayStream, localTodayDate, todayDateToLocalDate } from './today-stream';
 import { TodayBreadcrumb, type TodayCrumb } from './today-breadcrumb';
 import { useTodayClock } from './use-today-clock';
@@ -478,6 +481,17 @@ export function TodayView(props: {
     controller.onMovedLink = (link) =>
       toast.info(t('today.movedHint', 'This note moved to {{date}}', { date: link.date }));
   }, [controller, t]);
+  useEffect(() => {
+    if (!controller) return;
+    controller.copyLabels = {
+      image: (alt) =>
+        t('today.copy.image', 'Image: {{alt}}', {
+          alt: alt?.trim() || t('today.copy.imageFallback', 'Image'),
+        }),
+      open: t('today.copy.open', '(Open in Lody)'),
+    };
+    controller.onCopyStatus = (status) => reportTodayCopy(status, t, controller);
+  }, [controller, t]);
   const viewingMember =
     userId && userId !== self ? (members.find((member) => member.userId === userId) ?? null) : null;
   const memberName = viewingMember?.name;
@@ -783,6 +797,7 @@ export function TodayView(props: {
             </div>
             <TodayLiveSessionPicker />
             <TodayNodeActions pinned={pinnedColumn} />
+            <TodayUploadGuard />
             <TodayMentionStatusMenuHost />
             {isMobile ? (
               <>
@@ -1068,6 +1083,17 @@ function TodayNodeMenu(props: {
         >
           {t('common.copy', 'Copy')}
         </Menu.Item>
+        {controller.selectionHasImages() ? (
+          <Menu.Item
+            icon={<ImageOff size={16} />}
+            onClick={() => {
+              controller.copySelection({ images: false });
+              props.onClose(false);
+            }}
+          >
+            {t('today.copy.withoutImages', 'Copy without images')}
+          </Menu.Item>
+        ) : null}
         <Menu.Item
           icon={<Trash2 size={16} />}
           tone="destructive"
@@ -1445,6 +1471,8 @@ export type TodayConvertDialogComponent = ComponentType<{
   onAccepted: (sessionId: SessionId) => void;
   onOpenChange: (open: boolean) => void;
   onPresented?: () => void;
+  images?: readonly TodayImageRef[];
+  imageEnv?: TodayImageEnvironment | null;
 }>;
 
 /**
@@ -1467,6 +1495,8 @@ export function TodayNodeActions(props: {
     nodeId: TodayNodeId;
     prompt: string;
     promptWithAncestors: string | null;
+    /** The images the prompt links to, in document order. */
+    images: TodayImageRef[];
     /** The node's text when the dialog opened: unchanged, the line becomes the mention. */
     snapshot: TodayRichText;
   } | null>(null);
@@ -1510,6 +1540,19 @@ export function TodayNodeActions(props: {
     const [fragment] = store.outline.extract([nodeId]);
     const text = store.outline.getText(nodeId);
     if (!fragment || !text || !controller) return;
+    // A task built now would miss an image still on its way in: wait for it.
+    const subtree = new Set<TodayNodeId | null>();
+    const walk = (id: TodayNodeId) => {
+      subtree.add(id);
+      for (const child of store.outline.childIds(id)) walk(child);
+    };
+    walk(nodeId);
+    if (controller.uploads.hasPendingAt(store, subtree)) {
+      toast.info(
+        t('today.convertUploading', 'Images are still uploading. Convert once they are added.')
+      );
+      return;
+    }
     const ancestors: TodayRichText[] = [];
     for (
       let parent = store.outline.getNode(nodeId)?.parentId ?? null;
@@ -1520,14 +1563,23 @@ export function TodayNodeActions(props: {
       if (!node) break;
       ancestors.unshift({ text: node.text, mentions: [...node.mentions] });
     }
+    // Images go as links to their nodes; the agent fetches them (getImage).
+    const found = todayCopyImages(todayCopyNodes(store.outline, [nodeId], [fragment]));
+    const links = new Map<string, string | null>();
+    for (const { node, image } of found) {
+      if (links.has(image.assetId)) continue;
+      links.set(image.assetId, node.id ? (controller.nodeLink(store, node.id)?.url ?? null) : null);
+    }
+    const imageLink = (image: TodayImageRef) => links.get(image.assetId) ?? null;
     setConverting({
       store,
       nodeId,
-      prompt: buildConvertPrompt(fragment, controller.mentionText),
+      prompt: buildConvertPrompt(fragment, controller.mentionText, [], imageLink),
       promptWithAncestors:
         ancestors.length > 0
-          ? buildConvertPrompt(fragment, controller.mentionText, ancestors)
+          ? buildConvertPrompt(fragment, controller.mentionText, ancestors, imageLink)
           : null,
+      images: found.map(({ image }) => image),
       snapshot: readTodayText(text),
     });
   };
@@ -1535,6 +1587,8 @@ export function TodayNodeActions(props: {
     open: converting !== null,
     prompt: converting?.prompt ?? '',
     promptWithAncestors: converting?.promptWithAncestors ?? null,
+    images: converting?.images ?? [],
+    imageEnv: controller?.imageEnv ?? null,
     onPresented: () => controller?.deactivate(),
     onOpenChange: (open: boolean) => {
       if (!open) {

@@ -650,16 +650,19 @@ export function PulseScreen({ workspace, activeSession, params }: ScreenProps) {
     return () => clearInterval(timer);
   }, [hasLiveWork, range]);
 
+  // Frozen at mount / range change: resolving against the ticking clock would
+  // rebuild the candidate list every 5s and churn the sampler for sessions that
+  // merely drifted across a moving boundary.
+  const rangeStartMs = useMemo(() => resolveRangeStartMs(range, Date.now()), [range]);
   const candidateRangeSessions = useMemo(() => {
-    const startMs = resolveRangeStartMs(range, nowMs);
     return allSessions.filter(
       (s) =>
-        s.updatedAt >= startMs ||
-        s.createdAt >= startMs ||
+        s.updatedAt >= rangeStartMs ||
+        s.createdAt >= rangeStartMs ||
         s.status === 'busy' ||
         s.status === 'waiting'
     );
-  }, [allSessions, nowMs, range]);
+  }, [allSessions, rangeStartMs]);
 
   const sampler = usePulseTurnSampler({
     workspaceId: workspace.workspaceId,

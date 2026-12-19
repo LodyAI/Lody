@@ -205,12 +205,16 @@ const LEGACY_REQUESTER_USER_ID_VALIDATOR_ERROR =
   /ArgumentValidationError[\s\S]*extra field `requesterUserId`/;
 
 export async function registerMachineAccessForCliToken(input: {
+  codeCollabV3StreamsContext?: import('@lody/shared/code-collab-v3').CodeCollabV3TrustedRemoteContext;
   token: string;
   workspaceId: string;
   machineId: string;
 }): Promise<RegisterMachineAccessResult> {
   const client = createAuthConvexClient();
   const raw = await client.mutation(api.machines.upsertMachineRegistrationFromCliToken, {
+    ...(input.codeCollabV3StreamsContext && {
+      codeCollabV3StreamsContext: input.codeCollabV3StreamsContext,
+    }),
     cliToken: input.token,
     workspaceId: input.workspaceId,
     machineId: input.machineId,
