@@ -8937,5 +8937,10 @@
   "harness.plugins.diagWarning": "Advertencia",
   "harness.plugins.toggleExternalAria": "Activar {{name}}",
   "harness.plugins.emptyExternal": "No se encontraron plugins externos de Sorbet o Pi en este dispositivo.",
-  "harness.plugins.externalReloadNote": "Los cambios en plugins se aplican al iniciar o recargar una conversación."
+  "harness.plugins.externalReloadNote": "Los cambios en plugins se aplican al iniciar o recargar una conversación.",
+  "e2ee.web.refreshTitle": "Recargar para continuar",
+  "e2ee.web.joinUpgrade": "Recarga la página para obtener la última versión de Lody y unirte a este equipo cifrado.",
+  "e2ee.accountPair.upgrade.help": "Actualiza Lody para continuar con el emparejamiento.",
+  "e2ee.accountPair.upgrade.web": "Recarga la página para obtener la última versión de Lody y continuar con el emparejamiento.",
+  "e2ee.accountPair.copyFailed": "No se pudo copiar automáticamente. Selecciona y copia el código manualmente."
 }

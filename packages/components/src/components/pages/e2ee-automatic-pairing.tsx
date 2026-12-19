@@ -36,6 +36,7 @@ import {
 } from './e2ee-account-pairing';
 import {
   clock,
+  isWebE2eeShell,
   PrivatePairingSurface,
   usePairingPrivacy,
   useSecondsLeft,
@@ -462,7 +463,9 @@ export function E2eeAutomaticPairingPage({
         <h1 {...stylex.props(themeStyles.copy)}>
           {t(
             state?.phase === 'upgrade-required'
-              ? 'e2ee.team.updateClient'
+              ? isWebE2eeShell()
+                ? 'e2ee.web.refreshTitle'
+                : 'e2ee.team.updateClient'
               : terminal
                 ? `e2ee.auto.${state.phase}.title`
                 : receiving
@@ -491,10 +494,17 @@ export function E2eeAutomaticPairingPage({
             <p {...stylex.props(themeStyles.hint3)}>
               {t(
                 state.phase === 'upgrade-required'
-                  ? 'e2ee.team.joinUpgrade'
+                  ? isWebE2eeShell()
+                    ? 'e2ee.accountPair.upgrade.web'
+                    : 'e2ee.accountPair.upgrade.help'
                   : `e2ee.auto.${state.phase}.help`
               )}
             </p>
+            {state.phase === 'upgrade-required' && isWebE2eeShell() && (
+              <Button xstyle={themeStyles.spaced} onClick={() => window.location.reload()}>
+                {t('common.refresh')}
+              </Button>
+            )}
             {/* A removed member needs a new invitation; this device cannot ask for one. */}
             {state.phase !== 'removed' && state.phase !== 'upgrade-required' && (
               <Button

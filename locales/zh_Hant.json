@@ -8937,5 +8937,10 @@
   "harness.plugins.diagWarning": "警告",
   "harness.plugins.toggleExternalAria": "啟用 {{name}}",
   "harness.plugins.emptyExternal": "此裝置上找不到外部 Sorbet 或 Pi 外掛。",
-  "harness.plugins.externalReloadNote": "外掛設定變更將在開始或重新載入對話時生效。"
+  "harness.plugins.externalReloadNote": "外掛設定變更將在開始或重新載入對話時生效。",
+  "e2ee.web.refreshTitle": "重新整理以繼續",
+  "e2ee.web.joinUpgrade": "請重新整理頁面以取得最新版本的 Lody，然後加入此加密團隊。",
+  "e2ee.accountPair.upgrade.help": "請更新 Lody 以繼續配對。",
+  "e2ee.accountPair.upgrade.web": "請重新整理頁面以取得最新版本的 Lody，然後繼續配對。",
+  "e2ee.accountPair.copyFailed": "無法自動複製，請手動選取並複製配對碼。"
 }

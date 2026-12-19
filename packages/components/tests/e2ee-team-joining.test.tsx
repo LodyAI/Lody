@@ -1523,7 +1523,8 @@ describe('encrypted team joining', () => {
       expect(claimCalls).toBe(1);
       const upgradePanel = container.querySelector('[data-testid="e2ee-upgrade-required-panel"]');
       expect(upgradePanel).not.toBeNull();
-      expect(upgradePanel?.textContent).toContain('e2ee.team.joinUpgrade');
+      expect(upgradePanel?.textContent).toContain('e2ee.web.joinUpgrade');
+      expect(upgradePanel?.textContent).toContain('common.refresh');
       expect(upgradePanel?.textContent).not.toContain('e2ee.team.downloadDesktop');
     } finally {
       vi.useRealTimers();

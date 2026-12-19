@@ -8937,5 +8937,10 @@
   "harness.plugins.diagWarning": "警告",
   "harness.plugins.toggleExternalAria": "{{name}} を有効にする",
   "harness.plugins.emptyExternal": "このデバイスに外部 Sorbet または Pi プラグインは見つかりませんでした。",
-  "harness.plugins.externalReloadNote": "プラグイン設定の変更は、新しい会話の開始または再読み込み時に反映されます。"
+  "harness.plugins.externalReloadNote": "プラグイン設定の変更は、新しい会話の開始または再読み込み時に反映されます。",
+  "e2ee.web.refreshTitle": "更新して続行",
+  "e2ee.web.joinUpgrade": "この暗号化チームに参加するには、ページを再読み込みして最新バージョンの Lody を取得してください。",
+  "e2ee.accountPair.upgrade.help": "ペアリングを続行するには、Lody をアップデートしてください。",
+  "e2ee.accountPair.upgrade.web": "ペアリングを続行するには、ページを再読み込みして最新バージョンの Lody を取得してください。",
+  "e2ee.accountPair.copyFailed": "自動コピーできませんでした。コードを手動で選択してコピーしてください。"
 }

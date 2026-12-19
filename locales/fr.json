@@ -8937,5 +8937,10 @@
   "harness.plugins.diagWarning": "Avertissement",
   "harness.plugins.toggleExternalAria": "Activer {{name}}",
   "harness.plugins.emptyExternal": "Aucun plugin externe Sorbet ou Pi trouvé sur cet appareil.",
-  "harness.plugins.externalReloadNote": "Les modifications de plugins prennent effet lors du démarrage ou du rechargement d’une conversation."
+  "harness.plugins.externalReloadNote": "Les modifications de plugins prennent effet lors du démarrage ou du rechargement d’une conversation.",
+  "e2ee.web.refreshTitle": "Actualiser pour continuer",
+  "e2ee.web.joinUpgrade": "Actualisez la page pour obtenir la dernière version de Lody et rejoindre cette équipe chiffrée.",
+  "e2ee.accountPair.upgrade.help": "Mettez à jour Lody pour continuer le jumelage.",
+  "e2ee.accountPair.upgrade.web": "Actualisez la page pour obtenir la dernière version de Lody et continuer le jumelage.",
+  "e2ee.accountPair.copyFailed": "Impossible de copier automatiquement. Sélectionnez et copiez le code manuellement."
 }

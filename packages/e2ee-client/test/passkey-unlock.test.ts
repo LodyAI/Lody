@@ -127,4 +127,46 @@ describe('browserPasskeyPort cancellation handling', () => {
       }
     }
   );
+
+  it.each([
+    ['InvalidStateError', 'e2ee_recovery_exists'],
+    ['SecurityError', 'e2ee_recovery_prf-unavailable'],
+    ['NotSupportedError', 'e2ee_recovery_prf-unavailable'],
+  ] as const)('maps %s from navigator.credentials to %s', async (errorName, expected) => {
+    const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        credentials: {
+          get: async () => {
+            throw new DOMException('ceremony error', errorName);
+          },
+          create: async () => {
+            throw new DOMException('ceremony error', errorName);
+          },
+        },
+      },
+    });
+    try {
+      const port = browserPasskeyPort();
+      await expect(
+        port.register({
+          rpId: 'lody.ai',
+          userHandle: new Uint8Array(32),
+          userName: 'test',
+          prfInput: new Uint8Array([1, 2, 3]),
+          excludeCredentialIds: [],
+        })
+      ).rejects.toThrow(expected);
+      await expect(
+        port.authenticate({
+          rpId: 'lody.ai',
+          allowCredentialIds: [],
+          prfInput: new Uint8Array([1, 2, 3]),
+        })
+      ).rejects.toThrow(expected);
+    } finally {
+      if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+    }
+  });
 });
