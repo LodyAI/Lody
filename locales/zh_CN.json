@@ -8933,5 +8933,13 @@
   "harness.plugins.diagWarning": "警告",
   "harness.plugins.toggleExternalAria": "启用 {{name}}",
   "harness.plugins.emptyExternal": "此设备上未找到外部 Sorbet 或 Pi 插件。",
-  "harness.plugins.externalReloadNote": "插件配置更改将在新建或重新加载会话时生效。"
+  "harness.plugins.externalReloadNote": "插件配置更改将在新建或重新加载会话时生效。",
+  "e2ee.machineSharing.forkConflict.loadFailed": "加载分叉冲突失败",
+  "e2ee.machineSharing.forkConflict.checkFailedTitle": "无法检查机器分叉冲突",
+  "e2ee.machineSharing.forkConflict.retrying": "正在重试...",
+  "e2ee.machineSharing.forkConflict.retry": "重试",
+  "e2ee.machineSharing.forkConflict.title": "账本分叉冲突导致机器执行已暂停",
+  "e2ee.machineSharing.forkConflict.detail": "位置 {{position}} · 本地 {{local}} · 声明 {{claimed}}",
+  "e2ee.machineSharing.forkConflict.resolving": "正在解决...",
+  "e2ee.machineSharing.forkConflict.resolve": "解决冲突并恢复机器"
 }

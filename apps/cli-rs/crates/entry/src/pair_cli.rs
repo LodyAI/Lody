@@ -30,6 +30,68 @@ impl fmt::Debug for PairArgs {
     }
 }
 
+fn classify_pairing_error_code(message: &str) -> &str {
+    match message {
+        code @ ("e2ee_waiting_for_key"
+        | "e2ee_pairing_claimed_by_another_machine"
+        | "e2ee_pairing_expired_create_new_command"
+        | "e2ee_pairing_cancelled_create_new_command"
+        | "e2ee_pairing_conflict_create_new_command"
+        | "e2ee_pairing_conflict"
+        | "e2ee_pairing_superseded_create_new_command"
+        | "e2ee_pairing_invalid_command"
+        | "e2ee_binding_conflict"
+        | "e2ee_member_removed"
+        | "e2ee_pairing_unavailable_retry_same_command") => code,
+        msg if msg.starts_with("e2ee_identity_lost") => "e2ee_identity_lost",
+        _ => UNAVAILABLE,
+    }
+}
+
+fn format_human_pairing_error(code: &str) -> &'static str {
+    match code {
+        "e2ee_waiting_for_key" => {
+            "Waiting for the workspace key from an approving device. Keep this machine online and try again (e2ee_waiting_for_key)."
+        }
+        "e2ee_pairing_claimed_by_another_machine" => {
+            "This pairing command was already claimed by another machine. Create a new machine pairing command in the desktop app (e2ee_pairing_claimed_by_another_machine)."
+        }
+        "e2ee_pairing_expired_create_new_command" => {
+            "This pairing command has expired. Create a new machine pairing command in the desktop app and run it again (e2ee_pairing_expired_create_new_command)."
+        }
+        "e2ee_pairing_cancelled_create_new_command" => {
+            "This pairing command was cancelled. Create a new machine pairing command in the desktop app and run it again (e2ee_pairing_cancelled_create_new_command)."
+        }
+        "e2ee_pairing_conflict_create_new_command" => {
+            "This pairing command conflicts with another pairing attempt. Create a new machine pairing command in the desktop app and run it again (e2ee_pairing_conflict_create_new_command)."
+        }
+        "e2ee_pairing_conflict" => {
+            "A pairing conflict occurred. Check the approving device and create a new machine pairing command if needed (e2ee_pairing_conflict)."
+        }
+        "e2ee_pairing_superseded_create_new_command" => {
+            "This pairing command was replaced by a newer command. Run the latest command from the desktop app (e2ee_pairing_superseded_create_new_command)."
+        }
+        "e2ee_pairing_invalid_command" => {
+            "The pairing offer is invalid. Copy a fresh command from the desktop app and run it again (e2ee_pairing_invalid_command)."
+        }
+        "e2ee_binding_conflict" => {
+            "This machine is already bound to a different encrypted identity. Remove or reset the existing binding before pairing again (e2ee_binding_conflict)."
+        }
+        "e2ee_member_removed" => {
+            "This account or machine no longer has access to the workspace. Ask a workspace admin to invite you again (e2ee_member_removed)."
+        }
+        "e2ee_identity_lost" => {
+            "This machine's local E2EE identity was lost or cannot be reopened. Reset this machine's E2EE identity and pair again (e2ee_identity_lost)."
+        }
+        "e2ee_pairing_unavailable_retry_same_command" => {
+            "Pairing service is temporarily unavailable or timed out. Retry with the same command (e2ee_pairing_unavailable_retry_same_command)."
+        }
+        _ => {
+            "Pairing failed or is currently unavailable. Check your connection and retry (e2ee_pairing_unavailable)."
+        }
+    }
+}
+
 pub(crate) fn invalid_offer_input() -> PortError {
     PortError::new(
         PortErrorKind::InvalidInput,
@@ -90,21 +152,13 @@ impl PairArgs {
         let receipt = service
             .pair_remote_machine_offer(&offer, self.json)
             .map_err(|error| {
-                let code = match error.message() {
-                    code @ ("e2ee_waiting_for_key"
-                    | "e2ee_pairing_claimed_by_another_machine"
-                    | "e2ee_pairing_expired_create_new_command"
-                    | "e2ee_pairing_cancelled_create_new_command"
-                    | "e2ee_pairing_conflict_create_new_command"
-                    | "e2ee_pairing_conflict"
-                    | "e2ee_pairing_superseded_create_new_command"
-                    | "e2ee_pairing_invalid_command"
-                    | "e2ee_binding_conflict"
-                    | "e2ee_member_removed"
-                    | "e2ee_pairing_unavailable_retry_same_command") => code,
-                    _ => UNAVAILABLE,
+                let code = classify_pairing_error_code(error.message());
+                let message = if self.json {
+                    code
+                } else {
+                    format_human_pairing_error(code)
                 };
-                PortError::with_code(error.code(), code)
+                PortError::with_code(error.code(), message)
             })?;
         if self.json {
             return Ok(receipt.to_string());
@@ -248,5 +302,22 @@ mod tests {
             "acct_a"
         );
         assert!(resolve_paired_workspace(data_dir, "acct_evil/ws_2").is_err());
+    }
+
+    #[test]
+    fn preserves_identity_lost_and_formats_human_vs_json_pairing_errors() {
+        let detail = "e2ee_identity_lost: /private/path/protection missing";
+        assert_eq!(classify_pairing_error_code(detail), "e2ee_identity_lost");
+        assert_eq!(
+            classify_pairing_error_code("unexpected secret detail"),
+            UNAVAILABLE
+        );
+        let human = format_human_pairing_error("e2ee_identity_lost");
+        assert!(human.contains("e2ee_identity_lost"));
+        assert!(human.contains("Reset"));
+        assert!(!human.contains("/private/path"));
+        let retry = format_human_pairing_error("e2ee_pairing_unavailable_retry_same_command");
+        assert!(retry.contains("e2ee_pairing_unavailable_retry_same_command"));
+        assert!(retry.contains("same command"));
     }
 }

@@ -8934,5 +8934,13 @@
   "harness.plugins.diagWarning": "Warning",
   "harness.plugins.toggleExternalAria": "Enable {{name}}",
   "harness.plugins.emptyExternal": "No external Sorbet or Pi plugins found on this device.",
-  "harness.plugins.externalReloadNote": "Plugin changes take effect when starting or reloading a conversation."
+  "harness.plugins.externalReloadNote": "Plugin changes take effect when starting or reloading a conversation.",
+  "e2ee.machineSharing.forkConflict.loadFailed": "Failed to load fork conflicts",
+  "e2ee.machineSharing.forkConflict.checkFailedTitle": "Unable to check machine fork conflicts",
+  "e2ee.machineSharing.forkConflict.retrying": "Retrying...",
+  "e2ee.machineSharing.forkConflict.retry": "Retry",
+  "e2ee.machineSharing.forkConflict.title": "Machine execution halted by ledger fork conflict",
+  "e2ee.machineSharing.forkConflict.detail": "Position {{position}} · local {{local}} · claimed {{claimed}}",
+  "e2ee.machineSharing.forkConflict.resolving": "Resolving...",
+  "e2ee.machineSharing.forkConflict.resolve": "Resolve conflict and resume machine"
 }

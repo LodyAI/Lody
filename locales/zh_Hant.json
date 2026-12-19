@@ -8937,5 +8937,13 @@
   "harness.plugins.diagWarning": "警告",
   "harness.plugins.toggleExternalAria": "啟用 {{name}}",
   "harness.plugins.emptyExternal": "此裝置上找不到外部 Sorbet 或 Pi 外掛。",
-  "harness.plugins.externalReloadNote": "外掛設定變更將在開始或重新載入對話時生效。"
+  "harness.plugins.externalReloadNote": "外掛設定變更將在開始或重新載入對話時生效。",
+  "e2ee.machineSharing.forkConflict.loadFailed": "載入分叉衝突失敗",
+  "e2ee.machineSharing.forkConflict.checkFailedTitle": "無法檢查機器分叉衝突",
+  "e2ee.machineSharing.forkConflict.retrying": "正在重試...",
+  "e2ee.machineSharing.forkConflict.retry": "重試",
+  "e2ee.machineSharing.forkConflict.title": "帳本分叉衝突導致機器執行已暫停",
+  "e2ee.machineSharing.forkConflict.detail": "位置 {{position}} · 本機 {{local}} · 聲明 {{claimed}}",
+  "e2ee.machineSharing.forkConflict.resolving": "正在解決...",
+  "e2ee.machineSharing.forkConflict.resolve": "解決衝突並恢復機器"
 }

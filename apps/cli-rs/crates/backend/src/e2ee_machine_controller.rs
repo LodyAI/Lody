@@ -2916,11 +2916,28 @@ async fn fetch_and_verify_ledger_for_join(
 
 fn map_remote_pairing_error(err: PortError) -> PortError {
     match err.code {
-        ErrorCode::Timeout => PortError::new(err.kind, "e2ee_pairing_expired_create_new_command"),
+        ErrorCode::Timeout => {
+            PortError::new(err.kind, "e2ee_pairing_unavailable_retry_same_command")
+        }
         ErrorCode::Conflict => PortError::new(err.kind, "e2ee_pairing_conflict"),
         ErrorCode::InvalidInput => PortError::new(err.kind, "e2ee_pairing_invalid_command"),
         ErrorCode::Forbidden => PortError::new(err.kind, "e2ee_member_removed"),
         _ => err,
+    }
+}
+
+#[cfg(test)]
+mod map_remote_pairing_error_tests {
+    use super::*;
+
+    #[test]
+    fn timeout_maps_to_retry_same_command() {
+        let mapped = map_remote_pairing_error(PortError::new(PortErrorKind::Timeout, "timed out"));
+        assert_eq!(mapped.kind, PortErrorKind::Timeout);
+        assert_eq!(
+            mapped.message(),
+            "e2ee_pairing_unavailable_retry_same_command"
+        );
     }
 }
 

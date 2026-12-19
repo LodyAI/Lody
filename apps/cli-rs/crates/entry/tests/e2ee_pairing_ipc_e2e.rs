@@ -386,6 +386,15 @@ fn machine_pair_uses_the_oneshot_service_without_exposing_the_offer() {
         panic!("expected a one-shot command")
     };
     let err = execute_offline_oneshot(&PairingService, action).unwrap_err();
+    assert!(err.message().contains("e2ee_pairing_unavailable"));
+    assert!(!err.message().contains(SYNTHETIC_SECRET));
+    assert!(err.source.is_none());
+
+    let DispatchPlan::OneShot(action) = parse(&["pair", "--offer", "fails", "--json"]).unwrap()
+    else {
+        panic!("expected a one-shot command")
+    };
+    let err = execute_offline_oneshot(&PairingService, action).unwrap_err();
     assert_eq!(err.message(), "e2ee_pairing_unavailable");
     assert!(err.source.is_none());
 }

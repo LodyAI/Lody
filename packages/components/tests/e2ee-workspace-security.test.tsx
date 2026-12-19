@@ -20,7 +20,11 @@ import {
 } from '@lody/platform';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
-import { E2eeMachineSharingSettings } from '../src/components/settings/e2ee/machine-sharing-settings';
+import {
+  E2eeMachineSharingSettings,
+  MachineForkConflictBanner,
+} from '../src/components/settings/e2ee/machine-sharing-settings';
+import { subscribeE2eeMachineSharingChanges } from '../src/providers/e2ee-runtime-notifications';
 import { WorkspaceSettings } from '../src/components/settings/e2ee/workspace-security';
 import { E2eeWorkspaceConsole } from '../src/components/pages/e2ee-workspace-console';
 import { RecoveryVaultSection } from '../src/components/settings/e2ee/recovery-vault-section';
@@ -1989,6 +1993,109 @@ describe('encrypted workspace settings', () => {
     expect(writes[1]?.generation).toBe(generation);
     expect(writes[1]?.requestId).not.toBe(writes[0]?.requestId);
     expect(shared).toBe(true);
+  });
+  it('notifies sharing listeners after save and wires add/remove folder actions', async () => {
+    let shared = false;
+    let notified = 0;
+    const removed: string[] = [];
+    let added = 0;
+    const unsubscribe = subscribeE2eeMachineSharingChanges('account', 'workspace', () => {
+      notified += 1;
+    });
+    try {
+      platform.e2eeWorkspaces!.runtime!.readMachineSharing = async () => ({
+        machineId: 'synthetic-machine',
+        generation: '55'.repeat(32),
+        ownerMembershipId: '11'.repeat(16),
+        head: { revision: shared ? 2 : 1, digest: '33'.repeat(32) },
+        sharedWithTeam: shared,
+        projects: ['stale-project'],
+        sessions: [],
+        canManage: true,
+        signer: '44'.repeat(32),
+        needsResign: false,
+      });
+      platform.e2eeWorkspaces!.runtime!.updateMachineSharing = async (
+        _workspace,
+        _machine,
+        _generation,
+        requestId,
+        change
+      ) => {
+        if (change.kind === 'machine') shared = change.sharedWithTeam;
+        return { status: 'saved', requestId };
+      };
+      await act(async () =>
+        root.render(
+          <Provider store={store}>
+            <PlatformContext.Provider value={platform}>
+              <E2eeMachineSharingSettings
+                machineId="synthetic-machine"
+                projects={[{ id: 'connected-project', name: 'Connected', rootPath: '/repo' }]}
+                onAddFolder={() => {
+                  added += 1;
+                }}
+                onRemoveProject={(project) => {
+                  removed.push(project.id);
+                }}
+              />
+            </PlatformContext.Provider>
+          </Provider>
+        )
+      );
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>('[data-testid="machine-sharing-toggle"]')!
+          .click();
+      });
+      expect(notified).toBe(1);
+      const addButton = Array.from(container.querySelectorAll('button')).find((btn) =>
+        btn.textContent?.includes('settings.machines.addFolder')
+      );
+      expect(addButton).toBeDefined();
+      await act(async () => addButton!.click());
+      expect(added).toBe(1);
+      const removeButtons = container.querySelectorAll<HTMLButtonElement>(
+        'button[aria-label="settings.machines.unlinkFolder"]'
+      );
+      expect(removeButtons).toHaveLength(1);
+      await act(async () => removeButtons[0]!.click());
+      expect(removed).toEqual(['connected-project']);
+    } finally {
+      unsubscribe();
+    }
+  });
+  it('localizes MachineForkConflictBanner strings using e2ee.machineSharing.forkConflict keys', async () => {
+    const runtime = {
+      requestMachineListForkConflicts: async () => ({
+        ok: true as const,
+        result: {
+          type: 'machine/list-fork-conflicts' as const,
+          targetMachineDeviceId: 'dev-1',
+          conflicts: [
+            {
+              conflictSignerDeviceId: 'signer-1',
+              conflictPosition: 3,
+              localHead: 'aaa',
+              claimedHead: 'bbb',
+              recordedAt: 1,
+            },
+          ],
+        },
+      }),
+      resolveMachinePendingForkConflicts: async () => ({
+        resumed: true,
+        pendingOwnerConflicts: 0,
+      }),
+    };
+    await act(async () =>
+      root.render(
+        <MachineForkConflictBanner machineId="synthetic-machine" workspaceRuntime={runtime} />
+      )
+    );
+    expect(container.textContent).toContain('e2ee.machineSharing.forkConflict.title');
+    expect(container.textContent).toContain('e2ee.machineSharing.forkConflict.detail');
+    expect(container.textContent).toContain('e2ee.machineSharing.forkConflict.resolve');
   });
   it('explains missing mobile policy support without pretending that a sharing host exists', async () => {
     await renderSharing();

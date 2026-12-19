@@ -8937,5 +8937,13 @@
   "harness.plugins.diagWarning": "Avertissement",
   "harness.plugins.toggleExternalAria": "Activer {{name}}",
   "harness.plugins.emptyExternal": "Aucun plugin externe Sorbet ou Pi trouvé sur cet appareil.",
-  "harness.plugins.externalReloadNote": "Les modifications de plugins prennent effet lors du démarrage ou du rechargement d’une conversation."
+  "harness.plugins.externalReloadNote": "Les modifications de plugins prennent effet lors du démarrage ou du rechargement d’une conversation.",
+  "e2ee.machineSharing.forkConflict.loadFailed": "Échec du chargement des conflits de bifurcation",
+  "e2ee.machineSharing.forkConflict.checkFailedTitle": "Impossible de vérifier les conflits de bifurcation de la machine",
+  "e2ee.machineSharing.forkConflict.retrying": "Nouvelle tentative...",
+  "e2ee.machineSharing.forkConflict.retry": "Réessayer",
+  "e2ee.machineSharing.forkConflict.title": "Exécution de la machine interrompue par un conflit de bifurcation du registre",
+  "e2ee.machineSharing.forkConflict.detail": "Position {{position}} · local {{local}} · revendiqué {{claimed}}",
+  "e2ee.machineSharing.forkConflict.resolving": "Résolution...",
+  "e2ee.machineSharing.forkConflict.resolve": "Résoudre le conflit et reprendre la machine"
 }

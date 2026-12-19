@@ -9079,5 +9079,13 @@
   "harness.plugins.diagWarning": "Предупреждение",
   "harness.plugins.toggleExternalAria": "Включить {{name}}",
   "harness.plugins.emptyExternal": "Внешние плагины Sorbet или Pi на этом устройстве не найдены.",
-  "harness.plugins.externalReloadNote": "Изменения плагинов вступят в силу при запуске или перезагрузке диалога."
+  "harness.plugins.externalReloadNote": "Изменения плагинов вступят в силу при запуске или перезагрузке диалога.",
+  "e2ee.machineSharing.forkConflict.loadFailed": "Не удалось загрузить конфликты ветвления",
+  "e2ee.machineSharing.forkConflict.checkFailedTitle": "Не удалось проверить конфликты ветвления машины",
+  "e2ee.machineSharing.forkConflict.retrying": "Повтор...",
+  "e2ee.machineSharing.forkConflict.retry": "Повторить",
+  "e2ee.machineSharing.forkConflict.title": "Выполнение машины остановлено из-за конфликта ветвления реестра",
+  "e2ee.machineSharing.forkConflict.detail": "Позиция {{position}} · локально {{local}} · заявлено {{claimed}}",
+  "e2ee.machineSharing.forkConflict.resolving": "Устранение...",
+  "e2ee.machineSharing.forkConflict.resolve": "Устранить конфликт и возобновить машину"
 }
