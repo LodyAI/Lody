@@ -26,7 +26,12 @@ const labels: Record<string, string> = {
   'common.create': 'Create',
 };
 
-vi.mock('jotai', () => ({ useAtomValue: () => true }));
+const flags = vi.hoisted(() => ({
+  creationEnabled: true,
+  canCreateFree: true,
+  slugUnavailable: false,
+}));
+vi.mock('jotai', () => ({ useAtomValue: () => flags.creationEnabled }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, fallback?: unknown) =>
@@ -62,7 +67,7 @@ vi.mock('@/lib/utils', () => ({
 }));
 const platform = vi.hoisted(() => ({ e2eeWorkspaces: undefined as unknown }));
 vi.mock('@lody/platform/react', () => ({
-  useCloudQuery: () => ({ canCreateFree: true }),
+  useCloudQuery: () => ({ canCreateFree: flags.canCreateFree }),
   usePlatform: () => platform,
   usePlatformSession: () => account.session,
 }));
@@ -81,12 +86,14 @@ vi.mock('@/hooks/use-keyboard-aware-scroll-into-view', () => ({
     scrollStyle: {},
   }),
 }));
-vi.mock('../src/components/mobile/use-vertical-division', () => ({
+vi.mock('../src/components/mobile/use-vertical-division', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/components/mobile/use-vertical-division')>()),
   useFoldAwareSheetHeight: () => 90,
 }));
 vi.mock('../src/hooks/useOrganization', () => ({
   useOrganization: () => ({
     createOrganization: vi.fn(),
+    deleteOrganization: vi.fn(async () => undefined),
   }),
 }));
 vi.mock('../src/hooks/useWorkspaceSlugField', async () => {
@@ -95,7 +102,7 @@ vi.mock('../src/hooks/useWorkspaceSlugField', async () => {
     useWorkspaceSlugField: () => {
       const [slug, setSlug] = useState('');
       const resetSlug = useCallback(() => setSlug(''), []);
-      const taken = slug === 'taken-slug';
+      const taken = flags.slugUnavailable || slug === 'taken-slug';
       return {
         slug,
         setSlug,
@@ -150,6 +157,9 @@ let root: Root;
 
 beforeEach(() => {
   localStorage.clear();
+  flags.creationEnabled = true;
+  flags.canCreateFree = true;
+  flags.slugUnavailable = false;
   account.id = 'account-A';
   account.convexAuthenticated = true;
   account.session = { status: 'authenticated', user: { id: 'account-A' } } as PlatformSessionState;
@@ -223,7 +233,7 @@ describe('mobile encrypted workspace sheet', () => {
     expect(container.textContent).toContain('organization.workspaceSlugError.required');
   });
 
-  it('preserves pending intent on transient failure and keeps the form editable with no draft UI', async () => {
+  it('preserves pending intent on transient failure, keeps the form editable, and shows saved requests UI', async () => {
     state.createPrepared.mockRejectedValue(new Error('reply lost'));
     await renderSheet();
     await typeInto(nameField(), 'Private');
@@ -242,8 +252,25 @@ describe('mobile encrypted workspace sheet', () => {
     expect(saved[0]).toMatchObject({ accountId: 'account-A', name: 'Private', slug: 'private' });
     expect(nameField().disabled).toBe(false);
     expect(container.textContent).toContain('e2ee.create.failed');
-    expect(container.querySelector('[data-testid="e2ee-creation-requests"]')).toBeNull();
-    expect(container.querySelector('[data-testid="mobile-create-workspace-resume"]')).toBeNull();
+    expect(container.querySelector('[data-testid="e2ee-creation-requests"]')).not.toBeNull();
+  });
+
+  it('does not hijack navigation when E2EE creation is disabled and keeps saved requests manageable', async () => {
+    flags.creationEnabled = false;
+    savePendingE2eeWorkspace(localStorage, {
+      accountId: 'account-A',
+      requestId: 'disabled-1',
+      name: 'Saved Encrypted',
+      slug: 'saved-encrypted',
+    });
+    state.reconcilePending.mockResolvedValue({
+      workspaceId: 'ws-recovered',
+      slug: 'saved-encrypted',
+    });
+    await renderSheet();
+    expect(state.reconcilePending).not.toHaveBeenCalled();
+    expect(state.onCreated).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="e2ee-creation-requests"]')).not.toBeNull();
   });
 
   it('clears fresh pending intent when preparation is cancelled before submission', async () => {
@@ -307,6 +334,11 @@ describe('mobile encrypted workspace sheet', () => {
     expect(nameField().disabled).toBe(false);
     expect(container.textContent).toContain('e2ee.create.timeout');
 
+    // Even if the server now marks the slug taken and the free slot full, retry resumes cleanly.
+    flags.canCreateFree = false;
+    flags.slugUnavailable = true;
+    await renderSheet();
+    expect(button('Create')!.disabled).toBe(false);
     await act(async () => {
       button('Create')!.click();
       await Promise.resolve();

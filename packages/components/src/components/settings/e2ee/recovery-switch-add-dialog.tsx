@@ -92,6 +92,10 @@ export interface RecoverySwitchAddDialogProps {
   defaultChoice: SwitchAddChoice;
   recommendReplace: boolean;
   requiresFileToAdd: boolean;
+  replaceOnly?: boolean;
+  compromised?: boolean;
+  availableMethods?: readonly RecoveryUnlockMethod[];
+  onMethodChange?: (method: RecoveryUnlockMethod) => void;
   uncoveredWorkspaces: readonly { readonly id: string; readonly name: string }[];
   defaultPasskeyLabel: string;
   busy: boolean;
@@ -112,6 +116,10 @@ export function RecoverySwitchAddDialog({
   defaultChoice,
   recommendReplace,
   requiresFileToAdd,
+  replaceOnly = false,
+  compromised = false,
+  availableMethods,
+  onMethodChange,
   uncoveredWorkspaces,
   defaultPasskeyLabel,
   busy,
@@ -120,15 +128,16 @@ export function RecoverySwitchAddDialog({
   onSubmit,
 }: RecoverySwitchAddDialogProps) {
   const { t } = useTranslation();
-  const [choice, setChoice] = useState<SwitchAddChoice>(canAdd ? defaultChoice : 'replace');
+  const allowAdd = canAdd && !replaceOnly;
+  const [choice, setChoice] = useState<SwitchAddChoice>(allowAdd ? defaultChoice : 'replace');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [label, setLabel] = useState(defaultPasskeyLabel);
-  const effectiveChoice: SwitchAddChoice = canAdd ? choice : 'replace';
+  const effectiveChoice: SwitchAddChoice = allowAdd ? choice : 'replace';
 
   useEffect(() => {
     if (open) {
-      setChoice(canAdd ? defaultChoice : 'replace');
+      setChoice(allowAdd ? defaultChoice : 'replace');
       setPassword('');
       setConfirmPassword('');
       setLabel(defaultPasskeyLabel);
@@ -136,7 +145,7 @@ export function RecoverySwitchAddDialog({
       setPassword('');
       setConfirmPassword('');
     }
-  }, [open, targetMethod, canAdd, defaultChoice, defaultPasskeyLabel]);
+  }, [open, targetMethod, allowAdd, defaultChoice, defaultPasskeyLabel]);
 
   useEffect(
     () => () => {
@@ -160,16 +169,19 @@ export function RecoverySwitchAddDialog({
         ? label.trim().length > 0
         : true);
 
-  const title =
-    targetMethod === 'passkey'
+  const title = replaceOnly
+    ? t('e2ee.recovery.switchChoiceReplaceTitle')
+    : targetMethod === 'passkey'
       ? t('e2ee.recovery.switchTitlePasskey')
       : targetMethod === 'password'
         ? t('e2ee.recovery.switchTitlePassword')
         : t('e2ee.recovery.switchTitleFile');
 
-  const replaceDescription = requiresFileToAdd
-    ? t('e2ee.recovery.switchChoiceReplaceDescNoFile')
-    : t('e2ee.recovery.switchChoiceReplaceDesc');
+  const replaceDescription = compromised
+    ? t('e2ee.recovery.replaceCompromisedDescription')
+    : requiresFileToAdd
+      ? t('e2ee.recovery.switchChoiceReplaceDescNoFile')
+      : t('e2ee.recovery.switchChoiceReplaceDesc');
 
   const submitLabel =
     effectiveChoice === 'replace'
@@ -211,7 +223,7 @@ export function RecoverySwitchAddDialog({
           <AlertDialog.Header>
             <AlertDialog.Title>{title}</AlertDialog.Title>
             <AlertDialog.Description>
-              {canAdd ? t('e2ee.recovery.switchDescription') : replaceDescription}
+              {allowAdd ? t('e2ee.recovery.switchDescription') : replaceDescription}
             </AlertDialog.Description>
           </AlertDialog.Header>
           <div {...stylex.props(styles.body)}>
@@ -229,7 +241,45 @@ export function RecoverySwitchAddDialog({
                 </Alert.Description>
               </Alert.Root>
             )}
-            {canAdd && (
+            {replaceOnly &&
+              availableMethods &&
+              availableMethods.length > 1 &&
+              onMethodChange &&
+              targetMethod !== null && (
+                <RadioGroup
+                  value={targetMethod}
+                  onValueChange={(value) => {
+                    if (value === 'passkey' || value === 'password' || value === 'file') {
+                      onMethodChange(value);
+                    }
+                  }}
+                  disabled={busy}
+                  aria-label={t('e2ee.recovery.ways.title')}
+                >
+                  {availableMethods.map((method) => (
+                    <label
+                      key={method}
+                      {...stylex.props(
+                        styles.radioCard,
+                        targetMethod === method && styles.radioCardSelected
+                      )}
+                    >
+                      <span {...stylex.props(styles.radioControl)}>
+                        <Radio
+                          value={method}
+                          data-testid={`e2ee-recovery-replace-method-${method}`}
+                        />
+                      </span>
+                      <span {...stylex.props(styles.radioText)}>
+                        <span {...stylex.props(styles.radioTitle)}>
+                          {t(`e2ee.recovery.${method}`)}
+                        </span>
+                      </span>
+                    </label>
+                  ))}
+                </RadioGroup>
+              )}
+            {allowAdd && (
               <RadioGroup
                 value={effectiveChoice}
                 onValueChange={(value) => {

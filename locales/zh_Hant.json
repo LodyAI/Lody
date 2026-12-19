@@ -7190,7 +7190,7 @@
   "e2ee.recovery.eventRecovered": "{{time}}：有新裝置使用你的復原檔案、Passkey 或復原密碼完成了還原。",
   "e2ee.recovery.eventReplacing": "{{time}}：已開始更換你的復原檔案。",
   "e2ee.recovery.eventReplaced": "{{time}}：已更換你的復原檔案。",
-  "e2ee.recovery.eventNotMe": "更換復原檔案",
+  "e2ee.recovery.eventNotMe": "更換備份",
   "e2ee.recovery.exists": "此帳號已有復原檔案，因此未建立新檔案。請繼續使用你現有的檔案。",
   "e2ee.recovery.lastMethod": "這是開啟備份僅剩的方式。請先新增另一種方式，再移除它。",
   "e2ee.recovery.noneTitle": "尚未設定復原備份",
@@ -8937,5 +8937,7 @@
   "harness.plugins.diagWarning": "警告",
   "harness.plugins.toggleExternalAria": "啟用 {{name}}",
   "harness.plugins.emptyExternal": "此裝置上找不到外部 Sorbet 或 Pi 外掛。",
-  "harness.plugins.externalReloadNote": "外掛設定變更將在開始或重新載入對話時生效。"
+  "harness.plugins.externalReloadNote": "外掛設定變更將在開始或重新載入對話時生效。",
+  "e2ee.recovery.passkeyOnlyBackupUnavailable": "這份備份只能用 Passkey 開啟，而此裝置無法使用 Passkey。請在能使用該 Passkey 的裝置上備份，或改用其他方式更換備份。",
+  "e2ee.recovery.replaceCompromisedDescription": "使用所選方式建立新備份，並先停用舊備份。在設定完成前，被更換的工作區將暫時沒有可用的復原備份。"
 }

@@ -6952,7 +6952,7 @@
   "e2ee.recovery.eventRecovered": "{{time}}: リカバリファイル、Passkey、またはリカバリパスワードを使用して新しいデバイスが復元されました。",
   "e2ee.recovery.eventReplacing": "{{time}}: リカバリファイルの置き換えを開始しました。",
   "e2ee.recovery.eventReplaced": "{{time}}: リカバリファイルを置き換えました。",
-  "e2ee.recovery.eventNotMe": "リカバリファイルを置き換える",
+  "e2ee.recovery.eventNotMe": "バックアップを置き換える",
   "e2ee.recovery.exists": "このアカウントにはすでにリカバリファイルが存在するため、新しいファイルは作成されませんでした。既存のファイルを引き続きご使用ください。",
   "e2ee.recovery.lastMethod": "これはバックアップを開く唯一の方法です。先に別の方法を追加してから削除してください。",
   "e2ee.recovery.noneTitle": "リカバリバックアップがまだありません",
@@ -8937,5 +8937,7 @@
   "harness.plugins.diagWarning": "警告",
   "harness.plugins.toggleExternalAria": "{{name}} を有効にする",
   "harness.plugins.emptyExternal": "このデバイスに外部 Sorbet または Pi プラグインは見つかりませんでした。",
-  "harness.plugins.externalReloadNote": "プラグイン設定の変更は、新しい会話の開始または再読み込み時に反映されます。"
+  "harness.plugins.externalReloadNote": "プラグイン設定の変更は、新しい会話の開始または再読み込み時に反映されます。",
+  "e2ee.recovery.passkeyOnlyBackupUnavailable": "このバックアップはパスキーでしか開けませんが、このデバイスではパスキーを使えません。そのパスキーを使える別のデバイスでバックアップするか、別の方法でバックアップを置き換えてください。",
+  "e2ee.recovery.replaceCompromisedDescription": "選択した方法で新しいバックアップを作成し、先に古いバックアップを無効化します。設定が完了するまで、置き換え対象のワークスペースには有効な復旧バックアップがありません。"
 }

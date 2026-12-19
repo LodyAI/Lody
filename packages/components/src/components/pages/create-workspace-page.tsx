@@ -61,6 +61,7 @@ export interface CreateWorkspacePageProps {
   creatingLabel?: string;
   submitDisabled?: boolean;
   creationOptions?: ReactNode;
+  savedRequests?: ReactNode;
   slugChecking?: boolean;
   slugAvailable?: boolean;
   slugErrorType?: string | null;
@@ -88,6 +89,7 @@ export function CreateWorkspacePage({
   creatingLabel,
   submitDisabled = false,
   creationOptions,
+  savedRequests,
   slugChecking = false,
   slugAvailable = false,
   slugErrorType = null,
@@ -151,6 +153,7 @@ export function CreateWorkspacePage({
           </Card.Header>
           <Card.Content>
             <div {...stylex.props(styles.formStack)}>
+              {savedRequests}
               <div {...stylex.props(styles.fieldStack)}>
                 <UiField.Label htmlFor="workspace-name">
                   {t('organization.workspaceName')}
