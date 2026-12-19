@@ -145,6 +145,41 @@ cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server
 cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server --features connected
 ```
 
+### Connected daemon memory benchmark (Linux and macOS)
+
+Run the ignored test explicitly. It starts a real Rust daemon with isolated
+credentials and a loopback fake cloud. No provider account or remote service is
+needed. The default workload seeds 4,000 sessions (15 keys each), then sends
+12 one-session Meta changes from another Flock replica. The first 12 sessions
+and any additional updated sessions belong to the daemon. The harness waits for
+the stream to resume at the final offset, then reopens the store after shutdown
+to verify every change. A separate replica imports the uploaded Meta log and
+checks session IDs at the start, middle and end.
+
+```text
+seed catalog → start daemon → receive updates → resume stream → sample idle RSS
+               └─────────── measure CPU and peak RSS ────────────────┘
+verify saved updates and uploaded records in separate stores
+```
+
+```sh
+BENCH_SESSIONS=4000 BENCH_UPDATES=12 cargo test --manifest-path apps/cli-rs/Cargo.toml \
+  --locked --release -j2 -p lody --features connected --test cloud_session_cli_e2e \
+  -- meta_sync_pressure --ignored --nocapture
+```
+
+Compare the `META_PRESSURE` JSON for identical workloads, build flags, and host
+limits. `BENCH_DAEMON_BIN` selects an existing connected binary. Set
+`BENCH_ENFORCE=1` to fail at **100,000,000 bytes** or more. This gate requires Linux.
+Set `BENCH_MAX_CPU_MS` for a host-specific total CPU time budget.
+Linux reads the daemon PID's `VmHWM` (kernel RSS high-water mark, including startup).
+macOS samples RSS with `ps` and can miss short peaks. CPU milliseconds are user plus
+system time for that PID. Fixture generation and fake-cloud memory are excluded.
+The first stream request separates startup from replay. Settled RSS is a snapshot
+after the acknowledgement and 500 ms without a CPU counter increase. This
+benchmark isolates metadata synchronization. Provider memory, model execution,
+interactive conversations and long-term leaks require separate measurements.
+
 ## Running conformance checks
 
 Run the business conformance suite against a single CLI target:
