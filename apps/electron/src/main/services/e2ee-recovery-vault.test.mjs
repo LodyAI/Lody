@@ -245,6 +245,21 @@ void test('creates an account vault, reopens it from the saved file through the 
       )
     )
     assert.equal(Exit.isFailure(oversized), true)
+
+    const bundleJson = new TextEncoder().encode(
+      JSON.stringify({ v: 2, kind: 'lody-e2ee-recovery-bundle' })
+    )
+    const wrongFormat = await withClient(service, (store) =>
+      Effect.runPromise(
+        Effect.exit(inspectRecoveryFile({ journalPath, store, locator: SITE, file: bundleJson }))
+      )
+    )
+    assert.equal(Exit.isFailure(wrongFormat), true)
+    assert.equal(
+      recoveryVaultFailure(Exit.isFailure(wrongFormat) ? wrongFormat.cause.reasons[0]?.error : null)
+        .message,
+      'e2ee_recovery_invalid-input'
+    )
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

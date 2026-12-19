@@ -102,6 +102,9 @@ import {
   type VaultReplacementUnlock
 } from '../../services/e2ee-recovery-vault.mjs'
 
+const RECOVERY_OPEN_FILE_FILTERS = [
+  { name: 'Lody recovery file', extensions: ['lodyrecovery', 'lodykey', 'json'] }
+]
 type RecoveryUnlockMethod = 'file' | 'passkey' | 'password'
 type RecoveryUnlockOptions = { readonly password?: string }
 import { desktopPasskeyPort } from '../../services/e2ee-passkey-macos.mjs'
@@ -3832,7 +3835,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const options = {
       properties: ['openFile' as const],
-      filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+      filters: RECOVERY_OPEN_FILE_FILTERS
     }
     const chosen = owner
       ? await dialog.showOpenDialog(owner, options)
@@ -4362,7 +4365,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const options = {
       properties: ['openFile' as const],
-      filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+      filters: RECOVERY_OPEN_FILE_FILTERS
     }
     const chosen = owner
       ? await dialog.showOpenDialog(owner, options)
