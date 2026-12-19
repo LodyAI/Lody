@@ -155,7 +155,7 @@
     "better-sqlite3": "catalog:",
     "esbuild": "^0.28.2",
     "ignore": "7.0.5",
-    "loro-crdt": "1.21.1",
+    "loro-crdt": "1.21.2",
     "tinypool": "^1.0.0",
     "typescript": "^5.9.3",
     "@sorbetai/acp": "0.1.0-alpha.48",
