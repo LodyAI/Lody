@@ -20,7 +20,7 @@ diff --git a/dist/lody-pilot.js b/dist/lody-pilot.js
 new file mode 100644
 --- /dev/null
 +++ b/dist/lody-pilot.js
-@@ -0,0 +1,808 @@
+@@ -0,0 +1,812 @@
 +// One instance per network generation. ACKs are evidence about writes on a
 +// specific connection, not end-to-end replication or the other peer's state.
 +export class StreamsQuality {
@@ -768,12 +768,16 @@ new file mode 100644
 +  timer.unref?.();
 +}
 +
++function vitePilotEnabled() {
++  try {
++    return import.meta.env?.VITE_LODY_STREAMS_PILOT === '1';
++  } catch {
++    return false;
++  }
++}
++
 +function pilot(target) {
-+  if (
-+    globalThis.process?.env?.LODY_STREAMS_PILOT !== '1' &&
-+    import.meta.env?.VITE_LODY_STREAMS_PILOT !== '1'
-+  )
-+    return;
++  if (globalThis.process?.env?.LODY_STREAMS_PILOT !== '1' && !vitePilotEnabled()) return;
 +  if (typeof WebSocket !== 'function' || target.username || target.password || target.hash) return;
 +  const ws = target.protocol === 'wss:' && target.pathname === '/ds/ws' && !target.search;
 +  if (
