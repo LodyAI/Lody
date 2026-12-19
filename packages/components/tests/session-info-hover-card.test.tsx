@@ -5,7 +5,7 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SessionInfoHoverCard } from '../src/components/session-info-hover-card';
+import { SessionInfoCard, SessionInfoHoverCard } from '../src/components/session-info-hover-card';
 
 const TITLE = 'Synthetic session title';
 
@@ -140,5 +140,23 @@ describe('SessionInfoHoverCard', () => {
       vi.advanceTimersByTime(200);
     });
     expect(cardIsOpen()).toBe(false);
+  });
+
+  it('shows a GitLab project path with the GitLab mark instead of a GitHub owner avatar', async () => {
+    await act(async () => {
+      root!.render(
+        <SessionInfoCard
+          kind="gitlab"
+          title={TITLE}
+          latestMessageAt={null}
+          now={new Date(0)}
+          repoFullName="acme/platform"
+          standalone
+        />
+      );
+    });
+
+    expect(container!.textContent).toContain('acme/platform');
+    expect(container!.querySelector('img')).toBeNull();
   });
 });

@@ -528,7 +528,7 @@ const rowParts = stylex.create({
  * ALWAYS draw the opened-by tree: a running or unread child keeps its ├/└ and an
  * active opener keeps its disclosure.
  */
-export type SidebarRowKind = 'github' | 'local' | 'chat';
+export type SidebarRowKind = 'github' | 'gitlab' | 'local' | 'chat';
 
 type PrCiVerdict = 'success' | 'failure' | 'pending' | 'expected';
 

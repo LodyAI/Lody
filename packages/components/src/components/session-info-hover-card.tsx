@@ -38,7 +38,7 @@ import type {
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { CachedAvatarImg } from '@/components/cached-avatar-img';
 
-import { resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
+import { GitLabIcon, resolveGitHostPresentationFromUrl } from '@/lib/git-host-presentation';
 import { summarizePrCiRuns, type PrCiRun } from '@/components/sessions/session-info-chips';
 import { GitHubOwnerIcon, type SidebarRowKind } from '@/components/sidebar-row-shared';
 import { WorktreeIcon } from '@/components/icons/worktree-icon';
@@ -465,13 +465,15 @@ export function SessionInfoCard({
   if (repoFullName || folderName) {
     rows.push({
       key: 'place',
-      mark: repoFullName ? (
+      mark: !repoFullName ? (
+        <Folder {...glyph} aria-hidden="true" />
+      ) : kind === 'gitlab' ? (
+        <GitLabIcon {...glyph} aria-hidden="true" />
+      ) : (
         <GitHubOwnerIcon
           repoFullName={repoFullName}
           className={stylex.props(styles.avatar).className}
         />
-      ) : (
-        <Folder {...glyph} aria-hidden="true" />
       ),
       label: repoFullName
         ? t('sessions.infoCard.repository', 'Repository')
