@@ -31,7 +31,7 @@ float sunlight(vec3 point) {
   vec2 ray = (offset.xz + vec2(.24*point.y,0.))/offset.y;
   float attenuation = falloff(1.5*ray.x)*falloff(3.6*ray.y)*exp2(-3.55*point.y);
   if (attenuation < .003) return 0.;
-  float t = time*.58;
+  float t = time*.91;
   vec2 soft = textureLod(ripples, vec2(19.*ray.x+t, 27.+.42*t+3.*ray.y)/128., 0.).rg-.5;
   vec2 fine = textureLod(ripples, vec2(68.*ray.x-1.35*t, 10.+.61*t+5.*ray.y)/128., 0.).rg-.5;
   float beam = smoothstep(-.29,.39,soft.x+.28*fine.y);
@@ -41,6 +41,7 @@ float sunlight(vec3 point) {
 const fragment = `#version 300 es
 precision highp float;
 in vec2 uv;
+uniform float surfaceWidth;
 out vec4 color;
 ${lighting}
 
@@ -52,8 +53,7 @@ vec2 slope(vec2 p) {
 }
 
 void main() {
-  float t = time * .58;
-  float x = (uv.x - .5) * (1. - .38*portrait) + .5;
+  float t = time;
   float y = uv.y * (1.-.24*portrait);
   float dx = uv.x - sunPosition().x;
   float skylight = falloff(4.1*dx);
@@ -66,30 +66,83 @@ void main() {
   c += vec3(.19,.64,.68)*shaft;
   c += vec3(.014,.095,.20)*side*falloff(3.*y);
 
-  // Look up at the underside of the waves. Compress distant ripples
-  // toward the lower edge of the surface, leaving open water below.
-  float reach = .255 + .126*skylight + .09*east + .018*portrait;
-  if (y < reach) {
-    float depth = 1. / (1. - 1.26*y);
-    vec2 p = vec2((x-.32)*30., y*43.)*depth + vec2(15.,33.);
-    vec2 current = vec2(.74,.29)*t;
-    vec2 roll = slope(.44*p + current*.48);
-    p.y += 3.4*roll.x + .96*sin(p.x*.83+.39*t);
-    vec2 swell = slope(p+current);
-    vec2 crossWave = slope(p*vec2(1.8,2.25) - current*.74 + 1.7*swell);
-    vec2 small = slope(p*vec2(4.6,4.2) + current*1.3 + 1.6*crossWave);
-    vec2 n = swell+.52*crossWave+.23*small;
-    float tilt = n.y+.36*n.x - .36*y;
-    float light = (.16+.84*skylight+.27*east)*(1.-.46*smoothstep(.155,.27,y));
-    float fade = (1.-smoothstep(.095,reach,y))*(.36+.64*side);
-    float pool = smoothstep(-.025,.105,tilt);
-    float edge = falloff((tilt-.145)*32.)*smoothstep(-.10,.13,crossWave.x+.62*small.y);
-    float sparkle = falloff((n.x+.55*dx)*10.)*falloff((tilt-.18)*16.);
-    vec3 wash = mix(vec3(.018,.14,.34),vec3(.04,.43,.46),skylight);
-    c *= 1.+fade*(.64*tilt+.3*roll.y);
-    c += fade*(.19+.81*pool)*wash;
-    c += vec3(.08,.18,.16)*fade*falloff(8.*dx)*(.6+pool);
-    c += vec3(.56,.93,.98)*light*fade*(.49*edge+.94*sparkle);
+  // Keep wave scale independent of the portrait crop used by the light shafts.
+  // Project onto a receding plane. Its vertical footprint grows with depth squared.
+  float v = uv.y;
+  float reach = .32 + .105*skylight + .078*east + .071*portrait;
+  const float surfaceLength = 74.;
+  float pixel = fwidth(v);
+  if (v < reach) {
+    float depth = 1. / (1. - 1.56*v);
+    float footprint = surfaceLength*pixel*depth*depth;
+    float fine = 1. - smoothstep(.27,.88,footprint);
+    vec2 p = vec2((uv.x-.35)*surfaceWidth, v*surfaceLength)*depth + vec2(15.,33.);
+    // Long swells and oblique wind waves travel at different phase speeds.
+    // Only the short ripples follow the local drift of the crest.
+    vec2 swell = slope(p*vec2(.22,.13) - vec2(.34,.19)*t);
+    vec2 q = p + vec2(2.2,4.5)*swell;
+    float roll = sin(dot(p,vec2(.61,-.39)) - 1.14*t + 2.*swell.x);
+    q.y += .73*roll;
+    vec2 waves = sin(vec2(dot(q,vec2(.64,1.22)), dot(q,vec2(-1.36,1.91)))
+                     - vec2(1.76,2.30)*t);
+    vec2 chop = slope(q*vec2(1.28,1.76) - vec2(1.34,.64)*t);
+    vec2 capillary = slope(p*vec2(2.54,4.38) + vec2(-1.93,1.07)*t + chop + .4*waves);
+    vec2 slopeXZ = .36*swell + .79*chop + .46*fine*capillary;
+    slopeXZ += vec2(.046*waves.x-.04*waves.y-.032*roll, .092*waves.x+.062*waves.y+.021*roll);
+
+    // Short waves travel across the wind streaks. Fade them as the
+    // distance between crests approaches a pixel.
+    vec2 facets = slope(p*vec2(6.3,5.1) - vec2(2.45,1.72)*t + .85*waves);
+    float detail = 1.-smoothstep(.15,.46,footprint);
+    vec2 across = vec2(3.7,4.1);
+    vec2 against = vec2(-2.8,5.2);
+    vec2 phase = vec2(dot(p,across),dot(p,against)) + 3.6*chop + waves;
+    vec2 shortWaves = sin(phase - vec2(3.34,3.73)*t);
+    vec2 ripple = .006*across*shortWaves.x + .005*against*shortWaves.y;
+    vec2 surface = slopeXZ + detail*(.41*facets+ripple);
+
+    // Refract the view into a sky gradient. Extend the horizon just past
+    // the critical angle so filtered pixels keep their colour at the edge.
+    vec3 eye = normalize(vec3((uv.x-.36)*.86, 1.03-.87*v, 1.));
+    vec3 normal = normalize(vec3(surface.x, 1., surface.y));
+    const float ior = 1.333;
+    const float criticalCos = sqrt(1. - 1./(ior*ior));
+    float cosWater = dot(normal,eye);
+    float cosAir = sqrt(max(0.,1.-ior*ior*(1.-cosWater*cosWater)));
+    vec3 skyRay = ior*eye + (cosAir-ior*cosWater)*normal;
+    vec3 reflected = reflect(eye,normal);
+    vec3 sunDir = normalize(vec3((sunPosition().x-.36)*.86, .25, 1.));
+    float blur = .042 + .135*min(footprint,1.);
+    float sky = smoothstep(-blur,.046+blur,cosWater-criticalCos);
+    float sunward = smoothstep(.86,.998,dot(skyRay,sunDir));
+    float horizon = 1.-smoothstep(.06,.72,skyRay.y);
+    vec3 skyColor = mix(vec3(.012,.096,.34),vec3(.018,.235,.54),horizon);
+    // The lowest part of the sky has a narrow, sea-green band near the sun.
+    vec2 offset = vec2(3.,4.)*(skyRay.xy-sunDir.xy);
+    float turquoise = exp2(-dot(offset,offset));
+    skyColor += sunward*mix(vec3(.005,.17,.14),vec3(.11,.31,.20),horizon);
+    skyColor += turquoise*vec3(.025,.26,.038);
+
+    float shallow = smoothstep(-.56,.02,reflected.y);
+    vec3 deep = mix(vec3(.006,.021,.07),vec3(.005,.13,.26),shallow);
+    deep += vec3(.0,.14,.105)*falloff(3.5*(reflected.x-sunDir.x))*shallow;
+    float fade = (1.-smoothstep(.12,reach,v))*(.54+.46*side);
+    c += fade*mix(deep,skyColor,sky)*(.44+.42*skylight+.12*east+.52*swell.y+.09*roll);
+
+    // Only facets that refract sunlight to the camera carry a sharp glint.
+    vec3 halfway = ior*eye - sunDir;
+    vec2 target = halfway.xz / halfway.y;
+    vec2 error = slopeXZ - target;
+    vec2 sunError = surface - target;
+
+    // Approximate the microfacet distribution in slope space. A wider
+    // pixel footprint spreads the same energy across a broader highlight.
+    const float roughness2 = .001;
+    float variance = roughness2 + .012*footprint*footprint;
+    float glint = exp(-dot(sunError,sunError)/variance)*(roughness2/variance);
+    float haze = exp(-dot(error,error)*39.);
+    c += fade*vec3(.05,.24,.27)*haze;
+    c += fade*vec3(.93,.99,1.)*glint*5.3;
   }
   color = vec4(1.-exp2(-1.48*c),1.);
 }`;
@@ -270,6 +323,7 @@ export function mountLight(host: HTMLElement) {
   let nextPass = 0;
   let instances = 0;
   const time = gl.getUniformLocation(program, 'time');
+  const surfaceWidth = gl.getUniformLocation(program, 'surfaceWidth');
   const crop = gl.getUniformLocation(program, 'portrait');
   const touch = matchMedia('(any-pointer: coarse), (hover: none)').matches;
   const raysUniform = gl.getUniformLocation(program, 'rays');
@@ -331,6 +385,8 @@ export function mountLight(host: HTMLElement) {
       }
       gl.useProgram(program);
       gl.uniform1f(crop, portrait);
+      // Maintain the shape of each reflection, with enough ripples even on narrow phones.
+      gl.uniform1f(surfaceWidth, Math.max(28, (24 * w) / Math.max(1, h)));
       resize = false;
     }
     if (previous) seconds += (speed * Math.min(50, now - previous)) / 1000;
