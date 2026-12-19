@@ -475,7 +475,16 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
     },
     clearLateActivity: (sessionId) => {
       lateActivityUntil.delete(sessionId);
-      if (!nativeWork.has(sessionId)) outOfTurnLastOutputAt.delete(sessionId);
+      if (!nativeWork.has(sessionId)) {
+        outOfTurnLastOutputAt.delete(sessionId);
+        if (!active.has(sessionId) && nativePublished.delete(sessionId)) {
+          try {
+            host.clear(sessionId);
+          } catch (error) {
+            host.report({ kind: 'heartbeat-failed', sessionId, cause: Cause.die(error) });
+          }
+        }
+      }
     },
     hasLateActivity: (sessionId) => !retired && hasActiveLateActivity(sessionId, now()),
     setPhase: (sessionId, phase, detail) => {

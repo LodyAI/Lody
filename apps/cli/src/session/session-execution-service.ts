@@ -825,6 +825,10 @@ export type SessionExecutionServiceDeps = {
     phase?: SessionActivePresencePhase | null
   ) => Effect.Effect<SessionActivePresenceLease, unknown, Scope.Scope>;
   clearSessionActivePresence: (sessionId: SessionId) => void;
+  hasOutOfTurnActivePresence?: (sessionId: SessionId) => boolean;
+  hasLateActivity?: (sessionId: SessionId) => boolean;
+  clearLateActivity?: (sessionId: SessionId) => void;
+  clearOrphanedNativeWork?: (sessionId: SessionId) => void;
   setSessionActivePresencePhase: (
     sessionId: SessionId,
     phase: SessionActivePresencePhase | null,
@@ -1474,6 +1478,10 @@ export class SessionExecutionService {
   }
   quiesceInboxExecutions(): void {
     this.shutdownAbort.abort();
+    for (const controller of this.outOfTurnStopControllers.values()) {
+      controller.abort();
+    }
+    this.outOfTurnStopControllers.clear();
     for (const handle of this.turnControl.values()) {
       const runtime = handle.data;
       // A Turn whose prompt already ended is only finishing bookkeeping: not continued.
@@ -3737,9 +3745,231 @@ export class SessionExecutionService {
     if (!handle) return undefined;
     this.syncTurnWorkHold(handle.data);
     this.releasedTurnBySession.delete(options.sessionId);
+    this.abortOutOfTurnStop(options.sessionId);
     // A newer Turn owns the Session's completion signals from here on.
     this.withdrawNativeWorkCompletion(options.sessionId);
     return handle.data;
+  }
+
+  /** Active bounded drain controllers for out-of-turn Stop requests. */
+  private readonly outOfTurnStopControllers = new Map<SessionId, AbortController>();
+
+  private abortOutOfTurnStop(sessionId: SessionId): void {
+    const controller = this.outOfTurnStopControllers.get(sessionId);
+    if (!controller) return;
+    this.outOfTurnStopControllers.delete(sessionId);
+    controller.abort();
+  }
+
+  private readSessionNativeWorkRunning(session: ISession | undefined | null): boolean {
+    if (!session || session.hasLiveAgentProcess?.() === false) return false;
+    try {
+      return session.agentClient?.getNativeWork?.() === 'running';
+    } catch (cause) {
+      this.deps.logger.debug(
+        `[${session.sessionId}] Native agent work unreadable during stop: ${formatErrorMessage(cause)}`
+      );
+      return false;
+    }
+  }
+
+  private async retireUnresponsiveOutOfTurnSession(
+    sessionId: SessionId,
+    liveSession: ISession,
+    reason: string
+  ): Promise<void> {
+    if (
+      this.shutdownAbort.signal.aborted ||
+      this.turnControl.get(sessionId) ||
+      this.deps.sessionManager.getSession(sessionId) !== liveSession ||
+      liveSession.hasLiveAgentProcess?.() === false
+    ) {
+      return;
+    }
+    this.deps.logger.warn(
+      `[${sessionId}] Out-of-turn agent activity did not stop after cancel (${reason}); retiring agent process`
+    );
+    await withTimeout(
+      this.deps.sessionManager.retireSessionForReconfiguration(liveSession),
+      TURN_BUDGETS.agentCleanupMs,
+      'Retiring unresponsive out-of-turn agent timed out'
+    ).catch((error: unknown) => {
+      this.deps.logger.warn(
+        `[${sessionId}] Failed to retire unresponsive out-of-turn agent: ${formatErrorMessage(error)}`
+      );
+    });
+    this.deps.clearLateActivity?.(sessionId);
+    this.deps.clearOrphanedNativeWork?.(sessionId);
+  }
+
+  private waitForOutOfTurnStopWindow(
+    sessionId: SessionId,
+    liveSession: ISession,
+    signal: AbortSignal,
+    durationMs: number,
+    options?: { stopOnNativeIdle?: boolean }
+  ): Promise<'timeout' | 'settled' | 'aborted'> {
+    if (signal.aborted) return Promise.resolve('aborted');
+    if (options?.stopOnNativeIdle && !this.readSessionNativeWorkRunning(liveSession)) {
+      return Promise.resolve('settled');
+    }
+    return new Promise((resolve) => {
+      const sessionManager = this.deps.sessionManager;
+      let done = false;
+      const finish = (outcome: 'timeout' | 'settled' | 'aborted') => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        sessionManager.off?.('exit', onEnded);
+        sessionManager.off?.('terminated', onEnded);
+        if (options?.stopOnNativeIdle) {
+          sessionManager.off?.('onNativeWorkChanged', onNativeWorkChanged);
+        }
+        resolve(outcome);
+      };
+      const onAbort = () => finish('aborted');
+      const onEnded = (event: { sessionId: SessionId }) => {
+        if (event.sessionId === sessionId) finish('settled');
+      };
+      const onNativeWorkChanged = (changedSessionId: SessionId) => {
+        if (changedSessionId !== sessionId) return;
+        if (
+          this.deps.sessionManager.getSession(sessionId) !== liveSession ||
+          !this.readSessionNativeWorkRunning(liveSession)
+        ) {
+          finish('settled');
+        }
+      };
+      const timer = setTimeout(() => finish('timeout'), durationMs);
+      signal.addEventListener('abort', onAbort, { once: true });
+      sessionManager.on?.('exit', onEnded);
+      sessionManager.on?.('terminated', onEnded);
+      if (options?.stopOnNativeIdle) {
+        sessionManager.on?.('onNativeWorkChanged', onNativeWorkChanged);
+      }
+    });
+  }
+
+  private async stopOutOfTurnActivity(
+    sessionId: SessionId,
+    liveSession: ISession | undefined | null,
+    state: { nativeRunning: boolean; lateActive: boolean }
+  ): Promise<void> {
+    this.abortOutOfTurnStop(sessionId);
+    this.deps.clearLateActivity?.(sessionId);
+
+    if (
+      !liveSession?.agentClient?.isCreated() ||
+      !liveSession.acpSessionId ||
+      liveSession.hasLiveAgentProcess?.() === false
+    ) {
+      this.deps.clearOrphanedNativeWork?.(sessionId);
+      this.deps.clearSessionActivePresence(sessionId);
+      return;
+    }
+
+    const controller = new AbortController();
+    this.outOfTurnStopControllers.set(sessionId, controller);
+    const signal = AbortSignal.any([controller.signal, this.shutdownAbort.signal]);
+    const clearController = () => {
+      if (this.outOfTurnStopControllers.get(sessionId) === controller) {
+        this.outOfTurnStopControllers.delete(sessionId);
+      }
+    };
+
+    this.deps.logger.debug(
+      `[${sessionId}] Stopping out-of-turn agent activity (nativeRunning=${state.nativeRunning}, lateActive=${state.lateActive})`
+    );
+    try {
+      await withTimeout(
+        liveSession.agentClient.cancel(liveSession.acpSessionId),
+        TURN_BUDGETS.cancelDrainMs,
+        'Out-of-turn ACP cancel timed out'
+      );
+    } catch (error) {
+      this.deps.logger.warn(
+        `[${sessionId}] Out-of-turn ACP cancel failed: ${formatErrorMessage(error)}`
+      );
+      if (!signal.aborted) {
+        await this.retireUnresponsiveOutOfTurnSession(
+          sessionId,
+          liveSession,
+          formatErrorMessage(error)
+        );
+      }
+      clearController();
+      return;
+    }
+
+    if (signal.aborted) {
+      clearController();
+      return;
+    }
+
+    const reportsNativeActivity =
+      state.nativeRunning || Boolean(liveSession.agentClient.reportsSessionActivity?.());
+    void this.ownBookkeeping(
+      sessionId,
+      (async () => {
+        try {
+          if (reportsNativeActivity) {
+            const outcome = await this.waitForOutOfTurnStopWindow(
+              sessionId,
+              liveSession,
+              signal,
+              TURN_BUDGETS.cancelDrainMs,
+              { stopOnNativeIdle: true }
+            );
+            if (
+              outcome === 'timeout' &&
+              !signal.aborted &&
+              this.readSessionNativeWorkRunning(liveSession)
+            ) {
+              await this.retireUnresponsiveOutOfTurnSession(
+                sessionId,
+                liveSession,
+                'native work remained active'
+              );
+            }
+            return;
+          }
+
+          const trailingGraceMs = Math.min(1_000, TURN_BUDGETS.cancelDrainMs);
+          const graceOutcome = await this.waitForOutOfTurnStopWindow(
+            sessionId,
+            liveSession,
+            signal,
+            trailingGraceMs
+          );
+          if (graceOutcome !== 'timeout' || signal.aborted) return;
+          if (this.turnControl.get(sessionId)) return;
+          this.deps.clearLateActivity?.(sessionId);
+
+          const remainingMs = Math.max(0, TURN_BUDGETS.cancelDrainMs - trailingGraceMs);
+          const verifyOutcome = await this.waitForOutOfTurnStopWindow(
+            sessionId,
+            liveSession,
+            signal,
+            remainingMs
+          );
+          if (
+            verifyOutcome === 'timeout' &&
+            !signal.aborted &&
+            !this.turnControl.get(sessionId) &&
+            (this.deps.hasLateActivity?.(sessionId) ?? false)
+          ) {
+            await this.retireUnresponsiveOutOfTurnSession(
+              sessionId,
+              liveSession,
+              'late stream updates continued'
+            );
+          }
+        } finally {
+          clearController();
+        }
+      })()
+    );
   }
 
   /** Completion publications still waiting for agent work that outlived their Turn. */
@@ -10178,15 +10408,37 @@ export class SessionExecutionService {
               }
               // Stop always ends the turn the user sees: with no execution here, the
               // unfinished entry is closed instead of ignored.
-              if (
-                await this.closeDeadAssistantTurn(targetSessionId, {
-                  turnId: targetTurnId,
-                  requireSettledUserTurn: false,
-                })
-              ) {
+              const closedDeadTurn = await this.closeDeadAssistantTurn(targetSessionId, {
+                turnId: targetTurnId,
+                requireSettledUserTurn: false,
+              });
+              if (closedDeadTurn) {
                 if (shouldPauseLegacyDrafts) await this.pauseQueuedDrafts(targetSessionId);
                 this.refreshCodeCollabSharedStateAfterTurn(targetSessionId);
-              } else {
+              }
+              const isStaleTargetedInterrupt =
+                !shouldPauseLegacyDrafts && this.releasedTurnBySession.has(targetSessionId);
+              if (!this.turnControl.get(targetSessionId) && !isStaleTargetedInterrupt) {
+                const liveSession = this.deps.sessionManager.getSession(targetSessionId);
+                const nativeRunning = this.readSessionNativeWorkRunning(liveSession);
+                const lateActive = this.deps.hasLateActivity?.(targetSessionId) ?? false;
+                const outOfTurnPresence =
+                  this.deps.hasOutOfTurnActivePresence?.(targetSessionId) ?? false;
+                if (nativeRunning || lateActive || outOfTurnPresence) {
+                  if (!closedDeadTurn && shouldPauseLegacyDrafts) {
+                    await this.pauseQueuedDrafts(targetSessionId);
+                  }
+                  await this.stopOutOfTurnActivity(targetSessionId, liveSession, {
+                    nativeRunning,
+                    lateActive,
+                  });
+                  if (!closedDeadTurn) {
+                    this.refreshCodeCollabSharedStateAfterTurn(targetSessionId);
+                  }
+                  return { _tag: 'NotLive' };
+                }
+              }
+              if (!closedDeadTurn) {
                 const currentTurnId = this.turnControl.get(targetSessionId)?.turnId;
                 this.deps.logger.debug(
                   `[${targetSessionId}] Ignoring stop request for stale turn ${targetTurnId} (current=${currentTurnId ?? 'none'})`

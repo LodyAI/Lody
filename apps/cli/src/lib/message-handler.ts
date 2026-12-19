@@ -4272,6 +4272,14 @@ export class MessageHandler {
       holdSessionActivePresence: (sessionId, phase) =>
         this.sessionActivePresence.native.hold(sessionId, phase),
       clearSessionActivePresence: (sessionId) => this.clearSessionActivePresence(sessionId),
+      hasOutOfTurnActivePresence: (sessionId) =>
+        !this.sessionActivePresence.has(sessionId) &&
+        this.sessionActivePresence.getStatus(sessionId) !== null,
+      hasLateActivity: (sessionId) => this.sessionActivePresence.native.hasLateActivity(sessionId),
+      clearLateActivity: (sessionId) =>
+        this.sessionActivePresence.native.clearLateActivity(sessionId),
+      clearOrphanedNativeWork: (sessionId) =>
+        this.sessionActivePresence.native.setNativeWork(sessionId, null),
       setSessionActivePresencePhase: (sessionId, phase, detail) =>
         this.setSessionActivePresencePhase(sessionId, phase, detail),
       beginACPReplaySuppression: (sessionId) => this.beginACPReplaySuppression(sessionId),

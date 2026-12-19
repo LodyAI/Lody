@@ -11,6 +11,7 @@ import type { SessionHistory, SessionId } from '@lody/shared';
 import {
   canStopAgentEnabled,
   isSessionContextCompacting,
+  resolveStopTurnId,
 } from '../src/lib/session-context-compaction';
 import { getSessionDetailInitialTabState } from '../src/lib/session-detail-initial-state';
 import type { PersistedLastActiveTabState } from '../src/lib/session-draft-tabs';
@@ -103,11 +104,27 @@ describe('session-context-compaction', () => {
       canPauseGoal: false,
     };
 
-    it('exposes Stop exactly while an assistant turn is unfinished', () => {
-      // No live-activity input exists: a turn whose agent died is still
-      // unfinished and must stay stoppable.
+    it('exposes Stop while an assistant turn is unfinished even when presence is absent', () => {
+      // A turn whose agent died is still unfinished and must stay stoppable.
       expect(canStopAgentEnabled({ ...base, activeAssistantTurnId: 'turn-1' })).toBe(true);
+      expect(
+        canStopAgentEnabled({
+          ...base,
+          activeAssistantTurnId: 'turn-1',
+          isSessionActive: false,
+        })
+      ).toBe(true);
       expect(canStopAgentEnabled(base)).toBe(false);
+    });
+
+    it('exposes Stop when live presence is active after the last assistant turn already finalized', () => {
+      expect(
+        canStopAgentEnabled({
+          ...base,
+          activeAssistantTurnId: null,
+          isSessionActive: true,
+        })
+      ).toBe(true);
     });
 
     it('exposes Stop for a pausable goal', () => {
@@ -128,6 +145,61 @@ describe('session-context-compaction', () => {
           canPauseGoal: false,
         })
       ).toBe(false);
+    });
+  });
+
+  describe('resolveStopTurnId', () => {
+    it('prefers an unfinished assistant turn, then goal turn, then latest finalized assistant turn while live', () => {
+      const history = [
+        { id: 'user-1', role: 'user' as const },
+        { id: 'assistant:user-1', role: 'assistant' as const },
+        { id: 'system-notice-1', role: 'system' as const },
+      ];
+      expect(
+        resolveStopTurnId({
+          activeAssistantTurnId: 'assistant:active',
+          goalTurnId: 'goal-1',
+          isSessionActive: true,
+          history,
+          fallbackSessionId: 'session-1',
+        })
+      ).toBe('assistant:active');
+      expect(
+        resolveStopTurnId({
+          activeAssistantTurnId: null,
+          goalTurnId: 'goal-1',
+          isSessionActive: true,
+          history,
+          fallbackSessionId: 'session-1',
+        })
+      ).toBe('goal-1');
+      expect(
+        resolveStopTurnId({
+          activeAssistantTurnId: null,
+          goalTurnId: null,
+          isSessionActive: true,
+          history,
+          fallbackSessionId: 'session-1',
+        })
+      ).toBe('assistant:user-1');
+      expect(
+        resolveStopTurnId({
+          activeAssistantTurnId: null,
+          goalTurnId: null,
+          isSessionActive: true,
+          history: [{ id: 'user-1', role: 'user' as const }],
+          fallbackSessionId: 'session-1',
+        })
+      ).toBe('session-1');
+      expect(
+        resolveStopTurnId({
+          activeAssistantTurnId: null,
+          goalTurnId: null,
+          isSessionActive: false,
+          history,
+          fallbackSessionId: 'session-1',
+        })
+      ).toBeNull();
     });
   });
 });

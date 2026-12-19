@@ -140,7 +140,11 @@ import { WINDOW_DRAG_EXEMPT_CLASS } from '@/ui/window-drag-region';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { matchesKeyboardEvent } from '@/lib/commands/key-matcher';
 import { isPreviewFocusCaptured } from '@/lib/commands/preview-focus-capture';
-import { isSessionContextCompacting, canStopAgentEnabled } from '@/lib/session-context-compaction';
+import {
+  isSessionContextCompacting,
+  canStopAgentEnabled,
+  resolveStopTurnId,
+} from '@/lib/session-context-compaction';
 import { hasFileTransfer, readDroppedTransfer } from '@/lib/file-drop';
 import { resolveProgrammaticTurnAgentRole } from '@/lib/composer-agent-roles';
 import { mergeDropZoneHandlers, useDropZone } from '@/hooks/use-drop-zone';
@@ -5349,6 +5353,7 @@ export const SessionChatInterface = memo(
     });
     const canStopAgent = canStopAgentEnabled({
       activeAssistantTurnId: activeAssistantTurnId ?? null,
+      isSessionActive,
       isGoalActive,
       canPauseGoal,
     });
@@ -7941,7 +7946,13 @@ export const SessionChatInterface = memo(
 
       const goalToPause = isGoalActive && canPauseGoal ? latestGoal : null;
       const goalTurnId = goalToPause?.turnId?.trim() || null;
-      const turnIdToCancel = activeAssistantTurnId ?? goalTurnId;
+      const turnIdToCancel = resolveStopTurnId({
+        activeAssistantTurnId,
+        goalTurnId,
+        isSessionActive,
+        history: sessionHistory,
+        fallbackSessionId: session.id,
+      });
 
       if (goalToPause) {
         setInputActionState('ready');
@@ -8002,9 +8013,11 @@ export const SessionChatInterface = memo(
       captureSessionEvent,
       handleGoalCommand,
       isGoalActive,
+      isSessionActive,
       latestGoal,
       requestSessionCancel,
       session.id,
+      sessionHistory,
       t,
       workspaceId,
     ]);

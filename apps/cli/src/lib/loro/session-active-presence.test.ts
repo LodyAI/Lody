@@ -314,6 +314,7 @@ describe('native session presence leases', () => {
           yield* TestClock.adjust(1_000);
           expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
           h.owner.clearLateActivity(sessionId);
+          expect(h.entries.has(sessionId)).toBe(false);
           yield* TestClock.adjust(1_000);
           expect(h.entries.has(sessionId)).toBe(false);
 
