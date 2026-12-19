@@ -1610,7 +1610,7 @@ impl E2eeMachineLifecycleController {
             .machine_backend
             .pairing_complete(&access, offer.pairing_session_id, true)
             .await
-            .map_err(map_remote_pairing_error)?;
+            .map_err(|err| map_remote_pairing_error(err, true))?;
         let _boot_ws = complete_reply.verify_complete_authorized(
             &offer.account_id,
             &offer.workspace_id,
@@ -2914,30 +2914,31 @@ async fn fetch_and_verify_ledger_for_join(
     Ok((view, genesis_record_hex))
 }
 
-fn map_remote_pairing_error(err: PortError) -> PortError {
+fn map_remote_pairing_error(err: PortError, claimed: bool) -> PortError {
+    if err
+        .message()
+        .contains("e2ee_pairing_expired_create_new_command")
+    {
+        return PortError::new(
+            PortErrorKind::InvalidInput,
+            "e2ee_pairing_expired_create_new_command",
+        );
+    }
     match err.code {
         ErrorCode::Timeout => {
-            PortError::new(err.kind, "e2ee_pairing_unavailable_retry_same_command")
+            // Once an offer is claimed, re-running `lody pair --offer` generates fresh
+            // device keys and conflicts; only pre-claim transport timeouts can retry.
+            let code = if claimed {
+                "e2ee_pairing_conflict_create_new_command"
+            } else {
+                "e2ee_pairing_unavailable_retry_same_command"
+            };
+            PortError::new(err.kind, code)
         }
         ErrorCode::Conflict => PortError::new(err.kind, "e2ee_pairing_conflict"),
         ErrorCode::InvalidInput => PortError::new(err.kind, "e2ee_pairing_invalid_command"),
         ErrorCode::Forbidden => PortError::new(err.kind, "e2ee_member_removed"),
         _ => err,
-    }
-}
-
-#[cfg(test)]
-mod map_remote_pairing_error_tests {
-    use super::*;
-
-    #[test]
-    fn timeout_maps_to_retry_same_command() {
-        let mapped = map_remote_pairing_error(PortError::new(PortErrorKind::Timeout, "timed out"));
-        assert_eq!(mapped.kind, PortErrorKind::Timeout);
-        assert_eq!(
-            mapped.message(),
-            "e2ee_pairing_unavailable_retry_same_command"
-        );
     }
 }
 
@@ -2949,4 +2950,45 @@ fn sanitize_secret(raw: Option<&str>) -> Option<SecretString> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(SecretString::new)
+}
+
+#[cfg(test)]
+mod map_remote_pairing_error_tests {
+    use super::*;
+
+    #[test]
+    fn pre_claim_timeout_maps_to_retry_same_command() {
+        let mapped =
+            map_remote_pairing_error(PortError::new(PortErrorKind::Timeout, "timed out"), false);
+        assert_eq!(mapped.kind, PortErrorKind::Timeout);
+        assert_eq!(
+            mapped.message(),
+            "e2ee_pairing_unavailable_retry_same_command"
+        );
+    }
+
+    #[test]
+    fn post_claim_timeout_advises_new_command_instead_of_retry() {
+        let mapped =
+            map_remote_pairing_error(PortError::new(PortErrorKind::Timeout, "timed out"), true);
+        assert_eq!(mapped.kind, PortErrorKind::Timeout);
+        assert_eq!(mapped.message(), "e2ee_pairing_conflict_create_new_command");
+    }
+
+    #[test]
+    fn explicit_server_expiry_never_becomes_retry_or_invalid_command() {
+        for (code, claimed) in [
+            (ErrorCode::Timeout, false),
+            (ErrorCode::Timeout, true),
+            (ErrorCode::InvalidInput, false),
+            (ErrorCode::InvalidInput, true),
+        ] {
+            let mapped = map_remote_pairing_error(
+                PortError::with_code(code, "e2ee_pairing_expired_create_new_command"),
+                claimed,
+            );
+            assert_eq!(mapped.kind, PortErrorKind::InvalidInput);
+            assert_eq!(mapped.message(), "e2ee_pairing_expired_create_new_command");
+        }
+    }
 }

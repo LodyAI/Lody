@@ -162,7 +162,8 @@ fn classify_e2ee_structured_code(
             Some(PortError::with_code(ErrorCode::Conflict, msg))
         }
         "e2ee_pairing_expired_create_new_command" => {
-            Some(PortError::with_code(ErrorCode::Timeout, msg))
+            let message = if msg.contains(code) { msg } else { code };
+            Some(PortError::with_code(ErrorCode::InvalidInput, message))
         }
         "e2ee_pairing_cancelled_create_new_command"
         | "e2ee_pairing_superseded_create_new_command"
@@ -1704,5 +1705,18 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
 
         target_task.abort();
         proxy_task.abort();
+    }
+
+    #[test]
+    fn pairing_expiry_is_classified_as_non_retryable_invalid_input_with_code() {
+        let err = classify_e2ee_structured_code(
+            "e2ee_pairing_expired_create_new_command",
+            "offer expired",
+            None,
+        )
+        .expect("expiry code should classify");
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert_eq!(err.disposition(), ErrorDisposition::ClientInvalid);
+        assert_eq!(err.message(), "e2ee_pairing_expired_create_new_command");
     }
 }
