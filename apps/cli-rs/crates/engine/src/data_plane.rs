@@ -2110,6 +2110,23 @@ impl DataPlaneSyncPort for LoroEngineHub {
             request,
         )
     }
+
+    fn scan_machine_session_lifecycle(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Option<lody_ports::MachineSessionLifecycleScan>> {
+        crate::session_loro::scan_machine_session_lifecycle(self, workspace_id, machine_id)
+            .map(Some)
+    }
+
+    fn list_machine_pr_poll_sessions(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Option<Vec<lody_ports::MachinePrPollSessionMeta>>> {
+        crate::session_loro::list_machine_pr_poll_sessions(self, workspace_id, machine_id).map(Some)
+    }
 }
 
 #[cfg(test)]

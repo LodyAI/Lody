@@ -36,6 +36,7 @@ zstd.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+flock-rs.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
