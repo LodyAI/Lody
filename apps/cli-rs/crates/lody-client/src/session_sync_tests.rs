@@ -2674,3 +2674,72 @@ async fn req_cons_09_load_older_session_guards_cold_roost_against_loro_step_and_
     cat_hub.stop_all();
     srv_task.abort();
 }
+
+#[tokio::test]
+async fn last_heartbeat_expires_without_another_room_event() {
+    use lody_ports::VirtualClock;
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+
+    // Keep the transport open and silent. Advance the injected clock before the
+    // current-thread executor first polls the observer, as after device sleep.
+    let (io, _silent_peer) = tokio::io::duplex(256 * 1024);
+    let repo = RepoClient::new(
+        Box::new(FramedStreamTransport::new(io)),
+        ClientOptions::default(),
+    );
+    let now = 1_760_000_000_000u64;
+    let clock = Arc::new(VirtualClock::new(now));
+    let bus = Arc::new(ClientEventBus::new(clock.clone(), 32));
+    let ws = WorkspaceId("expiry".into());
+    let (roles, default_role) = default_role_policies();
+    let coord = WorkspaceSessionCoordinator::new(
+        ws.clone(),
+        repo.namespace("expiry", NamespaceConfig::default()),
+        clock.clone(),
+        bus.clone(),
+        plaintext_stub_for(&ws),
+        roles,
+        default_role,
+        Arc::new(Mutex::new(1)),
+        None,
+        false,
+    );
+    let sid = SessionId("silent".into());
+    let mut tracked = TrackedSession::new(1, None, None, false);
+    tracked.presence_entries.push((
+        "agent".into(),
+        serde_json::json!({
+            "kind": "session", "sessionId": "silent", "updatedAt": now,
+            "status": {"type": "running"}
+        }),
+    ));
+    {
+        let mut store = coord.store.lock();
+        store.current = Some(sid.clone());
+        store.sessions.insert(sid.clone(), tracked);
+    }
+    let (_, _, edge) = coord.project_and_build_event(&sid).expect("live snapshot");
+    assert!(edge.expect("initial state").live_status.is_some());
+    let mut events = bus.subscribe();
+    coord.spawn_session_observers(&sid);
+    clock.advance_ms(90_000);
+    let session = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let ClientEventKind::Runtime { event_json } =
+                events.recv().await.expect("event").kind
+            {
+                let event: Value = serde_json::from_str(&event_json).expect("runtime envelope");
+                if event["method"] == "session" {
+                    break serde_json::from_str::<Value>(
+                        event["payload"]["session"].as_str().expect("session"),
+                    )
+                    .expect("snapshot");
+                }
+            }
+        }
+    })
+    .await
+    .expect("the heartbeat timer must publish even when the agent disappears");
+    assert!(session["liveStatus"].is_null());
+    coord.halt_for_logout();
+}

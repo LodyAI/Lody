@@ -52,7 +52,7 @@ import type {
 import { Button } from '@/ui';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import {
-  createFileIconComponent,
+  useFileIconFactory,
   createFolderIconComponent,
   DefaultFileIcon,
   DefaultFolderIcon,
@@ -216,6 +216,7 @@ const buildLocalFileRefreshToken = (session: SessionMeta): string => {
 
 const fileTreeToTreeData = (
   items: FileTreeItem[],
+  createFileIconComponent: ReturnType<typeof useFileIconFactory>,
   onFileOpen: (filePath: string) => void,
   onLazyDirectoryOpen?: (directoryId: string) => void,
   pagingOptions?: {
@@ -764,18 +765,26 @@ function FileTreeBody({
   const { t } = useTranslation();
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
   const changedFilePathSet = useChangedFilePathSet(changedFilePaths);
+  const createFileIconComponent = useFileIconFactory();
   const loadMoreLabel = t('localProjects.add.loadMore', 'Load more');
   const loadingLabel = t('common.loading', 'Loading…');
   const fileTreeData = useMemo(() => {
     const marked = changedFilePathSet ? markFileTreeModified(items, changedFilePathSet) : items;
-    return fileTreeToTreeData(marked, handleOpenFile, onLazyDirectoryOpen, {
-      getDirectoryPagingState,
-      onLoadMoreDirectory,
-      loadMoreLabel,
-      loadingLabel,
-    });
+    return fileTreeToTreeData(
+      marked,
+      createFileIconComponent,
+      handleOpenFile,
+      onLazyDirectoryOpen,
+      {
+        getDirectoryPagingState,
+        onLoadMoreDirectory,
+        loadMoreLabel,
+        loadingLabel,
+      }
+    );
   }, [
     changedFilePathSet,
+    createFileIconComponent,
     getDirectoryPagingState,
     handleOpenFile,
     items,

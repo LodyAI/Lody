@@ -7,7 +7,7 @@ import { Button } from '@lody/ui/button';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import type { FileTreeItem } from '@lody/shared';
 import {
-  createFileIconComponent,
+  useFileIconFactory,
   createFolderIconComponent,
   DefaultFileIcon,
   DefaultFolderIcon,
@@ -382,12 +382,13 @@ export function SessionChangesSidebar({
     () => new Map(displayEntries.map((entry) => [entry.filePath, entry])),
     [displayEntries]
   );
+  const createFileIconComponent = useFileIconFactory();
   const fileTreeData = useMemo(() => {
     const tree = buildFileTreeFromPaths(displayEntries.map((entry) => entry.filePath));
-    return changeFileTreeToTreeData(tree, (filePath) =>
+    return changeFileTreeToTreeData(tree, createFileIconComponent, (filePath) =>
       onOpenChangesDiff(filePath, changeFilePaths)
     );
-  }, [displayEntries, changeFilePaths, onOpenChangesDiff]);
+  }, [displayEntries, changeFilePaths, createFileIconComponent, onOpenChangesDiff]);
 
   const totals = useMemo(() => {
     let add = 0;
@@ -682,6 +683,7 @@ function EmptyState({ children }: { children: ReactNode }) {
 
 const changeFileTreeToTreeData = (
   items: FileTreeItem[],
+  createFileIconComponent: ReturnType<typeof useFileIconFactory>,
   onFileOpen: (filePath: string) => void
 ): TreeDataItem[] => {
   const walk = (item: FileTreeItem): TreeDataItem => {

@@ -65,7 +65,11 @@ import {
   type SorbetPluginsConfig,
 } from '@lody/shared/local-machine-rpc';
 import { AndroidEmulatorService } from '@/android-emulator/service';
-import { readLatestUserId, summarizeHistoryQuery } from '@lody/shared/session-data';
+import {
+  readLatestUserId,
+  summarizeHistoryQuery,
+  type PermissionRequestTarget,
+} from '@lody/shared/session-data';
 import {
   readEncryptedAttachment,
   encryptedAttachmentPath,
@@ -417,7 +421,7 @@ import type { AgentSessionWarning, NativeAgentWork } from '@/agent/agent-client'
 import { SessionActivePresenceControllerLegacy } from './loro/session-active-presence-legacy';
 import {
   resolveImageGenerationPresencePhase,
-  shouldRestoreRunningAfterPermission,
+  resolveStatusAfterPermission,
 } from './session-activity-status';
 import type { RepoWatchHandle } from 'loro-repo';
 import {
@@ -437,6 +441,7 @@ import { createWorktreeScriptHistoryRecorder } from '@/session/worktree/worktree
 import { runWorktreeCleanup } from '@/session/worktree/worktree-setup-runner';
 import {
   SessionTransientStore,
+  sameACPUpdateTarget,
   type ACPUpdateTarget,
   type BufferedACPUpdate,
 } from '@/lib/session-transient-store';
@@ -4238,14 +4243,16 @@ export class MessageHandler {
           this.resolveEncryptedCodeCollabV2Workspace(sessionId, { rootId }),
       });
     }
-    this.sessionManager.setRequestPermissionHandler((sessionId, requestId, request, agentClient) =>
-      this.handleAgentPermissionRequest(
-        sessionId,
-        requestId,
-        request,
-        agentClient?.currentModel,
-        agentClient
-      )
+    this.sessionManager.setRequestPermissionHandler(
+      (sessionId, requestId, request, agentClient, signal) =>
+        this.handleAgentPermissionRequest(
+          sessionId,
+          requestId,
+          request,
+          agentClient?.currentModel,
+          agentClient,
+          signal
+        )
     );
     this.turnPostProcessingService = new TurnPostProcessingService({
       logger: this.logger,
@@ -5190,6 +5197,7 @@ export class MessageHandler {
       userResolver: this.sessionUserResolver,
       workspaceDocument: this.workspaceDocument,
       executionService: this.executionService,
+      hasPendingPermissionRequest: (sessionId) => this.pendingPermissionRequests.has(sessionId),
       accessPolicy: makeSessionAccessPolicy(this.localWorkspaceCatalog),
       canUseMachine: async (args) => await this.verifyMachineAccess(args),
       ...(this.encryptedExecution
@@ -9056,7 +9064,7 @@ export class MessageHandler {
    */
   private withDaemonCommandScope<T>(run: () => T): T {
     const localSessionHost = {
-      cancelSession: async (sessionId, turnId) => {
+      cancelSession: async (sessionId, turnId, mode) => {
         const targetTurnId =
           turnId ?? this.executionService.getExecutionSnapshot(sessionId).activeTurnId;
         if (!targetTurnId) return { success: false, error: 'Session has no active turn' };
@@ -9067,6 +9075,7 @@ export class MessageHandler {
             workspaceId: this.workspaceId,
             sessionId,
             turnId: targetTurnId,
+            ...(mode === 'interrupt' ? { pauseInbox: false } : {}),
           },
           { pendingInput: 'preserve', prePromptSession: 'discard', pauseInbox: false }
         );
@@ -13383,10 +13392,33 @@ export class MessageHandler {
     sessionId: SessionId,
     requestId: string,
     request: RequestPermissionRequest,
-    model?: ModelInfo,
-    agentClient?: Pick<AgentClient, 'getAutomaticToolPermissionOutcome' | 'subscribeConfigOptions'>
+    _model?: ModelInfo,
+    agentClient?: Pick<AgentClient, 'getAutomaticToolPermissionOutcome' | 'subscribeConfigOptions'>,
+    signal?: AbortSignal
   ): Promise<RequestPermissionResponse> {
-    const permissionTurnId = this.store.getTurnId(sessionId);
+    // Follow the same target authority as ACP tool_call updates so deferred
+    // turns (`ownsACPUpdates: false`) and background continuations attach
+    // permission requests to the exact assistant entry that received the tool.
+    const readPermissionOwner = () => {
+      const acpTarget = this.store.getCurrentACPUpdateTarget?.(sessionId);
+      if (acpTarget) {
+        const historyTarget: PermissionRequestTarget =
+          acpTarget.source === 'finalized_turn'
+            ? { mode: 'finalized-continuation', assistantEntryId: acpTarget.assistantEntryId }
+            : { mode: 'active', assistantEntryId: acpTarget.assistantEntryId };
+        return { acpTarget, turnId: acpTarget.turnId, historyTarget };
+      }
+      const turnId = this.store.getTurnId(sessionId);
+      return {
+        acpTarget: undefined,
+        turnId,
+        historyTarget: turnId
+          ? ({ mode: 'active', assistantEntryId: turnId } satisfies PermissionRequestTarget)
+          : undefined,
+      };
+    };
+    const initialOwner = readPermissionOwner();
+    const permissionAssistantEntryId = initialOwner.historyTarget?.assistantEntryId;
     const permissionHold = this.executionService.capturePermissionWaitHandle(sessionId);
     const isAskUserQuestionRequest = isAskUserQuestionPermissionRequest(request);
     const askUserQuestionMeta = isAskUserQuestionRequest
@@ -13447,12 +13479,46 @@ export class MessageHandler {
       );
     };
 
+    if (signal?.aborted) {
+      capturePermissionResolved('cancelled', {
+        resolutionSource: 'agent_aborted',
+      });
+      return { outcome: { outcome: 'cancelled' } };
+    }
+
     const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
     const backend = await this.getSessionBackend(doc);
     let sessionTitle: string | undefined;
     let metaUserId: string | undefined;
     let historyUserId: string | undefined;
     let permissionRequestPersisted = false;
+
+    const persistCancellationIfNeeded = async (): Promise<void> => {
+      if (!permissionRequestPersisted || this.deletedSessionIds.has(sessionId)) return;
+      const cancelled: RequestPermissionResponse['outcome'] = { outcome: 'cancelled' };
+      try {
+        if (
+          backend.kind === 'roost' &&
+          backend.adoptPermissionOutcome &&
+          this.workspaceDocument.isEncryptedWorkspace?.()
+        ) {
+          await backend.adoptPermissionOutcome(requestId, cancelled, {
+            ...(permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : {}),
+          });
+        } else {
+          await updatePermissionOutcomeInHistory(doc, requestId, cancelled, this.logger, backend);
+          if (backend.kind === 'roost' && backend.adoptPermissionOutcome) {
+            await backend.adoptPermissionOutcome(requestId, cancelled, {
+              ...(permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : {}),
+            });
+          }
+        }
+      } catch (error) {
+        this.logger.debug(
+          `[${sessionId}] Failed to cancel orphaned permission request ${requestId}: ${formatErrorMessage(error)}`
+        );
+      }
+    };
 
     try {
       // Notifications only enqueue on receipt. A permission request is a
@@ -13461,33 +13527,36 @@ export class MessageHandler {
       await this.awaitTurnHistoryGate(sessionId);
       await this.flushSessionContextWindowUsage(sessionId);
       await this.flushACPUpdatesNow(sessionId);
-      if (
-        this.deletedSessionIds.has(sessionId) ||
-        this.store.getTurnId(sessionId) !== permissionTurnId
-      ) {
-        throw new Error('Permission owner changed while draining ACP history');
-      }
-      const acpState = this.store.get(sessionId);
-      if (acpState.acpUpdateBuffer.length > 0 || acpState.acpFlushInFlight) {
-        // The bounded drain can return with failed writes still queued. Do not
-        // overtake them; use the existing unobservable-permission cancellation.
-        throw new Error('ACP history has not drained before permission persistence');
-      }
-      permissionRequestPersisted = await ensurePermissionRequestOnToolCall(
-        doc,
-        requestId,
-        request,
-        model,
-        backend
-      );
-      await doc.setLastMessageAt();
-      const meta = await backend.getMetaState();
-      sessionTitle = meta?.title;
-      metaUserId = meta?.userId;
+      if (!signal?.aborted) {
+        const currentOwner = readPermissionOwner();
+        const sameOwner = initialOwner.acpTarget
+          ? sameACPUpdateTarget(currentOwner.acpTarget, initialOwner.acpTarget)
+          : currentOwner.turnId === initialOwner.turnId &&
+            currentOwner.acpTarget?.source !== 'finalized_turn';
+        if (this.deletedSessionIds.has(sessionId) || !sameOwner) {
+          throw new Error('Permission owner changed while draining ACP history');
+        }
+        const acpState = this.store.get(sessionId);
+        if (acpState.acpUpdateBuffer.length > 0 || acpState.acpFlushInFlight) {
+          // The bounded drain can return with failed writes still queued. Do not
+          // overtake them; use the existing unobservable-permission cancellation.
+          throw new Error('ACP history has not drained before permission persistence');
+        }
+        permissionRequestPersisted = await ensurePermissionRequestOnToolCall(
+          doc,
+          requestId,
+          request,
+          { backend, target: initialOwner.historyTarget }
+        );
+        await doc.setLastMessageAt();
+        const meta = await backend.getMetaState();
+        sessionTitle = meta?.title;
+        metaUserId = meta?.userId;
 
-      historyUserId = backend.readLatestUserId
-        ? await backend.readLatestUserId()
-        : await readLatestUserId(backend.history);
+        historyUserId = backend.readLatestUserId
+          ? await backend.readLatestUserId()
+          : await readLatestUserId(backend.history);
+      }
     } catch (error) {
       this.logger.error(
         `[${sessionId}] Failed to append permission request to history: ${formatErrorMessage(
@@ -13496,10 +13565,19 @@ export class MessageHandler {
       );
     }
 
+    if (signal?.aborted) {
+      await persistCancellationIfNeeded();
+      capturePermissionResolved('cancelled', {
+        resolutionSource: 'agent_aborted',
+      });
+      return { outcome: { outcome: 'cancelled' } };
+    }
+
     if (
       this.deletedSessionIds.has(sessionId) ||
       (permissionHold && !permissionHold.isCurrentTurn())
     ) {
+      await persistCancellationIfNeeded();
       this.logger.warn(
         `[${sessionId}] Permission request ${requestId} owner turn ended before waiting; cancelling`
       );
@@ -13530,7 +13608,7 @@ export class MessageHandler {
           this.workspaceDocument.isEncryptedWorkspace?.()
         ) {
           await backend.adoptPermissionOutcome(requestId, automaticOutcome, {
-            ...(permissionTurnId ? { turnId: permissionTurnId } : {}),
+            ...(permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : {}),
           });
         } else {
           await updatePermissionOutcomeInHistory(
@@ -13592,7 +13670,7 @@ export class MessageHandler {
       );
       const initialToolCall = this.recordAuthenticEncryptedPermissionToolCall(
         sessionId,
-        permissionTurnId,
+        permissionAssistantEntryId,
         requestId,
         request
       );
@@ -13604,6 +13682,7 @@ export class MessageHandler {
     this.pendingPermissionRequests.set(sessionId, pendingRequests);
     permissionHold?.beginPermissionWait(requestId);
 
+    let releasePermissionPresence: (() => void) | undefined;
     try {
       // The durable marker rides the same meta write as the status. Status is
       // repaired to idle by the heartbeat TTL; this is not, because an offline
@@ -13612,6 +13691,7 @@ export class MessageHandler {
         awaitingUserSince: getServerNow(),
       });
       this.setSessionActivePresencePhase(sessionId, 'requestPermission');
+      releasePermissionPresence = this.sessionActivePresence?.beginPermissionWait?.(sessionId);
     } catch (error) {
       this.logger.error(
         `[${sessionId}] Failed to mark session as waiting for permission: ${formatErrorMessage(
@@ -13679,8 +13759,15 @@ export class MessageHandler {
       let unsubscribeConfig: (() => void) | undefined;
       let timeoutId: NodeJS.Timeout | null = null;
       let resolving = false;
+      const onSignalAbort = () => {
+        if (resolved) return;
+        void resolveWithOutcome({ outcome: 'cancelled' }, 'agent_aborted', true);
+      };
 
       const cleanup = () => {
+        signal?.removeEventListener('abort', onSignalAbort);
+        releasePermissionPresence?.();
+        releasePermissionPresence = undefined;
         unsubscribeAuthenticToolCall?.();
         unsubscribeAuthenticToolCall = undefined;
         permissionHold?.endPermissionWait(requestId);
@@ -13755,7 +13842,7 @@ export class MessageHandler {
         if (backend.kind === 'roost' && backend.adoptPermissionOutcome) {
           try {
             await backend.adoptPermissionOutcome(requestId, effectiveOutcome, {
-              ...(permissionTurnId ? { turnId: permissionTurnId } : {}),
+              ...(permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : {}),
             });
           } catch (error) {
             this.logger.debug(
@@ -13847,17 +13934,22 @@ export class MessageHandler {
 
           // This callback fires from a mirror subscription and can run after
           // the visible active scope ended; only restore `running` while active
-          // presence is still owned locally.
-          if (
-            !this.pendingPermissionRequests.has(sessionId) &&
-            shouldRestoreRunningAfterPermission({
+          // presence is still owned locally. Out-of-turn permission prompts
+          // (background continuations) clear durable `requestPermission` back to
+          // `idle` while live presence follows native work.
+          if (!this.pendingPermissionRequests.has(sessionId)) {
+            const nextStatus = resolveStatusAfterPermission({
               hasActivePresence: this.hasSessionActivePresence(sessionId),
               status: currentStatus,
-            })
-          ) {
-            await doc.setStatus(SessionStatusFactory.running());
-            this.setSessionActivePresencePhase(sessionId, 'thinking');
-            void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
+            });
+            if (nextStatus === 'running') {
+              await doc.setStatus(SessionStatusFactory.running());
+              this.setSessionActivePresencePhase(sessionId, 'thinking');
+              void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
+            } else if (nextStatus === 'idle') {
+              await doc.setStatus(SessionStatusFactory.idle());
+              void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
+            }
           }
         } catch (error) {
           this.logger.debug(
@@ -13878,9 +13970,9 @@ export class MessageHandler {
         RequestPermissionResponse['outcome'] | undefined
       > => {
         const readTurnOutcome = async () => {
-          const history = permissionTurnId
+          const history = permissionAssistantEntryId
             ? await backend
-                .readTurn(permissionTurnId)
+                .readTurn(permissionAssistantEntryId)
                 .then((read) => (read.state === 'ready' ? [read.turn as SessionHistoryInput] : []))
             : await backend.readHistorySelection((rows) => {
                 const first = rows.findIndex((row) =>
@@ -13903,7 +13995,7 @@ export class MessageHandler {
           candidates.push(
             ...(await backend.readPermissionResponses(
               requestId,
-              permissionTurnId ? { turnId: permissionTurnId } : undefined
+              permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : undefined
             ))
           );
         }
@@ -13921,7 +14013,7 @@ export class MessageHandler {
         }
         const latestTrackedToolCall = this.findAuthenticEncryptedToolCall(
           sessionId,
-          permissionTurnId,
+          permissionAssistantEntryId,
           request.toolCall.toolCallId
         );
         if (latestTrackedToolCall) {
@@ -14008,7 +14100,12 @@ export class MessageHandler {
 
       // Check immediately in case outcome was already written
       // or the config changed while history/status/notifications were being prepared.
-      void checkAutomaticOutcome(false);
+      if (signal?.aborted) {
+        onSignalAbort();
+      } else {
+        signal?.addEventListener('abort', onSignalAbort, { once: true });
+        void checkAutomaticOutcome(false);
+      }
 
       timeoutId = setTimeout(() => {
         void (async () => {
@@ -15326,9 +15423,8 @@ export class MessageHandler {
   }
 
   /**
-   * Process queued messages after a conversation round completes naturally.
-   * This is NOT called when the session is cancelled - cancellation means the user
-   * wants to pause, so we should not automatically process the next message.
+   * Recheck after natural completion or explicit interrupt-and-send.
+   * Ordinary Stop leaves the queue paused.
    */
   private async processMessageQueue(sessionId: SessionId): Promise<void> {
     void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);
@@ -15473,6 +15569,7 @@ export class MessageHandler {
   getNativeWork(sessionId: SessionId): NativeAgentWork {
     const session = this.sessionManager.getSession(sessionId);
     if (!session || session.hasLiveAgentProcess?.() === false) return null;
+    if (this.pendingPermissionRequests.has(sessionId)) return 'running';
     const client = session.agentClient;
     if (client?.reportsSessionActivity()) return client.getNativeWork();
     return this.sessionActivePresence.native.hasLateActivity(sessionId) ? 'running' : null;
@@ -15549,6 +15646,7 @@ export class MessageHandler {
       execution.hasRewriteBarrier ||
       this.operationCoordinator.hasTurnWorkForRequester(sessionId) ||
       this.hasSessionActivePresence(sessionId) ||
+      this.pendingPermissionRequests.has(sessionId) ||
       this.sessionDispatchWatcher.hasPendingDispatch(sessionId)
     );
   }
@@ -15562,6 +15660,7 @@ export class MessageHandler {
       hasOtherWork: (sessionId) =>
         this.operationCoordinator.hasPendingWorkForRequester(sessionId) ||
         this.hasSessionActivePresence(sessionId) ||
+        this.pendingPermissionRequests.has(sessionId) ||
         this.sessionDispatchWatcher.hasPendingDispatch(sessionId),
       hasGoal: (sessionId) => this.hasActiveGoal(sessionId),
       nativeActivity: (sessionId) =>

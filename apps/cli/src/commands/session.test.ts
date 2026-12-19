@@ -1880,8 +1880,10 @@ describe('session command helpers', () => {
     expect(resolveChatDeliveryMode({ steer: true, deliveryMode: 'steer' })).toBe('steer');
     expect(resolveChatDeliveryMode({ deliveryMode: 'queue', wait: true })).toBe('queue');
 
-    expect(() => resolveChatDeliveryMode({ deliveryMode: 'interrupt' })).toThrow(
-      'Invalid --delivery-mode value: interrupt. Expected "queue" or "steer".'
+    expect(resolveChatDeliveryMode({ deliveryMode: 'interrupt' })).toBe('interrupt');
+    expect(resolveChatDeliveryMode({ deliveryMode: 'interrupt', wait: true })).toBe('interrupt');
+    expect(() => resolveChatDeliveryMode({ deliveryMode: 'interrupt', steer: true })).toThrow(
+      'Cannot combine --steer with --delivery-mode interrupt.'
     );
     expect(() => resolveChatDeliveryMode({ deliveryMode: '   ' })).toThrow(
       'Invalid --delivery-mode value:'

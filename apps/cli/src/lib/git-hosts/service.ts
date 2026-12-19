@@ -65,10 +65,11 @@ function toRpcTestResult(result: GitLabConnectionTestResult): GitHostConnectionT
       graphqlSupported: result.graphqlSupported,
     };
   }
+  const serverVersion = 'serverVersion' in result ? result.serverVersion : undefined;
   return {
     ok: false,
     status: result.status,
-    ...(result.serverVersion ? { serverVersion: result.serverVersion } : {}),
+    ...(serverVersion ? { serverVersion } : {}),
     error: result.error,
   };
 }
@@ -171,6 +172,7 @@ export class GitHostService {
 
   private toSummary(entry: StoredGitHostEntry): MachineGitHostSummary {
     const probe = this.probes.get(entry.config.id);
+    const serverVersion = probe && 'serverVersion' in probe ? probe.serverVersion : undefined;
     return {
       ...entry.config,
       source: entry.source,
@@ -179,7 +181,7 @@ export class GitHostService {
       ...(probe?.status === 'connected'
         ? { account: probe.account, graphqlSupported: probe.graphqlSupported }
         : {}),
-      ...(probe?.serverVersion ? { serverVersion: probe.serverVersion } : {}),
+      ...(serverVersion ? { serverVersion } : {}),
       ...(probe && probe.status !== 'connected' ? { lastError: probe.error } : {}),
       ...(probe?.checkedAtMs ? { checkedAtMs: probe.checkedAtMs } : {}),
     };
@@ -232,7 +234,7 @@ export class GitHostService {
     if (!baseUrl) {
       return {
         status: 'unreachable',
-        tlsError: false,
+        reason: 'network-or-http',
         error: `Invalid Git host URL: ${input.baseUrl}`,
       };
     }

@@ -29,12 +29,31 @@ impl ArtifactRegistryPort for StubRemoteArtifacts {
         &self.0
     }
 
+    fn resolve_acp_launch_spec(
+        &self,
+        cfg: &lody_ports::AgentConfigRecord,
+        cwd: &Path,
+        mcp_mounts: Vec<lody_ports::McpServerMount>,
+    ) -> PortResult<AcpSpawnSpec> {
+        Ok(AcpSpawnSpec {
+            adapter_id: cfg.agent_type.clone(),
+            command: PathBuf::from("true"),
+            args: Vec::new(),
+            env: cfg.env.clone(),
+            cwd: cwd.to_path_buf(),
+            mcp_mounts,
+            resume_session_id: None,
+            session_config: None,
+        })
+    }
+
     fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
         Err(PortError::new(PortErrorKind::Unavailable, "noop"))
     }
 }
 
 struct SeedParentAcpSession {
+    unresponsive_clock: Option<Arc<VirtualClock>>,
     sink: Arc<dyn AcpEventSink>,
     prompt_signal: tokio::sync::watch::Sender<u64>,
 }
@@ -58,6 +77,11 @@ impl AcpSessionPort for SeedParentAcpSession {
     }
 
     fn cancel_turn(&self) -> PortResult<()> {
+        if let Some(clock) = &self.unresponsive_clock {
+            // The remote agent never acknowledges cancellation with PromptFinished.
+            clock.advance_ms(1_000);
+            return Ok(());
+        }
         self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
             stop_reason: "cancelled".to_string(),
         });
@@ -70,6 +94,7 @@ impl AcpSessionPort for SeedParentAcpSession {
 }
 
 struct CountingRemoteAcpLauncher {
+    unresponsive_clock: Option<Arc<VirtualClock>>,
     launches: Arc<AtomicUsize>,
     seed_prompt_signal: tokio::sync::watch::Sender<u64>,
 }
@@ -84,8 +109,12 @@ impl AcpLauncherPort for CountingRemoteAcpLauncher {
         spec: &AcpSpawnSpec,
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
-        if spec.adapter_id == "seed-parent" {
+        if let Some(title_session) = maybe_launch_test_title_session(spec, &sink) {
+            return Ok(title_session);
+        }
+        if spec.adapter_id == "seed-parent" || self.unresponsive_clock.is_some() {
             return Ok(Box::new(SeedParentAcpSession {
+                unresponsive_clock: self.unresponsive_clock.clone(),
                 sink,
                 prompt_signal: self.seed_prompt_signal.clone(),
             }));
@@ -1023,7 +1052,8 @@ fn build_remote_runtime_with_signal(
     backend: Option<Arc<dyn BackendPort>>,
     clock: Arc<VirtualClock>,
 ) -> (DaemonRuntime, tokio::sync::watch::Sender<u64>) {
-    let caller_mid = MachineId("machine-caller".to_string());
+    let caller_mid = caller_hub.machine_id().clone();
+    let is_remote = caller_mid.0 == "machine-remote";
     let engine = Arc::new(RepoEngineClient::new(Arc::clone(caller_hub)));
     let caller_projects = Arc::new(CallerLocalProjects(vec![LocalProjectRecord {
         project_id: LocalProjectId("caller-only-proj".to_string()),
@@ -1037,7 +1067,7 @@ fn build_remote_runtime_with_signal(
         DaemonDependencies {
             machine_id: caller_mid.clone(),
             identity: Arc::new(StaticMachineIdentity(caller_mid)),
-            default_cwd: PathBuf::from("/tmp/lody-remote-test"),
+            default_cwd: std::env::temp_dir(),
             shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
             agent_env_builder: Arc::new(|_| BTreeMap::new()),
             terminal_env_builder: Arc::new(|_| BTreeMap::new()),
@@ -1056,6 +1086,7 @@ fn build_remote_runtime_with_signal(
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(StubRemoteArtifacts(ManagedArtifactSource::Disabled)),
             acp: Arc::new(CountingRemoteAcpLauncher {
+                unresponsive_clock: is_remote.then(|| Arc::clone(&clock)),
                 launches: Arc::clone(launches),
                 seed_prompt_signal: seed_prompt_signal.clone(),
             }),
@@ -1940,7 +1971,7 @@ async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_re
         assert_eq!(code, "UNSUPPORTED");
     }
 
-    // Unregistered machines and remote interrupts are rejected. Roost and steer can dispatch.
+    // Unregistered machines are rejected. Idle remote targets accept all delivery modes.
     {
         let cp = RemoteTestControlPlane {
             auth_user: Some("user-1".to_string()),
@@ -2005,13 +2036,20 @@ async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_re
         assert_eq!(steered["delivery"], "dispatched");
         let mut interrupt = make_chat_req("op-interrupt-remote", "remote-loro-1", "hi");
         interrupt.delivery_mode = Some("interrupt".to_string());
-        let (code, _) = extract_err_code(
+        let idle = extract_json_payload(
             runtime
                 .execute_async(&principal, AppCommand::McpSessionChat { req: interrupt })
                 .await
                 .unwrap(),
         );
-        assert_eq!(code, "UNSUPPORTED");
+        assert_eq!(idle["delivery"], "dispatched");
+        assert!(
+            caller_hub
+                .read_loro_session_control(&ws, "remote-loro-1")
+                .unwrap()
+                .cancel_request_id
+                .is_none()
+        );
     }
 }
 
@@ -2956,6 +2994,7 @@ async fn remote_dispatch_long_turn_over_120s_auto_settles_receipt_multi_op_and_s
 }
 
 struct DynamicControlPlaneSlot {
+    deny_machine_access: AtomicBool,
     cp: Mutex<RemoteTestControlPlane>,
     profile: BackendProfile,
     auth_checks_tx: tokio::sync::watch::Sender<u64>,
@@ -2975,6 +3014,7 @@ impl DynamicControlPlaneSlot {
         let (delegated_checks_tx, _) = tokio::sync::watch::channel(0u64);
         Arc::new(Self {
             cp: Mutex::new(cp),
+            deny_machine_access: AtomicBool::new(false),
             profile,
             auth_checks_tx,
             delegated_checks_tx,
@@ -3027,6 +3067,11 @@ impl ControlPlanePort for DynamicControlPlanePort {
         &self,
         check: &MachineAccessCheck,
     ) -> PortResult<MachineAccessDecision> {
+        if self.0.deny_machine_access.load(Ordering::SeqCst) {
+            return Ok(MachineAccessDecision::Denied {
+                reason: "denied".to_owned(),
+            });
+        }
         self.verify_delegated_machine_access(check)
     }
 
@@ -4693,3 +4738,6 @@ async fn delegated_turn_completion_wakes_remote_cloud_requester_only_for_non_sta
     );
     assert!(wakes[0].caller_observed_offline);
 }
+
+#[path = "mcp_remote_dispatch/interrupt.rs"]
+mod interrupt;

@@ -250,8 +250,11 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
       },
     },
     files: {
-      registerEditor({ extensions, Component }) {
-        for (const extension of extensions) add('fileEditor', extension.toLowerCase(), Component);
+      registerEditor({ extensions, Component, icon }) {
+        const iconUrl = icon ? assets.url(icon) : undefined;
+        for (const extension of extensions) {
+          add('fileEditor', extension.toLowerCase(), Component, undefined, undefined, iconUrl);
+        }
       },
     },
     screens: {

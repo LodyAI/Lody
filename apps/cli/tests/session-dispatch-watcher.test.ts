@@ -2792,7 +2792,26 @@ describe('SessionDispatchWatcher', () => {
     };
     const doc = new SessionDocument(repo as never, id, async () => {}, createSilentLogger());
     doc.roomId = `session-${id}`;
-    composeTestSessionDoc(doc, { history: [] });
+    composeTestSessionDoc(doc, {
+      history: [
+        { id: 'prior', role: 'user', status: 'failed', items: [], timestamp: 't0' },
+        {
+          id: 'assistant:prior',
+          role: 'assistant',
+          userTurnId: 'prior',
+          items: [],
+          timestamp: 't1',
+        },
+      ],
+    });
+    const service = new SessionExecutionService({
+      logger: createSilentLogger(),
+      workspaceId: 'workspace-1',
+      workspaceDocument: { repo, getOrCreateSessionDoc: async () => doc },
+      turnFinalization: {},
+      clearSessionActivePresence: vi.fn(),
+      sessionManager: { getSession: () => null, getPendingSession: () => null },
+    } as unknown as ConstructorParameters<typeof SessionExecutionService>[0]);
     await doc.pushMessageQueue(createQueueItem('held'));
     // Another session rewrite holds the lease during the first check.
     let leaseFree = false;
@@ -2803,6 +2822,7 @@ describe('SessionDispatchWatcher', () => {
       workspaceId: 'workspace-1' as WorkspaceId,
       workspaceDocument: { repo, getOrCreateSessionDoc: async () => doc } as never,
       executionService: {
+        closeDeadAssistantTurn: service.closeDeadAssistantTurn.bind(service),
         getExecutionSnapshot: () => ({
           hasActiveTurn: false,
           hasBlockingPendingCreate: false,
@@ -2819,9 +2839,13 @@ describe('SessionDispatchWatcher', () => {
       expect(await doc.getMessageQueue()).toHaveLength(1);
       expect(meta.messageQueueCheckedAt).toBe(1);
 
+      const finished = async () =>
+        (await doc.sessionData.history.readTurn('assistant:prior')).turn?.finished;
+      expect(await finished()).not.toBe(true);
       leaseFree = true;
       await runMaybeHandleSession(watcher, id);
       expect(await doc.getMessageQueue()).toHaveLength(0);
+      expect(await finished()).toBe(true);
       expect(startSession).toHaveBeenCalledWith(expect.objectContaining({ userTurnId: 'held' }), {
         dispatchSource: 'queue',
       });

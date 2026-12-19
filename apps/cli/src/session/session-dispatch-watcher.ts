@@ -153,6 +153,8 @@ type SessionDispatchWatcherDeps = {
   // keeps failing with an auth-looking error (likely an invalid/revoked token),
   // so a sustained problem is surfaced rather than silently retried forever.
   onFatalAuthFailure?: (error: Error) => void;
+  /** Returns true while this daemon owns a live in-flight permission/question prompt for the session. */
+  hasPendingPermissionRequest?: (sessionId: SessionId) => boolean;
   tonboHold?: TonboHoldHandle;
 };
 
@@ -1450,6 +1452,7 @@ export class SessionDispatchWatcher {
         meta,
         history: [] as SessionHistoryInput[], // deferred — only needed after guard checks
         ...this.deps.executionService.getExecutionSnapshot(sessionId),
+        hasPendingPermissionRequest: this.deps.hasPendingPermissionRequest?.(sessionId) ?? false,
       };
 
       const guardAction = resolveSessionDispatchAction(
@@ -1754,6 +1757,20 @@ export class SessionDispatchWatcher {
       }
 
       const dispatchSource = this.peekTurnSourceHint(sessionId, nextUserTurn.id);
+      // Promotion released its rewrite lease. Only a queue handoff on this
+      // machine pays for the tail read. Preserve outstanding crash recovery.
+      if (dispatchSource === 'queue') {
+        await this.deps.executionService
+          .closeDeadAssistantTurn?.(sessionId, {
+            requireSettledUserTurn: true,
+          })
+          .catch((error: unknown) => {
+            this.deps.logger.warn(
+              `[${sessionId}] Failed to close previous assistant: ${formatErrorMessage(error)}`
+            );
+          });
+        ensureActive();
+      }
       this.deps.tonboHold?.markActivity('user-turn');
       outcome = `dispatch-prepared-${dispatchAction.mode}-${dispatchSource}`;
       ensureActive();
