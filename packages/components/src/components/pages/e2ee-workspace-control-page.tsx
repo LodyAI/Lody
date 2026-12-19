@@ -230,6 +230,30 @@ const failureCards: Record<
     action: 'devices',
     secondary: 'recovery',
   },
+  storage: {
+    title: 'e2ee.failure.storage.title',
+    body: 'e2ee.failure.storage.body',
+    action: 'refresh',
+  },
+  'identity-busy': {
+    title: 'e2ee.failure.identityBusy.title',
+    body: 'e2ee.failure.identityBusy.body',
+    action: 'refresh',
+  },
+  permissions: {
+    title: 'e2ee.identity.permissionsTitle',
+    body: 'e2ee.identity.permissionsHelp',
+    action: 'refresh',
+  },
+  'protection-unavailable': {
+    title: 'e2ee.failure.protectionUnavailable.title',
+    body: 'e2ee.failure.protectionUnavailable.body',
+    action: 'refresh',
+  },
+  'restart-required': {
+    title: 'e2ee.identity.restartTitle',
+    body: 'e2ee.identity.restartHelp',
+  },
   'custody-locked': {
     title: 'e2ee.custody.locked.title',
     body: custodyFailureMessages['custody-locked'],
@@ -297,7 +321,15 @@ const failureActionLabel: Record<FailureAction, string> = {
 
 /** Network and sign-in problems clear on their own; the rest stop verification. */
 const failureTone = (kind: E2eeControlFailure['kind']) =>
-  kind === 'network' || kind === 'auth' || kind === 'approval-required' || kind === 'custody-locked'
+  kind === 'network' ||
+  kind === 'auth' ||
+  kind === 'approval-required' ||
+  kind === 'custody-locked' ||
+  kind === 'storage' ||
+  kind === 'identity-busy' ||
+  kind === 'permissions' ||
+  kind === 'protection-unavailable' ||
+  kind === 'restart-required'
     ? 'warning'
     : 'danger';
 

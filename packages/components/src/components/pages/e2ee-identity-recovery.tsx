@@ -75,7 +75,6 @@ export function E2eeIdentityRecovery({
   const lost = [
     'identity-lost',
     'corrupt',
-    'conflict',
     'missing-binding',
     'rewrap-failed',
     'local-history-recovery-required',
