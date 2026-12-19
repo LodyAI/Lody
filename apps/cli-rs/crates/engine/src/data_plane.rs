@@ -1203,8 +1203,13 @@ impl DataPlaneSyncPort for LoroEngineHub {
                         .ensure_watcher(self.engine(), &workspace_id.0, &key);
                     return hit;
                 }
-                let _cold_guard = self.cold_export_lock.lock();
-                let (snap_tx, mut replica) = self.load_flock_replica(workspace_id, &key)?;
+                // Serialize only the transient `FlockExportRaw` + Base64 decode phase;
+                // never hold `cold_export_lock` across `on_chunk` network backpressure so
+                // a slow or offline workspace cannot block another workspace's cold export.
+                let (snap_tx, mut replica) = {
+                    let _cold_guard = self.cold_export_lock.lock();
+                    self.load_flock_replica(workspace_id, &key)?
+                };
                 let server_vv = replica.version();
                 let server_version = encode_flock_vv(&server_vv)?;
                 let chunk_count = stream_flock_replica_to_json_chunks(
@@ -1214,7 +1219,6 @@ impl DataPlaneSyncPort for LoroEngineHub {
                     on_chunk,
                 )?;
                 drop(replica);
-                drop(_cold_guard);
                 self.flock_sync_cache.seed_room(
                     &workspace_id.0,
                     &key,
@@ -1262,13 +1266,14 @@ impl DataPlaneSyncPort for LoroEngineHub {
                         .ensure_watcher(self.engine(), &workspace_id.0, &key);
                     return hit;
                 }
-                let _cold_guard = self.cold_export_lock.lock();
-                let (snap_tx, mut replica) = self.load_flock_replica(workspace_id, &key)?;
+                let (snap_tx, mut replica) = {
+                    let _cold_guard = self.cold_export_lock.lock();
+                    self.load_flock_replica(workspace_id, &key)?
+                };
                 let server_vv = replica.version();
                 let server_version = encode_flock_vv(&server_vv)?;
                 let exported = replica.export_json_with_report(have_vv.as_ref(), None, None);
                 drop(replica);
-                drop(_cold_guard);
                 if !exported.report.is_empty() {
                     return Err(PortError::new(
                         PortErrorKind::Internal,

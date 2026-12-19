@@ -2954,3 +2954,70 @@ fn flock_wire_chunk_export_splits_large_room_and_converges_on_fresh_replica() {
     assert_eq!(seen_before_fail, 1);
     assert!(err.message.contains("simulated upload error"));
 }
+
+#[test]
+fn stalled_workspace_chunk_stream_does_not_block_sibling_workspace_cold_export() {
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, WireChunkExportOutcome};
+    use serde_json::json;
+    use std::sync::{Arc, mpsc};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let hub = LoroEngineHub::open_dir(tmp.path(), MachineId("m-iso".into())).unwrap();
+    let ws_a = WorkspaceId("ws-stalled-a".into());
+    let ws_b = WorkspaceId("ws-healthy-b".into());
+    let meta = DataPlaneRoom::Meta;
+
+    let val_a = json!("payload-a");
+    let val_b = json!("payload-b");
+    hub.flock_put_batch(&ws_a, &meta, &[(&["m", "s1", "title"][..], &val_a)])
+        .unwrap();
+    hub.flock_put_batch(&ws_b, &meta, &[(&["m", "s2", "title"][..], &val_b)])
+        .unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    let hub_a = Arc::clone(&hub);
+    let ws_a_thread = ws_a.clone();
+    let handle_a = std::thread::spawn(move || {
+        hub_a
+            .stream_room_delta_wire_chunks(
+                &ws_a_thread,
+                &DataPlaneRoom::Meta,
+                None,
+                16 * 1024,
+                &mut |_| {
+                    entered_tx.send(()).expect("signal entered");
+                    release_rx.recv().expect("wait for release");
+                    Ok(())
+                },
+            )
+            .expect("ws_a stream completes after release")
+    });
+
+    // Wait until workspace A is actively blocked inside `on_chunk` (simulating network backpressure).
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("ws_a must enter on_chunk");
+
+    // Workspace B must complete its cold export without waiting for workspace A.
+    let mut b_chunks = 0usize;
+    let b_outcome = hub
+        .stream_room_delta_wire_chunks(&ws_b, &meta, None, 16 * 1024, &mut |_| {
+            b_chunks += 1;
+            Ok(())
+        })
+        .expect("ws_b must not be blocked by ws_a");
+    assert!(matches!(
+        b_outcome,
+        WireChunkExportOutcome::Streamed { chunk_count: 1, .. }
+    ));
+    assert_eq!(b_chunks, 1);
+
+    release_tx.send(()).expect("release ws_a");
+    let a_outcome = handle_a.join().expect("ws_a thread join");
+    assert!(matches!(
+        a_outcome,
+        WireChunkExportOutcome::Streamed { chunk_count: 1, .. }
+    ));
+}
