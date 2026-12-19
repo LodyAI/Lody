@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { useAtomValue } from 'jotai';
 import { selectAtom } from 'jotai/utils';
-import { Ban, Check, CircleDashed, X } from 'lucide-react';
+import { Ban, Check, CheckCircle2, CircleDashed, X } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { Button } from '@lody/ui/button';
 import * as stylex from '@stylexjs/stylex';
@@ -198,6 +198,7 @@ export function CreatedSessionOperationCard({
   status,
   kind = 'create',
   detail,
+  settled = false,
   onNavigateSession,
 }: {
   sessionId: SessionId;
@@ -205,6 +206,8 @@ export function CreatedSessionOperationCard({
   status: CreatedSessionStatus;
   kind?: 'create' | 'chat';
   detail?: string;
+  /** The Session was marked settled: the mark becomes the settled check. */
+  settled?: boolean;
   onNavigateSession?: (target: SessionNavigationTarget) => void;
 }) {
   const { t } = useTranslation();
@@ -219,14 +222,16 @@ export function CreatedSessionOperationCard({
         })
       : identity.providerName
     : null;
-  const statusLabel =
-    status === 'created'
+  const statusLabel = settled
+    ? t('sessions.operationActivity.settledTag')
+    : status === 'created'
       ? kind === 'chat'
         ? t('sessions.operationProgress.status.created')
         : t('sessions.openedBy.status.created')
       : t(statusLabels[status]);
-  const Glyph =
-    status === 'succeeded'
+  const Glyph = settled
+    ? CheckCircle2
+    : status === 'succeeded'
       ? Check
       : status === 'failed'
         ? X
@@ -249,16 +254,17 @@ export function CreatedSessionOperationCard({
           <span
             role="status"
             data-session-creation-status={status}
+            data-session-settled={settled ? '' : undefined}
             {...stylex.props(
               taskStyles.mark,
-              status === 'succeeded'
+              settled || status === 'succeeded'
                 ? taskStyles.markDone
                 : status === 'failed'
                   ? taskStyles.markFailed
                   : taskStyles.markPending
             )}
           >
-            {status === 'running' ? (
+            {!settled && status === 'running' ? (
               <Spinner size="small" label={null} />
             ) : (
               <Glyph aria-hidden="true" {...stylex.props(taskStyles.glyph)} />

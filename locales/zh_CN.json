@@ -2426,6 +2426,7 @@
   "sessions.settledHistory.count": "已标记 {{count}} 个对话为已完成",
   "sessions.settledHistory.count_one": "已标记 {{count}} 个对话为已完成",
   "sessions.settledHistory.count_other": "已标记 {{count}} 个对话为已完成",
+  "sessions.operationActivity.settledTag": "已完成",
   "sessions.settledHistory.deferred": "完成后自动标记",
   "sessions.settledHistory.showMore": "显示更多",
   "sessions.settledHistory.showLess": "收起",

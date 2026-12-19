@@ -2300,6 +2300,7 @@
   "sessions.settledHistory.count": "Отмечено завершёнными: {{count}}",
   "sessions.settledHistory.count_one": "Отмечен завершённым {{count}} диалог",
   "sessions.settledHistory.count_other": "Отмечено завершёнными: {{count}}",
+  "sessions.operationActivity.settledTag": "Готово",
   "sessions.settledHistory.deferred": "Отметится по завершении",
   "sessions.settledHistory.showMore": "Показать ещё",
   "sessions.settledHistory.showLess": "Свернуть",

@@ -27,7 +27,8 @@ Ownership: [README.md](README.md).
   caches can hide the first user row. Keep activity labels/tones and one header inset.
 - Progress cards: [contract](README.md#creation-progress). Bind status to the
   target Turn and subscribe only to its title; `progressMessageId` deduplicates
-  creates only. Group same-kind cards (create or chat) in a five-card scroller;
+  creates only. Adjacent create/chat/settle records share one card listing each
+  Session once;
   retain hydration. Keep concrete cards; hide contentless successes and empty batches.
 - The scroll-to-latest control reveals its arrow during live work on hover or keyboard
   focus through StyleX ancestor selectors; never add presence state for that swap.

@@ -315,6 +315,9 @@ function SettledSessionRow({
         }
       >
         <span {...stylex.props(styles.rowLine)}>
+          {/* An empty mark column: titles share the header text's rail and the
+              sent/created rows' rail without repeating the header's check per row. */}
+          <span aria-hidden="true" {...stylex.props(taskStyles.mark)} />
           <span {...stylex.props(styles.title)}>{title}</span>
           {deferredLabel ? (
             <span title={deferredLabel} {...stylex.props(styles.detail)}>
@@ -366,8 +369,7 @@ export function SettledSessionList({
     overflowing && !expanded ? deduped.slice(0, SETTLED_SESSION_COLLAPSE_LIMIT) : deduped;
   const countLabel = t('sessions.settledHistory.count', {
     count: deduped.length,
-    defaultValue:
-      deduped.length === 1 ? 'Settled {{count}} session' : 'Settled {{count}} sessions',
+    defaultValue: deduped.length === 1 ? 'Settled {{count}} session' : 'Settled {{count}} sessions',
   });
   const ToggleIcon = expanded ? ChevronUp : ChevronDown;
   const toggleLabel = expanded
@@ -383,10 +385,7 @@ export function SettledSessionList({
       <div
         id={id}
         {...withClassName(
-          stylex.props(
-            taskStyles.rows,
-            expanded ? styles.listExpanded : styles.listCollapsed
-          ),
+          stylex.props(taskStyles.rows, expanded ? styles.listExpanded : styles.listCollapsed),
           expanded ? 'scrollbar-pro' : undefined
         )}
         data-vaul-no-drag=""
