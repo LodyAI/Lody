@@ -2218,6 +2218,25 @@ mod tests {
     use lody_app::{ClockPort, SequentialIdGenerator, VirtualClock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn chat_discovery_offers_interrupt_in_single_and_batch_requests() {
+        let chat = builtin_tool_definitions()
+            .iter()
+            .find(|tool| tool["name"] == "lody_session_chat")
+            .unwrap();
+        let properties = &chat["inputSchema"]["properties"];
+        for scope in [
+            properties,
+            &properties["defaults"]["properties"],
+            &properties["items"]["items"]["properties"],
+        ] {
+            assert_eq!(
+                scope["deliveryMode"]["enum"],
+                json!(["queue", "steer", "interrupt"])
+            );
+        }
+    }
+
     struct RecordingMcpAppService {
         ids: Arc<SequentialIdGenerator>,
         clock: Arc<VirtualClock>,

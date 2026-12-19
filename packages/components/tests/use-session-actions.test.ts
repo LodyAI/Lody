@@ -1205,6 +1205,16 @@ describe('useSessionActions', () => {
       });
       await actions.requestSessionCancel(sessionId, 'assistant-legacy', { interrupt: true });
       expect(control.getState().cancelRequest?.turnId).toBe('assistant-running');
+      runtime.requestSessionCancel = async () => {
+        throw new Error('offline');
+      };
+      await expect(
+        actions.requestSessionCancel(sessionId, 'assistant-running', {
+          interrupt: true,
+          confirm: true,
+        })
+      ).rejects.toThrow('Interrupt unconfirmed');
+      expect(control.getState().mq?.[0]?.paused).not.toBe(true);
       expect(metaRepo.getSession(sessionId)?.lastCanceledTurn).toBe(
         getSessionCancelRequestMarker(cancelRequest!.id)
       );

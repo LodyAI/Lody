@@ -7,7 +7,7 @@ use lody_mobile_projection::roost_history::{
     RawRoostTurn, RoostProjectionOptions, merge_loro_and_roost_entries,
     reconstruct_roost_entries_with_options,
 };
-use lody_mobile_projection::session::resolve_session_presence_banner;
+use lody_mobile_projection::session::session_presence_with_expiry;
 use lody_mobile_projection::{
     DEFAULT_ROOST_WINDOW, ItemDetailParams, ItemDetailResult, LoadOlderSessionParams,
     MachinePresence, OpenSessionParams, RestoreSessionSubscriptionsParams, RoostHistorySyncState,
@@ -114,6 +114,7 @@ struct TrackedSession {
     status: String,
     reason: Option<String>,
     presence_entries: Vec<(String, Value)>,
+    presence_expiry: tokio::sync::watch::Sender<Option<u64>>,
     last_edge_sig: Option<EmissionEdgeSignature>,
     has_published: bool,
     dirty: bool,
@@ -162,6 +163,7 @@ impl TrackedSession {
             status: "syncing".to_string(),
             reason: None,
             presence_entries: Vec::new(),
+            presence_expiry: tokio::sync::watch::channel(None).0,
             last_edge_sig: None,
             has_published: false,
             dirty: false,
@@ -788,9 +790,16 @@ impl WorkspaceSessionCoordinator {
             .chain(catalog_presence.iter())
             .map(|(k, v)| (k.as_str(), Some(v)))
             .collect();
-        let presence_live_json =
-            resolve_session_presence_banner(combined_presence, &session_id.0, now_ms)
-                .and_then(|banner| serde_json::to_value(banner).ok());
+        let live = session_presence_with_expiry(combined_presence, &session_id.0, now_ms);
+        let expiry = live.as_ref().map(|(_, expires)| *expires);
+        st.presence_expiry.send_if_modified(|current| {
+            if *current == expiry {
+                return false;
+            }
+            *current = expiry;
+            true
+        });
+        let presence_live_json = live.and_then(|(banner, _)| serde_json::to_value(banner).ok());
 
         let context_window = extract_context_window_usage(
             st.doc_value
@@ -2155,6 +2164,41 @@ impl WorkspaceSessionCoordinator {
                     };
                     if applied {
                         ephem_coord.schedule_session_emit(&ephem_sid, true);
+                    }
+                }
+            }
+        }));
+
+        // An agent that exits without clearing presence sends no further
+        // events. Wake only at the current heartbeat deadline, then re-read
+        // both rooms so a renewal racing the timer never clears a live turn.
+        let mut expiry = st.presence_expiry.subscribe();
+        let expiry_coord = Arc::clone(self);
+        let expiry_sid = session_id.clone();
+        let expiry_cancel = cancel.clone();
+        spawned.push(tokio::spawn(async move {
+            loop {
+                let deadline = *expiry.borrow_and_update();
+                let wait = async {
+                    let Some(deadline) = deadline else {
+                        return std::future::pending::<()>().await;
+                    };
+                    let now = expiry_coord.clock.now_epoch_ms().as_u64();
+                    tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(now))).await;
+                };
+                tokio::select! {
+                    () = expiry_cancel.cancelled() => break,
+                    res = expiry.changed() => if res.is_err() { break; },
+                    () = wait => {
+                        let active = {
+                            let store = expiry_coord.store.lock();
+                            store.workspace_e2ee_halt.is_none()
+                                && store.sessions.get(&expiry_sid).is_some_and(|s| !s.e2ee_halted)
+                        };
+                        if !active {
+                            break;
+                        }
+                        expiry_coord.schedule_session_emit(&expiry_sid, true);
                     }
                 }
             }

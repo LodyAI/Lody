@@ -3152,6 +3152,7 @@
   "sessions.messageQueue.guideAction": "引导",
   "sessions.messageQueue.interruptAndSend": "中断当前回复并发送此消息",
   "sessions.messageQueue.interruptAndSendAction": "中断并发送",
+  "sessions.messageQueue.interruptUnconfirmed": "尚未确认中断。请检查执行机器的连接，如果消息仍在排队，可以重试。",
   "sessions.messageQueue.sendAction": "发送",
   "sessions.messageQueue.attachmentOnly": "[附件]",
   "sessions.messageQueue.imageOnly": "[仅图片消息]",

@@ -3026,6 +3026,7 @@
   "sessions.messageQueue.guideAction": "방향 조정",
   "sessions.messageQueue.interruptAndSend": "진행 중인 응답을 중단하고 이 메시지 보내기",
   "sessions.messageQueue.interruptAndSendAction": "중단 후 전송",
+  "sessions.messageQueue.interruptUnconfirmed": "중단을 확인할 수 없습니다. 머신 연결을 확인하고 메시지가 아직 대기 중이면 다시 시도하세요.",
   "sessions.messageQueue.sendAction": "보내기",
   "sessions.messageQueue.attachmentOnly": "[첨부 파일]",
   "sessions.messageQueue.imageOnly": "[이미지 메시지]",

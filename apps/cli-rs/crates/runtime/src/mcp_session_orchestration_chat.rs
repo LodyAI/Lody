@@ -289,6 +289,7 @@ impl DaemonRuntime {
             ));
         };
 
+        let mut remote_interrupt = None;
         let (
             target_machine_id,
             local_runner_opt,
@@ -324,6 +325,7 @@ impl DaemonRuntime {
                     false,
                 ));
             }
+            remote_interrupt = prepared.interrupt;
             (
                 prepared.target_machine_id,
                 None,
@@ -609,6 +611,7 @@ impl DaemonRuntime {
         })
         .await
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        let newly_created = matches!(&accept_outcome, AcceptOperationOutcome::Created(_));
         let op_record = match accept_outcome {
             AcceptOperationOutcome::Created(op) => op,
             AcceptOperationOutcome::MatchedExisting(op) => {
@@ -761,16 +764,19 @@ impl DaemonRuntime {
                         item: json!({
                             "task": effective_prompt,
                             "userTurnId": user_turn_id,
-                            "operationId": operation_id,
+                            // Different requesters may choose the same operationId.
+                            "operationId": if is_remote && delivery_mode == "interrupt" { &user_turn_id } else { &operation_id },
                             "userId": requester_uid.0,
                             "author": author,
                             "acpSessionConfig": input_config,
                             "paused": false,
+                            "timestamp": now_iso,
                             "createdAt": now_ms,
                         }),
                     },
                 )?;
                 let mut meta_patch = BTreeMap::new();
+                meta_patch.insert("messageQueueUpdatedAt".to_string(), Value::from(now_ms));
                 meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
                 meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
                 data_plane.update_loro_session_meta_fields(
@@ -1193,7 +1199,9 @@ impl DaemonRuntime {
             delivery_label = "steered".to_string();
         } else {
             let write_res = if !already_has_user_entry {
-                persist_turn_ordinarily(has_ready_mq)
+                persist_turn_ordinarily(
+                    has_ready_mq || (is_remote && delivery_mode == "interrupt" && target_busy),
+                )
             } else {
                 self.recover_existing_chat_entry(
                     super::mcp_chat_recovery::ExistingChatRecoveryParams {
@@ -1274,7 +1282,17 @@ impl DaemonRuntime {
             .await?;
 
         let mut final_delivery = delivery_label;
-        if delivery_mode == "interrupt"
+        if newly_created
+            && !already_progressed
+            && !already_has_user_entry
+            && let Some(target) = remote_interrupt.as_ref()
+            && let Some(op) = updated.as_ref()
+            && self.interrupt_remote_chat(target, op, &user_turn_id).await
+        {
+            final_delivery = "interrupt_requested".to_string();
+        }
+        if newly_created
+            && delivery_mode == "interrupt"
             && let Some(ref obs_tid) = observed_active_tid
             && let Some(runner) = local_runner_opt
         {
