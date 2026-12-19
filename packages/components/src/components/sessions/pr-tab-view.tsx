@@ -1,6 +1,6 @@
 'use client';
 
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -68,7 +68,7 @@ import { Menu } from '@/ui/menu';
 import { PR_MERGE_METHODS } from './pr-merge-button';
 import { PrChangesView } from './pr-changes-view';
 import type { UseGitHubPrDiffResult } from '@/hooks/use-github-pr-diff';
-import type { PrCommitSelection } from '@/lib/github-pr-diff';
+import { sumPrFileStats, type PrCommitSelection } from '@/lib/github-pr-diff';
 import { useWindowClipboard } from '@/lib/popup-window-context';
 import { usePrLinkInterceptor } from '@/components/ai-gui/pr-link-context';
 
@@ -811,7 +811,13 @@ function PrStateLine({
   );
 }
 
-function PrMetaLine({ pr }: { pr: GitHubPullRequestDetails }) {
+function PrMetaLine({
+  pr,
+  lineStats,
+}: {
+  pr: GitHubPullRequestDetails;
+  lineStats: { additions: number; deletions: number } | null;
+}) {
   const { t } = useTranslation();
   const dot = (
     <span aria-hidden {...stylex.props(styles.metaDot)}>
@@ -837,9 +843,13 @@ function PrMetaLine({ pr }: { pr: GitHubPullRequestDetails }) {
           count: pr.commits,
         })}
       </span>
-      {dot}
-      <span {...stylex.props(styles.additions)}>+{pr.additions}</span>
-      <span {...stylex.props(styles.deletions)}>−{pr.deletions}</span>
+      {lineStats && (
+        <>
+          {dot}
+          <span {...stylex.props(styles.additions)}>+{lineStats.additions}</span>
+          <span {...stylex.props(styles.deletions)}>−{lineStats.deletions}</span>
+        </>
+      )}
       {dot}
       <span>
         {t('sessions.prTab.filesChanged', '{{count}} files', {
@@ -2337,6 +2347,21 @@ export const PrTabView = memo(function PrTabView({
       />
     ) : null;
 
+  const lineStats = useMemo(() => {
+    if (!pr) return null;
+    if (provider !== 'gitlab') {
+      return { additions: pr.additions, deletions: pr.deletions };
+    }
+    if (changes?.state === 'ready' && changes.selection.type === 'all') {
+      const summed = sumPrFileStats(changes.files);
+      return { additions: summed.additions, deletions: summed.deletions };
+    }
+    if (pr.additions > 0 || pr.deletions > 0) {
+      return { additions: pr.additions, deletions: pr.deletions };
+    }
+    return null;
+  }, [changes, pr, provider]);
+
   const summaryBody = (
     <div {...stylex.props(styles.gutter, embedded && styles.gutterEmbedded)}>
       <div {...stylex.props(styles.column, styles.body, embedded && styles.bodyEmbedded)}>
@@ -2362,7 +2387,7 @@ export const PrTabView = memo(function PrTabView({
             >
               <h2 {...stylex.props(styles.title, embedded && styles.titleEmbedded)}>{pr.title}</h2>
               <PrStateLine pr={pr} provider={provider} />
-              <PrMetaLine pr={pr} />
+              <PrMetaLine pr={pr} lineStats={lineStats} />
               {pr.stack && (
                 <section
                   aria-label={t('sessions.prTab.stack', 'Pull request stack')}
@@ -2565,11 +2590,11 @@ export const PrTabView = memo(function PrTabView({
             <Tabs.Tab value="summary">{t('sessions.prTab.summary', 'Summary')}</Tabs.Tab>
             <Tabs.Tab value="changes" disabled={!changes}>
               {t('sessions.prTab.changes', 'Changes')}
-              {pr && (
+              {lineStats && (
                 <>
                   {' '}
-                  <span {...stylex.props(styles.additions)}>+{pr.additions}</span>{' '}
-                  <span {...stylex.props(styles.deletions)}>−{pr.deletions}</span>
+                  <span {...stylex.props(styles.additions)}>+{lineStats.additions}</span>{' '}
+                  <span {...stylex.props(styles.deletions)}>−{lineStats.deletions}</span>
                 </>
               )}
             </Tabs.Tab>

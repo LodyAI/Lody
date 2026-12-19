@@ -15,6 +15,7 @@ import {
   type PrTabViewData,
   type PrTabViewState,
 } from '../src/components/sessions/pr-tab-view';
+import { PrChangesView } from '../src/components/sessions/pr-changes-view';
 import { PrLinkProvider, type PrLinkTarget } from '../src/components/ai-gui/pr-link-context';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
@@ -590,5 +591,149 @@ describe('PrTabView merge card', () => {
 
     render(queuedPr, { embedded: true });
     expect(container?.querySelector('.lucide-git-merge-queue')).not.toBeNull();
+  });
+
+  it('omits misleading +0 -0 0 files toolbar stats in error state and shows summed GitLab line stats only once diffs load', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    // PrChangesView in error state must show the error notice without rendering "+0 −0 0 files".
+    flushSync(() => {
+      root?.render(
+        withTestI18n(
+          createElement(PrChangesView, {
+            state: 'error',
+            commits: [],
+            files: [],
+            selection: { type: 'all' },
+            onSelectionChange: () => {},
+            contentByPath: new Map(),
+            onLoadFile: async () => {},
+            onRefresh: () => {},
+            error: new Error('GitLab HTTP 500'),
+            historical: false,
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(container.textContent).toContain('GitLab HTTP 500');
+    expect(container.textContent).not.toContain('0 files');
+    expect(container.textContent).not.toContain('+0');
+
+    // Once ready, PrChangesView displays accurate totals.
+    const loadedFiles = [
+      {
+        path: 'src/a.ts',
+        previousPath: null,
+        status: 'modified' as const,
+        additions: 12,
+        deletions: 4,
+        changes: 16,
+        sha: null,
+        blobUrl: null,
+        rawUrl: null,
+        patch: null,
+      },
+    ];
+    flushSync(() => {
+      root?.render(
+        withTestI18n(
+          createElement(PrChangesView, {
+            state: 'ready',
+            commits: [],
+            files: loadedFiles,
+            selection: { type: 'all' },
+            onSelectionChange: () => {},
+            contentByPath: new Map(),
+            onLoadFile: async () => {},
+            onRefresh: () => {},
+            error: null,
+            historical: false,
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(container.textContent).toContain('+12');
+    expect(container.textContent).toContain('−4');
+    expect(container.textContent).toContain('1 files');
+
+    // GitLab PrTabView omits placeholder +0 −0 while diffs errored, and shows real summed stats once ready.
+    const gitlabPr: GitHubPullRequestDetails = {
+      ...pullRequest,
+      htmlUrl: 'https://git.corp.internal/org/app/-/merge_requests/18',
+      additions: 0,
+      deletions: 0,
+      changedFiles: 34,
+    };
+    flushSync(() => {
+      root?.render(
+        withTestI18n(
+          createElement(PrTabView, {
+            provider: 'gitlab',
+            baseUrl: 'https://git.corp.internal',
+            repoFullName: 'org/app',
+            prNumber: 18,
+            state: 'ready',
+            data: {
+              ...data,
+              pullRequest: gitlabPr,
+              changes: {
+                state: 'error',
+                commits: [],
+                files: [],
+                range: null,
+                mergeBaseSha: null,
+                error: new Error('GitLab HTTP 500'),
+                contentByPath: new Map(),
+                refresh: async () => {},
+                loadFile: async () => {},
+                selection: { type: 'all' },
+                onSelectionChange: () => {},
+              },
+            },
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(container.textContent).not.toContain('+0');
+    expect(container.textContent).toContain('34 files');
+
+    flushSync(() => {
+      root?.render(
+        withTestI18n(
+          createElement(PrTabView, {
+            provider: 'gitlab',
+            baseUrl: 'https://git.corp.internal',
+            repoFullName: 'org/app',
+            prNumber: 18,
+            state: 'ready',
+            data: {
+              ...data,
+              pullRequest: gitlabPr,
+              changes: {
+                state: 'ready',
+                commits: [],
+                files: loadedFiles,
+                range: null,
+                mergeBaseSha: null,
+                error: null,
+                contentByPath: new Map(),
+                refresh: async () => {},
+                loadFile: async () => {},
+                selection: { type: 'all' },
+                onSelectionChange: () => {},
+              },
+            },
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(container.textContent).toContain('+12');
+    expect(container.textContent).toContain('−4');
   });
 });

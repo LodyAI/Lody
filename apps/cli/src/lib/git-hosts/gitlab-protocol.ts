@@ -33,6 +33,7 @@ export type GitLabConnectionTestResult =
   | {
       status: 'unreachable';
       tlsError: boolean;
+      notGitLab?: boolean;
       serverVersion?: string;
       error: string;
     };

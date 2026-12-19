@@ -363,13 +363,15 @@ export function PrChangesView({
             aria-label={t('sessions.prTab.filterFiles', 'Filter files')}
           />
         </div>
-        <span {...stylex.props(styles.stats)}>
-          <span {...stylex.props(styles.additions)}>+{stats.additions}</span>
-          <span {...stylex.props(styles.deletions)}>−{stats.deletions}</span>
-          <span {...stylex.props(styles.muted)}>
-            {files.length} {t('sessions.prTab.files', 'files')}
+        {state === 'ready' && (
+          <span {...stylex.props(styles.stats)}>
+            <span {...stylex.props(styles.additions)}>+{stats.additions}</span>
+            <span {...stylex.props(styles.deletions)}>−{stats.deletions}</span>
+            <span {...stylex.props(styles.muted)}>
+              {files.length} {t('sessions.prTab.files', 'files')}
+            </span>
           </span>
-        </span>
+        )}
       </div>
 
       {historical && (

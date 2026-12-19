@@ -42,11 +42,13 @@ and `gitlab-transport.ts`.
 - **Scoped GraphQL → REST v4 and `/diffs` → `/changes` fallbacks.** Latch REST
   v4 fallback per instance only on GraphQL schema incompatibility or disabled
   endpoints (`404`/`405`), never on transient `403`, `429`, or network failures.
-  Similarly, `fetchGitLabMrChanges` falls back from `/diffs` to legacy `/changes`
-  strictly on `GitLabHttpError` `404`/`405`, all interactive MR RPCs go through
+  Similarly, `fetchGitLabMrChanges` paginates `/diffs` (and single-commit `/diff`)
+  via `x-next-page` with a single bounded downgrade from `per_page=100` to
+  `per_page=20` on HTTP `500`, falls back from `/diffs` to legacy `/changes`
+  strictly on `GitLabHttpError` `404`/`405`, routes all interactive MR RPCs through
   `GitLabTransport.restJson`/`restRaw` on the interactive semaphore lane
-  (isolated from background PR polling), and optional sub-requests
-  (`optionalRestJson`) must always rethrow `401` so `withAuthedGitLab`
+  (isolated from background PR polling), and ensures optional sub-requests
+  (`optionalRestJson`) always rethrow `401` so `withAuthedGitLab`
   invalidates expired tokens.
 - **Canonical protocol classifiers.** `classifyGitLabCiStatus` and
   `classifyGitLabMergeability` in `gitlab-protocol.ts` are the single source of
@@ -57,10 +59,14 @@ and `gitlab-transport.ts`.
   `gitlab:<id>:unidentified`) with a single `gitlab:` prefix, never from token
   bytes; `/api/v4/user` failures must degrade to `:unidentified` rather than
   treating the token as unusable.
-- **Bounded discovery probes.** Candidate probing must enforce both a per-probe
-  timeout and an overall `AbortSignal` deadline well under the 35 s machine RPC
-  timeout, and classify TLS failures via structured error codes before message
-  heuristics.
+- **Bounded discovery probes and GitLab fingerprinting.** Candidate discovery
+  skips known non-GitLab public hosts (GitHub, Bitbucket, Azure DevOps, Codeup,
+  Gitee, Coding, Codeberg, Gitea, SourceHut), enforces both a per-probe timeout
+  and an overall `AbortSignal` deadline well under the 35 s machine RPC timeout,
+  classifies TLS failures via structured error codes before message heuristics,
+  requires a real GitLab `/api/v4/version` response fingerprint before reporting
+  `gitlab-auth-required`, and drops unconfigured `local-project` candidates whose
+  HTTP probe confirms a non-GitLab server.
 - **Secret-free managed worktree remotes.** `resolveGitLabGitTransport` must keep
   the Git `origin` clone URL free of embedded credentials and return host-scoped
   `(key, value)` config entries applied via `appendGitConfigEnvOverlay` (never
