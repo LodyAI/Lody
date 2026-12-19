@@ -309,11 +309,11 @@ importers:
         specifier: 1.2.0-beta.14
         version: 1.2.0-beta.14
       '@sorbetai/acp':
-        specifier: 0.1.0-alpha.47
-        version: 0.1.0-alpha.47(@aws-sdk/credential-provider-node@3.972.97)(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)(zod@4.6.7))(@earendil-works/pi-tui@1.6.0)(@modelcontextprotocol/server@2.0.0)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(typescript@5.9.3)(ws@8.19.0)
+        specifier: 0.1.0-alpha.48
+        version: 0.1.0-alpha.48(@aws-sdk/credential-provider-node@3.972.97)(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)(zod@4.6.7))(@earendil-works/pi-tui@1.6.0)(@modelcontextprotocol/server@2.0.0)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(typescript@5.9.3)(ws@8.19.0)
       '@sorbetai/control':
-        specifier: 0.1.0-alpha.47
-        version: 0.1.0-alpha.47(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
+        specifier: 0.1.0-alpha.48
+        version: 0.1.0-alpha.48(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
       better-sqlite3:
         specifier: 'catalog:'
         version: 13.0.3
@@ -7441,34 +7441,34 @@ packages:
   '@so-ric/colorspace@1.1.6':
     resolution: {integrity: sha512-/KiKkpHNOBgkFJwu9sh48LkHSMYGyuTcSFK/qMBdnOAlrRJzRSXAOFB5qwzaVQuDl8wAvHVMkaASQDReTahxuw==}
 
-  '@sorbetai/acp-darwin-arm64@0.1.0-alpha.47':
-    resolution: {integrity: sha512-Z8InBcbETQbtwpfNerHynVWyf/FgjGiCsb2px5alg8MlKQG1YtHsVJB9GvqHh8JPRkNkEAapuiqcKV3dgFW34g==}
+  '@sorbetai/acp-darwin-arm64@0.1.0-alpha.48':
+    resolution: {integrity: sha512-6tGEdZiCmYPlYsxboNMjZZgBSTpK2xEYguwDq+exeE4uQauXiw5w7XBtVmt5neaipj6dKISVmwZcHum0aCt+oA==}
     cpu: [arm64]
     os: [darwin]
     hasBin: true
 
-  '@sorbetai/acp-darwin-x64@0.1.0-alpha.47':
-    resolution: {integrity: sha512-paPgp0azN0fqyhlh0IbqF4xaklKjaGCX4lZ+rcAsgCegXY/eL0jGnagPWYp9XBg4K+P3n1WAThEmX+7CQa5nUQ==}
+  '@sorbetai/acp-darwin-x64@0.1.0-alpha.48':
+    resolution: {integrity: sha512-KP3MCUEz9Xw0OMbcdjXPSQnAMrf3dc/QCCaLksJzbMTALNoERclU0hQ60DMVpjqvtfeqGXmNPglEi7hIMN6YzA==}
     cpu: [x64]
     os: [darwin]
     hasBin: true
 
-  '@sorbetai/acp-linux-arm64@0.1.0-alpha.47':
-    resolution: {integrity: sha512-PaB/zmnQ362j9wwZGRdHsQfh4zx3kI4Mt2IghNIRnqJdB5UH2AO/hMhOsAQ9sMQBU7KqC0t4Uib/v78mYat+QA==}
+  '@sorbetai/acp-linux-arm64@0.1.0-alpha.48':
+    resolution: {integrity: sha512-rQB93psjDJ8NBrfDKjNE0yAicmqVI5Dp9wk6bFoF75Wk7RgQK4JRHNWTjIPQtS4QUOV4D3RFdJ8Xi8rx9LRMaA==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
     hasBin: true
 
-  '@sorbetai/acp-linux-x64@0.1.0-alpha.47':
-    resolution: {integrity: sha512-2gHcL46bxVIRCZutyTgqpddhv3qICN+/+s7SgYzKk2/UP/qf+zSbE4ComhZycZ10lbt58VBFvssxV3VPajzyYA==}
+  '@sorbetai/acp-linux-x64@0.1.0-alpha.48':
+    resolution: {integrity: sha512-UxvnZ10LO1c2s+pLylEE0LhaLB50C42y1d8gHFBK+OGr3MbTWNdlLSnUaugtoiobIyCJVGp+kgGkw0ootffEMg==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
     hasBin: true
 
-  '@sorbetai/acp@0.1.0-alpha.47':
-    resolution: {integrity: sha512-GXzKuaKsYhRm2rUc7bbSqiNngdrX5vsTUu/L+H5xfrOupp9t0OP692JtUUpRBKjeG3RhrLl79hrWjSRdrFsoAw==}
+  '@sorbetai/acp@0.1.0-alpha.48':
+    resolution: {integrity: sha512-yiGRahD4l/9YriEu6HfHLRqxEHGPcEOv9/pK2i4mTAmzwsFnAh7sbrBP7jq/R8Mo+vG5cpPqNjU4O7GHtV5PKg==}
     engines: {node: '>=22.22.0'}
     hasBin: true
     peerDependencies:
@@ -7483,28 +7483,28 @@ packages:
       typescript:
         optional: true
 
-  '@sorbetai/artifacts@0.1.0-alpha.47':
-    resolution: {integrity: sha512-rHIMK0g+XF10jhobV5llSUN0rKXB6QlzX5nErr7VH3MOo+DSPEynVzktCgR6YRQnewPtN39Y/01SgYXCPIy/Aw==}
+  '@sorbetai/artifacts@0.1.0-alpha.48':
+    resolution: {integrity: sha512-vLrj0BAPAZP7+TDZLlMwLLOCsCP0Uoyg0MOHPR6OvuQT/O7GQwFyzzQGUYYuKXLkO+eb1RdIl8ZA76R4CNNn7g==}
 
-  '@sorbetai/context@0.1.0-alpha.47':
-    resolution: {integrity: sha512-h9dLowcM9b0+93NwA+Bq6nSr6dyAU/Q0CIkmo9GGlT4zn5l5ENvifzxDLGLOJJgopXUaGhXF/+/iy9aWOyaWuw==}
+  '@sorbetai/context@0.1.0-alpha.48':
+    resolution: {integrity: sha512-RF3KWeIBkpZ6aiGDVCKGT4qopI0rRNUVDz129oNMmDkIZ/J1e2c8ib25NxCFZ92b9Rf7ftqtqKXsLA40ZjqK0A==}
 
-  '@sorbetai/control@0.1.0-alpha.47':
-    resolution: {integrity: sha512-uOAuvoAtCtFHfItc6MH0TIN+vDbZu1aDKVSm192WobrLlDkoAtjgWXFnFNh00hJQswZkt/4N/QY/RNsTBVt0NQ==}
+  '@sorbetai/control@0.1.0-alpha.48':
+    resolution: {integrity: sha512-Ek1cZkb0tBi+eQfw5VWnfOgY2bGHVBeXfRJAji6eQ/HXPdtxQU42v33AxEwgebapXJVcwuAYf5dEjTFMhD3a6A==}
     engines: {node: '>=22.22.0'}
 
-  '@sorbetai/plugins@0.1.0-alpha.47':
-    resolution: {integrity: sha512-5sOB4YNg/ysA9WB91id2/OV8c5UX/+mRbaX2m6ay1Wib5qfdiNFMQi4lSDjV5NvRj7Zwe+c8x12Gxjul/pgpYQ==}
+  '@sorbetai/plugins@0.1.0-alpha.48':
+    resolution: {integrity: sha512-XsB4gt0bi32cuS7phk7Obu7e9iWwM1hiPRB6KtKTY8+jBUZwE6m6OqQUXjj2B/sfmQiVXNOA2x7qaWjuyJE6Mw==}
 
-  '@sorbetai/providers@0.1.0-alpha.47':
-    resolution: {integrity: sha512-I0PrUNRxV+udBNFTCRAmb38CyIsIXpClFL1p0LOUAcumca+aKyuTH7SZPJxe1CmXZGq3WtbdXq4ZgDkbostrng==}
+  '@sorbetai/providers@0.1.0-alpha.48':
+    resolution: {integrity: sha512-gzaiFHte0/mKAOzv529onyPNbAckWJgggmevMky4OMBbRwo2WB6gbsVGkw160hf96JZqDOoh3Gm+TRyC07w5BQ==}
     engines: {node: '>=22.22.0'}
 
-  '@sorbetai/runtime@0.1.0-alpha.47':
-    resolution: {integrity: sha512-FmQd/kp5bgfNqTxrW5/d2vjfdClwA2xfF54BJ2jZ/bIR/hgZrx+WdHShd/s/7D5jWHDYC8v+0CsKfe91v97HzA==}
+  '@sorbetai/runtime@0.1.0-alpha.48':
+    resolution: {integrity: sha512-heKG8hITzjacqbj7FRqHfnQWY0+CpacdbOnBKUbBH2Q34Y72jpzaKyis5Sa628e5DG6MqcjvPL83E61O7U1nkQ==}
 
-  '@sorbetai/schema@0.1.0-alpha.47':
-    resolution: {integrity: sha512-PWnmB9oJFHU5yU0Lsa0aSJ5EH21UMcu2T7ZX5dGK4oJVeEg5tpaNR8EYympYfQQY6NqnL1bliNQ36A5odh/BKw==}
+  '@sorbetai/schema@0.1.0-alpha.48':
+    resolution: {integrity: sha512-iG2QN9jpcvEWkiizz3iAw2jRiBwRUtNvYGdbT1yv9pYxFeVDArJGpGgQE4ceYdou2Dr6oGirtY1U5lt55G4WFg==}
 
   '@sqlite.org/sqlite-wasm@3.50.1-build1':
     resolution: {integrity: sha512-yH4M/SHN98NibniIwTVk6rwTJjy7n39l7zwWY3u+qsfZBGTi4lC1uEl2NDvIlkzsFtfCBvHBJJFJ1iuU3UzzEQ==}
@@ -20253,19 +20253,19 @@ snapshots:
       color: 5.0.3
       text-hex: 1.0.0
 
-  '@sorbetai/acp-darwin-arm64@0.1.0-alpha.47':
+  '@sorbetai/acp-darwin-arm64@0.1.0-alpha.48':
     optional: true
 
-  '@sorbetai/acp-darwin-x64@0.1.0-alpha.47':
+  '@sorbetai/acp-darwin-x64@0.1.0-alpha.48':
     optional: true
 
-  '@sorbetai/acp-linux-arm64@0.1.0-alpha.47':
+  '@sorbetai/acp-linux-arm64@0.1.0-alpha.48':
     optional: true
 
-  '@sorbetai/acp-linux-x64@0.1.0-alpha.47':
+  '@sorbetai/acp-linux-x64@0.1.0-alpha.48':
     optional: true
 
-  '@sorbetai/acp@0.1.0-alpha.47(@aws-sdk/credential-provider-node@3.972.97)(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)(zod@4.6.7))(@earendil-works/pi-tui@1.6.0)(@modelcontextprotocol/server@2.0.0)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(typescript@5.9.3)(ws@8.19.0)':
+  '@sorbetai/acp@0.1.0-alpha.48(@aws-sdk/credential-provider-node@3.972.97)(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)(zod@4.6.7))(@earendil-works/pi-tui@1.6.0)(@modelcontextprotocol/server@2.0.0)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(typescript@5.9.3)(ws@8.19.0)':
     dependencies:
       '@agentclientprotocol/sdk': 2.12.1(@modelcontextprotocol/server@2.0.0)(zod@4.6.7)
       '@anthropic-ai/sandbox-runtime': 0.0.81
@@ -20297,10 +20297,10 @@ snapshots:
     optionalDependencies:
       '@earendil-works/pi-coding-agent': 1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.19.0)(zod@4.6.7)
       '@earendil-works/pi-tui': 1.6.0
-      '@sorbetai/acp-darwin-arm64': 0.1.0-alpha.47
-      '@sorbetai/acp-darwin-x64': 0.1.0-alpha.47
-      '@sorbetai/acp-linux-arm64': 0.1.0-alpha.47
-      '@sorbetai/acp-linux-x64': 0.1.0-alpha.47
+      '@sorbetai/acp-darwin-arm64': 0.1.0-alpha.48
+      '@sorbetai/acp-darwin-x64': 0.1.0-alpha.48
+      '@sorbetai/acp-linux-arm64': 0.1.0-alpha.48
+      '@sorbetai/acp-linux-x64': 0.1.0-alpha.48
       typescript: 5.9.3
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
@@ -20315,26 +20315,26 @@ snapshots:
       - utf-8-validate
       - ws
 
-  '@sorbetai/artifacts@0.1.0-alpha.47':
+  '@sorbetai/artifacts@0.1.0-alpha.48':
     dependencies:
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/schema': 0.1.0-alpha.47
+      '@sorbetai/schema': 0.1.0-alpha.48
       es-toolkit: 1.54.0
 
-  '@sorbetai/context@0.1.0-alpha.47':
+  '@sorbetai/context@0.1.0-alpha.48':
     dependencies:
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/schema': 0.1.0-alpha.47
+      '@sorbetai/schema': 0.1.0-alpha.48
       es-toolkit: 1.54.0
 
-  '@sorbetai/control@0.1.0-alpha.47(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)':
+  '@sorbetai/control@0.1.0-alpha.48(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)':
     dependencies:
       '@earendil-works/pi-ai': 1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/artifacts': 0.1.0-alpha.47
-      '@sorbetai/providers': 0.1.0-alpha.47(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
-      '@sorbetai/runtime': 0.1.0-alpha.47
-      '@sorbetai/schema': 0.1.0-alpha.47
+      '@sorbetai/artifacts': 0.1.0-alpha.48
+      '@sorbetai/providers': 0.1.0-alpha.48(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
+      '@sorbetai/runtime': 0.1.0-alpha.48
+      '@sorbetai/schema': 0.1.0-alpha.48
       es-toolkit: 1.54.0
       race-signal: 2.0.2
       typescript: 5.9.3
@@ -20352,11 +20352,11 @@ snapshots:
       - ws
       - zod
 
-  '@sorbetai/plugins@0.1.0-alpha.47':
+  '@sorbetai/plugins@0.1.0-alpha.48':
     dependencies:
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/context': 0.1.0-alpha.47
-      '@sorbetai/schema': 0.1.0-alpha.47
+      '@sorbetai/context': 0.1.0-alpha.48
+      '@sorbetai/schema': 0.1.0-alpha.48
       acorn: 8.19.0
       acorn-walk: 8.3.5
       canonicalize: 5.1.0
@@ -20364,11 +20364,11 @@ snapshots:
       ensure-error: 5.0.0
       es-toolkit: 1.54.0
 
-  '@sorbetai/providers@0.1.0-alpha.47(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)':
+  '@sorbetai/providers@0.1.0-alpha.48(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)':
     dependencies:
       '@earendil-works/pi-ai': 1.6.0(@aws-sdk/credential-provider-node@3.972.97)(@modelcontextprotocol/sdk@1.29.0(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@6.29.2)(ws@8.19.0)(zod@4.6.7)
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/schema': 0.1.0-alpha.47
+      '@sorbetai/schema': 0.1.0-alpha.48
       ensure-error: 5.0.0
       es-toolkit: 1.54.0
       race-signal: 2.0.2
@@ -20386,20 +20386,20 @@ snapshots:
       - ws
       - zod
 
-  '@sorbetai/runtime@0.1.0-alpha.47':
+  '@sorbetai/runtime@0.1.0-alpha.48':
     dependencies:
       '@earendil-works/pi-schema': 1.6.0
-      '@sorbetai/artifacts': 0.1.0-alpha.47
-      '@sorbetai/context': 0.1.0-alpha.47
-      '@sorbetai/plugins': 0.1.0-alpha.47
-      '@sorbetai/schema': 0.1.0-alpha.47
+      '@sorbetai/artifacts': 0.1.0-alpha.48
+      '@sorbetai/context': 0.1.0-alpha.48
+      '@sorbetai/plugins': 0.1.0-alpha.48
+      '@sorbetai/schema': 0.1.0-alpha.48
       ensure-error: 5.0.0
       es-toolkit: 1.54.0
       eventemitter3: 5.0.4
       minisearch: 7.2.0
       race-signal: 2.0.2
 
-  '@sorbetai/schema@0.1.0-alpha.47':
+  '@sorbetai/schema@0.1.0-alpha.48':
     dependencies:
       '@earendil-works/pi-schema': 1.6.0
       es-toolkit: 1.54.0
