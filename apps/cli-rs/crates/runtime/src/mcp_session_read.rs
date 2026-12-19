@@ -18,6 +18,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+enum HistoryRead {
+    None,
+    LocalList,
+    Full,
+}
+
 impl DaemonRuntime {
     pub(crate) async fn authorize_mcp_caller(
         &self,
@@ -148,6 +154,43 @@ impl DaemonRuntime {
         self.load_workspace_session_metas(workspace_id).await
     }
 
+    /// Listing already has the archive flags in its Meta snapshot. Re-reading
+    /// each row twice both races that snapshot and turns a page into N+1 reads.
+    async fn load_session_list_metas(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<BTreeMap<String, NormalizedSessionMeta>> {
+        let Some(dp) = &self.data_plane else {
+            return self.load_workspace_session_metas(workspace_id).await;
+        };
+        let now = self.deps.clock.now_epoch_ms().as_i64();
+        let mut by_id = BTreeMap::new();
+        let normalize = |sid: &str, fields: &serde_json::Map<String, Value>| {
+            let mut meta = normalize_meta_from_fields(sid, fields, now);
+            meta.config_options = None;
+            meta.archived |= self
+                .archived_sessions
+                .read()
+                .get(&(workspace_id.clone(), SessionId(sid.to_owned())))
+                == Some(&false)
+                || self
+                    .loro_runner
+                    .as_ref()
+                    .is_some_and(|r| r.is_session_archived(workspace_id, sid));
+            meta
+        };
+        if !dp.try_visit_live_sessions(workspace_id, &mut |sid, fields| {
+            by_id.insert(sid.to_owned(), normalize(sid, fields));
+        })? {
+            by_id.clear();
+            dp.visit_workspace_session_meta_fields(workspace_id, &mut |sid, fields| {
+                by_id.insert(sid.to_owned(), normalize(sid, fields));
+            })?;
+        }
+        self.add_live_actors(workspace_id, &mut by_id, now).await;
+        Ok(by_id)
+    }
+
     pub(super) async fn load_workspace_session_metas(
         &self,
         workspace_id: &WorkspaceId,
@@ -236,6 +279,21 @@ impl DaemonRuntime {
         by_id: &mut BTreeMap<String, NormalizedSessionMeta>,
         now_ms: i64,
     ) {
+        self.add_live_actors(workspace_id, by_id, now_ms).await;
+        for meta in by_id.values_mut() {
+            if !meta.archived && self.is_session_archived(workspace_id, &SessionId(meta.id.clone()))
+            {
+                meta.archived = true;
+            }
+        }
+    }
+
+    async fn add_live_actors(
+        &self,
+        workspace_id: &WorkspaceId,
+        by_id: &mut BTreeMap<String, NormalizedSessionMeta>,
+        now_ms: i64,
+    ) {
         let ws_handles = self.workspaces.read().workspace_sessions(workspace_id);
         for (sid, handle) in ws_handles {
             if by_id.contains_key(&sid.0) {
@@ -265,12 +323,6 @@ impl DaemonRuntime {
                     )
                 },
             );
-        }
-        for meta in by_id.values_mut() {
-            if !meta.archived && self.is_session_archived(workspace_id, &SessionId(meta.id.clone()))
-            {
-                meta.archived = true;
-            }
         }
     }
 
@@ -350,11 +402,48 @@ impl DaemonRuntime {
         Ok((entries, doc_queued_count))
     }
 
+    // A queue lookup can load a whole legacy document. Only probe a local
+    // queue with a change signal or a separate Roost history store. Remote
+    // summaries use the published count, never a stale local document.
+    fn list_queue_hint(
+        &self,
+        dp: &dyn lody_ports::DataPlaneSyncPort,
+        workspace_id: &WorkspaceId,
+        meta: &NormalizedSessionMeta,
+    ) -> usize {
+        let local = meta.machine_id == self.deps.machine_id.0 || meta.machine_id.is_empty();
+        if local && (meta.history_backend.as_deref() == Some("roost") || meta.queue_updated) {
+            return usize::from(
+                dp.has_ready_loro_mq_entry(workspace_id, &meta.id)
+                    .unwrap_or(meta.queue_pending),
+            );
+        }
+        usize::from(meta.queue_pending)
+    }
+
     pub(super) async fn resolve_session_live_and_snapshot(
         &self,
         workspace_id: &WorkspaceId,
         meta: &NormalizedSessionMeta,
         read_doc: bool,
+    ) -> (LiveSignal, Option<String>, usize, Option<Value>) {
+        self.resolve_execution_snapshot(
+            workspace_id,
+            meta,
+            if read_doc {
+                HistoryRead::Full
+            } else {
+                HistoryRead::None
+            },
+        )
+        .await
+    }
+
+    async fn resolve_execution_snapshot(
+        &self,
+        workspace_id: &WorkspaceId,
+        meta: &NormalizedSessionMeta,
+        history: HistoryRead,
     ) -> (LiveSignal, Option<String>, usize, Option<Value>) {
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
@@ -443,7 +532,11 @@ impl DaemonRuntime {
         }
 
         if !handle_active && let Some(runner) = &self.loro_runner {
-            let runner_status = runner.live_status(workspace_id, &meta.id, true);
+            let runner_status = if matches!(history, HistoryRead::LocalList) {
+                runner.cached_live_status(workspace_id, &meta.id)
+            } else {
+                runner.live_status(workspace_id, &meta.id, true)
+            };
             live.observed_at_ms = i64::try_from(runner_status.observed_at_ms).unwrap_or(now_i64);
             match runner_status.state.as_str() {
                 "initializing" => {
@@ -479,16 +572,20 @@ impl DaemonRuntime {
             }
         }
 
-        let (entries, doc_queued) = if read_doc {
-            self.read_session_raw_history_entries(
-                workspace_id,
-                &meta.id,
-                meta.history_backend.as_deref(),
-            )
-            .await
-            .unwrap_or_default()
-        } else {
-            (Vec::new(), 0)
+        let (entries, doc_queued) = match (&history, &self.data_plane) {
+            (HistoryRead::None, _) => (Vec::new(), 0),
+            (HistoryRead::LocalList, Some(dp)) => (
+                Vec::new(),
+                self.list_queue_hint(dp.as_ref(), workspace_id, meta),
+            ),
+            _ => self
+                .read_session_raw_history_entries(
+                    workspace_id,
+                    &meta.id,
+                    meta.history_backend.as_deref(),
+                )
+                .await
+                .unwrap_or_default(),
         };
         let retired = retired_turn_ids(meta, &entries);
         let pending_activation = has_pending_user_turn_activation(meta, &retired);
@@ -501,7 +598,7 @@ impl DaemonRuntime {
             live.source = "pointer";
         }
 
-        if !read_doc {
+        if matches!(history, HistoryRead::None) {
             let deps_q = Arc::clone(&self.deps);
             let ws_q = workspace_id.clone();
             let sid_q = sid.clone();
@@ -1349,7 +1446,7 @@ impl DaemonRuntime {
             .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty());
 
-        let all = self.load_workspace_session_metas(&workspace_id).await?;
+        let all = self.load_session_list_metas(&workspace_id).await?;
         let opened_by_resolved = match query.opened_by.as_deref() {
             Some("current") => Some(caller_sid.0.clone()),
             Some(sel) => match self.resolve_session_selector(
@@ -1563,7 +1660,7 @@ impl DaemonRuntime {
                 break;
             }
             let (live, active_turn_id, queued_count, _) = self
-                .resolve_session_live_and_snapshot(&workspace_id, meta, true)
+                .resolve_execution_snapshot(&workspace_id, meta, HistoryRead::LocalList)
                 .await;
             let (exec_state, _) = Self::resolve_execution_state_and_phase(
                 &live,

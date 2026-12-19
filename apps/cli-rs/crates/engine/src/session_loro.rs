@@ -445,7 +445,7 @@ pub(crate) fn read_session_meta_entry(
 }
 
 pub(crate) use meta_scan::{
-    list_machine_pr_poll_sessions, list_machine_sessions_needing_dispatch,
+    list_diff_children, list_machine_pr_poll_sessions, list_machine_sessions_needing_dispatch,
     list_session_meta_snapshots_paged, meta_fields_to_snapshot, scan_machine_session_lifecycle,
 };
 
@@ -542,6 +542,8 @@ use roost::{
 mod admission;
 mod late_repair;
 mod meta_scan;
+pub(crate) use meta_scan::LifecycleScans;
+pub(crate) use meta_scan::visit_active_sessions_once;
 mod prepared_history;
 mod queue;
 mod system_notice;

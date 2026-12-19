@@ -17,7 +17,7 @@ use loro_repo_engine::{ClientRequest, RepoEngine, RoomKey, RoomKind, RpcResult};
 use loro_repo_types::{ClientEnvelope, ServerMessage, TxId, WireValue};
 use parking_lot::{Condvar, Mutex};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -97,7 +97,34 @@ fn room_cache_key(namespace: &str, room: &RoomKey) -> RoomCacheKey {
     (namespace.to_owned(), room.kind, room.id.clone())
 }
 
+struct MetaChange {
+    from: TxId,
+    to: TxId,
+    sessions: BTreeSet<String>,
+}
+
+fn changed_sessions(items: &[(String, CachedFlockRegister)]) -> Option<BTreeSet<String>> {
+    if items.is_empty() || items.len() > 64 {
+        return None;
+    }
+    let mut ids = BTreeSet::new();
+    for (key, _) in items {
+        let parts: Vec<Value> = serde_json::from_str(key).ok()?;
+        if !matches!(parts.first()?.as_str()?, "e" | "m") {
+            continue;
+        }
+        if let Some(id) = parts.get(1)?.as_str()?.strip_prefix("session-") {
+            if id.len() > 128 || ids.len() >= 16 {
+                return None;
+            }
+            ids.insert(id.to_owned());
+        }
+    }
+    Some(ids)
+}
+
 struct FlockRoomCacheEntry {
+    session_changes: VecDeque<MetaChange>,
     /// Exact `room_tx_id` at which `version` is valid (`TxId::ZERO` means unseeded/stale).
     room_tx_id: TxId,
     /// Authoritative (or monotonically merged) Flock version vector at `room_tx_id`.
@@ -118,6 +145,7 @@ impl FlockRoomCacheEntry {
     fn new_seeded(room_tx_id: TxId, version: FlockVersionVector, encoded_version: String) -> Self {
         Self {
             room_tx_id,
+            session_changes: VecDeque::new(),
             floor_version: version.clone(),
             version,
             encoded_version,
@@ -192,6 +220,43 @@ impl FlockSyncCache {
             }),
             cmd_tx: Mutex::new(None),
         }
+    }
+
+    /// A missing link (including watcher startup, gaps and large writes) forces a full scan.
+    pub(crate) fn changed_meta_sessions(
+        &self,
+        namespace: &str,
+        from: TxId,
+        to: TxId,
+    ) -> Option<BTreeSet<String>> {
+        let key = room_cache_key(namespace, &RoomKey::meta());
+        let mut rooms = self.inner.rooms.lock();
+        for attempt in 0..2 {
+            let entry = rooms.get(&key)?;
+            let mut cursor = from;
+            let mut ids = BTreeSet::new();
+            for event in &entry.session_changes {
+                if event.from != cursor {
+                    continue;
+                }
+                ids.extend(event.sessions.iter().cloned());
+                if ids.len() > 16 {
+                    return None;
+                }
+                cursor = event.to;
+                if cursor == to {
+                    return Some(ids);
+                }
+            }
+            if attempt == 0 && entry.sub_id.is_some() {
+                self.inner
+                    .notify
+                    .wait_for(&mut rooms, Duration::from_millis(4));
+            } else {
+                break;
+            }
+        }
+        None
     }
 
     /// Attempts to satisfy `export_room_delta` from cache without calling `FlockExportRaw`.
@@ -792,6 +857,22 @@ async fn run_watcher_connection(
                 let parsed = (!gap).then(|| parse_register_changes(&changes)).flatten();
                 let mut rooms = inner.rooms.lock();
                 if let Some(entry) = rooms.get_mut(&key) {
+                    // The import path can advance the sync watermark before this message arrives.
+                    // Track the watcher chain independently, including deletes and ownership changes.
+                    if key.1 == RoomKey::meta().kind {
+                        if let Some(sessions) = parsed.as_deref().and_then(changed_sessions) {
+                            if entry.session_changes.len() >= 32 {
+                                entry.session_changes.pop_front();
+                            }
+                            entry.session_changes.push_back(MetaChange {
+                                from: from_room_tx_id,
+                                to: room_tx_id,
+                                sessions,
+                            });
+                        } else {
+                            entry.session_changes.clear();
+                        }
+                    }
                     if gap {
                         entry.invalidate_state();
                     } else if entry.room_tx_id == from_room_tx_id {

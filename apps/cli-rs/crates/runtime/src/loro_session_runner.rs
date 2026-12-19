@@ -776,6 +776,24 @@ impl LoroSessionRunner {
         session_id: &str,
         include_activity: bool,
     ) -> SessionLiveStatus {
+        self.live_status_inner(workspace_id, session_id, include_activity, false)
+    }
+
+    pub(crate) fn cached_live_status(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> SessionLiveStatus {
+        self.live_status_inner(workspace_id, session_id, true, true)
+    }
+
+    fn live_status_inner(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        include_activity: bool,
+        cached_only: bool,
+    ) -> SessionLiveStatus {
         let now = self.deps.clock.now_epoch_ms().as_u64();
         let slot_opt = {
             let map = self.slots.lock();
@@ -788,6 +806,7 @@ impl LoroSessionRunner {
                     .map(|s| (workspace_id.clone(), Arc::clone(s)))
             }
         };
+        let include_activity = include_activity && (!cached_only || slot_opt.is_some());
         build_live_status_from_slot(
             slot_opt,
             workspace_id,

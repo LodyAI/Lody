@@ -453,6 +453,10 @@ fn collect_diff_store_session_ids(
     machine: &str,
 ) -> Option<Vec<SessionId>> {
     let mut ids = vec![SessionId(owner.to_string())];
+    if let Some(children) = dp.list_diff_children(ws, machine, owner).ok()? {
+        ids.extend(children);
+        return Some(ids);
+    }
     for (sid, fields) in dp.list_workspace_session_meta_fields(ws).ok()? {
         if !is_deleted_fields(&fields)
             && is_machine_authorized(&fields, machine)

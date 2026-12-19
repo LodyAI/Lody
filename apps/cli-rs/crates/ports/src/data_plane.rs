@@ -1825,6 +1825,29 @@ pub trait DataPlaneSyncPort: Send + Sync {
             .find(|entry| entry["id"] == turn_id))
     }
 
+    /// Try a single live scan. False means the caller must discard every
+    /// provisional row and switch to an immutable snapshot.
+    fn try_visit_live_sessions(
+        &self,
+        workspace_id: &WorkspaceId,
+        visit: &mut dyn FnMut(&str, &serde_json::Map<String, Value>),
+    ) -> PortResult<bool> {
+        self.visit_workspace_session_meta_fields(workspace_id, visit)?;
+        Ok(true)
+    }
+
+    /// Visit active sessions from one read snapshot. Discard collected results on error.
+    fn visit_workspace_session_meta_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+        visit: &mut dyn FnMut(&str, &serde_json::Map<String, Value>),
+    ) -> PortResult<()> {
+        for (id, fields) in self.list_workspace_session_meta_fields(workspace_id)? {
+            visit(&id, &fields);
+        }
+        Ok(())
+    }
+
     fn list_workspace_session_meta_fields(
         &self,
         _workspace_id: &WorkspaceId,
@@ -2158,6 +2181,17 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _workspace_id: &WorkspaceId,
         _machine_id: &str,
     ) -> PortResult<Option<MachineSessionLifecycleScan>> {
+        Ok(None)
+    }
+
+    /// Non-deleted, active direct children owned by the specified machine, including archives.
+    /// None means this adapter requires the full metadata fallback for diff aggregation.
+    fn list_diff_children(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _owner: &str,
+    ) -> PortResult<Option<Vec<SessionId>>> {
         Ok(None)
     }
 

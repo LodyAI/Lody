@@ -718,7 +718,7 @@ impl LoroEngineHub {
         Ok(doc)
     }
 
-    fn probe_flock_room_tx(
+    pub(crate) fn probe_flock_room_tx(
         &self,
         workspace_id: &WorkspaceId,
         room: &RoomKey,
@@ -748,6 +748,14 @@ impl LoroEngineHub {
         room: &RoomKey,
     ) -> PortResult<(TxId, Flock)> {
         self.ensure_room(workspace_id, room, BTreeMap::new())?;
+        self.read_flock_replica(workspace_id, room)
+    }
+
+    fn read_flock_replica(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+    ) -> PortResult<(TxId, Flock)> {
         let res = self
             .engine()
             .execute(ClientRequest::FlockExportRaw {
@@ -787,6 +795,91 @@ impl LoroEngineHub {
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
         flock.set_read_cache_budget_bytes(0);
         Ok((room_tx_id, flock))
+    }
+
+    // Reconnecting to an almost identical Meta snapshot should cost O(changes)
+    // in decoded records. A version vector alone cannot prove key coverage.
+    fn reduce_meta_snapshot(
+        &self,
+        workspace: &WorkspaceId,
+        remote: &mut Flock,
+    ) -> PortResult<Option<(TxId, ExportBundle)>> {
+        let room = RoomKey::meta();
+        let (tx, mut local) = {
+            let _guard = self.cold_export_lock.lock();
+            self.load_flock_replica(workspace, &room)?
+        };
+        local.set_read_cache_budget_bytes(2 * 1024 * 1024);
+        let seen = local
+            .try_version()
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let mut changes = BTreeMap::new();
+        let mut complete = true;
+        let mut overflow = false;
+        let mut size = 0;
+        let scan = remote.visit_export_json(None, None, None, |key, raw| {
+            if overflow || !complete {
+                return;
+            }
+            let (current, report) = local.get_entry_with_report(key.clone());
+            if !report.is_empty() {
+                complete = false;
+                return;
+            }
+            let c = &raw.clock;
+            if let Some(old) = current.map(|entry| entry.clock)
+                && seen.get(&c.peer_id).is_some_and(|hlc| {
+                    (hlc.physical_time, hlc.logical_counter)
+                        >= (c.hlc.physical_time, c.hlc.logical_counter)
+                })
+                && (
+                    old.physical_time,
+                    old.logical_counter,
+                    old.peer_id.as_bytes(),
+                ) >= (
+                    c.hlc.physical_time,
+                    c.hlc.logical_counter,
+                    c.peer_id.as_bytes(),
+                )
+            {
+                return;
+            }
+            let Ok(k) = serde_json::to_string(&key) else {
+                complete = false;
+                return;
+            };
+            let rec = flock::ExportRecord {
+                c: format!(
+                    "{},{},{}",
+                    c.hlc.physical_time, c.hlc.logical_counter, c.peer_id
+                ),
+                d: raw.data.clone(),
+                m: raw.metadata.clone(),
+            };
+            let Ok(encoded) = serde_json::to_vec(&rec) else {
+                complete = false;
+                return;
+            };
+            size += k.len() + encoded.len();
+            if size > 512 * 1024 || changes.len() >= 1024 {
+                overflow = true;
+                return;
+            }
+            changes.insert(k, rec);
+        });
+        if !complete || !matches!(scan,Ok(r) if r.is_empty()) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "incomplete Meta snapshot comparison",
+            ));
+        }
+        Ok((!overflow).then_some((
+            tx,
+            ExportBundle {
+                version: 0,
+                entries: changes,
+            },
+        )))
     }
 
     fn import_room_delta_inner(
@@ -943,17 +1036,22 @@ impl LoroEngineHub {
                 let mut delta_vv = FlockVersionVector::new();
                 let mut has_vv = false;
                 let mut cached_entries = None;
+                let mut reduced = None;
                 if is_snapshot {
                     self.flock_sync_cache.detach_watcher(&workspace_id.0, &key);
-                    // Read the snapshot's version vector in O(1) via `from_file`; full
-                    // strict validation still runs inside `ImportRoomState`.
+                    let compare = matches!(room, DataPlaneRoom::Meta)
+                        && bytes.starts_with(b"FLK2")
+                        && bytes.len() >= 256 * 1024
+                        && self.probe_flock_room_tx(workspace_id, &key)?.1 != TxId::ZERO;
                     if let Ok(mut flock) = Flock::from_file(bytes.into(), "import-vv".to_string()) {
                         flock.set_read_cache_budget_bytes(0);
                         for (peer, hlc) in flock.version() {
                             merge_hlc_into_vv(&mut delta_vv, peer, hlc);
                         }
                         has_vv = true;
-                        drop(flock);
+                        if compare {
+                            reduced = self.reduce_meta_snapshot(workspace_id, &mut flock)?;
+                        }
                     }
                 } else {
                     if let Ok(report) = ChangeReport::from_compact_delta(&bytes)
@@ -994,22 +1092,35 @@ impl LoroEngineHub {
 
                 let (ns_tx_before, room_tx_before) =
                     self.probe_flock_room_tx(workspace_id, &key)?;
-                let (snapshot_b64, updates_b64) = if is_snapshot {
-                    (Some(data_base64), Vec::new())
+                let req = if let Some((_, bundle)) = reduced.filter(|(tx, _)| *tx == room_tx_before)
+                {
+                    if bundle.entries.is_empty() {
+                        if merge_with_have {
+                            let mut acc = decode_flock_vv(have_version).unwrap_or_default();
+                            for (peer, hlc) in delta_vv {
+                                merge_hlc_into_vv(&mut acc, peer, hlc);
+                            }
+                            return Ok(Some(encode_flock_vv(&acc)?));
+                        }
+                        return Ok(Some(encode_flock_vv(&delta_vv)?));
+                    }
+                    build_flock_import_request(&workspace_id.0, &key, bundle)?.0
                 } else {
-                    (None, vec![data_base64])
-                };
-                let res = self
-                    .engine()
-                    .execute(ClientRequest::ImportRoomState {
+                    let (snapshot_b64, updates_b64) = if is_snapshot {
+                        (Some(data_base64), Vec::new())
+                    } else {
+                        (None, vec![data_base64])
+                    };
+                    ClientRequest::ImportRoomState {
                         namespace: workspace_id.0.clone(),
                         room: key.clone(),
                         snapshot_b64,
                         updates_b64,
                         enqueue_outbox: true,
                         writer: None,
-                    })
-                    .map_err(map_v2_err)?;
+                    }
+                };
+                let res = self.engine().execute(req).map_err(map_v2_err)?;
                 if has_vv
                     && let RpcResult::Ack {
                         tx_id: ns_tx_after,
@@ -2180,6 +2291,41 @@ impl DataPlaneSyncPort for LoroEngineHub {
         )
     }
 
+    /// Try a single live scan. False means the caller must discard every
+    /// provisional row and switch to an immutable snapshot.
+    fn try_visit_live_sessions(
+        &self,
+        workspace_id: &WorkspaceId,
+        visit: &mut dyn FnMut(&str, &serde_json::Map<String, Value>),
+    ) -> PortResult<bool> {
+        match crate::session_loro::visit_active_sessions_once(self, workspace_id, visit) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind == PortErrorKind::Unavailable => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn visit_workspace_session_meta_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+        visit: &mut dyn FnMut(&str, &serde_json::Map<String, Value>),
+    ) -> PortResult<()> {
+        if !self.has_namespace_loaded_or_on_disk(workspace_id) {
+            return Ok(());
+        }
+        let snapshot = {
+            let _guard = self.cold_export_lock.lock();
+            self.read_flock_replica(workspace_id, &RoomKey::meta())
+        };
+        match snapshot {
+            Ok((_, mut flock)) => {
+                crate::session_read::visit_session_meta_snapshot(&mut flock, visit)
+            }
+            Err(e) if e.kind == PortErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     fn list_workspace_session_meta_fields(
         &self,
         workspace_id: &WorkspaceId,
@@ -2557,6 +2703,15 @@ impl DataPlaneSyncPort for LoroEngineHub {
             .map(Some)
     }
 
+    fn list_diff_children(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        owner: &str,
+    ) -> PortResult<Option<Vec<lody_ports::SessionId>>> {
+        crate::session_loro::list_diff_children(self, workspace_id, machine_id, owner).map(Some)
+    }
+
     fn list_machine_pr_poll_sessions(
         &self,
         workspace_id: &WorkspaceId,
@@ -2570,6 +2725,88 @@ impl DataPlaneSyncPort for LoroEngineHub {
 mod tests {
     use super::*;
     use lody_ports::MachineId;
+
+    #[test]
+    fn meta_snapshot_replay_checks_each_key_and_preserves_tombstones_and_local_writes() {
+        let hub = LoroEngineHub::in_memory(MachineId("writer".into()));
+        let ws = WorkspaceId("replay".into());
+        let room = RoomKey::meta();
+        let mut remote = Flock::create(FormatConfig::v1(), "server").unwrap();
+        let mut rng = 83u64;
+        for i in 0..1024 {
+            let payload: String = (0..512)
+                .map(|_| {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (b'a' + ((rng >> 32) % 26) as u8) as char
+                })
+                .collect();
+            remote
+                .put(
+                    vec![json!("m"), json!(format!("session-{i}")), json!("title")],
+                    json!(payload),
+                    Some(10_000 + i),
+                )
+                .unwrap();
+        }
+        let apply = |remote: &mut Flock| {
+            let bytes = remote.export_file_v2_bytes().unwrap();
+            assert!(bytes.len() > 256 * 1024);
+            hub.import_room_delta_and_merge_version(
+                &ws,
+                &DataPlaneRoom::Meta,
+                None,
+                DataPlaneDelta::FlockBinary {
+                    data_base64: STANDARD.encode(bytes),
+                },
+            )
+            .unwrap()
+        };
+        apply(&mut remote);
+        let before = hub.probe_flock_room_tx(&ws, &room).unwrap();
+        assert!(
+            hub.reduce_meta_snapshot(&ws, &mut remote)
+                .unwrap()
+                .unwrap()
+                .1
+                .entries
+                .is_empty()
+        );
+        apply(&mut remote);
+        assert_eq!(before, hub.probe_flock_room_tx(&ws, &room).unwrap());
+        hub.flock_put(&ws, &room, &["m", "session-5", "title"], &json!("local"))
+            .unwrap();
+        remote
+            .delete(
+                vec![json!("m"), json!("session-7"), json!("title")],
+                Some(30000),
+            )
+            .unwrap();
+        remote
+            .put(
+                vec![json!("m"), json!("session-8"), json!("title")],
+                json!("remote"),
+                Some(30001),
+            )
+            .unwrap();
+        assert_eq!(
+            hub.reduce_meta_snapshot(&ws, &mut remote)
+                .unwrap()
+                .unwrap()
+                .1
+                .entries
+                .len(),
+            2
+        );
+        let version = apply(&mut remote);
+        let read = |id: &str| {
+            hub.flock_get_optional(&ws, &room, &["m", id, "title"])
+                .unwrap()
+        };
+        assert_eq!(read("session-5"), Some(json!("local")));
+        assert_eq!(read("session-7"), None);
+        assert_eq!(read("session-8"), Some(json!("remote")));
+        assert_eq!(version, apply(&mut remote));
+    }
 
     #[test]
     fn build_flock_import_request_uses_compact_delta_without_snapshot() {
