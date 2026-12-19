@@ -212,7 +212,6 @@ html.light .site-frame {
 .landing-ribbon {
   position: absolute;
   z-index: -1;
-  /* Keep the grain blended into light while the poster decodes. */
   background:
     radial-gradient(ellipse 48% 82% at 7% 28%, #092042, transparent),
     radial-gradient(ellipse 36% 75% at 95% 21%, #0c2842, transparent), #000;
@@ -270,7 +269,7 @@ html.light :is(.landing-hero__water, .site-page) > .landing-ribbon {
   opacity: 1;
 }
 
-/* Use the poster and WebGL as the same light source over shallow blue water. */
+/* Tint the homepage canvas and the static subpage water consistently. */
 html.light :is(.landing-hero__water, .site-page) > .landing-ribbon :is(picture, canvas) {
   filter: grayscale(1) brightness(1.93) contrast(1.42);
 }
@@ -429,7 +428,7 @@ html.light :is(.landing-hero__water, .site-page) > .landing-ribbon::after {
 
 @media (max-width: 620px) {
   /* Keep the bright ripples in the crop on narrow screens. */
-  :is(.landing-hero__water, .site-page) > .landing-ribbon img {
+  .site-page > .landing-ribbon img {
     object-position: left top;
   }
 
@@ -772,28 +771,14 @@ html:not(.light) .landing-window picture[data-theme='light'] {
   height: min(100%, 78vh, clamp(385px, 41vw, 560px));
 }
 .landing-hero__water > .landing-ribbon {
+  background:
+    radial-gradient(ellipse 35% 85% at 35% 0%, #397ba7, transparent),
+    radial-gradient(ellipse 40% 80% at 90% 0%, #154571, transparent), #06172b;
   height: 100%;
   opacity: 0.71;
   mask-image:
     radial-gradient(ellipse 48% 90% at 11% -4%, #000 12%, transparent 100%),
     radial-gradient(ellipse 40% 75% at 100% -5%, #000b 10%, transparent);
-}
-@media (min-width: 900px) {
-  :is(.landing-hero__water .landing-ribbon, .landing-water__scene) img {
-    object-fit: fill;
-  }
-}
-.landing-hero__water .landing-ribbon picture {
-  position: relative;
-}
-.landing-hero__water .landing-ribbon picture::after,
-.landing-water__scene picture::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  opacity: var(--water-rays, 1);
-  background: radial-gradient(ellipse 32% 74% at 33.2% 0%, #73ddff44, transparent);
-  mix-blend-mode: screen;
 }
 .landing-hero__water::after {
   position: absolute;
@@ -816,35 +801,11 @@ html.light .landing-hero__water::after {
     opacity: 0.91;
     mask-image: linear-gradient(#000 18%, #000e 28%, #0006 46%, #0002 66%, transparent 94%);
   }
-  :is(.landing-hero__water .landing-ribbon, .landing-water__scene) img {
-    /* Put the brightest patch in the gap between the wordmark and controls. */
-    object-position: 9% top;
-    filter: hue-rotate(17deg) saturate(0.94);
-  }
-  :is(.landing-hero__water .landing-ribbon, .landing-water__scene) picture {
-    transform-origin: 40% top;
-  }
-  .landing-hero__reflection {
-    position: absolute;
-    inset: 0;
-    background: url('/landing/ripples.webp') 65% top / cover;
-    mix-blend-mode: screen;
-    opacity: 0;
-    transform-origin: 55% top;
-  }
   .landing-hero__water::after {
     display: none;
   }
   html.light .landing-hero__water > .landing-ribbon::before {
     background: linear-gradient(#3285c7, #84bef5 34%, #eaf6ff 78%);
-  }
-  html.light .landing-hero__water > .landing-ribbon picture {
-    filter: grayscale(1) brightness(1.08);
-  }
-}
-@media (max-width: 360px) {
-  :is(.landing-hero__water .landing-ribbon, .landing-water__scene) img {
-    object-position: 14% top;
   }
 }
 .landing-screen {
@@ -914,25 +875,13 @@ html.light .landing-water {
   min-height: 0;
   isolation: isolate;
   overflow: hidden;
-  background: #081e38;
+  background: radial-gradient(ellipse 44% 110% at 35% 0%, #397ba7, transparent), #081e38;
 }
-.landing-water__scene picture,
 .landing-water__scene canvas {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
-}
-.landing-water__scene img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  object-position: 50% top;
-}
-.landing-water__scene[data-live] picture,
-.landing-water__scene[data-live] .landing-hero__reflection {
-  display: none;
 }
 .landing-water__scene:not([data-live])::after {
   position: absolute;
@@ -944,14 +893,9 @@ html.light .landing-water {
 html.light .landing-water__scene {
   background: linear-gradient(165deg, #1374b6, #419fdd 27%, #71ade9 55%, #96bde8 85%);
 }
-html.light .landing-water__scene :is(picture, canvas) {
+html.light .landing-water__scene canvas {
   filter: grayscale(1) brightness(1.93) contrast(1.42);
   mix-blend-mode: screen;
-}
-@media (max-width: 768px) {
-  html.light .landing-water__scene picture {
-    filter: grayscale(1) brightness(1.08);
-  }
 }
 .landing-water__controls {
   display: flex;

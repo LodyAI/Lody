@@ -61,7 +61,7 @@ function stylesheetHref(tag) {
 }
 
 /**
- * Landing: download at print priority, apply after the first painted frame so
+ * Landing: start downloading shared styles after the first painted frame so
  * the inlined first-screen CSS can become LCP. That inlined sheet must already
  * match final hero/nav layout, background, and type — applying the bundle must
  * not restyle first-screen chrome.
@@ -75,7 +75,7 @@ export function deferStylesheetTag(tag, { applyAfterPaint } = { applyAfterPaint:
   if (/data-lody-defer-css/iu.test(tag) || /media=["']print["']/iu.test(tag)) return tag;
   const stripped = tag.replace(/\smedia=["'][^"']*["']/iu, '');
   const deferred = applyAfterPaint
-    ? stripped.replace(/<link\b/iu, '<link media="print" data-lody-defer-css')
+    ? stripped.replace(/\shref=/iu, ' data-lody-defer-css=')
     : stripped.replace(/<link\b/iu, '<link media="print" onload="this.media=\'all\'"');
   return `${deferred}<noscript>${tag}</noscript>`;
 }
@@ -92,12 +92,59 @@ export function deferNonCriticalStylesheets(html) {
   });
 }
 
-export const APPLY_DEFERRED_CSS_SCRIPT =
-  '<script data-lody-apply-css>(function(){function apply(){var n=document.querySelectorAll("link[data-lody-defer-css]");for(var i=0;i<n.length;i++)n[i].media="all";}function afterPaint(){requestAnimationFrame(function(){requestAnimationFrame(apply);});}if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",afterPaint);else afterPaint();})();</script>';
+// Inlined by the static build. The HTML already contains the landing layout and
+// modulepreload fetches the entry in parallel. Let the browser paint before it
+// discovers the rest of the module graph and downloads the full site CSS.
+function startLanding(entry) {
+  let observer;
+  let started = false;
+  function start() {
+    if (started) return;
+    started = true;
+    clearTimeout(timer);
+    observer?.disconnect();
+    window.removeEventListener('pointerdown', start);
+    window.removeEventListener('keydown', start);
+    for (const link of document.querySelectorAll('link[data-lody-defer-css]')) {
+      link.href = link.dataset.lodyDeferCss;
+      link.removeAttribute('data-lody-defer-css');
+    }
+    if (!entry) return;
+    if (!location.hash) {
+      void import(entry);
+    } else {
+      const script = document.createElement('script');
+      script.type = 'module';
+      script.src = entry;
+      document.querySelector('script[data-lody-apply-css]').replaceWith(script);
+    }
+  }
+
+  // Paint notifications and animation frames can be suspended in background tabs.
+  const timer = setTimeout(start, 250);
+  // Deep links open directly on interactive sections. Start the normal module
+  // immediately so it participates in the initial load, as on other pages.
+  if (location.hash) return start();
+  window.addEventListener('pointerdown', start, { passive: true });
+  window.addEventListener('keydown', start);
+  if (window.PerformanceObserver?.supportedEntryTypes?.includes('paint')) {
+    observer = new PerformanceObserver((list) => {
+      if (list.getEntriesByName('first-contentful-paint').length) requestAnimationFrame(start);
+    });
+    observer.observe({ type: 'paint', buffered: true });
+  } else {
+    requestAnimationFrame(() => requestAnimationFrame(start));
+  }
+}
 
 export function injectApplyDeferredCssScript(html) {
   if (/data-lody-apply-css/u.test(html) || !/data-lody-defer-css/u.test(html)) return html;
-  return html.replace(/<\/head>/iu, `${APPLY_DEFERRED_CSS_SCRIPT}</head>`);
+  const script = (entry) =>
+    `<script type="module" data-lody-apply-css>(${startLanding})(${JSON.stringify(entry)})</script>`;
+  const moduleTag = /<script type="module" async="" src="(\/assets\/index-[\w-]+\.js)"><\/script>/u;
+  // If the bundler changes its entry tag, leave it intact and still apply the CSS.
+  if (!moduleTag.test(html)) return html.replace('</head>', () => script(null) + '</head>');
+  return html.replace(moduleTag, (_, entry) => script(entry));
 }
 
 export function stripLandingImagePreloads(html) {

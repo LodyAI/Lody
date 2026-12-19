@@ -23,8 +23,8 @@ builds to `site-docs/out/client`. Binding rules live in
 - `components/landing.tsx` composes the hero, native and desktop screenshots,
   product workflows, feature list and shared navigation. Localized text
   lives in `components/landing-copy.ts`.
-- `components/landing-ribbon.tsx` displays the first frame immediately. After
-  load it can start the optional WebGL effect in `components/landing-light.ts`.
+- `components/landing-ribbon.tsx` starts the optional homepage WebGL effect
+  in `components/landing-light.ts` after load. CSS supplies the initial light.
 - `components/landing-dispatch.ts` animates the prerendered session report
   when it comes into view. `components/landing-dispatch-glass.ts` draws the
   glass under both the machine picker and the localized session report.
@@ -50,7 +50,7 @@ builds to `site-docs/out/client`. Binding rules live in
   goals, quota, usage, and notification chrome. They use pure `@lody/views`
   in `SiteViewsPreviewScope` alongside the remaining site-owned primitives.
   They accept synthetic data and a locale and never import the app runtime.
-- components/site-page.tsx shares navigation and the footer across the site.
+- components/site-page.tsx shares navigation across subpages. Only the landing page renders SiteFooter.
   Docs and Blog skip the water header. app/marketing-shell.css styles shared surfaces
   and typography. app/reading-theme.css adapts the Docs layout.
 - components/changelog.tsx renders six recent summaries and a monthly archive

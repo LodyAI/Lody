@@ -100,14 +100,11 @@ export function SiteFooter({ locale }: { locale: SiteFooterLocale }) {
 
   return (
     <footer className="underwater-footer site-footer">
-      <div className="underwater-footer__inner">
-        <div>
-          <SiteAnchor className="site-footer__brand" href={localizeSitePath('/', locale)}>
-            Lody
-          </SiteAnchor>
-          <p className="underwater-footer__rights">{t.rights}</p>
-        </div>
-        <nav className="underwater-footer__links" aria-label={t.footerNav}>
+      <nav className="underwater-footer__inner" aria-label={t.footerNav}>
+        <SiteAnchor className="underwater-footer__rights" href={localizeSitePath('/', locale)}>
+          {t.rights}
+        </SiteAnchor>
+        <span className="underwater-footer__links">
           <span>
             <SiteAnchor href="/login">{t.webApp}</SiteAnchor>
             <SiteAnchor href={localizeSitePath('/support', locale)}>{t.support}</SiteAnchor>
@@ -116,37 +113,37 @@ export function SiteFooter({ locale }: { locale: SiteFooterLocale }) {
             <SiteAnchor href={localizeSitePath('/terms', locale)}>{t.terms}</SiteAnchor>
             <SiteAnchor href={localizeSitePath('/privacy', locale)}>{t.privacy}</SiteAnchor>
           </span>
-          <span className="site-footer__community">
-            <SiteAnchor
-              className="site-footer__social"
-              href={GITHUB_REPO_URL}
-              rel="noreferrer"
-              target="_blank"
-            >
-              <GithubMark />
-              GitHub
-            </SiteAnchor>
-            <SiteAnchor
-              className="site-footer__social"
-              href={X_HREF}
-              aria-label={`X @${X_HANDLE}`}
-              rel="noreferrer"
-              target="_blank"
-            >
-              <XIcon />@{X_HANDLE}
-            </SiteAnchor>
-            <SiteAnchor
-              className="site-footer__social"
-              href={DISCORD_HREF}
-              rel="noreferrer"
-              target="_blank"
-            >
-              <DiscordIcon />
-              Discord
-            </SiteAnchor>
-          </span>
-        </nav>
-      </div>
+        </span>
+        <span className="site-footer__community">
+          <SiteAnchor
+            href={GITHUB_REPO_URL}
+            aria-label="GitHub"
+            title="GitHub"
+            rel="noreferrer"
+            target="_blank"
+          >
+            <GithubMark />
+          </SiteAnchor>
+          <SiteAnchor
+            href={X_HREF}
+            aria-label={`X @${X_HANDLE}`}
+            title={`X @${X_HANDLE}`}
+            rel="noreferrer"
+            target="_blank"
+          >
+            <XIcon />
+          </SiteAnchor>
+          <SiteAnchor
+            href={DISCORD_HREF}
+            aria-label="Discord"
+            title="Discord"
+            rel="noreferrer"
+            target="_blank"
+          >
+            <DiscordIcon />
+          </SiteAnchor>
+        </span>
+      </nav>
     </footer>
   );
 }

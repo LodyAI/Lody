@@ -21,11 +21,13 @@ visual checks are in [`README.md`](README.md).
 
 ## Public pages
 
-- The homepage and SitePage share navigation, footer and both theme palettes.
-  Docs and Blog omit water imagery and preloads. Other subpages animate the
-  image only while visible, once on touch screens, without WebGL. The homepage
-  can enhance the hero and two panels on capable desktops. Respect reduced
-  motion, data saving and constrained hardware. Avoid full-screen blur on scroll.
+- The homepage and SitePage share navigation and both theme palettes.
+  Only the homepage renders SiteFooter.
+  Docs and Blog omit water imagery and preloads. Other subpages animate only
+  the light overlay while visible, once on touch screens, without WebGL.
+  The homepage shares a water shader across desktop and touch screens.
+  Keep its fallback CSS-only. Respect reduced motion, data saving and
+  constrained hardware. Avoid full-screen blur on scroll.
 - The download route embeds stable version metadata at build time when
   available. Reserve space even when offline and revalidate in the background.
 - The changelog index uses localized frontmatter summaries. Link every

@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { canUseRichEffects } from '@site/lib/site-effects';
-import { WaterPoster } from './landing-ribbon';
 import grid from './landing-working-grid.json';
 
 // The positions and two layer timings come from the same Storybook render as the workspace.
@@ -106,14 +105,7 @@ export function WaterControls({
       {!memphis && <RunningSessions />}
       <div className="landing-water" ref={ref}>
         <div className="landing-water__scene" aria-hidden="true">
-          {memphis ? (
-            <div className="mem-waves" />
-          ) : (
-            <>
-              <WaterPoster hero />
-              <canvas width="940" height="236" />
-            </>
-          )}
+          {memphis ? <div className="mem-waves" /> : <canvas width="940" height="236" />}
         </div>
         <div className="landing-water__controls">
           <label htmlFor="water-speed">

@@ -59,7 +59,8 @@ Screenshot notes live in
 
 ## Subpages
 
-- SitePage owns navigation, the optional water header and footer. Use
+- SitePage owns navigation and the optional water header. Keep SiteFooter
+  on the landing page only. Use
   water="none" on Docs and Blog to skip both the image preload and animation.
   Docs keeps Fumadocs search and navigation. Theme and locale live in SiteNav.
   Avoid a second set of controls in the sidebar and table of contents.

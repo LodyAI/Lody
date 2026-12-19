@@ -1,12 +1,14 @@
 import { linkProgram } from './landing-webgl';
 
-// The static poster is the same shader at time zero. Keep the centre dark for
-// the headline and put the fine grain on a separate CSS layer.
+// Keep the centre dark for the headline and the fine grain on a separate CSS layer.
 const vertex = `#version 300 es
+uniform vec2 viewSize;
 out vec2 uv;
 void main() {
   vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
-  uv = vec2(p.x, 1.0 - p.y);
+  // Frame the sun between the phone navigation controls. This crop stays
+  // fixed as the water moves, and only visible pixels need shading.
+  uv = vec2(p.x, 1.0 - p.y) * viewSize + vec2(.26 * (1. - viewSize.x), 0.);
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }
 `;
@@ -118,7 +120,7 @@ function createRipples(gl: WebGL2RenderingContext) {
   return texture;
 }
 
-// Keep the poster in place until the first frame is ready.
+// Reveal the canvas only after drawing its first frame.
 export function mountLight(host: HTMLElement) {
   const hero = host.closest<HTMLElement>('.landing-hero');
   const slider = hero?.querySelector<HTMLInputElement>('#water-speed');
@@ -145,6 +147,8 @@ export function mountLight(host: HTMLElement) {
   }
   gl.useProgram(program);
   const time = gl.getUniformLocation(program, 'time');
+  const viewSize = gl.getUniformLocation(program, 'viewSize');
+  const touch = matchMedia('(any-pointer: coarse), (hover: none)').matches;
   const pixelSize = gl.getUniformLocation(program, 'pixelSize');
   const raysUniform = gl.getUniformLocation(program, 'rays');
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -160,11 +164,16 @@ export function mountLight(host: HTMLElement) {
     if (speed > 0 && previous && !resize && now - previous < 1000 / 30 - 1) return;
     if (resize) {
       const { clientWidth: w, clientHeight: h } = host;
-      const ratio = Math.min(window.devicePixelRatio, 1.5, Math.sqrt(850_000 / (w * h)));
+      const budget = touch ? 320_000 : 850_000;
+      const ratio = Math.min(window.devicePixelRatio, 1.5, Math.sqrt(budget / (w * h)));
       canvas.width = Math.max(1, Math.round(w * ratio));
       canvas.height = Math.max(1, Math.round(h * ratio));
       gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.uniform2f(pixelSize, 1 / canvas.width, 1 / canvas.height);
+      const portrait = Math.min(1, Math.max(0, (768 - w) / 360));
+      const spanX = 1 - 0.52 * portrait;
+      const spanY = 1 - 0.42 * portrait;
+      gl.uniform2f(viewSize, spanX, spanY);
+      gl.uniform2f(pixelSize, spanX / canvas.width, spanY / canvas.height);
       resize = false;
     }
     if (previous) seconds += (speed * Math.min(50, now - previous)) / 1000;
@@ -178,7 +187,7 @@ export function mountLight(host: HTMLElement) {
         0,
         0,
         canvas.width,
-        canvas.height * 0.75,
+        Math.min(canvas.height * 0.75, canvas.width * 0.4),
         0,
         0,
         scene.width,

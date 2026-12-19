@@ -2,7 +2,6 @@ import { preload } from 'react-dom';
 import type { ReactNode } from 'react';
 import type { SiteLocale } from '@site/src/site-pages/shared';
 import { LightRibbon } from './landing-ribbon';
-import { SiteFooter } from './site-footer';
 import { SiteNav } from './site-nav';
 
 type SitePageProps = {
@@ -23,7 +22,6 @@ export function SitePage({ locale, localeFallbacks, water = 'full', children }: 
       <SiteNav locale={locale} localeFallbacks={localeFallbacks} />
       {water !== 'none' && <LightRibbon />}
       {children}
-      <SiteFooter locale={locale} />
     </div>
   );
 }

@@ -1,5 +1,5 @@
 // Check before importing a renderer or requesting a GPU context.
-function canAnimateWebGL() {
+function canAnimateWebGL(memoryFloor = 4) {
   const { deviceMemory, connection } = navigator as Navigator & {
     deviceMemory?: number;
     connection?: { saveData?: boolean; effectiveType?: string };
@@ -9,7 +9,17 @@ function canAnimateWebGL() {
     !matchMedia('(prefers-reduced-motion: reduce)').matches &&
     !connection?.saveData &&
     !connection?.effectiveType?.includes('2g') &&
-    (!deviceMemory || deviceMemory > 4)
+    (!deviceMemory || deviceMemory > memoryFloor)
+  );
+}
+
+// One small shader is affordable on touch devices even when the desktop
+// glass panels and hover effects are disabled.
+export function canAnimateWater() {
+  const limit = matchMedia('(any-pointer: coarse), (hover: none)').matches ? 2 : 4;
+  return (
+    canAnimateWebGL(limit) &&
+    (!navigator.hardwareConcurrency || navigator.hardwareConcurrency > limit)
   );
 }
 

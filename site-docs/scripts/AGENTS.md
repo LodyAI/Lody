@@ -42,8 +42,10 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   `modulepreload` from every other HTML document so first paint does not compete
   with unused route chunks. Keep only the hydration runtime (entry / react /
   jsx-runtime / rolldown-runtime / preload-helper). Do not add the landing or
-  docs chunks back onto every page. Landing HTML inlines the shared nav and both landing sheets, then applies the shared bundle after the first painted frame. Docs
-  keep `index-*.css` render-blocking. A pricing or legal document keeps its own
+  docs chunks back onto every page. Landing HTML inlines the shared nav and both
+  landing sheets. Start shared CSS downloads and hydration after first contentful
+  paint, immediately on deep links or early input. Keep the timeout fallback and
+  native links. Docs keep `index-*.css` render-blocking. A pricing or legal document keeps its own
   `pricing-*.css` / `legal-*.css` render-blocking; only leaked sibling sheets
   are deferred. Do not hide first-screen chrome and reveal it later.
 - `capture-landing.mjs` captures the desktop, review and Today components from

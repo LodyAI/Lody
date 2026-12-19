@@ -161,13 +161,11 @@ The three workflow diagrams in `landing.tsx` use inline HTML, SVG and CSS.
 The branch names, role handles and CI commands are synthetic identifiers.
 Keep their meaning in the localized heading and description below each diagram.
 
-The desktop hero uses `current.avif` with a WebP fallback. Both
-are the 1920 × 880 frame of `components/landing-light.ts` at time zero, before
-applying the CSS grain. Match the underwater blue and teal light across the
-shader, CSS fallback and window rim. Render a new frame when changing the shader. The
-hero light starts after load and idle. The poster stays behind it
-and survives a failed module load or lost rendering context. On narrow screens,
-the hero shares `ripples.webp` with the in-chat preview. The closing section
+The homepage hero and in-chat preview share the water renderer in
+`components/landing-light.ts`. They start with CSS lighting and never request
+a water image. The renderer starts after load and idle. CSS lighting remains
+if WebGL is unavailable or the context is lost. Subpages with water headers
+use `current.avif` with a WebP fallback. The closing section
 uses only soft light from below the page edge.
 
 ## Reviewing a production build

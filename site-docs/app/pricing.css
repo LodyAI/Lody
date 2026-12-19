@@ -20,13 +20,17 @@
   position: relative;
   padding: 9px 16px;
   font-size: 14px;
+  font-weight: 550;
   color: hsl(var(--landing-ink-muted));
   line-height: 1.5;
   cursor: pointer;
   border-radius: 11px;
 }
-.pricing-toolbar-option:is(:hover, .is-active) {
+.pricing-toolbar-option:hover {
   color: hsl(var(--landing-ink));
+}
+.pricing-toolbar-option.is-active {
+  color: hsl(var(--landing-bg));
 }
 .pricing-toolbar-track {
   position: absolute;
@@ -38,26 +42,25 @@
   width: 50%;
   height: 100%;
   border-radius: 11px;
-  background: hsl(var(--landing-surface-2));
+  background: var(--page-focus);
   box-shadow:
     0 1px 4px #0002,
     inset 0 1px #ffffff0e;
-}
-html.light .pricing-toolbar-thumb {
-  background: white;
 }
 .pricing-page[data-billing='yearly'] .pricing-toolbar-thumb {
   transform: translateX(100%);
 }
 @media (prefers-reduced-motion: no-preference) {
   .pricing-toolbar-thumb {
-    transition: transform 0.24s ease;
+    transition: transform 0.16s ease-in-out;
   }
 }
 .pricing-toolbar-tag {
   margin-inline-start: 8px;
-  color: var(--page-focus);
   font-size: 13px;
+}
+.pricing-toolbar-option:not(.is-active) .pricing-toolbar-tag {
+  color: var(--page-focus);
 }
 .pricing-grid {
   display: grid;

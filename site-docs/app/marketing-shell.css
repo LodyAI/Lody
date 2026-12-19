@@ -31,9 +31,6 @@ html.light .site-page {
   height: clamp(480px, 52vw, 740px);
   mask-image: linear-gradient(black 24%, transparent);
 }
-.site-page > .landing-ribbon picture {
-  transform-origin: 48% 0;
-}
 .site-water-glint {
   position: absolute;
   inset: 0 -10% 15%;
@@ -68,7 +65,7 @@ html.light .site-page {
 .site-page :where(h1, h2, h3, h4, h5, h6, [id]) {
   scroll-margin-top: calc(var(--page-header-bottom) + 28px);
 }
-.site-page :is(.site-nav, .underwater-footer) a {
+.site-page .site-nav a {
   font-family: inherit;
 }
 .site-frame .site-nav__link[aria-current] {

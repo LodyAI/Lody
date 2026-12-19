@@ -13,7 +13,7 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   the drawer and the section picker share a row. Test anchor offsets in both.
 - `landing-first-paint.css` owns the homepage theme, navigation overrides, hero,
   responsive picture and download links. `landing-home.css` covers the story,
-  promo strip, closing section and shared footer. Pricing uses `pricing.css`.
+  promo strip, closing section and landing footer. Pricing uses `pricing.css`.
 - `finalize-prerender-html.mjs` inlines both landing sheets and `site-nav.css`
   in the same order as `global.css`. Keep them self-contained, system-font-only
   and dark by default, including before the deferred bundle applies.
