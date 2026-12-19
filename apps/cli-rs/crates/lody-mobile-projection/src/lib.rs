@@ -34,12 +34,13 @@ pub use publication::{
     creation_options_changed_envelope, machine_presence_envelope, sync_error_envelope,
 };
 pub use roost_history::{
-    ProjectedRoostEntry, RawRoostTurn, RoostProjectionOptions, RoostTurnClassification,
-    classify_raw_roost_turn, classify_raw_roost_turn_with_options,
-    is_valid_encrypted_proposal_outcome_update, merge_loro_and_roost_entries,
-    normalize_history_entry_records, preserves_immutable_encrypted_user_fields,
-    reconstruct_roost_entries, reconstruct_roost_entries_detailed_with_options,
-    reconstruct_roost_entries_with_options,
+    ProjectedRoostEntry, RawRoostTurn, RoostIndexTurnInfo, RoostProjectionOptions,
+    RoostTurnClassification, classify_raw_roost_turn, classify_raw_roost_turn_with_options,
+    inspect_roost_turn_for_index, is_valid_encrypted_proposal_outcome_update,
+    merge_loro_and_roost_entries, normalize_history_entry_records,
+    preserves_immutable_encrypted_user_fields, reconstruct_roost_entries,
+    reconstruct_roost_entries_detailed_with_options, reconstruct_roost_entries_with_options,
+    select_authoritative_primary_turn_id,
 };
 pub use s1::{
     AgentProvidersResult, AgentRoleAgent, AgentRoleItem, AgentRoleRunConfig, AgentRoleSnapshot,
@@ -76,7 +77,8 @@ pub use session::{
 pub use session_items::{
     ContextWindowUsageSummary, MessageQuote, MessageReference, SessionComposerProjection,
     SessionProjectionTracker, SessionUsage, SteerReceipt, present_message_text,
-    resolve_session_composer_state, split_message_quotes,
+    resolve_session_composer_state, resolve_session_composer_state_with_fallback,
+    split_message_quotes,
 };
 
 use serde::{Deserialize, Serialize};

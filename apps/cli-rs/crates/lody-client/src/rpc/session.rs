@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lody_mobile_projection::roost_history::{RawRoostTurn, reconstruct_roost_entries_with_options};
 use lody_mobile_projection::{
     CatalogLabels, CloseSessionParams, EditSessionParams, EditSessionResult, EnsureSessionParams,
     ForkSessionAction, ForkSessionConfirmationReason, ForkSessionDestination, ForkSessionParams,
@@ -13,12 +12,11 @@ use lody_mobile_projection::{
     LoadOlderSessionParams, OpenSessionParams, ReleaseReserveParams,
     RestoreSessionSubscriptionsParams, SessionLiveStatusParams, SetCollaborationStoppedParams,
     SetParentConversationParams, SetSessionOwnerParams, SetTabClosedParams,
-    StatusViewCommandResult, build_replacement_input, check_turn_quota_reason,
-    count_billable_turns, decode_generate_session_title_reply, doc_fields_from_meta,
-    editable_user_turn, extract_edit_attachments, extract_edit_text_and_quotes,
-    fork_turn_reject_reason, fork_worktree_availability, map_fork_error_code, project_rows,
-    session_present, supports_session_title_regeneration, validate_set_parent_conversation,
-    validate_uuid_like,
+    StatusViewCommandResult, build_replacement_input, decode_generate_session_title_reply,
+    doc_fields_from_meta, editable_user_turn, extract_edit_attachments,
+    extract_edit_text_and_quotes, fork_turn_reject_reason, fork_worktree_availability,
+    map_fork_error_code, project_rows, session_present, supports_session_title_regeneration,
+    validate_set_parent_conversation, validate_uuid_like,
 };
 use lody_ports::{
     MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
@@ -29,34 +27,36 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 use super::roost_access::{
-    assert_roost_write_allowed, check_encrypted_e2ee_write_gate, check_workspace_e2ee_read_pregate,
-    check_workspace_e2ee_write_pregate, is_roost_session,
+    RoostReadSync, assert_roost_write_allowed, check_encrypted_e2ee_write_gate,
+    check_workspace_e2ee_read_pregate, find_latest_roost_user_turn, find_roost_turn_by_id,
+    is_roost_session, pregate_workspace_write, read_roost_tail_for_edit,
+    read_session_doc_root_strict, roost_read_sync,
 };
 use super::roost_ops::{
     FoundRoostNotice, confirm_roost_notice_upload, find_roost_notice_in_stream,
     map_roost_read_error, roost_stream_has_pending_outbox_or_block, write_roost_notice_meta,
 };
-use super::roost_write::hydrate_roost_turns_if_cold;
 use super::settings::{
     ScheduleDocument, ScheduleSave, canonical_schedule, read_schedule_document, registry_get,
     save_schedule, schedule_machine, schedule_project_ref, schedule_trigger_of, text_of,
 };
 use super::turns::load_session_meta_for_write;
+use super::turns_helpers::resolve_turn_quota_reason;
 use super::{
     S3_S4_CAS_RETRIES, batch_session_meta_cas, best_effort_feature_rpc, decode_params,
-    encode_result, load_session_meta_fields_cas, now_epoch_ms, now_iso,
-    read_machine_acp_capability, read_machine_doc_fields, read_mode, read_session_doc_root,
-    require_user_id, require_writable, resolve_s1_ctx, resolve_s2_ctx, trimmed_str,
-    upsert_meta_fields_cas, validate_non_empty_session_id,
+    encode_result, load_session_meta_fields_strict, now_epoch_ms, now_iso,
+    read_machine_acp_capability, read_machine_doc_fields, require_user_id, require_writable,
+    resolve_s1_ctx, resolve_s2_ctx, trimmed_str, upsert_meta_fields_cas,
+    validate_non_empty_session_id,
 };
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::error::map_client_err;
+use crate::port::WorkspaceRolePolicy;
 use crate::rooms::schedule_registry_flock_id;
-use crate::rooms::{session_doc, session_doc_id, wire_value_from_json};
+use crate::rooms::{session_doc_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
 use crate::util::random_uuid_v4;
-use loro_repo_client::ReadMode;
 
 pub(super) async fn handle_set_collaboration_stopped(
     runtime: &LodyClientRuntime,
@@ -64,8 +64,14 @@ pub(super) async fn handle_set_collaboration_stopped(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: SetCollaborationStoppedParams = decode_params("setCollaborationStopped", params)?;
-    require_writable(runtime)?;
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let snap = catalog_coord
         .ensure_snapshot(!runtime.read_only_offline())
@@ -148,13 +154,24 @@ pub(super) async fn handle_fork_session(
 ) -> PortResult<Value> {
     let parsed: ForkSessionParams = decode_params("forkSession", params)?;
     let sid = validate_non_empty_session_id(&parsed.source_session_id)?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    if parsed.action == ForkSessionAction::Read {
+        check_workspace_e2ee_read_pregate(runtime, ws_for_gate).await?;
+    } else {
+        pregate_workspace_write(runtime, ws_for_gate).await?;
+    }
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
     let snap = catalog_coord
         .ensure_snapshot(!runtime.read_only_offline())
         .await?;
 
-    let (_, meta_fields) = match load_session_meta_fields_cas(runtime, &ws, &sid).await {
+    let (_, meta_fields) = match load_session_meta_fields_strict(runtime, &ws, &sid).await {
         Ok(res) => res,
         Err(err) if err.kind == PortErrorKind::NotFound => {
             return encode_result(
@@ -166,6 +183,11 @@ pub(super) async fn handle_fork_session(
         }
         Err(err) => return Err(err),
     };
+
+    let is_roost = is_roost_session(&meta_fields);
+    if parsed.action != ForkSessionAction::Read && is_roost {
+        assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await?;
+    }
 
     let machine_id = trimmed_str(meta_fields.get("machineId"));
     let machine_fields = match machine_id.as_deref() {
@@ -196,16 +218,49 @@ pub(super) async fn handle_fork_session(
         .as_deref()
         .is_some_and(|mid| snap.presence.online_machine_ids.iter().any(|id| id == mid));
 
-    let doc = session_doc(&ns, &sid);
-    let (_tx_id, root_val) = read_session_doc_root(&doc, read_mode(runtime)).await?;
-    let history = load_merged_history(&session_coord, &sid, &root_val);
+    let history: Option<Vec<Value>> = if is_roost {
+        let encrypted = matches!(
+            runtime.e2ee_engine().workspace_security_mode(&ws),
+            WorkspaceSecurityMode::Encrypted { .. }
+        );
+        if encrypted {
+            session_coord.ensure_local_owner_hex().await;
+        }
+        let local_owner_hex = session_coord.roost_projection_options().local_owner_hex;
+        match find_roost_turn_by_id(
+            &ns,
+            &ws,
+            &sid,
+            parsed.source_turn_id.trim(),
+            roost_read_sync(runtime, &ws),
+            encrypted,
+            local_owner_hex,
+        )
+        .await
+        {
+            Ok(Some(projected)) => Some(vec![projected.entry]),
+            Ok(None) => Some(Vec::new()),
+            Err(err) => return Err(map_roost_read_error(runtime, &ws, err).await),
+        }
+    } else {
+        let (_tx_id, root_val) = read_session_doc_root_strict(runtime, &ns, &ws, &sid).await?;
+        Some(
+            root_val
+                .get("history")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        )
+    };
 
+    let read_only = runtime.read_only_offline()
+        || runtime.role_policy_for(&ws) == WorkspaceRolePolicy::ReadOnlyRole;
     if let Some(reason) = fork_turn_reject_reason(
         history.as_deref(),
         Some(&meta_fields),
         capability.as_ref(),
         parsed.source_turn_id.trim(),
-        runtime.read_only_offline(),
+        read_only,
         machine_ready,
     ) {
         return encode_result(
@@ -265,7 +320,7 @@ pub(super) async fn handle_fork_session(
         );
     }
 
-    require_writable(runtime)?;
+    require_writable(runtime, &ws)?;
     let destination = parsed.destination.unwrap_or(ForkSessionDestination::Shared);
     if destination == ForkSessionDestination::NewWorktree
         && worktree_status != ForkWorktreeStatus::Available
@@ -358,26 +413,15 @@ pub(super) async fn handle_edit_session(
             "invalid_params: workspaceId is required",
         ));
     };
-    let is_send = matches!(parsed, EditSessionParams::Send { .. });
-    if is_send {
-        if let Err(err) = check_workspace_e2ee_write_pregate(runtime, &ws_for_gate).await {
-            return encode_result(
-                "editSession",
-                EditSessionResult::NotSent {
-                    reason: err.message,
-                },
-            );
-        }
-        if let Err(err) = require_writable(runtime) {
-            return encode_result(
-                "editSession",
-                EditSessionResult::NotSent {
-                    reason: err.message,
-                },
-            );
-        }
-    } else {
-        check_workspace_e2ee_read_pregate(runtime, &ws_for_gate).await?;
+    // Both `Read` and `Send` run the workspace write pre-gate and return structured `NotSent`
+    // so read-only/locked/revoked/upgrade-required workspaces never enter edit mode (`REQ-WRITE-24`).
+    if let Err(err) = pregate_workspace_write(runtime, &ws_for_gate).await {
+        return encode_result(
+            "editSession",
+            EditSessionResult::NotSent {
+                reason: err.message,
+            },
+        );
     }
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
@@ -386,35 +430,14 @@ pub(super) async fn handle_edit_session(
         WorkspaceSecurityMode::Encrypted { .. }
     );
 
-    let meta_fields = if is_send {
-        let (_meta_tx, fields) = match load_session_meta_for_write(runtime, &ws, &sid).await {
-            Ok(loaded) => loaded,
-            Err(err)
-                if matches!(
-                    err.kind,
-                    PortErrorKind::Forbidden | PortErrorKind::CapabilityUnavailable
-                ) =>
-            {
-                return encode_result(
-                    "editSession",
-                    EditSessionResult::NotSent {
-                        reason: err.message,
-                    },
-                );
-            }
-            Err(err) => return Err(err),
-        };
-        let is_roost = is_roost_session(&fields);
-        if is_roost {
-            if let Err(err) = assert_roost_write_allowed(runtime, &ws, &fields, None).await {
-                return encode_result(
-                    "editSession",
-                    EditSessionResult::NotSent {
-                        reason: err.message,
-                    },
-                );
-            }
-        } else if encrypted && let Err(err) = check_encrypted_e2ee_write_gate(runtime, &ws).await {
+    let (_meta_tx, meta_fields) = match load_session_meta_for_write(runtime, &ws, &sid).await {
+        Ok(loaded) => loaded,
+        Err(err)
+            if matches!(
+                err.kind,
+                PortErrorKind::Forbidden | PortErrorKind::CapabilityUnavailable
+            ) =>
+        {
             return encode_result(
                 "editSession",
                 EditSessionResult::NotSent {
@@ -422,19 +445,34 @@ pub(super) async fn handle_edit_session(
                 },
             );
         }
-        if let Err(err) = require_writable(runtime) {
-            return encode_result(
-                "editSession",
-                EditSessionResult::NotSent {
-                    reason: err.message,
-                },
-            );
-        }
-        fields
-    } else {
-        let (_meta_tx, fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
-        fields
+        Err(err) => return Err(err),
     };
+    let is_roost = is_roost_session(&meta_fields);
+    if is_roost {
+        if let Err(err) = assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await {
+            return encode_result(
+                "editSession",
+                EditSessionResult::NotSent {
+                    reason: err.message,
+                },
+            );
+        }
+    } else if encrypted && let Err(err) = check_encrypted_e2ee_write_gate(runtime, &ws).await {
+        return encode_result(
+            "editSession",
+            EditSessionResult::NotSent {
+                reason: err.message,
+            },
+        );
+    }
+    if let Err(err) = require_writable(runtime, &ws) {
+        return encode_result(
+            "editSession",
+            EditSessionResult::NotSent {
+                reason: err.message,
+            },
+        );
+    }
 
     if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
         return Err(PortError::new(PortErrorKind::Conflict, "session_archived"));
@@ -453,45 +491,126 @@ pub(super) async fn handle_edit_session(
         _ => None,
     };
 
-    let doc = session_doc(&ns, &sid);
-    let mode = read_mode(runtime);
-    let (_tx_id, root_val) = read_session_doc_root(&doc, mode).await?;
-    let is_roost = is_roost_session(&meta_fields);
-    let (tracked_synced, _doc_snap, tracked_roost) = session_coord
-        .session_doc_and_roost_snapshot(&sid)
-        .unwrap_or((false, None, Vec::new()));
-    let effective_roost = match hydrate_roost_turns_if_cold(
-        &ns,
-        &ws,
-        &sid,
-        is_roost,
-        tracked_synced,
-        tracked_roost,
-        encrypted,
-        mode,
-    )
-    .await
-    {
-        Ok(turns) => turns,
-        Err(err) => {
-            let mapped = map_roost_read_error(runtime, &ws, err).await;
-            if is_send {
+    let root_val = if is_roost {
+        Value::Null
+    } else {
+        match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
+            Ok((_, root)) => root,
+            Err(err) => return Err(err),
+        }
+    };
+
+    let mut effective_meta = meta_fields.clone();
+    let history = if is_roost {
+        if encrypted {
+            session_coord.ensure_local_owner_hex().await;
+        }
+        let local_owner_hex = session_coord.roost_projection_options().local_owner_hex;
+        let mut roost_pulled = false;
+        // `EditSessionParams::Send` idempotency lookup uses `find_roost_turn_by_id` ONLY on `id`.
+        if let EditSessionParams::Send {
+            ref expected_user_turn_id,
+            id: Some(ref req_id_raw),
+            ..
+        } = parsed
+        {
+            let req_id = req_id_raw.trim();
+            if !req_id.is_empty() && req_id != expected_user_turn_id.trim() {
+                match find_roost_turn_by_id(
+                    &ns,
+                    &ws,
+                    &sid,
+                    req_id,
+                    roost_read_sync(runtime, &ws),
+                    encrypted,
+                    local_owner_hex.clone(),
+                )
+                .await
+                {
+                    Ok(Some(_)) => {
+                        return encode_result(
+                            "editSession",
+                            EditSessionResult::Accepted {
+                                id: req_id.to_string(),
+                            },
+                        );
+                    }
+                    Ok(None) => {
+                        roost_pulled = true;
+                    }
+                    Err(err) => {
+                        let mapped = map_roost_read_error(runtime, &ws, err).await;
+                        let reason = if matches!(
+                            mapped.kind,
+                            PortErrorKind::Forbidden | PortErrorKind::CapabilityUnavailable
+                        ) {
+                            mapped.message
+                        } else {
+                            "session_not_ready".to_string()
+                        };
+                        return encode_result("editSession", EditSessionResult::NotSent { reason });
+                    }
+                }
+            }
+        }
+        // Full-stream index scan for the latest user turn, its preceding user/assistant turn,
+        // and the latest `"goal"` item across the stream (`REQ-CONS-06`).
+        let tail_sync = if roost_pulled {
+            RoostReadSync::LocalOnly
+        } else {
+            roost_read_sync(runtime, &ws)
+        };
+        let edit_ctx =
+            match read_roost_tail_for_edit(&ns, &ws, &sid, tail_sync, encrypted, local_owner_hex)
+                .await
+            {
+                Ok(ctx) => ctx,
+                Err(err) => {
+                    let mapped = map_roost_read_error(runtime, &ws, err).await;
+                    let reason = if matches!(
+                        mapped.kind,
+                        PortErrorKind::Forbidden | PortErrorKind::CapabilityUnavailable
+                    ) {
+                        mapped.message
+                    } else {
+                        "session_not_ready".to_string()
+                    };
+                    return encode_result("editSession", EditSessionResult::NotSent { reason });
+                }
+            };
+        if let Some(goal) = edit_ctx.latest_goal {
+            effective_meta.insert("latestGoal".to_string(), goal);
+        }
+        edit_ctx.entries
+    } else {
+        let doc_history = root_val
+            .get("history")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if let EditSessionParams::Send {
+            ref expected_user_turn_id,
+            id: Some(ref req_id_raw),
+            ..
+        } = parsed
+        {
+            let req_id = req_id_raw.trim();
+            if !req_id.is_empty()
+                && req_id != expected_user_turn_id.trim()
+                && doc_history
+                    .iter()
+                    .any(|e| e.get("id").and_then(Value::as_str) == Some(req_id))
+            {
                 return encode_result(
                     "editSession",
-                    EditSessionResult::NotSent {
-                        reason: mapped.message,
+                    EditSessionResult::Accepted {
+                        id: req_id.to_string(),
                     },
                 );
             }
-            return Err(mapped);
         }
+        doc_history
     };
-    let history = load_merged_history_with_roost(
-        &session_coord,
-        &root_val,
-        &effective_roost,
-        Some(encrypted),
-    );
 
     match parsed {
         EditSessionParams::Read {
@@ -500,7 +619,7 @@ pub(super) async fn handle_edit_session(
             ..
         } => {
             let expected_tid = expected_user_turn_id.trim();
-            let turn = editable_user_turn(&history, &meta_fields, capability.as_ref())
+            let turn = editable_user_turn(&history, &effective_meta, capability.as_ref())
                 .filter(|t| t.get("id").and_then(Value::as_str) == Some(expected_tid))
                 .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "turn_not_editable"))?;
             let (text, quotes) = extract_edit_text_and_quotes(turn);
@@ -534,19 +653,33 @@ pub(super) async fn handle_edit_session(
             ..
         } => {
             let expected_tid = expected_user_turn_id.trim().to_string();
-            let turn = editable_user_turn(&history, &meta_fields, capability.as_ref())
+            let turn = editable_user_turn(&history, &effective_meta, capability.as_ref())
                 .filter(|t| t.get("id").and_then(Value::as_str) == Some(expected_tid.as_str()))
                 .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "turn_not_editable"))?;
 
-            let mq = root_val
-                .get("mq")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let billable = session_coord
-                .billable_turn_count(&sid)
-                .or_else(|| Some(count_billable_turns(&history, mq)));
-            if let Some(reason) = check_turn_quota_reason(billing_entitlement.as_ref(), billable) {
+            let quota_reason = match resolve_turn_quota_reason(
+                runtime,
+                &ws,
+                &ns,
+                &sid,
+                &session_coord,
+                is_roost,
+                billing_entitlement.as_ref(),
+                (!is_roost).then_some(&root_val),
+            )
+            .await
+            {
+                Ok(reason) => reason,
+                Err(err) => {
+                    return encode_result(
+                        "editSession",
+                        EditSessionResult::NotSent {
+                            reason: err.message,
+                        },
+                    );
+                }
+            };
+            if let Some(reason) = quota_reason {
                 let reason_str = serde_json::to_value(reason)
                     .ok()
                     .and_then(|v| v.as_str().map(ToOwned::to_owned))
@@ -644,12 +777,19 @@ pub(super) async fn handle_generate_session_title(
             ..
         } => {
             let sid = validate_non_empty_session_id(&session_id)?;
+            let Some(ref ws_for_gate) = effective_workspace else {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "invalid_params: workspaceId is required",
+                ));
+            };
+            pregate_workspace_write(runtime, ws_for_gate).await?;
             let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
             let snap = catalog_coord
                 .ensure_snapshot(!runtime.read_only_offline())
                 .await?;
 
-            let (_, meta_fields) = match load_session_meta_fields_cas(runtime, &ws, &sid).await {
+            let (_, meta_fields) = match load_session_meta_fields_strict(runtime, &ws, &sid).await {
                 Ok(res) => res,
                 Err(err) if err.kind == PortErrorKind::NotFound => {
                     return encode_result(
@@ -794,8 +934,14 @@ pub(super) async fn handle_set_parent_conversation(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: SetParentConversationParams = decode_params("setParentConversation", params)?;
-    require_writable(runtime)?;
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let _snap = catalog_coord
         .ensure_snapshot(!runtime.read_only_offline())
@@ -869,7 +1015,6 @@ pub(super) async fn handle_set_session_owner(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: SetSessionOwnerParams = decode_params("setSessionOwner", params)?;
-    require_writable(runtime)?;
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
     let owner = parsed.user_id.trim();
     if owner.is_empty() {
@@ -878,6 +1023,13 @@ pub(super) async fn handle_set_session_owner(
             "invalid_session: userId must not be empty",
         ));
     }
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     upsert_meta_fields_cas(
         runtime,
@@ -900,8 +1052,14 @@ pub(super) async fn handle_set_tab_closed(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: SetTabClosedParams = decode_params("setTabClosed", params)?;
-    require_writable(runtime)?;
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     upsert_meta_fields_cas(
         runtime,
@@ -957,48 +1115,6 @@ fn collect_conversation_tree_ids(
     out
 }
 
-pub(crate) fn load_merged_history(
-    session_coord: &crate::session_sync::WorkspaceSessionCoordinator,
-    sid: &SessionId,
-    root_val: &Value,
-) -> Option<Vec<Value>> {
-    let roost_turns: Vec<RawRoostTurn> = session_coord
-        .session_doc_and_roost_snapshot(sid)
-        .map(|(_, _, r)| r)
-        .unwrap_or_default();
-    Some(load_merged_history_with_roost(
-        session_coord,
-        root_val,
-        &roost_turns,
-        None,
-    ))
-}
-
-fn load_merged_history_with_roost(
-    session_coord: &crate::session_sync::WorkspaceSessionCoordinator,
-    root_val: &Value,
-    roost_turns: &[RawRoostTurn],
-    encrypted_override: Option<bool>,
-) -> Vec<Value> {
-    let doc_history = root_val
-        .get("history")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if roost_turns.is_empty() {
-        return doc_history;
-    }
-    let mut roost_opts = session_coord.roost_projection_options();
-    if let Some(enc) = encrypted_override {
-        roost_opts.encrypted = enc;
-    }
-    let roost_entries = reconstruct_roost_entries_with_options(roost_turns, &roost_opts);
-    lody_mobile_projection::roost_history::merge_loro_and_roost_entries(
-        &doc_history,
-        &roost_entries,
-    )
-}
-
 pub(super) async fn handle_restore_session_subscriptions(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
@@ -1022,6 +1138,17 @@ async fn resolve_session_coord(
             "invalid_params: workspaceId is required",
         ));
     };
+    // Dispatch directly to an attached S2 coordinator so `openSession`/`ensureSession`/
+    // `loadOlderSession` run `resolve_e2ee_custody_state`, halt/purge/emit
+    // `SessionEventPayload(offline, refused)`, and return canonical `Forbidden("e2ee_*")`
+    // without failing upstream in `open_namespace`/`enforce_workspace_gate`.
+    if let Some(coord) = runtime.get_s2_workspace(&ws) {
+        return Ok(coord);
+    }
+    // Cold workspace: enforce canonical E2EE read pre-gate before `ensure_s2_workspace`
+    // so locked/upgrade/revoked/unknown/corrupt workspaces return canonical `Forbidden("e2ee_*")`
+    // without emitting spurious `E2eeStateEvent(Error)`.
+    check_workspace_e2ee_read_pregate(runtime, &ws).await?;
     let (_, _, coord) = runtime.ensure_s2_workspace(&ws).await?;
     Ok(coord)
 }
@@ -1584,9 +1711,11 @@ async fn proposal_notice(
 
     let ns = runtime.open_namespace(ws).await?;
     let doc = crate::rooms::session_doc(&ns, &sid);
-    let (_, root) = super::read_session_doc_root(&doc, read_mode(runtime))
-        .await
-        .map_err(|_| proposal_error("session_not_ready"))?;
+    let (_, root) = match read_session_doc_root_strict(runtime, &ns, ws, &sid).await {
+        Ok(pair) => pair,
+        Err(err) if err.kind == PortErrorKind::Forbidden => return Err(err),
+        Err(_) => return Err(proposal_error("session_not_ready")),
+    };
     let history = root["history"].as_array().cloned().unwrap_or_default();
     let found = history.iter().enumerate().find_map(|(i, entry)| {
         if entry["id"] != entry_id && format!("idx:{i}") != entry_id {
@@ -1816,10 +1945,12 @@ pub(super) async fn handle_inspect_proposal(
         check_workspace_e2ee_read_pregate(runtime, &ws).await?;
         let user_id = super::require_user_id(runtime, None).await?;
         let sid = SessionId(text_of(&params["sessionId"]).trim().to_string());
-        let is_roost = load_session_meta_fields_cas(runtime, &ws, &sid)
-            .await
-            .map(|(_, fields)| is_roost_session(&fields))
-            .unwrap_or(false);
+        let (_ws2, _ns, _coord) = resolve_s2_ctx(runtime, Some(ws.clone())).await?;
+        let is_roost = match load_session_meta_fields_strict(runtime, &ws, &sid).await {
+            Ok((_, fields)) => is_roost_session(&fields),
+            Err(err) if err.kind == PortErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
         let (_, notice) = proposal_notice(runtime, &ws, &params, is_roost, false).await?;
         if notice.name != "schedule_edit_proposal"
             || !proposal_id_ok(&notice.meta["proposalId"])
@@ -1861,7 +1992,14 @@ pub(super) async fn handle_inspect_proposal(
             .unwrap_or_default()
             .trim()
             .to_string();
-        if PROPOSAL_KNOWN_CODES.contains(&code.as_str()) {
+        if matches!(
+            err.kind,
+            PortErrorKind::Forbidden
+                | PortErrorKind::Unauthorized
+                | PortErrorKind::Unavailable
+                | PortErrorKind::Timeout
+        ) || PROPOSAL_KNOWN_CODES.contains(&code.as_str())
+        {
             err
         } else {
             proposal_error("proposal_unavailable")
@@ -1888,7 +2026,11 @@ async fn create_proposed_schedule(
     };
     let scan = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await?;
     let meta_rows = map_to_flock_rows(&scan.rows);
-    let session = doc_fields_from_meta(&meta_rows, &format!("session-{session_id}"));
+    let session_room = format!("session-{session_id}");
+    if !session_present(&meta_rows, &session_room) {
+        return Err(proposal_error("proposal_unavailable"));
+    }
+    let session = doc_fields_from_meta(&meta_rows, &session_room);
     if session.is_empty() {
         return Err(proposal_error("proposal_unavailable"));
     }
@@ -1932,20 +2074,47 @@ async fn create_proposed_schedule(
     }
     let mut agent_json = json!({ "agentConfigId": agent_config_id });
     if session_agent == agent_config_id {
-        let ns = runtime.open_namespace(ws).await?;
-        let doc = crate::rooms::session_doc(&ns, &SessionId(session_id.to_string()));
-        let root = super::read_session_doc_root(&doc, ReadMode::PullOnce)
+        let sid = SessionId(session_id.to_string());
+        let latest = if session_text("historyBackend") == "roost" {
+            let (_ws2, ns, session_coord) = resolve_s2_ctx(runtime, Some(ws.clone())).await?;
+            let encrypted = matches!(
+                runtime.e2ee_engine().workspace_security_mode(ws),
+                WorkspaceSecurityMode::Encrypted { .. }
+            );
+            if encrypted {
+                session_coord.ensure_local_owner_hex().await;
+            }
+            let local_owner_hex = session_coord.roost_projection_options().local_owner_hex;
+            match find_latest_roost_user_turn(
+                &ns,
+                ws,
+                &sid,
+                roost_read_sync(runtime, ws),
+                encrypted,
+                local_owner_hex,
+            )
             .await
-            .map(|(_, r)| r)
-            .unwrap_or(Value::Null);
-        let latest = root["history"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .rev()
-            .find(|e| e["role"] == "user")
-            .map(|e| e["inputConfig"].clone())
-            .unwrap_or(Value::Null);
+            {
+                Ok(Some(user_entry)) => user_entry["inputConfig"].clone(),
+                Ok(None) => Value::Null,
+                Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
+            }
+        } else {
+            let ns = runtime.open_namespace(ws).await?;
+            let root = match read_session_doc_root_strict(runtime, &ns, ws, &sid).await {
+                Ok((_, r)) => r,
+                Err(err) if err.kind == PortErrorKind::NotFound => Value::Null,
+                Err(err) => return Err(err),
+            };
+            root["history"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .rev()
+                .find(|e| e["role"] == "user")
+                .map(|e| e["inputConfig"].clone())
+                .unwrap_or(Value::Null)
+        };
         for key in ["modeId", "modelId"] {
             if let Some(v) = latest[key]
                 .as_str()
@@ -2148,8 +2317,7 @@ pub(super) async fn handle_decide_proposal(
     };
     let session_id = text_of(&params["sessionId"]).trim().to_string();
     let run = async {
-        check_workspace_e2ee_write_pregate(runtime, &ws).await?;
-        super::require_writable(runtime)?;
+        pregate_workspace_write(runtime, &ws).await?;
         let sid = SessionId(session_id.clone());
         let (_meta_tx, meta_fields) = load_session_meta_for_write(runtime, &ws, &sid)
             .await
@@ -2173,7 +2341,7 @@ pub(super) async fn handle_decide_proposal(
         } else if encrypted {
             check_encrypted_e2ee_write_gate(runtime, &ws).await?;
         }
-        super::require_writable(runtime)?;
+        super::require_writable(runtime, &ws)?;
         let user_id = super::require_user_id(runtime, None).await?;
         let (storage, notice) = proposal_notice(runtime, &ws, &params, is_roost, true).await?;
         let meta = &notice.meta;

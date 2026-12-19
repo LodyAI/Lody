@@ -3,33 +3,32 @@
 
 use std::collections::BTreeMap;
 
-use lody_mobile_projection::roost_history::{
-    RawRoostTurn, RoostProjectionOptions, reconstruct_roost_entries_with_options,
-};
 use lody_mobile_projection::{
-    CheckTurnQuotaParams, CheckTurnQuotaResult, ClearableString, ControlTurnAction,
-    ControlTurnParams, ControlTurnResult, CreateSessionParams, CreateSessionRejectReason,
-    CreateSessionResult, CreateTabParams, CreatedSession, FlockRow, ForgetPendingInputParams,
-    ManageMessageQueueParams, ManageMessageQueueResult, ManageMessageQueueResultState,
-    MessageReference, OpenSessionParams, QuotaReason, RespondPermissionParams,
-    RespondPermissionResult, RespondPermissionResultState, RetryPendingInputResult,
-    RetryPendingInputState, SendTurnParams, SendTurnResult, append_message_quotes,
-    apply_run_config_options, build_queue_task_preview, check_session_quota_reason,
-    check_turn_quota_reason, count_active_workspace_sessions, count_billable_turns,
-    doc_fields_from_meta, mq_item_matches_id, mq_item_turn_id, normalize_and_validate_attachments,
+    CheckTurnQuotaParams, CheckTurnQuotaResult, ControlTurnAction, ControlTurnParams,
+    ControlTurnResult, CreateSessionParams, CreateSessionRejectReason, CreateSessionResult,
+    CreateTabParams, CreatedSession, ForgetPendingInputParams, ManageMessageQueueParams,
+    ManageMessageQueueResult, ManageMessageQueueResultState, OpenSessionParams, QuotaReason,
+    RespondPermissionParams, RespondPermissionResult, RespondPermissionResultState,
+    RetryPendingInputResult, RetryPendingInputState, SendTurnParams, SendTurnResult,
+    append_message_quotes, build_queue_task_preview, check_session_quota_reason,
+    count_active_workspace_sessions, mq_item_matches_id, normalize_and_validate_attachments,
     resolve_tab_owner_meta, session_present, validate_config_option_values, validate_uuid_like,
 };
 use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
 };
+use loro_repo_client::ReadMode;
 use loro_repo_client::loro_repo_types::repo_meta::{set_doc_meta_field, upsert_doc};
 use loro_repo_client::loro_repo_types::{RoomKey, WritePrecondition};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::roost_access::{
-    assert_roost_write_allowed, check_encrypted_e2ee_write_gate,
-    check_workspace_e2ee_write_pregate, is_roost_session,
-    resolve_new_session_history_backend_from_sources,
+    RoostReadSync, assert_roost_write_allowed, assert_roost_write_allowed_local,
+    check_encrypted_e2ee_write_gate, check_workspace_e2ee_read_pregate,
+    find_latest_roost_user_turn, is_doc_soft_deleted, is_roost_session, machine_fields_from_rows,
+    machine_rows_declare_protocol_capabilities, pregate_workspace_write,
+    read_session_doc_root_strict, resolve_new_session_history_backend_from_sources,
+    roost_read_sync,
 };
 use super::roost_ops::{
     RoostRespondPermissionArgs, find_loro_permission_item, map_roost_read_error,
@@ -45,19 +44,30 @@ use super::steer::{
     SteerUserRowInput, append_steer_turn_doc_cas, build_steer_user_row, steer_queued_input,
     upsert_steer_turn_status_meta_cas,
 };
+pub(super) use super::turns_helpers::{
+    SaveExtras, build_permission_outcome, history_entry_in_flight, plan_mq_mutation,
+    publish_send_meta_cas, same_permission_outcome, sign_member_turn,
+};
+use super::turns_helpers::{
+    append_mq_turn_doc_cas, build_turn_input_config, find_active_assistant_turn_id,
+    init_new_session_doc_cas, is_encrypted_workspace, map_quota_reject,
+    resolve_active_turn_id_for_cancel, resolve_agent_identity, resolve_project_object,
+    resolve_turn_quota_reason, sign_saved_queue_input,
+};
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
-    decode_params, encode_result, load_session_meta_fields_cas, now_epoch_ms, now_iso,
-    read_machine_rows, read_mode, read_session_doc_root, require_user_id, require_writable,
-    resolve_s1_ctx, resolve_s2_ctx, trimmed_str, upsert_meta_fields_cas,
+    decode_params, encode_result, load_session_meta_fields_cas, load_session_meta_fields_strict,
+    now_epoch_ms, now_iso, read_machine_rows, read_mode, read_session_doc_root, require_user_id,
+    require_writable, resolve_s1_ctx, resolve_s2_ctx, trimmed_str, upsert_meta_fields_cas,
     validate_non_empty_session_id,
 };
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::commands::is_precondition_failed;
-use crate::e2ee_runtime::{SIGN_MEMBER_TURN, SIGN_PERMISSION_RESPONSE};
+use crate::e2ee_runtime::SIGN_PERMISSION_RESPONSE;
 use crate::error::map_client_err;
 use crate::rooms::{session_doc, session_doc_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
+use crate::session_sync_roost::RoostReadError;
 use crate::util::random_uuid_v4;
 
 pub(super) async fn handle_check_turn_quota(
@@ -67,32 +77,54 @@ pub(super) async fn handle_check_turn_quota(
 ) -> PortResult<Value> {
     let parsed: CheckTurnQuotaParams = decode_params("checkTurnQuota", params)?;
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
-    let (_ws, ns, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
-
-    let count = match session_coord.billable_turn_count(&sid) {
-        Some(n) => Some(n),
-        None => {
-            let doc = session_doc(&ns, &sid);
-            match read_session_doc_root(&doc, read_mode(runtime)).await {
-                Ok((_, root)) => {
-                    let history = root
-                        .get("history")
-                        .and_then(Value::as_array)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let mq = root
-                        .get("mq")
-                        .and_then(Value::as_array)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    Some(count_billable_turns(history, mq))
-                }
-                Err(_) => None,
-            }
-        }
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
     };
+    check_workspace_e2ee_read_pregate(runtime, ws_for_gate).await?;
 
-    let result = match check_turn_quota_reason(parsed.billing_entitlement.as_ref(), count) {
+    if parsed
+        .billing_entitlement
+        .as_ref()
+        .is_some_and(|e| e.checkout_pending)
+    {
+        return encode_result(
+            "checkTurnQuota",
+            CheckTurnQuotaResult::NotSent {
+                reason: QuotaReason::WorkspacePaymentRequired,
+            },
+        );
+    }
+    if parsed
+        .billing_entitlement
+        .as_ref()
+        .map(|e| e.effective_plan_tier.as_str())
+        != Some("free")
+    {
+        return encode_result("checkTurnQuota", CheckTurnQuotaResult::Allowed);
+    }
+
+    let (ws, ns, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
+    let is_roost = match load_session_meta_fields_strict(runtime, &ws, &sid).await {
+        Ok((_, meta_fields)) => is_roost_session(&meta_fields),
+        Err(err) if err.kind == PortErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    let reason = resolve_turn_quota_reason(
+        runtime,
+        &ws,
+        &ns,
+        &sid,
+        &session_coord,
+        is_roost,
+        parsed.billing_entitlement.as_ref(),
+        None,
+    )
+    .await?;
+
+    let result = match reason {
         Some(reason) => CheckTurnQuotaResult::NotSent { reason },
         None => CheckTurnQuotaResult::Allowed,
     };
@@ -107,15 +139,10 @@ pub(super) async fn load_session_meta_for_write(
     loro_repo_client::loro_repo_types::TxId,
     BTreeMap<String, Value>,
 )> {
-    match load_session_meta_fields_cas(runtime, ws, sid).await {
+    match load_session_meta_fields_strict(runtime, ws, sid).await {
         Ok(loaded) => Ok(loaded),
         Err(err) => {
-            check_workspace_e2ee_write_pregate(runtime, ws).await?;
-            if runtime.role_policy() == crate::port::WorkspaceRolePolicy::ReadOnlyRole
-                || runtime.read_only_offline()
-            {
-                require_writable(runtime)?;
-            }
+            pregate_workspace_write(runtime, ws).await?;
             Err(err)
         }
     }
@@ -128,6 +155,21 @@ pub(super) async fn handle_send_turn(
 ) -> PortResult<Value> {
     let parsed: SendTurnParams = decode_params("sendTurn", params)?;
     let sid = validate_non_empty_session_id(&parsed.session_id)?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    if let Err(err) = pregate_workspace_write(runtime, ws_for_gate).await {
+        return encode_result(
+            "sendTurn",
+            SendTurnResult::NotSent {
+                reason: err.message,
+                id: parsed.id,
+            },
+        );
+    }
 
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
@@ -160,7 +202,7 @@ pub(super) async fn handle_send_turn(
         if is_encrypted_workspace(runtime, &ws) {
             check_encrypted_e2ee_write_gate(runtime, &ws).await?;
         }
-        require_writable(runtime)?;
+        require_writable(runtime, &ws)?;
     }
 
     if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
@@ -169,26 +211,30 @@ pub(super) async fn handle_send_turn(
 
     let user_id = require_user_id(runtime, parsed.user_id.as_deref()).await?;
 
-    let billable = match session_coord.billable_turn_count(&sid) {
-        Some(n) => Some(n),
-        None => read_session_doc_root(&doc, mode)
-            .await
-            .ok()
-            .map(|(_, root)| {
-                let history = root
-                    .get("history")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let mq = root
-                    .get("mq")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                count_billable_turns(history, mq)
-            }),
+    let quota_reason = match resolve_turn_quota_reason(
+        runtime,
+        &ws,
+        &ns,
+        &sid,
+        &session_coord,
+        is_roost,
+        parsed.billing_entitlement.as_ref(),
+        None,
+    )
+    .await
+    {
+        Ok(reason) => reason,
+        Err(err) => {
+            return encode_result(
+                "sendTurn",
+                SendTurnResult::NotSent {
+                    reason: err.message,
+                    id: parsed.id,
+                },
+            );
+        }
     };
-    if let Some(reason) = check_turn_quota_reason(parsed.billing_entitlement.as_ref(), billable) {
+    if let Some(reason) = quota_reason {
         let reason_str = serde_json::to_value(reason)
             .ok()
             .and_then(|v| v.as_str().map(ToOwned::to_owned))
@@ -248,20 +294,76 @@ pub(super) async fn handle_send_turn(
     let iso = now_iso(now_ms);
 
     let mut parsed = parsed;
-    let session_root = match session_coord
-        .session_doc_and_roost_snapshot(&sid)
-        .and_then(|(_, root, _)| root)
-    {
-        Some(root) => root,
-        None => read_session_doc_root(&doc, mode)
-            .await
-            .map_or(Value::Null, |(_, root)| root),
+    let (tracked_synced, tracked_doc, tracked_roost) = session_coord
+        .session_remote_synced_snapshot(&sid)
+        .unwrap_or((false, None, Vec::new()));
+    let session_root = match tracked_doc.clone() {
+        Some(root) if tracked_synced => root,
+        _ => match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
+            Ok((_, root)) => root,
+            Err(err) if err.kind == PortErrorKind::NotFound => Value::Null,
+            Err(err) => {
+                return encode_result(
+                    "sendTurn",
+                    SendTurnResult::NotSent {
+                        reason: err.message,
+                        id: Some(turn_id),
+                    },
+                );
+            }
+        },
     };
+    let encrypted = is_encrypted_workspace(runtime, &ws);
+    if is_roost && encrypted {
+        session_coord.ensure_local_owner_hex().await;
+    }
+    let roost_opts = session_coord.roost_projection_options();
+    let latest_user_turn = if parsed.mcp_server_ids.is_some() {
+        None
+    } else if is_roost {
+        let mcp_roost_sync = if !tracked_synced {
+            roost_read_sync(runtime, &ws)
+        } else {
+            RoostReadSync::LocalOnly
+        };
+        match find_latest_roost_user_turn(
+            &ns,
+            &ws,
+            &sid,
+            mcp_roost_sync,
+            encrypted,
+            roost_opts.local_owner_hex.clone(),
+        )
+        .await
+        {
+            Ok(turn) => turn,
+            Err(err) => {
+                let mapped = map_roost_read_error(runtime, &ws, err).await;
+                return encode_result(
+                    "sendTurn",
+                    SendTurnResult::NotSent {
+                        reason: mapped.message,
+                        id: Some(turn_id),
+                    },
+                );
+            }
+        }
+    } else {
+        session_root
+            .get("history")
+            .and_then(Value::as_array)
+            .and_then(|history| history.iter().rev().find(|e| e["role"] == "user").cloned())
+    };
+    let mq_slice = session_root
+        .get("mq")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
     parsed.mcp_server_ids = super::collab::session_mcp_selection(
         runtime,
         &ws,
         &meta_fields,
-        &session_root,
+        mq_slice,
+        latest_user_turn.as_ref(),
         parsed.mcp_server_ids.take(),
     )
     .await?;
@@ -297,7 +399,7 @@ pub(super) async fn handle_send_turn(
         }
         Err(err) => return Err(err),
     };
-    if is_roost && is_encrypted_workspace(runtime, &ws) && e2ee_intent.is_none() {
+    if is_roost && encrypted && e2ee_intent.is_none() {
         return encode_result(
             "sendTurn",
             SendTurnResult::NotSent {
@@ -307,12 +409,8 @@ pub(super) async fn handle_send_turn(
         );
     }
 
-    let (tracked_synced, tracked_doc, tracked_roost) = session_coord
-        .session_doc_and_roost_snapshot(&sid)
-        .unwrap_or((false, None, Vec::new()));
-
-    let roost_opts = session_coord.roost_projection_options();
     let effective_roost = match hydrate_roost_turns_if_cold(
+        runtime,
         &ns,
         &ws,
         &sid,
@@ -320,7 +418,7 @@ pub(super) async fn handle_send_turn(
         tracked_synced,
         tracked_roost,
         roost_opts.encrypted,
-        mode,
+        roost_opts.local_owner_hex.clone(),
     )
     .await
     {
@@ -338,7 +436,8 @@ pub(super) async fn handle_send_turn(
     };
 
     let active_target = if parsed.guide == Some(true) {
-        find_active_assistant_turn_id(tracked_doc.as_ref(), &effective_roost, &roost_opts)
+        let guide_doc = (!session_root.is_null()).then_some(&session_root);
+        find_active_assistant_turn_id(guide_doc, &effective_roost, &roost_opts)
     } else {
         None
     };
@@ -449,7 +548,7 @@ pub(super) async fn handle_send_turn(
     if is_roost
         && !should_queue_roost_send_turn(
             &doc,
-            mode,
+            ReadMode::LocalOnly,
             &meta_fields,
             &turn_id,
             parsed.queue == Some(true),
@@ -504,7 +603,7 @@ pub(super) async fn handle_send_turn(
     }
 
     let (updated_doc, queue_had_items_ahead, doc_had_pending) =
-        append_mq_turn_doc_cas(&doc, mode, &turn_id, &mq_item).await?;
+        append_mq_turn_doc_cas(&doc, ReadMode::LocalOnly, &turn_id, &mq_item).await?;
 
     if is_roost {
         publish_send_meta_cas(runtime, &ws, &ns, &sid, &turn_id, now_ms, false).await?;
@@ -514,21 +613,17 @@ pub(super) async fn handle_send_turn(
         return encode_result("sendTurn", SendTurnResult::Queued { id: turn_id });
     }
 
+    debug_assert!(
+        !is_roost,
+        "Roost sendTurn must return before Loro tail path"
+    );
     let paused_queue = updated_doc
         .get("meta")
         .and_then(|m| m.get("queuePaused"))
         .and_then(Value::as_bool)
         == Some(true);
-    // Roost sessions keep their turns outside the Loro document, so its history alone
-    // cannot tell that the agent is still working.
-    let roost_busy = reconstruct_roost_entries_with_options(&effective_roost, &roost_opts)
-        .iter()
-        .any(history_entry_in_flight);
-    let is_queued = parsed.queue == Some(true)
-        || queue_had_items_ahead
-        || doc_had_pending
-        || paused_queue
-        || roost_busy;
+    let is_queued =
+        parsed.queue == Some(true) || queue_had_items_ahead || doc_had_pending || paused_queue;
 
     publish_send_meta_cas(runtime, &ws, &ns, &sid, &turn_id, now_ms, !is_queued).await?;
 
@@ -587,6 +682,21 @@ pub(super) async fn handle_manage_message_queue(
     };
     let parsed: ManageMessageQueueParams = decode_params("manageMessageQueue", params)?;
     let sid = validate_non_empty_session_id(parsed.session_id())?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    if let Err(err) = pregate_workspace_write(runtime, ws_for_gate).await {
+        return encode_result(
+            "manageMessageQueue",
+            ManageMessageQueueResult {
+                state: ManageMessageQueueResultState::Rejected,
+                reason: Some(err.message),
+            },
+        );
+    }
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
 
@@ -635,17 +745,27 @@ pub(super) async fn handle_manage_message_queue(
         if is_encrypted_workspace(runtime, &ws) {
             check_encrypted_e2ee_write_gate(runtime, &ws).await?;
         }
-        require_writable(runtime)?;
+        require_writable(runtime, &ws)?;
     }
 
+    let initial_doc = match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
+        Ok(pair) => Some(pair),
+        Err(err) if err.kind == PortErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let mut initial_doc = initial_doc;
     let mut applied_state = ManageMessageQueueResultState::Gone;
     let mut reject_reason: Option<String> = None;
     let mut updated_doc_val: Option<Value> = None;
     let mut promote_turn_id: Option<String> = None;
     let mut mutated = false;
+    let mut resolved = false;
 
     for _attempt in 0..S3_S4_CAS_RETRIES {
-        let (room_tx_id, mut root_val) = read_session_doc_root(&doc, mode).await?;
+        let (room_tx_id, mut root_val) = match initial_doc.take() {
+            Some(pair) => pair,
+            None => read_session_doc_root(&doc, ReadMode::LocalOnly).await?,
+        };
         let mq = root_val
             .get("mq")
             .and_then(Value::as_array)
@@ -661,23 +781,33 @@ pub(super) async fn handle_manage_message_queue(
             reject_reason = reason;
             updated_doc_val = Some(root_val);
             promote_turn_id = next_promote;
+            resolved = true;
             break;
         }
 
         match apply_doc_patch_cas(&doc, ops, room_tx_id).await? {
             Ok(_) => {
                 mutated = true;
-                if let Ok((_, fresh_root)) = read_session_doc_root(&doc, mode).await {
+                if let Ok((_, fresh_root)) = read_session_doc_root(&doc, ReadMode::LocalOnly).await
+                {
                     root_val = fresh_root;
                 }
                 applied_state = result_state;
                 reject_reason = reason;
                 updated_doc_val = Some(root_val);
                 promote_turn_id = next_promote;
+                resolved = true;
                 break;
             }
             Err(()) => continue,
         }
+    }
+
+    if !resolved {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "manageMessageQueue conflicted after CAS retries",
+        ));
     }
 
     if let Some(turn_id) = promote_turn_id {
@@ -728,8 +858,7 @@ pub(super) async fn handle_retry_pending_input(
             "invalid_params: workspaceId is required",
         ));
     };
-    check_workspace_e2ee_write_pregate(runtime, ws_for_gate).await?;
-    require_writable(runtime)?;
+    pregate_workspace_write(runtime, ws_for_gate).await?;
     let (ws, ns, _catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
 
@@ -737,11 +866,28 @@ pub(super) async fn handle_retry_pending_input(
     let is_roost = is_roost_session(&meta_fields);
     let encrypted = is_encrypted_workspace(runtime, &ws);
     if is_roost {
-        assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await?;
+        if let Err(err) = assert_roost_write_allowed(runtime, &ws, &meta_fields, None).await {
+            if err.kind == PortErrorKind::Unavailable {
+                assert_roost_write_allowed_local(runtime, &ws, &meta_fields, None).await?;
+                if super::roost_ops::is_local_pending_roost_upload(
+                    runtime, &ns, &ws, &sid, &input_id, encrypted,
+                )
+                .await?
+                {
+                    return encode_result(
+                        "retryPendingInput",
+                        RetryPendingInputResult {
+                            state: RetryPendingInputState::Pending,
+                        },
+                    );
+                }
+            }
+            return Err(err);
+        }
     } else if encrypted {
         check_encrypted_e2ee_write_gate(runtime, &ws).await?;
     }
-    require_writable(runtime)?;
+    require_writable(runtime, &ws)?;
 
     if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
         return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
@@ -773,8 +919,7 @@ pub(super) async fn handle_retry_pending_input(
         return encode_result("retryPendingInput", RetryPendingInputResult { state });
     }
 
-    let doc = session_doc(&ns, &sid);
-    let (_tx_id, root_val) = read_session_doc_root(&doc, read_mode(runtime)).await?;
+    let (_tx_id, root_val) = read_session_doc_root_strict(runtime, &ns, &ws, &sid).await?;
     let history = root_val
         .get("history")
         .and_then(Value::as_array)
@@ -914,716 +1059,6 @@ pub(super) async fn handle_forget_pending_input(
     Ok(json!({}))
 }
 
-pub(super) fn build_turn_input_config(
-    meta_fields: &BTreeMap<String, Value>,
-    parsed: &SendTurnParams,
-    composed_text: &str,
-    spans: &[MessageReference],
-    attachments: &[Value],
-) -> Value {
-    let mut cfg = Map::new();
-    cfg.insert(
-        "prompt".to_string(),
-        Value::String(composed_text.to_string()),
-    );
-    cfg.insert("chainDepth".to_string(), json!(0));
-
-    let mut blocks = Vec::new();
-    if !composed_text.is_empty() {
-        let mut text_blk = Map::new();
-        text_blk.insert("type".to_string(), json!("text"));
-        text_blk.insert("text".to_string(), json!(composed_text));
-        if !spans.is_empty()
-            && let Ok(spans_val) = serde_json::to_value(spans)
-        {
-            text_blk.insert("spans".to_string(), spans_val);
-        }
-        blocks.push(Value::Object(text_blk));
-    }
-    blocks.extend(attachments.iter().cloned());
-    cfg.insert("inputBlocks".to_string(), Value::Array(blocks));
-
-    if let Some(v) = parsed
-        .cli_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| trimmed_str(meta_fields.get("cliType")))
-    {
-        cfg.insert("cliType".to_string(), Value::String(v));
-    }
-    if let Some(v) = parsed
-        .agent_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| trimmed_str(meta_fields.get("agentType")))
-    {
-        cfg.insert("agentType".to_string(), Value::String(v));
-    }
-    if let Some(v) = parsed
-        .switch_agent_config_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        cfg.insert("agentConfigId".to_string(), Value::String(v.to_string()));
-    } else if let Some(v) = trimmed_str(meta_fields.get("agentConfigId")) {
-        cfg.insert("agentConfigId".to_string(), Value::String(v));
-    }
-    if let Some(v) = parsed
-        .resume
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        cfg.insert("resume".to_string(), Value::String(v.to_string()));
-    }
-    // `{ value: null }` clears the session Role for this turn; an absent field inherits it.
-    if let Some(ref role) = parsed.agent_role_id {
-        cfg.insert(
-            "agentRoleId".to_string(),
-            role.as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map_or(Value::Null, |id| Value::String(id.to_string())),
-        );
-    }
-    if let Some(ref mcp_ids) = parsed.mcp_server_ids {
-        cfg.insert("mcpServerIds".to_string(), json!(mcp_ids));
-    }
-
-    apply_full_run_config(
-        &mut cfg,
-        parsed.model_id.as_ref(),
-        parsed.mode_id.as_deref(),
-        parsed.reasoning_effort.as_ref(),
-        parsed.reasoning_effort_config_id.as_deref(),
-        parsed.fast_mode,
-        parsed.speed_tier.as_deref(),
-        parsed.plan_mode,
-        parsed.config_option_values.as_ref(),
-    );
-    Value::Object(cfg)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_full_run_config(
-    cfg: &mut Map<String, Value>,
-    model_id: Option<&ClearableString>,
-    mode_id: Option<&str>,
-    reasoning_effort: Option<&ClearableString>,
-    reasoning_effort_config_id: Option<&str>,
-    fast_mode: Option<bool>,
-    speed_tier: Option<&str>,
-    plan_mode: Option<bool>,
-    config_option_values: Option<&Map<String, Value>>,
-) {
-    if let Some(m) = model_id {
-        match m.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(id) => {
-                cfg.insert("modelId".to_string(), Value::String(id.to_string()));
-            }
-            None => {
-                cfg.remove("modelId");
-            }
-        }
-    }
-    if let Some(mode) = mode_id.map(str::trim).filter(|s| !s.is_empty()) {
-        cfg.insert("modeId".to_string(), Value::String(mode.to_string()));
-    }
-    let mut cov = cfg
-        .get("configOptionValues")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    cov.remove("$cid");
-    if let Some(incoming) = config_option_values {
-        for (k, v) in incoming {
-            if v.is_null() {
-                cov.remove(k);
-            } else {
-                cov.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    apply_run_config_options(
-        &mut cov,
-        reasoning_effort,
-        reasoning_effort_config_id,
-        fast_mode,
-        speed_tier,
-        plan_mode,
-    );
-    if cov.is_empty() {
-        cfg.remove("configOptionValues");
-    } else {
-        cfg.insert("configOptionValues".to_string(), Value::Object(cov));
-    }
-}
-
-fn find_active_assistant_turn_id(
-    doc: Option<&Value>,
-    roost_turns: &[RawRoostTurn],
-    roost_opts: &RoostProjectionOptions,
-) -> Option<String> {
-    if let Some(history) = doc.and_then(|d| d.get("history")).and_then(Value::as_array) {
-        for entry in history.iter().rev() {
-            if entry.get("role").and_then(Value::as_str) == Some("assistant")
-                && entry.get("finished").and_then(Value::as_bool) != Some(true)
-                && entry.get("endedAt").is_none_or(Value::is_null)
-                && let Some(id) = trimmed_str(entry.get("id"))
-            {
-                return Some(id);
-            }
-        }
-    }
-    if !roost_turns.is_empty() {
-        let reconstructed = reconstruct_roost_entries_with_options(roost_turns, roost_opts);
-        for payload in reconstructed.iter().rev() {
-            let role = payload.get("role").and_then(Value::as_str);
-            let finished = payload.get("finished").and_then(Value::as_bool) == Some(true);
-            let has_ended = payload.get("endedAt").is_some_and(Value::is_number);
-            if role == Some("assistant")
-                && !finished
-                && !has_ended
-                && let Some(id) = trimmed_str(payload.get("id"))
-            {
-                return Some(id);
-            }
-        }
-    }
-    None
-}
-
-/// A user turn the agent has not finished with, or an assistant turn still running.
-pub(super) fn history_entry_in_flight(entry: &Value) -> bool {
-    let role = entry.get("role").and_then(Value::as_str);
-    let st = entry.get("status").and_then(Value::as_str);
-    (role == Some("user") && matches!(st, Some("pending" | "processing" | "seen")))
-        || (role == Some("assistant")
-            && entry.get("finished").and_then(Value::as_bool) != Some(true)
-            && entry.get("endedAt").is_none_or(Value::is_null))
-}
-
-fn is_encrypted_workspace(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> bool {
-    matches!(
-        runtime.e2ee_engine().workspace_security_mode(ws),
-        WorkspaceSecurityMode::Encrypted { .. }
-    )
-}
-
-/// Signs a member turn's input in an encrypted workspace; `None` in plaintext ones.
-/// The receiving machine refuses an unsigned encrypted turn, so failures surface.
-pub(super) async fn sign_member_turn(
-    runtime: &LodyClientRuntime,
-    ws: &WorkspaceId,
-    target_machine_id: &str,
-    sid: &SessionId,
-    turn_id: &str,
-    input_config: &Value,
-) -> PortResult<Option<String>> {
-    if !is_encrypted_workspace(runtime, ws) {
-        return Ok(None);
-    }
-    let reply = runtime
-        .e2ee_engine()
-        .execute_s5_rpc(
-            SIGN_MEMBER_TURN,
-            json!({
-                "workspaceId": ws.0,
-                "targetMachineId": target_machine_id,
-                "sessionId": sid.0,
-                "messageId": turn_id,
-                "inputConfig": input_config,
-            }),
-        )
-        .await?;
-    Ok(trimmed_str(reply.get("e2eeIntent")))
-}
-
-/// Re-signs queued inputs whose configuration a `save` rewrites.
-async fn sign_saved_queue_input(
-    runtime: &LodyClientRuntime,
-    ws: &WorkspaceId,
-    sid: &SessionId,
-    mq: &[Value],
-    ops: &mut Vec<Value>,
-) -> PortResult<()> {
-    if !is_encrypted_workspace(runtime, ws) {
-        return Ok(());
-    }
-    let rewritten: Vec<(usize, Value)> = ops
-        .iter()
-        .filter_map(|op| {
-            let path = op.get("path")?.as_array()?;
-            (op.get("op")?.as_str()? == "set"
-                && path.len() == 3
-                && path[0] == "mq"
-                && path[2] == "acpSessionConfig")
-                .then(|| {
-                    Some((
-                        usize::try_from(path[1].as_u64()?).ok()?,
-                        op["value"].clone(),
-                    ))
-                })
-                .flatten()
-        })
-        .collect();
-    if rewritten.is_empty() {
-        return Ok(());
-    }
-    let (_tx, meta) = load_session_meta_fields_cas(runtime, ws, sid).await?;
-    let machine_id = trimmed_str(meta.get("machineId")).unwrap_or_default();
-    for (idx, cfg) in rewritten {
-        let Some(turn_id) = mq.get(idx).and_then(mq_item_turn_id) else {
-            continue;
-        };
-        if let Some(intent) = sign_member_turn(runtime, ws, &machine_id, sid, turn_id, &cfg).await?
-        {
-            ops.push(json!({ "op": "set", "path": ["mq", idx, "e2eeIntent"], "value": intent }));
-        }
-    }
-    Ok(())
-}
-
-async fn append_mq_turn_doc_cas(
-    doc: &loro_repo_client::DocHandle,
-    mode: loro_repo_client::ReadMode,
-    turn_id: &str,
-    mq_item: &Value,
-) -> PortResult<(Value, bool, bool)> {
-    for _attempt in 0..S3_S4_CAS_RETRIES {
-        let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
-        let mq = root_val
-            .get("mq")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let history = root_val
-            .get("history")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let had_pending = history.iter().any(history_entry_in_flight);
-
-        if mq
-            .iter()
-            .enumerate()
-            .any(|(idx, entry)| mq_item_matches_id(entry, idx, turn_id))
-        {
-            return Ok((root_val, mq.len() > 1, had_pending));
-        }
-
-        let had_items_ahead = !mq.is_empty();
-        let mut ops = Vec::new();
-        if root_val.get("meta").and_then(Value::as_object).is_none() {
-            ops.push(json!({
-                "op": "set",
-                "path": ["meta"],
-                "value": { "queuePaused": false },
-            }));
-        }
-        if root_val.get("mq").and_then(Value::as_array).is_some() {
-            ops.push(json!({
-                "op": "arr_splice",
-                "path": ["mq"],
-                "at": mq.len(),
-                "del": 0,
-                "items": [mq_item.clone()],
-            }));
-        } else {
-            ops.push(json!({
-                "op": "set",
-                "path": ["mq"],
-                "value": [mq_item.clone()],
-            }));
-        }
-        if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
-            let (_, fresh) = read_session_doc_root(doc, mode).await?;
-            return Ok((fresh, had_items_ahead, had_pending));
-        }
-    }
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "mq append conflicted after CAS retries",
-    ))
-}
-
-pub(super) async fn publish_send_meta_cas(
-    runtime: &LodyClientRuntime,
-    ws: &WorkspaceId,
-    ns: &loro_repo_client::Namespace,
-    sid: &SessionId,
-    turn_id: &str,
-    now_ms: u64,
-    set_latest_pointer: bool,
-) -> PortResult<()> {
-    let doc_id = session_doc_id(sid);
-    for _attempt in 0..S3_S4_CAS_RETRIES {
-        let (room_tx_id, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
-        let prev_updated = fields
-            .get("messageQueueUpdatedAt")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let next_updated = prev_updated.max(now_ms);
-
-        let mut ops = vec![
-            set_doc_meta_field(
-                &doc_id,
-                "messageQueueUpdatedAt",
-                wire_value_from_json(&json!(next_updated))?,
-            ),
-            set_doc_meta_field(
-                &doc_id,
-                "lastUserActivityAt",
-                wire_value_from_json(&json!(now_ms))?,
-            ),
-        ];
-        if set_latest_pointer {
-            ops.push(set_doc_meta_field(
-                &doc_id,
-                "latestUserMsgId",
-                wire_value_from_json(&Value::String(turn_id.to_string()))?,
-            ));
-        }
-        if (batch_session_meta_cas(ns, room_tx_id, ops).await?).is_ok() {
-            return Ok(());
-        }
-    }
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "publish_send_meta_cas conflicted after CAS retries",
-    ))
-}
-
-type MqMutationPlan = (
-    Vec<Value>,
-    ManageMessageQueueResultState,
-    Option<String>,
-    Option<String>,
-);
-
-/// `manageMessageQueue.save` fields the shared params type does not model yet.
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct SaveExtras {
-    /// `original:{n}` ids of the queued item's existing attachments to keep.
-    #[serde(default)]
-    retained_ids: Option<Vec<String>>,
-    #[serde(default)]
-    fast_mode: Option<bool>,
-    #[serde(default)]
-    speed_tier: Option<String>,
-    #[serde(default)]
-    plan_mode: Option<bool>,
-}
-
-/// Keeps the retained subset of a queued item's attachments, rejecting unknown ids.
-fn retain_queued_attachments(original: Vec<Value>, retained: &[String]) -> PortResult<Vec<Value>> {
-    let invalid = || PortError::new(PortErrorKind::InvalidInput, "invalid_attachment");
-    let mut keep = vec![false; original.len()];
-    for rid in retained {
-        let idx = rid
-            .strip_prefix("original:")
-            .and_then(|n| n.parse::<usize>().ok())
-            .filter(|&n| n < original.len())
-            .ok_or_else(invalid)?;
-        if std::mem::replace(&mut keep[idx], true) {
-            return Err(invalid());
-        }
-    }
-    Ok(original
-        .into_iter()
-        .zip(keep)
-        .filter_map(|(block, k)| k.then_some(block))
-        .collect())
-}
-
-pub(super) fn plan_mq_mutation(
-    parsed: &ManageMessageQueueParams,
-    save_extras: &SaveExtras,
-    mq: &[Value],
-    now_ms: u64,
-    root_val: &Value,
-) -> PortResult<MqMutationPlan> {
-    let find_idx = |target_id: &str| -> Option<usize> {
-        mq.iter()
-            .enumerate()
-            .find_map(|(i, item)| mq_item_matches_id(item, i, target_id).then_some(i))
-    };
-
-    match parsed {
-        ManageMessageQueueParams::Remove { item_id, .. } => {
-            let Some(idx) = find_idx(item_id) else {
-                return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
-            };
-            Ok((
-                vec![json!({
-                    "op": "arr_splice",
-                    "path": ["mq"],
-                    "at": idx,
-                    "del": 1,
-                    "items": [],
-                })],
-                ManageMessageQueueResultState::Ok,
-                None,
-                None,
-            ))
-        }
-        ManageMessageQueueParams::Reorder { ordered_ids, .. } => {
-            if mq.is_empty() || ordered_ids.is_empty() {
-                return Ok((vec![], ManageMessageQueueResultState::Ok, None, None));
-            }
-            let mut cur_indices: Vec<usize> = (0..mq.len()).collect();
-            let mut ops = Vec::new();
-            let mut target_pos = 0usize;
-            for desired_id in ordered_ids {
-                let Some(found_pos) = cur_indices
-                    .iter()
-                    .position(|&orig| mq_item_matches_id(&mq[orig], orig, desired_id))
-                else {
-                    continue;
-                };
-                if found_pos != target_pos {
-                    ops.push(json!({
-                        "op": "move",
-                        "from": ["mq", found_pos],
-                        "to": ["mq", target_pos],
-                    }));
-                    let moved = cur_indices.remove(found_pos);
-                    cur_indices.insert(target_pos, moved);
-                }
-                target_pos += 1;
-            }
-            Ok((ops, ManageMessageQueueResultState::Ok, None, None))
-        }
-        ManageMessageQueueParams::Lock { item_id, .. } => {
-            let Some(idx) = find_idx(item_id) else {
-                return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
-            };
-            Ok((
-                vec![
-                    json!({
-                        "op": "set",
-                        "path": ["mq", idx, "isEditing"],
-                        "value": true,
-                    }),
-                    json!({
-                        "op": "set",
-                        "path": ["mq", idx, "editingStartedAt"],
-                        "value": now_ms,
-                    }),
-                ],
-                ManageMessageQueueResultState::Ok,
-                None,
-                None,
-            ))
-        }
-        ManageMessageQueueParams::Unlock { item_id, .. } => {
-            let Some(idx) = find_idx(item_id) else {
-                return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
-            };
-            Ok((
-                vec![
-                    json!({
-                        "op": "set",
-                        "path": ["mq", idx, "isEditing"],
-                        "value": false,
-                    }),
-                    json!({
-                        "op": "unset",
-                        "path": ["mq", idx, "editingStartedAt"],
-                    }),
-                ],
-                ManageMessageQueueResultState::Ok,
-                None,
-                None,
-            ))
-        }
-        ManageMessageQueueParams::Save {
-            item_id,
-            text,
-            quotes,
-            attachment_blocks,
-            model_id,
-            mode_id,
-            reasoning_effort,
-            reasoning_effort_config_id,
-            config_option_values,
-            agent_role_id,
-            ..
-        } => {
-            let Some(idx) = find_idx(item_id) else {
-                return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
-            };
-            let existing = &mq[idx];
-            if let Some(opts) = config_option_values
-                && let Err(err) = validate_config_option_values(opts)
-            {
-                return Err(PortError::new(PortErrorKind::InvalidInput, err));
-            }
-            let validated_att =
-                normalize_and_validate_attachments(attachment_blocks.as_deref(), None, None, None)
-                    .map_err(|code| PortError::new(PortErrorKind::InvalidInput, code))?;
-
-            let mut cfg = existing
-                .get("acpSessionConfig")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-
-            let quotes_slice = quotes.as_deref().unwrap_or(&[]);
-            let (composed, spans) = append_message_quotes(text.trim(), Vec::new(), quotes_slice);
-            let original_attachments = existing
-                .pointer("/acpSessionConfig/inputBlocks")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|b| b.get("type").and_then(Value::as_str) != Some("text"))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let mut effective_attachments = match &save_extras.retained_ids {
-                Some(retained) => {
-                    let mut kept = retain_queued_attachments(original_attachments, retained)?;
-                    kept.extend(validated_att);
-                    kept
-                }
-                None if validated_att.is_empty() && attachment_blocks.is_none() => {
-                    original_attachments
-                }
-                None => validated_att,
-            };
-            for blk in &mut effective_attachments {
-                lody_mobile_projection::strip_null_optional_attachment_keys(blk);
-            }
-            lody_mobile_projection::check_attachment_limits(&effective_attachments)
-                .map_err(|code| PortError::new(PortErrorKind::InvalidInput, code))?;
-            if composed.is_empty() && effective_attachments.is_empty() {
-                return Err(PortError::new(PortErrorKind::InvalidInput, "empty_message"));
-            }
-            let mut blocks = Vec::new();
-            if !composed.is_empty() {
-                let mut tb = Map::new();
-                tb.insert("type".to_string(), json!("text"));
-                tb.insert("text".to_string(), json!(composed));
-                if !spans.is_empty()
-                    && let Ok(spans_val) = serde_json::to_value(&spans)
-                {
-                    tb.insert("spans".to_string(), spans_val);
-                }
-                blocks.push(Value::Object(tb));
-            }
-            blocks.extend(effective_attachments.iter().cloned());
-            cfg.insert("prompt".to_string(), Value::String(composed.clone()));
-            cfg.insert("inputBlocks".to_string(), Value::Array(blocks));
-            let current_task = build_queue_task_preview(&composed, &effective_attachments);
-
-            if let Some(role) = agent_role_id {
-                let next_role = role
-                    .as_deref()
-                    .map(lody_core::js_trim)
-                    .filter(|s| !s.is_empty())
-                    .map_or(Value::Null, |id| Value::String(id.to_string()));
-                let role_changed = cfg.get("agentRoleId") != Some(&next_role);
-                cfg.insert("agentRoleId".to_string(), next_role.clone());
-                if role_changed || next_role.is_null() {
-                    cfg.remove("agentRoleRevision");
-                    cfg.remove("agentRoleSnapshot");
-                }
-            }
-            if cfg.get("agentRoleId").is_none_or(Value::is_null) {
-                cfg.remove("agentRoleRevision");
-                cfg.remove("agentRoleSnapshot");
-            }
-            apply_full_run_config(
-                &mut cfg,
-                model_id.as_ref(),
-                mode_id.as_deref(),
-                reasoning_effort.as_ref(),
-                reasoning_effort_config_id.as_deref(),
-                save_extras.fast_mode,
-                save_extras.speed_tier.as_deref(),
-                save_extras.plan_mode,
-                config_option_values.as_ref(),
-            );
-
-            Ok((
-                vec![
-                    json!({
-                        "op": "set",
-                        "path": ["mq", idx, "task"],
-                        "value": current_task,
-                    }),
-                    json!({
-                        "op": "set",
-                        "path": ["mq", idx, "acpSessionConfig"],
-                        "value": Value::Object(cfg),
-                    }),
-                    json!({
-                        "op": "set",
-                        "path": ["mq", idx, "isEditing"],
-                        "value": false,
-                    }),
-                    json!({
-                        "op": "unset",
-                        "path": ["mq", idx, "editingStartedAt"],
-                    }),
-                ],
-                ManageMessageQueueResultState::Ok,
-                None,
-                None,
-            ))
-        }
-        ManageMessageQueueParams::Send { item_id, .. } => {
-            let Some(idx) = find_idx(item_id) else {
-                return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
-            };
-            let turn_id = mq_item_turn_id(&mq[idx]).map(ToOwned::to_owned);
-            let mut ops = vec![
-                json!({
-                    "op": "set",
-                    "path": ["mq", idx, "paused"],
-                    "value": false,
-                }),
-                json!({
-                    "op": "set",
-                    "path": ["mq", idx, "isEditing"],
-                    "value": false,
-                }),
-                json!({
-                    "op": "unset",
-                    "path": ["mq", idx, "editingStartedAt"],
-                }),
-            ];
-            if idx > 0 {
-                ops.push(json!({
-                    "op": "move",
-                    "from": ["mq", idx],
-                    "to": ["mq", 0],
-                }));
-            }
-            if root_val
-                .get("meta")
-                .and_then(|m| m.get("queuePaused"))
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
-                ops.push(json!({
-                    "op": "set",
-                    "path": ["meta", "queuePaused"],
-                    "value": false,
-                }));
-            }
-            Ok((ops, ManageMessageQueueResultState::Ok, None, turn_id))
-        }
-    }
-}
-
 const DEFAULT_SESSION_TITLE: &str = "New Session";
 
 pub(super) async fn handle_create_session(
@@ -1632,18 +1067,51 @@ pub(super) async fn handle_create_session(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: CreateSessionParams = decode_params("createSession", params)?;
+    handle_create_session_inner(runtime, effective_workspace, parsed, false).await
+}
+
+async fn handle_create_session_inner(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    parsed: CreateSessionParams,
+    meta_already_pulled_strict: bool,
+) -> PortResult<Value> {
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
 
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
-    if is_encrypted_workspace(runtime, &ws) {
-        check_encrypted_e2ee_write_gate(runtime, &ws).await?;
-    }
-    require_writable(runtime)?;
     let user_id = require_user_id(runtime, parsed.user_id.as_deref()).await?;
 
     let snap = catalog_coord
         .ensure_snapshot(!runtime.read_only_offline())
         .await?;
+    let security_mode = runtime.e2ee_engine().workspace_security_mode(&ws);
+    let encrypted = matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. });
+    let machine_id = parsed.machine_id.trim().to_string();
+    let agent_config_id = parsed.agent_config_id.trim().to_string();
+    let online_roost_remote = parsed.prefer_roost == Some(true)
+        && !runtime.read_only_offline()
+        && runtime.namespace_has_remote(&ws);
+    if online_roost_remote && !meta_already_pulled_strict {
+        let meta_sid = SessionId(format!("meta-cap-{machine_id}"));
+        super::roost_ops::pull_room_strict_bounded(
+            runtime,
+            &ns,
+            &ws,
+            &meta_sid,
+            RoomKey::meta(),
+            encrypted,
+            super::roost_ops::ROOST_RECOVERY_PULL_TIMEOUT_MS,
+            "meta_capability_sync_timeout",
+        )
+        .await?;
+    }
     let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
     let meta_rows = map_to_flock_rows(&scan.rows);
 
@@ -1685,8 +1153,6 @@ pub(super) async fn handle_create_session(
         ));
     }
 
-    let machine_id = parsed.machine_id.trim().to_string();
-    let agent_config_id = parsed.agent_config_id.trim().to_string();
     if machine_id.is_empty() || agent_config_id.is_empty() {
         return encode_result(
             "createSession",
@@ -1695,13 +1161,51 @@ pub(super) async fn handle_create_session(
             },
         );
     }
+    if is_doc_soft_deleted(&meta_rows, &format!("machine-{machine_id}")) {
+        return encode_result(
+            "createSession",
+            CreateSessionResult::Rejected {
+                reason: Some(CreateSessionRejectReason::MachineUnavailable),
+            },
+        );
+    }
 
-    let fresh_rows = read_machine_rows(runtime, &ws, &machine_id).await;
-    let rows = fresh_rows
+    let meta_rows_non_empty = !meta_rows.is_empty();
+    let machine_omitted_from_live_meta =
+        meta_rows_non_empty && machine_fields_from_rows(&meta_rows, &machine_id).is_none();
+    let mut fresh_rows = read_machine_rows(runtime, &ws, &machine_id).await;
+    let local_mf_declares_caps = fresh_rows
+        .as_deref()
+        .or_else(|| {
+            (!meta_rows_non_empty)
+                .then(|| snap.machine_rows.get(&machine_id).map(Vec::as_slice))
+                .flatten()
+        })
+        .is_some_and(|rows| machine_rows_declare_protocol_capabilities(rows, &machine_id));
+    if online_roost_remote && !machine_omitted_from_live_meta && local_mf_declares_caps {
+        let mf_sid = SessionId(format!("mf-cap-{machine_id}"));
+        let mf_room = RoomKey::flock(crate::rooms::machine_flock_id(
+            &ws,
+            &lody_ports::MachineId(machine_id.clone()),
+        ));
+        super::roost_ops::pull_room_strict_bounded(
+            runtime,
+            &ns,
+            &ws,
+            &mf_sid,
+            mf_room,
+            encrypted,
+            super::roost_ops::ROOST_RECOVERY_PULL_TIMEOUT_MS,
+            "meta_capability_sync_timeout",
+        )
+        .await?;
+        fresh_rows = read_machine_rows(runtime, &ws, &machine_id).await;
+    }
+    let agent_rows = fresh_rows
         .as_ref()
         .or_else(|| snap.machine_rows.get(&machine_id));
     let Some((cli_type, agent_type)) =
-        rows.and_then(|rows| resolve_agent_identity(rows, &machine_id, &agent_config_id))
+        agent_rows.and_then(|rows| resolve_agent_identity(rows, &machine_id, &agent_config_id))
     else {
         return encode_result(
             "createSession",
@@ -1710,10 +1214,17 @@ pub(super) async fn handle_create_session(
             },
         );
     };
-    let security_mode = runtime.e2ee_engine().workspace_security_mode(&ws);
-    let encrypted = matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. });
+    let capability_rows = if machine_omitted_from_live_meta {
+        None
+    } else if meta_rows_non_empty {
+        fresh_rows.as_deref()
+    } else {
+        fresh_rows
+            .as_deref()
+            .or_else(|| snap.machine_rows.get(&machine_id).map(Vec::as_slice))
+    };
     let history_backend = resolve_new_session_history_backend_from_sources(
-        rows.map(Vec::as_slice),
+        capability_rows,
         &meta_rows,
         &machine_id,
         parsed.prefer_roost == Some(true)
@@ -1970,7 +1481,8 @@ pub(super) async fn handle_create_session(
                 runtime,
                 &ws,
                 &meta_kv,
-                &Value::Null,
+                &[],
+                None,
                 parsed.mcp_server_ids.clone(),
             )
             .await?
@@ -2095,6 +1607,7 @@ pub(super) async fn handle_create_session(
     for (k, v) in &meta_map {
         wire_fields.push(((*k).to_string(), wire_value_from_json(v)?));
     }
+    let mut meta_written = false;
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let latest_scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
         let latest_rows = map_to_flock_rows(&latest_scan.rows);
@@ -2109,10 +1622,19 @@ pub(super) async fn handle_create_session(
             expected_room_tx_id: latest_scan.room_tx_id,
         };
         match ns.meta().batch(ops, Some(pre)).await {
-            Ok(_) => break,
+            Ok(_) => {
+                meta_written = true;
+                break;
+            }
             Err(err) if is_precondition_failed(&err) => continue,
             Err(err) => return Err(map_client_err(err)),
         }
+    }
+    if !meta_written {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "createSession meta publish conflicted after CAS retries",
+        ));
     }
 
     if let Some((tid, input_cfg)) = initial_roost_dispatch {
@@ -2173,16 +1695,41 @@ pub(super) async fn handle_create_tab(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: CreateTabParams = decode_params("createTab", params)?;
-    let (ws, _ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
-    if is_encrypted_workspace(runtime, &ws) {
-        check_encrypted_e2ee_write_gate(runtime, &ws).await?;
-    }
-    require_writable(runtime)?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
+    let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     drop(
         catalog_coord
             .ensure_snapshot(!runtime.read_only_offline())
             .await?,
     );
+    let mut meta_already_pulled_strict = false;
+    if parsed.prefer_roost == Some(true)
+        && !runtime.read_only_offline()
+        && runtime.namespace_has_remote(&ws)
+    {
+        let security_mode = runtime.e2ee_engine().workspace_security_mode(&ws);
+        let encrypted = matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. });
+        let parent_trimmed = parsed.parent_session_id.trim();
+        let meta_sid = SessionId(format!("meta-cap-tab-{parent_trimmed}"));
+        super::roost_ops::pull_room_strict_bounded(
+            runtime,
+            &ns,
+            &ws,
+            &meta_sid,
+            RoomKey::meta(),
+            encrypted,
+            super::roost_ops::ROOST_RECOVERY_PULL_TIMEOUT_MS,
+            "meta_capability_sync_timeout",
+        )
+        .await?;
+        meta_already_pulled_strict = true;
+    }
     let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
     let meta_rows = map_to_flock_rows(&scan.rows);
 
@@ -2258,14 +1805,13 @@ pub(super) async fn handle_create_tab(
         mcp_server_ids: None,
     };
 
-    let delegated_val = serde_json::to_value(delegated).map_err(|err| {
-        PortError::from_source(
-            PortErrorKind::Internal,
-            format!("serialize delegated createTab params: {err}"),
-            err,
-        )
-    })?;
-    handle_create_session(runtime, effective_workspace, delegated_val).await
+    handle_create_session_inner(
+        runtime,
+        effective_workspace,
+        delegated,
+        meta_already_pulled_strict,
+    )
+    .await
 }
 
 pub(super) async fn handle_control_turn(
@@ -2281,8 +1827,7 @@ pub(super) async fn handle_control_turn(
             "invalid_params: workspaceId is required",
         ));
     };
-    check_workspace_e2ee_write_pregate(runtime, ws_for_gate).await?;
-    require_writable(runtime)?;
+    pregate_workspace_write(runtime, ws_for_gate).await?;
 
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
@@ -2294,32 +1839,50 @@ pub(super) async fn handle_control_turn(
     } else if is_encrypted_workspace(runtime, &ws) {
         check_encrypted_e2ee_write_gate(runtime, &ws).await?;
     }
-    require_writable(runtime)?;
+    require_writable(runtime, &ws)?;
     if meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true) {
         return Err(PortError::new(PortErrorKind::Conflict, "session_archived"));
     }
 
     let doc = session_doc(&ns, &sid);
     let mode = read_mode(runtime);
-    let (_tx_id, root_val) = read_session_doc_root(&doc, mode).await?;
+    let (_tx_id, root_val) = match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
+        Ok(pair) => pair,
+        Err(err)
+            if parsed.action != ControlTurnAction::Steer
+                && err.kind == PortErrorKind::Unavailable =>
+        {
+            read_session_doc_root(&doc, ReadMode::LocalOnly).await?
+        }
+        Err(err) => return Err(err),
+    };
     let (tracked_synced, _tracked_doc, tracked_roost) = session_coord
-        .session_doc_and_roost_snapshot(&sid)
+        .session_remote_synced_snapshot(&sid)
         .unwrap_or((false, None, Vec::new()));
 
     let roost_opts = session_coord.roost_projection_options();
     let effective_roost = match hydrate_roost_turns_if_cold(
+        runtime,
         &ns,
         &ws,
         &sid,
         is_roost,
         tracked_synced,
-        tracked_roost,
+        tracked_roost.clone(),
         roost_opts.encrypted,
-        mode,
+        roost_opts.local_owner_hex.clone(),
     )
     .await
     {
         Ok(turns) => turns,
+        // `controlTurn(stop|cancel)` explicitly permits falling back to local cached turns on
+        // transient pull unavailability while still failing closed on `ReceiveHalted`/E2EE.
+        Err(RoostReadError::Port(err))
+            if parsed.action != ControlTurnAction::Steer
+                && err.kind == PortErrorKind::Unavailable =>
+        {
+            tracked_roost
+        }
         Err(err) => return Err(map_roost_read_error(runtime, &ws, err).await),
     };
     let active_turn_id = Some(parsed.turn_id.trim())
@@ -2379,6 +1942,7 @@ pub(super) async fn handle_control_turn(
     });
 
     let mut updated_doc = None;
+    let mut cancel_doc_written = false;
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, _cur) = read_session_doc_root(&doc, mode).await?;
         let ops = vec![json!({
@@ -2387,15 +1951,23 @@ pub(super) async fn handle_control_turn(
             "value": cancel_req_val.clone(),
         })];
         if (apply_doc_patch_cas(&doc, ops, room_tx_id).await?).is_ok() {
+            cancel_doc_written = true;
             if let Ok((_, fresh)) = read_session_doc_root(&doc, mode).await {
                 updated_doc = Some(fresh);
             }
             break;
         }
     }
+    if !cancel_doc_written {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "controlTurn cancelRequest conflicted after CAS retries",
+        ));
+    }
 
     let cancel_marker = format!("cancel-request:{request_id}");
     let doc_id = session_doc_id(&sid);
+    let mut cancel_meta_written = false;
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, _fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
         let ops = vec![set_doc_meta_field(
@@ -2404,8 +1976,15 @@ pub(super) async fn handle_control_turn(
             wire_value_from_json(&Value::String(cancel_marker.clone()))?,
         )];
         if (batch_session_meta_cas(&ns, room_tx_id, ops).await?).is_ok() {
+            cancel_meta_written = true;
             break;
         }
+    }
+    if !cancel_meta_written {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "controlTurn lastCanceledTurn conflicted after CAS retries",
+        ));
     }
 
     if let Some(doc_val) = updated_doc {
@@ -2459,8 +2038,7 @@ pub(super) async fn handle_respond_permission(
             "invalid_params: workspaceId is required",
         ));
     };
-    check_workspace_e2ee_write_pregate(runtime, ws_for_gate).await?;
-    require_writable(runtime)?;
+    pregate_workspace_write(runtime, ws_for_gate).await?;
 
     let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     let (_ws2, _ns2, session_coord) = resolve_s2_ctx(runtime, effective_workspace).await?;
@@ -2473,7 +2051,7 @@ pub(super) async fn handle_respond_permission(
     } else if encrypted {
         check_encrypted_e2ee_write_gate(runtime, &ws).await?;
     }
-    require_writable(runtime)?;
+    require_writable(runtime, &ws)?;
 
     let answers_val = parsed.answers.map(Value::Object);
     let has_explicit_outcome = parsed.outcome.as_ref().is_some_and(Value::is_object);
@@ -2543,10 +2121,25 @@ pub(super) async fn handle_respond_permission(
         Ok(outcome)
     };
     let doc = session_doc(&ns, &sid);
-    let mode = read_mode(runtime);
+    let mut initial_doc = match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
+        Ok(pair) => Some(pair),
+        Err(err) if err.kind == PortErrorKind::NotFound => {
+            return encode_result(
+                "respondPermission",
+                RespondPermissionResult {
+                    state: RespondPermissionResultState::Stale,
+                },
+            );
+        }
+        Err(err) => return Err(err),
+    };
 
+    let mut stale_not_found = false;
     for _attempt in 0..S3_S4_CAS_RETRIES {
-        let (room_tx_id, root_val) = read_session_doc_root(&doc, mode).await?;
+        let (room_tx_id, root_val) = match initial_doc.take() {
+            Some(pair) => pair,
+            None => read_session_doc_root(&doc, ReadMode::LocalOnly).await?,
+        };
         let history = root_val
             .get("history")
             .and_then(Value::as_array)
@@ -2605,7 +2198,7 @@ pub(super) async fn handle_respond_permission(
             })];
             match apply_doc_patch_cas(&doc, ops, room_tx_id).await? {
                 Ok(_) => {
-                    if let Ok((_, fresh)) = read_session_doc_root(&doc, mode).await {
+                    if let Ok((_, fresh)) = read_session_doc_root(&doc, ReadMode::LocalOnly).await {
                         session_coord.set_doc_value_and_flush(&sid, fresh);
                     }
                     drop(catalog_coord.flush_after_mutation().await);
@@ -2620,7 +2213,15 @@ pub(super) async fn handle_respond_permission(
                 Err(()) => continue,
             }
         }
+        stale_not_found = true;
         break;
+    }
+
+    if !stale_not_found {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "respondPermission conflicted after CAS retries",
+        ));
     }
 
     encode_result(
@@ -2629,293 +2230,4 @@ pub(super) async fn handle_respond_permission(
             state: RespondPermissionResultState::Stale,
         },
     )
-}
-
-fn map_quota_reject(reason: QuotaReason) -> CreateSessionRejectReason {
-    match reason {
-        QuotaReason::WorkspacePaymentRequired => {
-            CreateSessionRejectReason::WorkspacePaymentRequired
-        }
-        QuotaReason::FreeSessionLimitReached => CreateSessionRejectReason::FreeSessionLimitReached,
-        QuotaReason::FreeSessionTurnLimitReached => {
-            CreateSessionRejectReason::FreeSessionTurnLimitReached
-        }
-    }
-}
-
-fn resolve_agent_identity(
-    rows: &[FlockRow],
-    machine_id: &str,
-    agent_config_id: &str,
-) -> Option<(String, String)> {
-    // Match creationOptions: current machine flocks store one keyed row per provider.
-    // Omitting either field makes the daemon interpret a custom session as builtin/codex.
-    let fields;
-    let config = if let Some(row) = rows.iter().find(|row| {
-        row.key.len() == 2 && row.key[0] == "agentConfig" && row.key[1] == agent_config_id
-    }) {
-        let value = row.value.as_ref()?;
-        if value.get("machineId")?.as_str()? != machine_id
-            || value.get("id")?.as_str()? != agent_config_id
-        {
-            return None;
-        }
-        value
-    } else {
-        fields = doc_fields_from_meta(rows, &format!("machine-{machine_id}"))
-            .into_iter()
-            .collect::<BTreeMap<_, _>>();
-        fields
-            .get("agentConfigs")
-            .or_else(|| fields.get("agents"))?
-            .as_array()?
-            .iter()
-            .find(|item| {
-                trimmed_str(item.get("id").or_else(|| item.get("agentConfigId"))).as_deref()
-                    == Some(agent_config_id)
-            })?
-    };
-    if config.get("needsReview") == Some(&Value::Bool(true)) {
-        return None;
-    }
-    let cli = trimmed_str(config.get("cliType"))?;
-    matches!(cli.as_str(), "builtin" | "registry" | "custom")
-        .then_some((cli, trimmed_str(config.get("agentType"))?))
-}
-
-fn resolve_project_object(
-    workspace_rows: &[FlockRow],
-    meta_rows: &[FlockRow],
-    project_id: Option<&str>,
-    branch: Option<&str>,
-    use_worktree: Option<bool>,
-    tab_owner: Option<&(String, BTreeMap<String, Value>)>,
-) -> Option<Value> {
-    if let Some((_, parent)) = tab_owner
-        && let Some(proj) = parent.get("project").filter(|v| v.is_object())
-    {
-        return Some(proj.clone());
-    }
-    let pid = project_id.map(str::trim).filter(|s| !s.is_empty())?;
-    for row in workspace_rows {
-        let is_proj = row.key.first().and_then(Value::as_str) == Some("project");
-        if is_proj
-            && row.key.get(1).and_then(Value::as_str) == Some(pid)
-            && let Some(val) = &row.value
-            && val.is_object()
-        {
-            return Some(val.clone());
-        }
-    }
-    for row in meta_rows {
-        if let Some(proj) = row.value.as_ref().and_then(|v| v.get("project"))
-            && proj.is_object()
-        {
-            let matches_id = proj.get("id").and_then(Value::as_str) == Some(pid)
-                || row
-                    .value
-                    .as_ref()
-                    .and_then(|v| v.get("projectId"))
-                    .and_then(Value::as_str)
-                    == Some(pid);
-            if matches_id {
-                return Some(proj.clone());
-            }
-        }
-    }
-    let mut obj = Map::new();
-    obj.insert("id".to_string(), Value::String(pid.to_string()));
-    if let Some(repo) = pid.strip_prefix("github:") {
-        obj.insert("kind".to_string(), json!("github"));
-        obj.insert("repoFullName".to_string(), json!(repo));
-    } else if let Some(local) = pid.strip_prefix("local:") {
-        obj.insert("kind".to_string(), json!("local"));
-        obj.insert("localProjectId".to_string(), json!(local));
-    }
-    if let Some(b) = branch.map(str::trim).filter(|s| !s.is_empty()) {
-        obj.insert("branch".to_string(), json!(b));
-    }
-    if let Some(wt) = use_worktree {
-        obj.insert("useWorktree".to_string(), json!(wt));
-    }
-    Some(Value::Object(obj))
-}
-
-async fn init_new_session_doc_cas(
-    doc: &loro_repo_client::DocHandle,
-    mode: loro_repo_client::ReadMode,
-    sid: &SessionId,
-    parent_session_id: Option<&str>,
-    initial_mq_item: Option<&Value>,
-) -> PortResult<()> {
-    for _attempt in 0..S3_S4_CAS_RETRIES {
-        let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
-        let mut meta_obj = root_val
-            .get("meta")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        meta_obj.insert("sessionId".to_string(), json!(sid.0));
-        meta_obj
-            .entry("queuePaused".to_string())
-            .or_insert_with(|| json!(false));
-        if let Some(parent) = parent_session_id.map(str::trim).filter(|s| !s.is_empty()) {
-            meta_obj.insert("parentSessionId".to_string(), json!(parent));
-        }
-
-        let mut ops = vec![json!({
-            "op": "set",
-            "path": ["meta"],
-            "value": Value::Object(meta_obj),
-        })];
-        if root_val.get("history").and_then(Value::as_array).is_none() {
-            ops.push(json!({ "op": "set", "path": ["history"], "value": [] }));
-        }
-        if root_val.get("control").and_then(Value::as_object).is_none() {
-            ops.push(json!({ "op": "set", "path": ["control"], "value": {} }));
-        }
-        if let Some(item) = initial_mq_item {
-            let existing_mq = root_val.get("mq").and_then(Value::as_array);
-            match existing_mq {
-                Some(arr) => ops.push(json!({
-                    "op": "arr_splice",
-                    "path": ["mq"],
-                    "at": arr.len(),
-                    "del": 0,
-                    "items": [item.clone()],
-                })),
-                None => ops.push(json!({
-                    "op": "set",
-                    "path": ["mq"],
-                    "value": [item.clone()],
-                })),
-            }
-        } else if root_val.get("mq").and_then(Value::as_array).is_none() {
-            ops.push(json!({ "op": "set", "path": ["mq"], "value": [] }));
-        }
-
-        if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
-            return Ok(());
-        }
-    }
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "init session doc conflicted after CAS retries",
-    ))
-}
-
-fn resolve_active_turn_id_for_cancel(
-    root_val: &Value,
-    roost_turns: &[RawRoostTurn],
-    meta_fields: &BTreeMap<String, Value>,
-    roost_opts: &RoostProjectionOptions,
-) -> Option<String> {
-    if let Some(history) = root_val.get("history").and_then(Value::as_array) {
-        for entry in history.iter().rev() {
-            let role = entry.get("role").and_then(Value::as_str);
-            let finished = entry.get("finished").and_then(Value::as_bool) == Some(true);
-            let has_ended = entry.get("endedAt").is_some_and(Value::is_number);
-            if role == Some("assistant")
-                && !finished
-                && !has_ended
-                && let Some(id) = trimmed_str(entry.get("id"))
-            {
-                return Some(id);
-            }
-        }
-    }
-    if !roost_turns.is_empty() {
-        let entries = reconstruct_roost_entries_with_options(roost_turns, roost_opts);
-        for payload in entries.iter().rev() {
-            if payload.get("role").and_then(Value::as_str) == Some("assistant")
-                && payload.get("finished").and_then(Value::as_bool) != Some(true)
-                && !payload.get("endedAt").is_some_and(Value::is_number)
-                && let Some(id) = trimmed_str(payload.get("id"))
-            {
-                return Some(id);
-            }
-        }
-    }
-    trimmed_str(meta_fields.get("latestUserMsgId"))
-}
-
-/// Builds a selected outcome; question answers go where the request's provider reads
-/// them (`createAskUserQuestionPermissionOutcome`): Core `_meta.lody.elicitation`,
-/// Codex `_meta.codex.requestUserInput` (each answer a list), else Claude
-/// `_meta.claudeCode.askUserQuestion`.
-pub(super) fn build_permission_outcome(
-    option_id: &str,
-    answers: Option<&Value>,
-    request_meta: Option<&Value>,
-) -> Value {
-    let mut outcome = json!({ "outcome": "selected", "optionId": option_id });
-    let Some(answers) = answers.filter(|a| a.as_object().is_some_and(|m| !m.is_empty())) else {
-        return outcome;
-    };
-    let meta = request_meta.unwrap_or(&Value::Null);
-    let lody_elicitation = meta.pointer("/lody/elicitation");
-    let is_lody = lody_elicitation.is_some_and(|e| e.get("version") == Some(&json!(1)));
-    let is_codex = !is_lody
-        && meta.get("claudeCode").is_none()
-        && meta.pointer("/codex/requestUserInput").is_some();
-    outcome["_meta"] = if is_lody {
-        json!({ "lody": { "elicitation": { "version": 1, "answers": answers } } })
-    } else if is_codex {
-        let wrapped: Map<String, Value> = answers
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(k, v)| {
-                let list = if v.is_array() { v.clone() } else { json!([v]) };
-                (k.clone(), json!({ "answers": list }))
-            })
-            .collect();
-        json!({ "codex": { "requestUserInput": { "answers": wrapped } } })
-    } else {
-        json!({ "claudeCode": { "askUserQuestion": { "answers": answers } } })
-    };
-    outcome
-}
-
-pub(super) fn same_permission_outcome(a: &Value, b: &Value) -> bool {
-    a.get("outcome") == b.get("outcome")
-        && a.get("optionId") == b.get("optionId")
-        && a.get("answers") == b.get("answers")
-        && a.get("_meta") == b.get("_meta")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Each agent reads question answers only from its own namespace; answers anywhere
-    // else are silently ignored and the agent sees an unanswered question.
-    #[test]
-    fn question_answers_land_where_the_requesting_agent_reads_them() {
-        let answers = json!({ "Which?": "A" });
-        let lody = json!({ "lody": { "elicitation": { "version": 1, "questions": [] } } });
-        let codex = json!({ "codex": { "requestUserInput": { "questions": [] } } });
-        let claude = json!({ "claudeCode": { "askUserQuestion": { "questions": [] } } });
-
-        let out = build_permission_outcome("allow", Some(&answers), Some(&lody));
-        assert_eq!(out["_meta"]["lody"]["elicitation"]["answers"], answers);
-        assert_eq!(out["_meta"]["lody"]["elicitation"]["version"], 1);
-        let out = build_permission_outcome("allow", Some(&answers), Some(&codex));
-        assert_eq!(
-            out["_meta"]["codex"]["requestUserInput"]["answers"]["Which?"]["answers"],
-            json!(["A"])
-        );
-        let out = build_permission_outcome("allow", Some(&answers), Some(&claude));
-        assert_eq!(
-            out["_meta"]["claudeCode"]["askUserQuestion"]["answers"],
-            answers
-        );
-        assert!(
-            out.get("answers").is_none(),
-            "answers never sit at the top level"
-        );
-
-        let plain = build_permission_outcome("allow", None, Some(&claude));
-        assert_eq!(plain, json!({ "outcome": "selected", "optionId": "allow" }));
-    }
 }

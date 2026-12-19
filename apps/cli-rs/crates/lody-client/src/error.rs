@@ -2,6 +2,19 @@ use lody_ports::{PortError, PortErrorKind};
 use loro_repo_client::ClientError;
 use loro_repo_client::loro_repo_types::{AtRestErrorKind, RepoError, RoostErrorKind};
 
+fn is_streams_http_403_protocol_msg(msg: &str) -> bool {
+    msg.contains("rejected the write") || msg.contains("write denied")
+}
+
+/// Returns `true` when `loro-repo-engine` surfaces a Durable Streams HTTP 403 Forbidden
+/// failure as `RepoError::Protocol` (`streams_backend.rs:226`, `remote_status.rs:621`).
+pub(crate) fn is_streams_http_403_client_err(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::Rpc(RepoError::Protocol(msg)) if is_streams_http_403_protocol_msg(msg)
+    )
+}
+
 /// Maps a [`loro_repo_client::ClientError`] into a domain [`PortError`].
 pub(crate) fn map_client_err(err: ClientError) -> PortError {
     match err {
@@ -72,6 +85,9 @@ fn map_repo_err(err: RepoError) -> PortError {
         RepoError::BudgetExceeded(msg)
         | RepoError::CursorStale(msg)
         | RepoError::Cancelled(msg) => PortError::new(PortErrorKind::Conflict, msg),
+        RepoError::Protocol(msg) if is_streams_http_403_protocol_msg(&msg) => {
+            PortError::new(PortErrorKind::Forbidden, msg)
+        }
         RepoError::Storage(msg) | RepoError::Protocol(msg) => {
             PortError::new(PortErrorKind::Internal, msg)
         }

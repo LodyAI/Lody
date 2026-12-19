@@ -2079,6 +2079,15 @@ pub fn resolve_session_composer_state(
     message_queue: &[Value],
     acp_runtime_config: Option<&Value>,
 ) -> (Option<SessionComposerProjection>, Option<String>) {
+    resolve_session_composer_state_with_fallback(history, message_queue, acp_runtime_config, None)
+}
+
+pub fn resolve_session_composer_state_with_fallback(
+    history: &[Value],
+    message_queue: &[Value],
+    acp_runtime_config: Option<&Value>,
+    last_known_user_mcp_server_ids: Option<&[String]>,
+) -> (Option<SessionComposerProjection>, Option<String>) {
     let mut landed_user_ids = HashSet::new();
     let mut latest_landed_user_turn: Option<&Value> = None;
     for entry in history {
@@ -2186,8 +2195,22 @@ pub fn resolve_session_composer_state(
             break;
         }
     }
-    if mcp_server_ids.is_none() && !sources.is_empty() {
-        mcp_server_ids = Some(Vec::new());
+    if mcp_server_ids.is_none() {
+        if latest_landed_user_turn.is_none()
+            && let Some(fallback) = last_known_user_mcp_server_ids
+        {
+            let mut seen = HashSet::new();
+            let mut ids = Vec::new();
+            for s in fallback {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                    ids.push(trimmed.to_string());
+                }
+            }
+            mcp_server_ids = Some(ids);
+        } else if !sources.is_empty() {
+            mcp_server_ids = Some(Vec::new());
+        }
     }
 
     let runtime_raw = acp_runtime_config.and_then(Value::as_object);

@@ -460,10 +460,11 @@ impl MobileLodyClient {
         node_id: String,
     ) -> Result<String, MobileClientError> {
         self.ensure_ready()?;
+        let ws = self.pregate_workspace_read(&workspace_id)?;
         let image = self
             .today
             .manager
-            .node_image(&workspace_id, &user_id, &date, &node_id)?
+            .node_image(&ws.0, &user_id, &date, &node_id)?
             .ok_or_else(|| {
                 MobileClientError::from(PortError::new(
                     PortErrorKind::NotFound,
@@ -471,17 +472,15 @@ impl MobileLodyClient {
                 ))
             })?;
         let cached = TodayAssetCache::new(self.base_data_dir.clone(), None)
-            .path_for(&workspace_id, &image.asset_id)?
+            .path_for(&ws.0, &image.asset_id)?
             .is_file();
         let grant = if image.encryption.is_some() && !cached {
-            Some(self.e2ee_attachment_token(workspace_id.clone())?)
+            Some(self.e2ee_attachment_token(ws.0.clone())?)
         } else {
             None
         };
         let cache = self.today_asset_cache(grant)?;
-        let path = self
-            .tokio_runtime
-            .block_on(cache.fetch(&workspace_id, &image))?;
+        let path = self.tokio_runtime.block_on(cache.fetch(&ws.0, &image))?;
         Ok(path.to_string_lossy().into_owned())
     }
 }

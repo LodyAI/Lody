@@ -459,7 +459,8 @@ mod tests {
             .expect_err("locked encrypted workspace must block today open");
         assert!(matches!(
             enc_doc_err,
-            MobileClientError::Failed { ref code, .. } if code == "upstream_unavailable"
+            MobileClientError::Failed { ref code, ref message }
+                if code == "forbidden" && message == "e2ee_workspace_locked"
         ));
 
         let downgrade_err = client

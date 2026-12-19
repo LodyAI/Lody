@@ -10,6 +10,7 @@ mod session_preview;
 mod settings;
 mod steer;
 mod turns;
+mod turns_helpers;
 
 pub(crate) use crate::util::{decode_params, encode_result};
 
@@ -236,8 +237,8 @@ pub(crate) async fn handle_runtime_call(
 
 pub(super) const S3_S4_CAS_RETRIES: usize = 8;
 
-pub(super) fn require_writable(runtime: &LodyClientRuntime) -> PortResult<()> {
-    if runtime.role_policy() == WorkspaceRolePolicy::ReadOnlyRole
+pub(super) fn require_writable(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> PortResult<()> {
+    if runtime.role_policy_for(ws) == WorkspaceRolePolicy::ReadOnlyRole
         || matches!(
             runtime.connectivity_mode(),
             ConnectivityMode::OfflineLocalOnly
@@ -366,6 +367,47 @@ pub(crate) async fn load_session_meta_fields_cas(
         .into_iter()
         .collect();
     Ok((scan.room_tx_id, fields))
+}
+
+/// Loads session `:meta` fields for `sid`, performing a strict bounded remote pull of
+/// `RoomKey::meta()` on `NotFound` when online with a configured remote (`INV-2`, `REQ-CONS-02`).
+///
+/// Prevents cold or warm-behind `:meta` rooms from silently coercing Roost sessions into
+/// `is_roost = false` and propagates `Forbidden` / `Unavailable` / `ReceiveHalted` failures.
+pub(crate) async fn load_session_meta_fields_strict(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+) -> PortResult<(TxId, BTreeMap<String, Value>)> {
+    match load_session_meta_fields_cas(runtime, ws, sid).await {
+        Ok(loaded) => Ok(loaded),
+        Err(err) if err.kind == PortErrorKind::NotFound => {
+            if runtime.read_only_offline() {
+                return Err(err);
+            }
+            let ns = runtime.open_namespace(ws).await?;
+            if !runtime.namespace_has_remote(ws) {
+                return Err(err);
+            }
+            let encrypted = matches!(
+                runtime.e2ee_engine().workspace_security_mode(ws),
+                lody_ports::WorkspaceSecurityMode::Encrypted { .. }
+            );
+            roost_ops::pull_room_strict_bounded(
+                runtime,
+                &ns,
+                ws,
+                sid,
+                RoomKey::meta(),
+                encrypted,
+                roost_ops::ROOST_RECOVERY_PULL_TIMEOUT_MS,
+                "meta_sync_timeout",
+            )
+            .await?;
+            load_session_meta_fields_cas(runtime, ws, sid).await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) async fn batch_session_meta_cas(

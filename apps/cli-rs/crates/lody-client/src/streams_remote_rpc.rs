@@ -191,20 +191,27 @@ fn encode_envelope(envelope: &Value, v3: bool) -> PortResult<Vec<u8>> {
     Ok(body)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum ResponseBatchItem {
+    Record(Value),
+    BadMatchingV3,
+}
+
 // A device response stream multiplexes unrelated calls, including old large
-// messages. Retain only our single matching response, before decoding its frame.
+// messages. Retain matching candidates and count malformed/oversized/non-hex
+// matching entries toward `skipped_bad_frames` instead of aborting the batch
+// (`REQ-SYNC-09`), allowing `open_classified` to cryptographically reject
+// spoofed frames and accept the genuine machine reply.
 struct SingleResponse<'a>(&'a str);
 
 impl<'de> serde::de::Visitor<'de> for SingleResponse<'_> {
-    type Value = Vec<Value>;
+    type Value = Vec<ResponseBatchItem>;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("an array of RPC responses")
     }
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        use serde::de::Error;
-
         #[derive(Deserialize)]
         struct Header<'a> {
             #[serde(borrow)]
@@ -219,41 +226,83 @@ impl<'de> serde::de::Visitor<'de> for SingleResponse<'_> {
         }
 
         let mut selected = Vec::new();
+        let mut bad_matching = 0usize;
+        let bad_cap = MAX_SKIPPED_BAD_FRAMES_PER_CALL.saturating_add(1);
         while let Some(item) = seq.next_element::<&RawValue>()? {
             let raw = item.get();
-            let header = serde_json::from_str::<Header>(raw).map_err(A::Error::custom)?;
+            // Shared device response stream multiplexes unrelated calls: skip any non-object,
+            // missing-`id`, or malformed unrelated record without aborting the batch (`REQ-SYNC-09`).
+            let Ok(header) = serde_json::from_str::<Header>(raw) else {
+                continue;
+            };
             if header.id != self.0 {
                 continue;
             }
-            if raw.len() > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES || !selected.is_empty() {
-                return Err(A::Error::custom("invalid v3 response envelope"));
+            if raw.len() > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES {
+                bad_matching = bad_matching.saturating_add(1);
+                if bad_matching <= bad_cap {
+                    selected.push(ResponseBatchItem::BadMatchingV3);
+                }
+                continue;
             }
-            let Envelope { id, frame } = serde_json::from_str(raw).map_err(A::Error::custom)?;
+            let Ok(Envelope { id, frame }) = serde_json::from_str::<Envelope>(raw) else {
+                bad_matching = bad_matching.saturating_add(1);
+                if bad_matching <= bad_cap {
+                    selected.push(ResponseBatchItem::BadMatchingV3);
+                }
+                continue;
+            };
             if !frame
                 .bytes()
                 .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
             {
-                return Err(A::Error::custom("invalid v3 response frame"));
+                bad_matching = bad_matching.saturating_add(1);
+                if bad_matching <= bad_cap {
+                    selected.push(ResponseBatchItem::BadMatchingV3);
+                }
+                continue;
             }
-            selected.push(json!({"id":id, "frame":frame}));
+            selected.push(ResponseBatchItem::Record(json!({"id":id, "frame":frame})));
         }
         Ok(selected)
     }
 }
 
-fn response_batch(bytes: &[u8], v3_id: Option<&str>) -> PortResult<Vec<Value>> {
+struct DefensiveObjectBatch;
+
+impl<'de> serde::de::Visitor<'de> for DefensiveObjectBatch {
+    type Value = Vec<ResponseBatchItem>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an array of RPC response objects")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(item) = seq.next_element::<&RawValue>()? {
+            if let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(item.get()) {
+                out.push(ResponseBatchItem::Record(val));
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn response_batch(bytes: &[u8], v3_id: Option<&str>) -> PortResult<Vec<ResponseBatchItem>> {
     use serde::Deserializer;
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
     let bad_batch = |_| remote_error(Some("rpc_invalid_batch"));
-    let Some(id) = v3_id else {
-        return serde_json::from_slice(bytes).map_err(bad_batch);
-    };
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
-    let records = decoder
-        .deserialize_seq(SingleResponse(id))
-        .map_err(bad_batch)?;
+    let records = match v3_id {
+        Some(id) => decoder
+            .deserialize_seq(SingleResponse(id))
+            .map_err(bad_batch)?,
+        None => decoder
+            .deserialize_seq(DefensiveObjectBatch)
+            .map_err(bad_batch)?,
+    };
     decoder.end().map_err(bad_batch)?;
     Ok(records)
 }
@@ -380,19 +429,39 @@ impl StreamsRemoteMachineRpc {
             }
             self.http.append(&req, token, frame).await?;
         }
+        let mut skipped_bad_frames: usize = 0;
         loop {
             let (next, batch) = self.http.read(&res, token, &offset).await?;
             if engine.workspace_security_mode(ws) != mode {
                 return Err(rejected());
             }
             let v3_id = crypto.as_ref().filter(|c| c.v3).map(|c| c.id.as_str());
-            for reply in response_batch(&batch, v3_id)? {
+            for item in response_batch(&batch, v3_id)? {
+                let reply = match item {
+                    ResponseBatchItem::Record(val) => val,
+                    ResponseBatchItem::BadMatchingV3 => {
+                        skipped_bad_frames = skipped_bad_frames.saturating_add(1);
+                        if skipped_bad_frames > MAX_SKIPPED_BAD_FRAMES_PER_CALL {
+                            return Err(rejected());
+                        }
+                        continue;
+                    }
+                };
                 let (responder, mut result) = if let Some(c) = crypto.as_mut() {
                     if reply["id"] != c.id {
                         continue;
                     }
-                    let Some(result) = c.open(&reply)? else {
-                        continue;
+                    let result = match c.open_classified(&reply) {
+                        EncryptedOpenOutcome::Complete(val) => val,
+                        EncryptedOpenOutcome::PendingPage => continue,
+                        EncryptedOpenOutcome::AuthenticatedError(err) => return Err(err),
+                        EncryptedOpenOutcome::UnauthenticatedOrMalformed => {
+                            skipped_bad_frames = skipped_bad_frames.saturating_add(1);
+                            if skipped_bad_frames > MAX_SKIPPED_BAD_FRAMES_PER_CALL {
+                                return Err(rejected());
+                            }
+                            continue;
+                        }
                     };
                     c.recheck(&engine, ws).await?;
                     (hex::encode(c.peer), result)
@@ -583,8 +652,32 @@ impl<'a> OwnerCipher<'a> {
 // e2ee-feature-client.ts uses content-v1 purposes 8 and 9. rpc-secret v2
 // protects individual secret fields upstream, never the outer Streams frame.
 const PAGE: usize = 256 * 1024;
+const MAX_SKIPPED_BAD_FRAMES_PER_CALL: usize = 64;
+
+#[derive(Debug)]
+enum EncryptedOpenOutcome {
+    Complete(Value),
+    PendingPage,
+    AuthenticatedError(PortError),
+    UnauthenticatedOrMalformed,
+}
+
+/// Returns `true` ONLY for non-owner-only `E2eeRpcScope::SessionRead` `Read` RPCs
+/// (`REQ-SYNC-08`). `Project` reads, `Machine` reads, `owner_only`, `Write`, and direct
+/// `session/dispatch-turn` MUST stay write-gated (denied for Guests).
+fn method_allows_guest_read(method: &str) -> bool {
+    use lody_core::e2ee::rpc_secret::{E2eeRpcLane, E2eeRpcScope, e2ee_rpc_policy};
+    if method == "session/dispatch-turn" {
+        return false;
+    }
+    e2ee_rpc_policy(method).is_some_and(|p| {
+        p.lane == E2eeRpcLane::Read && p.scope == E2eeRpcScope::SessionRead && !p.owner_only
+    })
+}
+
 struct EncryptedCall {
     v3: bool,
+    allow_guest_read: bool,
     id: String,
     genesis: [u8; 32],
     sender: [u8; 32],
@@ -615,8 +708,17 @@ impl EncryptedCall {
         } else {
             Some(e2ee_rpc_policy(call.method).ok_or_else(rejected)?)
         };
+        // Guests may call non-owner-only `Read` RPCs outside `E2eeRpcScope::Project` (`SessionRead`);
+        // `Project` reads, `owner_only`, `Write`, and `session/dispatch-turn` keep write-sealing gate
+        // (`REQ-SYNC-08`).
+        let allow_guest_read = method_allows_guest_read(call.method);
+        let _policy_checked = policy;
         // This is an admission gate only. Never append its returned bytes.
-        drop(engine.seal_outbound_bytes(call.ws, &[]).await?);
+        if allow_guest_read {
+            drop(engine.open_inbound_bytes(call.ws, &[]).await?);
+        } else {
+            drop(engine.seal_outbound_bytes(call.ws, &[]).await?);
+        }
         let genesis: [u8; 32] = hex::decode(genesis)
             .map_err(|_| rejected())?
             .try_into()
@@ -628,7 +730,15 @@ impl EncryptedCall {
         let epoch = ledger.epoch;
         let snapshot = rt.status_snapshot().await.map_err(|_| rejected())?;
         let scope = snapshot.scope.ok_or_else(rejected)?;
-        if !snapshot.can_seal_writes
+        let custody_ok = if allow_guest_read {
+            !snapshot.locked
+                && snapshot.pending_wipe.is_none()
+                && snapshot.wiped_reason.is_none()
+                && snapshot.upgrade_required.is_none()
+        } else {
+            snapshot.can_seal_writes
+        };
+        if !custody_ok
             || snapshot.active_epoch != Some(epoch)
             || ledger.rotation_required
             || scope.group_id != genesis
@@ -808,6 +918,7 @@ impl EncryptedCall {
             return Ok((
                 Self {
                     v3: false,
+                    allow_guest_read: false,
                     id,
                     genesis,
                     sender,
@@ -892,6 +1003,7 @@ impl EncryptedCall {
         Ok((
             Self {
                 v3,
+                allow_guest_read,
                 id,
                 genesis,
                 sender,
@@ -915,11 +1027,26 @@ impl EncryptedCall {
     }
 
     async fn recheck(&self, engine: &LoroE2eeRuntimeEngine, ws: &WorkspaceId) -> PortResult<()> {
-        drop(engine.seal_outbound_bytes(ws, &[]).await?);
+        if self.allow_guest_read {
+            drop(engine.open_inbound_bytes(ws, &[]).await?);
+        } else {
+            drop(engine.seal_outbound_bytes(ws, &[]).await?);
+        }
         let rt = engine
             .resolve_runtime_for_command(ws, Some(self.genesis))
             .await?;
         let ledger = rt.inspect_verified_ledger().await.map_err(|_| rejected())?;
+        if self.allow_guest_read {
+            let snapshot = rt.status_snapshot().await.map_err(|_| rejected())?;
+            if snapshot.locked
+                || snapshot.pending_wipe.is_some()
+                || snapshot.wiped_reason.is_some()
+                || snapshot.upgrade_required.is_some()
+                || snapshot.active_epoch != Some(self.epoch)
+            {
+                return Err(rejected());
+            }
+        }
         if ledger.epoch != self.epoch
             || ledger.rotation_required
             || rt.device_id().await != Some(self.sender)
@@ -931,18 +1058,33 @@ impl EncryptedCall {
         Ok(())
     }
 
+    #[cfg(test)]
     fn open(&mut self, envelope: &Value) -> PortResult<Option<Value>> {
+        match self.open_classified(envelope) {
+            EncryptedOpenOutcome::Complete(val) => Ok(Some(val)),
+            EncryptedOpenOutcome::PendingPage => Ok(None),
+            EncryptedOpenOutcome::AuthenticatedError(err) => Err(err),
+            EncryptedOpenOutcome::UnauthenticatedOrMalformed => Err(rejected()),
+        }
+    }
+
+    fn open_classified(&mut self, envelope: &Value) -> EncryptedOpenOutcome {
         let limit = if self.v3 {
             E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES
         } else {
             1024 * 1024
         };
-        let raw = envelope["frame"]
-            .as_str()
-            .filter(|v| v.len() <= 2 * limit && v.len() >= 286)
-            .ok_or_else(invalid)?;
-        let frame = hex::decode(raw).map_err(|_| invalid())?;
-        let (plain, _) = content::open_content_v1(
+        let Some(raw) = envelope
+            .get("frame")
+            .and_then(Value::as_str)
+            .filter(|v| v.len() <= limit.saturating_mul(2) && v.len() >= 286)
+        else {
+            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+        };
+        let Ok(frame) = hex::decode(raw) else {
+            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+        };
+        let Ok((plain, _)) = content::open_content_v1(
             &frame,
             &self.genesis,
             &self.resource,
@@ -960,98 +1102,144 @@ impl EncryptedCall {
                 }
             },
             |_| Ok(self.response_key.clone()),
-        )
-        .map_err(|_| rejected())?;
+        ) else {
+            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+        };
         let bytes = Zeroizing::new(plain);
         if self.direct_unpaged {
+            let Some(id_slice) = bytes.get(1..17) else {
+                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+            };
+            let Some(digest_slice) = bytes.get(17..49) else {
+                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+            };
             if bytes.len() < 58
-                || bytes[0] != 0
-                || hex::encode(&bytes[1..17]) != self.id
-                || bytes[17..49] != self.digest
+                || bytes.first().copied() != Some(0)
+                || hex::encode(id_slice) != self.id
+                || digest_slice != self.digest
             {
-                return Err(rejected());
+                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
             }
-            let kind = bytes[49];
-            let seq = u32::from_be_bytes(bytes[50..54].try_into().map_err(|_| invalid())?);
-            let payload_len =
-                u32::from_be_bytes(bytes[54..58].try_into().map_err(|_| invalid())?) as usize;
-            if payload_len != bytes.len() - 58 {
-                return Err(invalid());
+            let Some(&kind) = bytes.get(49) else {
+                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+            };
+            let Ok(seq_arr) = bytes
+                .get(50..54)
+                .unwrap_or_default()
+                .try_into()
+                .map(u32::from_be_bytes)
+            else {
+                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+            };
+            let Ok(payload_len) = bytes
+                .get(54..58)
+                .unwrap_or_default()
+                .try_into()
+                .map(|b| u32::from_be_bytes(b) as usize)
+            else {
+                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+            };
+            if payload_len != bytes.len().saturating_sub(58) {
+                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
             }
-            let payload = &bytes[58..];
+            let payload = bytes.get(58..).unwrap_or_default();
             if kind == 2 {
-                if payload.len() < 2 {
-                    return Err(invalid());
+                let (Some(&b0), Some(&b1)) = (payload.first(), payload.get(1)) else {
+                    return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+                };
+                let code_len = u16::from_be_bytes([b0, b1]) as usize;
+                let end = 2usize.saturating_add(code_len);
+                let Some(code_bytes) = payload.get(2..end) else {
+                    return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+                };
+                if code_len == 0 {
+                    return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
                 }
-                let code_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-                if code_len == 0 || payload.len() < 2 + code_len {
-                    return Err(invalid());
-                }
-                let code = std::str::from_utf8(&payload[2..2 + code_len]).map_err(|_| invalid())?;
-                return Err(remote_error(Some(code)));
+                let Ok(code) = std::str::from_utf8(code_bytes) else {
+                    return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+                };
+                return EncryptedOpenOutcome::AuthenticatedError(remote_error(Some(code)));
             }
-            if !matches!(kind, 0 | 1) || seq != 0 {
-                return Err(invalid());
+            if !matches!(kind, 0 | 1) || seq_arr != 0 {
+                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
             }
-            let value: Value = serde_json::from_slice(payload).map_err(|_| invalid())?;
+            let Ok(value) = serde_json::from_slice::<Value>(payload) else {
+                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+            };
             if let Some((ref exp_sid, ref exp_tid)) = self.expected_dispatch_target
                 && (value["type"] != "session/dispatch-turn_response"
                     || value["sessionId"].as_str() != Some(exp_sid.as_str())
                     || value["userTurnId"].as_str() != Some(exp_tid.as_str()))
             {
-                return Err(rejected());
+                return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
             }
-            return Ok(Some(value));
+            return EncryptedOpenOutcome::Complete(value);
         }
-        if bytes.len() < 67
-            || bytes[0] != 0
-            || hex::encode(&bytes[1..17]) != self.id
-            || bytes[17..49] != self.digest
-        {
-            return Err(rejected());
-        }
-        let field = |start: usize| -> PortResult<usize> {
-            Ok(
-                u32::from_be_bytes(bytes[start..start + 4].try_into().map_err(|_| invalid())?)
-                    as usize,
-            )
+        let Some(id_slice) = bytes.get(1..17) else {
+            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
         };
-        let seq = field(50)?;
-        let count = field(58)?;
-        let total = field(62)?;
+        let Some(digest_slice) = bytes.get(17..49) else {
+            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+        };
+        if bytes.len() < 67
+            || bytes.first().copied() != Some(0)
+            || hex::encode(id_slice) != self.id
+            || digest_slice != self.digest
+        {
+            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+        }
+        let field = |start: usize| -> Option<usize> {
+            let end = start.checked_add(4)?;
+            let arr: [u8; 4] = bytes.get(start..end)?.try_into().ok()?;
+            Some(u32::from_be_bytes(arr) as usize)
+        };
+        let (Some(seq), Some(body_len), Some(count), Some(total)) =
+            (field(50), field(54), field(58), field(62))
+        else {
+            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+        };
+        let expected_page_len = total
+            .checked_sub(seq.saturating_mul(PAGE))
+            .map(|rem| PAGE.min(rem));
         if self.v3
             && (seq != 0 || count != 1 || total > E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES)
             || !(1..=16 * 1024 * 1024).contains(&total)
             || total.div_ceil(PAGE) != count
             || seq >= count
-            || field(54)? != bytes.len() - 58
-            || bytes[49] != u8::from(seq + 1 == count)
-            || bytes.len() - 66 != PAGE.min(total - seq * PAGE)
+            || body_len != bytes.len().saturating_sub(58)
+            || bytes.get(49).copied() != Some(u8::from(seq.saturating_add(1) == count))
+            || expected_page_len != Some(bytes.len().saturating_sub(66))
             || self.total.is_some_and(|t| t != total)
         {
-            return Err(invalid());
+            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
         }
+        let page_slice = bytes.get(66..).unwrap_or_default();
         self.total = Some(total);
         if self
             .pages
             .get(&seq)
-            .is_some_and(|page| page.as_slice() != &bytes[66..])
+            .is_some_and(|page| page.as_slice() != page_slice)
         {
-            return Err(invalid());
+            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
         }
-        self.pages.insert(seq, Zeroizing::new(bytes[66..].to_vec()));
+        self.pages.insert(seq, Zeroizing::new(page_slice.to_vec()));
         if self.pages.len() != count {
-            return Ok(None);
+            return EncryptedOpenOutcome::PendingPage;
         }
         let mut all = Zeroizing::new(Vec::with_capacity(total));
         for page in self.pages.values() {
             all.extend_from_slice(page);
         }
-        let mut value: Value = serde_json::from_slice(&all).map_err(|_| invalid())?;
+        let Ok(mut value) = serde_json::from_slice::<Value>(&all) else {
+            return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
+        };
         if value["ok"] != true {
-            return Err(remote_error(value["code"].as_str()));
+            return EncryptedOpenOutcome::AuthenticatedError(remote_error(value["code"].as_str()));
         }
-        Ok(Some(value.get_mut("result").ok_or_else(invalid)?.take()))
+        match value.get_mut("result") {
+            Some(res) => EncryptedOpenOutcome::Complete(res.take()),
+            None => EncryptedOpenOutcome::UnauthenticatedOrMalformed,
+        }
     }
 }
 
@@ -1117,13 +1305,22 @@ mod tests {
         let stream = format!("[{unrelated},{raw}]");
         assert_eq!(
             response_batch(stream.as_bytes(), Some(&id)).unwrap(),
-            vec![envelope]
+            vec![ResponseBatchItem::Record(envelope.clone())]
         );
         let padded = raw.replacen('{', "{ ", 1);
         let batch = format!("[{padded}]");
-        assert!(response_batch(batch.as_bytes(), Some(&id)).is_err());
+        assert_eq!(
+            response_batch(batch.as_bytes(), Some(&id)).unwrap(),
+            vec![ResponseBatchItem::BadMatchingV3]
+        );
         assert!(response_batch(batch.as_bytes(), None).is_ok());
-        assert!(response_batch(format!("[{raw},{raw}]").as_bytes(), Some(&id)).is_err());
+        assert_eq!(
+            response_batch(format!("[{raw},{raw}]").as_bytes(), Some(&id)).unwrap(),
+            vec![
+                ResponseBatchItem::Record(envelope.clone()),
+                ResponseBatchItem::Record(envelope),
+            ]
+        );
     }
 
     #[test]
@@ -1131,6 +1328,7 @@ mod tests {
         let (signer, pk) = content::parse_p384_signing_key(&[7; 48]).unwrap();
         let mut call = EncryptedCall {
             v3: true,
+            allow_guest_read: false,
             id: hex::encode([5; 16]),
             genesis: [1; 32],
             sender: [2; 32],
@@ -1185,6 +1383,7 @@ mod tests {
         let (signer, pk) = content::parse_p384_signing_key(&[8; 48]).unwrap();
         let mut call = EncryptedCall {
             v3: false,
+            allow_guest_read: false,
             id: hex::encode([9; 16]),
             genesis: [1; 32],
             sender: [2; 32],
@@ -1248,5 +1447,259 @@ mod tests {
         err_payload.extend(0u32.to_be_bytes());
         let err = call.open(&seal_unpaged(2, &err_payload, 3)).unwrap_err();
         assert_eq!(err.message, "e2ee_rpc_denied");
+    }
+
+    #[test]
+    fn guest_read_policy_allows_session_read_and_denies_project_machine_and_writes() {
+        // Allowed for Guests (`SessionRead`, lane == Read, !owner_only):
+        for method in [
+            "session/live-status",
+            "code-collab/open-diff-manifest",
+            "code-collab/read-blob",
+            "code-collab/v3-diff",
+            "code-collab/v3-diff-read",
+        ] {
+            assert!(
+                method_allows_guest_read(method),
+                "Guest SessionRead '{method}' must be allowed"
+            );
+        }
+
+        // Denied for Guests (`Project` reads, `Machine`/`owner_only`, `Write`, direct dispatch):
+        for method in [
+            "local-project/list-branches",
+            "local-project/git-state",
+            "project/probe-local-member",
+            "file/list-dir",
+            "machine/ping",
+            "session/dispatch-turn",
+            "session/steer",
+            "session/cancel",
+            "session/edit-and-resend",
+        ] {
+            assert!(
+                !method_allows_guest_read(method),
+                "Guest must remain denied for '{method}'"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_response_stream_skips_malformed_and_unauthenticated_frames_without_dos() {
+        use lody_ports::code_collab::is_valid_v3_id;
+        let id = "a".repeat(32);
+        assert!(is_valid_v3_id(&id));
+
+        // 1. v3 SingleResponse skips non-object, missing-id, and unrelated malformed entries while
+        // still delivering the valid matching envelope.
+        let matching = json!({"id": id, "frame": "abcd"});
+        let v3_batch = format!(
+            "[123, null, \"junk\", {{}}, {{\"id\": 999}}, {{\"id\": \"other\", \"frame\": [1,2,3]}}, {}]",
+            matching
+        );
+        let parsed =
+            response_batch(v3_batch.as_bytes(), Some(&id)).expect("v3 skips unrelated junk");
+        assert_eq!(parsed, vec![ResponseBatchItem::Record(matching.clone())]);
+
+        // 2. Non-v3 response_batch also skips non-object / malformed entries in the shared stream.
+        let non_v3_batch = format!("[null, 42, \"bad\", {}, {{\"id\": \"x\"}}]", matching);
+        let parsed_non_v3 =
+            response_batch(non_v3_batch.as_bytes(), None).expect("non-v3 skips non-object junk");
+        assert_eq!(parsed_non_v3.len(), 2);
+        assert_eq!(parsed_non_v3[0], ResponseBatchItem::Record(matching));
+
+        // 3. EncryptedCall::open_classified classifies bad/unauthenticated/wrong-sender frames as
+        // UnauthenticatedOrMalformed (skippable up to 64), while cryptographically verified kind=2
+        // errors return AuthenticatedError immediately.
+        let (signer, pk) = content::parse_p384_signing_key(&[11; 48]).unwrap();
+        let (wrong_signer, _) = content::parse_p384_signing_key(&[22; 48]).unwrap();
+        let mut call = EncryptedCall {
+            v3: false,
+            allow_guest_read: true,
+            id: hex::encode([5; 16]),
+            genesis: [1; 32],
+            sender: [2; 32],
+            peer: [3; 32],
+            pk,
+            resource: "rpc:bQ".into(),
+            epoch: 3,
+            response_key: Zeroizing::new([4; 32]),
+            digest: [7; 32],
+            direct_unpaged: true,
+            expected_dispatch_target: None,
+            total: None,
+            pages: Default::default(),
+        };
+
+        // Bad hex / garbage frame -> UnauthenticatedOrMalformed (not fatal).
+        assert!(matches!(
+            call.open_classified(&json!({"id": hex::encode([5; 16]), "frame": "zzzz-not-hex"})),
+            EncryptedOpenOutcome::UnauthenticatedOrMalformed
+        ));
+
+        // Frame signed by wrong sender key -> UnauthenticatedOrMalformed (not fatal).
+        let forged_frame = content::seal_content_v1_with_nonce(
+            &[4; 32],
+            &[1; 32],
+            3,
+            "rpc:bQ",
+            ContentPurpose::RpcResponse,
+            None,
+            &[3; 32],
+            &wrong_signer,
+            &[],
+            b"forged",
+            &[1; content::CONTENT_NONCE_BYTES],
+        )
+        .unwrap();
+        assert!(matches!(
+            call.open_classified(
+                &json!({"id": hex::encode([5; 16]), "frame": hex::encode(forged_frame)})
+            ),
+            EncryptedOpenOutcome::UnauthenticatedOrMalformed
+        ));
+
+        // Cryptographically authenticated kind=2 error -> AuthenticatedError immediately.
+        let mut body = vec![0u8];
+        body.extend([5u8; 16]);
+        body.extend([7u8; 32]);
+        body.push(2u8);
+        body.extend(0u32.to_be_bytes());
+        let mut err_payload = Vec::new();
+        err_payload.extend((11u16).to_be_bytes());
+        err_payload.extend(b"peer_denied");
+        err_payload.extend(0u32.to_be_bytes());
+        body.extend((err_payload.len() as u32).to_be_bytes());
+        body.extend(&err_payload);
+        let auth_err_frame = content::seal_content_v1_with_nonce(
+            &[4; 32],
+            &[1; 32],
+            3,
+            "rpc:bQ",
+            ContentPurpose::RpcResponse,
+            None,
+            &[3; 32],
+            &signer,
+            &[],
+            &body,
+            &[2; content::CONTENT_NONCE_BYTES],
+        )
+        .unwrap();
+        assert!(matches!(
+            call.open_classified(&json!({"id": hex::encode([5; 16]), "frame": hex::encode(auth_err_frame)})),
+            EncryptedOpenOutcome::AuthenticatedError(err) if err.message == "peer_denied"
+        ));
+    }
+
+    #[test]
+    fn v3_shared_response_stream_survives_malformed_and_spoofed_duplicate_matching_id() {
+        let (signer, pk) = content::parse_p384_signing_key(&[9; 48]).unwrap();
+        let (attacker_signer, _) = content::parse_p384_signing_key(&[19; 48]).unwrap();
+        let id = hex::encode([0x42u8; 16]);
+        let mut call = EncryptedCall {
+            v3: true,
+            allow_guest_read: true,
+            id: id.clone(),
+            genesis: [1; 32],
+            sender: [2; 32],
+            peer: [3; 32],
+            pk,
+            resource: "rpc:bQ".into(),
+            epoch: 7,
+            response_key: Zeroizing::new([4; 32]),
+            digest: [6; 32],
+            direct_unpaged: false,
+            expected_dispatch_target: None,
+            total: None,
+            pages: Default::default(),
+        };
+
+        let build_sealed = |use_signer: &_, nonce: u8, payload: &[u8]| {
+            let mut body = vec![0u8];
+            body.extend([0x42u8; 16]);
+            body.extend(call.digest);
+            body.push(1);
+            body.extend(0u32.to_be_bytes());
+            body.extend(((payload.len() + 8) as u32).to_be_bytes());
+            body.extend(1u32.to_be_bytes());
+            body.extend((payload.len() as u32).to_be_bytes());
+            body.extend(payload);
+            let frame = content::seal_content_v1_with_nonce(
+                &[4; 32],
+                &[1; 32],
+                7,
+                "rpc:bQ",
+                ContentPurpose::RpcResponse,
+                None,
+                &call.peer,
+                use_signer,
+                &[],
+                &body,
+                &[nonce; content::CONTENT_NONCE_BYTES],
+            )
+            .unwrap();
+            json!({"id": id, "frame": hex::encode(frame)})
+        };
+
+        let spoofed_env =
+            build_sealed(&attacker_signer, 1, br#"{"ok":true,"result":{"pwn":true}}"#);
+        let genuine_env = build_sealed(&signer, 2, br#"{"ok":true,"result":{"accepted":true}}"#);
+        let oversized_matching = json!({
+            "id": id,
+            "frame": "aa".repeat(E2EE_CODE_COLLAB_V3_MAX_SEALED_FRAME_BYTES + 16),
+        });
+        let non_hex_matching = json!({"id": id, "frame": "zzzz-not-hex"});
+        let extra_field_matching = json!({"id": id, "frame": "abcd", "extra": 1});
+
+        // 1. Batch containing oversized, non-hex, extra-field, AND spoofed valid-hex duplicate
+        //    matching `v3_id` BEFORE the genuine peer reply MUST NOT abort with rpc_invalid_batch!
+        let batch = format!(
+            "[{oversized_matching},{non_hex_matching},{extra_field_matching},{spoofed_env},{genuine_env}]"
+        );
+        let items = response_batch(batch.as_bytes(), Some(&id))
+            .expect("malformed & duplicate matching v3_id entries must not abort batch");
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0], ResponseBatchItem::BadMatchingV3);
+        assert_eq!(items[1], ResponseBatchItem::BadMatchingV3);
+        assert_eq!(items[2], ResponseBatchItem::BadMatchingV3);
+
+        // Simulate `send()` loop: bad/spoofed items count against the 64-frame cap while genuine succeeds.
+        let mut skipped = 0usize;
+        let mut accepted = None;
+        for item in items {
+            let reply = match item {
+                ResponseBatchItem::Record(val) => val,
+                ResponseBatchItem::BadMatchingV3 => {
+                    skipped += 1;
+                    assert!(skipped <= MAX_SKIPPED_BAD_FRAMES_PER_CALL);
+                    continue;
+                }
+            };
+            match call.open_classified(&reply) {
+                EncryptedOpenOutcome::Complete(val) => {
+                    accepted = Some(val);
+                    break;
+                }
+                EncryptedOpenOutcome::UnauthenticatedOrMalformed => {
+                    skipped += 1;
+                    assert!(skipped <= MAX_SKIPPED_BAD_FRAMES_PER_CALL);
+                }
+                other => panic!("unexpected open outcome: {other:?}"),
+            }
+        }
+        assert_eq!(skipped, 4, "3 malformed + 1 spoofed frames skipped");
+        assert_eq!(accepted, Some(json!({"accepted": true})));
+
+        // 2. Flood exceeding MAX_SKIPPED_BAD_FRAMES_PER_CALL (64) produces 65 BadMatchingV3 items.
+        let flood: Vec<Value> = (0..=MAX_SKIPPED_BAD_FRAMES_PER_CALL)
+            .map(|_| json!({"id": id, "frame": "zzzz"}))
+            .collect();
+        let flood_bytes = serde_json::to_vec(&flood).unwrap();
+        let flood_items = response_batch(&flood_bytes, Some(&id)).expect("flood parses");
+        let bad_count = flood_items
+            .iter()
+            .filter(|it| matches!(it, ResponseBatchItem::BadMatchingV3))
+            .count();
+        assert_eq!(bad_count, MAX_SKIPPED_BAD_FRAMES_PER_CALL + 1);
     }
 }

@@ -40,7 +40,7 @@ use super::{
 };
 use crate::catalog_sync::WorkspaceCatalogCoordinator;
 use crate::e2ee_runtime::{ROOST_WRITER_SEED, turn_execution_content};
-use crate::error::map_client_err;
+use crate::error::{is_streams_http_403_client_err, map_client_err};
 use crate::rooms::{DEFAULT_REMOTE_ID, json_from_wire_value, session_doc_id, session_roost_id};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
@@ -248,11 +248,12 @@ pub(crate) async fn resolve_promoted_mq_turn_identity(
 }
 
 /// Hydrates the newest visible Roost turns when a session has not yet been opened/synced
-/// in `session_coord` (cold session send/control/edit path). Uses `mode` (`PullOnce` when online)
-/// so cold operations see active remote turns, while propagating `RoostReadError::ReceiveHalted`
-/// fail-closed instead of silently downgrading to `LocalOnly`.
+/// in `session_coord` (cold session send/control path). Runs a bounded strict remote pull
+/// when online with a configured remote (`REQ-CONS-06`) so HTTP 503/timeout/403/`ReceiveHalted`
+/// fail closed instead of silently reading empty local SQLite via `ReadMode::PullOnce`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn hydrate_roost_turns_if_cold(
+    runtime: &LodyClientRuntime,
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
@@ -260,42 +261,31 @@ pub(crate) async fn hydrate_roost_turns_if_cold(
     tracked_synced: bool,
     tracked_roost: Vec<RawRoostTurn>,
     encrypted: bool,
-    mode: ReadMode,
+    local_owner_hex: Option<String>,
 ) -> Result<Vec<RawRoostTurn>, crate::session_sync_roost::RoostReadError> {
-    if is_roost && !tracked_synced && tracked_roost.is_empty() {
-        let empty_set = HashSet::new();
-        match crate::session_sync_roost::read_visible_roost_page(
-            ns, ws, sid, None, 8, mode, encrypted, &empty_set, &empty_set,
+    if is_roost && !tracked_synced {
+        super::roost_access::sync_roost_before_index_read(
+            super::roost_access::roost_read_sync(runtime, ws),
+            ns,
+            ws,
+            sid,
         )
-        .await
-        {
-            Ok(page) => Ok(page.turns),
-            Err(crate::session_sync_roost::RoostReadError::ReceiveHalted) => {
-                Err(crate::session_sync_roost::RoostReadError::ReceiveHalted)
-            }
-            Err(_) if mode != ReadMode::LocalOnly => {
-                match crate::session_sync_roost::read_visible_roost_page(
-                    ns,
-                    ws,
-                    sid,
-                    None,
-                    8,
-                    ReadMode::LocalOnly,
-                    encrypted,
-                    &empty_set,
-                    &empty_set,
-                )
-                .await
-                {
-                    Ok(page) => Ok(page.turns),
-                    Err(crate::session_sync_roost::RoostReadError::ReceiveHalted) => {
-                        Err(crate::session_sync_roost::RoostReadError::ReceiveHalted)
-                    }
-                    Err(_) => Ok(Vec::new()),
-                }
-            }
-            Err(_) => Ok(Vec::new()),
-        }
+        .await?;
+        let empty_set = HashSet::new();
+        let page = crate::session_sync_roost::read_visible_roost_page(
+            ns,
+            ws,
+            sid,
+            None,
+            8,
+            ReadMode::LocalOnly,
+            encrypted,
+            local_owner_hex,
+            &empty_set,
+            &empty_set,
+        )
+        .await?;
+        Ok(page.turns)
     } else {
         Ok(tracked_roost)
     }
@@ -713,6 +703,12 @@ fn outcome_from_blocked_decision(
                 reason: Some(reason),
             }
         }
+        RoostBlockedSyncDecision::ReadAllowedWriteBlocked { reason, .. } => {
+            RoostUploadOutcome::WriteBlocked {
+                reason,
+                http_status: Some(403),
+            }
+        }
     }
 }
 
@@ -741,15 +737,18 @@ pub(crate) async fn sync_roost_upload_bounded(
         runtime.e2ee_engine().workspace_security_mode(ws),
         WorkspaceSecurityMode::Encrypted { .. }
     );
-    let read_only_role = runtime.role_policy() == crate::port::WorkspaceRolePolicy::ReadOnlyRole;
-    let mut e2ee_state = if encrypted {
-        runtime.e2ee_engine().state_v2(ws).await.ok().flatten()
-    } else {
-        None
-    };
-    if let Some((reason, _, _)) = terminal_e2ee_sync_state(e2ee_state.as_ref()) {
-        return RoostUploadOutcome::Terminal { reason };
-    }
+    let read_only_role =
+        runtime.role_policy_for(ws) == crate::port::WorkspaceRolePolicy::ReadOnlyRole;
+    let mut e2ee_state =
+        match super::roost_access::resolve_e2ee_custody_state(runtime.e2ee_engine().as_ref(), ws)
+            .await
+        {
+            super::roost_access::CustodyVerdict::Plaintext => None,
+            super::roost_access::CustodyVerdict::Active(state) => Some(state),
+            super::roost_access::CustodyVerdict::Terminal { reason, .. } => {
+                return RoostUploadOutcome::Terminal { reason };
+            }
+        };
 
     let rooms = || {
         let mut list = vec![
@@ -818,10 +817,18 @@ pub(crate) async fn sync_roost_upload_bounded(
                         )
                         .await,
                     );
-                    e2ee_state = runtime.e2ee_engine().state_v2(ws).await.ok().flatten();
-                    if let Some((reason, _, _)) = terminal_e2ee_sync_state(e2ee_state.as_ref()) {
-                        return RoostUploadOutcome::Terminal { reason };
-                    }
+                    e2ee_state = match super::roost_access::resolve_e2ee_custody_state(
+                        runtime.e2ee_engine().as_ref(),
+                        ws,
+                    )
+                    .await
+                    {
+                        super::roost_access::CustodyVerdict::Plaintext => None,
+                        super::roost_access::CustodyVerdict::Active(state) => Some(state),
+                        super::roost_access::CustodyVerdict::Terminal { reason, .. } => {
+                            return RoostUploadOutcome::Terminal { reason };
+                        }
+                    };
                     match tokio::time::timeout(
                         Duration::from_millis(timeout_ms.max(1)),
                         ns.sync_rooms(rooms(), Some(DEFAULT_REMOTE_ID), false),
@@ -890,10 +897,15 @@ pub(crate) async fn sync_roost_upload_bounded(
             }
         }
         Ok(Err(ClientError::Rpc(RepoError::ReceiveHalted { .. }))) => {
-            let state = runtime.e2ee_engine().state_v2(ws).await.ok().flatten();
-            let reason = terminal_e2ee_sync_state(state.as_ref())
-                .map(|(r, _, _)| r)
-                .unwrap_or_else(|| "e2ee_upgrade_required".to_string());
+            let reason = match super::roost_access::resolve_e2ee_custody_state(
+                runtime.e2ee_engine().as_ref(),
+                ws,
+            )
+            .await
+            {
+                super::roost_access::CustodyVerdict::Terminal { reason, .. } => reason,
+                _ => "e2ee_upgrade_required".to_string(),
+            };
             RoostUploadOutcome::Terminal { reason }
         }
         Ok(Err(raw)) => {
@@ -923,7 +935,19 @@ async fn classify_sync_client_error(
     if let Some((reason, _, _)) = terminal_e2ee_sync_state(e2ee_state) {
         return RoostUploadOutcome::Terminal { reason };
     }
+    let is_http_403 = is_streams_http_403_client_err(&raw);
     let mapped = map_client_err(raw);
+    if is_http_403 {
+        let reason = if read_only_role {
+            "workspace_read_only".to_string()
+        } else {
+            mapped.message
+        };
+        return RoostUploadOutcome::WriteBlocked {
+            reason,
+            http_status: Some(403),
+        };
+    }
     if let Ok(statuses) = ns.remote_status(Some(DEFAULT_REMOTE_ID)).await
         && let Some(status) = statuses
             .iter()
@@ -1482,7 +1506,14 @@ pub(crate) async fn promote_roost_queued_item_to_stream(
     item_id: &str,
     now_ms: u64,
 ) -> PortResult<ManageMessageQueueResult> {
-    let (_, root_val) = read_session_doc_root(doc, mode).await?;
+    let (_, root_val) =
+        match super::roost_access::read_session_doc_root_strict(runtime, ns, ws, sid).await {
+            Ok(pair) => pair,
+            Err(err) if err.kind == PortErrorKind::NotFound => {
+                (loro_repo_client::loro_repo_types::TxId::ZERO, Value::Null)
+            }
+            Err(err) => return Err(err),
+        };
     let mq = root_val
         .get("mq")
         .and_then(Value::as_array)
