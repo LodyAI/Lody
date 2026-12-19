@@ -46,9 +46,11 @@ import {
   formatCloudMachineShapeCompactLabel,
 } from '@/lib/cloud-machines';
 import {
+  cleanSlashSearchTerm,
   compareSlashMatchRanks,
   normalizeSlashSearchTerm,
   rankSlashMatch,
+  scoreSlashFuzzy,
   type SlashMatchRank,
 } from '@/lib/command-slash-search';
 import { GitLabIcon } from '@/lib/git-host-presentation';
@@ -82,7 +84,7 @@ type SlashHubMenuItemBase = {
   id: string;
   label: string;
   searchToken: string;
-  keywords?: string;
+  keywords?: string | readonly string[];
   description?: string;
   searchDescription?: string;
   descriptionTone?: 'normal' | 'warning' | 'critical';
@@ -288,7 +290,9 @@ function buildRoleMenuItem(
     kind: 'role',
     label: item.role.name,
     searchToken: item.role.name,
-    keywords: [item.agentConfig?.name, item.modelLabel, item.machineName].filter(Boolean).join(' '),
+    keywords: [item.agentConfig?.name, item.modelLabel, item.machineName].filter(
+      (entry): entry is string => Boolean(entry)
+    ),
     description: descParts.join(' · '),
     icon: User,
     iconEmoji: getAgentRoleEmoji(item.role),
@@ -335,46 +339,96 @@ function getPromptCandidates(
   return source.getCandidates(term, 50);
 }
 
-function rankKeywordAliases(keywords: string, rawTerm: string): SlashMatchRank | null {
-  const term = normalizeSlashSearchTerm(rawTerm);
+function rankKeywordCandidate(
+  rawCandidate: string,
+  rawQuery: string,
+  normalizedTerm: string
+): SlashMatchRank | null {
+  const candidate = rawCandidate.trim();
+  if (!candidate) return null;
+  const lower = candidate.toLowerCase();
+  const extraLength = lower.length - normalizedTerm.length;
+  if (lower === normalizedTerm) {
+    const fuzzy = scoreSlashFuzzy(candidate, rawQuery, normalizedTerm);
+    return {
+      tier: 1,
+      field: 1,
+      position: 0,
+      gaps: 0,
+      extraLength: 0,
+      fuzzyScore: fuzzy?.fuzzyScore ?? 0,
+    };
+  }
+  if (lower.startsWith(normalizedTerm)) {
+    const fuzzy = scoreSlashFuzzy(candidate, rawQuery, normalizedTerm);
+    return {
+      tier: 2,
+      field: 1,
+      position: 0,
+      gaps: 0,
+      extraLength,
+      fuzzyScore: fuzzy?.fuzzyScore ?? 0,
+    };
+  }
+  const idx = lower.indexOf(normalizedTerm);
+  if (idx !== -1) {
+    const fuzzy = scoreSlashFuzzy(candidate, rawQuery, normalizedTerm);
+    return {
+      tier: 3,
+      field: 1,
+      position: idx,
+      gaps: 0,
+      extraLength,
+      fuzzyScore: fuzzy?.fuzzyScore ?? 0,
+    };
+  }
+  const fuzzy = scoreSlashFuzzy(candidate, rawQuery, normalizedTerm);
+  return fuzzy ? { tier: 4, field: 1, ...fuzzy, extraLength } : null;
+}
+
+function rankKeywordAliases(
+  keywords: string | readonly string[],
+  rawTerm: string
+): SlashMatchRank | null {
+  const rawQuery = cleanSlashSearchTerm(rawTerm);
+  const term = rawQuery.toLowerCase();
   if (!term) return null;
   let best: SlashMatchRank | null = null;
-  for (const token of keywords.toLowerCase().split(/\s+/)) {
-    if (!token) continue;
-    let rank: SlashMatchRank | null = null;
-    if (token === term) {
-      rank = { tier: 1, field: 1, position: 0, gaps: 0, extraLength: 0 };
-    } else if (token.startsWith(term)) {
-      rank = { tier: 2, field: 1, position: 0, gaps: 0, extraLength: token.length - term.length };
-    } else {
-      const idx = token.indexOf(term);
-      if (idx !== -1) {
-        rank = {
-          tier: 3,
-          field: 1,
-          position: idx,
-          gaps: 0,
-          extraLength: token.length - term.length,
-        };
-      }
-    }
+  const consider = (candidate: string) => {
+    const rank = rankKeywordCandidate(candidate, rawQuery, term);
     if (rank && (!best || compareSlashMatchRanks(rank, best) < 0)) {
       best = rank;
+    }
+  };
+  if (typeof keywords === 'string') {
+    for (const token of keywords.split(/\s+/)) {
+      consider(token);
+    }
+  } else {
+    for (const phrase of keywords) {
+      const trimmed = phrase.trim();
+      if (!trimmed) continue;
+      consider(trimmed);
+      if (/\s/.test(trimmed)) {
+        for (const token of trimmed.split(/\s+/)) {
+          consider(token);
+        }
+      }
     }
   }
   return best;
 }
 
-function rankMenuItem(item: SlashHubMenuItem, term: string): SlashMatchRank | null {
+function rankMenuItem(item: SlashHubMenuItem, rawQuery: string): SlashMatchRank | null {
   const base = rankSlashMatch(
     {
       token: item.searchToken,
       name: item.label,
       description: item.description,
     },
-    term
+    rawQuery
   );
-  const keywordRank = item.keywords ? rankKeywordAliases(item.keywords, term) : null;
+  const keywordRank = item.keywords ? rankKeywordAliases(item.keywords, rawQuery) : null;
   if (!base) return keywordRank;
   if (!keywordRank) return base;
   return compareSlashMatchRanks(base, keywordRank) <= 0 ? base : keywordRank;
@@ -382,17 +436,18 @@ function rankMenuItem(item: SlashHubMenuItem, term: string): SlashMatchRank | nu
 
 function filterAndRankItems(
   items: readonly SlashHubMenuItem[],
-  term: string,
+  rawQuery: string,
   options?: { disabledLast?: 'always' | 'on-search' }
 ): SlashHubMenuItem[] {
   const disabledLast = options?.disabledLast;
+  const term = normalizeSlashSearchTerm(rawQuery);
   if (!term) {
     return disabledLast === 'always'
       ? [...items].sort((a, b) => Number(Boolean(a.disabled)) - Number(Boolean(b.disabled)))
       : [...items];
   }
   return items
-    .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
+    .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, rawQuery) }))
     .filter(
       (entry): entry is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } =>
         entry.rank !== null
@@ -411,7 +466,7 @@ function buildScopeView(
   scope: SlashHubScope,
   title: string,
   rawItems: readonly SlashHubMenuItem[],
-  term: string,
+  rawQuery: string,
   options?: {
     headerRight?: string | null;
     disabledLast?: 'always' | 'on-search';
@@ -420,7 +475,7 @@ function buildScopeView(
 ): SlashHubViewResult {
   const items = options?.skipFilter
     ? [...rawItems]
-    : filterAndRankItems(rawItems, term, { disabledLast: options?.disabledLast });
+    : filterAndRankItems(rawItems, rawQuery, { disabledLast: options?.disabledLast });
   return {
     scope,
     title,
@@ -498,7 +553,12 @@ export function buildCloudMachinePowerItems(
     kind: 'action' as const,
     label: t('slashHub.cloudMachine.wake', 'Wake cloud machine'),
     searchToken: 'wake',
-    keywords: `start boot resume power cloud machine wake 唤醒 启动 开机 huanxing qidong kaiji ${machineName}`,
+    keywords: [
+      ...'start boot resume power cloud machine wake 唤醒 启动 开机 huanxing qidong kaiji'.split(
+        ' '
+      ),
+      machineName,
+    ],
     description:
       wakeDisabledReason ??
       t('slashHub.cloudMachine.wakeDesc', 'Start {{machine}} now', { machine: machineName }),
@@ -510,7 +570,10 @@ export function buildCloudMachinePowerItems(
     kind: 'action' as const,
     label: t('slashHub.cloudMachine.sleep', 'Sleep cloud machine'),
     searchToken: 'sleep',
-    keywords: `pause suspend sleep power cloud machine 休眠 暂停 挂起 xiumian zanting ${machineName}`,
+    keywords: [
+      ...'pause suspend sleep power cloud machine 休眠 暂停 挂起 xiumian zanting'.split(' '),
+      machineName,
+    ],
     description:
       sleepDisabledReason ??
       t('slashHub.cloudMachine.sleepDesc', 'Pause {{machine}} (disk preserved, auto-wakes)', {
@@ -524,7 +587,10 @@ export function buildCloudMachinePowerItems(
     kind: 'action' as const,
     label: t('slashHub.cloudMachine.stop', 'Shut down cloud machine'),
     searchToken: 'shutdown',
-    keywords: `stop shutdown power off halt cloud machine 关机 停止 关闭 guanji tingzhi ${machineName}`,
+    keywords: [
+      ...'stop shutdown power off halt cloud machine 关机 停止 关闭 guanji tingzhi'.split(' '),
+      machineName,
+    ],
     description:
       sleepDisabledReason ??
       t('slashHub.cloudMachine.stopDesc', 'Stop {{machine}} compute instance (disk preserved)', {
@@ -553,6 +619,7 @@ type ScopeResolverContext = {
   promptShortcutSource?: MentionCategorySources['promptShortcut'];
   hasBodyText: boolean;
   term: string;
+  rawQuery: string;
   sessionCatalog: SessionActionCatalog | null;
   t: TFunction;
 };
@@ -709,13 +776,10 @@ const SCOPE_RESOLVERS: Record<StaticSlashHubScope, ScopeResolver> = {
         kind: 'action',
         label: opt.label,
         searchToken: opt.label,
-        keywords:
-          [
-            opt.detail,
-            opt.kind === 'github' ? 'github' : opt.kind === 'gitlab' ? 'gitlab' : undefined,
-          ]
-            .filter(Boolean)
-            .join(' ') || undefined,
+        keywords: [
+          opt.detail,
+          opt.kind === 'github' ? 'github' : opt.kind === 'gitlab' ? 'gitlab' : undefined,
+        ].filter((entry): entry is string => Boolean(entry)),
         description: opt.detail,
         icon: resolveProjectOptionIcon(opt.kind),
         selected: opt.selected,
@@ -932,7 +996,7 @@ const SCOPE_RESOLVERS: Record<StaticSlashHubScope, ScopeResolver> = {
           kind: 'action',
           label: server.name,
           searchToken: server.name,
-          keywords: detail,
+          keywords: detail ? [detail] : undefined,
           description: detail || undefined,
           icon: Plug,
           selected: isSelected,
@@ -953,8 +1017,8 @@ const SCOPE_RESOLVERS: Record<StaticSlashHubScope, ScopeResolver> = {
   prompts: {
     title: ({ t }) => t('slashHub.root.prompts', 'Prompts'),
     skipFilter: true,
-    getItems: ({ promptShortcutSource, term }) =>
-      getPromptCandidates(promptShortcutSource, term).map(buildPromptMenuItem),
+    getItems: ({ promptShortcutSource, rawQuery }) =>
+      getPromptCandidates(promptShortcutSource, rawQuery).map(buildPromptMenuItem),
   },
   commands: {
     title: ({ t }) => t('slashHub.root.commands', 'Commands'),
@@ -1042,7 +1106,12 @@ function buildRootItems({
         kind: 'scope',
         label: t('slashHub.root.cloudMachine', 'Cloud machine'),
         searchToken: 'cloud',
-        keywords: `cloud machine power wake start sleep pause stop shutdown 云端机器 云机器 唤醒 休眠 关机 yunduan yunduanjiqi huanxing xiumian guanji ${cm.machineName}`,
+        keywords: [
+          ...'cloud machine power wake start sleep pause stop shutdown 云端机器 云机器 唤醒 休眠 关机 yunduan yunduanjiqi huanxing xiumian guanji'.split(
+            ' '
+          ),
+          cm.machineName,
+        ],
         description: `${cm.machineName} · ${formatCloudMachineDisplayStateShortLabel(cm.displayState, t)}`,
         icon: Cloud,
         targetScope: 'cloud-machine',
@@ -1390,6 +1459,7 @@ export function resolveSlashHubView({
     promptShortcutSource,
     hasBodyText,
     term,
+    rawQuery: query,
     sessionCatalog,
     t,
   };
@@ -1406,11 +1476,11 @@ export function resolveSlashHubView({
         locked: Boolean(dyn?.locked),
         onSelect: (value) => dyn?.onSelect(value),
       });
-      return buildScopeView(scope, dyn?.label ?? configId, rawItems, term);
+      return buildScopeView(scope, dyn?.label ?? configId, rawItems, query);
     }
 
     const resolver = SCOPE_RESOLVERS[scope as StaticSlashHubScope];
-    return buildScopeView(scope, resolver.title(ctx), resolver.getItems(ctx), term, {
+    return buildScopeView(scope, resolver.title(ctx), resolver.getItems(ctx), query, {
       headerRight: resolver.headerRight?.(ctx),
       disabledLast: resolver.disabledLast,
       skipFilter: resolver.skipFilter,
@@ -1438,7 +1508,7 @@ export function resolveSlashHubView({
   if (!hasBodyText) {
     for (const cmd of availableCommands ?? []) {
       const item = buildCommandMenuItem(cmd);
-      pushScored(item, rankMenuItem(item, term));
+      pushScored(item, rankMenuItem(item, query));
     }
   }
 
@@ -1447,28 +1517,28 @@ export function resolveSlashHubView({
     const adjusted: SlashHubMenuItem = item.searchDescription
       ? { ...item, description: item.searchDescription }
       : item;
-    pushScored(adjusted, rankMenuItem(adjusted, term));
+    pushScored(adjusted, rankMenuItem(adjusted, query));
   }
 
   for (const roleItem of controller.roles?.items ?? []) {
     const item = buildRoleMenuItem(roleItem, controller, t);
-    pushScored(item, rankMenuItem(item, term));
+    pushScored(item, rankMenuItem(item, query));
   }
 
-  for (const candidate of getPromptCandidates(promptShortcutSource, term)) {
+  for (const candidate of getPromptCandidates(promptShortcutSource, query)) {
     const item = buildPromptMenuItem(candidate);
-    pushScored(item, candidate.slashRank ?? rankMenuItem(item, term));
+    pushScored(item, candidate.slashRank ?? rankMenuItem(item, query));
   }
 
   if (sessionCatalog) {
     for (const actionItem of sessionCatalog.searchableItems) {
-      pushScored(actionItem, rankMenuItem(actionItem, term));
+      pushScored(actionItem, rankMenuItem(actionItem, query));
     }
   }
 
   if (controller.cloudMachine) {
     for (const powerItem of buildCloudMachinePowerItems(controller.cloudMachine, t)) {
-      pushScored(powerItem, rankMenuItem(powerItem, term));
+      pushScored(powerItem, rankMenuItem(powerItem, query));
     }
   }
 
@@ -1486,8 +1556,8 @@ export function resolveSlashHubView({
           description: scopeLabel,
           reserveCheckSlot: undefined,
         };
-        const rank = rankMenuItem(candidate, term);
-        if (rank && rank.tier <= 2) {
+        const rank = rankMenuItem(candidate, query);
+        if (rank && rank.tier <= 4) {
           pushScored(candidate, rank);
         }
       }

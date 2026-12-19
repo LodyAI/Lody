@@ -15,7 +15,7 @@ import {
 } from '@/components/sessions/agent-quota-indicator';
 import { summarizeMachineResources } from '@/components/shared/machine-resource-summary';
 import type { MentionCategorySources } from '@/components/mentions/mention-registry';
-import { matchedRuns } from '@/components/mentions/mention-two-level-menu';
+import { scoreFuzzy } from '@/components/mentions/vscode-fuzzy-score';
 import {
   detectSlashHubTrigger,
   getScopeSlashToken,
@@ -448,6 +448,29 @@ function MachineMicroBars({
   );
 }
 
+function slashMatchedRuns(
+  label: string,
+  rawQuery: string
+): Array<{ text: string; matched: boolean }> | null {
+  const query = rawQuery.trim();
+  if (!query || !label) return null;
+  const queryLower = query.toLowerCase();
+  const fuzzyQuery = query.length === queryLower.length ? query : queryLower;
+  const labelLower = label.toLowerCase();
+  const fuzzyLabel = label.length === labelLower.length ? label : labelLower;
+  const [score, positions] = scoreFuzzy(fuzzyLabel, fuzzyQuery, queryLower, true);
+  if (score <= 0 || positions.length === 0) return null;
+  const lit = new Set(positions);
+  const runs: Array<{ text: string; matched: boolean }> = [];
+  for (let index = 0; index < label.length; index += 1) {
+    const matched = lit.has(index);
+    const last = runs[runs.length - 1];
+    if (last && last.matched === matched) last.text += label[index];
+    else runs.push({ text: label[index] ?? '', matched });
+  }
+  return runs;
+}
+
 function HighlightedLabel({
   label,
   query,
@@ -457,7 +480,7 @@ function HighlightedLabel({
   query: string;
   highlighted: boolean;
 }) {
-  const runs = query ? matchedRuns(label, query) : null;
+  const runs = query ? slashMatchedRuns(label, query) : null;
   if (!runs) {
     return <span {...stylex.props(styles.name, highlighted && styles.nameHi)}>{label}</span>;
   }
@@ -466,6 +489,7 @@ function HighlightedLabel({
       {runs.map((run, index) => (
         <span
           key={index}
+          data-slash-match={run.matched ? 'hit' : 'dim'}
           {...stylex.props(
             run.matched
               ? [styles.matchHit, highlighted && styles.matchHitHi]
