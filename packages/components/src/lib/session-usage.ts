@@ -61,7 +61,221 @@ export type AgentQuotaSummary = {
 };
 
 export const QUOTA_WARNING_USED_PERCENT = 75;
+export const QUOTA_URGENT_REMAINING_PERCENT = 15;
+export const QUOTA_URGENT_USED_PERCENT = 100 - QUOTA_URGENT_REMAINING_PERCENT;
 export const QUOTA_CRITICAL_USED_PERCENT = 90;
+
+export const DESKTOP_COMPOSER_COMPACT_FACE_MAX_PX = 280;
+export const DESKTOP_STRIP_PLENTIFUL_BUFFER_PX = 72;
+export const DESKTOP_STRIP_MIN_TRUNCATED_LABEL_PX = 40;
+export const DESKTOP_STRIP_ROW_GAP_PX = 6;
+
+const DESKTOP_STRIP_TRIGGER_PADDING_PX = 16;
+const DESKTOP_STRIP_SEPARATOR_PX = 21;
+const DESKTOP_STRIP_RING_AND_GAP_PX = 18;
+const DESKTOP_STRIP_LABEL_VALUE_GAP_PX = 4;
+const DESKTOP_STRIP_PILL_GAP_PX = 10;
+const DESKTOP_STRIP_COMPACT_FALLBACK_PX = 56;
+const DESKTOP_STRIP_CHAR_WIDTH_CJK_PX = 12;
+const DESKTOP_STRIP_CHAR_WIDTH_LATIN_PX = 7;
+const DESKTOP_STRIP_DIGIT_WIDTH_PX = 7;
+
+export type DesktopComposerFooterBudget = {
+  containerWidth: number;
+  leftNaturalWidth: number;
+  leftUnshrinkableWidth: number;
+  hasTruncatingLeftLabel: boolean;
+};
+
+export type DesktopStripQuotaPill = {
+  key: string;
+  kind: 'five-hour' | 'weekly' | 'other';
+  label: string;
+  usedPercent: number;
+  tone: QuotaTone;
+};
+
+export type DesktopStripUsagePlan =
+  | { mode: 'hidden' }
+  | { mode: 'compact-fallback'; percent: number; tone: QuotaTone }
+  | { mode: 'strip'; showContext: boolean; pills: DesktopStripQuotaPill[] };
+
+/** Strict `>` threshold (`< 15%` remaining ⇔ `> 85%` used). */
+export function isQuotaWindowUrgent(usedPercent: number): boolean {
+  return Number.isFinite(usedPercent) && usedPercent > QUOTA_URGENT_USED_PERCENT;
+}
+
+function estimateStripTextWidthPx(text: string): number {
+  let width = 0;
+  for (const char of text) {
+    const codePoint = char.codePointAt(0) ?? 0;
+    const isWide =
+      (codePoint >= 0x2e80 && codePoint <= 0x9fff) ||
+      (codePoint >= 0xac00 && codePoint <= 0xd7af) ||
+      (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+      (codePoint >= 0xff00 && codePoint <= 0xff60);
+    width += isWide ? DESKTOP_STRIP_CHAR_WIDTH_CJK_PX : DESKTOP_STRIP_CHAR_WIDTH_LATIN_PX;
+  }
+  return width;
+}
+
+function estimateStripPillWidthPx(label: string, percent: number): number {
+  const valueText = `${Math.round(clampPercentage(percent))}%`;
+  return (
+    DESKTOP_STRIP_RING_AND_GAP_PX +
+    estimateStripTextWidthPx(label) +
+    DESKTOP_STRIP_LABEL_VALUE_GAP_PX +
+    valueText.length * DESKTOP_STRIP_DIGIT_WIDTH_PX
+  );
+}
+
+/**
+ * Estimates the desktop strip's intrinsic width from its text and rounded values
+ * so layout decisions never depend on the popover trigger's own rendered width.
+ */
+export function estimateDesktopStripWidthPx({
+  contextLabel,
+  contextPercent,
+  pills,
+}: {
+  contextLabel?: string;
+  contextPercent?: number | null;
+  pills: readonly DesktopStripQuotaPill[];
+}): number {
+  const hasContext = contextPercent != null && Number.isFinite(contextPercent);
+  const pillWidths = pills.map((pill) => estimateStripPillWidthPx(pill.label, pill.usedPercent));
+  if (!hasContext && pillWidths.length === 0) return 0;
+
+  let contentWidth = 0;
+  if (hasContext) {
+    contentWidth += estimateStripPillWidthPx(contextLabel ?? 'Ctx', contextPercent);
+  }
+  if (hasContext && pillWidths.length > 0) {
+    contentWidth += DESKTOP_STRIP_SEPARATOR_PX;
+  }
+  if (pillWidths.length > 0) {
+    contentWidth +=
+      pillWidths.reduce((sum, width) => sum + width, 0) +
+      (pillWidths.length - 1) * DESKTOP_STRIP_PILL_GAP_PX;
+  }
+  return DESKTOP_STRIP_TRIGGER_PADDING_PX + contentWidth;
+}
+
+function pickMostUrgentPill(pills: readonly DesktopStripQuotaPill[]): DesktopStripQuotaPill {
+  return [...pills].sort((left, right) => {
+    if (right.usedPercent !== left.usedPercent) return right.usedPercent - left.usedPercent;
+    if (left.kind === 'five-hour' && right.kind !== 'five-hour') return -1;
+    if (right.kind === 'five-hour' && left.kind !== 'five-hour') return 1;
+    return 0;
+  })[0]!;
+}
+
+/**
+ * Decides which items the desktop usage strip may display without crowding run-config controls:
+ * - Very plentiful space: show Context (when present) and all reported quota pills.
+ * - Tight space with urgent quota (`< 15%` remaining / `> 85%` used): show only urgent pill(s) that fit.
+ * - Otherwise: fall back to Context only (or compact `%`, or hidden on new chats).
+ */
+export function resolveDesktopStripUsagePlan({
+  contextLabel,
+  contextPercent,
+  quotaPills,
+  budget,
+}: {
+  contextLabel: string;
+  contextPercent: number | null;
+  quotaPills: readonly DesktopStripQuotaPill[];
+  budget?: DesktopComposerFooterBudget;
+}): DesktopStripUsagePlan {
+  const validContextPercent =
+    contextPercent != null && Number.isFinite(contextPercent) ? contextPercent : null;
+  const hasContext = validContextPercent !== null;
+  if (!hasContext && quotaPills.length === 0) return { mode: 'hidden' };
+
+  if (budget === undefined) {
+    return { mode: 'strip', showContext: hasContext, pills: [...quotaPills] };
+  }
+
+  const urgentPills = quotaPills.filter((pill) => isQuotaWindowUrgent(pill.usedPercent));
+  const rowGap = budget.leftNaturalWidth > 0 ? DESKTOP_STRIP_ROW_GAP_PX : 0;
+
+  if (budget.containerWidth <= 0) {
+    if (hasContext) {
+      return { mode: 'strip', showContext: true, pills: urgentPills };
+    }
+    return urgentPills.length > 0
+      ? { mode: 'strip', showContext: false, pills: urgentPills }
+      : { mode: 'hidden' };
+  }
+
+  const fullWidth = estimateDesktopStripWidthPx({
+    contextLabel,
+    contextPercent: validContextPercent,
+    pills: quotaPills,
+  });
+  if (
+    budget.containerWidth > DESKTOP_COMPOSER_COMPACT_FACE_MAX_PX &&
+    budget.leftNaturalWidth + rowGap + fullWidth + DESKTOP_STRIP_PLENTIFUL_BUFFER_PX <=
+      budget.containerWidth
+  ) {
+    return { mode: 'strip', showContext: hasContext, pills: [...quotaPills] };
+  }
+
+  if (urgentPills.length > 0) {
+    const leftUrgentFloor = Math.min(
+      budget.leftNaturalWidth,
+      budget.leftUnshrinkableWidth +
+        (budget.hasTruncatingLeftLabel ? DESKTOP_STRIP_MIN_TRUNCATED_LABEL_PX : 0)
+    );
+    const availableForUrgent = budget.containerWidth - leftUrgentFloor - rowGap;
+    const allUrgentWidth = estimateDesktopStripWidthPx({
+      contextLabel,
+      contextPercent: validContextPercent,
+      pills: urgentPills,
+    });
+    if (allUrgentWidth <= availableForUrgent) {
+      return { mode: 'strip', showContext: hasContext, pills: urgentPills };
+    }
+    if (urgentPills.length > 1) {
+      const mostUrgent = pickMostUrgentPill(urgentPills);
+      const singleUrgentWidth = estimateDesktopStripWidthPx({
+        contextLabel,
+        contextPercent: validContextPercent,
+        pills: [mostUrgent],
+      });
+      if (singleUrgentWidth <= availableForUrgent) {
+        return { mode: 'strip', showContext: hasContext, pills: [mostUrgent] };
+      }
+    }
+  }
+
+  if (validContextPercent !== null) {
+    const availableForContext = budget.containerWidth - budget.leftUnshrinkableWidth - rowGap;
+    const contextOnlyWidth = estimateDesktopStripWidthPx({
+      contextLabel,
+      contextPercent: validContextPercent,
+      pills: [],
+    });
+    if (contextOnlyWidth <= availableForContext) {
+      return { mode: 'strip', showContext: true, pills: [] };
+    }
+    return { mode: 'compact-fallback', percent: validContextPercent, tone: 'normal' };
+  }
+
+  if (urgentPills.length > 0) {
+    const availableForCompact = budget.containerWidth - budget.leftUnshrinkableWidth - rowGap;
+    if (DESKTOP_STRIP_COMPACT_FALLBACK_PX <= availableForCompact) {
+      const mostUrgent = pickMostUrgentPill(urgentPills);
+      return {
+        mode: 'compact-fallback',
+        percent: mostUrgent.usedPercent,
+        tone: mostUrgent.tone,
+      };
+    }
+  }
+
+  return { mode: 'hidden' };
+}
 
 /** Strict `>` thresholds (`> 75` warning, `> 90` critical) shared across all quota surfaces. */
 export function getQuotaUsedTone(usedPercent: number): QuotaTone {
@@ -347,7 +561,14 @@ export function resolveAgentConfigQuotaSummary({
 }: {
   config: Pick<
     AgentConfigMeta,
-    'id' | 'cliType' | 'agentType' | 'brandId' | 'env' | 'codexAuth' | 'accountProfile' | 'magpieGatewayUrl'
+    | 'id'
+    | 'cliType'
+    | 'agentType'
+    | 'brandId'
+    | 'env'
+    | 'codexAuth'
+    | 'accountProfile'
+    | 'magpieGatewayUrl'
   >;
   machine: Pick<MachineViewMeta, 'acpCapabilities' | 'raceLimits'> | null | undefined;
   modelId?: string | null;
