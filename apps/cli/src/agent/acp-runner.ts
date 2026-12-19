@@ -56,6 +56,7 @@ import {
   type AcpStartupTimeoutOptions,
 } from './agent-client';
 import { scrubInheritedClaudeAuthEnv, shouldScrubClaudeAuthEnv } from './claude-env-conflict';
+import { scrubInheritedPiProviderAuthEnv } from './magpie-runtime';
 import { getLoginShellEnvLegacy } from './login-shell-env';
 import {
   mergeACPProcessEnv,
@@ -756,10 +757,14 @@ async function startLocalAcpProtocol<T>(
   // last-resort fallback for environments where the shell probe yields nothing.
   const loginShellEnv = await getLoginShellEnvLegacy();
   const withLoginShell = mergeLoginShellEnv(env, loginShellEnv);
-  const scrubbedEnv =
+  const claudeScrubbedEnv =
     shouldScrubClaudeAuthEnv(options.cliType, options.agentType) && options.userExplicitEnv
       ? scrubInheritedClaudeAuthEnv(withLoginShell, options.userExplicitEnv)
       : withLoginShell;
+  const scrubbedEnv =
+    options.cliType === 'builtin' && options.agentType === 'pi' && options.magpieGatewayUrl
+      ? scrubInheritedPiProviderAuthEnv(claudeScrubbedEnv)
+      : claudeScrubbedEnv;
   // withLoopbackNoProxy runs outermost so a proxy contributed by the login
   // shell is covered too: the agent reaches Lody's MCP HTTP host over
   // loopback, and a proxy that intercepts that kills MCP entirely.

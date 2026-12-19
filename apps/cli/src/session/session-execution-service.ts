@@ -66,7 +66,11 @@ import {
   ManagedRuntimeUnsupportedPlatformError,
 } from '@/agent/managed-agent-runtime';
 import { discoverManagedPiExtensions } from '@/agent/pi-extensions';
-import { getAcpCapabilitySourceVersion, resolveACPProcessLaunch } from '@/agent/setting';
+import {
+  getAcpCapabilitySourceVersion,
+  readPiModelsCatalogDigest,
+  resolveACPProcessLaunch,
+} from '@/agent/setting';
 import { sessionMcpAuthRevisionsChanged } from '@/agent/session-mcp-resolver';
 import { captureCli } from '@/lib/analytics/posthog';
 import { ConcurrentQueue } from '@/lib/concurrent-queue';
@@ -11402,6 +11406,10 @@ const fingerprintAcpLaunchInputs = (inputs: {
         codexAuth: inputs.codexAuth ?? null,
         accountProfile: inputs.accountProfile ?? null,
         profileSharedAssets: inputs.profileSharedAssets === true,
+        piModelsCatalogDigest:
+          inputs.cliType === 'builtin' && inputs.agentType === 'pi' && !inputs.magpieGatewayUrl
+            ? readPiModelsCatalogDigest(inputs.env)
+            : null,
       })}`
     )
     .digest('hex');

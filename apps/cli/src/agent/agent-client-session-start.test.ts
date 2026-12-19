@@ -35,6 +35,7 @@ const connectionMocks = vi.hoisted(() => ({
   forkSession: vi.fn(),
   closeSession: vi.fn(),
   cancel: vi.fn(),
+  prompt: vi.fn(),
 }));
 
 vi.mock('./drivers/v1/v1-driver', async (importOriginal) => ({
@@ -56,6 +57,7 @@ vi.mock('./drivers/v1/v1-driver', async (importOriginal) => ({
     forkSession: (params: unknown) => connectionMocks.forkSession(params),
     closeSession: (params: unknown) => connectionMocks.closeSession(params),
     cancel: (params: unknown) => connectionMocks.cancel(params),
+    prompt: (params: unknown) => connectionMocks.prompt(params),
   }),
 }));
 
@@ -1296,5 +1298,49 @@ describe('AgentClient advisory prompt suggestions', () => {
       sessionId: 'legacy-mode-session',
       modeId: 'default',
     });
+  });
+
+  it('rejects image prompts before sending over ACP when initialize did not advertise promptCapabilities.image', async () => {
+    connectionMocks.newSession.mockResolvedValue({ sessionId: 'acp-image-test' });
+    connectionMocks.prompt.mockResolvedValue({ stopReason: 'end_turn' });
+    connectionMocks.initialize.mockResolvedValueOnce({
+      protocolVersion: 1,
+      agentCapabilities: { promptCapabilities: { image: false } },
+    });
+    const client = new AgentClient({
+      logger: createLogger(),
+      sessionId: 'session-no-image' as SessionId,
+      terminalManager: {} as never,
+      agentConfig: { cliType: 'builtin', agentType: 'deepseek' },
+      onUpdateMessage: vi.fn(),
+      onRequestPermission: vi.fn(),
+    });
+    const startedNoImage = await client.startSession({} as never, '/workdir');
+
+    await expect(
+      client.prompt(startedNoImage.sessionId as never, [
+        { type: 'text', text: 'Inspect this' },
+        { type: 'image', data: 'AQID', mimeType: 'image/png' },
+      ])
+    ).rejects.toThrow(/\[ACP_IMAGE_UNSUPPORTED\]/u);
+    expect(connectionMocks.prompt).not.toHaveBeenCalled();
+
+    connectionMocks.initialize.mockResolvedValueOnce({
+      protocolVersion: 1,
+      agentCapabilities: { promptCapabilities: { image: true } },
+    });
+    const visionClient = new AgentClient({
+      logger: createLogger(),
+      sessionId: 'session-with-image' as SessionId,
+      terminalManager: {} as never,
+      agentConfig: { cliType: 'builtin', agentType: 'deepseek' },
+      onUpdateMessage: vi.fn(),
+      onRequestPermission: vi.fn(),
+    });
+    const startedVision = await visionClient.startSession({} as never, '/workdir');
+    await visionClient.prompt(startedVision.sessionId as never, [
+      { type: 'image', data: 'AQID', mimeType: 'image/png' },
+    ]);
+    expect(connectionMocks.prompt).toHaveBeenCalledTimes(1);
   });
 });

@@ -19,11 +19,15 @@ const modelSchema = z.object({
   display_name: z.string().optional(),
   reasoning: z.boolean().optional(),
   supported_reasoning_levels: z.array(z.object({ effort: z.string() })).optional(),
+  reasoning_levels: z.array(z.string()).optional(),
   // Safe integers only: larger numbers would render as invalid TOML exponents.
   context_window: z.number().int().positive().optional(),
   max_output_tokens: z.number().int().positive().optional(),
+  max_tokens: z.number().int().positive().optional(),
   // Capability metadata is extended information, not an OpenAI list requirement.
   modalities: z.object({ input: z.array(z.string()).optional() }).optional(),
+  native_endpoints: z.array(z.string()).optional(),
+  magpie_prefers: z.string().optional(),
 });
 const catalogSchema = z.object({ data: z.array(z.unknown()).min(1).max(2048) });
 export type MagpieModel = z.infer<typeof modelSchema>;
@@ -103,6 +107,167 @@ export async function readMagpieModels(
   return models;
 }
 
+const PI_DEFAULT_MAX_OUTPUT_TOKENS = 16384;
+const PI_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+type PiThinkingLevel = (typeof PI_THINKING_LEVELS)[number];
+
+export const PI_ALLOWED_PROVIDERS_ENV = 'LODY_PI_ALLOWED_PROVIDERS';
+
+/**
+ * Built-in provider credential env vars that `@earendil-works/pi-ai` auto-discovers
+ * from the host process environment. Stripped for Magpie-isolated Pi launches so
+ * ambient host API keys cannot activate non-Magpie providers alongside `magpie`.
+ */
+const PI_BUILTIN_PROVIDER_AUTH_ENV_KEYS_LOWER = new Set(
+  [
+    'AI_GATEWAY_API_KEY',
+    'ANTHROPIC_API_KEY',
+    'ANTHROPIC_AUTH_TOKEN',
+    'ANTHROPIC_IDENTITY_TOKEN',
+    'ANTHROPIC_OAUTH_TOKEN',
+    'ANT_LING_API_KEY',
+    'AWS_ACCESS_KEY_ID',
+    'AWS_BEARER_TOKEN_BEDROCK',
+    'AWS_CONTAINER_CREDENTIALS_FULL_URI',
+    'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI',
+    'AWS_PROFILE',
+    'AWS_SECRET_ACCESS_KEY',
+    'AWS_SESSION_TOKEN',
+    'AWS_WEB_IDENTITY_TOKEN_FILE',
+    'AZURE_OPENAI_API_KEY',
+    'BASETEN_API_KEY',
+    'CEREBRAS_API_KEY',
+    'CLOUDFLARE_API_KEY',
+    'COPILOT_GITHUB_TOKEN',
+    'DEEPSEEK_API_KEY',
+    'FIREWORKS_API_KEY',
+    'GCLOUD_PROJECT',
+    'GEMINI_API_KEY',
+    'GOOGLE_APPLICATION_CREDENTIALS',
+    'GOOGLE_CLOUD_API_KEY',
+    'GOOGLE_CLOUD_LOCATION',
+    'GOOGLE_CLOUD_PROJECT',
+    'GROQ_API_KEY',
+    'KIMI_API_KEY',
+    'META_API_KEY',
+    'MINIMAX_API_KEY',
+    'MINIMAX_CN_API_KEY',
+    'MISTRAL_API_KEY',
+    'MOONSHOT_API_KEY',
+    'NVIDIA_API_KEY',
+    'OPENAI_API_KEY',
+    'OPENCODE_API_KEY',
+    'OPENROUTER_API_KEY',
+    'QWEN_TOKEN_PLAN_API_KEY',
+    'QWEN_TOKEN_PLAN_CN_API_KEY',
+    'QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY',
+    'QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY',
+    'QWEN_TOKEN_PLAN_TEAM_API_KEY',
+    'QWEN_TOKEN_PLAN_TEAM_CN_API_KEY',
+    'RADIUS_API_KEY',
+    'TOGETHER_API_KEY',
+    'TYPESAFE_API_KEY',
+    'XAI_API_KEY',
+    'XIAOMI_API_KEY',
+    'XIAOMI_TOKEN_PLAN_AMS_API_KEY',
+    'XIAOMI_TOKEN_PLAN_CN_API_KEY',
+    'XIAOMI_TOKEN_PLAN_SGP_API_KEY',
+    'ZAI_API_KEY',
+    'ZAI_CODING_CN_API_KEY',
+  ].map((key) => key.toLowerCase())
+);
+
+/** Removes ambient host provider API keys so Magpie-managed Pi exposes only Magpie models. */
+export function scrubInheritedPiProviderAuthEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  let scrubbed: NodeJS.ProcessEnv | undefined;
+  for (const key of Object.keys(env)) {
+    if (!PI_BUILTIN_PROVIDER_AUTH_ENV_KEYS_LOWER.has(key.toLowerCase())) continue;
+    scrubbed ??= { ...env };
+    delete scrubbed[key];
+  }
+  return scrubbed ?? env;
+}
+
+function extractReasoningEfforts(model: MagpieModel): string[] {
+  if (model.supported_reasoning_levels?.length) {
+    return model.supported_reasoning_levels
+      .map((level) => level.effort.trim())
+      .filter((effort) => effort.length > 0);
+  }
+  return (model.reasoning_levels ?? [])
+    .map((effort) => effort.trim())
+    .filter((effort) => effort.length > 0);
+}
+
+function buildPiThinkingLevelMap(
+  efforts: readonly string[]
+): Record<PiThinkingLevel, string | null> | undefined {
+  if (efforts.length === 0) return undefined;
+  const byLower = new Map<string, string>();
+  for (const effort of efforts) {
+    const lower = effort.toLowerCase();
+    if (!byLower.has(lower)) byLower.set(lower, effort);
+  }
+  const map = {} as Record<PiThinkingLevel, string | null>;
+  let matchedCount = 0;
+  for (const level of PI_THINKING_LEVELS) {
+    const matched =
+      level === 'off' ? (byLower.get('none') ?? byLower.get('off')) : byLower.get(level);
+    if (matched !== undefined) {
+      map[level] = matched;
+      matchedCount += 1;
+    } else {
+      map[level] = null;
+    }
+  }
+  return matchedCount > 0 ? map : undefined;
+}
+
+function normalizeMagpieEndpointKind(
+  value: string | undefined
+): 'responses' | 'anthropic' | 'chat' | undefined {
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (normalized === 'responses' || normalized === 'openai-responses') return 'responses';
+  if (normalized === 'anthropic' || normalized === 'anthropic-messages') return 'anthropic';
+  if (normalized === 'chat' || normalized === 'openai-completions') return 'chat';
+  return undefined;
+}
+
+function resolveMagpiePiModelApi(
+  gateway: string,
+  model: MagpieModel
+): {
+  api?: 'openai-responses' | 'anthropic-messages';
+  baseUrl?: string;
+  compat?: { supportsStrictMode: true; supportsOpenAIGrammarTools: true };
+} {
+  const preferred = normalizeMagpieEndpointKind(model.magpie_prefers);
+  const nativeKinds = (model.native_endpoints ?? [])
+    .map((endpoint) => normalizeMagpieEndpointKind(endpoint))
+    .filter((kind): kind is 'responses' | 'anthropic' | 'chat' => kind !== undefined);
+  const selected =
+    preferred ??
+    (nativeKinds.includes('responses')
+      ? 'responses'
+      : nativeKinds.includes('anthropic')
+        ? 'anthropic'
+        : undefined);
+  if (selected === 'responses') {
+    return {
+      api: 'openai-responses',
+      compat: { supportsStrictMode: true, supportsOpenAIGrammarTools: true },
+    };
+  }
+  if (selected === 'anthropic') {
+    return {
+      api: 'anthropic-messages',
+      baseUrl: gateway,
+    };
+  }
+  return {};
+}
+
 export function buildMagpiePiCatalog(gateway: string, models: readonly MagpieModel[]) {
   return {
     providers: {
@@ -110,15 +275,22 @@ export function buildMagpiePiCatalog(gateway: string, models: readonly MagpieMod
         baseUrl: `${gateway}/v1`,
         api: 'openai-completions',
         apiKey: MAGPIE_TOKEN,
-        models: models.map((m) => ({
-          id: m.id,
-          name: m.display_name ?? m.id,
-          reasoning: m.reasoning ?? false,
-          input: acceptsImageInput(m) ? ['text', 'image'] : ['text'],
-          contextWindow: m.context_window ?? 128000,
-          maxTokens: m.max_output_tokens ?? 8192,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        })),
+        models: models.map((m) => {
+          const efforts = extractReasoningEfforts(m);
+          const thinkingLevelMap = buildPiThinkingLevelMap(efforts);
+          const apiOverride = resolveMagpiePiModelApi(gateway, m);
+          return {
+            id: m.id,
+            name: m.display_name ?? m.id,
+            ...apiOverride,
+            reasoning: Boolean(m.reasoning) || efforts.length > 0,
+            ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+            input: acceptsImageInput(m) ? ['text', 'image'] : ['text'],
+            contextWindow: m.context_window ?? 128000,
+            maxTokens: m.max_output_tokens ?? m.max_tokens ?? PI_DEFAULT_MAX_OUTPUT_TOKENS,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          };
+        }),
       },
     },
   };
@@ -266,7 +438,10 @@ export async function prepareMagpieRuntime(
     await writeMagpieFile(join(directory, 'models.json'), buildMagpiePiCatalog(base, models));
     return {
       args: ['--provider', 'magpie', '--model', first.id],
-      env: { PI_CODING_AGENT_DIR: directory },
+      env: {
+        PI_CODING_AGENT_DIR: directory,
+        [PI_ALLOWED_PROVIDERS_ENV]: 'magpie',
+      },
     };
   }
   await syncCodexMagpieSkills(directory, home);

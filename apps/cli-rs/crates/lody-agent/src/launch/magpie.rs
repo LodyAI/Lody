@@ -10,6 +10,9 @@ use std::time::Duration;
 
 pub const MAGPIE_TOKEN: &str = "magpie-lody";
 pub const MAGPIE_CODEX_SKILLS: [&str; 2] = ["magpie-skills", "magpie-setup"];
+pub const PI_ALLOWED_PROVIDERS_ENV: &str = "LODY_PI_ALLOWED_PROVIDERS";
+const PI_DEFAULT_MAX_OUTPUT_TOKENS: u64 = 16_384;
+const PI_THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -34,11 +37,19 @@ pub struct MagpieModel {
     #[serde(default)]
     pub supported_reasoning_levels: Option<Vec<MagpieReasoningLevel>>,
     #[serde(default)]
+    pub reasoning_levels: Option<Vec<String>>,
+    #[serde(default)]
     pub context_window: Option<u64>,
     #[serde(default)]
     pub max_output_tokens: Option<u64>,
     #[serde(default)]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
     pub modalities: Option<MagpieModalities>,
+    #[serde(default)]
+    pub native_endpoints: Option<Vec<String>>,
+    #[serde(default)]
+    pub magpie_prefers: Option<String>,
 }
 
 impl MagpieModel {
@@ -47,6 +58,29 @@ impl MagpieModel {
             .as_ref()
             .and_then(|m| m.input.as_ref())
             .is_some_and(|list| list.iter().any(|item| item == "image"))
+    }
+
+    fn reasoning_efforts(&self) -> Vec<String> {
+        if let Some(levels) = self.supported_reasoning_levels.as_ref() {
+            let extracted: Vec<String> = levels
+                .iter()
+                .map(|l| l.effort.trim().to_string())
+                .filter(|e| !e.is_empty())
+                .collect();
+            if !extracted.is_empty() {
+                return extracted;
+            }
+        }
+        self.reasoning_levels
+            .as_ref()
+            .map(|levels| {
+                levels
+                    .iter()
+                    .map(|l| l.trim().to_string())
+                    .filter(|e| !e.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -272,6 +306,43 @@ fn toml_string_array(values: &[String]) -> String {
     format!("[{}]", items.join(", "))
 }
 
+fn build_pi_thinking_level_map(efforts: &[String]) -> Option<serde_json::Map<String, Value>> {
+    if efforts.is_empty() {
+        return None;
+    }
+    let mut by_lower: BTreeMap<String, String> = BTreeMap::new();
+    for effort in efforts {
+        by_lower
+            .entry(effort.to_ascii_lowercase())
+            .or_insert_with(|| effort.clone());
+    }
+    let mut map = serde_json::Map::new();
+    let mut matched_count = 0usize;
+    for level in PI_THINKING_LEVELS {
+        let matched = if level == "off" {
+            by_lower.get("none").or_else(|| by_lower.get("off"))
+        } else {
+            by_lower.get(level)
+        };
+        if let Some(value) = matched {
+            map.insert(level.to_string(), Value::String(value.clone()));
+            matched_count += 1;
+        } else {
+            map.insert(level.to_string(), Value::Null);
+        }
+    }
+    (matched_count > 0).then_some(map)
+}
+
+fn normalize_magpie_endpoint_kind(value: Option<&str>) -> Option<&'static str> {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("responses" | "openai-responses") => Some("responses"),
+        Some("anthropic" | "anthropic-messages") => Some("anthropic"),
+        Some("chat" | "openai-completions") => Some("chat"),
+        _ => None,
+    }
+}
+
 pub fn build_magpie_pi_catalog(gateway: &str, models: &[MagpieModel]) -> Value {
     let entries: Vec<Value> = models
         .iter()
@@ -281,15 +352,68 @@ pub fn build_magpie_pi_catalog(gateway: &str, models: &[MagpieModel]) -> Value {
             } else {
                 vec!["text"]
             };
-            json!({
-                "id": m.id,
-                "name": m.display_name.as_deref().unwrap_or(&m.id),
-                "reasoning": m.reasoning.unwrap_or(false),
-                "input": input,
-                "contextWindow": m.context_window.unwrap_or(128_000),
-                "maxTokens": m.max_output_tokens.unwrap_or(8_192),
-                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            })
+            let efforts = m.reasoning_efforts();
+            let preferred = normalize_magpie_endpoint_kind(m.magpie_prefers.as_deref());
+            let native_kinds: Vec<&'static str> = m
+                .native_endpoints
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|e| normalize_magpie_endpoint_kind(Some(e.as_str())))
+                .collect();
+            let selected_api = preferred.or_else(|| {
+                if native_kinds.contains(&"responses") {
+                    Some("responses")
+                } else if native_kinds.contains(&"anthropic") {
+                    Some("anthropic")
+                } else {
+                    None
+                }
+            });
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".to_string(), json!(m.id));
+            obj.insert(
+                "name".to_string(),
+                json!(m.display_name.as_deref().unwrap_or(&m.id)),
+            );
+            if selected_api == Some("responses") {
+                obj.insert("api".to_string(), json!("openai-responses"));
+                obj.insert(
+                    "compat".to_string(),
+                    json!({
+                        "supportsStrictMode": true,
+                        "supportsOpenAIGrammarTools": true,
+                    }),
+                );
+            } else if selected_api == Some("anthropic") {
+                obj.insert("api".to_string(), json!("anthropic-messages"));
+                obj.insert("baseUrl".to_string(), json!(gateway));
+            }
+            obj.insert(
+                "reasoning".to_string(),
+                json!(m.reasoning.unwrap_or(false) || !efforts.is_empty()),
+            );
+            if let Some(thinking_map) = build_pi_thinking_level_map(&efforts) {
+                obj.insert("thinkingLevelMap".to_string(), Value::Object(thinking_map));
+            }
+            obj.insert("input".to_string(), json!(input));
+            obj.insert(
+                "contextWindow".to_string(),
+                json!(m.context_window.unwrap_or(128_000)),
+            );
+            obj.insert(
+                "maxTokens".to_string(),
+                json!(
+                    m.max_output_tokens
+                        .or(m.max_tokens)
+                        .unwrap_or(PI_DEFAULT_MAX_OUTPUT_TOKENS)
+                ),
+            );
+            obj.insert(
+                "cost".to_string(),
+                json!({ "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }),
+            );
+            Value::Object(obj)
         })
         .collect();
     json!({
@@ -550,6 +674,7 @@ pub fn prepare_magpie_runtime(
                 "PI_CODING_AGENT_DIR".to_string(),
                 dir.to_string_lossy().into_owned(),
             );
+            env.insert(PI_ALLOWED_PROVIDERS_ENV.to_string(), "magpie".to_string());
             args.push("--provider".to_string());
             args.push("magpie".to_string());
             args.push("--model".to_string());
@@ -592,4 +717,98 @@ pub fn prepare_magpie_runtime(
     }
 
     Ok(MagpieOverlay { env, args })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_catalog_maps_thinking_levels_output_defaults_and_native_apis() {
+        let models = vec![
+            MagpieModel {
+                id: "openai/gpt-5".to_string(),
+                display_name: Some("GPT-5".to_string()),
+                reasoning: None,
+                supported_reasoning_levels: Some(vec![
+                    MagpieReasoningLevel {
+                        effort: "low".to_string(),
+                    },
+                    MagpieReasoningLevel {
+                        effort: "medium".to_string(),
+                    },
+                    MagpieReasoningLevel {
+                        effort: "high".to_string(),
+                    },
+                    MagpieReasoningLevel {
+                        effort: "xhigh".to_string(),
+                    },
+                ]),
+                reasoning_levels: None,
+                context_window: None,
+                max_output_tokens: None,
+                max_tokens: None,
+                modalities: Some(MagpieModalities {
+                    input: Some(vec!["text".to_string(), "image".to_string()]),
+                }),
+                native_endpoints: Some(vec!["responses".to_string()]),
+                magpie_prefers: None,
+            },
+            MagpieModel {
+                id: "anthropic/claude-opus".to_string(),
+                display_name: None,
+                reasoning: None,
+                supported_reasoning_levels: None,
+                reasoning_levels: Some(vec![
+                    "none".to_string(),
+                    "high".to_string(),
+                    "max".to_string(),
+                ]),
+                context_window: Some(200_000),
+                max_output_tokens: None,
+                max_tokens: Some(32_000),
+                modalities: None,
+                native_endpoints: Some(vec!["anthropic".to_string(), "chat".to_string()]),
+                magpie_prefers: Some("anthropic".to_string()),
+            },
+        ];
+
+        let catalog = build_magpie_pi_catalog("http://127.0.0.1:3425", &models);
+        let entries = catalog["providers"]["magpie"]["models"]
+            .as_array()
+            .expect("models array");
+        assert_eq!(entries[0]["api"], "openai-responses");
+        assert_eq!(entries[0]["compat"]["supportsStrictMode"], true);
+        assert_eq!(entries[0]["compat"]["supportsOpenAIGrammarTools"], true);
+        assert_eq!(entries[0]["reasoning"], true);
+        assert_eq!(entries[0]["maxTokens"], 16_384);
+        assert_eq!(
+            entries[0]["thinkingLevelMap"],
+            json!({
+                "off": null,
+                "minimal": null,
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": "xhigh",
+                "max": null,
+            })
+        );
+
+        assert_eq!(entries[1]["api"], "anthropic-messages");
+        assert_eq!(entries[1]["baseUrl"], "http://127.0.0.1:3425");
+        assert_eq!(entries[1]["maxTokens"], 32_000);
+        assert_eq!(
+            entries[1]["thinkingLevelMap"],
+            json!({
+                "off": "none",
+                "minimal": null,
+                "low": null,
+                "medium": null,
+                "high": "high",
+                "xhigh": null,
+                "max": "max",
+            })
+        );
+    }
 }

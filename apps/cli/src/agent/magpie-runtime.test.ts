@@ -3,7 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { prepareMagpieRuntime, readMagpieModels } from './magpie-runtime';
+import {
+  PI_ALLOWED_PROVIDERS_ENV,
+  prepareMagpieRuntime,
+  readMagpieModels,
+  scrubInheritedPiProviderAuthEnv,
+} from './magpie-runtime';
 const gateway = 'http://127.0.0.1:3425';
 const models = [
   {
@@ -82,6 +87,7 @@ describe('Magpie runtime preparation', () => {
     expect(await readdir(codex.env.CODEX_HOME ?? '')).toEqual([]);
     const pi = await prepareMagpieRuntime('pi', gateway, undefined, directory, fetcher);
     expect(pi.args).toEqual(['--provider', 'magpie', '--model', 'vendor/model']);
+    expect(pi.env[PI_ALLOWED_PROVIDERS_ENV]).toBe('magpie');
     const piCatalog = JSON.parse(
       await readFile(join(pi.env.PI_CODING_AGENT_DIR ?? '', 'models.json'), 'utf8')
     );
@@ -93,8 +99,117 @@ describe('Magpie runtime preparation', () => {
     expect(piCatalog.providers.magpie).not.toHaveProperty('supports_websockets');
     expect(piCatalog.providers.magpie.models[0]).toMatchObject({
       id: 'vendor/model',
+      reasoning: true,
+      thinkingLevelMap: {
+        off: null,
+        minimal: null,
+        low: null,
+        medium: 'medium',
+        high: null,
+        xhigh: null,
+        max: null,
+      },
       contextWindow: 64000,
       maxTokens: 4096,
+    });
+  });
+  it('maps Pi thinkingLevelMap, output limits, native API dialects, and scrubs ambient provider keys', async () => {
+    const directory = await root();
+    const catalog: typeof fetch = async (input, init) =>
+      String(input).endsWith('/models')
+        ? Response.json({
+            data: [
+              {
+                id: 'openai/gpt-5',
+                display_name: 'GPT-5',
+                supported_reasoning_levels: [
+                  { effort: 'low' },
+                  { effort: 'medium' },
+                  { effort: 'high' },
+                  { effort: 'xhigh' },
+                ],
+                native_endpoints: ['responses'],
+                modalities: { input: ['text', 'image'] },
+              },
+              {
+                id: 'anthropic/claude-opus',
+                display_name: 'Claude Opus',
+                reasoning_levels: ['none', 'low', 'medium', 'high', 'max'],
+                max_tokens: 32000,
+                magpie_prefers: 'anthropic',
+                native_endpoints: ['anthropic', 'chat'],
+              },
+              {
+                id: 'vendor/custom-words',
+                reasoning: true,
+                supported_reasoning_levels: [{ effort: 'light' }, { effort: 'deep' }],
+                native_endpoints: ['gemini'],
+              },
+            ],
+          })
+        : fetcher(input, init);
+    const pi = await prepareMagpieRuntime('pi', gateway, undefined, directory, catalog);
+    expect(pi.env[PI_ALLOWED_PROVIDERS_ENV]).toBe('magpie');
+    const piCatalog = JSON.parse(
+      await readFile(join(pi.env.PI_CODING_AGENT_DIR ?? '', 'models.json'), 'utf8')
+    );
+    expect(piCatalog.providers.magpie.models).toEqual([
+      expect.objectContaining({
+        id: 'openai/gpt-5',
+        api: 'openai-responses',
+        compat: { supportsStrictMode: true, supportsOpenAIGrammarTools: true },
+        reasoning: true,
+        thinkingLevelMap: {
+          off: null,
+          minimal: null,
+          low: 'low',
+          medium: 'medium',
+          high: 'high',
+          xhigh: 'xhigh',
+          max: null,
+        },
+        input: ['text', 'image'],
+        maxTokens: 16384,
+      }),
+      expect.objectContaining({
+        id: 'anthropic/claude-opus',
+        api: 'anthropic-messages',
+        baseUrl: gateway,
+        reasoning: true,
+        thinkingLevelMap: {
+          off: 'none',
+          minimal: null,
+          low: 'low',
+          medium: 'medium',
+          high: 'high',
+          xhigh: null,
+          max: 'max',
+        },
+        maxTokens: 32000,
+      }),
+      expect.objectContaining({
+        id: 'vendor/custom-words',
+        reasoning: true,
+        maxTokens: 16384,
+      }),
+    ]);
+    expect(piCatalog.providers.magpie.models[0]).not.toHaveProperty('baseUrl');
+    expect(piCatalog.providers.magpie.models[2]).not.toHaveProperty('api');
+    expect(piCatalog.providers.magpie.models[2]).not.toHaveProperty('thinkingLevelMap');
+
+    const scrubbed = scrubInheritedPiProviderAuthEnv({
+      PATH: '/usr/bin',
+      PI_CODING_AGENT_DIR: '/tmp/magpie-pi',
+      [PI_ALLOWED_PROVIDERS_ENV]: 'magpie',
+      OpenAI_Api_Key: 'sk-win-mixed',
+      ANTHROPIC_API_KEY: 'sk-ant',
+      GEMINI_API_KEY: 'gm-key',
+      DEEPSEEK_API_KEY: 'ds-key',
+    });
+    expect(scrubbed).toEqual({
+      PATH: '/usr/bin',
+      PI_CODING_AGENT_DIR: '/tmp/magpie-pi',
+      [PI_ALLOWED_PROVIDERS_ENV]: 'magpie',
     });
   });
   it('loads isolated Kimi and Grok TOML with literal model keys and bounded model selection', async () => {

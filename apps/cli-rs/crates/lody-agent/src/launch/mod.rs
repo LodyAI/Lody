@@ -761,9 +761,13 @@ mod tests {
                 display_name: Some("Magpie Sonnet".to_string()),
                 reasoning: Some(true),
                 supported_reasoning_levels: None,
+                reasoning_levels: None,
                 context_window: Some(200_000),
                 max_output_tokens: Some(16_384),
+                max_tokens: None,
                 modalities: None,
+                native_endpoints: None,
+                magpie_prefers: None,
             }])
         };
 
@@ -796,6 +800,15 @@ mod tests {
                 "missing +magpie-v1 sourceVersion marker for {target}: {}",
                 resolved.source_version
             );
+            if target == "pi" {
+                assert_eq!(
+                    resolved
+                        .env
+                        .get(magpie::PI_ALLOWED_PROVIDERS_ENV)
+                        .map(String::as_str),
+                    Some("magpie")
+                );
+            }
         }
 
         let sorbet_cfg = make_config("builtin", "sorbet", None, BTreeMap::new());

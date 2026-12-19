@@ -840,6 +840,28 @@ describe('resolveBuiltinACPSetting', () => {
       ).resolves.toBeUndefined();
     });
 
+    it('forces a live capability probe on normal refresh for Magpie-backed providers so catalog edits never serve stale caches', async () => {
+      const getRuntimeStatus = vi.fn().mockResolvedValue({
+        kind: 'installed',
+        platformArch: 'node',
+        version: '0.2.0',
+        targetVersion: '0.2.0',
+        command: '/managed/pi/cli.js',
+        updateAvailable: false,
+      });
+
+      await expect(
+        withManagedRuntimeManager({ getRuntimeStatus }, () =>
+          resolveExpectedAcpCapabilitySourceVersion({
+            cliType: 'builtin',
+            agentType: 'pi',
+            magpieGatewayUrl: 'http://127.0.0.1:3425',
+          })
+        )
+      ).resolves.toBeUndefined();
+      expect(getRuntimeStatus).not.toHaveBeenCalled();
+    });
+
     it('still queues a managed-runtime update when it answers from the installed version', async () => {
       const enqueue = vi.fn();
       const getRuntimeStatus = vi.fn().mockResolvedValue({

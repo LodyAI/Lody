@@ -3046,6 +3046,18 @@ export class AgentClient {
     return { completion, outcome };
   }
 
+  private assertPromptContentSupported(blocks: readonly acp.ContentBlock[]): void {
+    if (
+      this.transport.kind !== 'disconnected' &&
+      !this.transport.capabilities.promptContent.image &&
+      blocks.some((block) => block.type === 'image')
+    ) {
+      throw new Error(
+        '[ACP_IMAGE_UNSUPPORTED] This agent connection does not support image input. Switch to an image-capable model or refresh provider capabilities and try again.'
+      );
+    }
+  }
+
   private async requestSteeringExtension(
     method: string,
     sessionId: ACPSessionId,
@@ -3062,6 +3074,7 @@ export class AgentClient {
       if (signal?.aborted) {
         throw new Error('Agent steer aborted');
       }
+      this.assertPromptContentSupported(prompt);
       request = this.transport.connection.request<
         unknown,
         {
@@ -3127,6 +3140,16 @@ export class AgentClient {
 
     if (options?.signal?.aborted) {
       const err = new AgentSteerNotDeliveredError('Agent steer aborted before submission');
+      return {
+        completion: activePrompt.promise,
+        outcome: Promise.resolve({ outcome: 'not-applied', error: err }),
+      };
+    }
+
+    try {
+      this.assertPromptContentSupported(prompt);
+    } catch (error) {
+      const err = new AgentSteerNotDeliveredError(formatErrorMessage(error), error);
       return {
         completion: activePrompt.promise,
         outcome: Promise.resolve({ outcome: 'not-applied', error: err }),
@@ -3297,6 +3320,7 @@ export class AgentClient {
       if (abortSignal?.aborted) {
         throw new Error('Agent prompt aborted');
       }
+      this.assertPromptContentSupported(effectiveBlocks);
 
       if (transport.kind === 'v2') {
         const domainBlocks = this.expandLeadingSlashSkillBlocks(
