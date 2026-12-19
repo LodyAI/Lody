@@ -9,6 +9,9 @@ import {
   settingsActiveTabAtom,
   settingsPluginTargetAtom,
 } from '../src/atoms';
+import { developerModeEnabledAtom } from '../src/atoms/settings';
+import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
+import { BetaFeaturesSection } from '../src/components/settings/beta-features-setting';
 import {
   DesktopSettingsModal,
   SettingsModalNav,
@@ -26,6 +29,7 @@ import {
 } from '../src/components/settings/settings-tabs';
 import { initI18n } from '../src/i18n';
 import { PlatformContext } from '@lody/platform/react';
+import { LOCAL_PLATFORM_CAPABILITIES, type PlatformProvider } from '@lody/platform';
 import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
 
 vi.mock('@tanstack/react-router', () => ({
@@ -282,5 +286,77 @@ describe('desktop settings navigation', () => {
 
     expect(store.get(settingsDialogOpenAtom)).toBe(false);
     expect(store.get(settingsPluginTargetAtom)).toBeNull();
+  });
+
+  it('hides E2EE-only and cloud-only beta toggles on local-only builds', async () => {
+    store.set(developerModeEnabledAtom, true);
+    const localPlatform: PlatformProvider = {
+      ...TEST_CLOUD_PLATFORM,
+      kind: 'local',
+      capabilities: LOCAL_PLATFORM_CAPABILITIES,
+      cloudApi: undefined,
+      e2eeWorkspaces: undefined,
+      sync: { mode: 'local' },
+    };
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <PlatformContext.Provider value={localPlatform}>
+          <Provider store={store}>
+            <BetaFeaturesSection />
+          </Provider>
+        </PlatformContext.Provider>
+      );
+    });
+    expect(container.textContent).not.toContain('Encrypted workspace creation');
+    expect(container.textContent).not.toContain('Lody Cloud Machines');
+
+    const cloudWithE2ee: PlatformProvider = {
+      ...TEST_CLOUD_PLATFORM,
+      e2eeWorkspaces: {} as PlatformProvider['e2eeWorkspaces'],
+    };
+    await act(async () => {
+      root?.render(
+        <PlatformContext.Provider value={cloudWithE2ee}>
+          <Provider store={store}>
+            <BetaFeaturesSection />
+          </Provider>
+        </PlatformContext.Provider>
+      );
+    });
+    expect(container.textContent).toContain('Encrypted workspace creation');
+    expect(container.textContent).toContain('Lody Cloud Machines');
+  });
+
+  it('hides the workspace data tab in encrypted workspaces', async () => {
+    const prevElectron = (window as { electron?: unknown }).electron;
+    (window as { electron?: unknown }).electron = {
+      services: { workspaceBundle: {} },
+    };
+    try {
+      store.set(workspaceContentModeAtom, {
+        accountId: 'user-1',
+        workspaceId: 'ws-e2ee',
+        workspaceSlug: 'ws-e2ee',
+        descriptor: {
+          workspaceId: 'ws-e2ee',
+          contentMode: 'e2ee',
+          contentModeVersion: 1,
+          genesisHash: 'a'.repeat(64),
+          cryptoOrgId: 'org-1',
+          activation: 'control-only',
+        },
+      } as never);
+      function Probe() {
+        const tabs = useVisibleSettingsTabs();
+        return <div data-testid="tabs">{tabs.map((tab) => tab.id).join(',')}</div>;
+      }
+      await renderInPlatform(<Probe />);
+      expect(container!.querySelector('[data-testid="tabs"]')?.textContent).not.toContain('data');
+    } finally {
+      (window as { electron?: unknown }).electron = prevElectron;
+    }
   });
 });

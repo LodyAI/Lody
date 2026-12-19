@@ -2,7 +2,7 @@ import { ScheduleRepository } from '@lody/shared/schedule-repository';
 import { LoroRepo } from 'loro-repo';
 import { uploadEncryptedAttachment } from '@lody/shared';
 import { type SessionMeta, type WorkspaceId } from '@lody/shared';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -147,6 +147,31 @@ it.each(['download', 'no-download', 'missing-manifest', 'unavailable-key'])(
       expect(
         await readFile(path.join(outputDir, 'schedules/synthetic-schedule/schedule.md'), 'utf8')
       ).toContain('SYNTHETIC_SCHEDULE_EXPORT');
+      if (process.platform !== 'win32') {
+        const modeOf = async (rel: string) => (await stat(path.join(outputDir, rel))).mode & 0o777;
+        expect(await modeOf('.')).toBe(0o700);
+        expect(await modeOf('sessions')).toBe(0o700);
+        expect(await modeOf('sessions/synthetic')).toBe(0o700);
+        expect(await modeOf('sessions/synthetic/artifacts')).toBe(0o700);
+        expect(await modeOf('sessions/synthetic/artifacts/attachments')).toBe(0o700);
+        expect(await modeOf('schedules')).toBe(0o700);
+        expect(await modeOf('schedules/synthetic-schedule')).toBe(0o700);
+        expect(await modeOf('manifest.json')).toBe(0o600);
+        expect(await modeOf('meta.json')).toBe(0o600);
+        expect(await modeOf('sessions/index.json')).toBe(0o600);
+        expect(await modeOf('sessions/synthetic/transcript.json')).toBe(0o600);
+        expect(await modeOf('sessions/synthetic/transcript.md')).toBe(0o600);
+        expect(await modeOf('sessions/synthetic/artifacts/attachments/index.json')).toBe(0o600);
+        expect(await modeOf('schedules/index.json')).toBe(0o600);
+        expect(await modeOf('schedules/synthetic-schedule/schedule.json')).toBe(0o600);
+        expect(await modeOf('schedules/synthetic-schedule/schedule.md')).toBe(0o600);
+        if (scenario === 'download') {
+          expect(await modeOf('sessions/synthetic/artifacts/attachments/files')).toBe(0o700);
+          expect(
+            await modeOf(path.posix.join('sessions/synthetic', attachments[0].relativePath))
+          ).toBe(0o600);
+        }
+      }
     } finally {
       vi.unstubAllGlobals();
       await repo.destroy();
@@ -233,5 +258,15 @@ describe('prepareExportOutputDir', () => {
     await writeFile(path.join(target, 'notes.txt'), 'keep out', 'utf8');
 
     await expect(prepareExportOutputDir(target)).rejects.toThrow(/Output directory is not empty/);
+  });
+
+  it('tightens empty directories to 0700 for encrypted exports', async () => {
+    if (process.platform === 'win32') return;
+    const target = await mkdtemp(path.join(tmpdir(), 'lody-export-mode-'));
+    tempDirs.push(target);
+    await chmod(target, 0o755);
+
+    await prepareExportOutputDir(target, { encrypted: true });
+    expect((await stat(target)).mode & 0o777).toBe(0o700);
   });
 });

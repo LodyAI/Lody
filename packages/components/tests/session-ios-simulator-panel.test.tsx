@@ -238,6 +238,7 @@ async function renderPanel(opts: {
   androidControl?: WorkspaceRuntime['requestAndroidEmulatorControl'];
   platform?: 'ios' | 'android';
   contentMode?: 'plaintext' | 'e2ee';
+  protectedCodeCollabRole?: 'read' | 'write';
   meta?: MachineMeta;
   presence?: 'synced' | 'idle';
   localMachine?: boolean;
@@ -251,6 +252,12 @@ async function renderPanel(opts: {
     workspaceId: WORKSPACE,
     workspaceSlug: 'sim',
     contentMode: opts.contentMode,
+    protectedCodeCollabRole: opts.protectedCodeCollabRole
+      ? {
+          get: () => opts.protectedCodeCollabRole!,
+          subscribe: () => () => {},
+        }
+      : undefined,
     requestIosSimulatorControl: opts.iosControl ?? opts.machine?.requestIosSimulatorControl,
     requestAndroidEmulatorControl: opts.androidControl,
   } as unknown as WorkspaceRuntime);
@@ -392,6 +399,29 @@ it.each([false, true])(
       androidControl: makeAndroidControl({}),
     });
     expect(text()).toContain('Pixel A');
+    const disclosure = container?.querySelector('[data-testid="device-preview-tunnel-disclosure"]');
+    if (localMachine) expect(disclosure).toBeNull();
+    else expect(disclosure?.textContent).toContain('not end-to-end encrypted');
+  }
+);
+
+it.each(['ios', 'android'] as const)(
+  'blocks E2EE guest read-only access and hides tunnel disclosure for %s preview',
+  async (platform) => {
+    const iosControl = vi.fn(async () => answer());
+    const androidControl = vi.fn(makeAndroidControl({}));
+    await renderPanel({
+      platform,
+      contentMode: 'e2ee',
+      protectedCodeCollabRole: 'read',
+      meta: macMeta(platform === 'ios' ? { iosSimulator: 1 } : { androidEmulator: 1 }),
+      iosControl,
+      androidControl,
+    });
+    expect(text()).toContain('cannot create, renew or revoke remote previews');
+    expect(container?.querySelector('[data-testid="device-preview-tunnel-disclosure"]')).toBeNull();
+    expect(iosControl).not.toHaveBeenCalled();
+    expect(androidControl).not.toHaveBeenCalled();
   }
 );
 

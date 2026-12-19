@@ -16,6 +16,7 @@ import {
 } from '@/lib/command-runtime';
 import { exportWorkspaceData } from '@/lib/session-export';
 import { mapWithConcurrency } from '@/lib/session-export/concurrency';
+import { ensureExportDir } from '@/lib/session-export/output-dir';
 import { collectTodayExportPages, writeTodayExportToDirectory } from '@/lib/today/today-service';
 import type { WorkspaceSummary } from '@/lib/workspace';
 import { workspaceSupports } from '@lody/shared/workspace-streams-content';
@@ -102,10 +103,23 @@ export const exportCommand = new Command('export')
         ? await listWorkspaceCandidates(auth, offline)
         : [await resolveWorkspaceOrThrow(auth, options.workspace, offline)];
 
+      const hasEncryptedWorkspace = workspaces.some(
+        (workspace) => workspace.contentMode === 'e2ee'
+      );
+      if (hasEncryptedWorkspace) {
+        await ensureExportDir(outputDir, { encrypted: true });
+      }
+
       let totalSessions = 0;
       const warnings: string[] = [];
       for (const workspace of workspaces) {
+        const isEncrypted = workspace.contentMode === 'e2ee';
         const workspaceOutputDir = path.join(outputDir, toWorkspaceDirName(workspace));
+        if (isEncrypted) {
+          console.error(
+            `Warning: Exporting decrypted plaintext data from encrypted workspace "${workspace.name}" to ${workspaceOutputDir} (directories 0700, files 0600). Anyone with access to these files can read them, and later workspace revocation cannot take them back.`
+          );
+        }
         const result = await withWorkspaceManager(
           auth,
           workspace,
