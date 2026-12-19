@@ -1,3 +1,4 @@
+import { FileIconContext } from '../components/icons/file-icons/context';
 import { commands } from '../lib/commands/registry';
 import { useVisibleLocalProjects } from '../hooks/use-visible-local-projects';
 import { getLocalProjectVisibilityKey } from '../lib/visible-local-project-index';
@@ -43,6 +44,7 @@ type Slot = {
   kind: string;
   title?: string;
   order?: number;
+  iconUrl?: string;
   machineId?: string;
   pluginId?: string;
   version?: string;
@@ -84,7 +86,8 @@ export function scopedSlots(
     id: string,
     C: ComponentType<P>,
     title?: string,
-    order?: number
+    order?: number,
+    iconUrl?: string
   ) => {
     signal.throwIfAborted();
     const key = JSON.stringify([source, id, kind]);
@@ -100,6 +103,7 @@ export function scopedSlots(
       kind,
       title,
       order,
+      iconUrl,
       render: (props: unknown, onCrash?: (stack: string) => void, fallback?: ReactNode) => (
         <SurfaceErrorBoundary
           key={key}
@@ -519,6 +523,28 @@ export function PluginInstallationSettings({
       </div>
     </section>
   ));
+}
+
+// File rows only carry paths, so only workspace-wide editors can supply their icons.
+export function PluginFileIcons({
+  workspaceId,
+  children,
+}: {
+  workspaceId?: string;
+  children: ReactNode;
+}) {
+  const all = useSyncExternalStore(subscribe, snapshot, snapshot);
+  const resolve = useMemo(() => {
+    const editors = all.filter(
+      (s) => s.kind === 'fileEditor' && s.workspaceId === workspaceId && !s.machineId
+    );
+    if (!editors.some((s) => s.iconUrl)) return undefined;
+    return (path: string) => {
+      const name = path.toLowerCase();
+      return editors.find((s) => name.endsWith(s.id))?.iconUrl;
+    };
+  }, [all, workspaceId]);
+  return <FileIconContext.Provider value={resolve}>{children}</FileIconContext.Provider>;
 }
 
 export function usePluginFileEditor(session: FileEditorProps['session'] | undefined, path: string) {

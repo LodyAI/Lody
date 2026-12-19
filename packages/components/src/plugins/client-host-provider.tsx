@@ -10,6 +10,7 @@ import { PluginCatalogSubscriber } from './catalog-subscriber';
 import { setBuiltinClientPluginEnabled } from './builtins/catalog';
 import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from 'react';
 import { ClientPluginHost, type ClientInstallation } from './client-host';
+import { PluginFileIcons } from './shell-surfaces';
 import { pluginSafeMode } from './safe-mode';
 interface InternalExtensionTarget {
   workspaceId: string;
@@ -288,7 +289,7 @@ export function ClientPluginHostProvider({
             <PluginCatalogSubscriber />
           </>
         )}
-        {children}
+        <PluginFileIcons workspaceId={owner?.workspaceId}>{children}</PluginFileIcons>
       </PluginSecretEditorProvider>
     </Context.Provider>
   );

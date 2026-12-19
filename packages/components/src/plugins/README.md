@@ -34,6 +34,8 @@ Screens use `/$workspaceName/p/$pluginId/$screenId`; `nav: "sidebar"` adds sideb
 
 Register a text editor with `lody.files.registerEditor({ extensions: ['.excalidraw'], Component: CanvasEditor })`. Suffix matching ignores case. The existing viewer passes `FileEditorProps` with `session`, `path`, the complete `text` and `active`. When `onChange` is present, call it with the full updated text to use the host’s save flow. Previewable text attachments are read-only and use their file name as `path`. Binary, paged and truncated content keeps its built-in viewer. The preview toggle returns to source.
 
+Workspace editors can provide a file icon with `lody.files.registerEditor({ extensions: ['.board'], icon: 'board.svg', Component: BoardEditor })`. Declare the relative path in the manifest’s `assets` and supply its bytes through the installation’s asset reader. File trees, tabs and file mentions use the matching editor’s icon. If the editor has no icon or is disabled, the built-in mapping applies.
+
 Prefer normalized `lodyQueries` for offline UI. `sessionSetAnnotation` and `projectSetAnnotation` accept `{ value }`, limited to 4 KiB UTF-8 JSON. The host chooses the extension namespace; summaries expose `annotations[pluginId]`.
 
 For normalized workspace reads, [`workspace-client.ts`](workspace-client.ts) receives every change from the workspace store; their `refresh` callback is therefore a no-op.
