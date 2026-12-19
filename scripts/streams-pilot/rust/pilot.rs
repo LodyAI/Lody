@@ -57,13 +57,15 @@ fn eligible(u: &Url) -> bool {
     }
     (u.scheme() == "https"
         && (u.path().starts_with("/ds/lody/") || u.path().starts_with("/ds/lody-ec/")))
-        || (u.scheme() == "wss" && u.path() == "/ds/ws" && u.query().is_none())
+        // The SDK first probes over HTTPS before it attempts the WSS upgrade.
+        || (matches!(u.scheme(), "https" | "wss") && u.path() == "/ds/ws" && u.query().is_none())
 }
 
 struct Policy {
     path: Option<IpAddr>,
     path_check: Instant,
     epoch: u64,
+    probe_id: u64,
     next: Instant,
     selected: usize,
     history: std::collections::VecDeque<[u32; 3]>,
@@ -77,6 +79,7 @@ impl Policy {
             path: None,
             path_check: now,
             epoch: 0,
+            probe_id: 0,
             next: now,
             selected: DIRECT,
             history: Default::default(),
@@ -101,11 +104,20 @@ impl Policy {
     fn update_path(&mut self, path: Option<IpAddr>, now: Instant) {
         if self.path != path || now.saturating_duration_since(self.next) > TTL * 5 {
             let epoch = self.epoch + 1;
+            let probe_id = self.probe_id + 1;
             *self = Self::new(now);
+            self.probe_id = probe_id;
             self.epoch = epoch;
             self.path = path;
         }
         self.path_check = now + Duration::from_secs(5);
+    }
+    // A failed request invalidates its transport generation, not a simultaneous
+    // probe on this network. A handoff or newer probe supersedes that probe.
+    fn finish_probe(&mut self, id: u64, now: Instant, raw: [u32; 3]) {
+        if self.probe_id == id {
+            self.choose(now, raw);
+        }
     }
     fn choose(&mut self, now: Instant, raw: [u32; 3]) {
         let cold = self.history.is_empty();
@@ -130,11 +142,7 @@ impl Policy {
         let best = direct.min(tokyo);
         let win = faster(hk, best);
         self.selected = if best == BAD {
-            if hk == BAD {
-                DIRECT
-            } else {
-                HK
-            }
+            if hk == BAD { DIRECT } else { HK }
         } else if (self.selected == HK && !faster(best, hk)) || (win && self.hk_win) {
             HK
         } else if (cold && tokyo < direct)
@@ -163,21 +171,19 @@ impl Policy {
         }
         self.slow[route] = 0;
         self.blocked[route] = Some(now + TTL);
-        self.selected = if route != DIRECT {
-            DIRECT
-        } else {
-            self.history
-                .back()
-                .and_then(|last| {
-                    [TOKYO, HK]
-                        .into_iter()
-                        .filter(|&i| last[i] != BAD && self.blocked[i].is_none_or(|t| now >= t))
-                        .min_by_key(|&i| last[i])
-                })
-                .unwrap_or(DIRECT)
-        };
+        self.selected = self
+            .history
+            .back()
+            .and_then(|last| {
+                [DIRECT, TOKYO, HK]
+                    .into_iter()
+                    .filter(|&i| last[i] != BAD && self.blocked[i].is_none_or(|t| now >= t))
+                    .min_by_key(|&i| (i != DIRECT, last[i]))
+            })
+            .unwrap_or(DIRECT);
         self.epoch += 1;
-        self.next = now + Duration::from_secs(3);
+        // Leave the full probe deadline before a retry can supersede it.
+        self.next = self.next.min(now + PROBE + Duration::from_secs(1));
         self.hk_win = false;
     }
 }
@@ -251,13 +257,12 @@ fn tick() {
         return;
     };
     p.next = now + TTL;
-    let epoch = p.epoch;
+    p.probe_id += 1;
+    let id = p.probe_id;
     handle.spawn(async move {
         let (a, b, c) = tokio::join!(probe(HOSTS[0]), probe(HOSTS[1]), probe(HOSTS[2]));
         let mut p = policy();
-        if p.epoch == epoch {
-            p.choose(Instant::now(), [a, b, c]);
-        }
+        p.finish_probe(id, Instant::now(), [a, b, c]);
     });
 }
 
@@ -341,6 +346,7 @@ mod tests {
         for text in [
             "https://api.streams-api-x.loro.dev/ds/lody/one",
             "wss://api.streams-api-x.loro.dev/ds/ws",
+            "https://api.streams-api-x.loro.dev/ds/ws",
             "https://write-b.streams-api-x.loro.dev/ds/lody-ec/one?offset=3",
         ] {
             assert!(eligible(&Url::parse(text).unwrap()));
@@ -352,6 +358,8 @@ mod tests {
             "https://api.streams-api-x.loro.dev:9443/ds/lody/m",
             "http://api.streams-api-x.loro.dev/ds/lody/m",
             "wss://api.streams-api-x.loro.dev/ds/ws?token=no",
+            "https://api.streams-api-x.loro.dev/ds/ws?token=no",
+            "https://api.streams-api-x.loro.dev/ds/ws/other",
             "https://unknown.streams-api-x.loro.dev/ds/lody/m",
         ] {
             assert!(!eligible(&Url::parse(text).unwrap()));
@@ -395,7 +403,27 @@ mod tests {
         p.observe(0, DIRECT, None, now);
         assert_eq!(p.selected, TOKYO);
         p.observe(1, TOKYO, None, now);
+        assert_eq!(p.selected, HK);
+    }
+
+    #[test]
+    fn rapid_cold_failures_allow_the_pending_probe_to_rescue_the_connection() {
+        let now = Instant::now();
+        let mut p = Policy::new(now);
+        let probe = p.probe_id;
+        p.next = now + TTL;
+        for _ in 0..3 {
+            p.observe(p.epoch, DIRECT, None, now);
+        }
+        assert!(p.next > now + PROBE);
+        p.finish_probe(probe, now, [BAD, 70, 350]);
+        assert_eq!(p.selected, TOKYO);
+        p.observe(p.epoch, TOKYO, None, now);
+        assert_eq!(p.selected, HK);
+        p.update_path(Some("192.0.2.2".parse().unwrap()), now);
+        p.finish_probe(probe, now, [BAD, 70, 350]);
         assert_eq!(p.selected, DIRECT);
+        assert!(p.history.is_empty());
     }
 }
 

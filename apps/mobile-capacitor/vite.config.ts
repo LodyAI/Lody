@@ -55,7 +55,11 @@ export default defineConfig(({ mode }) => {
     base: '/',
     define: {
       'import.meta.env.VITE_LODY_STREAMS_PILOT': JSON.stringify(
-        mode === 'production' && runtimeEnv.LODY_STREAMS_PILOT === '1' ? '1' : '0'
+        (mode === 'prod' || mode === 'production') &&
+          runtimeEnv.LODY_ENV !== 'staging' &&
+          runtimeEnv.LODY_STREAMS_PILOT === '1'
+          ? '1'
+          : '0'
       ),
       'import.meta.env.VITE_LODY_PLATFORM': JSON.stringify('cloud'),
       'import.meta.env.VITE_SESSION_SHARE_ORIGIN': JSON.stringify(

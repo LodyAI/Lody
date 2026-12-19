@@ -20,7 +20,7 @@ diff --git a/dist/lody-pilot.js b/dist/lody-pilot.js
 new file mode 100644
 --- /dev/null
 +++ b/dist/lody-pilot.js
-@@ -0,0 +1,784 @@
+@@ -0,0 +1,808 @@
 +// One instance per network generation. ACKs are evidence about writes on a
 +// specific connection, not end-to-end replication or the other peer's state.
 +export class StreamsQuality {
@@ -521,16 +521,20 @@ new file mode 100644
 +    fail(state) {
 +        if (this.state !== state || !this.canProbe() || Date.now() >= state.expires)
 +            return;
++        // Keep only recent, successful candidates on this network. A second
++        // failure must not send the next write back to the first failed route.
++        const fresh = state.three && !state.pending && Date.now() < state.next;
++        const scores = fresh
++            ? { ...state.scores, [state.selected]: Infinity }
++            : undefined;
 +        let fallback = 'direct';
-+        if (state.selected === 'direct') {
-+            // Only trust an alternative verified on this path, within the last TTL.
-+            if (!state.three || state.pending || Date.now() >= state.next)
++        if (!Number.isFinite(scores?.direct)) {
++            const via = (scores?.tokyo ?? Infinity) + state.quality.penalty('tokyo');
++            const hk = (scores?.gcp ?? Infinity) + state.quality.penalty('gcp');
++            if (Number.isFinite(Math.min(via, hk)))
++                fallback = via <= hk ? 'tokyo' : 'gcp';
++            else if (state.selected === 'direct')
 +                return;
-+            const via = (state.scores?.tokyo ?? Infinity) + state.quality.penalty('tokyo');
-+            const hk = (state.scores?.gcp ?? Infinity) + state.quality.penalty('gcp');
-+            if (!Number.isFinite(Math.min(via, hk)))
-+                return;
-+            fallback = via <= hk ? 'tokyo' : 'gcp';
 +        }
 +        state.cancel?.abort();
 +        // Invalidate in-flight probe results and late errors from this generation.
@@ -540,9 +544,9 @@ new file mode 100644
 +            startup: undefined,
 +            selected: fallback,
 +            cancel: undefined,
-+            scores: undefined,
++            scores,
 +            gcpWinUntil: 0,
-+            next: Date.now() + ttl,
++            next: fresh ? state.next : Date.now() + ttl,
 +        };
 +        if (state.three)
 +            this.record(fallback, 'fallback');
@@ -628,6 +632,20 @@ new file mode 100644
 +            if (!safe)
 +                throw error;
 +        }
++        // Retry a safe read once. A known-bad gateway must not mask the
++        // remaining verified alternate. Writes never reach this point.
++        const next = this.state;
++        if (next &&
++            next.scope === state.scope &&
++            next.selected !== 'direct' &&
++            next.selected !== route) {
++            const origin = next.selected === 'tokyo' ? tokyo : gcp;
++            return original(origin + target.pathname + target.search, {
++                ...init,
++                credentials: 'omit',
++                redirect: 'error',
++            });
++        }
 +        return original(input, init);
 +    }
 +    webSocketFactory = (url, init, factory) => {
@@ -676,8 +694,14 @@ new file mode 100644
 +                        owner = sent;
 +                        const start = performance.now();
 +                        return (signal) => {
-+                            if (!ended)
-+                                this.observe(sent, route, signal, performance.now() - start);
++                            if (ended)
++                                return false;
++                            this.observe(sent, route, signal, performance.now() - start);
++                            // Ask the SDK to retire this socket only after other in-flight
++                            // writes settle. Never let a stale timeout retire a new path.
++                            return (signal === 'ack_timeout' &&
++                                this.state?.quality === sent.quality &&
++                                this.state.selected !== route);
 +                        };
 +                    };
 +                }
@@ -823,6 +847,9 @@ diff --git a/dist/ws-multiplexer-gwtCRyv7.js b/dist/ws-multiplexer-gwtCRyv7.js
 @@ -2557 +2560 @@
 -			socket = (this.opts.webSocketFactory ?? defaultWebSocketFactory)(this.wsUrl, {
 +			socket = pilotSocket(this.wsUrl, this.opts.webSocketFactory ?? defaultWebSocketFactory)(this.wsUrl, {
+@@ -2594 +2597 @@
+-		socket.onmessage = (event) => this.onMessage(conn, event.data);
++		socket.onmessage = (event) => { this.onMessage(conn, event.data); if (conn.lodyRetire && !conn.pending.size && conn === this.conn) this.dropConnection(conn, 1000, true); };
 @@ -2712 +2715,2 @@
 -				if (!pending || pending.kind === "auth") return;
 +				if (!pending || pending.kind === "auth") return;
@@ -831,11 +858,18 @@ diff --git a/dist/ws-multiplexer-gwtCRyv7.js b/dist/ws-multiplexer-gwtCRyv7.js
 -		if (conn !== this.conn) return;
 +		if (conn !== this.conn) return;
 +if (local && (code === 4202 || code === 1006)) safeCall(() => conn.socket.lodySyncSample?.(code === 4202 ? "heartbeat_timeout" : "connect_timeout"));
+@@ -3205 +3210 @@
+-		if (this.status === "ready" && this.conn) {
++		if (this.status === "ready" && this.conn && !this.conn.lodyRetire) {
 @@ -3248 +3253,2 @@
 -						activeConn.pending.delete(activeReqId);
 +						activeConn.pending.delete(activeReqId);
-+if (pending.kind === "append") safeCall(() => pending.lodyReceipt?.("ack_timeout"));
-@@ -3420 +3426,2 @@
++if (pending.kind === "append") safeCall(() => { if (pending.lodyReceipt?.("ack_timeout") === true) activeConn.lodyRetire = true; });
+@@ -3251 +3257,2 @@
+-					rejectOnce(this.writeTimeoutError(operation, false));
++					rejectOnce(this.writeTimeoutError(operation, false));
++if (activeConn.lodyRetire && !activeConn.pending.size && activeConn === this.conn) this.dropConnection(activeConn, 1000, true);
+@@ -3420 +3427,2 @@
 -			conn.socket.send(bytes);
 +			conn.socket.send(bytes);
 +if (frame.type === "append") safeCall(() => { const pending = conn.pending.get(frame.reqId); if (pending) pending.lodyReceipt = conn.socket.lodyWriteObserver?.(); });
