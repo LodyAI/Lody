@@ -543,6 +543,7 @@ mod admission;
 mod late_repair;
 mod meta_scan;
 pub(crate) use meta_scan::LifecycleScans;
+pub(crate) use meta_scan::visit_active_sessions_once;
 mod prepared_history;
 mod queue;
 mod system_notice;

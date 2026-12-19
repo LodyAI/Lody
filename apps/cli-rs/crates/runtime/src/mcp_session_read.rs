@@ -165,7 +165,7 @@ impl DaemonRuntime {
         };
         let now = self.deps.clock.now_epoch_ms().as_i64();
         let mut by_id = BTreeMap::new();
-        dp.visit_workspace_session_meta_fields(workspace_id, &mut |sid, fields| {
+        let normalize = |sid: &str, fields: &serde_json::Map<String, Value>| {
             let mut meta = normalize_meta_from_fields(sid, fields, now);
             meta.config_options = None;
             meta.archived |= self
@@ -177,8 +177,16 @@ impl DaemonRuntime {
                     .loro_runner
                     .as_ref()
                     .is_some_and(|r| r.is_session_archived(workspace_id, sid));
-            by_id.insert(sid.to_owned(), meta);
-        })?;
+            meta
+        };
+        if !dp.try_visit_live_sessions(workspace_id, &mut |sid, fields| {
+            by_id.insert(sid.to_owned(), normalize(sid, fields));
+        })? {
+            by_id.clear();
+            dp.visit_workspace_session_meta_fields(workspace_id, &mut |sid, fields| {
+                by_id.insert(sid.to_owned(), normalize(sid, fields));
+            })?;
+        }
         self.add_live_actors(workspace_id, &mut by_id, now).await;
         Ok(by_id)
     }

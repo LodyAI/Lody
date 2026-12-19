@@ -2291,6 +2291,20 @@ impl DataPlaneSyncPort for LoroEngineHub {
         )
     }
 
+    /// Try a single live scan. False means the caller must discard every
+    /// provisional row and switch to an immutable snapshot.
+    fn try_visit_live_sessions(
+        &self,
+        workspace_id: &WorkspaceId,
+        visit: &mut dyn FnMut(&str, &serde_json::Map<String, Value>),
+    ) -> PortResult<bool> {
+        match crate::session_loro::visit_active_sessions_once(self, workspace_id, visit) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind == PortErrorKind::Unavailable => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     fn visit_workspace_session_meta_fields(
         &self,
         workspace_id: &WorkspaceId,

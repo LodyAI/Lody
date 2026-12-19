@@ -181,9 +181,30 @@ fn stream_session_meta_rooms_paged<Out: Default>(
         hub,
         workspace_id,
         include_tombstoned,
-        (owner_machine_filter, None),
+        ScanTarget::Collect(owner_machine_filter, None),
         field_filter,
         finalize_session,
+        |_| {},
+    )
+}
+
+enum ScanTarget<'a> {
+    Collect(Option<&'a str>, Option<&'a str>),
+    VisitOnce,
+}
+
+pub(crate) fn visit_active_sessions_once(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    visit: &mut dyn FnMut(&str, &serde_json::Map<String, Value>),
+) -> PortResult<()> {
+    stream_session_meta_rooms_paged_with_hook(
+        hub,
+        workspace_id,
+        false,
+        ScanTarget::VisitOnce,
+        |_| true,
+        |sid, _, fields, _: &mut ()| visit(sid, fields),
         |_| {},
     )
 }
@@ -192,7 +213,7 @@ fn stream_session_meta_rooms_paged_with_hook<Out: Default>(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     include_tombstoned: bool,
-    scope: (Option<&str>, Option<&str>),
+    scope: ScanTarget<'_>,
     mut field_filter: impl FnMut(&str) -> bool,
     mut finalize_session: impl FnMut(&str, bool, &serde_json::Map<String, Value>, &mut Out),
     mut after_e_scan: impl FnMut(usize),
@@ -201,7 +222,17 @@ fn stream_session_meta_rooms_paged_with_hook<Out: Default>(
         return Ok(Out::default());
     }
     let meta_room = RoomKey::meta();
-    let (owner_machine_filter, only_room) = scope;
+    // An external visitor can already have seen a partial page. Only internal
+    // collectors own their output and can safely retry by resetting it.
+    let (owner_machine_filter, only_room, attempts, pages) = match scope {
+        ScanTarget::Collect(mid, room) => (
+            mid,
+            room,
+            MAX_E_M_CONSISTENCY_ATTEMPTS,
+            LoroEngineHub::FLOCK_PAGE_ATTEMPTS,
+        ),
+        ScanTarget::VisitOnce => (None, None, 1, 1),
+    };
     let query = |section: &str| match only_room {
         Some(id) => FlockScanQuery {
             prefix: Some(crate::hub::flock_key(&[section, id])),
@@ -214,12 +245,14 @@ fn stream_session_meta_rooms_paged_with_hook<Out: Default>(
     let e_query = query("e");
     let m_query = query("m");
 
-    for attempt in 0..MAX_E_M_CONSISTENCY_ATTEMPTS {
+    for attempt in 0..attempts {
         let mut active_rooms: BTreeMap<String, bool> = BTreeMap::new();
-        let e_tx = hub.flock_scan_range_raw_paged(
+        let e_tx = hub.flock_scan_range_raw_paged_with_budget(
             workspace_id,
             &meta_room,
             e_query.clone(),
+            LoroEngineHub::DEFAULT_FLOCK_PAGE_BUDGET,
+            pages,
             &mut active_rooms,
             |rooms| rooms.clear(),
             |rooms, entry| {
@@ -232,6 +265,7 @@ fn stream_session_meta_rooms_paged_with_hook<Out: Default>(
                 }
                 Ok(())
             },
+            || {},
         )?;
         let Some(e_tx_id) = e_tx else {
             return Ok(Out::default());
@@ -242,10 +276,12 @@ fn stream_session_meta_rooms_paged_with_hook<Out: Default>(
         }
 
         let mut state = SessionStreamState::new(active_rooms);
-        let m_tx = hub.flock_scan_range_raw_paged(
+        let m_tx = hub.flock_scan_range_raw_paged_with_budget(
             workspace_id,
             &meta_room,
             m_query.clone(),
+            LoroEngineHub::DEFAULT_FLOCK_PAGE_BUDGET,
+            pages,
             &mut state,
             SessionStreamState::reset_for_m_retry,
             |st, entry| {
@@ -292,6 +328,7 @@ fn stream_session_meta_rooms_paged_with_hook<Out: Default>(
                 }
                 Ok(())
             },
+            || {},
         )?;
 
         if m_tx != Some(e_tx_id) {
@@ -497,7 +534,7 @@ fn scan_lifecycle(
         hub,
         workspace_id,
         true,
-        (Some(machine_id), only_room),
+        ScanTarget::Collect(Some(machine_id), only_room),
         |field| {
             is_lifecycle_meta_field(field) || is_pr_poll_meta_field(field) || field == "deletedAt"
         },

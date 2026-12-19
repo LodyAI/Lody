@@ -1116,6 +1116,7 @@ impl LoroEngineHub {
         }
     }
 
+    pub(crate) const FLOCK_PAGE_ATTEMPTS: usize = 16;
     pub(crate) const DEFAULT_FLOCK_PAGE_BUDGET: FlockReadBudget = FlockReadBudget {
         max_rows: 1024,
         max_bytes: 512 * 1024,
@@ -1133,13 +1134,12 @@ impl LoroEngineHub {
         on_reset: impl FnMut(&mut S),
         on_entry: impl FnMut(&mut S, FlockStateEntry) -> PortResult<()>,
     ) -> PortResult<Option<TxId>> {
-        const MAX_PAGE_CONFLICT_RETRIES: usize = 16;
         self.flock_scan_range_raw_paged_with_budget(
             workspace_id,
             room,
             query,
             Self::DEFAULT_FLOCK_PAGE_BUDGET,
-            MAX_PAGE_CONFLICT_RETRIES,
+            Self::FLOCK_PAGE_ATTEMPTS,
             state,
             on_reset,
             on_entry,

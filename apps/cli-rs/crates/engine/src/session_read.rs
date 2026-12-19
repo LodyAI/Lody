@@ -495,7 +495,7 @@ mod tests {
         let hub = LoroEngineHub::in_memory(MachineId("list".into()));
         let ws = WorkspaceId("list".into());
         let room = DataPlaneRoom::Meta;
-        let ids: Vec<_> = (0..530).map(|i| format!("session-{i:03}")).collect();
+        let ids: Vec<_> = (0..1100).map(|i| format!("session-{i:03}")).collect();
         let active = json!(true);
         let legacy = json!({"title":"old","ownerUserId":"owner"});
         let keys: Vec<_> = ids
@@ -516,6 +516,30 @@ mod tests {
             .into_iter()
             .collect();
         let mut actual = BTreeMap::new();
+        assert!(
+            hub.try_visit_live_sessions(&ws, &mut |id, fields| {
+                assert!(actual.insert(id.to_owned(), fields.clone()).is_none());
+            })
+            .unwrap()
+        );
+        assert_eq!(actual, expected);
+        actual.clear();
+        let complete = hub
+            .try_visit_live_sessions(&ws, &mut |id, fields| {
+                if actual.is_empty() {
+                    hub.flock_put_batch(&ws, &room, &[(&["e", "session-529"], &json!(false))])
+                        .unwrap();
+                }
+                assert!(actual.insert(id.to_owned(), fields.clone()).is_none());
+            })
+            .unwrap();
+        assert!(!complete);
+        assert!(!actual.is_empty() && actual.len() < expected.len());
+        actual.clear();
+        hub.visit_workspace_session_meta_fields(&ws, &mut |id, _| assert_ne!(id, "529"))
+            .unwrap();
+        hub.flock_put_batch(&ws, &room, &[(&["e", "session-529"], &active)])
+            .unwrap();
         hub.visit_workspace_session_meta_fields(&ws, &mut |id, fields| {
             if actual.is_empty() {
                 hub.flock_put_batch(&ws, &room, &[(&["e", "session-529"], &json!(false))])
