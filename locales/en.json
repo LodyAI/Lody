@@ -8934,5 +8934,17 @@
   "harness.plugins.diagWarning": "Warning",
   "harness.plugins.toggleExternalAria": "Enable {{name}}",
   "harness.plugins.emptyExternal": "No external Sorbet or Pi plugins found on this device.",
-  "harness.plugins.externalReloadNote": "Plugin changes take effect when starting or reloading a conversation."
+  "harness.plugins.externalReloadNote": "Plugin changes take effect when starting or reloading a conversation.",
+  "e2ee.security.setupRecoveryFirst": "Set up recovery first",
+  "e2ee.security.revokeAnyway": "Revoke anyway",
+  "e2ee.security.lastPersonalIrreversible": "This cannot be undone. Without a recovery backup, revoking this device will lock this member out of this workspace.",
+  "e2ee.security.lastPersonalTypeToConfirm": "Type \"{{workspace}}\" to confirm permanent revocation",
+  "e2ee.failure.storage.title": "Local storage unavailable",
+  "e2ee.failure.storage.body": "Your saved encryption keys are intact, but this device couldn’t read or write local storage. Free up disk space or check storage access, then try again.",
+  "e2ee.failure.identityBusy.title": "This device’s encryption identity is busy",
+  "e2ee.failure.identityBusy.body": "Another Lody window or operation is currently using this workspace’s encryption keys. Wait a moment and try again.",
+  "e2ee.failure.protectionUnavailable.title": "System key protection is unavailable",
+  "e2ee.failure.protectionUnavailable.body": "Your saved encryption keys are intact, but this device’s credential protection could not be accessed. Unlock or check your system keychain, then try again.",
+  "e2ee.audit.networkError": "Could not finish verifying records because the server could not be reached. Saved identity and synchronization state were kept. Check your connection and retry.",
+  "e2ee.audit.mismatch": "The replayed ledger did not match this device’s verified state. Saved identity and synchronization state were kept. Do not reset this device; share the diagnostic code with support."
 }

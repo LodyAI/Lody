@@ -1,4 +1,4 @@
-import { recoveryAvailabilityMessage } from '@/lib/e2ee-actionable-failure';
+import { recoveryAvailabilityMessage, requestFailureCode } from '@/lib/e2ee-actionable-failure';
 import * as stylex from '@stylexjs/stylex';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -184,7 +184,7 @@ export function E2eeLostAllRecovery(props: E2eeLostAllRecoveryProps) {
         setResults(restored.results);
       }
     } catch (cause) {
-      const code = cause instanceof Error ? cause.message : '';
+      const code = requestFailureCode(cause) ?? (cause instanceof Error ? cause.message : '');
       // Dismissing the system prompt is a choice, not a failure.
       if (!code.includes('e2ee_recovery_cancelled')) setError(failureKey(code, method));
     } finally {

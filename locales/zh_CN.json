@@ -8933,5 +8933,17 @@
   "harness.plugins.diagWarning": "警告",
   "harness.plugins.toggleExternalAria": "启用 {{name}}",
   "harness.plugins.emptyExternal": "此设备上未找到外部 Sorbet 或 Pi 插件。",
-  "harness.plugins.externalReloadNote": "插件配置更改将在新建或重新加载会话时生效。"
+  "harness.plugins.externalReloadNote": "插件配置更改将在新建或重新加载会话时生效。",
+  "e2ee.security.setupRecoveryFirst": "先设置恢复备份",
+  "e2ee.security.revokeAnyway": "仍要撤销",
+  "e2ee.security.lastPersonalIrreversible": "此操作无法撤销。在没有恢复备份的情况下撤销此设备，会导致该成员无法访问此工作区。",
+  "e2ee.security.lastPersonalTypeToConfirm": "输入“{{workspace}}”以确认永久撤销",
+  "e2ee.failure.storage.title": "本地存储不可用",
+  "e2ee.failure.storage.body": "已保存的加密密钥完好无损，但此设备无法读写本地存储。请释放磁盘空间或检查存储访问权限后重试。",
+  "e2ee.failure.identityBusy.title": "本机加密身份正忙",
+  "e2ee.failure.identityBusy.body": "另一个 Lody 窗口或操作正在使用此工作区的加密密钥。请稍候片刻后重试。",
+  "e2ee.failure.protectionUnavailable.title": "系统密钥保护不可用",
+  "e2ee.failure.protectionUnavailable.body": "已保存的加密密钥完好无损，但无法访问此设备的凭据保护功能。请解锁或检查系统钥匙串后重试。",
+  "e2ee.audit.networkError": "由于无法连接服务器，记录验证未能完成。已保留本地身份和同步状态。请检查网络后重试。",
+  "e2ee.audit.mismatch": "重放的账本与此设备已验证的状态不一致。已保留本地身份和同步状态。请勿重置此设备，并将诊断代码提供给支持人员。"
 }

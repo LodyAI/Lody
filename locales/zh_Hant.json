@@ -8937,5 +8937,17 @@
   "harness.plugins.diagWarning": "警告",
   "harness.plugins.toggleExternalAria": "啟用 {{name}}",
   "harness.plugins.emptyExternal": "此裝置上找不到外部 Sorbet 或 Pi 外掛。",
-  "harness.plugins.externalReloadNote": "外掛設定變更將在開始或重新載入對話時生效。"
+  "harness.plugins.externalReloadNote": "外掛設定變更將在開始或重新載入對話時生效。",
+  "e2ee.security.setupRecoveryFirst": "先設定復原備份",
+  "e2ee.security.revokeAnyway": "仍要撤銷",
+  "e2ee.security.lastPersonalIrreversible": "此操作無法復原。在沒有復原備份的情況下撤銷此裝置，會導致該成員無法存取此工作區。",
+  "e2ee.security.lastPersonalTypeToConfirm": "輸入「{{workspace}}」以確認永久撤銷",
+  "e2ee.failure.storage.title": "本機儲存空間無法使用",
+  "e2ee.failure.storage.body": "已儲存的加密金鑰完好無缺，但此裝置無法讀寫本機儲存空間。請釋放磁碟空間或檢查儲存存取權限後再試。",
+  "e2ee.failure.identityBusy.title": "此裝置的加密身分忙碌中",
+  "e2ee.failure.identityBusy.body": "另一個 Lody 視窗或操作正在使用此工作區的加密金鑰。請稍候片刻後再試。",
+  "e2ee.failure.protectionUnavailable.title": "系統金鑰保護無法使用",
+  "e2ee.failure.protectionUnavailable.body": "已儲存的加密金鑰完好無缺，但無法存取此裝置的憑證保護功能。請解鎖或檢查系統鑰匙圈後再試。",
+  "e2ee.audit.networkError": "因無法連線至伺服器，記錄驗證未能完成。已保留本機身分與同步狀態。請檢查網路後重試。",
+  "e2ee.audit.mismatch": "重放的帳本與此裝置已驗證的狀態不相符。已保留本機身分與同步狀態。請勿重置此裝置，並將診斷代碼提供給支援人員。"
 }

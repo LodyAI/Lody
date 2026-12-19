@@ -8937,5 +8937,17 @@
   "harness.plugins.diagWarning": "경고",
   "harness.plugins.toggleExternalAria": "{{name}} 활성화",
   "harness.plugins.emptyExternal": "이 기기에서 외부 Sorbet 또는 Pi 플러그인을 찾을 수 없습니다.",
-  "harness.plugins.externalReloadNote": "플러그인 변경 사항은 대화를 새로 시작하거나 다시 로드할 때 적용됩니다."
+  "harness.plugins.externalReloadNote": "플러그인 변경 사항은 대화를 새로 시작하거나 다시 로드할 때 적용됩니다.",
+  "e2ee.security.setupRecoveryFirst": "먼저 복구 백업 설정",
+  "e2ee.security.revokeAnyway": "그래도 취소",
+  "e2ee.security.lastPersonalIrreversible": "이 작업은 되돌릴 수 없습니다. 복구 백업 없이 이 기기를 취소하면 이 멤버는 이 워크스페이스에 다시 접근할 수 없게 됩니다.",
+  "e2ee.security.lastPersonalTypeToConfirm": "영구 취소를 확인하려면 \"{{workspace}}\"을(를) 입력하세요",
+  "e2ee.failure.storage.title": "로컬 저장소를 사용할 수 없음",
+  "e2ee.failure.storage.body": "저장된 암호화 키는 안전하지만 이 기기에서 로컬 저장소를 읽거나 쓸 수 없습니다. 디스크 공간을 확보하거나 저장소 접근 권한을 확인한 뒤 다시 시도하세요.",
+  "e2ee.failure.identityBusy.title": "이 기기의 암호화 ID가 사용 중입니다",
+  "e2ee.failure.identityBusy.body": "다른 Lody 창이나 작업이 현재 이 워크스페이스의 암호화 키를 사용하고 있습니다. 잠시 후 다시 시도하세요.",
+  "e2ee.failure.protectionUnavailable.title": "시스템 키 보호를 사용할 수 없음",
+  "e2ee.failure.protectionUnavailable.body": "저장된 암호화 키는 안전하지만 이 기기의 자격 증명 보호에 접근할 수 없습니다. 시스템 키체인의 잠금을 해제하거나 확인한 뒤 다시 시도하세요.",
+  "e2ee.audit.networkError": "서버에 연결할 수 없어 레코드 검증을 완료하지 못했습니다. 저장된 ID와 동기화 상태는 유지되었습니다. 연결을 확인하고 다시 시도하세요.",
+  "e2ee.audit.mismatch": "다시 재생한 원장이 이 기기의 검증된 상태와 일치하지 않습니다. 저장된 ID와 동기화 상태는 유지되었습니다. 이 기기를 초기화하지 말고 진단 코드를 지원팀에 공유하세요."
 }
