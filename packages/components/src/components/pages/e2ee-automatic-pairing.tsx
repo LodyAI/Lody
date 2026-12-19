@@ -319,7 +319,7 @@ export function E2eeAutomaticPairingPage({
     } catch (cause) {
       if (!sameOwner(owner)) return;
       setConfirmRestart(null);
-      setError(`e2ee.accountPair.error.${accountPairingErrorCode(cause) ?? 'failed'}`);
+      setError(automaticPairingErrorKey(cause));
       try {
         const retained = await runtime.accountPairingRequest?.();
         if (!sameOwner(owner)) return;
@@ -354,8 +354,7 @@ export function E2eeAutomaticPairingPage({
         setGeneration((g) => g + 1);
       }
     } catch (cause) {
-      if (sameOwner(owner))
-        setError(`e2ee.accountPair.error.${accountPairingErrorCode(cause) ?? 'failed'}`);
+      if (sameOwner(owner)) setError(automaticPairingErrorKey(cause));
     } finally {
       if (sameOwner(owner)) setBusy(false);
     }

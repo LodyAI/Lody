@@ -8963,5 +8963,13 @@
   "e2ee.audit.mismatch": "다시 재생한 원장이 이 기기의 검증된 상태와 일치하지 않습니다. 저장된 ID와 동기화 상태는 유지되었습니다. 이 기기를 초기화하지 말고 진단 코드를 지원팀에 공유하세요.",
   "e2ee.recovery.passkeyOnlyBackupUnavailable": "이 백업은 패스키로만 열 수 있지만 이 기기에서는 패스키를 사용할 수 없습니다. 해당 패스키를 사용할 수 있는 다른 기기에서 백업하거나 다른 방법으로 백업을 교체하세요.",
   "e2ee.recovery.replaceCompromisedDescription": "선택한 방법으로 새 백업을 만들고 기존 백업을 먼저 차단합니다. 설정이 끝날 때까지 교체 대상 워크스페이스에는 작동하는 복구 백업이 없습니다.",
-  "e2ee.recovery.replaceOldBackup": "교체된 워크스페이스의 경우, 기존 백업으로는 더 이상 기기를 추가하거나 새 키를 받을 수 없어요. 다만 기존 백업과 계정을 가진 사람은 이미 보유한 키와 워크스페이스가 다음에 키를 변경하기 전까지의 현재 콘텐츠를 계속 열 수 있어요."
+  "e2ee.recovery.replaceOldBackup": "교체된 워크스페이스의 경우, 기존 백업으로는 더 이상 기기를 추가하거나 새 키를 받을 수 없어요. 다만 기존 백업과 계정을 가진 사람은 이미 보유한 키와 워크스페이스가 다음에 키를 변경하기 전까지의 현재 콘텐츠를 계속 열 수 있어요.",
+  "e2ee.machineSharing.forkConflict.loadFailed": "포크 충돌을 불러오지 못했습니다",
+  "e2ee.machineSharing.forkConflict.checkFailedTitle": "머신 포크 충돌을 확인할 수 없습니다",
+  "e2ee.machineSharing.forkConflict.retrying": "다시 시도 중...",
+  "e2ee.machineSharing.forkConflict.retry": "다시 시도",
+  "e2ee.machineSharing.forkConflict.title": "원장 포크 충돌로 머신 실행이 중지되었습니다",
+  "e2ee.machineSharing.forkConflict.detail": "위치 {{position}} · 로컬 {{local}} · 주장 {{claimed}}",
+  "e2ee.machineSharing.forkConflict.resolving": "해결 중...",
+  "e2ee.machineSharing.forkConflict.resolve": "충돌 해결 및 머신 재개"
 }

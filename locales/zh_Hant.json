@@ -8963,5 +8963,13 @@
   "e2ee.audit.mismatch": "重放的帳本與此裝置已驗證的狀態不相符。已保留本機身分與同步狀態。請勿重置此裝置，並將診斷代碼提供給支援人員。",
   "e2ee.recovery.passkeyOnlyBackupUnavailable": "這份備份只能用 Passkey 開啟，而此裝置無法使用 Passkey。請在能使用該 Passkey 的裝置上備份，或改用其他方式更換備份。",
   "e2ee.recovery.replaceCompromisedDescription": "使用所選方式建立新備份，並先停用舊備份。在設定完成前，被更換的工作區將暫時沒有可用的復原備份。",
-  "e2ee.recovery.replaceOldBackup": "對於已更換的工作區，舊備份將無法再新增裝置或接收新金鑰。不過，同時持有舊備份與你帳號的人仍可開啟其中既有的金鑰，包含工作區下次更換金鑰前的現有內容。"
+  "e2ee.recovery.replaceOldBackup": "對於已更換的工作區，舊備份將無法再新增裝置或接收新金鑰。不過，同時持有舊備份與你帳號的人仍可開啟其中既有的金鑰，包含工作區下次更換金鑰前的現有內容。",
+  "e2ee.machineSharing.forkConflict.loadFailed": "載入分叉衝突失敗",
+  "e2ee.machineSharing.forkConflict.checkFailedTitle": "無法檢查機器分叉衝突",
+  "e2ee.machineSharing.forkConflict.retrying": "正在重試...",
+  "e2ee.machineSharing.forkConflict.retry": "重試",
+  "e2ee.machineSharing.forkConflict.title": "帳本分叉衝突導致機器執行已暫停",
+  "e2ee.machineSharing.forkConflict.detail": "位置 {{position}} · 本機 {{local}} · 聲明 {{claimed}}",
+  "e2ee.machineSharing.forkConflict.resolving": "正在解決...",
+  "e2ee.machineSharing.forkConflict.resolve": "解決衝突並恢復機器"
 }

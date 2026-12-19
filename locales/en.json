@@ -8960,5 +8960,13 @@
   "e2ee.audit.mismatch": "The replayed ledger did not match this device’s verified state. Saved identity and synchronization state were kept. Do not reset this device; share the diagnostic code with support.",
   "e2ee.recovery.passkeyOnlyBackupUnavailable": "This backup opens only with a passkey, and this device can't use passkeys. Back up from a device where you can use that passkey, or replace the backup with another method.",
   "e2ee.recovery.replaceCompromisedDescription": "Creates a fresh backup with the method you choose and cuts off the old backup first. Until setup finishes, replaced workspaces have no working recovery backup.",
-  "e2ee.recovery.replaceOldBackup": "For the workspaces replaced, the old backup can no longer add devices or receive new keys. Anyone with the old backup and your account can still open the keys it already has, including current content until the workspace next changes its keys."
+  "e2ee.recovery.replaceOldBackup": "For the workspaces replaced, the old backup can no longer add devices or receive new keys. Anyone with the old backup and your account can still open the keys it already has, including current content until the workspace next changes its keys.",
+  "e2ee.machineSharing.forkConflict.loadFailed": "Failed to load fork conflicts",
+  "e2ee.machineSharing.forkConflict.checkFailedTitle": "Unable to check machine fork conflicts",
+  "e2ee.machineSharing.forkConflict.retrying": "Retrying...",
+  "e2ee.machineSharing.forkConflict.retry": "Retry",
+  "e2ee.machineSharing.forkConflict.title": "Machine execution halted by ledger fork conflict",
+  "e2ee.machineSharing.forkConflict.detail": "Position {{position}} · local {{local}} · claimed {{claimed}}",
+  "e2ee.machineSharing.forkConflict.resolving": "Resolving...",
+  "e2ee.machineSharing.forkConflict.resolve": "Resolve conflict and resume machine"
 }

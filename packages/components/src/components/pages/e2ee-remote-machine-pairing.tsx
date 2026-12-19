@@ -313,7 +313,10 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
     renew,
   } = controller;
   const terminal = preview && isTerminal(preview.status);
-  const commandUsable = session && !terminal && !expired;
+  const claimedOrLater = Boolean(
+    preview && ['claimed', 'admitting', 'admitted'].includes(preview.status)
+  );
+  const commandUsable = session && !terminal && !expired && !claimedOrLater;
   const location =
     [preview?.location?.city, preview?.location?.country].filter(Boolean).join(', ') ||
     t('e2ee.remoteMachine.unknown');
@@ -401,19 +404,19 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
           </Button>
         )}
         {commandUsable && (
-          <>
-            <Button variant={preview?.summary ? 'secondary' : 'primary'} onClick={copyCommand}>
-              {copied ? (
-                <Check size={14} aria-hidden="true" />
-              ) : (
-                <Copy size={14} aria-hidden="true" />
-              )}
-              {t(copied ? 'e2ee.verify.copied' : 'e2ee.remoteMachine.copyCommand')}
-            </Button>
-            <Button variant="secondary" disabled={busy} onClick={check}>
-              {t('e2ee.remoteMachine.check')}
-            </Button>
-          </>
+          <Button variant={preview?.summary ? 'secondary' : 'primary'} onClick={copyCommand}>
+            {copied ? (
+              <Check size={14} aria-hidden="true" />
+            ) : (
+              <Copy size={14} aria-hidden="true" />
+            )}
+            {t(copied ? 'e2ee.verify.copied' : 'e2ee.remoteMachine.copyCommand')}
+          </Button>
+        )}
+        {(commandUsable || (session && !terminal && !expired && preview?.status === 'claimed')) && (
+          <Button variant="secondary" disabled={busy} onClick={check}>
+            {t('e2ee.remoteMachine.check')}
+          </Button>
         )}
         {session && expired && (
           <Button disabled={busy} onClick={renew}>
@@ -435,7 +438,7 @@ function E2eeRemoteMachinePairingBody({ controller }: { controller: PairingContr
         {session &&
           !expired &&
           (!preview || !['admitting', 'admitted'].includes(preview.status)) && (
-            <Button variant="secondary" disabled={busy} onClick={cancelPairing}>
+            <Button variant="secondary" disabled={busy} onClick={terminal ? renew : cancelPairing}>
               {t(terminal ? 'e2ee.remoteMachine.newCommand' : 'common.cancel')}
             </Button>
           )}

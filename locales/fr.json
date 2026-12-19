@@ -8963,5 +8963,13 @@
   "e2ee.audit.mismatch": "Le journal rejoué ne correspond pas à l’état vérifié de cet appareil. L’identité enregistrée et l’état de synchronisation ont été conservés. Ne réinitialisez pas cet appareil ; transmettez le code de diagnostic au support.",
   "e2ee.recovery.passkeyOnlyBackupUnavailable": "Cette sauvegarde ne s'ouvre qu'avec une clé d'accès, et cet appareil ne peut pas en utiliser. Sauvegardez depuis un appareil disposant de cette clé, ou remplacez la sauvegarde par une autre méthode.",
   "e2ee.recovery.replaceCompromisedDescription": "Crée une nouvelle sauvegarde avec la méthode choisie et révoque d'abord l'ancienne. Tant que la configuration n'est pas terminée, les espaces remplacés n'ont plus de sauvegarde de récupération active.",
-  "e2ee.recovery.replaceOldBackup": "Pour les espaces de travail remplacés, l’ancienne sauvegarde ne peut plus ajouter d’appareils ni recevoir de nouvelles clés. Toute personne disposant de l’ancienne sauvegarde et de votre compte peut toujours ouvrir les clés qu’elle contient déjà, y compris le contenu actuel jusqu’au prochain renouvellement des clés de l’espace de travail."
+  "e2ee.recovery.replaceOldBackup": "Pour les espaces de travail remplacés, l’ancienne sauvegarde ne peut plus ajouter d’appareils ni recevoir de nouvelles clés. Toute personne disposant de l’ancienne sauvegarde et de votre compte peut toujours ouvrir les clés qu’elle contient déjà, y compris le contenu actuel jusqu’au prochain renouvellement des clés de l’espace de travail.",
+  "e2ee.machineSharing.forkConflict.loadFailed": "Échec du chargement des conflits de bifurcation",
+  "e2ee.machineSharing.forkConflict.checkFailedTitle": "Impossible de vérifier les conflits de bifurcation de la machine",
+  "e2ee.machineSharing.forkConflict.retrying": "Nouvelle tentative...",
+  "e2ee.machineSharing.forkConflict.retry": "Réessayer",
+  "e2ee.machineSharing.forkConflict.title": "Exécution de la machine interrompue par un conflit de bifurcation du registre",
+  "e2ee.machineSharing.forkConflict.detail": "Position {{position}} · local {{local}} · revendiqué {{claimed}}",
+  "e2ee.machineSharing.forkConflict.resolving": "Résolution...",
+  "e2ee.machineSharing.forkConflict.resolve": "Résoudre le conflit et reprendre la machine"
 }

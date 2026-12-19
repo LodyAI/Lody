@@ -8959,5 +8959,13 @@
   "e2ee.audit.mismatch": "重放的账本与此设备已验证的状态不一致。已保留本地身份和同步状态。请勿重置此设备，并将诊断代码提供给支持人员。",
   "e2ee.recovery.passkeyOnlyBackupUnavailable": "这份备份只能用 Passkey 打开，而这台设备无法使用 Passkey。请在能使用该 Passkey 的设备上备份，或改用其他方式更换备份。",
   "e2ee.recovery.replaceCompromisedDescription": "使用所选方式创建新备份，并先停用旧备份。在设置完成前，被更换的工作区将暂时没有可用的恢复备份。",
-  "e2ee.recovery.replaceOldBackup": "对已更换的工作区，旧备份不能再添加设备，也收不到新钥匙。同时拿到旧备份和你账号的人仍能解开它已有的钥匙，包括工作区下次换钥匙之前的当前内容。"
+  "e2ee.recovery.replaceOldBackup": "对已更换的工作区，旧备份不能再添加设备，也收不到新钥匙。同时拿到旧备份和你账号的人仍能解开它已有的钥匙，包括工作区下次换钥匙之前的当前内容。",
+  "e2ee.machineSharing.forkConflict.loadFailed": "加载分叉冲突失败",
+  "e2ee.machineSharing.forkConflict.checkFailedTitle": "无法检查机器分叉冲突",
+  "e2ee.machineSharing.forkConflict.retrying": "正在重试...",
+  "e2ee.machineSharing.forkConflict.retry": "重试",
+  "e2ee.machineSharing.forkConflict.title": "账本分叉冲突导致机器执行已暂停",
+  "e2ee.machineSharing.forkConflict.detail": "位置 {{position}} · 本地 {{local}} · 声明 {{claimed}}",
+  "e2ee.machineSharing.forkConflict.resolving": "正在解决...",
+  "e2ee.machineSharing.forkConflict.resolve": "解决冲突并恢复机器"
 }

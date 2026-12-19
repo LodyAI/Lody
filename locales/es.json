@@ -8963,5 +8963,13 @@
   "e2ee.audit.mismatch": "El registro reproducido no coincide con el estado verificado de este dispositivo. Se mantuvieron la identidad guardada y el estado de sincronización. No restablezcas este dispositivo; comparte el código de diagnóstico con soporte.",
   "e2ee.recovery.passkeyOnlyBackupUnavailable": "Esta copia solo se abre con una llave de acceso y este dispositivo no puede usarlas. Haz la copia desde otro dispositivo con esa llave o reemplázala con otro método.",
   "e2ee.recovery.replaceCompromisedDescription": "Crea una copia nueva con el método que elijas y corta primero la copia anterior. Hasta que termine la configuración, los espacios reemplazados no tendrán una copia de recuperación activa.",
-  "e2ee.recovery.replaceOldBackup": "Para los espacios de trabajo reemplazados, la copia de seguridad anterior ya no puede agregar dispositivos ni recibir nuevas claves. Cualquiera que tenga la copia anterior y tu cuenta aún podrá abrir las claves que ya contiene, incluido el contenido actual hasta la próxima vez que el espacio de trabajo cambie sus claves."
+  "e2ee.recovery.replaceOldBackup": "Para los espacios de trabajo reemplazados, la copia de seguridad anterior ya no puede agregar dispositivos ni recibir nuevas claves. Cualquiera que tenga la copia anterior y tu cuenta aún podrá abrir las claves que ya contiene, incluido el contenido actual hasta la próxima vez que el espacio de trabajo cambie sus claves.",
+  "e2ee.machineSharing.forkConflict.loadFailed": "No se pudieron cargar los conflictos de bifurcación",
+  "e2ee.machineSharing.forkConflict.checkFailedTitle": "No se pueden comprobar los conflictos de bifurcación de la máquina",
+  "e2ee.machineSharing.forkConflict.retrying": "Reintentando...",
+  "e2ee.machineSharing.forkConflict.retry": "Reintentar",
+  "e2ee.machineSharing.forkConflict.title": "La ejecución de la máquina se detuvo por un conflicto de bifurcación del registro",
+  "e2ee.machineSharing.forkConflict.detail": "Posición {{position}} · local {{local}} · reclamado {{claimed}}",
+  "e2ee.machineSharing.forkConflict.resolving": "Resolviendo...",
+  "e2ee.machineSharing.forkConflict.resolve": "Resolver conflicto y reanudar la máquina"
 }
