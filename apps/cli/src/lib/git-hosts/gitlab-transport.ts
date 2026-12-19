@@ -20,6 +20,7 @@ import type {
 import {
   buildGitLabBatchGraphQlQuery,
   classifyGitLabHttpError,
+  classifyGitLabVersionResponse,
   extractMissingGraphQlOptionalFields,
   isGraphQlComplexityError,
   isGraphQlSchemaIncompatibility,
@@ -29,6 +30,7 @@ import {
   parseGraphQlMrNode,
   parseRestMrItem,
   type GitLabConnectionTestResult,
+  type GitLabVersionProbeOutcome,
   type GitLabViewerInfo,
 } from './gitlab-protocol';
 
@@ -451,7 +453,7 @@ export class GitLabTransport {
     instance: Pick<GitHostInstanceConfig, 'baseUrl' | 'tls'> & { id?: string },
     token: string | null,
     options?: { signal?: AbortSignal; timeoutMs?: number }
-  ): Promise<{ ok: true; serverVersion?: string } | { ok: false; status: number }> {
+  ): Promise<GitLabVersionProbeOutcome> {
     const res = await this.apiRequest(
       instance,
       `${instance.baseUrl}/api/v4/version`,
@@ -459,11 +461,12 @@ export class GitLabTransport {
       options?.timeoutMs,
       'interactive'
     );
-    if (!res.ok) return { ok: false, status: res.status };
-    const body = (await res.json().catch(() => null)) as { version?: unknown } | null;
-    const serverVersion =
-      typeof body?.version === 'string' && body.version.trim() ? body.version.trim() : undefined;
-    return { ok: true, ...(serverVersion ? { serverVersion } : {}) };
+    const needsBody = res.ok || res.status === 401 || res.status === 403;
+    const bodyText = needsBody ? await res.text().catch(() => '') : '';
+    if (!needsBody) {
+      res.body?.cancel().catch(() => undefined);
+    }
+    return classifyGitLabVersionResponse({ status: res.status, headers: res.headers, bodyText });
   }
 
   async fetchViewer(args: {
@@ -527,30 +530,37 @@ export class GitLabTransport {
     if (!args.token) {
       try {
         const ver = await this.fetchVersion(args.instance, null, reqOpts);
-        if (ver.ok) {
-          return {
-            status: 'unauthenticated',
-            reason: 'missing-token',
-            ...(ver.serverVersion ? { serverVersion: ver.serverVersion } : {}),
-            error: 'No GitLab credential available for this instance.',
-          };
+        switch (ver.kind) {
+          case 'gitlab-version':
+            return {
+              status: 'unauthenticated',
+              reason: 'missing-token',
+              serverVersion: ver.serverVersion,
+              error: 'No GitLab credential available for this instance.',
+            };
+          case 'gitlab-auth-required':
+            return {
+              status: 'unauthenticated',
+              reason: 'missing-token',
+              error: 'GitLab requires a personal access token for this instance.',
+            };
+          case 'not-gitlab':
+            return {
+              status: 'unreachable',
+              reason: 'not-gitlab',
+              error: `Endpoint does not appear to be a GitLab API server (HTTP ${ver.status}).`,
+            };
+          case 'http-error':
+            return {
+              status: 'unreachable',
+              reason: 'network-or-http',
+              error: `Endpoint returned HTTP ${ver.status}.`,
+            };
         }
-        if (ver.status === 401 || ver.status === 403) {
-          return {
-            status: 'unauthenticated',
-            reason: 'missing-token',
-            error: 'GitLab requires a personal access token for this instance.',
-          };
-        }
-        return {
-          status: 'unreachable',
-          tlsError: false,
-          error: `Endpoint returned HTTP ${ver.status}.`,
-        };
       } catch (error) {
         return {
           status: 'unreachable',
-          tlsError: isTlsError(error),
+          reason: isTlsError(error) ? 'tls-error' : 'network-or-http',
           error: formatErrorMessage(error),
         };
       }
@@ -560,7 +570,8 @@ export class GitLabTransport {
       this.fetchViewer({ instance: args.instance, token: args.token, ...reqOpts }),
       this.fetchVersion(args.instance, args.token, reqOpts).catch(() => null),
     ]);
-    const serverVersion = versionRes?.ok ? versionRes.serverVersion : undefined;
+    const serverVersion =
+      versionRes?.kind === 'gitlab-version' ? versionRes.serverVersion : undefined;
 
     if (!viewer.ok) {
       if (viewer.status === 401) {
@@ -579,9 +590,16 @@ export class GitLabTransport {
           error: 'GitLab token is missing required API scopes (grant api or read_api).',
         };
       }
+      if (viewer.tlsError) {
+        return {
+          status: 'unreachable',
+          reason: 'tls-error',
+          error: viewer.error,
+        };
+      }
       return {
         status: 'unreachable',
-        tlsError: viewer.tlsError,
+        reason: 'network-or-http',
         ...(serverVersion ? { serverVersion } : {}),
         error: viewer.status
           ? `GitLab API returned HTTP ${viewer.status}. Verify the instance URL and subpath.`

@@ -23,6 +23,7 @@ import {
 import {
   classifyGitLabCiStatus,
   classifyGitLabMergeability,
+  parseNextPageHeader,
   type GitLabInstanceConfig,
 } from './gitlab-protocol';
 import {
@@ -35,6 +36,10 @@ const MAX_FILE_PATCH_BYTES = 256 * 1024;
 const MAX_CHANGES_TOTAL_BYTES = 1_500_000;
 const MAX_RAW_FILE_BYTES = 512 * 1024;
 const MAX_PIPELINE_JOB_PAGES = 5;
+const DEFAULT_MR_DIFFS_PER_PAGE = 100;
+const FALLBACK_MR_DIFFS_PER_PAGE = 20;
+const MAX_MR_DIFF_PAGES = 20;
+const MAX_MR_COMMIT_PAGES = 5;
 const DRAFT_PREFIX_RE = /^(?:draft:\s*|wip:\s*|\[draft\]\s*|\(draft\)\s*|\[wip\]\s*)+/i;
 const GITLAB_INTERNAL_JOB_URL_RE = /\/-\/jobs\/\d+(?:[/?#]|$)/i;
 
@@ -151,14 +156,62 @@ async function optionalRestJson<T>(
   try {
     return await transport.restJson<T>(auth, url);
   } catch (error) {
+    if (auth.signal?.aborted) throw error;
     if (error instanceof GitLabHttpError && error.status === 401) throw error;
     return { data: fallback, headers: new Headers(), status: 200 };
   }
 }
 
-function parseNextPageHeader(headers: Headers, currentPage: number): number | undefined {
-  const nextPageRaw = Number(headers.get('x-next-page'));
-  return Number.isInteger(nextPageRaw) && nextPageRaw > currentPage ? nextPageRaw : undefined;
+async function fetchPaginatedRestArray(
+  transport: GitLabTransport,
+  auth: ApiAuth,
+  endpointBase: string,
+  options: { perPage: number; maxPages: number; optional?: boolean }
+): Promise<{ items: unknown[]; truncated: boolean }> {
+  const items: unknown[] = [];
+  let page: number | undefined = 1;
+  let truncated = false;
+  const separator = endpointBase.includes('?') ? '&' : '?';
+  for (let fetched = 0; page !== undefined; fetched += 1) {
+    if (fetched >= options.maxPages) {
+      truncated = true;
+      break;
+    }
+    const url =
+      page === 1
+        ? `${endpointBase}${separator}per_page=${options.perPage}`
+        : `${endpointBase}${separator}per_page=${options.perPage}&page=${page}`;
+    const res = options.optional
+      ? await optionalRestJson<unknown[]>(transport, auth, url, [])
+      : await transport.restJson<unknown[]>(auth, url);
+    if (!Array.isArray(res.data) || res.data.length === 0) break;
+    items.push(...res.data);
+    page = parseNextPageHeader(res.headers, page);
+  }
+  return { items, truncated };
+}
+
+async function fetchGitLabDiffsWithSmallPageFallback(
+  transport: GitLabTransport,
+  auth: ApiAuth,
+  endpointBase: string
+): Promise<{ items: unknown[]; truncated: boolean }> {
+  try {
+    return await fetchPaginatedRestArray(transport, auth, endpointBase, {
+      perPage: DEFAULT_MR_DIFFS_PER_PAGE,
+      maxPages: MAX_MR_DIFF_PAGES,
+    });
+  } catch (error) {
+    if (!(error instanceof GitLabHttpError) || error.status !== 500) {
+      throw error;
+    }
+    // Some GitLab/Gitaly instances 500 on large `per_page=100` diff batches while
+    // serving the full diff cleanly with GitLab's default `per_page=20` pagination.
+    return await fetchPaginatedRestArray(transport, auth, endpointBase, {
+      perPage: FALLBACK_MR_DIFFS_PER_PAGE,
+      maxPages: MAX_MR_DIFF_PAGES,
+    });
+  }
 }
 
 function summarizeCheckRuns(
@@ -411,26 +464,17 @@ export async function fetchGitLabMrDetails(
       const [jobsAndBridges, externalStatusesRes] = await Promise.all([
         (async (): Promise<GitHubCheckRun[]> => {
           if (!headPipelineId) return [];
-          const fetchAllJobs = async (): Promise<unknown[]> => {
-            const allJobs: unknown[] = [];
-            let page: number | undefined = 1;
-            for (
-              let fetched = 0;
-              page !== undefined && fetched < MAX_PIPELINE_JOB_PAGES;
-              fetched++
-            ) {
-              const pageUrl =
-                page === 1
-                  ? `${base}/pipelines/${encodeURIComponent(headPipelineId)}/jobs?per_page=100`
-                  : `${base}/pipelines/${encodeURIComponent(headPipelineId)}/jobs?per_page=100&page=${page}`;
-              const res = await optionalRestJson<unknown[]>(transport, args, pageUrl, []);
-              if (Array.isArray(res.data)) allJobs.push(...res.data);
-              page = parseNextPageHeader(res.headers, page);
-            }
-            return allJobs;
-          };
-          const [rawJobs, bridgesRes] = await Promise.all([
-            fetchAllJobs(),
+          const [jobsRes, bridgesRes] = await Promise.all([
+            fetchPaginatedRestArray(
+              transport,
+              args,
+              `${base}/pipelines/${encodeURIComponent(headPipelineId)}/jobs`,
+              {
+                perPage: DEFAULT_MR_DIFFS_PER_PAGE,
+                maxPages: MAX_PIPELINE_JOB_PAGES,
+                optional: true,
+              }
+            ),
             optionalRestJson<unknown[]>(
               transport,
               args,
@@ -438,7 +482,7 @@ export async function fetchGitLabMrDetails(
               []
             ),
           ]);
-          return [...rawJobs, ...(Array.isArray(bridgesRes.data) ? bridgesRes.data : [])]
+          return [...jobsRes.items, ...(Array.isArray(bridgesRes.data) ? bridgesRes.data : [])]
             .map(mapJobToCheckRun)
             .filter((r): r is GitHubCheckRun => r !== null);
         })(),
@@ -597,7 +641,11 @@ export async function fetchGitLabMrChanges(
 
   const [mrRes, commitsRes] = await Promise.all([
     transport.restJson<Record<string, unknown>>(args, mrBase),
-    optionalRestJson<unknown[]>(transport, args, `${mrBase}/commits?per_page=100`, []),
+    fetchPaginatedRestArray(transport, args, `${mrBase}/commits`, {
+      perPage: DEFAULT_MR_DIFFS_PER_PAGE,
+      maxPages: MAX_MR_COMMIT_PAGES,
+      optional: true,
+    }),
   ]);
 
   const mr = mrRes.data ?? {};
@@ -607,7 +655,7 @@ export async function fetchGitLabMrChanges(
       : null;
 
   // GitLab returns commits newest-first; PrChangesView expects chronological order (oldest-first).
-  const rawCommits = (Array.isArray(commitsRes.data) ? [...commitsRes.data] : []).reverse();
+  const rawCommits = [...commitsRes.items].reverse();
   const commits: GitHubPullRequestCommit[] = rawCommits
     .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
     .map((c) => {
@@ -634,6 +682,7 @@ export async function fetchGitLabMrChanges(
 
   const selection = args.selection ?? { type: 'all' as const };
   let rawDiffs: unknown[] = [];
+  let truncated = false;
   let mergeBaseSha: string | null =
     (typeof diffRefs?.base_sha === 'string' && diffRefs.base_sha) ||
     (typeof diffRefs?.start_sha === 'string' && diffRefs.start_sha) ||
@@ -645,11 +694,13 @@ export async function fetchGitLabMrChanges(
 
   if (selection.type === 'commit') {
     const selectedCommit = commits.find((c) => c.sha === selection.sha);
-    const diffRes = await transport.restJson<unknown[]>(
+    const diffRes = await fetchGitLabDiffsWithSmallPageFallback(
+      transport,
       args,
-      `${base}/repository/commits/${encodeURIComponent(selection.sha)}/diff?per_page=100`
+      `${base}/repository/commits/${encodeURIComponent(selection.sha)}/diff`
     );
-    rawDiffs = Array.isArray(diffRes.data) ? diffRes.data : [];
+    rawDiffs = diffRes.items;
+    if (diffRes.truncated) truncated = true;
     mergeBaseSha = selectedCommit?.parentSha ?? mergeBaseSha;
     headSha = selection.sha;
   } else if (selection.type === 'range') {
@@ -664,8 +715,13 @@ export async function fetchGitLabMrChanges(
     headSha = selection.endSha;
   } else {
     try {
-      const diffsRes = await transport.restJson<unknown[]>(args, `${mrBase}/diffs?per_page=100`);
-      rawDiffs = Array.isArray(diffsRes.data) ? diffsRes.data : [];
+      const diffsRes = await fetchGitLabDiffsWithSmallPageFallback(
+        transport,
+        args,
+        `${mrBase}/diffs`
+      );
+      rawDiffs = diffsRes.items;
+      if (diffsRes.truncated) truncated = true;
     } catch (error) {
       // Older GitLab (< 15.7) uses `/changes` instead of `/diffs`; never mask auth/rate-limit errors.
       if (!(error instanceof GitLabHttpError) || (error.status !== 404 && error.status !== 405)) {
@@ -681,7 +737,6 @@ export async function fetchGitLabMrChanges(
 
   const files: GitHubPullRequestFile[] = [];
   let totalBytes = 0;
-  let truncated = false;
   for (const rawFile of rawDiffs) {
     const mapped = mapGitLabDiffFile(rawFile);
     if (!mapped) continue;
