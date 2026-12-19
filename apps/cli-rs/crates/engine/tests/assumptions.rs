@@ -2712,3 +2712,76 @@ fn flock_incremental_sync_cache_converges_across_local_writes_remote_deltas_and_
         Some(json!("Rebootstrap 011"))
     );
 }
+
+#[test]
+fn flock_wire_chunk_export_splits_large_room_and_converges_on_fresh_replica() {
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort};
+    use serde_json::{Value, json};
+
+    let tmp_src = tempfile::TempDir::new().unwrap();
+    let tmp_dst = tempfile::TempDir::new().unwrap();
+    let ws = WorkspaceId("ws-wire-chunks".to_string());
+    let src = LoroEngineHub::open_dir(tmp_src.path(), MachineId("m-src".into())).unwrap();
+    let dst = LoroEngineHub::open_dir(tmp_dst.path(), MachineId("m-dst".into())).unwrap();
+    let meta = DataPlaneRoom::Meta;
+
+    // Seed enough entries to exceed a 16 KiB chunk boundary across multiple chunks.
+    let mut owned_entries: Vec<(Vec<String>, Value)> = Vec::new();
+    for i in 0..160 {
+        let room_id = format!("session-chunk-{i:04}");
+        owned_entries.push((vec!["e".into(), room_id.clone()], json!(true)));
+        owned_entries.push((
+            vec!["m".into(), room_id, "title".into()],
+            json!(format!(
+                "Chunked outbound export payload entry #{i:04} with padding"
+            )),
+        ));
+    }
+    let key_refs: Vec<Vec<&str>> = owned_entries
+        .iter()
+        .map(|(k, _)| k.iter().map(String::as_str).collect())
+        .collect();
+    let batch: Vec<(&[&str], &Value)> = key_refs
+        .iter()
+        .zip(&owned_entries)
+        .map(|(k, (_, v))| (k.as_slice(), v))
+        .collect();
+    src.flock_put_batch(&ws, &meta, &batch).unwrap();
+
+    let exported = src
+        .export_room_delta_wire_chunks(&ws, &meta, None, 16 * 1024)
+        .unwrap()
+        .expect("Flock room supports direct wire chunk export");
+    assert!(
+        exported.chunks.len() >= 2,
+        "expected multiple chunks, got {}",
+        exported.chunks.len()
+    );
+    assert!(exported.server_version.is_some());
+
+    for chunk in &exported.chunks {
+        let bundle: Value = serde_json::from_slice(chunk).expect("valid Flock JSON chunk");
+        drop(
+            dst.import_room_delta(&ws, &meta, DataPlaneDelta::FlockJson { bundle })
+                .unwrap(),
+        );
+    }
+
+    for i in [0, 79, 159] {
+        let room_id = format!("session-chunk-{i:04}");
+        assert_eq!(
+            dst.flock_get_value(&ws, &meta, &["m", &room_id, "title"])
+                .unwrap(),
+            Some(json!(format!(
+                "Chunked outbound export payload entry #{i:04} with padding"
+            )))
+        );
+    }
+
+    // Re-exporting with the returned server_version must be an O(1) empty cache hit.
+    let noop = src
+        .export_room_delta_wire_chunks(&ws, &meta, exported.server_version.as_deref(), 16 * 1024)
+        .unwrap()
+        .expect("cache hit");
+    assert!(noop.chunks.is_empty());
+}

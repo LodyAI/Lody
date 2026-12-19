@@ -699,8 +699,35 @@ impl CloudCoordinator {
             let ws = WorkspaceId(workspace_id.to_string());
             let room_owned = room.clone();
             let have_ver_req = have_ver.clone();
+            const OUTBOUND_FLOCK_CHUNK_BYTES: usize = 512 * 1024;
             let exp = tokio::task::spawn_blocking(move || {
-                sync_port.export_room_delta(&ws, &room_owned, have_ver_req.as_deref())
+                if let Some(chunked) = sync_port.export_room_delta_wire_chunks(
+                    &ws,
+                    &room_owned,
+                    have_ver_req.as_deref(),
+                    OUTBOUND_FLOCK_CHUNK_BYTES,
+                )? {
+                    return Ok((chunked.server_version, chunked.chunks));
+                }
+                let res = sync_port.export_room_delta(&ws, &room_owned, have_ver_req.as_deref())?;
+                let chunks = match res.payload {
+                    None => Vec::new(),
+                    Some(DataPlaneDelta::FlockJson { bundle }) => serde_json::to_vec(&bundle)
+                        .ok()
+                        .filter(|b| !b.is_empty())
+                        .into_iter()
+                        .collect(),
+                    Some(
+                        DataPlaneDelta::DocUpdate { data_base64 }
+                        | DataPlaneDelta::FlockBinary { data_base64 },
+                    ) => STANDARD
+                        .decode(&data_base64)
+                        .ok()
+                        .filter(|b| !b.is_empty())
+                        .into_iter()
+                        .collect(),
+                };
+                Ok((res.server_version, chunks))
             })
             .await
             .map_err(|e| {
@@ -709,7 +736,7 @@ impl CloudCoordinator {
                     format!("cloud_bridge.export_room_delta join failed: {e}"),
                 )
             });
-            let res = match exp {
+            let (server_version, chunks) = match exp {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) | Err(e) => {
                     if !e.disposition.is_auth_revoked() && e.kind != PortErrorKind::Forbidden {
@@ -718,11 +745,11 @@ impl CloudCoordinator {
                     return Err(e);
                 }
             };
-            let Some(delta) = res.payload else {
+            if chunks.is_empty() {
                 let merged = self.merge_version_strings(
                     room,
                     have_ver.as_deref(),
-                    res.server_version.as_deref(),
+                    server_version.as_deref(),
                 );
                 if merged.is_some() {
                     *entry.last_pushed_version.lock() = merged;
@@ -731,27 +758,7 @@ impl CloudCoordinator {
                     return Ok(());
                 }
                 continue;
-            };
-            let raw_opt = match delta {
-                DataPlaneDelta::FlockJson { bundle } => serde_json::to_vec(&bundle).ok(),
-                DataPlaneDelta::DocUpdate { data_base64 }
-                | DataPlaneDelta::FlockBinary { data_base64 } => STANDARD.decode(&data_base64).ok(),
-            };
-            let Some(raw) = raw_opt else {
-                return Ok(());
-            };
-            if raw.is_empty() {
-                return Ok(());
             }
-            let wire = match self.seal_outbound_room_delta(workspace_id, room, raw) {
-                Ok(wire) => wire,
-                Err(err) => {
-                    if !err.disposition.is_auth_revoked() && err.kind != PortErrorKind::Forbidden {
-                        entry.dirty.store(true, Ordering::SeqCst);
-                    }
-                    return Err(err);
-                }
-            };
 
             let mut snap = match link.auth.current_or_proactive_refresh(self).await {
                 Ok(s) => s,
@@ -763,49 +770,64 @@ impl CloudCoordinator {
                 }
             };
 
-            let mut pushed = false;
+            let mut all_pushed = true;
             let mut last_err = None;
-            for _auth_attempt in 0..3 {
-                match self
-                    .streams
-                    .append_items(
-                        &entry.stream_url,
-                        snap.token.expose_secret(),
-                        std::slice::from_ref(&wire),
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        link.auth.mark_auth_healthy(snap.generation);
-                        let merged = self.merge_version_strings(
-                            room,
-                            have_ver.as_deref(),
-                            res.server_version.as_deref(),
-                        );
-                        *entry.last_pushed_version.lock() = merged;
-                        pushed = true;
-                        break;
-                    }
-                    Err(err) if err.kind == PortErrorKind::Unauthorized => {
-                        match link
-                            .auth
-                            .on_gateway_unauthorized(snap.generation, &err.message, self)
-                            .await
+            for raw in chunks {
+                if raw.is_empty() {
+                    continue;
+                }
+                let wire = match self.seal_outbound_room_delta(workspace_id, room, raw) {
+                    Ok(wire) => wire,
+                    Err(err) => {
+                        if !err.disposition.is_auth_revoked()
+                            && err.kind != PortErrorKind::Forbidden
                         {
-                            Ok(fresh) => snap = fresh,
-                            Err(auth_err) => {
-                                last_err = Some(auth_err);
-                                break;
+                            entry.dirty.store(true, Ordering::SeqCst);
+                        }
+                        return Err(err);
+                    }
+                };
+                let mut chunk_pushed = false;
+                for _auth_attempt in 0..3 {
+                    match self
+                        .streams
+                        .append_items(
+                            &entry.stream_url,
+                            snap.token.expose_secret(),
+                            std::slice::from_ref(&wire),
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            link.auth.mark_auth_healthy(snap.generation);
+                            chunk_pushed = true;
+                            break;
+                        }
+                        Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                            match link
+                                .auth
+                                .on_gateway_unauthorized(snap.generation, &err.message, self)
+                                .await
+                            {
+                                Ok(fresh) => snap = fresh,
+                                Err(auth_err) => {
+                                    last_err = Some(auth_err);
+                                    break;
+                                }
                             }
                         }
-                    }
-                    Err(err) => {
-                        last_err = Some(err);
-                        break;
+                        Err(err) => {
+                            last_err = Some(err);
+                            break;
+                        }
                     }
                 }
+                if !chunk_pushed {
+                    all_pushed = false;
+                    break;
+                }
             }
-            if !pushed {
+            if !all_pushed {
                 let err = last_err.unwrap_or_else(|| {
                     PortError::retryable(
                         "cloud_bridge.push_room_delta exhausted auth retries",
@@ -818,6 +840,9 @@ impl CloudCoordinator {
                 Err::<(), _>(err.clone()).log_warn_if_err("cloud_bridge.push_room_delta");
                 return Err(err);
             }
+            let merged =
+                self.merge_version_strings(room, have_ver.as_deref(), server_version.as_deref());
+            *entry.last_pushed_version.lock() = merged;
             if !entry.dirty.load(Ordering::SeqCst) {
                 return Ok(());
             }

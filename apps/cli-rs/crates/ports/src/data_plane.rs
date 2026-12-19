@@ -893,6 +893,14 @@ pub struct DataPlaneSyncResult {
     pub payload: Option<DataPlaneDelta>,
 }
 
+/// Chunked raw wire items exported directly from the engine without materializing
+/// an intermediate `serde_json::Value` tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataPlaneWireChunks {
+    pub server_version: Option<String>,
+    pub chunks: Vec<Vec<u8>>,
+}
+
 /// Deployment type published in machine metadata. It does not confer permissions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1381,6 +1389,20 @@ pub trait DataPlaneSyncPort: Send + Sync {
         room: &DataPlaneRoom,
         have_version: Option<&str>,
     ) -> PortResult<DataPlaneSyncResult>;
+
+    /// Optional low-memory path that exports outbound wire items directly as bounded
+    /// raw JSON/binary chunks without materializing a `serde_json::Value` tree.
+    ///
+    /// Returns `Ok(None)` to instruct callers to fall back to [`Self::export_room_delta`].
+    fn export_room_delta_wire_chunks(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _have_version: Option<&str>,
+        _max_chunk_bytes: usize,
+    ) -> PortResult<Option<DataPlaneWireChunks>> {
+        Ok(None)
+    }
 
     fn import_room_delta(
         &self,

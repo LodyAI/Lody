@@ -9,7 +9,9 @@
 use crate::data_plane::{encode_flock_vv, merge_hlc_into_vv};
 use crate::hub::wire_to_value;
 use flock::{ExportBundle, ExportRecord, Hlc, VersionVector as FlockVersionVector};
-use lody_ports::{DataPlaneDelta, DataPlaneSyncResult, PortError, PortErrorKind, PortResult};
+use lody_ports::{
+    DataPlaneDelta, DataPlaneSyncResult, DataPlaneWireChunks, PortError, PortErrorKind, PortResult,
+};
 use loro_repo_engine::{ClientRequest, RepoEngine, RoomKey, RoomKind, RpcResult};
 use loro_repo_types::{ClientEnvelope, ServerMessage, TxId, WireValue};
 use parking_lot::{Condvar, Mutex};
@@ -279,6 +281,107 @@ impl FlockSyncCache {
                     payload,
                 }));
             }
+        }
+        None
+    }
+
+    /// Low-memory variant of [`Self::try_export_delta`] that writes wire Flock JSON chunks
+    /// directly without building a `serde_json::Value` tree.
+    pub(crate) fn try_export_wire_chunks(
+        &self,
+        namespace: &str,
+        room: &RoomKey,
+        current_tx: TxId,
+        have_vv: Option<&FlockVersionVector>,
+        max_chunk_bytes: usize,
+    ) -> Option<PortResult<DataPlaneWireChunks>> {
+        if current_tx == TxId::ZERO {
+            return None;
+        }
+        let key = room_cache_key(namespace, room);
+        let mut rooms = self.inner.rooms.lock();
+
+        for _ in 0..WATCHER_WAIT_MAX_SLICES {
+            let Some(entry) = rooms.get(&key) else {
+                break;
+            };
+            let watcher_pending =
+                (entry.sub_id.is_some() || entry.sub_starting) && entry.room_tx_id != TxId::ZERO;
+            if !watcher_pending || entry.room_tx_id >= current_tx {
+                break;
+            }
+            if self
+                .inner
+                .notify
+                .wait_for(&mut rooms, WATCHER_WAIT_SLICE)
+                .timed_out()
+            {
+                break;
+            }
+        }
+
+        let entry = rooms.get_mut(&key)?;
+        if entry.room_tx_id != current_tx {
+            return None;
+        }
+
+        let hv = have_vv?;
+        if flock_vv_dominates(hv, &entry.version) {
+            if !entry.recent_overflowed
+                && (entry.recent_bytes > FLOCK_SYNC_RECENT_MAX_BYTES / 2
+                    || entry.recent_entries.len() > FLOCK_SYNC_RECENT_MAX_ENTRIES / 2)
+            {
+                entry.floor_version = entry.version.clone();
+                entry.recent_entries.clear();
+                entry.recent_bytes = 0;
+            }
+            return Some(Ok(DataPlaneWireChunks {
+                server_version: Some(entry.encoded_version.clone()),
+                chunks: Vec::new(),
+            }));
+        }
+        if !entry.recent_overflowed && flock_vv_dominates(hv, &entry.floor_version) {
+            let limit = max_chunk_bytes.max(16 * 1024);
+            let mut chunks: Vec<Vec<u8>> = Vec::new();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk_entries = 0usize;
+            for (k, reg) in &entry.recent_entries {
+                if hlc_dominated_by(hv, &reg.peer_id, reg.hlc) {
+                    continue;
+                }
+                if chunk_entries == 0 {
+                    buf.extend_from_slice(br#"{"version":0,"entries":{"#);
+                } else {
+                    buf.push(b',');
+                }
+                if let Err(err) = serde_json::to_writer(&mut buf, k) {
+                    return Some(Err(PortError::new(
+                        PortErrorKind::Internal,
+                        err.to_string(),
+                    )));
+                }
+                buf.push(b':');
+                if let Err(err) = serde_json::to_writer(&mut buf, &reg.record) {
+                    return Some(Err(PortError::new(
+                        PortErrorKind::Internal,
+                        err.to_string(),
+                    )));
+                }
+                chunk_entries += 1;
+                if buf.len() >= limit {
+                    buf.extend_from_slice(b"}}");
+                    chunks.push(std::mem::take(&mut buf));
+                    chunk_entries = 0;
+                }
+            }
+            if chunk_entries > 0 {
+                buf.extend_from_slice(b"}}");
+                chunks.push(buf);
+            }
+            return Some(Ok(DataPlaneWireChunks {
+                server_version: Some(entry.encoded_version.clone()),
+                chunks,
+            }));
         }
         None
     }
