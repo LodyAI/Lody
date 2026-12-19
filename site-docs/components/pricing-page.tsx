@@ -6,9 +6,6 @@ import type { SiteLocale } from '@site/src/site-pages/shared';
 /**
  * Public pricing page (`/price` and localized equivalents).
  *
- * Content and structure were ported from the retired VitePress site. Styles
- * live in `app/pricing.css`.
- *
  * Prerendered HTML displays standard list pricing ($96 yearly or $10 monthly per
  * seat); client mount progressively overlays active time-bound first-period
  * promotions returned by `/api/billing/public-promo`.
@@ -23,12 +20,10 @@ import {
   type PublicPromoActive,
 } from '@site/lib/public-promo';
 import NumberFlow from '@number-flow/react';
-import { useState, type CSSProperties, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 
-import { LandingEffects } from './landing-interactions';
 import { PRICING_COPY, type FeatureSection, type PricingPlan } from './pricing-copy';
-import { SiteFooter } from './site-footer';
-import { SiteNav } from './site-nav';
+import { SiteHeading, SitePage } from './site-page';
 import { usePublicPromo } from './use-public-promo';
 
 /** Spring-ish easing matched to pricing card motion tokens. */
@@ -52,27 +47,11 @@ export function PricingPage({ locale }: { locale: PricingLocale }) {
   const promo = usePublicPromo();
   const isYearly = billingCycle === 'yearly';
   return (
-    <div className="landing-page-root marketing-shell">
-      <LandingEffects />
-      <SiteNav locale={locale} />
-      <main className="landing pricing-page" data-billing={billingCycle}>
-        <div aria-hidden="true" className="pricing-ambient">
-          <span className="pricing-ambient-orb pricing-ambient-orb-1" />
-          <span className="pricing-ambient-orb pricing-ambient-orb-2" />
-          <span className="pricing-ambient-orb pricing-ambient-orb-3" />
-          <span className="pricing-ambient-grid" />
-        </div>
-
-        <section className="pricing-hero">
-          <h1 className="pricing-hero-title reveal delay-1">{page.title}</h1>
-          <p className="pricing-hero-lead reveal delay-2">
-            <span className="pricing-hero-lead-emphasis">{page.leadEmphasis}</span>{' '}
-            <span className="pricing-hero-lead-rest">{page.leadRest}</span>
-          </p>
-        </section>
-
+    <SitePage locale={locale}>
+      <main className="pricing-page" data-billing={billingCycle}>
+        <SiteHeading title={page.title} lead={page.lead} />
         <section aria-label={page.plansLabel} className="pricing-plans">
-          <div className="pricing-toolbar scroll-reveal">
+          <div className="pricing-toolbar">
             <div
               className="pricing-toolbar-shell"
               role="group"
@@ -102,14 +81,13 @@ export function PricingPage({ locale }: { locale: PricingLocale }) {
           </div>
 
           <div className="pricing-grid">
-            {page.plans.map((plan, index) => (
+            {page.plans.map((plan) => (
               <PricingCard
                 isYearly={isYearly}
                 key={plan.id}
                 locale={locale}
                 plan={plan}
                 promo={plan.id === 'plus' ? promo : null}
-                style={{ '--card-index': String(index) } as CSSProperties}
               />
             ))}
           </div>
@@ -122,7 +100,7 @@ export function PricingPage({ locale }: { locale: PricingLocale }) {
           className="pricing-included"
           id="included-features"
         >
-          <div className="pricing-section-heading scroll-reveal">
+          <div className="pricing-section-heading">
             <h2>{page.featuresHeading}</h2>
             <p>
               <span className="pricing-section-lead-prefix">{page.featuresLeadPrefix}</span>{' '}
@@ -130,7 +108,7 @@ export function PricingPage({ locale }: { locale: PricingLocale }) {
             </p>
           </div>
 
-          <div className="pricing-feature-table-wrap scroll-reveal">
+          <div className="pricing-feature-table-wrap">
             <div className="pricing-feature-table" role="table" aria-label={page.featuresLabel}>
               <div className="pricing-feature-table-head" role="row">
                 <div
@@ -162,7 +140,7 @@ export function PricingPage({ locale }: { locale: PricingLocale }) {
         </section>
 
         <section aria-label={page.faqLabel} className="pricing-faq">
-          {/* No scroll-reveal on FAQ items: IO opacity toggles felt like collapse. */}
+          {/* No on FAQ items: IO opacity toggles felt like collapse. */}
           <div className="pricing-section-heading">
             <h2>{page.faqHeading}</h2>
             {page.faqLead ? <p>{page.faqLead}</p> : null}
@@ -186,8 +164,7 @@ export function PricingPage({ locale }: { locale: PricingLocale }) {
           </div>
         </section>
       </main>
-      <SiteFooter locale={locale} />
-    </div>
+    </SitePage>
   );
 }
 
@@ -217,8 +194,9 @@ function FeatureSectionBlock({
               role="cell"
             >
               {value === true ? (
-                <span className="pricing-feature-check" aria-label={includedLabel}>
+                <span className="pricing-feature-check">
                   <CheckIcon />
+                  <span className="sr-only">{includedLabel}</span>
                 </span>
               ) : (
                 <span className="pricing-feature-value-text">{value as ReactNode}</span>
@@ -236,13 +214,11 @@ function PricingCard({
   locale,
   plan,
   promo,
-  style,
 }: {
   isYearly: boolean;
   locale: PricingLocale;
   plan: PricingPlan;
   promo: PublicPromoActive | null;
-  style: CSSProperties;
 }) {
   const regularPrice = isYearly ? plan.yearly : plan.monthly;
   const promoPricing = promo ? computeDiscountedPlusPricing(promo) : null;
@@ -288,10 +264,7 @@ function PricingCard({
         .filter(Boolean)
         .join(' ')}
       data-billing={isYearly ? 'yearly' : 'monthly'}
-      style={style}
     >
-      <span aria-hidden="true" className="pricing-card-glow" />
-
       <header className="pricing-card-head">
         <span
           className={`pricing-plan-eyebrow${plan.featured ? '' : ' is-placeholder'}`}
@@ -319,7 +292,6 @@ function PricingCard({
             spinTiming={PRICE_NUMBER_TIMING}
             transformTiming={PRICE_NUMBER_TIMING}
             value={numericPrice}
-            willChange
           />
         ) : (
           <span className="pricing-price-custom">{regularPrice}</span>
@@ -348,17 +320,6 @@ function PricingCard({
         <span>{plan.cta}</span>
         <ArrowIcon />
       </SiteAnchor>
-
-      {plan.secondaryCta ? (
-        <SiteAnchor
-          className="pricing-card-secondary-cta"
-          href={plan.secondaryCta.href}
-          rel="noreferrer"
-          target="_blank"
-        >
-          {plan.secondaryCta.label}
-        </SiteAnchor>
-      ) : null}
 
       <ul className="pricing-card-features">
         {plan.features.map((feature) => {

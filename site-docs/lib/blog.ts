@@ -1,4 +1,5 @@
 import { localeCode, localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
+import { SITE_URL, absolutePageUrl } from './site-url.mjs';
 import { blogReadingMinutes } from './blog-reading-time.generated';
 
 export type BlogLocale = SiteLocale;
@@ -78,7 +79,7 @@ export function normalizeBlogEntries(locale: BlogLocale, entries: BlogSourceEntr
       return {
         title: entry.title,
         author: entry.author,
-        authorLink: entry.authorLink,
+        authorLink: entry.authorLink === SITE_URL ? absolutePageUrl('/') : entry.authorLink,
         description: entry.description,
         tag: entry.tag,
         draft: entry.draft,

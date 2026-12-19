@@ -3,20 +3,12 @@
 import { SiteAnchor } from '@site/components/site-anchor';
 import { localizeSitePath, SITE_LOCALE_META, type SiteLocale } from '@site/src/site-pages/shared';
 
-import {
-  ArrowRight,
-  Download,
-  ExternalLink,
-  FlaskConical,
-  Globe2,
-  Laptop,
-  MonitorDown,
-  Smartphone,
-} from 'lucide-react';
+import { ArrowRight, Download, ExternalLink, FlaskConical } from 'lucide-react';
+import { GOOGLE_PLAY_URL } from './landing-platform-download';
+import { PlatformIcon } from './platform-icon';
 import { useEffect, useMemo, useState } from 'react';
 
-import { SiteFooter } from './site-footer';
-import { SiteNav } from './site-nav';
+import { SiteHeading, SitePage } from './site-page';
 
 type DownloadLocale = SiteLocale;
 type PlatformKey = 'mac' | 'win' | 'linux' | 'ios' | 'android' | 'browser';
@@ -33,7 +25,6 @@ type Platform = {
   key: PlatformKey;
   name: string;
   description: string;
-  icon: typeof Laptop;
   downloads: DownloadItem[];
 };
 
@@ -59,10 +50,8 @@ const APP_STORE_HREF_EN = 'https://apps.apple.com/us/app/lody-run-code-agent-any
 const APP_STORE_HREF_ZH =
   'https://apps.apple.com/cn/app/lody-%E9%9A%8F%E6%97%B6%E9%9A%8F%E5%9C%B0%E8%BF%90%E8%A1%8C-code-agent/id6761373528';
 const IOS_NATIVE_TESTFLIGHT_HREF = 'https://testflight.apple.com/join/unptfXM3';
-const GOOGLE_PLAY_HREF = 'https://play.google.com/store/apps/details?id=ai.lody.android';
 
 type DownloadCopy = {
-  eyebrow: string;
   title: string;
   subtitle: string;
   desktop: string;
@@ -92,10 +81,8 @@ type DownloadCopy = {
 
 const copy: Record<DownloadLocale, DownloadCopy> = {
   en: {
-    eyebrow: 'Get the apps',
     title: 'Download Lody',
-    subtitle:
-      'Run Claude Code, Codex, and ACP AI coding agents in parallel across desktop, mobile, and web — with real-time session sync.',
+    subtitle: 'Start on your computer and pick up the same session on your phone',
     desktop: 'Desktop',
     mobile: 'Mobile and browser',
     detected: 'Detected platform',
@@ -122,10 +109,8 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     },
   },
   zh: {
-    eyebrow: '获取客户端',
     title: '下载 Lody',
-    subtitle:
-      '在一处并行管理 Claude Code、Codex 与 ACP AI 编程 Agent，桌面端、手机与网页多端实时同步。',
+    subtitle: '在电脑上开始，手机上也能接着用',
     desktop: '桌面端',
     mobile: '移动端和浏览器',
     detected: '检测到的平台',
@@ -151,10 +136,8 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     },
   },
   'zh-hant': {
-    eyebrow: '取得應用程式',
     title: '下載 Lody',
-    subtitle:
-      '在單一工作區並行管理 Claude Code、Codex 與 ACP AI 程式設計 Agent，桌面端、手機與網頁即時同步。',
+    subtitle: '在電腦上開始，手機上也能接手同一個工作階段',
     desktop: '桌面端',
     mobile: '行動裝置與瀏覽器',
     detected: '偵測到的平台',
@@ -180,10 +163,8 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     },
   },
   ja: {
-    eyebrow: 'アプリを入手',
     title: 'Lody をダウンロード',
-    subtitle:
-      'Claude Code・Codex などの AI コーディングエージェントを一か所で並列管理。デスクトップ・スマホ・Web でセッションをリアルタイム同期します。',
+    subtitle: 'パソコンで始めたセッションを、スマホでそのまま続けられます',
     desktop: 'デスクトップ',
     mobile: 'モバイル・ブラウザー',
     detected: '検出されたプラットフォーム',
@@ -210,10 +191,8 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     },
   },
   ko: {
-    eyebrow: '앱 받기',
     title: 'Lody 다운로드',
-    subtitle:
-      'Claude Code, Codex 등 AI 코딩 에이전트를 한곳에서 병렬 관리하세요. 데스크톱, 모바일, 브라우저에서 세션이 실시간으로 동기화됩니다.',
+    subtitle: '컴퓨터에서 시작한 세션을 휴대폰에서 이어가세요',
     desktop: '데스크톱',
     mobile: '모바일 및 브라우저',
     detected: '감지된 플랫폼',
@@ -240,10 +219,8 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     },
   },
   es: {
-    eyebrow: 'Consigue las aplicaciones',
     title: 'Descargar Lody',
-    subtitle:
-      'Ejecuta Claude Code, Codex y agentes de código IA en paralelo desde escritorio, móvil y navegador, con sincronización en tiempo real.',
+    subtitle: 'Empieza en tu ordenador y continúa la misma sesión en tu móvil',
     desktop: 'Escritorio',
     mobile: 'Móvil y navegador',
     detected: 'Plataforma detectada',
@@ -270,10 +247,8 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     },
   },
   fr: {
-    eyebrow: 'Télécharger les applications',
     title: 'Télécharger Lody',
-    subtitle:
-      'Pilotez Claude Code, Codex et vos agents de code IA en parallèle sur ordinateur, mobile et navigateur, avec synchronisation en temps réel.',
+    subtitle: 'Commencez sur votre ordinateur et reprenez la même session sur votre téléphone',
     desktop: 'Ordinateur',
     mobile: 'Mobile et navigateur',
     detected: 'Plateforme détectée',
@@ -300,10 +275,8 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     },
   },
   ru: {
-    eyebrow: 'Скачать приложения',
     title: 'Скачать Lody',
-    subtitle:
-      'Запускайте Claude Code, Codex и ACP ИИ-агентов для кода параллельно на компьютере, телефоне и в браузере с мгновенной синхронизацией сессий.',
+    subtitle: 'Начните сеанс на компьютере и продолжите его на телефоне',
     desktop: 'Компьютер',
     mobile: 'Мобильные устройства и браузер',
     detected: 'Определённая платформа',
@@ -388,51 +361,73 @@ function formatDate(value: string, locale: DownloadLocale) {
       year: 'numeric',
       month: 'short',
       day: 'numeric',
+      timeZone: 'UTC',
     });
   } catch {
     return '';
   }
 }
 
+// Reuse in-flight reads and recent results across route changes. A failed refresh
+// keeps the last usable version and retries on the next visit.
+function manifest<T>(url: string, parse: (value: unknown) => T, initial: T) {
+  let current = initial;
+  let updated = 0;
+  let pending: Promise<T> | undefined;
+  return {
+    read: () => current,
+    refresh() {
+      if (Date.now() - updated < 60_000) return Promise.resolve(current);
+      pending ??= fetch(url)
+        .then(async (response) => {
+          if (!response.ok) return current;
+          const next = parse(await response.json());
+          current = next;
+          updated = Date.now();
+          return current;
+        })
+        .catch(() => current)
+        .finally(() => {
+          pending = undefined;
+        });
+      return pending;
+    },
+  };
+}
+const desktopRelease = manifest<VersionMetadata>(
+  `${DOWNLOAD_BASE}/version.json`,
+  (value) => {
+    const data = parseVersionMetadata(value);
+    if (!data.version || !data.releaseDate) throw new Error('Missing release information');
+    return data;
+  },
+  parseVersionMetadata(import.meta.env.LODY_STABLE_RELEASE)
+);
+const androidRelease = manifest(
+  `${MOBILE_ANDROID_DOWNLOAD_BASE}/version.json`,
+  (value) => {
+    const data = parseAndroidReleaseMetadata(value);
+    return (
+      data.versionDownloadUrl?.trim() ||
+      data.downloadUrl?.trim() ||
+      MOBILE_ANDROID_FALLBACK_DOWNLOAD_URL
+    );
+  },
+  MOBILE_ANDROID_FALLBACK_DOWNLOAD_URL
+);
+const emptyDownloads: Record<string, string> = {};
+
 export function DownloadPage({ locale }: { locale: DownloadLocale }) {
   const t = copy[locale];
-  const [version, setVersion] = useState('');
-  const [releaseDate, setReleaseDate] = useState('');
-  const [downloads, setDownloads] = useState<Record<string, string>>({});
-  const [detected, setDetected] = useState<PlatformKey | ''>('');
-  const [androidDownloadUrl, setAndroidDownloadUrl] = useState(
-    MOBILE_ANDROID_FALLBACK_DOWNLOAD_URL
+  const [{ version, releaseDate, downloads = emptyDownloads }, setDesktop] = useState(
+    desktopRelease.read
   );
-
+  const [detected, setDetected] = useState<PlatformKey | ''>('');
+  const [androidDownloadUrl, setAndroidDownloadUrl] = useState(androidRelease.read);
   useEffect(() => {
     setDetected(detectPlatform(window.navigator.userAgent));
-
-    async function loadReleaseMetadata() {
-      try {
-        const response = await fetch(`${DOWNLOAD_BASE}/version.json`);
-        if (response.ok) {
-          const metadata = parseVersionMetadata(await response.json());
-          setVersion(metadata.version ?? '');
-          setReleaseDate(metadata.releaseDate ?? '');
-          if (metadata.downloads) setDownloads(metadata.downloads);
-        }
-      } catch {
-        // Version metadata is optional; the download links remain valid without it.
-      }
-
-      try {
-        const response = await fetch(`${MOBILE_ANDROID_DOWNLOAD_BASE}/version.json`);
-        if (response.ok) {
-          const metadata = parseAndroidReleaseMetadata(await response.json());
-          const downloadUrl = metadata.versionDownloadUrl?.trim() || metadata.downloadUrl?.trim();
-          if (downloadUrl) setAndroidDownloadUrl(downloadUrl);
-        }
-      } catch {
-        // Keep the stable latest APK fallback when release metadata is unavailable.
-      }
-    }
-
-    void loadReleaseMetadata();
+    void desktopRelease.refresh().then(setDesktop);
+    void androidRelease.refresh().then(setAndroidDownloadUrl);
   }, []);
 
   const platformGroups = useMemo<Platform[][]>(() => {
@@ -441,7 +436,6 @@ export function DownloadPage({ locale }: { locale: DownloadLocale }) {
         key: 'mac',
         name: 'macOS',
         description: t.platforms.mac,
-        icon: Laptop,
         downloads: [
           { label: 'Apple Silicon', file: 'Lody-latest-arm64.dmg' },
           { label: 'Intel', file: 'Lody-latest-x64.dmg' },
@@ -451,14 +445,12 @@ export function DownloadPage({ locale }: { locale: DownloadLocale }) {
         key: 'win',
         name: 'Windows',
         description: t.platforms.win,
-        icon: MonitorDown,
         downloads: [{ label: 'Windows x64', file: 'Lody-latest-x64-setup.exe' }],
       },
       {
         key: 'linux',
         name: 'Linux',
         description: t.platforms.linux,
-        icon: Laptop,
         downloads: [
           {
             label: 'AppImage · x86-64',
@@ -485,7 +477,6 @@ export function DownloadPage({ locale }: { locale: DownloadLocale }) {
         key: 'ios',
         name: 'iOS',
         description: t.platforms.ios,
-        icon: Smartphone,
         downloads: [
           {
             label: 'App Store',
@@ -505,11 +496,10 @@ export function DownloadPage({ locale }: { locale: DownloadLocale }) {
         key: 'android',
         name: 'Android',
         description: t.platforms.android,
-        icon: Smartphone,
         downloads: [
           {
             label: 'Google Play',
-            href: GOOGLE_PLAY_HREF,
+            href: GOOGLE_PLAY_URL,
             action: 'open',
             target: '_blank',
           },
@@ -523,7 +513,6 @@ export function DownloadPage({ locale }: { locale: DownloadLocale }) {
         key: 'browser',
         name: t.browserName,
         description: t.platforms.browser,
-        icon: Globe2,
         downloads: [
           {
             label: t.openApp,
@@ -549,109 +538,95 @@ export function DownloadPage({ locale }: { locale: DownloadLocale }) {
   const sectionTitles = [t.desktop, t.mobile];
 
   return (
-    <main className="download-page marketing-shell">
-      <SiteNav locale={locale} />
-
-      <section className="download-hero">
-        <div className="download-hero__glow" aria-hidden="true" />
-        <div className="download-hero__content">
-          <p className="download-eyebrow">
-            <span className="download-eyebrow__dot" aria-hidden="true" />
-            {t.eyebrow}
-          </p>
-          <h1>{t.title}</h1>
-          <p className="download-subtitle">{t.subtitle}</p>
-          {version || releaseDate ? (
-            <div className="download-meta">
-              {version ? (
-                <span className="download-meta__version">
-                  <b>v{version}</b>
-                  <span className="download-meta__label">{t.versionPrefix}</span>
-                </span>
-              ) : null}
-              {version && releaseDate ? (
-                <span className="download-meta__dot" aria-hidden="true" />
-              ) : null}
-              {releaseDate ? (
-                <span className="download-meta__date">
-                  {t.datePrefix} {formatDate(releaseDate, locale)}
-                </span>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-      </section>
-
-      <section className="download-content">
-        {platformGroups.map((group, index) => (
-          <div className="download-group" key={sectionTitles[index]}>
-            <h2>{sectionTitles[index]}</h2>
-            <div className="download-grid">
-              {group.map((platform) => (
-                <article
-                  className="download-card"
-                  data-active={detected === platform.key}
-                  key={platform.key}
-                >
-                  {detected === platform.key ? (
-                    <span className="download-card__badge">{t.detected}</span>
-                  ) : null}
-                  <div className="download-card__header">
-                    <platform.icon aria-hidden="true" />
-                    <div>
-                      <h3>{platform.name}</h3>
-                      <p>{platform.description}</p>
+    <SitePage locale={locale}>
+      <main className="download-page">
+        <SiteHeading title={t.title} lead={t.subtitle}>
+          <div className="download-meta">
+            {version ? (
+              <span className="download-meta__version">
+                <b>v{version}</b>
+                <span className="download-meta__label">{t.versionPrefix}</span>
+              </span>
+            ) : null}
+            {version && releaseDate ? (
+              <span className="download-meta__dot" aria-hidden="true" />
+            ) : null}
+            {releaseDate ? (
+              <span className="download-meta__date">
+                {t.datePrefix} {formatDate(releaseDate, locale)}
+              </span>
+            ) : null}
+          </div>
+        </SiteHeading>
+        <section className="download-content">
+          {platformGroups.map((group, index) => (
+            <div className="download-group" key={sectionTitles[index]}>
+              <h2>{sectionTitles[index]}</h2>
+              <div className="download-grid">
+                {group.map((platform) => (
+                  <article
+                    className="download-card"
+                    data-active={detected === platform.key}
+                    key={platform.key}
+                  >
+                    {detected === platform.key ? (
+                      <span className="download-card__badge">{t.detected}</span>
+                    ) : null}
+                    <div className="download-card__header">
+                      <PlatformIcon platform={platform.key} />
+                      <div>
+                        <h3>{platform.name}</h3>
+                        <p>{platform.description}</p>
+                      </div>
                     </div>
-                  </div>
-                  <div className="download-card__actions">
-                    {platform.downloads.map((item) => {
-                      const isOpen = item.action === 'open';
-                      const target = item.target ?? (isOpen ? '_blank' : undefined);
-                      return (
-                        <SiteAnchor
-                          className="download-card__action"
-                          href={getDownloadUrl(item, downloads)}
-                          key={getItemKey(item)}
-                          rel={target === '_blank' ? 'noreferrer' : undefined}
-                          target={target}
-                        >
-                          <span>{item.label}</span>
-                          {isOpen ? (
-                            <ExternalLink aria-hidden="true" />
-                          ) : (
-                            <Download aria-hidden="true" />
-                          )}
-                        </SiteAnchor>
-                      );
-                    })}
-                  </div>
-                </article>
-              ))}
-            </div>
-          </div>
-        ))}
-
-        <aside className="download-nightly-callout">
-          <div className="download-nightly-callout__body">
-            <FlaskConical aria-hidden="true" />
-            <div>
-              <div className="download-nightly-callout__heading">
-                <h2>{t.nightly.title}</h2>
-                <span className="download-nightly-callout__eyebrow">{t.nightly.eyebrow}</span>
+                    <div className="download-card__actions" data-platform={platform.key}>
+                      {platform.downloads.map((item) => {
+                        const isOpen = item.action === 'open';
+                        const target = item.target ?? (isOpen ? '_blank' : undefined);
+                        return (
+                          <SiteAnchor
+                            className="download-card__action"
+                            href={getDownloadUrl(item, downloads)}
+                            key={getItemKey(item)}
+                            rel={target === '_blank' ? 'noreferrer' : undefined}
+                            target={target}
+                          >
+                            <span>{item.label}</span>
+                            {isOpen ? (
+                              <ExternalLink aria-hidden="true" />
+                            ) : (
+                              <Download aria-hidden="true" />
+                            )}
+                          </SiteAnchor>
+                        );
+                      })}
+                    </div>
+                  </article>
+                ))}
               </div>
-              <p className="download-nightly-callout__description">{t.nightly.description}</p>
             </div>
-          </div>
-          <SiteAnchor
-            className="download-card__action download-nightly-callout__action"
-            href={localizeSitePath('/download/nightly', locale)}
-          >
-            <span>{t.nightly.cta}</span>
-            <ArrowRight aria-hidden="true" />
-          </SiteAnchor>
-        </aside>
-      </section>
-      <SiteFooter locale={locale} />
-    </main>
+          ))}
+          <aside className="download-card download-nightly-callout">
+            <div className="download-nightly-callout__body">
+              <FlaskConical aria-hidden="true" />
+              <div>
+                <div className="download-nightly-callout__heading">
+                  <h2>{t.nightly.title}</h2>
+                  <span className="download-nightly-callout__eyebrow">{t.nightly.eyebrow}</span>
+                </div>
+                <p className="download-nightly-callout__description">{t.nightly.description}</p>
+              </div>
+            </div>
+            <SiteAnchor
+              className="download-card__action download-nightly-callout__action"
+              href={localizeSitePath('/download/nightly', locale)}
+            >
+              <span>{t.nightly.cta}</span>
+              <ArrowRight aria-hidden="true" />
+            </SiteAnchor>
+          </aside>
+        </section>
+      </main>
+    </SitePage>
   );
 }

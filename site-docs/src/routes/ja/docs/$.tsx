@@ -6,7 +6,7 @@ import { createFileRoute } from '@tanstack/react-router';
 export const Route = createFileRoute('/ja/docs/$')({
   loader: async ({ params }) => {
     const data = await loadDocsRoute({ data: { locale: 'ja', splat: params._splat } });
-    await preloadDocsContent('ja', data.docPath);
+    await preloadDocsContent('ja', data);
 
     return data;
   },

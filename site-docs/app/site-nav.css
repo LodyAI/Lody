@@ -6,7 +6,6 @@
   border-bottom: 1px solid hsl(var(--landing-border, 214 32% 91%) / 0.72);
   background: hsl(var(--landing-surface-1, 0 0% 100%) / 0.86);
   color: hsl(var(--landing-ink, 0 0% 10%));
-  backdrop-filter: saturate(1.3) blur(12px);
 }
 
 .site-nav__inner {
@@ -65,10 +64,9 @@
   justify-content: center;
   color: hsl(var(--landing-ink-muted, 215 16% 38%));
   font-size: 0.875rem;
-  font-weight: 500;
+  font-weight: 400;
   line-height: 1;
   text-decoration: none;
-  transition: color 0.2s ease;
 }
 
 /* Single-icon theme toggle: a clipped window with a vertical icon track that
@@ -125,21 +123,24 @@
   }
 }
 
-.site-nav__link:hover {
-  color: hsl(var(--landing-ink, 0 0% 10%));
+.site-nav__link:hover,
+.site-nav__menu-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 4px;
 }
 
-/* Icon-only social link (Discord). The svg fills with currentColor and inherits
-   the muted/hover link colors above. */
-.site-nav__social svg {
-  width: 1.3rem;
-  height: 1.3rem;
+.site-nav__github {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  color: hsl(var(--landing-ink));
 }
 
-.site-nav__divider {
-  width: 1px;
-  height: 18px;
-  background: hsl(var(--landing-border, 214 32% 91%));
+.site-nav__github svg {
+  width: 1.35rem;
+  height: 1.35rem;
 }
 
 /* 8-language dropdown switcher (native <details>, seamless nav aesthetic). */
@@ -170,6 +171,12 @@
   transition:
     background 0.2s ease,
     color 0.2s ease;
+}
+
+@media (max-width: 880px) {
+  .site-nav__lang-trigger > span {
+    display: none;
+  }
 }
 
 .site-nav__lang-trigger:hover,
@@ -211,8 +218,6 @@
   border-radius: 12px;
   background: hsl(var(--landing-surface-1, 0 0% 100%) / 0.96);
   box-shadow: 0 14px 36px hsl(210 40% 6% / 0.24);
-  -webkit-backdrop-filter: saturate(1.3) blur(16px);
-  backdrop-filter: saturate(1.3) blur(16px);
 }
 
 .site-nav__lang-option {
@@ -224,31 +229,22 @@
   border-radius: 8px;
   color: hsl(var(--landing-ink-muted, 215 16% 38%));
   font-size: 0.85rem;
-  font-weight: 500;
+  font-weight: 400;
   line-height: 1.2;
   text-decoration: none;
   white-space: nowrap;
-  transition:
-    background 0.15s ease,
-    color 0.15s ease;
 }
 
-.site-nav__lang-option:hover {
-  background: hsl(var(--landing-ink, 0 0% 10%) / 0.06);
-  color: hsl(var(--landing-ink, 0 0% 10%));
-}
-
-.site-nav__lang-option[aria-current='true'] {
-  background: hsl(var(--landing-primary, 217 91% 60%) / 0.12);
-  color: hsl(var(--landing-ink, 0 0% 10%));
-  font-weight: 600;
+.site-nav__lang-option:hover,
+.site-nav__menu-lang-option:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .site-nav__lang-check {
   width: 14px;
   height: 14px;
   flex: none;
-  color: hsl(var(--landing-primary, 217 91% 60%));
 }
 
 .site-nav__menu-langs {
@@ -266,6 +262,7 @@
 }
 
 .site-nav__menu-langs-label {
+  margin-right: auto;
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
@@ -289,23 +286,8 @@
   border-radius: 9px;
   color: hsl(var(--landing-ink-muted, 215 16% 38%));
   font-size: 0.85rem;
-  font-weight: 500;
+  font-weight: 400;
   text-decoration: none;
-  transition:
-    background 0.15s ease,
-    color 0.15s ease;
-}
-
-.site-nav__menu-lang-option:hover,
-.site-nav__menu-lang-option:active {
-  background: hsl(var(--landing-ink, 0 0% 10%) / 0.05);
-  color: hsl(var(--landing-ink, 0 0% 10%));
-}
-
-.site-nav__menu-lang-option[aria-current='true'] {
-  background: hsl(var(--landing-primary, 217 91% 60%) / 0.12);
-  color: hsl(var(--landing-ink, 0 0% 10%));
-  font-weight: 600;
 }
 
 /* Mobile menu primitives — hidden on desktop, revealed at <= 768px. */
@@ -375,8 +357,6 @@
   .site-nav:has(.site-nav__mobile[open]) {
     border-bottom-color: transparent;
     background: hsl(var(--landing-surface-1, 0 0% 100%) / 0.88);
-    -webkit-backdrop-filter: saturate(1.25) blur(18px);
-    backdrop-filter: saturate(1.25) blur(18px);
   }
 
   /* Dropdown panel — continuous with the bar, soft bottom edge. */
@@ -395,8 +375,7 @@
     box-shadow:
       0 1px 0 hsl(var(--landing-border, 214 32% 91%) / 0.35) inset,
       0 18px 40px hsl(210 40% 8% / 0.14);
-    -webkit-backdrop-filter: saturate(1.25) blur(18px);
-    backdrop-filter: saturate(1.25) blur(18px);
+
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
@@ -427,18 +406,9 @@
     border-radius: 12px;
     color: hsl(var(--landing-ink, 0 0% 10%));
     font-size: 1.02rem;
-    font-weight: 600;
+    font-weight: 400;
     letter-spacing: -0.015em;
     text-decoration: none;
-    transition:
-      background 0.18s ease,
-      color 0.18s ease;
-  }
-
-  .site-nav__menu-link:hover,
-  .site-nav__menu-link:active {
-    background: hsl(var(--landing-ink, 0 0% 10%) / 0.05);
-    color: hsl(var(--landing-primary, 217 91% 60%));
   }
 
   .site-nav__menu-footer {
@@ -451,32 +421,7 @@
     border-top: 1px solid hsl(var(--landing-border, 214 32% 91%) / 0.45);
   }
 
-  .site-nav__menu-secondary {
-    color: hsl(var(--landing-ink-muted, 215 16% 38%));
-    font-size: 0.9rem;
-    font-weight: 500;
-    text-decoration: none;
-    transition: color 0.18s ease;
-  }
-
-  .site-nav__menu-secondary:hover {
-    color: hsl(var(--landing-ink, 0 0% 10%));
-  }
-
-  .site-nav__menu-social {
-    display: inline-flex;
-    align-items: center;
-  }
-
-  .site-nav__menu-social svg {
-    width: 1.35rem;
-    height: 1.35rem;
-  }
-
-  /*
-   * Scrim under the sheet: blur the page, soft vertical wash — not a flat
-   * ink slab that hard-cuts the hero. Outside the header; top: 64px clears the bar.
-   */
+  /* The scrim stays below the sheet and never blurs the full viewport. */
   .site-nav__backdrop {
     position: fixed;
     inset: 64px 0 0;
@@ -487,12 +432,11 @@
     cursor: pointer;
     background: linear-gradient(
       to bottom,
-      hsl(214 40% 8% / 0.28) 0%,
-      hsl(214 40% 8% / 0.18) 35%,
-      hsl(214 40% 8% / 0.08) 100%
+      hsl(214 40% 8% / 0.5) 0%,
+      hsl(214 40% 8% / 0.35) 35%,
+      hsl(214 40% 8% / 0.24) 100%
     );
-    -webkit-backdrop-filter: blur(10px) saturate(0.95);
-    backdrop-filter: blur(10px) saturate(0.95);
+
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
@@ -528,15 +472,10 @@ html.dark .site-nav__backdrop {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .site-nav__link,
   .site-nav__lang-trigger,
   .site-nav__lang-chevron,
-  .site-nav__lang-option,
-  .site-nav__menu-lang-option,
   .site-nav__toggle,
   .site-nav__menu,
-  .site-nav__menu-link,
-  .site-nav__menu-secondary,
   .site-nav__backdrop {
     transition: none;
   }
