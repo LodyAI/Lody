@@ -774,4 +774,67 @@ describe('SQLite Loro repo store', () => {
       await repo.destroy();
     }
   });
+
+  it('defers doc compaction while Loro WASM memory is under pressure', async () => {
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-sqlite-maint-wasm-pressure-'));
+    createdPaths.add(baseDir);
+    const workspaceId = 'ws-wasm-pressure' as WorkspaceId;
+    const store = await createCliSqliteRepoStore(workspaceId, undefined, baseDir);
+    openStores.add(store.sqliteStore);
+    const repo = await LoroRepo.create({
+      storageAdapter: store.storageAdapter,
+      metaDebounceCommitMs: 0,
+      metaPersistDebounceMs: 0,
+    });
+    try {
+      const roomId = getSessionRoomId('session-pressure' as SessionId);
+      const handle = await repo.openPersistedDoc(roomId);
+      handle.doc.getMap('m').set('a', 1);
+      handle.doc.commit();
+      await repo.flush();
+      handle.doc.getMap('m').set('b', 2);
+      handle.doc.commit();
+      await repo.flush();
+
+      const maintenanceStore = createSqliteRepoMaintenanceStore(store, 'shared-durable');
+      const MIB = 1024 * 1024;
+      let wasmStats = {
+        liveHeapBytes: 400 * MIB,
+        linearBytes: 800 * MIB,
+        linearExceeded: false,
+      };
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const maintenance = yield* makeSqliteRepoMaintenance({
+              repo,
+              store: maintenanceStore,
+              logger: getLogger(),
+              isDocActive: () => false,
+              readWasmMemory: () => wasmStats,
+              policy: {
+                initialDelayMs: 60 * 60_000,
+                intervalMs: 60 * 60_000,
+                minCompactUpdateCount: 2,
+              },
+            });
+
+            const deferred = yield* maintenance.runOnce;
+            expect(deferred.docsCompacted).toBe(0);
+
+            wasmStats = {
+              liveHeapBytes: 100 * MIB,
+              linearBytes: 800 * MIB,
+              linearExceeded: false,
+            };
+            const resumed = yield* maintenance.runOnce;
+            expect(resumed.docsCompacted).toBe(1);
+          })
+        ).pipe(Effect.provide(TestClock.layer()))
+      );
+    } finally {
+      await repo.destroy();
+    }
+  });
 });

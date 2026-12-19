@@ -14,6 +14,7 @@ import type {
   E2eeWorkspaceRuntime,
 } from '@lody/platform';
 import {
+  CopyCodeButton,
   E2eeAccountPairingApprove,
   E2eeAccountPairingRequest,
 } from '../src/components/pages/e2ee-account-pairing';
@@ -1408,6 +1409,34 @@ describe('automatic pairing product flow', () => {
       expect(checked).toEqual([CODE]);
     } finally {
       focus.mockRestore();
+    }
+  });
+
+  it('falls back to execCommand copy and shows manual copy hint when every clipboard path fails', async () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockRejectedValue(new Error('insecure context')) },
+    });
+    const execCommand = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: execCommand,
+    });
+    try {
+      await act(async () => root.render(<CopyCodeButton value={CODE} />));
+      await act(async () => container.querySelector('button')!.click());
+      expect(container.textContent).toContain('e2ee.accountPair.copied');
+      expect(container.textContent).not.toContain('e2ee.accountPair.copyFailed');
+
+      await act(async () => container.querySelector('button')!.click());
+      expect(container.textContent).toContain('e2ee.accountPair.copyFailed');
+    } finally {
+      if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+      if (originalExecCommand) Object.defineProperty(document, 'execCommand', originalExecCommand);
+      else Reflect.deleteProperty(document, 'execCommand');
     }
   });
 });

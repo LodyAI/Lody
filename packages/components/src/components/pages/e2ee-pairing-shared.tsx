@@ -1,5 +1,10 @@
 import { useEffect, useLayoutEffect, useState, type ReactNode } from 'react';
+import { isElectronRenderer } from '@/lib/electron';
+import { isNativeAppShell } from '@/lib/native-platform';
 import { holdPrivateTelemetrySurface } from '@/lib/posthog-privacy';
+
+/** True when running in a standard web browser rather than Electron Desktop or a native shell. */
+export const isWebE2eeShell = () => !isElectronRenderer() && !isNativeAppShell();
 
 /** Pauses session recording while a pairing secret or approval is on screen. */
 export function usePairingPrivacy() {
