@@ -284,7 +284,10 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   `SessionMeta.autoDelivery` keeps `state: 'pr'` for both steps (no `prUrl` = creating
   a PR, `prUrl` present = marking a linked draft PR ready).
   A GitHub merge queue entry keeps delivery waiting without requesting another
-  merge. Only a provider-reported merge completes delivery.
+  merge unless its merge queue checks fail (while still queued or after ejection),
+  which triggers `fix_ci` (or `resolve_conflicts` on merge-queue conflicts) instead
+  of waiting or stalling as `merge_failed`. Only a provider-reported merge completes
+  delivery.
   Opened Sessions have independent lifecycles. Progress is written to
   `SessionMeta.autoDelivery` at transitions only, under a `Semaphore` that `configure`
   also holds, so a pass never republishes a status the user cleared. Only an open or

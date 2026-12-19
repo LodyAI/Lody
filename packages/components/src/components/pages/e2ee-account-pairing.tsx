@@ -27,10 +27,12 @@ import { Spinner } from '@lody/ui/spinner';
 import { Textarea } from '@lody/ui/textarea';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as type } from '@lody/ui/tokens/scales.stylex';
+import { copyTextToClipboard } from '@/lib/clipboard';
 import { classifyE2eeControlFailure, custodyFailureMessage } from '@/lib/e2ee-control-failure';
 import { useIsHandheldScanner } from '@/hooks/use-mobile';
 import { usePoll } from '@/hooks/use-poll';
 import { LedgerQrCode, useQrCamera } from './e2ee-ledger-verification';
+import { isWebE2eeShell } from './e2ee-pairing-shared';
 import { E2eeDevicePairArt } from '../e2ee/e2ee-illustrations';
 
 /** A card of its own, or a plain column inside the card that hosts it. */
@@ -123,24 +125,44 @@ export function failureKey(error: unknown) {
 }
 export function CopyCodeButton({ value }: { value: string }) {
   const { t } = useTranslation();
-  const [copied, setCopied] = useState(false);
+  const live = useLive();
+  const [status, setStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
   return (
-    <Button
-      variant="secondary"
-      size="small"
-      onClick={() => {
-        void navigator.clipboard?.writeText(value).then(() => {
-          setCopied(true);
+    <>
+      <Button
+        variant="secondary"
+        size="small"
+        onClick={() => {
           clearTimeout(timer.current);
-          timer.current = setTimeout(() => setCopied(false), 2000);
-        });
-      }}
-    >
-      {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-      {t(copied ? 'e2ee.accountPair.copied' : 'e2ee.accountPair.copyCode')}
-    </Button>
+          void copyTextToClipboard(value).then(
+            () => {
+              if (!live.current) return;
+              setStatus('copied');
+              timer.current = setTimeout(() => {
+                if (live.current) setStatus('idle');
+              }, 2000);
+            },
+            () => {
+              if (live.current) setStatus('failed');
+            }
+          );
+        }}
+      >
+        {status === 'copied' ? (
+          <Check size={14} aria-hidden="true" />
+        ) : (
+          <Copy size={14} aria-hidden="true" />
+        )}
+        {t(status === 'copied' ? 'e2ee.accountPair.copied' : 'e2ee.accountPair.copyCode')}
+      </Button>
+      {status === 'failed' && (
+        <p role="status" {...stylex.props(styles.muted)}>
+          {t('e2ee.accountPair.copyFailed')}
+        </p>
+      )}
+    </>
   );
 }
 function useLive() {
@@ -427,11 +449,22 @@ export function E2eeAccountPairingRequest(props: {
       )}
 
       {terminal && (
-        <p role="status">
-          {state.status === 'upgrade-required'
-            ? t('e2ee.team.joinUpgrade')
-            : t(`e2ee.accountPair.request.${state.status}`)}
-        </p>
+        <>
+          <p role="status">
+            {state.status === 'upgrade-required'
+              ? t(
+                  isWebE2eeShell()
+                    ? 'e2ee.accountPair.upgrade.web'
+                    : 'e2ee.accountPair.upgrade.help'
+                )
+              : t(`e2ee.accountPair.request.${state.status}`)}
+          </p>
+          {state.status === 'upgrade-required' && isWebE2eeShell() && (
+            <div {...stylex.props(styles.actions)}>
+              <Button onClick={() => window.location.reload()}>{t('common.refresh')}</Button>
+            </div>
+          )}
+        </>
       )}
       {entering && (
         <>
@@ -462,7 +495,7 @@ export function E2eeAccountPairingRequest(props: {
               {t(
                 cameraState === 'denied'
                   ? 'e2ee.pairing.cameraDenied'
-                  : 'e2ee.verify.cameraUnavailable'
+                  : 'e2ee.scanJoin.cameraUnavailable'
               )}
             </p>
           )}
@@ -640,7 +673,7 @@ export function E2eeAccountPairingApprove(props: {
               {t(
                 cameraState === 'denied'
                   ? 'e2ee.pairing.cameraDenied'
-                  : 'e2ee.verify.cameraUnavailable'
+                  : 'e2ee.scanJoin.cameraUnavailable'
               )}
             </p>
           )}

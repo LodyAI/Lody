@@ -35,6 +35,7 @@ pub mod keys {
     pub const LODY_CODE_COLLAB_V3_STREAMS_SAVE: &str = "LODY_CODE_COLLAB_V3_STREAMS_SAVE";
     pub const LODY_CODE_COLLAB_V3_STREAMS_READ: &str = "LODY_CODE_COLLAB_V3_STREAMS_READ";
     pub const LODY_LORO_STREAMS_WS_ENABLED: &str = "LODY_LORO_STREAMS_WS_ENABLED";
+    pub const LODY_LORO_WASM_MAX_HEAP_MB: &str = "LODY_LORO_WASM_MAX_HEAP_MB";
     pub const LODY_MCP_HTTP_DISABLED: &str = "LODY_MCP_HTTP_DISABLED";
     pub const LODY_MCP_SOCKET_PATH: &str = "LODY_MCP_SOCKET_PATH";
     pub const LODY_MCP_SESSION_ID: &str = "LODY_MCP_SESSION_ID";
@@ -292,6 +293,7 @@ pub struct HostEnv {
     pub auth_site_url: Option<String>,
     pub server_url: Option<String>,
     pub loro_streams_ws_enabled: bool,
+    pub loro_max_heap_mb: Option<u64>,
     pub https_proxy: Option<String>,
     pub no_proxy: Vec<String>,
     pub e2ee_dev_custody: bool,
@@ -334,6 +336,7 @@ impl std::fmt::Debug for HostEnv {
             .field("auth_site_url", &self.auth_site_url)
             .field("server_url", &self.server_url)
             .field("loro_streams_ws_enabled", &self.loro_streams_ws_enabled)
+            .field("loro_max_heap_mb", &self.loro_max_heap_mb)
             .field("https_proxy", &self.https_proxy)
             .field("no_proxy", &self.no_proxy)
             .field("e2ee_dev_custody", &self.e2ee_dev_custody)
@@ -423,6 +426,8 @@ impl HostEnv {
         let loro_streams_ws_enabled = trimmed(keys::LODY_LORO_STREAMS_WS_ENABLED)
             .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
             .unwrap_or(true);
+        let loro_max_heap_mb =
+            trimmed(keys::LODY_LORO_WASM_MAX_HEAP_MB).and_then(|v| v.parse::<u64>().ok());
         let e2ee_dev_custody = trimmed(keys::LODY_E2EE_DEV_CUSTODY)
             .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
         let e2ee_offer_env = trimmed(keys::LODY_E2EE_OFFER);
@@ -492,6 +497,7 @@ impl HostEnv {
             auth_site_url,
             server_url,
             loro_streams_ws_enabled,
+            loro_max_heap_mb,
             https_proxy,
             no_proxy,
             e2ee_dev_custody,

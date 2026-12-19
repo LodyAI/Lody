@@ -44,6 +44,8 @@ import {
   mapGitHubCiState,
   mapGitHubMergeState,
   pullRequestCheckpointId,
+  type PrMergeQueueFailure,
+  type PullRequestCheckOutcome,
   type PullRequestCheckStatus,
   type PullRequestMergeability,
 } from '../sources/pull-requests';
@@ -81,17 +83,17 @@ export type PullRequestSnapshot = {
   number?: number;
   status: PrStatus;
   headSha?: string;
-  checks: PullRequestCheckStatus;
   mergeability: PullRequestMergeability;
   observedAt: number;
-};
+} & PullRequestCheckOutcome;
 
 export type PullRequestWithHead = PullRequestSnapshot & { headSha: string };
 
 export type DeliveryStepDecision =
   | { step: 'create_pr' }
   | { step: 'mark_ready'; pr: PullRequestSnapshot }
-  | { step: 'fix_ci' | 'resolve_conflicts'; attempt: number; pr: PullRequestWithHead }
+  | { step: 'fix_ci'; attempt: number; pr: PullRequestWithHead & { checks: 'failed' } }
+  | { step: 'resolve_conflicts'; attempt: number; pr: PullRequestWithHead }
   | { step: 'merge'; pr: PullRequestWithHead };
 
 export type DeliveryStep = DeliveryStepDecision['step'];
@@ -430,7 +432,9 @@ export function decideDelivery(input: {
   if (!activeUrl || !pr || pr.url !== activeUrl) return emit(activeUrl, { state: 'ci' });
   if (pr.status === 'merged') return { ...emit(activeUrl, { state: 'merged' }), finished: true };
   if (pr.status === 'closed') return stalled('pr_closed');
-  if (pr.mergeability === 'queued') return emit(activeUrl, { state: 'merge' });
+  if (pr.mergeability === 'queued' && pr.checks !== 'failed') {
+    return emit(activeUrl, { state: 'merge' });
+  }
   const lastStepForActive = !lastStepPrUrl(last) || lastStepPrUrl(last) === activeUrl;
   if (lastStepForActive && settledAt !== undefined && pr.observedAt <= settledAt)
     return emit(activeUrl, { state: pr.status === 'draft' ? 'pr' : 'ci' });
@@ -446,24 +450,38 @@ export function decideDelivery(input: {
   const prWithHead: PullRequestWithHead = { ...pr, headSha: pr.headSha };
   const head = prWithHead.headSha;
 
-  const requestRepair = (repair: {
-    step: 'fix_ci' | 'resolve_conflicts';
-    headsKey: 'fixHeads' | 'conflictHeads';
-    enabled: boolean;
-    disabledReason: 'ci_failed' | 'conflicts';
-    limitReason: 'ci_limit' | 'conflict_limit';
-  }): DeliveryDecision => {
+  const requestRepair = (
+    repair:
+      | {
+          step: 'fix_ci';
+          headsKey: 'fixHeads';
+          enabled: boolean;
+          disabledReason: 'ci_failed';
+          limitReason: 'ci_limit';
+          pr: PullRequestWithHead & { checks: 'failed' };
+        }
+      | {
+          step: 'resolve_conflicts';
+          headsKey: 'conflictHeads';
+          enabled: boolean;
+          disabledReason: 'conflicts';
+          limitReason: 'conflict_limit';
+          pr: PullRequestWithHead;
+        }
+  ): DeliveryDecision => {
     if (!repair.enabled) return stalled(repair.disabledReason);
     if (attempts[repair.headsKey].includes(head)) return stalled('no_new_commit');
     if (attempts[repair.headsKey].length >= DELIVERY_ATTEMPT_LIMIT)
       return stalled(repair.limitReason);
     attempts[repair.headsKey] = [...attempts[repair.headsKey], head];
     writePrAttempts(progress, activeUrl, attempts);
-    return emitStep(activeUrl, {
-      step: repair.step,
-      attempt: attempts[repair.headsKey].length,
-      pr: prWithHead,
-    });
+    const attempt = attempts[repair.headsKey].length;
+    return emitStep(
+      activeUrl,
+      repair.step === 'fix_ci'
+        ? { step: 'fix_ci', attempt, pr: repair.pr }
+        : { step: 'resolve_conflicts', attempt, pr: repair.pr }
+    );
   };
 
   if (pr.mergeability === 'conflicts') {
@@ -473,15 +491,17 @@ export function decideDelivery(input: {
       enabled: options.resolveConflicts,
       disabledReason: 'conflicts',
       limitReason: 'conflict_limit',
+      pr: prWithHead,
     });
   }
-  if (pr.checks === 'failed') {
+  if (prWithHead.checks === 'failed') {
     return requestRepair({
       step: 'fix_ci',
       headsKey: 'fixHeads',
       enabled: options.fixCi,
       disabledReason: 'ci_failed',
       limitReason: 'ci_limit',
+      pr: prWithHead,
     });
   }
   if (pr.checks === 'none') {
@@ -639,6 +659,10 @@ const isPrStatus = (value: unknown): value is PrStatus =>
 const isProvider = (value: unknown): value is PrPromptProvider =>
   value === 'github' || value === 'gitlab' || value === 'other';
 
+const mergeQueueFailureSchema = z.object({
+  commitSha: z.string().min(1).optional(),
+});
+
 export function readPullRequestSnapshot(
   ledger: AutomationLedger,
   sessionId: string,
@@ -649,12 +673,21 @@ export function readPullRequestSnapshot(
   const data = checkpoint.data;
   if (!isPrStatus(data.status)) return undefined;
   const provider = isProvider(data.provider) ? data.provider : inferPullRequestProvider(url);
-  const checks = isCheckStatus(data.checks)
+  const rawChecks = isCheckStatus(data.checks)
     ? data.checks
     : mapGitHubCiState((data.ciState ?? null) as SessionPullRequestCiState | null);
   const mergeability = isMergeability(data.mergeability)
     ? data.mergeability
     : mapGitHubMergeState((data.mergeState ?? null) as SessionPullRequestMergeState | null);
+  const parsedMq = mergeQueueFailureSchema.safeParse(data.mergeQueueFailure);
+  const mergeQueueFailure: PrMergeQueueFailure | undefined = parsedMq.success
+    ? parsedMq.data.commitSha
+      ? { commitSha: parsedMq.data.commitSha }
+      : {}
+    : undefined;
+  const checkOutcome: PullRequestCheckOutcome = mergeQueueFailure
+    ? { checks: 'failed', mergeQueueFailure }
+    : { checks: rawChecks };
   return {
     provider,
     url,
@@ -662,7 +695,7 @@ export function readPullRequestSnapshot(
     ...(typeof data.prNumber === 'number' ? { number: data.prNumber } : {}),
     status: data.status,
     ...(typeof data.headSha === 'string' ? { headSha: data.headSha } : {}),
-    checks,
+    ...checkOutcome,
     mergeability,
     observedAt: checkpoint.observedAt,
   };
@@ -914,6 +947,9 @@ function buildDeliveryStepEvent({
             ...(pr.headSha ? { headSha: pr.headSha } : {}),
           }
         : {}),
+      ...(stepDecision.step === 'fix_ci' && stepDecision.pr.mergeQueueFailure
+        ? { mergeQueueFailure: stepDecision.pr.mergeQueueFailure }
+        : {}),
       ...(stepDecision.step === 'merge' && options.mergeMethod
         ? { mergeMethod: options.mergeMethod }
         : {}),
@@ -1023,7 +1059,11 @@ const deliveryStepPayloadSchema = z.discriminatedUnion('step', [
     projectGroup: z.boolean().optional(),
   }),
   z.object({ step: z.literal('mark_ready'), ...prTargetFields }),
-  z.object({ step: z.literal('fix_ci'), ...prTargetFields }),
+  z.object({
+    step: z.literal('fix_ci'),
+    ...prTargetFields,
+    mergeQueueFailure: mergeQueueFailureSchema.optional(),
+  }),
   z.object({ step: z.literal('resolve_conflicts'), ...prTargetFields }),
   z.object({
     step: z.literal('merge'),
@@ -1068,6 +1108,7 @@ export function deliveryRequest(step: string, values: unknown): string | undefin
         repoFullName: payload.repoFullName ?? null,
         prNumber: payload.prNumber ?? null,
         prUrl: payload.prUrl,
+        ...(payload.mergeQueueFailure ? { mergeQueueFailure: payload.mergeQueueFailure } : {}),
       });
       break;
     case 'resolve_conflicts':

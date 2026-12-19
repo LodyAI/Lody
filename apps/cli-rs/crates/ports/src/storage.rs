@@ -1402,6 +1402,31 @@ pub trait AutomationStorePort: Send + Sync {
     ) -> PortResult<usize> {
         Ok(0)
     }
+    fn list_enabled_policy_rules(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _policy: &str,
+    ) -> PortResult<Vec<Value>> {
+        Ok(Vec::new())
+    }
+    fn find_event_receipts(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _event_source: &str,
+        _event_id: &str,
+    ) -> PortResult<Vec<AutomationReceiptRecord>> {
+        Ok(Vec::new())
+    }
+    fn publish_delivery_step_receipt(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _rule: &Value,
+        _event: &Value,
+        _prompt: &str,
+        _now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        Ok(None)
+    }
     fn has_pending_supervisor_work(
         &self,
         _scope: &AutomationWorkspaceScope,

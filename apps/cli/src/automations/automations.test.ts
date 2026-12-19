@@ -2825,6 +2825,71 @@ describe('Auto delivery', () => {
     }
   });
 
+  it.each(['queued', 'ejected'] as const)(
+    'triggers fix_ci instead of merge_failed when merge queue checks fail (%s)',
+    (phase) => {
+      const opts = { fixCi: true, resolveConflicts: true, merge: true };
+      const ledger = enabled(opts);
+      try {
+        const head1 = 'a'.repeat(40);
+        const head2 = 'b'.repeat(40);
+        const mqCommit = 'c'.repeat(40);
+
+        observePullRequests(ledger, linked, 'owner/project', [pr(head1, 's', 'c')], 100);
+        expect(advanceDelivery({ ledger, meta: linked, options: opts, now: 101 }).step?.step).toBe(
+          'merge'
+        );
+        deliver(ledger, 102);
+        settleAll(ledger, 105);
+
+        observePullRequests(
+          ledger,
+          linked,
+          'owner/project',
+          [{ ...pr(head1, 's', 'c'), queuedForMerge: true }],
+          110
+        );
+        const queued = advanceDelivery({ ledger, meta: linked, options: opts, now: 111 });
+        expect(queued.step).toBeUndefined();
+        expect(queued.status).toEqual({ state: 'merge', prUrl });
+
+        observePullRequests(
+          ledger,
+          linked,
+          'owner/project',
+          [
+            {
+              ...pr(head1, 'f', 'c'),
+              ...(phase === 'queued' ? { queuedForMerge: true as const } : {}),
+              mergeQueueFailure: { commitSha: mqCommit },
+            },
+          ],
+          120
+        );
+        const fixStep = advanceDelivery({ ledger, meta: linked, options: opts, now: 121 });
+        expect(fixStep.step).toMatchObject({ step: 'fix_ci', attempt: 1, pr: { headSha: head1 } });
+        expect(fixStep.status).toEqual({ state: 'fix', attempt: 1, prUrl });
+        const fixDelivery = required(ledger.deliveries()[0]);
+        expect(fixDelivery.event.data).toMatchObject({
+          step: 'fix_ci',
+          mergeQueueFailure: { commitSha: mqCommit },
+        });
+        expect(deliveryRequest('fix_ci', fixDelivery.event.data)).toContain(
+          `Fix the failing merge queue CI checks of owner/project pull request #42: ${prUrl} (merge queue commit ${mqCommit})`
+        );
+
+        deliver(ledger, 122);
+        settleAll(ledger, 125);
+        observePullRequests(ledger, linked, 'owner/project', [pr(head2, 's', 'c')], 130);
+        expect(
+          advanceDelivery({ ledger, meta: linked, options: opts, now: 131 }).step
+        ).toMatchObject({ step: 'merge', pr: { headSha: head2 } });
+      } finally {
+        ledger.close();
+      }
+    }
+  );
+
   it('delivers multiple PRs across and within repositories sequentially', () => {
     const firstUrl = 'https://github.com/owner/project/pull/42';
     const secondUrl = 'https://github.com/owner/project/pull/43';
