@@ -100,6 +100,7 @@ import { appendGitConfigEnvOverlay } from '@/lib/git/git-config-env';
 import { createSessionPullRequestLinks } from '@/lib/session-pr-links';
 import {
   GitCredentialBroker,
+  isGitCredentialLeaseContextReadable,
   LODY_GIT_CRED_BROKER_STATE_FILE_ENV,
   LODY_GIT_CRED_CONTEXT_TOKEN_ENV,
   LODY_GIT_CRED_CONTEXT_FILE_ENV,
@@ -483,6 +484,12 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   }
   pluginToolMountExpired(session: ISession) {
     return this.pluginToolMounts.get(session)?.() === false;
+  }
+  githubCredentialsNeedRefresh(session: ISession): boolean {
+    const credentials = session.getGitHubCredentials?.();
+    if (!credentials || credentials.mode !== 'managed') return false;
+    const { lease } = credentials;
+    return !lease.active || !isGitCredentialLeaseContextReadable(lease);
   }
   private readonly sessions = new Map<SessionId, Session>();
   private readonly gitIdentityProfileCache = new Map<
@@ -1735,22 +1742,45 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     }
     const { lease } = credentials;
     if (
-      !lease.active ||
       lease.context.sessionId !== session.sessionId ||
       lease.context.machineId !== this.machineId
     ) {
       throw new GitCredentialContextError({ message: 'github_runtime_context_invalid' });
+    }
+    const canReplaceMounted = () =>
+      ownerChange === 'replace-before-prompt' && this.getSession(session.sessionId) === session;
+    if (!lease.active) {
+      if (canReplaceMounted()) {
+        await this.retireSessionForReconfiguration(session);
+        return 'retired';
+      }
+      throw new GitCredentialContextError({ message: 'github_runtime_context_invalid' });
+    }
+    if (!isGitCredentialLeaseContextReadable(lease)) {
+      if (canReplaceMounted()) {
+        try {
+          lease.revoke();
+        } finally {
+          await this.retireSessionForReconfiguration(session);
+        }
+        return 'retired';
+      }
+      throw new GitCredentialContextError({ message: 'github_runtime_context_unreadable' });
     }
     const owner = await this.resolveGitHubOwner(
       session.sessionId,
       lease.context.requesterUserId === requesterUserId ? requesterUserId : undefined
     );
     // The runtime may have been retired while trusted metadata was loading.
-    if (!lease.active)
+    if (!lease.active) {
+      if (canReplaceMounted()) {
+        await this.retireSessionForReconfiguration(session);
+        return 'retired';
+      }
       throw new GitCredentialContextError({ message: 'github_runtime_context_released' });
+    }
     if (lease.context.requesterUserId !== owner) {
-      const replace =
-        ownerChange === 'replace-before-prompt' && this.getSession(session.sessionId) === session;
+      const replace = canReplaceMounted();
       try {
         lease.revoke();
       } finally {
@@ -1762,6 +1792,17 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       }
       if (replace) return 'retired';
       throw new GitCredentialContextError({ message: 'github_owner_changed' });
+    }
+    if (!isGitCredentialLeaseContextReadable(lease)) {
+      if (canReplaceMounted()) {
+        try {
+          lease.revoke();
+        } finally {
+          await this.retireSessionForReconfiguration(session);
+        }
+        return 'retired';
+      }
+      throw new GitCredentialContextError({ message: 'github_runtime_context_unreadable' });
     }
   }
 

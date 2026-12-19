@@ -8932,6 +8932,7 @@ export class SessionExecutionService {
               );
               const nonIdentityReconfigure = Boolean(
                 self.deps.sessionManager.pluginToolMountExpired?.(mounted) ||
+                self.deps.sessionManager.githubCredentialsNeedRefresh?.(mounted) ||
                 JSON.stringify(mounted.getMemoryBinding?.() ?? null) !==
                   JSON.stringify(acpSessionConfig.memory ?? null) ||
                 (yield* self.tryPromise(() =>

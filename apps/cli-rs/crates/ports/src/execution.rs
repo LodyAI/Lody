@@ -1617,7 +1617,7 @@ pub struct ActiveInvocationContext {
 /// Credential and bootstrap variables a Lody process must never pass to an agent or a user
 /// terminal. `lody-env` keeps its own copy because it cannot depend on ports; the entry crate
 /// tests that both lists stay equal.
-pub const CHILD_CREDENTIAL_ENV_BLOCKLIST: [&str; 14] = [
+pub const CHILD_CREDENTIAL_ENV_BLOCKLIST: [&str; 15] = [
     "ELECTRON_RUN_AS_NODE",
     "LODY_APP_SERVER_HOST_SECRET",
     "LODY_APP_SERVER_RUNNER_TOKEN",
@@ -1628,6 +1628,7 @@ pub const CHILD_CREDENTIAL_ENV_BLOCKLIST: [&str; 14] = [
     "LODY_GIT_CRED_BROKER_STATE_FILE",
     "LODY_GIT_CRED_BROKER_TOKEN",
     "LODY_GIT_CRED_BROKER_URL",
+    "LODY_GIT_CRED_CONTEXT_FILE",
     "LODY_GIT_CRED_CONTEXT_TOKEN",
     "LODY_MANAGED_GH_TOKEN_SHA256",
     "GH_TOKEN",

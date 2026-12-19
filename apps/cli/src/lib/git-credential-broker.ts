@@ -2,7 +2,7 @@ import http from 'http';
 import { writePrivateCredentialFile } from './private-credential-file';
 import { Data, Effect } from 'effect';
 import { randomBytes, timingSafeEqual } from 'crypto';
-import { existsSync, mkdirSync, writeFileSync, unlinkSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'fs';
 import path from 'path';
 import { Logger, getLogger } from '@/utils/logger';
 import { GitHubTokenFetchError } from '@/lib/github-token-manager';
@@ -54,6 +54,29 @@ export interface GitCredentialLease {
   /** Immediate revocation on ownership changes; ordinary cleanup is scope-owned. */
   revoke(): void;
 }
+
+/**
+ * Verifies that a managed lease's pinned context file is still readable and
+ * matches the lease token and schema, preventing live sessions from repeatedly
+ * failing with `context_unreadable` after context rotation or removal.
+ */
+export const isGitCredentialLeaseContextReadable = (lease: GitCredentialLease): boolean => {
+  if (!lease.contextFilePath) return true;
+  try {
+    const parsed = JSON.parse(readFileSync(lease.contextFilePath, 'utf8')) as {
+      version?: unknown;
+      contextToken?: unknown;
+      allowLocalAuth?: unknown;
+    };
+    return (
+      parsed?.version === 1 &&
+      parsed.contextToken === lease.contextToken &&
+      typeof parsed.allowLocalAuth === 'boolean'
+    );
+  } catch {
+    return false;
+  }
+};
 
 export class GitCredentialContextError extends Data.TaggedError('GitCredentialContextError')<{
   readonly message: string;
