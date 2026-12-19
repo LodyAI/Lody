@@ -1199,6 +1199,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
                         .ensure_watcher(self.engine(), &workspace_id.0, &key);
                     return hit;
                 }
+                let _cold_guard = self.cold_export_lock.lock();
                 let (snap_tx, mut replica) = self.load_flock_replica(workspace_id, &key)?;
                 let server_vv = replica.version();
                 let server_version = encode_flock_vv(&server_vv)?;
@@ -1209,6 +1210,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
                     on_chunk,
                 )?;
                 drop(replica);
+                drop(_cold_guard);
                 self.flock_sync_cache.seed_room(
                     &workspace_id.0,
                     &key,
@@ -1256,11 +1258,13 @@ impl DataPlaneSyncPort for LoroEngineHub {
                         .ensure_watcher(self.engine(), &workspace_id.0, &key);
                     return hit;
                 }
+                let _cold_guard = self.cold_export_lock.lock();
                 let (snap_tx, mut replica) = self.load_flock_replica(workspace_id, &key)?;
                 let server_vv = replica.version();
                 let server_version = encode_flock_vv(&server_vv)?;
                 let exported = replica.export_json_with_report(have_vv.as_ref(), None, None);
                 drop(replica);
+                drop(_cold_guard);
                 if !exported.report.is_empty() {
                     return Err(PortError::new(
                         PortErrorKind::Internal,

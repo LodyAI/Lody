@@ -699,8 +699,8 @@ impl CloudCoordinator {
             let ws = WorkspaceId(workspace_id.to_string());
             let room_owned = room.clone();
             let have_ver_req = have_ver.clone();
-            const OUTBOUND_FLOCK_CHUNK_BYTES: usize = 512 * 1024;
-            let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+            const OUTBOUND_FLOCK_CHUNK_BYTES: usize = 256 * 1024;
+            let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
             let export_handle = tokio::task::spawn_blocking(move || {
                 let mut send_chunk = |chunk: Vec<u8>| -> PortResult<()> {
                     if chunk.is_empty() {

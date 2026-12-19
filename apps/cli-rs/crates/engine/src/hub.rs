@@ -178,6 +178,9 @@ pub struct LoroEngineHub {
     session_doc_locks: SessionDocLockMap,
     push_sink_slot: RwLock<Option<Arc<dyn DataPlanePushSink>>>,
     pub(crate) flock_sync_cache: crate::flock_sync_cache::FlockSyncCache,
+    /// Serializes cold full-room Flock exports across workspaces/rooms so two
+    /// `FlockExportRaw` + `Flock::from_file` buffers never stack in RAM concurrently.
+    pub(crate) cold_export_lock: Mutex<()>,
 }
 
 fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
@@ -302,6 +305,7 @@ impl LoroEngineHub {
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
             flock_sync_cache: crate::flock_sync_cache::FlockSyncCache::new(),
+            cold_export_lock: Mutex::new(()),
         }))
     }
 
@@ -331,6 +335,7 @@ impl LoroEngineHub {
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
             flock_sync_cache: crate::flock_sync_cache::FlockSyncCache::new(),
+            cold_export_lock: Mutex::new(()),
         })
     }
 
