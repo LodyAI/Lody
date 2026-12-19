@@ -664,6 +664,79 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     });
   });
 
+  it('routes permission requests past queued user tails and onto explicit finalized continuations via Roost index', async () => {
+    const fixture = await nativeFixture();
+    await fixture.backend.appendHistoryTurn(nativeUser('u-1'));
+    await fixture.backend.appendHistoryTurn({
+      ...nativeAssistant('a-1'),
+      items: [{ type: 'tool_call', toolCallId: 'tc-shared', status: 'completed' }],
+    });
+    await fixture.backend.applyHistoryAction({
+      kind: 'finish-assistant',
+      turnId: 'a-1',
+      endedAt: 100,
+    });
+    await fixture.backend.appendHistoryTurn(nativeUser('u-2'));
+    await fixture.backend.appendHistoryTurn(nativeAssistant('a-2'));
+    await fixture.backend.appendHistoryTurn({ ...nativeUser('u-queued'), status: 'pending' });
+
+    const req = (toolCallId: string) => ({
+      sessionId: 'acp-test',
+      toolCall: { toolCallId, title: 'Bash', kind: 'execute' as const },
+      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' as const }],
+    });
+    // Fallback walks past the queued user turn to the active assistant a-2.
+    expect(
+      (
+        await fixture.backend.applyHistoryAction({
+          kind: 'permission-request',
+          requestId: 'req-queued',
+          request: req('tc-queued'),
+        })
+      ).matched
+    ).toBe(true);
+    // Finalize a-2: active target refuses, finalized-continuation attaches to a-2 without touching a-1.
+    await fixture.backend.applyHistoryAction({
+      kind: 'finish-assistant',
+      turnId: 'a-2',
+      endedAt: 200,
+    });
+    expect(
+      (
+        await fixture.backend.applyHistoryAction({
+          kind: 'permission-request',
+          requestId: 'req-refused',
+          request: req('tc-shared'),
+          target: { mode: 'active', assistantEntryId: 'a-2' },
+        })
+      ).matched
+    ).toBe(false);
+    expect(
+      (
+        await fixture.backend.applyHistoryAction({
+          kind: 'permission-request',
+          requestId: 'req-bg',
+          request: req('tc-shared'),
+          target: { mode: 'finalized-continuation', assistantEntryId: 'a-2' },
+        })
+      ).matched
+    ).toBe(true);
+    expect(await fixture.backend.readTurn('a-1')).toMatchObject({
+      state: 'ready',
+      turn: { items: [{ type: 'tool_call', toolCallId: 'tc-shared', status: 'completed' }] },
+    });
+    expect(await fixture.backend.readTurn('a-2')).toMatchObject({
+      state: 'ready',
+      turn: {
+        finished: true,
+        items: [
+          { toolCallId: 'tc-queued', permissionRequest: { requestId: 'req-queued' } },
+          { toolCallId: 'tc-shared', permissionRequest: { requestId: 'req-bg' } },
+        ],
+      },
+    });
+  });
+
   it('copies a held source snapshot with a new Fork notice before target initialization', async () => {
     const source = await nativeFixture();
     const target = await nativeFixture();

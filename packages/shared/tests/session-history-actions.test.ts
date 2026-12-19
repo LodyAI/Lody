@@ -493,6 +493,114 @@ for (const backend of ['loro'] as const)
       });
       data.dispose();
     });
+    it('attaches fallback permissions past queued user tail only when latest assistant is active', async () => {
+      const data = create();
+      await data.commands.appendTurn(row('u1', 'user'));
+      await data.commands.appendTurn({ ...row('active-assistant'), items: [] });
+      await data.commands.appendTurn({ ...row('u2-queued', 'user'), status: 'pending' });
+      const request = {
+        sessionId: 'acp',
+        toolCall: { toolCallId: 'tc-before-stream', title: 'Bash', kind: 'execute' as const },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' as const }],
+      };
+      expect(
+        (
+          await data.commands.applyHistoryAction({
+            kind: 'permission-request',
+            requestId: 'req-queued-tail',
+            request,
+          })
+        ).matched
+      ).toBe(true);
+      expect((await data.history.readAll())[1]?.items).toMatchObject([
+        { toolCallId: 'tc-before-stream', permissionRequest: { requestId: 'req-queued-tail' } },
+      ]);
+
+      await data.commands.applyHistoryAction({
+        kind: 'finish-assistant',
+        turnId: 'active-assistant',
+        endedAt: 100,
+      });
+      expect(
+        (
+          await data.commands.applyHistoryAction({
+            kind: 'permission-request',
+            requestId: 'req-after-finish',
+            request: { ...request, toolCall: { ...request.toolCall, toolCallId: 'tc-late' } },
+          })
+        ).matched
+      ).toBe(false);
+      data.dispose();
+    });
+    it('attaches to a finalized assistant only with an explicit finalized-continuation target (existing and fallback tool)', async () => {
+      const data = create();
+      await data.commands.appendTurn({
+        ...row('earlier-finished'),
+        finished: true,
+        endedAt: 50,
+        items: [{ type: 'tool_call', toolCallId: 'tc-bg', status: 'completed' }],
+      });
+      await data.commands.appendTurn({
+        ...row('continuation-assistant'),
+        finished: true,
+        endedAt: 100,
+        items: [{ type: 'tool_call', toolCallId: 'tc-bg', status: 'pending' }],
+      });
+      const request = {
+        sessionId: 'acp',
+        toolCall: { toolCallId: 'tc-bg', title: 'Run follow-up', kind: 'execute' as const },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' as const }],
+      };
+      expect(
+        (
+          await data.commands.applyHistoryAction({
+            kind: 'permission-request',
+            requestId: 'req-active-mode',
+            request,
+            target: { mode: 'active', assistantEntryId: 'continuation-assistant' },
+          })
+        ).matched
+      ).toBe(false);
+
+      const continuationTarget = {
+        mode: 'finalized-continuation',
+        assistantEntryId: 'continuation-assistant',
+      } as const;
+      expect(
+        (
+          await data.commands.applyHistoryAction({
+            kind: 'permission-request',
+            requestId: 'req-bg',
+            request,
+            target: continuationTarget,
+          })
+        ).matched
+      ).toBe(true);
+      expect(
+        (
+          await data.commands.applyHistoryAction({
+            kind: 'permission-request',
+            requestId: 'req-bg-fallback',
+            request: {
+              ...request,
+              toolCall: { toolCallId: 'tc-bg-new', title: 'Ask follow-up', kind: 'execute' },
+            },
+            target: continuationTarget,
+          })
+        ).matched
+      ).toBe(true);
+      const turns = await data.history.readAll();
+      expect(turns[0]?.items?.[0]).toEqual({
+        type: 'tool_call',
+        toolCallId: 'tc-bg',
+        status: 'completed',
+      });
+      expect(turns[1]?.items).toMatchObject([
+        { toolCallId: 'tc-bg', permissionRequest: { requestId: 'req-bg' } },
+        { toolCallId: 'tc-bg-new', permissionRequest: { requestId: 'req-bg-fallback' } },
+      ]);
+      data.dispose();
+    });
     it('finishes only the requested assistant and preserves its original end time', async () => {
       const data = create();
       await seed(data);
