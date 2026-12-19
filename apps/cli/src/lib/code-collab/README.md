@@ -4,6 +4,24 @@ Binding rules live in [AGENTS.md](AGENTS.md); this file is the navigation index.
 Current behavior and protocol references: [file surfaces](../../../../../.agents/docs/sessions-file-surfaces.md). The old v1
 host/runtime/CRDT capture implementation has been removed from this directory.
 
+## Node v3 reads
+
+With `LODY_CODE_COLLAB_V3_STREAMS_READ=1`, an ordinary Node Host offers a
+local read handshake. With cloud composition, HTTPS authorization and Streams,
+it also registers a read context. Restart with the flag unset to stop offering
+it. Legacy methods remain separate. An already connected client can require
+a fresh workspace connection after withdrawal.
+
+- [Streams authorization](streams-v3-read.ts) verifies each signed request,
+  shares pending authorizations and rechecks the resolved Session and expiry
+  before sending an authenticated response. No proactive revocation is assumed.
+- [Reader](v3-reader.ts) binds pages, file handles and comparisons to their
+  original scope. It reads bounded files into memory, returns at most two raw
+  blocks per reply and reuses isolated read-only Diff manifests. It has no
+  Save, binary IPC framing, E2EE or remote proxy route.
+
+## Turn lifecycle
+
 Turn completion, error and Stop await shared-state refresh before Turn release,
 within the execution owner's statistics budget.
 The service owns cancellation and per-attempt deadlines: `taskTimeoutMs` for embedded

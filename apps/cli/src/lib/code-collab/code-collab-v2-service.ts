@@ -426,6 +426,7 @@ export class CodeCollabV2Service {
         readonly workspaceRoot: string;
       }) => Promise<void>;
       readonly readOnly?: boolean;
+      readonly allowManifestPath?: (relative: string) => boolean;
       readonly publishFileIndex?: CodeCollabV2FileIndexPublisher;
       readonly maxRawTextBytes?: number;
       readonly maxCompressedBytes?: number;
@@ -1507,6 +1508,10 @@ export class CodeCollabV2Service {
             });
         }
       }
+      if (this.deps.allowManifestPath) {
+        const allow = this.deps.allowManifestPath;
+        paths = paths.filter((item) => allow(item.path));
+      }
       paths.sort((a, b) =>
         a.path === request.focusPath
           ? -1
@@ -2130,6 +2135,14 @@ export class CodeCollabV2Service {
       );
     }
     return handle;
+  }
+
+  /** Only the internal v3 adapter supplies keys from its isolated manifest registry. */
+  async readManifestSide(sessionId: string, key: CodeCollabDiffBlobKey) {
+    if (!this.deps.readOnly || !this.deps.allowManifestPath)
+      throw new Error('Read-only manifest required');
+    const root = await this.resolveRequestDirectoryPath(sessionId as SessionId, '.');
+    return this.readDiffBlobBytes(sessionId, key, root);
   }
 
   private async readDiffBlobBytes(
@@ -4185,7 +4198,7 @@ function decodeUtf8(bytes: Uint8Array): string {
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
 }
 
-function detectTextFormat(bytes: Uint8Array): CodeCollabV2TextFormat {
+export function detectTextFormat(bytes: Uint8Array): CodeCollabV2TextFormat {
   return {
     encoding: 'utf8',
     bom: bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf,
