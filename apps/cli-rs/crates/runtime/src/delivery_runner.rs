@@ -35,6 +35,18 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 const DELIVERY_RECONCILE_INTERVAL_MS: i64 = 15_000;
 
+fn delivery_status_lock_for(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    runtime
+        .workspaces
+        .read()
+        .get(workspace_id)
+        .and_then(|m| m.delivery_status_lock().cloned())
+        .unwrap_or_else(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+}
+
 fn read_pull_request_snapshot(
     store: &dyn AutomationStorePort,
     scope: &AutomationWorkspaceScope,
@@ -347,7 +359,7 @@ pub(crate) async fn advance_workspace_delivery(
     if runtime.deps.storage_lease_mode != StorageLeaseMode::OnlineHost {
         return Ok(None);
     }
-    let delivery_lock = runtime.delivery_status_lock_for(workspace_id);
+    let delivery_lock = delivery_status_lock_for(runtime, workspace_id);
     let _status_guard = delivery_lock.lock().await;
 
     let scope = AutomationWorkspaceScope {
@@ -530,9 +542,56 @@ pub(crate) async fn advance_workspace_delivery(
     Ok(Some(now_ms.saturating_add(DELIVERY_RECONCILE_INTERVAL_MS)))
 }
 
+/// Applies `configure_session_settings` serialized with `delivery_status_lock`, then releases
+/// the lock before cancelling any unsent delivery receipts (AB-BA lock order).
+pub(crate) async fn configure_session_settings_with_delivery(
+    runtime: &DaemonRuntime,
+    scope: AutomationWorkspaceScope,
+    session_id: SessionId,
+    principal_uid: UserId,
+    settings: Value,
+    now_ms: i64,
+) -> PortResult<Value> {
+    let delivery_lock = delivery_status_lock_for(runtime, &scope.workspace_id);
+    let (payload, cancel_event_id) = {
+        let _status_guard = delivery_lock.lock().await;
+        let rt_clone = runtime.clone();
+        let scope_c = scope.clone();
+        let sid_c = session_id.clone();
+        tokio::task::spawn_blocking(move || -> PortResult<(Value, Option<String>)> {
+            let store = rt_clone.deps.automation_store.as_ref();
+            let previous = store
+                .read_session_settings(&scope_c, &sid_c)
+                .unwrap_or(Value::Null);
+            let updated = store.configure_session_settings(
+                &scope_c,
+                &sid_c,
+                &principal_uid,
+                &settings,
+                now_ms,
+            )?;
+            let cancel_ev = apply_auto_deliver_configure_locked(
+                &rt_clone, &scope_c, &sid_c, &previous, &settings, now_ms,
+            );
+            Ok((updated, cancel_ev))
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??
+    };
+    if let Some(event_id) = cancel_event_id {
+        let store = std::sync::Arc::clone(&runtime.deps.automation_store);
+        tokio::task::spawn_blocking(move || {
+            cancel_unsent_delivery_receipts(store.as_ref(), &scope, &event_id, now_ms);
+        })
+        .await
+        .log_warn_if_err("delivery.cancel_receipts_join");
+    }
+    Ok(payload)
+}
+
 /// Updates delivery epoch / meta under `delivery_status_lock`. Returns an optional event id
 /// whose unsent receipts must be cancelled by the caller *after* releasing `delivery_status_lock`.
-pub(crate) fn apply_auto_deliver_configure_locked(
+fn apply_auto_deliver_configure_locked(
     runtime: &DaemonRuntime,
     scope: &AutomationWorkspaceScope,
     session_id: &SessionId,
@@ -575,7 +634,7 @@ pub(crate) fn apply_auto_deliver_configure_locked(
 }
 
 /// Cancels unsent delivery receipts via CAS (`update_receipt_if_state`). Must run outside `delivery_status_lock`.
-pub(crate) fn cancel_unsent_delivery_receipts(
+fn cancel_unsent_delivery_receipts(
     store: &dyn AutomationStorePort,
     scope: &AutomationWorkspaceScope,
     event_id: &str,
