@@ -1,3 +1,4 @@
+import { createCipheriv, createHmac, randomBytes } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   AgentConfigId,
@@ -8,6 +9,27 @@ import type {
   SessionId,
   WorkspaceId,
 } from '@lody/shared';
+
+const testReplyRoot = Buffer.alloc(32, 17);
+async function sealReply(machineId: string, signature: string, payload: unknown) {
+  const envelope = await encryptCodeCollabV2RpcPayload('owner-1', null);
+  const key = createHmac('sha256', testReplyRoot)
+    .update('lody.rpc.machine.v1\0' + machineId)
+    .digest();
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from('lody.rpc.reply.v1\0' + signature));
+  const ciphertext = Buffer.concat([
+    cipher.update(JSON.stringify(payload)),
+    cipher.final(),
+    cipher.getAuthTag(),
+  ]);
+  return {
+    ...envelope,
+    iv: iv.toString('base64url'),
+    ciphertext: ciphertext.toString('base64url'),
+  };
+}
 
 const configId = 'config-1' as AgentConfigId;
 
@@ -72,6 +94,7 @@ vi.mock('@loro-dev/streams-client', async (importOriginal) => {
 
 import {
   DS_WS_SUBPROTOCOL_V1_1,
+  WS_LEFT_REASON,
   acquireDurableWsMultiplexer,
   decodeClientFrame,
   deriveWsAuthPoolKey,
@@ -81,6 +104,7 @@ import {
   type WsAppendFrame,
 } from '@loro-dev/streams-client';
 import {
+  DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
   LoroStreamsGatewayError,
   LoroStreamsLiveModePolicy,
@@ -3349,6 +3373,188 @@ describe('createLoroStreamsJsonStreamClient', () => {
       lease.release();
     }
   });
+
+  it.each([
+    ['omitted timeout', undefined],
+    ['explicit undefined connectTimeoutMs', { connectTimeoutMs: undefined }],
+  ] as const)(
+    'defaults stalled JSON appends to 30s when created with %s',
+    async (_label, timeout) => {
+      vi.useFakeTimers();
+      useRealStreamsClient = true;
+      const stalledFetch = vi.fn(
+        (_url: string | URL, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal;
+            if (!signal) return;
+            const onAbort = () => {
+              reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+            };
+            if (signal.aborted) {
+              onAbort();
+              return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
+          })
+      );
+
+      try {
+        const client = createLoroStreamsJsonStreamClient({
+          bucketId: 'bucket-1',
+          getToken: async () => 'token-1',
+          baseUrl: 'https://streams.example.com',
+          fetchImpl: stalledFetch as unknown as typeof fetch,
+          ...(timeout ? { timeout } : {}),
+        });
+
+        let settled = false;
+        const appendResult = client
+          .appendJson('workspace-1:rpc:req:machine-1', { jsonrpc: '2.0', id: 'req-1' })
+          .then(
+            () => {
+              settled = true;
+              return undefined;
+            },
+            (error: unknown) => {
+              settled = true;
+              return error;
+            }
+          );
+
+        await vi.advanceTimersByTimeAsync(DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS - 1);
+        expect(stalledFetch).toHaveBeenCalledTimes(1);
+        expect(settled).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(1);
+        const error = await appendResult;
+        expect(settled).toBe(true);
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).toContain('code=timeout, phase=upload');
+        expect((error as Error).message).toContain(
+          `exceeded ${DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS}ms`
+        );
+      } finally {
+        useRealStreamsClient = false;
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('defaults stalled stream ensure requests to 30s and honors explicit timeout overrides', async () => {
+    vi.useFakeTimers();
+    useRealStreamsClient = true;
+    const createStalledFetch = () =>
+      vi.fn(
+        (_url: string | URL, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal;
+            if (!signal) return;
+            const onAbort = () => {
+              reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+            };
+            if (signal.aborted) {
+              onAbort();
+              return;
+            }
+            signal.addEventListener('abort', onAbort, { once: true });
+          })
+      );
+
+    try {
+      const defaultClient = createLoroStreamsJsonStreamClient({
+        bucketId: 'bucket-1',
+        getToken: async () => 'token-1',
+        baseUrl: 'https://streams.example.com',
+        fetchImpl: createStalledFetch() as unknown as typeof fetch,
+      });
+
+      let ensureSettled = false;
+      const ensureResult = defaultClient.ensureJsonStream('workspace-1:rpc:req:machine-1').then(
+        () => {
+          ensureSettled = true;
+          return undefined;
+        },
+        (error: unknown) => {
+          ensureSettled = true;
+          return error;
+        }
+      );
+
+      await vi.advanceTimersByTimeAsync(DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS - 1);
+      expect(ensureSettled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const ensureError = await ensureResult;
+      expect(ensureError).toBeInstanceOf(Error);
+      expect((ensureError as Error).message).toContain('code=timeout, phase=connect');
+      expect((ensureError as Error).message).toContain(
+        `exceeded ${DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS}ms`
+      );
+
+      const shortConnectClient = createLoroStreamsJsonStreamClient({
+        bucketId: 'bucket-1',
+        getToken: async () => 'token-1',
+        baseUrl: 'https://streams.example.com',
+        fetchImpl: createStalledFetch() as unknown as typeof fetch,
+        timeout: { connectTimeoutMs: 5_000 },
+      });
+
+      let shortSettled = false;
+      const shortAppendResult = shortConnectClient
+        .appendJson('workspace-1:rpc:req:machine-1', { jsonrpc: '2.0', id: 'req-short' })
+        .then(
+          () => {
+            shortSettled = true;
+            return undefined;
+          },
+          (error: unknown) => {
+            shortSettled = true;
+            return error;
+          }
+        );
+
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(shortSettled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const shortError = await shortAppendResult;
+      expect(shortError).toBeInstanceOf(Error);
+      expect((shortError as Error).message).toContain('exceeded 5000ms');
+
+      const uploadOverrideClient = createLoroStreamsJsonStreamClient({
+        bucketId: 'bucket-1',
+        getToken: async () => 'token-1',
+        baseUrl: 'https://streams.example.com',
+        fetchImpl: createStalledFetch() as unknown as typeof fetch,
+        timeout: { connectTimeoutMs: 5_000, uploadTimeoutMs: 12_000 },
+      });
+
+      let overrideSettled = false;
+      const overrideAppendResult = uploadOverrideClient
+        .appendJson('workspace-1:rpc:req:machine-1', { jsonrpc: '2.0', id: 'req-override' })
+        .then(
+          () => {
+            overrideSettled = true;
+            return undefined;
+          },
+          (error: unknown) => {
+            overrideSettled = true;
+            return error;
+          }
+        );
+
+      await vi.advanceTimersByTimeAsync(11_999);
+      expect(overrideSettled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const overrideError = await overrideAppendResult;
+      expect(overrideError).toBeInstanceOf(Error);
+      expect((overrideError as Error).message).toContain('exceeded 12000ms');
+    } finally {
+      useRealStreamsClient = false;
+      vi.useRealTimers();
+    }
+  });
 });
 
 // Regression coverage for cf80d2c12, which pinned the browser Machine RPC
@@ -3473,7 +3679,8 @@ describe('machine RPC response live transport fallback', () => {
   const inputRecoveryHarness = (
     policy = new LoroStreamsLiveModePolicy(),
     holdAppend = false,
-    abortThrows = false
+    abortThrows = false,
+    readFailure?: () => Error | undefined | Promise<Error>
   ) => {
     const appendEntered = signal(),
       appendReleased = signal(),
@@ -3506,6 +3713,8 @@ describe('machine RPC response live transport fallback', () => {
           },
         });
         await onBatch({ messages: [], nextOffset: '42', cursor: 'cursor-42', upToDate: true });
+        const failure = await readFailure?.();
+        if (failure) throw failure;
         await untilAborted(options?.signal);
         if (abortThrows) throw new DOMException('Aborted', 'AbortError');
       },
@@ -3568,6 +3777,328 @@ describe('machine RPC response live transport fallback', () => {
       waitForAppends,
     };
   };
+
+  it.each(['wake', 'foreground'])(
+    'recovers via %s during a 60s response backoff before the original deadline',
+    async (trigger) => {
+      let offline = true;
+      const h = inputRecoveryHarness(undefined, false, false, () =>
+        offline ? new Error('offline') : undefined
+      );
+      try {
+        await h.dispatcher.start();
+        await vi.advanceTimersByTimeAsync(64_000);
+        expect(h.reads.map((read) => read.offset)).toEqual(['-1', ...Array(6).fill('42')]);
+        offline = false;
+        if (trigger === 'wake') h.dispatcher.wake();
+        const pending =
+          trigger === 'wake' ? h.client.requestMachineStatus({ timeoutMs: 15_000 }) : h.input();
+        await h.waitForAppends(1);
+        await vi.advanceTimersByTimeAsync(
+          trigger === 'wake' ? 0 : HISTORY_INPUT_RESPONSE_RECOVERY_MS
+        );
+        expect(h.reads[7]?.offset).toBe('42');
+        if (trigger === 'foreground') expect(h.reads[7]?.mode).toBe('long-poll');
+        await h.reads[7]!.reply([
+          trigger === 'wake'
+            ? machineStatusResponse(h.requests[0]!.id, 'machine-1')
+            : await h.receipt(),
+        ]);
+        await expect(pending).resolves.toMatchObject({ success: true });
+        expect(h.requests).toHaveLength(1);
+      } finally {
+        h.dispatcher.stop();
+      }
+    }
+  );
+
+  it.each(['ordinary', 'wake', 'foreground', 'rate-limited'])(
+    'keeps reading for appended calls after a failed %s probe without another online event',
+    async (trigger) => {
+      let unavailable = true;
+      let retryAfterMs = 0;
+      const h = inputRecoveryHarness(undefined, false, false, () =>
+        unavailable
+          ? new LoroStreamsGatewayError('unavailable', 503, undefined, retryAfterMs)
+          : undefined
+      );
+      try {
+        await h.dispatcher.start();
+        await vi.advanceTimersByTimeAsync(64_000);
+        if (trigger === 'rate-limited') retryAfterMs = 20_000;
+        if (trigger === 'wake') h.dispatcher.wake();
+        const pending =
+          trigger === 'foreground'
+            ? h.input()
+            : h.client.requestMachineStatus({ timeoutMs: retryAfterMs ? 30_000 : 15_000 });
+        await h.waitForAppends(1);
+        const restart =
+          trigger === 'ordinary'
+            ? h.client.requestMachineRestart({
+                requesterUserId: 'user-1',
+                requestToken: 'test',
+                requestId: 'restart-1',
+              })
+            : undefined;
+        if (restart) await h.waitForAppends(2);
+        await vi.advanceTimersByTimeAsync(
+          trigger === 'foreground' ? HISTORY_INPUT_RESPONSE_RECOVERY_MS : 0
+        );
+        await vi.advanceTimersByTimeAsync(1_000);
+        unavailable = false;
+        await vi.advanceTimersByTimeAsync((retryAfterMs || 10_000) - 1_001);
+        expect(h.reads.slice(7).map((read) => read.offset)).toEqual(['42']);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(h.reads[8]?.offset).toBe('42');
+        await h.reads[8]!.reply([
+          trigger === 'foreground'
+            ? await h.receipt()
+            : machineStatusResponse(h.requests[0]!.id, 'machine-1'),
+          ...(restart
+            ? [
+                {
+                  jsonrpc: '2.0',
+                  id: h.requests[1]!.id,
+                  method: 'machine/restart',
+                  rpcVersion: '1',
+                  machineId: 'machine-1',
+                  result: {
+                    type: 'machine/restart_response',
+                    machineId: 'machine-1',
+                    requestId: 'restart-1',
+                    success: true,
+                    accepted: true,
+                    disposition: 'accepted',
+                  },
+                },
+              ]
+            : []),
+        ]);
+        await expect(pending).resolves.toMatchObject({ success: true });
+        if (restart)
+          await expect(restart).resolves.toMatchObject({ success: true, accepted: true });
+        expect(h.requests).toHaveLength(restart ? 2 : 1);
+      } finally {
+        h.dispatcher.stop();
+      }
+    }
+  );
+
+  it.each(['goal', 'preview'])(
+    'leaves time for the %s receipt after an early 503',
+    async (method) => {
+      const failure = new LoroStreamsGatewayError('unavailable', 503);
+      let recovering = false;
+      let ready = false;
+      const h = inputRecoveryHarness(undefined, false, false, () => {
+        if (ready) return;
+        if (recovering && method === 'preview')
+          return new Promise<Error>((resolve) => setTimeout(() => resolve(failure), 3_500));
+        return failure;
+      });
+      try {
+        await h.dispatcher.start();
+        await vi.advanceTimersByTimeAsync(64_000);
+        recovering = true;
+        const goal = method === 'goal';
+        const pending = goal
+          ? h.client.requestSessionGoal({
+              sessionId: 'session-1',
+              action: 'pause',
+              userId: 'user-1',
+            })
+          : h.client.requestPreviewControl();
+        await h.waitForAppends(1);
+        await vi.advanceTimersByTimeAsync(goal ? 1_000 : 6_000);
+        ready = true;
+        expect(h.reads.slice(7).map((read) => read.offset)).toEqual(['42']);
+        await vi.advanceTimersByTimeAsync(goal ? 7_000 : 6_000);
+        expect(h.reads[8]?.offset).toBe('42');
+        const result = goal
+          ? {
+              type: 'session/goal_response',
+              sessionId: 'session-1',
+              action: 'pause',
+              accepted: true,
+              disposition: 'applied',
+            }
+          : {
+              type: 'machine/preview-control_response',
+              machineId: 'machine-1',
+              success: true,
+              runtimeNonce: '00000000-0000-4000-8000-000000000099',
+            };
+        await h.reads[8]!.reply([
+          { jsonrpc: '2.0', ...h.requests[0], rpcVersion: '1', machineId: 'machine-1', result },
+        ]);
+        await expect(pending).resolves.toEqual(result);
+        expect(h.requests).toHaveLength(1);
+      } finally {
+        h.dispatcher.stop();
+      }
+    }
+  );
+
+  it.each(['recover', 'limited', 'cancel'])(
+    'preserves the preview read across a failed goal deadline probe (%s)',
+    async (scenario) => {
+      let failure: Error | undefined = new LoroStreamsGatewayError('unavailable', 503);
+      const h = inputRecoveryHarness(undefined, false, false, () => failure);
+      try {
+        await h.dispatcher.start();
+        await vi.advanceTimersByTimeAsync(64_000);
+        const goal = h.client.requestSessionGoal({
+          sessionId: 'session-1',
+          action: 'pause',
+          userId: 'user-1',
+        });
+        await h.waitForAppends(1);
+        await vi.advanceTimersByTimeAsync(2_000);
+        const preview = h.client.requestPreviewControl();
+        await h.waitForAppends(2);
+        const limited = scenario === 'limited';
+        if (limited) failure = new LoroStreamsGatewayError('unavailable', 503, undefined, 5_000);
+        await vi.advanceTimersByTimeAsync(6_000);
+        expect(h.reads.slice(7).map((read) => read.offset)).toEqual(['42', '42']);
+        await vi.advanceTimersByTimeAsync(1_000);
+        failure = undefined;
+        if (scenario === 'cancel') {
+          h.client.stop();
+          await expect(Promise.all([goal, preview])).resolves.toEqual([null, null]);
+          await vi.advanceTimersByTimeAsync(50_999);
+          expect(h.reads).toHaveLength(9);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(h.reads[9]?.offset).toBe('42');
+          return;
+        }
+        await vi.advanceTimersByTimeAsync(limited ? 3_999 : 999);
+        expect(h.reads).toHaveLength(9);
+        await vi.advanceTimersByTimeAsync(1);
+        await expect(goal).resolves.toBeNull();
+        expect(h.reads[9]?.offset).toBe('42');
+        const result = {
+          type: 'machine/preview-control_response',
+          machineId: 'machine-1',
+          success: true,
+          runtimeNonce: '00000000-0000-4000-8000-000000000099',
+        };
+        await h.reads[9]!.reply([
+          { jsonrpc: '2.0', ...h.requests[1], rpcVersion: '1', machineId: 'machine-1', result },
+        ]);
+        await expect(preview).resolves.toEqual(result);
+        expect(h.requests.map((r) => r.method)).toEqual([
+          'session/goal',
+          'machine/preview-control',
+        ]);
+      } finally {
+        h.dispatcher.stop();
+      }
+    }
+  );
+
+  it('shares one deadline probe across short calls and keeps the regular probe budget', async () => {
+    const h = inputRecoveryHarness(undefined, false, false, () => new Error('offline'));
+    try {
+      await h.dispatcher.start();
+      await vi.advanceTimersByTimeAsync(64_000);
+      const short = [2_000, 5_000, 10_000].map((timeoutMs) =>
+        h.client.requestMachineStatus({ timeoutMs })
+      );
+      await h.waitForAppends(3);
+      await vi.advanceTimersByTimeAsync(1_333);
+      expect(h.reads.slice(7).map((read) => read.offset)).toEqual(['42']);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.reads[8]?.offset).toBe('42');
+      await vi.advanceTimersByTimeAsync(8_666);
+      await expect(Promise.all(short)).resolves.toEqual([null, null, null]);
+      expect(h.reads).toHaveLength(9);
+      expect(h.requests).toHaveLength(3);
+    } finally {
+      h.dispatcher.stop();
+    }
+  });
+
+  it.each(['timeout', 'cancel', 'reply'])(
+    'restores background backoff after %s despite an idle watch',
+    async (end) => {
+      let retryAfterMs = 0;
+      const h = inputRecoveryHarness(
+        undefined,
+        false,
+        false,
+        () => new LoroStreamsGatewayError('unavailable', 503, undefined, retryAfterMs)
+      );
+      try {
+        await h.dispatcher.start();
+        await vi.advanceTimersByTimeAsync(64_000);
+        if (end === 'timeout') retryAfterMs = 7_000;
+        void h.dispatcher.registerPending('watch', {
+          method: 'session/history-subscribe',
+          machineId: 'machine-1',
+          timeoutMs: 120_000,
+          startedAtMs: Date.now(),
+        });
+        h.dispatcher.markAppendFinished('watch');
+        const status = h.client.requestMachineStatus({ timeoutMs: 5_000 });
+        await h.waitForAppends(1);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.reads[7]?.offset).toBe('42');
+        if (end === 'cancel') h.client.stop();
+        if (end === 'reply')
+          await h.dispatcher.acceptAuthenticatedResponse(
+            machineStatusResponse(h.requests[0]!.id, 'machine-1')
+          );
+        await vi.advanceTimersByTimeAsync(59_999);
+        if (end === 'reply') await expect(status).resolves.toMatchObject({ success: true });
+        else await expect(status).resolves.toBeNull();
+        expect(h.reads).toHaveLength(8);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(h.reads[8]?.offset).toBe('42');
+      } finally {
+        h.dispatcher.stop();
+      }
+    }
+  );
+
+  it('coalesces wake probes, honors Retry-After and retains backoff when probes fail', async () => {
+    let retryAfterMs = 0;
+    const h = inputRecoveryHarness(
+      undefined,
+      false,
+      false,
+      () => new LoroStreamsGatewayError('unavailable', 503, undefined, retryAfterMs)
+    );
+    try {
+      await h.dispatcher.start();
+      await vi.advanceTimersByTimeAsync(62_000);
+      retryAfterMs = 20_000;
+      await vi.advanceTimersByTimeAsync(2_000);
+      retryAfterMs = 0;
+      h.dispatcher.wake();
+      await vi.advanceTimersByTimeAsync(18_999);
+      expect(h.reads).toHaveLength(7);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.reads[7]?.offset).toBe('42');
+      h.dispatcher.wake();
+      await vi.advanceTimersByTimeAsync(9_999);
+      h.dispatcher.wake();
+      expect(h.reads).toHaveLength(8);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.reads[8]?.offset).toBe('42');
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(h.reads).toHaveLength(9);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.reads[9]?.offset).toBe('42');
+      h.dispatcher.wake();
+      await vi.advanceTimersByTimeAsync(0);
+      h.dispatcher.wake();
+      h.dispatcher.stop();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(h.reads).toHaveLength(11);
+    } finally {
+      h.dispatcher.stop();
+    }
+  });
 
   it.each(['sse', 'long-poll', 'abort-error', 'diagnostic-error'] as const)(
     'renews a stalled %s response read and receives the real encrypted input receipt before timeout',
@@ -3726,6 +4257,294 @@ describe('machine RPC response live transport fallback', () => {
     }
   );
 
+  it('uses one HTTP attempt per response retry and resumes at the last handled WS catch-up page', async () => {
+    useRealStreamsClient = true;
+    const reads: string[] = [];
+    const offset = (n: number) => n.toString().padStart(20, '0');
+    const webSocketFactory: DsWebSocketFactory = () => {
+      const socket: DsWebSocketLike = {
+        protocol: DS_WS_SUBPROTOCOL_V1_1,
+        binaryType: 'arraybuffer',
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        send(data) {
+          const frame = decodeClientFrame(data, true);
+          if (frame.type !== 'auth' && frame.type !== 'join') return;
+          const reply = encodeServerFrame(
+            frame.type === 'auth'
+              ? {
+                  type: 'auth_ok',
+                  reqId: frame.reqId,
+                  expiresAtUnixSec: BigInt(Math.floor(Date.now() / 1000) + 3600),
+                }
+              : {
+                  type: 'left',
+                  alias: frame.alias,
+                  serverInitiated: true,
+                  reason: WS_LEFT_REASON.CATCHUP_REQUIRED,
+                },
+            true
+          );
+          queueMicrotask(() => socket.onmessage?.({ data: reply }));
+        },
+        close() {},
+      };
+      queueMicrotask(() => socket.onopen?.({}));
+      return socket;
+    };
+    const streamClient = createLoroStreamsJsonStreamClient({
+      bucketId: 'bucket-1',
+      getToken: async () => 'token-1',
+      baseUrl: 'https://streams.example.com',
+      webSocket: {
+        enabled: true,
+        probe: false,
+        authPoolKey: 'response-http-retry',
+        webSocketFactory,
+      },
+      timeout: { connectTimeoutMs: 100 },
+      fetchImpl: async (url) => {
+        reads.push(new URL(url).searchParams.get('offset')!);
+        if (reads.length === 2)
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('['));
+              },
+            }),
+            { headers: { 'content-type': 'application/json', 'stream-next-offset': offset(200) } }
+          );
+        if (reads.length === 3)
+          return new Response(null, { status: 429, headers: { 'Retry-After': '5' } });
+        if (reads.length === 5)
+          return new Response('[]', {
+            headers: { 'content-type': 'application/json', 'stream-next-offset': offset(200) },
+          });
+        if (reads.length >= 6)
+          return new Response(null, { status: 503, headers: { 'Retry-After': '8' } });
+        const first = reads.length === 1;
+        return new Response(
+          JSON.stringify([machineStatusResponse(first ? 'one' : 'two', 'machine-1')]),
+          {
+            headers: {
+              'content-type': 'application/json',
+              'stream-next-offset': offset(first ? 100 : 200),
+            },
+          }
+        );
+      },
+    });
+    const dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'workspace-1',
+      streamClient,
+      responseStreamId: 'workspace-1:rpc:res:retry',
+    });
+    const register = (id: string) =>
+      dispatcher.registerPending(id, {
+        machineId: 'machine-1',
+        method: 'machine/status',
+        timeoutMs: 30_000,
+        startedAtMs: Date.now(),
+      });
+    const one = register('one');
+    const two = register('two');
+    try {
+      await dispatcher.start();
+      await vi.advanceTimersByTimeAsync(1099);
+      expect(reads).toEqual(['-1', offset(100)]);
+      await expect(one).resolves.toMatchObject({ success: true });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reads).toEqual(['-1', offset(100), offset(100)]);
+      dispatcher.wake();
+      await vi.advanceTimersByTimeAsync(4999);
+      expect(reads).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reads.slice(3)).toEqual([offset(100), offset(200)]);
+      await expect(two).resolves.toMatchObject({ success: true });
+      // A completed second page resets the backoff, even if the next page fails.
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(reads.slice(5)).toEqual([offset(200)]);
+      await vi.advanceTimersByTimeAsync(7999);
+      expect(reads).toHaveLength(6);
+      dispatcher.stop();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(reads).toHaveLength(6);
+    } finally {
+      dispatcher.stop();
+      useRealStreamsClient = false;
+    }
+  });
+
+  it('paces repeated empty reads and stops waiting without blocking another stream or an append', async () => {
+    const starts: number[] = [];
+    const start = Date.now();
+    const other = signal();
+    streamsClientMockFns.live.mockImplementation(async function* (input: {
+      offset: string;
+      signal: AbortSignal;
+    }) {
+      if (input.offset === 'other') {
+        yield {
+          type: 'data',
+          mode: 'sse',
+          nextOffset: 'done',
+          payload: createMockStreamPart({ ok: true }),
+        };
+        return;
+      }
+      starts.push(Date.now() - start);
+      yield { type: 'up_to_date', mode: 'sse', nextOffset: input.offset };
+      yield { type: 'eof', mode: 'sse', nextOffset: input.offset };
+    });
+    const streamClient = createLoroStreamsJsonStreamClient({
+      bucketId: 'bucket-1',
+      getToken: async () => 'token-1',
+      baseUrl: 'https://streams.example.com',
+    });
+    const dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'workspace-1',
+      streamClient,
+      responseStreamId: 'workspace-1:rpc:res:empty',
+    });
+    try {
+      await dispatcher.start();
+      await vi.advanceTimersByTimeAsync(183_000);
+      expect(starts).toEqual([0, 1000, 3000, 7000, 15000, 31000, 63000, 123000, 183000]);
+      const state = { nextOffset: 'other' };
+      await streamClient.readJsonLive('workspace-1:rpc:req:other', state, (batch) => {
+        expect(batch.messages).toEqual([{ ok: true }]);
+        other.resolve();
+      });
+      await other.promise;
+      expect(state.nextOffset).toBe('done');
+      await expect(
+        streamClient.appendJson('workspace-1:rpc:res:empty', { ok: true })
+      ).resolves.toBe('1');
+      expect(vi.getTimerCount()).toBe(1);
+    } finally {
+      dispatcher.stop();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('replays only the undelivered suffix across a split page and isolates throwing notifications', async () => {
+    const sessionId = 'session-1' as SessionId;
+    const subscriptionId = '00000000-0000-4000-8000-000000000001';
+    const publication = {
+      ...machineStatusResponse('watch', 'machine-1'),
+      method: 'session/history-subscribe',
+      result: await encryptCodeCollabV2RpcPayload(sessionId, {
+        type: 'session/history-subscription_response',
+        sessionId,
+        subscriptionId,
+        event: 'publication',
+        publication: { checkpoint: 'checkpoint', revision: 7 },
+      }),
+    };
+    const progress = {
+      ...machineStatusResponse('refresh', 'machine-1'),
+      method: 'machine/acp-capabilities-refresh',
+      result: {
+        type: 'machine/acp-binary-progress',
+        machineId: 'machine-1',
+        agentType: 'kimi',
+        status: 'downloading',
+        percent: 42,
+      },
+    };
+    const final = machineStatusResponse('last', 'machine-1');
+    const offsets: string[] = [];
+    const seen: string[] = [];
+    const failed = signal();
+    const replayed = signal();
+    streamsClientMockFns.live.mockImplementation(async function* (input: {
+      offset: string;
+      signal: AbortSignal;
+    }) {
+      offsets.push(input.offset);
+      const data = (payload: unknown, nextOffset: string) => ({
+        type: 'data',
+        mode: 'ws',
+        nextOffset,
+        payload: createMockStreamPart(payload),
+      });
+      if (offsets.length === 1) {
+        yield data(publication, '-1');
+        yield data(progress, '-1');
+        yield {
+          type: 'data',
+          mode: 'ws',
+          nextOffset: '90',
+          payload: {
+            json() {
+              throw new Error('truncated');
+            },
+          },
+        };
+      } else if (offsets.length === 2) {
+        yield data([publication, progress, final], '90');
+        yield { type: 'error', mode: 'ws', error: { code: 'timeout', message: 'offline' } };
+      } else {
+        await untilAborted(input.signal);
+      }
+    });
+    const dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'workspace-1',
+      responseStreamId: 'workspace-1:rpc:res:partial',
+      streamClient: createLoroStreamsJsonStreamClient({
+        bucketId: 'bucket-1',
+        getToken: async () => 'token-1',
+        baseUrl: 'https://streams.example.com',
+      }),
+      logger: {
+        warn: (message) => {
+          if (message.includes('truncated')) failed.resolve();
+          if (message.includes('offline')) replayed.resolve();
+        },
+      },
+    });
+    const registration = { machineId: 'machine-1', timeoutMs: 30_000, startedAtMs: Date.now() };
+    const watch = dispatcher.registerPending('watch', {
+      ...registration,
+      method: 'session/history-subscribe',
+      codeCollabOwnerSessionId: sessionId,
+      historySubscription: {
+        sessionId,
+        id: subscriptionId,
+        onPublication: (value) => {
+          seen.push(value.checkpoint);
+          throw new Error('observer failed');
+        },
+      },
+    });
+    const refresh = dispatcher.registerPending('refresh', {
+      ...registration,
+      method: 'machine/acp-capabilities-refresh',
+      onAcpBinaryProgress: (value) => {
+        seen.push(String(value.percent));
+        throw new Error('observer failed');
+      },
+    });
+    const last = dispatcher.registerPending('last', { ...registration, method: 'machine/status' });
+    try {
+      await dispatcher.start();
+      await failed.promise;
+      expect(seen).toEqual(['checkpoint', '42']);
+      await vi.advanceTimersByTimeAsync(1000);
+      await replayed.promise;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(offsets).toEqual(['-1', '-1', '90']);
+      await expect(last).resolves.toMatchObject({ success: true });
+      expect(seen).toEqual(['checkpoint', '42']);
+    } finally {
+      dispatcher.stop();
+    }
+    await expect(watch).resolves.toBeNull();
+    await expect(refresh).resolves.toBeNull();
+  });
+
   it('falls back to long-poll when SSE reads keep failing, and still answers pending calls', async () => {
     const transport = mockBrokenSseTransport();
     const traced: Array<{ event: string; details: Record<string, unknown> }> = [];
@@ -3750,20 +4569,20 @@ describe('machine RPC response live transport fallback', () => {
 
     const first = client.requestMachineStatus({ timeoutMs: 60_000 });
     const second = client.requestMachineStatus({ timeoutMs: 60_000 });
-    await flushMicrotasks();
-    await vi.waitFor(() => expect(streamsClientMockFns.append).toHaveBeenCalledTimes(2));
+    await vi.advanceTimersByTimeAsync(0);
 
     const requestIds = streamsClientMockFns.append.mock.calls.map(
       (call) => (JSON.parse((call[0] as { part: { body: string } }).part.body) as { id: string }).id
     );
 
-    // Three SSE reads fail (each separated by the loop's 1s backoff) before the
-    // policy gives up on SSE; the read loop keeps retrying SSE until then.
-    await vi.advanceTimersByTimeAsync(1000);
+    // Switching transports must not refresh the failed offset's budget.
+    await vi.advanceTimersByTimeAsync(2999);
     expect(dispatcher.getLiveModeDiagnostics()).toMatchObject({ transport: 'sse' });
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(1);
     expect(dispatcher.getLiveModeDiagnostics()).toMatchObject({ transport: 'long-poll' });
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(transport.calls).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
 
     expect(dispatcher.getLiveModeDiagnostics()).toMatchObject({
       transport: 'long-poll',
@@ -4403,6 +5222,104 @@ describe('LoroStreamsMachineRpcClient proxyCall and callRaw', () => {
     }
   });
 
+  it('sends the exact signed control envelope without proxy rewriting or unsigned fallback', async () => {
+    let dispatcher: LoroStreamsRpcResponseDispatcher;
+    let appended: unknown;
+    const streamClient: LoroStreamsJsonStreamClient = {
+      ensureJsonStream: async () => {},
+      appendJson: async (_, payload) => {
+        appended = payload;
+        const req = payload as {
+          id: string;
+          machineId: string;
+          method: 'session/steer' | 'session/cancel';
+        };
+        await dispatcher.acceptAuthenticatedResponse({
+          jsonrpc: '2.0',
+          rpcVersion: '1',
+          machineId: req.machineId,
+          method: req.method,
+          id: req.id,
+          result:
+            req.method === 'session/steer'
+              ? {
+                  type: 'session/steer_response',
+                  sessionId: 'session-x',
+                  userTurnId: 'steer',
+                  applied: false,
+                  disposition: 'delivery-unknown',
+                  recoveryOwned: true,
+                }
+              : { type: 'session/cancel_response', sessionId: 'session-x', success: true },
+        });
+        return 'next';
+      },
+      readJsonLive: async (_stream, _cursor, _onBatch, opts) => {
+        await new Promise<never>((_, reject) =>
+          opts?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {
+            once: true,
+          })
+        );
+        throw new Error('unreachable');
+      },
+    };
+    dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'ws',
+      streamClient,
+      responseStreamId: 'ws:rpc:res:a',
+    });
+    let signed = '';
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId: 'ws',
+      machineId: 'dest',
+      streamClient,
+      responseDispatcher: dispatcher,
+      proxyCall: async () => {
+        throw new Error('cannot proxy signed control');
+      },
+      signSessionControl: async (intent, id) => {
+        signed = intent;
+        expect(JSON.parse(intent)).toMatchObject({
+          id,
+          machineId: 'dest',
+          workspaceId: 'ws',
+          replyTo: 'ws:rpc:res:a',
+          params: { sessionId: 'session-x' },
+        });
+        return 'one-use';
+      },
+    });
+    try {
+      await client.start();
+      expect(
+        await client.requestSessionCancel({ sessionId: 'session-x' as SessionId, turnId: 'turn' })
+      ).toMatchObject({ success: true });
+      expect(JSON.parse(signed)).toMatchObject({
+        method: 'session/cancel',
+        params: { turnId: 'turn' },
+      });
+      expect(appended).toEqual({
+        ...JSON.parse(signed),
+        params: { intent: signed, requestToken: 'one-use' },
+      });
+      expect(
+        await client.requestSessionSteer({
+          sessionId: 'session-x',
+          expectedTurnId: 'turn',
+          userTurnId: 'steer',
+          userId: 'owner',
+          timestamp: '2026-07-11T00:00:00.000Z',
+          inputConfig: { prompt: 'change direction' },
+        })
+      ).toMatchObject({ disposition: 'delivery-unknown', recoveryOwned: true });
+      const steer = JSON.parse(signed);
+      expect(steer.expiresAt - steer.sentAt).toBeGreaterThan(15000);
+    } finally {
+      client.stop();
+      dispatcher.stop();
+    }
+  });
+
   it('callRaw forwards validated requests over a shared responseDispatcher and preserves raw outcomes', async () => {
     let dispatcher: LoroStreamsRpcResponseDispatcher | undefined;
     const streamClient: LoroStreamsJsonStreamClient = {
@@ -4562,6 +5479,1075 @@ describe('LoroStreamsMachineRpcClient proxyCall and callRaw', () => {
       expect(firstAborted).toBe(true);
       expect(readCalls).toBeGreaterThanOrEqual(2);
     } finally {
+      client.stop();
+      dispatcher.stop();
+    }
+  });
+
+  it('excludes Code Collab v3 local handshake from Streams RPC while enabling remote v3 methods on plain Streams only', async () => {
+    const { LoroStreamsRpcMethodSchema, isOwnerScopedEncryptedRpcMethod } =
+      await import('../src/rpc');
+    const { isEncryptedMachineClientMethod } = await import('../src/e2ee-read-adapter');
+
+    expect(LoroStreamsRpcMethodSchema.safeParse('code-collab/v3-context').success).toBe(false);
+    expect(isOwnerScopedEncryptedRpcMethod('code-collab/v3-context')).toBe(false);
+    expect(isEncryptedMachineClientMethod('code-collab/v3-context', {})).toBe(false);
+
+    for (const method of [
+      'code-collab/v3-query',
+      'code-collab/v3-read',
+      'code-collab/v3-diff',
+      'code-collab/v3-diff-read',
+      'code-collab/v3-save',
+    ]) {
+      expect(LoroStreamsRpcMethodSchema.safeParse(method).success).toBe(true);
+      expect(isOwnerScopedEncryptedRpcMethod(method)).toBe(true);
+      expect(isEncryptedMachineClientMethod(method, {})).toBe(false);
+    }
+    expect(isOwnerScopedEncryptedRpcMethod('code-collab/open-text')).toBe(true);
+  });
+
+  describe('ordinary Streams v3 read grant reuse', () => {
+    const request = {
+      method: 'code-collab/v3-read',
+      requiredKind: 'session-read-pop-v1',
+      workspaceId: 'workspace',
+      machineId: 'machine',
+      sessionId: 'child',
+      ownerSessionId: 'owner',
+      requestId: 'request',
+      replyTo: 'workspace:rpc:res:client',
+      expiresAt: 30_000,
+      intentDigest: 'sha256:' + 'a'.repeat(64),
+    } as const;
+
+    const setup = async () => {
+      const { createEd25519CodeCollabV3ReadProofSigner: create } =
+        await import('../src/code-collab-v3-streams');
+      const lifetime = new AbortController();
+      const identities: { callerDeviceId: string; popPublicKey: string; workspaceId: string }[] =
+        [];
+      let time = 0;
+      let renewals = 0;
+      const options = {
+        signal: lifetime.signal,
+        workspaceId: request.workspaceId,
+        now: () => time,
+        onGeneration: () => {
+          renewals++;
+        },
+        issueIdentity: async (input: (typeof identities)[number]) => {
+          identities.push(input);
+          return {
+            callerDeviceId: input.callerDeviceId,
+            authGeneration: 'g' + identities.length,
+            grantToken: 'read-' + identities.length,
+            replyRootKey: testReplyRoot.toString('base64url'),
+            // The local deadline still wins when the issuing clock leads by one second.
+            expiresAt: time + 901_000,
+          };
+        },
+      };
+      return {
+        create,
+        options,
+        lifetime,
+        identities,
+        advance: (ms: number) => {
+          time += ms;
+          return { ...request, expiresAt: time + 30_000 };
+        },
+        renewals: () => renewals,
+      };
+    };
+
+    it('verifies 128 independent Ed25519 requests to different machines and Sessions with one workspace identity', async () => {
+      const { buildCodeCollabV3PopSigningInput } = await import('@lody/shared/code-collab-v3');
+      const { create, options, identities, advance, renewals } = await setup();
+      const sign = create(options);
+      const requests = Array.from({ length: 128 }, (_, i) => ({
+        ...request,
+        machineId: 'machine-' + i,
+        sessionId: 'child-' + i,
+        ownerSessionId: 'owner-' + i,
+        requestId: 'request-' + i,
+        replyTo: request.replyTo + i,
+        intentDigest: 'sha256:' + i.toString(16).padStart(64, '0'),
+      }));
+      const proofs = await Promise.all(requests.map(sign));
+      expect(identities).toHaveLength(1);
+      const { callerDeviceId, popPublicKey } = identities[0]!;
+      expect(identities[0]).toEqual({
+        workspaceId: request.workspaceId,
+        callerDeviceId,
+        popPublicKey: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+      });
+      expect(new Set(proofs.map((p) => p?.grantToken))).toEqual(new Set(['read-1']));
+      const key = await crypto.subtle.importKey(
+        'raw',
+        Buffer.from(popPublicKey, 'base64url'),
+        'Ed25519',
+        false,
+        ['verify']
+      );
+      await Promise.all(
+        proofs.map(async (proof, i) => {
+          const bytes = buildCodeCollabV3PopSigningInput({
+            ...requests[i]!,
+            kind: 'session-read-pop-v1',
+            callerDeviceId,
+            authGeneration: 'g1',
+          });
+          expect(
+            await crypto.subtle.verify(
+              'Ed25519',
+              key,
+              Buffer.from(proof!.popSignature, 'base64url'),
+              new Uint8Array(bytes)
+            )
+          ).toBe(true);
+        })
+      );
+      expect((await sign(advance(120_000)))?.grantToken).toBe('read-1');
+      expect((await sign(advance(774_999)))?.grantToken).toBe('read-1');
+      const next = await Promise.all([sign(advance(1)), sign(advance(0))]);
+      expect(next.map((p) => p?.authGeneration)).toEqual(['g2', 'g2']);
+      expect(renewals()).toBe(2);
+      expect(identities[1]).toEqual(identities[0]);
+      expect((await create(options)(advance(0)))?.callerDeviceId).not.toBe(callerDeviceId);
+    });
+
+    it('rejects cross-workspace, write, device substitution, malformed and expired identity requests', async () => {
+      const { create, options, identities } = await setup();
+      const invalid = [
+        { callerDeviceId: 'wrong' },
+        { expiresAt: 0 },
+        { expiresAt: 905_001 },
+        { authGeneration: '' },
+        { grantToken: '' },
+        { replyRootKey: undefined },
+        { replyRootKey: 'A'.repeat(42) + 'B' },
+      ];
+      const sign = create({
+        ...options,
+        issueIdentity: async (input) => ({
+          ...(await options.issueIdentity(input)),
+          ...invalid.shift(),
+        }),
+      });
+      expect(await sign({ ...request, method: 'code-collab/v3-save' })).toBeNull();
+      expect(await sign({ ...request, requiredKind: 'machine-write-pop-v1' })).toBeNull();
+      expect(await sign({ ...request, workspaceId: 'other' })).toBeNull();
+      expect(identities).toHaveLength(0);
+      for (let i = 0; i < 7; i++) expect(await sign(request)).toBeNull();
+      expect((await sign(request))?.grantToken).toBe('read-8');
+    });
+
+    it('aborts pending issuance and refuses signing after withdrawal', async () => {
+      const { create, options, lifetime } = await setup();
+      let started!: () => void;
+      const issuing = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const sign = create({
+        ...options,
+        issueIdentity: async () => {
+          started();
+          return new Promise<never>(() => {});
+        },
+      });
+      const result = sign(request);
+      await issuing;
+      lifetime.abort();
+      expect(await result).toBeNull();
+      expect(await sign(request)).toBeNull();
+    });
+
+    it('discards a completed Ed25519 signature when authorization ends during signing', async () => {
+      const { create, options, lifetime } = await setup();
+      const sign = create(options);
+      const original = crypto.subtle.sign.bind(crypto.subtle);
+      const signing = vi.spyOn(crypto.subtle, 'sign').mockImplementationOnce(async (...args) => {
+        const result = await original(...args);
+        lifetime.abort();
+        return result;
+      });
+      try {
+        expect(await sign(request)).toBeNull();
+        expect(lifetime.signal.aborted).toBe(true);
+      } finally {
+        signing.mockRestore();
+      }
+    });
+  });
+
+  it('enforces exact plain Streams byte budgets, Ed25519 PoP proofs, strict replyTo, list allowlist, raw response limits, and facade transport contracts for Code Collab v3', async () => {
+    const {
+      LoroStreamsMachineRpcClient,
+      LoroStreamsRpcResponseDispatcher,
+      decryptCodeCollabV2RpcPayload,
+      encryptCodeCollabV2RpcPayload,
+    } = await import('../src/rpc');
+    const {
+      CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
+      createEd25519CodeCollabV3ProofSigner,
+      createPlainStreamsCodeCollabV3RequestMeasurer,
+      createPlainStreamsCodeCollabV3Transport,
+      isValidPlainStreamsCodeCollabV3ReplyTo,
+      splitTopLevelJsonItemByteLengths,
+    } = await import('../src/code-collab-v3-streams');
+    const { buildCodeCollabV3PopSigningInput } = await import('@lody/shared/code-collab-v3');
+
+    const encoder = new TextEncoder();
+    const itemA = JSON.stringify({ id: 'a', text: 'hello "world" 中' });
+    const itemB = JSON.stringify({ id: 'b', nested: [1, 2, { k: 'v' }] });
+    const batchBytes = encoder.encode(`  [ ${itemA} , \n ${itemB} ] `);
+    expect(splitTopLevelJsonItemByteLengths(batchBytes)).toEqual([
+      encoder.encode(itemA).byteLength,
+      encoder.encode(itemB).byteLength,
+    ]);
+    expect(isValidPlainStreamsCodeCollabV3ReplyTo('ws-plain:rpc:res', 'ws-plain', 'm-1')).toBe(
+      false
+    );
+    expect(
+      isValidPlainStreamsCodeCollabV3ReplyTo('ws-plain:rpc:res:client-v3', 'ws-plain', 'm-1')
+    ).toBe(true);
+    expect(
+      isValidPlainStreamsCodeCollabV3ReplyTo('ws-plain:rpc:res:m-1:nonce-1', 'ws-plain', 'm-1')
+    ).toBe(true);
+    expect(
+      isValidPlainStreamsCodeCollabV3ReplyTo('ws-plain:rpc:res:m-other:nonce-1', 'ws-plain', 'm-1')
+    ).toBe(false);
+
+    const keyPair = (await crypto.subtle.generateKey('Ed25519', true, [
+      'sign',
+      'verify',
+    ])) as CryptoKeyPair;
+    const guestSignProof = createEd25519CodeCollabV3ProofSigner({
+      callerDeviceId: 'dev-guest-1',
+      privateKey: keyPair.privateKey,
+      getGrant: async () => ({
+        kind: 'session-read-pop-v1',
+        authGeneration: 'gen-1',
+        grantToken: 'grant-guest-1',
+        replyRootKey: await crypto.subtle.importKey(
+          'raw',
+          testReplyRoot,
+          { name: 'HMAC', hash: 'SHA-256' },
+          false,
+          ['sign']
+        ),
+        expiresAt: Date.now() + 60_000,
+      }),
+    });
+
+    const HOST_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const HOST_B = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const appendedRaw: string[] = [];
+    const signal = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((complete) => {
+        resolve = complete;
+      });
+      return { promise, resolve };
+    };
+    const appended = [signal(), signal()];
+    const listening = signal();
+    const hooks: {
+      pushBatch?: (batch: LoroJsonStreamBatch) => Promise<void> | void;
+      closeStream?: () => void;
+    } = {};
+    const streamClosed = new Promise<void>((resolve) => {
+      hooks.closeStream = resolve;
+    });
+
+    const streamClient: LoroStreamsJsonStreamClient = {
+      ensureJsonStream: async () => {},
+      appendJson: async (_streamId, value) => {
+        appendedRaw.push(JSON.stringify(value));
+        appended[appendedRaw.length - 1]?.resolve();
+        return '1';
+      },
+      appendRawJson: async (_streamId, body) => {
+        appendedRaw.push(body);
+        appended[appendedRaw.length - 1]?.resolve();
+        return '1';
+      },
+      readJsonLive: async (_streamId, _state, onBatch, opts) => {
+        hooks.pushBatch = onBatch;
+        listening.resolve();
+        await new Promise<void>((resolve) => {
+          opts?.signal?.addEventListener('abort', () => resolve(), { once: true });
+          void streamClosed.then(resolve);
+        });
+      },
+    };
+
+    const dispatcher = new LoroStreamsRpcResponseDispatcher({
+      workspaceId: 'ws-plain',
+      responseStreamId: 'ws-plain:rpc:res:client-v3',
+      streamClient,
+      precreateResponseStream: false,
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId: 'ws-plain',
+      machineId: 'm-1',
+      streamClient,
+      responseDispatcher: dispatcher,
+    });
+
+    try {
+      const ctxRejected = await client.requestCodeCollabV3Remote({
+        method: 'code-collab/v3-context' as unknown as 'code-collab/v3-query',
+        params: { sessionId: 'sess-1' },
+        signProof: guestSignProof,
+      });
+      expect(ctxRejected).toEqual({ status: 'error', code: 'invalid_request' });
+      expect(appendedRaw).toHaveLength(0);
+
+      const saveReadRejected = await client.requestCodeCollabV3Remote({
+        method: 'code-collab/v3-save',
+        params: {
+          sessionId: 'sess-1',
+          rootId: 'main',
+          hostInstance: HOST_A,
+          capabilityGeneration: 1,
+          op: 'status',
+          saveId: '0123456789abcdef0123456789abcdef',
+        },
+        signProof: guestSignProof,
+      });
+      expect(saveReadRejected).toEqual({ status: 'error', code: 'permission_denied' });
+      expect(appendedRaw).toHaveLength(0);
+
+      const queryPromise = client.requestCodeCollabV3Query({
+        ownerSessionId: 'owner-1',
+        signProof: guestSignProof,
+        params: {
+          sessionId: 'sess-child-1',
+          rootId: 'main',
+          hostInstance: HOST_A,
+          capabilityGeneration: 1,
+          kind: 'dir',
+          path: '',
+        },
+        timeoutMs: 5_000,
+      });
+
+      await Promise.all([appended[0]!.promise, listening.promise]);
+      if (!hooks.pushBatch) throw Error('Missing response reader');
+      const wireReqText = appendedRaw[0]!;
+      const wireReq = JSON.parse(wireReqText);
+      expect(wireReq.method).toBe('code-collab/v3-query');
+      expect(wireReq.params.type).toBe('code-collab-v2-content-envelope');
+      const decryptedReq = (await decryptCodeCollabV2RpcPayload(wireReq.params, 'owner-1')) as {
+        v3Proof: {
+          version: 1;
+          kind: 'session-read-pop-v1' | 'machine-write-pop-v1';
+          callerDeviceId: string;
+          authGeneration: string;
+          requestId: string;
+          replyTo: string;
+          expiresAt: number;
+          intentDigest: string;
+          grantToken: string;
+          popSignature: string;
+        };
+        params: { sessionId: string; kind: string; path: string };
+      };
+      expect(decryptedReq.v3Proof.callerDeviceId).toBe('dev-guest-1');
+      expect(decryptedReq.v3Proof.requestId).toBe(wireReq.id);
+      expect(decryptedReq.v3Proof.replyTo).toBe(wireReq.replyTo);
+      expect(decryptedReq.v3Proof.expiresAt).toBe(wireReq.expiresAt);
+      expect(decryptedReq.v3Proof.intentDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+      const expectedSigningInput = buildCodeCollabV3PopSigningInput({
+        kind: decryptedReq.v3Proof.kind,
+        callerDeviceId: decryptedReq.v3Proof.callerDeviceId,
+        workspaceId: wireReq.workspaceId,
+        machineId: wireReq.machineId,
+        sessionId: decryptedReq.params.sessionId,
+        ownerSessionId: 'owner-1',
+        authGeneration: decryptedReq.v3Proof.authGeneration,
+        requestId: wireReq.id,
+        method: 'code-collab/v3-query',
+        replyTo: wireReq.replyTo,
+        expiresAt: wireReq.expiresAt,
+        intentDigest: decryptedReq.v3Proof.intentDigest,
+      });
+      const sigBytes = Buffer.from(decryptedReq.v3Proof.popSignature, 'base64url');
+      const sigOk = await crypto.subtle.verify(
+        'Ed25519',
+        keyPair.publicKey,
+        sigBytes,
+        new Uint8Array(expectedSigningInput)
+      );
+      expect(sigOk).toBe(true);
+
+      const exactMeasurer = createPlainStreamsCodeCollabV3RequestMeasurer({
+        id: wireReq.id,
+        method: 'code-collab/v3-query',
+        rpcVersion: wireReq.rpcVersion,
+        workspaceId: wireReq.workspaceId,
+        machineId: wireReq.machineId,
+        sentAt: wireReq.sentAt,
+        expiresAt: wireReq.expiresAt,
+        replyTo: wireReq.replyTo,
+        ownerSessionId: 'owner-1',
+      });
+      expect(exactMeasurer(decryptedReq)).toBe(encoder.encode(wireReqText).byteLength);
+
+      const okPage = {
+        status: 'ok' as const,
+        revision: 'rev-1',
+        entries: [{ name: 'README.md', kind: 'file' as const }],
+        nextCursor: null,
+        coverage: 'complete' as const,
+        consistency: 'live' as const,
+      };
+      const encryptedReply = {
+        jsonrpc: '2.0',
+        id: wireReq.id,
+        method: 'code-collab/v3-query',
+        rpcVersion: '1',
+        machineId: 'm-1',
+        result: await sealReply('m-1', decryptedReq.v3Proof.popSignature, okPage),
+      };
+      expect(JSON.stringify(decryptedReq)).not.toContain(testReplyRoot.toString('base64url'));
+      const fakePage = { ...okPage, revision: 'forged' };
+      const forged = [
+        {
+          ...encryptedReply,
+          result: undefined,
+          error: {
+            code: 'context_mismatch',
+            message: 'forged',
+            data: { status: 'error', code: 'permission_denied' },
+          },
+        },
+        { ...encryptedReply, result: await encryptCodeCollabV2RpcPayload('owner-1', fakePage) },
+        {
+          ...encryptedReply,
+          result: await sealReply('m-other', decryptedReq.v3Proof.popSignature, fakePage),
+        },
+        { ...encryptedReply, result: await sealReply('m-1', 'replayed', fakePage) },
+      ];
+      await hooks.pushBatch({
+        messages: forged,
+        messageByteLengths: forged.map((item) => Buffer.byteLength(JSON.stringify(item))),
+        upToDate: true,
+      });
+      const replyBytes = encoder.encode(JSON.stringify(encryptedReply)).byteLength;
+      await hooks.pushBatch({
+        messages: [encryptedReply],
+        messageByteLengths: [replyBytes],
+        upToDate: true,
+      });
+      expect(await queryPromise).toEqual(okPage);
+
+      const oversizedPromise = client.requestCodeCollabV3Query({
+        ownerSessionId: 'owner-1',
+        signProof: guestSignProof,
+        params: {
+          sessionId: 'sess-child-1',
+          rootId: 'main',
+          hostInstance: HOST_A,
+          capabilityGeneration: 1,
+          kind: 'dir',
+          path: '',
+        },
+        timeoutMs: 5_000,
+      });
+      await appended[1]!.promise;
+      const req2 = JSON.parse(appendedRaw[1]!);
+      const inner2 = (await decryptCodeCollabV2RpcPayload(req2.params, 'owner-1')) as {
+        v3Proof: { popSignature: string };
+      };
+      const valid2 = {
+        ...encryptedReply,
+        id: req2.id,
+        result: await sealReply('m-1', inner2.v3Proof.popSignature, okPage),
+      };
+      await hooks.pushBatch({
+        messages: [valid2],
+        messageByteLengths: [CODE_COLLAB_V3_MAX_MESSAGE_BYTES + 1],
+        upToDate: true,
+      });
+      const denial = { status: 'error', code: 'permission_denied' };
+      const encryptedError = {
+        ...valid2,
+        result: await sealReply('m-1', inner2.v3Proof.popSignature, denial),
+      };
+      await hooks.pushBatch({
+        messages: [encryptedError],
+        messageByteLengths: [Buffer.byteLength(JSON.stringify(encryptedError))],
+        upToDate: true,
+      });
+      expect(await oversizedPromise).toEqual(denial);
+
+      const beforeCount = appendedRaw.length;
+      const hugePaths = Array.from({ length: 128 }, (_, i) => `${'a'.repeat(2000)}/${i}.txt`);
+      const oversizedReqResult = await client.requestCodeCollabV3Query({
+        ownerSessionId: 'owner-1',
+        signProof: guestSignProof,
+        params: {
+          sessionId: 'sess-child-1',
+          rootId: 'main',
+          hostInstance: HOST_A,
+          capabilityGeneration: 1,
+          kind: 'check',
+          paths: hugePaths,
+        },
+        timeoutMs: 5_000,
+      });
+      expect(oversizedReqResult).toEqual({ status: 'error', code: 'invalid_request' });
+      expect(appendedRaw.length).toBe(beforeCount);
+
+      let trustedCtx = {
+        hostInstance: HOST_A,
+        capabilityGeneration: 1,
+        capabilities: {
+          codeCollabV3StreamsBrowse: 1,
+          codeCollabV3StreamsDiffList: 1,
+        },
+      };
+      let revoked = false;
+      const attempts: string[] = [];
+      const transport = createPlainStreamsCodeCollabV3Transport({
+        ownerSessionId: 'owner-1',
+        getTrustedRemoteContext: () => trustedCtx,
+        signProof: guestSignProof,
+        isRevoked: () => revoked,
+        onContextMismatch: () => {
+          trustedCtx = { ...trustedCtx, hostInstance: HOST_B, capabilityGeneration: 2 };
+        },
+        client: {
+          requestCodeCollabV3Query: async ({ params }) => {
+            attempts.push(params.hostInstance);
+            if (params.hostInstance === HOST_A) {
+              return {
+                status: 'error',
+                code: 'context_mismatch',
+                hostInstance: 'f'.repeat(32),
+                capabilityGeneration: 99,
+                capabilities: {
+                  codeCollabV3StreamsBrowse: 1,
+                  codeCollabV3StreamsDiffList: 1,
+                },
+              };
+            }
+            return okPage;
+          },
+          requestCodeCollabV3Read: async () => ({
+            status: 'error',
+            code: 'unsupported_before_dispatch',
+          }),
+          requestCodeCollabV3Diff: async () => ({
+            status: 'ok',
+            revision: 'drev-1',
+            comparisonId: 'cmp-1',
+            entries: [],
+            nextCursor: null,
+            coverage: 'complete',
+            consistency: 'snapshot',
+          }),
+          requestCodeCollabV3DiffRead: async () => ({
+            status: 'error',
+            code: 'unsupported_before_dispatch',
+          }),
+          requestCodeCollabV3Remote: async () => ({
+            status: 'error',
+            code: 'unsupported_before_dispatch',
+          }),
+        },
+      });
+
+      const retriedOk = await transport.query({
+        sessionId: 'sess-1',
+        rootId: 'main',
+        kind: 'dir',
+        path: '',
+      });
+      expect(retriedOk).toEqual(okPage);
+      expect(attempts).toEqual([HOST_A, HOST_B]);
+      trustedCtx = { ...trustedCtx, hostInstance: HOST_A, capabilityGeneration: 1 };
+      expect(
+        await transport.query({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          kind: 'dir',
+          path: '',
+          ifRevision: 'old-rev',
+        })
+      ).toEqual({ status: 'error', code: 'context_mismatch' });
+      expect(attempts).toEqual([HOST_A, HOST_B, HOST_A]);
+
+      expect(
+        await transport.diff({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          source: { kind: 'current' },
+          focusPath: 'README.md',
+        } as unknown as Parameters<typeof transport.diff>[0])
+      ).toBeNull();
+      expect(
+        await transport.diff({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          source: { kind: 'current' },
+          deltaFrom: 'old',
+        } as unknown as Parameters<typeof transport.diff>[0])
+      ).toEqual({ status: 'error', code: 'invalid_request' });
+      expect(
+        await transport.read({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          handle: 'fh-1',
+          offset: 0,
+          length: 16,
+        })
+      ).toBeNull();
+
+      revoked = true;
+      expect(
+        await transport.diff({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          source: { kind: 'current' },
+        })
+      ).toEqual({ status: 'error', code: 'permission_denied' });
+    } finally {
+      hooks.closeStream?.();
+      client.stop();
+      dispatcher.stop();
+    }
+  });
+
+  it('supports capability-gated plain Streams query(file), read, diff detail, diff-read with Ed25519 PoP, default raw+gzip encodings, and keeps save disabled', async () => {
+    const { createEd25519CodeCollabV3ProofSigner, createPlainStreamsCodeCollabV3Transport } =
+      await import('../src/code-collab-v3-streams');
+    const { buildCodeCollabV3PopSigningInput } = await import('@lody/shared/code-collab-v3');
+
+    const HOST_A = 'a'.repeat(32);
+    const keyPair = (await crypto.subtle.generateKey('Ed25519', false, [
+      'sign',
+      'verify',
+    ])) as CryptoKeyPair;
+    const signProof = createEd25519CodeCollabV3ProofSigner({
+      callerDeviceId: 'dev_guest_read',
+      privateKey: keyPair.privateKey,
+      getGrant: async () => ({
+        kind: 'session-read-pop-v1',
+        authGeneration: 'gen-read-1',
+        grantToken: 'grant-read-1',
+        replyRootKey: await crypto.subtle.importKey(
+          'raw',
+          testReplyRoot,
+          { name: 'HMAC', hash: 'SHA-256' },
+          false,
+          ['sign']
+        ),
+        expiresAt: Date.now() + 60_000,
+      }),
+    });
+
+    const sampleBytes = new TextEncoder().encode('hello remote body');
+    const sampleDigest = `sha256:${Buffer.from(
+      await crypto.subtle.digest('SHA-256', sampleBytes)
+    ).toString('hex')}`;
+    const sampleB64 = Buffer.from(sampleBytes).toString('base64');
+
+    const appendedRaw: string[] = [];
+    const hooks: {
+      pushBatch?: (batch: {
+        messages: unknown[];
+        offset: string;
+        cursor?: string;
+        upToDate: boolean;
+      }) => void;
+      closeStream?: () => void;
+    } = {};
+    const streamClosed = new Promise<void>((resolve) => {
+      hooks.closeStream = resolve;
+    });
+    const streamClient: LoroStreamsJsonStreamClient = {
+      ensureJsonStream: async () => {},
+      appendJson: async (_streamId, payload) => {
+        appendedRaw.push(JSON.stringify(payload));
+        return '1';
+      },
+      appendRawJson: async (_streamId, body) => {
+        appendedRaw.push(body);
+        return '1';
+      },
+      readJsonLive: async (_streamId, _state, onBatch, opts) => {
+        hooks.pushBatch = onBatch;
+        await new Promise<void>((resolve) => {
+          opts?.signal?.addEventListener('abort', () => resolve(), { once: true });
+          void streamClosed.then(resolve);
+        });
+      },
+    };
+
+    const dispatcher = new LoroStreamsRpcResponseDispatcher({
+      streamClient,
+      workspaceId: 'ws-1',
+      responseStreamId: 'ws-1:rpc:res:guest-body',
+      precreateResponseStream: false,
+    });
+    const client = new LoroStreamsMachineRpcClient({
+      streamClient,
+      workspaceId: 'ws-1',
+      machineId: 'machine-1',
+      responseDispatcher: dispatcher,
+    });
+
+    const observedMethods: Array<{
+      method: string;
+      params: Record<string, unknown>;
+    }> = [];
+
+    const respondToLastRequest = async (replyPayload: unknown): Promise<void> => {
+      await vi.waitFor(() => {
+        expect(appendedRaw.length).toBeGreaterThan(observedMethods.length);
+        expect(hooks.pushBatch).toBeDefined();
+      });
+      const callIdx = observedMethods.length;
+      const wireReq = JSON.parse(appendedRaw[callIdx]!) as {
+        id: string;
+        method:
+          | 'code-collab/v3-query'
+          | 'code-collab/v3-read'
+          | 'code-collab/v3-diff'
+          | 'code-collab/v3-diff-read'
+          | 'code-collab/v3-save';
+        workspaceId: string;
+        machineId: string;
+        replyTo: string;
+        expiresAt: number;
+        params: Parameters<typeof decryptCodeCollabV2RpcPayload>[0];
+      };
+      const decryptedReq = (await decryptCodeCollabV2RpcPayload(wireReq.params, 'owner-1')) as {
+        v3Proof: {
+          kind: 'session-read-pop-v1' | 'machine-write-pop-v1';
+          callerDeviceId: string;
+          authGeneration: string;
+          requestId: string;
+          replyTo: string;
+          expiresAt: number;
+          intentDigest: string;
+          popSignature: string;
+        };
+        params: Record<string, unknown>;
+      };
+      const signingInput = buildCodeCollabV3PopSigningInput({
+        kind: decryptedReq.v3Proof.kind,
+        callerDeviceId: decryptedReq.v3Proof.callerDeviceId,
+        workspaceId: wireReq.workspaceId,
+        machineId: wireReq.machineId,
+        sessionId: String(decryptedReq.params.sessionId),
+        ownerSessionId: 'owner-1',
+        authGeneration: decryptedReq.v3Proof.authGeneration,
+        requestId: wireReq.id,
+        method: wireReq.method,
+        replyTo: wireReq.replyTo,
+        expiresAt: wireReq.expiresAt,
+        intentDigest: decryptedReq.v3Proof.intentDigest,
+      });
+      const sigOk = await crypto.subtle.verify(
+        'Ed25519',
+        keyPair.publicKey,
+        Buffer.from(decryptedReq.v3Proof.popSignature, 'base64url'),
+        new Uint8Array(signingInput)
+      );
+      expect(sigOk).toBe(true);
+      observedMethods.push({ method: wireReq.method, params: decryptedReq.params });
+
+      const replyEnvelope = await sealReply(
+        wireReq.machineId,
+        decryptedReq.v3Proof.popSignature,
+        replyPayload
+      );
+      hooks.pushBatch?.({
+        messages: [
+          {
+            jsonrpc: '2.0',
+            id: wireReq.id,
+            method: wireReq.method,
+            rpcVersion: '1',
+            machineId: 'machine-1',
+            result: replyEnvelope,
+          },
+        ],
+        offset: String(callIdx + 1),
+        upToDate: true,
+      });
+    };
+
+    try {
+      let revoked = false;
+      const transport = createPlainStreamsCodeCollabV3Transport({
+        client,
+        ownerSessionId: 'owner-1',
+        signProof,
+        isRevoked: () => revoked,
+        getTrustedRemoteContext: () => ({
+          hostInstance: HOST_A,
+          capabilityGeneration: 1,
+          capabilities: {
+            codeCollabV3StreamsFiles: 1,
+            codeCollabV3StreamsDiff: 1,
+            codeCollabV3StreamsSave: 1,
+          },
+        }),
+      });
+
+      expect(await transport.getSupportedCapabilities()).toEqual({
+        codeCollabV3StreamsBrowse: 1,
+        codeCollabV3StreamsDiffList: 1,
+        codeCollabV3StreamsFiles: 1,
+        codeCollabV3StreamsDiff: 1,
+      });
+      expect(
+        await transport.save({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          op: 'status',
+          saveId: HOST_A,
+        })
+      ).toBeNull();
+
+      const queryFilePromise = transport.query({
+        sessionId: 'sess-1',
+        rootId: 'main',
+        kind: 'file',
+        path: 'src/app.rs',
+        inlineBudgetBytes: 4096,
+      });
+      await respondToLastRequest({
+        status: 'ok',
+        file: {
+          handle: 'fh:src/app.rs',
+          version: 'ver-1',
+          rawBytes: sampleBytes.byteLength,
+          kind: 'text',
+          digest: sampleDigest,
+          blockBytes: 65536,
+        },
+        inlineBlocks: [
+          {
+            version: 'ver-1',
+            offset: 0,
+            rawLength: sampleBytes.byteLength,
+            totalBytes: sampleBytes.byteLength,
+            encoding: 'raw',
+            encodedLength: sampleBytes.byteLength,
+            blockDigest: sampleDigest,
+            data: sampleB64,
+          },
+        ],
+        nextOffset: null,
+      });
+      const qFileRes = await queryFilePromise;
+      expect(qFileRes).toMatchObject({
+        status: 'ok',
+        file: { handle: 'fh:src/app.rs' },
+        nextOffset: null,
+      });
+      expect(observedMethods[0]?.params.acceptEncodings).toEqual(['raw', 'gzip']);
+
+      const readPromise = transport.read({
+        sessionId: 'sess-1',
+        rootId: 'main',
+        handle: 'fh:src/app.rs',
+        offset: 0,
+        length: 65536,
+      });
+      await respondToLastRequest({
+        status: 'ok',
+        blocks: [
+          {
+            version: 'ver-1',
+            offset: 0,
+            rawLength: sampleBytes.byteLength,
+            totalBytes: sampleBytes.byteLength,
+            encoding: 'raw',
+            encodedLength: sampleBytes.byteLength,
+            blockDigest: sampleDigest,
+            data: sampleB64,
+          },
+        ],
+        nextOffset: null,
+      });
+      const readRes = await readPromise;
+      expect(readRes).toMatchObject({ status: 'ok', nextOffset: null });
+      expect(observedMethods[1]?.params.acceptEncodings).toEqual(['raw', 'gzip']);
+
+      const diffDetailPromise = transport.diff({
+        sessionId: 'sess-1',
+        rootId: 'main',
+        source: { kind: 'current' },
+        path: 'src/app.rs',
+        inlineBudgetBytes: 4096,
+      });
+      await respondToLastRequest({
+        status: 'ok',
+        comparisonId: 'cmp_1',
+        details: [
+          {
+            path: 'src/app.rs',
+            base: null,
+            head: {
+              handle: 'dh:src/app.rs',
+              version: 'hver-1',
+              rawBytes: sampleBytes.byteLength,
+              digest: sampleDigest,
+              blockBytes: 65536,
+            },
+            inlinePatch: {
+              segment: {
+                comparisonId: 'cmp_1',
+                path: 'src/app.rs',
+                segmentIndex: 0,
+                handle: 'ph:src/app.rs',
+                version: 'pver-1',
+                rawBytes: sampleBytes.byteLength,
+                digest: sampleDigest,
+                blockBytes: 65536,
+                oldStartLine: 1,
+                oldLineCount: 1,
+                newStartLine: 1,
+                newLineCount: 1,
+                skippedLines: 0,
+                continued: false,
+              },
+              blocks: [
+                {
+                  version: 'pver-1',
+                  offset: 0,
+                  rawLength: sampleBytes.byteLength,
+                  totalBytes: sampleBytes.byteLength,
+                  encoding: 'raw',
+                  encodedLength: sampleBytes.byteLength,
+                  blockDigest: sampleDigest,
+                  data: sampleB64,
+                },
+              ],
+            },
+          },
+        ],
+        nextCursor: null,
+      });
+      const diffDetailRes = await diffDetailPromise;
+      expect(diffDetailRes).toMatchObject({
+        status: 'ok',
+        comparisonId: 'cmp_1',
+        nextCursor: null,
+      });
+      expect(observedMethods[2]?.params.acceptEncodings).toEqual(['raw', 'gzip']);
+
+      const diffReadPromise = transport.diffRead({
+        sessionId: 'sess-1',
+        rootId: 'main',
+        comparisonId: 'cmp_1',
+        reads: [
+          { handle: 'dh:src/app.rs', offset: 0, length: sampleBytes.byteLength },
+          { handle: 'dh:missing', offset: 0, length: 16 },
+        ],
+      });
+      await respondToLastRequest({
+        status: 'ok',
+        results: [
+          {
+            index: 0,
+            blocks: [
+              {
+                version: 'hver-1',
+                offset: 0,
+                rawLength: sampleBytes.byteLength,
+                totalBytes: sampleBytes.byteLength,
+                encoding: 'raw',
+                encodedLength: sampleBytes.byteLength,
+                blockDigest: sampleDigest,
+                data: sampleB64,
+              },
+            ],
+            nextOffset: null,
+          },
+          {
+            index: 1,
+            error: { code: 'handle_expired' },
+          },
+        ],
+        nextIndex: null,
+      });
+      const diffReadRes = await diffReadPromise;
+      expect(diffReadRes).toMatchObject({ status: 'ok', nextIndex: null });
+      expect(observedMethods[3]?.params.acceptEncodings).toEqual(['raw', 'gzip']);
+
+      const shortReadPromise = transport.diffRead({
+        sessionId: 'sess-1',
+        rootId: 'main',
+        comparisonId: 'cmp_1',
+        reads: [{ handle: 'dh:src/app.rs', offset: 0, length: 64 }],
+      });
+      await respondToLastRequest({
+        status: 'ok',
+        results: [
+          {
+            index: 0,
+            blocks: [
+              {
+                version: 'hver-1',
+                offset: 0,
+                rawLength: sampleBytes.byteLength,
+                totalBytes: 64,
+                encoding: 'raw',
+                encodedLength: sampleBytes.byteLength,
+                blockDigest: sampleDigest,
+                data: sampleB64,
+              },
+            ],
+            nextOffset: sampleBytes.byteLength,
+          },
+        ],
+        nextIndex: 0,
+      });
+      expect(await shortReadPromise).toMatchObject({ status: 'ok', nextIndex: 0 });
+
+      expect(
+        await transport.read({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          handle: 'fh:src/app.rs',
+          offset: 0,
+          length: 16,
+          responseFormat: 'binary',
+        } as unknown as Parameters<typeof transport.read>[0])
+      ).toEqual({ status: 'error', code: 'invalid_request' });
+      expect(
+        await transport.diffRead({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          comparisonId: 'cmp_1',
+          reads: [
+            { handle: 'dh:a', offset: 0, length: 131_072 },
+            { handle: 'dh:b', offset: 0, length: 131_073 },
+          ],
+        })
+      ).toEqual({ status: 'error', code: 'invalid_request' });
+
+      revoked = true;
+      expect(
+        await transport.diffRead({
+          sessionId: 'sess-1',
+          rootId: 'main',
+          comparisonId: 'cmp_1',
+          reads: [{ handle: 'dh:src/app.rs', offset: 0, length: 16 }],
+        })
+      ).toEqual({ status: 'error', code: 'permission_denied' });
+    } finally {
+      hooks.closeStream?.();
       client.stop();
       dispatcher.stop();
     }

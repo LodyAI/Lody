@@ -20,6 +20,7 @@ import {
 } from '@lody/shared';
 
 import { ScheduleAgentControls } from '../src/components/schedules/schedule-agent-controls';
+import { ScheduleDestinationRows } from '../src/components/schedules/schedule-destination-rows';
 import { composerHandle } from './composer-test-utils';
 
 vi.mock('../src/components/mentions/mention-project-file-source', async (original) => ({
@@ -921,5 +922,53 @@ describe('Schedule MCP composer menu', () => {
     });
     expect(synced?.missingServerIds).toEqual(['mcp-deleted']);
     expect(synced?.footerHint).toBe(en['schedules.mcp.removedHint']);
+  });
+});
+
+describe('ScheduleDestinationRows', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeAll(async () => {
+    if (!i18next.isInitialized) {
+      await i18next.use(initReactI18next).init({
+        lng: 'en',
+        resources: { en: { translation: en } },
+        interpolation: { escapeValue: false },
+      });
+    }
+  });
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('displays the picked chat title even when that chat is not in the active sessions list', () => {
+    act(() => {
+      root.render(
+        <ScheduleDestinationRows
+          value={{ kind: 'existing_session', sessionId: 'archived-1' }}
+          onChange={() => {}}
+          sessions={[{ id: 'active-1', title: 'Active chat', detail: 'Claude Code · MacBook' }]}
+          pickedSession={{
+            id: 'archived-1',
+            title: 'Archived deployment chat',
+            detail: 'Codex · Studio',
+          }}
+        />
+      );
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>(
+      `[aria-label="${en['schedules.destination.chooseChat']}"]`
+    );
+    expect(trigger?.textContent).toContain('Archived deployment chat');
   });
 });

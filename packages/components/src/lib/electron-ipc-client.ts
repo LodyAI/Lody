@@ -210,6 +210,7 @@ export function getPublicBrowserBridge() {
         visible,
         ...(trackInteraction === undefined ? {} : { trackInteraction }),
       }),
+    captureSnapshot: (browserId: string) => pub.captureSnapshot({ browserId }),
     destroy: (browserId: string) => pub.destroy({ browserId }),
     clearSiteData: (browserId: string, url: string) => pub.clearSiteData({ browserId, url }),
     listExternalProfiles: () => pub.listExternalProfiles(),

@@ -85,26 +85,12 @@ Git/store 重组缓冲全局最多 64 MiB、8,192 个对象，空闲 60 秒过�
 
 ### 不披露内容的失效通知
 
-旧读取器会拒绝文件行中的未知字段，因此 generation 使用增量兄弟行
-`[path, 'v'] -> { g: <随机 epoch>.<counter> }`，旧扫描器忽略多段 key。
-写入单独比较兄弟行，支持仅 generation 变化的提交；删除路径时同步删除兄弟行，
-发布后推进已有 signal。generation 兄弟行也计入[完整索引和每批发布的预算](../bug-fix/2026-11-05-code-collab-file-index-budget.zh.md)。
-每个变更路径预留第二行和最多 64 字节的编码后 token；文件行、仅 generation 变化和孤立
-兄弟行清理共用有界提交计划，每批之后 flush/sync。已有超长 token 会重新签发，不能绕过预留。
-共享索引不放内容哈希，避免只有索引权限的成员确认猜测的私有文件
-正文是否存在，即使他没有 owner 范围的读取权限。
+2026-12-18 起，TS 与 Rust daemon 都停发 FI 和 FIS。以往 FI 通过 `[path, 'v']` 兄弟行发送版本，
+FIS 再单独同步计数器。保留[旧索引预算](../bug-fix/2026-11-05-code-collab-file-index-budget.zh.md)
+和已有房间的路由，直到过期。为避免文件变化持续产生后端流量，TS 仅在内存维护不透明版本，
+由 Diff 清单按需返回。磁盘身份、大小、时间或比较基线变化会让旧版本失效，重启后重新生成。
+旧客户端不能再靠订阅获得新索引。
 
-daemon 私有的逐路径磁盘身份、大小、mtime、ctime，以及非 Git 的保留基线描述，使增删行数
-相同的内容变化仍能使该路径失效。HEAD/base ref 变化使已修改路径失效。重启后的首次发布
-刷新已修改路径的 generation，但不重发未变化的文件行。这里明确调整了原提案的启动时
-保留所有 token：如果不持久化基线指纹，就可能漏掉停机期间的基线移动或等统计修改。
-接受这一次元数据刷新，避免仅为省去它而增加新的持久化元数据约定。
-
-generation 会减少文件索引容量：每个改动路径占两条物理行及版本字节预留。1000 行上限下，
-未计目录与字节成本时最多保留 500 个全改动路径；合成的单根 500 文件场景在 100 KiB 预算下
-保留 268 个路径。被裁剪目录仍可按需展开；All Changes 通过清单独立枚举完整集合。
-
-共享文件索引资源会发布仅 generation 变化的更新，使实时视图刷新。主机监听过期后，
 索引 token 不能证明文件新鲜度，因此每次加载 All Changes 都重新校验分页清单；批次描述
 只供可见文件消费一次，之后重新打开时校验元数据并复用已验证的正文。待消费描述最多
 128 条。即使索引陈旧，也以机器返回的文件集合驱动列表和视野加载。这会增加元数据传输，但不重传未变正文。
@@ -115,10 +101,9 @@ provider 在自身生命周期内拥有实时 Branch 列表及监听者，完整
 实时 Changes 不等待可选的历史读取器，历史 turn 汇总仍跟随保留证据。接受完整清单后继续保留
 另一份陈旧侧栏列表会给同一比较提供两个矛盾答案，因此不采用。
 
-写入者的 diff 活动单独续用已有 `init-directory` 发布流程，每五分钟最多一次，失败后
-至少间隔五秒，以保留十分钟的监听寿命。只读文件及同成员清单/blob 读取跳过此动作。激活是有错误观测的后台
-工作，发布失败不阻塞正文；两个 blob RPC 仍为纯读取。provider runtime 内合并并发激活，
-owner 或根目录变化时更换 runtime。取消后，RPC 并发许可仍保留到原请求实际结束。
+按需查询和 Diff 清单均可用时，客户端不再调用 `init-directory` 续期。
+旧 Host 的实时比较仍可由写入者激活，历史 Turn 和只读客户端跳过此动作。
+取消后，RPC 并发许可仍保留到原请求实际结束。
 
 只有协商成功的 blob 分页支持取消。旧 daemon 已在进行的有效请求即使在滚动时结束也继续使用，
 不因初始能力协商附带了 controller 而丢弃。可选缓存分类不等待尚未确定的机器路由，未知路由只用内存。
@@ -198,8 +183,7 @@ loader 不进入跨工作区的不可变 turn 缓存；已经完整读取的 tur
 - `packages/turn-diff-store/tests/sqlite-store.test.ts`：只读描述与字节选择、owner 隔离、
   保留期、完整重组与 worker 消息。CLI 打包产物 `turn-diff-store-worker.js` 的独立探针也只读打开已有数据库，按描述精确还原 BOM、CRLF 和 Unicode 字节。早期未修改 store 的探针还精确还原了四个 chunk 中的
   400,020 UTF-8 字节，检查完整哈希、缺失/空文件与 GC；这是复用 store 而不新增快照表示的依据。
-- `packages/shared/tests/code-collab.test.ts` 与 CLI Flock 发布测试：仅 generation 变化
-  不影响旧文件行，删除也清理兄弟行。
+- `packages/shared/tests/code-collab.test.ts` 覆盖历史索引行。CLI 的 `message-handler-file-preview.test.ts` 验证保存和统计不打开索引房间。
 - `packages/loro-streams-rpc/tests/machine-rpc-server.test.ts` 与 `tests/e2ee-native.test.ts`：
   实际 owner envelope 计量、错误 owner 拒绝，以及真实签名的清单/blob 只读请求和 Guest 保存拒绝。这些传输测试不证明跨成员目标授权。
 - `packages/components/tests/code-collab-session-file-provider-v2.test.ts`：清单阶段正文为零，

@@ -8,6 +8,7 @@ import { themeSpace } from '../../style/theme-scale.stylex';
 export const composerSurfaceStyles = stylex.create({
   composerElevation: {
     backgroundColor: card.background,
+    backgroundImage: card.backgroundImage,
     boxShadow: card.shadow,
     borderWidth: 0,
     borderStyle: 'none',

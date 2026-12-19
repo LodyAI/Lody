@@ -27,7 +27,10 @@ import {
   readLocalDaemonRunFile,
   writeLocalDaemonRunFile,
 } from '../src/node/local-ipc';
-import { getLocalTerminalSocketPath } from '../src/node/local-terminal';
+import {
+  getLocalTerminalSocketPath,
+  resolveLocalTerminalSocketPath,
+} from '../src/node/local-terminal';
 
 const servers: http.Server[] = [];
 const tempDirs: string[] = [];
@@ -508,7 +511,288 @@ describe('local IPC socket client', () => {
     const require = createRequire(import.meta.url);
     const cjs = require('../src/node/local-terminal.cjs') as {
       getLocalTerminalSocketPath: () => string;
+      resolveLocalTerminalSocketPath: (platform?: string, runFilePath?: string) => string;
     };
     expect(cjs.getLocalTerminalSocketPath()).toBe(getLocalTerminalSocketPath());
+
+    const tmpDir = makeTempDir('lody-terminal-run-file-');
+    const runFilePath = path.join(tmpDir, 'run', 'daemon.json');
+    const publishedTerminalSocket = path.join(tmpDir, 'priv', 't.sock');
+    writeLocalDaemonRunFile(
+      {
+        pid: 456,
+        socketPath: '/tmp/lody-probe-test.sock',
+        controlSocketPath: '/tmp/lody-control-test.sock',
+        version: '0.0.0-test',
+        startedAt: '2026-06-29T00:00:00.000Z',
+        terminalSocketPath: publishedTerminalSocket,
+      },
+      runFilePath
+    );
+
+    expect(resolveLocalTerminalSocketPath(undefined, runFilePath)).toBe(publishedTerminalSocket);
+    expect(cjs.resolveLocalTerminalSocketPath(undefined, runFilePath)).toBe(
+      publishedTerminalSocket
+    );
+
+    const legacyRunFilePath = path.join(tmpDir, 'legacy-run', 'daemon.json');
+    writeLocalDaemonRunFile(
+      {
+        pid: 789,
+        socketPath: '/tmp/lody-probe-legacy.sock',
+        controlSocketPath: '/tmp/lody-control-legacy.sock',
+        version: '0.0.0-test',
+        startedAt: '2026-06-29T00:00:00.000Z',
+      },
+      legacyRunFilePath
+    );
+    expect(resolveLocalTerminalSocketPath(undefined, legacyRunFilePath)).toBe(
+      getLocalTerminalSocketPath()
+    );
+    expect(cjs.resolveLocalTerminalSocketPath(undefined, legacyRunFilePath)).toBe(
+      getLocalTerminalSocketPath()
+    );
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'discovers long-path terminal sockets via daemon.json without throwing sun_path overflow',
+    () => {
+      const deepRoot = makeTempDir('lody-long-data-dir-');
+      const deepDataDir = path.join(
+        deepRoot,
+        'segment-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'segment-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+      );
+      const previousDataDir = process.env.LODY_DATA_DIR;
+      process.env.LODY_DATA_DIR = deepDataDir;
+      try {
+        expect(() => getLocalTerminalSocketPath()).toThrow(/local_ipc_socket_path_too_long/);
+        const runFilePath = getLocalDaemonRunFilePath();
+        const publishedSocket = path.join(deepRoot, 'priv-rt', 't.sock');
+        writeLocalDaemonRunFile(
+          {
+            pid: 999,
+            socketPath: path.join(deepRoot, 'priv-rt', 'p.sock'),
+            controlSocketPath: path.join(deepRoot, 'priv-rt', 'c.sock'),
+            version: '0.0.0-test',
+            startedAt: '2026-06-29T00:00:00.000Z',
+            terminalSocketPath: publishedSocket,
+          },
+          runFilePath
+        );
+        expect(resolveLocalTerminalSocketPath(undefined, runFilePath)).toBe(publishedSocket);
+
+        const require = createRequire(import.meta.url);
+        const cjs = require('../src/node/local-terminal.cjs') as {
+          resolveLocalTerminalSocketPath: (platform?: string, runFilePath?: string) => string;
+        };
+        expect(cjs.resolveLocalTerminalSocketPath(undefined, runFilePath)).toBe(publishedSocket);
+      } finally {
+        if (previousDataDir === undefined) {
+          delete process.env.LODY_DATA_DIR;
+        } else {
+          process.env.LODY_DATA_DIR = previousDataDir;
+        }
+      }
+    }
+  );
+
+  it('enforces the 262,144-byte serialized request and raw response limit on local v3 machine RPC', async () => {
+    const socketPath = makeSocketPath('v3-limit');
+    let serverRequests = 0;
+    let nextResponsePayload = '';
+
+    await listenSocket(socketPath, async (req, res) => {
+      serverRequests += 1;
+      await readBody(req);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(nextResponsePayload);
+    });
+
+    const client = makeLocalControlClientSocket({ socketPath, token: 'tok-v3' });
+    const hostInstance = '0123456789abcdef0123456789abcdef';
+
+    const okResponseBase = {
+      ok: true,
+      result: {
+        status: 'ok',
+        revision: 'rev-1',
+        entries: Array.from({ length: 128 }, (_, i) => ({
+          name: `f${String(i).padStart(3, '0')}-${'a'.repeat(2010)}`,
+          kind: 'file',
+        })),
+        nextCursor: null,
+        coverage: 'complete',
+        consistency: 'live',
+      },
+    };
+    const okBaseBytes = Buffer.byteLength(JSON.stringify(okResponseBase), 'utf8');
+    const missingResBytes = 262_144 - okBaseBytes;
+    expect(missingResBytes).toBeGreaterThanOrEqual(0);
+    expect(missingResBytes).toBeLessThan(1500);
+    nextResponsePayload = JSON.stringify({
+      ...okResponseBase,
+      result: {
+        ...okResponseBase.result,
+        entries: okResponseBase.result.entries.map((entry, idx) =>
+          idx === 0 ? { ...entry, name: `${entry.name}${'b'.repeat(missingResBytes)}` } : entry
+        ),
+      },
+    });
+    expect(Buffer.byteLength(nextResponsePayload, 'utf8')).toBe(262_144);
+
+    const checkBase = {
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1',
+      ownerSessionId: 'owner-1',
+      method: 'code-collab/v3-query' as const,
+      params: {
+        sessionId: 'session-1',
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        kind: 'check' as const,
+        paths: Array.from(
+          { length: 128 },
+          (_, i) => `p${String(i).padStart(3, '0')}-${'a'.repeat(2030)}`
+        ),
+      },
+    };
+    const checkBaseBytes = Buffer.byteLength(JSON.stringify(checkBase), 'utf8');
+    const missingReqBytes = 262_144 - checkBaseBytes;
+    expect(missingReqBytes).toBeGreaterThanOrEqual(0);
+    expect(missingReqBytes).toBeLessThan(1500);
+    const checkExact = {
+      ...checkBase,
+      params: {
+        ...checkBase.params,
+        paths: checkBase.params.paths.map((p, idx) =>
+          idx === 0 ? p + 'b'.repeat(missingReqBytes) : p
+        ),
+      },
+    };
+    expect(Buffer.byteLength(JSON.stringify(checkExact), 'utf8')).toBe(262_144);
+    const okRes = await Effect.runPromise(client.machineRpc(checkExact));
+    expect(okRes.ok).toBe(true);
+    expect(serverRequests).toBe(1);
+
+    const checkOver = {
+      ...checkExact,
+      params: {
+        ...checkExact.params,
+        paths: checkExact.params.paths.map((p, idx) => (idx === 0 ? `${p}x` : p)),
+      },
+    };
+    expect(Buffer.byteLength(JSON.stringify(checkOver), 'utf8')).toBe(262_145);
+    const overReqErr = await Effect.runPromise(Effect.flip(client.machineRpc(checkOver)));
+    expect(overReqErr).toBeInstanceOf(IpcProtocolError);
+    expect(serverRequests).toBe(1);
+
+    nextResponsePayload = ' '.repeat(262_145);
+    expect(Buffer.byteLength(nextResponsePayload, 'utf8')).toBe(262_145);
+    const overResErr = await Effect.runPromise(
+      Effect.flip(
+        client.machineRpc({
+          machineId: 'machine-1',
+          workspaceId: 'workspace-1',
+          method: 'code-collab/v3-context',
+          params: { sessionId: 'session-1' },
+        })
+      )
+    );
+    expect(overResErr).toBeInstanceOf(IpcProtocolError);
+    expect(overResErr.message).toContain('262144');
+  });
+
+  it('classifies legacy TS and Rust unsupported HTTP 400 replies on v3 without masking corrupt 400 payloads', async () => {
+    const socketPath = makeSocketPath('v3-legacy-400');
+    let nextBody = '';
+
+    await listenSocket(socketPath, async (req, res) => {
+      await readBody(req);
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(nextBody);
+    });
+
+    const client = makeLocalControlClientSocket({ socketPath, token: 'tok-v3-400' });
+    const contextReq = {
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1',
+      method: 'code-collab/v3-context' as const,
+      params: { sessionId: 'session-1' },
+    };
+
+    nextBody = JSON.stringify({
+      ok: false,
+      error: 'invalid_request',
+      details: {
+        formErrors: [],
+        fieldErrors: {
+          method: ["Invalid discriminator value. Expected 'machine/status'"],
+        },
+      },
+    });
+    await expect(Effect.runPromise(client.machineRpc(contextReq))).resolves.toEqual({
+      ok: false,
+      code: 'method_unavailable',
+      error: 'invalid_request',
+    });
+
+    nextBody = JSON.stringify({
+      ok: false,
+      error: "unsupported machine-rpc method 'code-collab/v3-context'",
+      code: 'invalid_input',
+    });
+    await expect(Effect.runPromise(client.machineRpc(contextReq))).resolves.toEqual({
+      ok: false,
+      error: "unsupported machine-rpc method 'code-collab/v3-context'",
+      code: 'invalid_input',
+    });
+
+    for (const field of ['ownerSessionId', 'params']) {
+      nextBody = JSON.stringify({
+        ok: false,
+        error: 'invalid_request',
+        details: { formErrors: [], fieldErrors: { [field]: ['Invalid input'] } },
+      });
+      const error = await Effect.runPromise(Effect.flip(client.machineRpc(contextReq)));
+      expect(error.message).toBe('invalid_response:http_400');
+    }
+    nextBody = JSON.stringify({ garbage: true });
+    const corruptErr = await Effect.runPromise(Effect.flip(client.machineRpc(contextReq)));
+    expect(corruptErr).toBeInstanceOf(IpcProtocolError);
+    expect(corruptErr.message).toBe('invalid_response:http_400');
+  });
+
+  it('refuses remote proxy forwarding for Code Collab v3 methods before opening the socket', async () => {
+    const client = makeLocalControlClientSocket({
+      socketPath: '/nonexistent-proxy-test.sock',
+      token: 'a'.repeat(64),
+    });
+    const proxyErr = await Effect.runPromise(
+      Effect.flip(
+        client.machineRpcProxy({
+          requesterUserId: 'user-1',
+          requesterMachineId: 'machine-1',
+          request: {
+            machineId: 'machine-2',
+            workspaceId: 'workspace-1',
+            method: 'code-collab/v3-read',
+            params: {
+              sessionId: 'session-1',
+              rootId: 'main',
+              hostInstance: 'a'.repeat(32),
+              capabilityGeneration: 1,
+              handle: 'h-1',
+              offset: 0,
+              length: 64,
+            },
+          },
+        })
+      )
+    );
+    expect(proxyErr).toBeInstanceOf(IpcProtocolError);
+    expect(proxyErr.status).toBe(501);
+    expect(proxyErr.errorCode).toBe('method_unavailable');
   });
 });

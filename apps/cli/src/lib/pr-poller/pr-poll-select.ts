@@ -124,35 +124,66 @@ export function planDueBatches(
 }
 
 /**
- * Anti-starvation pick: high before low, oldest-due first within a lane —
- * but after `lowEveryNBatches − 1` consecutive high dispatches, a due low
- * batch MUST be picked next (low gets ≥1/N of dispatch opportunities under
- * contention). `consecutiveHighDispatches` is the caller-maintained streak of
- * actually-dispatched high batches.
+ * Anti-starvation pick: high before low; within a lane, batches containing
+ * `status` targets (existing open/draft PRs) rank ahead of discovery-only
+ * batches, then oldest-due first.
+ *
+ * Two bounded fairness guarantees prevent starvation under exhausted quota:
+ * 1. After `lowEveryNBatches − 1` consecutive high dispatches, a due low batch
+ *    MUST be picked next (low gets ≥1/N of dispatch opportunities).
+ * 2. Within a lane, status batches whose credential scope has reached
+ *    `discoveryEveryNBatches − 1` consecutive status dispatches yield to due
+ *    discovery-only batches so busy status targets never permanently starve
+ *    PR discovery (and another scope's discovery cannot reset a saturated
+ *    scope's streak).
  */
 export function pickNextBatch(
   batches: readonly PrPollBatchPlan[],
   consecutiveHighDispatches: number,
-  lowEveryNBatches: number
+  lowEveryNBatches: number,
+  getStatusStreak?: (batch: PrPollBatchPlan) => number,
+  discoveryEveryNBatches = lowEveryNBatches
 ): PrPollBatchPlan | null {
   if (batches.length === 0) {
     return null;
   }
-  const byOldest = (a: PrPollBatchPlan, b: PrPollBatchPlan): number =>
+  const hasStatus = (batch: PrPollBatchPlan): boolean =>
+    batch.targets.some((target) => target.kind === 'status');
+  const byOldestDue = (a: PrPollBatchPlan, b: PrPollBatchPlan): number =>
     a.oldestDueAtMs - b.oldestDueAtMs ||
     (a.workspaceId + pollRepoIdentity(a.repoFullName, a.remoteRepo) <
     b.workspaceId + pollRepoIdentity(b.repoFullName, b.remoteRepo)
       ? -1
       : 1);
-  const highs = batches.filter((batch) => batch.lane === 'high').sort(byOldest);
-  const lows = batches.filter((batch) => batch.lane === 'low').sort(byOldest);
+  const pickWithinLane = (laneBatches: readonly PrPollBatchPlan[]): PrPollBatchPlan | null => {
+    if (laneBatches.length === 0) {
+      return null;
+    }
+    const statusBatches = laneBatches.filter(hasStatus).sort(byOldestDue);
+    const discoveryBatches = laneBatches.filter((batch) => !hasStatus(batch)).sort(byOldestDue);
+    if (statusBatches.length === 0) {
+      return discoveryBatches[0] ?? null;
+    }
+    if (discoveryBatches.length > 0 && getStatusStreak) {
+      const unthrottledStatus = statusBatches.find(
+        (batch) => getStatusStreak(batch) < discoveryEveryNBatches - 1
+      );
+      if (!unthrottledStatus) {
+        return discoveryBatches[0] ?? null;
+      }
+      return unthrottledStatus;
+    }
+    return statusBatches[0] ?? null;
+  };
+  const highs = batches.filter((batch) => batch.lane === 'high');
+  const lows = batches.filter((batch) => batch.lane === 'low');
   if (
     lows.length > 0 &&
     (highs.length === 0 || consecutiveHighDispatches >= lowEveryNBatches - 1)
   ) {
-    return lows[0] ?? null;
+    return pickWithinLane(lows);
   }
-  return highs[0] ?? lows[0] ?? null;
+  return pickWithinLane(highs) ?? pickWithinLane(lows);
 }
 
 /**

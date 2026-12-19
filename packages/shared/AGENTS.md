@@ -4,6 +4,9 @@
 
 Discover archive/restore/delete from one ready Repo snapshot, never UI caches.
 Archive uses `collectSessionArchiveTargets`; restore/delete keep direct containment.
+Keep Flock, `listDoc`, and `resolveSessionOperationTargetsFromMetas` in parity;
+use `readRepoArchiveTreeTargets` only for immediate no-dialog archive reuse (never post-modal
+or UI-cache snapshots), and restrict `readWarmArchiveTreeTargets` to status-view/undo flows.
 Exact deletion bypasses discovery: [relations](../../specs/session-relations.md),
 [parent/unread contracts](src/AGENTS.md#session-relations-and-unread).
 
@@ -102,7 +105,8 @@ Stopped queue rows retain paused drafts; explicit resends use new input identiti
   [file-index contracts](src/AGENTS.md#code-collab).
 - Daemon workflows gate on `MachineMeta.protocolCapabilities`, never CLI version.
   Missing means unsupported. Full-message schedules require v3 and `messageVersion: 1`;
-  explicit per-schedule `definition.mcpServerIds` requires v4; on-demand AI title
+  explicit per-schedule `definition.mcpServerIds` requires v4; nested `definition.agent.agentRole`
+  requires v5 (frozen at save, mutually exclusive with `message`); on-demand AI title
   regeneration (`session/generate-title`) requires `sessionTitleRegeneration >= 1` and
   uses E2EE policy `{ lane: 'write', scope: 'session' }`.
 - An ACP capability entry may carry the agent's advertised `authMethods`; absence means no probe

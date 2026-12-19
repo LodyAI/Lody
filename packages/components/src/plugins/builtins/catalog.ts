@@ -2,7 +2,7 @@ import worktrees from './worktrees';
 import instabox from './instabox';
 import inlineAttachments from './inline-attachments';
 import pulse from './pulse';
-import { aquaManifest, aquaAssets } from './aqua';
+import { aquaManifest } from './aqua';
 import type { ClientCatalogInstallation } from '../client-host-provider';
 
 export const BUILTIN_CLIENT_PLUGINS_ENABLEMENT_STORAGE_KEY =
@@ -222,7 +222,7 @@ export function builtinClientCatalog(
       },
       { definition: worktrees }
     ),
-    builtin(aquaManifest, { assets: aquaAssets }),
+    builtin(aquaManifest, {}),
     builtin(
       {
         id: 'inline-attachments',

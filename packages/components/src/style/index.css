@@ -678,6 +678,7 @@ pre {
     --github-merged: 261 69% 59%;
     --github-closed: 356 72% 47%;
     --github-draft: 213 8% 47%;
+    --github-queued: 40 100% 30%;
     --github-addition: var(--github-open);
     --github-deletion: var(--github-closed);
     --primary-content: 225 7% 11%;
@@ -738,13 +739,26 @@ pre {
       'SF Pro Display', 'Inter Variable', 'PingFang SC', -apple-system, BlinkMacSystemFont,
       'Hiragino Sans GB', 'Segoe UI', 'Microsoft YaHei', 'Helvetica Neue', Arial,
       'Apple Color Emoji', 'Segoe UI Emoji', sans-serif;
-    --font-sans: var(--lody-interface-font-family, var(--font-sans-default));
+    --font-sans: var(
+      --lody-interface-font-family,
+      var(--lody-theme-font-sans, var(--font-sans-default))
+    );
     --font-serif: serif;
     --font-wordmark:
       'Iowan Old Style', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, serif;
-    --font-mono:
-      'JetBrains Mono', ui-monospace, 'SF Mono', 'SFMono-Regular', 'Monaco', 'Menlo', 'Consolas',
-      'Liberation Mono', 'Courier New', monospace;
+    --font-mono: var(
+      --lody-theme-font-mono,
+      'JetBrains Mono',
+      ui-monospace,
+      'SF Mono',
+      'SFMono-Regular',
+      'Monaco',
+      'Menlo',
+      'Consolas',
+      'Liberation Mono',
+      'Courier New',
+      monospace
+    );
     --font-terminal:
       'SF Mono', 'JetBrains Mono', 'Fira Code', 'Inconsolata', 'Source Code Pro', ui-monospace,
       'SFMono-Regular', 'Monaco', 'Menlo', 'Consolas', 'Liberation Mono', 'Courier New', monospace;
@@ -868,6 +882,7 @@ pre {
     --github-merged: 262 89% 71%;
     --github-closed: 3 93% 63%;
     --github-draft: 212 8% 58%;
+    --github-queued: 41 72% 52%;
     --github-addition: var(--github-open);
     --github-deletion: var(--github-closed);
     --primary-content: 210 40% 96%;

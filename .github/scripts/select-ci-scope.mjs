@@ -62,7 +62,41 @@ const TEST_PATTERNS = Object.freeze([
   '**/stories/**',
 ]);
 
-const RUNTIME_MARKDOWN_GLOBS = Object.freeze(['packages/code-review-helper/prompts/**']);
+const RUNTIME_MARKDOWN_RULES = Object.freeze([
+  { glob: 'packages/code-review-helper/prompts/**', packages: ['@lody/code-review-helper'] },
+  { glob: 'apps/cli/src/mcp/skills/**', packages: ['lody'] },
+]);
+
+// Strict allowlist for merge_group docs-only fast path: only pure non-runtime
+// documentation markdown and word-budget metadata validated by `pnpm run docs check`.
+// Explicitly excludes code/models under `specs/**` or `.agents/**`, `.github/*.yml`,
+// package `docs/*.md` checked by unit tests, and all runtime markdown.
+export const MERGE_GROUP_DOCS_ONLY_GLOBS = Object.freeze([
+  'README.md',
+  'README.zh-CN.md',
+  'CONTRIBUTING.md',
+  'DEV.md',
+  'LICENSE',
+  'SECURITY.md',
+  'THIRD_PARTY_NOTICES.md',
+  'AGENTS.md',
+  'CLAUDE.md',
+  '**/AGENTS.md',
+  '**/CLAUDE.md',
+  '**/README.md',
+  '**/README.*.md',
+  '**/CHANGELOG.md',
+  'specs/**/*.md',
+  '.agents/**/*.md',
+  'scripts/docs/agents-budgets.json',
+  '.github/AGENTS.md',
+  '.github/CLAUDE.md',
+  '.github/PULL_REQUEST_TEMPLATE.md',
+  '.github/ISSUE_TEMPLATE/**/*.md',
+  '.github/codex-review.md',
+  '.github/workflow-security.md',
+  '.github/client-releases.md',
+]);
 
 const SKIPPABLE_GLOBS = Object.freeze([
   'specs/**',
@@ -403,8 +437,10 @@ export function classifyPath(filePath, workspace) {
     const pkg = longestPackage(path, workspace);
     return pkg ? { kind: 'test', packages: [pkg.name] } : { kind: 'unknown' };
   }
-  if (matchesAnyGlob(path, RUNTIME_MARKDOWN_GLOBS)) {
-    return { kind: 'source', packages: ['@lody/code-review-helper'] };
+  for (const rule of RUNTIME_MARKDOWN_RULES) {
+    if (matchGlob(path, rule.glob)) {
+      return { kind: 'source', packages: rule.packages };
+    }
   }
   const extra = extraMapClassification(path);
   if (extra) return extra;
@@ -502,8 +538,26 @@ export function selectCiScope(input) {
     base: input.baseSha,
   };
 
-  if (eventName !== 'pull_request') {
+  if (eventName !== 'pull_request' && eventName !== 'merge_group') {
     return fullScope({ ...meta, reason: `event:${eventName}` });
+  }
+  if (eventName === 'merge_group') {
+    if (input.gitError) {
+      return fullScope({ ...meta, reason: 'git_diff_failed' });
+    }
+    if (input.workspaceError || !input.workspace) {
+      return fullScope({ ...meta, reason: 'workspace_parse_failed' });
+    }
+    if (changedFiles.length === 0) {
+      return fullScope({ ...meta, reason: 'merge_group_empty_diff' });
+    }
+    for (const filePath of changedFiles) {
+      const classified = classifyPath(filePath, input.workspace);
+      if (classified.kind !== 'skippable' || !matchesAnyGlob(filePath, MERGE_GROUP_DOCS_ONLY_GLOBS)) {
+        return fullScope({ ...meta, reason: `merge_group:${filePath}` });
+      }
+    }
+    return skipScope({ ...meta, reason: 'docs_only' });
   }
   if (labelsIncludeCiFull(input.labels)) {
     return fullScope({ ...meta, reason: 'ci-full' });
@@ -553,6 +607,13 @@ export function selectCiScope(input) {
   const typecheckPackages = packagesWithScripts(input.workspace, selected, 'hasTypecheck');
   const runTests = testPackages.length > 0;
   const runTypecheck = typecheckPackages.length > 0;
+  // The SDK contracts fixture lives under scripts/ and typechecks against the
+  // SDK source, so affected scopes reaching the SDK or its consumers need scripts.
+  const scriptTestPackages = new Set([
+    '@lody/plugin-sdk',
+    ...transitiveDependents(input.workspace, ['@lody/plugin-sdk']),
+  ]);
+  const runScriptTests = selected.some((name) => scriptTestPackages.has(name));
 
   return {
     mode: MODES.AFFECTED,
@@ -561,7 +622,7 @@ export function selectCiScope(input) {
     runTypecheck,
     runCheckQuick: true,
     prepareAcpAdapters: runTests || runTypecheck,
-    runScriptTests: false,
+    runScriptTests,
     testPackages,
     typecheckPackages,
     seedPackages,
@@ -591,6 +652,7 @@ export function formatCiScopeLog(scope) {
     `  runTypecheck: ${scope.runTypecheck}`,
     `  runCheckQuick: ${scope.runCheckQuick}`,
     `  prepareAcpAdapters: ${scope.prepareAcpAdapters}`,
+    `  runScriptTests: ${scope.runScriptTests}`,
   ];
   if (shown.length > 0) {
     lines.push('  changed:');
@@ -768,7 +830,7 @@ export function runSelectCiScopeCli(argv, io = {}) {
   let gitError;
   if (options.filesJson) {
     files = JSON.parse(readFileSync(options.filesJson, 'utf8'));
-  } else if (options.event === 'pull_request') {
+  } else if (options.event === 'pull_request' || options.event === 'merge_group') {
     try {
       files = listChangedFiles({
         baseSha: options.baseSha,

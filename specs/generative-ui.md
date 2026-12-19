@@ -27,14 +27,15 @@ theme already in place.
   through the tolerant partial compile: elements appear as their open tags
   close, children stream into open elements, and the truncated tail waits
   offscreen — only closed constructs ever land.
-- **Inline tags**: leaf catalog tags (`GENUI_INLINE_TAGS`, currently `Icon`
-  and `Badge`) may also appear directly in ordinary Markdown — inside a
-  sentence or a table cell — as `<Icon ... />` or `<Badge ...>text</Badge>`.
-  Literal props and plain-text children only; expressions, events, nested
-  markup, or non-allowlist tags leave the markup as plain text. A remark
+- **Inline tags**: presentational catalog tags (`GENUI_INLINE_TAGS`: leaf tags
+  `Icon`, `Badge`, and `Progress`, plus static visual subtrees `Mock` /
+  `Mock:*` and `svg` / SVG primitives) may also appear directly in ordinary
+  Markdown — inside a sentence or a GFM table cell — with literal props
+  (strings, numbers, booleans) and static children only; runtime expressions,
+  events, state, or non-allowlist tags leave the markup untouched. A remark
   pass (`remarkGenuiInline`) rewrites qualifying nodes to the same
-  `GENUI_CATALOG` renderers, and a tag commits only when it closes, so a
-  half-streamed tag never mounts.
+  `GENUI_CATALOG` renderers, and a tag or container commits only when its
+  closing tag arrives, so half-streamed markup never mounts.
 - **`@lody/genui` (packages/genui)**: the framework-free runtime — directive
   splitting, acorn/acorn-jsx parsing into a `UiNode` tree, a confined
   interpreter for `{expr}` holes and callbacks, and `SurfaceState`, the
@@ -47,10 +48,16 @@ theme already in place.
   `GENUI_CATALOG` to @lody/ui components. Only committed nodes reach the DOM:
   the uncommitted streaming tail is withheld, not shown as raw markup.
 - **The catalog**: the complete list of tags the model may use. Unknown tags
-  render as diagnostics, not DOM. An SVG family (`svg`, basic shapes,
-  `svg:text`) admits a fixed attribute whitelist — geometry and paint only;
-  resource references, scripts, embedded HTML, and events have no path to
-  the DOM. Above it, `Mock` renders a greyscale svg wireframe from a nested
+  render as diagnostics, not DOM. Layout, surface, feedback, and control tags
+  wrap `@lody/ui` primitives (`Card`, `Grid`, `Box`, `Row`, `Column`, `Code`,
+  `Progress`, `Alert`, `Tabs`, inputs). Zero-coordinate explanatory visual
+  primitives (`Stat`, `BarChart`, `Timeline`, and `Flow` / `Flow:Node` /
+  `Flow:Arrow` / `Flow:Split`) let the model declare metrics, comparisons,
+  schedules, and structured flows while the host computes alignment and
+  theme-aware tones. An SVG family (`svg`, basic shapes, `svg:text`) admits a
+  fixed attribute whitelist — geometry and paint only; resource references,
+  scripts, embedded HTML, and events have no path to the DOM. Above it, `Mock`
+  renders a greyscale svg wireframe from a nested
   `Mock:Col`/`Mock:Row`/`Mock:Cell`/`Mock:Box` layout — the model describes the
   structure and the renderer computes every coordinate.
 - **Catalog delivery**: the model learns the DSL through progressive
@@ -87,17 +94,23 @@ theme already in place.
   no async, no `eval`, and `__proto__`/`prototype`/`constructor` access is
   refused. Evaluation runs under a step and call-depth budget.
 - Event props are ordinary expressions evaluating to functions; host
-  capabilities arrive under the `lody` namespace (e.g. `lody.copy(...)`), the
-  only bridge out of the surface. The capability set is static: a fixed
-  manifest documented in the skill and bound by the same Lody release, never
-  negotiated per surface or per request — a call to an absent member
-  produces a diagnostic like any other catalog violation.
+  capabilities arrive under the `lody` namespace, the only bridge out of the
+  surface, and are gated to execute only inside user-triggered event callbacks
+  (passive render-time calls fail with an `eval` diagnostic). The capability set
+  is static — documented in the skill and bound by the same Lody release, never
+  negotiated per surface or per request — and currently ships `sendPrompt`,
+  `fillPrompt`, `copy`, `openFile`, `openSession`, `openToday`, `downloadText`,
+  and `toast`. A call to an absent member produces a diagnostic like any other
+  catalog violation.
 
 ## Guarantees
 
-- State slots are addressed by `surfaceId` — the fence's document offset while
-  it streams — so a re-rendered or revised surface keeps committed user input;
-  a re-declared slot keeps its value — initializers run once.
+- State slots are addressed by `surfaceId` — scoped by session, message/block
+  (or renderer instance), and the fence's document offset — so a re-rendered or
+  revised surface keeps committed user input without colliding across messages
+  or sessions; a re-declared slot keeps its value (initializers run once). The
+  in-memory store pins mounted surfaces and LRU-evicts unmounted ones past a
+  bounded cap.
 - Any failure — unparseable markup, bad directive, evaluation error, unknown
   tag — degrades, never a thrown render or a partial DOM. A surface that
   cannot mount at all falls back to its own fenced code block: parse
@@ -105,6 +118,12 @@ theme already in place.
   reader-facing.
 - The catalog is the contract: nothing outside it can reach the DOM, the
   network, or host APIs.
+- **Render diagnostics feedback**: a settled surface that produced diagnostics
+  reports them to the host, which queues a bounded, deduplicated note (per
+  surface, fence body and diagnostics signature) and appends it to the
+  execution prompt of the next user turn from that client. The authored
+  message stays unchanged, streaming fences report nothing, and the note
+  never covers failures that raise no diagnostic.
 
 ## Unresolved questions
 
@@ -115,20 +134,18 @@ theme already in place.
   there is no protocol for editing a committed tree.
 - A `Slider` primitive belongs in `@lody/ui`; the catalog currently uses a
   styled native range input.
-- `lody.*` capabilities: the first manifest ships `sendPrompt(text)`, which
-  submits a user message on the conversation's ordinary send path
-  (queue/guide/dispatch routing, like the composer). Further members
-  (open file, copy) extend the same static manifest.
-- The error feedback loop: surface diagnostics are model-facing but not yet
-  reported back to the agent, so a rejected surface cannot currently
-  trigger a describe-and-retry repair.
 
 ## Evidence
 
 - Runtime: `packages/genui/src/` (`directives.ts`, `jsx.ts`, `jsx-partial.ts`,
   `evaluate.ts`, `state.ts`, `surface.ts`); tests in
   `packages/genui/test/genui.test.ts`.
-- React adapter: `packages/components/src/components/ai-gui/genui/`.
+- React adapter: `packages/components/src/components/ai-gui/genui/` (`genui-surface.tsx`,
+  `genui-surface-scope-context.ts`, `genui-capabilities.ts`, `genui-catalog.tsx`,
+  `genui-visuals.tsx`).
+- Diagnostics feedback: `packages/components/src/components/ai-gui/genui/genui-diagnostics.ts`
+  and the `GenuiDiagnosticsContext` wiring in `session-chat-interface.tsx`; tests in
+  `packages/components/tests/genui-diagnostics.test.tsx`.
 - Inline dispatch: `remark-genui-inline.ts` + the `genui-inline` entry in
   `markdown-renderer.tsx` `createMarkdownComponents`; tests in
   `remark-genui-inline.test.ts`.

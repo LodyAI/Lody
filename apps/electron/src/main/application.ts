@@ -12,7 +12,8 @@ import { bindUserShellEnvCacheLegacy, warmupUserShellEnvCacheLegacy } from './se
 import { handleWindowContentReady } from './window-target'
 import { installPowerStateBroadcast } from './power-state-broadcast'
 import { installLocalFileResourceProtocol } from './services/local-file-resource-protocol'
-import { app, BrowserWindow, dialog, safeStorage } from 'electron'
+import { app, BrowserWindow, dialog, safeStorage, session } from 'electron'
+import { installSelfhostSession, type Selfhost } from './e2e-selfhost'
 import { electronApp, is } from '@electron-toolkit/utils'
 import dns from 'node:dns'
 import { writeHeapSnapshot } from 'node:v8'
@@ -35,6 +36,7 @@ import {
   setMainWindowOnboardingReloadTarget,
   setMainWindowProductReloadTarget
 } from './window'
+import { resolveProcessMainWindowRuntimePolicy } from './window-runtime-policy'
 import {
   getMainWindow,
   isAppQuitting,
@@ -86,7 +88,7 @@ import { PublicBrowserService } from './services/public-browser-service'
 import { desktopInstallationProfile, isLocalPlatform } from './platform'
 import { mainPlatformKind } from './platform'
 import { getLocalDaemonRunFilePath, readLocalDaemonRunFile } from '@lody/shared/node/local-ipc'
-import { getLocalTerminalSocketPath } from '@lody/shared/node/local-terminal'
+import { resolveLocalTerminalSocketPath } from '@lody/shared/node/local-terminal'
 import {
   getInitialDesktopPath,
   markOnboardingCompleted,
@@ -113,7 +115,10 @@ type E2EGlobal = typeof globalThis & {
   __LODY_E2E_WRITE_HEAP_SNAPSHOT__?: (path: string) => string
 }
 
-export function startApplication(executionHost?: DesktopExecutionHost): void {
+export function startApplication(
+  executionHost: DesktopExecutionHost | undefined,
+  selfhost: Selfhost | null
+): void {
   initNativeEngineSwitch()
   const appServerCutover = initAppServerCutoverSwitch()
   if (appServerCutover.enabled) {
@@ -216,6 +221,7 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
 
   recordE2EBootDiagnostic('waiting-for-app-ready')
   const appReady = app.whenReady().then(async () => {
+    if (selfhost) installSelfhostSession(session.defaultSession, selfhost)
     installLocalFileResourceProtocol()
     // Before any window can reopen the local stores: a reset armed with
     // `lody app reset-cache` is the way back for a user whose renderer is wedged,
@@ -224,7 +230,13 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
     await startDevbarDevframeService()
     recordE2EBootDiagnostic('initializing-services')
     installPowerStateBroadcast()
-    if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(macIcon)
+    if (
+      process.platform === 'darwin' &&
+      !app.isPackaged &&
+      !resolveProcessMainWindowRuntimePolicy(app.isPackaged).suppressAppActivation
+    ) {
+      app.dock?.setIcon(macIcon)
+    }
     const appIconService = createElectronAppIconService(macIcon, aquaIcon)
     if (process.platform === 'darwin' && app.isPackaged) {
       void Promise.resolve()
@@ -258,7 +270,9 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
         }
       },
       () => {
-        void cliService.restartAutoStart().catch(() => console.warn('[Auth] CLI restart failed'))
+        void appServerRuntime
+          .onAuthenticated(cliService)
+          .catch(() => console.warn('[Auth] CLI restart failed'))
       }
     )
     const storageGuard = createElectronStorageGuard()
@@ -282,7 +296,9 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
         await authService.login.complete(token)
       })
     }
-    terminalRelay = new TerminalRelay(getLocalTerminalSocketPath(mainPlatformKind))
+    terminalRelay = new TerminalRelay(() =>
+      resolveLocalTerminalSocketPath(mainPlatformKind, getLocalDaemonRunFilePath(mainPlatformKind))
+    )
     loroDataPlaneRelay = new LoroDataPlaneRelay(() => {
       const run = readLocalDaemonRunFile(getLocalDaemonRunFilePath(mainPlatformKind))
       if (!run.token || !run.dataPlaneSocketPath) throw new Error('local_ipc_credentials_missing')
@@ -298,6 +314,7 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
     })
     const appServerRuntime = new AppServerRuntime({
       authService,
+      selfhostOrigin: selfhost?.VITE_CONVEX_DEPLOY_URL,
       getCutoverSwitch: () => appServerCutover
     })
     const notificationService = new NotificationService(() => getMainWindow())
@@ -411,24 +428,18 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
       hideWindowOnAutoLaunch
     })
     setWindowsTrayAvailable(windowsTrayService.start())
-    if (appServerCutover.enabled) {
-      void appServerRuntime
-        .start()
-        .then((started) => {
-          if (started && appServerRuntime.isHostControlActive) {
-            void appServerRuntime
-              .setAgentSubsystemEnabled(cliService.getCliAutoStartEnabled())
-              .catch(() => {})
-            return
-          }
-          cliService.autoStart(getMainWindow()?.webContents ?? undefined)
-        })
-        .catch(() => {
-          cliService.autoStart(getMainWindow()?.webContents ?? undefined)
-        })
-    } else {
+    const startLocalAgent = async () => {
+      if (appServerCutover.enabled) {
+        await appServerRuntime.start().catch(() => false)
+        if (isAppQuitting()) return
+        if (appServerRuntime.isHostControlActive) {
+          await appServerRuntime.setAgentSubsystemEnabled(cliService.getCliAutoStartEnabled())
+          return
+        }
+      }
       cliService.autoStart(getMainWindow()?.webContents ?? undefined)
     }
+    void startLocalAgent().catch(() => console.warn('[Electron] Local agent startup failed'))
     appUpdaterService.start()
 
     let quitRecoveryOnly = false
@@ -512,7 +523,12 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
         applicationRuntime = createShellRuntime()
         bindUserShellEnvCacheLegacy(applicationRuntime)
         warmupUserShellEnvCacheLegacy()
-        terminalRelay = new TerminalRelay(getLocalTerminalSocketPath(mainPlatformKind))
+        terminalRelay = new TerminalRelay(() =>
+          resolveLocalTerminalSocketPath(
+            mainPlatformKind,
+            getLocalDaemonRunFilePath(mainPlatformKind)
+          )
+        )
         loroDataPlaneRelay = new LoroDataPlaneRelay(() => {
           const run = readLocalDaemonRunFile(getLocalDaemonRunFilePath(mainPlatformKind))
           if (!run.token || !run.dataPlaneSocketPath)
@@ -527,18 +543,7 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
         setWindowsTrayAvailable(windowsTrayService.start())
         appUpdaterService.start()
         resumeDesktopE2eeAccount()
-        if (appServerCutover.enabled) {
-          void appServerRuntime
-            .start()
-            .then((started) => {
-              if (!started || !appServerRuntime.isHostControlActive) {
-                cliService.autoStart(undefined)
-              }
-            })
-            .catch(() => cliService.autoStart(undefined))
-        } else {
-          cliService.autoStart(undefined)
-        }
+        void startLocalAgent().catch(() => console.warn('[Electron] Local agent recovery failed'))
         openOrFocusMainWindow({ icon })
         return true
       },

@@ -1,5 +1,6 @@
 export {
   GitLabIcon,
+  GitMergeQueueIcon,
   findGitHostPresentationFromUrl,
   getGitHostPresentation,
   resolveGitHostPresentationFromUrl,

@@ -7,7 +7,7 @@ import { LoroRepo } from 'loro-repo';
 import {
   getSessionRoomId,
   readMessageAuthor,
-  RYUGI_UNSUBSCRIBE_EXIT_CODE,
+  SESSION_INBOX_UNSUBSCRIBE_EXIT_CODE,
   type MachineId,
   type SessionHistoryInput,
   type SessionId,
@@ -146,9 +146,10 @@ describe('session inbox deliver', () => {
     });
 
     try {
-      const wakeMessage = 'Ryugi comment on document/spec:\n- Tighten spacing\n- Keep header fixed';
+      const wakeMessage =
+        'Artideck comment on document/spec:\n- Tighten spacing\n- Keep header fixed';
       const first = await executeSessionInboxDeliver(
-        { source: 'ryugi', socket: socketPath },
+        { source: 'artideck', socket: socketPath },
         {
           readStdin: async () =>
             JSON.stringify({
@@ -187,8 +188,7 @@ describe('session inbox deliver', () => {
       expect(readMessageAuthor(queue[0]?.author)).toEqual({
         v: 1,
         kind: 'external',
-        source: 'ryugi',
-        label: 'Ryugi',
+        source: 'artideck',
         artifact: 'document/spec',
         eventType: 'ryugi-comments',
       });
@@ -198,7 +198,7 @@ describe('session inbox deliver', () => {
       expect(meta?.messageQueueUpdateVersion?.updatedAt).toBe(meta?.messageQueueUpdatedAt);
 
       const retryQueued = await executeSessionInboxDeliver(
-        { source: 'ryugi', socket: socketPath },
+        { source: 'artideck', socket: socketPath },
         {
           readStdin: async () =>
             JSON.stringify({
@@ -234,7 +234,7 @@ describe('session inbox deliver', () => {
       await backend.removeMessageQueueItem(queue[0]!.$cid);
 
       const retryPromoted = await executeSessionInboxDeliver(
-        { source: 'ryugi', socket: socketPath },
+        { source: 'artideck', socket: socketPath },
         {
           readStdin: async () =>
             JSON.stringify({
@@ -257,8 +257,102 @@ describe('session inbox deliver', () => {
       });
       expect(await active.sessionDoc.getMessageQueue()).toHaveLength(0);
 
-      const unsubscribed = await executeSessionInboxDeliver(
+      // Caller-supplied label (--label takes precedence over payload.label), arbitrary lowercase
+      // source slugs, LODY_SESSION_ID fallback, and no reliance on third-party env vars.
+      const labeled = await executeSessionInboxDeliver(
+        { source: 'review-bot', label: 'Review Bot', socket: socketPath },
+        {
+          readStdin: async () =>
+            JSON.stringify({
+              protocol: 1,
+              label: 'Payload Label',
+              artifact: 'document/review',
+              type: 'review-comments',
+              wakeMessage: 'Labeled comment',
+            }),
+          env: {
+            LODY_SESSION_ID: active.sessionId,
+          },
+        }
+      );
+      expect(labeled.exitCode).toBe(0);
+      const payloadLabeled = await executeSessionInboxDeliver(
+        { socket: socketPath },
+        {
+          readStdin: async () =>
+            JSON.stringify({
+              session: active.sessionId,
+              label: 'Artideck',
+              message: 'Payload label comment',
+            }),
+          env: {},
+        }
+      );
+      expect(payloadLabeled.exitCode).toBe(0);
+      const legacySource = await executeSessionInboxDeliver(
         { source: 'ryugi', socket: socketPath },
+        {
+          readStdin: async () =>
+            JSON.stringify({
+              protocol: 1,
+              session: active.sessionId,
+              wakeMessage: 'Legacy worker comment',
+            }),
+          env: {},
+        }
+      );
+      expect(legacySource.exitCode).toBe(0);
+
+      // Receiver rejects invalid source slugs and ignores third-party env vars.
+      const invalidSource = await executeSessionInboxDeliver(
+        { source: '../bad', socket: socketPath },
+        {
+          readStdin: async () =>
+            JSON.stringify({ session: active.sessionId, message: 'Bad source' }),
+          env: {},
+        }
+      );
+      expect(invalidSource.exitCode).toBe(1);
+      expect(invalidSource.stderr).toContain('Invalid delivery source');
+
+      const thirdPartyEnvOnly = await executeSessionInboxDeliver(
+        { socket: socketPath },
+        {
+          readStdin: async () => JSON.stringify({ wakeMessage: 'No session in payload' }),
+          env: {
+            RYUGI_SESSION: active.sessionId,
+            ARTIDECK_SESSION: active.sessionId,
+          },
+        }
+      );
+      expect(thirdPartyEnvOnly.exitCode).toBe(1);
+      expect(thirdPartyEnvOnly.stderr).toContain('Missing session ID');
+
+      const labeledQueue = await active.sessionDoc.getMessageQueue();
+      expect(labeledQueue.map((item) => readMessageAuthor(item.author))).toEqual([
+        {
+          v: 1,
+          kind: 'external',
+          source: 'review-bot',
+          label: 'Review Bot',
+          artifact: 'document/review',
+          eventType: 'review-comments',
+        },
+        {
+          v: 1,
+          kind: 'external',
+          source: 'external',
+          label: 'Artideck',
+        },
+        {
+          v: 1,
+          kind: 'external',
+          source: 'ryugi',
+        },
+      ]);
+
+      const unsubscribed = await executeSessionInboxDeliver(
+        { source: 'artideck', socket: socketPath },
         {
           readStdin: async () =>
             JSON.stringify({
@@ -269,14 +363,14 @@ describe('session inbox deliver', () => {
           env: {},
         }
       );
-      expect(unsubscribed.exitCode).toBe(RYUGI_UNSUBSCRIBE_EXIT_CODE);
+      expect(unsubscribed.exitCode).toBe(SESSION_INBOX_UNSUBSCRIBE_EXIT_CODE);
       expect(JSON.parse(unsubscribed.stdout ?? '')).toEqual({
         status: 'unsubscribe',
         reason: 'session_archived',
       });
 
       const unavailable = await executeSessionInboxDeliver(
-        { source: 'ryugi', socket: path.join(tmpDir, 'missing.sock') },
+        { source: 'artideck', socket: path.join(tmpDir, 'missing.sock') },
         {
           readStdin: async () =>
             JSON.stringify({

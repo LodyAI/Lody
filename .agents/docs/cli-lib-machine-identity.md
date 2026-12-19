@@ -21,6 +21,10 @@ is changed, because the invariants below bind those modules and their callers.
   3. Host-fingerprint-verified backup anchor
   4. Deterministic HMAC-SHA256 UUIDv5 (`namespace` + OS user + raw hardware ID)
   5. Random `crypto.randomUUID()` fallback
+- Electron main's local file and HTML preview gate (`readLocalMachineId` in
+  `apps/electron/src/main/services/local-machine-identity.ts`) reads steps 1–2 read-only and
+  never creates either file. Local-only profiles have no `credentials.json`, so step 2 is
+  their only disk identity.
 
 ## Host anchor isolation and migration safety
 

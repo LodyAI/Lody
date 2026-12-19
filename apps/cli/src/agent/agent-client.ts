@@ -28,11 +28,13 @@ import {
   type AcpCommandSummary,
   type AcpSessionNotification,
   type AgentConfigCliType,
+  type ChatFailedCode,
   type SessionGoalAction,
   type SessionGoalContent,
   type SessionTurnInputConfig,
   parseSessionNotification,
   SessionContextWindowUsage,
+  type SessionPromptCacheObservation,
   SessionId,
   type WorkspaceId,
   type ModelInfo,
@@ -107,6 +109,7 @@ import {
   parseLodyExtensionMessage,
   resolveAuthoritativeSessionTitle,
 } from './drivers/extensions/lody-extensions';
+import { parseSorbetPromptCacheMeta } from './sorbet-prompt-cache';
 import {
   negotiateWireDriverOnStream,
   type ProtocolVersionCacheStore,
@@ -120,6 +123,7 @@ import {
   getBuiltinToolPermissionOutcome,
   getV1DevinClientCapabilitiesMeta,
   getV1GrokClientIdentifier,
+  readV1AntigravityVerificationError,
   normalizeV1AntigravityToolNotification,
   prefersV1ResumeOverLoad,
   resolveDefaultTerminalCapabilityEnabled,
@@ -153,6 +157,16 @@ import {
 import { AgentSessionRuntimeLegacy } from './runtime/legacy-facade';
 
 export { AcpTimeoutError } from './runtime/legacy-facade';
+
+const isAssistantOutputUpdate = (notification: AcpSessionNotification): boolean => {
+  const kind = notification.update.sessionUpdate;
+  return (
+    kind === 'agent_message_chunk' ||
+    kind === 'agent_thought_chunk' ||
+    kind === 'tool_call' ||
+    kind === 'tool_call_update'
+  );
+};
 
 function isNodeErrorCode(error: unknown, code: string): boolean {
   return (
@@ -222,15 +236,24 @@ function isAcpMethodNotFoundError(error: unknown): boolean {
 
 export class AcpAuthenticationRequiredError extends Error {
   readonly code = -32000;
-  readonly data: { readonly authMethods: readonly acp.AuthMethod[] };
+  readonly data: {
+    readonly authMethods: readonly acp.AuthMethod[];
+    readonly code?: ChatFailedCode;
+  };
 
   constructor(
     public readonly authMethods: readonly acp.AuthMethod[],
-    options?: { cause?: unknown }
+    options?: { cause?: unknown; message?: string; failureCode?: ChatFailedCode }
   ) {
-    super('Authentication required', options);
+    super(
+      options?.message ?? 'Authentication required',
+      options?.cause !== undefined ? { cause: options.cause } : undefined
+    );
     this.name = 'AcpAuthenticationRequiredError';
-    this.data = { authMethods };
+    this.data = {
+      authMethods,
+      ...(options?.failureCode ? { code: options.failureCode } : {}),
+    };
   }
 }
 
@@ -404,6 +427,10 @@ type SteerApplicationWaiter = {
 type ActivePromptCompletion = {
   sessionId: ACPSessionId;
   promise: Promise<acp.PromptResponse | undefined>;
+  /** Antigravity verification banner intercepted for this prompt. */
+  antigravityVerificationMessage?: string;
+  /** Assistant content already forwarded for this prompt. */
+  sawAssistantOutput?: boolean;
 };
 
 export type ImageGenerationBeginEvent = {
@@ -666,8 +693,13 @@ export class AgentClient {
   public currentModel?: ModelInfo;
   private latestCapacityObservation: RateLimitsSnapshot | undefined;
   private latestContextObservation: SessionContextWindowUsage | undefined;
+  private latestPromptCacheObservation: SessionPromptCacheObservation | undefined;
   getAutomationObservations() {
-    return { capacity: this.latestCapacityObservation, context: this.latestContextObservation };
+    return {
+      capacity: this.latestCapacityObservation,
+      context: this.latestContextObservation,
+      promptCache: this.latestPromptCacheObservation,
+    };
   }
   /**
    * Tool-call IDs identified by the canonical Lody tool name. We need this so the
@@ -1069,6 +1101,19 @@ export class AgentClient {
       parseSessionNotification(params),
       isAntigravity
     );
+    if (this.activePromptCompletion !== null) {
+      const verificationMessage = readV1AntigravityVerificationError(normalized, isAntigravity);
+      if (verificationMessage && !this.activePromptCompletion.sawAssistantOutput) {
+        this.activePromptCompletion.antigravityVerificationMessage = verificationMessage;
+        this.logger.debug(
+          `[${this.options.sessionId}] Intercepted Antigravity account verification error`
+        );
+        return;
+      }
+      if (isAssistantOutputUpdate(normalized)) {
+        this.activePromptCompletion.sawAssistantOutput = true;
+      }
+    }
     const planTranslation = this.antigravityPlanTracker.translate(normalized, isAntigravity);
     if (planTranslation.kind === 'drop') {
       return;
@@ -1408,10 +1453,14 @@ export class AgentClient {
 
       if (update.sessionUpdate === 'notice') {
         if (update.severity === 'warning' || update.severity === 'error') {
-          const message = update.description
-            ? `${update.title}: ${update.description}`
-            : update.title;
-          this.options.onAgentWarning?.({ message, source: 'agentNotice' });
+          const structuredNotice = decodeNoticeFromSessionInfoMeta(
+            update._meta as Record<string, unknown> | null | undefined
+          );
+          const source = structuredNotice?.source ?? 'agentNotice';
+          const message =
+            structuredNotice?.message ??
+            (update.description ? `${update.title}: ${update.description}` : update.title);
+          this.options.onAgentWarning?.({ message, source });
         }
         return;
       }
@@ -1868,6 +1917,11 @@ export class AgentClient {
         return;
       }
       case 'usage': {
+        // Vendor cache facts (Sorbet's `_meta.sorbet.promptCache`) ride the same
+        // notification but are not part of the extension contract; extract them
+        // here where vendor namespaces are known, not inside the neutral codecs.
+        const promptCache = parseSorbetPromptCacheMeta(params);
+        if (promptCache) this.latestPromptCacheObservation = promptCache;
         this.options.onUsageUpdate?.(event.update, event.accountingId);
         return;
       }
@@ -3381,11 +3435,11 @@ export class AgentClient {
       const trackedPromptCompletion: ActivePromptCompletion = { sessionId, promise: completion };
       this.activePromptCompletion = trackedPromptCompletion;
 
+      let result: acp.PromptResponse;
+      let verificationMessage: string | null = null;
       try {
-        const result = await completion;
-        span.end({ outcome: 'returned' });
-        this.logger.debug(`[${this.options.sessionId}] connection.prompt returned`);
-        return result;
+        result = await completion;
+        verificationMessage = trackedPromptCompletion.antigravityVerificationMessage ?? null;
       } catch (error) {
         this.logger.error(
           `[${this.options.sessionId}] connection.prompt failed (${this.describePromptDiagnosticContext()}): ${formatErrorMessage(
@@ -3399,6 +3453,15 @@ export class AgentClient {
           this.activePromptCompletion = null;
         }
       }
+      if (verificationMessage) {
+        throw new AcpAuthenticationRequiredError(this.getAuthMethods(), {
+          message: verificationMessage,
+          failureCode: 'antigravity_verification_required',
+        });
+      }
+      span.end({ outcome: 'returned' });
+      this.logger.debug(`[${this.options.sessionId}] connection.prompt returned`);
+      return result;
     } catch (error) {
       span.fail(error);
       throw error;

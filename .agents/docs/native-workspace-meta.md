@@ -433,13 +433,13 @@ nothing pending upload, because the ledger never uploads.
 
 ## Code Collab file index
 
-A Session's file index `<ws>:fi:<session>` and its signal `<ws>:fis:<session>`
-are owned by the same switch (`isNativeFileIndexFlockDocId`), as the owner decided
+A Session's file index `<ws>:fi:<session>` and historical signal room `<ws>:fis:<session>`
+remain under the same switch (`isNativeFileIndexFlockDocId`), as the owner decided
 on 2026-12-05 ([Spec section 9](../../specs/native-engine-cloud-e2ee.md)).
 
-- **Daemon writes.** The daemon publishes through `repo.openFlockDoc` as before.
-  Its replica (at most the file index budget) commits to the engine room through
-  the external Flock owner.
+- **Historical rooms.** Both daemons keep current indexes local. Code Collab
+  never opens these rooms to publish, repair, delete or renew rows. The following
+  routing and projection rules cover existing rooms and older daemon versions.
 - **Renderer reads without a replica.** A renderer never opens or commits these
   rooms as Flock replicas; main refuses both. It reads through
   `observeFileIndex`: main pulls the room once, bounded, and sends its rows and

@@ -7,6 +7,10 @@ File-by-file responsibilities: [README.md](README.md).
 
 ## Invariants
 
+- Node v3 reads require explicit opt-in. Ordinary Streams requires a signed
+  request and a verified owner grant per machine and Session. Keep handles
+  scoped to the principal and root. Never advertise Save or proxy these requests.
+
 - Turn-end filesystem refresh runs before Turn release within the execution owner's statistics budget.
   Refresh/publication attempts have configurable deadlines and cancellation;
   worker cancellation drains Git children. Late results cannot resume snapshot writes.
@@ -18,43 +22,39 @@ File-by-file responsibilities: [README.md](README.md).
   reads them back through Machine RPC.
 - Turn-diff evidence unifies 3 ACP sources at turn end (`message-handler.ts`
   `persistCodeCollabTurnDiffs`): `fs/write_text_file`, standard `diff` blocks, and
-  edit-tool changes gap-filled with new text from disk and old text chained from
-  `getLatestText`. Resolve direct old evidence before loading a bounded path head.
-  ACP-covered paths skip gap-fill; missing pre-images fail loudly.
-  Badge and clickable content both derive from these exact events, never Git stats.
+  chronological edit-tool batches reverse-walked from post-turn disk text. Verify
+  `contentDiff`/`replacement` pairs against disk before trusting them; query
+  `getLatestText` only when direct evidence fails. ACP-covered paths skip gap-fill;
+  missing pre-images fail loudly. Badge and content derive solely from these events.
 - The mandatory production Worker `turn-diff-store-worker.ts` must exist: missing
   emitted workers are fatal. The diff-store adapter injects `getServerNow()` so
   worker startup, retention reads, and background/manual GC stay on the same
   calibrated clock as persisted turn timestamps; it allocates one durable
   attempt-start head proof and advances a path only when its `newText` matches
   current disk.
-- Shared file tree/All Changes uses owner-session Flock stream
-  `<workspace-id>:fi:<master-session-id>` (one file row plus an optional opaque generation row per changed path); successful changes or
-  targeted repairs advance signal stream `<workspace-id>:fis:<master-session-id>`,
-  and the named Flock bridge in `apps/cli/src/lib/loro/doc.ts` lets Electron
-  invalidate and refresh its Machine RPC snapshot. Both streams have 180-day TTL and
-  must not enter repo meta. Root activation and terminal turn refresh may mirror only
+- Keep file trees, change lists and opaque Diff generations in memory. Never open,
+  publish, repair or renew FI or FIS on behalf of Code Collab, including on save,
+  watch, legacy index requests or Turn completion. Preserve historical room routing
+  and the 180-day TTL. Neither room enters repo meta.
+  Root activation and terminal turn refresh may mirror only
   compact aggregate file counts and text add/del `diffStats` from the complete All Changes set before index
   trimming, including uncommitted work even with an associated PR. Statistics reconciliation
   must run when requested even if the index is unchanged. Unknown line counts preserve prior line totals while complete path counts still update; confirmed binary files contribute no text lines.
-  File/diff watcher refreshes stay Flock-only. The injected `observeWorkspaceGit` observer
+  File/diff watcher refreshes stay in memory. The injected `observeWorkspaceGit` observer
   runs only on activation/explicit root refresh, never file watcher or terminal diff refresh;
   it must not gate file snapshots.
-- The whole published file index stays within `CODE_COLLAB_FILE_INDEX_LIMITS`
+- The whole in-memory file index stays within `CODE_COLLAB_FILE_INDEX_LIMITS`
   (1,000 rows, 100 KiB of estimated Flock JSON), applied after the tree and All
   Changes are merged, never per input. Over-budget paths stay unloaded behind lazy
-  parents; only a change recording `del: true` may publish `deleted`. Publication
-  commits batches within that byte budget, separated by flush/sync. Package-manager
+  parents; only a change recording `del: true` may yield `deleted`. Package-manager
   caches in `CODE_COLLAB_IGNORED_DIRECTORY_NAMES` filter watcher, FS and untracked
   Git paths before any read, never tracked files. Filesystem scans prune
   `.gitignore`d entries in-process (`createGitIgnoreScanFilter`, the `ignore`
   package) before counting or descending; inside a worktree they keep entries that
   hold tracked files. Watcher batches confined to `git check-ignore`d paths skip
-  the rescan; pathless dirt always rescans. Local Flock exports rely on the
-  coalescing streams-crdt patch.
+  the rescan; pathless dirt always rescans.
   [Decision](../../../../../.agents/notes/implemented/bug-fix/2026-11-05-code-collab-file-index-budget.md).
-- Hide file-index paths containing U+FFFD on read and delete them on the next
-  write. They are corrupted keys, never valid scan paths; never restore them.
+- Hide corrupted U+FFFD keys on legacy index reads. Do not write cleanup rows.
 - Only Code Collab RPC use extends `WorkspaceWatchCoordinator` idle ownership.
   Startup/restart/coverage gaps trigger authoritative full refresh; there is no
   per-directory fallback. Verify worker changes with the emitted
@@ -71,8 +71,7 @@ File-by-file responsibilities: [README.md](README.md).
   `full-state` path when available to keep listing and index building off-thread.
 - Machine RPC is the integration boundary; local/Electron direct transport routes
   to the same CLI service, and local `code-collab/get-file-index` returns the fresh
-  in-memory snapshot without awaiting Flock publication while queuing background
-  reconciliation (see `README.md`).
+  in-memory snapshot without waiting for Diff generation updates.
 - Non-Git All Changes bounds SQLite decompression: at most four concurrent paths
   and 8 MiB of cached raw snapshots per request by default. Over-limit paths stay
   deferred for single-file loading. Never collect unbounded candidates or
@@ -91,18 +90,12 @@ File-by-file responsibilities: [README.md](README.md).
   frontend path stripping never grants filesystem access.
 - Native `fs.watch` handles must stay in `workspace-watch-worker-core.ts`; the main CLI
   Worker owns only subscriptions, refresh timers, scans, file-index/All Changes state,
-  and Flock publication. The child receives canonical roots over private IPC only and
+  and Diff generations. The child receives canonical roots over private IPC only and
   exits on IPC disconnect. Do not restore direct or per-directory watches in the service.
 - Child sessions resolve file operations against the parent session host/worktree when
   the session metadata has a parent.
-- Shared file-index publishing is content-deduped. Do not publish full rows or advance the
-  `<workspace-id>:fis:<master-session-id>` signal only to bump `updatedAtMs`; unchanged
-  rows must not wake file surfaces. Transport/Meta reconnects are not dirty signals and
-  must not rescan known owners. Initial activation reconciles only that owner. A failed
-  write/flush/post-sync/signal transaction schedules bounded exponential-backoff repair
-  only for the affected owner, serialized with its local refresh publication and using
-  the latest in-memory state. Keep a failed signal pending even when the FI repair already
-  landed so the targeted repair cannot mistake the transaction for complete.
+- Transport and Meta reconnects must not rescan known owners. Keep updates
+  serialized per owner and invalidate changed paths even for equal line counts.
 - Machine RPC handlers run concurrently ([contract](../../../../../packages/loro-streams-rpc/AGENTS.md)).
   `save-text` uses `serializeByAbsolutePath` for an atomic read-check-write per file;
   different files stay parallel. Pure reads (open/refresh/diff) stay lock-free.
@@ -112,11 +105,13 @@ File-by-file responsibilities: [README.md](README.md).
 - Diff blob handlers and on-demand workspace queries (`code-collab/search-files`,
   `code-collab/list-dir`, `code-collab/check-paths`, gated on `codeCollabOnDemandQueries`)
   are capability-gated pure reads. They do not start watches, publish Flock, initialize
-  a snapshot database or migrate it. Encrypted manifest/blob/query calls are session reads: a Guest needs a
-  current read grant for the Session, and saves stay refused; no execution claims or write-operation logs. Reauthorize each page and serve only session-issued handles;
+  a snapshot database or migrate it. Encrypted manifest/blob reads require sessionRead,
+  including a current Session grant for Guests. Workspace queries require machineRead.
+  Neither read uses execution claims or write logs. Guests cannot save.
+  Reauthorize each page and serve only session-issued handles;
   never resolve a caller's hash as global authority.
   Whole-list manifests omit patches; single-file requests prepare bounded remote hunks.
-  Generation rows contain no content hashes. Disk identity and non-Git base metadata
+  Generation tokens contain no content hashes. Disk identity and non-Git base metadata
   stay daemon-local and invalidate generations even when line counts are unchanged.
   Read-only readers share the writer's `WorkspaceFileSearchCache` and
   `getPublishedDiffGeneration` lookup.

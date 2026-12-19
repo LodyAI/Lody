@@ -42,8 +42,8 @@
 - **Files & Editor** — Browse the session file tree in the right panel. Small workspace text files open in the editable viewer (`Mod+S` to save); large files open in a bounded paged read-only viewer; paths outside the workspace open read-only. On desktop local sessions, use **Open in** in the header to launch VS Code, Zed, Xcode, Sublime Text, or custom templates (`Settings -> Preferences -> Path launchers` using `{path}`).
 - **Diff Viewer & Diff Comments** — Inspect single-round or full-session (`Changes`) diffs. Hover a line number and click `+` (or tap on mobile) to add Markdown **Diff Comments** (`Cmd/Ctrl+Enter`). Reply, **Resolve**/**Unresolve**, send a thread back to chat, or turn on **Sync to GitHub** on PR-linked sessions.
 - **Lody Preview (Web)** — When an agent starts a dev server and reports it via `lody_report_preview_candidate`, open the **Preview** / **Browser** panel:
-  - Local desktop sessions can use **Design mode** directly without a tunnel.
-  - Remote or shared sessions use **Preview Remote -> Create connection**.
+  - Reports only register candidates. Same-machine desktop viewing stays local even if sharing fails.
+  - Remote access or **Share preview** creates a Quick Tunnel on demand.
   - Includes desktop/tablet/mobile viewports, rotation, zoom/pan, share URL copy, and **Visual Annotations** (click any UI element to attach a comment and send the element target + feedback into chat).
 - **Simulator & Emulator Preview** — Preview running iOS Simulators (macOS hosts) or Android Emulators inside Lody via `lody_simulator_preview` (`list`, `start`, `status`, `stop`). The tool streams/controls device preview state; building and installing the app remains separate.
 - **Lody Review (`lody review`)** — Renders a `.review.md` or `.review.json[.gz|.br]` code review into a standalone local `file://` HTML report without requiring Lody sign-in:

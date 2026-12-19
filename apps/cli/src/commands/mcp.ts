@@ -587,7 +587,7 @@ const authLoginCommand = addCommonOptions(
 
 const authTokenCommand = addCommonOptions(
   new Command('token').description(
-    "Store a token for an MCP service in this machine's system credential store"
+    "Store a token for an MCP service in this machine's local credential store"
   )
 )
   .argument('<server>', 'Server id or name')

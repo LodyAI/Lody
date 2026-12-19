@@ -7,6 +7,7 @@ import {
   SessionInputBlocksSchema,
   ACPTurnConfigSchema,
 } from './message-schemas';
+import { AgentRoleSnapshotSchema } from './message-author';
 import type { McpServerId } from './ids';
 import type { ProjectRef } from './project';
 import { classifyPermissionModeFace, type AcpConfigOptionSummary } from './ai';
@@ -79,9 +80,31 @@ export const ScheduleDestinationSchema = z.discriminatedUnion('kind', [
 export type ScheduleDestination = z.infer<typeof ScheduleDestinationSchema>;
 export const DEFAULT_SCHEDULE_DESTINATION: ScheduleDestination = { kind: 'new_session' };
 
+export const ScheduleAgentRoleSchema = z
+  .object({
+    id: z.string().trim().min(1).max(128),
+    revision: z.number().int().nonnegative().optional(),
+    snapshot: AgentRoleSnapshotSchema.optional(),
+    promptPrefix: z.string().max(32768).optional(),
+  })
+  .strict()
+  .refine(
+    (role) => role.snapshot === undefined || role.snapshot.id === role.id,
+    'Agent Role snapshot id must match agentRole.id'
+  )
+  .refine(
+    (role) =>
+      role.snapshot === undefined ||
+      role.revision === undefined ||
+      role.snapshot.revision === role.revision,
+    'Agent Role snapshot revision must match agentRole.revision'
+  );
+export type ScheduleAgentRole = z.infer<typeof ScheduleAgentRoleSchema>;
+
 export const ScheduleAgentSchema = z
   .object({
     memory: MemoryBindingSchema.optional(),
+    agentRole: ScheduleAgentRoleSchema.optional(),
     agentConfigId: z.string().min(1),
     modeId: z.string().min(1).optional(),
     modelId: z.string().min(1).optional(),
@@ -104,6 +127,59 @@ export const ScheduleAgentSchema = z
       .optional(),
   })
   .strict();
+
+export type ScheduleAgentRunConfig = Pick<
+  z.infer<typeof ScheduleAgentSchema>,
+  'memory' | 'modeId' | 'modelId' | 'configOptionValues'
+>;
+
+/** Extract only ACP/runtime dispatch fields, never Role provenance or agentConfigId. */
+export function extractScheduleAgentRunConfig(
+  agent: Pick<
+    z.infer<typeof ScheduleAgentSchema>,
+    'memory' | 'modeId' | 'modelId' | 'configOptionValues'
+  >
+): ScheduleAgentRunConfig {
+  return {
+    ...(agent.memory ? { memory: agent.memory } : {}),
+    ...(agent.modeId ? { modeId: agent.modeId } : {}),
+    ...(agent.modelId ? { modelId: agent.modelId } : {}),
+    ...(agent.configOptionValues ? { configOptionValues: agent.configOptionValues } : {}),
+  };
+}
+
+/**
+ * Resolve the effective frozen Role binding for a Schedule document or run.
+ * Scheduled messages own their Role binding inside `message`; prompt-only
+ * schedules own it inside `definition.agent.agentRole`.
+ */
+export function resolveScheduleRoleBinding(doc: {
+  definition: { agent: Pick<z.infer<typeof ScheduleAgentSchema>, 'agentRole'> };
+  message?: Pick<
+    ScheduledMessage,
+    'agentRoleId' | 'agentRoleRevision' | 'agentRoleSnapshot' | 'rolePromptPrefix'
+  >;
+}): ScheduleAgentRole | undefined {
+  if (doc.message) {
+    const id = doc.message.agentRoleId?.trim();
+    if (!id || id.length > 128) return undefined;
+    const snapshot =
+      doc.message.agentRoleSnapshot && doc.message.agentRoleSnapshot.id === id
+        ? doc.message.agentRoleSnapshot
+        : undefined;
+    return {
+      id,
+      ...(doc.message.agentRoleRevision !== undefined
+        ? { revision: doc.message.agentRoleRevision }
+        : {}),
+      ...(snapshot ? { snapshot } : {}),
+      ...(doc.message.rolePromptPrefix !== undefined
+        ? { promptPrefix: doc.message.rolePromptPrefix }
+        : {}),
+    };
+  }
+  return doc.definition.agent.agentRole;
+}
 
 /**
  * Older Schedule writers stringified ACP booleans. Interpret exact boolean
@@ -234,6 +310,8 @@ export const ScheduleRegistryRowSchema = ScheduleDefinitionSchema.pick({
   scheduledMessage: z.literal(true).optional(),
   definitionFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   agentConfigId: z.string().min(1),
+  agentRoleId: z.string().trim().min(1).max(128).optional(),
+  agentRoleSnapshot: AgentRoleSnapshotSchema.optional(),
   projectKind: z.enum(['local', 'github', 'gitlab']).optional(),
   projectKey: z.string().min(1).optional(),
 });

@@ -587,6 +587,7 @@ describe('SessionExecutionService failure notice ordering', () => {
       writer,
     });
     const events: string[] = [];
+    const chatFailureNotices: Array<Record<string, unknown>> = [];
     let errorObservedAtFailedMark: ReturnType<typeof targetFailureError> | undefined;
     let sawFinishedAssistantBeforeFailed = false;
     const unsubscribe = doc.subscribe(() => {
@@ -651,16 +652,24 @@ describe('SessionExecutionService failure notice ordering', () => {
           }
         },
       },
-      recordChatFailure: async (_doc: unknown, reason: string, message: string) => {
+      recordChatFailure: async (
+        _doc: unknown,
+        reason: string,
+        message: string,
+        code?: string,
+        meta?: Record<string, unknown>
+      ) => {
         if (options?.failNoticeWrite) {
           throw new Error('synthetic notice persistence failure');
         }
         events.push(`chat_failed:${reason}`);
+        const noticeMeta = { reason, message, ...(code ? { code } : {}), ...meta };
+        chatFailureNotices.push(noticeMeta);
         list.push({
           id: `notice-${events.length}`,
           role: 'system',
           timestamp: '2026-12-07T00:00:01.000Z',
-          items: [{ type: 'system_notice', name: 'chat_failed', meta: { reason, message } }],
+          items: [{ type: 'system_notice', name: 'chat_failed', meta: noticeMeta }],
           fileDiff: [],
         });
         doc.commit();
@@ -678,6 +687,7 @@ describe('SessionExecutionService failure notice ordering', () => {
         sessionData.dispose();
       },
       getObservedFailure: () => errorObservedAtFailedMark,
+      getChatFailureNotices: () => chatFailureNotices,
       sawPrematureFinishedAssistant: () => sawFinishedAssistantBeforeFailed,
     };
   };
@@ -724,6 +734,45 @@ describe('SessionExecutionService failure notice ordering', () => {
         reason: 'usage_limit',
         retryable: true,
       });
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it('persists the structured verification failure code in the chat_failed notice', async () => {
+    const harness = createFailureHarness();
+    try {
+      await (
+        harness.service as unknown as {
+          handleVisibleTurnUnhandledError: (options: Record<string, unknown>) => Promise<void>;
+        }
+      ).handleVisibleTurnUnhandledError({
+        sessionId: harness.sessionId,
+        sessionDoc: harness.sessionDoc,
+        userTurnId: 'user-turn-1',
+        runtime: {
+          turnId: 'assistant-1',
+          promptStarted: true,
+          cancelRequested: false,
+          prePromptFailureRecorded: false,
+          failureFinalized: false,
+        },
+        error: {
+          code: -32000,
+          message: 'Verify your account to continue using Antigravity.',
+          data: { code: 'antigravity_verification_required' },
+        },
+        code: 'session_chat_failed',
+        describe: () => 'acp failed',
+      });
+
+      expect(harness.getChatFailureNotices()).toEqual([
+        {
+          reason: 'acp_auth_required',
+          code: 'antigravity_verification_required',
+          message: 'Verify your account to continue using Antigravity.',
+        },
+      ]);
     } finally {
       harness.dispose();
     }

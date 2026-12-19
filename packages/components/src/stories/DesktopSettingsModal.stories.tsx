@@ -169,14 +169,60 @@ const storyPrompt = (patch: Partial<PromptShortcut>): PromptShortcut => ({
 });
 
 const storyPrompts: PromptShortcut[] = [
-  storyPrompt({}),
+  storyPrompt({
+    name: 'any-ui',
+    slug: 'any-ui',
+    description: '枚举 UI 形态',
+  }),
+  storyPrompt({
+    name: 'create-intro-video',
+    slug: 'create-intro-video',
+    description: undefined,
+  }),
+  storyPrompt({
+    name: 'CTFer',
+    slug: 'ctfer',
+    description: undefined,
+  }),
+  storyPrompt({
+    name: 'Excalidraw 仙人',
+    slug: 'excalidraw',
+    description: '画成一张真正的 Excalidraw 示意图',
+  }),
+  storyPrompt({
+    name: 'Fact Check',
+    slug: 'fact-check',
+    description: undefined,
+  }),
+  storyPrompt({
+    name: '主动完成任务',
+    slug: 'gogogo',
+    description: '主动完成任务，而不是机械执行表面要求',
+  }),
   storyPrompt({
     name: 'Release notes',
     slug: 'release-notes',
     description: 'Draft release notes from merged PRs since the last tag.',
-    scope: { project: { kind: 'github', repository: 'lodyai/lody' } },
+    scope: { project: { kind: 'github', repository: 'lody-dev/lody' } },
   }),
-  storyPrompt({ name: 'Fix lint', slug: 'fix-lint', description: undefined }),
+  storyPrompt({}),
+  storyPrompt({
+    name: 'Check staging build',
+    slug: 'staging-build',
+    description: 'Inspect the latest deployment config before shipping.',
+    mentions: [
+      {
+        start: 0,
+        end: 13,
+        label: '@package.json',
+        target: {
+          kind: 'file',
+          project: { kind: 'github', repository: 'lody-dev/site' },
+          path: 'package.json',
+        },
+      },
+    ],
+  }),
   storyPrompt({
     name: 'Team standup summary',
     slug: 'standup',
@@ -206,10 +252,10 @@ function PromptsCatalogFixture({
   ]);
   const runtime = useMemo(() => {
     const entries: PromptShortcutIndexEntry[] = prompts.map(
-      ({ prompt: _prompt, mentions: _mentions, ...entry }) => ({
+      ({ prompt: _prompt, mentions, ...entry }) => ({
         ...entry,
         bodyDocId: entry.id,
-        dependencySummary: [],
+        dependencySummary: mentions.map((mention) => mention.target),
       })
     );
     const snapshot = { entries, pendingIds: [], errors: {}, loading: false };
@@ -741,6 +787,14 @@ export const MachinesNoneShared: Story = {
 
 export const PromptsTab: Story = {
   render: () => <SettingsModalStory tab="prompt-shortcuts" />,
+};
+
+export const DarkModePromptsTab: Story = {
+  render: () => (
+    <div className="dark">
+      <SettingsModalStory tab="prompt-shortcuts" />
+    </div>
+  ),
 };
 
 export const PromptsEmptyTab: Story = {

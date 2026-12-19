@@ -14,6 +14,7 @@ import {
   getRegisteredSystemSkillDirs,
   getSkillScanCandidateDirs,
   isRegisteredSkillAgentType,
+  parseSkillsLockFile,
 } from '../src/acp/skills';
 import { BUILTIN_AGENTS } from '../src/ai';
 
@@ -336,5 +337,72 @@ describe('project skills helpers', () => {
       },
     ]);
     expect(groups[1]?.skills).toHaveLength(2);
+  });
+
+  it('parses v1 and v2 skills-lock.json entries and ignores malformed content', () => {
+    const v2 = JSON.stringify({
+      version: 2,
+      skills: {
+        'open-code-review': {
+          commit: 'de86a3b8461833376ede9c1ad03cf267d9056432',
+          computedHash: '69c20017',
+          ref: 'v1.14.5',
+          skillPath: 'skills/open-code-review/SKILL.md',
+          source: 'alibaba/open-code-review',
+          sourceType: 'github',
+          via: '.',
+        },
+        'local-helper': {
+          computedHash: 'f1b6e353',
+          source: './skills',
+          sourceType: 'local',
+        },
+        'missing-source-type': {
+          source: 'example/no-type',
+        },
+        ' ': {
+          source: 'example/blank-key',
+          sourceType: 'github',
+        },
+        'not-an-object': 'invalid',
+      },
+    });
+    expect(parseSkillsLockFile(`\uFEFF${v2}`)).toEqual([
+      {
+        key: 'local-helper',
+        source: './skills',
+        sourceType: 'local',
+      },
+      {
+        key: 'open-code-review',
+        source: 'alibaba/open-code-review',
+        sourceType: 'github',
+        ref: 'v1.14.5',
+        commit: 'de86a3b8461833376ede9c1ad03cf267d9056432',
+        skillPath: 'skills/open-code-review/SKILL.md',
+      },
+    ]);
+
+    const v1 = JSON.stringify({
+      version: 1,
+      skills: {
+        'release-notes': {
+          source: 'acme/agent-skills',
+          sourceType: 'github',
+        },
+      },
+    });
+    expect(parseSkillsLockFile(v1)).toEqual([
+      {
+        key: 'release-notes',
+        source: 'acme/agent-skills',
+        sourceType: 'github',
+      },
+    ]);
+
+    expect(parseSkillsLockFile('{ not valid json')).toEqual([]);
+    expect(parseSkillsLockFile('[]')).toEqual([]);
+    expect(parseSkillsLockFile(JSON.stringify({ version: 'bad', skills: {} }))).toEqual([]);
+    expect(parseSkillsLockFile(JSON.stringify({ version: 2, skills: [] }))).toEqual([]);
   });
 });

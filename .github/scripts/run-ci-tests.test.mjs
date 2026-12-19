@@ -69,10 +69,8 @@ void test('full rest group runs repository scripts, site-docs and single-boot re
     ['--filter', '@lody/site-docs', 'run', 'test'],
     ['test:rest', '--maxWorkers=4', ...restProjects],
   ]);
-  assert.deepEqual(planCiTests({ scope: null, group: 'e2ee-lab' }), [
+  assert.deepEqual(planCiTests({ scope: null, group: 'electron-e2ee' }), [
     ['test:rest', '--maxWorkers=4', '--project=e2ee-lab:*'],
-  ]);
-  assert.deepEqual(planCiTests({ scope: null, group: 'electron' }), [
     ['--filter', '@lody/electron', 'run', 'test'],
   ]);
 });
@@ -99,24 +97,27 @@ void test('affected scope runs only the groups that own a listed package', () =>
     ['--filter', 'lody', 'run', 'test', '--maxWorkers=4', '--shard=1/2'],
   ]);
   assert.deepEqual(planCiTests({ scope, group: 'rest' }), []);
-  assert.deepEqual(planCiTests({ scope, group: 'electron' }), [
+  assert.deepEqual(planCiTests({ scope, group: 'electron-e2ee' }), [
     ['--filter', '@lody/electron', 'run', 'test'],
   ]);
 });
 
-void test('affected e2ee-lab runs on its own group and narrows to related files', () => {
+void test('affected e2ee-lab runs in electron-e2ee without electron and narrows to related files', () => {
   const scope = affected(['@lody/e2ee-lab', '@lody/e2ee-core']);
   assert.deepEqual(planCiTests({ scope, group: 'rest' }), [
     ['test:rest', '--maxWorkers=4', '--project=e2ee-core:*'],
   ]);
-  assert.deepEqual(planCiTests({ scope, group: 'e2ee-lab' }), [
+  assert.deepEqual(planCiTests({ scope, group: 'electron-e2ee' }), [
     ['test:rest', '--maxWorkers=4', '--project=e2ee-lab:*'],
   ]);
   const changed = 'packages/e2ee-core/src/value.ts';
-  assert.deepEqual(planCiTests({ scope, group: 'e2ee-lab', related: [changed] }), [
+  assert.deepEqual(planCiTests({ scope, group: 'electron-e2ee', related: [changed] }), [
     ['test:rest:related', '--passWithNoTests', '--maxWorkers=4', '--project=e2ee-lab:*', changed],
   ]);
-  assert.deepEqual(planCiTests({ scope: affected(['@lody/shared']), group: 'e2ee-lab' }), []);
+  assert.deepEqual(
+    planCiTests({ scope: affected(['@lody/shared']), group: 'electron-e2ee' }),
+    []
+  );
 });
 
 void test('affected rest group filters to its own listed packages via single-boot projects and recursive fallback', () => {
@@ -155,7 +156,7 @@ void test('a pull request touching only importable modules runs only Vitest test
     ['test:rest:related', '--passWithNoTests', '--maxWorkers=4', '--project=shared:*', changed],
   ]);
   // Electron's node:test suites have no import-graph selection and stay whole.
-  assert.deepEqual(planCiTests({ scope, group: 'electron', related: [changed] }), [
+  assert.deepEqual(planCiTests({ scope, group: 'electron-e2ee', related: [changed] }), [
     ['--filter', '@lody/electron', 'run', 'test'],
   ]);
   // A full run never narrows, even if a caller passes related files.
@@ -194,6 +195,42 @@ void test('changes Vitest cannot trace through imports keep whole package suites
   assert.equal(relatedTestFiles(scopeFor(['apps/cli/src/a.ts'], 'full'), { exists }), null);
 });
 
+void test('affected scope flagged for repository scripts runs test:scripts in the rest group', () => {
+  const scope = { ...affected(['@lody/components', 'lody']), runScriptTests: true };
+  assert.deepEqual(planCiTests({ scope, group: 'rest' }), [['test:scripts']]);
+  assert.deepEqual(planCiTests({ scope, group: 'components', shard: '1/2' }), [
+    ['--filter', '@lody/components', 'run', 'test', '--maxWorkers=4', '--shard=1/2'],
+  ]);
+
+  const withRest = { ...affected(['@lody/shared']), runScriptTests: true };
+  assert.deepEqual(planCiTests({ scope: withRest, group: 'rest' }), [
+    ['test:scripts'],
+    ['test:rest', '--maxWorkers=4', '--project=shared:*'],
+  ]);
+
+  const scriptOnly = {
+    mode: 'affected',
+    runTests: false,
+    testPackages: [],
+    runScriptTests: true,
+  };
+  assert.deepEqual(planCiTests({ scope: scriptOnly, group: 'rest' }), [['test:scripts']]);
+  for (const group of TEST_GROUPS.filter((name) => name !== 'rest')) {
+    assert.deepEqual(planCiTests({ scope: scriptOnly, group }), []);
+  }
+  assert.deepEqual(
+    planCiTests({ scope: scriptOnly, full: true, group: 'rest' }),
+    planCiTests({ scope: null, group: 'rest' })
+  );
+});
+
+void test('affected scope without repository script flag omits test:scripts', () => {
+  const scope = affected(['@lody/shared']);
+  assert.deepEqual(planCiTests({ scope, group: 'rest' }), [
+    ['test:rest', '--maxWorkers=4', '--project=shared:*'],
+  ]);
+});
+
 void test('skip-tests scope runs nothing; empty affected list fails open to full', () => {
   const skip = { mode: 'skip-tests', runTests: false, testPackages: [] };
   for (const group of TEST_GROUPS) assert.deepEqual(planCiTests({ scope: skip, group }), []);
@@ -209,8 +246,7 @@ const fullMatrix = [
   'cli 1/2',
   'cli 2/2',
   'rest',
-  'e2ee-lab',
-  'electron',
+  'electron-e2ee',
 ];
 
 void test('matrix planning selects both shards and represents docs-only as an empty array', () => {
@@ -234,9 +270,18 @@ void test('matrix planning selects both shards and represents docs-only as an em
       'components 2/2',
       'cli 1/2',
       'cli 2/2',
-      'e2ee-lab',
+      'electron-e2ee',
     ]);
-    assert.deepEqual(plan(affected(['@lody/shared', '@lody/electron'])), ['rest', 'electron']);
+    assert.deepEqual(plan(affected(['@lody/shared', '@lody/electron'])), ['rest', 'electron-e2ee']);
+    assert.deepEqual(plan({ ...affected(['@lody/components']), runScriptTests: true }), [
+      'components 1/2',
+      'components 2/2',
+      'rest',
+    ]);
+    assert.deepEqual(
+      plan({ mode: 'affected', runTests: false, testPackages: [], runScriptTests: true }),
+      ['rest']
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -253,6 +298,13 @@ void test('matrix planning fails open for missing, malformed, or contradictory s
       JSON.stringify({ mode: 'affected', runTests: false }),
       JSON.stringify({ mode: 'affected', runTests: false, testPackages: ['lody'] }),
       JSON.stringify({ mode: 'affected', runTests: true, testPackages: [null] }),
+      JSON.stringify({
+        mode: 'affected',
+        runTests: true,
+        testPackages: ['lody'],
+        runScriptTests: 1,
+      }),
+      JSON.stringify({ mode: 'skip-tests', runTests: false, runScriptTests: true }),
     ]) {
       if (scope !== null) writeFileSync(scopePath, scope);
       main(['node', 'run-ci-tests.mjs', '--scope', scopePath, '--plan-matrix'], {

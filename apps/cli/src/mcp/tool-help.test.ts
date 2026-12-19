@@ -1,8 +1,15 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { useTestDataDirectory } from '../../tests/temporary-installation';
+import { writeUsageSharing, syncAccountUsageSharing } from '@lody/shared/node/usage-sharing';
+import { cliStreamsHost, withMcpStreamsSource } from '@/utils/streams-attribution';
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   actionToolInputSchema,
@@ -388,6 +395,7 @@ describe('Lody command help over MCP', () => {
             items: { type: 'object' },
           },
         },
+        required: [],
         additionalProperties: false,
       });
       expect(await help({ command: 'lody_session_create' })).toEqual({
@@ -581,4 +589,323 @@ describe('Lody command help over MCP', () => {
       await Promise.all([client.close(), server.close()]);
     }
   });
+
+  it('publishes explicit required: [] without $schema on lody_help and ignores null optional fields without dropping nullable values or strict checks', async () => {
+    const server = new McpServer({ name: 'lody-null-optional-test', version: '1' });
+    const tools = createToolHelpServer(server);
+    const handlers: SessionToolHandlers = new Map();
+    const register = createSessionToolRegistrar(
+      tools,
+      async (_name, _args, execute) => execute(),
+      handlers
+    );
+    const calls: unknown[] = [];
+    const manageCalls: unknown[] = [];
+    register(
+      'lody_mode_probe',
+      {
+        summary: 'Probe optional null compatibility.',
+        sections: { batch: 'Batch rules.' },
+        inputSchema: z
+          .object({
+            sessionId: z.string().min(1).optional(),
+            cursor: z.string().nullable().optional(),
+            workContext: z
+              .discriminatedUnion('kind', [
+                z.object({ kind: z.literal('chat') }).strict(),
+                z
+                  .object({
+                    kind: z.literal('github'),
+                    repo: z.string().min(1),
+                    branch: z.string().min(1).optional(),
+                  })
+                  .strict(),
+              ])
+              .optional(),
+            items: z
+              .array(
+                z.object({ sessionId: z.string().min(1), label: z.string().optional() }).strict()
+              )
+              .optional()
+              .meta(batch),
+          })
+          .strict()
+          .superRefine((value, ctx) => {
+            if (value.sessionId !== undefined && value.items !== undefined) {
+              ctx.addIssue({ code: 'custom', message: 'sessionId conflicts with items' });
+            }
+          }),
+      },
+      async (args) => {
+        calls.push(args);
+        return { content: [{ type: 'text', text: JSON.stringify(args) }] };
+      }
+    );
+    const actions = {
+      set_parent: defineToolAction({
+        summary: 'Set parent.',
+        description: 'Attach or detach.',
+        inputSchema: z
+          .object({
+            sessionId: z.string().min(1).optional(),
+            parentConversationId: z.string().min(1).nullable(),
+          })
+          .strict(),
+        run: async (args) => {
+          manageCalls.push(args);
+          return { content: [{ type: 'text', text: JSON.stringify(args) }] };
+        },
+      }),
+    };
+    register(
+      'lody_action_probe',
+      {
+        summary: 'Probe action nullable compatibility.',
+        inputSchema: actionToolInputSchema(actions),
+        actions,
+      },
+      (input) => runToolAction(actions, input)
+    );
+
+    const client = new Client({ name: 'null-optional-client', version: '1' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const help = async (args: Record<string, unknown>) => {
+      const result = CallToolResultSchema.parse(
+        await client.callTool({ name: 'lody_help', arguments: args })
+      );
+      const block = result.content.find((entry) => entry.type === 'text');
+      if (!block || block.type !== 'text') throw new Error('Missing help');
+      return { isError: result.isError === true, text: block.text };
+    };
+    try {
+      const catalog = (await client.listTools()).tools;
+      const helpTool = catalog.find(({ name }) => name === 'lody_help');
+      expect(helpTool?.inputSchema).toMatchObject({ type: 'object', required: [] });
+      expect(helpTool?.inputSchema).not.toHaveProperty('$schema');
+
+      const probeTool = catalog.find(({ name }) => name === 'lody_mode_probe');
+      expect(probeTool?.inputSchema).toMatchObject({ type: 'object', required: [] });
+
+      // Clients filling every schema field with null still resolve index, detail, and section cleanly.
+      const index = await help({ command: null, action: null, detail: null, section: null });
+      expect(index.isError).toBe(false);
+      expect(JSON.parse(index.text).commands.map((c: { name: string }) => c.name)).toContain(
+        'lody_mode_probe'
+      );
+      expect(
+        (await help({ command: 'lody_mode_probe', action: null, detail: 'full', section: null }))
+          .isError
+      ).toBe(false);
+      expect(
+        (await help({ command: 'lody_mode_probe', action: null, detail: null, section: 'batch' }))
+          .isError
+      ).toBe(false);
+      // Real mutual exclusion and unknown keys (even null) still fail closed.
+      expect(await help({ command: 'lody_mode_probe', detail: 'full', section: 'batch' })).toEqual({
+        isError: true,
+        text: 'Pass detail or section, not both.',
+      });
+      expect((await help({ command: 'lody_mode_probe', extra: null })).isError).toBe(true);
+
+      // Single mode with explicit nulls on optional fields and nested union optionals succeeds,
+      // while preserving explicitly nullable `cursor: null`.
+      const single = CallToolResultSchema.parse(
+        await client.callTool({
+          name: 'lody_mode_probe',
+          arguments: {
+            sessionId: 'sess-1',
+            cursor: null,
+            workContext: { kind: 'github', repo: 'owner/repo', branch: null },
+            items: null,
+          },
+        })
+      );
+      expect(single.isError).not.toBe(true);
+      expect(calls[0]).toEqual({
+        sessionId: 'sess-1',
+        cursor: null,
+        workContext: { kind: 'github', repo: 'owner/repo' },
+      });
+
+      // Batch mode with null single-mode field and null item optional field succeeds via daemon IPC too.
+      const daemonHandler = handlers.get('lody_mode_probe');
+      if (!daemonHandler) throw new Error('Missing daemon handler');
+      await daemonHandler({
+        sessionId: null,
+        items: [{ sessionId: 'sess-2', label: null }],
+      });
+      expect(calls[1]).toEqual({ items: [{ sessionId: 'sess-2' }] });
+
+      // Real conflict and unknown null key remain rejected.
+      expect(
+        CallToolResultSchema.parse(
+          await client.callTool({
+            name: 'lody_mode_probe',
+            arguments: { sessionId: 'sess-1', items: [{ sessionId: 'sess-2' }] },
+          })
+        ).isError
+      ).toBe(true);
+      expect(
+        CallToolResultSchema.parse(
+          await client.callTool({
+            name: 'lody_mode_probe',
+            arguments: { sessionId: 'sess-1', unknownKey: null },
+          })
+        ).isError
+      ).toBe(true);
+
+      // Action tool strips optional null (`sessionId: null`) while preserving nullable `parentConversationId: null`.
+      const detached = CallToolResultSchema.parse(
+        await client.callTool({
+          name: 'lody_action_probe',
+          arguments: {
+            action: 'set_parent',
+            arguments: { sessionId: null, parentConversationId: null },
+          },
+        })
+      );
+      expect(detached.isError).not.toBe(true);
+      expect(manageCalls).toEqual([{ parentConversationId: null }]);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+});
+
+async function cloudInstallation() {
+  const root = await mkdtemp(join(tmpdir(), 'streams-consent-'));
+  useTestDataDirectory(root);
+  vi.stubEnv('LODY_PLATFORM', 'cloud');
+  vi.stubEnv('DO_NOT_TRACK', '0');
+  vi.stubEnv('LODY_DISABLE_USAGE_SHARING', 'false');
+  writeUsageSharing(true);
+  return async () => {
+    vi.unstubAllEnvs();
+    await rm(root, { recursive: true, force: true });
+  };
+}
+
+it('gates existing CLI and MCP transports across preference and environment changes', async () => {
+  const cleanup = await cloudInstallation();
+  const target = 'https://gateway.example.test/ds/lody/synthetic';
+  const tags: Array<string | null> = [];
+  const { fetch: send } = createStreamsAttribution(cliStreamsHost, {
+    target,
+    fetch: async (_, init) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get('X-Loro-Client')).toContain('sdk=js');
+      tags.push(headers.get('X-Loro-Context'));
+      return new Response(null);
+    },
+  });
+  const chat = () => withMcpStreamsSource('lody_session_chat', () => send(target));
+  try {
+    await chat();
+    syncAccountUsageSharing(false);
+    await chat();
+    await send(target);
+    await withMcpStreamsSource('lody_session_history', async () => {
+      writeUsageSharing(true);
+      await send(target);
+    });
+    await chat();
+    expect(tags[0]).toContain('entry=mcp;action=session_chat');
+    expect(tags.slice(1, 3)).toEqual([null, null]);
+    expect(tags[3]).not.toContain('session_history');
+    expect(tags[4]).toContain('entry=mcp;action=session_chat');
+    expect(tags[4]).not.toContain(tags[0]!.match(/instance=[a-f0-9]+/u)![0]);
+    // Explicit values also work in shared Vitest workers where a previous
+    // suite replaced process.env and stubEnv(undefined) deletes from the old object.
+    for (const [key, disabled, enabled] of [
+      ['DO_NOT_TRACK', '1', '0'],
+      ['LODY_DISABLE_USAGE_SHARING', 'true', 'false'],
+      ['LODY_PLATFORM', 'local', 'cloud'],
+    ] as const) {
+      vi.stubEnv(key, disabled);
+      await chat();
+      expect(tags.at(-1)).toBeNull();
+      await send(target);
+      expect(tags.at(-1)).toBeNull();
+      vi.stubEnv(key, enabled);
+      await chat();
+      expect(tags.at(-1)).toContain('entry=mcp;action=session_chat');
+    }
+
+    tags.length = 0;
+    await withMcpStreamsSource('lody_session_history', async () => {
+      await send(target);
+      writeUsageSharing(false);
+      await send(target);
+      writeUsageSharing(true);
+      await send(target);
+    });
+    expect(tags[0]).toContain('entry=mcp;action=session_history');
+    expect(tags[1]).toBeNull();
+    expect(tags[2]).toContain('entry=background;action=sync');
+    expect(tags[2]).not.toContain(tags[0]!.match(/sync=[a-f0-9]+/u)![0]);
+  } finally {
+    await cleanup();
+  }
+});
+
+it('attributes concurrent daemon Session tool reads and retires their source on return', async () => {
+  const cleanup = await cloudInstallation();
+  const server = new McpServer({ name: 'synthetic', version: '1' });
+  const handlers: SessionToolHandlers = new Map();
+  const register = createSessionToolRegistrar(
+    createToolHelpServer(server),
+    async (_name, _args, execute) => execute(),
+    handlers
+  );
+  const tags: string[] = [];
+  const target = 'https://gateway.example.test/ds/lody/synthetic';
+  const { fetch: send } = createStreamsAttribution(
+    { ...cliStreamsHost, runtime: 'daemon' },
+    {
+      target,
+      fetch: async (_, init) => {
+        tags.push(new Headers(init?.headers).get('X-Loro-Context')!);
+        return new Response(null);
+      },
+    }
+  );
+  const release = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const later = Promise.withResolvers<void>();
+  let background: Promise<Response> | undefined;
+  for (const name of ['lody_session_history', 'lody_session_status_many']) {
+    register(
+      name,
+      { title: 'Read', summary: 'Read', description: 'Read', inputSchema: z.object({}) },
+      async () => {
+        if (name === 'lody_session_history') {
+          entered.resolve();
+          await release.promise;
+          background = later.promise.then(() => send(target));
+        }
+        await send(target);
+        return { content: [] };
+      }
+    );
+  }
+  try {
+    const read = handlers.get('lody_session_history')!({});
+    await entered.promise;
+    await handlers.get('lody_session_status_many')!({});
+    release.resolve();
+    await read;
+    later.resolve();
+    await background;
+    await send(target);
+    expect(tags.map((tag) => tag.split(';phase')[0])).toEqual([
+      'entry=mcp;action=session_status',
+      'entry=mcp;action=session_history',
+      'entry=background;action=sync',
+      'entry=cli;action=sync',
+    ]);
+  } finally {
+    await cleanup();
+    await server.close();
+  }
 });

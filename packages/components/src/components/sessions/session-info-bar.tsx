@@ -12,9 +12,9 @@ import type {
   SessionGoalCommand,
   SessionGoalMessage,
   SessionPullRequestCiState,
-  SessionPullRequestMeta,
   SessionPullRequestView,
 } from '@lody/shared';
+import type { PullRequestBadgeMeta } from './pull-request-badge';
 import { hasWorkspaceChanges, sanitizeGoalObjective } from '@lody/shared';
 import { composerSurfaceStyles } from '@/components/chat/composer-surface';
 import { ConversationColumn } from '@/components/shared/conversation-column';
@@ -29,6 +29,7 @@ import {
   useScheduledTaskSignature,
   type GoalChipCommandHandler,
   type ContextChipAction,
+  type ContextChipAutoDeliveryAction,
   type PrCiRun,
   type WorkspaceLocationKind,
 } from './session-info-chips';
@@ -50,6 +51,7 @@ import {
   themeSpace,
 } from '../../style/theme-scale.stylex';
 import type { SessionPullRequestLinksProps } from './session-pr-links';
+import type { SessionAssociatedSchedule } from './session-associated-schedules';
 
 export type InfoBarItemKey = 'status' | 'goal' | 'schedule' | 'scheduleSource' | 'context';
 
@@ -76,6 +78,8 @@ export type SessionInfoBarProps = {
   onGoalDismiss?: (goal: SessionGoalMessage) => void;
   /** Pending cron/wakeup tasks (derived from history); countdown chip. */
   scheduledTasks?: readonly PendingScheduledTask[];
+  /** Workspace scheduled tasks that will send future messages into this session. */
+  associatedSchedules?: readonly SessionAssociatedSchedule[];
   /** CI check runs for the session's PR; cluster-only verdict chip (click = popover). */
   prCiRuns?: readonly PrCiRun[];
   onOpenPrCiRun?: (run: PrCiRun) => void;
@@ -87,7 +91,7 @@ export type SessionInfoBarProps = {
    *  path; drives the context chip's leading glyph and its click-to-copy. Omit
    *  for remote/repo-only sessions with no local path. */
   workspaceLocation?: { kind: WorkspaceLocationKind; path?: string | null } | null;
-  pr?: SessionPullRequestMeta | null;
+  pr?: PullRequestBadgeMeta | null;
   onOpenPr?: () => void;
   /** Every PR of the described context, `pr` first; more than one turns the
    *  PR marker into a history list. */
@@ -97,6 +101,8 @@ export type SessionInfoBarProps = {
   prLinks?: SessionPullRequestLinksProps;
   /** Agent-driven PR/worktree actions shown inside the context stage. */
   contextActions?: readonly ContextChipAction[];
+  /** Auto delivery entry inside the context stage's right-side More menu. */
+  autoDeliveryAction?: ContextChipAutoDeliveryAction | null;
   /** Open the complete working-tree diff from the context diffstat. */
   onOpenAllChanges?: () => void;
   /** Related-Sessions chip (opener + Sessions/Tabs created here). A plain
@@ -294,6 +300,7 @@ export function SessionInfoBar({
   onGoalDismiss,
   scheduleSource,
   scheduledTasks,
+  associatedSchedules,
   prCiRuns,
   onOpenPrCiRun,
   prCiState,
@@ -306,6 +313,7 @@ export function SessionInfoBar({
   onOpenHistoryPr,
   prLinks,
   contextActions,
+  autoDeliveryAction,
   onOpenAllChanges,
   relations,
   projectMembers,
@@ -325,10 +333,16 @@ export function SessionInfoBar({
   const hasDiff = hasWorkspaceChanges(diffStat);
   const hasPrLinks = Boolean(prLinks && prLinks.items.length > 0);
   const hasContext =
-    !!pr || hasPrLinks || !!projectName || !!branch || hasDiff || !!contextActions?.length;
+    !!pr ||
+    hasPrLinks ||
+    !!projectName ||
+    !!branch ||
+    hasDiff ||
+    !!contextActions?.length ||
+    !!autoDeliveryAction;
   const goalObjective = goal ? sanitizeGoalObjective(goal.objective) : '';
   const hasGoal = !!goal && !!goalObjective;
-  const scheduleSignature = useScheduledTaskSignature(scheduledTasks);
+  const scheduleSignature = useScheduledTaskSignature(scheduledTasks, associatedSchedules);
   const hasSchedule = scheduleSignature !== null;
   const hasStatus = !!status;
 
@@ -352,6 +366,9 @@ export function SessionInfoBar({
     ? `${status.kind}:${'machineName' in status ? (status.machineName ?? '') : ''}`
     : null;
   const goalSignature = hasGoal && goal ? `${goal.status}:${goalObjective}` : null;
+  // Deliberately omits `autoDeliveryAction`: Auto delivery participates in
+  // `hasContext` so the bar mounts when it is the only context, but toggling
+  // Auto delivery must never steal stage focus from a staged Goal or Schedule.
   const contextSignature = hasContext
     ? [
         pr?.url ?? '',
@@ -458,8 +475,13 @@ export function SessionInfoBar({
           />
         ) : null;
       case 'schedule':
-        return hasSchedule && scheduledTasks ? (
-          <ScheduleChip key={key} tasks={scheduledTasks} {...itemMode} />
+        return hasSchedule ? (
+          <ScheduleChip
+            key={key}
+            tasks={scheduledTasks}
+            associatedSchedules={associatedSchedules}
+            {...itemMode}
+          />
         ) : null;
       case 'scheduleSource':
         return scheduleSource ? (
@@ -483,6 +505,7 @@ export function SessionInfoBar({
             onOpenHistoryPr={onOpenHistoryPr}
             prLinks={prLinks}
             actions={contextActions}
+            autoDelivery={autoDeliveryAction}
             onOpenAllChanges={onOpenAllChanges}
             diffStat={diffStat}
             prCiRuns={prCiRuns}

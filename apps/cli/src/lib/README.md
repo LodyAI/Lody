@@ -110,6 +110,11 @@ protect these values from other members. The owner bounds interaction lifetime a
 progress, cancels work on revocation or shutdown, and retains unfinished work until it
 settles. A lost response does not authorize repeating an uncertain execution.
 
+- `github-script-launcher.ts` — managed Git, HTTP adapters, gh and checkout
+  helpers use the CLI interpreter even when PATH contains no Node. A short
+  `/bin/sh` header runs the same script that Windows cmd launchers load directly.
+  The wrappers remove Electron's Node mode before starting native tools.
+
 - `github-git-transport.ts` — generated Git wrapper and HTTP credential adapters.
   HTTP helper redispatch preserves the parent operation's read/write context;
   independent commands classify themselves, and missing/invalid helper context
@@ -259,6 +264,11 @@ provides LocalProjects. See the [decision](../../../../.agents/notes/implemented
   waiting for causal dependencies through the existing SQLite journal. A durable
   save does not establish complete synchronization or advance another replica's
   cursor. See the [persistence decision](../../../../.agents/notes/implemented/bug-fix/2026-10-22-loro-pending-persistence.md).
+  One-shot document reads allow 30 seconds without new HTTP bytes and 240 seconds
+  overall by default, including time waiting for a cold reader. Explicit caller
+  deadlines stay fixed. Cold commands use a file lock and revalidate persisted
+  data before resuming. An unchanged pending import can delay another attempt by
+  30 seconds ([cursor ownership and recovery](../../../../.agents/notes/implemented/architecture/2026-09-27-loro-repo-flock-persistence-migration.md)).
   Released streams-crdt and LoroRepo builds own storage-failure recovery: a failed save no
   longer spins the live-read loop ([read-loop decision](../../../../.agents/notes/implemented/bug-fix/2026-10-19-streams-read-loop-spin.md))
   or re-downloads applied updates ([release adoption](../../../../.agents/notes/implemented/bug-fix/2026-10-23-storage-recovery-release-adoption.md)).

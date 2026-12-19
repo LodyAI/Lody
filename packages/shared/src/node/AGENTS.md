@@ -36,8 +36,11 @@ record: [process tree layer](../../../../.agents/notes/implemented/architecture/
   does not stop siblings; application shutdown interrupts and joins the producer.
   `makeApplicationRuntime` joins concurrent disposal and retains recovery owners
   after failed Scope close. Only named Legacy application boundaries execute.
-  Retry completed probe failures on the next read after five seconds; retain
-  unconfirmed process-release owners and never cache failure as empty success. Read [the decision](../../../../.agents/notes/implemented/architecture/2026-10-10-effect-login-shell-probe.md)
+  Retry completed probe failures on the next read after five seconds (backing
+  off consecutive clean timeouts); `-ilc` falls back to `-lc` on clean timeout
+  or output overflow, and legacy launcher boundaries degrade clean
+  `CommandTimedOut` to empty/null while retaining unconfirmed process-release
+  owners and never caching failure as empty success. Read [the decision](../../../../.agents/notes/implemented/architecture/2026-10-10-effect-login-shell-probe.md)
   before changing the probe or either cache consumer.
 - `process.ts` stays one module with no relative imports (Electron's
   `node --test` resolves them only via `node-test-ts-resolve.mjs`).
@@ -193,3 +196,4 @@ Control, probe and Loro data-plane requests require the private daemon token bef
   with `nativeLocalImportOptions` so they upload. Both keep Meta and fixed Flock
   rooms live; other first reads pull boundedly through `syncNativeColdRooms`.
 - Gate CLI native Today document ownership on `importsToday` (`native-workspace-meta.ts`) symmetrically with the renderer so CLI reads and writes never split `today-*` state across native and legacy engines.
+- `createNativeWorkspaceMeta` attributes Meta `changes` events (`by: 'local' | 'sync'`) through `LocalCommitTracker`, scoping `trackCommit` strictly to `flockBatchConditional` (never writer-wait or visibility delays). Reset `lastObservedTxId = -1` on both `invalidated` and `snapshot` events, and never store room-scoped `roomTxId` into `lastObservedTxId`.

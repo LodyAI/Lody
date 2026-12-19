@@ -1,0 +1,2862 @@
+//! Client runtime orchestrating workspace lifecycle, catalog/session sync, and RPC dispatch.
+//!
+//! Hard invariants (`apps/cli-rs/AGENTS.md`):
+//! - Startup opens local storage without remote Streams until pin verification, E2EE unlock, and grants finish.
+//! - Re-check generation and active-workspace fencing across every `await` before writing state/caches.
+//! - Enforce orthogonal [`ConnectivityMode`] and [`WorkspaceRolePolicy`] uniformly across RPCs.
+
+use crate::auth::LodyAuthTokenProvider;
+use crate::catalog_sync::{CatalogSyncHub, WorkspaceCatalogCoordinator};
+use crate::commands;
+use crate::doc_bridge::{ExternalDocBridgePort, LodyExternalDocBridge};
+use crate::e2ee::{ClientE2eeEngine, PlaintextStubE2eeEngine, VerifiedNamespaceEncryption};
+use crate::e2ee_runtime::LoroE2eeRuntimeEngine;
+use crate::error::map_client_err;
+use crate::event_bus::ClientEventBus;
+use crate::host_bridge::ClientHostBridge;
+use crate::port::{
+    CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,
+    ClientStatus, ConnectivityMode, E2eeState, LodyClientPort, WorkspaceRolePolicy,
+};
+use crate::rooms::lody_workspace_routes;
+use crate::session_sync::{SessionSyncHub, WorkspaceSessionCoordinator};
+use async_trait::async_trait;
+use lody_core::{LodyControlBackend, ServerProfile, StreamsSyncUrl};
+use lody_mobile_projection::{
+    RUNTIME_ENGINE_NAME, RUNTIME_PROTOCOL_VERSION, RuntimeCapabilitiesResult, RuntimeEventEnvelope,
+    RuntimeHelloParams, RuntimeHelloResult, RuntimePingResult, supported_methods,
+};
+use lody_ports::{
+    ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
+};
+use loro_repo_client::loro_repo_types::{EncryptionPolicy, RemoteConfig};
+use loro_repo_client::{Namespace, RepoClient};
+use parking_lot::{Mutex, RwLock};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use tokio::sync::broadcast;
+
+/// Canonical remote ID used by `loro-repo-engine` and `lody-client`.
+pub const DEFAULT_REMOTE_ID: &str = crate::rooms::DEFAULT_REMOTE_ID;
+
+const CLIENT_EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Exhaustive role-policy access classification for unified `runtime` RPC methods (`R02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeRpcAccessClass {
+    /// Read-only local or remote read; permitted online, offline, and under `ReadOnlyRole`.
+    ReadOnly,
+    /// Workspace content/session/project/settings mutation; blocked under `ReadOnlyRole`
+    /// identically in both `Online` and `OfflineLocalOnly` connectivity modes.
+    WorkspaceWrite,
+    /// E2EE custody/unlock/sync control; permitted under `ReadOnlyRole` so viewers/guests
+    /// can unlock and verify encrypted workspaces.
+    E2eeControl,
+}
+
+/// Exhaustive catalog of every unified `runtime` JSON-RPC method (`R02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeRpcMethod {
+    Hello,
+    Ping,
+    Capabilities,
+    RequestCatalog,
+    RenameSession,
+    ArchiveSession,
+    DeleteSession,
+    RestoreSessions,
+    PinSession,
+    MarkSessionRead,
+    MarkSessionUnread,
+    CreationOptions,
+    LocalProjects,
+    ProjectGroups,
+    AgentProviders,
+    AgentProviderOperation,
+    AgentProviderDetail,
+    AgentProviderProbe,
+    AgentProviderAuth,
+    AgentRoles,
+    McpCatalog,
+    OpenSession,
+    CloseSession,
+    EnsureSession,
+    LoadOlderSession,
+    ReleaseReserve,
+    ItemDetail,
+    SessionLiveStatus,
+    CheckTurnQuota,
+    SendTurn,
+    ManageMessageQueue,
+    RetryPendingInput,
+    ForgetPendingInput,
+    CreateSession,
+    CreateTab,
+    ControlTurn,
+    RespondPermission,
+    SetCollaborationStopped,
+    ForkSession,
+    EditSession,
+    GenerateSessionTitle,
+    SetParentConversation,
+    SetSessionOwner,
+    SetTabClosed,
+    E2eeStatus,
+    E2eeRefresh,
+    E2eeCreateWorkspace,
+    E2eeAutoPair,
+    E2eePairStart,
+    E2eePairPoll,
+    E2eePairListPending,
+    E2eePairApprove,
+    E2eeInviteCreate,
+    E2eeInviteJoin,
+    E2eeInviteListPending,
+    E2eeInviteDecide,
+    E2eeInviteRevoke,
+    E2eeMachineOffer,
+    E2eeMachineSharingList,
+    E2eeMachineSharingUpdate,
+    E2eeManageList,
+    E2eeManageAction,
+    E2eeMemberRetire,
+    E2eeRecovery,
+    E2eeReplaceCheckpoint,
+    ParentConversationCandidates,
+    MentionCatalog,
+    PromptShortcuts,
+    ConversationMarkdown,
+    ConversationShareMessages,
+    SessionSharing,
+    SessionAutomation,
+    SessionPreview,
+    SessionWorkspacePath,
+    UnlinkPullRequest,
+    InspectProposal,
+    DecideProposal,
+    Schedules,
+    ScheduleDetail,
+    ScheduleCommand,
+    MachineSettings,
+    ProjectSettings,
+    RemoteSettings,
+    SnoozePresets,
+    StatusViewCommand,
+    ListDir,
+    ReadFile,
+    ReadFileChunk,
+    FileDiff,
+    WorkspaceChanges,
+    TurnDiff,
+}
+
+impl RuntimeRpcMethod {
+    /// Parses a runtime RPC method name into its exhaustive [`RuntimeRpcMethod`] variant.
+    pub fn parse(method: &str) -> Option<Self> {
+        Some(match method {
+            "hello" => Self::Hello,
+            "ping" => Self::Ping,
+            "capabilities" => Self::Capabilities,
+            "requestCatalog" => Self::RequestCatalog,
+            "renameSession" => Self::RenameSession,
+            "archiveSession" => Self::ArchiveSession,
+            "deleteSession" => Self::DeleteSession,
+            "restoreSessions" => Self::RestoreSessions,
+            "pinSession" => Self::PinSession,
+            "markSessionRead" => Self::MarkSessionRead,
+            "markSessionUnread" => Self::MarkSessionUnread,
+            "creationOptions" => Self::CreationOptions,
+            "localProjects" => Self::LocalProjects,
+            "projectGroups" => Self::ProjectGroups,
+            "agentProviders" => Self::AgentProviders,
+            "agentProviderOperation" => Self::AgentProviderOperation,
+            "agentProviderDetail" => Self::AgentProviderDetail,
+            "agentProviderProbe" => Self::AgentProviderProbe,
+            "agentProviderAuth" => Self::AgentProviderAuth,
+            "agentRoles" => Self::AgentRoles,
+            "mcpCatalog" => Self::McpCatalog,
+            "openSession" => Self::OpenSession,
+            "closeSession" => Self::CloseSession,
+            "ensureSession" => Self::EnsureSession,
+            "loadOlderSession" => Self::LoadOlderSession,
+            "releaseReserve" => Self::ReleaseReserve,
+            "itemDetail" => Self::ItemDetail,
+            "sessionLiveStatus" => Self::SessionLiveStatus,
+            "checkTurnQuota" => Self::CheckTurnQuota,
+            "sendTurn" => Self::SendTurn,
+            "manageMessageQueue" => Self::ManageMessageQueue,
+            "retryPendingInput" => Self::RetryPendingInput,
+            "forgetPendingInput" => Self::ForgetPendingInput,
+            "createSession" => Self::CreateSession,
+            "createTab" => Self::CreateTab,
+            "controlTurn" => Self::ControlTurn,
+            "respondPermission" => Self::RespondPermission,
+            "setCollaborationStopped" => Self::SetCollaborationStopped,
+            "forkSession" => Self::ForkSession,
+            "editSession" => Self::EditSession,
+            "generateSessionTitle" => Self::GenerateSessionTitle,
+            "setParentConversation" => Self::SetParentConversation,
+            "setSessionOwner" => Self::SetSessionOwner,
+            "setTabClosed" => Self::SetTabClosed,
+            "e2eeStatus" => Self::E2eeStatus,
+            "e2eeRefresh" => Self::E2eeRefresh,
+            "e2eeCreateWorkspace" => Self::E2eeCreateWorkspace,
+            "e2eeAutoPair" => Self::E2eeAutoPair,
+            "e2eePairStart" => Self::E2eePairStart,
+            "e2eePairPoll" => Self::E2eePairPoll,
+            "e2eePairListPending" => Self::E2eePairListPending,
+            "e2eePairApprove" => Self::E2eePairApprove,
+            "e2eeInviteCreate" => Self::E2eeInviteCreate,
+            "e2eeInviteJoin" => Self::E2eeInviteJoin,
+            "e2eeInviteListPending" => Self::E2eeInviteListPending,
+            "e2eeInviteDecide" => Self::E2eeInviteDecide,
+            "e2eeInviteRevoke" => Self::E2eeInviteRevoke,
+            "e2eeMachineOffer" => Self::E2eeMachineOffer,
+            "e2eeMachineSharingList" => Self::E2eeMachineSharingList,
+            "e2eeMachineSharingUpdate" => Self::E2eeMachineSharingUpdate,
+            "e2eeManageList" => Self::E2eeManageList,
+            "e2eeManageAction" => Self::E2eeManageAction,
+            "e2eeMemberRetire" => Self::E2eeMemberRetire,
+            "e2eeRecovery" => Self::E2eeRecovery,
+            "e2eeReplaceCheckpoint" => Self::E2eeReplaceCheckpoint,
+            "parentConversationCandidates" => Self::ParentConversationCandidates,
+            "mentionCatalog" => Self::MentionCatalog,
+            "promptShortcuts" => Self::PromptShortcuts,
+            "conversationMarkdown" => Self::ConversationMarkdown,
+            "conversationShareMessages" => Self::ConversationShareMessages,
+            "sessionSharing" => Self::SessionSharing,
+            "sessionAutomation" => Self::SessionAutomation,
+            "sessionPreview" => Self::SessionPreview,
+            "sessionWorkspacePath" => Self::SessionWorkspacePath,
+            "unlinkPullRequest" => Self::UnlinkPullRequest,
+            "inspectProposal" => Self::InspectProposal,
+            "decideProposal" => Self::DecideProposal,
+            "schedules" => Self::Schedules,
+            "scheduleDetail" => Self::ScheduleDetail,
+            "scheduleCommand" => Self::ScheduleCommand,
+            "machineSettings" => Self::MachineSettings,
+            "projectSettings" => Self::ProjectSettings,
+            "remoteSettings" => Self::RemoteSettings,
+            "snoozePresets" => Self::SnoozePresets,
+            "statusViewCommand" => Self::StatusViewCommand,
+            "listDir" => Self::ListDir,
+            "readFile" => Self::ReadFile,
+            "readFileChunk" => Self::ReadFileChunk,
+            "fileDiff" => Self::FileDiff,
+            "workspaceChanges" => Self::WorkspaceChanges,
+            "turnDiff" => Self::TurnDiff,
+            _ => return None,
+        })
+    }
+
+    /// Exhaustively classifies this runtime RPC method for [`WorkspaceRolePolicy`] enforcement (`R02`).
+    pub fn access_class(self, params: &serde_json::Value) -> RuntimeRpcAccessClass {
+        match self {
+            Self::Hello
+            | Self::Ping
+            | Self::Capabilities
+            | Self::RequestCatalog
+            | Self::CreationOptions
+            | Self::ProjectGroups
+            | Self::AgentProviderDetail
+            | Self::InspectProposal
+            | Self::McpCatalog
+            | Self::OpenSession
+            | Self::CloseSession
+            | Self::EnsureSession
+            | Self::LoadOlderSession
+            | Self::ReleaseReserve
+            | Self::ForgetPendingInput
+            | Self::ItemDetail
+            | Self::SessionLiveStatus
+            | Self::CheckTurnQuota
+            | Self::ParentConversationCandidates
+            | Self::MentionCatalog
+            | Self::ConversationMarkdown
+            | Self::ConversationShareMessages
+            | Self::SessionWorkspacePath
+            | Self::Schedules
+            | Self::ScheduleDetail
+            | Self::SnoozePresets
+            | Self::ListDir
+            | Self::ReadFile
+            | Self::ReadFileChunk
+            | Self::FileDiff
+            | Self::WorkspaceChanges
+            | Self::RestoreSessions
+            | Self::TurnDiff => RuntimeRpcAccessClass::ReadOnly,
+
+            Self::RenameSession
+            | Self::ArchiveSession
+            | Self::DeleteSession
+            | Self::PinSession
+            | Self::MarkSessionRead
+            | Self::MarkSessionUnread
+            | Self::SendTurn
+            | Self::ManageMessageQueue
+            | Self::RetryPendingInput
+            | Self::CreateSession
+            | Self::CreateTab
+            | Self::ControlTurn
+            | Self::RespondPermission
+            | Self::SetCollaborationStopped
+            | Self::SetParentConversation
+            | Self::SetSessionOwner
+            | Self::SetTabClosed
+            | Self::UnlinkPullRequest
+            | Self::AgentProviderOperation
+            | Self::AgentProviderProbe
+            | Self::AgentProviderAuth
+            | Self::DecideProposal
+            | Self::ScheduleCommand
+            | Self::StatusViewCommand => RuntimeRpcAccessClass::WorkspaceWrite,
+
+            Self::GenerateSessionTitle => {
+                if params.get("action").and_then(serde_json::Value::as_str) == Some("cancel") {
+                    RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                }
+            }
+            Self::AgentRoles => {
+                if matches!(
+                    params.get("action").and_then(serde_json::Value::as_str),
+                    None | Some("list")
+                ) {
+                    RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                }
+            }
+            Self::ForkSession => {
+                if params.get("action").and_then(serde_json::Value::as_str) == Some("read") {
+                    RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                }
+            }
+            Self::SessionPreview => {
+                if matches!(
+                    params.get("action").and_then(serde_json::Value::as_str),
+                    None | Some("status")
+                ) {
+                    RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                }
+            }
+            Self::EditSession => {
+                if params.get("action").and_then(serde_json::Value::as_str) == Some("read") {
+                    RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                }
+            }
+            Self::LocalProjects => {
+                if matches!(
+                    params.get("action").and_then(serde_json::Value::as_str),
+                    None | Some("machines" | "roots" | "browse" | "cancel")
+                ) {
+                    RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                }
+            }
+            Self::AgentProviders => {
+                if matches!(
+                    params.get("action").and_then(serde_json::Value::as_str),
+                    None | Some("list" | "reviewRead")
+                ) {
+                    RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                }
+            }
+            Self::PromptShortcuts => {
+                if matches!(
+                    params.get("action").and_then(serde_json::Value::as_str),
+                    Some("list" | "read" | "select")
+                ) {
+                    RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                }
+            }
+            Self::SessionSharing => {
+                if matches!(
+                    params.get("action").and_then(serde_json::Value::as_str),
+                    Some("read" | "reset" | "discard" | "close")
+                ) {
+                    RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                }
+            }
+            Self::SessionAutomation => {
+                if matches!(
+                    params
+                        .pointer("/command/action")
+                        .or_else(|| params.get("action"))
+                        .and_then(serde_json::Value::as_str),
+                    Some("list" | "settings")
+                ) {
+                    RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                }
+            }
+            Self::MachineSettings => {
+                if matches!(
+                    params.get("action").and_then(serde_json::Value::as_str),
+                    Some("list" | "ping")
+                ) {
+                    RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                }
+            }
+            Self::ProjectSettings => {
+                if matches!(
+                    params.get("action").and_then(serde_json::Value::as_str),
+                    Some("getWorktree" | "getDefaultMcp" | "getHistory")
+                ) {
+                    RuntimeRpcAccessClass::ReadOnly
+                } else {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                }
+            }
+            Self::RemoteSettings => {
+                if params.get("edit").is_some_and(|v| !v.is_null()) {
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                } else {
+                    RuntimeRpcAccessClass::ReadOnly
+                }
+            }
+
+            Self::E2eeStatus
+            | Self::E2eeRefresh
+            | Self::E2eeCreateWorkspace
+            | Self::E2eeAutoPair
+            | Self::E2eePairStart
+            | Self::E2eePairPoll
+            | Self::E2eePairListPending
+            | Self::E2eePairApprove
+            | Self::E2eeInviteCreate
+            | Self::E2eeInviteJoin
+            | Self::E2eeInviteListPending
+            | Self::E2eeInviteDecide
+            | Self::E2eeInviteRevoke
+            | Self::E2eeMachineOffer
+            | Self::E2eeMachineSharingList
+            | Self::E2eeMachineSharingUpdate
+            | Self::E2eeManageList
+            | Self::E2eeManageAction
+            | Self::E2eeMemberRetire
+            | Self::E2eeRecovery
+            | Self::E2eeReplaceCheckpoint => RuntimeRpcAccessClass::E2eeControl,
+        }
+    }
+}
+
+/// Per-workspace remote transport lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceRemoteState {
+    OfflineLocalOnly,
+    Degraded,
+    Attached,
+}
+
+/// Per-workspace attachment state tracked while the runtime is [`RuntimePhase::Running`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AttachedWorkspace {
+    pub(crate) auth_registered: bool,
+    pub(crate) remote: WorkspaceRemoteState,
+}
+
+/// Explicit lifecycle state machine for [`LodyClientRuntime`].
+#[derive(Default)]
+enum RuntimePhase {
+    #[default]
+    Stopped,
+    Running {
+        foreground_active: bool,
+        connectivity: ConnectivityMode,
+        start_config: Box<ClientStartConfig>,
+        active_workspace: Option<WorkspaceId>,
+        workspaces: BTreeMap<WorkspaceId, AttachedWorkspace>,
+        title_gen_cancels: BTreeMap<String, tokio::sync::watch::Sender<bool>>,
+    },
+}
+
+impl RuntimePhase {
+    fn is_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+
+    fn active_workspace(&self) -> Option<WorkspaceId> {
+        match self {
+            Self::Stopped => None,
+            Self::Running {
+                active_workspace, ..
+            } => active_workspace.clone(),
+        }
+    }
+
+    fn connectivity(&self) -> ConnectivityMode {
+        match self {
+            Self::Stopped => ConnectivityMode::OfflineLocalOnly,
+            Self::Running { connectivity, .. } => connectivity.clone(),
+        }
+    }
+
+    fn remote_target(&self) -> Option<(ServerProfile, StreamsSyncUrl)> {
+        match self {
+            Self::Running {
+                connectivity:
+                    ConnectivityMode::Online {
+                        streams_sync_url: Some(sync_url),
+                    },
+                start_config,
+                ..
+            } => Some((start_config.server_profile.clone(), sync_url.clone())),
+            _ => None,
+        }
+    }
+}
+
+const DROP_NAMESPACE_MAX_ATTEMPTS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceEvictionReason {
+    Detached,
+    Revoked,
+}
+
+/// Shared handles for idempotent, reentrancy-safe workspace eviction (`REQ-SYNC-07`).
+#[derive(Clone)]
+struct WorkspaceEvictionHandles {
+    repo_client: Arc<RepoClient>,
+    doc_bridge: Arc<LodyExternalDocBridge>,
+    catalog_sync: Arc<CatalogSyncHub>,
+    session_sync: Arc<SessionSyncHub>,
+    state: Arc<Mutex<RuntimePhase>>,
+    plain_reads: Arc<Mutex<Option<Arc<crate::streams_remote_rpc::plain_reads::PlainReads>>>>,
+    role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
+    billable_count_cache: Arc<crate::rpc::roost_access::RoostBillableCountCache>,
+}
+
+impl WorkspaceEvictionHandles {
+    /// Executes the 7-step fail-closed eviction sequence without nested locks or reentering
+    /// `e2ee_engine` from synchronous E2EE event sinks (`REQ-SYNC-07`).
+    fn evict_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+        reason: WorkspaceEvictionReason,
+        e2ee_engine_for_detach: Option<&Arc<dyn ClientE2eeEngine>>,
+    ) {
+        if reason == WorkspaceEvictionReason::Revoked {
+            self.session_sync.halt_workspace_for_e2ee(
+                workspace_id,
+                "e2ee_device_revoked",
+                lody_mobile_projection::RoostHistorySyncState {
+                    source: "streams".to_string(),
+                    phase: "refused".to_string(),
+                    http_status: Some(403),
+                    write_blocked: Some(true),
+                },
+                true,
+            );
+        }
+        self.session_sync.detach_workspace(workspace_id);
+        self.catalog_sync.detach_workspace(workspace_id);
+        self.doc_bridge.close_workspace(workspace_id);
+        if let Some(engine) = e2ee_engine_for_detach {
+            engine.set_content_remote_ready(workspace_id, false);
+        }
+
+        let mut invalidate_plain_reads = false;
+        {
+            let mut guard = self.state.lock();
+            if let RuntimePhase::Running {
+                active_workspace,
+                workspaces,
+                ..
+            } = &mut *guard
+            {
+                let _removed = workspaces.remove(workspace_id);
+                if active_workspace.as_ref() == Some(workspace_id) {
+                    *active_workspace = None;
+                    invalidate_plain_reads = true;
+                }
+            }
+        }
+        if invalidate_plain_reads {
+            let reads = self.plain_reads.lock().clone();
+            if let Some(reads) = reads {
+                reads.invalidate();
+            }
+        }
+        let _removed_policy = self.role_policies.write().remove(workspace_id);
+        self.billable_count_cache.evict_workspace(workspace_id);
+
+        if reason == WorkspaceEvictionReason::Revoked
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let repo_client = Arc::clone(&self.repo_client);
+            let ws_name = workspace_id.0.clone();
+            drop(handle.spawn(async move {
+                let mut backoff_ms = 25u64;
+                for attempt in 0..DROP_NAMESPACE_MAX_ATTEMPTS {
+                    match repo_client.drop_namespace(&ws_name).await {
+                        Ok(()) => return,
+                        Err(loro_repo_client::ClientError::Rpc(
+                            loro_repo_client::loro_repo_types::RepoError::RoomNotFound(_),
+                        )) => return,
+                        Err(loro_repo_client::ClientError::Rpc(
+                            loro_repo_client::loro_repo_types::RepoError::Storage(ref msg),
+                        )) if msg.contains("NAMESPACE_DROP_BUSY")
+                            && attempt + 1 < DROP_NAMESPACE_MAX_ATTEMPTS =>
+                        {
+                            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                            backoff_ms = (backoff_ms * 2).min(400);
+                        }
+                        Err(err) => {
+                            lody_telemetry::tracing::warn!(
+                                workspace_id = %ws_name,
+                                attempt,
+                                error = %err,
+                                "evict_workspace drop_namespace stopped"
+                            );
+                            return;
+                        }
+                    }
+                }
+            }));
+        }
+    }
+}
+
+/// Shared L2 client runtime implementing [`LodyClientPort`] over [`loro_repo_client::RepoClient`].
+///
+/// Enforces fail-closed E2EE anti-downgrade pinning before opening or writing any
+/// workspace room, projects `Observation<Observed<S, D>>` streams into strictly
+/// monotonic [`ClientEvent`] notifications, and exposes a pure-bytes
+/// [`LodyExternalDocBridge`].
+pub struct LodyClientRuntime {
+    pub(crate) plain_reads:
+        Arc<Mutex<Option<Arc<crate::streams_remote_rpc::plain_reads::PlainReads>>>>,
+    pub(crate) mobile_cursor_key: std::sync::OnceLock<zeroize::Zeroizing<[u8; 32]>>,
+    repo_client: Arc<RepoClient>,
+    control_backend: Arc<dyn LodyControlBackend>,
+    host_bridge: Arc<dyn ClientHostBridge>,
+    e2ee_engine: Arc<dyn ClientE2eeEngine>,
+    clock: Arc<dyn ClockPort>,
+    auth_provider: Arc<LodyAuthTokenProvider>,
+    event_bus: Arc<ClientEventBus>,
+    doc_bridge: Arc<LodyExternalDocBridge>,
+    catalog_sync: Arc<CatalogSyncHub>,
+    session_sync: Arc<SessionSyncHub>,
+    role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
+    default_role_policy: Arc<RwLock<WorkspaceRolePolicy>>,
+    billable_count_cache: Arc<crate::rpc::roost_access::RoostBillableCountCache>,
+    state: Arc<Mutex<RuntimePhase>>,
+    provider_auth_flows: ProviderAuthFlows,
+}
+
+/// Agent sign-in flows by `flowId`: the flow's scope key and its last state.
+pub(crate) type ProviderAuthFlows = Arc<Mutex<BTreeMap<String, (String, serde_json::Value)>>>;
+
+impl LodyClientRuntime {
+    /// Constructs a new [`LodyClientRuntime`] with explicit dependency injection.
+    pub fn new(
+        repo_client: Arc<RepoClient>,
+        control_backend: Arc<dyn LodyControlBackend>,
+        host_bridge: Arc<dyn ClientHostBridge>,
+        e2ee_engine: Arc<dyn ClientE2eeEngine>,
+        clock: Arc<dyn ClockPort>,
+    ) -> Self {
+        let auth_provider = Arc::new(
+            LodyAuthTokenProvider::new(
+                Arc::clone(&control_backend),
+                Arc::clone(&host_bridge),
+                Arc::clone(&clock),
+            )
+            .with_security(&e2ee_engine),
+        );
+        let event_bus = Arc::new(ClientEventBus::new(
+            Arc::clone(&clock),
+            CLIENT_EVENT_CHANNEL_CAPACITY,
+        ));
+        let doc_bridge = Arc::new(LodyExternalDocBridge::new(
+            Arc::clone(&repo_client),
+            Arc::clone(&e2ee_engine),
+            Arc::clone(&event_bus),
+        ));
+        let catalog_sync = Arc::new(CatalogSyncHub::new(
+            Arc::clone(&repo_client),
+            Arc::clone(&clock),
+            Arc::clone(&event_bus),
+        ));
+        let role_policies = Arc::new(RwLock::new(BTreeMap::new()));
+        let default_role_policy = Arc::new(RwLock::new(WorkspaceRolePolicy::ReadWrite));
+        let session_sync = Arc::new(SessionSyncHub::new(
+            Arc::clone(&clock),
+            Arc::clone(&event_bus),
+            Arc::clone(&e2ee_engine),
+            Arc::clone(&role_policies),
+            Arc::clone(&default_role_policy),
+        ));
+        let plain_reads = Arc::new(Mutex::new(None));
+        let billable_count_cache =
+            Arc::new(crate::rpc::roost_access::RoostBillableCountCache::new());
+        let state = Arc::new(Mutex::new(RuntimePhase::Stopped));
+        let eviction = WorkspaceEvictionHandles {
+            repo_client: Arc::clone(&repo_client),
+            doc_bridge: Arc::clone(&doc_bridge),
+            catalog_sync: Arc::clone(&catalog_sync),
+            session_sync: Arc::clone(&session_sync),
+            state: Arc::clone(&state),
+            plain_reads: Arc::clone(&plain_reads),
+            role_policies: Arc::clone(&role_policies),
+            billable_count_cache: Arc::clone(&billable_count_cache),
+        };
+        let bus_for_e2ee_v1 = Arc::clone(&event_bus);
+        let session_sync_v1 = Arc::clone(&session_sync);
+        let eviction_v1 = eviction.clone();
+        let e2ee_engine_v1 = Arc::clone(&e2ee_engine);
+        let session_sync_pre_logout = Arc::clone(&session_sync);
+        e2ee_engine.attach_pre_logout_hook(Arc::new(move || {
+            session_sync_pre_logout.halt_all_for_logout();
+        }));
+        e2ee_engine.attach_event_sink(Arc::new(move |state| {
+            match &state {
+                E2eeState::PinRejected {
+                    workspace_id,
+                    reason,
+                } => {
+                    if reason.starts_with(crate::e2ee::E2EE_REASON_PENDING_WIPE)
+                        || reason.starts_with(crate::e2ee::E2EE_REASON_REVOKED)
+                    {
+                        eviction_v1.evict_workspace(
+                            workspace_id,
+                            WorkspaceEvictionReason::Revoked,
+                            None,
+                        );
+                    } else if reason.starts_with(crate::e2ee::E2EE_REASON_UPGRADE_REQUIRED) {
+                        session_sync_v1.halt_workspace_for_e2ee(
+                            workspace_id,
+                            "e2ee_upgrade_required",
+                            lody_mobile_projection::RoostHistorySyncState {
+                                source: "streams".to_string(),
+                                phase: "refused".to_string(),
+                                http_status: None,
+                                write_blocked: Some(true),
+                            },
+                            false,
+                        );
+                    }
+                }
+                E2eeState::Locked { workspace_id } => {
+                    // V1 `E2eeState` has no `Plaintext` variant, so `LoroE2eeRuntimeEngine` projects
+                    // plaintext workspaces as V1 `Locked`. Only halt encrypted workspaces.
+                    if matches!(
+                        e2ee_engine_v1.workspace_security_mode(workspace_id),
+                        WorkspaceSecurityMode::Encrypted { .. }
+                    ) {
+                        session_sync_v1.halt_workspace_for_e2ee(
+                            workspace_id,
+                            "e2ee_workspace_locked",
+                            lody_mobile_projection::RoostHistorySyncState {
+                                source: "streams".to_string(),
+                                phase: "refused".to_string(),
+                                http_status: None,
+                                write_blocked: Some(true),
+                            },
+                            true,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            drop(bus_for_e2ee_v1.emit(ClientEventKind::E2ee(state)));
+        }));
+        let runtime = Self {
+            plain_reads,
+            mobile_cursor_key: std::sync::OnceLock::new(),
+            repo_client,
+            control_backend,
+            host_bridge,
+            e2ee_engine,
+            clock,
+            auth_provider,
+            event_bus,
+            doc_bridge,
+            catalog_sync,
+            session_sync,
+            role_policies,
+            default_role_policy,
+            billable_count_cache,
+            state,
+            provider_auth_flows: Arc::default(),
+        };
+        let bus_for_e2ee = Arc::clone(&runtime.event_bus);
+        let clock_for_e2ee = Arc::clone(&runtime.clock);
+        let session_sync_for_e2ee = Arc::clone(&runtime.session_sync);
+        let eviction_v2 = eviction;
+        let e2ee_engine_for_rt = Arc::clone(&runtime.e2ee_engine);
+        let e2ee_event_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        runtime
+            .e2ee_engine
+            .attach_runtime_event_sink(Arc::new(move |ev| {
+                let ws = WorkspaceId(ev.workspace_id.clone());
+                match ev.state {
+                    lody_mobile_projection::E2eeWorkspaceStateKind::Revoked => {
+                        eviction_v2.evict_workspace(&ws, WorkspaceEvictionReason::Revoked, None);
+                    }
+                    lody_mobile_projection::E2eeWorkspaceStateKind::UpgradeRequired => {
+                        session_sync_for_e2ee.halt_workspace_for_e2ee(
+                            &ws,
+                            "e2ee_upgrade_required",
+                            lody_mobile_projection::RoostHistorySyncState {
+                                source: "streams".to_string(),
+                                phase: "refused".to_string(),
+                                http_status: None,
+                                write_blocked: Some(true),
+                            },
+                            false,
+                        );
+                    }
+                    lody_mobile_projection::E2eeWorkspaceStateKind::Locked
+                    | lody_mobile_projection::E2eeWorkspaceStateKind::AwaitingApproval
+                        if !matches!(
+                            e2ee_engine_for_rt.workspace_security_mode(&ws),
+                            WorkspaceSecurityMode::Plaintext
+                        ) =>
+                    {
+                        session_sync_for_e2ee.halt_workspace_for_e2ee(
+                            &ws,
+                            "e2ee_workspace_locked",
+                            lody_mobile_projection::RoostHistorySyncState {
+                                source: "streams".to_string(),
+                                phase: "refused".to_string(),
+                                http_status: None,
+                                write_blocked: Some(true),
+                            },
+                            true,
+                        );
+                    }
+                    lody_mobile_projection::E2eeWorkspaceStateKind::Error
+                        if matches!(
+                            ev.reason.as_deref(),
+                            Some("local_data_incompatible" | "local-data-incompatible")
+                        ) =>
+                    {
+                        session_sync_for_e2ee.halt_workspace_for_e2ee(
+                            &ws,
+                            "e2ee_workspace_locked",
+                            lody_mobile_projection::RoostHistorySyncState {
+                                source: "streams".to_string(),
+                                phase: "refused".to_string(),
+                                http_status: None,
+                                write_blocked: Some(true),
+                            },
+                            true,
+                        );
+                    }
+                    _ => {}
+                }
+                let seq = e2ee_event_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let ts = Some(clock_for_e2ee.now_epoch_ms().as_u64());
+                if let Ok(env) = lody_mobile_projection::e2ee_state_changed_envelope(seq, ts, &ev)
+                    && let Ok(event_json) = env.to_json_string()
+                {
+                    drop(bus_for_e2ee.emit(ClientEventKind::Runtime { event_json }));
+                }
+            }));
+        runtime
+    }
+
+    fn eviction_handles(&self) -> WorkspaceEvictionHandles {
+        WorkspaceEvictionHandles {
+            repo_client: Arc::clone(&self.repo_client),
+            doc_bridge: Arc::clone(&self.doc_bridge),
+            catalog_sync: Arc::clone(&self.catalog_sync),
+            session_sync: Arc::clone(&self.session_sync),
+            state: Arc::clone(&self.state),
+            plain_reads: Arc::clone(&self.plain_reads),
+            role_policies: Arc::clone(&self.role_policies),
+            billable_count_cache: Arc::clone(&self.billable_count_cache),
+        }
+    }
+
+    pub(crate) fn billable_count_cache(
+        &self,
+    ) -> &crate::rpc::roost_access::RoostBillableCountCache {
+        &self.billable_count_cache
+    }
+
+    /// Convenience constructor backed by [`PlaintextStubE2eeEngine`] for Phase 1
+    /// non-E2EE hosts (encrypted workspaces still fail closed).
+    pub fn with_plaintext_stub(
+        repo_client: Arc<RepoClient>,
+        control_backend: Arc<dyn LodyControlBackend>,
+        host_bridge: Arc<dyn ClientHostBridge>,
+        clock: Arc<dyn ClockPort>,
+    ) -> Self {
+        Self::new(
+            repo_client,
+            control_backend,
+            host_bridge,
+            Arc::new(PlaintextStubE2eeEngine::new()),
+            clock,
+        )
+    }
+
+    /// One-line production constructor backed by [`LoroE2eeRuntimeEngine`] and an
+    /// injected [`loro_e2ee::E2eeStore`] (`MemE2eeStore` or `SqliteE2eeStore`).
+    pub fn with_e2ee_runtime(
+        repo_client: Arc<RepoClient>,
+        control_backend: Arc<dyn LodyControlBackend>,
+        host_bridge: Arc<dyn ClientHostBridge>,
+        e2ee_store: Arc<dyn loro_e2ee::E2eeStore>,
+        clock: Arc<dyn ClockPort>,
+    ) -> Self {
+        let engine = Arc::new(LoroE2eeRuntimeEngine::new(
+            Arc::clone(&repo_client),
+            Arc::clone(&control_backend),
+            Arc::clone(&host_bridge),
+            e2ee_store,
+            Arc::clone(&clock),
+        ));
+        Self::new(repo_client, control_backend, host_bridge, engine, clock)
+    }
+
+    /// Returns a reference to the underlying [`LodyExternalDocBridge`].
+    pub fn lody_doc_bridge(&self) -> &LodyExternalDocBridge {
+        &self.doc_bridge
+    }
+
+    /// Returns the injected [`ClientE2eeEngine`].
+    pub fn e2ee_engine(&self) -> &Arc<dyn ClientE2eeEngine> {
+        &self.e2ee_engine
+    }
+
+    pub(crate) fn host_bridge_arc(&self) -> Arc<dyn ClientHostBridge> {
+        Arc::clone(&self.host_bridge)
+    }
+
+    pub(crate) fn provider_auth_flows(&self) -> ProviderAuthFlows {
+        Arc::clone(&self.provider_auth_flows)
+    }
+
+    /// Returns the current active workspace, if any.
+    pub fn active_workspace(&self) -> Option<WorkspaceId> {
+        self.state.lock().active_workspace()
+    }
+
+    /// Returns whether the runtime has been started.
+    pub fn is_started(&self) -> bool {
+        self.state.lock().is_running()
+    }
+
+    /// Returns whether the embedding shell currently marks this runtime foreground-active.
+    pub fn is_foreground_active(&self) -> bool {
+        matches!(
+            *self.state.lock(),
+            RuntimePhase::Running {
+                foreground_active: true,
+                ..
+            }
+        )
+    }
+
+    /// Updates foreground/background active state for mobile or desktop shells.
+    pub fn set_foreground_active(&self, active: bool) -> PortResult<()> {
+        let mut guard = self.state.lock();
+        match &mut *guard {
+            RuntimePhase::Stopped => Err(PortError::new(
+                PortErrorKind::Conflict,
+                "lody client runtime is stopped; call start() first",
+            )),
+            RuntimePhase::Running {
+                foreground_active, ..
+            } => {
+                *foreground_active = active;
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn catalog_sync(&self) -> &Arc<CatalogSyncHub> {
+        &self.catalog_sync
+    }
+
+    pub fn cached_session_title(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Option<String> {
+        let coord = self.catalog_sync.get_workspace(workspace_id)?;
+        let fields = coord.session_meta_fields(session_id)?;
+        fields
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
+    pub fn has_cached_session(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
+        self.catalog_sync
+            .get_workspace(workspace_id)
+            .is_some_and(|c| {
+                c.legacy_catalog_snapshot()
+                    .sessions
+                    .iter()
+                    .any(|s| s.id == session_id)
+            })
+    }
+
+    pub(crate) fn host_bridge_ref(&self) -> &Arc<dyn ClientHostBridge> {
+        &self.host_bridge
+    }
+
+    pub(crate) fn clock_ref(&self) -> &Arc<dyn ClockPort> {
+        &self.clock
+    }
+
+    pub(crate) fn remote_streams_configured(&self) -> bool {
+        self.state
+            .lock()
+            .connectivity()
+            .streams_sync_url()
+            .is_some()
+    }
+
+    /// Returns the active orthogonal [`ConnectivityMode`] (`R02`).
+    pub fn connectivity_mode(&self) -> ConnectivityMode {
+        self.state.lock().connectivity()
+    }
+
+    /// Returns the orthogonal [`WorkspaceRolePolicy`] for `workspace_id`, falling back to the
+    /// default policy when no workspace-specific override is recorded (`REQ-SYNC-05`).
+    pub fn role_policy_for(&self, workspace_id: &WorkspaceId) -> WorkspaceRolePolicy {
+        let trimmed = workspace_id.0.trim();
+        let lookup = if trimmed.len() == workspace_id.0.len() {
+            workspace_id.clone()
+        } else {
+            WorkspaceId(trimmed.to_string())
+        };
+        self.role_policies
+            .read()
+            .get(&lookup)
+            .copied()
+            .unwrap_or_else(|| *self.default_role_policy.read())
+    }
+
+    /// Updates the orthogonal [`WorkspaceRolePolicy`] for `workspace_id` without affecting
+    /// sibling workspaces (`REQ-SYNC-05`).
+    pub fn set_workspace_role_policy(
+        &self,
+        workspace_id: &WorkspaceId,
+        policy: WorkspaceRolePolicy,
+    ) {
+        let trimmed = workspace_id.0.trim();
+        let normalized = if trimmed.len() == workspace_id.0.len() {
+            workspace_id.clone()
+        } else {
+            WorkspaceId(trimmed.to_string())
+        };
+        self.role_policies
+            .write()
+            .insert(normalized.clone(), policy);
+        let read_only = policy == WorkspaceRolePolicy::ReadOnlyRole;
+        self.catalog_sync.set_read_only_for(&normalized, read_only);
+        self.session_sync.set_read_only_for(&normalized, read_only);
+    }
+
+    /// Returns whether writes are blocked by a read-only role on `workspace_id` (`REQ-SYNC-05`).
+    pub fn workspace_read_only_for(&self, workspace_id: &WorkspaceId) -> bool {
+        self.role_policy_for(workspace_id) == WorkspaceRolePolicy::ReadOnlyRole
+    }
+
+    /// Updates whether `workspace_id` has a read-only (`viewer`/`guest`) role without disabling
+    /// cloud Streams sync, E2EE unlock, or mutating sibling workspaces (`REQ-SYNC-05`).
+    pub fn set_workspace_read_only_for(&self, workspace_id: &WorkspaceId, read_only: bool) {
+        self.set_workspace_role_policy(
+            workspace_id,
+            if read_only {
+                WorkspaceRolePolicy::ReadOnlyRole
+            } else {
+                WorkspaceRolePolicy::ReadWrite
+            },
+        );
+    }
+
+    /// Returns the active orthogonal [`WorkspaceRolePolicy`] (`R02`).
+    pub fn role_policy(&self) -> WorkspaceRolePolicy {
+        if let Some(active) = self.active_workspace() {
+            self.role_policy_for(&active)
+        } else {
+            *self.default_role_policy.read()
+        }
+    }
+
+    /// Updates the orthogonal [`WorkspaceRolePolicy`] for the active workspace, or the default
+    /// fallback policy when no active workspace is set (`REQ-SYNC-05`).
+    pub fn set_role_policy(&self, policy: WorkspaceRolePolicy) {
+        if let Some(active) = self.active_workspace() {
+            self.role_policies.write().insert(active, policy);
+        } else {
+            *self.default_role_policy.write() = policy;
+        }
+    }
+
+    pub(crate) fn begin_title_gen(&self, key: &str) -> tokio::sync::watch::Receiver<bool> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let prev = match &mut *self.state.lock() {
+            RuntimePhase::Running {
+                title_gen_cancels, ..
+            } => title_gen_cancels.insert(key.to_string(), tx),
+            RuntimePhase::Stopped => None,
+        };
+        if let Some(old_tx) = prev
+            && old_tx.send(true).is_err()
+        {}
+        rx
+    }
+
+    pub(crate) fn cancel_title_gen(&self, key: &str) {
+        let removed = match &mut *self.state.lock() {
+            RuntimePhase::Running {
+                title_gen_cancels, ..
+            } => title_gen_cancels.remove(key),
+            RuntimePhase::Stopped => None,
+        };
+        if let Some(tx) = removed
+            && tx.send(true).is_err()
+        {}
+    }
+
+    pub(crate) fn finish_title_gen(&self, key: &str) {
+        if let RuntimePhase::Running {
+            title_gen_cancels, ..
+        } = &mut *self.state.lock()
+        {
+            title_gen_cancels.remove(key);
+        }
+    }
+
+    /// Executes a unified `runtime` JSON-RPC method (`hello`, `ping`, `capabilities`, etc.).
+    ///
+    /// Both direct callers and `ClientCommand::Extended { namespace: "runtime", .. }`
+    /// converge onto this single handler. Unimplemented methods fail closed with
+    /// [`PortErrorKind::CapabilityUnavailable`] (`unsupported_method: <method>`).
+    pub async fn runtime_call(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        method: &str,
+        params: serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        self.ensure_started()?;
+        let method = method.trim();
+        if method.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "runtime_call method must not be empty",
+            ));
+        }
+
+        let normalized_params = match params {
+            serde_json::Value::Null => serde_json::Value::Object(serde_json::Map::new()),
+            obj @ serde_json::Value::Object(_) => obj,
+            other => {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("runtime_call '{method}' params must be a JSON object, got {other}"),
+                ));
+            }
+        };
+
+        let param_workspace_id = normalized_params
+            .get("workspaceId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| WorkspaceId(s.to_string()));
+        let effective_workspace = workspace_id
+            .cloned()
+            .or(param_workspace_id)
+            .or_else(|| self.active_workspace());
+
+        match method {
+            "hello" => {
+                let hello_params: RuntimeHelloParams = serde_json::from_value(normalized_params)
+                    .map_err(|err| {
+                        PortError::new(
+                            PortErrorKind::InvalidInput,
+                            format!("invalid_params: hello: {err}"),
+                        )
+                    })?;
+                if let Err(err_payload) = hello_params.validate() {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        err_payload
+                            .detail
+                            .unwrap_or_else(|| "invalid_params: hello".to_string()),
+                    ));
+                }
+                if let Some(generation) = hello_params.generation {
+                    if let Some(reads) = self.plain_reads.lock().clone() {
+                        reads.set_generation(generation);
+                    }
+                    self.catalog_sync.set_generation(generation);
+                    self.session_sync.set_generation(generation);
+                }
+                if let Some(ref ws) = hello_params
+                    .workspace_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| WorkspaceId(s.to_string()))
+                {
+                    let mut guard = self.state.lock();
+                    if let RuntimePhase::Running {
+                        active_workspace, ..
+                    } = &mut *guard
+                        && active_workspace.is_none()
+                    {
+                        *active_workspace = Some(ws.clone());
+                        drop(guard);
+                        self.doc_bridge.set_active_workspace(Some(ws.clone()));
+                    }
+                }
+                let methods = supported_methods();
+                let result = RuntimeHelloResult {
+                    engine: RUNTIME_ENGINE_NAME.to_string(),
+                    protocol_version: RUNTIME_PROTOCOL_VERSION,
+                    protocol: RUNTIME_PROTOCOL_VERSION,
+                    workspace_id: effective_workspace.map(|w| w.0),
+                    supported_methods: methods.clone(),
+                    methods,
+                    read_only_offline: self.read_only_offline(),
+                };
+                serde_json::to_value(result).map_err(|err| {
+                    PortError::from_source(
+                        PortErrorKind::Internal,
+                        format!("serialize runtime hello result: {err}"),
+                        err,
+                    )
+                })
+            }
+            "ping" => {
+                let result = RuntimePingResult {
+                    ok: true,
+                    engine: RUNTIME_ENGINE_NAME.to_string(),
+                    timestamp_ms: self.clock.now_epoch_ms().as_u64(),
+                };
+                serde_json::to_value(result).map_err(|err| {
+                    PortError::from_source(
+                        PortErrorKind::Internal,
+                        format!("serialize runtime ping result: {err}"),
+                        err,
+                    )
+                })
+            }
+            "capabilities" => {
+                let result = RuntimeCapabilitiesResult {
+                    engine: RUNTIME_ENGINE_NAME.to_string(),
+                    protocol_version: RUNTIME_PROTOCOL_VERSION,
+                    methods: supported_methods(),
+                    e2ee: self.e2ee_engine.engine_mode_name() == "loro_e2ee",
+                    today_native: true,
+                    read_only_offline: self.read_only_offline(),
+                    workspace_id: effective_workspace.map(|w| w.0),
+                };
+                serde_json::to_value(result).map_err(|err| {
+                    PortError::from_source(
+                        PortErrorKind::Internal,
+                        format!("serialize runtime capabilities result: {err}"),
+                        err,
+                    )
+                })
+            }
+            other => {
+                if let Some(rpc) = RuntimeRpcMethod::parse(other) {
+                    match rpc.access_class(&normalized_params) {
+                        RuntimeRpcAccessClass::E2eeControl => {}
+                        RuntimeRpcAccessClass::WorkspaceWrite => {
+                            if !matches!(other, "sendTurn" | "manageMessageQueue" | "editSession") {
+                                if let Some(ref ws) = effective_workspace {
+                                    crate::rpc::roost_access::check_workspace_e2ee_write_pregate(
+                                        self, ws,
+                                    )
+                                    .await?;
+                                    if self.read_only_offline()
+                                        || self.role_policy_for(ws)
+                                            == WorkspaceRolePolicy::ReadOnlyRole
+                                    {
+                                        return Err(PortError::new(
+                                            PortErrorKind::Forbidden,
+                                            "workspace_read_only",
+                                        ));
+                                    }
+                                } else if self.read_only_offline()
+                                    || self.role_policy() == WorkspaceRolePolicy::ReadOnlyRole
+                                {
+                                    return Err(PortError::new(
+                                        PortErrorKind::Forbidden,
+                                        "workspace_read_only",
+                                    ));
+                                }
+                            }
+                        }
+                        RuntimeRpcAccessClass::ReadOnly => {
+                            let exempt = matches!(
+                                other,
+                                "snoozePresets"
+                                    | "closeSession"
+                                    | "releaseReserve"
+                                    | "forgetPendingInput"
+                                    | "openSession"
+                                    | "ensureSession"
+                                    | "loadOlderSession"
+                                    | "editSession"
+                                    | "generateSessionTitle"
+                            );
+                            if !exempt && let Some(ref ws) = effective_workspace {
+                                crate::rpc::roost_access::check_workspace_e2ee_read_pregate(
+                                    self, ws,
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                }
+                crate::rpc::handle_runtime_call(self, effective_workspace, other, normalized_params)
+                    .await
+            }
+        }
+    }
+
+    /// Emits a unified [`RuntimeEventEnvelope`] on the client event bus as
+    /// [`ClientEventKind::Runtime`].
+    pub fn emit_runtime_event(&self, envelope: &RuntimeEventEnvelope) -> PortResult<ClientEvent> {
+        let event_json = envelope.to_json_string().map_err(|err| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("serialize runtime event envelope: {err}"),
+                err,
+            )
+        })?;
+        Ok(self.event_bus.emit(ClientEventKind::Runtime { event_json }))
+    }
+
+    pub(crate) fn repo_client(&self) -> &Arc<RepoClient> {
+        &self.repo_client
+    }
+
+    pub(crate) fn workspace_encryption_policy(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<EncryptionPolicy> {
+        match self.e2ee_engine.workspace_security_mode(workspace_id) {
+            WorkspaceSecurityMode::Encrypted { .. } => Ok(EncryptionPolicy::Encrypted),
+            WorkspaceSecurityMode::Plaintext => Ok(EncryptionPolicy::Plaintext),
+            WorkspaceSecurityMode::Unknown => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "workspace security mode is unresolved; verify and pin workspace mode first",
+            )),
+        }
+    }
+
+    pub(crate) fn control_backend(&self) -> &Arc<dyn LodyControlBackend> {
+        &self.control_backend
+    }
+
+    pub(crate) fn host_bridge(&self) -> &Arc<dyn ClientHostBridge> {
+        &self.host_bridge
+    }
+
+    pub(crate) fn clock(&self) -> &Arc<dyn ClockPort> {
+        &self.clock
+    }
+
+    pub(crate) fn event_bus(&self) -> &Arc<ClientEventBus> {
+        &self.event_bus
+    }
+
+    pub fn read_only_offline(&self) -> bool {
+        self.state.lock().connectivity().is_offline()
+    }
+
+    /// Updates whether the current active workspace role is read-only (`viewer`/`guest`)
+    /// without disabling cloud Streams sync or E2EE unlock. When no active workspace is set,
+    /// updates the fallback default policy (`REQ-SYNC-05`).
+    pub fn set_workspace_read_only(&self, read_only: bool) {
+        let policy = if read_only {
+            WorkspaceRolePolicy::ReadOnlyRole
+        } else {
+            WorkspaceRolePolicy::ReadWrite
+        };
+        if let Some(active) = self.active_workspace() {
+            self.set_workspace_role_policy(&active, policy);
+        } else {
+            *self.default_role_policy.write() = policy;
+            if self.role_policies.read().is_empty() {
+                self.catalog_sync.set_read_only_all(read_only);
+                self.session_sync.set_read_only_all(read_only);
+            }
+        }
+    }
+
+    /// Returns whether write operations are blocked by a read-only workspace role.
+    pub fn workspace_read_only(&self) -> bool {
+        self.role_policy() == WorkspaceRolePolicy::ReadOnlyRole
+    }
+
+    pub(crate) fn verified_plain_workspace(&self, workspace_id: &WorkspaceId) -> bool {
+        self.e2ee_engine.workspace_security_mode(workspace_id) == WorkspaceSecurityMode::Plaintext
+    }
+
+    pub(crate) fn is_workspace_e2ee(&self, workspace_id: &WorkspaceId) -> bool {
+        matches!(
+            self.e2ee_engine.workspace_security_mode(workspace_id),
+            WorkspaceSecurityMode::Encrypted { .. }
+        )
+    }
+
+    pub(crate) async fn resolved_user_id(&self) -> Option<String> {
+        match self
+            .control_backend
+            .auth_and_access()
+            .current_user_id()
+            .await
+        {
+            Ok(opt) => opt.map(|u| u.0),
+            Err(err) => {
+                drop(err);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn namespace_has_remote(&self, workspace_id: &WorkspaceId) -> bool {
+        self.remote_configured_for(workspace_id)
+    }
+
+    fn remote_configured_for(&self, workspace_id: &WorkspaceId) -> bool {
+        let guard = self.state.lock();
+        match &*guard {
+            RuntimePhase::Running {
+                connectivity,
+                workspaces,
+                ..
+            } => {
+                connectivity.streams_sync_url().is_some()
+                    && !matches!(
+                        workspaces.get(workspace_id).map(|w| w.remote),
+                        Some(WorkspaceRemoteState::Degraded)
+                    )
+            }
+            RuntimePhase::Stopped => false,
+        }
+    }
+
+    pub(crate) async fn ensure_s1_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<(WorkspaceId, Namespace, Arc<WorkspaceCatalogCoordinator>)> {
+        if let Some(coord) = self.catalog_sync.get_workspace(workspace_id) {
+            let ns = self.open_namespace(workspace_id).await?;
+            let (ns, promoted_coord) = self.try_promote_degraded_remote(workspace_id, ns).await?;
+            return Ok((workspace_id.clone(), ns, promoted_coord.unwrap_or(coord)));
+        }
+        drop(self.attach_workspace(workspace_id, None).await?);
+        let ns = self.open_namespace(workspace_id).await?;
+        let remote_configured = self.remote_configured_for(workspace_id);
+        let coord = self
+            .catalog_sync
+            .attach_workspace(workspace_id, ns.clone(), remote_configured);
+        Ok((workspace_id.clone(), ns, coord))
+    }
+
+    pub(crate) async fn ensure_s2_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<(WorkspaceId, Namespace, Arc<WorkspaceSessionCoordinator>)> {
+        let (ws, ns, cat_coord) = self.ensure_s1_workspace(workspace_id).await?;
+        let remote_configured = self.remote_configured_for(&ws);
+        let sess_coord =
+            self.session_sync
+                .ensure_workspace(&ws, ns.clone(), Some(cat_coord), remote_configured);
+        Ok((ws, ns, sess_coord))
+    }
+
+    pub(crate) fn get_s2_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<Arc<WorkspaceSessionCoordinator>> {
+        self.session_sync.get_workspace(workspace_id)
+    }
+
+    pub(crate) fn ensure_started(&self) -> PortResult<()> {
+        if !self.state.lock().is_running() {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "lody client runtime is stopped; call start() first",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pin_workspace_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+        mode: &WorkspaceSecurityMode,
+    ) -> PortResult<()> {
+        match self.e2ee_engine.verify_and_pin_mode(workspace_id, mode) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.emit_e2ee_error(workspace_id, &err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Enforces the fail-closed anti-downgrade gate before any workspace room is opened or written.
+    pub(crate) async fn enforce_workspace_gate(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceSecurityMode> {
+        let mode = self.e2ee_engine.workspace_security_mode(workspace_id);
+        match &mode {
+            WorkspaceSecurityMode::Encrypted { .. } => {
+                if let Err(err) = self.e2ee_engine.verify_and_pin_mode(workspace_id, &mode) {
+                    self.emit_e2ee_error(workspace_id, &err);
+                    return Err(err);
+                }
+                if let Err(err) = self.e2ee_engine.open_inbound_bytes(workspace_id, &[]).await {
+                    self.emit_e2ee_error(workspace_id, &err);
+                    return Err(err);
+                }
+                Ok(mode)
+            }
+            WorkspaceSecurityMode::Plaintext => Ok(mode),
+            WorkspaceSecurityMode::Unknown => {
+                let err = PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!(
+                        "workspace '{}' security mode is unverified; plaintext access blocked",
+                        workspace_id.0
+                    ),
+                );
+                self.emit_e2ee_error(workspace_id, &err);
+                Err(err)
+            }
+        }
+    }
+
+    fn emit_e2ee_error(&self, workspace_id: &WorkspaceId, err: &PortError) {
+        let state = if err.kind == PortErrorKind::Forbidden {
+            E2eeState::PinRejected {
+                workspace_id: workspace_id.clone(),
+                reason: err.message.clone(),
+            }
+        } else {
+            E2eeState::Locked {
+                workspace_id: workspace_id.clone(),
+            }
+        };
+        drop(self.event_bus.emit(ClientEventKind::E2ee(state)));
+        let kind = if err.kind == PortErrorKind::Forbidden {
+            lody_mobile_projection::E2eeWorkspaceStateKind::Error
+        } else {
+            lody_mobile_projection::E2eeWorkspaceStateKind::Locked
+        };
+        let ev = lody_mobile_projection::E2eeStateEvent {
+            workspace_id: workspace_id.0.clone(),
+            state: kind,
+            genesis_hash: None,
+            epoch: None,
+            device_id: None,
+            safety_number: None,
+            reason: Some(err.message.clone()),
+            requires_recovery: None,
+        };
+        let ts = Some(self.clock.now_epoch_ms().as_u64());
+        if let Ok(env) = lody_mobile_projection::e2ee_state_changed_envelope(1, ts, &ev)
+            && let Ok(event_json) = env.to_json_string()
+        {
+            drop(self.event_bus.emit(ClientEventKind::Runtime { event_json }));
+        }
+    }
+
+    /// Returns the effective `NamespaceConfig.remote` ID for `workspace_id`,
+    /// omitting the remote until attached cleanly (or while degraded offline).
+    pub fn effective_remote_id_for(&self, workspace_id: &WorkspaceId) -> Option<String> {
+        let guard = self.state.lock();
+        let RuntimePhase::Running {
+            connectivity,
+            workspaces,
+            ..
+        } = &*guard
+        else {
+            return None;
+        };
+        if connectivity.is_offline()
+            || !matches!(
+                workspaces.get(workspace_id).map(|w| w.remote),
+                Some(WorkspaceRemoteState::Attached)
+            )
+        {
+            return None;
+        }
+        connectivity
+            .streams_sync_url()
+            .map(|_| DEFAULT_REMOTE_ID.to_string())
+    }
+
+    /// Opens a [`Namespace`] after passing the mandatory E2EE anti-downgrade gate,
+    /// lazily registering the [`LodyAuthTokenProvider`] when online.
+    pub(crate) async fn open_namespace(&self, workspace_id: &WorkspaceId) -> PortResult<Namespace> {
+        let mode = self.enforce_workspace_gate(workspace_id).await?;
+        let ns = crate::util::open_guarded_namespace(
+            &self.repo_client,
+            workspace_id,
+            &mode,
+            self.effective_remote_id_for(workspace_id),
+        )?;
+
+        let should_register_auth = {
+            let guard = self.state.lock();
+            match &*guard {
+                RuntimePhase::Running {
+                    connectivity,
+                    workspaces,
+                    ..
+                } => {
+                    !connectivity.is_offline()
+                        && !workspaces
+                            .get(workspace_id)
+                            .is_some_and(|w| w.auth_registered)
+                }
+                RuntimePhase::Stopped => false,
+            }
+        };
+        if should_register_auth {
+            let provider: Arc<dyn loro_repo_client::AuthTokenProvider> =
+                Arc::clone(&self.auth_provider) as Arc<dyn loro_repo_client::AuthTokenProvider>;
+            ns.register_auth_provider(vec!["*".to_string()], 10, provider)
+                .await
+                .map_err(map_client_err)?;
+            let mut guard = self.state.lock();
+            if let RuntimePhase::Running {
+                connectivity,
+                workspaces,
+                ..
+            } = &mut *guard
+            {
+                let default_remote = if connectivity.is_offline() {
+                    WorkspaceRemoteState::OfflineLocalOnly
+                } else {
+                    WorkspaceRemoteState::Attached
+                };
+                workspaces
+                    .entry(workspace_id.clone())
+                    .and_modify(|w| w.auth_registered = true)
+                    .or_insert(AttachedWorkspace {
+                        auth_registered: true,
+                        remote: default_remote,
+                    });
+            }
+        }
+        Ok(ns)
+    }
+
+    fn remote_security_config(
+        workspace_id: &WorkspaceId,
+        security_mode: &WorkspaceSecurityMode,
+    ) -> PortResult<(bool, String, Option<String>)> {
+        let verified =
+            VerifiedNamespaceEncryption::from_security_mode(workspace_id, security_mode)?;
+        let (encrypted, bucket, aad_domain) = verified.remote_security_config();
+        Ok((encrypted, bucket.to_string(), aad_domain))
+    }
+
+    async fn configure_workspace_remote(
+        &self,
+        workspace_id: &WorkspaceId,
+        ns: &Namespace,
+        security_mode: &WorkspaceSecurityMode,
+        profile: &ServerProfile,
+        configured_sync_url: &StreamsSyncUrl,
+    ) -> PortResult<bool> {
+        let (encrypted, bucket, aad_domain) =
+            Self::remote_security_config(workspace_id, security_mode)?;
+        let host_token = match self
+            .host_bridge
+            .current_auth_token(&profile.server_id)
+            .await
+        {
+            Ok(tok) => tok.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    error = %err,
+                    "failed to read host auth token during attach_workspace"
+                );
+                None
+            }
+        };
+        let minted = if let WorkspaceSecurityMode::Encrypted { genesis_hash } = security_mode {
+            match self
+                .e2ee_engine
+                .content_grant(workspace_id, genesis_hash)
+                .await
+            {
+                Ok(grant) => Ok((grant, host_token.as_deref())),
+                Err(err) if err.kind == PortErrorKind::CapabilityUnavailable => Err(err),
+                Err(err) if is_transient_network_error(&err) => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %workspace_id.0,
+                        error = %err,
+                        "encrypted content_grant failed due to network unavailability; keeping local workspace unlocked with remote_ready=false"
+                    );
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            match host_token {
+                Some(ref host_tok) => self
+                    .control_backend
+                    .streams_tokens()
+                    .mint_streams_sync_token_with_host_auth(workspace_id, host_tok)
+                    .await
+                    .map(|tok| (tok, Some(host_tok.as_str()))),
+                None => self
+                    .control_backend
+                    .streams_tokens()
+                    .mint_streams_sync_token(workspace_id)
+                    .await
+                    .map(|tok| (tok, None)),
+            }
+        };
+        let (sync_url, auth_token) = match minted {
+            Ok((tok, host_tok_opt)) => {
+                let configured = configured_sync_url.as_str().trim();
+                let url = if !configured.is_empty() {
+                    configured.to_string()
+                } else {
+                    tok.sync_url
+                };
+                let token = tok.token.trim().to_string();
+                let valid = !token.is_empty() && host_tok_opt.is_none_or(|ht| ht != token);
+                (url, valid.then_some(token))
+            }
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    error = %err,
+                    "failed to mint streams sync token during attach_workspace; deferring to AuthTokenProvider"
+                );
+                (configured_sync_url.as_str().to_string(), None)
+            }
+        };
+        ns.configure_remote(RemoteConfig {
+            remote_id: DEFAULT_REMOTE_ID.to_string(),
+            base_url: sync_url,
+            encrypted,
+            bucket: Some(bucket),
+            space: None,
+            snapshot_zstd: true,
+            paused: false,
+            auth_token,
+            routes: lody_workspace_routes(&workspace_id.0),
+            shard_urls: None,
+            aad_domain,
+        })
+        .await
+        .map_err(map_client_err)?;
+        Ok(true)
+    }
+
+    async fn try_promote_degraded_remote(
+        &self,
+        workspace_id: &WorkspaceId,
+        ns: Namespace,
+    ) -> PortResult<(Namespace, Option<Arc<WorkspaceCatalogCoordinator>>)> {
+        let should_retry = {
+            let guard = self.state.lock();
+            matches!(
+                &*guard,
+                RuntimePhase::Running { workspaces, .. }
+                    if matches!(
+                        workspaces.get(workspace_id).map(|w| w.remote),
+                        Some(WorkspaceRemoteState::Degraded)
+                    )
+            )
+        };
+        if !should_retry {
+            return Ok((ns, None));
+        }
+        let remote_target = self.state.lock().remote_target();
+        let Some((ref profile, ref sync_url)) = remote_target else {
+            if let RuntimePhase::Running { workspaces, .. } = &mut *self.state.lock()
+                && let Some(entry) = workspaces.get_mut(workspace_id)
+            {
+                entry.remote = WorkspaceRemoteState::OfflineLocalOnly;
+            }
+            return Ok((ns, None));
+        };
+        let security_mode = self.enforce_workspace_gate(workspace_id).await?;
+        let ready = self
+            .configure_workspace_remote(workspace_id, &ns, &security_mode, profile, sync_url)
+            .await?;
+        if ready {
+            if let RuntimePhase::Running { workspaces, .. } = &mut *self.state.lock() {
+                workspaces
+                    .entry(workspace_id.clone())
+                    .and_modify(|w| w.remote = WorkspaceRemoteState::Attached)
+                    .or_insert(AttachedWorkspace {
+                        auth_registered: false,
+                        remote: WorkspaceRemoteState::Attached,
+                    });
+            }
+            self.doc_bridge
+                .set_workspace_remote_degraded(workspace_id, false);
+            self.e2ee_engine.set_content_remote_ready(
+                workspace_id,
+                matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. }),
+            );
+            let promoted_ns = self.open_namespace(workspace_id).await?;
+            let cat_coord =
+                self.catalog_sync
+                    .attach_workspace(workspace_id, promoted_ns.clone(), true);
+            drop(self.session_sync.ensure_workspace(
+                workspace_id,
+                promoted_ns.clone(),
+                Some(Arc::clone(&cat_coord)),
+                true,
+            ));
+            return Ok((promoted_ns, Some(cat_coord)));
+        }
+        Ok((ns, None))
+    }
+
+    pub(crate) async fn attach_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+        maybe_mode: Option<WorkspaceSecurityMode>,
+    ) -> PortResult<WorkspaceSecurityMode> {
+        if let Some(ref mode) = maybe_mode {
+            self.pin_workspace_mode(workspace_id, mode)?;
+        }
+        let security_mode = self.enforce_workspace_gate(workspace_id).await?;
+        let ns = self.open_namespace(workspace_id).await?;
+        let remote_target = self.state.lock().remote_target();
+        let mut remote_ready = false;
+        if let Some((ref profile, ref sync_url)) = remote_target {
+            remote_ready = self
+                .configure_workspace_remote(workspace_id, &ns, &security_mode, profile, sync_url)
+                .await?;
+        }
+
+        let remote_state = match (&remote_target, remote_ready) {
+            (Some(_), false) => WorkspaceRemoteState::Degraded,
+            (Some(_), true) => WorkspaceRemoteState::Attached,
+            (None, _) => WorkspaceRemoteState::OfflineLocalOnly,
+        };
+        if let RuntimePhase::Running { workspaces, .. } = &mut *self.state.lock() {
+            workspaces
+                .entry(workspace_id.clone())
+                .and_modify(|w| w.remote = remote_state)
+                .or_insert(AttachedWorkspace {
+                    auth_registered: false,
+                    remote: remote_state,
+                });
+        }
+        let remote_configured = remote_state == WorkspaceRemoteState::Attached;
+        self.doc_bridge.set_workspace_remote_degraded(
+            workspace_id,
+            remote_state == WorkspaceRemoteState::Degraded,
+        );
+        let ns = if remote_state == WorkspaceRemoteState::Degraded {
+            self.open_namespace(workspace_id).await?
+        } else {
+            ns
+        };
+        self.e2ee_engine.set_content_remote_ready(
+            workspace_id,
+            remote_configured && matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. }),
+        );
+        drop(
+            self.event_bus
+                .emit(ClientEventKind::Catalog(CatalogEvent::WorkspaceAttached {
+                    workspace_id: workspace_id.clone(),
+                    security_mode: security_mode.clone(),
+                })),
+        );
+        let cat_coord =
+            self.catalog_sync
+                .attach_workspace(workspace_id, ns.clone(), remote_configured);
+        cat_coord.set_scope_context(
+            self.resolved_user_id().await,
+            self.workspace_read_only_for(workspace_id),
+        );
+        drop(self.session_sync.ensure_workspace(
+            workspace_id,
+            ns,
+            Some(cat_coord),
+            remote_configured,
+        ));
+        Ok(security_mode)
+    }
+
+    pub(crate) fn detach_workspace(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.eviction_handles().evict_workspace(
+            workspace_id,
+            WorkspaceEvictionReason::Detached,
+            Some(&self.e2ee_engine),
+        );
+        drop(
+            self.event_bus
+                .emit(ClientEventKind::Catalog(CatalogEvent::WorkspaceDetached {
+                    workspace_id: workspace_id.clone(),
+                })),
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn set_active_internal(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+    ) -> PortResult<()> {
+        self.ensure_started()?;
+        if let Some(ref ws) = workspace_id {
+            drop(self.attach_workspace(ws, None).await?);
+        }
+        let mut workspace_changed = false;
+        if let RuntimePhase::Running {
+            active_workspace, ..
+        } = &mut *self.state.lock()
+        {
+            if active_workspace != &workspace_id {
+                workspace_changed = true;
+            }
+            *active_workspace = workspace_id.clone();
+        }
+        if workspace_changed {
+            self.close_plain_reads();
+        }
+        self.doc_bridge.set_active_workspace(workspace_id.clone());
+        drop(
+            self.event_bus
+                .emit(ClientEventKind::Status(ClientStatus::Ready {
+                    active_workspace: workspace_id,
+                })),
+        );
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl LodyClientPort for LodyClientRuntime {
+    async fn start(&self, config: ClientStartConfig) -> PortResult<()> {
+        config.server_profile.validate()?;
+        let connectivity = config.connectivity_mode()?;
+        let scoped_dir = config.server_profile.scoped_data_dir(&config.base_data_dir);
+        self.e2ee_engine.set_legacy_ts_data_dir(&scoped_dir);
+        self.e2ee_engine.set_pin_store_dir(&scoped_dir)?;
+        self.auth_provider
+            .set_server_id(config.server_profile.server_id.clone());
+
+        *self.state.lock() = RuntimePhase::Running {
+            foreground_active: true,
+            connectivity: connectivity.clone(),
+            start_config: Box::new(config.clone()),
+            active_workspace: config.initial_workspace_id.clone(),
+            workspaces: BTreeMap::new(),
+            title_gen_cancels: BTreeMap::new(),
+        };
+        self.e2ee_engine.clear_content_remotes();
+        self.session_sync.stop_all();
+        self.catalog_sync.stop_all();
+        self.billable_count_cache.clear_all();
+        self.doc_bridge.close_all();
+
+        let remote_id = connectivity
+            .streams_sync_url()
+            .map(|_| DEFAULT_REMOTE_ID.to_string());
+        self.doc_bridge.set_remote_id(remote_id);
+        self.doc_bridge
+            .set_active_workspace(config.initial_workspace_id.clone());
+
+        drop(
+            self.event_bus
+                .emit(ClientEventKind::Status(ClientStatus::Starting)),
+        );
+
+        if let Some(ref ws) = config.initial_workspace_id {
+            match self.e2ee_engine.workspace_security_mode(ws) {
+                WorkspaceSecurityMode::Encrypted { .. } => {
+                    if let Err(err) = self.enforce_workspace_gate(ws).await {
+                        *self.state.lock() = RuntimePhase::Stopped;
+                        self.doc_bridge.set_active_workspace(None);
+                        return Err(err);
+                    }
+                }
+                WorkspaceSecurityMode::Plaintext => {
+                    if let Err(err) = self.attach_workspace(ws, None).await {
+                        *self.state.lock() = RuntimePhase::Stopped;
+                        self.doc_bridge.set_active_workspace(None);
+                        return Err(err);
+                    }
+                }
+                WorkspaceSecurityMode::Unknown => {
+                    // Defer opening rooms until the host verifies/pins this workspace's mode.
+                }
+            }
+        }
+
+        drop(
+            self.event_bus
+                .emit(ClientEventKind::Status(ClientStatus::Ready {
+                    active_workspace: config.initial_workspace_id,
+                })),
+        );
+        Ok(())
+    }
+
+    async fn set_active(&self, workspace_id: Option<WorkspaceId>) -> PortResult<()> {
+        self.set_active_internal(workspace_id).await
+    }
+
+    async fn stop(&self) -> PortResult<()> {
+        let prev = std::mem::replace(&mut *self.state.lock(), RuntimePhase::Stopped);
+        self.close_plain_reads();
+        let was_started = prev.is_running();
+        self.e2ee_engine.clear_content_remotes();
+        self.session_sync.stop_all();
+        self.catalog_sync.stop_all();
+        self.billable_count_cache.clear_all();
+        self.doc_bridge.close_all();
+        self.doc_bridge.set_active_workspace(None);
+        if was_started {
+            drop(
+                self.event_bus
+                    .emit(ClientEventKind::Status(ClientStatus::Stopped)),
+            );
+        }
+        Ok(())
+    }
+
+    async fn execute(&self, command: ClientCommand) -> PortResult<ClientReply> {
+        if let Some((target_ws, is_write)) = self.command_access_policy(&command) {
+            if is_write {
+                if let Some(ref ws) = target_ws {
+                    crate::rpc::roost_access::check_workspace_e2ee_write_pregate(self, ws).await?;
+                    if self.read_only_offline() || self.workspace_read_only_for(ws) {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "workspace_read_only",
+                        ));
+                    }
+                } else if self.read_only_offline() || self.workspace_read_only() {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "workspace_read_only",
+                    ));
+                }
+            } else if let Some(ref ws) = target_ws {
+                crate::rpc::roost_access::check_workspace_e2ee_read_pregate(self, ws).await?;
+            }
+        }
+        commands::execute_command(self, command).await
+    }
+
+    async fn runtime_call(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        method: &str,
+        params: serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        self.runtime_call(workspace_id, method, params).await
+    }
+
+    async fn subscribe_events(&self) -> PortResult<broadcast::Receiver<ClientEvent>> {
+        Ok(self.event_bus.subscribe())
+    }
+
+    fn doc_bridge(&self) -> &dyn ExternalDocBridgePort {
+        self.doc_bridge.as_ref()
+    }
+
+    fn e2ee_engine(&self) -> Option<&dyn ClientE2eeEngine> {
+        Some(self.e2ee_engine.as_ref())
+    }
+}
+
+impl LodyClientRuntime {
+    /// Extracts `(target_workspace, is_write)` for `execute()` global E2EE & role-policy
+    /// precedence symmetry (`REQ-E2EE-29`). Returns `None` for exempt commands (`Auth`,
+    /// allowlisted E2EE custody/read/pairing/key-sync actions,
+    /// `Workspace(pin_security_mode | detach | close | status | get)` or `attach` with explicit
+    /// mode payload, and `Extended { namespace: "runtime" | "client" | "mobile", .. }` which
+    /// enforce their own gates or are workspace-free control commands). Mutating `ClientCommand::E2ee`
+    /// actions (`write_device_note`, `rpc_secret_send`, `agent_config`, and any unknown action)
+    /// are NOT exempt and run the full E2EE + read-only write pre-gate.
+    fn command_access_policy(
+        &self,
+        command: &ClientCommand,
+    ) -> Option<(Option<WorkspaceId>, bool)> {
+        let is_write = is_read_only_blocked_command(command);
+        match command {
+            ClientCommand::Auth { .. } => None,
+            ClientCommand::E2ee {
+                action,
+                workspace_id,
+                ..
+            } => {
+                if is_e2ee_control_or_read_action(action.as_str()) {
+                    None
+                } else {
+                    Some((Some(WorkspaceId(workspace_id.0.trim().to_string())), true))
+                }
+            }
+            ClientCommand::Workspace {
+                action,
+                workspace_id,
+                payload,
+            } => {
+                if matches!(
+                    action.as_str(),
+                    "pin_security_mode" | "detach" | "close" | "status" | "get"
+                ) || (action == "attach"
+                    && (payload.get("mode").is_some() || payload.get("securityMode").is_some()))
+                    || (action == "set_active" && workspace_id.is_none())
+                {
+                    return None;
+                }
+                let ws = workspace_id.clone().or_else(|| self.active_workspace());
+                Some((ws, is_write))
+            }
+            ClientCommand::Session { workspace_id, .. }
+            | ClientCommand::History { workspace_id, .. }
+            | ClientCommand::Project { workspace_id, .. }
+            | ClientCommand::Schedule { workspace_id, .. }
+            | ClientCommand::Automation { workspace_id, .. } => {
+                Some((Some(workspace_id.clone()), is_write))
+            }
+            ClientCommand::Machine { workspace_id, .. } => {
+                let ws = workspace_id.clone().or_else(|| self.active_workspace());
+                Some((ws, is_write))
+            }
+            ClientCommand::Extended {
+                namespace,
+                action,
+                payload,
+                ..
+            } => {
+                if namespace == "runtime"
+                    || (matches!(namespace.as_str(), "client" | "mobile")
+                        && matches!(
+                            action.as_str(),
+                            "capabilities" | "status" | "set_foreground_active"
+                        ))
+                {
+                    return None;
+                }
+                let ws = payload_workspace_id(payload).or_else(|| self.active_workspace());
+                Some((ws, is_write))
+            }
+        }
+    }
+}
+
+pub(crate) fn payload_workspace_id(payload: &serde_json::Value) -> Option<WorkspaceId> {
+    payload
+        .get("workspaceId")
+        .or_else(|| payload.get("workspace_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| WorkspaceId(s.to_string()))
+}
+
+fn is_transient_network_error(err: &PortError) -> bool {
+    matches!(
+        err.kind,
+        PortErrorKind::Unavailable | PortErrorKind::Timeout
+    ) || err.disposition.is_retryable()
+}
+
+fn is_workspace_read_only_action(action: &str) -> bool {
+    matches!(
+        action,
+        "pin_security_mode"
+            | "attach"
+            | "detach"
+            | "close"
+            | "set_active"
+            | "status"
+            | "get"
+            | "sync"
+            | "list_sessions"
+            | "list_catalog"
+            | "snapshot"
+            | "entitlement"
+    )
+}
+
+/// Explicit allowlist of `ClientCommand::E2ee` read/lifecycle/custody/pairing/key-sync actions
+/// that must remain callable by locked/guest/offline devices (`INV-1`).
+///
+/// Mutating workspace-content / remote-machine-RPC actions (`write_device_note`,
+/// `rpc_secret_send`, `agent_config`) and any unknown action MUST NOT appear here so they default
+/// fail-closed to `is_write = true`.
+fn is_e2ee_control_or_read_action(action: &str) -> bool {
+    matches!(
+        action,
+        "pin_security_mode"
+            | "status"
+            | "get_state"
+            | "create_group"
+            | "sync_ledger"
+            | "sync_envelopes"
+            | "pair_initiate"
+            | "pair_approve"
+            | "pair_complete"
+            | "pair_list_pending"
+            | "pair_withdraw"
+            | "pair_decline"
+            | "invite_member"
+            | "admit_member"
+            | "rotate_epoch"
+            | "resume_pending_rotations"
+            | "revoke_device"
+            | "remove_member"
+            | "list_devices"
+            | "export_notification_keys"
+            | "vault_create"
+            | "vault_unlock"
+            | "vault_add_slot"
+            | "vault_remove_slot"
+            | "rewrap_kek"
+            | "lock"
+            | "unlock"
+            | "complete_pending_wipe"
+            | "security_code"
+    )
+}
+
+/// Fail-closed read-action allowlist for `LodyClientPort::execute()` (`INV-1`).
+///
+/// Returns `false` ONLY for explicitly verified pure read / workspace-free control actions.
+/// Any mutating action, unlisted action, or unknown namespace defaults to `true` (write-blocked).
+fn is_read_only_blocked_command(command: &ClientCommand) -> bool {
+    match command {
+        ClientCommand::Auth { .. } => false,
+        ClientCommand::E2ee { action, .. } => !is_e2ee_control_or_read_action(action.as_str()),
+        ClientCommand::Workspace { action, .. } => !is_workspace_read_only_action(action.as_str()),
+        ClientCommand::Session { action, .. } => !matches!(
+            action.as_str(),
+            "list" | "get" | "read_meta" | "subscribe" | "watch" | "read_presence"
+        ),
+        ClientCommand::History { action, .. } => !matches!(
+            action.as_str(),
+            "read" | "read_turns" | "read_turn" | "list" | "search"
+        ),
+        ClientCommand::Project { action, .. } => {
+            !matches!(action.as_str(), "list" | "get" | "list_local")
+        }
+        ClientCommand::Schedule { action, .. } => !matches!(action.as_str(), "list" | "get"),
+        ClientCommand::Automation { action, .. } => {
+            !matches!(action.as_str(), "list" | "get" | "list_receipts")
+        }
+        ClientCommand::Machine { action, .. } => !matches!(
+            action.as_str(),
+            "verify_access"
+                | "read_agent_configs"
+                | "read_acp_capabilities"
+                | "list_state"
+                | "read_presence"
+        ),
+        ClientCommand::Extended {
+            namespace,
+            action,
+            payload,
+            ..
+        } => match namespace.as_str() {
+            "catalog" => action != "sessions" && !is_workspace_read_only_action(action.as_str()),
+            "settings" => action != "get",
+            "preview" => !matches!(action.as_str(), "issue_ice_servers" | "comments_list"),
+            "search" => !matches!(action.as_str(), "query" | "status"),
+            "message" => action != "list",
+            "client" | "mobile" => !matches!(
+                action.as_str(),
+                "capabilities"
+                    | "status"
+                    | "set_foreground_active"
+                    | "diagnostics"
+                    | "remote_status"
+            ),
+            "runtime" => match RuntimeRpcMethod::parse(action.as_str()) {
+                Some(rpc) => matches!(
+                    rpc.access_class(payload),
+                    RuntimeRpcAccessClass::WorkspaceWrite
+                ),
+                None => true,
+            },
+            _ => true,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_bridge::ClientHostBridge;
+    use lody_core::{
+        AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, ServerId, StreamsTokenPort,
+        WellKnownDiscoveryDoc,
+    };
+    use lody_ports::{
+        MachineAccessCheck, MachineAccessDecision, StreamsSyncToken, UserId, VirtualClock,
+    };
+    use loro_repo_client::{ClientOptions, FramedStreamTransport};
+    use serde_json::json;
+    use tokio::io::duplex;
+
+    struct DummyBackend {
+        profile: ServerProfile,
+    }
+
+    #[async_trait]
+    impl AuthAndAccessPort for DummyBackend {
+        async fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+
+        async fn verify_delegated_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+
+        async fn register_machine(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &lody_ports::MachineId,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(Some(UserId("u-test".to_string())))
+        }
+    }
+
+    #[async_trait]
+    impl StreamsTokenPort for DummyBackend {
+        async fn mint_streams_sync_token(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("offline"))
+        }
+
+        async fn mint_streams_sync_token_with_host_auth(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _host_auth_token: &str,
+        ) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("offline"))
+        }
+    }
+
+    impl LodyControlBackend for DummyBackend {
+        fn profile(&self) -> &ServerProfile {
+            &self.profile
+        }
+
+        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+            self
+        }
+
+        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+            self
+        }
+    }
+
+    struct DummyBridge;
+
+    #[async_trait]
+    impl ClientHostBridge for DummyBridge {
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn remote_security_config_selects_e2ee_bucket_and_fails_closed_on_unknown() {
+        let ws = WorkspaceId("ws-bucket-check".to_string());
+        let genesis = "ab".repeat(32);
+
+        let (plain_enc, plain_bucket, plain_aad) =
+            LodyClientRuntime::remote_security_config(&ws, &WorkspaceSecurityMode::Plaintext)
+                .expect("plaintext config");
+        assert!(!plain_enc);
+        assert_eq!(plain_bucket, "lody");
+        assert_eq!(plain_aad, None);
+
+        let (e2ee_enc, e2ee_bucket, e2ee_aad) = LodyClientRuntime::remote_security_config(
+            &ws,
+            &WorkspaceSecurityMode::Encrypted {
+                genesis_hash: genesis.clone(),
+            },
+        )
+        .expect("encrypted config");
+        assert!(e2ee_enc);
+        assert_eq!(e2ee_bucket, "lody-ec");
+        assert_eq!(
+            e2ee_aad.as_deref(),
+            Some(format!("lody-e2ee:{genesis}")).as_deref()
+        );
+
+        let err = LodyClientRuntime::remote_security_config(&ws, &WorkspaceSecurityMode::Unknown)
+            .expect_err("unknown security mode must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+    }
+
+    #[test]
+    fn runtime_rpc_access_class_covers_all_supported_methods_exhaustively() {
+        for method in supported_methods().into_iter().chain(
+            ["hello", "ping", "capabilities"]
+                .into_iter()
+                .map(str::to_string),
+        ) {
+            assert!(
+                RuntimeRpcMethod::parse(&method).is_some(),
+                "supported runtime method '{method}' must have an exhaustive RuntimeRpcMethod entry"
+            );
+        }
+
+        assert_eq!(
+            RuntimeRpcMethod::RestoreSessions.access_class(&json!({})),
+            RuntimeRpcAccessClass::ReadOnly
+        );
+        assert_eq!(
+            RuntimeRpcMethod::ForgetPendingInput.access_class(&json!({})),
+            RuntimeRpcAccessClass::ReadOnly
+        );
+        assert_eq!(
+            RuntimeRpcMethod::EditSession.access_class(&json!({ "action": "read" })),
+            RuntimeRpcAccessClass::ReadOnly
+        );
+        assert_eq!(
+            RuntimeRpcMethod::EditSession.access_class(&json!({ "action": "send" })),
+            RuntimeRpcAccessClass::WorkspaceWrite
+        );
+        assert_eq!(
+            RuntimeRpcMethod::PromptShortcuts.access_class(&json!({ "action": "save" })),
+            RuntimeRpcAccessClass::WorkspaceWrite
+        );
+        assert_eq!(
+            RuntimeRpcMethod::PromptShortcuts.access_class(&json!({ "action": "list" })),
+            RuntimeRpcAccessClass::ReadOnly
+        );
+        assert_eq!(
+            RuntimeRpcMethod::E2eeStatus.access_class(&json!({})),
+            RuntimeRpcAccessClass::E2eeControl
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_role_behaves_identically_online_and_offline() {
+        let dir = std::env::temp_dir().join(format!("lody-r02-role-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let profile = ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://api.lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-r02".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://api.lody.ai".to_string(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: Some("https://streams.lody.ai".to_string()),
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+
+        for offline in [false, true] {
+            let (client_io, _server_io) = duplex(8 * 1024);
+            let repo_client = RepoClient::new(
+                Box::new(FramedStreamTransport::new(client_io)),
+                ClientOptions::default(),
+            );
+            let runtime = LodyClientRuntime::with_plaintext_stub(
+                repo_client,
+                Arc::new(DummyBackend {
+                    profile: profile.clone(),
+                }),
+                Arc::new(DummyBridge),
+                Arc::new(VirtualClock::new(1_000)),
+            );
+            runtime
+                .e2ee_engine()
+                .verify_and_pin_mode(
+                    &WorkspaceId("ws-1".to_string()),
+                    &WorkspaceSecurityMode::Plaintext,
+                )
+                .expect("pin plaintext test workspace");
+            runtime.set_role_policy(WorkspaceRolePolicy::ReadOnlyRole);
+            runtime
+                .start(ClientStartConfig {
+                    server_profile: profile.clone(),
+                    base_data_dir: dir.clone(),
+                    initial_workspace_id: None,
+                    read_only_offline: offline,
+                })
+                .await
+                .expect("start runtime");
+
+            assert_eq!(runtime.role_policy(), WorkspaceRolePolicy::ReadOnlyRole);
+            assert_eq!(runtime.connectivity_mode().is_offline(), offline);
+
+            for (method, params) in [
+                (
+                    "renameSession",
+                    json!({ "workspaceId": "ws-1", "sessionId": "s1", "title": "x" }),
+                ),
+                (
+                    "promptShortcuts",
+                    json!({ "workspaceId": "ws-1", "action": "save" }),
+                ),
+                (
+                    "localProjects",
+                    json!({ "workspaceId": "ws-1", "action": "add", "machineId": "m1", "path": "/a" }),
+                ),
+                (
+                    "createSession",
+                    json!({ "workspaceId": "ws-1", "title": "x" }),
+                ),
+            ] {
+                let err = runtime
+                    .runtime_call(Some(&WorkspaceId("ws-1".to_string())), method, params)
+                    .await
+                    .expect_err("ReadOnlyRole must reject write in both connectivity modes");
+                assert_eq!(err.kind, PortErrorKind::Forbidden);
+                assert_eq!(err.message, "workspace_read_only");
+            }
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn e2ee_sinks_guard_plaintext_locked_and_handle_local_data_incompatible_and_encrypted_guest_role()
+     {
+        use crate::e2ee::{ClientE2eeEngine, E2eeStateV2};
+        use crate::port::E2eeState;
+        use lody_mobile_projection::{E2eeStateEvent, E2eeWorkspaceStateKind, OpenSessionParams};
+        use loro_repo_client::NamespaceConfig;
+        use loro_repo_client::loro_repo_types::{
+            ClientEnvelope, ClientRequest, RpcResult, ServerMessage, TxId, decode_json_body,
+            encode_length_prefixed,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        type V1Sink = Arc<dyn Fn(E2eeState) + Send + Sync>;
+        type RtSink = Arc<dyn Fn(E2eeStateEvent) + Send + Sync>;
+
+        struct ControllableE2eeEngine {
+            modes: Mutex<std::collections::HashMap<WorkspaceId, WorkspaceSecurityMode>>,
+            states_v2: Mutex<std::collections::HashMap<WorkspaceId, E2eeStateV2>>,
+            v1_sink: Mutex<Option<V1Sink>>,
+            rt_sink: Mutex<Option<RtSink>>,
+        }
+
+        #[async_trait]
+        impl ClientE2eeEngine for ControllableE2eeEngine {
+            fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+                self.modes.lock().get(workspace_id).cloned()
+            }
+            fn verify_and_pin_mode(
+                &self,
+                workspace_id: &WorkspaceId,
+                next_mode: &WorkspaceSecurityMode,
+            ) -> PortResult<()> {
+                self.modes
+                    .lock()
+                    .insert(workspace_id.clone(), next_mode.clone());
+                Ok(())
+            }
+            async fn seal_outbound_bytes(
+                &self,
+                _workspace_id: &WorkspaceId,
+                plaintext: &[u8],
+            ) -> PortResult<Vec<u8>> {
+                Ok(plaintext.to_vec())
+            }
+            async fn open_inbound_bytes(
+                &self,
+                _workspace_id: &WorkspaceId,
+                payload: &[u8],
+            ) -> PortResult<Vec<u8>> {
+                Ok(payload.to_vec())
+            }
+            fn attach_event_sink(&self, sink: Arc<dyn Fn(E2eeState) + Send + Sync>) {
+                *self.v1_sink.lock() = Some(sink);
+            }
+            fn attach_runtime_event_sink(&self, sink: Arc<dyn Fn(E2eeStateEvent) + Send + Sync>) {
+                *self.rt_sink.lock() = Some(sink);
+            }
+            async fn state_v2(
+                &self,
+                workspace_id: &WorkspaceId,
+            ) -> PortResult<Option<E2eeStateV2>> {
+                Ok(self.states_v2.lock().get(workspace_id).cloned())
+            }
+        }
+
+        let (client_io, server_io) = duplex(128 * 1024);
+        let srv_task = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let mut len_buf = [0u8; 4];
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut body = vec![0u8; len];
+                if reader.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                    continue;
+                };
+                let data = match env.request {
+                    ClientRequest::DocRead { .. } => RpcResult::DocSnapshot {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        value: serde_json::from_value(json!({
+                            "history": [{
+                                "id": "u-1",
+                                "role": "user",
+                                "status": "complete",
+                                "finished": true,
+                                "items": [{ "type": "text", "text": "hello" }]
+                            }]
+                        }))
+                        .expect("doc"),
+                    },
+                    ClientRequest::RoostRead { .. } => RpcResult::DocSnapshot {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        value: serde_json::from_value(json!({
+                            "data": { "headers": [], "has_more": false }
+                        }))
+                        .expect("roost"),
+                    },
+                    _ => RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                    },
+                };
+                let msg = ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data,
+                };
+                if let Ok(frame) = encode_length_prefixed(&msg) {
+                    drop(writer.write_all(&frame).await);
+                }
+            }
+        });
+
+        let ws_plain = WorkspaceId("ws-plain-sink".to_string());
+        let ws_enc = WorkspaceId("ws-enc-sink".to_string());
+        let sid = lody_ports::SessionId("s-1".to_string());
+
+        let e2ee = Arc::new(ControllableE2eeEngine {
+            modes: Mutex::new(std::collections::HashMap::from([
+                (ws_plain.clone(), WorkspaceSecurityMode::Plaintext),
+                (
+                    ws_enc.clone(),
+                    WorkspaceSecurityMode::Encrypted {
+                        genesis_hash: "c".repeat(64),
+                    },
+                ),
+            ])),
+            states_v2: Mutex::new(std::collections::HashMap::from([(
+                ws_enc.clone(),
+                E2eeStateV2::SealingHeld {
+                    workspace_id: ws_enc.clone(),
+                    epoch: Some(1),
+                },
+            )])),
+            v1_sink: Mutex::new(None),
+            rt_sink: Mutex::new(None),
+        });
+
+        let profile = ServerProfile {
+            server_id: ServerId::official_cloud(),
+            server_origin: "https://api.lody.ai".to_string(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-sink".to_string(),
+                control_api_url: "https://api.lody.ai/api".to_string(),
+                auth_issuer_url: "https://api.lody.ai".to_string(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let repo_client = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let dir = std::env::temp_dir().join(format!("lody-sink-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let runtime = LodyClientRuntime::new(
+            Arc::clone(&repo_client),
+            Arc::new(DummyBackend {
+                profile: profile.clone(),
+            }),
+            Arc::new(DummyBridge),
+            Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+            Arc::new(VirtualClock::new(1_000)),
+        );
+        runtime
+            .start(ClientStartConfig {
+                server_profile: profile,
+                base_data_dir: dir.clone(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+
+        let ns_plain = repo_client.namespace(&ws_plain.0, NamespaceConfig::default());
+        let coord_plain = runtime
+            .session_sync
+            .ensure_workspace(&ws_plain, ns_plain, None, false);
+        coord_plain
+            .open_session(
+                OpenSessionParams {
+                    session_id: sid.0.clone(),
+                    history_start: None,
+                    history_anchor_id: None,
+                },
+                true,
+            )
+            .await
+            .expect("open plaintext session");
+
+        // 1. V1 `E2eeState::Locked` on a Plaintext workspace MUST NOT halt or purge the session.
+        let v1_sink = e2ee.v1_sink.lock().clone().expect("v1 sink attached");
+        v1_sink(E2eeState::Locked {
+            workspace_id: ws_plain.clone(),
+        });
+        let (plain_synced, plain_doc, _) = coord_plain
+            .session_doc_and_roost_snapshot(&sid)
+            .expect("plaintext session still tracked");
+        assert!(
+            plain_synced,
+            "V1 Locked must not halt a Plaintext workspace"
+        );
+        assert!(
+            plain_doc.is_some(),
+            "V1 Locked must not purge a Plaintext workspace cache"
+        );
+
+        // 2. Runtime event `Error { reason: "local_data_incompatible" }` MUST halt & purge encrypted sessions.
+        let ns_enc = repo_client.namespace(&ws_enc.0, NamespaceConfig::default());
+        let coord_enc = runtime
+            .session_sync
+            .ensure_workspace(&ws_enc, ns_enc, None, false);
+        coord_enc
+            .open_session(
+                OpenSessionParams {
+                    session_id: sid.0.clone(),
+                    history_start: None,
+                    history_anchor_id: None,
+                },
+                true,
+            )
+            .await
+            .expect("open encrypted session");
+        let rt_sink = e2ee.rt_sink.lock().clone().expect("rt sink attached");
+        rt_sink(E2eeStateEvent {
+            workspace_id: ws_enc.0.clone(),
+            state: E2eeWorkspaceStateKind::Error,
+            genesis_hash: None,
+            epoch: None,
+            device_id: None,
+            safety_number: None,
+            reason: Some("local_data_incompatible".to_string()),
+            requires_recovery: None,
+        });
+        let (enc_synced, enc_doc, enc_roost) = coord_enc
+            .session_doc_and_roost_snapshot(&sid)
+            .expect("encrypted session tracked");
+        assert!(
+            !enc_synced && enc_doc.is_none() && enc_roost.is_empty(),
+            "local_data_incompatible runtime event must halt and purge encrypted cache"
+        );
+
+        // 3. Unlocked encrypted Guest (`SealingHeld` + `ReadOnlyRole`) receives `workspace_read_only`,
+        //    whereas `UpgradeRequired` still precedes `workspace_read_only`.
+        runtime.set_role_policy(WorkspaceRolePolicy::ReadOnlyRole);
+        let guest_err = runtime
+            .runtime_call(
+                Some(&ws_enc),
+                "renameSession",
+                json!({ "workspaceId": ws_enc.0, "sessionId": "s-1", "title": "x" }),
+            )
+            .await
+            .expect_err("encrypted guest write must be refused");
+        assert_eq!(guest_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(guest_err.message, "workspace_read_only");
+
+        e2ee.states_v2.lock().insert(
+            ws_enc.clone(),
+            E2eeStateV2::UpgradeRequired {
+                workspace_id: ws_enc.clone(),
+                upgrade_required: "v99".to_string(),
+            },
+        );
+        let upgrade_err = runtime
+            .runtime_call(
+                Some(&ws_enc),
+                "renameSession",
+                json!({ "workspaceId": ws_enc.0, "sessionId": "s-1", "title": "x" }),
+            )
+            .await
+            .expect_err("upgrade_required must win over workspace_read_only");
+        assert_eq!(upgrade_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(upgrade_err.message, "e2ee_upgrade_required");
+
+        runtime.session_sync.stop_all();
+        srv_task.abort();
+        drop(std::fs::remove_dir_all(&dir));
+    }
+}
+
+#[cfg(test)]
+#[path = "runtime_tests.rs"]
+mod extra_tests;

@@ -49,7 +49,8 @@ import './zoomable-image-viewer.css';
  * between them — do not hand-roll a second zoom surface for a new caller.
  *
  * `react-photo-view@1.2.7` is patched in root `patches/` to hard-clamp the
- * minimum pinch scale at `1`. Do not replace that with an outer
+ * minimum pinch scale at `1` and to cancel its open-animation timer and frames
+ * on unmount. Do not replace the clamp with an outer
  * React state clamp (`overlayRender` here only captures `changeIndex`); that fights PhotoView's touch state.
  *
  * On a desktop-shaped surface the same viewer presents as a LIGHTBOX rather

@@ -1,3 +1,4 @@
+import { createStreamsAttribution, type StreamsHost } from '../streams-attribution';
 import { HANDLED_SHORTCUT_TOKEN_ERROR, isConvexUnauthenticatedError } from '../auth';
 import type { WorkspaceStreamsContent } from '../workspace-streams-content';
 import {
@@ -90,6 +91,7 @@ export class PromptShortcutSync {
 
   constructor(
     private readonly options: {
+      host?: StreamsHost;
       content: WorkspaceStreamsContent;
       canWrite?: () => boolean;
       repo: LoroRepo;
@@ -269,6 +271,12 @@ export class PromptShortcutSync {
             })
           : undefined;
       const transport = createStreamsCrdt({
+        fetch: this.options.host
+          ? createStreamsAttribution(this.options.host, {
+              target: gatewayBaseUrl,
+              shardUrls: shardUrls === 'disabled' ? undefined : shardUrls,
+            }).fetch
+          : undefined,
         streamUrl: createLoroStreamUrl({
           baseUrl: gatewayBaseUrl,
           bucketId,

@@ -391,6 +391,10 @@ function sender() {
 }
 /** Main-owned reader for a joined member's first full round after its key is installed. */
 const MEMBER_SETTLE_READER = -1
+/** Management commands whose own ledger record publishes the next epoch. */
+const EPOCH_PUBLISHING_COMMANDS: ReadonlySet<string> = new Set<
+  import('../../services/e2ee-management.mjs').DesktopE2eeManagementCommand['type']
+>(['rotate', 'revokeAndRotate', 'revokeCloudMachine'])
 const REFRESH_KEY_MODES: ReadonlySet<unknown> = new Set<E2eeRefreshKeyMode>([
   'none',
   'receive',
@@ -916,6 +920,58 @@ export class E2eeIpc extends ProductWindowIpcService {
       throw error
     })
   }
+  @IpcMethod()
+  async cancelPendingMemberJoin(workspaceId: string, expectedRequestId?: string) {
+    sender()
+    const identity = getIpcServiceDeps().authService.getCachedSessionIdentity()
+    const scope = this.memberScope(workspaceId, identity)
+    const cloud = await desktopE2eeCloudClient()
+    let pending: Awaited<
+      ReturnType<
+        Owner['bootstrap']['pendingMemberJoin'] extends (
+          ...a: never[]
+        ) => Effect.Effect<infer R, unknown>
+          ? () => Promise<R>
+          : never
+      >
+    >
+    try {
+      pending = await scope((owner) =>
+        owner.accountId === cloud.accountId
+          ? owner.bootstrap.pendingMemberJoin(workspaceId)
+          : Effect.fail(new Error('e2ee_account_mismatch'))
+      )
+    } catch (error) {
+      if (error instanceof Error && error.message === 'e2ee_missing-binding')
+        return { state: 'cancelled' }
+      throw error
+    }
+    if (!pending) return { state: 'cancelled' }
+    if (expectedRequestId !== undefined) {
+      const actualRequestId = pending.keyPackageHex
+        ? Buffer.from(
+            decodeMemberKeyPackage(pending.keyPackageHex).request.requestId.toBytes()
+          ).toString('hex')
+        : null
+      if (actualRequestId !== expectedRequestId) throw new Error('e2ee_conflict')
+    }
+    const retired = pending.keyPackageHex
+      ? await Effect.runPromise(
+          cloud.client.memberRetire({
+            token: pending.offer.token,
+            keyPackageHex: pending.keyPackageHex,
+            cancelPending: true
+          })
+        )
+      : { state: 'cancelled' as const }
+    if (retired.state !== 'cancelled') return { state: retired.state }
+    await scope((owner) =>
+      owner.accountId === cloud.accountId
+        ? owner.bootstrap.retireMemberJoin(pending)
+        : Effect.fail(new Error('e2ee_account_mismatch'))
+    )
+    return { state: 'cancelled' }
+  }
   /** A new invitation can reach a removed member before any refresh or token request has
    * told this device. Its accepted earlier join would refuse the offer as a conflict, so
    * this device's credential confirms the removal first; local removal erases that join.
@@ -1023,7 +1079,11 @@ export class E2eeIpc extends ProductWindowIpcService {
         keyPackageHex: original.keyPackageHex,
         ...(requestMac === undefined ? {} : { requestMac })
       })
-    )
+    ).catch((error) => {
+      if ((error as { code?: unknown })?.code === 'already_member')
+        throw new Error('already_member')
+      throw error
+    })
     if (
       result.accountId !== cloud.accountId ||
       result.workspaceId !== offer.workspaceId ||
@@ -1860,8 +1920,6 @@ export class E2eeIpc extends ProductWindowIpcService {
       this.personalApprovals.delete(approval)
     }
   }
-  // ----- Account-wide personal device pairing (default off in the renderer) -----
-
   private accountPairings = new Map<
     string,
     {
@@ -3325,6 +3383,17 @@ export class E2eeIpc extends ProductWindowIpcService {
           ? 'e2ee_member_management_conflict'
           : 'e2ee_management_conflict'
       )
+    // Distribute newly published epochs (including finished pending rotations) best-effort; publication already committed.
+    const published =
+      EPOCH_PUBLISHING_COMMANDS.has(command.type) ||
+      (await peekDesktopE2eeReader(workspaceId, id, (owner) => owner.host.status(workspaceId)).then(
+        (after) => after.epoch > access.status.epoch,
+        () => false
+      ))
+    if (published)
+      await this.refreshLedger(workspaceId, { keyMode: 'distribute' }).catch((error) => {
+        console.warn('[e2ee] post-rotation key distribution failed', error)
+      })
   }
   @IpcMethod()
   async updateKeys(workspaceId: string) {

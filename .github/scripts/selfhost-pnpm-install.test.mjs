@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
   installSelfhostWorkspace,
+  isCatalogVersionCompatible,
   isTransientPnpmInstallError,
+  mergeCatalogFromOss,
+  mergeMinimumReleaseAgeExcludeFromOss,
+  mergePatchedDependenciesFromOss,
   parseSelfhostPnpmInstallArgs,
   stripSkippedPostinstallPackages,
 } from './selfhost-pnpm-install.mjs';
@@ -216,4 +220,137 @@ await test('parseSelfhostPnpmInstallArgs forwards filtered pnpm prefix arguments
       ],
     ],
   ]);
+});
+
+await test('mergeCatalogFromOss updates incompatible pins, adds missing entries, and preserves compatible private pins', () => {
+  assert.equal(isCatalogVersionCompatible('1.168.23', '^1.127.9'), true);
+  assert.equal(isCatalogVersionCompatible('0.2.0-next.10', '0.2.0-next.11'), false);
+
+  const privateYaml = [
+    'catalog:',
+    "  '@tanstack/router-plugin': 1.168.23",
+    "  '@loro-dev/loro-repo-client': 0.2.0-next.10",
+    '  loro-protocol: ^0.3.0',
+    '',
+  ].join('\n');
+  const ossYaml = [
+    'catalog:',
+    "  '@tanstack/router-plugin': ^1.127.9",
+    "  '@loro-dev/loro-repo-client': 0.2.0-next.11",
+    "  '@loro-dev/loro-repo-engine': 0.2.0-next.11",
+    '',
+  ].join('\n');
+
+  const merged = mergeCatalogFromOss(privateYaml, ossYaml);
+  assert.equal(merged.changed, true);
+  assert.equal(
+    merged.content,
+    [
+      'catalog:',
+      "  '@tanstack/router-plugin': 1.168.23",
+      "  '@loro-dev/loro-repo-client': 0.2.0-next.11",
+      '  loro-protocol: ^0.3.0',
+      "  '@loro-dev/loro-repo-engine': 0.2.0-next.11",
+      '',
+    ].join('\n')
+  );
+});
+
+await test('mergeMinimumReleaseAgeExcludeFromOss merges new versions onto the first matching package rule and appends missing packages', () => {
+  const privateYaml = [
+    'minimumReleaseAgeExclude:',
+    "  - '@sorbetai/acp@0.1.0-alpha.41'",
+    "  - '@sorbetai/providers'",
+    '',
+  ].join('\n');
+  const ossYaml = [
+    'minimumReleaseAgeExclude:',
+    "  - '@sorbetai/acp@0.1.0-alpha.44'",
+    "  - '@sorbetai/providers@0.1.0'",
+    "  - '@loro-dev/loro-repo-client@0.2.0-next.11'",
+    '',
+  ].join('\n');
+
+  const merged = mergeMinimumReleaseAgeExcludeFromOss(privateYaml, ossYaml);
+  assert.equal(merged.changed, true);
+  assert.equal(
+    merged.content,
+    [
+      'minimumReleaseAgeExclude:',
+      "  - '@sorbetai/acp@0.1.0-alpha.41 || 0.1.0-alpha.44'",
+      "  - '@sorbetai/providers'",
+      "  - '@loro-dev/loro-repo-client@0.2.0-next.11'",
+      '',
+    ].join('\n')
+  );
+});
+
+await test('installSelfhostWorkspace temporarily syncs lody-oss catalog and minimumReleaseAgeExclude then restores pnpm-workspace.yaml', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'selfhost-pnpm-sync-'));
+  const workspaceYamlPath = join(dir, 'pnpm-workspace.yaml');
+  const ossDir = join(dir, 'lody-oss');
+  mkdirSync(ossDir, { recursive: true });
+  const originalYaml = [
+    'catalog:',
+    "  '@loro-dev/loro-repo-client': 0.2.0-next.10",
+    '',
+    'minimumReleaseAgeExclude:',
+    "  - '@loro-dev/loro-repo-client@0.2.0-next.10'",
+    '',
+  ].join('\n');
+  const ossYaml = [
+    'catalog:',
+    "  '@loro-dev/loro-repo-client': 0.2.0-next.11",
+    '',
+    'minimumReleaseAgeExclude:',
+    "  - '@loro-dev/loro-repo-client@0.2.0-next.11'",
+    '',
+  ].join('\n');
+  writeFileSync(workspaceYamlPath, originalYaml, 'utf8');
+  writeFileSync(join(ossDir, 'pnpm-workspace.yaml'), ossYaml, 'utf8');
+
+  let seenYaml = '';
+  try {
+    await installSelfhostWorkspace({
+      dir,
+      runCommand: async () => {
+        seenYaml = readFileSync(workspaceYamlPath, 'utf8');
+        return { status: 0, output: 'Done', error: null };
+      },
+    });
+    assert.match(seenYaml, /'@loro-dev\/loro-repo-client': 0\.2\.0-next\.11/u);
+    assert.match(seenYaml, /'@loro-dev\/loro-repo-client@0\.2\.0-next\.10 \|\| 0\.2\.0-next\.11'/u);
+    assert.equal(readFileSync(workspaceYamlPath, 'utf8'), originalYaml);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test('mergePatchedDependenciesFromOss adds missing OSS patches under lody-oss/ without overwriting private patches', () => {
+  const privateYaml = [
+    'patchedDependencies:',
+    "  '@better-auth/electron@1.7.29': patches/@better-auth__electron@1.7.29.patch",
+    '  glob@13.0.1: lody-oss/patches/glob@13.0.1.patch',
+    '',
+  ].join('\n');
+  const ossYaml = [
+    'patchedDependencies:',
+    "  '@loro-dev/streams-crdt@0.26.2': patches/@loro-dev__streams-crdt@0.26.2.patch",
+    "  '@better-auth/electron@1.7.29': patches/@better-auth__electron@1.7.29.patch",
+    '  glob@13.0.1: patches/glob@13.0.1.patch',
+    '',
+  ].join('\n');
+
+  const merged = mergePatchedDependenciesFromOss(privateYaml, ossYaml);
+  assert.equal(merged.changed, true);
+  assert.equal(
+    merged.content,
+    [
+      'patchedDependencies:',
+      "  '@better-auth/electron@1.7.29': patches/@better-auth__electron@1.7.29.patch",
+      '  glob@13.0.1: lody-oss/patches/glob@13.0.1.patch',
+      "  '@loro-dev/streams-crdt@0.26.2': lody-oss/patches/@loro-dev__streams-crdt@0.26.2.patch",
+      '',
+    ].join('\n')
+  );
 });

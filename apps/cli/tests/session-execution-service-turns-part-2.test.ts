@@ -5,6 +5,7 @@ import {
   ACP_CAPABILITY_CACHE_VERSION,
   ACP_CAPABILITY_REFRESH_CACHE_TTL_MS,
   getAcpCapabilityCacheEntryAuthority,
+  getMachineRoomId,
   getSessionRoomId,
   hasPendingUserTurnActivation,
   quotaReservationIdentity,
@@ -4381,6 +4382,188 @@ describe('Operation Inbox execution boundary', () => {
           outcome: { kind: 'succeeded' },
         })
       );
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('best-effort wakes a remote requester Cloud Machine on delegated turn settlement without blocking failure paths', async () => {
+    const f = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
+    const requesterSessionId = 'requester-cloud-session' as SessionId;
+    const cloudMachineId = 'requester-cloud-machine' as MachineId;
+    const cloudMachine2Id = 'requester-cloud-machine-2' as MachineId;
+    const personalMachineId = 'requester-personal-machine' as MachineId;
+    let currentRequesterMachine = cloudMachineId;
+    let currentRequesterHostType: 'cloud' | 'user' = 'cloud';
+    const baseGetDocMeta = f.deps.workspaceDocument.repo.getDocMeta.bind(
+      f.deps.workspaceDocument.repo
+    );
+    f.deps.workspaceDocument.repo.getDocMeta = async (roomId: string) => {
+      if (roomId === getSessionRoomId(requesterSessionId)) {
+        return {
+          meta: {
+            id: requesterSessionId,
+            machineId: currentRequesterMachine,
+            project: { kind: 'local', localProjectId: 'proj-req-1' },
+          },
+        } as never;
+      }
+      if (roomId === getMachineRoomId(currentRequesterMachine)) {
+        return {
+          meta: {
+            id: currentRequesterMachine,
+            hostType: currentRequesterHostType,
+          },
+        } as never;
+      }
+      return baseGetDocMeta(roomId);
+    };
+    f.deps.workspaceDocument.getMachinePresenceView = async () => ({
+      online: new Set<MachineId>(),
+      synced: true,
+    });
+    const wakeCalls: Array<Record<string, unknown>> = [];
+    let shouldRejectWake = false;
+    f.deps.ensureCloudMachineAwake = async (req) => {
+      wakeCalls.push(req);
+      if (shouldRejectWake) throw new Error('Convex wake unavailable');
+    };
+
+    try {
+      await f.service.continueSession(f.message, {
+        notificationAudience: {
+          kind: 'agent',
+          sessionId: requesterSessionId,
+          turnId: 'source-turn-1',
+        },
+      });
+      await vi.waitFor(() => expect(wakeCalls).toHaveLength(1));
+      expect(wakeCalls[0]).toEqual({
+        workspaceId: 'workspace-1',
+        machineId: cloudMachineId,
+        requesterUserId: 'user-1',
+        callerObservedOffline: true,
+      });
+      expect(wakeCalls[0]).not.toHaveProperty('localProjectId');
+
+      shouldRejectWake = true;
+      await f.doc.sessionData.commands.applyHistoryAction({
+        kind: 'upsert-turn',
+        turn: {
+          id: 'agent-turn-2',
+          role: 'user',
+          userId: 'user-1',
+          status: 'pending',
+          timestamp: '2026-10-12T00:01:00Z',
+          author: {
+            v: 1,
+            kind: 'agent',
+            sessionId: requesterSessionId,
+            turnId: 'source-turn-2',
+            name: 'Coordinator',
+            cliType: 'builtin',
+            agentType: 'codex',
+          },
+          items: [{ type: 'text', text: 'Second delegated request' }],
+          inputConfig: {
+            prompt: 'Second delegated request',
+            cliType: 'builtin',
+            agentType: 'codex',
+          },
+          finished: true,
+          fileDiff: [],
+        },
+      });
+      await expect(
+        f.service.continueSession(
+          { ...f.message, userTurnId: 'agent-turn-2' },
+          { notificationAudience: { kind: 'unknown' } }
+        )
+      ).resolves.toBeUndefined();
+      await vi.waitFor(() => expect(wakeCalls).toHaveLength(2));
+      const historyAfterReject = await (await createSessionBackend(f.doc)).readHistory();
+      expect(historyAfterReject.find((turn) => turn.id === 'agent-turn-2')?.status).toBe('handled');
+
+      const upsertPendingTurn = (id: string, standalone = false) =>
+        f.doc.sessionData.commands.applyHistoryAction({
+          kind: 'upsert-turn',
+          turn: {
+            id,
+            role: 'user',
+            userId: 'user-1',
+            status: 'pending',
+            timestamp: '2026-10-12T00:02:00Z',
+            items: [{ type: 'text', text: id }],
+            inputConfig: {
+              prompt: id,
+              cliType: 'builtin',
+              agentType: 'codex',
+              ...(standalone ? { _lodyStandaloneCreate: true } : {}),
+            },
+            finished: true,
+            fileDiff: [],
+          },
+        });
+
+      shouldRejectWake = false;
+      await upsertPendingTurn('standalone-turn', true);
+      await f.service.continueSession(
+        {
+          ...f.message,
+          userTurnId: 'standalone-turn',
+          acpSessionConfig: { ...f.message.acpSessionConfig, _lodyStandaloneCreate: true },
+        },
+        {
+          notificationAudience: {
+            kind: 'agent',
+            sessionId: requesterSessionId,
+            turnId: 'source-turn-3',
+          },
+        }
+      );
+
+      currentRequesterMachine = 'machine-1' as MachineId;
+      await upsertPendingTurn('same-machine-turn');
+      await f.service.continueSession(
+        { ...f.message, userTurnId: 'same-machine-turn' },
+        {
+          notificationAudience: {
+            kind: 'agent',
+            sessionId: requesterSessionId,
+            turnId: 'source-turn-4',
+          },
+        }
+      );
+
+      currentRequesterMachine = personalMachineId;
+      currentRequesterHostType = 'user';
+      await upsertPendingTurn('personal-machine-turn');
+      await f.service.continueSession(
+        { ...f.message, userTurnId: 'personal-machine-turn' },
+        {
+          notificationAudience: {
+            kind: 'agent',
+            sessionId: requesterSessionId,
+            turnId: 'source-turn-5',
+          },
+        }
+      );
+
+      currentRequesterMachine = cloudMachine2Id;
+      currentRequesterHostType = 'cloud';
+      await upsertPendingTurn('cloud-turn-3');
+      await f.service.continueSession(
+        { ...f.message, userTurnId: 'cloud-turn-3' },
+        {
+          notificationAudience: {
+            kind: 'agent',
+            sessionId: requesterSessionId,
+            turnId: 'source-turn-6',
+          },
+        }
+      );
+      await vi.waitFor(() => expect(wakeCalls).toHaveLength(3));
+      expect(wakeCalls[2]).toMatchObject({ machineId: cloudMachine2Id });
     } finally {
       await f.close();
     }

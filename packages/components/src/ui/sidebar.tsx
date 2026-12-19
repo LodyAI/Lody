@@ -5,6 +5,7 @@ import { Slot } from '@radix-ui/react-slot';
 import { PanelLeftIcon } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { themeColors } from '../style/theme-colors.stylex';
+import { sidebar } from '../components/sidebar.tokens.stylex';
 import {
   themeFontSize,
   themeFontWeight,
@@ -99,6 +100,7 @@ const styles = stylex.create({
   borderTrailing: { borderLeftWidth: 1 },
   inner: {
     backgroundColor: themeColors.sidebar,
+    backgroundImage: sidebar.innerImage,
     display: 'flex',
     height: '100%',
     width: '100%',
@@ -202,6 +204,7 @@ const styles = stylex.create({
     gap: themeSpace[2],
     padding: themeSpace[2],
   },
+  header: { backgroundImage: sidebar.headerImage },
   separator: { marginInline: themeSpace[2], width: 'auto' },
   content: {
     display: 'flex',
@@ -790,7 +793,7 @@ function SidebarHeader({
     <div
       data-slot="sidebar-header"
       data-sidebar="header"
-      className={cn(stylex.props(styles.stack, xstyle).className, className)}
+      className={cn(stylex.props(styles.stack, styles.header, xstyle).className, className)}
       {...props}
     />
   );

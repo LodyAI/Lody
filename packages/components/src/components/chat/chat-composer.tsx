@@ -15,6 +15,7 @@ import {
 } from 'react';
 import {
   ClipboardPaste,
+  Image as ImageIcon,
   Quote,
   RefreshCw,
   X,
@@ -52,6 +53,7 @@ import {
   CombinedMentionTextarea,
   type CombinedMentionTextareaHandle,
 } from '@/components/mentions/combined-mention-textarea';
+import type { SlashHubController } from '@/components/mentions/slash-hub-types';
 import {
   getComposerMentionChip,
   wrapPastedTextChipLabel,
@@ -801,6 +803,8 @@ export interface ChatComposerProps {
   extraAttachmentMentionItems?: readonly ComposerAttachmentMentionItem[];
   /** Per-turn MCP selection, rendered as a second level of the "+" menu. */
   mcp?: AttachmentAddMenuMcp;
+  /** Desktop Composer Slash Command Hub controller. */
+  slashHub?: SlashHubController;
   /** Comment reference items attached to this message */
   commentReferenceItems?: CommentReferenceChipItem[];
   /** Remove a comment reference by localId */
@@ -922,6 +926,7 @@ export function ChatComposer({
   onFileRetry,
   extraAttachmentMentionItems,
   mcp,
+  slashHub,
   commentReferenceItems = [],
   onCommentReferenceRemove,
   onCommentReferenceClick,
@@ -1842,11 +1847,18 @@ export function ChatComposer({
                             {...stylex.props(styles.imageButton)}
                             aria-label={image.name}
                           >
-                            <img
-                              src={image.previewUrl}
-                              alt={image.name}
-                              {...stylex.props(styles.imagePreview)}
-                            />
+                            {image.previewUrl ? (
+                              <img
+                                src={image.previewUrl}
+                                alt={image.name}
+                                {...stylex.props(styles.imagePreview)}
+                              />
+                            ) : (
+                              <ImageIcon
+                                className={stylex.props(styles.glyph12).className}
+                                aria-hidden="true"
+                              />
+                            )}
                             {image.status === 'uploading' ? (
                               <div
                                 {...stylex.props(styles.imageProgress)}
@@ -2038,6 +2050,7 @@ export function ChatComposer({
                   mentionActionsRef={composedMentionActionsRef}
                   attachmentMentionItems={attachmentMentionItems}
                   pinAttachmentsOnRoot={inlineAttachmentsPolicy?.atMenuMode !== 'category-only'}
+                  slashHub={!isMobile && !isSheet ? slashHub : undefined}
                   onCopy={handlePromptCopy}
                   rows={effectivePromptRows}
                   enterKeyHint={promptEnterKeyHint}

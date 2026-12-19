@@ -48,7 +48,7 @@ describe('ryugi-host', () => {
       platform: 'darwin',
       dataDir,
       homeDir,
-      command: ['/opt/lody/bin/lody', 'session', 'inbox', 'deliver', '--source', 'ryugi'],
+      command: ['/opt/lody/bin/lody', 'session', 'inbox', 'deliver', '--source', 'artideck'],
       hostProcessEnv: {},
     });
 
@@ -71,9 +71,47 @@ describe('ryugi-host', () => {
     expect(written.hosts.lody).toEqual({
       env: 'LODY_SESSION_ID',
       agent: 'Lody',
-      command: ['/opt/lody/bin/lody', 'session', 'inbox', 'deliver', '--source', 'ryugi'],
+      command: ['/opt/lody/bin/lody', 'session', 'inbox', 'deliver', '--source', 'artideck'],
       timeoutMs: 15_000,
     });
+  });
+
+  it('falls back read-only to ~/.config/artideck/config.json when ~/.config/ryugi/config.json is absent', () => {
+    const root = makeTempDir('lody-artideck-host-');
+    const dataDir = path.join(root, 'data');
+    const homeDir = path.join(root, 'home');
+    const artideckConfigPath = path.join(homeDir, '.config', 'artideck', 'config.json');
+    fs.mkdirSync(path.dirname(artideckConfigPath), { recursive: true });
+    fs.writeFileSync(
+      artideckConfigPath,
+      JSON.stringify({
+        hosts: {
+          other: {
+            env: 'OTHER_TOOL_SESSION',
+            agent: 'OtherTool',
+            command: ['/usr/local/bin/other-deliver'],
+          },
+        },
+      }),
+      'utf8'
+    );
+
+    const env: NodeJS.ProcessEnv = { LODY_SESSION_ID: 'session-artideck-1' };
+    const resultPath = applyRyugiHostsConfigEnv(env, {
+      platform: 'darwin',
+      dataDir,
+      homeDir,
+      command: ['/opt/lody/bin/lody', 'session', 'inbox', 'deliver', '--source', 'artideck'],
+      hostProcessEnv: {},
+    });
+
+    expect(resultPath).toBe(path.join(dataDir, 'ryugi', 'hosts.json'));
+    expect(env.RYUGI_HOSTS_CONFIG).toBe(resultPath);
+    const written = JSON.parse(fs.readFileSync(resultPath!, 'utf8')) as {
+      hosts: Record<string, unknown>;
+    };
+    expect(written.hosts.other).toBeDefined();
+    expect(written.hosts.lody).toBeDefined();
   });
 
   it.each([
@@ -164,7 +202,7 @@ describe('ryugi-host', () => {
       'inbox',
       'deliver',
       '--source',
-      'ryugi',
+      'artideck',
       '--socket',
       socketPath,
     ]);
@@ -186,7 +224,7 @@ describe('ryugi-host', () => {
       'inbox',
       'deliver',
       '--source',
-      'ryugi',
+      'artideck',
       '--socket',
       socketPath,
     ]);
@@ -220,7 +258,7 @@ describe('ryugi-host', () => {
       'inbox',
       'deliver',
       '--source',
-      'ryugi',
+      'artideck',
       '--socket',
       socketPath,
     ]);

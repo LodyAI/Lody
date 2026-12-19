@@ -174,3 +174,46 @@ test('Track C public schema-1 wire candidates export the single public source an
   )
   assert.throws(() => validateNightlyCandidate({ ...wire, privateSha: sha('b') }))
 })
+
+test('GitHub adapter retries transient socket and 5xx errors on GET but does not retry POST or 404', async () => {
+  const delays = []
+  let calls = 0
+  const flakyGet = githubApi(
+    'synthetic-token',
+    async () => {
+      calls += 1
+      if (calls === 1) {
+        const err = new TypeError('fetch failed')
+        err.cause = Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' })
+        throw err
+      }
+      if (calls === 2) {
+        return { ok: false, status: 502, json: async () => ({}) }
+      }
+      return { ok: true, status: 200, json: async () => ({ object: { sha: sha('c') } }) }
+    },
+    { maxRetries: 2, baseDelayMs: 100, sleep: async (ms) => delays.push(ms) }
+  )
+  assert.deepEqual(await flakyGet('repos/LodyAI/Lody/git/ref/heads/main'), {
+    object: { sha: sha('c') }
+  })
+  assert.equal(calls, 3)
+  assert.deepEqual(delays, [100, 200])
+
+  let postCalls = 0
+  const postApi = githubApi(
+    'synthetic-token',
+    async () => {
+      postCalls += 1
+      const err = new TypeError('fetch failed')
+      err.cause = Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' })
+      throw err
+    },
+    { maxRetries: 2, baseDelayMs: 100, sleep: async () => {} }
+  )
+  await assert.rejects(
+    postApi('repos/LodyAI/Lody/git/refs', { method: 'POST', body: { ref: 'refs/tags/x' } }),
+    /fetch failed/
+  )
+  assert.equal(postCalls, 1)
+})

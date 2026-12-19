@@ -130,7 +130,7 @@ export const connectV1WireDriver = (
   target: V1ConnectTarget,
   callbacks: V1ClientHostCallbacks
 ): V1WireConnection => {
-  const enqueueUpdate = createSerialQueue();
+  const updates = createSerialQueue();
 
   let app = acp
     .client({ name: 'lody-cli' })
@@ -139,7 +139,7 @@ export const connectV1WireDriver = (
         params.update.sessionUpdate,
         params.sessionId
       );
-      return enqueueUpdate(() => callbacks.sessionUpdate(params, receivedSeq));
+      return updates.enqueue(() => callbacks.sessionUpdate(params, receivedSeq));
     })
     .onRequest(acp.methods.client.session.requestPermission, async ({ params, signal }) => {
       if (signal.aborted) return { outcome: { outcome: 'cancelled' } };
@@ -243,8 +243,11 @@ export const connectV1WireDriver = (
       conn.agent.request(acp.methods.agent.session.setConfigOption, params, options),
     setSessionMode: (params, options) =>
       conn.agent.request(acp.methods.agent.session.setMode, params, options),
-    prompt: (params, options) =>
-      conn.agent.request(acp.methods.agent.session.prompt, params, options),
+    prompt: async (params, options) => {
+      const response = await conn.agent.request(acp.methods.agent.session.prompt, params, options);
+      await updates.drainReceived();
+      return response;
+    },
     cancel: (params) => conn.agent.notify(acp.methods.agent.session.cancel, params),
   };
 };

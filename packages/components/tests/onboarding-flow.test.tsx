@@ -14,10 +14,16 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore, type Store } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { MachineId, ProviderSetupTask, WorkspaceId } from '@lody/shared';
+import {
+  getMachineRoomId,
+  type MachineId,
+  type ProviderSetupTask,
+  type WorkspaceId,
+} from '@lody/shared';
 
 const mocks = vi.hoisted(() => ({
   personalAuthorization: 'authorized',
+  workspaceRepos: [] as Array<{ fullName: string; private: boolean }>,
   createGitHubInstallState: vi.fn(),
   getCliState: vi.fn(),
   onCliState: vi.fn(),
@@ -36,7 +42,7 @@ vi.mock('../src/hooks/use-recoverable-convex-query', () => ({
   useRecoverableConvexQuery: (ref: unknown) =>
     getFunctionName(ref as never) === 'github:getPersonalOperationSettings'
       ? { enabled: false, authorization: { state: mocks.personalAuthorization } }
-      : [],
+      : mocks.workspaceRepos,
 }));
 
 vi.mock('../src/hooks/use-authenticated-convex', async (importOriginal) => {
@@ -54,6 +60,10 @@ vi.mock('../src/hooks/use-visible-local-projects', () => ({
 
 vi.mock('../src/lib/native-browser', () => ({
   openExternalUrl: mocks.openExternalUrl,
+}));
+
+vi.mock('../src/components/onboarding/tour/tour-still', () => ({
+  TourStill: () => null,
 }));
 
 import { localCliStartingAtom, localProbeResultAtom } from '../src/atoms/local-probe';
@@ -80,11 +90,20 @@ import {
 } from '@lody/platform';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
+  desktopOnboardingPhaseAtom,
+  developerModeEnabledAtom,
   electronLoginErrorAtom,
   electronLoginErrorDetailAtom,
   electronLoginPhaseAtom,
+  lodyAgentBetaEnabledAtom,
+  lodyAgentSpotlightSeenAtom,
+  machineMetaCacheAtom,
+  settingsActiveTabAtom,
+  settingsDialogOpenAtom,
+  settingsSelectedMachineIdAtom,
   userAtom,
 } from '../src/atoms';
+import { Route as OnboardingRoute } from '../src/routes/onboarding';
 import { ErrorBoundary } from '../src/components/error-boundary';
 
 const workspaceId = 'workspace-1' as WorkspaceId;
@@ -119,6 +138,12 @@ function uninstallElectronWindowIpc() {
   delete window.ipc;
 }
 
+function setInputValue(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  setter?.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
 function findButton(container: HTMLElement, label: string): HTMLButtonElement {
   const button = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((item) =>
     item.textContent?.includes(label)
@@ -137,9 +162,14 @@ describe('desktop onboarding flow', () => {
     await initI18n('en');
     localStorage.clear();
     mocks.personalAuthorization = 'authorized';
+    mocks.workspaceRepos = [];
     mocks.createGitHubInstallState.mockResolvedValue({ state: 'github-state-1' });
     mocks.openExternalUrl.mockResolvedValue(true);
-    mocks.useVisibleLocalProjects.mockReturnValue({ projects: new Map() });
+    mocks.useVisibleLocalProjects.mockReturnValue({
+      projects: new Map(),
+      accessByProjectKey: new Map(),
+      isLoading: false,
+    });
     installElectronWindowIpc();
 
     store = createStore();
@@ -302,6 +332,8 @@ describe('desktop onboarding flow', () => {
           },
         ],
       ]),
+      accessByProjectKey: new Map(),
+      isLoading: false,
     });
     const back = vi.fn();
     const platform = {
@@ -575,6 +607,383 @@ describe('desktop onboarding flow', () => {
     expect(container.textContent).toContain('Complete sign-in in the browser to continue.');
     expect(findButton(container, 'Open browser again').disabled).toBe(false);
     expect(findButton(container, 'Back').disabled).toBe(false);
+  });
+
+  it('filters connected projects locally by name, path, and visibility while preserving selection', async () => {
+    store.set(localProbeResultAtom, { ok: true, machineId } as never);
+    mocks.useVisibleLocalProjects.mockReturnValue({
+      projects: new Map([
+        [
+          'machine-1:local-1',
+          {
+            key: 'machine-1:local-1',
+            machineId,
+            project: { id: 'local-1', name: 'Local notes', rootPath: '/synthetic/dev/notes' },
+            machine: { name: 'Local' },
+          },
+        ],
+      ]),
+    });
+    mocks.workspaceRepos = [
+      { fullName: 'acme/alpha-api', private: true },
+      { fullName: 'lody/zeta-web', private: false },
+    ];
+    const onComplete = vi.fn();
+
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <ProjectsScreen onBack={vi.fn()} onSkip={vi.fn()} onComplete={onComplete} />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+    });
+
+    const searchInput = container.querySelector<HTMLInputElement>('input[role="searchbox"]');
+    if (!searchInput) throw new Error('Expected project filter searchbox');
+    expect(document.activeElement).toBe(searchInput);
+    expect(container.textContent).toContain('3 projects');
+
+    await act(async () => {
+      setInputValue(searchInput, '  ZETA  ');
+    });
+    expect(container.textContent).toContain('1 of 3 projects');
+    expect(container.textContent).toContain('lody/zeta-web');
+    expect(container.textContent).not.toContain('acme/alpha-api');
+    expect(container.textContent).not.toContain('Local notes');
+
+    await act(async () => {
+      setInputValue(searchInput, 'private');
+    });
+    expect(container.textContent).toContain('1 of 3 projects');
+    expect(container.textContent).toContain('acme/alpha-api');
+    expect(container.textContent).not.toContain('lody/zeta-web');
+
+    await act(async () => {
+      setInputValue(searchInput, '/SYNTHETIC/DEV/NOTES');
+    });
+    expect(container.textContent).toContain('1 of 3 projects');
+    expect(container.textContent).toContain('Local notes');
+    expect(container.textContent).not.toContain('acme/alpha-api');
+
+    await act(async () => {
+      setInputValue(searchInput, 'machine-1');
+    });
+    expect(container.textContent).toContain('0 of 3 projects');
+
+    await act(async () => {
+      setInputValue(searchInput, 'no-such-repo');
+    });
+    expect(container.textContent).toContain('0 of 3 projects');
+    expect(container.textContent).toContain('No projects match "no-such-repo".');
+
+    await act(async () => {
+      findButton(container, 'Next').click();
+    });
+    expect(onComplete).toHaveBeenCalledWith({
+      kind: 'local',
+      machineId,
+      localProjectId: 'local-1',
+      name: 'Local notes',
+    });
+
+    await act(async () => {
+      findButton(container, 'Clear search').click();
+    });
+    expect(searchInput.value).toBe('');
+    expect(document.activeElement).toBe(searchInput);
+    expect(container.textContent).toContain('3 projects');
+    expect(container.textContent).toContain('acme/alpha-api');
+    expect(container.textContent).toContain('lody/zeta-web');
+  });
+
+  it('supports keyboard navigation, Enter selection, IME guards, and Escape clearing in the project filter', async () => {
+    mocks.workspaceRepos = [
+      { fullName: 'org/alpha', private: false },
+      { fullName: 'org/beta', private: true },
+      { fullName: 'org/gamma', private: false },
+    ];
+    const onComplete = vi.fn();
+
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <ProjectsScreen onBack={vi.fn()} onSkip={vi.fn()} onComplete={onComplete} />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+    });
+
+    const searchInput = container.querySelector<HTMLInputElement>('input[role="searchbox"]');
+    if (!searchInput) throw new Error('Expected project filter searchbox');
+
+    await act(async () => {
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement?.textContent).toContain('org/alpha');
+
+    await act(async () => {
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement?.textContent).toContain('org/beta');
+
+    await act(async () => {
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement?.textContent).toContain('org/alpha');
+
+    await act(async () => {
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement).toBe(searchInput);
+
+    await act(async () => {
+      setInputValue(searchInput, 'gamma');
+    });
+    await act(async () => {
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Escape',
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowDown',
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Enter',
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+    expect(searchInput.value).toBe('gamma');
+    expect(document.activeElement).toBe(searchInput);
+
+    await act(async () => {
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    await act(async () => {
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect(searchInput.value).toBe('');
+    expect(container.textContent).toContain('3 projects');
+
+    await act(async () => {
+      searchInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+
+    await act(async () => {
+      findButton(container, 'Next').click();
+    });
+    expect(onComplete).toHaveBeenCalledWith({
+      kind: 'github',
+      repoFullName: 'org/gamma',
+      name: 'org/gamma',
+    });
+  });
+
+  it('routes onboarding Set up Lody Agent CTA and showcase chip into the Harness wizard instead of AgentConfigDialog', async () => {
+    store.set(developerModeEnabledAtom, true);
+    store.set(lodyAgentBetaEnabledAtom, true);
+    store.set(lodyAgentSpotlightSeenAtom, false);
+    store.set(desktopOnboardingPhaseAtom, 'providers');
+    store.set(localProbeResultAtom, { ok: true, machineId } as never);
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        name: 'Local Mac',
+        os: 'darwin',
+        hostType: 'local',
+        ownerUserId: 'account',
+      } as never,
+    });
+    const onCompleted = vi.fn().mockResolvedValue(true);
+
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <OnboardingOverlay onCompleted={onCompleted} />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+    });
+
+    await act(async () => {
+      findButton(container, 'Set up Lody Agent').click();
+    });
+
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+    expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
+    expect(onCompleted).toHaveBeenCalledWith(
+      expect.objectContaining({
+        entryPoint: 'lody_agent_setup',
+        sourceStep: 'providers',
+        openSettings: { tab: 'lody-agent', machineId },
+      })
+    );
+
+    // Showcase chip routes through the same Harness setup handoff rather than AgentConfigDialog.
+    onCompleted.mockClear();
+    const showcaseChip = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (button) => button.getAttribute('title') === 'Lody Agent'
+    );
+    expect(showcaseChip).toBeDefined();
+
+    await act(async () => {
+      showcaseChip!.click();
+    });
+
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+    expect(onCompleted).toHaveBeenCalledWith(
+      expect.objectContaining({
+        entryPoint: 'lody_agent_setup',
+        sourceStep: 'providers',
+        openSettings: { tab: 'lody-agent', machineId },
+      })
+    );
+  });
+
+  it('completes the onboarding route and opens Settings -> Lody Agent for the local machine', async () => {
+    const completeOnboarding = vi.fn().mockResolvedValue({ ok: true });
+    Object.defineProperty(window, 'ipc', {
+      configurable: true,
+      value: {
+        invoke: async (channel: string, ...args: unknown[]) => {
+          if (channel === 'cli.getState') return mocks.getCliState();
+          if (channel === 'app.completeOnboarding') return completeOnboarding(...args);
+          throw new Error(`unexpected invoke ${channel}`);
+        },
+        on: (channel: string, listener: (payload: unknown) => void) => {
+          if (channel === 'cli.state') return mocks.onCliState(listener);
+          return () => {};
+        },
+        send: () => {},
+      },
+    });
+    store.set(developerModeEnabledAtom, true);
+    store.set(lodyAgentBetaEnabledAtom, true);
+    store.set(lodyAgentSpotlightSeenAtom, false);
+    store.set(desktopOnboardingPhaseAtom, 'providers');
+    store.set(localProbeResultAtom, { ok: true, machineId } as never);
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        name: 'Local Mac',
+        os: 'darwin',
+        hostType: 'local',
+        ownerUserId: 'account',
+      } as never,
+    });
+    store.set(settingsDialogOpenAtom, false);
+    store.set(settingsActiveTabAtom, 'preferences');
+
+    const OnboardingComponent = OnboardingRoute.options.component!;
+    const base = createRootRoute({ component: Outlet });
+    const router = createRouter({
+      history: createMemoryHistory({ initialEntries: ['/onboarding'] }),
+      routeTree: base.addChildren([
+        createRoute({
+          getParentRoute: () => base,
+          path: '/onboarding',
+          component: OnboardingComponent,
+        }),
+        createRoute({
+          getParentRoute: () => base,
+          path: '/$workspaceName/chat',
+          component: () => <p>Workspace chat</p>,
+        }),
+      ]),
+    });
+
+    await act(async () => {
+      await router.load();
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <RouterProvider router={router} />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+    });
+
+    await act(async () => {
+      findButton(container, 'Set up Lody Agent').click();
+      await Promise.resolve();
+    });
+
+    expect(router.state.location.pathname).toBe('/workspace-1/chat');
+    expect(container.textContent).toContain('Workspace chat');
+    expect(store.get(settingsDialogOpenAtom)).toBe(true);
+    expect(store.get(settingsActiveTabAtom)).toBe('lody-agent');
+    expect(store.get(settingsSelectedMachineIdAtom)).toBe(machineId);
+    expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
+    expect(completeOnboarding).toHaveBeenCalledOnce();
+  });
+
+  it('marks Lody Agent spotlight seen on onboarding completion only when Beta spotlight is enabled', async () => {
+    store.set(developerModeEnabledAtom, false);
+    store.set(lodyAgentBetaEnabledAtom, false);
+    store.set(lodyAgentSpotlightSeenAtom, false);
+    store.set(desktopOnboardingPhaseAtom, 'summary');
+    const onCompleted = vi.fn().mockResolvedValue(true);
+
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <OnboardingOverlay onCompleted={onCompleted} />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+    });
+
+    await act(async () => {
+      findButton(container, 'Enter Lody').click();
+    });
+
+    expect(onCompleted).toHaveBeenCalledOnce();
+    expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(false);
+
+    // When both Developer mode and Lody Agent Beta are opted in, onboarding marks spotlight seen.
+    onCompleted.mockClear();
+    await act(async () => {
+      store.set(developerModeEnabledAtom, true);
+      store.set(lodyAgentBetaEnabledAtom, true);
+    });
+
+    await act(async () => {
+      findButton(container, 'Enter Lody').click();
+    });
+
+    expect(onCompleted).toHaveBeenCalledOnce();
+    expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
   });
 });
 

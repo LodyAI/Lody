@@ -136,6 +136,7 @@ export function makeLabHttpHost(input: {
       if (!accept) return respond(response, 503, { error: 'unavailable' });
       accept(request, response);
     });
+    server.keepAliveTimeout = 0;
     yield* Effect.acquireRelease(
       Effect.uninterruptible(
         Effect.promise(

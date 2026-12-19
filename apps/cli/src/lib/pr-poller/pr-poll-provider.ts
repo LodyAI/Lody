@@ -152,8 +152,10 @@ export function createGitLabPollProvider(gitHostService: GitHostService): PrPoll
           batch.targets.flatMap((t) => (t.kind === 'discovery' ? [t.discovery.branch] : []))
         ),
       ];
-      const maxBranches = Math.max(1, Math.floor(maxAliases / 3));
-      const statusIids = allStatus.slice(0, 100);
+      // Discovery uses 3 fixed GraphQL aliases regardless of branch count; cap both
+      // dimensions conservatively to stay well under GitLab's 250 complexity ceiling.
+      const maxBranches = Math.min(10, Math.max(1, maxAliases));
+      const statusIids = allStatus.slice(0, 30);
       const discoveryBranches = allBranches.slice(0, maxBranches);
       if (statusIids.length === 0 && discoveryBranches.length === 0) return null;
       return {

@@ -18,6 +18,7 @@ import {
   type ElectronPublicBrowserListProfilesResult,
   type ElectronPublicBrowserNavigateInput,
   type ElectronPublicBrowserResult,
+  type ElectronPublicBrowserSnapshotResult,
   type ElectronPublicBrowserVisibilityInput
 } from '@lody/shared/electron-ipc'
 import { getDetachedPanelWindow } from '../../detached-panel-windows'
@@ -110,6 +111,17 @@ export class PublicBrowserIpc extends ProductWindowIpcService {
       input.browserId,
       input.visible,
       input.trackInteraction
+    )
+  }
+
+  @IpcMethod()
+  async captureSnapshot(
+    raw: ElectronPublicBrowserIdInput
+  ): Promise<ElectronPublicBrowserSnapshotResult> {
+    const input = ElectronPublicBrowserIdInputSchema.parse(raw)
+    return await getIpcServiceDeps().publicBrowserService.captureSnapshot(
+      this.getSenderWindow(),
+      input.browserId
     )
   }
 

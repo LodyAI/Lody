@@ -22,6 +22,7 @@ Before changing `machine-identity.ts`, `credentials-file.ts`, or `machine-identi
 - Daemon commands borrow its replica; command cleanup failures never fence.
 - Before changing GitHub authentication or agent PATH merging, read the
   [credential broker rules](../session/worktree/AGENTS.md#git-credential-broker).
+  Managed Git, gh and credential scripts must use the CLI interpreter.
 
 - `cloud-cli-port.ts` is the sole official-build composition root for cloud clients and
   endpoint-derived adapters. Daemon runtime modules must not construct cloud SDK

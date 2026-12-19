@@ -486,6 +486,12 @@ export type AcpCapabilityCacheEntry = {
    * capability row itself; see `acp-model-config-options.ts`.
    */
   observedModelConfigOptions?: Record<string, AcpConfigOptionSummary[]>;
+  /**
+   * The source version that recorded each `observedModelConfigOptions` list.
+   * Attached beside it, so destructive maintenance can ignore an answer an
+   * older runtime gave; absent when the lists came from the probe itself.
+   */
+  observedModelConfigOptionSourceVersions?: Record<string, string>;
   /** Probe commands shown before a session reports its own list; [] confirms an empty probe. */
   availableCommands?: AcpCommandSummary[];
   /**
@@ -1039,6 +1045,7 @@ const CLAUDE_STATIC_MODES: StaticBuiltinAcpCapabilities['modes'] = [
  *   short name fits better than a glyph).
  *
  * Classification is by semantics (see each mode's description), NOT by name.
+ * Mode IDs are normalized across vendor spellings before classification.
  */
 export type PermissionModeFaceKind =
   | 'read-only'
@@ -1052,8 +1059,26 @@ export type PermissionModeFace =
   | { kind: 'hidden' }
   | { kind: PermissionModeFaceKind; tone: 'neutral' | 'warning'; render: 'icon' | 'auto-label' };
 
+/**
+ * Mode IDs come from each ACP agent's own vocabulary: Claude Code uses
+ * camelCase (`acceptEdits`, `dontAsk`, `bypassPermissions`) while Antigravity
+ * and other ACP agents use kebab-case (`accept-edits`, ...). Normalize known
+ * spellings to one canonical kebab-case form so every mode face, icon, and
+ * label reads the same semantic mode identically. Unknown IDs pass through.
+ */
+const PERMISSION_MODE_ID_ALIASES: Readonly<Record<string, string>> = {
+  acceptEdits: 'accept-edits',
+  dontAsk: 'dont-ask',
+  bypassPermissions: 'bypass-permissions',
+};
+
+export function normalizePermissionModeId(modeId: string): string {
+  return PERMISSION_MODE_ID_ALIASES[modeId] ?? modeId;
+}
+
 export function classifyPermissionModeFace(modeId: string | null | undefined): PermissionModeFace {
-  switch (modeId) {
+  if (!modeId) return { kind: 'hidden' };
+  switch (normalizePermissionModeId(modeId)) {
     // Codex (CODEX_STATIC_MODES)
     case 'read-only':
       return { kind: 'read-only', tone: 'neutral', render: 'icon' };
@@ -1063,20 +1088,21 @@ export function classifyPermissionModeFace(modeId: string | null | undefined): P
       return { kind: 'auto', tone: 'neutral', render: 'auto-label' };
     case 'agent-full-access':
     case 'danger-full-access':
+    case 'full-access':
       return { kind: 'full-access', tone: 'warning', render: 'icon' };
-    // Claude (CLAUDE_STATIC_MODES)
+    // Claude (CLAUDE_STATIC_MODES), including Antigravity's kebab-case spellings
     case 'auto':
       return { kind: 'auto', tone: 'neutral', render: 'auto-label' };
     case 'default':
       return { kind: 'hidden' };
-    case 'acceptEdits':
+    case 'accept-edits':
       return { kind: 'accept-edits', tone: 'neutral', render: 'icon' };
     case 'plan':
       return { kind: 'plan', tone: 'neutral', render: 'icon' };
-    case 'dontAsk':
+    case 'dont-ask':
       // "Don't Ask" skips the human approval prompt — flag it like full access.
       return { kind: 'deny', tone: 'warning', render: 'icon' };
-    case 'bypassPermissions':
+    case 'bypass-permissions':
       return { kind: 'full-access', tone: 'warning', render: 'icon' };
     case 'yolo':
     case 'always-approve':
@@ -1433,7 +1459,7 @@ export function computeTitleGenerationDefaults(
       continue;
     }
 
-    if (opt.category === 'mode') {
+    if (opt.category === 'mode' || opt.category === '_permission') {
       defaults[opt.id] =
         selectByLowestRank(opt.options, leastPermissionModeRank) ?? opt.currentValue;
     } else if (opt.id === 'reasoning_effort' || opt.category === 'thought_level') {
@@ -1507,7 +1533,8 @@ export type SystemNoticeName =
   | 'plugin_proposal'
   | 'agent_role_proposal'
   | 'session_fork_origin'
-  | 'agent_switched';
+  | 'agent_switched'
+  | 'session_settled';
 
 /**
  * Metadata for the agent_switched system notice emitted when a session switches to another agent.
@@ -1566,6 +1593,8 @@ export type ChatFailedReason =
   | 'acp_internal_error' // -32603: Internal JSON-RPC error
   | 'acp_upstream_api_error' // -32603 with upstream API error (500/529) - transient, retryable
   | 'acp_provider_overloaded' // provider capacity exhausted; safe to continue in a new turn
+  | 'acp_quota_exhausted' // provider quota window exhausted; wait for the reset before retrying
+  | 'acp_billing_exhausted' // provider balance/credits exhausted; top up or switch credentials
   | 'acp_session_storage_incompatible' // -32603 from an incompatible session-persistence root
   | 'acp_resource_not_found' // -32002: Resource not found
   | 'acp_request_cancelled' // -32800: Request cancelled
@@ -1575,7 +1604,7 @@ export type ChatFailedReason =
   | 'acp_parse_error' // -32700: Parse error (invalid JSON)
   | 'acp_unknown_error'; // Other ACP errors not in the predefined list
 
-export type ChatFailedCode = 'git_executable_not_found';
+export type ChatFailedCode = 'git_executable_not_found' | 'antigravity_verification_required';
 
 /**
  * Metadata for the chat_failed system notice
@@ -1621,6 +1650,24 @@ export type SessionForkOriginMeta = {
   sourceSessionId: SessionId;
   sourceTurnId: string;
   sourceTitle: string;
+};
+
+export type SessionSettledTarget = {
+  sessionId: SessionId;
+  title?: string;
+  settledAt: number;
+  deferred?: boolean;
+};
+
+export type SessionSettledSourceSession = {
+  sessionId: SessionId;
+  title?: string;
+};
+
+export type SessionSettledMeta = {
+  targets: SessionSettledTarget[];
+  sourceSession?: SessionSettledSourceSession;
+  sourceTurnId?: string;
 };
 
 /**
@@ -1738,6 +1785,7 @@ export type SystemNoticeMeta = {
   agent_role_proposal: AgentRoleProposalMeta;
   session_fork_origin: SessionForkOriginMeta;
   agent_switched: AgentSwitchedMeta;
+  session_settled: SessionSettledMeta;
 };
 
 export const SESSION_IMAGE_MAX_SIZE_BYTES = 5 * 1024 * 1024;

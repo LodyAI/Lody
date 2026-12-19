@@ -1,7 +1,7 @@
 import {
   resolveSessionPullRequestViews,
   type SessionPullRequestLifecycleFields,
-  type PrStatus,
+  type PrDisplayStatus,
   type ProjectMemberId,
   type SessionMeta,
   type SessionProjectMember,
@@ -33,7 +33,7 @@ export type SessionProjectMemberRow = {
   branch?: string;
   /** Observed line changes for this Member, when the daemon has them. */
   diff?: LineChange;
-  pr?: { url: string; number: number; status: PrStatus; ciState?: SessionPullRequestCiState };
+  pr?: { url: string; number: number; status: PrDisplayStatus; ciState?: SessionPullRequestCiState };
 };
 
 /**
@@ -67,7 +67,7 @@ export function buildSessionProjectMemberRows(
     if (!view.current || !view.repoFullName || view.number === null) continue;
     currentByRepo.set(view.repoFullName.toLowerCase(), {
       url: view.url,
-      status: view.status,
+      status: view.displayStatus,
       number: view.number,
       ...(view.ci ? { ciState: view.ci } : {}),
     });

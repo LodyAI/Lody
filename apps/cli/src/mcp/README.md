@@ -9,12 +9,13 @@ callback and HTTP streams. The deprecated Promise facade connects the existing
 SessionManager and local Machine RPC to this native Effect service. Shutdown stops
 sessions before closing the service.
 
-The system credential store uses `@napi-rs/keyring` (Keychain, Credential Manager,
-or Linux Secret Service), with no plaintext fallback. Discovery checks an actual
-Bearer challenge and validates protected-resource and issuer metadata before
-reporting OAuth support. Authorization opens only after a user action, uses PKCE,
-and discards state/code/verifier on completion, cancellation or ten-minute expiry.
-Provider consent and secure-store availability remain provider/host dependent.
+Local credentials are stored in owner-only private files under `<LodyDataDir>/mcp-auth`
+(`0700` directory, `0600` atomic files, non-symlink verification, Windows owner-only DACL),
+using a deterministic SHA-256 filename mapping shared between the TypeScript CLI and Rust
+daemon. Discovery checks an actual Bearer challenge and validates protected-resource and
+issuer metadata before reporting OAuth support. Authorization opens only after a user action,
+uses PKCE, and discards state/code/verifier on completion, cancellation or ten-minute expiry.
+Provider consent remains provider/host dependent.
 
 Selected HTTP servers receive per-runtime loopback connections. Agents get a local
 capability rather than upstream credentials; Linux also verifies socket ownership.
@@ -624,7 +625,12 @@ completion while leaving `getActiveInvocationContext().sender` author-derived.
 `validateSetParentConversation`) and `settle` (single or 1–20 batch, deduplicated after
 selector resolution, writing `settledAt = max(serverNow, lastMessageAt)` and clearing
 `snoozedUntil`, plus arming `TurnHandle.settleOnCompletion` when settling a locally
-running turn). Product-owner-approved one-sentence standing guidance in
+running turn). After `upsertDocMeta` succeeds, `settle` best-effort records a
+`system_notice` (`name: "session_settled"`) in the calling conversation's history
+(coalescing consecutive calls from the same invoking turn at the tail and recording
+`deferred: true` when a non-self target has an active local turn) and a
+`sourceSession`-attributed `session_settled` notice in each settled child
+conversation without modifying `lastMessageAt` or `unreadMessageAt`. Product-owner-approved one-sentence standing guidance in
 `lody-mcp-server.ts` (`SESSION_CREATE_EFFECTS_GUIDANCE`,
 `SESSION_COLLABORATION_GUIDANCE`) notes preferring native subagents for quick read-only
 research and settling finished sub-conversations

@@ -245,24 +245,106 @@ export function signDeviceP384(
   return signP384(key, deviceSigningInput(domain, encoding));
 }
 
+type NodeCryptoVerify = {
+  createPublicKey(input: { key: Uint8Array; format: 'der'; type: 'spki' }): unknown;
+  verify(
+    algorithm: string,
+    data: Uint8Array,
+    key: { key: unknown; dsaEncoding: 'ieee-p1363' },
+    signature: Uint8Array
+  ): boolean;
+};
+
+const P384_SPKI_PREFIX = new Uint8Array([
+  0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b,
+  0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
+]);
+
+let cachedNodeCrypto: NodeCryptoVerify | null | undefined;
+function getNodeCrypto(): NodeCryptoVerify | null {
+  if (cachedNodeCrypto !== undefined) return cachedNodeCrypto;
+  try {
+    const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } })
+      .process;
+    const mod = proc?.getBuiltinModule?.('node:crypto') as Partial<NodeCryptoVerify> | undefined;
+    cachedNodeCrypto =
+      mod && typeof mod.createPublicKey === 'function' && typeof mod.verify === 'function'
+        ? (mod as NodeCryptoVerify)
+        : null;
+  } catch {
+    cachedNodeCrypto = null;
+  }
+  return cachedNodeCrypto;
+}
+
+const NODE_VERIFY_KEY_CACHE_LIMIT = 256;
+const nodeVerifyKeyCache = new Map<string, unknown>();
+
+function cachedNodeVerifyKey(
+  nodeCrypto: NodeCryptoVerify,
+  publicKey: Uint8Array,
+  keyHex: string
+): unknown {
+  const cached = nodeVerifyKeyCache.get(keyHex);
+  if (cached !== undefined) {
+    nodeVerifyKeyCache.delete(keyHex);
+    nodeVerifyKeyCache.set(keyHex, cached);
+    return cached;
+  }
+  const spki = new Uint8Array(P384_SPKI_PREFIX.length + publicKey.length);
+  spki.set(P384_SPKI_PREFIX, 0);
+  spki.set(publicKey, P384_SPKI_PREFIX.length);
+  const key = nodeCrypto.createPublicKey({ key: spki, format: 'der', type: 'spki' });
+  if (nodeVerifyKeyCache.size === NODE_VERIFY_KEY_CACHE_LIMIT) {
+    nodeVerifyKeyCache.delete(nodeVerifyKeyCache.keys().next().value!);
+  }
+  nodeVerifyKeyCache.set(keyHex, key);
+  return key;
+}
+
 /**
  * Synchronous strict verification for replay and hosts without WebCrypto:
- * the same pre-checks as {@link verifyP384}, then `@noble/curves` ECDSA-P384
- * with SHA-384 and its low-S rule (`s > (n − 1)/2` is high), so both paths
- * accept exactly the same inputs.
+ * the same pre-checks as {@link verifyP384}, then OpenSSL via Node's builtin
+ * `node:crypto` when available (with a bounded cache of validated public
+ * `KeyObject`s) or `@noble/curves` ECDSA-P384 with SHA-384 and low-S
+ * enforcement, so every path accepts exactly the same inputs without adding
+ * any static Node import.
  */
 export function verifyP384Sync(
   publicKey: unknown,
   message: Uint8Array,
   signature: unknown
 ): Result.Result<void, ValidationError> {
-  if (!p384PublicKeyValid(publicKey))
+  if (!(publicKey instanceof Uint8Array))
+    return Result.fail(new ValidationError({ code: 'invalid-key' }));
+  const nodeCrypto = getNodeCrypto();
+  const keyHex =
+    nodeCrypto !== null && publicKey.length === 1 + 2 * COORDINATE_BYTES
+      ? hexOf(publicKey)
+      : undefined;
+  const cachedHit = keyHex !== undefined && nodeVerifyKeyCache.has(keyHex);
+  if (!cachedHit && !p384PublicKeyValid(publicKey))
     return Result.fail(new ValidationError({ code: 'invalid-key' }));
   if (!p384SignatureValid(signature))
     return Result.fail(new ValidationError({ code: 'bad-signature' }));
+  if (nodeCrypto !== null && keyHex !== undefined) {
+    const verified = Result.try({
+      try: () =>
+        nodeCrypto.verify(
+          'sha384',
+          message,
+          { key: cachedNodeVerifyKey(nodeCrypto, publicKey, keyHex), dsaEncoding: 'ieee-p1363' },
+          signature as Uint8Array
+        ),
+      catch: () => new ValidationError({ code: 'bad-signature' }),
+    });
+    return Result.isSuccess(verified) && verified.success
+      ? Result.succeed(undefined)
+      : Result.fail(new ValidationError({ code: 'bad-signature' }));
+  }
   const nobleAccepts = Result.try({
     try: () =>
-      p384.verify(signature as Uint8Array, message, publicKey as Uint8Array, {
+      p384.verify(signature as Uint8Array, message, publicKey, {
         prehash: true,
         lowS: true,
         format: 'compact',

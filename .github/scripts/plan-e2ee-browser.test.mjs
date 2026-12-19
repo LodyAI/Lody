@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { main, planE2eeBrowser } from './plan-e2ee-browser.mjs';
+import { main, planE2eeBrowser, planE2eeBrowserFromPush } from './plan-e2ee-browser.mjs';
+import { finalizeWorkspace } from './select-ci-scope.mjs';
 
 const affected = ({ seeds = [], fanout = [], files = [] }) => ({
   mode: 'affected',
@@ -69,4 +70,47 @@ test('docs-only scopes skip; full and malformed scopes fail open', () => {
   main(['node', 'plan', '--scope', join(dir, 'missing.json')], (line) => out.push(line));
   main(['node', 'plan', '--scope', join(dir, 'scope.json')], (line) => out.push(line));
   assert.deepEqual(out, ['run=true', 'run=false']);
+});
+
+test('push planning scopes before..HEAD diffs and fails open on missing or invalid SHAs', () => {
+  const workspace = finalizeWorkspace([
+    { name: '@lody/shared', dir: 'packages/shared', hasTest: true, hasTypecheck: true, workspaceDeps: [] },
+    { name: '@lody/e2ee-core', dir: 'packages/e2ee-core', hasTest: true, hasTypecheck: true, workspaceDeps: [] },
+    {
+      name: '@lody/e2ee-client',
+      dir: 'packages/e2ee-client',
+      hasTest: true,
+      hasTypecheck: true,
+      workspaceDeps: ['@lody/e2ee-core', '@lody/shared'],
+    },
+    { name: 'lody', dir: 'apps/cli', hasTest: true, hasTypecheck: true, workspaceDeps: ['@lody/shared'] },
+    { name: '@lody/components', dir: 'packages/components', hasTest: true, hasTypecheck: true, workspaceDeps: [] },
+  ]);
+  const validSha = 'a'.repeat(40);
+  const runPush = (files) =>
+    planE2eeBrowserFromPush(validSha, {
+      loadWs: () => workspace,
+      listFiles: () => files,
+    });
+
+  assert.equal(runPush(['README.md']), false);
+  assert.equal(runPush(['apps/cli/src/index.ts']), false);
+  assert.equal(runPush(['packages/components/src/pages/home.tsx']), false);
+  assert.equal(runPush(['packages/e2ee-core/src/index.ts']), true);
+  assert.equal(runPush(['packages/shared/src/index.ts']), true);
+  assert.equal(runPush(['packages/components/src/lib/e2ee-account.ts']), true);
+  assert.equal(runPush(['package.json']), true);
+
+  // Fail open on zero/invalid SHA or git errors.
+  assert.equal(planE2eeBrowserFromPush('0'.repeat(40), { loadWs: () => workspace, listFiles: () => [] }), true);
+  assert.equal(planE2eeBrowserFromPush('not-a-sha', { loadWs: () => workspace, listFiles: () => [] }), true);
+  assert.equal(
+    planE2eeBrowserFromPush(validSha, {
+      loadWs: () => workspace,
+      listFiles: () => {
+        throw new Error('git failed');
+      },
+    }),
+    true
+  );
 });

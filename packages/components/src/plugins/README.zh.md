@@ -8,21 +8,21 @@
 
 声明的 `config` 以设置行呈现：`settings-fields.tsx` 用 `@lody/ui` 控件在设置页的 `CompactSection`/`CompactRow` 语法中绘制每个字段，自定义页面同样如此。扩展页面因此不会成为一套由裸标签和浏览器原生控件组成的第二设计语言。
 
-打开开发者模式及 **Beta → 内部扩展** 后，在 **设置 → 插件 → Aqua** 点选 **Aqua Classic**。这是当前窗口的浅色预览，不会覆盖已保存的外观；再次点选、切回内置外观或关闭工作区都会还原。`themes[].styles` 声明仅在选中该主题时加载的静态 CSS 资源；顶层 `styles` 的生命周期则与扩展注册一致。[Aqua 材质](builtins/aqua/aqua.css) 移植自 [Igor Duca 的 Aqua registry](https://github.com/igorfelipeduca/aqua/tree/d72926188b9b7259bd513f1502ba8c75e60a09df)，保留其 [MIT 许可证](builtins/aqua/LICENSE)；选择为何只留在当前窗口，见[主题样式决定](../../../../.agents/notes/implemented/feature/2026-12-25-extension-theme-styles.zh.md)。
+打开开发者模式及 **Beta → 内部扩展** 后，在 **设置 → 插件 → Aqua** 点选 **Aqua Classic**。这是当前窗口的浅色预览，不会覆盖已保存的外观；再次点选、切回内置外观或关闭工作区都会还原。主题通过 `tokens.paint` 声明材质，宿主把它写到文档规定的 `--lody-paint-*` 根变量，组件 token 组据此读取，因此主题不会选中宿主 DOM，新组件也会自动继承材质。顶层 `styles` 仍只服务扩展自有标记，不用于主题。[Aqua 材质](builtins/aqua/index.ts) 移植自 [Igor Duca 的 Aqua registry](https://github.com/igorfelipeduca/aqua/tree/d72926188b9b7259bd513f1502ba8c75e60a09df)，保留其 [MIT 许可证](builtins/aqua/LICENSE)；材质契约与选择为何只留在当前窗口，见[主题材质决定](../../../../.agents/notes/implemented/feature/2026-12-15-theme-paint-tokens.zh.md)。
 
 ## 模块地图
 
-| 模块 | 职责 |
-| --- | --- |
-| `builtins/` | 编译进产品的客户端定义 |
-| `catalog-subscriber.tsx` | 工作区读取、机器 catalog 轮询与 workflow catalog 发布 |
-| `workspace-catalog.ts` | 授权机器元数据及控制、查询接口，不传输可执行代码 |
-| `client-host-provider.tsx` | 工作区准入、catalog 协调与独立清理 |
-| `client-host.ts` | 静态注册、查询失效、中止与可重试清理 |
-| `workspace-plugin-registry.ts` / `surface-factory.tsx` | 查询、命令、配置与界面扩展绑定 |
-| `workspace-client.ts` / `workspace-resources.ts` | 可见工作区投影与授权资源读取 |
-| `shell-surfaces.tsx` / `plugin-route.tsx` | 侧栏、screen、项目页、设置和 Session 面板 |
-| `../components/settings/plugin-inspector.tsx` | 内部扩展控制、生命周期与隔离诊断及工作流分享入口 |
+| 模块                                                   | 职责                                                  |
+| ------------------------------------------------------ | ----------------------------------------------------- |
+| `builtins/`                                            | 编译进产品的客户端定义                                |
+| `catalog-subscriber.tsx`                               | 工作区读取、机器 catalog 轮询与 workflow catalog 发布 |
+| `workspace-catalog.ts`                                 | 授权机器元数据及控制、查询接口，不传输可执行代码      |
+| `client-host-provider.tsx`                             | 工作区准入、catalog 协调与独立清理                    |
+| `client-host.ts`                                       | 静态注册、查询失效、中止与可重试清理                  |
+| `workspace-plugin-registry.ts` / `surface-factory.tsx` | 查询、命令、配置与界面扩展绑定                        |
+| `workspace-client.ts` / `workspace-resources.ts`       | 可见工作区投影与授权资源读取                          |
+| `shell-surfaces.tsx` / `plugin-route.tsx`              | 侧栏、screen、项目页、设置和 Session 面板             |
+| `../components/settings/plugin-inspector.tsx`          | 内部扩展控制、生命周期与隔离诊断及工作流分享入口      |
 
 ## 生命周期与调用
 
@@ -31,6 +31,8 @@
 机器查询和修改选择目标机器已启用条目的 catalog generation 和传输方式。离线返回 `machine_offline`，条目不可用或禁用返回 `not_found`，不会改发到其他机器。Worktrees 页面读取可见 Session 工作树，并调用现有授权项目 Git-state 接口，不要求 daemon 安装扩展。
 
 Screen 使用 `/$workspaceName/p/$pluginId/$screenId`；`nav: "sidebar"` 同时提供侧栏和命令面板入口。项目页使用独立地址和切换器。Session 面板用 `?panel=<pluginId>:<panelId>` 打开，宽屏与会话并列，窄屏使用抽屉。`lody.screens.setParams` 更新当前 screen 查询参数。
+
+用 `lody.files.registerEditor({ extensions: ['.excalidraw'], Component: CanvasEditor })` 注册文本编辑器。文件后缀匹配忽略大小写。原有查看器通过 `FileEditorProps` 传入 `session`、`path`、完整的 `text` 和 `active`。仅在提供 `onChange` 时可编辑，调用它并传入修改后的全文即可沿用宿主的保存流程。可预览的文本附件只读，`path` 为文件名。二进制、分页和截断内容保留原有查看器。预览开关可切回源码。
 
 离线界面优先使用 `lodyQueries`。`sessionSetAnnotation` 和 `projectSetAnnotation` 接受 `{ value }`，限制为 4 KiB UTF-8 JSON。宿主选择扩展命名空间；摘要通过 `annotations[pluginId]` 暴露值。
 
@@ -48,4 +50,4 @@ Screen 使用 `/$workspaceName/p/$pluginId/$screenId`；`nav: "sidebar"` 同时�
 
 `composer.inlineAttachments.configure` 在开启 **Beta → 内部扩展** 且在 **设置 → 插件** 中手动打开 **Inline Attachments**（默认关闭）后，启用输入框段落内的内联附件定位芯片；偏好设置位于 **设置 → 插件 → Inline Attachments**（`enabled`、`autoInsert`、`chipDetail`、`atMenuMode`），禁用扩展或关闭内部扩展时随 `AbortSignal` 即时回退为原有无位置附件行为。
 
-`builtins/pulse`（默认关闭，需在 **设置 → 插件** 中手动开启）贡献 `/$workspaceName/p/pulse/overview` 可观测性页面（周期复盘与设置体检、跨机器活跃运行编排树、单会话 Trace 瀑布流）、可选的侧栏底部入口及会话顶栏 Trace 抽屉，基于受并发上限约束的 `lodyQueries` 本地读取；偏好设置位于 **设置 → 插件 → Pulse**（`showSidebarEntry`、`showSessionHeaderAction`、`defaultRange`、`sampleLimit`）。
+`builtins/pulse`（默认关闭，需在 **设置 → 插件** 中手动开启）贡献 `/$workspaceName/p/pulse/overview` 可观测性页面（周期复盘与设置体检、跨机器活跃运行编排树、单会话 Trace 瀑布流）、可选的侧栏顶部入口及会话顶栏 Trace 抽屉，基于受并发上限约束的 `lodyQueries` 本地读取；偏好设置位于 **设置 → 插件 → Pulse**（`showSidebarEntry`、`showSessionHeaderAction`、`defaultRange`、`sampleLimit`）。复盘的轮次采样按 `turnId` 合并多次拉取的页并抑制活跃会话的重验证，见[采样合并决策](../../../../.agents/notes/implemented/bug-fix/2026-12-29-pulse-sampler-turn-merge.zh.md)。

@@ -98,3 +98,54 @@ export const readTextFromClipboard = async (ownerWindow?: Window): Promise<strin
     return null;
   }
 };
+
+/**
+ * Copy text with an HTML form beside it (a link that pastes as its label in
+ * rich editors), returning whether it succeeded. Inside a user gesture a
+ * `copy` event carries both forms; otherwise the async Clipboard API does, and
+ * a shell bridge or older browser gets the plain text only.
+ */
+export const writeRichTextToClipboard = async (
+  data: { plain: string; html: string },
+  ownerWindow?: Window
+): Promise<boolean> => {
+  const scope = ownerWindow ?? globalThis.window;
+  if (!nativeClipboard(ownerWindow) && scope?.document) {
+    const { document } = scope;
+    let written = false;
+    const onCopy = (event: ClipboardEvent) => {
+      if (!event.clipboardData) return;
+      event.clipboardData.setData('text/plain', data.plain);
+      event.clipboardData.setData('text/html', data.html);
+      event.preventDefault();
+      // The focused editor's own copy handler must not replace this payload.
+      event.stopImmediatePropagation();
+      written = true;
+    };
+    document.addEventListener('copy', onCopy, true);
+    try {
+      document.execCommand('copy');
+    } catch {
+      written = false;
+    } finally {
+      document.removeEventListener('copy', onCopy, true);
+    }
+    if (written) return true;
+    const ClipboardItemCtor = (scope as Window & { ClipboardItem?: typeof ClipboardItem })
+      .ClipboardItem;
+    if (ClipboardItemCtor && scope.navigator?.clipboard?.write) {
+      try {
+        await scope.navigator.clipboard.write([
+          new ClipboardItemCtor({
+            'text/plain': new Blob([data.plain], { type: 'text/plain' }),
+            'text/html': new Blob([data.html], { type: 'text/html' }),
+          }),
+        ]);
+        return true;
+      } catch {
+        // Fall back to the plain text below.
+      }
+    }
+  }
+  return writeTextToClipboard(data.plain, ownerWindow);
+};

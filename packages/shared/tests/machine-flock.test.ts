@@ -483,6 +483,7 @@ describe('machine Flock helpers', () => {
 
       const capabilities = getMachineFlockAcpCapabilities(readMachineFlockRowsFromFlock(flock));
       expect(capabilities[key]?.observedModelConfigOptions).toEqual({ a: [effort(['low'])] });
+      expect(capabilities[key]?.observedModelConfigOptionSourceVersions).toEqual({ a: 'v1' });
       expect(Object.keys(capabilities)).toEqual([key]);
     });
   });

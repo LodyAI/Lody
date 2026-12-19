@@ -161,19 +161,18 @@ describe('user message sender identity', () => {
     expect(document.body.textContent).not.toContain('Model: model-b');
   });
 
-  it('labels an external Ryugi author without the human profile and exposes artifact details', async () => {
-    const ryugiMessage = {
+  it('labels unlabeled external messages generically and uses explicit labels when provided without exposing human profiles', async () => {
+    const defaultExternalMessage = {
       ...message,
-      id: 'message-from-ryugi',
+      id: 'message-from-external-default',
       author: {
         v: 1 as const,
         kind: 'external' as const,
-        source: 'ryugi',
-        label: 'Ryugi',
+        source: 'artideck',
         artifact: 'document/design',
         eventType: 'ryugi-comments',
       },
-      items: [{ type: 'text', text: 'Ryugi feedback on document/design.' }],
+      items: [{ type: 'text', text: 'External feedback on document/design.' }],
     } as unknown as SessionHistoryParsed;
 
     await act(async () =>
@@ -185,7 +184,54 @@ describe('user message sender identity', () => {
             ForceDesktopLayoutProvider,
             null,
             createElement(MessageRowView, {
-              message: ryugiMessage,
+              message: defaultExternalMessage,
+              sessionId,
+              user,
+              showSenderIdentity: true,
+            })
+          )
+        )
+      )
+    );
+
+    const defaultMetadata = container?.querySelector('[data-testid="user-message-metadata"]');
+    expect(defaultMetadata?.textContent).toContain('External message');
+    expect(defaultMetadata?.textContent).not.toContain('artideck');
+    expect(container?.querySelector('button[aria-label="View profile for Maya Chen"]')).toBeNull();
+    const defaultTrigger = container?.querySelector<HTMLButtonElement>(
+      'button[aria-label="View external message details"]'
+    );
+    expect(defaultTrigger).toBeTruthy();
+    await click(defaultTrigger!);
+    expect(document.body.textContent).toContain('External message');
+    expect(document.body.textContent).toContain('Artifact: document/design');
+    expect(document.body.textContent).not.toContain('maya.chen@example.com');
+    await click(defaultTrigger!);
+
+    const labeledExternalMessage = {
+      ...message,
+      id: 'message-from-artideck',
+      author: {
+        v: 1 as const,
+        kind: 'external' as const,
+        source: 'artideck',
+        label: 'Artideck',
+        artifact: 'document/design',
+        eventType: 'ryugi-comments',
+      },
+      items: [{ type: 'text', text: 'Artideck feedback on document/design.' }],
+    } as unknown as SessionHistoryParsed;
+
+    await act(async () =>
+      root?.render(
+        createElement(
+          JotaiProvider,
+          null,
+          createElement(
+            ForceDesktopLayoutProvider,
+            null,
+            createElement(MessageRowView, {
+              message: labeledExternalMessage,
               sessionId,
               user,
               showSenderIdentity: true,
@@ -197,14 +243,14 @@ describe('user message sender identity', () => {
 
     expect(
       container?.querySelector('[data-testid="user-message-metadata"]')?.textContent
-    ).toContain('From Ryugi');
+    ).toContain('From Artideck');
     expect(container?.querySelector('button[aria-label="View profile for Maya Chen"]')).toBeNull();
     const trigger = container?.querySelector<HTMLButtonElement>(
-      'button[aria-label="View external source: Ryugi"]'
+      'button[aria-label="View external source: Artideck"]'
     );
     expect(trigger).toBeTruthy();
     await click(trigger!);
-    expect(document.body.textContent).toContain('From Ryugi');
+    expect(document.body.textContent).toContain('From Artideck');
     expect(document.body.textContent).toContain('Artifact: document/design');
     expect(document.body.textContent).not.toContain('maya.chen@example.com');
   });

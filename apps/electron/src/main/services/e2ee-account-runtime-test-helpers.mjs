@@ -1923,7 +1923,7 @@ function criticalPath(t) {
 /** The J07 shape: an approver, five member devices and a removed sixth member whose
  * removal rotated to epoch 1. The approver's next full round sends the new epoch key
  * to the five remaining devices. */
-async function rotatedTeam(t, latency) {
+async function rotatedTeam(t, latency, { beforeRotate } = {}) {
   const f = await twoDeviceMemberJoin(t, { latency })
   await f.approver.open('team')
   const joined = async (joiner, submitted, accountId) => {
@@ -1944,6 +1944,7 @@ async function rotatedTeam(t, latency) {
     others.push(other)
   }
   await f.approver.removeMember('team', others.at(-1).submitted.requestId)
+  beforeRotate?.()
   await f.approver.updateKeys('team')
   return f
 }

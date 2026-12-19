@@ -1,0 +1,239 @@
+# apps/cli-rs
+
+Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformance harness defined by [`specs/rust-cli-daemon-architecture.md`](../../specs/rust-cli-daemon-architecture.md).
+
+## Workspace layout
+
+- `bins/lody` — CLI/daemon composition root (`lody`). Default build wires the pure local composition without linking `lody-backend`; `--features connected` links vendor-neutral backend implementations.
+- `bins/lody-app-server` — Desktop resident app-server composition root (`lody-app-server`) providing three-role isolation, bidirectional JSON-RPC 2.0 + binary frame routing, and schema codegen. Default build stays local-only; `--features connected` enables optional `lody-backend` integration.
+- `crates/env` (`lody-env`) — Single source of truth for all environment variable names (`keys`), proxy and loopback `NO_PROXY` forwarding, `ELECTRON_RUN_AS_NODE` filtering, allowlisted `mcp-stdio` spawn environment construction, and typed process environment loaders (`HostEnv`, `McpStdioEnv`, `ConformanceEnv`), enforced workspace-wide via `clippy.toml`.
+- `crates/ports` (`lody-ports`) — Pure port traits and shared domain identifiers (`MachineIdentityPort`, `EnginePort`, `ScheduleRepoPort`, `HistoryPort`, `InboxStorePort`, `ScheduleLedgerPort`, `AutomationStorePort`, `AutomationSandboxPort`, `PrPollerStorePort`, `AcpLauncherPort`, `WorktreePort`, `BackendPort`, `McpServerTransport`, `VerifiedPrincipal` including `AgentSession`).
+- `crates/kernel` (`lody-kernel`) — Pure deterministic session, turn, bounded 30s late-stream presence lease, native `sessionActivity`, unified-inbox, 5-field POSIX/IANA-TZ Schedule slot planner (DST nonexistent-wall-time skip, misfire, overlap, retry, single-deferred-run capacity gate), Automation wait/continuation receipt transitions, and PR-poller token-bucket/lane-fairness state machines; zero I/O, zero clock, zero async runtime.
+- `crates/app` (`lody-app`) — Single application command/query interface and caller authorization (`enforce_command_policy` / `enforce_query_policy`) shared across CLI, MCP, local IPC, and remote RPC.
+- `crates/runtime` (`lody-runtime`) — Actor supervision, per-workspace event-driven Schedule & Automation deadline supervisors, automatic delivery of unconsumed delegated results to idle plaintext Loro sessions (including recovery on mount), host-owned managed background runs (`orphan_started_runs` interrupted recovery without duplicate spawn), resource leases, invoking-session owner verification, worktree `base_branch` preservation, per-turn workspace MCP selection alongside the built-in Lody mount, `portable-pty` session terminal manager, GitHub PR/actions HTTP poller client, and execution of `lody-kernel` actions against `lody-ports`.
+- `crates/entry` (`lody-entry`) — Pure protocol projections over `lody-app`: CLI commands (including `lody machine restore-id`), stateless `lody mcp-stdio` bridge over `/mcp-control`, local IPC (`probe`, `control` with `/project-control`, `worktree/*`, `/mcp-control`, and `/automation-control` routes, and `terminal.sock` NDJSON PTY server), in-process Streamable HTTP MCP server (`/mcp` projecting `VerifiedPrincipal::AgentSession` for `lody_schedule`, `lody_automation`, and `lody_catalog`), and remote RPC.
+- `crates/sqlite` (`lody-sqlite`) — Cross-process `FileStorageLease` (`fd-lock` + yield handoff), 5-tier `LocalMachineIdentityStore` (`credentials.json` v3, `machine-id`, host-fingerprint anchor, deterministic HMAC-SHA256, and offline `restore-id` backups), and single-owner Node-schema-compatible SQLite stores (`operations.sqlite3`, `schedules.sqlite` execution ledger `schedule_cursors` + `schedule_runs`, `pr-poller-state.sqlite3` with corrupt-DB self-healing, `automations/<sha256([machineId, workspaceId])>.sqlite` v4).
+- `crates/sandbox` (`lody-sandbox`) — Isolated QuickJS (`rquickjs`) CodeMode condition evaluator (`16 MiB` memory limit, `512 KiB` stack limit, interrupt deadline, `<= 32` host calls, `128 KiB` tool I/O bound, frozen `ctx.read` / unauthenticated `GET`/`HEAD` `ctx.fetch` / workdir-contained no-shell `ctx.exec`).
+- `crates/lody-agent` (`lody-agent`) — Machine-level agent runtime and Sorbet control surface (`AgentRuntimePort`, `AgentSessionHandle`, `SorbetControlPort`, `SorbetControlCommand`, `StoreMirrorSink`), `ACP over stdio` client (including `_lody/session/activity_update` v1, acknowledged `steering` capability negotiation & 3-state `Applied | NotApplied | Unknown` handshake, HTTP, stdio, and negotiated SSE `mcpServers` mounting, and isolated `_lody/session/archive` negotiation), process-group containment, and proxy-aware SHA-256 verified managed runtime artifact installer (`reqwest` + offline bundle).
+- `crates/worktree` (`lody-worktree`) — Git worktrees with preserved `base_branch`, lightweight git summary, paginated branch queries & guarded branch checkout, root-contained project/worktree file listing & reads (including binary image base64 previews), picker directory browsing & atomic folder creation, `SKILL.md` frontmatter & SHA-256 fingerprint scanning, host-side file path search ranking, `LTD1` v2 FastCDC + `gzip`/`zstd` content-addressed `TurnDiffStore` (`WorktreeBranch` with `git_diff_base_ref_candidates` vs `UncommittedOnly` scopes), and `.gitignore`-aware parallel file tree scanning (`ignore`).
+- `crates/engine` (`lody-engine`) — Official Rust `loro-repo-engine` / `flock-rs` / `loro` adapter implementations (`LoroEngineHub`, `RepoEngineClient`, `ExecutionIntentAuthority`, `FlockProjectStore`, `EngineScheduleRepo`, `RoostHistoryStore`, `data_plane`, `roost_transport`, `session_loro`, `session_read`, `agent_store`, and `workspace_bundle`).
+- `crates/backend` (`lody-backend`) — Connected and self-hosted implementations (`BackendProfile` auto-discovery, OIDC/CA, negotiated upload, artifact registry, SCM/tunnel, E2EE ledger/custody, Iroh).
+- `crates/scripted-acp` (`lody-scripted-acp`) — Pure-Rust deterministic `ACP over stdio` agent double with explicit file barriers.
+- `crates/conformance` (`lody-conformance`) — Black-box business behavior harness for single-target runs, A/B baseline-vs-candidate comparison, and shared-directory handoff (`Node -> Rust -> Node`).
+
+## Code Collab v3
+
+Electron probes `code-collab/v3-context` over authenticated local IPC. The Rust
+daemon advertises Browse and DiffList independently. `v3-query` pages directory
+entries, search hits and path checks. `v3-diff` pages current or retained Turn
+metadata. Both cap the complete request and response at 262,144 bytes each.
+Continuation and replay recheck access to the session and registered root.
+An expired Turn cannot substitute a comparison with current disk contents.
+
+Local Files and Diff use verified references, optional inline content and
+independently encoded blocks of up to 64 KiB. A completed range ends even if
+the file continues. An omitted inline range requests the first block.
+Local Save requires a working receipt store. Small edits use a single conditional
+write. Larger edits stage blocks under a save ID before committing. A lost reply
+is resolved by querying that ID. Conflicts return metadata and an optional read
+handle while the client keeps its draft.
+
+These requests do not start watches or publish FI or FIS. Turn settlement
+refreshes owner and member statistics with a conditional Meta write. The
+ordinary Streams read adapter is enabled by default on connected Rust hosts.
+Set `LODY_CODE_COLLAB_V3_STREAMS_READ=0` to disable it. Only an unset value
+or an explicit `1` enables it. It requires an HTTPS grant
+verifier and successful registration of the current capability
+snapshot. Older backends can still register the machine without v3.
+The host verifies each signed RPC locally and checks the target and parent
+Sessions. Concurrent reads share the backend decision for the same identity
+and Session. Authorization expires at the backend deadline, within two minutes.
+The response uses a secret shared by the broker with the requesting device
+and target host over HTTPS. AES-GCM binds the result to the exact signed
+request. The public Session-derived key wraps read requests. Ordinary workspace
+stream readers can observe read parameters.
+No revocation subscription is required. Known local revocation and archival
+still stop delivery immediately.
+
+Ordinary remote saves require `LODY_CODE_COLLAB_V3_STREAMS_SAVE=1`, enabled
+reads, a working receipt ledger and successful registration of the Save
+capability. Hosts retry read-only registration when a backend rejects Save.
+Only a non-guest machine owner with a separate write grant can save. The
+client encrypts each save payload with a machine key derived for this request
+and signs the ciphertext. The Host caches read and write grants separately,
+checks the device proof for every operation and rechecks access before
+replacement. On a lost reply, query the original save ID before retrying.
+If the outcome is unknown, preserve the draft.
+
+An active encrypted RPC worker advertises Browse, Files, DiffList and Diff
+in encrypted machine metadata. These hints select a protocol. The host verifies the signed
+request, current device and grants on every call. Browse and Files require machine
+owner access. Session read access covers retained turn diffs and current diffs on
+session-exclusive roots. Shared roots also require machine read access for
+current diffs. Each request and reply fits one frame, including the hex-encoded
+JSON envelope within 256 KiB. A continuation rechecks the caller, root and
+underlying comparison before returning blocks. E2EE v3 Save remains disabled. See the [protocol proposal](../../specs/code-collab-v3.md) for rollout requirements.
+
+### Native mobile reads
+
+For ordinary workspaces, the Rust mobile client checks the authenticated
+machine directory for a unique owner entry with read capabilities. It shares
+that result across machines and pages for up to two minutes within one
+workspace and login. It signs each request with an ephemeral device key and
+accepts only a reply bound to the signature and target machine. Switching
+workspaces or accounts discards the cached directory and credentials.
+
+The client uses the signed E2EE read methods when both the
+machine and the active encrypted worker advertise the matching version.
+`listDir` and `workspaceChanges` accept a limit of 1–128 entries. Follow
+`nextCursor` even on an empty page. A `limited` result cannot establish a
+complete total. A stale cursor requires reopening the first page.
+
+`fileDiff` and `turnDiff` return appendable UTF-8 windows for each side.
+The client verifies v3 block digests and checks each completed side.
+`readFile` never reports a prefix as a complete file. Larger previews use
+`readFileChunk` with the same revision. For hosts with only DiffBlobs v1,
+the client reads the selected file in 64 KiB ranges and verifies a whole
+side before display, with a 1 MiB limit per side. Legacy methods remain
+available on older hosts. Verification failures never select a weaker
+protocol. These reads do not subscribe to file-index streams.
+
+## Single-file CLI and Web preview
+
+After installing the workspace dependencies and initializing the ACP submodules,
+run `pnpm --dir apps/cli run build:rust` from the repository root. Ship only
+`apps/cli-rs/target/release/lody` (`lody.exe` on Windows). The build prepares
+adapters, then compresses and embeds the JavaScript payloads. For a local-only
+build run `pnpm --dir apps/cli run build:rust-assets` first and build the Rust
+binary with `--features embedded-js` alone. Cargo-only developer builds can omit
+this feature and retain the external adapter layout.
+
+Release packaging (`apps/electron/scripts/rust-cli-packaging.mjs`) builds Linux
+binaries with `cargo zigbuild --target <triple>.2.28`, so they load on glibc 2.28
+hosts such as Debian 10, RHEL 8 and Ubuntu 20.04. A plain `cargo build` on a new
+distribution links that host's newer glibc symbols (GLIBC_2.38 on Ubuntu 24.04).
+Packaging fails when `readelf` reports a required GLIBC or GLIBCXX version above
+the floor. CI installs the pinned zig toolchain from
+`apps/electron/scripts/linux-zig-toolchain.txt`.
+
+On first use, Preview and Node-based built-ins share one verified Node distribution
+under `$LODY_DATA_DIR/runtimes/node/<archive-sha256>`. No system Node, TypeScript or
+npm is required. The host needs tar and initial download access. The public channel
+falls back to the pinned upstream Node distribution. A configured mirror must serve
+`/api/runtimes/node/<version>/<archive>`. Cached runtimes are reusable across daemon
+upgrades. Embedded JS unpacks into a separate content-addressed directory.
+DeepSeek, MiniMax and Sorbet may also need npm registry access on first launch.
+Sorbet on Linux also needs a working OS sandbox with bubblewrap, socat and
+ripgrep. Provider sign-in and model configuration are still separate.
+
+The preview worker starts on demand and exits when idle. No Node daemon or Node
+MCP server is required.
+
+Rust handles session access, local IPC, ordinary workspace RPC and Loro updates.
+The worker uses the CLI PreviewService for loopback probes, the authenticated
+local proxy and Quick Tunnels. Remote process termination and encrypted workspace
+preview control are outside this integration. Without the worker bundle, the
+standalone binary retains the legacy local candidate interface.
+
+## GitHub session worktrees
+
+The connected daemon checks the workspace repository catalog before preparing a
+missing checkout on the execution machine. For an enabled private repository,
+the cloud adapter requests a repository credential with the workspace CLI login.
+Git receives a URL-scoped authorization header only for clone, fetch and default
+branch discovery. The credential is never saved in the remote URL or Git config.
+If authorization fails, check the workspace GitHub App's repository access.
+Public repositories continue to use non-interactive host Git. Each new session gets its own branch based on the requested remote
+branch. Reopening an existing checkout preserves local edits without fetching.
+If only the checkout was removed, recovery uses the recorded branch and fails
+when it is gone instead of silently starting over.
+
+## Managed cloud schedules
+
+The daemon reads `LODY_MACHINE_HOST_TYPE` at startup. The exact value `cloud`
+after trimming whitespace publishes a managed machine in workspace metadata.
+All other values publish a user machine, including when `LODY_PLATFORM=cloud`
+selects the connected backend.
+
+Only set this on a platform-provisioned host. Scheduled wake needs a backend
+alarm for that machine and a workspace service identity for execution. A
+personal CLI login on a Tonbo VM cannot supply that identity.
+
+## Experimental cloud provider management
+
+The connected daemon publishes resource samples in machine presence and handles
+ordinary workspace requests for machine status, Agent configuration, built-in
+runtime installation, capability refresh and sign-in. The local build does not
+start this listener. Sign-in may still require the provider CLI on the host.
+
+Use an isolated test account and data directory. The experimental Agent store
+reads migrated TypeScript v1 files under `agent-configs/` and imports older
+Rust files from `loro/` on first use. Run one owner per data directory.
+Background setup keeps launch settings private and publishes the display
+projection after verification. Per-account isolation is not implemented. A successful probe
+alone does not establish that an Agent can complete a turn.
+
+## Mobile Recovery Vault
+
+The `e2eeRecovery` RPC uses an independent recovery device (R) for each
+workspace membership. `vaultSetup` seals the unlocked encrypted workspaces.
+With `method: "file"`, save the returned `recoveryFileB64` as decoded, canonical
+`vault-v1` bytes. Supplying `newPassword` adds an alternative unlock method for
+the same vault. Password-only setup uses `method: "password"`.
+
+For `vaultRestore`, supply the workspace ID and either `fileBase64` or
+`password`. The runtime verifies the package against the signed ledger and
+retrieves R's epoch envelope. R signs a fresh personal device admission.
+`vaultReplace` rotates R for one unlocked workspace within the same vault.
+It keeps the file and password valid. Whole-account vault replacement is
+separate and remains unavailable through this RPC.
+
+The Convex append uses `signerCredential` for R and `credentialHash` for the
+new device. Mailbox fetch uses `credential`. The self-host server keeps a
+digest for append retries so it can compare requests without retaining the
+signer secret. Never log recovery inputs or file results.
+
+## Local namespace storage
+
+Following [whitepaper §1.2](../../specs/e2ee/whitepaper.md#12-scope-and-assumptions),
+the daemon, app server and mobile client keep local namespace databases in standard
+SQLite (`schema_version = 1`), readable by local tools. On first access after unlock,
+the engine atomically decrypts legacy `schema_version = 2` files in place using the
+original device custody. A missing or incorrect key leaves the file sealed for retry.
+Subsequent opens need no storage key. Workspace unlock, device key protection and
+encrypted sync still apply.
+
+## Build and verification
+
+Build and test both default (`local`) and `connected` compositions:
+
+```sh
+cargo test --manifest-path apps/cli-rs/Cargo.toml --workspace
+cargo test --manifest-path apps/cli-rs/Cargo.toml --workspace --all-features
+```
+
+Verify that the default local binaries do not link `lody-backend`:
+
+```sh
+cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody
+cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody --features connected
+cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server
+cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server --features connected
+```
+
+## Running conformance checks
+
+Run the business conformance suite against a single CLI target:
+
+```sh
+LODY_CONFORMANCE_BIN="node apps/cli/dist/index.js" \
+  cargo test --manifest-path apps/cli-rs/Cargo.toml -p lody-conformance
+```
+
+Run A/B differential comparison plus shared-data-directory handoff (`baseline -> candidate -> baseline`):
+
+```sh
+LODY_CONFORMANCE_BASELINE_BIN="node apps/cli/dist/index.js" \
+LODY_CONFORMANCE_CANDIDATE_BIN="apps/cli-rs/target/debug/lody" \
+  cargo test --manifest-path apps/cli-rs/Cargo.toml -p lody-conformance
+```

@@ -13,11 +13,13 @@ import {
   type ReactNode,
   Children,
   createContext,
+  Fragment,
   lazy,
   useState,
   useContext,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useLayoutEffect,
   useRef,
@@ -28,7 +30,7 @@ import { createPortal } from 'react-dom';
 import { buildTodayLink, type SessionId } from '@lody/shared';
 import { useAtomValue, useStore } from 'jotai';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
-import { parseAppSessionUrl } from '@/lib/session-app-url';
+import { parseAnyTodayLink, parseAppSessionUrl } from '@/lib/session-app-url';
 import type { StreamdownProps } from '@lobehub/streamdown';
 import Markdown, {
   defaultUrlTransform,
@@ -103,8 +105,13 @@ import { findSessionSearchOccurrences } from '@/lib/session-chat-search';
 import type { ConversationFontSize } from '@/atoms/settings';
 import { MarkdownFencedCodeBlock } from './markdown-code-block';
 import { GenuiSurface } from './genui/genui-surface';
-import { GENUI_CATALOG } from './genui/genui-catalog';
-import { remarkGenuiInline } from './genui/remark-genui-inline';
+import { GenuiSurfaceScopeContext } from './genui/genui-surface-scope-context';
+import {
+  GENUI_CATALOG,
+  GENUI_INLINE_CONTAINER_SUBTREES,
+  GENUI_INLINE_LEAF_TAGS,
+} from './genui/genui-catalog';
+import { remarkGenuiInline, type InlineGenuiTree } from './genui/remark-genui-inline';
 import { MarkdownDiffBlock } from './markdown-diff-block';
 import { MarkdownMermaidBlock } from './markdown-mermaid-block';
 import {
@@ -1350,7 +1357,11 @@ const readCodeElement = (pre: HastElement | undefined) => {
   };
 };
 
-function MarkdownPre({ node, ...props }: ComponentPropsWithoutRef<'pre'> & ExtraProps) {
+function MarkdownPre({
+  node,
+  genuiScope,
+  ...props
+}: ComponentPropsWithoutRef<'pre'> & ExtraProps & { genuiScope?: string }) {
   const block = readCodeElement(node);
   if (!block) return <pre {...props} />;
   if (block.language === 'mermaid' && !block.isIncomplete) {
@@ -1359,11 +1370,13 @@ function MarkdownPre({ node, ...props }: ComponentPropsWithoutRef<'pre'> & Extra
   if (block.language === 'diff') return <MarkdownDiffBlock {...block} />;
   if (block.language === 'genui') {
     const offset = node?.position?.start.offset;
+    const localId = offset === undefined ? `code:${block.code}` : `genui@${offset}`;
+    const surfaceId = genuiScope ? `${genuiScope}/${localId}` : localId;
     return (
       <GenuiSurface
         code={block.code}
         streaming={block.isIncomplete}
-        surfaceId={offset === undefined ? undefined : `genui@${offset}`}
+        surfaceId={surfaceId}
         fallback={<MarkdownFencedCodeBlock {...block} />}
       />
     );
@@ -1607,6 +1620,7 @@ const createMarkdownComponents = ({
   compact,
   flush,
   partStyles,
+  genuiScope,
 }: {
   partStyles?: MarkdownPartStyles;
   copyAgentFileLabel: string;
@@ -1620,6 +1634,7 @@ const createMarkdownComponents = ({
   headingAnchors: boolean;
   compact: boolean;
   flush: boolean;
+  genuiScope?: string;
 }): Components => ({
   p: ({ children, className, node: _node, ...props }) => (
     <p
@@ -1745,7 +1760,7 @@ const createMarkdownComponents = ({
       )}
     />
   ),
-  pre: (props) => <MarkdownPre {...props} />,
+  pre: (props) => <MarkdownPre {...props} genuiScope={genuiScope} />,
   code: (props: MarkdownCodeProps) => {
     const { className, children, style: _style, node: _node, ...rest } = props;
     return (
@@ -1778,7 +1793,8 @@ const createMarkdownComponents = ({
         </MarkdownSessionLink>
       );
     }
-    const linkedToday = parseTodayLink(href);
+    // A Today node's https address (from a trusted origin) shows as the same chip.
+    const linkedToday = parseAnyTodayLink(href);
     if (linkedToday) {
       return (
         <MarkdownTodayLink target={linkedToday} inert={readonly}>
@@ -1862,9 +1878,41 @@ const createMarkdownComponents = ({
   picture: (props: MarkdownPictureProps) => <>{props.children}</>,
   ...({
     'genui-inline': ({ node: hastNode }: { node?: { properties?: Record<string, unknown> } }) => {
+      const renderTree = (
+        item: InlineGenuiTree,
+        allowedDescendants: ReadonlySet<string>,
+        isRoot: boolean,
+        key?: number
+      ): ReactNode => {
+        if (!isRoot && !allowedDescendants.has(item.tag)) return null;
+        const renderer = GENUI_CATALOG[item.tag];
+        if (!renderer) return null;
+        const renderedChildren = item.children?.map((child, idx) =>
+          typeof child === 'string' ? child : renderTree(child, allowedDescendants, false, idx)
+        );
+        const element = renderer({ ...item.props, children: renderedChildren });
+        return key === undefined ? element : <Fragment key={key}>{element}</Fragment>;
+      };
+
+      const rawTree = hastNode?.properties?.['dataGenuiTree'];
+      if (typeof rawTree === 'string') {
+        try {
+          const tree = JSON.parse(rawTree) as InlineGenuiTree;
+          const allowed =
+            tree && typeof tree.tag === 'string'
+              ? GENUI_INLINE_CONTAINER_SUBTREES[tree.tag]
+              : undefined;
+          if (!allowed || typeof tree.props !== 'object' || tree.props === null) return null;
+          return <>{renderTree(tree, allowed, true)}</>;
+        } catch {
+          return null;
+        }
+      }
+
       const tag = hastNode?.properties?.['dataGenuiTag'];
       const raw = hastNode?.properties?.['dataGenuiProps'];
-      const renderer = typeof tag === 'string' ? GENUI_CATALOG[tag] : undefined;
+      const renderer =
+        typeof tag === 'string' && GENUI_INLINE_LEAF_TAGS.has(tag) ? GENUI_CATALOG[tag] : undefined;
       let props: Record<string, unknown> | undefined;
       try {
         const parsed: unknown = typeof raw === 'string' ? JSON.parse(raw) : undefined;
@@ -2127,6 +2175,10 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   }));
   const { t } = useTranslation();
   const readonly = useContext(SessionReadonlyContext);
+  const surfaceScope = useContext(GenuiSurfaceScopeContext);
+  const instanceScopeId = useId();
+  const blockScope = searchBlockId ?? `md:${instanceScopeId}`;
+  const genuiScope = surfaceScope ? `${surfaceScope}/${blockScope}` : blockScope;
   const getAgentFileLinkContextMenuItems = useContext(AgentFileLinkContextMenuItemsContext);
   const containerRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -2176,6 +2228,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
       compact,
       flush,
       partStyles,
+      genuiScope,
     });
     return allowImages
       ? components
@@ -2191,6 +2244,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
     compact,
     flush,
     partStyles,
+    genuiScope,
   ]);
 
   const components = useSelectionStableValue(currentComponents);

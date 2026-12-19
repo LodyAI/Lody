@@ -12,3 +12,12 @@ export const scheduleRegistryAtom = atom<{
 
 /** Explicit retries are handled by the one workspace-shell subscription. */
 export const scheduleRegistryRetryAtom = atom(0);
+
+/**
+ * One-shot handoff for opening a schedule detail modal on desktop without
+ * keeping `/$workspaceName/schedules/$scheduleId` in router history.
+ */
+export const pendingDesktopScheduleModalAtom = atom<{
+  workspaceName: string;
+  scheduleId: string;
+} | null>(null);

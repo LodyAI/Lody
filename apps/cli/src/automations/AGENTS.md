@@ -96,8 +96,9 @@
   [Decision](../../../../.agents/notes/implemented/bug-fix/2026-12-05-automation-policies-per-tab-scope.md).
 - Auto delivery sends only quick-action text and undiscoverable facts after the
   Session and its Tabs settle and the PR head is rechecked.
-  The daemon never mutates GitHub. Keep its per-kind repair limit and one merge
-  request per head; exhausted limits stop with a reason, never retry. Non-busy
+  The daemon never mutates GitHub. Keep repair limits, one `mark_ready` per draft
+  PR, one merge per head, and the 8-state wire status vocabulary; exhausted limits
+  stop with a reason, never retry. Non-busy
   receipt blocks surface as `stalled` (`request_blocked` + `blockReason`) without
   ending the enablement (60-second grace for transient blocks); agents without
   Core `sessionActivity` v1 follow the shared `lateActivity` contract rather than

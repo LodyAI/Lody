@@ -95,6 +95,26 @@ describe('parsePrPollBatchResponse', () => {
     });
   });
 
+  it('sets queuedForMerge from isInMergeQueue only on open PRs', () => {
+    const body = successFixtureBody();
+    body.data.repository.p0 = prNode(101, { isInMergeQueue: true, mergeQueueEntry: null });
+    body.data.repository.p1 = prNode(102, {
+      isDraft: true,
+      isInMergeQueue: true,
+      mergeQueueEntry: { id: 'stale-entry' },
+      mergeable: null,
+      mergeStateStatus: 'DRAFT',
+    });
+    const result = parsePrPollBatchResponse(body, makeBatch());
+    expect(result.kind).toBe('success');
+    if (result.kind !== 'success') return;
+    expect(result.batch.pullRequests[0]?.pr).toMatchObject({
+      status: 'open',
+      queuedForMerge: true,
+    });
+    expect(result.batch.pullRequests[1]?.pr?.queuedForMerge).toBeUndefined();
+  });
+
   it('a per-alias null (deleted/moved PR) is a CONFIRMED missing PR (ok: true)', () => {
     const body = successFixtureBody();
     (body.data.repository as Record<string, unknown>).p1 = null;

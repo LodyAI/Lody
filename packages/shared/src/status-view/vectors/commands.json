@@ -32,7 +32,7 @@
             "isPinned": false,
             "pinSectionId": null,
             "orderKey": null,
-            "snoozedUntil": 1795222800000,
+            "snoozedUntil": null,
             "settledAt": null,
             "focusRestoredAt": null,
             "openedById": "root",
@@ -53,6 +53,40 @@
             "settledAt": null,
             "focusRestoredAt": null,
             "openedById": "child",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "later-child",
+            "title": "later-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": 1795222800000,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": "root",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "settled-child",
+            "title": "settled-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": null,
+            "settledAt": 1795215600000,
+            "focusRestoredAt": null,
+            "openedById": "root",
             "isWorking": false,
             "isWaitingPermission": false,
             "canManage": true,
@@ -128,7 +162,7 @@
     },
     {
       "name": "snooze-opened-tree",
-      "description": "Including opened sub-conversations reaches every descendant, also ones the list does not show.",
+      "description": "Including opened sub-conversations reaches only visible descendants in the same Status partition, leaving other tiers and hidden rows alone.",
       "state": {
         "sessions": [
           {
@@ -156,7 +190,7 @@
             "isPinned": false,
             "pinSectionId": null,
             "orderKey": null,
-            "snoozedUntil": 1795222800000,
+            "snoozedUntil": null,
             "settledAt": null,
             "focusRestoredAt": null,
             "openedById": "root",
@@ -177,6 +211,40 @@
             "settledAt": null,
             "focusRestoredAt": null,
             "openedById": "child",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "later-child",
+            "title": "later-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": 1795222800000,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": "root",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "settled-child",
+            "title": "settled-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": null,
+            "settledAt": 1795215600000,
+            "focusRestoredAt": null,
+            "openedById": "root",
             "isWorking": false,
             "isWaitingPermission": false,
             "canManage": true,
@@ -250,15 +318,6 @@
         },
         {
           "type": "session",
-          "sessionId": "hidden-child",
-          "access": "manage",
-          "patch": {
-            "snoozedUntil": 1795305600000,
-            "settledAt": null
-          }
-        },
-        {
-          "type": "session",
           "sessionId": "child",
           "access": "manage",
           "patch": {
@@ -307,7 +366,7 @@
             "isPinned": false,
             "pinSectionId": null,
             "orderKey": null,
-            "snoozedUntil": 1795222800000,
+            "snoozedUntil": null,
             "settledAt": null,
             "focusRestoredAt": null,
             "openedById": "root",
@@ -328,6 +387,40 @@
             "settledAt": null,
             "focusRestoredAt": null,
             "openedById": "child",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "later-child",
+            "title": "later-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": 1795222800000,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": "root",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "settled-child",
+            "title": "settled-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": null,
+            "settledAt": 1795215600000,
+            "focusRestoredAt": null,
+            "openedById": "root",
             "isWorking": false,
             "isWaitingPermission": false,
             "canManage": true,
@@ -454,7 +547,7 @@
     },
     {
       "name": "settle-tree-tolerates-clock-skew",
-      "description": "settledAt is max(now, lastMessageAt) per target, and clears snoozedUntil.",
+      "description": "settledAt is max(now, lastMessageAt) per visible same-partition target, leaving other tiers and hidden rows alone.",
       "state": {
         "sessions": [
           {
@@ -482,7 +575,7 @@
             "isPinned": false,
             "pinSectionId": null,
             "orderKey": null,
-            "snoozedUntil": 1795222800000,
+            "snoozedUntil": null,
             "settledAt": null,
             "focusRestoredAt": null,
             "openedById": "root",
@@ -503,6 +596,40 @@
             "settledAt": null,
             "focusRestoredAt": null,
             "openedById": "child",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "later-child",
+            "title": "later-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": 1795222800000,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": "root",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "settled-child",
+            "title": "settled-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": null,
+            "settledAt": 1795215600000,
+            "focusRestoredAt": null,
+            "openedById": "root",
             "isWorking": false,
             "isWaitingPermission": false,
             "canManage": true,
@@ -575,15 +702,6 @@
         },
         {
           "type": "session",
-          "sessionId": "hidden-child",
-          "access": "manage",
-          "patch": {
-            "settledAt": 1795219200000,
-            "snoozedUntil": null
-          }
-        },
-        {
-          "type": "session",
           "sessionId": "child",
           "access": "manage",
           "patch": {
@@ -632,7 +750,7 @@
             "isPinned": false,
             "pinSectionId": null,
             "orderKey": null,
-            "snoozedUntil": 1795222800000,
+            "snoozedUntil": null,
             "settledAt": null,
             "focusRestoredAt": null,
             "openedById": "root",
@@ -653,6 +771,40 @@
             "settledAt": null,
             "focusRestoredAt": null,
             "openedById": "child",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "later-child",
+            "title": "later-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": 1795222800000,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": "root",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "settled-child",
+            "title": "settled-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": null,
+            "settledAt": 1795215600000,
+            "focusRestoredAt": null,
+            "openedById": "root",
             "isWorking": false,
             "isWaitingPermission": false,
             "canManage": true,
@@ -702,7 +854,7 @@
       },
       "command": {
         "type": "moveToFocus",
-        "sessionId": "child",
+        "sessionId": "later-child",
         "includeOpened": false
       },
       "env": {
@@ -716,7 +868,7 @@
       "expected": [
         {
           "type": "session",
-          "sessionId": "child",
+          "sessionId": "later-child",
           "access": "manage",
           "patch": {
             "snoozedUntil": null,
@@ -5285,6 +5437,352 @@
         ]
       },
       "expected": []
+    },
+    {
+      "name": "settle-skips-other-tier-and-hidden-children",
+      "description": "When a Focus parent has no visible children in Focus (only Later, Settled, hidden, or a Focus grandchild behind a Later parent), settling with includeOpened touches only the parent.",
+      "state": {
+        "sessions": [
+          {
+            "id": "root",
+            "title": "root",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": "80",
+            "snoozedUntil": null,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": null,
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "later-child",
+            "title": "later-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": 1795222800000,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": "root",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "focus-grandchild-behind-later",
+            "title": "focus-grandchild-behind-later",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": null,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": "later-child",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "settled-child",
+            "title": "settled-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": null,
+            "settledAt": 1795215600000,
+            "focusRestoredAt": null,
+            "openedById": "root",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          }
+        ],
+        "sections": [],
+        "sectionsLoaded": true,
+        "canManageSections": true,
+        "nowMs": 1795219200000,
+        "related": [
+          {
+            "id": "hidden-focus-child",
+            "title": "hidden-focus-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": null,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": "root",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          }
+        ]
+      },
+      "command": {
+        "type": "settle",
+        "sessionId": "root",
+        "includeOpened": true
+      },
+      "env": {
+        "nowMs": 1795219200000,
+        "randomBytes": [
+          17,
+          34,
+          51
+        ]
+      },
+      "expected": [
+        {
+          "type": "session",
+          "sessionId": "root",
+          "access": "manage",
+          "patch": {
+            "settledAt": 1795219200000,
+            "snoozedUntil": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "snooze-later-parent-only-affects-later-children",
+      "description": "Snoozing a Later parent with includeOpened affects only children visible under it in Later, leaving Focus and Settled children alone.",
+      "state": {
+        "sessions": [
+          {
+            "id": "later-root",
+            "title": "later-root",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": 1795222800000,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": null,
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "later-child",
+            "title": "later-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": 1795226400000,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": "later-root",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "focus-child",
+            "title": "focus-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": null,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": "later-root",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "settled-child",
+            "title": "settled-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": null,
+            "settledAt": 1795215600000,
+            "focusRestoredAt": null,
+            "openedById": "later-root",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          }
+        ],
+        "sections": [],
+        "sectionsLoaded": true,
+        "canManageSections": true,
+        "nowMs": 1795219200000
+      },
+      "command": {
+        "type": "snooze",
+        "sessionId": "later-root",
+        "until": 1795305600000,
+        "includeOpened": true
+      },
+      "env": {
+        "nowMs": 1795219200000,
+        "randomBytes": [
+          17,
+          34,
+          51
+        ]
+      },
+      "expected": [
+        {
+          "type": "session",
+          "sessionId": "later-root",
+          "access": "manage",
+          "patch": {
+            "snoozedUntil": 1795305600000,
+            "settledAt": null
+          }
+        },
+        {
+          "type": "session",
+          "sessionId": "later-child",
+          "access": "manage",
+          "patch": {
+            "snoozedUntil": 1795305600000,
+            "settledAt": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "settle-pinned-parent-only-affects-same-section-children",
+      "description": "Settling a Pinned parent with includeOpened affects only sub-conversations rendered under it in the same pin section.",
+      "state": {
+        "sessions": [
+          {
+            "id": "pin-work",
+            "title": "pin-work",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": true,
+            "pinSectionId": "work",
+            "orderKey": "7F80",
+            "snoozedUntil": null,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": null,
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "carried-child",
+            "title": "carried-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": false,
+            "pinSectionId": null,
+            "orderKey": null,
+            "snoozedUntil": null,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": "pin-work",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "other-section-child",
+            "title": "other-section-child",
+            "lastMessageAt": 1795215600000,
+            "lastReadAt": 1795215600000,
+            "isPinned": true,
+            "pinSectionId": "home",
+            "orderKey": "80",
+            "snoozedUntil": null,
+            "settledAt": null,
+            "focusRestoredAt": null,
+            "openedById": "pin-work",
+            "isWorking": false,
+            "isWaitingPermission": false,
+            "canManage": true,
+            "canPrefer": true
+          }
+        ],
+        "sections": [
+          {
+            "id": "work",
+            "name": "Work",
+            "orderKey": "80"
+          },
+          {
+            "id": "home",
+            "name": "Home",
+            "orderKey": "8180"
+          }
+        ],
+        "sectionsLoaded": true,
+        "canManageSections": true,
+        "nowMs": 1795219200000
+      },
+      "command": {
+        "type": "settle",
+        "sessionId": "pin-work",
+        "includeOpened": true
+      },
+      "env": {
+        "nowMs": 1795219200000,
+        "randomBytes": [
+          17,
+          34,
+          51
+        ]
+      },
+      "expected": [
+        {
+          "type": "session",
+          "sessionId": "pin-work",
+          "access": "manage",
+          "patch": {
+            "settledAt": 1795219200000,
+            "snoozedUntil": null,
+            "isPinned": false,
+            "pinSectionId": null
+          }
+        },
+        {
+          "type": "session",
+          "sessionId": "carried-child",
+          "access": "manage",
+          "patch": {
+            "settledAt": 1795219200000,
+            "snoozedUntil": null
+          }
+        }
+      ]
     }
   ]
 }

@@ -126,19 +126,19 @@ Member 或待添加的仓库进行匹配。能自动探测到的关系会直接�
 “`proto` 是 `api` 的子模块 `proto/`”；用户可以取消，也可以为探测不到的情况手动指定。
 设定后，这个 Member 就是**子模块 Member**：
 
-- 不单独拉取，也不平铺到主目录。父 Member 的 worktree 创建后执行
-  `git submodule update --init --recursive`，子模块 Member 出现在父 Member 的子模块
-  路径下，例如 `api/proto/`。
+- 不单独拉取，也不平铺到主目录。父 Member 的 worktree 创建后，Lody 仅非递归地初始化
+  该已配置的子模块 Member（`git submodule update --init -- <path>`），子模块 Member
+  出现在父 Member 的子模块路径下，例如 `api/proto/`。
 - 子模块检出时是游离 HEAD。Lody 随后在这个路径上，从父仓库记录的提交新建任务分支；
   基准是 gitlink 提交，不是子仓库的默认分支。
 - 它仍然是一个完整的 Member：单独观测分支和状态，单独发现 PR。Lody 保留这层关系，
   主要是为了正确关联 PR：Create PR 先为子模块创建 PR，再为父仓库创建更新指针的 PR，
   并在父 PR 中链接子 PR；合并顺序提示子模块先合。
-- 始终和父 Member 一起物化；父 Member 的 worktree 无论如何都会检出它声明的所有子模块。
+- 始终和父 Member 一起物化；物化阶段只检出已配置为 Member 的子模块。
 - 创建对话时会校验：父仓库的基准提交中，该路径仍是指向同一仓库的子模块。不一致时
   报告给用户，不静默改为平铺。
-- 没有被设为 Member 的子模块也会被 `--recursive` 初始化，可以修改，但不会被观测，
-  也不会产生 PR。
+- 没有被设为 Member 的子模块在物化阶段保持未初始化，由 Agent 后续按需动态拉取；
+  若后续被初始化，可以修改，但不会被观测、不会产生 PR，且其中未保存的提交仍会阻止归档。
 
 ## Project 说明
 

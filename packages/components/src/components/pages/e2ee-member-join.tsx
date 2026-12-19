@@ -194,7 +194,8 @@ function JoinProgress(props: { current: number }) {
 type Runtime = Pick<
   E2eeWorkspaceRuntime,
   'prepareMemberJoin' | 'pendingMemberJoin' | 'claimMemberJoin'
->;
+> &
+  Partial<Pick<E2eeWorkspaceRuntime, 'cancelPendingMemberJoin'>>;
 type Props = {
   offer: E2eeMemberOffer;
   linkSecret?: string;
@@ -428,9 +429,14 @@ function parseRecoveryAnchor(
   }
   return null;
 }
+function errorMessage(cause: unknown) {
+  return cause instanceof Error ? cause.message : undefined;
+}
 function memberJoinFailureKey(cause: unknown) {
   if (isWasmUnavailableError(cause)) return 'e2ee.failure.wasmUnavailable.body';
   if (isLocalStorageFailure(cause)) return localStorageFailureKey('team');
+  if (requestFailureCode(cause) === 'already_member' || errorMessage(cause) === 'already_member')
+    return 'e2ee.team.alreadyMember';
   if (
     /^(?:e2ee_)?(?:invite|invitation|member_invitation|member_join)_(?:expired|invalid|not_found|unavailable|rejected)$/.test(
       requestFailureCode(cause) ?? ''
@@ -489,6 +495,8 @@ function JoinSession({
 }: Props) {
   const { t } = useTranslation();
   const [request, setRequest] = useState<{ requestId: string; state: string } | null>(null);
+  // This device's un-admitted request from another invitation for the same workspace.
+  const [otherPending, setOtherPending] = useState<{ requestId: string } | null>(null);
   const [ready, setReady] = useState(false);
   // A resumed join the host reports as already joined shows as joined at once; one claim
   // still runs to confirm it, and its answer replaces the hint.
@@ -543,6 +551,8 @@ function JoinSession({
             setReady(true);
             setUnconfirmed(true);
           }
+        } else if (pending?.requestId && !pending.joined) {
+          setOtherPending({ requestId: pending.requestId });
         }
       })
       .catch((cause: unknown) => {
@@ -690,13 +700,19 @@ function JoinSession({
         linkSecret ? { linkSecret } : undefined
       );
       clearPendingJoinLinkSecret(offer.token);
-      if (current()) setRequest({ requestId: result.requestId, state: result.state });
+      if (current()) {
+        setOtherPending(null);
+        setRequest({ requestId: result.requestId, state: result.state });
+      }
     } catch (cause) {
       if (current()) setError(memberJoinFailureKey(cause));
       try {
         const pending = await runtime.pendingMemberJoin?.(offer.workspaceId);
-        if (current() && pending?.requestId && sameMemberOffer(pending.offer, offer))
-          setRequest({ requestId: pending.requestId, state: 'pending' });
+        if (current() && pending?.requestId) {
+          if (sameMemberOffer(pending.offer, offer))
+            setRequest({ requestId: pending.requestId, state: 'pending' });
+          else if (!pending.joined) setOtherPending({ requestId: pending.requestId });
+        }
       } catch {
         /* Keep saved originals and the first failure. */
       }
@@ -705,6 +721,33 @@ function JoinSession({
       if (current()) setBusy(false);
     }
   };
+  /** Cancel this device's earlier, never-admitted request, then submit this invitation.
+   * An earlier request that is already being admitted is resumed instead. */
+  const cancelPreviousAndAccept = async () => {
+    if (working.current || !runtime?.cancelPendingMemberJoin || !otherPending) return;
+    working.current = true;
+    setBusy(true);
+    setError(null);
+    let proceed = false;
+    try {
+      const result = await runtime.cancelPendingMemberJoin(
+        offer.workspaceId,
+        otherPending.requestId
+      );
+      if (!current()) return;
+      if (result.state === 'cancelled') proceed = true;
+      else setRequest({ requestId: otherPending.requestId, state: result.state });
+      setOtherPending(null);
+    } catch (cause) {
+      if (current()) setError(memberJoinFailureKey(cause));
+    } finally {
+      working.current = false;
+      if (current()) setBusy(false);
+    }
+    if (proceed) await accept();
+  };
+  // The relay or a fresh membership check can report membership after submission.
+  const memberAlready = alreadyMember || error === 'e2ee.team.alreadyMember';
   const available = preview?.status === 'available' ? preview : null;
   const pinMatches = Boolean(available && sameMemberOffer(available.offer, offer));
   const native = Boolean(
@@ -724,6 +767,7 @@ function JoinSession({
   else if (!native) message = runtime ? 'e2ee.team.joinUpgrade' : 'e2ee.team.desktopRequired';
   else if (ready) message = 'e2ee.team.ready';
   else if (alreadyMember && !request) message = 'e2ee.team.alreadyMember';
+  else if (otherPending && !request) message = 'e2ee.team.previousJoinPending';
   else if (terminal) message = 'e2ee.team.rejected';
   else if (request?.state === 'committed') message = 'e2ee.team.waitingKey';
   else if (request) message = 'e2ee.team.waitingApproval';
@@ -913,11 +957,34 @@ function JoinSession({
                 native &&
                 !recovering &&
                 !ready &&
-                !alreadyMember &&
+                !memberAlready &&
                 !terminal &&
                 pinMatches &&
                 available?.matchesRecipient !== false &&
-                !request && (
+                !request &&
+                otherPending &&
+                runtime?.cancelPendingMemberJoin && (
+                  <Button
+                    data-testid="e2ee-invitation-cancel-previous"
+                    disabled={busy}
+                    onClick={() => void cancelPreviousAndAccept()}
+                  >
+                    {t('e2ee.team.cancelPreviousJoin')}
+                  </Button>
+                )}
+              {!loading &&
+                !wasmUnavailable &&
+                accountId &&
+                emailVerified &&
+                native &&
+                !recovering &&
+                !ready &&
+                !memberAlready &&
+                !terminal &&
+                pinMatches &&
+                available?.matchesRecipient !== false &&
+                !request &&
+                !(otherPending && runtime?.cancelPendingMemberJoin) && (
                   <Button
                     data-testid="e2ee-invitation-submit"
                     disabled={busy}
@@ -938,7 +1005,7 @@ function JoinSession({
                   {t('e2ee.team.checkStatus')}
                 </Button>
               )}
-              {!loading && (ready || (alreadyMember && !request)) && (
+              {!loading && (ready || (memberAlready && !request)) && (
                 <Button
                   onClick={() =>
                     onWorkspaceRequested(

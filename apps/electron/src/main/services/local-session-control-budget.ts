@@ -24,6 +24,7 @@ export function resolveLocalSessionControlTimeoutMs(message: LocalSessionControl
     case 'machine/acp-binary-install':
       return BINARY_INSTALL_TIMEOUT_MS
     case 'session/image-prepare-local':
+    case 'today/asset-store-local':
     case 'session/attachment-prepare':
     case 'session/file-send-local':
       return FILE_SEND_TIMEOUT_MS
@@ -40,6 +41,7 @@ export function resolveLocalSessionControlTimeoutMs(message: LocalSessionControl
     case 'session/image-upload':
     case 'session/file-upload':
     case 'session/image-resolve-local':
+    case 'today/asset-resolve-local':
     case 'session/history-read':
     case 'session/history-write':
     case 'session/preview-candidate-report':

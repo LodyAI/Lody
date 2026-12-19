@@ -19,6 +19,7 @@ import {
   type ChatComposerImageItem,
 } from '@/components/chat/chat-composer';
 import type { AttachmentAddMenuMcp } from '@/components/chat/attachment-add-menu';
+import type { SlashHubController } from '@/components/mentions/slash-hub-types';
 import { ErrorBoundary } from '@/components/error-boundary';
 import type { MentionProjectSource } from '@/components/mentions/mention-project-file-source';
 import { ArrowUp, CornerDownLeft, Settings } from 'lucide-react';
@@ -267,6 +268,8 @@ export interface ChatLandingViewProps {
   onFileRetry?: (id: string) => void;
   /** Per-turn MCP selection, rendered inside the composer's "+" menu. */
   mcp?: AttachmentAddMenuMcp;
+  /** Desktop Composer Slash Command Hub controller. */
+  slashHub?: SlashHubController;
   /** Selector node displayed above the textarea (e.g., repo, branch) */
   topSelector?: ReactNode;
   /** Selector node displayed inside the input footer (e.g., model, mode) */
@@ -412,6 +415,7 @@ export function ChatLandingView({
   onFileRemove,
   onFileRetry,
   mcp,
+  slashHub,
   topSelector,
   footerSelector,
   bottomBar,
@@ -708,6 +712,8 @@ export function ChatLandingView({
         onFileRemove={submissionPending ? undefined : onFileRemove}
         onFileRetry={submissionPending ? undefined : onFileRetry}
         mcp={mcp}
+        slashHub={isMobile ? undefined : slashHub}
+        commandsEnabled={!isDialogLayout}
         topSelector={topSelector}
         footerSelector={footerSelector}
         bottomBar={bottomBar}

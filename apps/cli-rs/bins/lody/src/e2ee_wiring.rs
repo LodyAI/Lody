@@ -1,0 +1,1988 @@
+//! Host composition & wiring for connected E2EE daemon lifecycle, keyrings,
+//! Red Line 5 SQLite wipe fence / journal / derivation quota, and encrypted `lody-ec` RPCs.
+
+#![forbid(unsafe_code)]
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use lody_app::{ApplicationService, LocalE2eeControlPort, RemoteE2eeRpcEnvelope};
+use lody_backend::{
+    CloudSyncBridge, ControllerCustodyMode, E2eeKeyringBridgePort, E2eeMachineControllerConfig,
+    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eeRemovedTombstone, E2eeRpcEnvelope,
+    E2eeRpcLiveMode, E2eeRpcRequestHandler, E2eeRpcTokenSource, E2eeStreamsRpcTransport,
+    E2eeWipeFencePort, E2eeWorkspaceAccessProvider, LocalFsE2eeWipeFence, ServerProfile,
+    WorkspaceAccessRpcTokenSource, load_server_bearer_token, load_server_profile,
+};
+use lody_core::e2ee::rpc_secret::{
+    E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES, E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES,
+    E2eeRpcLane, e2ee_code_collab_v3_response_envelope_bytes,
+    e2ee_code_collab_v3_sealed_envelope_bytes, e2ee_rpc_policy, is_code_collab_v3_e2ee_method,
+};
+use lody_core::{MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4};
+use lody_engine::LoroEngineHub;
+use lody_engine::e2ee_keyring::{HubKeyringAdapter, HubKeyringSigner, HubKeyringState};
+use lody_env::HostEnv;
+use lody_ports::{
+    BackendNetworkPolicy, CANONICAL_LODY_CLOUD_ORIGIN, ClockPort, MachineId, PortError,
+    PortErrorKind, PortResult, WorkspaceId,
+};
+use lody_runtime::e2ee_gateway::{
+    ContinuationSourceTurn, DaemonE2eeBusinessRpcExecutor, E2eeBusinessRpcExecutor,
+    HumanExecutionRoot, JournaledRpc, LedgerE2eeWorkspaceTrust, MachineKeyProvider,
+    MachineSharingReadPort, MemberDerivationReservation, REALTIME_CLOCK_SKEW_LIMIT_MS,
+    RealtimeClaimPermit, RealtimeClaimResult, RealtimeJournalRecord, RealtimeJournalRequest,
+    RealtimeJournalState, RealtimeRequestKey, VerifiedLedgerSnapshot, VerifiedLedgerSnapshotSource,
+    VerifiedWorkspaceLifecycle,
+};
+use lody_runtime::{
+    ContinuationProvenancePort, DaemonRuntime, E2eeWorkspaceTrustPort, MemberDerivationQuota,
+    MemberDerivationQuotaStorePort, RealtimeJournal, RealtimeJournalStorePort,
+};
+use lody_sqlite::{
+    E2eeWipeFenceStore, MemberDerivationQuotaReservation, MemberDerivationScope, PendingWipeRecord,
+    RealtimeJournalClaimOutcome, RealtimeJournalClaimRequest, RealtimeJournalEntry,
+    RealtimeJournalEntryState, RealtimeJournalKey, RemovedTombstone,
+    SqliteMemberDerivationQuotaStore, SqliteRealtimeJournalStore,
+};
+use lody_telemetry::ResultObserveExt as _;
+use lody_telemetry::serde_json::{self, Value, json};
+use loro_e2ee::NamespaceKeyringState;
+use loro_e2ee::loro_e2ee_core::content::{
+    CONTENT_NONCE_BYTES, ContentError, ContentErrorKind, ContentPurpose, derive_content_key_v1,
+    open_content_v1, parse_p384_signing_key, seal_content_v1_with_nonce,
+};
+use loro_e2ee_core::protocol::ledger::Role;
+use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+#[cfg(all(feature = "dev-custody", not(debug_assertions)))]
+compile_error!("dev-custody must never be enabled in release builds");
+
+const E2EE_REALTIME_JOURNAL_DB: &str = "e2ee-realtime-journal.db";
+const E2EE_DERIVATION_QUOTA_DB: &str = "e2ee-derivation-quota.db";
+
+/// Holds all wired E2EE components for a composed [`DaemonRuntime`].
+pub struct WiredE2eeBundle {
+    pub controller: Arc<E2eeMachineLifecycleController>,
+    pub keyring_bridge: Arc<HubKeyringBridgeAdapter>,
+    pub trust: Arc<dyn E2eeWorkspaceTrustPort>,
+    pub realtime_journal: Arc<RealtimeJournal>,
+    pub quota: Arc<MemberDerivationQuota>,
+    pub local_control: Arc<dyn LocalE2eeControlPort>,
+    network: BackendNetworkPolicy,
+    machine_id: String,
+    effective_data_dir: PathBuf,
+    business_rpc_executor: Mutex<Option<Arc<dyn E2eeBusinessRpcExecutor>>>,
+    clock: Arc<dyn ClockPort>,
+}
+
+impl WiredE2eeBundle {
+    /// Creates all connected E2EE adapters before `open_standard_daemon_host!` so `LedgerE2eeWorkspaceTrust`
+    /// and `e2ee_remote_control_enabled: true` are injected directly into [`DaemonRuntime`] at construction.
+    pub fn prepare(
+        host_env: &HostEnv,
+        effective_data_dir: &Path,
+        machine_id: impl Into<String>,
+        clock: Arc<dyn ClockPort>,
+    ) -> PortResult<Self> {
+        let machine_id = machine_id.into();
+        let network = build_network_policy(host_env);
+        let (profile, auth_token) = resolve_profile_and_token(host_env, &network)?;
+        let custody_mode = resolve_custody_mode(host_env);
+
+        let keyring_bridge = Arc::new(HubKeyringBridgeAdapter::deferred(
+            LocalFsE2eeWipeFence::new(effective_data_dir),
+        ));
+        let wipe_fence_store = Arc::new(E2eeWipeFenceStore::new(effective_data_dir));
+        let wipe_fence: Arc<dyn E2eeWipeFencePort> =
+            Arc::new(SqliteWipeFenceAdapter::new(wipe_fence_store));
+
+        let mut cfg = E2eeMachineControllerConfig::new(
+            profile,
+            effective_data_dir.to_path_buf(),
+            machine_id.clone(),
+            Arc::clone(&clock),
+        );
+        cfg.custody_mode = custody_mode;
+        cfg.auth_token = auth_token;
+        cfg.keyring_bridge = Arc::clone(&keyring_bridge) as Arc<dyn E2eeKeyringBridgePort>;
+        cfg.wipe_fence = wipe_fence;
+        if host_env.e2ee_dev_custody {
+            cfg.e2ee_wiping_barrier_file = host_env.e2ee_wiping_barrier_file.clone();
+        }
+
+        let controller = Arc::new(E2eeMachineLifecycleController::new(cfg)?);
+        let trust_adapter = Arc::new(ControllerLedgerTrustAdapter::new(Arc::clone(&controller)));
+        let trust: Arc<dyn E2eeWorkspaceTrustPort> = Arc::new(LedgerE2eeWorkspaceTrust::new(
+            MachineId(machine_id.clone()),
+            Arc::clone(&trust_adapter) as Arc<dyn VerifiedLedgerSnapshotSource>,
+            Arc::clone(&trust_adapter) as Arc<dyn MachineKeyProvider>,
+            Some(Arc::clone(&trust_adapter) as Arc<dyn MachineSharingReadPort>),
+        ));
+
+        let journal_store = Arc::new(SqliteJournalPortAdapter::open(
+            effective_data_dir.join(E2EE_REALTIME_JOURNAL_DB),
+        )?);
+        let realtime_journal = Arc::new(RealtimeJournal::new(journal_store));
+
+        let quota_store = Arc::new(SqliteQuotaPortAdapter::open(
+            effective_data_dir.join(E2EE_DERIVATION_QUOTA_DB),
+        )?);
+        let provenance = Arc::new(ControllerProvenanceAdapter::new(Arc::clone(&controller)));
+        let quota = Arc::new(MemberDerivationQuota::new(
+            MachineId(machine_id.clone()),
+            quota_store,
+            provenance,
+        ));
+
+        let local_control: Arc<dyn LocalE2eeControlPort> = Arc::new(
+            ControllerLocalControlAdapter::new(Arc::clone(&controller), Arc::clone(&clock)),
+        );
+
+        Ok(Self {
+            controller,
+            keyring_bridge,
+            trust,
+            realtime_journal,
+            quota,
+            local_control,
+            network,
+            machine_id,
+            effective_data_dir: effective_data_dir.to_path_buf(),
+            business_rpc_executor: Mutex::new(None),
+            clock,
+        })
+    }
+
+    /// Completes post-runtime binding (`HubKeyringAdapter`, `LocalE2eeControlPort`, `RealtimeJournal`,
+    /// `MemberDerivationQuota`, `CloudSyncBridge`), restores persisted E2EE workspaces (running
+    /// `resume_pending_wipes()` first), and enables remote control.
+    pub async fn bind_and_restore(
+        &self,
+        runtime: &DaemonRuntime,
+        engine_hub: Arc<LoroEngineHub>,
+        cloud_bridge: Option<&Arc<CloudSyncBridge>>,
+    ) -> PortResult<Vec<String>> {
+        self.keyring_bridge.attach_hub(engine_hub);
+        let executor: Arc<dyn E2eeBusinessRpcExecutor> =
+            Arc::new(DaemonE2eeBusinessRpcExecutor::new(
+                Arc::new(runtime.clone()) as Arc<dyn ApplicationService>,
+                runtime.code_collab_rpc(),
+                MachineId(self.machine_id.clone()),
+                Some(self.effective_data_dir.clone()),
+            ));
+        runtime
+            .e2ee_gateway()
+            .set_business_rpc_executor(Arc::clone(&executor));
+        *self.business_rpc_executor.lock() = Some(executor);
+        runtime.set_local_e2ee_control(Arc::clone(&self.local_control));
+        runtime.set_realtime_journal(Arc::clone(&self.realtime_journal));
+        runtime.set_member_derivation_quota(Arc::clone(&self.quota));
+        runtime.set_e2ee_remote_control_enabled(true);
+        if let Some(bridge) = cloud_bridge {
+            let provider = Arc::clone(&self.controller) as Arc<dyn E2eeWorkspaceAccessProvider>;
+            bridge.set_e2ee_provider(Some(provider));
+        }
+        self.controller.restore_persisted_workspaces().await
+    }
+
+    /// Synchronous counterpart to [`Self::bind_and_restore`] for `StorageOnly` oneshots (e.g. `lody pair --offer`).
+    pub fn bind_and_restore_sync(
+        &self,
+        runtime: &DaemonRuntime,
+        engine_hub: Arc<LoroEngineHub>,
+        cloud_bridge: Option<&Arc<CloudSyncBridge>>,
+    ) -> PortResult<Vec<String>> {
+        block_on_controller_fut(self.bind_and_restore(runtime, engine_hub, cloud_bridge))
+    }
+
+    /// Spawns a cancellation-coupled background supervisor running `E2eeStreamsRpcTransport` loops
+    /// on `lody-ec` for every active unlocked E2EE workspace, draining all workers on `shutdown`.
+    pub fn start_streams_rpc_supervisor(
+        &self,
+        runtime: Arc<DaemonRuntime>,
+        live_mode: E2eeRpcLiveMode,
+        shutdown: CancellationToken,
+    ) -> PortResult<JoinHandle<()>> {
+        let access_provider = Arc::clone(&self.controller) as Arc<dyn E2eeWorkspaceAccessProvider>;
+        let token_source: Arc<dyn E2eeRpcTokenSource> =
+            Arc::new(WorkspaceAccessRpcTokenSource(access_provider));
+        let transport = Arc::new(E2eeStreamsRpcTransport::new(
+            &self.network,
+            Arc::clone(&self.clock),
+            token_source,
+        )?);
+        let e2ee_v3_snapshot = runtime.e2ee_code_collab_v3_context_snapshot();
+        let handler: Arc<dyn E2eeRpcRequestHandler> = Arc::new(RealtimeRpcStreamHandler {
+            controller: Arc::clone(&self.controller),
+            runtime,
+            journal: Arc::clone(&self.realtime_journal),
+            clock: Arc::clone(&self.clock),
+        });
+        let controller = Arc::clone(&self.controller);
+        let keyring_bridge = Arc::clone(&self.keyring_bridge);
+        let sync_controller = Arc::clone(&self.controller);
+        let sync_shutdown = shutdown.clone();
+        let machine_id = self.machine_id.clone();
+
+        Ok(tokio::spawn(async move {
+            let sync_handle = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(1500));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        () = sync_shutdown.cancelled() => break,
+                        _ = interval.tick() => {
+                            let ws_ids = sync_controller.list_managed_workspace_ids();
+                            for ws_id in ws_ids {
+                                if sync_shutdown.is_cancelled() {
+                                    break;
+                                }
+                                let state = sync_controller.mount_state(&ws_id);
+                                if !state.is_fail_closed()
+                                    && let Err(sync_err) = sync_controller.sync_workspace_e2ee(&ws_id).await
+                                {
+                                    lody_telemetry::tracing::debug!(workspace_id = %ws_id, error = %sync_err, "e2ee periodic workspace sync failed");
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            run_streams_supervisor(
+                controller,
+                CodeCollabV3Publisher {
+                    bridge: keyring_bridge,
+                    snapshot: e2ee_v3_snapshot,
+                },
+                transport,
+                handler,
+                machine_id,
+                live_mode,
+                shutdown,
+            )
+            .await;
+            if let Err(join_err) = sync_handle.await {
+                lody_telemetry::tracing::debug!(error = %join_err, "e2ee workspace sync supervisor join failed");
+            }
+        }))
+    }
+}
+
+/// Resolves custody mode strictly: `DeterministicDev` only when compiled with `dev-custody` AND
+/// `host_env.e2ee_dev_custody == true`; otherwise production [`ControllerCustodyMode::OsOrFile`].
+pub fn resolve_custody_mode(host_env: &HostEnv) -> ControllerCustodyMode {
+    #[cfg(feature = "dev-custody")]
+    if host_env.e2ee_dev_custody {
+        return ControllerCustodyMode::DeterministicDev;
+    }
+    let _flag = host_env.e2ee_dev_custody;
+    ControllerCustodyMode::OsOrFile
+}
+
+fn build_network_policy(host_env: &HostEnv) -> BackendNetworkPolicy {
+    BackendNetworkPolicy {
+        custom_ca_bundle_path: crate::env_ca_bundle_path(host_env),
+        https_proxy: host_env.https_proxy.clone(),
+        no_proxy: host_env.no_proxy.clone(),
+        ..BackendNetworkPolicy::default()
+    }
+}
+
+fn resolve_profile_and_token(
+    host_env: &HostEnv,
+    network: &BackendNetworkPolicy,
+) -> PortResult<(ServerProfile, Option<String>)> {
+    if let Some(mut profile) = load_server_profile(&host_env.data_dir)? {
+        if profile.network.custom_ca_bundle_path.is_none() {
+            profile.network.custom_ca_bundle_path = network.custom_ca_bundle_path.clone();
+        }
+        let token = load_server_bearer_token(&host_env.data_dir, &profile);
+        return Ok((profile, token));
+    }
+    let origin = host_env
+        .server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(CANONICAL_LODY_CLOUD_ORIGIN);
+    let control_origin = host_env
+        .auth_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(origin);
+    let auth_origin = host_env
+        .auth_site_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(control_origin);
+    let discovery_json = json!({
+        "schemaVersion": 1,
+        "instanceId": "default",
+        "controlApiUrl": control_origin,
+        "streamsSyncUrl": origin,
+        "authIssuerUrl": auth_origin
+    })
+    .to_string();
+    let profile = ServerProfile::from_discovery_json(origin, &discovery_json, network.clone())?;
+    let token = load_server_bearer_token(&host_env.data_dir, &profile);
+    Ok((profile, token))
+}
+
+// ---------------------------------------------------------------------------
+// 1. HubKeyringBridgeAdapter (`LoroEngineHub` + `HubKeyringAdapter` -> `E2eeKeyringBridgePort`)
+// ---------------------------------------------------------------------------
+
+/// Bridges the lifecycle controller to the hub keyring and legacy migration keys.
+pub struct HubKeyringBridgeAdapter {
+    adapter: OnceLock<(Arc<LoroEngineHub>, HubKeyringAdapter)>,
+    _fallback_fence: LocalFsE2eeWipeFence,
+}
+
+impl HubKeyringBridgeAdapter {
+    pub fn new(hub: Arc<LoroEngineHub>, fallback_fence: LocalFsE2eeWipeFence) -> Self {
+        let bridge = Self::deferred(fallback_fence);
+        bridge.attach_hub(hub);
+        bridge
+    }
+
+    pub fn deferred(fallback_fence: LocalFsE2eeWipeFence) -> Self {
+        Self {
+            adapter: OnceLock::new(),
+            _fallback_fence: fallback_fence,
+        }
+    }
+
+    fn require_hub(&self) -> PortResult<&Arc<LoroEngineHub>> {
+        self.adapter
+            .get()
+            .map(|(hub, _)| hub)
+            .ok_or_else(|| PortError::capability_unavailable("engine keyring hub not attached"))
+    }
+
+    pub fn attach_hub(&self, hub: Arc<LoroEngineHub>) {
+        let keyring = HubKeyringAdapter::new(Arc::clone(&hub));
+        if self.adapter.set((hub, keyring)).is_err() {
+            lody_telemetry::tracing::debug!("HubKeyringBridgeAdapter hub already attached");
+        }
+    }
+
+    pub fn engine_hub(&self) -> Option<Arc<LoroEngineHub>> {
+        self.adapter.get().map(|(hub, _)| Arc::clone(hub))
+    }
+
+    fn require_adapter(&self) -> PortResult<&HubKeyringAdapter> {
+        self.adapter
+            .get()
+            .map(|(_, a)| a)
+            .ok_or_else(|| PortError::capability_unavailable("engine keyring hub not attached"))
+    }
+}
+
+#[async_trait]
+impl E2eeKeyringBridgePort for HubKeyringBridgeAdapter {
+    async fn apply_state(
+        &self,
+        workspace_id: &str,
+        state: &NamespaceKeyringState,
+    ) -> PortResult<()> {
+        let adapter = self.require_adapter()?;
+        let hub_state = HubKeyringState {
+            genesis: state.genesis,
+            content_version: state.content_version,
+            admitted_writers: BTreeSet::new(),
+            admitted_devices: state.admitted_devices.clone(),
+            epoch_keys: state
+                .epoch_keys
+                .iter()
+                .map(|(ep, key)| (u32::from(*ep), **key))
+                .collect(),
+            seal_epoch: state.seal_epoch.map(u32::from),
+            local_signer: state.local_signer.as_ref().map(|s| HubKeyringSigner {
+                writer: s.writer.clone(),
+                device_id: s.device_id,
+                signing_key: s.p384_private_key.to_vec(),
+            }),
+            sealing_held: state.sealing_held,
+            receiving_held: state.receiving_held,
+        };
+        adapter.apply_state(&WorkspaceId(workspace_id.to_string()), &hub_state)
+    }
+
+    async fn clear_namespace(&self, workspace_id: &str) -> PortResult<()> {
+        self.forget_at_rest_key(workspace_id);
+        match self.adapter.get() {
+            Some((_, adapter)) => adapter.clear_namespace(&WorkspaceId(workspace_id.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    async fn drop_namespace_fail_closed(&self, workspace_id: &str) -> PortResult<()> {
+        self.forget_at_rest_key(workspace_id);
+        let adapter = self.require_adapter()?;
+        adapter
+            .drop_namespace_async(&WorkspaceId(workspace_id.to_string()))
+            .await
+    }
+
+    async fn install_at_rest_key(
+        &self,
+        workspace_id: &str,
+        key: Zeroizing<[u8; 32]>,
+    ) -> PortResult<()> {
+        let hub = self.require_hub()?;
+        hub.install_workspace_at_rest_key(
+            &WorkspaceId(workspace_id.to_string()),
+            lody_engine::hub::AtRestKey::from_zeroizing(key),
+        )
+    }
+
+    fn forget_at_rest_key(&self, workspace_id: &str) {
+        if let Some((hub, _)) = self.adapter.get() {
+            hub.forget_workspace_at_rest_key(&WorkspaceId(workspace_id.to_string()));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. SqliteWipeFenceAdapter (`lody-sqlite::E2eeWipeFenceStore` -> `E2eeWipeFencePort`)
+// ---------------------------------------------------------------------------
+
+pub struct SqliteWipeFenceAdapter {
+    store: Arc<E2eeWipeFenceStore>,
+}
+
+impl SqliteWipeFenceAdapter {
+    pub fn new(store: Arc<E2eeWipeFenceStore>) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait]
+impl E2eeWipeFencePort for SqliteWipeFenceAdapter {
+    async fn mark_pending_wipe(
+        &self,
+        account_id: &str,
+        workspace_id: &str,
+        reason: &str,
+        genesis_hash: Option<&str>,
+        signing_public_key: Option<&str>,
+        membership_id: Option<&str>,
+        marked_at_ms: u64,
+    ) -> PortResult<()> {
+        self.store
+            .mark_pending_wipe_with_identity(
+                account_id,
+                &WorkspaceId(workspace_id.to_string()),
+                reason,
+                genesis_hash.map(ToOwned::to_owned),
+                signing_public_key.map(ToOwned::to_owned),
+                membership_id.map(ToOwned::to_owned),
+                marked_at_ms,
+            )
+            .map(|_| ())
+    }
+
+    async fn list_pending_wipes(&self) -> PortResult<Vec<E2eePendingWipeRecord>> {
+        let rows: Vec<PendingWipeRecord> = self.store.list_pending_wipes()?;
+        Ok(rows
+            .into_iter()
+            .map(|r| E2eePendingWipeRecord {
+                account_hash: r.account_hash,
+                workspace_id: r.workspace_id.0,
+                reason: r.reason,
+                genesis_hash: r.genesis_hash,
+                signing_public_key: r.signing_public_key,
+                membership_id: r.membership_id,
+                marked_at_ms: r.marked_at_ms,
+            })
+            .collect())
+    }
+
+    async fn finalize_removed_tombstone(
+        &self,
+        account_id: &str,
+        workspace_id: &str,
+        tombstone: &E2eeRemovedTombstone,
+    ) -> PortResult<()> {
+        let converted = RemovedTombstone {
+            genesis_hash: tombstone.genesis_hash.clone(),
+            signing_public_key: tombstone.signing_public_key.clone(),
+            membership_id: tombstone.membership_id.clone(),
+            reason: tombstone.reason.clone(),
+            removed_at_ms: tombstone.removed_at_ms,
+        };
+        self.store.finalize_removed_tombstone(
+            account_id,
+            &WorkspaceId(workspace_id.to_string()),
+            &converted,
+        )
+    }
+
+    async fn is_removed(&self, account_id: &str, workspace_id: &str) -> PortResult<bool> {
+        self.store
+            .is_removed(account_id, &WorkspaceId(workspace_id.to_string()))
+    }
+
+    async fn clear_removed_for_repair(
+        &self,
+        account_id: &str,
+        workspace_id: &str,
+    ) -> PortResult<bool> {
+        self.store
+            .clear_removed_for_repair(account_id, &WorkspaceId(workspace_id.to_string()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. SqliteJournalPortAdapter (`SqliteRealtimeJournalStore` -> `RealtimeJournalStorePort`)
+// ---------------------------------------------------------------------------
+
+pub struct SqliteJournalPortAdapter {
+    store: Arc<SqliteRealtimeJournalStore>,
+    live_claims: Mutex<BTreeMap<RealtimeRequestKey, (RealtimeClaimPermit, String)>>,
+}
+
+impl SqliteJournalPortAdapter {
+    pub fn open(db_path: impl AsRef<Path>) -> PortResult<Self> {
+        Ok(Self {
+            store: Arc::new(SqliteRealtimeJournalStore::open(db_path)?),
+            live_claims: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    pub fn from_store(store: Arc<SqliteRealtimeJournalStore>) -> Self {
+        Self {
+            store,
+            live_claims: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn to_sql_key(key: &RealtimeRequestKey) -> RealtimeJournalKey {
+        RealtimeJournalKey::from_genesis_bytes(
+            key.workspace_id.clone(),
+            &key.genesis,
+            key.target_machine_id.clone(),
+            key.request_id.clone(),
+        )
+    }
+
+    fn to_record(entry: RealtimeJournalEntry) -> PortResult<RealtimeJournalRecord> {
+        let genesis_vec = hex::decode(&entry.key.genesis_hex).map_err(|err| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("corrupt genesis hex: {err}"),
+            )
+        })?;
+        let genesis: [u8; 32] = genesis_vec
+            .try_into()
+            .map_err(|_| PortError::new(PortErrorKind::Internal, "corrupt genesis byte length"))?;
+        let req_dev_vec = hex::decode(&entry.requester_device_id).map_err(|err| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("corrupt requester_device_id hex: {err}"),
+            )
+        })?;
+        let requester_device_id: [u8; 32] = req_dev_vec.try_into().map_err(|_| {
+            PortError::new(
+                PortErrorKind::Internal,
+                "corrupt requester_device_id byte length",
+            )
+        })?;
+        let request_digest: [u8; 32] = Sha256::digest(&entry.sealed_request_bytes).into();
+        let state = match entry.state {
+            RealtimeJournalEntryState::Received => RealtimeJournalState::Received,
+            // Across restarts or outside live claimant, SQLite `Pending` maps to `Uncertain`.
+            RealtimeJournalEntryState::Pending => RealtimeJournalState::Uncertain,
+            RealtimeJournalEntryState::Completed => RealtimeJournalState::Completed {
+                encrypted_outcome: entry.sealed_response_bytes.ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        "completed realtime journal row missing response bytes",
+                    )
+                })?,
+            },
+        };
+        Ok(RealtimeJournalRecord {
+            request: RealtimeJournalRequest {
+                key: RealtimeRequestKey {
+                    genesis,
+                    workspace_id: entry.key.workspace_id,
+                    target_machine_id: entry.key.target_machine_id,
+                    request_id: entry.key.request_id,
+                },
+                requester_device_id,
+                expires_at_ms: entry.expires_at_ms,
+                encrypted_frame: entry.sealed_request_bytes,
+            },
+            request_digest,
+            state,
+        })
+    }
+}
+
+impl RealtimeJournalStorePort for SqliteJournalPortAdapter {
+    fn receive(&self, request: RealtimeJournalRequest) -> PortResult<RealtimeJournalRecord> {
+        let sql_req = RealtimeJournalClaimRequest {
+            key: Self::to_sql_key(&request.key),
+            requester_device_id: hex::encode(request.requester_device_id),
+            sealed_request_bytes: request.encrypted_frame,
+            created_at_ms: request.expires_at_ms,
+            expires_at_ms: request.expires_at_ms,
+        };
+        let entry = self.store.receive(&sql_req)?;
+        Self::to_record(entry)
+    }
+
+    fn claim(
+        &self,
+        key: &RealtimeRequestKey,
+        claim_id: String,
+        local_now_ms: u64,
+        authenticated_now_ms: Option<u64>,
+    ) -> PortResult<RealtimeClaimResult> {
+        let sql_key = Self::to_sql_key(key);
+        match self
+            .store
+            .claim_received(&sql_key, &claim_id, local_now_ms, authenticated_now_ms)?
+        {
+            RealtimeJournalClaimOutcome::Claimed(_) => {
+                let permit = RealtimeClaimPermit::new(key.clone(), claim_id.clone());
+                self.live_claims
+                    .lock()
+                    .insert(key.clone(), (permit.clone(), claim_id));
+                Ok(RealtimeClaimResult::Claimed(permit))
+            }
+            RealtimeJournalClaimOutcome::Pending(entry)
+            | RealtimeJournalClaimOutcome::Completed(entry) => {
+                Ok(RealtimeClaimResult::Existing(Self::to_record(entry)?))
+            }
+            RealtimeJournalClaimOutcome::Expired(entry) => {
+                Ok(RealtimeClaimResult::Expired(Self::to_record(entry)?))
+            }
+        }
+    }
+
+    fn finish(
+        &self,
+        permit: &RealtimeClaimPermit,
+        encrypted_outcome: Vec<u8>,
+    ) -> PortResult<RealtimeJournalRecord> {
+        let claim_id = self
+            .live_claims
+            .lock()
+            .get(permit.key())
+            .and_then(|(expected, id)| (expected == permit).then(|| id.clone()))
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Conflict,
+                    "e2ee_realtime_permit_invalid: only the original live claimant may finish",
+                )
+            })?;
+        let sql_key = Self::to_sql_key(permit.key());
+        let completed = self
+            .store
+            .complete_with_claim(&sql_key, &claim_id, &encrypted_outcome)?;
+        Self::to_record(completed)
+    }
+
+    fn read(&self, key: &RealtimeRequestKey) -> PortResult<Option<RealtimeJournalRecord>> {
+        let sql_key = Self::to_sql_key(key);
+        match self.store.load(&sql_key)? {
+            Some(entry) => Ok(Some(Self::to_record(entry)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. SqliteQuotaPortAdapter (`SqliteMemberDerivationQuotaStore` -> `MemberDerivationQuotaStorePort`)
+// ---------------------------------------------------------------------------
+
+pub struct SqliteQuotaPortAdapter {
+    store: Arc<SqliteMemberDerivationQuotaStore>,
+}
+
+impl SqliteQuotaPortAdapter {
+    pub fn open(db_path: impl AsRef<Path>) -> PortResult<Self> {
+        Ok(Self {
+            store: Arc::new(SqliteMemberDerivationQuotaStore::open(db_path)?),
+        })
+    }
+
+    pub fn from_store(store: Arc<SqliteMemberDerivationQuotaStore>) -> Self {
+        Self { store }
+    }
+
+    fn to_scope(res: &MemberDerivationReservation) -> MemberDerivationScope {
+        // Composite root_turn_id includes session_id so distinct session buckets stay separate
+        // while keeping SqliteMemberDerivationQuotaStore keys compact and deterministic.
+        let scoped_turn = format!("{}:{}", res.root.session_id, res.root.turn_id);
+        MemberDerivationScope::from_genesis_bytes(
+            res.root.workspace_id.clone(),
+            &res.root.genesis,
+            scoped_turn,
+            res.target_machine_id.0.clone(),
+        )
+    }
+}
+
+impl MemberDerivationQuotaStorePort for SqliteQuotaPortAdapter {
+    fn reserve_many(
+        &self,
+        reservations: &[MemberDerivationReservation],
+        limit: usize,
+    ) -> PortResult<()> {
+        let converted: Vec<MemberDerivationQuotaReservation> = reservations
+            .iter()
+            .map(|r| {
+                MemberDerivationQuotaReservation::new(Self::to_scope(r), r.input_id.clone(), 1)
+                    .with_root_session_id(r.root.session_id.clone())
+                    .with_target_machine_id(r.target_machine_id.0.clone())
+            })
+            .collect();
+        self.store.reserve_many(&converted, limit)
+    }
+
+    fn release(&self, reservation: &MemberDerivationReservation) -> PortResult<bool> {
+        self.store
+            .release(&Self::to_scope(reservation), &reservation.input_id)
+    }
+}
+
+pub struct ControllerProvenanceAdapter {
+    controller: Arc<E2eeMachineLifecycleController>,
+}
+
+impl ControllerProvenanceAdapter {
+    pub fn new(controller: Arc<E2eeMachineLifecycleController>) -> Self {
+        Self { controller }
+    }
+}
+
+impl ContinuationProvenancePort for ControllerProvenanceAdapter {
+    fn resolve_human_root(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _source: &ContinuationSourceTurn,
+    ) -> PortResult<Option<HumanExecutionRoot>> {
+        // Closed fail-safe default unless signed continuation lineage is verified in engine history.
+        Ok(None)
+    }
+
+    fn authorize_local_project(
+        &self,
+        root: &HumanExecutionRoot,
+        _local_project_id: Option<&str>,
+    ) -> PortResult<bool> {
+        let Some(snap) = self
+            .controller
+            .verified_ledger_snapshot_sync(&root.workspace_id.0)?
+        else {
+            return Ok(false);
+        };
+        Ok(snap.mount_state.allows_reads() && snap.ledger.genesis == root.genesis)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. ControllerLedgerTrustAdapter & ControllerLocalControlAdapter
+// ---------------------------------------------------------------------------
+
+pub struct ControllerLedgerTrustAdapter {
+    controller: Arc<E2eeMachineLifecycleController>,
+}
+
+impl ControllerLedgerTrustAdapter {
+    pub fn new(controller: Arc<E2eeMachineLifecycleController>) -> Self {
+        Self { controller }
+    }
+}
+
+impl VerifiedLedgerSnapshotSource for ControllerLedgerTrustAdapter {
+    fn read_verified_snapshot(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Option<VerifiedLedgerSnapshot>> {
+        let Some(snap) = self
+            .controller
+            .verified_ledger_snapshot_sync(&workspace_id.0)?
+        else {
+            return Ok(None);
+        };
+        let Some(ledger) = snap.ledger_view else {
+            return Ok(None);
+        };
+        let lifecycle = match &snap.mount_state {
+            lody_backend::E2eeWorkspaceMountState::Unlocked { .. } => {
+                VerifiedWorkspaceLifecycle::Ready
+            }
+            lody_backend::E2eeWorkspaceMountState::UpgradeRequired { .. } => {
+                VerifiedWorkspaceLifecycle::UpgradeRequired
+            }
+            lody_backend::E2eeWorkspaceMountState::RevokedWiping {
+                pending_wipe_persisted: true,
+                ..
+            } => VerifiedWorkspaceLifecycle::PendingWipe,
+            lody_backend::E2eeWorkspaceMountState::RevokedWiping { .. }
+            | lody_backend::E2eeWorkspaceMountState::Removed => VerifiedWorkspaceLifecycle::Revoked,
+            _ => VerifiedWorkspaceLifecycle::Locked,
+        };
+        Ok(Some(VerifiedLedgerSnapshot { ledger, lifecycle }))
+    }
+}
+
+impl MachineKeyProvider for ControllerLedgerTrustAdapter {
+    fn rpc_secret_seed(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &[u8; 32],
+        key_id: &str,
+    ) -> PortResult<Option<Zeroizing<[u8; 32]>>> {
+        if self.controller.workspace_device_id(&workspace_id.0) != Some(*device_id) {
+            return Ok(None);
+        }
+        self.controller.rpc_secret_seed(&workspace_id.0, key_id)
+    }
+
+    fn workspace_epoch_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &[u8; 32],
+        epoch: u32,
+    ) -> PortResult<Option<Zeroizing<[u8; 32]>>> {
+        if self.controller.workspace_device_id(&workspace_id.0) != Some(*device_id) {
+            return Ok(None);
+        }
+        self.controller.workspace_epoch_key(&workspace_id.0, epoch)
+    }
+
+    fn p384_private_scalar(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &[u8; 32],
+    ) -> PortResult<Option<Zeroizing<[u8; 48]>>> {
+        if self.controller.workspace_device_id(&workspace_id.0) != Some(*device_id) {
+            return Ok(None);
+        }
+        self.controller.p384_private_scalar(&workspace_id.0)
+    }
+}
+
+#[async_trait]
+impl MachineSharingReadPort for ControllerLedgerTrustAdapter {
+    async fn read_machine_sharing_head(
+        &self,
+        scope: &MachineSharingScope,
+    ) -> PortResult<MachineSharingReadHeadReply> {
+        self.controller.read_machine_sharing_policy(scope).await
+    }
+
+    async fn read_machine_sharing_version(
+        &self,
+        scope: &MachineSharingScope,
+        revision: u64,
+    ) -> PortResult<MachineSharingV4> {
+        self.controller
+            .read_machine_sharing_version(scope, revision)
+            .await
+    }
+
+    fn authenticated_wall_clock_ms(&self) -> Option<u64> {
+        self.controller.authenticated_server_time_ms()
+    }
+}
+
+pub struct ControllerLocalControlAdapter {
+    controller: Arc<E2eeMachineLifecycleController>,
+    clock: Arc<dyn lody_ports::ClockPort>,
+    pairing: Mutex<BTreeMap<String, usize>>,
+}
+
+// Remote claims never enter the controller's local prepared-session map. Cover the
+// call itself, including custody setup, and release on failure or cancellation.
+struct PairingGuard<'a> {
+    adapter: &'a ControllerLocalControlAdapter,
+    workspace_id: String,
+}
+
+impl Drop for PairingGuard<'_> {
+    fn drop(&mut self) {
+        let mut pairing = self.adapter.pairing.lock();
+        if let Some(count) = pairing.get_mut(&self.workspace_id) {
+            *count -= 1;
+            if *count == 0 {
+                pairing.remove(&self.workspace_id);
+            }
+        }
+    }
+}
+
+impl ControllerLocalControlAdapter {
+    pub fn new(
+        controller: Arc<E2eeMachineLifecycleController>,
+        clock: Arc<dyn lody_ports::ClockPort>,
+    ) -> Self {
+        Self {
+            controller,
+            clock,
+            pairing: Mutex::default(),
+        }
+    }
+
+    fn begin_pairing(&self, workspace_id: String) -> PairingGuard<'_> {
+        *self.pairing.lock().entry(workspace_id.clone()).or_default() += 1;
+        PairingGuard {
+            adapter: self,
+            workspace_id,
+        }
+    }
+}
+
+impl LocalE2eeControlPort for ControllerLocalControlAdapter {
+    fn handle_local_e2ee_pairing(&self, payload: Value) -> PortResult<Value> {
+        let _pairing = payload
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .map(|id| self.begin_pairing(id.to_owned()));
+        let controller = Arc::clone(&self.controller);
+        block_on_controller_fut(async move { controller.handle_local_pairing(payload).await })
+    }
+
+    fn handle_local_e2ee_reset_identity(&self, payload: Value) -> PortResult<Value> {
+        let controller = Arc::clone(&self.controller);
+        block_on_controller_fut(
+            async move { controller.handle_local_reset_identity(payload).await },
+        )
+    }
+
+    fn pair_remote_machine_offer(&self, offer_token: &str, json_output: bool) -> PortResult<Value> {
+        let workspace_id =
+            lody_core::e2ee::machine_pairing::RemoteMachineCommandV2::decode_payload(offer_token)?
+                .offer
+                .workspace_id;
+        let _pairing = self.begin_pairing(workspace_id);
+        block_on_controller_fut(self.controller.pair_remote_offer_with_progress(
+            offer_token,
+            |progress| {
+                lody_entry::PairArgs::write_confirmation(
+                    std::io::stderr().lock(),
+                    json_output,
+                    progress.workspace_id,
+                    progress.machine_id,
+                    progress.protection,
+                    progress.confirmation_summary,
+                )
+            },
+        ))
+    }
+
+    fn e2ee_doctor_summary(&self) -> Value {
+        self.controller.doctor_summary()
+    }
+
+    fn is_workspace_encrypted(&self, workspace_id: &str) -> bool {
+        self.pairing.lock().contains_key(workspace_id)
+            || matches!(
+                self.controller.workspace_stream_mode(workspace_id),
+                lody_backend::WorkspaceStreamMode::Encrypted
+            )
+    }
+
+    fn upload_encrypted_file(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        kind: &str,
+        file_path: &std::path::Path,
+        file_name: &str,
+        mime_type: &str,
+    ) -> PortResult<Value> {
+        let controller = Arc::clone(&self.controller);
+        let ws = workspace_id.to_string();
+        let sid = session_id.to_string();
+        let path_owned = file_path.to_path_buf();
+        let name_owned = file_name.to_string();
+        let mime_owned = mime_type.to_string();
+        let att_kind = match kind {
+            "image" => lody_core::e2ee::encrypted_attachment::EncryptedAttachmentKind::Image,
+            _ => lody_core::e2ee::encrypted_attachment::EncryptedAttachmentKind::File,
+        };
+        let clock = Arc::clone(&self.clock);
+        block_on_controller_fut(async move {
+            let (manifest, sha256, size_bytes) = controller
+                .upload_encrypted_attachment_file(
+                    &ws,
+                    &sid,
+                    att_kind,
+                    &path_owned,
+                    &name_owned,
+                    &mime_owned,
+                )
+                .await?;
+            let file_id = manifest
+                .parts
+                .first()
+                .cloned()
+                .unwrap_or_else(|| manifest.resource_id.clone());
+            let uploaded_at = clock.now_epoch_ms().as_u64();
+            Ok(json!({
+                "type": if att_kind == lody_core::e2ee::encrypted_attachment::EncryptedAttachmentKind::Image { "image" } else { "file" },
+                "fileId": file_id,
+                "fileName": manifest.file_name,
+                "mimeType": manifest.mime_type,
+                "sizeBytes": size_bytes,
+                "sha256": sha256,
+                "textPreview": false,
+                "transport": "e2ee",
+                "uploadedAt": uploaded_at,
+                "encryption": manifest,
+            }))
+        })
+    }
+
+    fn download_encrypted_file(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        manifest: &Value,
+        dest_path: &std::path::Path,
+    ) -> PortResult<Value> {
+        let parsed: lody_core::e2ee::encrypted_attachment::EncryptedAttachmentManifest =
+            serde_json::from_value(manifest.clone()).map_err(|err| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("invalid encrypted attachment manifest: {err}"),
+                )
+            })?;
+        let controller = Arc::clone(&self.controller);
+        let ws = workspace_id.to_string();
+        let sid = session_id.to_string();
+        let dest = dest_path.to_path_buf();
+        block_on_controller_fut(async move {
+            let (size_bytes, sha256) = controller
+                .download_encrypted_attachment_file(&ws, &sid, &parsed, &dest)
+                .await?;
+            Ok(json!({
+                "sizeBytes": size_bytes,
+                "sha256": sha256,
+                "path": dest.to_string_lossy(),
+            }))
+        })
+    }
+
+    fn put_today_asset_chunk(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        index: u32,
+        ciphertext: &[u8],
+    ) -> PortResult<()> {
+        block_on_controller_fut(self.controller.put_today_asset_chunk(
+            workspace_id,
+            asset_id,
+            index,
+            ciphertext,
+        ))
+    }
+
+    fn get_today_asset_chunk(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        index: u32,
+    ) -> PortResult<Vec<u8>> {
+        block_on_controller_fut(self.controller.get_today_asset_chunk(
+            workspace_id,
+            asset_id,
+            index,
+        ))
+    }
+}
+
+fn block_on_controller_fut<F, T>(fut: F) -> PortResult<T>
+where
+    F: Future<Output = PortResult<T>> + Send,
+    T: Send,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(fut))
+        }
+        Ok(_) | Err(_) => std::thread::scope(|scope| {
+            let join = scope.spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| {
+                        PortError::new(
+                            PortErrorKind::Unavailable,
+                            format!("failed to create e2ee control tokio runtime: {err}"),
+                        )
+                    })?;
+                rt.block_on(fut)
+            });
+            match join.join() {
+                Ok(res) => res,
+                Err(_) => Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "e2ee control worker thread panicked",
+                )),
+            }
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Background Streams RPC Supervisor & Content-v1 RPC Codec + Gateway Dispatch
+// ---------------------------------------------------------------------------
+
+/// Builds the production [`E2eeRpcRequestHandler`] used by [`E2eeStreamsRpcTransport`]
+/// (`lody-ec` request intake -> ledger verify -> gateway authorize/dispatch -> sealed response).
+pub fn new_realtime_rpc_stream_handler(
+    controller: Arc<E2eeMachineLifecycleController>,
+    runtime: Arc<DaemonRuntime>,
+    journal: Arc<RealtimeJournal>,
+    clock: Arc<dyn ClockPort>,
+) -> Arc<dyn E2eeRpcRequestHandler> {
+    Arc::new(RealtimeRpcStreamHandler {
+        controller,
+        runtime,
+        journal,
+        clock,
+    })
+}
+
+struct RealtimeRpcStreamHandler {
+    controller: Arc<E2eeMachineLifecycleController>,
+    runtime: Arc<DaemonRuntime>,
+    journal: Arc<RealtimeJournal>,
+    clock: Arc<dyn ClockPort>,
+}
+
+struct DecodedRpcRequest {
+    feature: bool,
+    request_id: [u8; 16],
+    expires_at_ms: u64,
+    method: String,
+    params: Value,
+}
+
+#[async_trait]
+impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
+    async fn handle_encrypted_frame(
+        &self,
+        inbound: lody_backend::E2eeInboundRpcFrame,
+    ) -> PortResult<Option<lody_backend::E2eeOutboundRpcResponse>> {
+        let raw_frame = hex::decode(&inbound.envelope.frame).map_err(|err| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid frame hex: {err}"),
+            )
+        })?;
+        let snap = self
+            .controller
+            .verified_ledger_snapshot_sync(&inbound.workspace_id)?
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unauthorized,
+                    format!("e2ee workspace '{}' unavailable", inbound.workspace_id),
+                )
+            })?;
+        let genesis = snap.ledger.genesis;
+        let active_epoch = match snap.mount_state {
+            lody_backend::E2eeWorkspaceMountState::Unlocked { active_epoch, .. } => active_epoch,
+            _ => {
+                return Err(PortError::capability_unavailable(
+                    "e2ee workspace is not unlocked for RPC responses",
+                ));
+            }
+        };
+        let local_device_id = snap.device_id.ok_or_else(|| {
+            PortError::new(PortErrorKind::Unauthorized, "missing local device id")
+        })?;
+
+        let resource = rpc_resource_id(&inbound.machine_id);
+        let controller = &self.controller;
+        let ws_id_str = inbound.workspace_id.as_str();
+        let opened = open_content_v1(
+            &raw_frame,
+            &genesis,
+            &resource,
+            ContentPurpose::RpcRequest,
+            None,
+            &[],
+            |_epoch, signer_device_id| {
+                let dev =
+                    snap.ledger
+                        .devices
+                        .get(signer_device_id)
+                        .ok_or_else(|| ContentError {
+                            kind: ContentErrorKind::CryptoAuthFailed,
+                            message: "unknown or revoked signer device".to_string(),
+                        })?;
+                <[u8; 97]>::try_from(dev.key_bundle.signing_public_key()).map_err(|_| {
+                    ContentError {
+                        kind: ContentErrorKind::CryptoAuthFailed,
+                        message: "invalid signer public key length".to_string(),
+                    }
+                })
+            },
+            |epoch| {
+                let epoch_key = controller
+                    .workspace_epoch_key(ws_id_str, epoch)
+                    .map_err(|_| ContentError {
+                        kind: ContentErrorKind::UnknownKey,
+                        message: "epoch key lookup failed".to_string(),
+                    })?
+                    .ok_or_else(|| ContentError {
+                        kind: ContentErrorKind::UnknownKey,
+                        message: "missing workspace epoch key".to_string(),
+                    })?;
+                derive_content_key_v1(
+                    &epoch_key,
+                    &genesis,
+                    epoch,
+                    &resource,
+                    ContentPurpose::RpcRequest,
+                )
+            },
+        );
+        let (plaintext, meta) = match opened {
+            Ok(pair) => pair,
+            Err(err)
+                if matches!(
+                    err.kind,
+                    ContentErrorKind::CryptoAuthFailed
+                        | ContentErrorKind::Protocol
+                        | ContentErrorKind::PolicyMismatch
+                        | ContentErrorKind::Unsupported
+                ) =>
+            {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %inbound.workspace_id,
+                    request_id = %inbound.envelope.id,
+                    error = %err,
+                    "discarding malformed or tampered e2ee rpc request frame"
+                );
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    format!("e2ee_rpc_open_failed: {err}"),
+                ));
+            }
+        };
+
+        let Ok(req_body) = decode_rpc_request_body(
+            &plaintext,
+            &inbound.workspace_id,
+            &inbound.machine_id,
+            inbound.raw_envelope_bytes,
+            raw_frame.len(),
+        ) else {
+            // Invalid, multi-part v3, or oversized requests cannot become valid by reconnecting.
+            lody_telemetry::tracing::warn!("discarding malformed encrypted RPC body");
+            return Ok(None);
+        };
+        if hex::encode(req_body.request_id) != inbound.envelope.id {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "e2ee_rpc_request_id_mismatch",
+            ));
+        }
+        let requester_device_id = meta.signer_pubkey;
+        let requester_device_id_hex = hex::encode(requester_device_id);
+        let Ok(e2ee_intent) = extract_e2ee_intent(&req_body.params) else {
+            return Ok(None);
+        };
+
+        // The gateway's device projection has no role. Check write authority against
+        // the same verified snapshot used to authenticate this frame.
+        if e2ee_rpc_policy(&req_body.method).is_some_and(|p| p.lane == E2eeRpcLane::Write)
+            && !snap
+                .ledger
+                .devices
+                .get(&requester_device_id)
+                .and_then(|device| snap.ledger.members.get(&device.membership_id))
+                .is_some_and(|member| {
+                    matches!(member.role, Role::Owner | Role::Admin | Role::Member)
+                })
+        {
+            return Ok(None);
+        }
+        let is_code_collab_v3 = is_code_collab_v3_e2ee_method(&req_body.method);
+        let is_v3_read = is_code_collab_v3
+            && e2ee_rpc_policy(&req_body.method).is_some_and(|p| p.lane == E2eeRpcLane::Read);
+        if is_code_collab_v3 && meta.epoch != active_epoch {
+            return Ok(None);
+        }
+        let local_signing_pk = snap
+            .ledger
+            .devices
+            .get(&local_device_id)
+            .map(|dev| dev.key_bundle.signing_public_key().to_vec())
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "local signing device is not registered in verified ledger",
+                )
+            })?;
+        let envelope = RemoteE2eeRpcEnvelope {
+            workspace_id: WorkspaceId(inbound.workspace_id.clone()),
+            machine_id: MachineId(inbound.machine_id.clone()),
+            request_id: inbound.envelope.id.clone(),
+            method: req_body.method.clone(),
+            params: req_body.params.clone(),
+            requester_device_id_hex: requester_device_id_hex.clone(),
+            e2ee_intent,
+        };
+        let journal_request = RealtimeJournalRequest {
+            key: RealtimeRequestKey {
+                genesis,
+                workspace_id: WorkspaceId(inbound.workspace_id.clone()),
+                target_machine_id: inbound.machine_id.clone(),
+                request_id: inbound.envelope.id.clone(),
+            },
+            requester_device_id,
+            expires_at_ms: req_body.expires_at_ms,
+            encrypted_frame: raw_frame.clone(),
+        };
+
+        let feature = req_body.feature;
+        let mut hash = Sha256::new();
+        if feature {
+            // The feature protocol hashes packFrames, including each frame's BE length.
+            hash.update((raw_frame.len() as u32).to_be_bytes());
+        }
+        hash.update(&raw_frame);
+        let request_digest: [u8; 32] = hash.finalize().into();
+        let req_id_arr = req_body.request_id;
+        let controller_exec = Arc::clone(&self.controller);
+        let runtime_exec = Arc::clone(&self.runtime);
+        let resource_seal = resource.clone();
+        let ws_seal = inbound.workspace_id.clone();
+
+        let local_now_ms = self.clock.now_epoch_ms().as_u64();
+        if let Some(auth_ms) = inbound.authenticated_now_ms {
+            self.controller
+                .observe_authenticated_server_time_ms(auth_ms);
+        }
+        let seal_response = move |exec_res: PortResult<Value>| -> PortResult<Vec<u8>> {
+            let body = if feature {
+                encode_feature_response(&req_id_arr, &request_digest, exec_res, is_code_collab_v3)?
+            } else {
+                let (kind, payload_val) = match exec_res {
+                    Ok(val) => (1_u8, val),
+                    Err(err) => (
+                        2_u8,
+                        json!({
+                            "type": "rpc_error",
+                            "message": err.message,
+                        }),
+                    ),
+                };
+                let payload_bytes = serde_json::to_vec(&payload_val).map_err(|err| {
+                    PortError::new(PortErrorKind::Internal, format!("encode response: {err}"))
+                })?;
+                encode_rpc_response_body(&req_id_arr, &request_digest, kind, 0, &payload_bytes)?
+            };
+            let epoch_key = controller_exec
+                .workspace_epoch_key(&ws_seal, active_epoch)?
+                .ok_or_else(|| {
+                    PortError::with_code(
+                        lody_ports::ErrorCode::MachineSigningUnavailable,
+                        "missing workspace seal epoch key",
+                    )
+                })?;
+            let seal_key = derive_content_key_v1(
+                &epoch_key,
+                &genesis,
+                active_epoch,
+                &resource_seal,
+                ContentPurpose::RpcResponse,
+            )
+            .map_err(|err| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("derive rpc response key failed: {err}"),
+                )
+            })?;
+            let scalar = controller_exec
+                .p384_private_scalar(&ws_seal)?
+                .ok_or_else(|| {
+                    PortError::with_code(
+                        lody_ports::ErrorCode::MachineSigningUnavailable,
+                        "missing local p384 signing key",
+                    )
+                })?;
+            let (signing_key, derived_pk) = parse_p384_signing_key(&*scalar).map_err(|err| {
+                PortError::new(PortErrorKind::Internal, format!("parse signing key: {err}"))
+            })?;
+            if derived_pk.as_slice() != local_signing_pk.as_slice() {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "local p384 signing key does not match ledger device key",
+                ));
+            }
+            let mut nonce = [0u8; CONTENT_NONCE_BYTES];
+            getrandom::fill(&mut nonce).map_err(|err| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    format!("rng failed for rpc response nonce: {err}"),
+                )
+            })?;
+            let sealed = seal_content_v1_with_nonce(
+                &seal_key,
+                &genesis,
+                active_epoch,
+                &resource_seal,
+                ContentPurpose::RpcResponse,
+                None,
+                &local_device_id,
+                &signing_key,
+                &[],
+                &body,
+                &nonce,
+            )
+            .map_err(|err| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("seal rpc response failed: {err}"),
+                )
+            })?;
+            if is_code_collab_v3
+                && e2ee_code_collab_v3_sealed_envelope_bytes(sealed.len())
+                    .is_none_or(|total| total > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "e2ee_feature_size: sealed Code Collab v3 response exceeded 262,144 bytes",
+                ));
+            }
+            Ok(sealed)
+        };
+
+        // Spec §3: Code Collab v3 reads never claim the execution journal; writes and legacy
+        // methods continue through `authorize_and_execute_idempotent_async`.
+        let sealed_result = if is_v3_read {
+            let latest = local_now_ms.saturating_add(60_000 + 2 * REALTIME_CLOCK_SKEW_LIMIT_MS);
+            if req_body.expires_at_ms <= local_now_ms || req_body.expires_at_ms > latest {
+                Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "e2ee_feature_expiry",
+                ))
+            } else {
+                match self
+                    .runtime
+                    .e2ee_gateway()
+                    .authorize_feature_request_async(&envelope)
+                    .await
+                {
+                    Ok(authorized) => {
+                        let exec_res = runtime_exec
+                            .e2ee_gateway()
+                            .execute_authorized_async(&authorized, envelope)
+                            .await;
+                        seal_response(exec_res)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        } else {
+            let controller_rpc_secret = Arc::clone(&self.controller);
+            self.runtime
+                .e2ee_gateway()
+                .authorize_and_execute_idempotent_async(
+                    if feature {
+                        JournaledRpc::Feature(envelope)
+                    } else {
+                        JournaledRpc::Direct(envelope)
+                    },
+                    &self.journal,
+                    journal_request,
+                    local_now_ms,
+                    inbound.authenticated_now_ms,
+                    move |authorized, req_env| async move {
+                        let exec_res = if req_env.method == "machine/prepare-rpc-secret" {
+                            controller_rpc_secret
+                                .prepare_rpc_secret(&req_env.workspace_id.0)
+                                .map(|pk| json!({ "publicKey": pk }))
+                        } else {
+                            runtime_exec
+                                .e2ee_gateway()
+                                .execute_authorized_async(&authorized, req_env)
+                                .await
+                        };
+                        seal_response(exec_res)
+                    },
+                )
+                .await
+        };
+
+        let sealed_response = match sealed_result {
+            Ok(bytes) => bytes,
+            Err(err)
+                if is_rejected_rpc_request_error(&err)
+                    && self
+                        .controller
+                        .allows_remote_pulls(&inbound.workspace_id)
+                        .unwrap_or(false) =>
+            {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %inbound.workspace_id,
+                    request_id = %inbound.envelope.id,
+                    error = %err,
+                    "rejecting invalid or unauthorized encrypted RPC request"
+                );
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+
+        let out_envelope = E2eeRpcEnvelope {
+            id: inbound.envelope.id,
+            frame: hex::encode(sealed_response),
+        };
+        if is_code_collab_v3
+            && serde_json::to_vec(&out_envelope)
+                .map_or(true, |b| b.len() > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "e2ee_feature_size: final {id,frame} envelope exceeded 262,144 bytes",
+            ));
+        }
+
+        Ok(Some(lody_backend::E2eeOutboundRpcResponse {
+            requester_device_id: requester_device_id_hex,
+            envelope: out_envelope,
+        }))
+    }
+}
+
+fn is_rejected_rpc_request_error(err: &PortError) -> bool {
+    matches!(
+        err.kind,
+        PortErrorKind::Unauthorized
+            | PortErrorKind::Forbidden
+            | PortErrorKind::InvalidInput
+            | PortErrorKind::Conflict
+    )
+}
+
+pub fn rpc_resource_id(machine_id: &str) -> String {
+    format!("rpc:{}", URL_SAFE_NO_PAD.encode(machine_id.as_bytes()))
+}
+
+fn extract_e2ee_intent(params: &Value) -> Result<Option<String>, ()> {
+    match (params.get("e2eeIntent"), params.get("e2ee_intent")) {
+        (None, None) => Ok(None),
+        (Some(Value::String(intent)), None) | (None, Some(Value::String(intent))) => {
+            Ok(Some(intent.clone()))
+        }
+        // An explicit null, wrong type or ambiguous pair must never become an omission.
+        _ => Err(()),
+    }
+}
+
+fn decode_rpc_request_body(
+    plaintext: &[u8],
+    workspace: &str,
+    machine: &str,
+    raw_envelope_bytes: usize,
+    raw_frame_bytes: usize,
+) -> PortResult<DecodedRpcRequest> {
+    if plaintext.len() < 1 + 16 + 8 + 2 + 4 || plaintext[0] != 0 {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid encrypted RPC request body header",
+        ));
+    }
+    let mut request_id = [0u8; 16];
+    request_id.copy_from_slice(&plaintext[1..17]);
+    let expires_at_ms = u64::from_be_bytes(
+        plaintext[17..25]
+            .try_into()
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "invalid expiresAt slice"))?,
+    );
+    let method_len =
+        usize::from(u16::from_be_bytes(plaintext[25..27].try_into().map_err(
+            |_| PortError::new(PortErrorKind::InvalidInput, "invalid method len"),
+        )?));
+    let method_end = 27 + method_len;
+    if plaintext.len() < method_end + 4 {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "truncated encrypted RPC method",
+        ));
+    }
+    let method = std::str::from_utf8(&plaintext[27..method_end])
+        .map_err(|err| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid method utf8: {err}"),
+            )
+        })?
+        .to_string();
+    let params_len = u32::from_be_bytes(
+        plaintext[method_end..method_end + 4]
+            .try_into()
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "invalid params len"))?,
+    ) as usize;
+    let params_start = method_end + 4;
+    if plaintext.len() != params_start + params_len {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "encrypted RPC params length mismatch",
+        ));
+    }
+    let params_raw = &plaintext[params_start..];
+    // Direct RPCs carry raw JSON. Feature requests carry an indexed page
+    // containing the scoped request. Never dispatch a partial page as JSON.
+    let feature = params_raw.starts_with(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    // Spec §2 pre-reassembly interception for Code Collab v3:
+    // require single-chunk feature frame (0/1) and exact raw wire envelope <= 262,144 bytes
+    // BEFORE JSON decoding or business dispatch.
+    if is_code_collab_v3_e2ee_method(&method) {
+        if !feature {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "e2ee_feature_part: Code Collab v3 requires a single feature chunk (0/1)",
+            ));
+        }
+        if raw_envelope_bytes > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES
+            || e2ee_code_collab_v3_sealed_envelope_bytes(raw_frame_bytes)
+                .is_none_or(|total| total > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
+        {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "e2ee_feature_size: Code Collab v3 inbound envelope exceeds 262,144 bytes",
+            ));
+        }
+    }
+    let invalid = || {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid encrypted RPC params payload",
+        )
+    };
+    let params = if feature {
+        let mut input: Value = serde_json::from_slice(&params_raw[8..]).map_err(|_| invalid())?;
+        let request = &input["request"];
+        if input.as_object().is_none_or(|fields| fields.len() != 2)
+            || input["requestId"] != hex::encode(request_id)
+            || request.as_object().is_none_or(|fields| {
+                fields.keys().any(|field| {
+                    !matches!(
+                        field.as_str(),
+                        "workspaceId"
+                            | "machineId"
+                            | "method"
+                            | "params"
+                            | "ownerSessionId"
+                            | "timeoutMs"
+                    )
+                })
+            })
+            || request["workspaceId"] != workspace
+            || request["machineId"] != machine
+            || request["method"] != method
+            || !request["params"].is_object()
+        {
+            return Err(invalid());
+        }
+        input["request"]["params"].take()
+    } else if params_raw.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(params_raw).map_err(|_| invalid())?
+    };
+    Ok(DecodedRpcRequest {
+        feature,
+        request_id,
+        expires_at_ms,
+        method,
+        params,
+    })
+}
+
+// This transport journals one sealed reply per request. Return a bound
+// size error for a larger result instead of truncating it or sending raw JSON.
+fn encode_feature_response(
+    id: &[u8; 16],
+    digest: &[u8; 32],
+    result: PortResult<Value>,
+    is_code_collab_v3: bool,
+) -> PortResult<Vec<u8>> {
+    let outcome = match result {
+        Ok(value) => json!({"ok":true,"result":value}),
+        Err(error) => json!({"ok":false,"code":error.code.as_str(),"error":error.message}),
+    };
+    let mut bytes = serde_json::to_vec(&outcome)
+        .map_err(|_| PortError::new(PortErrorKind::Internal, "encode feature response"))?;
+    if is_code_collab_v3 {
+        if bytes.len() > E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES
+            || e2ee_code_collab_v3_response_envelope_bytes(bytes.len())
+                .is_none_or(|total| total > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES)
+        {
+            bytes =
+                br#"{"ok":true,"result":{"status":"error","code":"budget_too_small"}}"#.to_vec();
+        }
+    } else if bytes.len() > 256 * 1024 {
+        bytes = br#"{"ok":false,"code":"e2ee_query_too_large","error":"Request a smaller page or range."}"#.to_vec();
+    }
+    let mut page = Vec::with_capacity(8 + bytes.len());
+    page.extend_from_slice(&1_u32.to_be_bytes());
+    page.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    page.extend_from_slice(&bytes);
+    encode_rpc_response_body(id, digest, 1, 0, &page)
+}
+
+fn encode_rpc_response_body(
+    request_id: &[u8; 16],
+    request_digest: &[u8; 32],
+    kind: u8,
+    sequence: u32,
+    payload: &[u8],
+) -> PortResult<Vec<u8>> {
+    let payload_len = u32::try_from(payload.len()).map_err(|_| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            "RPC response payload exceeds u32",
+        )
+    })?;
+    let mut out = Vec::with_capacity(1 + 16 + 32 + 1 + 4 + 4 + payload.len());
+    out.push(0_u8);
+    out.extend_from_slice(request_id);
+    out.extend_from_slice(request_digest);
+    out.push(kind);
+    out.extend_from_slice(&sequence.to_be_bytes());
+    out.extend_from_slice(&payload_len.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+struct CodeCollabV3Publisher {
+    bridge: Arc<HubKeyringBridgeAdapter>,
+    snapshot: lody_ports::E2eeCodeCollabV3ContextSnapshot,
+}
+
+async fn run_streams_supervisor(
+    controller: Arc<E2eeMachineLifecycleController>,
+    publisher: CodeCollabV3Publisher,
+    transport: Arc<E2eeStreamsRpcTransport>,
+    handler: Arc<dyn E2eeRpcRequestHandler>,
+    machine_id: String,
+    live_mode: E2eeRpcLiveMode,
+    shutdown: CancellationToken,
+) {
+    let mut state_rx = controller.subscribe_state_changes();
+    let mut workers: BTreeMap<String, (CancellationToken, JoinHandle<()>)> = BTreeMap::new();
+
+    loop {
+        reconcile_rpc_workers(
+            &controller,
+            &publisher,
+            &transport,
+            &handler,
+            &machine_id,
+            live_mode,
+            &shutdown,
+            &mut workers,
+        )
+        .await;
+
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            changed = async {
+                match state_rx.as_mut() {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending::<bool>().await,
+                }
+            } => {
+                if !changed {
+                    state_rx = controller.subscribe_state_changes();
+                }
+            }
+        }
+    }
+
+    for (_, (worker_cancel, handle)) in workers {
+        worker_cancel.cancel();
+        if let Err(err) = handle.await {
+            lody_telemetry::tracing::debug!(error = %err, "e2ee streams rpc worker join error");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_rpc_workers(
+    controller: &Arc<E2eeMachineLifecycleController>,
+    publisher: &CodeCollabV3Publisher,
+    transport: &Arc<E2eeStreamsRpcTransport>,
+    handler: &Arc<dyn E2eeRpcRequestHandler>,
+    machine_id: &str,
+    live_mode: E2eeRpcLiveMode,
+    shutdown: &CancellationToken,
+    workers: &mut BTreeMap<String, (CancellationToken, JoinHandle<()>)>,
+) {
+    let mut desired = BTreeSet::new();
+    for ws_id in controller.list_managed_workspace_ids() {
+        if let Ok(true) = controller.allows_remote_pulls(&ws_id) {
+            desired.insert(ws_id);
+        }
+    }
+
+    let stale: Vec<String> = workers
+        .keys()
+        .filter(|ws_id| !desired.contains(*ws_id))
+        .cloned()
+        .collect();
+    for ws_id in stale {
+        if let Some((worker_cancel, handle)) = workers.remove(&ws_id) {
+            worker_cancel.cancel();
+            if let Err(err) = handle.await {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %ws_id,
+                    error = %err,
+                    "stopped stale e2ee streams rpc worker"
+                );
+            }
+        }
+    }
+
+    for ws_id in desired {
+        if workers.get(&ws_id).is_some_and(|(_, h)| h.is_finished())
+            && let Some((_, old)) = workers.remove(&ws_id)
+        {
+            old.await
+                .log_debug_if_err("e2ee_wiring.reap_finished_worker");
+        }
+        if workers.contains_key(&ws_id) {
+            continue;
+        }
+        let context = publisher.bridge.engine_hub().and_then(|hub| {
+            hub.publish_e2ee_code_collab_v3_context(
+                &WorkspaceId(ws_id.clone()), machine_id, &publisher.snapshot
+            ).inspect_err(|err| {
+                lody_telemetry::tracing::debug!(workspace_id = %ws_id, error = %err.message, "failed to publish e2ee code collab v3 context snapshot");
+            }).ok()
+        });
+        let worker_cancel = shutdown.child_token();
+        let worker_token = worker_cancel.clone();
+        let tx = Arc::clone(transport);
+        let h = Arc::clone(handler);
+        let mid = machine_id.to_string();
+        let ws = ws_id.clone();
+        let handle = tokio::spawn(async move {
+            let _active_context = context;
+            if let Err(err) = tx.run_loop(&ws, &mid, live_mode, h, worker_token).await {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %ws,
+                    error = %err.message,
+                    "e2ee streams rpc loop exited"
+                );
+            }
+        });
+        workers.insert(ws_id, (worker_cancel, handle));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "dev-custody")]
+    #[test]
+    fn desktop_e2ee_pairing_is_scoped_to_live_calls_and_prepared_sessions() {
+        use loro_e2ee_core::ProtocolProfile;
+        use loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
+
+        let data = tempfile::tempdir().unwrap();
+        let env = HostEnv::from_lookup(|key| {
+            (key == lody_env::keys::LODY_DATA_DIR)
+                .then(|| data.path().to_string_lossy().into_owned())
+        })
+        .unwrap();
+        let (profile, _) =
+            resolve_profile_and_token(&env, &BackendNetworkPolicy::default()).unwrap();
+        let open = || {
+            let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+            let mut config = E2eeMachineControllerConfig::new(
+                profile.clone(),
+                data.path().to_owned(),
+                "machine",
+                clock.clone(),
+            );
+            config.custody_mode = ControllerCustodyMode::DeterministicDev;
+            let controller = E2eeMachineLifecycleController::new(config).unwrap();
+            ControllerLocalControlAdapter::new(Arc::new(controller), clock)
+        };
+        let control = open();
+        let first = control.begin_pairing("ws".into());
+        let second = control.begin_pairing("ws".into());
+        drop(first);
+        assert!(control.is_workspace_encrypted("ws"));
+        assert!(!control.is_workspace_encrypted("other"));
+        drop(second);
+        assert!(!control.is_workspace_encrypted("ws"));
+
+        let approver = NodeDeviceSecrets {
+            transport_seed: [1; 32],
+            encryption_seed: [2; 32],
+            signature_seed: [3; 32],
+        }
+        .derive_identity(&ProtocolProfile::LODY_V1)
+        .unwrap();
+        control
+            .handle_local_e2ee_pairing(json!({
+                "type": "prepare", "version": 2, "machineId": "machine",
+                "accountId": "account", "workspaceId": "ws",
+                "genesisHash": "ab".repeat(32), "checkpointHash": "ab".repeat(32),
+                "checkpointPosition": 0, "membershipId": "cd".repeat(16),
+                "pairingSessionId": "ef".repeat(16),
+                "approverDeviceId": hex::encode(approver.device_id),
+                "approverSigningPublicKey": hex::encode(approver.signing_public_key),
+            }))
+            .unwrap();
+        assert!(control.is_workspace_encrypted("ws"));
+        drop(control);
+        // A new controller has no pending session even though the sealed file remains.
+        assert!(!open().is_workspace_encrypted("ws"));
+    }
+
+    #[test]
+    fn desktop_e2ee_uses_convex_for_control_and_preserves_worker_identity() {
+        let data = tempfile::tempdir().unwrap();
+        let env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::LODY_DATA_DIR => Some(data.path().to_string_lossy().into_owned()),
+            lody_env::keys::LODY_PLATFORM => Some("cloud".into()),
+            lody_env::keys::LODY_SERVER_URL => Some("https://worker.example".into()),
+            lody_env::keys::LODY_AUTH_URL => Some("https://convex.example".into()),
+            lody_env::keys::LODY_AUTH_SITE_URL => Some("https://site.example".into()),
+            _ => None,
+        })
+        .unwrap();
+        let (profile, _) =
+            resolve_profile_and_token(&env, &BackendNetworkPolicy::default()).unwrap();
+        assert_eq!(profile.server_origin, "https://worker.example");
+        assert_eq!(profile.discovery.control_api_url, "https://convex.example");
+        assert_eq!(profile.discovery.auth_issuer_url, "https://site.example");
+        assert_eq!(
+            profile.discovery.streams_sync_url.as_deref(),
+            Some("https://worker.example")
+        );
+    }
+}

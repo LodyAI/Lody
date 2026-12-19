@@ -3,6 +3,7 @@ import { notificationLabel } from '@lody/shared/notifications';
 import type { RepoRoomSubscription } from 'loro-repo';
 import {
   canonicalScheduleJson,
+  extractScheduleAgentRunConfig,
   getScheduleRegistryFlockDocId,
   getScheduleRoomId,
   getServerNow,
@@ -10,6 +11,7 @@ import {
   isLoroRepoDocDeleted,
   isScheduleImportFenced,
   isWorkspaceServicePrincipalForWorkspace,
+  resolveScheduleRoleBinding,
   ScheduledMessageSchema,
   scheduleDefinitionFingerprint,
   scheduleRegistryKeys,
@@ -252,20 +254,13 @@ export async function createScheduleWorkspace(args: {
               agentConfigId: agent.agentConfigId,
               title: run.definition.title,
               project: run.definition.project,
+              role: resolveScheduleRoleBinding(run),
             }),
             sessionOwnerUserId: expectedSessionOwnerId,
-            ...(run.message
-              ? {
-                  agentRoleId: run.message.agentRoleId ?? undefined,
-                  agentRoleRevision: run.message.agentRoleRevision,
-                  agentRoleSnapshot: run.message.agentRoleSnapshot,
-                  agentRolePromptPrefix: run.message.rolePromptPrefix,
-                }
-              : {}),
           },
           {
             ...resolveTurnDispatchConfig({}),
-            ...agent,
+            ...extractScheduleAgentRunConfig(agent),
             inheritSessionDefaults: false,
             mcpServerIds,
           },

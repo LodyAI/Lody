@@ -75,9 +75,26 @@ Provider 的目录中，仍退回目录默认值。此规则适用于所有 Prov
 刷新要求回放复现 Lody 已存储的轮次，但 Lody 侧的附件、子代理任务卡片、重试与压缩活动以及本地
 处理的命令并不写入 Pi 文件。这源于共享导入器的设计，其他 Provider 同样存在。
 
+## 权限模式
+
+内置 Pi 暴露 `permission_mode`（`category: "_permission"`），提供两档模式：
+`ask`（默认）与 `full-access`。启动配置通过
+`_meta.lody.sessionConfig.configOptionValues.permission_mode` 传入，会话内切换通过
+`session/set_config_option` 生效。由于内置 Pi 不使用静态权限兜底，不含
+`permission_mode` 的旧已发布运行时保持兼容；当包含新适配器的校验运行时发布后，Lody
+选择器会自动显示该配置项。
+
+在 `ask` 模式下，写文件、编辑文件、执行命令、调用 MCP 工具以及调用未知或用户扩展工具在执行前
+都会通过 ACP `requestPermission` 交给 Lody 审批；拒绝、取消、断线或缺少交互界面均默认阻断，
+不放行执行。内置只读工具（`read`、`grep`、`find`、`ls`）、`todo` 与 `questionnaire`
+直接执行，保留问卷交互。Codemode 嵌套工具与原生子代理均继承当前权限模式，不能绕过 `ask`：
+子代理以 RPC 模式运行，并将子代理审批经父进程桥接到 Lody。在 `full-access` 模式下，工具直接
+执行，不弹出审批提示。工具审批仅拦截工具调用，不提供 OS 沙箱保证。
+
 ## 实现依据
 
 - `packages/shared/src/pi-provider-migration.ts`
+- `packages/shared/src/ai.ts`
 - `packages/components/src/components/chat/pi-provider-migration-card.tsx`
 - `apps/cli/src/agent/setting.ts`
 - `scripts/package-pi-runtime.mjs`

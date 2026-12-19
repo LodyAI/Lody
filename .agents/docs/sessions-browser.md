@@ -110,10 +110,10 @@ this page is the full text of the rules summarised there.
   Only the address bar may reach one.
   The composer info-bar Browser action is an explicit candidate-navigation request, not merely a
   panel-open action. It opens the reported candidate even when another page is already visible.
-  An eligible local Agent report already starts background remote preparation using
-  the active Session owner's execution identity. The click joins that work or reuses
-  the resulting endpoint. It remains exact-target authorization when a new endpoint
-  is needed, without a confirmation dialog; the CLI accepts only LOOPBACK targets.
+  Reports validate and record loopback candidates without opening tunnels.
+  Same-machine desktop navigation acquires a local proxy. Remote navigation
+  authorizes the exact target and creates or reuses a Quick Tunnel. Sharing
+  from the desktop keeps the local viewer mounted even if tunnel creation fails.
   Enter on a typed loopback address and Share likewise authorize the exact target,
   without a second confirmation. No candidate is required for a user-started server.
   The approver is any authenticated user with Session machine/project access (machine owner or authorized team member; encrypted workspaces still require a verified writer role).
@@ -235,6 +235,12 @@ this page is the full text of the rules summarised there.
     (avoiding Full Disk Access prompts) and never attempt to bypass Windows Chromium `v20`
     App-Bound Encryption (cross-platform Firefox remains supported and persistent sign-in inside
     Lody covers all other sites).
-- **Native view overlay ordering**: `PublicBrowserSurface` passes `{ includeMenus: true }` to
-  `observeBlockingOverlay` so opening toolbar menus or `PublicBrowserSessionMenu` hides the
-  native `WebContentsView` instead of letting it paint over DOM overlays.
+- **Native view overlay ordering & bounds**: `PublicBrowserSurface` passes `{ includeMenus: true }`
+  to `observeBlockingOverlay` so opening toolbar menus or `PublicBrowserSessionMenu` hides the
+  native `WebContentsView` instead of letting it paint over DOM overlays. Before hiding an active
+  healthy view for an overlay, `PublicBrowserSurface` requests a bounded renderer-only freeze-frame
+  JPEG via `publicBrowser.captureSnapshot`, paints it into the host backdrop before calling
+  `setVisible(false)`, and clears it once the view becomes visible again (never persisted or exposed
+  to agents/CLI). `normalizePublicBrowserBounds` scales renderer CSS pixel bounds by
+  `hostWindow.webContents.getZoomFactor()` and clamps edge overshoot to the host window content
+  area while still rejecting completely off-screen rects.

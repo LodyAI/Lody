@@ -1,0 +1,47 @@
+# Rust CLI and daemon guidelines
+
+`CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
+Root `AGENTS.md` and [`specs/rust-cli-daemon-architecture.md`](../../specs/rust-cli-daemon-architecture.md) apply.
+
+## Scope and crate boundaries
+
+- Keep `apps/cli-rs` outside `pnpm-workspace.yaml` until release synchronization is explicitly enabled for the Rust executable.
+- `crates/kernel` must remain a pure deterministic state machine with zero I/O, zero wall-clock reads, zero async runtime dependencies, and zero internal crate dependencies.
+- `crates/ports` defines traits and domain value types only; leaf implementation crates (`sqlite`, `lody-agent`, `worktree`, `engine`, `backend`) depend on `lody-ports` and never on `lody-kernel`, `lody-runtime`, `lody-entry`, or each other.
+- `crates/entry` depends only on `lody-app`, `lody-ports`, `lody-env`, `lody-telemetry`, `lody-win-pipe-acl`, and `lody-wire` (and `crates/lody-agent` may also use `lody-win-pipe-acl` for narrow Windows Job Object and process-liveness isolation); `bins/lody` and `bins/lody-app-server` are the binary composition roots (with `crates/lody-mobile-uniffi` as the mobile FFI assembly root), and default builds of `bins/lody` and `bins/lody-app-server` must remain local-only without linking `lody-backend` (`lody-backend` stays optional under the `connected` Cargo feature only).
+- Define and read all environment variable keys and values exclusively inside `crates/env` (`lody-env`); direct calls to `std::env::var*` or `std::env::set_var` outside `lody-env` are forbidden and rejected by `clippy.toml`.
+- Keep `[lints] workspace = true` (and `#![forbid(unsafe_code)]`) on every workspace crate except `lody-mobile-uniffi` (UniFFI FFI glue) and `lody-win-pipe-acl` (narrow `#[cfg(windows)]` pipe ACL, Job Object, and process-liveness FFI isolation), both of which still retain the workspace Clippy lints (including `await_holding_lock = "deny"`) and `unused_must_use = "deny"`; keep `cargo test -p lody-arch-check` green, as it mechanically enforces the four-layer and hexagonal dependency DAG, `forbid(unsafe_code)` isolation, file-size ceiling, no direct stdio in library crates, and the side-effect/error-swallow ratchets.
+- Preserve existing SQLite filenames and schemas during the rollout so a shared `LODY_DATA_DIR` can switch between the Node CLI and the Rust daemon without data loss.
+- Do not create substitute SQLite, JSON, or in-memory implementations for Loro documents, Flock catalogs, or Roost session history; `crates/engine` (`RepoEngineClient` and its companion adapters in `LoroEngineHub`) now implements the official Rust `loro-repo-engine` / `flock-rs` / Roost integrations.
+- `SessionId` values are globally unique across workspaces; do not add extra path nesting, disambiguation queries, or tests assuming two workspaces share the same `SessionId`.
+
+Ordinary remote Code Collab saves require an explicit machine-owner write grant and encrypted save parameters. Never reuse a read decision for a save or send file contents in the public Session envelope.
+
+## Engineering, code style, and testing rules
+
+- During this early implementation stage, keep designs direct and avoid obsessing over minor edge details or adding premature defensive code for rare scenarios that are unlikely to occur; let real issues surface early and address them when evidenced.
+- Prefer mature, well-established third-party crates from the Rust ecosystem instead of implementing general-purpose functionality from scratch; ask the developer whenever a third-party crate choice is uncertain.
+- Do not blindly call `.clone()` merely to bypass the borrow checker. Cloning small value types or preserving clean architectural boundaries is acceptable when deliberate, but always evaluate borrowing (`&T` / slices) or reference-counted wrappers (`Rc` / `Arc`) first to avoid unnecessary copies.
+- Document public traits, types, and non-obvious invariants with `///` rustdoc, and reserve inline comments for concise non-obvious "why" rationale per the root repository rules.
+- Treat 3,000 lines as the single-file complexity ceiling; once any file exceeds 3,000 lines, refactor and split its responsibilities into smaller modules.
+- Do not write exhaustive tests covering every capability. Write tests only for explicit business or logical assumptions independent of implementation mechanics—such as assumed maximum bounds, mutual-exclusion invariants where two states or events must never co-occur, or network-independence assumptions—and omit routine capability tests.
+- Conformance sandboxes drive targets through external process boundaries with isolated `LODY_DATA_DIR` and `HOME` directories, use explicit file barriers instead of sleeps, and terminate spawned processes before teardown completes.
+- `parity-e2e/mobile-selfhost-server.mts` is the single authoritative Tier-2 self-host backend for mobile and E2EE end-to-end tests; extend it (or the `fake-cloud.mts` / `fake-e2ee-cloud.mts` layers it composes) instead of adding another hand-written fake cloud or standalone journey runner.
+- Mobile and E2EE client crates keep two test tiers: fast in-crate pure tests without servers or network, and `lody-mobile-uniffi/tests/selfhost_e2e.rs` against that backend; do not add mid-tier integration tests built on hand-written mock HTTP servers.
+
+## Pre-push checks and targeted testing
+
+- `.github/workflows/rust-lody-rs.yml` runs only fast static gates (`cargo fmt --check`, forbidden-dependency checks, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked -p lody-arch-check`) and intentionally omits the full workspace Rust test suite so CI stays fast.
+- Before pushing any change under `apps/cli-rs/`, run the local static gates (`fmt`, `clippy -D warnings`, `lody-arch-check`) and targeted tests covering every modified crate and critical code path. Prefer `cargo nextest run --manifest-path apps/cli-rs/Cargo.toml --locked ...` when `cargo-nextest` is installed (falling back to `cargo test`) for fast parallel execution. Do not rely on CI to execute Rust unit or integration tests, and report the exact local checks and targeted tests run.
+- Keep local tests fast: seed large fixtures in batches rather than per-item commit loops, reuse cached workspace binaries (`--locked` + freshness stamp + cross-process lock) instead of repeatedly spawning `cargo build`, and use bounded waits or explicit signals rather than real sleeps or unbounded `yield_now` spins.
+
+## Mobile and E2EE client hard invariants
+
+Code outside these modules that touches mobile lifecycle, mode pins, Convex endpoints, E2EE key custody, or Streams remotes must preserve all six invariants below. See module-top `//!` doc comments in `pins.rs`, `runtime.rs`, `e2ee_runtime/mod.rs`, `prod_backend.rs`, and `lody-mobile-uniffi/src/lib.rs`.
+
+1. **Cross-restart pin integrity & corruption quarantine (`R46`)**: Any corrupt entry or parse/schema/server-id failure in `workspace_mode_pins.json` must fail closed and remain quarantined (`CorruptEntry` / `WholeFileError`). Never silently clear valid pins or fall back to `Plaintext`.
+2. **Startup ordering & iOS `0xdead10cc` suspension**: Open `RepoEngine` with `default_streams_url: None` so zero remote transport opens before workspace pin verification, E2EE unlock, and Streams grant minting complete. Before iOS backgrounding, drain active work and `suspend` `RepoEngine` and `SqliteE2eeStore` to release SQLite `files.lock`/WAL file locks.
+3. **Credential non-leakage & AAD binding**: Never send the 32-byte raw device credential as a Streams bearer token (`token != credential`), never expose it to `RepoClient`, and never log it. KEK wrapping/unwrapping AAD must bind `(server_id, group_id, device_id)`.
+4. **Poll never auto-approves**: `e2eeMachineOffer(poll)` is strictly read-only (`autoApproved: false`). `approve` must match the previously displayed, unexpired `claimMac`, `machineId`, and `confirmationSummary`, and transition `ClaimVerified -> Admitting` under lock.
+5. **JWT exchange never falls back to raw Better Auth tokens**: When `/api/auth/convex/token` returns `401` or `404`, never forward the raw host Better Auth session token to Convex; on `401`, clear the JWT cache and retry exchange at most once.
+6. **Async fencing & deadlock-free lock order**: Re-check generation and active-workspace fencing after every `await` before committing cached or persisted state. Never `await` internal `E2eeRuntime` locks inside a `DeviceCredentialResolver` callback.

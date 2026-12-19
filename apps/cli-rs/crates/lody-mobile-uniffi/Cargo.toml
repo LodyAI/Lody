@@ -1,0 +1,65 @@
+[package]
+name = "lody-mobile-uniffi"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "lib"]
+name = "lody_mobile_uniffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = ["sqlite-store"]
+bindgen-cli = ["uniffi/cli"]
+sqlite-store = ["loro-e2ee/sqlite", "lody-client/sqlite-store"]
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+lody-backend.workspace = true
+lody-client.workspace = true
+lody-core.workspace = true
+lody-mobile-projection.workspace = true
+lody-ports.workspace = true
+lody-telemetry.workspace = true
+loro-e2ee.workspace = true
+loro-repo-client.workspace = true
+loro-repo-engine.workspace = true
+reqwest.workspace = true
+thumbhash.workspace = true
+rustls = { version = "=0.23.46", default-features = false, features = ["ring"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uniffi.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+axum.workspace = true
+hex.workspace = true
+image.workspace = true
+lody-engine.workspace = true
+loro.workspace = true
+tempfile.workspace = true
+
+[lints.rust]
+unused_must_use = "deny"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+large_futures = "warn"
+let_underscore_must_use = "deny"
+result_large_err = "warn"
+todo = "deny"
+unimplemented = "deny"

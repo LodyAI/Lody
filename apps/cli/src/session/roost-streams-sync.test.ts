@@ -288,6 +288,41 @@ async function openNativeOwner(dbPath: string, seedByte: number): Promise<RoostS
   };
 }
 
+/**
+ * Roost delivers onChanges hints, including each registration's bootstrap hint, from its
+ * observer thread after the sync may have confirmed. The returned effect waits until the
+ * room's listener has seen a hint covering the stream's latest body event.
+ */
+function trackRoomChangeHints(client: RoostNativeClient, streamId: string): Effect.Effect<void> {
+  let hinted = false;
+  let latestCursor = -1n;
+  let wake = Promise.withResolvers<void>();
+  const onChanges = client.onChanges.bind(client);
+  client.onChanges = (stream, listener, changeOptions) =>
+    onChanges(
+      stream,
+      (cursor, indexChange) => {
+        listener(cursor, indexChange);
+        if (stream !== streamId) return;
+        hinted = true;
+        if (cursor === null) latestCursor = 2n ** 64n;
+        else if (cursor > latestCursor) latestCursor = cursor;
+        wake.resolve();
+        wake = Promise.withResolvers<void>();
+      },
+      changeOptions
+    );
+  return Effect.promise(async () => {
+    const events = await client.stream(streamId).eventsAfter(0n, 10_000n);
+    const target = events.reduce(
+      (max, record) =>
+        record.event.kind === 'changed' && record.cursor > max ? record.cursor : max,
+      -1n
+    );
+    while (!hinted || latestCursor < target) await wake.promise;
+  });
+}
+
 const withTempDir = async (fn: (dir: string) => Promise<void>) => {
   const dir = mkdtempSync(join(tmpdir(), 'lody-roost-streams-sync-'));
   try {
@@ -675,6 +710,7 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
       server.setRequireToken('tok-v2');
       let tokenCalls = 0;
       const owner = await openNativeOwner(join(dir, 'idle-evict.sqlite3'), 71);
+      const roomHintsDelivered = trackRoomChangeHints(owner.client, localStreamId);
       const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
       const remoteId = roostStreamsSyncRemoteId('lody', physicalStreamId);
       let failOwnershipOnce = true;
@@ -715,6 +751,8 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
           yield* Effect.promise(() =>
             owner.client.stream(localStreamId).create([], JSON.stringify({ persisted: true }))
           );
+          expect(yield* sync.syncSession(sessionId)).toBe(true);
+          yield* roomHintsDelivered;
           expect(yield* sync.syncSession(sessionId)).toBe(true);
           expect(sync.activeRoomCount()).toBe(1);
           expect(tokenCalls).toBeGreaterThanOrEqual(2);
@@ -1234,6 +1272,7 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
       const server = createFakeStreamServer();
       const owner = await openNativeOwner(join(dir, 'active-pin.sqlite3'), 88);
       let active = true;
+      const roomHintsDelivered = trackRoomChangeHints(owner.client, localStreamId);
 
       await Effect.runPromise(
         Effect.gen(function* () {
@@ -1256,6 +1295,8 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
             idleUnsubscribeMs: 1_000,
           }).pipe(Scope.provide(scope));
 
+          expect(yield* sync.syncSession(sessionId)).toBe(true);
+          yield* roomHintsDelivered;
           expect(yield* sync.syncSession(sessionId)).toBe(true);
           expect(sync.activeRoomCount()).toBe(1);
           expect(sync.pendingWork().get(sessionId)).toBe(false);
@@ -1329,6 +1370,7 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
     await withTempDir(async (dir) => {
       const server = createFakeStreamServer();
       const owner = await openNativeOwner(join(dir, 'hardening.sqlite3'), 91);
+      const roomHintsDelivered = trackRoomChangeHints(owner.client, localStreamId);
 
       await Effect.runPromise(
         Effect.gen(function* () {
@@ -1357,6 +1399,8 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
           yield* Effect.promise(() =>
             owner.client.stream(localStreamId).create([], JSON.stringify({ seed: 2 }))
           );
+          expect(yield* wbSync.syncSession(sessionId, { timeoutMs: 2_000 })).toBe(false);
+          yield* roomHintsDelivered;
           expect(yield* wbSync.syncSession(sessionId, { timeoutMs: 2_000 })).toBe(false);
           expect(wbSync.activeRoomCount()).toBe(1);
           yield* TestClock.adjust(Duration.millis(1_600));

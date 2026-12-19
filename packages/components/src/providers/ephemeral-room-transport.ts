@@ -1,3 +1,5 @@
+import { rendererStreamsHost } from '../lib/streams-host';
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
 import {
   EphemeralStoreAdaptor,
   EphemeralStreamCrdt,
@@ -21,9 +23,16 @@ export type EphemeralRoomAuthCallback = (context?: {
   reason: string;
 }) => Promise<string | undefined>;
 
+export type EphemeralRoomStoreEvent = {
+  readonly by: 'local' | 'import' | 'timeout';
+  readonly added: readonly string[];
+  readonly updated: readonly string[];
+  readonly removed: readonly string[];
+};
+
 export type EphemeralRoomStoreLike = {
   getAllStates(): Record<string, unknown>;
-  subscribe(listener: () => void): () => void;
+  subscribe(listener: (event?: EphemeralRoomStoreEvent) => void): () => void;
   destroy(): void;
 };
 
@@ -163,7 +172,7 @@ export abstract class EphemeralRoomTransport<
     this.store = store;
     this.transport = transport;
     this.streamUrl = streamUrl;
-    this.detachStoreListener = store.subscribe(() => this.onStoreChange(store));
+    this.detachStoreListener = store.subscribe((event) => this.onStoreChange(store, event));
     this.setSyncState('connecting');
     this.onRoomStarted(store);
 
@@ -294,6 +303,10 @@ export abstract class EphemeralRoomTransport<
     return new EphemeralStreamCrdt({
       ...(args.webSocket ? { webSocket: args.webSocket } : {}),
       streamUrl: args.streamUrl,
+      fetch: createStreamsAttribution(rendererStreamsHost(), {
+        target: args.streamUrl,
+        wsTarget: args.webSocket?.url,
+      }).fetch,
       auth: args.auth,
       adaptor: EphemeralStoreAdaptor(args.store as unknown as EphemeralStore),
     });
@@ -308,7 +321,7 @@ export abstract class EphemeralRoomTransport<
   /** Tag the durable meta stream URL with the room's ephemeral channel. */
   protected abstract tagStreamUrl(durableStreamUrl: string): string;
   /** React to a store mutation (deliver a fresh snapshot to consumers). */
-  protected abstract onStoreChange(store: TStore): void;
+  protected abstract onStoreChange(store: TStore, event?: EphemeralRoomStoreEvent): void;
   /** Extra setup once the store+transport are wired and sync state is 'connecting'. */
   protected onRoomStarted(_store: TStore): void {}
   /** Runs when the room reaches 'joined'; defaults to delivering a snapshot. */

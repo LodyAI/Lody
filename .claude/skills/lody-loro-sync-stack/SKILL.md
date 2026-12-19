@@ -103,7 +103,7 @@ write time. Copy that shape when a producer is genuinely bursty.
 - `packages/shared/src/presence.ts` — channel constant, payload schemas, TTL, freshness predicate. Every new field gets a bound here.
 - `apps/cli/src/lib/loro/workspace-presence.ts` — `WorkspacePresence`: scoped transport and 30s heartbeat; `PresenceReplica` owns the two synchronous stores. Locally-authored presence is written ONLY through `writeLocalOrigin`/`deleteLocalOrigin`. Never relay the workspace replica; the origin partition is load-bearing.
 - `apps/cli/src/lib/loro/session-active-presence.ts` — the single owner of session active presence. Never publish or clear it from `setStatus`, RPC dispatch, permission/image callbacks or watcher recovery.
-- `packages/components/src/providers/workspace-presence-transport.ts` — the renderer's session-viewing writer.
+- `packages/components/src/providers/workspace-presence-transport.ts` — the renderer's session-viewing writer. Update stable keys in place (avoid `delete` + `set` churn when switching sessions) and skip full `store.getAllStates()` snapshot delivery on `by === 'local'` events.
 - `packages/components/src/atoms/presence.ts` — reader side. Liveness is three-state: `online` from a fresh heartbeat, `offline` only on a synced transport, `unknown` otherwise. Never report offline from an unsynced transport.
 - `apps/cli/src/mcp/lody-mcp-server.ts` — dispatch guards. Keep the three states: block on a definite `offline` only, and let `unknown` proceed and fail against its own deadline. Collapsing `unknown` to offline refuses healthy Machines with a false reason whenever presence is merely still joining.
 

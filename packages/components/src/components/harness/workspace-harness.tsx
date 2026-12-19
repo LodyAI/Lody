@@ -1,15 +1,19 @@
 import { useAtomValue, useSetAtom } from 'jotai';
 import { useRouter } from '@tanstack/react-router';
-import { settingsDialogOpenAtom } from '@/atoms/settings';
+import { lodyAgentFeatureEnabledAtom, settingsDialogOpenAtom } from '@/atoms/settings';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { firstChatIntentAtom } from '@/atoms/chat-landing-draft';
 import { Harness } from './index';
 
 export function WorkspaceHarness() {
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const router = useRouter();
   const openChat = useSetAtom(firstChatIntentAtom);
   const setSettingsOpen = useSetAtom(settingsDialogOpenAtom);
+  if (!lodyAgentEnabled) {
+    return null;
+  }
   return (
     <Harness
       onFinish={async (target) => {

@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
-import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   app,
@@ -451,8 +450,7 @@ export class AppServerBridgeManager {
 
   constructor(options: AppServerBridgeManagerOptions) {
     this.bridgeEntryPath =
-      options.bridgeEntryPath ??
-      resolve(fileURLToPath(new URL('.', import.meta.url)), '../app-server-bridge.js')
+      options.bridgeEntryPath ?? fileURLToPath(new URL('./app-server-bridge.js', import.meta.url))
     this.dataDir = options.dataDir
     this.channel = options.channel
     this.readyTimeoutMs = options.readyTimeoutMs ?? BRIDGE_READY_TIMEOUT_MS
