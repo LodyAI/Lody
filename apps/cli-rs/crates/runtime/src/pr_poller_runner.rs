@@ -10,7 +10,7 @@ use lody_kernel::{
 };
 use lody_ports::{
     AutomationReceiptState, AutomationWorkspaceScope, GithubPollError, GithubPullRequestSnapshot,
-    PrPollerRepoCooldown, PrPollerScopeBucket, SessionRunStatus,
+    MachinePrPollSessionMeta, PrPollerRepoCooldown, PrPollerScopeBucket, SessionRunStatus,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
@@ -122,6 +122,73 @@ fn is_pr_unlinked_in_raw_meta(raw: &serde_json::Map<String, Value>, key: &str) -
         == Some("u")
 }
 
+async fn append_session_pr_targets(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    sess: MachinePrPollSessionMeta,
+    is_active_demand: bool,
+    cached_token: &mut Option<Option<String>>,
+    targets: &mut Vec<PrPollTargetSpec>,
+) {
+    let scope_key = format!("{}:{}", workspace_id.0, sess.owner_user_id.0);
+    let interval_ms = if is_active_demand { 15_000 } else { 60_000 };
+    let mut seen_keys = HashSet::new();
+    let mut session_urls = Vec::new();
+
+    for pr in sess.linked_pull_requests {
+        let trimmed = pr.url.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((repo, num)) = parse_github_pr_url(trimmed) else {
+            continue;
+        };
+        let key = canonical_github_pr_key(&repo, num);
+        if sess.unlinked_pr_keys.contains(&key) {
+            continue;
+        }
+        let is_terminal = matches!(pr.status.as_str(), "merged" | "closed");
+        if is_terminal && !is_active_demand {
+            continue;
+        }
+        if seen_keys.insert(key) {
+            session_urls.push(pr.url);
+        }
+    }
+
+    for raw_key in sess.pr_link_raw_keys {
+        let Some((repo, num)) = parse_github_pr_url(&raw_key) else {
+            continue;
+        };
+        let key = canonical_github_pr_key(&repo, num);
+        if seen_keys.insert(key) {
+            session_urls.push(canonical_github_pr_url(&repo, num));
+        }
+    }
+
+    if session_urls.is_empty() {
+        return;
+    }
+    let token = match cached_token {
+        Some(existing) => existing.clone(),
+        None => {
+            let resolved = resolve_ambient_github_token(runtime).await;
+            *cached_token = Some(resolved.clone());
+            resolved
+        }
+    };
+    for pr_url in session_urls {
+        targets.push(PrPollTargetSpec {
+            workspace_id: workspace_id.clone(),
+            session_id: sess.session_id.clone(),
+            pr_url,
+            scope_key: scope_key.clone(),
+            interval_ms,
+            token: token.clone(),
+        });
+    }
+}
+
 /// Collects machine-owned PR polling targets from confirmed `pullRequests` and unconfirmed `prLink:*` records.
 pub async fn collect_workspace_pr_poll_targets(
     runtime: &DaemonRuntime,
@@ -155,6 +222,53 @@ pub async fn collect_workspace_pr_poll_targets(
         }
     }
 
+    let dp = runtime
+        .loro_runner
+        .as_ref()
+        .map(|r| std::sync::Arc::clone(&r.data_plane));
+    let mut targets = Vec::new();
+    let mut cached_token: Option<Option<String>> = None;
+
+    if let Some(ref plane) = dp {
+        match tokio::task::spawn_blocking({
+            let plane = std::sync::Arc::clone(plane);
+            let ws = workspace_id.clone();
+            let mid = runtime.deps.machine_id.0.clone();
+            move || plane.list_machine_pr_poll_sessions(&ws, &mid)
+        })
+        .await
+        {
+            Ok(Ok(Some(pr_sessions))) => {
+                for sess in pr_sessions {
+                    let is_active_demand = active_pr_sessions.contains(&sess.session_id);
+                    append_session_pr_targets(
+                        runtime,
+                        workspace_id,
+                        sess,
+                        is_active_demand,
+                        &mut cached_token,
+                        &mut targets,
+                    )
+                    .await;
+                }
+                return targets;
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                Err::<(), _>(err).log_warn_if_err("pr_poller.list_machine_pr_poll_sessions");
+                return targets;
+            }
+            Err(err) => {
+                Err::<(), _>(lody_app::PortError::new(
+                    PortErrorKind::Internal,
+                    err.to_string(),
+                ))
+                .log_warn_if_err("pr_poller.list_machine_pr_poll_sessions_join");
+                return targets;
+            }
+        }
+    }
+
     let metas = runtime
         .deps
         .engine
@@ -164,13 +278,6 @@ pub async fn collect_workspace_pr_poll_targets(
         return Vec::new();
     }
 
-    let dp = runtime
-        .loro_runner
-        .as_ref()
-        .map(|r| std::sync::Arc::clone(&r.data_plane));
-    let mut targets = Vec::new();
-    let mut cached_token: Option<Option<String>> = None;
-
     for m in metas {
         if m.deleted
             || m.status == SessionRunStatus::Archived
@@ -179,83 +286,46 @@ pub async fn collect_workspace_pr_poll_targets(
             continue;
         }
         let sid = m.session_id.clone();
-        let scope_key = format!("{}:{}", workspace_id.0, m.owner_user_id.0);
         let is_active_demand = active_pr_sessions.contains(&sid);
-        let interval_ms = if is_active_demand { 15_000 } else { 60_000 };
-
         let raw_meta = dp.as_ref().and_then(|plane| {
             plane
                 .read_session_meta_fields_map(workspace_id, &sid.0)
                 .ok()
                 .flatten()
         });
-
-        let mut seen_keys = HashSet::new();
-        let mut session_urls = Vec::new();
-
-        for pr in m.linked_pull_requests {
-            let trimmed = pr.url.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Some((repo, num)) = parse_github_pr_url(trimmed) else {
-                continue;
-            };
-            let key = canonical_github_pr_key(&repo, num);
-            if raw_meta
-                .as_ref()
-                .is_some_and(|raw| is_pr_unlinked_in_raw_meta(raw, &key))
-            {
-                continue;
-            }
-            let is_terminal = matches!(pr.status.as_str(), "merged" | "closed");
-            if is_terminal && !is_active_demand {
-                continue;
-            }
-            if seen_keys.insert(key) {
-                session_urls.push(pr.url);
-            }
-        }
-
+        let mut unlinked_pr_keys = std::collections::BTreeSet::new();
+        let mut pr_link_raw_keys = Vec::new();
         if let Some(ref raw) = raw_meta {
             for (field, val) in raw {
                 let Some(raw_key) = field.strip_prefix("prLink:") else {
                     continue;
                 };
-                if val.get("k").and_then(Value::as_str) != Some("l") {
-                    continue;
-                }
-                let Some((repo, num)) = parse_github_pr_url(raw_key) else {
-                    continue;
-                };
-                let key = canonical_github_pr_key(&repo, num);
-                if seen_keys.insert(key) {
-                    session_urls.push(canonical_github_pr_url(&repo, num));
+                match val.get("k").and_then(Value::as_str) {
+                    Some("u") => {
+                        unlinked_pr_keys.insert(raw_key.to_string());
+                    }
+                    Some("l") => {
+                        pr_link_raw_keys.push(raw_key.to_string());
+                    }
+                    _ => {}
                 }
             }
         }
-
-        if session_urls.is_empty() {
-            continue;
-        }
-        let token = match cached_token {
-            Some(ref existing) => existing.clone(),
-            None => {
-                let resolved = resolve_ambient_github_token(runtime).await;
-                cached_token = Some(resolved.clone());
-                resolved
-            }
-        };
-        for pr_url in session_urls {
-            targets.push(PrPollTargetSpec {
-                workspace_id: workspace_id.clone(),
-                session_id: sid.clone(),
-                pr_url,
-                scope_key: scope_key.clone(),
-                interval_ms,
-                token: token.clone(),
-            });
-        }
+        append_session_pr_targets(
+            runtime,
+            workspace_id,
+            MachinePrPollSessionMeta {
+                session_id: sid,
+                owner_user_id: m.owner_user_id,
+                linked_pull_requests: m.linked_pull_requests,
+                unlinked_pr_keys,
+                pr_link_raw_keys,
+            },
+            is_active_demand,
+            &mut cached_token,
+            &mut targets,
+        )
+        .await;
     }
 
     targets

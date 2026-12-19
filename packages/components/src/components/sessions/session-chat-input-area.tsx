@@ -1,4 +1,9 @@
 import {
+  McpSendAttentionDialog,
+  type McpSendAttentionRequest,
+} from '@/components/chat/mcp-send-attention';
+import type { McpSendAttention } from '@/hooks/use-session-mcp-selection';
+import {
   hasComposerTransforms,
   prepareComposerText,
   confirmPluginPrompt,
@@ -840,6 +845,8 @@ export interface SessionChatInputAreaProps {
   mcpSelectionReady?: boolean;
   mcpDefaultsFailed?: boolean;
   onRetryMcpDefaults?: () => void;
+  /** Asks before a send whose selected MCP servers the execution machine cannot use. */
+  mcpAttention?: McpSendAttention;
   /** True when the composer run config differs through an unsent user edit. */
   runConfigHasUserEdits?: boolean;
   modeOptions: AcpSessionSelectOption[];
@@ -926,6 +933,8 @@ export type SessionSendMessageOptions = {
   mcpServerIds?: readonly McpServerId[];
   /** Local UI intent; never part of the durable input config. */
   skipMcpOnce?: boolean;
+  /** The user already saw which selected MCP servers cannot load and chose to continue. */
+  mcpAttentionAcknowledged?: boolean;
 };
 
 export type SessionChatInputAreaHandle = {
@@ -997,6 +1006,7 @@ export const SessionChatInputArea = memo(
       mcpSelectionReady,
       mcpDefaultsFailed,
       onRetryMcpDefaults,
+      mcpAttention,
       runConfigHasUserEdits,
       modeOptions,
       modelOptions,
@@ -2511,6 +2521,9 @@ export const SessionChatInputArea = memo(
     );
 
     const queueEditRef = useLatestRef(queueEdit);
+    const [mcpAttentionRequest, setMcpAttentionRequest] = useState<
+      (McpSendAttentionRequest & { options: SessionSendMessageOptions }) | null
+    >(null);
     const preparing = useRef<AbortController | null>(null);
     useEffect(() => () => preparing.current?.abort(), [workspaceId, session.id, isVisible]);
     const sendMessage = useCallback(
@@ -2545,6 +2558,19 @@ export const SessionChatInputArea = memo(
           (mcpSelectionReady === false && options?.mcpServerIds === undefined)
         ) {
           return;
+        }
+        if (mcpAttention && !options?.mcpAttentionAcknowledged) {
+          const mcpServerIds = [...(options?.mcpServerIds ?? mcp?.selectedIds ?? [])];
+          const issues = mcpAttention.issuesFor(mcpServerIds);
+          if (issues.length > 0) {
+            setMcpAttentionRequest({
+              machineName: mcpAttention.machineName,
+              remote: mcpAttention.remote,
+              issues,
+              options: { ...options, mcpServerIds },
+            });
+            return;
+          }
         }
         if (isMachineRemoved) {
           capturePostHogEvent(postHog, 'session/input_blocked', {
@@ -2913,6 +2939,7 @@ export const SessionChatInputArea = memo(
         isArchived,
         durableAgentRoleReady,
         mcp,
+        mcpAttention,
         mcpSelectionReady,
         firstTurnPromptPrefix,
         scheduled.at,
@@ -3866,6 +3893,35 @@ export const SessionChatInputArea = memo(
             />
           ) : null}
           {composerNode}
+          {mcpAttention ? (
+            <McpSendAttentionDialog
+              request={mcpAttentionRequest}
+              onCancel={() => setMcpAttentionRequest(null)}
+              onOpenSettings={(serverId) => {
+                setMcpAttentionRequest(null);
+                mcpAttention.openSettings(serverId as McpServerId);
+              }}
+              onWithout={() => {
+                const request = mcpAttentionRequest;
+                setMcpAttentionRequest(null);
+                if (!request) return;
+                const blocked = new Set(request.issues.map((issue) => issue.serverId));
+                void sendMessage({
+                  ...request.options,
+                  mcpServerIds: (request.options.mcpServerIds ?? []).filter(
+                    (id) => !blocked.has(id)
+                  ),
+                  mcpAttentionAcknowledged: true,
+                });
+              }}
+              onContinue={() => {
+                const request = mcpAttentionRequest;
+                setMcpAttentionRequest(null);
+                if (request)
+                  void sendMessage({ ...request.options, mcpAttentionAcknowledged: true });
+              }}
+            />
+          ) : null}
           {imageMarkup?.sessionId === session.id && !isArchived && !submissionPending ? (
             <PendingImageMarkupDialog
               key={imageMarkup.id}

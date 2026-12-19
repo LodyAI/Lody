@@ -1,7 +1,8 @@
 use super::{
     append_json_streaming_text, append_streaming_text_item, commit_session_doc_delta,
     find_history_entry_map, json_to_loro_value, load_session_doc, loro_to_json,
-    retry_roost_locked_write, roost_append_raw_entry_locked, roost_read_raw_entries,
+    read_session_doc_mq_rows, retry_roost_locked_write, roost_append_raw_entry_locked,
+    roost_read_raw_entries,
 };
 use crate::hub::LoroEngineHub;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
@@ -196,17 +197,10 @@ pub(crate) fn has_ready_mq_entry(
     workspace_id: &WorkspaceId,
     session_id: &str,
 ) -> PortResult<bool> {
-    let (_room, doc) = load_session_doc(hub, workspace_id, session_id)?;
-    let mq = doc.get_movable_list("mq");
-    for idx in 0..mq.len() {
-        let value = match mq.get(idx) {
-            Some(ValueOrContainer::Container(c)) => match c.into_map() {
-                Ok(m) => loro_to_json(&m.get_deep_value()),
-                Err(_) => continue,
-            },
-            Some(ValueOrContainer::Value(v)) => loro_to_json(&v),
-            None => continue,
-        };
+    let Some(rows) = read_session_doc_mq_rows(hub, workspace_id, session_id)? else {
+        return Ok(false);
+    };
+    for value in rows {
         let paused = value.get("paused").and_then(Value::as_bool) == Some(true);
         let editing = value.get("isEditing").and_then(Value::as_bool) == Some(true);
         if !paused && !editing {

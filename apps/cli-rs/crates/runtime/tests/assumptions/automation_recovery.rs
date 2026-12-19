@@ -641,11 +641,10 @@ impl AutomationStorePort for ParityAutomationStore {
         _: &AutomationWorkspaceScope,
         resource: &str,
     ) -> PortResult<HashSet<SessionId>> {
+        // Lock `waits` before `receipts` to match `finish_wait_*` and `cancel_*`.
+        let waits = self.waits.lock().unwrap();
         let receipts = self.receipts.lock().unwrap();
-        Ok(self
-            .waits
-            .lock()
-            .unwrap()
+        Ok(waits
             .values()
             .filter(|w| {
                 let active_wait = matches!(

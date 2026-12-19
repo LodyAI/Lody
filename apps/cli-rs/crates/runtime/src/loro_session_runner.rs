@@ -343,14 +343,57 @@ impl LoroSessionRunner {
         if self.shutdown_token.is_cancelled() {
             return;
         }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         let runner = self.clone();
         let ws = workspace_id.clone();
-        let room_owned = room.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if matches!(room, DataPlaneRoom::Meta) {
+            if !self.meta_lifecycle.try_begin_meta_scan(&workspace_id.0) {
+                return;
+            }
+            struct MetaScanGateGuard {
+                state: Arc<WorkspaceMetaLifecycleState>,
+                workspace_id: String,
+                completed: bool,
+            }
+            impl MetaScanGateGuard {
+                fn finish(mut self) {
+                    self.completed = true;
+                }
+            }
+            impl Drop for MetaScanGateGuard {
+                fn drop(&mut self) {
+                    if !self.completed {
+                        self.state.abort_meta_scan(&self.workspace_id);
+                    }
+                }
+            }
+            let gate_guard = MetaScanGateGuard {
+                state: Arc::clone(&self.meta_lifecycle),
+                workspace_id: workspace_id.0.clone(),
+                completed: false,
+            };
             self.spawn_tracked_task(&handle, async move {
-                runner.handle_room_changed(ws, room_owned).await;
+                let guard = gate_guard;
+                loop {
+                    runner
+                        .handle_room_changed(ws.clone(), DataPlaneRoom::Meta)
+                        .await;
+                    if runner.shutdown_token.is_cancelled()
+                        || !runner.meta_lifecycle.finish_or_continue_meta_scan(&ws.0)
+                    {
+                        guard.finish();
+                        break;
+                    }
+                }
             });
+            return;
         }
+        let room_owned = room.clone();
+        self.spawn_tracked_task(&handle, async move {
+            runner.handle_room_changed(ws, room_owned).await;
+        });
     }
 
     pub(crate) async fn cancel_session_targeted(
@@ -733,6 +776,24 @@ impl LoroSessionRunner {
         session_id: &str,
         include_activity: bool,
     ) -> SessionLiveStatus {
+        self.live_status_inner(workspace_id, session_id, include_activity, false)
+    }
+
+    pub(crate) fn cached_live_status(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> SessionLiveStatus {
+        self.live_status_inner(workspace_id, session_id, true, true)
+    }
+
+    fn live_status_inner(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        include_activity: bool,
+        cached_only: bool,
+    ) -> SessionLiveStatus {
         let now = self.deps.clock.now_epoch_ms().as_u64();
         let slot_opt = {
             let map = self.slots.lock();
@@ -745,6 +806,7 @@ impl LoroSessionRunner {
                     .map(|s| (workspace_id.clone(), Arc::clone(s)))
             }
         };
+        let include_activity = include_activity && (!cached_only || slot_opt.is_some());
         build_live_status_from_slot(
             slot_opt,
             workspace_id,

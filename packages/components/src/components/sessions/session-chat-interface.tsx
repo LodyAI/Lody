@@ -10032,6 +10032,7 @@ export const SessionChatInterface = memo(
                             freeTurnLimitNotice={freeSessionTurnNotice}
                             mcp={mcpSelection.menu}
                             mcpSelectionReady={mcpSelection.ready}
+                            mcpAttention={mcpSelection.attention}
                             mcpDefaultsFailed={mcpSelection.defaultsFailed}
                             onRetryMcpDefaults={mcpSelection.retryDefaults}
                             // The info bar above owns this gap (and seats the queue).
