@@ -14,8 +14,8 @@ use loro_repo_engine::{
     RpcResult, SuspendOptions,
 };
 use loro_repo_types::{
-    AtRestErrorKind, FlockKey, FlockOp, FlockScanQuery, RemoteHealthState, RoostErrorKind,
-    WireValue,
+    AtRestErrorKind, FlockBound, FlockKey, FlockOp, FlockPageCursor, FlockReadBudget,
+    FlockScanQuery, FlockStateEntry, RemoteHealthState, RoostErrorKind, TxId, WireValue,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -119,6 +119,27 @@ pub(crate) fn flock_key_strings(key: &FlockKey) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+pub(crate) fn flock_key_str(key: &FlockKey, index: usize) -> Option<&str> {
+    match key.get(index).map(|w| &w.0) {
+        Some(JsonValue::String(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// Bounded Flock range covering all `["<section>", "session-<id>", ...]` keys.
+pub(crate) fn session_meta_range_query(section: &str) -> FlockScanQuery {
+    FlockScanQuery {
+        prefix: None,
+        start: Some(FlockBound::Inclusive {
+            key: flock_key(&[section, "session-"]),
+        }),
+        end: Some(FlockBound::Exclusive {
+            key: flock_key(&[section, "session."]),
+        }),
+        limit: None,
+    }
 }
 
 #[derive(Clone)]
@@ -275,6 +296,8 @@ impl LoroEngineHub {
             Arc::clone(&at_rest_keys) as Arc<dyn loro_repo_engine::AtRestKeyProvider>,
         )
         .map_err(map_v2_err)?;
+        engine.set_max_idle_loaded_bytes(16 * 1024 * 1024);
+        engine.set_max_loaded_bytes(24 * 1024 * 1024);
         let session_peer_id = derive_session_peer_id(&machine_id);
         let roost_writer_seed_b64 = derive_roost_writer_seed_b64(&machine_id);
         Ok(Arc::new(Self {
@@ -1080,36 +1103,143 @@ impl LoroEngineHub {
         }
     }
 
+    pub(crate) const DEFAULT_FLOCK_PAGE_BUDGET: FlockReadBudget = FlockReadBudget {
+        max_rows: 512,
+        max_bytes: 256 * 1024,
+    };
+
+    /// Streams live Flock entries across `query` via bounded `FlockScanPage` calls, restarting
+    /// cleanly on concurrent-write snapshot conflicts (`PreconditionFailed`).
+    pub(crate) fn flock_scan_range_raw_paged<S>(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        query: FlockScanQuery,
+        state: &mut S,
+        mut on_reset: impl FnMut(&mut S),
+        mut on_entry: impl FnMut(&mut S, FlockStateEntry) -> PortResult<()>,
+    ) -> PortResult<Option<TxId>> {
+        const MAX_PAGE_CONFLICT_RETRIES: usize = 8;
+        if query.limit == Some(0) {
+            return Ok(None);
+        }
+        let budget = Self::DEFAULT_FLOCK_PAGE_BUDGET;
+        for _attempt in 0..MAX_PAGE_CONFLICT_RETRIES {
+            let mut cursor: Option<FlockPageCursor> = None;
+            loop {
+                match self.engine.execute(ClientRequest::FlockScanPage {
+                    namespace: workspace_id.0.clone(),
+                    room: room.clone(),
+                    query: query.clone(),
+                    budget: budget.clone(),
+                    cursor: cursor.clone(),
+                }) {
+                    Ok(RpcResult::FlockPage {
+                        room_tx_id, page, ..
+                    }) => {
+                        for entry in page.entries {
+                            if entry.deleted {
+                                continue;
+                            }
+                            on_entry(state, entry)?;
+                        }
+                        if page.eof || page.cursor.is_none() {
+                            return Ok(Some(room_tx_id));
+                        }
+                        cursor = page.cursor;
+                    }
+                    Ok(_) => {
+                        return Err(PortError::new(
+                            PortErrorKind::Internal,
+                            "unexpected rpc result for flock_scan_page",
+                        ));
+                    }
+                    Err(RepoError::RoomNotFound(_)) => return Ok(None),
+                    Err(RepoError::PreconditionFailed { .. }) => {
+                        on_reset(state);
+                        std::thread::yield_now();
+                        break;
+                    }
+                    Err(err) => return Err(map_v2_err(err)),
+                }
+            }
+        }
+        // Sustained write storm fallback: `FlockScan` runs atomically under one room lock.
+        on_reset(state);
+        match self.engine.execute(ClientRequest::FlockScan {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+            query,
+        }) {
+            Ok(RpcResult::FlockEntries {
+                room_tx_id,
+                entries,
+                ..
+            }) => {
+                for entry in entries {
+                    on_entry(
+                        state,
+                        FlockStateEntry {
+                            key: entry.key,
+                            deleted: false,
+                            value: entry.value,
+                        },
+                    )?;
+                }
+                Ok(Some(room_tx_id))
+            }
+            Ok(_) => Err(PortError::new(
+                PortErrorKind::Internal,
+                "unexpected rpc result for flock_scan",
+            )),
+            Err(RepoError::RoomNotFound(_)) => Ok(None),
+            Err(err) => Err(map_v2_err(err)),
+        }
+    }
+
+    pub(crate) fn flock_scan_prefix_raw_paged<S>(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        prefix: &[&str],
+        state: &mut S,
+        on_reset: impl FnMut(&mut S),
+        on_entry: impl FnMut(&mut S, FlockStateEntry) -> PortResult<()>,
+    ) -> PortResult<Option<TxId>> {
+        self.flock_scan_range_raw_paged(
+            workspace_id,
+            room,
+            FlockScanQuery {
+                prefix: Some(flock_key(prefix)),
+                start: None,
+                end: None,
+                limit: None,
+            },
+            state,
+            on_reset,
+            on_entry,
+        )
+    }
+
     pub fn flock_scan_prefix(
         &self,
         workspace_id: &WorkspaceId,
         room: &RoomKey,
         prefix: &[&str],
     ) -> PortResult<Vec<(Vec<String>, Value)>> {
-        match self.engine.execute(ClientRequest::FlockScan {
-            namespace: workspace_id.0.clone(),
-            room: room.clone(),
-            query: FlockScanQuery {
-                prefix: Some(flock_key(prefix)),
-                start: None,
-                end: None,
-                limit: None,
+        let mut out = Vec::new();
+        let _scan_tx = self.flock_scan_prefix_raw_paged(
+            workspace_id,
+            room,
+            prefix,
+            &mut out,
+            |rows| rows.clear(),
+            |rows, entry| {
+                rows.push((flock_key_strings(&entry.key), wire_to_value(&entry.value)?));
+                Ok(())
             },
-        }) {
-            Ok(RpcResult::FlockEntries { entries, .. }) => {
-                let mut out = Vec::with_capacity(entries.len());
-                for entry in entries {
-                    out.push((flock_key_strings(&entry.key), wire_to_value(&entry.value)?));
-                }
-                Ok(out)
-            }
-            Ok(_) => Err(PortError::new(
-                PortErrorKind::Internal,
-                "unexpected rpc result for flock_scan",
-            )),
-            Err(RepoError::RoomNotFound(_)) => Ok(Vec::new()),
-            Err(err) => Err(map_v2_err(err)),
-        }
+        )?;
+        Ok(out)
     }
 
     pub fn flock_put(

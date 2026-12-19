@@ -2165,4 +2165,451 @@ mod cases {
             );
         }
     }
+
+    #[test]
+    fn meta_scan_handles_deletes_tombstones_and_worktree_fallbacks() {
+        use std::collections::BTreeMap;
+        let hub = LoroEngineHub::in_memory(MachineId("m1".into()));
+        let ws = WorkspaceId("ws-meta-del".into());
+
+        let to_btree = |val: Value| -> BTreeMap<String, Value> {
+            val.as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+
+        // Soft-deleted session while `e` is still true (falls back to flat project* fields when tombstoned).
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            "del-soft",
+            true,
+            &to_btree(json!({
+                "machineId": "m1",
+                "userId": "u1",
+                "deleted": true,
+                "projectKind": "local",
+                "localProjectId": "proj-1",
+                "localProjectPath": "/tmp/repo-soft",
+                "useWorktree": true,
+                "branchName": "lody/soft-wt",
+            })),
+        )
+        .unwrap();
+
+        // Hard tombstoned session: `e["session-del-tomb"] = false`, owned by m1 with nested project/worktree.
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            "del-tomb",
+            true,
+            &to_btree(json!({
+                "machineId": "m1",
+                "userId": "u1",
+                "project": {
+                    "kind": "local",
+                    "localProjectId": "proj-2",
+                    "path": "/tmp/repo-tomb",
+                    "useWorktree": true,
+                    "repoFullName": "org/repo-tomb"
+                },
+                "isWorktree": true,
+                "branchName": "lody/tomb-wt",
+            })),
+        )
+        .unwrap();
+        let meta_room = RoomKey::meta();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["e", "session-del-tomb"],
+            &Value::Bool(false),
+        )
+        .unwrap();
+
+        // Tombstoned session owned by m2 must NOT be returned for m1.
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            "del-other",
+            true,
+            &to_btree(json!({
+                "machineId": "m2",
+                "useWorktree": true,
+            })),
+        )
+        .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["e", "session-del-other"],
+            &Value::Bool(false),
+        )
+        .unwrap();
+
+        let scan_before_hard_delete =
+            meta_scan::scan_machine_session_lifecycle(&hub, &ws, "m1").unwrap();
+        assert_eq!(scan_before_hard_delete.active.len(), 1);
+        assert_eq!(scan_before_hard_delete.active[0].session_id, "del-soft");
+        assert!(scan_before_hard_delete.active[0].is_deleted);
+        assert_eq!(
+            scan_before_hard_delete.active[0].branch_name.as_deref(),
+            Some("lody/soft-wt")
+        );
+        assert_eq!(scan_before_hard_delete.tombstoned.len(), 1);
+        assert_eq!(scan_before_hard_delete.tombstoned[0].session_id, "del-tomb");
+        assert!(scan_before_hard_delete.tombstoned[0].is_deleted);
+        assert!(scan_before_hard_delete.tombstoned[0].use_worktree);
+        assert!(scan_before_hard_delete.tombstoned[0].is_worktree);
+        assert_eq!(
+            scan_before_hard_delete.tombstoned[0]
+                .repo_full_name
+                .as_deref(),
+            Some("org/repo-tomb")
+        );
+
+        // With 0 active `e` entries, tombstoned sessions still reconcile (with flat fallbacks).
+        hub.flock_delete(&ws, &meta_room, &["e", "session-del-soft"])
+            .unwrap();
+        let scan_no_active_e = meta_scan::scan_machine_session_lifecycle(&hub, &ws, "m1").unwrap();
+        assert!(scan_no_active_e.active.is_empty());
+        let tomb_ids: Vec<&str> = scan_no_active_e
+            .tombstoned
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(tomb_ids, vec!["del-soft", "del-tomb"]);
+        let soft = &scan_no_active_e.tombstoned[0];
+        assert!(soft.use_worktree);
+        assert_eq!(soft.project_kind.as_deref(), Some("local"));
+        assert_eq!(soft.local_project_id.as_deref(), Some("proj-1"));
+        assert_eq!(soft.local_project_path.as_deref(), Some("/tmp/repo-soft"));
+        assert!(
+            meta_scan::list_active_session_meta_fields_paged(&hub, &ws)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn meta_scan_and_control_cover_machine_switch_archive_cancel_and_queue() {
+        use std::collections::BTreeMap;
+        let hub = LoroEngineHub::in_memory(MachineId("m1".into()));
+        let ws = WorkspaceId("ws-meta-state".into());
+        let sid_switch = "switch-1";
+        let meta_room = RoomKey::meta();
+
+        let to_btree = |val: Value| -> BTreeMap<String, Value> {
+            val.as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+
+        // Legacy len-2 map owns m1 initially, then len-3 field moves ownership to m2.
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["e", "session-switch-1"],
+            &Value::Bool(true),
+        )
+        .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", "session-switch-1"],
+            &json!({
+                "machineId": "m1",
+                "userId": "user-switch",
+                "status": "archived",
+                "isArchived": false,
+                "messageQueueUpdatedAt": 1700000000.0,
+                "lastCanceledTurn": "t-cancel-1",
+            }),
+        )
+        .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", "session-switch-1", "machineId"],
+            &json!("m2"),
+        )
+        .unwrap();
+
+        assert!(
+            meta_scan::list_machine_sessions_needing_dispatch(&hub, &ws, "m1")
+                .unwrap()
+                .is_empty(),
+            "len-3 machineId=m2 must override legacy len-2 m1"
+        );
+        let m2_active = meta_scan::list_machine_sessions_needing_dispatch(&hub, &ws, "m2").unwrap();
+        assert_eq!(m2_active.len(), 1);
+        let info = &m2_active[0];
+        assert!(
+            !info.is_archived,
+            "explicit isArchived=false overrides status=archived"
+        );
+        assert_eq!(info.message_queue_updated_at, Some(1_700_000_000));
+        assert_eq!(info.last_canceled_turn.as_deref(), Some("t-cancel-1"));
+
+        // Archived via status="archived" when isArchived is omitted -> snapshot status is Archived
+        // and PR poller excludes it; explicit isArchived=true sets LoroMetaSessionInfo::is_archived.
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            "arch-status",
+            true,
+            &to_btree(json!({
+                "machineId": "m1",
+                "status": { "type": "archived" },
+                "pullRequests": [{ "url": "https://github.com/org/repo/pull/99", "status": "open" }],
+            })),
+        )
+        .unwrap();
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            "arch-flag",
+            true,
+            &to_btree(json!({
+                "machineId": "m1",
+                "isArchived": true,
+            })),
+        )
+        .unwrap();
+        let m1_active = meta_scan::list_machine_sessions_needing_dispatch(&hub, &ws, "m1").unwrap();
+        assert_eq!(m1_active.len(), 2);
+        assert!(
+            !m1_active
+                .iter()
+                .find(|s| s.session_id == "arch-status")
+                .unwrap()
+                .is_archived
+        );
+        assert!(
+            m1_active
+                .iter()
+                .find(|s| s.session_id == "arch-flag")
+                .unwrap()
+                .is_archived
+        );
+        assert!(
+            meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1")
+                .unwrap()
+                .is_empty(),
+            "status=archived excludes session from PR poller"
+        );
+        let snaps = meta_scan::list_session_meta_snapshots_paged(&hub, &ws).unwrap();
+        assert_eq!(snaps.len(), 3);
+        let arch_status_snap = snaps
+            .iter()
+            .find(|s| s.session_id.0 == "arch-status")
+            .unwrap();
+        assert_eq!(
+            arch_status_snap.status,
+            lody_ports::SessionRunStatus::Archived
+        );
+        let switch_snap = snaps.iter().find(|s| s.session_id.0 == sid_switch).unwrap();
+        assert_ne!(switch_snap.status, lody_ports::SessionRunStatus::Archived);
+
+        // read_loro_session_control & has_ready_mq_entry must NOT materialize missing session doc room.
+        let sid_missing = "never-materialized";
+        let missing_room = RoomKey::doc(format!("session-{sid_missing}"));
+        assert!(hub.doc_version(&ws, &missing_room).is_err());
+        let ctrl_missing = read_loro_session_control(&hub, &ws, sid_missing).unwrap();
+        assert_eq!(ctrl_missing.cancel_request_id, None);
+        assert_eq!(ctrl_missing.cancel_turn_id, None);
+        assert!(!ctrl_missing.has_queued_drafts);
+        assert!(!has_ready_mq_entry(&hub, &ws, sid_missing).unwrap());
+        assert!(
+            hub.doc_version(&ws, &missing_room).is_err(),
+            "reading control/mq of missing session must not create the room"
+        );
+
+        // With cancelRequest + ready mq entry in session doc, control reader sees both without loading full history.
+        let (switch_room, doc) = load_session_doc(&hub, &ws, sid_switch).unwrap();
+        let before = doc.oplog_vv();
+        let cancel_map = doc.get_map("cancelRequest");
+        cancel_map.insert("id", "req-cancel-1").unwrap();
+        cancel_map.insert("turnId", "t-cancel-live").unwrap();
+        cancel_map.insert("pauseInbox", false).unwrap();
+        commit_session_doc_delta(&hub, &ws, &switch_room, &doc, &before).unwrap();
+        mutate_loro_session_doc(
+            &hub,
+            &ws,
+            sid_switch,
+            false,
+            &LoroSessionDocMutation::EnqueueMqMessage {
+                item: json!({
+                    "userTurnId": "u-q1",
+                    "operationId": "op-q1",
+                    "task": "queued work",
+                }),
+            },
+            None,
+        )
+        .unwrap();
+        let ctrl_live = read_loro_session_control(&hub, &ws, sid_switch).unwrap();
+        assert_eq!(ctrl_live.cancel_request_id.as_deref(), Some("req-cancel-1"));
+        assert_eq!(ctrl_live.cancel_turn_id.as_deref(), Some("t-cancel-live"));
+        assert!(ctrl_live.has_queued_drafts);
+        assert_eq!(ctrl_live.queued_count, 1);
+        assert!(has_ready_mq_entry(&hub, &ws, sid_switch).unwrap());
+    }
+
+    #[test]
+    fn meta_scan_legacy_format_e_only_non_session_keys_and_pr_poll_projection() {
+        use std::collections::BTreeMap;
+        let hub = LoroEngineHub::in_memory(MachineId("m1".into()));
+        let ws = WorkspaceId("ws-meta-legacy".into());
+        let meta_room = RoomKey::meta();
+
+        let to_btree = |val: Value| -> BTreeMap<String, Value> {
+            val.as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+
+        // Non-session rooms and giant unprojected fields must be ignored.
+        hub.flock_put(&ws, &meta_room, &["e", "agent-001"], &Value::Bool(true))
+            .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", "agent-001", "machineId"],
+            &json!("m1"),
+        )
+        .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["e", "session-e-only"],
+            &Value::Bool(true),
+        )
+        .unwrap();
+
+        // Session with PR links, lifecycle override, unlinked tombstones, and large unprojected fields.
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            "pr-active",
+            true,
+            &to_btree(json!({
+                "machineId": "m1",
+                "userId": "u-pr",
+                "diffStats": { "big": "x".repeat(32 * 1024) },
+                "summary": "y".repeat(16 * 1024),
+                "pullRequests": [
+                    { "url": "https://github.com/org/repo/pull/10", "status": "open" },
+                    { "url": "https://github.com/org/repo/pull/11", "status": "open" }
+                ],
+                "prLink:https://github.com/org/repo/pull/10": { "k": "u", "o": "u", "t": 100.0 },
+                "prLink:https://github.com/org/repo/pull/11": { "k": "l", "o": "s", "t": 101.0 },
+                "prLifecycle:webhook:https://github.com/org/repo/pull/11": { "s": "merged", "u": 200 },
+            })),
+        )
+        .unwrap();
+
+        // Archived session owned by m1 with a PR must NOT appear in PR poll projection.
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            "pr-archived",
+            true,
+            &to_btree(json!({
+                "machineId": "m1",
+                "isArchived": true,
+                "linkedPullRequests": [{ "url": "https://github.com/org/repo/pull/12", "status": "open" }],
+            })),
+        )
+        .unwrap();
+
+        let active_maps = meta_scan::list_active_session_meta_fields_paged(&hub, &ws).unwrap();
+        let active_ids: Vec<&str> = active_maps.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(active_ids, vec!["e-only", "pr-active", "pr-archived"]);
+
+        let pr_sessions = meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1").unwrap();
+        assert_eq!(pr_sessions.len(), 1);
+        let pr = &pr_sessions[0];
+        assert_eq!(pr.session_id.0, "pr-active");
+        assert_eq!(pr.owner_user_id.0, "u-pr");
+        assert!(
+            pr.unlinked_pr_keys
+                .contains("https://github.com/org/repo/pull/10")
+        );
+        assert!(
+            pr.pr_link_raw_keys
+                .contains(&"https://github.com/org/repo/pull/11".to_string())
+        );
+        assert_eq!(
+            pr.linked_pull_requests.len(),
+            1,
+            "unlinked PR #10 must be filtered"
+        );
+        let pr11 = pr
+            .linked_pull_requests
+            .iter()
+            .find(|link| link.url == "https://github.com/org/repo/pull/11")
+            .expect("pr 11 resolved");
+        assert_eq!(pr11.status, "merged");
+    }
+
+    #[test]
+    fn meta_scan_multipage_concurrent_writer_retries_without_dropping_sessions() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        let hub = Arc::new(LoroEngineHub::in_memory(MachineId("m1".into())));
+        let ws = WorkspaceId("ws-meta-conc".into());
+
+        // Seed 650 sessions (exceeds DEFAULT_FLOCK_PAGE_BUDGET of 512 rows).
+        for idx in 0..650 {
+            let sid = format!("bulk-{idx:04}");
+            let mut fields = BTreeMap::new();
+            fields.insert(
+                "machineId".into(),
+                json!(if idx % 2 == 0 { "m1" } else { "m2" }),
+            );
+            fields.insert("userId".into(), json!("u-bulk"));
+            fields.insert("messageQueueUpdatedAt".into(), json!(1000 + idx as i64));
+            write_session_meta_entry(&hub, &ws, &sid, true, &fields).unwrap();
+        }
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_hub = Arc::clone(&hub);
+        let writer_ws = ws.clone();
+        let writer_stop = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !writer_stop.load(std::sync::atomic::Ordering::Relaxed) && n < 40 {
+                let mut fields = BTreeMap::new();
+                fields.insert("machineId".into(), json!("m1"));
+                fields.insert("userId".into(), json!("u-hot"));
+                fields.insert("messageQueueUpdatedAt".into(), json!(9000 + n as i64));
+                write_session_meta_entry(&writer_hub, &writer_ws, "bulk-hot", true, &fields)
+                    .expect("concurrent writer update");
+                n += 1;
+            }
+        });
+
+        for _ in 0..6 {
+            let scan = meta_scan::scan_machine_session_lifecycle(&hub, &ws, "m1").unwrap();
+            let owned_count = scan
+                .active
+                .iter()
+                .filter(|s| s.session_id.starts_with("bulk-") && s.session_id != "bulk-hot")
+                .count();
+            assert_eq!(
+                owned_count, 325,
+                "concurrent writes must never drop sessions"
+            );
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().expect("writer thread");
+    }
 }

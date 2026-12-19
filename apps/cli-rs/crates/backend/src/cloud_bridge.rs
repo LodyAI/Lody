@@ -348,12 +348,12 @@ impl CloudCoordinator {
         {
             return true;
         }
-        sync_port
-            .has_ready_loro_mq_entry(ws, &info.session_id)
-            .unwrap_or(false)
-            || sync_port
-                .read_loro_session_control(ws, &info.session_id)
-                .is_ok_and(|ctrl| ctrl.queued_count > 0 || ctrl.has_queued_drafts)
+        match sync_port.read_loro_session_control(ws, &info.session_id) {
+            Ok(ctrl) => ctrl.queued_count > 0 || ctrl.has_queued_drafts,
+            Err(_) => sync_port
+                .has_ready_loro_mq_entry(ws, &info.session_id)
+                .unwrap_or(false),
+        }
     }
 
     async fn session_still_needs_sync(&self, workspace_id: &str, session_id: &str) -> Option<bool> {
@@ -362,6 +362,10 @@ impl CloudCoordinator {
         let machine_id = self.ctx.machine_id.clone();
         let target_sid = session_id.to_string();
         tokio::task::spawn_blocking(move || {
+            if let Ok(Some(info)) = sync_port.read_session_meta_entry(&ws, &target_sid) {
+                return Ok(info.machine_id == machine_id
+                    && Self::session_needs_owner_sync(&*sync_port, &ws, &info));
+            }
             sync_port
                 .list_machine_sessions_needing_dispatch(&ws, &machine_id)
                 .map(|sessions| {

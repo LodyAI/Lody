@@ -6,8 +6,9 @@ use crate::loro_cancel::{
 use crate::loro_local_project_delete::process_delete_local_project_commands;
 use crate::loro_session_lifecycle::{
     clear_archive_tombstone, dp_discard_legacy_flock_commands, dp_list_machine_sessions_checked,
-    dp_read_session_meta_entry, evict_archived_idle_slot, evict_slot_and_take_rescan,
-    evict_slot_if_same, wait_for_slot_drain_finish, workspace_slot_session_ids,
+    dp_read_session_meta_entry, dp_scan_machine_session_lifecycle, evict_archived_idle_slot,
+    evict_slot_and_take_rescan, evict_slot_if_same, wait_for_slot_drain_finish,
+    workspace_slot_session_ids,
 };
 use crate::loro_workdir::ts_local_repo_keys;
 use lody_kernel::{KernelEvent, SessionPhase};
@@ -201,14 +202,27 @@ impl LoroSessionRunner {
                         );
                     }
                 }
-                let Ok(sessions) = dp_list_machine_sessions_checked(
+                let (sessions, tombstoned_opt) = match dp_scan_machine_session_lifecycle(
                     Arc::clone(&self.data_plane),
                     workspace_id.clone(),
                     mid.clone(),
                 )
                 .await
-                else {
-                    return;
+                {
+                    Ok(Some(scan)) => (scan.active, Some(scan.tombstoned)),
+                    Ok(None) => {
+                        let Ok(sessions) = dp_list_machine_sessions_checked(
+                            Arc::clone(&self.data_plane),
+                            workspace_id.clone(),
+                            mid.clone(),
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        (sessions, None)
+                    }
+                    Err(_) => return,
                 };
 
                 let owned_ids: BTreeSet<&str> = sessions
@@ -327,8 +341,13 @@ impl LoroSessionRunner {
                     }
                     self.wake_history_sync_slot(&workspace_id, &info.session_id);
                 }
-                self.reconcile_tombstoned_deleted_sessions(&workspace_id, &mid)
-                    .await;
+                if let Some(tombstoned) = tombstoned_opt {
+                    self.apply_tombstoned_deleted_sessions(&workspace_id, tombstoned)
+                        .await;
+                } else {
+                    self.reconcile_tombstoned_deleted_sessions(&workspace_id, &mid)
+                        .await;
+                }
                 drop(_meta_guard);
                 process_delete_local_project_commands(self, &workspace_id).await;
             }
@@ -548,6 +567,15 @@ impl LoroSessionRunner {
             return;
         };
 
+        self.apply_tombstoned_deleted_sessions(workspace_id, tombstoned)
+            .await;
+    }
+
+    async fn apply_tombstoned_deleted_sessions(
+        &self,
+        workspace_id: &WorkspaceId,
+        tombstoned: Vec<LoroMetaSessionInfo>,
+    ) {
         for info in tombstoned {
             if self.has_local_session_runtime_state(&workspace_id.0, &info.session_id) {
                 self.release_foreign_session(workspace_id, &info.session_id)
