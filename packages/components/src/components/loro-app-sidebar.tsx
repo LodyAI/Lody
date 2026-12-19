@@ -3230,11 +3230,12 @@ export function LoroAppSidebar({
 
     for (const task of repoSessions) {
       const repoName = (task.repoFullName ?? '').trim();
+      const isGitlab = sessionById.get(task.sessionId)?.project?.kind === 'gitlab';
       items.push({
         id: task.sessionId,
-        kind: 'github',
+        kind: isGitlab ? 'gitlab' : 'github',
         title: task.title,
-        sectionLabel: repoName || 'GitHub Worktrees',
+        sectionLabel: repoName || (isGitlab ? 'GitLab' : 'GitHub Worktrees'),
         subtitle: repoName || null,
         repoFullName: repoName || null,
         branchName: task.branchName,

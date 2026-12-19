@@ -162,6 +162,38 @@ describe('sidebar-updated-project-context', () => {
       expect(meta?.querySelector('.lucide-git-branch')).not.toBeNull();
     });
 
+    it('renders the GitLab mark instead of a GitHub owner avatar on GitLab rows', () => {
+      render(
+        [
+          makeItem({
+            id: 'gitlab',
+            kind: 'gitlab',
+            title: 'Configure Renovate',
+            subtitle: 'acme/platform',
+            repoFullName: 'acme/platform',
+            branchName: 'chore/renovate',
+            isWorktree: true,
+            addedLines: 12,
+            deletedLines: 4,
+            sectionLabel: 'acme/platform',
+          }),
+        ],
+        true,
+        undefined,
+        { branchNames: true }
+      );
+
+      const row = container?.querySelector('[data-sidebar-updated-id="gitlab"]');
+      const project = row?.querySelector('[data-sidebar-updated-project]');
+      expect(project?.getAttribute('data-sidebar-updated-project')).toBe('gitlab');
+      expect(project?.textContent).toContain('acme/platform');
+      expect(project?.querySelector('img')).toBeNull();
+      expect(project?.querySelector('.lucide-message-circle')).toBeNull();
+      expect(row?.querySelector('[data-sidebar-session-meta]')?.textContent).toContain(
+        'chore/renovate'
+      );
+    });
+
     it('omits the branch segment on rows without a branch and on nested children', () => {
       render([
         makeItem({
