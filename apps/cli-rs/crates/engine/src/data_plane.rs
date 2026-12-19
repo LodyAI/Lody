@@ -748,6 +748,14 @@ impl LoroEngineHub {
         room: &RoomKey,
     ) -> PortResult<(TxId, Flock)> {
         self.ensure_room(workspace_id, room, BTreeMap::new())?;
+        self.read_flock_replica(workspace_id, room)
+    }
+
+    fn read_flock_replica(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+    ) -> PortResult<(TxId, Flock)> {
         let res = self
             .engine()
             .execute(ClientRequest::FlockExportRaw {
@@ -2281,6 +2289,27 @@ impl DataPlaneSyncPort for LoroEngineHub {
             session_id,
             turn_id,
         )
+    }
+
+    fn visit_workspace_session_meta_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+        visit: &mut dyn FnMut(&str, &serde_json::Map<String, Value>),
+    ) -> PortResult<()> {
+        if !self.has_namespace_loaded_or_on_disk(workspace_id) {
+            return Ok(());
+        }
+        let snapshot = {
+            let _guard = self.cold_export_lock.lock();
+            self.read_flock_replica(workspace_id, &RoomKey::meta())
+        };
+        match snapshot {
+            Ok((_, mut flock)) => {
+                crate::session_read::visit_session_meta_snapshot(&mut flock, visit)
+            }
+            Err(e) if e.kind == PortErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn list_workspace_session_meta_fields(

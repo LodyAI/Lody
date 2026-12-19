@@ -1182,6 +1182,55 @@ async fn mcp_read_roost_and_loro_filters_pagination_truncation_and_failures() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_list_keeps_ready_drafts_busy_after_roost_turn_completion() {
+    let (runtime, hub, _clock) = build_hub_runtime(
+        "machine",
+        1_760_000_050_000,
+        Arc::new(LiveAcpState::default()),
+    );
+    let ws = WorkspaceId("list-queue".into());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(7),
+        account_id: Some(UserId("alice".into())),
+    };
+    for sid in ["queued", "done"] {
+        seed_meta_map(
+            &hub,
+            &ws,
+            sid,
+            vec![
+                ("userId", json!("alice")),
+                ("machineId", json!("machine")),
+                ("historyBackend", json!("roost")),
+                ("latestUserMsgId", json!("turn-1")),
+                ("lastHandledUserMsgId", json!("turn-1")),
+            ],
+        );
+    }
+    seed_loro_mq_draft(&hub, &ws, "queued", "turn-2", "alice", "follow up");
+    for (state, id) in [("busy", "queued"), ("idle", "done")] {
+        let list = unwrap_mcp_json(
+            runtime
+                .query_async(
+                    &caller,
+                    AppQuery::McpListSessions {
+                        workspace_id: ws.clone(),
+                        params: McpSessionListQuery {
+                            execution_state: Some(state.to_owned()),
+                            ..Default::default()
+                        },
+                    },
+                )
+                .await
+                .expect("filtered list"),
+        );
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list["items"][0]["id"], id);
+    }
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_read_enforces_owner_machine_workspace_and_selector_boundaries() {
     let mid = "m_mcp_auth";
     let uid_alice = "u_alice";

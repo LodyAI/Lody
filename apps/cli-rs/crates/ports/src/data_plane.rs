@@ -1825,6 +1825,18 @@ pub trait DataPlaneSyncPort: Send + Sync {
             .find(|entry| entry["id"] == turn_id))
     }
 
+    /// Visit active sessions from one read snapshot. Discard collected results on error.
+    fn visit_workspace_session_meta_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+        visit: &mut dyn FnMut(&str, &serde_json::Map<String, Value>),
+    ) -> PortResult<()> {
+        for (id, fields) in self.list_workspace_session_meta_fields(workspace_id)? {
+            visit(&id, &fields);
+        }
+        Ok(())
+    }
+
     fn list_workspace_session_meta_fields(
         &self,
         _workspace_id: &WorkspaceId,
