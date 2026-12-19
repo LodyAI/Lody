@@ -646,12 +646,15 @@ fn is_non_dispatch_meta_bundle_key(raw_key: &str) -> bool {
     };
     segs.len() == 3
         && segs[0].as_str() == Some("m")
-        && segs[1].as_str().is_some_and(|s| s.starts_with("session-"))
+        && segs[1]
+            .as_str()
+            .is_some_and(|s| s.strip_prefix("session-").is_some_and(|id| !id.is_empty()))
         && segs[2].as_str() == Some("lastMessageAt")
 }
 
 /// Positively confirms a Meta delta only updates live `["m", "session-<id>", "lastMessageAt"]`
-/// fields via JSON so binary deltas and unknown/control/lifecycle mutations never skip owner sync.
+/// fields via Flock JSON `version: 0` so binary deltas, missing/unknown versions, and
+/// unknown/control/lifecycle mutations never skip owner sync.
 pub(super) fn meta_delta_skips_owner_sync(delta: &DataPlaneDelta) -> bool {
     let DataPlaneDelta::FlockJson { bundle } = delta else {
         return false;
@@ -665,9 +668,7 @@ pub(super) fn meta_delta_skips_owner_sync(delta: &DataPlaneDelta) -> bool {
     {
         return false;
     }
-    if let Some(ver) = bundle_obj.get("version")
-        && !ver.as_u64().is_some_and(|v| v == 1 || v == 2)
-    {
+    if bundle_obj.get("version").and_then(Value::as_u64) != Some(0) {
         return false;
     }
     let Some(entries) = bundle_obj.get("entries").and_then(Value::as_object) else {

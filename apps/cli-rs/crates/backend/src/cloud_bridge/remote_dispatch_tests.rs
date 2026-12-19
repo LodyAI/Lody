@@ -323,33 +323,73 @@ async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shut
 
 #[test]
 fn meta_delta_skips_owner_sync_only_for_live_last_message_at_json_entries() {
+    use flock::{Flock, FormatConfig};
     use serde_json::json;
 
-    let valid_v2 = DataPlaneDelta::FlockJson {
-        bundle: json!({
-            "version": 2,
-            "entries": {
-                r#"["m","session-01900000-0000-7000-8000-000000000001","lastMessageAt"]"#: {
-                    "c": "100-0-p1",
-                    "d": 1_799_999_000_000_u64
-                }
-            }
-        }),
+    let mut flock_v1 = Flock::create(FormatConfig::v1(), "p1").expect("flock v1");
+    flock_v1
+        .put(
+            vec![
+                json!("m"),
+                json!("session-01900000-0000-7000-8000-000000000001"),
+                json!("lastMessageAt"),
+            ],
+            json!(1_799_999_000_000_u64),
+            Some(1_799_999_000_000),
+        )
+        .expect("put v1 lastMessageAt");
+    let real_flock_v1_delta = DataPlaneDelta::FlockJson {
+        bundle: serde_json::to_value(flock_v1.export_json(None, None, None)).expect("json"),
     };
-    let valid_v1 = DataPlaneDelta::FlockJson {
-        bundle: json!({
-            "version": 1,
-            "entries": {
-                r#"["m","session-s2","lastMessageAt"]"#: {
-                    "c": "101-0-p1",
-                    "d": "2026-12-19T00:00:00.000Z"
+    assert_eq!(
+        real_flock_v1_delta,
+        DataPlaneDelta::FlockJson {
+            bundle: json!({
+                "version": 0,
+                "entries": {
+                    r#"["m","session-01900000-0000-7000-8000-000000000001","lastMessageAt"]"#: {
+                        "c": "1799999000000,0,p1",
+                        "d": 1_799_999_000_000_u64
+                    }
                 }
-            }
-        }),
+            }),
+        }
+    );
+
+    let mut flock_v2 = Flock::create(FormatConfig::v1(), "p2").expect("flock 2");
+    flock_v2
+        .put(
+            vec![json!("m"), json!("session-s2"), json!("lastMessageAt")],
+            json!("2026-12-19T00:00:00.000Z"),
+            Some(1_799_999_000_100),
+        )
+        .expect("put v2 lastMessageAt");
+    let real_flock_v2_delta = DataPlaneDelta::FlockJson {
+        bundle: serde_json::to_value(flock_v2.export_json(None, None, None)).expect("json"),
     };
-    assert!(meta_delta_skips_owner_sync(&valid_v2));
-    assert!(meta_delta_skips_owner_sync(&valid_v1));
-    assert!(meta_deltas_skip_owner_sync(&[valid_v2.clone(), valid_v1]));
+
+    assert!(meta_delta_skips_owner_sync(&real_flock_v1_delta));
+    assert!(meta_delta_skips_owner_sync(&real_flock_v2_delta));
+    assert!(meta_deltas_skip_owner_sync(&[
+        real_flock_v1_delta.clone(),
+        real_flock_v2_delta,
+    ]));
+
+    // Real Flock deletion (tombstone) of lastMessageAt must NOT skip owner sync.
+    flock_v1
+        .delete(
+            vec![
+                json!("m"),
+                json!("session-01900000-0000-7000-8000-000000000001"),
+                json!("lastMessageAt"),
+            ],
+            Some(1_799_999_000_200),
+        )
+        .expect("delete lastMessageAt");
+    let tombstone_delta = DataPlaneDelta::FlockJson {
+        bundle: serde_json::to_value(flock_v1.export_json(None, None, None)).expect("json"),
+    };
+    assert!(!meta_delta_skips_owner_sync(&tombstone_delta));
 
     // Binary and Doc formats always keep full scan path.
     assert!(!meta_delta_skips_owner_sync(&DataPlaneDelta::FlockBinary {
@@ -359,24 +399,30 @@ fn meta_delta_skips_owner_sync_only_for_live_last_message_at_json_entries() {
         data_base64: STANDARD.encode(b"loro"),
     }));
 
-    // Empty slice / empty bundle / unknown keys / tombstones never skip.
+    // Empty slice / empty bundle / missing or non-0 version / unknown keys / tombstones never skip.
     assert!(!meta_deltas_skip_owner_sync(&[]));
     for bundle in [
-        json!({ "version": 2, "entries": {} }),
-        json!({ "version": 2, "entries": {}, "unexpected": true }),
-        json!({ "version": 99, "entries": { r#"["m","session-s1","lastMessageAt"]"#: { "c": "1", "d": 1 } } }),
-        json!({ "version": 2, "entries": { r#"["m","session-s1","lastMessageAt"]"#: { "c": "1" } } }),
-        json!({ "version": 2, "entries": { r#"["m","session-s1","lastMessageAt"]"#: { "c": "1", "d": null } } }),
-        json!({ "version": 2, "entries": { r#"["m","session-s1","machineId"]"#: { "c": "1", "d": "m1" } } }),
-        json!({ "version": 2, "entries": { r#"["m","session-s1","deleted"]"#: { "c": "1", "d": true } } }),
-        json!({ "version": 2, "entries": { r#"["m","session-s1","isArchived"]"#: { "c": "1", "d": true } } }),
-        json!({ "version": 2, "entries": { r#"["m","session-s1","messageQueueUpdatedAt"]"#: { "c": "1", "d": 1 } } }),
-        json!({ "version": 2, "entries": { r#"["m","session-s1","latestUserMsgId"]"#: { "c": "1", "d": "u1" } } }),
-        json!({ "version": 2, "entries": { r#"["m","session-s1","lastCanceledTurn"]"#: { "c": "1", "d": "t1" } } }),
-        json!({ "version": 2, "entries": { r#"["e","session-s1"]"#: { "c": "1", "d": true } } }),
-        json!({ "version": 2, "entries": { r#"["m","session-s1"]"#: { "c": "1", "d": { "lastMessageAt": 1 } } } }),
-        json!({ "version": 2, "entries": { r#"["m","agent-a1","lastMessageAt"]"#: { "c": "1", "d": 1 } } }),
-        json!({ "version": 2, "entries": { "not-json": { "c": "1", "d": 1 } } }),
+        json!({ "version": 0, "entries": {} }),
+        json!({ "version": 0, "entries": { r#"["m","session-s1","lastMessageAt"]"#: { "c": "1,0,p1", "d": 1 } }, "unexpected": true }),
+        json!({ "entries": { r#"["m","session-s1","lastMessageAt"]"#: { "c": "1,0,p1", "d": 1 } } }),
+        json!({ "version": null, "entries": { r#"["m","session-s1","lastMessageAt"]"#: { "c": "1,0,p1", "d": 1 } } }),
+        json!({ "version": "0", "entries": { r#"["m","session-s1","lastMessageAt"]"#: { "c": "1,0,p1", "d": 1 } } }),
+        json!({ "version": 1, "entries": { r#"["m","session-s1","lastMessageAt"]"#: { "c": "1,0,p1", "d": 1 } } }),
+        json!({ "version": 2, "entries": { r#"["m","session-s1","lastMessageAt"]"#: { "c": "1,0,p1", "d": 1 } } }),
+        json!({ "version": 99, "entries": { r#"["m","session-s1","lastMessageAt"]"#: { "c": "1,0,p1", "d": 1 } } }),
+        json!({ "version": 0, "entries": { r#"["m","session-s1","lastMessageAt"]"#: { "c": "1,0,p1" } } }),
+        json!({ "version": 0, "entries": { r#"["m","session-s1","lastMessageAt"]"#: { "c": "1,0,p1", "d": null } } }),
+        json!({ "version": 0, "entries": { r#"["m","session-","lastMessageAt"]"#: { "c": "1,0,p1", "d": 1 } } }),
+        json!({ "version": 0, "entries": { r#"["m","session-s1","machineId"]"#: { "c": "1,0,p1", "d": "m1" } } }),
+        json!({ "version": 0, "entries": { r#"["m","session-s1","deleted"]"#: { "c": "1,0,p1", "d": true } } }),
+        json!({ "version": 0, "entries": { r#"["m","session-s1","isArchived"]"#: { "c": "1,0,p1", "d": true } } }),
+        json!({ "version": 0, "entries": { r#"["m","session-s1","messageQueueUpdatedAt"]"#: { "c": "1,0,p1", "d": 1 } } }),
+        json!({ "version": 0, "entries": { r#"["m","session-s1","latestUserMsgId"]"#: { "c": "1,0,p1", "d": "u1" } } }),
+        json!({ "version": 0, "entries": { r#"["m","session-s1","lastCanceledTurn"]"#: { "c": "1,0,p1", "d": "t1" } } }),
+        json!({ "version": 0, "entries": { r#"["e","session-s1"]"#: { "c": "1,0,p1", "d": true } } }),
+        json!({ "version": 0, "entries": { r#"["m","session-s1"]"#: { "c": "1,0,p1", "d": { "lastMessageAt": 1 } } } }),
+        json!({ "version": 0, "entries": { r#"["m","agent-a1","lastMessageAt"]"#: { "c": "1,0,p1", "d": 1 } } }),
+        json!({ "version": 0, "entries": { "not-json": { "c": "1,0,p1", "d": 1 } } }),
     ] {
         let delta = DataPlaneDelta::FlockJson { bundle };
         assert!(
@@ -388,14 +434,14 @@ fn meta_delta_skips_owner_sync_only_for_live_last_message_at_json_entries() {
     // Any mixed batch disables skip for the whole batch.
     let mixed = DataPlaneDelta::FlockJson {
         bundle: json!({
-            "version": 2,
+            "version": 0,
             "entries": {
-                r#"["m","session-s1","lastMessageAt"]"#: { "c": "1", "d": 123 },
-                r#"["m","session-s2","latestUserMsgId"]"#: { "c": "2", "d": "u2" }
+                r#"["m","session-s1","lastMessageAt"]"#: { "c": "1,0,p1", "d": 123 },
+                r#"["m","session-s2","latestUserMsgId"]"#: { "c": "2,0,p1", "d": "u2" }
             }
         }),
     };
-    assert!(!meta_deltas_skip_owner_sync(&[valid_v2, mixed]));
+    assert!(!meta_deltas_skip_owner_sync(&[real_flock_v1_delta, mixed]));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -591,14 +637,19 @@ async fn handle_remote_crdt_items_skips_owner_sync_only_when_meta_batch_is_pure_
         lock: Arc::new(tokio::sync::Mutex::new(())),
     });
 
-    // 1. Pure lastMessageAt JSON batch skips owner sync scan while preserving import & notifications.
-    let ts_only = serde_json::to_vec(&json!({
-        "version": 2,
-        "entries": {
-            r#"["m","session-s1","lastMessageAt"]"#: { "c": "1-0-p1", "d": 1_800_000_000_001_u64 }
-        }
-    }))
-    .unwrap();
+    use flock::{Flock, FormatConfig};
+
+    // 1. Real Flock-exported pure lastMessageAt JSON batch (version: 0) skips owner sync scan
+    // while preserving import & notifications.
+    let mut flock_ts = Flock::create(FormatConfig::v1(), "p1").unwrap();
+    flock_ts
+        .put(
+            vec![json!("m"), json!("session-s1"), json!("lastMessageAt")],
+            json!(1_800_000_000_001_u64),
+            Some(1_800_000_000_001),
+        )
+        .unwrap();
+    let ts_only = serde_json::to_vec(&flock_ts.export_json(None, None, None)).unwrap();
     coord
         .handle_remote_crdt_items(
             "ws_meta_skip",
@@ -614,14 +665,16 @@ async fn handle_remote_crdt_items_skips_owner_sync_only_when_meta_batch_is_pure_
     assert_eq!(sink.updates.load(Ordering::SeqCst), 1);
     assert_eq!(room_changed_calls.load(Ordering::SeqCst), 1);
 
-    // 2. Dispatch-relevant JSON field still triggers owner sync scan.
-    let turn_update = serde_json::to_vec(&json!({
-        "version": 2,
-        "entries": {
-            r#"["m","session-s1","latestUserMsgId"]"#: { "c": "2-0-p1", "d": "turn-2" }
-        }
-    }))
-    .unwrap();
+    // 2. Real Flock-exported dispatch-relevant JSON field still triggers owner sync scan.
+    let mut flock_turn = Flock::create(FormatConfig::v1(), "p1").unwrap();
+    flock_turn
+        .put(
+            vec![json!("m"), json!("session-s1"), json!("latestUserMsgId")],
+            json!("turn-2"),
+            Some(1_800_000_000_002),
+        )
+        .unwrap();
+    let turn_update = serde_json::to_vec(&flock_turn.export_json(None, None, None)).unwrap();
     coord
         .handle_remote_crdt_items(
             "ws_meta_skip",
@@ -637,7 +690,32 @@ async fn handle_remote_crdt_items_skips_owner_sync_only_when_meta_batch_is_pure_
     assert_eq!(sink.updates.load(Ordering::SeqCst), 2);
     assert_eq!(room_changed_calls.load(Ordering::SeqCst), 2);
 
-    // 3. Binary FLKD delta keeps full owner sync scan path.
+    // 3. Unknown or missing ExportBundle version keeps full owner sync scan path.
+    let unknown_ver = serde_json::to_vec(&json!({
+        "version": 1,
+        "entries": {
+            r#"["m","session-s1","lastMessageAt"]"#: { "c": "3,0,p1", "d": 1_800_000_000_003_u64 }
+        }
+    }))
+    .unwrap();
+    let missing_ver = serde_json::to_vec(&json!({
+        "entries": {
+            r#"["m","session-s1","lastMessageAt"]"#: { "c": "4,0,p1", "d": 1_800_000_000_004_u64 }
+        }
+    }))
+    .unwrap();
+    for raw in [unknown_ver, missing_ver] {
+        coord
+            .handle_remote_crdt_items("ws_meta_skip", &DataPlaneRoom::Meta, &entry, &link, &[raw])
+            .await
+            .unwrap();
+    }
+    assert_eq!(sync.imports.load(Ordering::SeqCst), 4);
+    assert_eq!(sync.owner_sync_scans.load(Ordering::SeqCst), 3);
+    assert_eq!(sink.updates.load(Ordering::SeqCst), 4);
+    assert_eq!(room_changed_calls.load(Ordering::SeqCst), 4);
+
+    // 4. Binary FLKD delta keeps full owner sync scan path.
     let binary_delta = b"FLKD\x00\x01\x02".to_vec();
     coord
         .handle_remote_crdt_items(
@@ -649,8 +727,8 @@ async fn handle_remote_crdt_items_skips_owner_sync_only_when_meta_batch_is_pure_
         )
         .await
         .unwrap();
-    assert_eq!(sync.imports.load(Ordering::SeqCst), 3);
-    assert_eq!(sync.owner_sync_scans.load(Ordering::SeqCst), 2);
-    assert_eq!(sink.updates.load(Ordering::SeqCst), 3);
-    assert_eq!(room_changed_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(sync.imports.load(Ordering::SeqCst), 5);
+    assert_eq!(sync.owner_sync_scans.load(Ordering::SeqCst), 4);
+    assert_eq!(sink.updates.load(Ordering::SeqCst), 5);
+    assert_eq!(room_changed_calls.load(Ordering::SeqCst), 5);
 }
