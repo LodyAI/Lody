@@ -233,7 +233,11 @@ export const CreatedSessionsWithAgents: Story = {
 };
 
 const chatTargets = [
-  { id: 'storybook-chat-target-1', title: 'Audit the sidebar navigation state', agentType: 'claude' },
+  {
+    id: 'storybook-chat-target-1',
+    title: 'Audit the sidebar navigation state',
+    agentType: 'claude',
+  },
   { id: 'storybook-chat-target-2', title: 'Verify lockfile consistency', agentType: 'codex' },
   { id: 'storybook-chat-target-3', title: 'Waiting for metadata', agentType: null },
 ] as const;
@@ -292,7 +296,12 @@ function SentMessagesProgressStory() {
               operationId: 'storybook-chat-batch',
               operationKind: 'session_chat_many',
               items: chatTargets.map((target, index) => ({
-                status: index === 0 ? ('succeeded' as const) : index === 1 ? ('running' as const) : ('created' as const),
+                status:
+                  index === 0
+                    ? ('succeeded' as const)
+                    : index === 1
+                      ? ('running' as const)
+                      : ('created' as const),
                 label: target.title,
                 target: { sessionId: target.id as SessionId, userTurnId: `turn-${target.id}` },
               })),
@@ -307,6 +316,74 @@ function SentMessagesProgressStory() {
 export const SentMessagesProgress: Story = {
   args: operationStoryArgs,
   render: () => <SentMessagesProgressStory />,
+};
+
+function SentAndSettledActivityStory() {
+  const [store] = useState(() => {
+    const next = createStore();
+    for (const target of chatTargets) {
+      if (!target.agentType) continue;
+      next.set(setDocMetaByRoomIdAtom, getSessionRoomId(target.id as SessionId), {
+        id: target.id,
+        machineId: 'storybook-machine',
+        userId: 'storybook-user',
+        createdAt: '2026-08-14T12:00:00.000Z',
+        cliType: 'builtin',
+        agentType: target.agentType,
+        title: target.title,
+      });
+    }
+    return next;
+  });
+  const [first, second] = chatTargets;
+  return (
+    <JotaiProvider store={store}>
+      {renderOperation({
+        id: 'storybook-sent-and-settled',
+        role: 'system',
+        read: true,
+        timestamp: '2026-08-14T12:00:00.000Z',
+        items: [first, second, second, second].flatMap((target, index) => [
+          {
+            type: 'operation_progress' as const,
+            operationId: `storybook-sent-${index}`,
+            operationKind: 'session_chat' as const,
+            items: [
+              {
+                status: 'succeeded' as const,
+                label: target.title,
+                target: { sessionId: target.id as SessionId, userTurnId: `turn-sent-${index}` },
+              },
+            ],
+          },
+          {
+            type: 'system_notice' as const,
+            name: 'session_settled',
+            meta: {
+              targets: [
+                {
+                  sessionId: target.id as SessionId,
+                  title: target.title,
+                  settledAt: 1797480200000,
+                },
+              ],
+              sourceTurnId: `turn-settle-${index}`,
+            },
+          },
+        ]),
+      })}
+    </JotaiProvider>
+  );
+}
+
+/**
+ * Alternating send-then-settle calls (merged across adjacent system turns in the
+ * stream) share one card with one row per Session; a settled Session leads with
+ * the settled check, and repeat sends to it collapse into its one row.
+ */
+export const SentAndSettledActivity: Story = {
+  args: operationStoryArgs,
+  render: () => <SentAndSettledActivityStory />,
 };
 
 /** A message Operation names the Session it reached and previews the reply. */

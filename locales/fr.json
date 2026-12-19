@@ -2300,6 +2300,7 @@
   "sessions.settledHistory.count": "{{count}} conversations marquées comme terminées",
   "sessions.settledHistory.count_one": "{{count}} conversation marquée comme terminée",
   "sessions.settledHistory.count_other": "{{count}} conversations marquées comme terminées",
+  "sessions.operationActivity.settledTag": "Traitées",
   "sessions.settledHistory.deferred": "Marquée à la fin du tour",
   "sessions.settledHistory.showMore": "Afficher plus",
   "sessions.settledHistory.showLess": "Réduire",

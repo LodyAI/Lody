@@ -431,10 +431,16 @@ initial `created` status as “Sent”. The header reports the total and expands
 lists longer than five rows; the default viewport holds five compact rows with internal
 scrolling. Expanded lists retain the Subagent Task panel’s 22rem height cap and internal
 scrollbar. Controls use `@lody/ui`.
-`buildChatVirtualRows` combines consecutive pure progress records of the same kind
-(`create` vs `chat`, including separate MCP calls) under the first record's key without
-ever merging create and chat rows together; a different message or an unhydrated turn
-ends the group. The row retains its final turn index so visible
+`buildChatVirtualRows` combines consecutive pure session-activity records (create and
+chat progress, including separate MCP calls, and parent-side `session_settled` notices)
+under the first record's key; a different message or an unhydrated turn ends the group.
+`session-activity-panel.tsx` keeps a single-kind group in its standalone panel. A group
+mixing kinds (e.g. send then settle) renders as one card with one row per target
+Session in first-appearance order, so the same Session is never listed twice: the
+header joins the per-kind counts; a settled Session's mark is the green settled check,
+otherwise the mark shows its latest create/chat status, and a deferred settle shows its
+label after the title. The trailing slot holds only the agent, so every column lines up
+across rows. Past five rows the list scrolls inside the card. The row retains its final turn index so visible
 range reporting keeps every grouped turn hydrated. Failure summaries
 remain outside the bounded card list, and card navigation/title/status remain live.
 Message-selection mode keeps original rows so each selected id matches one record.
@@ -452,9 +458,10 @@ a missing persisted-history message variant.
 `settled-session-list.tsx` renders `system_notice` (`name: "session_settled"`) records
 written by MCP `lody_session_manage(action="settle")`. In the calling conversation,
 settled child targets render in a Subagent Task-style panel with a green `CheckCircle2`
-header, clean title + agent/role rows (no per-row checkmarks, optional deferred label),
-and a centered bottom "Show more" / "Show less" disclosure row when more than five
-targets are present; consecutive pure settled rows coalesce in `buildChatVirtualRows`.
+header, clean title + agent/role rows (no per-row checkmarks, but an empty mark column
+so titles share the rail of the header text and of sent/created rows; optional deferred
+label), and a centered bottom "Show more" / "Show less" disclosure row when more than
+five targets are present.
 In a settled child conversation (`sourceSession` present) or self-settle, it renders an
 inline dashed divider notice with clickable parent navigation and ellipsis truncation.
 

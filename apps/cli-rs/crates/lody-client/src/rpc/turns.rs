@@ -36,9 +36,10 @@ use super::roost_ops::{
     retry_roost_pending_input,
 };
 use super::roost_write::{
-    RoostSendTurnContext, dispatch_roost_initial_turn_rpc, hydrate_roost_turns_if_cold,
-    normalize_roost_input_config, promote_roost_queued_item_to_stream, send_roost_direct_turn,
-    send_roost_guide_turn, should_queue_roost_send_turn, write_and_sync_roost_initial_turn,
+    RoostSendTurnContext, RoostUploadOutcome, dispatch_roost_initial_turn_rpc,
+    hydrate_roost_turns_if_cold, normalize_roost_input_config, promote_roost_queued_item_to_stream,
+    send_roost_direct_turn, send_roost_guide_turn, should_queue_roost_send_turn,
+    write_and_sync_roost_initial_turn,
 };
 use super::steer::{
     SteerUserRowInput, append_steer_turn_doc_cas, build_steer_user_row, steer_queued_input,
@@ -1637,8 +1638,9 @@ async fn handle_create_session_inner(
         ));
     }
 
+    let mut initial_roost_meta_upload = RoostUploadOutcome::Confirmed;
     if let Some((tid, input_cfg)) = initial_roost_dispatch {
-        dispatch_roost_initial_turn_rpc(
+        initial_roost_meta_upload = dispatch_roost_initial_turn_rpc(
             runtime,
             &ws,
             &ns,
@@ -1683,10 +1685,14 @@ async fn handle_create_session_inner(
         cli_type: Some(cli_type),
         agent_type: Some(agent_type),
     };
-    encode_result(
-        "createSession",
-        CreateSessionResult::Created { session: created },
-    )
+    let result = if initial_roost_meta_upload == RoostUploadOutcome::Confirmed {
+        CreateSessionResult::Created { session: created }
+    } else {
+        CreateSessionResult::Unknown {
+            session: Some(created),
+        }
+    };
+    encode_result("createSession", result)
 }
 
 pub(super) async fn handle_create_tab(

@@ -246,6 +246,7 @@ import {
   sanitizeConfigOptionValues,
 } from '@/lib/recent-run-configs';
 import { SessionUsagePopover } from './session-usage-popover';
+import { useDesktopComposerFooterBudget } from './use-desktop-composer-footer-budget';
 import type { MachineRateLimits } from '@/lib/session-usage';
 import {
   type ComposerInputElement,
@@ -3339,12 +3340,17 @@ export const SessionChatInputArea = memo(
       configOptionSelectors,
       configOptionValues,
     });
+    const desktopFooterBudget = useDesktopComposerFooterBudget(!isMobile);
     const footerSelectorNode = (
-      <div {...stylex.props(styles.footerSelectors)}>
+      <div
+        ref={isMobile ? undefined : desktopFooterBudget.rowRef}
+        {...stylex.props(styles.footerSelectors)}
+      >
         {/* Mobile: run-config button is w-full inside this flex-1 slot so the
             model label can shrink. Desktop: two trigger buttons sit natural-
             width with gap (fragment children of this flex row). */}
         <div
+          ref={isMobile ? undefined : desktopFooterBudget.controlsRef}
           {...stylex.props(isMobile ? styles.footerSelectorMobile : styles.footerSelectorDesktop)}
         >
           {mobileFooterSelectorNode ?? desktopFooterSelectorNode}
@@ -3360,6 +3366,7 @@ export const SessionChatInputArea = memo(
           isContextCompacting={isContextCompacting}
           showRateLimitWithoutContext
           displayMode={isMobile ? 'compact' : 'desktop-strip'}
+          stripLayoutBudget={isMobile ? undefined : desktopFooterBudget.budget}
           xstyle={isMobile && styles.mobileUsage}
         />
       </div>

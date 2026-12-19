@@ -2538,6 +2538,7 @@
   "sessions.settledHistory.count": "已標記 {{count}} 個對話為已完成",
   "sessions.settledHistory.count_one": "已標記 {{count}} 個對話為已完成",
   "sessions.settledHistory.count_other": "已標記 {{count}} 個對話為已完成",
+  "sessions.operationActivity.settledTag": "已完成",
   "sessions.settledHistory.deferred": "完成後自動標記",
   "sessions.settledHistory.showMore": "顯示更多",
   "sessions.settledHistory.showLess": "收起",

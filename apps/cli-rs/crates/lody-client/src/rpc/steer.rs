@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use lody_mobile_projection::{ControlTurnParams, ControlTurnResult, mq_item_matches_id};
 use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
@@ -13,16 +12,16 @@ use super::roost_access::{assert_roost_write_allowed, is_roost_session};
 use super::roost_write::{
     ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostUploadOutcome, RoostUserEntryInput,
     atomic_write_and_seal_roost_turn, build_lody_message_envelope, build_roost_user_entry,
-    load_roost_writer_identity, normalize_roost_input_config, persist_roost_control_receipt,
-    remove_mq_item_doc_cas, resolve_promoted_mq_turn_identity, resolve_roost_e2ee_intent,
-    roost_binding_key_b64, sync_roost_upload_bounded,
+    confirm_room_upload_bounded, load_roost_writer_identity, normalize_roost_input_config,
+    persist_roost_control_receipt, remove_mq_item_doc_cas, resolve_promoted_mq_turn_identity,
+    resolve_roost_e2ee_intent, roost_binding_key_b64, session_roost_and_doc_rooms,
 };
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
     load_session_meta_fields_cas, now_epoch_ms, now_iso, read_session_doc_root, require_user_id,
     trimmed_str,
 };
-use crate::rooms::{DEFAULT_REMOTE_ID, session_doc_id, wire_value_from_json};
+use crate::rooms::{session_doc_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
 
@@ -614,14 +613,15 @@ pub(super) async fn steer_queued_input(
                 "inputConfig": normalized_input_config,
             }),
         );
-        let upload_fut = sync_roost_upload_bounded(
+        let target_rooms = session_roost_and_doc_rooms(ws, sid);
+        let upload_fut = confirm_room_upload_bounded(
             runtime,
             ns,
             ws,
             sid,
+            &target_rooms,
             remote_configured,
             ROOST_UPLOAD_ACK_TIMEOUT_MS,
-            false,
         );
         let (rpc_res, upload) = tokio::join!(rpc_fut, upload_fut);
         let reply = match rpc_res {
@@ -653,18 +653,29 @@ pub(super) async fn steer_queued_input(
                 session_coord.clear_steer_receipt(sid, &identity.turn_id);
             }
             session_coord.set_doc_value_and_flush(sid, post_mq_doc);
-            if remote_configured {
-                drop(
-                    tokio::time::timeout(
-                        Duration::from_millis(ROOST_UPLOAD_ACK_TIMEOUT_MS),
-                        ns.sync_rooms(
-                            vec![RoomKey::doc(session_doc_id(sid))],
-                            Some(DEFAULT_REMOTE_ID),
-                            false,
-                        ),
-                    )
-                    .await,
-                );
+            let doc_upload = confirm_room_upload_bounded(
+                runtime,
+                ns,
+                ws,
+                sid,
+                &[RoomKey::doc(session_doc_id(sid))],
+                remote_configured,
+                ROOST_UPLOAD_ACK_TIMEOUT_MS,
+            )
+            .await;
+            match doc_upload {
+                RoostUploadOutcome::Confirmed => {}
+                RoostUploadOutcome::Terminal { reason }
+                | RoostUploadOutcome::WriteBlocked { reason, .. } => {
+                    drop(session_coord.refresh_session(sid, false, true).await);
+                    return Ok(not_applied(&reason));
+                }
+                RoostUploadOutcome::OfflineOrTimeout { reason } => {
+                    drop(session_coord.refresh_session(sid, false, true).await);
+                    return Ok(not_applied(
+                        reason.as_deref().unwrap_or("roost_upload_unconfirmed"),
+                    ));
+                }
             }
             drop(session_coord.refresh_session(sid, false, true).await);
             if applied {

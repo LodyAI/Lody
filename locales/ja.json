@@ -2300,6 +2300,7 @@
   "sessions.settledHistory.count": "{{count}} 件の会話を完了済みに設定",
   "sessions.settledHistory.count_one": "{{count}} 件の会話を完了済みに設定",
   "sessions.settledHistory.count_other": "{{count}} 件の会話を完了済みに設定",
+  "sessions.operationActivity.settledTag": "完了",
   "sessions.settledHistory.deferred": "完了時に設定",
   "sessions.settledHistory.showMore": "さらに表示",
   "sessions.settledHistory.showLess": "折りたたむ",

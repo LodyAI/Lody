@@ -328,6 +328,23 @@ pub fn handle_lody_help_enhanced(args: &Value) -> Value {
         return help_error("Bundled command help is invalid.");
     };
     const UNKNOWN: &str = "Unknown command. Call lody_help({}) for command names.";
+    let Some(raw_fields) = args.as_object() else {
+        return validation("Expected an object");
+    };
+    if let Some(key) = raw_fields
+        .keys()
+        .find(|k| !matches!(k.as_str(), "command" | "action" | "detail" | "section"))
+    {
+        return validation(format!("Unrecognized key: {key:?}"));
+    }
+    let normalized_map: serde_json::Map<String, Value> = raw_fields
+        .iter()
+        .filter(|(_, value)| !value.is_null())
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let is_empty = normalized_map.is_empty();
+    let normalized = Value::Object(normalized_map);
+    let args = &normalized;
     for key in ["command", "action"] {
         if let Some(value) = args.get(key) {
             let Some(text) = value.as_str() else {
@@ -360,17 +377,8 @@ pub fn handle_lody_help_enhanced(args: &Value) -> Value {
     {
         return validation(r#"section: Invalid option: expected one of "batch"|"legacy""#);
     }
-    let Some(fields) = args.as_object() else {
-        return validation("Expected an object");
-    };
-    if let Some(key) = fields
-        .keys()
-        .find(|k| !matches!(k.as_str(), "command" | "action" | "detail" | "section"))
-    {
-        return validation(format!("Unrecognized key: {key:?}"));
-    }
     let Some(command) = args["command"].as_str().map(str::trim) else {
-        if !fields.is_empty() {
+        if !is_empty {
             return help_error(UNKNOWN);
         }
         let index: Vec<_> = commands
