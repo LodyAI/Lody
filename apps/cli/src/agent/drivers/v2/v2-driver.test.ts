@@ -1482,6 +1482,76 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
 
     expect(standaloneLog).toEqual(['v2:archive:native-s-42', 'ext:rate_limits']);
   });
+
+  it('resolves bare stdio MCP commands via PATH before V2 session/new and emits configWarning for unresolvable or relative commands', async () => {
+    const tempBin = await mkdtemp(path.join(os.tmpdir(), 'lody-v2-stdio-mcp-'));
+    const previousPath = process.env.PATH;
+    try {
+      const binName = process.platform === 'win32' ? 'fake-nmem.cmd' : 'fake-nmem';
+      const binPath = path.join(tempBin, binName);
+      await writeFile(binPath, '#!/bin/sh\nexit 0\n', 'utf8');
+      if (process.platform !== 'win32') await chmod(binPath, 0o755);
+      process.env.PATH = `${tempBin}${path.delimiter}${previousPath ?? ''}`;
+
+      let receivedServers: v2.McpServer[] = [];
+      const agent = v2
+        .agent({ name: 'codex-v2', version: '2.0.0' })
+        .onRequest(v2.methods.agent.initialize, async () => ({
+          protocolVersion: 2,
+          info: { name: 'codex-v2', version: '2.0.0' },
+          capabilities: { session: { mcp: { stdio: {}, http: {} } } },
+        }))
+        .onRequest(v2.methods.agent.session.new, async ({ params }) => {
+          receivedServers = params.mcpServers;
+          return { sessionId: 'v2-stdio-sess' };
+        });
+
+      const warnings: Array<{ message: string; source?: string }> = [];
+      await withTestClient(
+        agent,
+        {
+          sessionId: 'sess-v2-stdio-mcp' as SessionId,
+          onAgentWarning: (warning) => warnings.push(warning),
+          loadExternalMcpServers: async () => () => ({
+            servers: [
+              { name: 'nowledge-mem', command: 'fake-nmem', args: ['serve'], env: [] },
+              { name: 'missing-nmem', command: 'definitely-missing-nmem-cmd', args: [], env: [] },
+              { name: 'relative-nmem', command: './bin/nmem', args: [], env: [] },
+            ],
+            problems: [],
+          }),
+        },
+        async ({ client, clientStream }) => {
+          await client.startSession(clientStream, '/workspace');
+        }
+      );
+
+      expect(receivedServers).toEqual([
+        expect.objectContaining({
+          type: 'stdio',
+          name: 'nowledge-mem',
+          command: expect.stringMatching(
+            process.platform === 'win32' ? /fake-nmem\.cmd$/i : /\/fake-nmem$/
+          ),
+          args: ['serve'],
+        }),
+      ]);
+      expect(warnings).toEqual([
+        expect.objectContaining({
+          source: 'configWarning',
+          message: expect.stringContaining('missing-nmem'),
+        }),
+        expect.objectContaining({
+          source: 'configWarning',
+          message: expect.stringContaining('relative-nmem'),
+        }),
+      ]);
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      await rm(tempBin, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('V2 event mapper & legacy compat pure unit invariants', () => {
@@ -2870,7 +2940,7 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
     ]);
   });
 
-  it('resolves bare stdio MCP commands via PATH for ACP v2 and warns instead of silently dropping unresolvable entries', async () => {
+  it('filters stdio MCP servers strictly to NUL-free absolute wire paths in encodeMcpServersForV2', () => {
     const capabilities = mapV2NegotiatedCapabilities({
       initResponse: {
         protocolVersion: 2,
@@ -2880,123 +2950,18 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
       lodyCapabilities: {},
     });
 
-    const posixWarnings: string[] = [];
-    const posixEncoded = encodeMcpServersForV2(
+    const encoded = encodeMcpServersForV2(
       [
-        { type: 'stdio', name: 'nowledge-mem', command: 'nmem', args: ['serve'], env: [] },
-        { type: 'stdio', name: 'missing-tool', command: 'missing-mcp', args: [], env: [] },
-        { type: 'stdio', name: 'relative-tool', command: './bin/mcp', args: [], env: [] },
-        {
-          type: 'stdio',
-          name: 'abs-tool',
-          command: '/usr/local/bin/already-abs',
-          args: [],
-          env: [],
-        },
+        { type: 'stdio', name: 'posix', command: '/usr/local/bin/nmem', args: [], env: [] },
+        { type: 'stdio', name: 'win', command: 'C:\\Tools\\nmem.exe', args: [], env: [] },
+        { type: 'stdio', name: 'unc', command: '\\\\files\\tools\\nmem.exe', args: [], env: [] },
+        { type: 'stdio', name: 'bare', command: 'nmem', args: [], env: [] },
+        { type: 'stdio', name: 'drive-rel', command: '\\bin\\nmem.exe', args: [], env: [] },
+        { type: 'stdio', name: 'nul', command: '/usr/bin/nmem\0', args: [], env: [] },
       ],
-      capabilities,
-      {
-        platform: 'linux',
-        env: { PATH: 'relative-dir:/opt/tools:/usr/bin' },
-        isExecutable: (candidate) => candidate === '/opt/tools/nmem',
-        onWarning: (message) => posixWarnings.push(message),
-      }
+      capabilities
     );
 
-    expect(posixEncoded).toEqual([
-      { type: 'stdio', name: 'nowledge-mem', command: '/opt/tools/nmem', args: ['serve'] },
-      { type: 'stdio', name: 'abs-tool', command: '/usr/local/bin/already-abs' },
-    ]);
-    expect(posixWarnings).toEqual([
-      'MCP server “missing-tool” was not started because “missing-mcp” could not be found in PATH. Install it or set an absolute executable path in Settings → MCP.',
-      'MCP server “relative-tool” was not started because “./bin/mcp” is not an absolute executable path. Install it or set an absolute executable path in Settings → MCP.',
-    ]);
-
-    const winWarnings: string[] = [];
-    const winEncoded = encodeMcpServersForV2(
-      [
-        { type: 'stdio', name: 'nowledge-mem', command: 'nmem', args: ['serve'], env: [] },
-        { type: 'stdio', name: 'drive-relative', command: '\\bin\\nmem.exe', args: [], env: [] },
-        { type: 'stdio', name: 'win-abs', command: 'C:\\Tools\\mcp.exe', args: [], env: [] },
-      ],
-      capabilities,
-      {
-        platform: 'win32',
-        env: { Path: 'relative;C:\\Tools', PATHEXT: '.EXE;.CMD' },
-        isExecutable: (candidate) => candidate === 'C:\\Tools\\nmem.EXE',
-        onWarning: (message) => winWarnings.push(message),
-      }
-    );
-
-    expect(winEncoded).toEqual([
-      { type: 'stdio', name: 'nowledge-mem', command: 'C:\\Tools\\nmem.EXE', args: ['serve'] },
-      { type: 'stdio', name: 'win-abs', command: 'C:\\Tools\\mcp.exe' },
-    ]);
-    expect(winWarnings).toHaveLength(1);
-    expect(winWarnings[0]).toContain('drive-relative');
-    expect(winWarnings[0]).toContain('not an absolute executable path');
-
-    const tempBin = await mkdtemp(path.join(os.tmpdir(), 'lody-v2-stdio-mcp-'));
-    const previousPath = process.env.PATH;
-    try {
-      const binName = process.platform === 'win32' ? 'fake-nmem.cmd' : 'fake-nmem';
-      const binPath = path.join(tempBin, binName);
-      await writeFile(binPath, '#!/bin/sh\nexit 0\n', 'utf8');
-      if (process.platform !== 'win32') await chmod(binPath, 0o755);
-      process.env.PATH = `${tempBin}${path.delimiter}${previousPath ?? ''}`;
-
-      let receivedServers: v2.McpServer[] = [];
-      const agent = v2
-        .agent({ name: 'codex-v2', version: '2.0.0' })
-        .onRequest(v2.methods.agent.initialize, async () => ({
-          protocolVersion: 2,
-          info: { name: 'codex-v2', version: '2.0.0' },
-          capabilities: { session: { mcp: { stdio: {}, http: {} } } },
-        }))
-        .onRequest(v2.methods.agent.session.new, async ({ params }) => {
-          receivedServers = params.mcpServers;
-          return { sessionId: 'v2-stdio-sess' };
-        });
-
-      const warnings: Array<{ message: string; source?: string }> = [];
-      await withTestClient(
-        agent,
-        {
-          sessionId: 'sess-v2-stdio-mcp' as SessionId,
-          onAgentWarning: (warning) => warnings.push(warning),
-          loadExternalMcpServers: async () => () => ({
-            servers: [
-              { name: 'nowledge-mem', command: 'fake-nmem', args: ['serve'], env: [] },
-              { name: 'missing-nmem', command: 'definitely-missing-nmem-cmd', args: [], env: [] },
-            ],
-            problems: [],
-          }),
-        },
-        async ({ client, clientStream }) => {
-          await client.startSession(clientStream, '/workspace');
-        }
-      );
-
-      expect(receivedServers).toEqual([
-        expect.objectContaining({
-          type: 'stdio',
-          name: 'nowledge-mem',
-          command: expect.stringMatching(
-            process.platform === 'win32' ? /fake-nmem\.cmd$/i : /\/fake-nmem$/
-          ),
-          args: ['serve'],
-        }),
-      ]);
-      expect(warnings).toEqual([
-        {
-          source: 'configWarning',
-          message:
-            'MCP server “missing-nmem” was not started because “definitely-missing-nmem-cmd” could not be found in PATH. Install it or set an absolute executable path in Settings → MCP.',
-        },
-      ]);
-    } finally {
-      process.env.PATH = previousPath;
-      await rm(tempBin, { recursive: true, force: true });
-    }
+    expect(encoded.map((server) => server.name)).toEqual(['posix', 'win', 'unc']);
   });
 });

@@ -371,9 +371,9 @@ it('enforces local-only restrictions for global providers when viewing a remote 
   await renderSetting((store) => {
     store.set(settingsSelectedMachineIdAtom, remoteId);
   });
-  expect(container.textContent).toContain(
-    'EverMe, PowerContext can only be viewed and managed locally on that machine. Agents already connected on that machine continue working normally.'
-  );
+  expect(container.textContent).toContain('EverMe and PowerContext');
+  expect(container.textContent).toContain('continue working normally');
+
   await click('Add memory');
   await selectRailProvider('EverMe');
   const dialog = document.querySelector('[role="dialog"]');
@@ -382,30 +382,22 @@ it('enforces local-only restrictions for global providers when viewing a remote 
   expect(dialog?.textContent).not.toContain('Sign in to EverMe');
 
   await selectRailProvider('PowerContext');
-  expect(dialog?.textContent).toContain(
-    'PowerContext can only be viewed and managed locally on that machine. Agents already connected on that machine continue working normally.'
-  );
-  expect(dialog?.textContent).not.toContain('holds one person’s memory');
+  expect(dialog?.textContent).toContain('PowerContext can only be viewed and managed locally');
+  expect(dialog?.textContent).toContain('continue working normally');
   expect(dialog?.textContent).not.toContain('signed in');
-});
+  expect(dialog?.textContent).not.toContain('Get PowerContext');
 
-it('shows the remote local-only notice alongside saved role memories and hides it on the local machine', async () => {
-  mocks.onlineIds = new Set([localId, remoteId]);
-  mocks.entries = [{ ...saved, machineId: remoteId }];
-  await renderSetting((store) => {
-    store.set(settingsSelectedMachineIdAtom, remoteId);
-  });
-  expect(container.textContent).toContain(
-    'EverMe, PowerContext can only be viewed and managed locally on that machine. Agents already connected on that machine continue working normally.'
-  );
-
-  mocks.entries = [saved];
+  // Local machines and offline remote machines must not stack the remote local-only notice.
   await renderSetting((store) => {
     store.set(settingsSelectedMachineIdAtom, localId);
   });
-  expect(container.textContent).not.toContain(
-    'can only be viewed and managed locally on that machine'
-  );
+  expect(container.textContent).not.toContain('viewed and managed locally');
+
+  mocks.online = 'offline';
+  await renderSetting((store) => {
+    store.set(settingsSelectedMachineIdAtom, remoteId);
+  });
+  expect(container.textContent).not.toContain('viewed and managed locally');
 });
 
 it('shows saved memories immediately while another provider is still probing', async () => {

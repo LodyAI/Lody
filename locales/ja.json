@@ -6257,7 +6257,6 @@
   "settings.memory.everme.syncNotice.powercontext": "接続すると、{{agents}} は PowerContext Server からメモリを想起し、あなたのプロンプトをそこへ取り込めるようになります。プロンプトの取り込みは既定で有効です。接続設定は各エージェント自身のグローバル設定に書き込まれるため、Lody 以外でエージェントを使用する場合も適用されます。共有セッションでは、接続済みのエージェントが参加者全員のプロンプトをこのマシンの所有者の PowerContext に取り込みます。いつでも接続を解除できます。",
   "settings.memory.everme.syncConfirm": "接続して同期",
   "settings.memory.everme.otherMachine": "{{provider}} は個人ごとのメモリを保持するため、そのマシンを使用する本人がサインインして接続する必要があります。",
-  "settings.memory.everme.otherMachine.powercontext": "PowerContext はそのマシン上でローカルにのみ表示・管理できます。すでにそのマシンで接続済みの Agent は引き続き正常に動作します。",
   "settings.memory.everme.updateLody": "{{provider}} を使用するには、このマシンの Lody をアップデートする必要があります。Lody をアップデートしてから更新してください。",
   "settings.memory.everme.connect": "接続",
   "settings.memory.everme.disconnect": "切断",

@@ -6497,7 +6497,6 @@
   "settings.memory.everme.syncNotice.powercontext": "连接后，{{agents}} 可以从你的 PowerContext Server 召回记忆，并把你的提示词采集进去；提示词采集默认开启。连接写在每个 Agent 自己的全局配置里，所以你在 Lody 之外使用这些 Agent 时同样生效。在共享会话中，已连接的 Agent 会把所有参与者的提示词采集到这台机器所有者的 PowerContext 中。你可以随时断开。",
   "settings.memory.everme.syncConfirm": "连接并同步",
   "settings.memory.everme.otherMachine": "{{provider}} 的记忆属于你自己的账号，只能在那台机器上由本人登录和连接。",
-  "settings.memory.everme.otherMachine.powercontext": "PowerContext 仅支持在对应机器本地查看和管理，不影响该机器上已连接 Agent 的正常使用。",
   "settings.memory.everme.updateLody": "这台机器上的 Lody 版本太旧，还用不了 {{provider}}。请更新 Lody 后刷新。",
   "settings.memory.everme.connect": "连接",
   "settings.memory.everme.disconnect": "断开",

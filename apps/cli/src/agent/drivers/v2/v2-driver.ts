@@ -9,10 +9,9 @@
  * Strictly provider-neutral: zero `agentType` checks or V1 imports live here.
  */
 
-import { accessSync, constants, statSync } from 'node:fs';
-import path from 'node:path';
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { SendRequestOptions } from '@agentclientprotocol/sdk/experimental/v2/unstable';
+import { isAbsoluteMcpCommandPath } from '@lody/shared';
 import {
   asAgentWireSessionId,
   type AgentSessionPorts,
@@ -21,7 +20,6 @@ import {
   type EstablishedAgentSession,
   type NegotiatedAgentCapabilities,
 } from '@lody/shared/agent-domain';
-import { resolveWindowsCommand } from '@lody/shared/node/process';
 import { LODY_EXTENSION_METHODS, type LodyExtensionCapabilities } from 'acp-extension-core';
 import {
   assembleLodyExtensionPorts,
@@ -270,78 +268,16 @@ export const connectV2WireDriver = (
   };
 };
 
-const isAbsoluteWirePath = (candidate: string): boolean =>
-  !candidate.includes('\0') &&
-  (candidate.startsWith('/') ||
-    /^[A-Za-z]:[\\/]/.test(candidate) ||
-    /^\\\\[^\\/]+[\\/][^\\/]+/.test(candidate));
-
-const hasPathSeparator = (candidate: string): boolean => /[\\/]/u.test(candidate);
-
-const isRegularFile = (filePath: string): boolean => {
-  try {
-    return statSync(filePath).isFile();
-  } catch {
-    return false;
-  }
-};
-
-const isPosixExecutableFile = (filePath: string): boolean => {
-  try {
-    if (!statSync(filePath).isFile()) return false;
-    accessSync(filePath, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-const resolveBareStdioCommandFromPath = (
-  command: string,
-  options: {
-    readonly env: NodeJS.ProcessEnv;
-    readonly platform: NodeJS.Platform;
-    readonly isExecutable?: (filePath: string) => boolean;
-  }
-): string | null => {
-  if (options.platform === 'win32') {
-    return resolveWindowsCommand(
-      command,
-      { env: options.env },
-      options.isExecutable ?? isRegularFile
-    );
-  }
-  const checkExecutable = options.isExecutable ?? isPosixExecutableFile;
-  for (const entry of (options.env.PATH ?? '').split(':')) {
-    const directory = entry.trim();
-    if (!directory || !path.posix.isAbsolute(directory)) continue;
-    const candidate = path.posix.join(directory, command);
-    if (checkExecutable(candidate)) return candidate;
-  }
-  return null;
-};
-
-export interface EncodeMcpServersForV2Options {
-  readonly env?: NodeJS.ProcessEnv;
-  readonly platform?: NodeJS.Platform;
-  /** Optional executable check override for deterministic tests. */
-  readonly isExecutable?: (filePath: string) => boolean;
-  readonly onWarning?: (message: string) => void;
-}
-
 /**
  * Filter and encode `DomainMcpServerConfig[]` strictly against negotiated V2
- * `capabilities.mcpTransports` and absolute-path `stdio` constraints.
+ * `capabilities.mcpTransports` and absolute-path `stdio` wire constraints.
  *
- * Bare `stdio` commands (no path separators) are resolved through absolute
- * `PATH` entries so ACP v2 agents receive an absolute executable path; unresolvable
- * or non-absolute `stdio` commands are omitted with a warning instead of being
- * silently dropped.
+ * Remains 100% pure: callers resolve bare `stdio` commands via `PATH` before
+ * crossing into the V2 wire driver.
  */
 export const encodeMcpServersForV2 = (
   servers: readonly DomainMcpServerConfig[],
-  capabilities: NegotiatedAgentCapabilities,
-  options?: EncodeMcpServersForV2Options
+  capabilities: NegotiatedAgentCapabilities
 ): v2.McpServer[] => {
   const seenNames = new Set<string>();
   const out: v2.McpServer[] = [];
@@ -365,34 +301,13 @@ export const encodeMcpServersForV2 = (
           : {}),
       });
     } else if (server.type === 'stdio') {
-      if (!capabilities.mcpTransports.stdio) continue;
-      const trimmed = server.command.trim();
-      const isBareCommand =
-        trimmed.length > 0 && !trimmed.includes('\0') && !hasPathSeparator(trimmed);
-      let resolvedCommand: string | null = null;
-      if (isAbsoluteWirePath(trimmed)) {
-        resolvedCommand = trimmed;
-      } else if (isBareCommand) {
-        resolvedCommand = resolveBareStdioCommandFromPath(trimmed, {
-          env: options?.env ?? process.env,
-          platform: options?.platform ?? process.platform,
-          isExecutable: options?.isExecutable,
-        });
-      }
-      if (!resolvedCommand) {
-        const reason = isBareCommand
-          ? `“${server.command}” could not be found in PATH`
-          : `“${server.command}” is not an absolute executable path`;
-        options?.onWarning?.(
-          `MCP server “${server.name}” was not started because ${reason}. Install it or set an absolute executable path in Settings → MCP.`
-        );
-        continue;
-      }
+      const command = server.command.trim();
+      if (!capabilities.mcpTransports.stdio || !isAbsoluteMcpCommandPath(command)) continue;
       seenNames.add(server.name);
       out.push({
         type: 'stdio',
         name: server.name,
-        command: resolvedCommand,
+        command,
         ...(server.args.length > 0 ? { args: [...server.args] } : {}),
         ...(server.env.length > 0
           ? { env: server.env.map((e) => ({ name: e.name, value: e.value })) }
@@ -458,17 +373,10 @@ export const assembleV2SessionPorts = (args: {
   readonly capabilities: NegotiatedAgentCapabilities;
   readonly lodyCapabilities: LodyExtensionCapabilities;
   readonly supportsSystemPrompt?: boolean;
-  readonly resolveStdioMcpEnv?: () => NodeJS.ProcessEnv;
-  readonly onMcpWarning?: (message: string) => void;
 }): AgentSessionPorts => {
   const { connection, capabilities, lodyCapabilities } = args;
   const supportsSystemPrompt = Boolean(args.supportsSystemPrompt);
   const lodyExtPorts = assembleLodyExtensionPorts(connection, lodyCapabilities);
-  const encodeMcpServers = (servers: readonly DomainMcpServerConfig[]) =>
-    encodeMcpServersForV2(servers, capabilities, {
-      ...(args.resolveStdioMcpEnv ? { env: args.resolveStdioMcpEnv() } : {}),
-      ...(args.onMcpWarning ? { onWarning: args.onMcpWarning } : {}),
-    });
 
   const v2Archive: AgentSessionPorts['archive'] = capabilities.session.archive
     ? {
@@ -507,7 +415,7 @@ export const assembleV2SessionPorts = (args: {
       const res = await connection.newSession(
         {
           cwd: params.cwd,
-          mcpServers: encodeMcpServers(params.mcpServers),
+          mcpServers: encodeMcpServersForV2(params.mcpServers, capabilities),
           ...(params.additionalDirectories?.length
             ? { additionalDirectories: [...params.additionalDirectories] }
             : {}),
@@ -543,7 +451,7 @@ export const assembleV2SessionPorts = (args: {
               {
                 sessionId: params.sessionId,
                 cwd: params.cwd,
-                mcpServers: encodeMcpServers(params.mcpServers),
+                mcpServers: encodeMcpServersForV2(params.mcpServers, capabilities),
                 ...(params.additionalDirectories?.length
                   ? { additionalDirectories: [...params.additionalDirectories] }
                   : {}),
@@ -596,7 +504,7 @@ export const assembleV2SessionPorts = (args: {
               {
                 sessionId: params.sourceSessionId,
                 cwd: params.cwd,
-                mcpServers: encodeMcpServers(params.mcpServers),
+                mcpServers: encodeMcpServersForV2(params.mcpServers, capabilities),
                 ...(params.additionalDirectories?.length
                   ? { additionalDirectories: [...params.additionalDirectories] }
                   : {}),
