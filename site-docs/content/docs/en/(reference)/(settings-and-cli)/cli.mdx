@@ -332,6 +332,7 @@ Project commands manage local-project registrations that can later be selected i
 | `lody project add [path]` | Register a local project directory | `lody project add --help`    |
 | `lody project list`       | List registered local projects     | `lody project list --help`   |
 | `lody project delete`     | Delete registered local projects   | `lody project delete --help` |
+| `lody project worktree` | Read, set or clear a worktree script | `lody project worktree --help` |
 
 Without selectors, `lody project list` reads the current machine through its local daemon. To
 inspect projects registered on a workspace machine without running a daemon on the client, use the
@@ -346,6 +347,30 @@ enabled GitHub repositories. Use `--kind local` or `--kind github` to select one
 `--machine` restricts the result to local projects on that machine. `--catalog` selects the
 workspace catalog without an explicit workspace selector. Remote listing is unavailable in the
 open-source local platform because that mode performs no cloud I/O.
+
+### Worktree scripts for local projects
+
+Use the registered root path or the `localProjectId` from `lody project list --json`.
+The local daemon must be running. To reuse a cleanup script across projects, run
+one command per project on each machine.
+
+```bash
+for project in ./api ./web; do
+  lody project worktree set "$project" cleanup --file cleanup.sh || break
+done
+lody project worktree get ./api cleanup --json
+lody project worktree set ./api setup --shell powershell --file - < setup.ps1
+lody project worktree clear ./api cleanup --shell bash
+```
+
+Choose `setup` or `cleanup`. The default shell is `powershell` on Windows and `bash`
+elsewhere. Use `--file -` to read UTF-8 text from stdin. An empty input fails.
+`clear` removes only the selected script. All three commands accept `--json`.
+Only `get` prints script text. An unset script gives empty output or JSON `script: null`.
+
+If several workspaces register the same project, use `--workspace <id>` to select one
+registration. They share the scripts on this machine. These commands do not modify
+shared GitHub repository settings or grant execution approval.
 
 ### Resource discovery and pagination
 

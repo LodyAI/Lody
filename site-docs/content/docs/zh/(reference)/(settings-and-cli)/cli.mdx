@@ -300,6 +300,7 @@ Project 命令用于管理本地项目注册。注册之后，session 创建时�
 | `lody project add [path]` | 注册一个本地项目目录 | `lody project add --help`    |
 | `lody project list`       | 列出已注册的本地项目 | `lody project list --help`   |
 | `lody project delete`     | 删除已注册的本地项目 | `lody project delete --help` |
+| `lody project worktree` | 查看、设置或清除 Worktree 脚本 | `lody project worktree --help` |
 
 不带 selector 时，`lody project list` 会通过本机 daemon 读取当前机器。如果客户端没有运行
 daemon，但需要查看 workspace 内某台机器注册的项目，可以使用 cloud catalog 路径：
@@ -312,6 +313,28 @@ lody project list --workspace <id|slug|name> [--machine <id|name>] --json
 用 `--kind local` 或 `--kind github` 选择种类；`--machine` 限定为该机器上的本地项目。
 `--catalog` 可在不显式传入工作区选择器时使用工作区目录。开源 local platform 不执行
 cloud I/O，因此不支持远程列出项目。
+
+### 本地项目的 Worktree 脚本
+
+启动本机守护进程后，用项目根目录或 `lody project list --json` 返回的 `localProjectId` 指定项目。
+要给多个项目设置同一份清理脚本，可以在每台机器上运行以下循环。
+
+```bash
+for project in ./api ./web; do
+  lody project worktree set "$project" cleanup --file cleanup.sh || break
+done
+lody project worktree get ./api cleanup --json
+lody project worktree set ./api setup --shell powershell --file - < setup.ps1
+lody project worktree clear ./api cleanup --shell bash
+```
+
+选择 `setup` 或 `cleanup`。Windows 默认使用 `powershell`，其他平台默认使用 `bash`。
+`--file -` 从标准输入读取 UTF-8 文本。输入为空时，命令拒绝写入。
+`clear` 只清除所选脚本。三个命令都支持 `--json`。只有 `get` 输出脚本正文。
+未配置脚本时，普通输出为空，JSON 返回 `script: null`。
+
+如果多个工作区注册了同一个项目，用 `--workspace <id>` 指定一条注册记录。
+这些工作区共用本机的项目脚本。命令不会修改 GitHub 共享仓库设置，也不会批准脚本执行。
 
 ### 资源发现与分页
 

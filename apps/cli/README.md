@@ -355,6 +355,26 @@ composition does not enable cloud queries; local project listing remains availab
 Catalog `--offline` skips catalog synchronization but still verifies authorization;
 GitHub repository listing requires connectivity.
 
+## Local project worktree scripts
+
+Use a registered directory or a local project ID from `lody project list --json`.
+For example, apply one cleanup script to two projects on this machine.
+
+```bash
+for project in ./api ./web; do
+  lody project worktree set "$project" cleanup --file cleanup.sh || break
+done
+lody project worktree get ./api cleanup --json
+lody project worktree set ./api setup --shell powershell --file - < setup.ps1
+lody project worktree clear ./api cleanup --shell bash
+```
+
+The default shell is PowerShell on Windows and Bash elsewhere. Each command selects
+one phase and one shell. The daemon stores scripts by local project ID. If several
+workspaces register the same project, pass `--workspace <id>` to select a registration.
+They share the same scripts on this machine. Run changes to the same phase sequentially.
+See the [storage and approval decision](../../.agents/notes/implemented/feature/2026-12-15-local-worktree-script-cli.md).
+
 ## Import Magpie providers on a server
 
 Run on the machine hosting both Lody and Magpie, with Lody signed in and its daemon
