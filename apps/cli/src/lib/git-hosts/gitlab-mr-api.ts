@@ -23,6 +23,7 @@ import {
 import {
   classifyGitLabCiStatus,
   classifyGitLabMergeability,
+  parseNextPageHeader,
   type GitLabInstanceConfig,
 } from './gitlab-protocol';
 import {
@@ -155,65 +156,39 @@ async function optionalRestJson<T>(
   try {
     return await transport.restJson<T>(auth, url);
   } catch (error) {
+    if (auth.signal?.aborted) throw error;
     if (error instanceof GitLabHttpError && error.status === 401) throw error;
     return { data: fallback, headers: new Headers(), status: 200 };
   }
-}
-
-function parseNextPageHeader(headers: Headers, currentPage: number): number | undefined {
-  const nextPageRaw = Number(headers.get('x-next-page'));
-  return Number.isInteger(nextPageRaw) && nextPageRaw > currentPage ? nextPageRaw : undefined;
 }
 
 async function fetchPaginatedRestArray(
   transport: GitLabTransport,
   auth: ApiAuth,
   endpointBase: string,
-  perPage: number,
-  maxPages: number
+  options: { perPage: number; maxPages: number; optional?: boolean }
 ): Promise<{ items: unknown[]; truncated: boolean }> {
   const items: unknown[] = [];
   let page: number | undefined = 1;
   let truncated = false;
   const separator = endpointBase.includes('?') ? '&' : '?';
   for (let fetched = 0; page !== undefined; fetched += 1) {
-    if (fetched >= maxPages) {
+    if (fetched >= options.maxPages) {
       truncated = true;
       break;
     }
     const url =
       page === 1
-        ? `${endpointBase}${separator}per_page=${perPage}`
-        : `${endpointBase}${separator}per_page=${perPage}&page=${page}`;
-    const res = await transport.restJson<unknown[]>(auth, url);
+        ? `${endpointBase}${separator}per_page=${options.perPage}`
+        : `${endpointBase}${separator}per_page=${options.perPage}&page=${page}`;
+    const res = options.optional
+      ? await optionalRestJson<unknown[]>(transport, auth, url, [])
+      : await transport.restJson<unknown[]>(auth, url);
     if (!Array.isArray(res.data) || res.data.length === 0) break;
     items.push(...res.data);
     page = parseNextPageHeader(res.headers, page);
   }
   return { items, truncated };
-}
-
-async function fetchOptionalPaginatedRestArray(
-  transport: GitLabTransport,
-  auth: ApiAuth,
-  endpointBase: string,
-  perPage: number,
-  maxPages: number
-): Promise<unknown[]> {
-  const items: unknown[] = [];
-  let page: number | undefined = 1;
-  const separator = endpointBase.includes('?') ? '&' : '?';
-  for (let fetched = 0; page !== undefined && fetched < maxPages; fetched += 1) {
-    const url =
-      page === 1
-        ? `${endpointBase}${separator}per_page=${perPage}`
-        : `${endpointBase}${separator}per_page=${perPage}&page=${page}`;
-    const res = await optionalRestJson<unknown[]>(transport, auth, url, []);
-    if (!Array.isArray(res.data) || res.data.length === 0) break;
-    items.push(...res.data);
-    page = parseNextPageHeader(res.headers, page);
-  }
-  return items;
 }
 
 async function fetchGitLabDiffsWithSmallPageFallback(
@@ -222,26 +197,20 @@ async function fetchGitLabDiffsWithSmallPageFallback(
   endpointBase: string
 ): Promise<{ items: unknown[]; truncated: boolean }> {
   try {
-    return await fetchPaginatedRestArray(
-      transport,
-      auth,
-      endpointBase,
-      DEFAULT_MR_DIFFS_PER_PAGE,
-      MAX_MR_DIFF_PAGES
-    );
+    return await fetchPaginatedRestArray(transport, auth, endpointBase, {
+      perPage: DEFAULT_MR_DIFFS_PER_PAGE,
+      maxPages: MAX_MR_DIFF_PAGES,
+    });
   } catch (error) {
     if (!(error instanceof GitLabHttpError) || error.status !== 500) {
       throw error;
     }
     // Some GitLab/Gitaly instances 500 on large `per_page=100` diff batches while
     // serving the full diff cleanly with GitLab's default `per_page=20` pagination.
-    return await fetchPaginatedRestArray(
-      transport,
-      auth,
-      endpointBase,
-      FALLBACK_MR_DIFFS_PER_PAGE,
-      MAX_MR_DIFF_PAGES
-    );
+    return await fetchPaginatedRestArray(transport, auth, endpointBase, {
+      perPage: FALLBACK_MR_DIFFS_PER_PAGE,
+      maxPages: MAX_MR_DIFF_PAGES,
+    });
   }
 }
 
@@ -495,26 +464,17 @@ export async function fetchGitLabMrDetails(
       const [jobsAndBridges, externalStatusesRes] = await Promise.all([
         (async (): Promise<GitHubCheckRun[]> => {
           if (!headPipelineId) return [];
-          const fetchAllJobs = async (): Promise<unknown[]> => {
-            const allJobs: unknown[] = [];
-            let page: number | undefined = 1;
-            for (
-              let fetched = 0;
-              page !== undefined && fetched < MAX_PIPELINE_JOB_PAGES;
-              fetched++
-            ) {
-              const pageUrl =
-                page === 1
-                  ? `${base}/pipelines/${encodeURIComponent(headPipelineId)}/jobs?per_page=100`
-                  : `${base}/pipelines/${encodeURIComponent(headPipelineId)}/jobs?per_page=100&page=${page}`;
-              const res = await optionalRestJson<unknown[]>(transport, args, pageUrl, []);
-              if (Array.isArray(res.data)) allJobs.push(...res.data);
-              page = parseNextPageHeader(res.headers, page);
-            }
-            return allJobs;
-          };
-          const [rawJobs, bridgesRes] = await Promise.all([
-            fetchAllJobs(),
+          const [jobsRes, bridgesRes] = await Promise.all([
+            fetchPaginatedRestArray(
+              transport,
+              args,
+              `${base}/pipelines/${encodeURIComponent(headPipelineId)}/jobs`,
+              {
+                perPage: DEFAULT_MR_DIFFS_PER_PAGE,
+                maxPages: MAX_PIPELINE_JOB_PAGES,
+                optional: true,
+              }
+            ),
             optionalRestJson<unknown[]>(
               transport,
               args,
@@ -522,7 +482,7 @@ export async function fetchGitLabMrDetails(
               []
             ),
           ]);
-          return [...rawJobs, ...(Array.isArray(bridgesRes.data) ? bridgesRes.data : [])]
+          return [...jobsRes.items, ...(Array.isArray(bridgesRes.data) ? bridgesRes.data : [])]
             .map(mapJobToCheckRun)
             .filter((r): r is GitHubCheckRun => r !== null);
         })(),
@@ -679,15 +639,13 @@ export async function fetchGitLabMrChanges(
   const base = transport.resolveProjectApiBase(args.instance, args.repoPath);
   const mrBase = `${base}/merge_requests/${args.mrNumber}`;
 
-  const [mrRes, rawCommitsNewestFirst] = await Promise.all([
+  const [mrRes, commitsRes] = await Promise.all([
     transport.restJson<Record<string, unknown>>(args, mrBase),
-    fetchOptionalPaginatedRestArray(
-      transport,
-      args,
-      `${mrBase}/commits`,
-      DEFAULT_MR_DIFFS_PER_PAGE,
-      MAX_MR_COMMIT_PAGES
-    ),
+    fetchPaginatedRestArray(transport, args, `${mrBase}/commits`, {
+      perPage: DEFAULT_MR_DIFFS_PER_PAGE,
+      maxPages: MAX_MR_COMMIT_PAGES,
+      optional: true,
+    }),
   ]);
 
   const mr = mrRes.data ?? {};
@@ -697,7 +655,7 @@ export async function fetchGitLabMrChanges(
       : null;
 
   // GitLab returns commits newest-first; PrChangesView expects chronological order (oldest-first).
-  const rawCommits = [...rawCommitsNewestFirst].reverse();
+  const rawCommits = [...commitsRes.items].reverse();
   const commits: GitHubPullRequestCommit[] = rawCommits
     .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
     .map((c) => {

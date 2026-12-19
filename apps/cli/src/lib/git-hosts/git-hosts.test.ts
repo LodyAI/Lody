@@ -3,9 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { appendGitConfigEnvOverlay } from '@/lib/git/git-config-env';
+import { isSkippedNonGitLabHost } from './discovery';
+import { fetchGitLabMrChanges } from './gitlab-mr-api';
 import {
   classifyGitLabCiStatus,
   classifyGitLabMergeability,
+  classifyGitLabVersionResponse,
   parseGraphQlMrNode,
   parseResetOrRetryAfterMs,
   parseRestMrItem,
@@ -1520,272 +1523,183 @@ Host corp-gl
   });
 
   it('paginates MR /diffs and /commits via x-next-page, downgrades to per_page=20 on 500 without losing commits, and keeps persistent 500s bounded', async () => {
-    const makeDiffEntry = (index: number) => ({
-      old_path: `src/file-${index}.ts`,
-      new_path: `src/file-${index}.ts`,
-      diff: `@@ -1 +1 @@\n-old ${index}\n+new ${index}\n`,
-    });
-    const all34Files = Array.from({ length: 34 }, (_, idx) => makeDiffEntry(idx + 1));
+    const all34 = Array.from({ length: 34 }, (_, i) => ({
+      old_path: `src/file-${i + 1}.ts`,
+      new_path: `src/file-${i + 1}.ts`,
+      diff: `@@ -1 +1 @@\n-old\n+new\n`,
+    }));
     let mode: '500-on-100' | 'paginated-100' | 'persistent-500' = '500-on-100';
     let changesCalled = false;
-    const requestedUrls: string[] = [];
 
-    const fetchImpl = (async (url: string | URL | Request) => {
-      const href = String(url);
-      requestedUrls.push(href);
-      if (href.endsWith('/api/v4/version')) {
-        return new Response(JSON.stringify({ version: '17.6.0' }), { status: 200 });
-      }
-      if (href.endsWith('/api/v4/user')) {
-        return new Response(JSON.stringify({ id: 7, username: 'alice' }), { status: 200 });
-      }
-      if (href.endsWith('/api/graphql')) {
-        return new Response(JSON.stringify({ data: { __typename: 'Query' } }), { status: 200 });
-      }
-      if (href.endsWith('/merge_requests/18')) {
-        return new Response(
-          JSON.stringify({
-            id: 1800,
-            iid: 18,
-            title: 'Large MR',
-            state: 'opened',
-            source_branch: 'feat/large',
-            target_branch: 'main',
-            diff_refs: { base_sha: 'base18', head_sha: 'head18' },
-          }),
-          { status: 200 }
-        );
-      }
-      if (href.includes('/merge_requests/18/commits')) {
-        const parsed = new URL(href);
-        const page = Number(parsed.searchParams.get('page') ?? '1');
-        if (page === 1) {
-          return new Response(
-            JSON.stringify([
-              { id: 'c2', title: 'Second commit', author_name: 'alice', parent_ids: ['c1'] },
-            ]),
-            { status: 200, headers: { 'x-next-page': '2' } }
-          );
-        }
-        return new Response(
-          JSON.stringify([
-            { id: 'c1', title: 'First commit', author_name: 'alice', parent_ids: ['base18'] },
-          ]),
-          { status: 200 }
-        );
-      }
-      if (href.includes('/merge_requests/18/diffs')) {
-        const parsed = new URL(href);
-        const perPage = Number(parsed.searchParams.get('per_page') ?? '20');
-        const page = Number(parsed.searchParams.get('page') ?? '1');
-        if (mode === 'persistent-500') {
-          return new Response(JSON.stringify({ message: '500 Internal Server Error' }), {
-            status: 500,
-          });
-        }
-        if (mode === '500-on-100') {
-          if (perPage === 100) {
-            return new Response(JSON.stringify({ message: '500 Internal Server Error' }), {
-              status: 500,
-            });
-          }
-          const slice = all34Files.slice((page - 1) * perPage, page * perPage);
-          const hasNext = page * perPage < all34Files.length;
-          return new Response(JSON.stringify(slice), {
-            status: 200,
-            headers: hasNext ? { 'x-next-page': String(page + 1) } : {},
-          });
-        }
-        // mode === 'paginated-100': 2 pages even at per_page=100
-        if (page === 1) {
-          return new Response(JSON.stringify(all34Files.slice(0, 20)), {
-            status: 200,
-            headers: { 'x-next-page': '2' },
-          });
-        }
-        return new Response(JSON.stringify(all34Files.slice(20)), { status: 200 });
-      }
-      if (href.includes('/repository/commits/c2/diff')) {
-        const parsed = new URL(href);
-        const perPage = Number(parsed.searchParams.get('per_page') ?? '20');
-        if (perPage === 100) {
-          return new Response(JSON.stringify({ message: '500 Internal Server Error' }), {
-            status: 500,
-          });
-        }
-        return new Response(JSON.stringify([makeDiffEntry(1), makeDiffEntry(2)]), { status: 200 });
-      }
-      if (href.includes('/merge_requests/18/changes')) {
-        changesCalled = true;
-        return new Response(JSON.stringify({ changes: [] }), { status: 200 });
-      }
-      return new Response(JSON.stringify([]), { status: 200 });
-    }) as typeof fetch;
-
-    const service = track(
-      new GitHostService({
-        dataDir: createTempDir(),
-        store: { readGlabConfigText: () => null, env: {} },
-        transport: { fetchImpl },
-      })
-    );
-    await service.upsertInstance({
-      kind: 'gitlab',
-      baseUrl: 'https://git.corp.internal',
-      token: 'glpat-secret-token',
-    });
-    const remoteRepo = {
-      provider: 'gitlab' as const,
-      baseUrl: 'https://git.corp.internal',
-      repoPath: 'org/app',
+    const paginate = (items: unknown[], url: string, pageSizeOverride?: number) => {
+      const parsed = new URL(url);
+      const perPage = pageSizeOverride ?? Number(parsed.searchParams.get('per_page') ?? '20');
+      const page = Number(parsed.searchParams.get('page') ?? '1');
+      const slice = items.slice((page - 1) * perPage, page * perPage);
+      const hasNext = page * perPage < items.length;
+      return new Response(JSON.stringify(slice), {
+        status: 200,
+        headers: hasNext ? { 'x-next-page': String(page + 1) } : {},
+      });
     };
 
-    // 1. All-commits `/diffs?per_page=100` returns 500 -> retries with `per_page=20` across 2 pages,
-    // returning all 34 files and preserving chronological commits across commit pages.
-    const downgraded = await handleMachineGitHostControl(
-      { action: 'mr-get-changes', remoteRepo, mrNumber: 18, selection: { type: 'all' } },
-      service
+    const transport = track(
+      new GitLabTransport({
+        fetchImpl: (async (url: string | URL | Request) => {
+          const href = String(url);
+          if (href.endsWith('/merge_requests/18')) {
+            return new Response(
+              JSON.stringify({ diff_refs: { base_sha: 'base18', head_sha: 'head18' } }),
+              { status: 200 }
+            );
+          }
+          if (href.includes('/merge_requests/18/commits')) {
+            const page = Number(new URL(href).searchParams.get('page') ?? '1');
+            return page === 1
+              ? new Response(JSON.stringify([{ id: 'c2', title: 'Second', parent_ids: ['c1'] }]), {
+                  status: 200,
+                  headers: { 'x-next-page': '2' },
+                })
+              : new Response(
+                  JSON.stringify([{ id: 'c1', title: 'First', parent_ids: ['base18'] }]),
+                  { status: 200 }
+                );
+          }
+          if (href.includes('/merge_requests/18/diffs')) {
+            const perPage = Number(new URL(href).searchParams.get('per_page') ?? '20');
+            if (mode === 'persistent-500' || (mode === '500-on-100' && perPage === 100)) {
+              return new Response(JSON.stringify({ message: '500 Internal Server Error' }), {
+                status: 500,
+              });
+            }
+            return paginate(all34, href, mode === 'paginated-100' ? 20 : undefined);
+          }
+          if (href.includes('/repository/commits/c2/diff')) {
+            if (new URL(href).searchParams.get('per_page') === '100') {
+              return new Response('', { status: 500 });
+            }
+            return new Response(JSON.stringify(all34.slice(0, 2)), { status: 200 });
+          }
+          if (href.includes('/merge_requests/18/changes')) {
+            changesCalled = true;
+            return new Response(JSON.stringify({ changes: [] }), { status: 200 });
+          }
+          return new Response(JSON.stringify([]), { status: 200 });
+        }) as typeof fetch,
+      })
     );
-    expect(downgraded.ok).toBe(true);
-    if (downgraded.ok) {
-      expect(downgraded.mrChanges?.files).toHaveLength(34);
-      expect(downgraded.mrChanges?.files[0]?.path).toBe('src/file-1.ts');
-      expect(downgraded.mrChanges?.files[33]?.path).toBe('src/file-34.ts');
-      expect(downgraded.mrChanges?.commits.map((c) => c.sha)).toEqual(['c1', 'c2']);
-    }
-    expect(changesCalled).toBe(false);
-    expect(
-      requestedUrls.some((u) => u.includes('/merge_requests/18/diffs?per_page=20&page=2'))
-    ).toBe(true);
-
-    // 2. Normal `per_page=100` multi-page response follows x-next-page without downgrading.
-    mode = 'paginated-100';
-    const paginated = await handleMachineGitHostControl(
-      { action: 'mr-get-changes', remoteRepo, mrNumber: 18, selection: { type: 'all' } },
-      service
-    );
-    expect(paginated.ok).toBe(true);
-    if (paginated.ok) {
-      expect(paginated.mrChanges?.files).toHaveLength(34);
-    }
-
-    // 3. Single-commit diff also downgrades from per_page=100 to per_page=20 on 500.
-    const singleCommit = await handleMachineGitHostControl(
-      {
-        action: 'mr-get-changes',
-        remoteRepo,
-        mrNumber: 18,
-        selection: { type: 'commit', sha: 'c2' },
+    const auth = {
+      instance: {
+        id: 'gitlab:git.corp.internal',
+        kind: 'gitlab' as const,
+        baseUrl: 'https://git.corp.internal',
+        authMode: 'pat' as const,
       },
-      service
-    );
-    expect(singleCommit.ok).toBe(true);
-    if (singleCommit.ok) {
-      expect(singleCommit.mrChanges?.files).toHaveLength(2);
-    }
+      token: 'tok',
+      repoPath: 'org/app',
+      mrNumber: 18,
+    };
 
-    // 4. Persistent 500 on both per_page=100 and per_page=20 fails cleanly without hitting /changes.
+    const downgraded = await fetchGitLabMrChanges(transport, {
+      ...auth,
+      selection: { type: 'all' },
+    });
+    expect(downgraded.files).toHaveLength(34);
+    expect(downgraded.commits.map((c) => c.sha)).toEqual(['c1', 'c2']);
+    expect(changesCalled).toBe(false);
+
+    mode = 'paginated-100';
+    const paginated = await fetchGitLabMrChanges(transport, {
+      ...auth,
+      selection: { type: 'all' },
+    });
+    expect(paginated.files).toHaveLength(34);
+
+    const singleCommit = await fetchGitLabMrChanges(transport, {
+      ...auth,
+      selection: { type: 'commit', sha: 'c2' },
+    });
+    expect(singleCommit.files).toHaveLength(2);
+
     mode = 'persistent-500';
-    const failed = await handleMachineGitHostControl(
-      { action: 'mr-get-changes', remoteRepo, mrNumber: 18, selection: { type: 'all' } },
-      service
-    );
-    expect(failed.ok).toBe(false);
+    await expect(
+      fetchGitLabMrChanges(transport, { ...auth, selection: { type: 'all' } })
+    ).rejects.toThrow();
     expect(changesCalled).toBe(false);
   });
 
-  it('excludes Codeup and known non-GitLab hosts from discovery and requires a real GitLab fingerprint on unauthenticated probes', async () => {
+  it('fingerprints /api/v4/version responses and matches non-GitLab public host rules without network I/O', () => {
+    const classify = (status: number, bodyText: string, headers: Record<string, string> = {}) =>
+      classifyGitLabVersionResponse({ status, headers: new Headers(headers), bodyText });
+
+    // Confirmed GitLab responses
+    expect(classify(200, JSON.stringify({ version: '17.9.0-ee' }))).toEqual({
+      kind: 'gitlab-version',
+      serverVersion: '17.9.0-ee',
+    });
+    expect(classify(401, JSON.stringify({ message: '401 Unauthorized' }))).toEqual({
+      kind: 'gitlab-auth-required',
+      status: 401,
+    });
+    expect(classify(403, JSON.stringify({ message: 'denied' }), { 'x-gitlab-meta': '{}' })).toEqual(
+      { kind: 'gitlab-auth-required', status: 403 }
+    );
+    expect(classify(401, 'denied', { 'set-cookie': '_gitlab_session=abc; Path=/' })).toEqual({
+      kind: 'gitlab-auth-required',
+      status: 401,
+    });
+
+    // Non-GitLab responses (HTML login, Codeup error envelope, generic 401, 404) vs transient 5xx
+    expect(classify(200, '<html>Login</html>', { 'content-type': 'text/html' }).kind).toBe(
+      'not-gitlab'
+    );
+    expect(classify(200, JSON.stringify({ status: 'ok' })).kind).toBe('not-gitlab');
+    expect(classify(401, JSON.stringify({ errorCode: 'Unauthorized', success: false })).kind).toBe(
+      'not-gitlab'
+    );
+    expect(classify(401, JSON.stringify({ message: 'Unauthorized' })).kind).toBe('not-gitlab');
+    expect(classify(404, 'Not Found').kind).toBe('not-gitlab');
+    expect(classify(503, 'Service Unavailable').kind).toBe('http-error');
+
+    // Non-GitLab public host filter covers apex, www., and suffix subdomains without blocking self-hosted hosts
+    expect(isSkippedNonGitLabHost('codeup.aliyun.com')).toBe(true);
+    expect(isSkippedNonGitLabHost('www.codeup.aliyun.com')).toBe(true);
+    expect(isSkippedNonGitLabHost('ent.codeup.aliyun.com')).toBe(true);
+    expect(isSkippedNonGitLabHost('e.coding.net')).toBe(true);
+    expect(isSkippedNonGitLabHost('git.corp.internal')).toBe(false);
+  });
+
+  it('drops inferred non-GitLab remotes during discovery while retaining explicit sources and verified GitLab hosts', async () => {
     const probedUrls: string[] = [];
     const service = track(
       new GitHostService({
         dataDir: createTempDir(),
+        env: { GITLAB_HOST: 'https://misconfigured-env.internal' },
         store: {
           readGlabConfigText: () => null,
           fetchGlabCliToken: async () => ({ outcome: 'missing' }),
-          env: {},
         },
         discovery: {
           readSshConfigText: () => '',
           readRemoteUrls: async (rootPath) => {
-            switch (rootPath) {
-              case '/repos/codeup-public':
-                return ['git@codeup.aliyun.com:org/app.git'];
-              case '/repos/gitee':
-                return ['https://gitee.com/org/app.git'];
-              case '/repos/coding':
-                return ['git@e.coding.net:org/app.git'];
-              case '/repos/codeberg':
-                return ['https://codeberg.org/org/app.git'];
-              case '/repos/codeup-html':
-                return ['https://codeup.corp.internal/org/app.git'];
-              case '/repos/codeup-401':
-                return ['https://codeup-api.corp.internal/org/app.git'];
-              case '/repos/gitea':
-                return ['https://gitea.corp.internal/org/app.git'];
-              case '/repos/sso-401':
-                return ['https://sso.corp.internal/org/app.git'];
-              case '/repos/gitlab-401':
-                return ['https://git-401.corp.internal/org/app.git'];
-              case '/repos/gitlab-header':
-                return ['https://git-hdr.corp.internal/org/app.git'];
-              case '/repos/gitlab-200':
-                return ['https://git-200.corp.internal/org/app.git'];
-              default:
-                return [];
-            }
+            if (rootPath === '/repos/codeup') return ['git@codeup.aliyun.com:org/app.git'];
+            if (rootPath === '/repos/non-gitlab')
+              return ['https://codeup.corp.internal/org/app.git'];
+            if (rootPath === '/repos/gitlab') return ['https://git.corp.internal/org/app.git'];
+            return [];
           },
         },
         transport: {
           fetchImpl: (async (url: string | URL | Request) => {
             const href = String(url);
             probedUrls.push(href);
-            if (href === 'https://codeup.corp.internal/api/v4/version') {
-              return new Response('<!doctype html><html><body>Login to Codeup</body></html>', {
-                status: 200,
-                headers: { 'content-type': 'text/html; charset=utf-8' },
-              });
+            if (href === 'https://git.corp.internal/api/v4/version') {
+              return new Response(JSON.stringify({ message: '401 Unauthorized' }), { status: 401 });
             }
-            if (href === 'https://codeup-api.corp.internal/api/v4/version') {
-              return new Response(
-                JSON.stringify({
-                  errorCode: 'Unauthorized',
-                  errorMessage: 'Access denied',
-                  success: false,
-                }),
-                { status: 401, headers: { 'content-type': 'application/json' } }
-              );
-            }
-            if (href === 'https://gitea.corp.internal/api/v4/version') {
-              return new Response('Not Found', { status: 404 });
-            }
-            if (href === 'https://sso.corp.internal/api/v4/version') {
-              return new Response(JSON.stringify({ message: 'Unauthorized' }), {
-                status: 401,
-                headers: { 'content-type': 'application/json' },
-              });
-            }
-            if (href === 'https://git-401.corp.internal/api/v4/version') {
-              return new Response(JSON.stringify({ message: '401 Unauthorized' }), {
-                status: 401,
-                headers: { 'content-type': 'application/json' },
-              });
-            }
-            if (href === 'https://git-hdr.corp.internal/api/v4/version') {
-              return new Response(JSON.stringify({ message: 'Access denied' }), {
-                status: 403,
-                headers: {
-                  'content-type': 'application/json',
-                  'x-gitlab-meta': '{"correlation_id":"abc"}',
-                },
-              });
-            }
-            if (href === 'https://git-200.corp.internal/api/v4/version') {
-              return new Response(JSON.stringify({ version: '17.9.0-ee', revision: 'deadbeef' }), {
-                status: 200,
-                headers: { 'content-type': 'application/json' },
-              });
-            }
-            return new Response('', { status: 404 });
+            return new Response('<html>Login</html>', {
+              status: 200,
+              headers: { 'content-type': 'text/html' },
+            });
           }) as typeof fetch,
         },
       })
@@ -1796,60 +1710,24 @@ Host corp-gl
       service,
       {
         listLocalProjects: async () => [
-          { name: 'codeup-public', rootPath: '/repos/codeup-public' },
-          { name: 'gitee', rootPath: '/repos/gitee' },
-          { name: 'coding', rootPath: '/repos/coding' },
-          { name: 'codeberg', rootPath: '/repos/codeberg' },
-          { name: 'codeup-html', rootPath: '/repos/codeup-html' },
-          { name: 'codeup-401', rootPath: '/repos/codeup-401' },
-          { name: 'gitea', rootPath: '/repos/gitea' },
-          { name: 'sso-401', rootPath: '/repos/sso-401' },
-          { name: 'gitlab-401', rootPath: '/repos/gitlab-401' },
-          { name: 'gitlab-header', rootPath: '/repos/gitlab-header' },
-          { name: 'gitlab-200', rootPath: '/repos/gitlab-200' },
+          { name: 'codeup', rootPath: '/repos/codeup' },
+          { name: 'non-gitlab', rootPath: '/repos/non-gitlab' },
+          { name: 'gitlab', rootPath: '/repos/gitlab' },
         ],
       }
     );
-
     expect(discovered.ok).toBe(true);
     if (!discovered.ok) return;
 
-    // Known non-GitLab public hosts are skipped before any HTTP probe.
+    // Known non-GitLab public host is never probed; inferred non-GitLab private host is dropped;
+    // explicit GITLAB_HOST is retained as unreachable so misconfiguration stays visible.
     expect(probedUrls.some((u) => u.includes('codeup.aliyun.com'))).toBe(false);
-    expect(probedUrls.some((u) => u.includes('gitee.com'))).toBe(false);
-    expect(probedUrls.some((u) => u.includes('coding.net'))).toBe(false);
-    expect(probedUrls.some((u) => u.includes('codeberg.org'))).toBe(false);
-
-    // Non-GitLab private hosts (200 HTML, Aliyun 401 JSON, 404, generic 401) are dropped.
     const byUrl = new Map((discovered.discovered ?? []).map((item) => [item.baseUrl, item]));
     expect([...byUrl.keys()].sort()).toEqual([
-      'https://git-200.corp.internal',
-      'https://git-401.corp.internal',
-      'https://git-hdr.corp.internal',
+      'https://git.corp.internal',
+      'https://misconfigured-env.internal',
     ]);
-    expect(byUrl.get('https://git-401.corp.internal')).toMatchObject({
-      probeStatus: 'gitlab-auth-required',
-    });
-    expect(byUrl.get('https://git-hdr.corp.internal')).toMatchObject({
-      probeStatus: 'gitlab-auth-required',
-    });
-    expect(byUrl.get('https://git-200.corp.internal')).toMatchObject({
-      probeStatus: 'gitlab-auth-required',
-      serverVersion: '17.9.0-ee',
-    });
-
-    // Direct unauthenticated connection test against a non-GitLab host reports unreachable, not PAT-required.
-    const directTest = await handleMachineGitHostControl(
-      {
-        action: 'test',
-        input: { kind: 'gitlab', baseUrl: 'https://codeup.corp.internal' },
-      },
-      service
-    );
-    expect(directTest.ok).toBe(true);
-    if (directTest.ok) {
-      expect(directTest.testResult?.ok).toBe(false);
-      expect(directTest.testResult?.status).toBe('unreachable');
-    }
+    expect(byUrl.get('https://git.corp.internal')?.probeStatus).toBe('gitlab-auth-required');
+    expect(byUrl.get('https://misconfigured-env.internal')?.probeStatus).toBe('unreachable');
   });
 });

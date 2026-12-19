@@ -23,32 +23,34 @@ const DEFAULT_DISCOVERY_BUDGET_MS = 15_000;
 
 const SKIPPED_NON_GITLAB_HOSTS = new Set([
   'github.com',
-  'www.github.com',
   'bitbucket.org',
-  'www.bitbucket.org',
-  'ssh.dev.azure.com',
-  'dev.azure.com',
   'source.developers.google.com',
-  'codeup.aliyun.com',
-  'www.codeup.aliyun.com',
   'gitee.com',
-  'www.gitee.com',
-  'coding.net',
-  'e.coding.net',
-  'git.coding.net',
   'codeberg.org',
-  'www.codeberg.org',
   'gitea.com',
-  'www.gitea.com',
   'git.sr.ht',
 ]);
 
-function isSkippedNonGitLabHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  if (SKIPPED_NON_GITLAB_HOSTS.has(lower)) return true;
-  if (lower.endsWith('.codeup.aliyun.com')) return true;
-  return false;
+const SKIPPED_NON_GITLAB_SUFFIXES = ['codeup.aliyun.com', 'coding.net', 'dev.azure.com'] as const;
+
+export function isSkippedNonGitLabHost(hostname: string): boolean {
+  const bare = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^www\./, '');
+  if (!bare) return false;
+  if (SKIPPED_NON_GITLAB_HOSTS.has(bare)) return true;
+  return SKIPPED_NON_GITLAB_SUFFIXES.some(
+    (suffix) => bare === suffix || bare.endsWith(`.${suffix}`)
+  );
 }
+
+const SOURCE_CONFIDENCE: Record<DiscoveredGitHostSource, 'explicit' | 'inferred'> = {
+  glab: 'explicit',
+  env: 'explicit',
+  'local-project': 'inferred',
+  'ssh-config': 'inferred',
+};
 
 export type LocalProjectDiscoveryHint = {
   name: string;
@@ -341,7 +343,7 @@ export async function discoverGitLabHostCandidates(args: {
           timeoutMs: probeTimeoutMs,
           signal: budgetSignal,
         });
-        serverVersion = probe.serverVersion;
+        if ('serverVersion' in probe) serverVersion = probe.serverVersion;
         if (probe.status === 'connected') {
           probeStatus = 'gitlab-ready';
           account = probe.account;
@@ -349,18 +351,26 @@ export async function discoverGitLabHostCandidates(args: {
           probeStatus = 'gitlab-auth-required';
           error = probe.error;
         } else {
-          // Drop unconfigured local-project remotes whose HTTP probe confirms
-          // they do not serve a GitLab API (e.g. private Codeup/Gitea/Bitbucket servers).
-          const isExplicitGitLabSource =
-            alreadyConfigured ||
-            Boolean(existing) ||
-            acc.sources.has('glab') ||
-            acc.sources.has('env');
-          if (probe.notGitLab && !isExplicitGitLabSource) {
-            return null;
+          switch (probe.reason) {
+            case 'not-gitlab': {
+              // Drop unconfigured inferred remotes whose HTTP probe confirms a non-GitLab server.
+              const isExplicitSource =
+                Boolean(existing) ||
+                [...acc.sources].some((source) => SOURCE_CONFIDENCE[source] === 'explicit');
+              if (!isExplicitSource) return null;
+              probeStatus = 'unreachable';
+              error = probe.error;
+              break;
+            }
+            case 'tls-error':
+              probeStatus = 'tls-error';
+              error = probe.error;
+              break;
+            case 'network-or-http':
+              probeStatus = 'unreachable';
+              error = probe.error;
+              break;
           }
-          probeStatus = probe.tlsError ? 'tls-error' : 'unreachable';
-          error = probe.error;
         }
       }
 
