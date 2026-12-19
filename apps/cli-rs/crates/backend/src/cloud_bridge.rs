@@ -348,12 +348,12 @@ impl CloudCoordinator {
         {
             return true;
         }
-        sync_port
-            .has_ready_loro_mq_entry(ws, &info.session_id)
-            .unwrap_or(false)
-            || sync_port
-                .read_loro_session_control(ws, &info.session_id)
-                .is_ok_and(|ctrl| ctrl.queued_count > 0 || ctrl.has_queued_drafts)
+        match sync_port.read_loro_session_control(ws, &info.session_id) {
+            Ok(ctrl) => ctrl.queued_count > 0 || ctrl.has_queued_drafts,
+            Err(_) => sync_port
+                .has_ready_loro_mq_entry(ws, &info.session_id)
+                .unwrap_or(false),
+        }
     }
 
     async fn session_still_needs_sync(&self, workspace_id: &str, session_id: &str) -> Option<bool> {
@@ -362,6 +362,10 @@ impl CloudCoordinator {
         let machine_id = self.ctx.machine_id.clone();
         let target_sid = session_id.to_string();
         tokio::task::spawn_blocking(move || {
+            if let Ok(Some(info)) = sync_port.read_session_meta_entry(&ws, &target_sid) {
+                return Ok(info.machine_id == machine_id
+                    && Self::session_needs_owner_sync(&*sync_port, &ws, &info));
+            }
             sync_port
                 .list_machine_sessions_needing_dispatch(&ws, &machine_id)
                 .map(|sessions| {
@@ -575,15 +579,19 @@ impl CloudCoordinator {
         entry: &RoomSyncEntry,
         snapshot: Option<Vec<u8>>,
         items: Vec<Vec<u8>>,
-    ) -> PortResult<bool> {
+    ) -> PortResult<(bool, bool)> {
         let mut imported_any = false;
+        let mut timestamps_only = matches!(room, DataPlaneRoom::Meta) && snapshot.is_none();
         let mut have_ver = entry.last_pushed_version.lock().clone();
-        for raw in snapshot.into_iter().chain(items.into_iter()) {
+        for raw in snapshot.into_iter().chain(items) {
             let Some(delta) = Self::decode_raw_delta(entry.is_flock, &raw) else {
+                timestamps_only = false;
                 continue;
             };
             // Free raw bytes before importing so snapshot buffers do not stack in RAM.
             drop(raw);
+            timestamps_only =
+                timestamps_only && remote_dispatch::meta_delta_skips_owner_sync(&delta);
             let sync_port = Arc::clone(&self.ctx.sync_port);
             let ws = WorkspaceId(workspace_id.to_string());
             let room_owned = room.clone();
@@ -610,7 +618,7 @@ impl CloudCoordinator {
                 *entry.last_pushed_version.lock() = have_ver.clone();
             }
         }
-        Ok(imported_any)
+        Ok((imported_any, imported_any && timestamps_only))
     }
 
     fn merge_version_strings(
@@ -1133,6 +1141,7 @@ impl CloudCoordinator {
         if items.is_empty() {
             return Ok(());
         }
+        let skip_owner_sync;
         let mut pending_push_err = None;
         {
             let _guard = entry.lock.lock().await;
@@ -1146,9 +1155,10 @@ impl CloudCoordinator {
                 pending_push_err = Some(err);
             }
             let opened_items = self.open_inbound_room_items(workspace_id, room, items)?;
-            let imported_any = self
+            let (imported_any, timestamps_only) = self
                 .import_raw_deltas_and_merge_versions(workspace_id, room, entry, None, opened_items)
                 .await?;
+            skip_owner_sync = timestamps_only;
             let needs_post_push = imported_any
                 && (entry.dirty.load(Ordering::SeqCst)
                     || entry.last_pushed_version.lock().is_none());
@@ -1169,7 +1179,9 @@ impl CloudCoordinator {
             .notify_room_updated(workspace_id, room.clone());
 
         if matches!(room, DataPlaneRoom::Meta) {
-            self.ensure_machine_sessions_synced(workspace_id).await;
+            if !skip_owner_sync {
+                self.ensure_machine_sessions_synced(workspace_id).await;
+            }
             self.roost.flush_offline_workspace(Arc::clone(link));
         }
         if matches!(
@@ -1641,28 +1653,6 @@ impl CloudCoordinator {
         });
     }
 
-    async fn session_belongs_to_local_machine(&self, workspace_id: &str, session_id: &str) -> bool {
-        let sync_port = Arc::clone(&self.ctx.sync_port);
-        let ws = WorkspaceId(workspace_id.to_string());
-        let sid = session_id.to_string();
-        let mid = self.ctx.machine_id.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Ok(Some(fields)) = sync_port.read_session_meta_fields_map(&ws, &sid) {
-                return fields
-                    .get("machineId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    == Some(mid.as_str());
-            }
-            sync_port
-                .list_machine_sessions_needing_dispatch(&ws, &mid)
-                .map(|list| list.into_iter().any(|info| info.session_id == sid))
-                .unwrap_or(false)
-        })
-        .await
-        .unwrap_or(false)
-    }
-
     fn signal_watcher_boot(state: &SessionWatcherState, res: PortResult<()>) {
         let mut slot = state.boot_signal.0.lock();
         if slot.is_none() {
@@ -2015,20 +2005,25 @@ impl CloudCoordinator {
         let sync_port = Arc::clone(&self.ctx.sync_port);
         let ws = WorkspaceId(workspace_id.to_string());
         let mid = self.ctx.machine_id.clone();
-        let pending_sessions: Vec<(String, bool)> = tokio::task::spawn_blocking(move || {
-            sync_port
-                .list_machine_sessions_needing_dispatch(&ws, &mid)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|info| Self::session_needs_owner_sync(&*sync_port, &ws, info))
-                .map(|info| {
-                    let is_roost = info.history_backend.as_deref() == Some("roost");
-                    (info.session_id, is_roost)
-                })
-                .collect()
+        let Ok(Ok(pending_sessions)) = tokio::task::spawn_blocking(move || {
+            let list = sync_port.list_machine_sessions_needing_dispatch(&ws, &mid)?;
+            Ok::<_, PortError>(
+                list.into_iter()
+                    .filter(|info| Self::session_needs_owner_sync(&*sync_port, &ws, info))
+                    .map(|info| {
+                        (
+                            info.session_id,
+                            info.history_backend.as_deref() == Some("roost"),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
         })
         .await
-        .unwrap_or_default();
+        else {
+            lody_telemetry::tracing::warn!(workspace_id = %workspace_id, "skipping owner sync watcher pruning after meta scan error");
+            return;
+        };
 
         let mut pending_ids = BTreeSet::new();
         let mut roost_pending_ids = BTreeSet::new();

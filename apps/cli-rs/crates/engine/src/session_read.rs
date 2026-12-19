@@ -8,7 +8,6 @@ use lody_ports::{
 use loro::{Container, LoroDoc, LoroMovableList, LoroValue, ValueOrContainer};
 use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RpcResult};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
 
 fn loro_value_to_json(val: &LoroValue) -> Value {
     match val {
@@ -36,47 +35,7 @@ pub(crate) fn list_workspace_session_meta_fields(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
 ) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
-    let meta_room = RoomKey::meta();
-    let existence_rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["e"])?;
-    let mut active_rooms = BTreeSet::new();
-    for (key, val) in existence_rows {
-        if key.len() == 2 && key[1].starts_with("session-") && val.as_bool() == Some(true) {
-            active_rooms.insert(key[1].clone());
-        }
-    }
-    if active_rooms.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let meta_rows = hub.flock_scan_prefix(workspace_id, &meta_room, &["m"])?;
-    let mut grouped: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
-    for room_id in &active_rooms {
-        grouped.insert(room_id.clone(), serde_json::Map::new());
-    }
-    for (key, val) in meta_rows {
-        if key.len() < 2 || !active_rooms.contains(&key[1]) {
-            continue;
-        }
-        let fields = grouped.entry(key[1].clone()).or_default();
-        if key.len() == 2
-            && let Some(obj) = val.as_object()
-        {
-            for (k, v) in obj {
-                fields.insert(k.clone(), v.clone());
-            }
-        } else if key.len() >= 3 {
-            fields.insert(key[2].clone(), val);
-        }
-    }
-
-    Ok(grouped
-        .into_iter()
-        .filter_map(|(room_id, fields)| {
-            room_id
-                .strip_prefix("session-")
-                .map(|sid| (sid.to_string(), fields))
-        })
-        .collect())
+    crate::session_loro::list_session_meta_fields(hub, workspace_id)
 }
 
 /// Reads all metadata fields for a single alive session from the workspace meta room without
@@ -436,6 +395,7 @@ mod tests {
     use super::*;
     use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, MachineId};
     use loro::ExportMode;
+    use std::collections::BTreeMap;
 
     #[test]
     fn session_read_scans_alive_meta_and_reads_doc_without_materializing_missing_rooms() {

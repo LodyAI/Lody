@@ -968,6 +968,23 @@ pub struct LoroMetaSessionInfo {
     pub is_deleted: bool,
 }
 
+/// Active and tombstoned machine-owned sessions collected from a single Meta scan.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MachineSessionLifecycleScan {
+    pub active: Vec<LoroMetaSessionInfo>,
+    pub tombstoned: Vec<LoroMetaSessionInfo>,
+}
+
+/// Slim PR-polling projection for one active, non-archived, machine-owned session in Meta.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachinePrPollSessionMeta {
+    pub session_id: SessionId,
+    pub owner_user_id: UserId,
+    pub linked_pull_requests: Vec<SessionPullRequestLink>,
+    pub unlinked_pr_keys: std::collections::BTreeSet<String>,
+    pub pr_link_raw_keys: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoroPendingUserTurn {
@@ -2133,6 +2150,24 @@ pub trait DataPlaneSyncPort: Send + Sync {
             applied: true,
             is_roost,
         })
+    }
+
+    /// Scans active and tombstoned sessions owned by `machine_id` in one pass when supported.
+    fn scan_machine_session_lifecycle(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Option<MachineSessionLifecycleScan>> {
+        Ok(None)
+    }
+
+    /// Lists slim PR-polling metadata for active, non-archived sessions owned by `machine_id`.
+    fn list_machine_pr_poll_sessions(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Option<Vec<MachinePrPollSessionMeta>>> {
+        Ok(None)
     }
 }
 

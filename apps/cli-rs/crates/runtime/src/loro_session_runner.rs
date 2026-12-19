@@ -343,14 +343,57 @@ impl LoroSessionRunner {
         if self.shutdown_token.is_cancelled() {
             return;
         }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         let runner = self.clone();
         let ws = workspace_id.clone();
-        let room_owned = room.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if matches!(room, DataPlaneRoom::Meta) {
+            if !self.meta_lifecycle.try_begin_meta_scan(&workspace_id.0) {
+                return;
+            }
+            struct MetaScanGateGuard {
+                state: Arc<WorkspaceMetaLifecycleState>,
+                workspace_id: String,
+                completed: bool,
+            }
+            impl MetaScanGateGuard {
+                fn finish(mut self) {
+                    self.completed = true;
+                }
+            }
+            impl Drop for MetaScanGateGuard {
+                fn drop(&mut self) {
+                    if !self.completed {
+                        self.state.abort_meta_scan(&self.workspace_id);
+                    }
+                }
+            }
+            let gate_guard = MetaScanGateGuard {
+                state: Arc::clone(&self.meta_lifecycle),
+                workspace_id: workspace_id.0.clone(),
+                completed: false,
+            };
             self.spawn_tracked_task(&handle, async move {
-                runner.handle_room_changed(ws, room_owned).await;
+                let guard = gate_guard;
+                loop {
+                    runner
+                        .handle_room_changed(ws.clone(), DataPlaneRoom::Meta)
+                        .await;
+                    if runner.shutdown_token.is_cancelled()
+                        || !runner.meta_lifecycle.finish_or_continue_meta_scan(&ws.0)
+                    {
+                        guard.finish();
+                        break;
+                    }
+                }
             });
+            return;
         }
+        let room_owned = room.clone();
+        self.spawn_tracked_task(&handle, async move {
+            runner.handle_room_changed(ws, room_owned).await;
+        });
     }
 
     pub(crate) async fn cancel_session_targeted(
