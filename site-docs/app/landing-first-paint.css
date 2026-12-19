@@ -198,7 +198,7 @@ html.light .site-frame {
 }
 
 .landing-hero {
-  --landing-intro-top: clamp(106px, 23svh - 51px, 210px);
+  --landing-intro-top: clamp(142px, 23svh - 18px, 220px);
   position: relative;
   isolation: isolate;
   text-align: center;
@@ -256,10 +256,6 @@ html.light .landing-hero {
 html.light :is(.landing-hero__water, .site-page) > .landing-ribbon {
   mix-blend-mode: normal;
   opacity: 1;
-}
-
-html.light .landing-hero__water > .landing-ribbon canvas {
-  filter: grayscale(1) brightness(1.93) contrast(1.42);
 }
 
 html.light :is(.landing-hero__water, .site-page) > .landing-ribbon::before {
@@ -509,6 +505,16 @@ html:not(.light) .landing-window picture[data-theme='light'] {
   display: none;
 }
 
+/* Once the alternate theme is warm, keep its native phone/desktop
+   dimensions without affecting layout or exposing a second image. */
+html.light .landing-window picture[data-theme='dark']:has(img[loading='eager']),
+html:not(.light) .landing-window picture[data-theme='light']:has(img[loading='eager']) {
+  display: block;
+  visibility: hidden;
+  position: absolute;
+  inset: 0;
+}
+
 .landing-screen > picture img {
   width: 100%;
   height: auto;
@@ -584,7 +590,7 @@ html:not(.light) .landing-window picture[data-theme='light'] {
   }
 
   .landing-hero {
-    --landing-intro-top: clamp(86px, 14svh, 132px);
+    --landing-intro-top: clamp(120px, 18svh, 158px);
   }
 
   .landing-hero .landing-downloads {
@@ -754,41 +760,31 @@ html:not(.light) .landing-window picture[data-theme='light'] {
   height: min(100%, 78vh, clamp(385px, 41vw, 560px));
 }
 .landing-hero__water > .landing-ribbon {
-  background:
-    radial-gradient(ellipse 35% 85% at 35% 0%, #397ba7, transparent),
-    radial-gradient(ellipse 40% 80% at 90% 0%, #154571, transparent), #06172b;
   height: 100%;
-  opacity: 0.71;
-  mask-image:
-    radial-gradient(ellipse 48% 90% at 11% -4%, #000 12%, transparent 100%),
-    radial-gradient(ellipse 40% 75% at 100% -5%, #000b 10%, transparent);
-}
-.landing-hero__water::after {
-  position: absolute;
-  content: '';
-  inset: 0;
+  opacity: 1;
   background:
-    radial-gradient(ellipse 48% 82% at 31% 2%, #94d3ff21, transparent),
-    radial-gradient(ellipse 65% 100% at 69% -12%, #7392cb28, transparent);
+    radial-gradient(ellipse 34% 74% at 21% 0%, #16638a, transparent),
+    radial-gradient(ellipse 35% 65% at 95% 0%, #113d64, transparent), #031126;
+  mask-image: linear-gradient(#000 23%, #000d 45%, #0005 74%, transparent);
 }
-html.light .landing-hero__water::after {
-  background: radial-gradient(ellipse 65% 90% at 51% -10%, #ffffff55, transparent);
+html.light .landing-hero__water > .landing-ribbon canvas,
+html.light .landing-water__scene canvas {
+  filter: brightness(1.34) saturate(0.86);
 }
-/* A continuous fade preserves the middle of the light on a portrait crop. */
+html.light .landing-hero__water > .landing-ribbon::before {
+  background:
+    radial-gradient(ellipse 46% 56% at 50% 64%, #f7fdff 16%, transparent),
+    linear-gradient(175deg, #0d5088, #418ad0 29%, #cbebff 66%);
+}
 @media (max-width: 768px) {
   .landing-hero__water {
     height: clamp(282px, 38svh, 356px);
   }
   .landing-hero .landing-hero__water > .landing-ribbon {
-    overflow: hidden;
-    opacity: 0.91;
-    mask-image: linear-gradient(#000 18%, #000e 28%, #0006 46%, #0002 66%, transparent 94%);
-  }
-  .landing-hero__water::after {
-    display: none;
+    mask-image: linear-gradient(#000 34%, #000c 43%, #0004 69%, transparent);
   }
   html.light .landing-hero__water > .landing-ribbon::before {
-    background: linear-gradient(#3285c7, #84bef5 34%, #eaf6ff 78%);
+    background: linear-gradient(#1363a7, #64abe8 32%, #eaf6ff 75%);
   }
 }
 .landing-screen {
@@ -877,7 +873,6 @@ html.light .landing-water__scene {
   background: linear-gradient(165deg, #1374b6, #419fdd 27%, #71ade9 55%, #96bde8 85%);
 }
 html.light .landing-water__scene canvas {
-  filter: grayscale(1) brightness(1.93) contrast(1.42);
   mix-blend-mode: screen;
 }
 .landing-water__controls {

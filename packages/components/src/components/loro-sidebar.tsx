@@ -707,8 +707,10 @@ export interface LoroSidebarProps {
   organizeMode?: LoroSidebarOrganizeMode;
   /** Current chat scope (My Tasks / All Tasks). Surfaced in the footer filter popover. */
   chatScope?: LoroSidebarChatScope;
-  /** All Tasks narrowed to chosen people; the empty state then offers to show every task. */
+  /** All Tasks narrowed to chosen people or machines; the empty state then offers to show every task. */
   chatScopeNarrowed?: boolean;
+  /** Clears every active task filter (owner and machine) from the empty-state action. */
+  onClearNarrowedFilters?: () => void;
   /**
    * Items rendered when {@link organizeMode} is 'updated' or 'status', and the
    * source of the Settled section every organize mode ends with.
@@ -975,6 +977,10 @@ const defaultLabels: LoroSidebarLabels = {
     showMyTasks: 'My Tasks',
     showAllTasks: 'All Tasks',
     memberYou: 'You',
+    machinesLabel: 'Machine',
+    allMachines: 'All Machines',
+    machineOffline: 'Offline',
+    machineThisDevice: 'This device',
     emptyMyTasks: 'No tasks match this view',
     emptyMyTasksHint: 'Try showing every task in this workspace.',
     emptyAllTasks: 'No tasks yet',
@@ -1342,6 +1348,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   organizeMode = 'workspace',
   chatScope = 'my',
   chatScopeNarrowed = false,
+  onClearNarrowedFilters,
   updatedItems,
   statusTiers,
   pinnedItems,
@@ -1433,11 +1440,19 @@ export const LoroSidebar = memo(function LoroSidebar({
   const searchBinding = useCommandBinding('palette.toggle');
   const todayBinding = useCommandBinding('today.open');
   const { canGoBack } = useNavigationAvailability();
+  const mergedFilterLabels = useMemo(
+    () => ({ ...defaultLabels.filter, ...(labels?.filter ?? {}) }),
+    [labels?.filter]
+  );
+  const mergedUpdatedLabels = useMemo(
+    () => ({ ...defaultLabels.updated, ...(labels?.updated ?? {}) }),
+    [labels?.updated]
+  );
   const mergedLabels: LoroSidebarLabels = {
     ...defaultLabels,
     ...labels,
-    filter: { ...defaultLabels.filter, ...(labels?.filter ?? {}) },
-    updated: { ...defaultLabels.updated, ...(labels?.updated ?? {}) },
+    filter: mergedFilterLabels,
+    updated: mergedUpdatedLabels,
   };
   const localNow = useStableNow();
   const now = statusNow ?? localNow;
@@ -1668,7 +1683,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           ? mergedLabels.filter.emptyMyTasksHint
           : mergedLabels.filter.emptyAllTasksHint}
       </p>
-      {chatScopeIsFiltered && onChatScopeChange ? (
+      {chatScopeIsFiltered && (onClearNarrowedFilters || onChatScopeChange) ? (
         <Button
           type="button"
           variant="secondary"
@@ -1677,7 +1692,10 @@ export const LoroSidebar = memo(function LoroSidebar({
           fontWeight="var(--font-weight-medium)"
           xstyle={shellStyles.recovery}
           className={SIDEBAR_HELPER_TEXT_CLASS}
-          onClick={() => onChatScopeChange('team')}
+          onClick={() => {
+            if (onClearNarrowedFilters) onClearNarrowedFilters();
+            else onChatScopeChange?.('team');
+          }}
         >
           <Users
             {...stylex.props(shellStyles.glyph14Spaced)}

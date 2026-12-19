@@ -7,23 +7,30 @@ import { Provider, createStore, type Store } from 'jotai';
 import {
   currentWorkspaceSlugAtom as workspaceSlugForTest,
   settingsActiveTabAtom,
+  settingsPluginTargetAtom,
 } from '../src/atoms';
 import {
+  DesktopSettingsModal,
   SettingsModalNav,
   SettingsPaneTitle,
 } from '../src/components/settings/desktop-settings-modal';
 import { SettingsSubpageRow } from '../src/components/settings/settings-subpage-row';
 import { ProjectSettingsView } from '../src/components/settings/project-settings';
+import { AuthenticatedConvexContext } from '../src/hooks/use-authenticated-convex';
 import { ForceDesktopLayoutProvider } from '../src/hooks/use-mobile';
+import { StableSessionContext } from '../src/hooks/useStableSession';
 import { settingsDialogOpenAtom } from '../src/atoms';
 import {
   useVisibleSettingsTabs,
   type SettingsTabId,
 } from '../src/components/settings/settings-tabs';
 import { initI18n } from '../src/i18n';
-import { TestCloudPlatformProvider } from './test-platform';
+import { PlatformContext } from '@lody/platform/react';
+import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
 
 vi.mock('@tanstack/react-router', () => ({
+  useNavigate: () => vi.fn(),
+  useParams: () => ({}),
   useRouter: () => ({ navigate: vi.fn() }),
 }));
 
@@ -217,5 +224,63 @@ describe('desktop settings navigation', () => {
     );
     expect(container!.querySelector('[data-settings-subpage="github"]')).toBeNull();
     expect(container!.textContent).toContain('Manage GitHub connection');
+  });
+
+  it('closes DesktopSettingsModal on browser popstate while staying open across initial mount', async () => {
+    store.set(settingsDialogOpenAtom, true);
+    store.set(settingsPluginTargetAtom, { pluginId: 'demo-plugin' });
+    const testPlatform = {
+      ...TEST_CLOUD_PLATFORM,
+      cloudApi: {
+        ...TEST_CLOUD_PLATFORM.cloudApi!,
+        useQuery: () => undefined as never,
+      },
+    };
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <PlatformContext.Provider value={testPlatform}>
+          <Provider store={store}>
+            <AuthenticatedConvexContext.Provider
+              value={{
+                isAuthenticated: false,
+                isLoading: false,
+                authSessionId: null,
+                confirmedUnauthenticated: false,
+                isRecovering: false,
+                claimAutomaticCommand: () => false,
+                requestAuthRecovery: () => {},
+              }}
+            >
+              <StableSessionContext.Provider
+                value={{
+                  data: null,
+                  isPending: false,
+                  error: null,
+                  isOffline: false,
+                  refetch: async () => ({ data: null, error: null }),
+                }}
+              >
+                <ForceDesktopLayoutProvider>
+                  <DesktopSettingsModal />
+                </ForceDesktopLayoutProvider>
+              </StableSessionContext.Provider>
+            </AuthenticatedConvexContext.Provider>
+          </Provider>
+        </PlatformContext.Provider>
+      );
+    });
+
+    expect(store.get(settingsDialogOpenAtom)).toBe(true);
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    expect(store.get(settingsDialogOpenAtom)).toBe(false);
+    expect(store.get(settingsPluginTargetAtom)).toBeNull();
   });
 });

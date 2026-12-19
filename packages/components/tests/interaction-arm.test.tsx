@@ -3,7 +3,7 @@ import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { InteractionArmedProvider, useInteractionArm } from '../src/ui/interaction-arm';
-import { Popover, Tooltip } from '../src/ui/armed-overlays';
+import { ContextMenu, Popover, Tooltip } from '../src/ui/armed-overlays';
 
 let root: Root;
 let container: HTMLDivElement;
@@ -138,5 +138,94 @@ describe('interaction-armed overlays', () => {
       )
     );
     expect(document.body.textContent).toContain('Run configuration');
+  });
+
+  it('opens a lazy ContextMenu without remounting its trigger node', () => {
+    let selected = 0;
+    act(() =>
+      root.render(
+        <Row>
+          <ContextMenu.Root>
+            <ContextMenu.Trigger>
+              <div data-testid="row-content">Row item</div>
+            </ContextMenu.Trigger>
+            <ContextMenu.Content>
+              <ContextMenu.Item onClick={() => (selected += 1)}>Rename</ContextMenu.Item>
+            </ContextMenu.Content>
+          </ContextMenu.Root>
+        </Row>
+      )
+    );
+
+    const before = container.querySelector('[data-testid="row-content"]')!;
+    expect(document.querySelector('[role="menuitem"]')).toBeNull();
+
+    act(() => {
+      before.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 30 })
+      );
+    });
+    // The trigger subtree stays mounted in place while the menu opens.
+    expect(container.querySelector('[data-testid="row-content"]')).toBe(before);
+    const item = document.querySelector<HTMLElement>('[role="menuitem"]');
+    expect(item?.textContent).toBe('Rename');
+
+    act(() => {
+      item!.click();
+    });
+    expect(selected).toBe(1);
+  });
+
+  it('preserves layout on ContextMenu.Trigger with render and supports nested submenus', () => {
+    let moved = 0;
+    act(() =>
+      root.render(
+        <Row>
+          <ContextMenu.Root>
+            <ContextMenu.Trigger
+              render={
+                <button type="button" data-testid="header-row" className="header-row">
+                  Project header
+                </button>
+              }
+            />
+            <ContextMenu.Content>
+              <ContextMenu.Submenu>
+                <ContextMenu.SubmenuTrigger>Move to Section</ContextMenu.SubmenuTrigger>
+                <ContextMenu.SubmenuContent>
+                  <ContextMenu.Item onClick={() => (moved += 1)}>Maintenance</ContextMenu.Item>
+                </ContextMenu.SubmenuContent>
+              </ContextMenu.Submenu>
+            </ContextMenu.Content>
+          </ContextMenu.Root>
+        </Row>
+      )
+    );
+
+    const header = container.querySelector<HTMLButtonElement>('[data-testid="header-row"]')!;
+    expect(header.style.display).toBe('');
+
+    act(() => {
+      header.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 30 })
+      );
+    });
+    const subTrigger = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+      (el) => el.textContent === 'Move to Section'
+    );
+    expect(subTrigger).toBeDefined();
+
+    act(() => {
+      subTrigger!.click();
+    });
+    const subItem = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).find(
+      (el) => el.textContent === 'Maintenance'
+    );
+    expect(subItem).toBeDefined();
+
+    act(() => {
+      subItem!.click();
+    });
+    expect(moved).toBe(1);
   });
 });

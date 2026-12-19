@@ -54,40 +54,17 @@ import {
   scheduleRowTimeZone,
   type ScheduleStatus,
 } from './schedule-format';
+import { indexScheduleRuntimes } from './schedule-runtime';
 
-export function matchingScheduleRuntime(row: ScheduleRegistryRow, runtimes: ScheduleRuntimeRow[]) {
-  return runtimes.find(
-    (runtime) =>
-      runtime.scheduleId === row.scheduleId &&
-      runtime.machineId === row.machineId &&
-      runtime.activationId === row.activationId &&
-      runtime.observedDefinitionFingerprint === row.definitionFingerprint
-  );
-}
-
-/** `matchingScheduleRuntime` for many rows: one pass over the runtimes. */
-export function indexScheduleRuntimes(runtimes: ScheduleRuntimeRow[]) {
-  const key = (id: string, machine: string, activation: string, fingerprint: string) =>
-    `${id}\u0000${machine}\u0000${activation}\u0000${fingerprint}`;
-  const byKey = new Map<string, ScheduleRuntimeRow>();
-  for (const runtime of runtimes) {
-    const k = key(
-      runtime.scheduleId,
-      runtime.machineId,
-      runtime.activationId,
-      runtime.observedDefinitionFingerprint
-    );
-    if (!byKey.has(k)) byKey.set(k, runtime);
-  }
-  return (row: ScheduleRegistryRow) =>
-    byKey.get(key(row.scheduleId, row.machineId, row.activationId, row.definitionFingerprint));
-}
+export { indexScheduleRuntimes, matchingScheduleRuntime } from './schedule-runtime';
 
 export type ScheduleRowContext = {
   /** Display only; ownership checks always use the Registry ownerId. */
   owner?: string;
   machine: string;
   timeZone?: string;
+  /** Live or snapshot Role label (`emoji name`), when the schedule uses an Agent Role. */
+  role?: string;
   agent: string;
   /** `null` for a chat-only schedule that is not bound to any project. */
   project: string | null;
@@ -712,6 +689,12 @@ function ScheduleListRow({
           >
             {entry.owner}
           </span>
+          {context?.role ? (
+            <>
+              <span {...stylex.props(styles.separator)}>·</span>
+              <span {...stylex.props(styles.summaryPart)}>{context.role}</span>
+            </>
+          ) : null}
           {context?.chat ? (
             <span {...stylex.props(styles.narrowOnly)}>
               <span {...stylex.props(styles.separator)}>·</span>
@@ -1034,7 +1017,9 @@ export function ScheduleListView({
   const visible = entries
     .filter(
       (entry) =>
-        nameOf(entry.row).toLowerCase().includes(query) &&
+        (!query ||
+          nameOf(entry.row).toLowerCase().includes(query) ||
+          (entry.context?.role?.toLowerCase().includes(query) ?? false)) &&
         matchesOwner(entry, currentUserId ? ownerFilter : 'all') &&
         matchesProject(entry, project) &&
         matchesStatus(entry, statusFilter)

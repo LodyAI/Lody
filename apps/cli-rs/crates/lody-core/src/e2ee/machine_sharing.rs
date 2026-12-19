@@ -1434,6 +1434,39 @@ impl MachineSharingHostState {
         Ok(true)
     }
 
+    /// Returns a fresh, verified cached policy body for `scope` if the cache is open,
+    /// not pinned-removed, has no pending write, and is within the freshness TTL.
+    pub fn cached_policy(
+        &self,
+        clock: &dyn ClockPort,
+        scope: &MachineSharingScope,
+    ) -> PortResult<Option<MachineSharingPolicyBody>> {
+        if self.closed {
+            return Ok(None);
+        }
+        scope.validate()?;
+        let key = scope.resource_key()?;
+        if let Some(pin) = self.pins.get(&key)
+            && pin.head.is_removed()
+        {
+            return Ok(None);
+        }
+        if self.has_pending_request(scope)? {
+            return Ok(None);
+        }
+        let Some(entry) = self.cache.get(&key) else {
+            return Ok(None);
+        };
+        let now = MachineSharingClockStamp::capture(clock);
+        if !entry.stamp.is_within(now, MACHINE_SHARING_FRESHNESS_TTL_MS) {
+            return Ok(None);
+        }
+        if entry.policy.scope != *scope {
+            return Ok(None);
+        }
+        Ok(Some(entry.policy.clone()))
+    }
+
     /// Evaluates authorization against current RAM freshness (`< 15m` wall & monotonic via
     /// `ClockPort`) and retained pin state.
     ///

@@ -2,10 +2,10 @@ import * as stylex from '@stylexjs/stylex';
 import { hx } from './harness.tokens.stylex';
 
 /**
- * The page frame the harness lives in: its tab row, the bar saying which device
- * an edit lands on, a section's heading, and the cards a device is drawn as.
- * Ported from the design source; the pane's own overrides — one column, no side
- * padding, a tab row instead of a sidebar — are stated here as the only layout.
+ * The page frame the harness lives in: its tab row, a section's heading, and
+ * the cards a device is drawn as. Ported from the design source; the pane's
+ * own overrides — one column, no side padding, a tab row instead of a sidebar
+ * — are stated here as the only layout.
  */
 export const settingsStyles = stylex.create({
   page: {
@@ -65,18 +65,6 @@ export const settingsStyles = stylex.create({
   },
 
   main: { display: 'grid', gap: '16px', minWidth: 0 },
-  scope: { minWidth: 0 },
-  scopeInner: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '12px',
-    flexWrap: 'wrap',
-    padding: '8px 12px 8px 14px',
-    borderRadius: '12px',
-    backgroundColor: hx.panel,
-    boxShadow: `${hx.card}, 0 0 0 1px ${hx.lineSoft}`,
-  },
-  scopeLabel: { fontSize: '12px', fontWeight: 560, color: hx.muted },
 
   section: { display: 'grid', gap: '14px' },
   sectionHead: {

@@ -1,9 +1,11 @@
 //! Catalog, workspace, project, agent, and session-list runtime RPC handlers.
 
-use crate::catalog_sync::{WorkspaceCatalogCoordinator, map_to_flock_rows, scan_flock_room_all};
-use crate::commands::is_precondition_failed;
+use crate::catalog_sync::WorkspaceCatalogCoordinator;
 use crate::error::map_client_err;
-use crate::rooms::{session_doc_id, wire_value_from_json};
+use crate::rooms::{
+    flock_delete, flock_key, flock_put, json_from_wire_value, session_doc_id, wire_value_from_json,
+    workspace_flock_id,
+};
 use crate::runtime::LodyClientRuntime;
 use lody_mobile_projection::{
     ArchiveSessionParams, CatalogLabels, CreationOptionsBuildError, CreationOptionsParams,
@@ -11,21 +13,22 @@ use lody_mobile_projection::{
     MarkSessionUnreadParams, PinSessionParams, ProjectGroupsParams, RenameSessionParams,
     RestoreSessionsParams, build_agent_providers_list, build_agent_role_snapshot,
     build_creation_options, build_local_projects_machines, build_mcp_catalog, build_project_groups,
-    doc_fields_from_meta, lifecycle_session_ids, project_rows, session_deletion_blocked,
-    session_deletion_targets, session_present,
+    doc_fields_from_meta, lifecycle_session_ids, project_rows, sensitive_role_option_key,
+    session_deletion_blocked, session_deletion_targets, session_present,
 };
 use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
-use loro_repo_client::Namespace;
+use loro_repo_client::ReadMode;
 use loro_repo_client::loro_repo_types::repo_meta::{mark_doc_deleted, set_doc_meta_field};
-use loro_repo_client::loro_repo_types::{FlockOp, RoomKey, WritePrecondition};
+use loro_repo_client::loro_repo_types::{FlockOp, WireValue};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::{best_effort_feature_rpc, decode_params, encode_result, require_writable};
+use super::roost_access::{is_doc_soft_deleted, pregate_workspace_write};
+use super::{
+    best_effort_feature_rpc, decode_params, encode_result, require_writable, resolve_s1_ctx,
+};
 use crate::util::random_uuid_v4;
-
-const S1_META_CAS_RETRIES: usize = 8;
 
 fn validate_non_empty_session_id(session_id: &str) -> PortResult<()> {
     if session_id.trim().is_empty() {
@@ -37,24 +40,11 @@ fn validate_non_empty_session_id(session_id: &str) -> PortResult<()> {
     Ok(())
 }
 
-async fn resolve_workspace_ctx(
-    runtime: &LodyClientRuntime,
-    effective_workspace: Option<WorkspaceId>,
-) -> PortResult<(WorkspaceId, Namespace, Arc<WorkspaceCatalogCoordinator>)> {
-    let Some(ws) = effective_workspace else {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "invalid_params: workspaceId is required",
-        ));
-    };
-    runtime.ensure_s1_workspace(&ws).await
-}
-
 pub(super) async fn handle_request_catalog(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
 ) -> PortResult<Value> {
-    let (_ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let pull_once = !runtime.read_only_offline();
     coord.request_catalog(pull_once).await?;
     Ok(json!({}))
@@ -74,45 +64,37 @@ pub(super) async fn handle_rename_session(
             "invalid_session: title must be between 1 and 200 characters",
         ));
     }
-    let (ws, ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let doc_id = session_doc_id(&SessionId(parsed.session_id.clone()));
 
-    for attempt in 0..S1_META_CAS_RETRIES {
-        let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
-        let meta_rows = map_to_flock_rows(&scan.rows);
-        if !session_present(&meta_rows, &doc_id) {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("session_not_found: {}", parsed.session_id),
-            ));
-        }
-        let ops = vec![
-            set_doc_meta_field(&doc_id, "title", wire_value_from_json(&json!(trimmed))?),
-            set_doc_meta_field(
-                &doc_id,
-                "titleSource",
-                wire_value_from_json(&json!("user"))?,
-            ),
-        ];
-        let pre = WritePrecondition::Cas {
-            expected_room_tx_id: scan.room_tx_id,
-        };
-        match ns.meta().batch(ops, Some(pre)).await {
-            Ok(_) => {
-                coord.flush_after_mutation().await?;
-                return Ok(json!({}));
+    coord
+        .mutate_meta_cas("renameSession", |meta_rows| {
+            if !session_present(meta_rows, &doc_id) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("session_not_found: {}", parsed.session_id),
+                ));
             }
-            Err(err) if is_precondition_failed(&err) && attempt + 1 < S1_META_CAS_RETRIES => {
-                continue;
-            }
-            Err(err) => return Err(map_client_err(err)),
-        }
-    }
+            let ops = vec![
+                set_doc_meta_field(&doc_id, "title", wire_value_from_json(&json!(trimmed))?),
+                set_doc_meta_field(
+                    &doc_id,
+                    "titleSource",
+                    wire_value_from_json(&json!("user"))?,
+                ),
+            ];
+            Ok((ops, ()))
+        })
+        .await?;
 
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "renameSession exceeded CAS retry budget",
-    ))
+    Ok(json!({}))
 }
 
 pub(super) async fn handle_pin_session(
@@ -122,42 +104,34 @@ pub(super) async fn handle_pin_session(
 ) -> PortResult<Value> {
     let parsed: PinSessionParams = decode_params("pinSession", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
-    let (ws, ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let doc_id = session_doc_id(&SessionId(parsed.session_id.clone()));
 
-    for attempt in 0..S1_META_CAS_RETRIES {
-        let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
-        let meta_rows = map_to_flock_rows(&scan.rows);
-        if !session_present(&meta_rows, &doc_id) {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("session_not_found: {}", parsed.session_id),
-            ));
-        }
-        let ops = vec![set_doc_meta_field(
-            &doc_id,
-            "isPinned",
-            wire_value_from_json(&json!(parsed.pinned))?,
-        )];
-        let pre = WritePrecondition::Cas {
-            expected_room_tx_id: scan.room_tx_id,
-        };
-        match ns.meta().batch(ops, Some(pre)).await {
-            Ok(_) => {
-                coord.flush_after_mutation().await?;
-                return Ok(json!({}));
+    coord
+        .mutate_meta_cas("pinSession", |meta_rows| {
+            if !session_present(meta_rows, &doc_id) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("session_not_found: {}", parsed.session_id),
+                ));
             }
-            Err(err) if is_precondition_failed(&err) && attempt + 1 < S1_META_CAS_RETRIES => {
-                continue;
-            }
-            Err(err) => return Err(map_client_err(err)),
-        }
-    }
+            let ops = vec![set_doc_meta_field(
+                &doc_id,
+                "isPinned",
+                wire_value_from_json(&json!(parsed.pinned))?,
+            )];
+            Ok((ops, ()))
+        })
+        .await?;
 
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "pinSession exceeded CAS retry budget",
-    ))
+    Ok(json!({}))
 }
 
 pub(super) async fn handle_archive_session(
@@ -167,61 +141,51 @@ pub(super) async fn handle_archive_session(
 ) -> PortResult<Value> {
     let parsed: ArchiveSessionParams = decode_params("archiveSession", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
-    let (ws, ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let doc_id = session_doc_id(&SessionId(parsed.session_id.clone()));
 
-    for attempt in 0..S1_META_CAS_RETRIES {
-        let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
-        let meta_rows = map_to_flock_rows(&scan.rows);
-        if !session_present(&meta_rows, &doc_id) {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("session_not_found: {}", parsed.session_id),
-            ));
-        }
-
-        let target_ids = if parsed.archived {
-            lifecycle_session_ids(&meta_rows, &parsed.session_id)
-        } else {
-            vec![parsed.session_id.clone()]
-        };
-
-        let mut ops = Vec::with_capacity(target_ids.len() * 2);
-        for id in target_ids {
-            let target_doc = session_doc_id(&SessionId(id));
-            ops.push(set_doc_meta_field(
-                &target_doc,
-                "isArchived",
-                wire_value_from_json(&json!(parsed.archived))?,
-            ));
-            if parsed.archived {
-                ops.push(set_doc_meta_field(
-                    &target_doc,
-                    "status",
-                    wire_value_from_json(&json!({ "type": "idle" }))?,
+    coord
+        .mutate_meta_cas("archiveSession", |meta_rows| {
+            if !session_present(meta_rows, &doc_id) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("session_not_found: {}", parsed.session_id),
                 ));
             }
-        }
+            let target_ids = if parsed.archived {
+                lifecycle_session_ids(meta_rows, &parsed.session_id)
+            } else {
+                vec![parsed.session_id.clone()]
+            };
 
-        let pre = WritePrecondition::Cas {
-            expected_room_tx_id: scan.room_tx_id,
-        };
-        match ns.meta().batch(ops, Some(pre)).await {
-            Ok(_) => {
-                coord.flush_after_mutation().await?;
-                return Ok(json!({}));
+            let mut ops = Vec::with_capacity(target_ids.len() * 2);
+            for id in target_ids {
+                let target_doc = session_doc_id(&SessionId(id));
+                ops.push(set_doc_meta_field(
+                    &target_doc,
+                    "isArchived",
+                    wire_value_from_json(&json!(parsed.archived))?,
+                ));
+                if parsed.archived {
+                    ops.push(set_doc_meta_field(
+                        &target_doc,
+                        "status",
+                        wire_value_from_json(&json!({ "type": "idle" }))?,
+                    ));
+                }
             }
-            Err(err) if is_precondition_failed(&err) && attempt + 1 < S1_META_CAS_RETRIES => {
-                continue;
-            }
-            Err(err) => return Err(map_client_err(err)),
-        }
-    }
+            Ok((ops, ()))
+        })
+        .await?;
 
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "archiveSession exceeded CAS retry budget",
-    ))
+    Ok(json!({}))
 }
 
 pub(super) async fn handle_delete_session(
@@ -231,7 +195,14 @@ pub(super) async fn handle_delete_session(
 ) -> PortResult<Value> {
     let parsed: DeleteSessionParams = decode_params("deleteSession", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
-    let (ws, ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
 
     let expected_ids: Option<BTreeSet<String>> = if parsed.session_ids.is_empty() {
         None
@@ -239,59 +210,44 @@ pub(super) async fn handle_delete_session(
         Some(parsed.session_ids.iter().cloned().collect())
     };
 
-    for attempt in 0..S1_META_CAS_RETRIES {
-        let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
-        let meta_rows = map_to_flock_rows(&scan.rows);
-        let projected = project_rows(&meta_rows, "meta", &CatalogLabels::default());
-        if !projected.sessions.iter().any(|s| s.id == parsed.session_id) {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("session_not_found: {}", parsed.session_id),
-            ));
-        }
-        let targets = session_deletion_targets(&projected.sessions, &parsed.session_id);
-        if session_deletion_blocked(&targets) {
-            return Err(PortError::new(PortErrorKind::Conflict, "session_busy"));
-        }
-        let target_ids: Vec<String> = targets.iter().map(|s| s.id.clone()).collect();
-        if let Some(ref expected) = expected_ids {
-            let actual: BTreeSet<String> = target_ids.iter().cloned().collect();
-            if &actual != expected {
+    let target_ids = coord
+        .mutate_meta_cas("deleteSession", |meta_rows| {
+            let projected = project_rows(meta_rows, "meta", &CatalogLabels::default());
+            if !projected.sessions.iter().any(|s| s.id == parsed.session_id) {
                 return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "session_delete_targets_changed",
+                    PortErrorKind::NotFound,
+                    format!("session_not_found: {}", parsed.session_id),
                 ));
             }
-        }
-
-        let ops: Vec<FlockOp> = target_ids
-            .iter()
-            .map(|id| mark_doc_deleted(session_doc_id(&SessionId(id.clone()))))
-            .collect();
-        let pre = WritePrecondition::Cas {
-            expected_room_tx_id: scan.room_tx_id,
-        };
-        match ns.meta().batch(ops, Some(pre)).await {
-            Ok(_) => {
-                coord.flush_after_mutation().await?;
-                return encode_result(
-                    "deleteSession",
-                    DeleteSessionResult {
-                        session_ids: target_ids,
-                    },
-                );
+            let targets = session_deletion_targets(&projected.sessions, &parsed.session_id);
+            if session_deletion_blocked(&targets) {
+                return Err(PortError::new(PortErrorKind::Conflict, "session_busy"));
             }
-            Err(err) if is_precondition_failed(&err) && attempt + 1 < S1_META_CAS_RETRIES => {
-                continue;
+            let target_ids: Vec<String> = targets.iter().map(|s| s.id.clone()).collect();
+            if let Some(ref expected) = expected_ids {
+                let actual: BTreeSet<String> = target_ids.iter().cloned().collect();
+                if &actual != expected {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "session_delete_targets_changed",
+                    ));
+                }
             }
-            Err(err) => return Err(map_client_err(err)),
-        }
-    }
 
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "deleteSession exceeded CAS retry budget",
-    ))
+            let ops: Vec<FlockOp> = target_ids
+                .iter()
+                .map(|id| mark_doc_deleted(session_doc_id(&SessionId(id.clone()))))
+                .collect();
+            Ok((ops, target_ids))
+        })
+        .await?;
+
+    encode_result(
+        "deleteSession",
+        DeleteSessionResult {
+            session_ids: target_ids,
+        },
+    )
 }
 
 pub(super) async fn handle_restore_sessions(
@@ -312,85 +268,73 @@ pub(super) async fn handle_mark_session_read(
 ) -> PortResult<Value> {
     let parsed: MarkSessionReadParams = decode_params("markSessionRead", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
-    let (ws, ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let doc_id = session_doc_id(&SessionId(parsed.session_id.clone()));
     let now_ms = runtime.clock().now_epoch_ms().as_u64();
 
-    for attempt in 0..S1_META_CAS_RETRIES {
-        let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
-        let meta_rows = map_to_flock_rows(&scan.rows);
-        if !session_present(&meta_rows, &doc_id) {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("session_not_found: {}", parsed.session_id),
-            ));
-        }
-        let fields = doc_fields_from_meta(&meta_rows, &doc_id);
-        let current_read = fields.get("lastReadAt").and_then(Value::as_f64);
-        let last_msg = fields.get("lastMessageAt").and_then(Value::as_f64);
-
-        let requested_read = match &parsed.last_read_at {
-            Some(num) => num
-                .as_f64()
-                .filter(|v| v.is_finite())
-                .map(|_| Value::Number(num.clone())),
-            None if parsed.seen_failed_user_msg_id.is_none() => {
-                let fallback = last_msg.map_or(now_ms as f64, |m| m.max(now_ms as f64));
-                let fallback_u64 = fallback.max(0.0).round() as u64;
-                Some(json!(fallback_u64))
-            }
-            None => None,
-        };
-
-        let mut ops = Vec::new();
-        if let Some(target_val) = requested_read {
-            let target_f = target_val.as_f64().unwrap_or(0.0);
-            if current_read.is_none_or(|cur| cur < target_f) {
-                ops.push(set_doc_meta_field(
-                    &doc_id,
-                    "lastReadAt",
-                    wire_value_from_json(&target_val)?,
+    coord
+        .mutate_meta_cas("markSessionRead", |meta_rows| {
+            if !session_present(meta_rows, &doc_id) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("session_not_found: {}", parsed.session_id),
                 ));
             }
-        }
-        if let Some(ref seen_id) = parsed.seen_failed_user_msg_id {
-            let trimmed = seen_id.trim();
-            if !trimmed.is_empty() {
-                let current_seen = fields
-                    .get("lastSeenFailedUserMsgId")
-                    .and_then(Value::as_str);
-                if current_seen != Some(trimmed) {
+            let fields = doc_fields_from_meta(meta_rows, &doc_id);
+            let current_read = fields.get("lastReadAt").and_then(Value::as_f64);
+            let last_msg = fields.get("lastMessageAt").and_then(Value::as_f64);
+
+            let requested_read = match &parsed.last_read_at {
+                Some(num) => num
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .map(|_| Value::Number(num.clone())),
+                None if parsed.seen_failed_user_msg_id.is_none() => {
+                    let fallback = last_msg.map_or(now_ms as f64, |m| m.max(now_ms as f64));
+                    let fallback_u64 = fallback.max(0.0).round() as u64;
+                    Some(json!(fallback_u64))
+                }
+                None => None,
+            };
+
+            let mut ops = Vec::new();
+            if let Some(target_val) = requested_read {
+                let target_f = target_val.as_f64().unwrap_or(0.0);
+                if current_read.is_none_or(|cur| cur < target_f) {
                     ops.push(set_doc_meta_field(
                         &doc_id,
-                        "lastSeenFailedUserMsgId",
-                        wire_value_from_json(&json!(trimmed))?,
+                        "lastReadAt",
+                        wire_value_from_json(&target_val)?,
                     ));
                 }
             }
-        }
-
-        if ops.is_empty() {
-            return Ok(json!({}));
-        }
-        let pre = WritePrecondition::Cas {
-            expected_room_tx_id: scan.room_tx_id,
-        };
-        match ns.meta().batch(ops, Some(pre)).await {
-            Ok(_) => {
-                coord.flush_after_mutation().await?;
-                return Ok(json!({}));
+            if let Some(ref seen_id) = parsed.seen_failed_user_msg_id {
+                let trimmed = seen_id.trim();
+                if !trimmed.is_empty() {
+                    let current_seen = fields
+                        .get("lastSeenFailedUserMsgId")
+                        .and_then(Value::as_str);
+                    if current_seen != Some(trimmed) {
+                        ops.push(set_doc_meta_field(
+                            &doc_id,
+                            "lastSeenFailedUserMsgId",
+                            wire_value_from_json(&json!(trimmed))?,
+                        ));
+                    }
+                }
             }
-            Err(err) if is_precondition_failed(&err) && attempt + 1 < S1_META_CAS_RETRIES => {
-                continue;
-            }
-            Err(err) => return Err(map_client_err(err)),
-        }
-    }
+            Ok((ops, ()))
+        })
+        .await?;
 
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "markSessionRead exceeded CAS retry budget",
-    ))
+    Ok(json!({}))
 }
 
 pub(super) async fn handle_mark_session_unread(
@@ -400,50 +344,42 @@ pub(super) async fn handle_mark_session_unread(
 ) -> PortResult<Value> {
     let parsed: MarkSessionUnreadParams = decode_params("markSessionUnread", params)?;
     validate_non_empty_session_id(&parsed.session_id)?;
-    let (ws, ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let doc_id = session_doc_id(&SessionId(parsed.session_id.clone()));
 
-    for attempt in 0..S1_META_CAS_RETRIES {
-        let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
-        let meta_rows = map_to_flock_rows(&scan.rows);
-        if !session_present(&meta_rows, &doc_id) {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("session_not_found: {}", parsed.session_id),
-            ));
-        }
-        let fields = doc_fields_from_meta(&meta_rows, &doc_id);
-        let target: Value = match fields.get("lastMessageAt").and_then(Value::as_u64) {
-            Some(ts) => json!(ts.saturating_sub(1)),
-            None => match fields.get("lastMessageAt").and_then(Value::as_f64) {
-                Some(ts) if ts.is_finite() => json!((ts - 1.0).max(0.0)),
-                _ => json!(0),
-            },
-        };
-        let ops = vec![set_doc_meta_field(
-            &doc_id,
-            "lastReadAt",
-            wire_value_from_json(&target)?,
-        )];
-        let pre = WritePrecondition::Cas {
-            expected_room_tx_id: scan.room_tx_id,
-        };
-        match ns.meta().batch(ops, Some(pre)).await {
-            Ok(_) => {
-                coord.flush_after_mutation().await?;
-                return Ok(json!({}));
+    coord
+        .mutate_meta_cas("markSessionUnread", |meta_rows| {
+            if !session_present(meta_rows, &doc_id) {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("session_not_found: {}", parsed.session_id),
+                ));
             }
-            Err(err) if is_precondition_failed(&err) && attempt + 1 < S1_META_CAS_RETRIES => {
-                continue;
-            }
-            Err(err) => return Err(map_client_err(err)),
-        }
-    }
+            let fields = doc_fields_from_meta(meta_rows, &doc_id);
+            let target: Value = match fields.get("lastMessageAt").and_then(Value::as_u64) {
+                Some(ts) => json!(ts.saturating_sub(1)),
+                None => match fields.get("lastMessageAt").and_then(Value::as_f64) {
+                    Some(ts) if ts.is_finite() => json!((ts - 1.0).max(0.0)),
+                    _ => json!(0),
+                },
+            };
+            let ops = vec![set_doc_meta_field(
+                &doc_id,
+                "lastReadAt",
+                wire_value_from_json(&target)?,
+            )];
+            Ok((ops, ()))
+        })
+        .await?;
 
-    Err(PortError::new(
-        PortErrorKind::Conflict,
-        "markSessionUnread exceeded CAS retry budget",
-    ))
+    Ok(json!({}))
 }
 
 pub(super) async fn handle_creation_options(
@@ -452,7 +388,7 @@ pub(super) async fn handle_creation_options(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: CreationOptionsParams = decode_params("creationOptions", params)?;
-    let (_ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
     let user_id = runtime.resolved_user_id().await;
     let include_offline = parsed.include_offline.unwrap_or(false);
@@ -484,7 +420,7 @@ pub(super) async fn handle_local_projects(
 ) -> PortResult<Value> {
     let action = params.get("action").and_then(Value::as_str);
     if action.is_none() {
-        let (ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+        let (ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
         let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
         let user_id = runtime.resolved_user_id().await.unwrap_or_default();
         let is_e2ee = runtime.is_workspace_e2ee(&ws);
@@ -506,7 +442,7 @@ pub(super) async fn handle_local_projects(
     match parsed {
         LocalProjectsParams::Cancel { .. } => Ok(json!({ "outcome": "cancelled" })),
         LocalProjectsParams::Machines { user_id, .. } => {
-            let (ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+            let (ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
             let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
             let resolved_user = match user_id {
                 Some(id) => id,
@@ -527,7 +463,19 @@ pub(super) async fn handle_local_projects(
             }))
         }
         action => {
-            let (ws, _, _) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+            if matches!(
+                action,
+                LocalProjectsParams::CreateDirectory { .. } | LocalProjectsParams::Add { .. }
+            ) {
+                let Some(ref ws_for_gate) = effective_workspace else {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "invalid_params: workspaceId is required",
+                    ));
+                };
+                pregate_workspace_write(runtime, ws_for_gate).await?;
+            }
+            let (ws, _, _) = resolve_s1_ctx(runtime, effective_workspace).await?;
             let (mid, outcome, mut request) = match action {
                 LocalProjectsParams::Roots { machine_id, .. } => (
                     machine_id,
@@ -554,24 +502,18 @@ pub(super) async fn handle_local_projects(
                     path,
                     name,
                     ..
-                } => {
-                    require_writable(runtime)?;
-                    (
-                        machine_id,
-                        "directoryCreated",
-                        json!({"type":"local-project/create-directory","workspaceId":ws.0,"parentPath":path,"name":name}),
-                    )
-                }
+                } => (
+                    machine_id,
+                    "directoryCreated",
+                    json!({"type":"local-project/create-directory","workspaceId":ws.0,"parentPath":path,"name":name}),
+                ),
                 LocalProjectsParams::Add {
                     machine_id, path, ..
-                } => {
-                    require_writable(runtime)?;
-                    (
-                        machine_id,
-                        "project",
-                        json!({"type":"local-project/add","rootPath":path,"workspace":ws.0}),
-                    )
-                }
+                } => (
+                    machine_id,
+                    "project",
+                    json!({"type":"local-project/add","rootPath":path,"workspace":ws.0}),
+                ),
                 _ => unreachable!(),
             };
             request["machineId"] = json!(mid);
@@ -606,7 +548,7 @@ pub(super) async fn handle_project_groups(
     params: Value,
 ) -> PortResult<Value> {
     let _parsed: ProjectGroupsParams = decode_params("projectGroups", params)?;
-    let (_ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
     let result = build_project_groups(&snap.workspace_rows, &snap.machine_rows);
     encode_result("projectGroups", result)
@@ -617,14 +559,6 @@ pub(super) async fn handle_agent_providers(
     effective_workspace: Option<WorkspaceId>,
     params: Value,
 ) -> PortResult<Value> {
-    if let Some(action) = params.get("action").and_then(Value::as_str)
-        && action != "list"
-    {
-        return Err(PortError::new(
-            PortErrorKind::CapabilityUnavailable,
-            format!("unsupported_action: agentProviders.{action}"),
-        ));
-    }
     let user_id = match params
         .get("userId")
         .and_then(Value::as_str)
@@ -639,8 +573,25 @@ pub(super) async fn handle_agent_providers(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let (_ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let action = params.get("action").and_then(Value::as_str);
+    if !matches!(action, None | Some("list" | "reviewRead")) {
+        let Some(ref ws_for_gate) = effective_workspace else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid_params: workspaceId is required",
+            ));
+        };
+        pregate_workspace_write(runtime, ws_for_gate).await?;
+    }
+
+    let (ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
+    if action.is_some_and(|a| a != "list") {
+        let result =
+            agent_providers_change(runtime, &ws, &coord, &snap, user_id.as_deref(), &params)
+                .await?;
+        return encode_result("agentProviders", result);
+    }
     let result = build_agent_providers_list(
         &snap.meta_rows,
         &snap.machine_rows,
@@ -657,13 +608,19 @@ pub(super) async fn handle_agent_roles(
     effective_workspace: Option<WorkspaceId>,
     params: Value,
 ) -> PortResult<Value> {
-    if let Some(action) = params.get("action").and_then(Value::as_str)
-        && action != "list"
-    {
-        return Err(PortError::new(
-            PortErrorKind::CapabilityUnavailable,
-            format!("unsupported_action: agentRoles.{action}"),
-        ));
+    let action = params
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list")
+        .to_string();
+    if matches!(action.as_str(), "save" | "delete") {
+        let Some(ref ws_for_gate) = effective_workspace else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid_params: workspaceId is required",
+            ));
+        };
+        pregate_workspace_write(runtime, ws_for_gate).await?;
     }
     let user_id = match params
         .get("userId")
@@ -673,24 +630,1798 @@ pub(super) async fn handle_agent_roles(
         Some(id) => id,
         None => runtime.resolved_user_id().await.unwrap_or_default(),
     };
-    let (_ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (ws, ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
+    let snapshot = |snap: &crate::catalog_sync::CatalogSyncSnapshot| {
+        build_agent_role_snapshot(
+            &snap.workspace_rows,
+            &snap.meta_rows,
+            &snap.machine_rows,
+            &user_id,
+            &snap.presence,
+        )
+    };
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
-    let result = build_agent_role_snapshot(
-        &snap.workspace_rows,
-        &snap.meta_rows,
-        &snap.machine_rows,
-        &user_id,
-        &snap.presence,
+    match action.as_str() {
+        "list" => return encode_result("agentRoles", snapshot(&snap)),
+        "save" | "delete" => {}
+        other => {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid_params: agentRoles.{other}"),
+            ));
+        }
+    }
+    require_writable(runtime, &ws)?;
+    if user_id.trim().is_empty() {
+        return Err(role_error("role_invalid"));
+    }
+    let before = snapshot(&snap);
+    let flock = ns.flock(workspace_flock_id(&ws));
+    let role_id = if action == "save" {
+        params.get("id").and_then(Value::as_str)
+    } else {
+        params
+            .get("base")
+            .and_then(|b| b.get("id"))
+            .and_then(Value::as_str)
+    }
+    .filter(|id| is_role_identifier(id))
+    .ok_or_else(|| role_error("role_invalid"))?
+    .to_string();
+    let raw = flock
+        .get(flock_key(&["agentRole", &role_id]), ReadMode::PullOnce)
+        .await
+        .map_err(map_client_err)?;
+    let raw = if raw.found {
+        Some(json_from_wire_value(WireValue(raw.value))?)
+    } else {
+        None
+    };
+    let current = before.roles.iter().find(|r| r.id == role_id);
+    let base = params.get("base").filter(|b| !b.is_null());
+    if let Some(base) = base {
+        let Some(current) = current.filter(|c| c.owner_user_id == user_id) else {
+            return Err(role_error("role_read_only"));
+        };
+        let current_json = serde_json::to_value(current)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, format!("encode role: {e}")))?;
+        let same = [
+            "id",
+            "name",
+            "description",
+            "promptPrefix",
+            "visibility",
+            "ownerUserId",
+            "revision",
+            "updatedAt",
+        ]
+        .iter()
+        .all(|f| current_json.get(*f) == base.get(*f))
+            && role_targets_signature(&current_json["targets"])
+                == role_targets_signature(&base["targets"]);
+        if !same {
+            return Err(role_error("role_conflict"));
+        }
+    } else if raw.is_some() {
+        return Err(role_error("role_conflict"));
+    }
+
+    let op = if action == "delete" {
+        if base.is_none() {
+            return Err(role_error("role_invalid"));
+        }
+        flock_delete(&["agentRole", &role_id])
+    } else {
+        let value = plan_role_save(
+            &params,
+            &before,
+            current,
+            raw.as_ref(),
+            &role_id,
+            &user_id,
+            now_ms(runtime),
+        )?;
+        let Some(value) = value else {
+            return encode_result("agentRoles", before);
+        };
+        flock_put(&["agentRole", &role_id], &value)?
+    };
+    flock.batch(vec![op], None).await.map_err(map_client_err)?;
+    coord.flush_after_mutation().await?;
+    coord.emit_workspace_event("agentRolesChanged", json!({}));
+    let snap = coord.ensure_snapshot(false).await?;
+    encode_result("agentRoles", snapshot(&snap))
+}
+
+fn role_error(code: &str) -> PortError {
+    let kind = match code {
+        "role_conflict" | "role_duplicate" => PortErrorKind::Conflict,
+        "role_read_only" => PortErrorKind::Forbidden,
+        _ => PortErrorKind::InvalidInput,
+    };
+    PortError::new(kind, code)
+}
+
+fn now_ms(runtime: &LodyClientRuntime) -> i64 {
+    i64::try_from(runtime.clock_ref().now_epoch_ms().as_u64()).unwrap_or(i64::MAX)
+}
+
+fn is_role_identifier(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.len() <= 4096
+        && !s
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '@')
+}
+
+/// `roleSlug` in `protocol/agent-roles.ts`: names and aliases share one namespace.
+fn role_slug(value: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in value.trim().trim_start_matches('@').chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_dash && !out.is_empty() {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_dash = ch == '-';
+        }
+    }
+    out.trim_matches('-').chars().take(40).collect()
+}
+
+fn role_targets_signature(targets: &Value) -> String {
+    let rows: Vec<Value> = targets
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| {
+            json!([
+                t["machineId"],
+                t["agentConfigId"],
+                t.get("alias"),
+                t.get("runConfig")
+            ])
+        })
+        .collect();
+    Value::Array(rows).to_string()
+}
+
+fn public_role_run_config(value: Option<&Value>) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    let Some(obj) = value.and_then(Value::as_object) else {
+        return out;
+    };
+    for key in ["modelId", "modeId"] {
+        if let Some(v) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert(key.to_string(), json!(v));
+        }
+    }
+    let opts: serde_json::Map<String, Value> = obj
+        .get("configOptionValues")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(k, v)| {
+            !k.trim().is_empty()
+                && !sensitive_role_option_key(k.trim())
+                && (v.is_string() || v.is_boolean())
+        })
+        .map(|(k, v)| (k.trim().to_string(), v.clone()))
+        .collect();
+    if !opts.is_empty() {
+        out.insert("configOptionValues".to_string(), Value::Object(opts));
+    }
+    out
+}
+
+/// Port of `roleSettings` save in `runtime/role-settings.ts`. Returns `None` when
+/// the request changes nothing.
+fn plan_role_save(
+    params: &Value,
+    before: &lody_mobile_projection::AgentRoleSnapshot,
+    current: Option<&lody_mobile_projection::AgentRoleItem>,
+    raw: Option<&Value>,
+    role_id: &str,
+    user_id: &str,
+    now: i64,
+) -> PortResult<Option<Value>> {
+    let fields = &params["fields"];
+    let name = fields["name"].as_str().unwrap_or_default();
+    let description = fields["description"].as_str();
+    let prompt_prefix = fields["promptPrefix"].as_str();
+    let visibility = fields["visibility"].as_str().unwrap_or_default();
+    let emoji = fields.get("emoji").filter(|v| !v.is_null());
+    let slug = role_slug(name);
+    if slug.is_empty()
+        || name.trim().chars().count() > 60
+        || name.chars().any(char::is_control)
+        || description.is_none_or(|d| d.chars().count() > 140)
+        || prompt_prefix.is_none_or(|p| p.len() > 32_000 || p.contains('\0'))
+        || !matches!(visibility, "private" | "workspace")
+        || emoji.is_some_and(|e| {
+            e.as_str()
+                .is_none_or(|e| e.trim().is_empty() || e.chars().count() > 8)
+        })
+    {
+        return Err(role_error("role_invalid"));
+    }
+    let mut other_slugs = BTreeSet::new();
+    for role in before.roles.iter().filter(|r| r.id != role_id) {
+        other_slugs.insert(role_slug(&role.name));
+        for t in &role.targets {
+            if let Some(alias) = &t.alias {
+                other_slugs.insert(role_slug(alias));
+            }
+        }
+    }
+    if other_slugs.contains(&slug) {
+        return Err(role_error("role_duplicate"));
+    }
+    let raw_obj = raw.and_then(Value::as_object);
+    let mut value = match (current, raw_obj) {
+        (Some(_), Some(obj)) => obj.clone(),
+        _ => serde_json::Map::from_iter([
+            ("v".to_string(), json!(1)),
+            ("id".to_string(), json!(role_id)),
+            ("ownerUserId".to_string(), json!(user_id)),
+            ("createdAt".to_string(), json!(now)),
+        ]),
+    };
+    let mut switched = false;
+    if let Some(inputs) = params.get("targets").filter(|t| !t.is_null()) {
+        let inputs = inputs
+            .as_array()
+            .filter(|a| !a.is_empty() && a.len() <= 64)
+            .ok_or_else(|| role_error("role_invalid"))?;
+        let existing: BTreeMap<String, Value> = raw_role_targets(raw)
+            .into_iter()
+            .filter_map(|t| Some((t["machineId"].as_str()?.to_string(), t)))
+            .collect();
+        let multi = inputs.len() > 1;
+        let mut seen = BTreeSet::new();
+        let mut own_slugs = BTreeSet::from([slug.clone()]);
+        let mut built = Vec::new();
+        for input in inputs {
+            let (Some(machine_id), Some(agent_config_id)) = (
+                input["machineId"]
+                    .as_str()
+                    .filter(|s| is_role_identifier(s)),
+                input["agentConfigId"]
+                    .as_str()
+                    .filter(|s| is_role_identifier(s)),
+            ) else {
+                return Err(role_error("role_invalid"));
+            };
+            if !seen.insert(machine_id) {
+                return Err(role_error("role_invalid"));
+            }
+            let prior = existing.get(machine_id);
+            let binding_changed =
+                prior.is_none_or(|p| p["agentConfigId"].as_str() != Some(agent_config_id));
+            if binding_changed
+                && !before
+                    .agents
+                    .iter()
+                    .any(|a| a.machine_id == machine_id && a.id == agent_config_id)
+            {
+                return Err(role_error("role_target_unavailable"));
+            }
+            let mut run_config = public_role_run_config(input.get("runConfig"));
+            if let Some(memory) = prior.and_then(|p| p["runConfig"].get("memory")) {
+                run_config.insert("memory".to_string(), memory.clone());
+            }
+            let mut entry = serde_json::Map::new();
+            for (k, v) in prior.and_then(Value::as_object).into_iter().flatten() {
+                if !ROOT_ONLY_ROLE_KEYS.contains(&k.as_str()) {
+                    entry.insert(k.clone(), v.clone());
+                }
+            }
+            entry.insert("machineId".to_string(), json!(machine_id));
+            entry.insert("agentConfigId".to_string(), json!(agent_config_id));
+            entry.insert("runConfig".to_string(), Value::Object(run_config));
+            if multi
+                && let Some(alias) = input["alias"]
+                    .as_str()
+                    .map(|a| a.trim().chars().take(60).collect::<String>())
+                    .filter(|a| !a.is_empty() && !role_slug(a).is_empty())
+            {
+                let alias_slug = role_slug(&alias);
+                if other_slugs.contains(&alias_slug) || !own_slugs.insert(alias_slug) {
+                    return Err(role_error("role_duplicate"));
+                }
+                entry.insert("alias".to_string(), json!(alias));
+            }
+            built.push(Value::Object(entry));
+        }
+        for key in [
+            "targets",
+            "additionalTargets",
+            "alias",
+            "machineId",
+            "agentConfigId",
+            "runConfig",
+        ] {
+            value.remove(key);
+        }
+        if let [single] = built.as_slice() {
+            value.extend(single.as_object().cloned().unwrap_or_default());
+            value.insert("v".to_string(), json!(1));
+        } else {
+            value.insert("v".to_string(), json!(2));
+            value.insert("targets".to_string(), Value::Array(built.clone()));
+        }
+        let current_targets = current
+            .map(|c| serde_json::to_value(&c.targets).unwrap_or(Value::Null))
+            .unwrap_or(Value::Null);
+        switched = current.is_none()
+            || role_targets_signature(&current_targets)
+                != role_targets_signature(&Value::Array(built));
+    } else if current.is_none() || raw_obj.is_none() {
+        return Err(role_error("role_invalid"));
+    } else if current.is_some_and(|c| {
+        c.targets
+            .iter()
+            .any(|t| t.alias.as_deref().is_some_and(|a| role_slug(a) == slug))
+    }) {
+        return Err(role_error("role_duplicate"));
+    }
+    let name = name.trim();
+    let description = description.unwrap_or_default();
+    let prompt_prefix = prompt_prefix.unwrap_or_default().trim();
+    let emoji = emoji.and_then(Value::as_str).map(|e| {
+        e.chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace())
+            .take(8)
+            .collect::<String>()
+    });
+    if let Some(c) = current
+        && !switched
+        && c.name == name
+        && c.description == description
+        && c.prompt_prefix == prompt_prefix
+        && c.visibility == visibility
+        && emoji.as_ref().is_none_or(|e| c.emoji.as_ref() == Some(e))
+    {
+        return Ok(None);
+    }
+    value.insert("name".to_string(), json!(name));
+    value.insert("description".to_string(), json!(description));
+    value.insert("promptPrefix".to_string(), json!(prompt_prefix));
+    value.insert("visibility".to_string(), json!(visibility));
+    if let Some(emoji) = emoji.filter(|e| !e.is_empty()) {
+        value.insert("emoji".to_string(), json!(emoji));
+    }
+    value.insert(
+        "revision".to_string(),
+        json!(current.map_or(0, |c| c.revision) + 1),
     );
-    encode_result("agentRoles", result)
+    value.insert("updatedAt".to_string(), json!(now));
+    Ok(Some(Value::Object(value)))
+}
+
+const ROOT_ONLY_ROLE_KEYS: [&str; 17] = [
+    "v",
+    "id",
+    "ownerUserId",
+    "visibility",
+    "name",
+    "description",
+    "promptPrefix",
+    "emoji",
+    "revision",
+    "createdAt",
+    "updatedAt",
+    "machineId",
+    "agentConfigId",
+    "alias",
+    "runConfig",
+    "additionalTargets",
+    "targets",
+];
+
+/// Stored targets of a raw v1 (inline + `additionalTargets`) or v2 (`targets[]`) row.
+fn raw_role_targets(raw: Option<&Value>) -> Vec<Value> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    if raw["v"] == 2 {
+        return raw["targets"].as_array().cloned().unwrap_or_default();
+    }
+    let mut out = vec![raw.clone()];
+    out.extend(
+        raw["additionalTargets"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default(),
+    );
+    out
 }
 
 pub(super) async fn handle_mcp_catalog(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
 ) -> PortResult<Value> {
-    let (_ws, _ns, coord) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
     let result = build_mcp_catalog(&snap.workspace_rows, snap.workspace_synced);
     encode_result("mcpCatalog", result)
+}
+
+/// Port of `runOperation` in `runtime/provider-rpc.ts`: one machine-owned provider
+/// operation over the Streams RPC lane. Network or daemon failures are reported as
+/// `success: false` without replay.
+pub(super) async fn handle_agent_provider_operation(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let action = params["action"].as_str().unwrap_or_default().to_string();
+    let machine_id = params["machineId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "invalid_params: machineId"))?
+        .to_string();
+    let config_id = params["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
+    let (ws, _ns, _coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
+    let config = match config_id {
+        Some(id) => super::read_machine_rows(runtime, &ws, &machine_id)
+            .await
+            .and_then(|rows| {
+                rows.into_iter().find_map(|r| {
+                    (r.key.len() == 2
+                        && r.key[0].as_str() == Some("agentConfig")
+                        && r.key[1].as_str() == Some(id))
+                    .then_some(r.value)
+                    .flatten()
+                })
+            })
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "provider_not_found"))?,
+        None => json!({ "cliType": params["cliType"], "agentType": params["agentType"] }),
+    };
+    let agent_type = config["agentType"].as_str().unwrap_or_default().to_string();
+    let (method, rpc_params) = match action.as_str() {
+        "binary-status" | "binary-install" => {
+            if !matches!(config["cliType"].as_str(), Some("builtin" | "registry"))
+                || agent_type.is_empty()
+            {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "provider_binary_unsupported",
+                ));
+            }
+            (
+                format!("machine/acp-{action}"),
+                json!({ "agentType": agent_type }),
+            )
+        }
+        "pi-extension-scan" => (
+            "machine/pi-extensions".to_string(),
+            config_id.map_or_else(|| json!({}), |id| json!({ "configId": id })),
+        ),
+        "rate-limits-refresh" => {
+            let id = config_id
+                .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "provider_not_found"))?;
+            (
+                "machine/provider-rate-limits-refresh".to_string(),
+                json!({ "configId": id }),
+            )
+        }
+        other => {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid_params: agentProviderOperation.{other}"),
+            ));
+        }
+    };
+    let Ok(value) = best_effort_feature_rpc(runtime, &ws, &machine_id, &method, rpc_params).await
+    else {
+        return Ok(json!({
+            "action": action, "success": false, "errorCode": "provider_operation_unknown",
+        }));
+    };
+    if action != "pi-extension-scan" {
+        let bound = if action == "rate-limits-refresh" {
+            value["configId"].as_str() == config_id
+        } else {
+            value["agentType"].as_str() == Some(agent_type.as_str())
+        };
+        if value["type"].as_str() != Some(&format!("{method}_response"))
+            || value["machineId"].as_str() != Some(machine_id.as_str())
+            || !bound
+        {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "provider_response_mismatch",
+            ));
+        }
+    }
+    let success = value["success"] == true;
+    let mut result = json!({ "action": action, "success": success });
+    if !success {
+        result["errorCode"] = json!("provider_operation_failed");
+    }
+    match action.as_str() {
+        "binary-status" => {
+            const STATUSES: [&str; 6] = [
+                "installed",
+                "not-applicable",
+                "not-installed",
+                "unsupported-platform",
+                "incompatible-host",
+                "error",
+            ];
+            let status = value["status"].as_str().filter(|s| STATUSES.contains(s));
+            let status = status.ok_or_else(|| {
+                PortError::new(PortErrorKind::Internal, "provider_response_mismatch")
+            })?;
+            result["status"] = json!(status);
+        }
+        "binary-install" if success => result["status"] = json!("installed"),
+        "pi-extension-scan" => {
+            let extensions: Vec<Value> = value["discovery"]["extensions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|e| e["path"].as_str().is_some_and(|p| !p.is_empty()))
+                .map(|e| {
+                    json!({ "path": e["path"], "name": e["name"].as_str().unwrap_or_default(),
+                            "source": e["source"].as_str().unwrap_or_default() })
+                })
+                .collect();
+            result["extensions"] = Value::Array(extensions);
+        }
+        _ => {}
+    }
+    for name in ["version", "current", "required"] {
+        if let Some(v) = value[name].as_str() {
+            result[name] = json!(v);
+        }
+    }
+    Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// Agent changes through the machine (`runtime/provider-machine-change.ts`,
+// `runtime/provider-detail.ts`, `runtime/provider-rpc.ts`).
+// ---------------------------------------------------------------------------
+
+const BUILTIN_AGENT_TYPES: [&str; 10] = [
+    "deepseek", "sorbet", "claude", "codex", "kimi", "grok", "devin", "pi", "bub", "dimcode",
+];
+const PROVIDER_OVERRIDE_KEYS: [&str; 7] = [
+    "codexPath",
+    "claudeCodeExecutable",
+    "kimiPath",
+    "grokPath",
+    "devinPath",
+    "piPath",
+    "piExtensions",
+];
+const PROVIDER_ENDPOINT_KEYS: [&str; 3] =
+    ["ANTHROPIC_BASE_URL", "DEEPSEEK_BASE_URL", "OPENAI_BASE_URL"];
+const MAX_PROVIDER_AUTH_FLOWS: usize = 32;
+
+fn provider_error(code: &str) -> PortError {
+    let kind = match code {
+        "provider_conflict" | "provider_auth_running" | "provider_auth_busy" => {
+            PortErrorKind::Conflict
+        }
+        "provider_not_found" | "provider_auth_not_found" => PortErrorKind::NotFound,
+        "setting_read_only" | "provider_auth_scope_mismatch" => PortErrorKind::Forbidden,
+        "machine_unavailable" | "provider_refresh_unknown" | "machine_outdated" => {
+            PortErrorKind::Unavailable
+        }
+        "provider_setup_unsupported"
+        | "provider_auth_unsupported"
+        | "provider_auth_method_unsupported"
+        | "provider_auth_key_missing"
+        | "provider_not_supported" => PortErrorKind::CapabilityUnavailable,
+        _ => PortErrorKind::InvalidInput,
+    };
+    PortError::new(kind, code)
+}
+
+fn text_of(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+
+pub(super) fn is_uuid(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            14 => (b'1'..=b'8').contains(b),
+            19 => matches!(b.to_ascii_lowercase(), b'8' | b'9' | b'a' | b'b'),
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// The selected machine as the Agent list shows it.
+struct ProviderMachine {
+    item: lody_mobile_projection::ProviderMachineItem,
+}
+
+fn protocol_number(protocol: &Value, key: &str) -> f64 {
+    protocol[key].as_f64().unwrap_or(0.0)
+}
+
+fn provider_machine(
+    listed: &lody_mobile_projection::AgentProvidersResult,
+    machine_id: &str,
+) -> PortResult<ProviderMachine> {
+    let item = listed
+        .machines
+        .iter()
+        .find(|m| m.id == machine_id)
+        .cloned()
+        .ok_or_else(|| provider_error("machine_unavailable"))?;
+    Ok(ProviderMachine { item })
+}
+
+/// One sealed `machine/agent-config` exchange; answers the machine's `ok` outcome.
+async fn agent_config_call(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    machine_id: &str,
+    operation: &str,
+    mut payload: Value,
+) -> PortResult<Value> {
+    payload["machineId"] = json!(machine_id);
+    payload["operation"] = json!(operation);
+    payload["isOwner"] = json!(true);
+    let reply = runtime
+        .e2ee_engine()
+        .agent_config_rpc_typed(ws, machine_id, operation, payload)
+        .await
+        .map_err(|_| provider_error("machine_unavailable"))?;
+    if reply["blocked"] == true {
+        return Err(provider_error(if reply["agentBlock"] == "outdated" {
+            "machine_outdated"
+        } else {
+            "setting_read_only"
+        }));
+    }
+    let outcome = reply["outcome"].clone();
+    if outcome["ok"] == true {
+        return Ok(outcome);
+    }
+    Err(provider_error(match outcome["code"].as_str() {
+        Some("conflict") => "provider_conflict",
+        Some("not-found") => "provider_not_found",
+        Some("invalid") => "invalid_provider",
+        _ => "machine_unavailable",
+    }))
+}
+
+async fn agent_config_view(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    machine_id: &str,
+    id: &str,
+) -> PortResult<Value> {
+    let listed = agent_config_call(runtime, ws, machine_id, "list", json!({})).await?;
+    listed["configs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"] == id)
+        .cloned()
+        .ok_or_else(|| provider_error("provider_conflict"))
+}
+
+/// `sameProvider` in `provider-machine-change.ts`: the user's edit started from `base`.
+fn same_machine_provider(view: &Value, base: &Value) -> PortResult<()> {
+    let launch = &view["customAcp"];
+    let base_command = text_of(&base["command"]);
+    let args = launch.get("args").cloned().unwrap_or_else(|| json!([]));
+    let same = view["id"] == base["id"]
+        && view["machineId"] == base["machineId"]
+        && text_of(&view["name"]) == text_of(&base["name"])
+        && text_of(&view["prompt"]) == text_of(&base["prompt"])
+        && view["cliType"] == base["cliType"]
+        && view["agentType"] == base["agentType"]
+        && (base_command.is_empty()
+            || (text_of(&launch["command"]) == base_command && args == base["args"]));
+    if same {
+        Ok(())
+    } else {
+        Err(provider_error("provider_conflict"))
+    }
+}
+
+/// `sameProvider` in `provider-settings.ts`: a refresh acts on the displayed row.
+fn same_displayed_provider(
+    current: Option<&lody_mobile_projection::ProviderItem>,
+    base: &Value,
+) -> PortResult<()> {
+    let Some(current) = current else {
+        return Err(provider_error("provider_conflict"));
+    };
+    let shown = serde_json::to_value(current)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("encode provider: {e}")))?;
+    let same = [
+        "id",
+        "machineId",
+        "name",
+        "prompt",
+        "cliType",
+        "agentType",
+        "command",
+        "args",
+    ]
+    .iter()
+    .all(|k| shown[*k] == base[*k]);
+    if same {
+        Ok(())
+    } else {
+        Err(provider_error("provider_conflict"))
+    }
+}
+
+fn provider_review(view: &Value) -> Value {
+    let launch = &view["customAcp"];
+    let mut review = json!({
+        "id": view["id"], "name": text_of(&view["name"]), "revision": view["revision"],
+        "cliType": text_of(&view["cliType"]), "agentType": text_of(&view["agentType"]),
+        "runtime": view["runtimeOverrides"].as_object().into_iter().flatten().map(|(k, v)| {
+            v.as_str().map_or_else(|| format!("{k}: {v}"), |s| format!("{k}: {s}"))
+        }).collect::<Vec<_>>(),
+        "env": view["env"].as_object().into_iter().flatten().map(|(name, entry)| {
+            entry["value"].as_str().map_or_else(|| json!({ "name": name }),
+                |v| json!({ "name": name, "value": v }))
+        }).collect::<Vec<_>>(),
+    });
+    let command = text_of(&launch["command"]);
+    if !command.is_empty() {
+        let mut parts = vec![command.to_string()];
+        parts.extend(
+            launch["args"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned),
+        );
+        review["command"] = json!(parts.join(" "));
+    }
+    if view["codexAuth"]["mode"] == "api-key" && !text_of(&view["codexAuth"]["baseUrl"]).is_empty()
+    {
+        review["endpoint"] = view["codexAuth"]["baseUrl"].clone();
+    }
+    if !text_of(&view["magpieGatewayUrl"]).is_empty() {
+        review["gateway"] = view["magpieGatewayUrl"].clone();
+    }
+    if !text_of(&view["prompt"]).is_empty() {
+        review["prompt"] = view["prompt"].clone();
+    }
+    review
+}
+
+/// What the shared document shows once the machine republishes; applied to the reply now.
+#[derive(Default)]
+struct AgentChange {
+    provider: Option<lody_mobile_projection::ProviderItem>,
+    setup: Option<lody_mobile_projection::ProviderSetup>,
+    remove_provider: Option<String>,
+    remove_setup: Option<String>,
+    kept: Option<String>,
+    review: Option<Value>,
+}
+
+/// `changeThroughMachine`: add, edit and remove Agents through `machine/agent-config`.
+/// Launch fields live only on the machine; nothing here writes the workspace document.
+async fn change_through_machine(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    machine: &ProviderMachine,
+    listed: &lody_mobile_projection::AgentProvidersResult,
+    params: &Value,
+) -> PortResult<AgentChange> {
+    if !machine.item.online {
+        return Err(provider_error("machine_unavailable"));
+    }
+    let mid = machine.item.id.as_str();
+    let call = |op: &'static str, payload: Value| agent_config_call(runtime, ws, mid, op, payload);
+    let action = text_of(&params["action"]);
+    match action {
+        "reviewRead" => {
+            let id = text_of(&params["id"]);
+            let listed = call("list", json!({})).await?;
+            let view = listed["pendingReview"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|v| v["id"] == id)
+                .ok_or_else(|| provider_error("provider_conflict"))?;
+            return Ok(AgentChange {
+                review: Some(provider_review(view)),
+                ..AgentChange::default()
+            });
+        }
+        "review" => {
+            let id = text_of(&params["id"]).to_string();
+            let decision = text_of(&params["decision"]);
+            call(
+                "review",
+                json!({ "id": id, "expectedRevision": params["revision"], "decision": decision }),
+            )
+            .await?;
+            return Ok(if decision == "keep" {
+                AgentChange {
+                    kept: Some(id),
+                    ..AgentChange::default()
+                }
+            } else {
+                AgentChange {
+                    remove_provider: Some(id),
+                    ..AgentChange::default()
+                }
+            });
+        }
+        "retrySetup" | "deleteSetup" => {
+            if !machine.item.supports_setup {
+                return Err(provider_error("provider_setup_unsupported"));
+            }
+            let setup = &params["setup"];
+            let id = text_of(&setup["id"]).to_string();
+            let retry = action == "retrySetup";
+            let mut change = AgentChange {
+                remove_setup: Some(id.clone()),
+                remove_provider: Some(id.clone()),
+                ..AgentChange::default()
+            };
+            if retry {
+                let current = listed
+                    .setups
+                    .iter()
+                    .find(|s| s.id == id)
+                    .filter(|s| {
+                        s.can_retry
+                            && Some(s.attempt) == setup["attempt"].as_u64()
+                            && s.status == text_of(&setup["status"])
+                    })
+                    .ok_or_else(|| provider_error("provider_conflict"))?;
+                let mut next = current.clone();
+                next.failure_code = None;
+                next.status = "queued".to_string();
+                next.attempt += 1;
+                next.can_retry = false;
+                change = AgentChange {
+                    setup: Some(next),
+                    ..AgentChange::default()
+                };
+            }
+            call(
+                if retry { "setup_retry" } else { "setup_cancel" },
+                json!({ "id": id }),
+            )
+            .await?;
+            return Ok(change);
+        }
+        "delete" => {
+            let base = &params["base"];
+            let view = agent_config_view(runtime, ws, mid, text_of(&base["id"])).await?;
+            same_machine_provider(&view, base)?;
+            call(
+                "delete",
+                json!({ "id": view["id"], "expectedRevision": view["revision"] }),
+            )
+            .await?;
+            return Ok(AgentChange {
+                remove_provider: Some(text_of(&view["id"]).to_string()),
+                ..AgentChange::default()
+            });
+        }
+        "save" => {}
+        other => {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid_params: agentProviders.{other}"),
+            ));
+        }
+    }
+
+    let fields = &params["fields"];
+    let id = text_of(&params["id"]).to_string();
+    let base = params.get("base").filter(|b| !b.is_null());
+    let name = text_of(&fields["name"]).trim().to_string();
+    let field_args: Vec<String> = fields["args"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(ToOwned::to_owned)
+        .collect();
+    let has_nul = fields
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(_, v)| v.as_str().is_some_and(|s| s.contains('\0')))
+        || field_args.iter().any(|a| a.contains('\0'));
+    if has_nul || name.is_empty() {
+        return Err(provider_error("invalid_provider"));
+    }
+    let cli_type = text_of(&fields["cliType"]).to_string();
+    let agent_type = text_of(&fields["agentType"]).to_string();
+    let mut hidden = BTreeSet::new();
+    let mut view_revision = None;
+    let mut config = if let Some(base) = base {
+        if base["machineId"] != mid || base["id"] != id.as_str() {
+            return Err(provider_error("provider_conflict"));
+        }
+        let view = agent_config_view(runtime, ws, mid, &id).await?;
+        same_machine_provider(&view, base)?;
+        if cli_type != text_of(&base["cliType"]) || agent_type != text_of(&base["agentType"]) {
+            return Err(provider_error("provider_identity_immutable"));
+        }
+        view_revision = view["revision"].as_u64();
+        let mut config = view.clone();
+        let mut readable = serde_json::Map::new();
+        for (key, entry) in view["env"].as_object().into_iter().flatten() {
+            match entry["value"].as_str() {
+                Some(v) => {
+                    readable.insert(key.clone(), json!(v));
+                }
+                None => {
+                    hidden.insert(key.clone());
+                }
+            }
+        }
+        if let Some(obj) = config.as_object_mut() {
+            obj.remove("revision");
+        }
+        config["env"] = Value::Object(readable);
+        config
+    } else {
+        if !is_uuid(&id) {
+            return Err(provider_error("invalid_provider"));
+        }
+        let supported = match cli_type.as_str() {
+            "custom" => true,
+            "registry" => listed
+                .catalog
+                .iter()
+                .any(|c| c.cli_type == "registry" && c.agent_type == agent_type),
+            _ => false,
+        };
+        if cli_type == "builtin" {
+            if !BUILTIN_AGENT_TYPES.contains(&agent_type.as_str()) {
+                return Err(provider_error("provider_setup_unsupported"));
+            }
+        } else if !supported {
+            return Err(provider_error("provider_not_supported"));
+        }
+        json!({
+            "id": id, "machineId": mid, "cliType": cli_type,
+            "agentType": if cli_type == "custom" { format!("custom-{id}") } else { agent_type.clone() },
+            "env": {},
+        })
+    };
+    let advanced = ["description", "envPatch", "runtimeOverrides"];
+    if base.is_some()
+        && advanced.iter().any(|k| !fields[*k].is_null())
+        && fields["detailRevision"].as_str() != view_revision.map(|r| r.to_string()).as_deref()
+    {
+        return Err(provider_error("provider_conflict"));
+    }
+    if let Some(description) = fields["description"].as_str() {
+        config["description"] = json!(description);
+    }
+    let patch = fields["envPatch"].as_object().cloned().unwrap_or_default();
+    for (key, value) in &patch {
+        match value {
+            Value::Null => {
+                if let Some(env) = config["env"].as_object_mut() {
+                    env.remove(key);
+                }
+            }
+            Value::String(s) if !s.contains('\0') => config["env"][key] = json!(s),
+            _ => return Err(provider_error("invalid_provider_env")),
+        }
+    }
+    if let Some(overrides) = fields["runtimeOverrides"].as_object() {
+        let kept: serde_json::Map<String, Value> = overrides
+            .iter()
+            .filter(|(k, v)| PROVIDER_OVERRIDE_KEYS.contains(&k.as_str()) && !v.is_null())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        config["runtimeOverrides"] = Value::Object(kept);
+    }
+    config["name"] = json!(name);
+    config["prompt"] = json!(text_of(&fields["prompt"]));
+    let command = text_of(&fields["command"]).trim().to_string();
+    if cli_type == "custom" {
+        if !command.is_empty() {
+            let mut launch = config["customAcp"].as_object().cloned().unwrap_or_default();
+            launch.insert("command".to_string(), json!(command));
+            launch.insert("args".to_string(), json!(field_args));
+            config["customAcp"] = Value::Object(launch);
+        } else if base.is_none() || text_of(&config["customAcp"]["command"]).is_empty() {
+            return Err(provider_error("invalid_provider_command"));
+        }
+    } else if !command.is_empty() || !field_args.is_empty() {
+        return Err(provider_error("invalid_provider_command"));
+    }
+    let mut env = serde_json::Map::new();
+    for (key, value) in config["env"].as_object().into_iter().flatten() {
+        env.insert(key.clone(), json!(text_of(value)));
+    }
+    for key in &hidden {
+        if !env.contains_key(key) && patch.get(key).is_none_or(|v| !v.is_null()) {
+            env.insert(key.clone(), Value::Null);
+        }
+    }
+    config["env"] = Value::Object(env);
+    let has_override = config["runtimeOverrides"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(_, v)| {
+            v.as_array().map_or(
+                v.as_str().is_some_and(|s| !s.is_empty()) || v.as_bool() == Some(true),
+                |a| !a.is_empty(),
+            )
+        });
+    let setup = base.is_none()
+        && cli_type == "builtin"
+        && machine.item.supports_setup
+        && agent_type != "deepseek"
+        && (!has_override || !config["codexAuth"].is_null());
+    let expected_revision = match base {
+        Some(_) => fields["detailRevision"]
+            .as_str()
+            .and_then(|r| r.parse::<u64>().ok())
+            .filter(|r| *r > 0)
+            .or(view_revision)
+            .map_or(Value::Null, |r| json!(r)),
+        None => Value::Null,
+    };
+    let mut payload = json!({ "expectedRevision": expected_revision, "config": config });
+    if setup {
+        payload["setup"] = json!(true);
+    }
+    call("save", payload).await?;
+    let launch = &config["customAcp"];
+    let provider = lody_mobile_projection::ProviderItem {
+        id: id.clone(),
+        machine_id: mid.to_string(),
+        name: name.clone(),
+        prompt: text_of(&config["prompt"]).to_string(),
+        cli_type,
+        agent_type: text_of(&config["agentType"]).to_string(),
+        command: text_of(&launch["command"]).to_string(),
+        args: launch["args"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect(),
+        read_only: false,
+        needs_review: None,
+    };
+    Ok(if setup {
+        AgentChange {
+            setup: Some(lody_mobile_projection::ProviderSetup {
+                id,
+                machine_id: mid.to_string(),
+                name,
+                agent_type: provider.agent_type,
+                status: "queued".to_string(),
+                attempt: 1,
+                can_retry: false,
+                can_delete: true,
+                failure_code: None,
+            }),
+            ..AgentChange::default()
+        }
+    } else {
+        AgentChange {
+            provider: Some(provider),
+            ..AgentChange::default()
+        }
+    })
+}
+
+fn apply_agent_change(
+    result: &mut lody_mobile_projection::AgentProvidersResult,
+    change: AgentChange,
+) {
+    let removed: BTreeSet<String> = change
+        .remove_provider
+        .iter()
+        .chain(change.provider.as_ref().map(|p| &p.id))
+        .cloned()
+        .collect();
+    result.providers.retain(|p| !removed.contains(&p.id));
+    if let Some(kept) = &change.kept {
+        for p in &mut result.providers {
+            if &p.id == kept {
+                p.needs_review = None;
+            }
+        }
+    }
+    result.providers.extend(change.provider);
+    result.setups.retain(|s| {
+        Some(&s.id) != change.remove_setup.as_ref()
+            && Some(&s.id) != change.setup.as_ref().map(|n| &n.id)
+    });
+    result.setups.extend(change.setup);
+    result.review = change.review;
+}
+
+/// `agentProviders` actions other than `list`.
+async fn agent_providers_change(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    coord: &WorkspaceCatalogCoordinator,
+    snap: &crate::catalog_sync::CatalogSyncSnapshot,
+    user_id: Option<&str>,
+    params: &Value,
+) -> PortResult<lody_mobile_projection::AgentProvidersResult> {
+    let action = text_of(&params["action"]);
+    if action != "reviewRead" {
+        require_writable(runtime, ws)?;
+    }
+    let selected = match action {
+        "delete" | "refresh" => text_of(&params["base"]["machineId"]),
+        "retrySetup" | "deleteSetup" => text_of(&params["setup"]["machineId"]),
+        _ => text_of(&params["machineId"]),
+    }
+    .to_string();
+    let mut rows = snap.machine_rows.clone();
+    if let Some(fresh) = super::read_machine_rows(runtime, ws, &selected).await {
+        rows.insert(selected.clone(), fresh);
+    }
+    let mut result = build_agent_providers_list(
+        &snap.meta_rows,
+        &rows,
+        user_id,
+        &snap.presence,
+        Some(&selected),
+    )
+    .map_err(provider_error)?;
+    let machine = provider_machine(&result, &selected)?;
+    if machine.item.read_only {
+        return Err(provider_error("setting_read_only"));
+    }
+    if action == "refresh" {
+        if !machine.item.online {
+            return Err(provider_error("machine_unavailable"));
+        }
+        let base = &params["base"];
+        same_displayed_provider(
+            result
+                .providers
+                .iter()
+                .find(|p| p.id == text_of(&base["id"])),
+            base,
+        )?;
+        let value = best_effort_feature_rpc(
+            runtime,
+            ws,
+            &selected,
+            "machine/acp-capabilities-refresh",
+            json!({ "configId": base["id"], "force": true }),
+        )
+        .await
+        .map_err(|_| provider_error("provider_refresh_unknown"))?;
+        if value["machineId"] != selected.as_str()
+            || value["configId"] != base["id"]
+            || value["cliType"] != base["cliType"]
+            || value["agentType"] != base["agentType"]
+        {
+            return Err(provider_error("provider_refresh_failed"));
+        }
+        let auth_required = value["authRequired"] == true;
+        if value["success"] != true && !auth_required {
+            return Err(provider_error("provider_refresh_failed"));
+        }
+        result.auth_required = Some(auth_required);
+        return Ok(result);
+    }
+    if machine.item.agent_block.as_deref() == Some("outdated") {
+        return Err(provider_error("machine_outdated"));
+    }
+    let change = change_through_machine(runtime, ws, &machine, &result, params).await?;
+    apply_agent_change(&mut result, change);
+    coord.emit_workspace_event("agentProvidersChanged", json!({ "machineId": selected }));
+    Ok(result)
+}
+
+/// The Agent a detail, probe or sign-in names: its machine fields and stored settings.
+struct ProviderTarget {
+    ws: WorkspaceId,
+    coord: Arc<WorkspaceCatalogCoordinator>,
+    machine_id: String,
+    id: String,
+    online: bool,
+    protocol: Value,
+    config: Value,
+    pending: bool,
+    capability: Value,
+    rate_limits_query: bool,
+}
+
+async fn read_provider_target(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: &Value,
+) -> PortResult<ProviderTarget> {
+    let machine_id = super::trimmed_str(params.get("machineId"))
+        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "invalid_params: machineId"))?;
+    let id = super::trimmed_str(params.get("id"))
+        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "invalid_params: id"))?;
+    let user_id = match super::trimmed_str(params.get("userId")) {
+        Some(id) => Some(id),
+        None => runtime.resolved_user_id().await,
+    };
+    let (ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
+    let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
+    let machine_doc_id = format!("machine-{machine_id}");
+    if is_doc_soft_deleted(&snap.meta_rows, &machine_doc_id) {
+        return Err(provider_error("machine_unavailable"));
+    }
+    let fields = doc_fields_from_meta(&snap.meta_rows, &machine_doc_id);
+    if fields.is_empty() {
+        return Err(provider_error("machine_unavailable"));
+    }
+    if user_id.is_none() || fields.get("ownerUserId").and_then(Value::as_str) != user_id.as_deref()
+    {
+        return Err(provider_error("setting_read_only"));
+    }
+    let rows = match super::read_machine_rows(runtime, &ws, &machine_id).await {
+        Some(rows) => rows,
+        None => snap
+            .machine_rows
+            .get(&machine_id)
+            .cloned()
+            .unwrap_or_default(),
+    };
+    let row = |kind: &str| {
+        rows.iter()
+            .find(|r| r.key.len() == 2 && r.key[0] == kind && r.key[1] == id.as_str())
+            .and_then(|r| r.value.clone())
+            .unwrap_or(Value::Null)
+    };
+    let direct = row("agentConfig");
+    let pending = direct["id"] != id.as_str();
+    let config = if pending {
+        row("providerSetup")["config"].clone()
+    } else {
+        direct
+    };
+    if config["id"] != id.as_str()
+        || config["machineId"] != machine_id.as_str()
+        || !row("providerSetupCancellation").is_null()
+    {
+        return Err(provider_error("provider_not_found"));
+    }
+    let capability = row("acpCapability");
+    let online = snap.presence.state == lody_mobile_projection::MachinePresenceState::Live
+        && snap.presence.online_machine_ids.contains(&machine_id);
+    Ok(ProviderTarget {
+        ws,
+        coord,
+        rate_limits_query: capability["rateLimits"]["query"] == true,
+        capability,
+        machine_id,
+        id,
+        online,
+        protocol: fields
+            .get("protocolCapabilities")
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+        config,
+        pending,
+    })
+}
+
+/// `capabilityProjection` in `provider-detail.ts`; sensitive option ids never cross.
+fn provider_capabilities(raw: &Value, config: &Value) -> Value {
+    let sensitive = |id: &str| {
+        let lower = id.to_ascii_lowercase();
+        ["secret", "password", "token", "authorization"]
+            .iter()
+            .any(|w| lower.contains(w))
+            || lower.match_indices("api").any(|(i, _)| {
+                let rest = &lower[i + 3..];
+                rest.starts_with("key") || rest.get(1..).is_some_and(|r| r.starts_with("key"))
+            })
+    };
+    let choices = |raw: &Value, id_key: &str| -> Vec<Value> {
+        raw.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let id = item[id_key].as_str().or_else(|| item["value"].as_str())?;
+                (!id.is_empty()).then(|| {
+                    let name = item["name"]
+                        .as_str()
+                        .or_else(|| item["label"].as_str())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or(id);
+                    json!({ "id": id, "name": name })
+                })
+            })
+            .collect()
+    };
+    let auth_methods: Vec<Value> = raw["authMethods"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["type"] == "agent" && !text_of(&m["id"]).is_empty())
+        .map(|m| {
+            let id = text_of(&m["id"]);
+            let name = m["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(id);
+            json!({ "id": id.chars().take(1024).collect::<String>(),
+                    "name": name.chars().take(4096).collect::<String>() })
+        })
+        .collect();
+    let options: Vec<Value> = raw["configOptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|o| !text_of(&o["id"]).is_empty() && !sensitive(text_of(&o["id"])))
+        .map(|o| {
+            let id = text_of(&o["id"]);
+            let mut option = json!({
+                "id": id,
+                "name": o["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(id),
+                "type": if o["type"] == "boolean" { "boolean" } else { "select" },
+                "choices": o["options"].as_array().into_iter().flatten().flat_map(|item| {
+                    if item["options"].is_array() {
+                        choices(&item["options"], "id")
+                    } else {
+                        choices(&json!([item]), "id")
+                    }
+                }).collect::<Vec<_>>(),
+            });
+            if o["currentValue"].is_string() || o["currentValue"].is_boolean() {
+                option["value"] = o["currentValue"].clone();
+            }
+            option
+        })
+        .collect();
+    json!({
+        "models": choices(&raw["models"], "modelId"),
+        "modes": choices(&raw["modes"], "id"),
+        "sessionTitle": raw["sessionTitle"] == true
+            && !(config["cliType"] == "builtin" && config["agentType"] == "codex"),
+        "authMethods": auth_methods,
+        "options": options,
+    })
+}
+
+/// `providerDetail`: the machine's stored view wins over the published display row.
+pub(super) async fn handle_agent_provider_detail(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let target = read_provider_target(runtime, effective_workspace, &params).await?;
+    let mut config = target.config.clone();
+    let mut revision = None;
+    let mut env_keys = None;
+    if target.online
+        && protocol_number(&target.protocol, "machineAgentConfig") >= 1.0
+        && let Ok(view) =
+            agent_config_view(runtime, &target.ws, &target.machine_id, &target.id).await
+    {
+        revision = view["revision"].as_u64().map(|r| r.to_string());
+        let names = view["env"].as_object().cloned().unwrap_or_default();
+        env_keys = Some(
+            names
+                .keys()
+                .map(|k| json!({ "key": k, "hasValue": true }))
+                .collect::<Vec<_>>(),
+        );
+        let readable: serde_json::Map<String, Value> = names
+            .iter()
+            .filter_map(|(k, e)| e["value"].as_str().map(|v| (k.clone(), json!(v))))
+            .collect();
+        config = view;
+        config["env"] = Value::Object(readable);
+    }
+    let env = config["env"].as_object().cloned().unwrap_or_default();
+    let endpoints: Vec<Value> = env
+        .iter()
+        .filter(|(k, _)| PROVIDER_ENDPOINT_KEYS.contains(&k.as_str()))
+        .filter_map(|(k, v)| {
+            let url = text_of(v).trim();
+            let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"]
+                .iter()
+                .any(|p| url.starts_with(p));
+            let safe = (url.starts_with("https://") || local)
+                && !url.contains('@')
+                && !url.contains('?')
+                && !url.contains('#');
+            safe.then(|| json!({ "key": k, "value": url.trim_end_matches('/') }))
+        })
+        .collect();
+    let mut overrides = serde_json::Map::new();
+    for key in PROVIDER_OVERRIDE_KEYS {
+        let value = &config["runtimeOverrides"][key];
+        if !(value.is_null() || key == "codexPath" && text_of(value).starts_with('\0')) {
+            overrides.insert(key.to_string(), value.clone());
+        }
+    }
+    let cli_type = text_of(&config["cliType"]);
+    let agent_type = text_of(&config["agentType"]);
+    let protocol = &target.protocol;
+    let supports_rate_limits =
+        protocol_number(protocol, "providerRateLimitsRefresh") >= 1.0 && target.rate_limits_query;
+    let mut unavailable = Vec::new();
+    if !supports_rate_limits {
+        unavailable.push(json!({ "action": "rate-limits-refresh",
+            "reason": "provider_quota_capability_missing" }));
+    }
+    if cli_type == "custom"
+        || (cli_type == "builtin"
+            && !["kimi", "devin", "grok", "claude", "codex", "pi"].contains(&agent_type))
+    {
+        for action in ["binary-status", "binary-install"] {
+            unavailable.push(json!({ "action": action, "reason": "provider_runtime_not_managed" }));
+        }
+    }
+    if cli_type != "builtin"
+        || agent_type != "pi"
+        || protocol_number(protocol, "piExtensions") < 1.0
+    {
+        unavailable.push(json!({ "action": "pi-extension-scan",
+            "reason": "machine_capability_missing" }));
+    }
+    if agent_type == "sorbet" {
+        for action in ["sorbetCredentials", "sorbetProviders"] {
+            let reason = if protocol_number(protocol, &format!("{action}Remote")) >= 1.0 {
+                "encrypted_feature_transport_unavailable"
+            } else {
+                "machine_capability_missing"
+            };
+            unavailable.push(json!({ "action": action, "reason": reason }));
+        }
+    }
+    let title = &config["titleGeneration"];
+    let title_generation = if title.is_null() {
+        Value::Null
+    } else {
+        let values: serde_json::Map<String, Value> = title["configOptionValues"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, v)| {
+                let lower = k.to_ascii_lowercase();
+                ![
+                    "secret",
+                    "password",
+                    "token",
+                    "apikey",
+                    "api_key",
+                    "api-key",
+                    "authorization",
+                ]
+                .iter()
+                .any(|w| lower.contains(w))
+                    && (v.is_string() || v.is_boolean())
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        json!({ "configOptionValues": values })
+    };
+    let mut detail = json!({
+        "id": target.id,
+        "machineId": target.machine_id,
+        "revision": revision.unwrap_or_else(|| {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(config.to_string().as_bytes()))
+        }),
+        "description": text_of(&config["description"]),
+        "env": env_keys.unwrap_or_else(|| env.iter()
+            .map(|(k, v)| json!({ "key": k, "hasValue": !text_of(v).is_empty() })).collect()),
+        "endpoints": endpoints,
+        "runtimeOverrides": overrides,
+        "titleGeneration": title_generation,
+        "capabilities": provider_capabilities(&target.capability, &config),
+        "supportsAuthentication": cli_type == "builtin"
+            || protocol_number(protocol, "acpProtocolAuthentication") >= 2.0,
+        "supportsMethodSelection": protocol_number(protocol, "acpAuthenticationMethodSelection") >= 1.0,
+        "supportsCodexProfiles": protocol_number(protocol, "codexAuthProfiles") >= 1.0,
+        "supportsPiExtensions": protocol_number(protocol, "piExtensions") >= 1.0,
+        "supportsRateLimitsRefresh": supports_rate_limits,
+        "unavailableActions": unavailable,
+    });
+    let codex = &config["codexAuth"];
+    if codex.is_object()
+        && (codex["mode"] != "api-key" || text_of(&codex["baseUrl"]).starts_with("https://"))
+    {
+        detail["codexAuth"] = codex.clone();
+    }
+    Ok(detail)
+}
+
+/// `probeProvider`: refreshes the Agent's ACP capabilities on its machine.
+pub(super) async fn handle_agent_provider_probe(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
+    let target = read_provider_target(runtime, effective_workspace, &params).await?;
+    if target.pending {
+        return Err(provider_error("provider_setup_busy"));
+    }
+    let value = best_effort_feature_rpc(
+        runtime,
+        &target.ws,
+        &target.machine_id,
+        "machine/acp-capabilities-refresh",
+        json!({ "configId": target.id, "force": true }),
+    )
+    .await
+    .map_err(|_| provider_error("provider_refresh_unknown"))?;
+    if value["machineId"] != target.machine_id.as_str()
+        || value["configId"] != target.id.as_str()
+        || value["cliType"] != target.config["cliType"]
+        || value["agentType"] != target.config["agentType"]
+    {
+        return Err(provider_error("provider_refresh_failed"));
+    }
+    let mut capability = value["capability"].clone();
+    if !capability.is_object() {
+        capability = json!({});
+    }
+    if !value["authMethods"].is_null() {
+        capability["authMethods"] = value["authMethods"].clone();
+    }
+    Ok(json!({
+        "success": value["success"] == true,
+        "authRequired": value["authRequired"] == true,
+        "capabilities": provider_capabilities(&capability, &target.config),
+    }))
+}
+
+fn auth_state(flow_id: &str, status: &str) -> Value {
+    json!({
+        "flowId": flow_id, "status": status, "methods": [], "fields": [],
+        "acceptsAuthorizationCode": false, "requiresAuthorizationConsent": false,
+    })
+}
+
+fn auth_terminal(state: &Value) -> bool {
+    matches!(
+        state["status"].as_str(),
+        Some("authenticated" | "cancelled" | "error")
+    )
+}
+
+/// The final `machine/acp-authenticate` reply as the flow's state (`accept` with `final`).
+fn auth_final_state(flow_id: &str, value: &Value) -> Option<Value> {
+    if value["disposition"] == "input-accepted" {
+        return None;
+    }
+    let status = match value["disposition"].as_str() {
+        Some("authenticated")
+            if value["success"] == true
+                && value["authRequired"] != true
+                && value["capabilitiesRefreshed"] != false =>
+        {
+            "authenticated"
+        }
+        Some("cancelled" | "not-running") => "cancelled",
+        Some("method-required") => "method-required",
+        _ => "error",
+    };
+    let mut state = auth_state(flow_id, status);
+    state["methods"] = provider_capabilities(
+        &json!({ "authMethods": value["authMethods"] }),
+        &json!({}),
+    )["authMethods"]
+        .clone();
+    if status == "error" {
+        state["errorCode"] = json!(if value["authRequired"] == true {
+            "provider_auth_required"
+        } else {
+            "provider_auth_failed"
+        });
+    }
+    Some(state)
+}
+
+/// `auth` in `provider-rpc.ts`. The start reply settles the flow in the background and
+/// publishes `agentProviderAuthChanged`. Interactive `submit` needs the sealing key the
+/// machine sends as progress, which the single-reply Streams RPC lane does not deliver.
+pub(super) async fn handle_agent_provider_auth(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let flow_id = super::trimmed_str(params.get("flowId"))
+        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "invalid_params: flowId"))?;
+    let action = text_of(&params["action"]).to_string();
+    let Some(ref ws_for_gate) = effective_workspace else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: workspaceId is required",
+        ));
+    };
+    pregate_workspace_write(runtime, ws_for_gate).await?;
+    let target = read_provider_target(runtime, effective_workspace, &params).await?;
+    if target.config["cliType"] != "builtin"
+        && protocol_number(&target.protocol, "acpProtocolAuthentication") < 2.0
+    {
+        return Err(provider_error("provider_auth_unsupported"));
+    }
+    let scope = json!([target.ws.0, target.machine_id, target.id]).to_string();
+    let flows = runtime.provider_auth_flows();
+    let existing = flows.lock().get(&flow_id).cloned();
+    if let Some((flow_scope, _)) = &existing
+        && flow_scope != &scope
+    {
+        return Err(provider_error("provider_auth_scope_mismatch"));
+    }
+    match action.as_str() {
+        "start" => {
+            if let Some((_, state)) = existing {
+                return Ok(state);
+            }
+            if !params["methodId"].is_null()
+                && protocol_number(&target.protocol, "acpAuthenticationMethodSelection") < 1.0
+            {
+                return Err(provider_error("provider_auth_method_unsupported"));
+            }
+            if !target.online {
+                return Err(provider_error("machine_unavailable"));
+            }
+            let state = auth_state(&flow_id, "starting");
+            {
+                let mut guard = flows.lock();
+                if guard.values().any(|(s, st)| {
+                    s == &scope
+                        && !auth_terminal(st)
+                        && !(st["status"] == "method-required" && st["interactionId"].is_null())
+                }) {
+                    return Err(provider_error("provider_auth_running"));
+                }
+                if guard.len() >= MAX_PROVIDER_AUTH_FLOWS {
+                    let old = guard
+                        .iter()
+                        .find(|(_, (_, st))| auth_terminal(st))
+                        .map(|(k, _)| k.clone())
+                        .ok_or_else(|| provider_error("provider_auth_capacity"))?;
+                    guard.remove(&old);
+                }
+                guard.insert(flow_id.clone(), (scope.clone(), state.clone()));
+            }
+            let mut request = json!({ "action": "start", "requestId": flow_id,
+                "configId": target.id, "rpcSecretVersion": 2 });
+            if let Some(method) = params["methodId"].as_str() {
+                request["methodId"] = json!(method);
+            }
+            let rpc = runtime.host_bridge_arc();
+            let ws = target.ws.clone();
+            let machine_id = target.machine_id.clone();
+            let agent_type = target.config["agentType"].clone();
+            let coord = Arc::clone(&target.coord);
+            tokio::spawn(async move {
+                let reply = match rpc.remote_machine_rpc() {
+                    Some(port) => match crate::util::random_uuid_v4() {
+                        Ok(req) => port
+                            .send_feature_rpc(
+                                &ws,
+                                &lody_ports::MachineId(machine_id.clone()),
+                                &req,
+                                "machine/acp-authenticate",
+                                request,
+                                None,
+                            )
+                            .await
+                            .map(|r| r.result),
+                        Err(err) => Err(err),
+                    },
+                    None => Err(PortError::capability_unavailable("remote_machine_rpc")),
+                };
+                let next = match reply {
+                    Ok(value)
+                        if value["machineId"] == machine_id.as_str()
+                            && value["agentType"] == agent_type
+                            && value["requestId"] == flow_id.as_str()
+                            && value["type"] == "machine/acp-authenticate_response" =>
+                    {
+                        auth_final_state(&flow_id, &value)
+                    }
+                    _ => {
+                        let mut state = auth_state(&flow_id, "error");
+                        state["errorCode"] = json!("provider_auth_unknown");
+                        Some(state)
+                    }
+                };
+                let Some(next) = next else { return };
+                let mut guard = flows.lock();
+                let Some((_, current)) = guard.get_mut(&flow_id) else {
+                    return;
+                };
+                if auth_terminal(current) {
+                    return;
+                }
+                *current = next.clone();
+                drop(guard);
+                coord.emit_workspace_event("agentProviderAuthChanged", next);
+            });
+            Ok(state)
+        }
+        "status" => existing
+            .map(|(_, state)| state)
+            .ok_or_else(|| provider_error("provider_auth_not_found")),
+        "cancel" => {
+            let Some((_, state)) = existing else {
+                return Err(provider_error("provider_auth_not_found"));
+            };
+            if auth_terminal(&state) {
+                return Ok(state);
+            }
+            let request = json!({ "requestId": crate::util::random_uuid_v4()?,
+                "authenticationRequestId": flow_id, "action": "cancel" });
+            let next = match best_effort_feature_rpc(
+                runtime,
+                &target.ws,
+                &target.machine_id,
+                "machine/acp-authenticate",
+                request,
+            )
+            .await
+            {
+                Ok(value) => auth_final_state(&flow_id, &value).unwrap_or(state),
+                Err(_) => {
+                    let mut state = auth_state(&flow_id, "error");
+                    state["errorCode"] = json!("provider_auth_unknown");
+                    state
+                }
+            };
+            if let Some((_, current)) = flows.lock().get_mut(&flow_id) {
+                *current = next.clone();
+            }
+            target
+                .coord
+                .emit_workspace_event("agentProviderAuthChanged", next.clone());
+            Ok(next)
+        }
+        "submit" => {
+            if existing.is_none() {
+                return Err(provider_error("provider_auth_not_found"));
+            }
+            Err(provider_error("provider_auth_key_missing"))
+        }
+        other => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid_params: agentProviderAuth.{other}"),
+        )),
+    }
 }

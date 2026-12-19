@@ -236,6 +236,25 @@ fn delete_worktree_script_dir(data_dir: &Path, local_project_id: &str) {
     );
 }
 
+#[derive(Clone)]
+pub(crate) struct ProjectControlHost {
+    pub(crate) service: Arc<dyn ApplicationService>,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) home_dir: String,
+    pub(crate) machine_id: String,
+}
+
+impl From<&ServerState> for ProjectControlHost {
+    fn from(st: &ServerState) -> Self {
+        Self {
+            service: Arc::clone(&st.service),
+            data_dir: st.data_dir.clone(),
+            home_dir: st.home_dir.clone(),
+            machine_id: st.machine_id.clone(),
+        }
+    }
+}
+
 pub(crate) async fn handle_project_control(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -244,14 +263,135 @@ pub(crate) async fn handle_project_control(
     if let Err(err) = check_token(&headers, &st.token) {
         return err.into_response();
     }
-    match handle_project_control_inner(st, payload).await {
+    let host = ProjectControlHost::from(st.as_ref());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    match handle_project_control_inner(host, caller, payload).await {
         Ok(resp) => resp.into_response(),
         Err(err) => err.into_response(),
     }
 }
 
+#[derive(serde::Serialize)]
+struct RemoteProjectControlErr<'a> {
+    ok: bool,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    error: &'a str,
+    message: &'a str,
+}
+
+fn remote_project_err_value(kind: &str, error: &str, message: &str) -> PortResult<Value> {
+    serde_json::to_value(RemoteProjectControlErr {
+        ok: false,
+        kind,
+        error,
+        message,
+    })
+    .map_err(|err| PortError::from_source(PortErrorKind::Internal, "serialize failed", err))
+}
+
+pub(crate) async fn execute_remote_project_control(
+    host: ProjectControlHost,
+    local_user_id: &str,
+    workspace_id: &WorkspaceId,
+    payload: &Value,
+) -> PortResult<Value> {
+    if host.service.is_workspace_encrypted(&workspace_id.0) {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_feature_unavailable",
+        ));
+    }
+    let mut request = payload
+        .get("request")
+        .filter(|v| v.is_object())
+        .unwrap_or(payload)
+        .clone();
+    let Some(obj) = request.as_object_mut() else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "request body must be a JSON object",
+        ));
+    };
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local-project/control")
+        .to_string();
+    if let Some(req_user) = obj
+        .get("requestedByUserId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && req_user != local_user_id
+    {
+        return remote_project_err_value(
+            &kind,
+            "access_denied",
+            "requestedByUserId does not match local machine user",
+        );
+    }
+    if obj.get("requestedByUserId").is_some()
+        && !obj["requestedByUserId"].is_null()
+        && obj["requestedByUserId"].as_str().is_none()
+    {
+        return remote_project_err_value(
+            &kind,
+            "invalid_request",
+            "requestedByUserId must be a string",
+        );
+    }
+    for key in ["workspaceId", "workspace"] {
+        if let Some(val) = obj.get(key)
+            && !val.is_null()
+        {
+            let Some(raw) = val.as_str().map(str::trim) else {
+                return remote_project_err_value(
+                    &kind,
+                    "invalid_request",
+                    &format!("{key} must be a string"),
+                );
+            };
+            if raw == "*" || (!raw.is_empty() && raw != workspace_id.0) {
+                return remote_project_err_value(
+                    &kind,
+                    "access_denied",
+                    &format!("{key} '{raw}' does not match authorized workspace"),
+                );
+            }
+        }
+    }
+    // Pin workspace scope strictly to the verified Streams workspace.
+    obj.insert(
+        "workspaceId".to_string(),
+        Value::String(workspace_id.0.clone()),
+    );
+    if obj.contains_key("workspace") {
+        obj.insert(
+            "workspace".to_string(),
+            Value::String(workspace_id.0.clone()),
+        );
+    }
+    // Safe workspace-scoped LocalHost after verifying workspace membership, non-E2EE,
+    // machineId match (checked below), pinned workspaceId, and non-spoofed requestedByUserId.
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(lody_app::UserId(local_user_id.to_string())),
+    };
+    match handle_project_control_inner(host, caller, request).await {
+        Ok(Json(value)) => Ok(value),
+        Err((_status, Json(value))) => Ok(value),
+    }
+}
+
 async fn handle_project_control_inner(
-    st: Arc<ServerState>,
+    st: ProjectControlHost,
+    caller: VerifiedPrincipal,
     payload: Value,
 ) -> Result<Json<Value>, ProjectControlError> {
     if !payload.is_object() {
@@ -260,10 +400,6 @@ async fn handle_project_control_inner(
             "request body must be a JSON object",
         ));
     }
-    let caller = VerifiedPrincipal::LocalHost {
-        caller_pid: None,
-        account_id: None,
-    };
     let Some(kind) = payload
         .get("type")
         .and_then(Value::as_str)

@@ -90,7 +90,19 @@ const startLocalLoroDevServer = async (): Promise<LocalLoroDevServer> => {
   const dbPath = path.join(tempDir, 'dev.sqlite');
   const child = spawn(
     process.execPath,
-    [loroCliBinPath, 'dev', '--host', '127.0.0.1', '--port', '0', '--db-path', dbPath, '--json'],
+    [
+      loroCliBinPath,
+      'dev',
+      '--protocol',
+      'http1',
+      '--host',
+      '127.0.0.1',
+      '--port',
+      '0',
+      '--db-path',
+      dbPath,
+      '--json',
+    ],
     {
       cwd: packageRoot,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -179,9 +191,12 @@ const startLocalLoroDevServer = async (): Promise<LocalLoroDevServer> => {
 
 describe.runIf(runIntegrationTests)('loro streams rpc integration', () => {
   let localServer: LocalLoroDevServer | null = null;
+  const bucketId = `rpc-${randomUUID()}`;
 
   beforeAll(async () => {
     localServer = await startLocalLoroDevServer();
+    const created = await fetch(`${localServer.baseUrl}/ds/${bucketId}`, { method: 'PUT' });
+    expect(created.status).toBe(201);
   }, 30_000);
 
   afterAll(async () => {
@@ -193,7 +208,6 @@ describe.runIf(runIntegrationTests)('loro streams rpc integration', () => {
       throw new Error('Local loro dev server was not started');
     }
 
-    const bucketId = `rpc-${randomUUID()}`;
     const streamId = `workspace-${randomUUID()}:rpc:req:machine-${randomUUID()}`;
     const streamClient = createLoroStreamsJsonStreamClient({
       bucketId,
@@ -212,7 +226,6 @@ describe.runIf(runIntegrationTests)('loro streams rpc integration', () => {
 
     const workspaceId = `workspace-${randomUUID()}` as WorkspaceId;
     const machineId = `machine-${randomUUID()}` as MachineId;
-    const bucketId = `rpc-${randomUUID()}`;
     const baseUrl = localServer.baseUrl;
     const createStreamClient = () =>
       createLoroStreamsJsonStreamClient({
@@ -281,7 +294,6 @@ describe.runIf(runIntegrationTests)('loro streams rpc integration', () => {
 
     const workspaceId = `workspace-${randomUUID()}` as WorkspaceId;
     const machineId = `machine-${randomUUID()}` as MachineId;
-    const bucketId = `rpc-${randomUUID()}`;
     const baseUrl = localServer.baseUrl;
     const createStreamClient = () =>
       createLoroStreamsJsonStreamClient({

@@ -100,6 +100,35 @@ impl LodyExternalDocBridge {
         }
     }
 
+    /// Closes all external document subscriptions and clears state scoped to `workspace_id`
+    /// (`REQ-SYNC-07`), aborting forwarder tasks strictly outside the state mutex.
+    pub(crate) fn close_workspace(&self, workspace_id: &WorkspaceId) {
+        let drained: Vec<OpenDocEntry> = {
+            let mut state = self.state.lock();
+            state.degraded_remotes.remove(workspace_id);
+            if state.active_workspace.as_ref() == Some(workspace_id) {
+                state.active_workspace = None;
+            }
+            state.raw_pins.retain(|_, ws| ws != workspace_id);
+            let keys: Vec<String> = state
+                .open_docs
+                .iter()
+                .filter(|(_, entry)| &entry.workspace_id == workspace_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut removed = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(entry) = state.open_docs.remove(&key) {
+                    removed.push(entry);
+                }
+            }
+            removed
+        };
+        for entry in drained {
+            entry.forwarder_task.abort();
+        }
+    }
+
     /// Closes all active external document subscriptions (e.g. during client shutdown).
     pub(crate) fn close_all(&self) {
         let drained = {

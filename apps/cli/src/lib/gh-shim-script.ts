@@ -18,6 +18,7 @@ import { createHash } from 'crypto';
 import { GITHUB_CREDENTIAL_ENV_KEYS, LODY_MANAGED_GH_TOKEN_SHA256_ENV } from '@/lib/gh-token-env';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { githubCredentialRuntime } from './github-credential-runtime';
+import { githubScriptHeader } from './github-script-launcher';
 import { ghPrCreateScript } from './gh-pr-create-script';
 import { ensureGitHubGitTransport, type GitTransportLogger } from './github-git-transport';
 
@@ -99,16 +100,7 @@ const resolveExecutableFromPath = (name: string, excludedPath: string): string |
   return null;
 };
 
-const wrapperSourceTemplate = `#!/usr/bin/env node
-'use strict';
-
-// Strip ELECTRON_RUN_AS_NODE once the wrapper itself is running so native gh,
-// mise, hooks, and spawned editors never inherit it.
-for (const key of Object.keys(process.env)) {
-  if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') delete process.env[key];
-}
-
-const { spawn } = require('child_process');
+const wrapperSourceTemplate = `const { spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -775,6 +767,11 @@ const createdPullRequestUrl = (stdout) => {
 };
 const isIntegrationPermissionDenied = (stderr) =>
   /Resource not accessible by integration|Integration must have\\b/i.test(String(stderr || ''));
+// Failures another GitHub identity could plausibly avoid: missing access,
+// invisible resources, or a per-identity rate limit. Usage errors, absent
+// results and network faults fail identically under every identity.
+const isIdentityScopedFailure = (stderr) =>
+  /HTTP (401|403|404)\\b|Bad credentials|Resource not accessible|Could not resolve to a (Repository|PullRequest|Issue)\\b|rate limit|SAML/i.test(String(stderr || ''));
 const isIntegrationDeniedRestBody = (stdout) => {
   const trimmed = String(stdout || '').trim();
   if (!trimmed) return true;
@@ -831,6 +828,7 @@ const main = async () => {
   const args = process.argv.slice(2);
   let pendingIntegrationFailure = null;
   let lastFailureCode = null;
+  const failedSources = [];
   try {
     for await (const attempt of ghEnvironments(ghCommand, args)) {
       if (pendingIntegrationFailure && attempt.source !== 'local') {
@@ -902,9 +900,15 @@ const main = async () => {
         label: ['list'],
       };
       const safeRead = (args[0] === 'api' && !args.some(arg => /^(?:-X|-f|-F|--method|--field|--raw-field|--input)/.test(arg)) && !args.includes('graphql')) || readCommands[normalized[0]]?.includes(normalized[1]);
-      if (!result.output && (safeRead || (singleApi && rejected))) {
+      if (!result.output && ((safeRead && isIdentityScopedFailure(result.stderr)) || (singleApi && rejected))) {
         diagnostic(attempt.source, 'execute', credentialError(rejected ? 'access_denied' : 'command_failed'));
+        failedSources.push(attempt.source);
         continue;
+      }
+      if (safeRead) {
+        // gh's own stderr already explains the failure; keep its exit status.
+        process.exitCode = lastFailureCode;
+        return;
       }
       if (
         !result.output &&
@@ -929,6 +933,13 @@ const main = async () => {
     if (pendingIntegrationFailure && error?.code === 'credentials_exhausted') {
       printFailureGuidance(pendingIntegrationFailure.attempt, pendingIntegrationFailure.stderr);
       process.exitCode = pendingIntegrationFailure.code;
+      return;
+    }
+    // Every identity ran the command and GitHub refused each one: this is a gh
+    // failure shown above, not a lack of credentials.
+    if (lastFailureCode !== null && error?.code === 'credentials_exhausted') {
+      console.error('[Lody GitHub] The command failed with every GitHub identity available to this session (' + failedSources.join(', ') + '); the gh errors above are the cause.');
+      process.exitCode = lastFailureCode;
       return;
     }
     throw error;
@@ -971,11 +982,15 @@ const escapeForSingleQuotedString = (value: string): string =>
 
 const buildGhShimSource = (realGhPath: string | null, brokerStateFilePath?: string): string => {
   const escapedRealPath = realGhPath ? escapeForSingleQuotedString(realGhPath) : '';
-  return wrapperSourceTemplate
-    .split(REAL_GH_PATH_PLACEHOLDER)
-    .join(escapedRealPath)
-    .split(BROKER_STATE_PATH_PLACEHOLDER)
-    .join(escapeForSingleQuotedString(resolveBrokerStatePath(brokerStateFilePath)));
+  return (
+    githubScriptHeader() +
+    '\n' +
+    wrapperSourceTemplate
+      .split(REAL_GH_PATH_PLACEHOLDER)
+      .join(escapedRealPath)
+      .split(BROKER_STATE_PATH_PLACEHOLDER)
+      .join(escapeForSingleQuotedString(resolveBrokerStatePath(brokerStateFilePath)))
+  );
 };
 
 const buildWindowsLauncherSource = (): string =>

@@ -17,7 +17,7 @@ context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stre
 | Protocol drivers   | [V2 driver](drivers/v2/v2-driver.ts), [V1 driver](drivers/v1/v1-driver.ts), [Negotiation valve](drivers/negotiate-connection.ts), [Extensions](drivers/extensions/lody-extensions.ts) | Isolates `@agentclientprotocol/sdk` V2/V1 wire connections, detachable stream negotiation with version caching, shared wire codecs, V1 quirks, and `_lody/*` / `ai.lody/*` extensions. |
 | Process startup    | [Runner](acp-runner.ts)                                                  | Spawns agents under the shared startup gate.                                               |
 | Runtime resolution | [Managed runtimes](managed-agent-runtime.ts)                             | Resolves pinned distributions and verifies their artifacts.                                |
-| Codex credentials  | [Profiles](codex-profile-store.ts), [broker](codex-credential-broker.ts) | Host-bound homes and vault generations; redirect-denying user-side API requests.           |
+| Codex credentials  | [Profiles](codex-profile-store.ts), [vault](codex-credential-vault.ts), [broker](codex-credential-broker.ts) | Host-bound homes, owner-only private file vault generations, and redirect-denying user-side API requests. |
 | Managed profiles   | [Facade](managed-profile.ts), [storage](profile-storage.ts), [leases](profile-process-usage.ts), [agent store](agent-profile-store.ts), [shared assets](agent-profile-shared-assets.ts) | Unified profile resolution, session freeze, isolated env/assets (`claude`, `grok`, `minimax`, `codex`), and durable two-file process leases. |
 
 ## Files
@@ -39,8 +39,8 @@ context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stre
   `newSession`/`loadSession` share `acp-session-start-gate.ts`.
 - `acp-session-start-gate.ts` — process-wide start semaphore used by
   `Session.createAgent`, `startLocalAcpAgent`, and history-catalog ACP spawn.
-- `setting.ts` — launch resolution for every agent kind. Sorbet runs the installed
-  `@sorbetai/acp@0.1.0-alpha.44` Node stdio entry with Lody's packaged Node runtime.
+- `setting.ts` — launch resolution for every agent kind. Sorbet runs the pinned
+  `@sorbetai/acp` (`apps/cli/package.json`) Node stdio entry with Lody's packaged Node runtime.
   Missing artifacts fail with reinstall guidance; launch never downloads a substitute.
   Desktop and SEA staging include its isolated production and peer dependency closure.
   Desktop packaging stages the target esbuild executable at its declared exact version;
@@ -57,7 +57,8 @@ context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stre
   contracts ([decision and ablations](../../../../.agents/notes/implemented/feature/2026-09-30-builtin-devin.md)).
   [Sorbet authentication and control](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)
   sends interactive sign-in, credential metadata, logout, Provider reads, model refresh,
-  and model catalog reads directly through `@sorbetai/control@0.1.0-alpha.44` against the same
+  model catalog reads, Host settings (including `locale`), and external/Pi plugin scanning and
+  `plugins.json` configuration directly through the pinned `@sorbetai/control` package against the same
   `<LodyDataDir>/sorbet` directory. Creates, edits and removals use the shared service’s advertised
   custom Provider extension so its live registry and stored definitions change together. Closing
   the management connection does not stop the service. Authentication prompts and progress use
@@ -298,6 +299,15 @@ that command through the existing encrypted remote authentication-input channel.
 The command uses the selected managed runtime or `antigravityPath`, keeps its
 normal credential store, and disables auto-update.
 
+agy reports some upstream failures as assistant text (`\n⚠ <title>\n`) and ends
+the turn normally. AgentClient intercepts its account-verification banner
+(`⚠ Verification Required`) during an active prompt and rejects the prompt as an
+auth-required error carrying `ChatFailedCode` `antigravity_verification_required`;
+the UI shows dedicated verification guidance without the sign-in panel, since
+re-authenticating does not clear Google's account requirement. Lody does not
+read or persist provider verification URLs/tokens: the failure notice is
+code-only, never saved as assistant text, and never used as the session title.
+
 New Provider discovery omits `registry/antigravity-acp`. Persisted Providers retain
 the old fixed binary launch definition and show a Legacy label; neither Provider
 identity nor native session IDs are rewritten. Create a builtin Provider for new
@@ -420,7 +430,8 @@ Lody. Only the complete Google sign-in URL is sent as progress, not device
 codes inferred from URL parameters or raw terminal output.
 Grok runs the official `login --device-auth`; Claude Code runs the official
 `auth login --claudeai` subscription flow. Codex ChatGPT runs official
-`login --device-auth`; managed API profiles use the existing secret-input interaction
+`login --device-auth`; managed API profiles use the existing secret-input interaction,
+owner-only private file storage (`codex-credential-vault.ts`, `0700` dir / `0600` atomic files),
 and a tools-free Responses probe. [Account profiles](../../../../specs/codex-account-profiles.md)
 owns isolation, generation rotation, concurrency and compatibility guarantees.
 Each new ChatGPT profile lets Codex use its native credential-storage default inside

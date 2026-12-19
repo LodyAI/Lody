@@ -104,24 +104,8 @@ fn view(c: &Value, revision: u64) -> Value {
     let mut v = c.clone();
     v["revision"] = json!(revision);
     if let Some(env) = v["env"].as_object_mut() {
-        for (key, val) in env {
-            let readable = key.to_ascii_uppercase().ends_with("_BASE_URL")
-                && val.as_str().is_some_and(|s| {
-                    !s.chars().any(char::is_control)
-                        && url::Url::parse(s).is_ok_and(|u| {
-                            matches!(u.scheme(), "http" | "https")
-                                && u.has_host()
-                                && u.username().is_empty()
-                                && u.password().is_none()
-                                && u.query().is_none()
-                                && u.fragment().is_none()
-                        })
-                });
-            *val = if readable {
-                json!({"set":true,"value":val})
-            } else {
-                json!({"set":true})
-            };
+        for val in env.values_mut() {
+            *val = json!({"set":true});
         }
     }
     v

@@ -21,15 +21,59 @@ pub use lody_ports::{
     AutomationRegistrationInput, AutomationRunInput, AutomationWaitRecord, BackendProfile,
     BranchListPage, BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage,
     BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo, CODE_COLLAB_MAX_CHECK_PATHS,
-    CapabilitySet, CheckoutBranchOutcome, ClockPort, CloudAttachmentUploadPort,
-    CodeCollabCallContext, CodeCollabCheckPathsOk, CodeCollabCheckPathsRequest,
-    CodeCollabDirEntryKind, CodeCollabEncodedTextPayload, CodeCollabErrorCode,
-    CodeCollabFileIndexSnapshot, CodeCollabInitDirectoryOk, CodeCollabInitDirectoryRequest,
-    CodeCollabListDirEntry, CodeCollabListDirOk, CodeCollabOpenDiffManifestRequest,
-    CodeCollabOpenDiffManifestResponse, CodeCollabOpenTextOk, CodeCollabReadBlobOk,
-    CodeCollabReadBlobRequest, CodeCollabRefreshTextRequest, CodeCollabRefreshTextResponse,
-    CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult, CodeCollabSaveTextRequest,
-    CodeCollabSaveTextResponse, CodeCollabSearchFilesOk, CodeCollabTextFormat, CustomCommandSpec,
+    CODE_COLLAB_V3_CAPABILITY_GENERATION, CODE_COLLAB_V3_DEFAULT_LIMIT,
+    CODE_COLLAB_V3_LOCAL_ENVELOPE_OVERHEAD_BYTES, CODE_COLLAB_V3_MAX_ACCEPT_ENCODINGS,
+    CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES, CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES,
+    CODE_COLLAB_V3_MAX_BLOCKS_PER_RESPONSE, CODE_COLLAB_V3_MAX_CANDIDATES_PER_STEP,
+    CODE_COLLAB_V3_MAX_CHECK_PATHS, CODE_COLLAB_V3_MAX_DIFF_PATHS, CODE_COLLAB_V3_MAX_DIFF_READS,
+    CODE_COLLAB_V3_MAX_KNOWN_KEYS, CODE_COLLAB_V3_MAX_LIMIT, CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
+    CODE_COLLAB_V3_MAX_PATH_BYTES, CODE_COLLAB_V3_MAX_QUERY_BYTES,
+    CODE_COLLAB_V3_MAX_READ_RAW_BYTES, CODE_COLLAB_V3_MAX_SAFE_JS_INT,
+    CODE_COLLAB_V3_MAX_SAVE_BLOCKS, CODE_COLLAB_V3_MAX_TEXT_BYTES, CODE_COLLAB_V3_MAX_TOKEN_LEN,
+    CODE_COLLAB_V3_SAVE_BITMAP_MAX_BYTES, CapabilitySet, CheckoutBranchOutcome, ClockPort,
+    CloudAttachmentUploadPort, CodeCollabCallContext, CodeCollabCheckPathsOk,
+    CodeCollabCheckPathsRequest, CodeCollabDirEntryKind, CodeCollabEncodedTextPayload,
+    CodeCollabErrorCode, CodeCollabFileIndexSnapshot, CodeCollabInitDirectoryOk,
+    CodeCollabInitDirectoryRequest, CodeCollabListDirEntry, CodeCollabListDirOk,
+    CodeCollabOpenDiffManifestRequest, CodeCollabOpenDiffManifestResponse, CodeCollabOpenTextOk,
+    CodeCollabReadBlobOk, CodeCollabReadBlobRequest, CodeCollabRefreshTextRequest,
+    CodeCollabRefreshTextResponse, CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult,
+    CodeCollabSaveTextRequest, CodeCollabSaveTextResponse, CodeCollabSearchFilesOk,
+    CodeCollabTextFormat, CodeCollabV3AbortedStatus, CodeCollabV3BlockEncoding,
+    CodeCollabV3Capabilities, CodeCollabV3CheckEntry, CodeCollabV3CheckEntryKind,
+    CodeCollabV3CheckPage, CodeCollabV3CommittingStatus, CodeCollabV3CommonParams,
+    CodeCollabV3ConflictStatus, CodeCollabV3Consistency, CodeCollabV3ContentMatchesStatus,
+    CodeCollabV3ContextOk, CodeCollabV3ContextRequest, CodeCollabV3ContextResponse,
+    CodeCollabV3Coverage, CodeCollabV3DataBlock, CodeCollabV3DiffBlobDescriptor,
+    CodeCollabV3DiffDetail, CodeCollabV3DiffDetailStatus, CodeCollabV3DiffDetailsOk,
+    CodeCollabV3DiffEntry, CodeCollabV3DiffEntryStatus, CodeCollabV3DiffInlineBlocks,
+    CodeCollabV3DiffInlinePatch, CodeCollabV3DiffPage, CodeCollabV3DiffPatchDescriptor,
+    CodeCollabV3DiffReadItem, CodeCollabV3DiffReadItemErr, CodeCollabV3DiffReadItemError,
+    CodeCollabV3DiffReadItemOk, CodeCollabV3DiffReadItemResult, CodeCollabV3DiffReadOk,
+    CodeCollabV3DiffReadRequest, CodeCollabV3DiffReadResponse, CodeCollabV3DiffRequest,
+    CodeCollabV3DiffResponse, CodeCollabV3DiffSide, CodeCollabV3DiffSource, CodeCollabV3DirEntry,
+    CodeCollabV3DirPage, CodeCollabV3DiskState, CodeCollabV3EncodedBlock,
+    CodeCollabV3EntryOrTooLarge, CodeCollabV3ErrorCode, CodeCollabV3ErrorResponse,
+    CodeCollabV3ErrorStatus, CodeCollabV3FileDescriptor, CodeCollabV3FileIdentity,
+    CodeCollabV3FileInspection, CodeCollabV3FileKind, CodeCollabV3FileOk,
+    CodeCollabV3FileUnchanged, CodeCollabV3InlineRange, CodeCollabV3ItemTooLarge,
+    CodeCollabV3LocateLineFound, CodeCollabV3LocateLineSeeking, CodeCollabV3LocateStepResult,
+    CodeCollabV3MessageBudget, CodeCollabV3MessageEncoding, CodeCollabV3OkStatus,
+    CodeCollabV3PatchSegmentDescriptor, CodeCollabV3PatchStatus, CodeCollabV3QueryFileParams,
+    CodeCollabV3QueryKind, CodeCollabV3QueryRequest, CodeCollabV3QueryResponse,
+    CodeCollabV3ReadBlock, CodeCollabV3ReadOk, CodeCollabV3ReadRequest, CodeCollabV3ReadResponse,
+    CodeCollabV3RichErrorResponse, CodeCollabV3SaveAborted, CodeCollabV3SaveBeginOk,
+    CodeCollabV3SaveClaimOutcome, CodeCollabV3SaveCommitting, CodeCollabV3SaveConflict,
+    CodeCollabV3SaveContentMatches, CodeCollabV3SaveFaultMode, CodeCollabV3SaveLedgerRecord,
+    CodeCollabV3SaveLedgerState, CodeCollabV3SaveOk, CodeCollabV3SavePutOk,
+    CodeCollabV3SaveRequest, CodeCollabV3SaveResponse, CodeCollabV3SaveUnknown,
+    CodeCollabV3SaveUploadExpired, CodeCollabV3SaveUploading, CodeCollabV3SaveWriteOutcome,
+    CodeCollabV3ScanError, CodeCollabV3SearchEntry, CodeCollabV3SearchOrder,
+    CodeCollabV3SearchPage, CodeCollabV3StreamsAuthKind, CodeCollabV3StreamsAuthPort,
+    CodeCollabV3StreamsAuthRequest, CodeCollabV3StreamsContextSnapshot,
+    CodeCollabV3StreamsVerifiedGrant, CodeCollabV3UnchangedResponse, CodeCollabV3UnchangedStatus,
+    CodeCollabV3UnknownStatus, CodeCollabV3UploadExpiredStatus, CodeCollabV3UploadingStatus,
+    CodeCollabV3VerifiedFileRead, CodeCollabV3VerifiedStreamsCaller, CustomCommandSpec,
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
     DelegatedResultRecord, DiffCaptureScope, DiffFileEntry, DirectoryChildEntry, DirectoryListPage,
     EntitlementStatus, EpochMs, ErrorCode, ErrorDisposition, FileSearchResult, HistoryBlock,
@@ -68,7 +112,12 @@ pub use lody_ports::{
     WorkspaceBundleImportOutcome, WorkspaceBundlePlan, WorkspaceBundlePlanRoom,
     WorkspaceBundlePort, WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceSecurityMode,
     encode_uri_component, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
-    platform_machine_monitor_sample_ms,
+    is_valid_v3_accept_encodings, is_valid_v3_content_key, is_valid_v3_diff_rel_path,
+    is_valid_v3_rel_file_path, is_valid_v3_root_id, is_valid_v3_save_id, is_valid_v3_sha256_digest,
+    is_valid_v3_text_format, parse_v3_diff_read_request, parse_v3_diff_request,
+    platform_machine_monitor_sample_ms, validate_v3_diff_read_request, validate_v3_diff_request,
+    validate_v3_query_file_params, validate_v3_query_request, validate_v3_read_request,
+    validate_v3_save_request,
 };
 pub use machine_agent_config::{
     ParsedMachineAgentConfigRpc, authorize_machine_agent_config_caller,
@@ -1277,6 +1326,33 @@ pub trait LocalE2eeControlPort: Send + Sync {
             "e2ee_attachment_unavailable",
         ))
     }
+
+    /// Uploads one opaque encrypted Today image chunk (`today-assets/:assetId/chunks/:n`).
+    fn put_today_asset_chunk(
+        &self,
+        _workspace_id: &str,
+        _asset_id: &str,
+        _index: u32,
+        _ciphertext: &[u8],
+    ) -> PortResult<()> {
+        Err(PortError::with_code(
+            ErrorCode::CapabilityUnavailable,
+            "e2ee_attachment_unavailable",
+        ))
+    }
+
+    /// Downloads one opaque encrypted Today image chunk.
+    fn get_today_asset_chunk(
+        &self,
+        _workspace_id: &str,
+        _asset_id: &str,
+        _index: u32,
+    ) -> PortResult<Vec<u8>> {
+        Err(PortError::with_code(
+            ErrorCode::CapabilityUnavailable,
+            "e2ee_attachment_unavailable",
+        ))
+    }
 }
 
 pub trait ApplicationService: Send + Sync {
@@ -1704,5 +1780,18 @@ pub trait ApplicationService: Send + Sync {
                 "unexpected schedule proposal response",
             )),
         }
+    }
+
+    /// Handles extended Code Collab and File Preview v3 RPCs (`file/list-dir`, `file/preview`,
+    /// `file/download-chunk`, `code-collab/open-{current,all-changes,turn}-diff`).
+    fn code_collab_extended_rpc(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _owner_session_id_hint: Option<&str>,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("codeCollabRpc"))
     }
 }

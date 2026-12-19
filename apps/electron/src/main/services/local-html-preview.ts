@@ -5,6 +5,7 @@ import { extname, isAbsolute, join, parse, relative, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { z } from 'zod'
 import { resolveFilePreviewPath } from '@lody/shared/node/file-preview-path-policy'
+import { refusesPreviewMachine } from './local-machine-identity'
 
 export const HTML_PREVIEW_SCHEME = 'lody-html-preview'
 
@@ -175,7 +176,7 @@ export function openLocalHtmlPreview(
   request: LocalHtmlPreviewRequest,
   localMachineId: string | null
 ): LocalHtmlPreviewResult | null {
-  if (!localMachineId || request.machineId !== localMachineId) return null
+  if (refusesPreviewMachine('html-preview', request.machineId, localMachineId)) return null
   if (request.workspaceRoot != null && !isAbsolute(request.workspaceRoot))
     return {
       status: 'error',

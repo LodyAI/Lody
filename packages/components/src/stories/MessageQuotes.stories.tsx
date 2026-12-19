@@ -62,18 +62,81 @@ const initialItems: ChatStreamItem[] = Array.from({ length: 12 }, (_, index) => 
   },
 }));
 
+const liveNarrationItems: ChatStreamItem[] = [
+  ...initialItems,
+  {
+    type: 'message',
+    sessionId,
+    turnIndex: 12,
+    message: {
+      id: 'quote-source-live',
+      role: 'assistant',
+      finished: false,
+      timestamp: '2026-11-01T00:01:00Z',
+      items: [
+        {
+          type: 'text',
+          text: 'While install runs — checking whether the user customized sidebar width.',
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'live-quote-read-a',
+          title: 'Read settings.ts',
+          kind: 'read',
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: 'file body' } }],
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'live-quote-read-b',
+          title: 'Search sidebar width',
+          kind: 'search',
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: 'matches' } }],
+        },
+        {
+          type: 'text',
+          text: 'Rows are rendering now. Measuring the geometry the user marked.',
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'live-quote-exec',
+          title: 'Measure row geometry',
+          kind: 'execute',
+          status: 'completed',
+          content: [
+            { type: 'terminal_command', command: 'measure-rows' },
+            {
+              type: 'terminal_output',
+              stream: 'combined',
+              output: 'x=275 x=285',
+              exitStatus: { exitCode: 0, signal: null },
+            },
+          ],
+        },
+        {
+          type: 'text',
+          text: 'Reproduced in the fixture: the end-slot centers at x=275 where padding ends at x=285.',
+        },
+      ],
+    },
+  },
+];
+
 function QuoteHarness({
   reject = false,
   initialValue = 'Explain this passage: ',
   initialQuotes = [],
   initialSentQuotes,
   initiallySelected = false,
+  baseItems = initialItems,
 }: {
   reject?: boolean;
   initialValue?: string;
   initialQuotes?: string[];
   initialSentQuotes?: string[];
   initiallySelected?: boolean;
+  baseItems?: ChatStreamItem[];
 }) {
   const [area, setArea] = useState<HTMLDivElement | null>(null);
   const textarea = useRef<ComposerInputElement>(null);
@@ -100,7 +163,7 @@ function QuoteHarness({
   const [value, setValue] = useState(initialDraft.value);
   const [drafts, setDrafts] = useState(initialDraft.drafts);
   const [items, setItems] = useState<ChatStreamItem[]>(() => {
-    if (!initialSentQuotes?.length) return initialItems;
+    if (!initialSentQuotes?.length) return baseItems;
     let sentValue = 'Sent quotes: ';
     const sentDrafts: PastedTextDraft[] = [];
     for (const text of initialSentQuotes) {
@@ -120,10 +183,10 @@ function QuoteHarness({
     const trimmedText = expanded.text.trim();
     const spans = reanchorMessageTextSpansForTrim(expanded.text, trimmedText, expanded.spans);
     return [
-      ...initialItems,
+      ...baseItems,
       {
         type: 'message',
-        turnIndex: initialItems.length,
+        turnIndex: baseItems.length,
         sessionId,
         message: {
           id: 'sent-initial',
@@ -307,6 +370,10 @@ export const QuoteSelection: Story = {
   render: () => (
     <QuoteHarness initialValue="Before " initialQuotes={['Selecting text and scrolling']} />
   ),
+};
+
+export const LiveNarration: Story = {
+  render: () => <QuoteHarness baseItems={liveNarrationItems} />,
 };
 
 export const SelectedQuote: Story = {

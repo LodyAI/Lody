@@ -28,17 +28,20 @@ import {
   type AcpCommandSummary,
   type AcpSessionNotification,
   type AgentConfigCliType,
+  type ChatFailedCode,
   type SessionGoalAction,
   type SessionGoalContent,
   type SessionTurnInputConfig,
   parseSessionNotification,
   SessionContextWindowUsage,
+  type SessionPromptCacheObservation,
   SessionId,
   type WorkspaceId,
   type ModelInfo,
   parseAskUserQuestionElicitationRequest,
   buildAskUserQuestionElicitationResponse,
   formatMcpResolutionProblem,
+  isAbsoluteMcpCommandPath,
   getServerNow,
   ACP_INIT_TIMEOUT_MS as DEFAULT_ACP_INIT_TIMEOUT_MS,
   ACP_NEW_SESSION_TIMEOUT_MS as DEFAULT_ACP_NEW_SESSION_TIMEOUT_MS,
@@ -90,6 +93,9 @@ import {
   parseSteerAppliedParams,
   type AcknowledgedSteerCapability,
 } from './acknowledged-steer';
+import { resolveCommandFromPath } from '@lody/shared/node/process';
+import { getCachedLoginShellEnvSyncLegacy } from './login-shell-env';
+import { mergeLoginShellEnv, withDefaultAcpPathEntries } from './setting';
 import type { SessionMcpCatalogSelector, SessionMcpMount } from './session-mcp-resolver';
 import { WorkspaceSyncUnavailableError } from '@/lib/command-runtime';
 import { isAntigravityServer } from './antigravity-background';
@@ -107,6 +113,7 @@ import {
   parseLodyExtensionMessage,
   resolveAuthoritativeSessionTitle,
 } from './drivers/extensions/lody-extensions';
+import { parseSorbetPromptCacheMeta } from './sorbet-prompt-cache';
 import {
   negotiateWireDriverOnStream,
   type ProtocolVersionCacheStore,
@@ -120,6 +127,7 @@ import {
   getBuiltinToolPermissionOutcome,
   getV1DevinClientCapabilitiesMeta,
   getV1GrokClientIdentifier,
+  readV1AntigravityVerificationError,
   normalizeV1AntigravityToolNotification,
   prefersV1ResumeOverLoad,
   resolveDefaultTerminalCapabilityEnabled,
@@ -153,6 +161,16 @@ import {
 import { AgentSessionRuntimeLegacy } from './runtime/legacy-facade';
 
 export { AcpTimeoutError } from './runtime/legacy-facade';
+
+const isAssistantOutputUpdate = (notification: AcpSessionNotification): boolean => {
+  const kind = notification.update.sessionUpdate;
+  return (
+    kind === 'agent_message_chunk' ||
+    kind === 'agent_thought_chunk' ||
+    kind === 'tool_call' ||
+    kind === 'tool_call_update'
+  );
+};
 
 function isNodeErrorCode(error: unknown, code: string): boolean {
   return (
@@ -222,15 +240,24 @@ function isAcpMethodNotFoundError(error: unknown): boolean {
 
 export class AcpAuthenticationRequiredError extends Error {
   readonly code = -32000;
-  readonly data: { readonly authMethods: readonly acp.AuthMethod[] };
+  readonly data: {
+    readonly authMethods: readonly acp.AuthMethod[];
+    readonly code?: ChatFailedCode;
+  };
 
   constructor(
     public readonly authMethods: readonly acp.AuthMethod[],
-    options?: { cause?: unknown }
+    options?: { cause?: unknown; message?: string; failureCode?: ChatFailedCode }
   ) {
-    super('Authentication required', options);
+    super(
+      options?.message ?? 'Authentication required',
+      options?.cause !== undefined ? { cause: options.cause } : undefined
+    );
     this.name = 'AcpAuthenticationRequiredError';
-    this.data = { authMethods };
+    this.data = {
+      authMethods,
+      ...(options?.failureCode ? { code: options.failureCode } : {}),
+    };
   }
 }
 
@@ -404,6 +431,10 @@ type SteerApplicationWaiter = {
 type ActivePromptCompletion = {
   sessionId: ACPSessionId;
   promise: Promise<acp.PromptResponse | undefined>;
+  /** Antigravity verification banner intercepted for this prompt. */
+  antigravityVerificationMessage?: string;
+  /** Assistant content already forwarded for this prompt. */
+  sawAssistantOutput?: boolean;
 };
 
 export type ImageGenerationBeginEvent = {
@@ -557,7 +588,8 @@ export interface AgentClientOptions {
   onUpdateMessage(message: AcpSessionNotification): void;
   onRequestPermission(
     requestId: string,
-    request: acp.RequestPermissionRequest
+    request: acp.RequestPermissionRequest,
+    signal?: AbortSignal
   ): Promise<acp.RequestPermissionResponse>;
   onUsageUpdate?(usage: SessionUsageUpdate, accountingId?: string): void;
   onContextWindowUsageUpdate?(usage: SessionContextWindowUsage): void;
@@ -666,8 +698,13 @@ export class AgentClient {
   public currentModel?: ModelInfo;
   private latestCapacityObservation: RateLimitsSnapshot | undefined;
   private latestContextObservation: SessionContextWindowUsage | undefined;
+  private latestPromptCacheObservation: SessionPromptCacheObservation | undefined;
   getAutomationObservations() {
-    return { capacity: this.latestCapacityObservation, context: this.latestContextObservation };
+    return {
+      capacity: this.latestCapacityObservation,
+      context: this.latestContextObservation,
+      promptCache: this.latestPromptCacheObservation,
+    };
   }
   /**
    * Tool-call IDs identified by the canonical Lody tool name. We need this so the
@@ -990,7 +1027,7 @@ export class AgentClient {
       `[${this.options.sessionId}] Bridging AskUserQuestion elicitation (toolCallId=${toolCallId ?? '<none>'}, questions=${elicitation.meta.questions.length})`
     );
     const answerPromise = this.options
-      .onRequestPermission(requestId, syntheticRequest)
+      .onRequestPermission(requestId, syntheticRequest, args.signal)
       .then((res) => buildAskUserQuestionElicitationResponse(elicitation, res));
 
     return await raceWithAbortSignal(answerPromise, args.signal, () => ({ action: 'cancel' }));
@@ -1069,6 +1106,19 @@ export class AgentClient {
       parseSessionNotification(params),
       isAntigravity
     );
+    if (this.activePromptCompletion !== null) {
+      const verificationMessage = readV1AntigravityVerificationError(normalized, isAntigravity);
+      if (verificationMessage && !this.activePromptCompletion.sawAssistantOutput) {
+        this.activePromptCompletion.antigravityVerificationMessage = verificationMessage;
+        this.logger.debug(
+          `[${this.options.sessionId}] Intercepted Antigravity account verification error`
+        );
+        return;
+      }
+      if (isAssistantOutputUpdate(normalized)) {
+        this.activePromptCompletion.sawAssistantOutput = true;
+      }
+    }
     const planTranslation = this.antigravityPlanTracker.translate(normalized, isAntigravity);
     if (planTranslation.kind === 'drop') {
       return;
@@ -1271,10 +1321,26 @@ export class AgentClient {
     return this.sessionRuntime.isKnownSessionSync(asAgentWireSessionId(wireSessionId));
   }
 
+  private resolveStdioMcpEnv(): NodeJS.ProcessEnv {
+    let shellEnv: NodeJS.ProcessEnv | undefined;
+    try {
+      shellEnv = getCachedLoginShellEnvSyncLegacy();
+    } catch {
+      shellEnv = undefined;
+    }
+    return withDefaultAcpPathEntries(
+      mergeLoginShellEnv(process.env, shellEnv),
+      this.options.agentConfig?.agentType
+    );
+  }
+
   private convertAcpMcpServersToDomain(
     servers: readonly acp.McpServer[]
   ): readonly DomainMcpServerConfig[] {
     const out: DomainMcpServerConfig[] = [];
+    const needsV2StdioPath =
+      this.transport.kind === 'v2' && this.transport.capabilities.mcpTransports.stdio;
+    let stdioEnv: NodeJS.ProcessEnv | undefined;
     for (const s of servers) {
       if ('type' in s && s.type === 'http') {
         out.push({
@@ -1304,10 +1370,36 @@ export class AgentClient {
           });
           continue;
         }
+        let command = s.command;
+        if (needsV2StdioPath) {
+          const trimmed = command.trim();
+          if (isAbsoluteMcpCommandPath(trimmed)) {
+            command = trimmed;
+          } else {
+            const isBare = trimmed.length > 0 && !trimmed.includes('\0') && !/[\\/]/u.test(trimmed);
+            const resolved = isBare
+              ? resolveCommandFromPath(trimmed, {
+                  env: (stdioEnv ??= this.resolveStdioMcpEnv()),
+                })
+              : null;
+            if (!resolved) {
+              const message = formatMcpResolutionProblem({
+                kind: 'unresolvable_stdio_command',
+                name: s.name,
+                command: s.command,
+                reason: isBare ? 'not_found_in_path' : 'not_absolute_path',
+              });
+              this.logger.warn(`[${this.options.sessionId}] ${message}`);
+              this.options.onAgentWarning?.({ message, source: 'configWarning' });
+              continue;
+            }
+            command = resolved;
+          }
+        }
         out.push({
           type: 'stdio',
           name: s.name,
-          command: s.command,
+          command,
           args: s.args ?? [],
           env: (s.env ?? []).map((e) => ({ name: e.name, value: e.value })),
         });
@@ -1489,7 +1581,7 @@ export class AgentClient {
     } as acp.RequestPermissionRequest;
 
     const response = await raceWithAbortSignal(
-      this.options.onRequestPermission(requestId, legacyRequest),
+      this.options.onRequestPermission(requestId, legacyRequest, signal),
       signal,
       () => ({ outcome: { outcome: 'cancelled' } })
     );
@@ -1872,6 +1964,11 @@ export class AgentClient {
         return;
       }
       case 'usage': {
+        // Vendor cache facts (Sorbet's `_meta.sorbet.promptCache`) ride the same
+        // notification but are not part of the extension contract; extract them
+        // here where vendor namespaces are known, not inside the neutral codecs.
+        const promptCache = parseSorbetPromptCacheMeta(params);
+        if (promptCache) this.latestPromptCacheObservation = promptCache;
         this.options.onUsageUpdate?.(event.update, event.accountingId);
         return;
       }
@@ -3385,11 +3482,11 @@ export class AgentClient {
       const trackedPromptCompletion: ActivePromptCompletion = { sessionId, promise: completion };
       this.activePromptCompletion = trackedPromptCompletion;
 
+      let result: acp.PromptResponse;
+      let verificationMessage: string | null = null;
       try {
-        const result = await completion;
-        span.end({ outcome: 'returned' });
-        this.logger.debug(`[${this.options.sessionId}] connection.prompt returned`);
-        return result;
+        result = await completion;
+        verificationMessage = trackedPromptCompletion.antigravityVerificationMessage ?? null;
       } catch (error) {
         this.logger.error(
           `[${this.options.sessionId}] connection.prompt failed (${this.describePromptDiagnosticContext()}): ${formatErrorMessage(
@@ -3403,6 +3500,15 @@ export class AgentClient {
           this.activePromptCompletion = null;
         }
       }
+      if (verificationMessage) {
+        throw new AcpAuthenticationRequiredError(this.getAuthMethods(), {
+          message: verificationMessage,
+          failureCode: 'antigravity_verification_required',
+        });
+      }
+      span.end({ outcome: 'returned' });
+      this.logger.debug(`[${this.options.sessionId}] connection.prompt returned`);
+      return result;
     } catch (error) {
       span.fail(error);
       throw error;

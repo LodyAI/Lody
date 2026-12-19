@@ -652,10 +652,18 @@ async function navigation() {
     await releaseContext.close();
   }
   for (const mobile of [false, true]) {
-    const context = await newContext({ mobile });
+    // Observe the static page before the hydrated app deliberately warms both themes.
+    const release = Promise.withResolvers();
+    const context = await newContext({
+      mobile,
+      block: async (url) => {
+        if (/^\/assets\/index-.*\.js$/u.test(url.pathname)) await release.promise;
+        return false;
+      },
+    });
     try {
       await run(
-        `A saved light theme loads only matching App screenshots on ${mobile ? 'mobile' : 'desktop'}`,
+        `A saved light theme loads matching screenshots before warming the other theme on ${mobile ? 'mobile' : 'desktop'}`,
         async () => {
           await context.addInitScript(() => localStorage.setItem('theme', 'light'));
           const page = await context.newPage();
@@ -667,9 +675,12 @@ async function navigation() {
               captures.add(pathname);
             if (pathname.startsWith('/landing/')) gallery.add(pathname);
           });
-          await page.goto(origin);
-          await settled(page);
           const hero = page.locator('main section').first().getByRole('img');
+          const card = page.locator('#workflow-list a').first();
+          await page.goto(origin, { waitUntil: 'domcontentloaded' });
+          await page.waitForFunction(() =>
+            [...document.querySelectorAll('link[rel=stylesheet]')].every((link) => link.sheet)
+          );
           await hero.evaluate((image) => image.decode());
           const picker = page.locator('#connect').getByRole('img');
           await picker.scrollIntoViewIfNeeded();
@@ -681,17 +692,26 @@ async function navigation() {
             captures,
             new Set([...expected, '/landing/workflow/machines-en-light.webp'])
           );
-
-          const card = page.locator('#workflow-list a').first();
+          await card.scrollIntoViewIfNeeded();
+          const preview = card.locator('img:visible');
+          await preview.evaluate((image) => image.decode());
+          const initial = await preview.evaluate((image) => new URL(image.currentSrc).pathname);
+          assert.match(initial, /-light\.webp$/u);
+          assert.ok(gallery.has(initial));
+          assert.ok(
+            !gallery.has(initial.replace(/-light\.webp$/u, '.webp')),
+            'Avoid fetching the opposite theme before hydration'
+          );
+          release.resolve();
+          await settled(page);
           await card.click();
           const enlarged = page.getByRole('dialog').getByRole('img');
           await enlarged.evaluate((image) => image.decode());
           const href = await card.getAttribute('href');
-          assert.match(href, /-light\.webp$/u);
-          assert.ok(gallery.has(href));
-          assert.ok(
-            !gallery.has(href.replace(/-light\.webp$/u, '.webp')),
-            'Avoid fetching the opposite theme before hydration'
+          assert.equal(href, initial);
+          await page.waitForFunction(
+            () =>
+              document.querySelector('#workflow-list a img[data-theme="dark"]')?.naturalWidth > 0
           );
           assert.equal(await enlarged.getAttribute('src'), href);
           await page.keyboard.press('Escape');
@@ -704,6 +724,7 @@ async function navigation() {
         }
       );
     } finally {
+      release.resolve();
       await context.close();
     }
   }
@@ -756,6 +777,17 @@ async function navigation() {
               page.locator(`#nd-page a[href="${prefix}/docs/session-handoff/"]`).first(),
               `${prefix}/docs/session-handoff`
             );
+            await page.goto(origin + prefix + '/download');
+            const nightlyLink = page.locator(
+              `.download-nightly-callout a[href="${prefix}/download/nightly/"]`
+            );
+            assert.equal(await nightlyLink.count(), 1);
+            await nightlyLink.click();
+            await page.waitForURL(
+              (url) => normalize(url.pathname) === `${prefix}/download/nightly`
+            );
+            assert.ok(await page.locator('h1').first().isVisible());
+            assert.equal(new URL(page.url()).pathname, `${prefix}/download/nightly/`);
             await page.goto(origin + prefix + '/blog');
             const article = page
               .locator(`main a[href^="${prefix}/blog/"]:not([href="${prefix}/blog/"])`)
@@ -1011,6 +1043,8 @@ async function anchors() {
           assert.deepEqual(errors, []);
         });
       } finally {
+        // A route preload may still be reading its response after the anchor settles.
+        await context.unrouteAll({ behavior: 'wait' });
         await context.close();
       }
     }

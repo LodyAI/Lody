@@ -227,20 +227,22 @@ assembling a new Session, so changing it leaves existing tool lists intact.
 
 ### Session defaults
 
-The Models and Permissions pages write the Sorbet Provider's `sessionDefaults`
-(`AgentConfigMeta`), keyed by Sorbet's own config ids: `model`, `thought_level` and
-`permission_mode` (`ask`, `auto`, `agent-full-access` — the ACP warning-mode id
-Sorbet #445 advertises for its internal `full-access` mode). They take effect in three places:
-the capability probe sets them on its session, so the advertised `currentValue` is
-the default; `readAgentStartDefaults` lets them win over the device's last-used run
-configuration when a conversation starts; and the daemon fills whatever a turn leaves
-unset from them, which covers CLI and MCP sessions. A write re-probes each written
-machine; one that some machines refuse names every device it missed, with the store's
-reason, and retries only those devices. Device-level settings such as the subagent
-model are editable only when supported by the selected machine. The Plugins page
-toggles the selected machine's `mcpDefault` row in device scope (or workspace
-`enabledByDefault` in profile scope), and lists Sorbet's built-in plugins, which
-Sorbet configures per conversation.
+The Models and Permissions pages write the selected device's Sorbet Provider
+`sessionDefaults` (`AgentConfigMeta`), keyed by Sorbet's own config ids: `model`,
+`thought_level` and `permission_mode` (`ask`, `auto`, `agent-full-access` — the
+ACP warning-mode id Sorbet #445 advertises for its internal `full-access` mode).
+Every harness configuration page targets the machine chosen in the pane header's
+device switcher; there is no separate workspace-wide "All devices" scope switcher
+or profile override layer. Session defaults take effect in three places: the
+capability probe sets them on its session, so the advertised `currentValue` is
+the default; `readAgentStartDefaults` lets them win over the device's last-used
+run configuration when a conversation starts; and the daemon fills whatever a
+turn leaves unset from them, which covers CLI and MCP sessions. A write re-probes
+the written machine; if it refuses, the surface names the device with the store's
+reason and retries it. Device-level settings such as the subagent model are
+editable only when supported by the selected machine. The Plugins page toggles
+the selected machine's `mcpDefault` row, and lists Sorbet's built-in plugins,
+which Sorbet configures per conversation.
 
 ## MCP server rows
 

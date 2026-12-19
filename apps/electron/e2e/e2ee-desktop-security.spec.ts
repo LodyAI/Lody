@@ -140,6 +140,7 @@ async function launchDesktop(input: {
       '--lang=en-US',
       '--disable-background-networking',
       '--no-proxy-server',
+      ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
       '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
       ...(process.platform === 'linux' ? ['--no-sandbox'] : [])
     ],
@@ -163,7 +164,8 @@ async function launchDesktop(input: {
   const close = () =>
     (closing ??= (async () => {
       const daemon = await readDaemonInfo(dataDir).catch(() => undefined)
-      await app.close().catch(() => {})
+      const { closeDesktopApp } = await import('./e2ee-selfhost-fixture.mts')
+      await closeDesktopApp(app)
       for (const pid of [electronPid, ...(daemon ? [daemon.pid] : [])]) {
         await expect
           .poll(
@@ -551,8 +553,11 @@ test('E5+E6a remote Rust daemon pairing, cross-machine dispatch, revocation and 
     await assertRendererHealthy(desktop)
     await assertZeroLeaks(fixture)
   } finally {
-    await desktop?.close()
-    await fixture.close()
+    try {
+      await desktop?.close()
+    } finally {
+      await fixture.close()
+    }
     const { assertProcessGone } = await loadLib()
     for (const pid of childPids) assertProcessGone(pid)
   }

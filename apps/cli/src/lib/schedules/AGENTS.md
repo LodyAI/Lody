@@ -97,21 +97,21 @@
 - Deterministic tests use injected clocks, explicit sync barriers and temporary
   SQLite files. Do not add wall-clock sleep or live-provider timing assertions.
 
-- Complete-message reservations require schedules v3 and `messageVersion: 1`.
-  Explicit per-schedule `definition.mcpServerIds` requires schedules v4 (omitted
-  inherits defaults: existing destination chat selection, else project/workspace
-  default after confirming the catalog baseline; `[]` disables external MCPs).
-  Preserve their payload in the fingerprint and frozen ledger; never dispatch a
-  prompt-only projection. Published reservations retain staged local attachment
-  bytes. Cancellation is acknowledged only after durable dispatch reconciliation;
-  a committed dispatch wins. Busy destination chats defer handoff without interruption.
+- Complete-message reservations require v3 and `messageVersion: 1`.
+  Explicit `definition.mcpServerIds` requires v4 (omitted inherits defaults:
+  destination chat, else project/workspace default after catalog baseline; `[]`
+  disables external MCPs). Nested `definition.agent.agentRole` requires v5,
+  freezes Role provenance and `promptPrefix` at save time (no runtime catalog
+  lookup), conflicts with `message`, and matches Rust's trimmed snapshots and
+  `agentPrompt` → `rolePromptPrefix` → `prompt` order. Preserve payloads in
+  fingerprints and ledgers; never dispatch prompt-only projections. Published
+  reservations keep staged attachment bytes. Cancel acknowledges only after
+  durable dispatch reconciliation; committed dispatch wins. Busy chats defer handoff.
 - Skip unprepared legacy Claude quota-shortcut runs without a Turn association;
   preserve prepared or dispatched work and ordinary or changed-message schedules. [Decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-30-discard-unassociated-quota-reservations.md).
-- Terminal one-time messages keep their document and Registry row for seven days
-  from the terminal runtime projection, then the owner purges the document, removes
-  schedule/runtime/manual rows and leaves a tombstone. A busy doc retries next pass;
-  pending/active messages and generic Schedules are never swept. Remote/CRDT history
-  compaction is separate.
+- Terminal one-time messages keep doc and Registry row 7 days from terminal
+  runtime projection, then the owner purges doc/rows and leaves a tombstone.
+  Busy docs retry next pass; active messages and generic Schedules are never swept.
 - A complete-message Schedule ID is consumed by durable dispatch across all later
   activations. Consult the persistent ledger before planning/processing another run;
   derive cross-activation sent state from that ledger, never a cached runtime row.

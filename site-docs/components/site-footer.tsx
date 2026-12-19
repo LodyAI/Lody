@@ -1,3 +1,4 @@
+import type { Ref } from 'react';
 import { SiteAnchor } from '@site/components/site-anchor';
 import { GITHUB_REPO_URL } from '@site/lib/github';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
@@ -95,12 +96,19 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
   },
 };
 
-export function SiteFooter({ locale }: { locale: SiteFooterLocale }) {
+export function SiteFooter({
+  locale,
+  markRef,
+}: {
+  locale: SiteFooterLocale;
+  markRef: Ref<HTMLSpanElement>;
+}) {
   const t = copy[locale];
 
   return (
     <footer className="underwater-footer site-footer">
       <nav className="underwater-footer__inner" aria-label={t.footerNav}>
+        <span className="underwater-footer__mark" ref={markRef} />
         <SiteAnchor className="underwater-footer__rights" href={localizeSitePath('/', locale)}>
           {t.rights}
         </SiteAnchor>

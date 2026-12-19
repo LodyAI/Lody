@@ -212,6 +212,17 @@ impl CloudSyncBridge {
 }
 
 impl RemoteSyncBridge for CloudSyncBridge {
+    fn code_collab_streams_auth(
+        &self,
+        writes_enabled: bool,
+    ) -> Option<Arc<dyn lody_ports::CodeCollabV3StreamsAuthPort>> {
+        super::code_collab_v3_streams::cloud_verifier(
+            Arc::clone(&self.convex),
+            Arc::clone(&self.auth_revoked),
+            writes_enabled,
+        )
+    }
+
     fn bootstrap_catalog(
         &self,
         data_dir: &Path,

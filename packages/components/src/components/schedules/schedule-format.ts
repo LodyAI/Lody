@@ -263,7 +263,12 @@ export type ScheduleStatus = {
 export function describeScheduleState(
   t: TFunction,
   row: Pick<ScheduleRegistryRow, 'enabled' | 'trigger' | 'scheduledMessage'>,
-  runtime: ScheduleRuntimeRow | undefined,
+  runtime:
+    | Pick<
+        ScheduleRuntimeRow,
+        'queueState' | 'blockedCode' | 'nextScheduledAt' | 'lastDispatch' | 'messageState'
+      >
+    | undefined,
   options: { timeZone: string; now: number; locale?: string }
 ): ScheduleStatus {
   const { timeZone, now, locale } = options;

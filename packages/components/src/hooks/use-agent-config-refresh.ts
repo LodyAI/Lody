@@ -24,6 +24,7 @@ export function useAgentConfigRefresh(config: AgentConfigMeta | null | undefined
       refreshCapabilities({
         machineId: target.machineId,
         configId: target.id,
+        runtimeOverrides: target.runtimeOverrides,
         readModelOptions: true,
         onModelOptionsProgress: options?.onModelOptionsProgress,
       }),

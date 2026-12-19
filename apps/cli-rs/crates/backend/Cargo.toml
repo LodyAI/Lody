@@ -10,9 +10,13 @@ license.workspace = true
 dev-custody = ["lody-core/dev-custody"]
 
 [dependencies]
+aes-gcm.workspace = true
 async-trait.workspace = true
 base64.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
 hex.workspace = true
+hmac.workspace = true
 http.workspace = true
 hyper-util.workspace = true
 lody-core.workspace = true

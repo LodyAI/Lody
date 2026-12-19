@@ -283,13 +283,14 @@ fn machine_agent_config_enforces_principals_workspaces_setup_and_flock_isolation
         .expect("list ignores tampered flock rows");
     assert_eq!(listed["configs"].as_array().map(Vec::len), Some(1));
     assert_eq!(listed["configs"][0]["name"], "Custom");
+    assert!(!listed.to_string().contains("api.example.test"));
     assert_eq!(
         listed["configs"][0]["env"]["API_KEY"],
         json!({ "set": true })
     );
     assert_eq!(
         listed["configs"][0]["env"]["CUSTOM_BASE_URL"],
-        json!({ "set": true, "value": "https://api.example.test/v1" })
+        json!({ "set": true })
     );
     let private_cfg = hub
         .read_agent_config(&ws, mid, "cfg-custom")

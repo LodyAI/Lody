@@ -586,4 +586,21 @@ impl ApplicationService for DaemonRuntime {
             ),
         )
     }
+
+    fn code_collab_extended_rpc(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        owner_session_id_hint: Option<&str>,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        crate::code_collab_rpc::RuntimeCodeCollabRpc::new(self.clone()).dispatch_extended_rpc(
+            caller,
+            workspace_id,
+            owner_session_id_hint,
+            method,
+            params,
+        )
+    }
 }

@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "e2ee_machine_controller_at_rest.rs"]
+mod at_rest;
 #[path = "e2ee_machine_controller_pairing.rs"]
 mod pairing;
 #[path = "e2ee_machine_controller_recovery.rs"]
@@ -109,6 +111,17 @@ pub trait E2eeKeyringBridgePort: Send + Sync {
     async fn clear_namespace(&self, workspace_id: &str) -> PortResult<()>;
 
     async fn drop_namespace_fail_closed(&self, workspace_id: &str) -> PortResult<()>;
+
+    /// Supplies a legacy schema 2 migration key before the runtime unlocks.
+    /// Clear and drop discard the key from memory.
+    async fn install_at_rest_key(
+        &self,
+        workspace_id: &str,
+        key: Zeroizing<[u8; 32]>,
+    ) -> PortResult<()>;
+
+    /// Forgets a workspace's at-rest key without touching its keyring state.
+    fn forget_at_rest_key(&self, workspace_id: &str);
 }
 
 /// No-op keyring bridge for headless CLI processes (`lody pair --offer`) without a live engine hub.
@@ -132,6 +145,16 @@ impl E2eeKeyringBridgePort for NoopE2eeKeyringBridge {
     async fn drop_namespace_fail_closed(&self, _workspace_id: &str) -> PortResult<()> {
         Ok(())
     }
+
+    async fn install_at_rest_key(
+        &self,
+        _workspace_id: &str,
+        _key: Zeroizing<[u8; 32]>,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn forget_at_rest_key(&self, _workspace_id: &str) {}
 }
 
 /// Durable pending-wipe record matching `lody-sqlite::PendingWipeRecord` wire fields.
@@ -206,7 +229,7 @@ pub trait E2eeWipeFencePort: Send + Sync {
 /// Configures how [`E2eeMachineLifecycleController`] wraps workspace KEKs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ControllerCustodyMode {
-    /// Production custody via [`MachineCustody`] (OS keystore + private file fallback).
+    /// Production custody via [`MachineCustody`] (owner-only private file protection).
     #[default]
     OsOrFile,
     /// Deterministic test-only KEK custody backed by `lody-core/dev-custody`.
@@ -708,16 +731,18 @@ impl E2eeMachineLifecycleController {
     ) -> PortResult<Arc<dyn MachineKekCustody>> {
         let id_dir = identity_directory(&self.cfg.data_dir, account_id, workspace_id)?;
         let custody_dir = id_dir.join(CUSTODY_SUBDIR_NAME);
-        ensure_private_dir(&custody_dir)?;
         match self.cfg.custody_mode {
             ControllerCustodyMode::OsOrFile => Ok(Arc::new(MachineCustody::new(
                 MachineCustodyConfig::new(custody_dir),
             ))),
             #[cfg(feature = "dev-custody")]
-            ControllerCustodyMode::DeterministicDev => Ok(Arc::new(DeterministicDevCustody::new(
-                custody_dir,
-                workspace_id,
-            ))),
+            ControllerCustodyMode::DeterministicDev => {
+                ensure_private_dir(&custody_dir)?;
+                Ok(Arc::new(DeterministicDevCustody::new(
+                    custody_dir,
+                    workspace_id,
+                )))
+            }
         }
     }
 
@@ -728,18 +753,27 @@ impl E2eeMachineLifecycleController {
     ) -> PortResult<(Arc<dyn MachineKekCustody>, MachineKeyProtection)> {
         let id_dir = identity_directory(&self.cfg.data_dir, account_id, workspace_id)?;
         let custody_dir = id_dir.join(CUSTODY_SUBDIR_NAME);
-        ensure_private_dir(&custody_dir)?;
         match self.cfg.custody_mode {
             ControllerCustodyMode::OsOrFile => {
                 let mc = Arc::new(MachineCustody::new(MachineCustodyConfig::new(custody_dir)));
                 let prot = match mc.protection().await {
                     Ok(CustodyProtection::OsKeystore) => MachineKeyProtection::OsKeystore,
-                    Ok(CustodyProtection::File) | Err(_) => MachineKeyProtection::File,
+                    Ok(CustodyProtection::File) => MachineKeyProtection::File,
+                    Err(MachineKekCustodyError::IdentityLost(detail)) => {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            format!(
+                                "e2ee_identity_lost: {detail}. Reset this machine's E2EE identity and pair again."
+                            ),
+                        ));
+                    }
+                    Err(err) => return Err(PortError::from(err)),
                 };
                 Ok((mc, prot))
             }
             #[cfg(feature = "dev-custody")]
             ControllerCustodyMode::DeterministicDev => {
+                ensure_private_dir(&custody_dir)?;
                 let dev = Arc::new(DeterministicDevCustody::new(custody_dir, workspace_id));
                 Ok((dev, MachineKeyProtection::File))
             }
@@ -1296,7 +1330,15 @@ impl E2eeMachineLifecycleController {
             .await
             .map_err(|e| PortError::new(PortErrorKind::Unavailable, format!("store save: {e}")))?;
 
+        self.install_workspace_at_rest_key(
+            workspace_id,
+            &genesis_hash,
+            &identity.device_id,
+            &secrets.encryption_seed,
+        )
+        .await?;
         runtime.unlock().await.map_err(|e| {
+            self.forget_workspace_at_rest_key(workspace_id);
             PortError::new(PortErrorKind::Unavailable, format!("runtime unlock: {e}"))
         })?;
         // Fetch mailbox keys (tolerate empty mailbox until keys arrive -> AwaitingKeyInstall).
@@ -1308,6 +1350,7 @@ impl E2eeMachineLifecycleController {
             );
         }
         runtime.sync_keyring().await.map_err(|e| {
+            self.forget_workspace_at_rest_key(workspace_id);
             PortError::new(PortErrorKind::Unavailable, format!("sync_keyring: {e}"))
         })?;
 

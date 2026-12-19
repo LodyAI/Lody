@@ -68,28 +68,67 @@ html.light .landing-home .underwater-footer__inner {
   height: 16px;
 }
 
+.underwater-footer__mark {
+  display: none;
+}
+
 @media (max-width: 768px) {
   .underwater-footer {
-    padding-block: 8px env(safe-area-inset-bottom, 0px);
+    padding: 0 24px calc(8px + env(safe-area-inset-bottom, 0px));
   }
 
   .underwater-footer__inner {
-    grid-template-columns: 1fr auto;
-    max-width: 30rem;
-    width: 88vw;
+    width: 100%;
+    padding-top: 10px;
+    border-top: 1px solid hsl(var(--landing-ink) / 0.1);
+    grid-template-columns: auto 1fr auto;
+    gap: 6px 8px;
   }
 
   .underwater-footer__links {
-    grid-area: 1 / 1 / 2 / -1;
+    grid-column: 1 / -1;
+    grid-row: 1;
+    justify-content: space-between;
+    gap: 0 16px;
+    color: hsl(var(--landing-ink-muted));
+    font-size: 0.875rem;
   }
 
-  .underwater-footer__links,
   .underwater-footer__links > span {
-    column-gap: clamp(12px, 4vw, 24px);
+    column-gap: clamp(16px, 6vw, 42px);
   }
 
   .site-footer__community {
     margin-right: -12px;
+  }
+
+  .site-footer__community svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .landing-home:not([data-memphis]) .underwater-footer__mark {
+    display: block;
+    width: 24px;
+  }
+
+  .underwater-footer__mark .landing-icon {
+    display: block;
+    width: 100%;
+    margin: 0;
+    filter: none;
+  }
+
+  .underwater-footer__mark .landing-icon[data-phase='idle'] img {
+    filter: grayscale(1) brightness(1.6);
+  }
+
+  .underwater-footer__rights {
+    grid-column: 2;
+  }
+
+  .landing-home[data-memphis] .underwater-footer__rights {
+    grid-column: 1 / 3;
   }
 }
 
@@ -1350,6 +1389,43 @@ html.light .landing-home {
 @media (max-width: 768px) {
   :is(.landing-plankton, .landing-jellyfish) {
     mask-image: radial-gradient(ellipse 55% 177px at center, #0002 48%, #000);
+  }
+}
+
+@media (max-width: 768px) {
+  .landing-home:not([data-memphis]) .landing-close .landing-icon {
+    display: none;
+  }
+
+  .landing-home:not([data-memphis]) .landing-close h2 {
+    font-size: clamp(32px, 10vw, 44px);
+    font-weight: 550;
+    letter-spacing: -0.04em;
+  }
+
+  .landing-home:not([data-memphis]) .landing-close .landing-button {
+    min-width: 0;
+    padding-inline: 28px;
+    height: 48px;
+    border-radius: 999px;
+    box-shadow: none;
+  }
+
+  .landing-close .landing-downloads__more {
+    font-size: 13px;
+    gap: 10px;
+    margin-top: 14px;
+  }
+}
+
+@media (max-width: 768px) and (orientation: portrait) and (prefers-reduced-motion: no-preference) {
+  /* Leave the upper part of the closing section open for the swimming bell. */
+  .landing-home:not([data-memphis]) .landing-close {
+    padding-block: calc(var(--closing-height) * 0.44) 0;
+  }
+
+  :is(.landing-plankton, .landing-jellyfish) {
+    mask-image: radial-gradient(ellipse 62% 30% at 50% 72%, transparent 45%, #000);
   }
 }
 

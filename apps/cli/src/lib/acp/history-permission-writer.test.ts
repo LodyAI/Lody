@@ -98,13 +98,9 @@ const permissionRequest = (): RequestPermissionRequest => ({
 it("finalizes only the owning turn's unanswered requests through durable history", async () => {
   const { doc, readStored } = createStoredTool('unknown');
   const request = permissionRequest();
-  await ensurePermissionRequestOnToolCall(
-    doc,
-    'request',
-    request,
-    undefined,
-    doc.sessionData.commands
-  );
+  await ensurePermissionRequestOnToolCall(doc, 'request', request, {
+    backend: doc.sessionData.commands,
+  });
   const before = readStored();
   await updateTestHistory(doc, (history) => {
     history[0]?.items.push({ type: 'tool_call', toolCallId: 'late-call', status: 'pending' });
@@ -167,8 +163,7 @@ it("finalizes only the owning turn's unanswered requests through durable history
           ...request,
           toolCall: { ...request.toolCall, toolCallId: 'late-call' },
         },
-        undefined,
-        doc.sessionData.commands
+        { backend: doc.sessionData.commands }
       )
     ).resolves.toBe(true);
     const afterReused = await doc.sessionData.history.readAll();
@@ -196,8 +191,7 @@ it("finalizes only the owning turn's unanswered requests through durable history
           ...request,
           toolCall: { ...request.toolCall, toolCallId: 'late-call' },
         },
-        undefined,
-        doc.sessionData.commands
+        { backend: doc.sessionData.commands }
       )
     ).resolves.toBe(false);
     expect(await doc.sessionData.history.readAll()).toEqual(afterAllFinished);
@@ -215,13 +209,9 @@ describe.each(['unknown', 'malformed'] as const)(
       const request = permissionRequest();
 
       await expect(
-        ensurePermissionRequestOnToolCall(
-          doc,
-          'request',
-          request,
-          undefined,
-          doc.sessionData.commands
-        )
+        ensurePermissionRequestOnToolCall(doc, 'request', request, {
+          backend: doc.sessionData.commands,
+        })
       ).resolves.toBe(true);
 
       const after = readStored();

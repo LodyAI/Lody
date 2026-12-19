@@ -4,6 +4,11 @@ import {
   ManagedDaemonUpgradeOptionsSchema,
 } from './daemon-update';
 import { EncryptedAttachmentSchema } from './encrypted-attachment';
+import {
+  TODAY_ASSET_ID_PATTERN,
+  TODAY_IMAGE_MAX_BYTES,
+  TODAY_IMAGE_MIME_TYPES,
+} from './today-rich-node';
 import { GitLabRepoRefSchema, RemoteRepoRefSchema } from './git-host';
 import { ProjectLocalMemberProbeSchema, SessionProjectRunSchema } from './workspace-project';
 import { automationOriginSchema } from './automations/contracts';
@@ -1907,6 +1912,44 @@ export const SessionImageResolveLocalResponseSchema = z
   })
   .strict();
 
+/** Local-only workspaces: the daemon keeps Today image bytes in its data dir. */
+export const TodayAssetStoreLocalRequestSchema = z
+  .object({
+    type: z.literal('today/asset-store-local'),
+    machineId: MachineIdSchema,
+    workspaceId: WorkspaceIdSchema,
+    assetId: z.string().regex(TODAY_ASSET_ID_PATTERN),
+    mime: z.enum(TODAY_IMAGE_MIME_TYPES),
+    base64: z
+      .string()
+      .min(1)
+      .max(Math.ceil(TODAY_IMAGE_MAX_BYTES / 3) * 4),
+  })
+  .strict();
+export const TodayAssetStoreLocalResponseSchema = z
+  .object({
+    type: z.literal('today/asset-store-local_response'),
+    success: z.boolean(),
+    error: SharedOptionalStringSchema,
+  })
+  .strict();
+export const TodayAssetResolveLocalRequestSchema = z
+  .object({
+    type: z.literal('today/asset-resolve-local'),
+    machineId: MachineIdSchema,
+    workspaceId: WorkspaceIdSchema,
+    assetId: z.string().regex(TODAY_ASSET_ID_PATTERN),
+  })
+  .strict();
+export const TodayAssetResolveLocalResponseSchema = z
+  .object({
+    type: z.literal('today/asset-resolve-local_response'),
+    success: z.boolean(),
+    error: SharedOptionalStringSchema,
+    path: SharedOptionalStringSchema,
+  })
+  .strict();
+
 export const SessionAttachmentPrepareRequestSchema = z
   .object({
     type: z.literal('session/attachment-prepare'),
@@ -2593,6 +2636,8 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
   SessionFileSendLocalRequestSchema,
   SessionImagePrepareLocalRequestSchema,
   SessionImageResolveLocalRequestSchema,
+  TodayAssetStoreLocalRequestSchema,
+  TodayAssetResolveLocalRequestSchema,
   SessionAttachmentPrepareRequestSchema,
   SessionHistoryReadRequestSchema,
   SessionHistorySubscriptionRequestSchema,
@@ -2633,6 +2678,8 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
   SessionFileSendLocalResponseSchema,
   SessionImagePrepareLocalResponseSchema,
   SessionImageResolveLocalResponseSchema,
+  TodayAssetStoreLocalResponseSchema,
+  TodayAssetResolveLocalResponseSchema,
   SessionAttachmentPrepareResponseSchema,
   SessionHistoryReadResponseSchema,
   SessionHistorySubscriptionResponseSchema,
@@ -2989,6 +3036,16 @@ const LocalProjectDirectoryListResultSchema = z
   })
   .strict();
 
+const ProjectSkillLockfileMetaSchema = z
+  .object({
+    source: SharedStringSchema,
+    sourceType: SharedStringSchema,
+    ref: SharedOptionalStringSchema,
+    commit: SharedOptionalStringSchema,
+    skillPath: SharedOptionalStringSchema,
+  })
+  .strict();
+
 const ProjectSkillSchema = z
   .object({
     id: SharedStringSchema,
@@ -3002,6 +3059,7 @@ const ProjectSkillSchema = z
     isSymlink: z.boolean(),
     symlinkTarget: SharedOptionalStringSchema,
     content: SharedOptionalStringSchema,
+    lockfile: ProjectSkillLockfileMetaSchema.optional(),
   })
   .strict();
 
@@ -3009,6 +3067,7 @@ const ProjectSkillGroupSchema = z
   .object({
     scope: z.enum(['project', 'global', 'system']),
     dir: SharedStringSchema,
+    sourceKind: z.enum(['directory', 'lockfile']).optional(),
     skills: z.array(ProjectSkillSchema),
     truncated: z.boolean(),
     skippedExternalSymlinks: z.number().int().nonnegative().optional(),
@@ -3963,7 +4022,10 @@ export const ChatFailedReasonSchema = z.enum([
   'acp_unknown_error',
 ]);
 
-export const ChatFailedCodeSchema = z.enum(['git_executable_not_found']);
+export const ChatFailedCodeSchema = z.enum([
+  'git_executable_not_found',
+  'antigravity_verification_required',
+]);
 
 export const ChatFailedMetaSchema = z.object({
   reason: ChatFailedReasonSchema,

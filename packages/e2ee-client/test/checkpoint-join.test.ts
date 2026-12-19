@@ -34,7 +34,7 @@ import { toHex } from '../src/bytes';
 
 const ok = Result.getOrThrow;
 
-const buildCheckpointedLedger = async () => {
+const computeCheckpointedLedger = async () => {
   const owner = testDevice(11);
   const member = testDevice(12);
   const newDevice = testDevice(13);
@@ -140,6 +140,21 @@ const buildCheckpointedLedger = async () => {
     snapshotBytes,
     admissionRecord,
     newDeviceAdmission,
+  };
+};
+
+let cachedCheckpointedLedger: ReturnType<typeof computeCheckpointedLedger> | undefined;
+
+const buildCheckpointedLedger = async () => {
+  cachedCheckpointedLedger ??= computeCheckpointedLedger();
+  const base = await cachedCheckpointedLedger;
+  return {
+    ...base,
+    genesisRecord: new Uint8Array(base.genesisRecord) as Uint8Array,
+    records: base.records.map((r): Uint8Array => new Uint8Array(r)),
+    checkpointRecord: new Uint8Array(base.checkpointRecord) as Uint8Array,
+    snapshotBytes: new Uint8Array(base.snapshotBytes) as Uint8Array,
+    admissionRecord: new Uint8Array(base.admissionRecord) as Uint8Array,
   };
 };
 

@@ -274,8 +274,15 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   and keeps attempts per enablement in its own checkpoint. A step publishes one
   `session.delivery.step` event with a deterministic id before progress is recorded,
   so a crash repeats nothing. The policy turns the event into the existing Create PR,
-  Fix CI, Resolve Conflicts or a merge request. Admission checks that the target
-  Session and its contained Tabs are idle and that the PR head still matches.
+  Mark Ready, Fix CI, Resolve Conflicts or a merge request. Admission checks that
+  the target Session and its contained Tabs are idle and that the PR state still
+  matches (`status === 'draft'` for `mark_ready`, head-independent; `status === 'open'`
+  and matching `headSha` for repair/merge). A draft PR is asked to mark ready at most
+  once per PR per enablement (`prAttempts[url].readyRequested`) and stalls with
+  `pr_draft` only if a post-settlement observation still reports `draft`. To stay
+  wire-compatible with `lody-mobile-projection`'s 8-state whitelist (`catalog.rs`),
+  `SessionMeta.autoDelivery` keeps `state: 'pr'` for both steps (no `prUrl` = creating
+  a PR, `prUrl` present = marking a linked draft PR ready).
   A GitHub merge queue entry keeps delivery waiting without requesting another
   merge. Only a provider-reported merge completes delivery.
   Opened Sessions have independent lifecycles. Progress is written to
@@ -294,7 +301,10 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   seconds within the deadline for the first advertisement. An empty list or a
   skill named `compact` prevents automatic submission.
   New input or the deadline invalidates maintenance. `cacheTtlMs` is an operator
-  estimate, not provider cache evidence or a guaranteed discount.
+  estimate, not provider cache evidence or a guaranteed discount. Agents that
+  publish cache facts take precedence: Sorbet reports the real expiry deadline in
+  its usage metadata, and that deadline replaces the estimate for both the
+  schedule and the admission guard.
 
 Action deadlines remain in the accepted receipt across restart. A persisted action deadline writes
 a deduplicated `timer.due` fact when due; it does not create a second invocation or establish

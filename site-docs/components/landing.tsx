@@ -6,7 +6,6 @@ import {
   Download,
   GitBranch,
   GitPullRequest,
-  LockKeyhole,
   MessagesSquare,
   MousePointer2,
   Plus,
@@ -21,8 +20,10 @@ import {
   useRef,
   type CSSProperties,
   type ReactNode,
+  type RefObject,
   type PointerEvent,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { SiteAnchor } from '@site/components/site-anchor';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 import { LANDING_AGENTS, type LandingAgent } from './landing-agents.generated';
@@ -49,8 +50,26 @@ import { SiteNav } from './site-nav';
 
 type ScreenshotLanguage = 'en' | 'zh' | 'zh-hant';
 
-function ClosingJellyfish({ onSwitch, memphis }: { onSwitch: () => void; memphis: MemphisTheme }) {
+function ClosingJellyfish({
+  onSwitch,
+  memphis,
+  footerMark,
+}: {
+  onSwitch: () => void;
+  memphis: MemphisTheme;
+  footerMark: RefObject<HTMLSpanElement | null>;
+}) {
   const { icon, tap } = useLandingEgg(onSwitch);
+  // Keep a single tap counter and glitch overlay as the mark moves on resize.
+  const [markTarget, setMarkTarget] = useState<HTMLSpanElement | null>(null);
+  useEffect(() => {
+    const narrow = matchMedia('(max-width: 768px)');
+    const placeMark = () => setMarkTarget(narrow.matches ? footerMark.current : null);
+    placeMark();
+    narrow.addEventListener('change', placeMark);
+    return () => narrow.removeEventListener('change', placeMark);
+  }, [footerMark]);
+
   const waterRef = useRef<HTMLCanvasElement>(null);
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
@@ -95,7 +114,7 @@ function ClosingJellyfish({ onSwitch, memphis }: { onSwitch: () => void; memphis
     <>
       <canvas className="landing-plankton" aria-hidden="true" ref={waterRef} />
       <canvas className="landing-jellyfish" aria-hidden="true" ref={ref} />
-      {icon}
+      {markTarget ? createPortal(icon, markTarget) : icon}
     </>
   );
 }
@@ -333,12 +352,10 @@ function GlassPanel({ machine, children }: { machine: boolean; children: ReactNo
 function Feature({
   memphis,
   copy,
-  href,
   children,
   command,
 }: {
   copy: FeatureCopy;
-  href: string;
   children: ReactNode;
   command?: ReactNode;
   memphis?: MemphisTheme;
@@ -350,11 +367,6 @@ function Feature({
         <p>{copy.body}</p>
         {copy.example && <blockquote>{copy.example}</blockquote>}
         {command}
-        <SiteAnchor className="landing-text-link" href={href}>
-          {command && <LockKeyhole aria-hidden="true" size={15} />}
-          {copy.link}
-          <ArrowRight aria-hidden="true" size={16} />
-        </SiteAnchor>
       </div>
       <div className="landing-feature__visual">
         {memphis ? (
@@ -528,6 +540,7 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
   const t = LANDING_COPY[locale];
   const language = locale === 'zh' || locale === 'zh-hant' ? locale : 'en';
   const home = useRef<HTMLDivElement>(null);
+  const footerMark = useRef<HTMLSpanElement>(null);
   const [memphis, setMemphis] = useState<MemphisTheme>(null);
   const toggleMemphis = useCallback(() => {
     void import('./landing-memphis')
@@ -650,7 +663,6 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
           <Feature
             memphis={memphis}
             copy={t.devices}
-            href={localizeSitePath('/docs/encrypted-workspaces', locale)}
             command={
               <div className="landing-terminal">
                 <CopyCommand
@@ -669,7 +681,7 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
               alt={t.devices.alt}
             />
           </Feature>
-          <Feature copy={t.delegation} href={localizeSitePath('/docs/agent-collaboration', locale)}>
+          <Feature copy={t.delegation}>
             <Dispatch locale={locale} />
           </Feature>
           <MobileApp memphis={memphis} copy={t} language={language} />
@@ -686,12 +698,12 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
           <Community locale={locale} />
         </div>
         <section className="landing-close" id="get-started">
-          <ClosingJellyfish memphis={memphis} onSwitch={toggleMemphis} />
+          <ClosingJellyfish memphis={memphis} onSwitch={toggleMemphis} footerMark={footerMark} />
           <h2>{t.close}</h2>
           <LandingDownloads locale={locale} />
         </section>
       </main>
-      <SiteFooter locale={locale} />
+      <SiteFooter locale={locale} markRef={footerMark} />
     </div>
   );
 }

@@ -1,9 +1,11 @@
-use super::E2eeBusinessRpcExecutor;
+use super::{AuthorizedRemoteE2eeRequest, E2eeBusinessRpcExecutor};
 use async_trait::async_trait;
 use lody_app::{
     AppCommand, ApplicationService, CodeCollabCallContext, CodeCollabCheckPathsRequest,
     CodeCollabInitDirectoryRequest, CodeCollabOpenDiffManifestRequest, CodeCollabReadBlobRequest,
-    CodeCollabRefreshTextRequest, CodeCollabRpcPort, CodeCollabSaveTextRequest, PortError,
+    CodeCollabRefreshTextRequest, CodeCollabRpcPort, CodeCollabSaveTextRequest,
+    CodeCollabV3DiffResponse, CodeCollabV3DiffSource, CodeCollabV3ErrorCode,
+    CodeCollabV3MessageBudget, CodeCollabV3QueryRequest, CodeCollabV3QueryResponse, PortError,
     PortErrorKind, PortResult, SessionForkErrorCode, SessionForkResponse, SessionForkSpec,
     SessionGenerateTitleErrorCode, SessionGenerateTitleOutcome, SessionGenerateTitleRequest,
     SessionId, TurnId, VerifiedPrincipal, WorkspaceId,
@@ -66,6 +68,37 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         method: &str,
         params: &Value,
     ) -> PortResult<Value> {
+        self.execute_inner(principal, false, workspace_id, method, params)
+            .await
+    }
+
+    async fn execute_authorized(
+        &self,
+        authorized: &AuthorizedRemoteE2eeRequest,
+        workspace_id: &WorkspaceId,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        self.execute_inner(
+            &authorized.principal,
+            authorized.caller_is_owner,
+            workspace_id,
+            method,
+            params,
+        )
+        .await
+    }
+}
+
+impl DaemonE2eeBusinessRpcExecutor {
+    async fn execute_inner(
+        &self,
+        principal: &VerifiedPrincipal,
+        caller_is_owner: bool,
+        workspace_id: &WorkspaceId,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
         let service = Arc::clone(&self.service);
         let code_collab = self.code_collab.as_ref().map(Arc::clone);
         let machine_id = self.machine_id.clone();
@@ -83,6 +116,7 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
                     data_dir,
                 },
                 &principal,
+                caller_is_owner,
                 &workspace_id,
                 &method,
                 &params,
@@ -102,6 +136,7 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
 fn dispatch(
     context: DispatchContext,
     principal: &VerifiedPrincipal,
+    caller_is_owner: bool,
     workspace_id: &WorkspaceId,
     method: &str,
     params: &Value,
@@ -169,6 +204,9 @@ fn dispatch(
         "session/cancel" => {
             session_cancel(context.service.as_ref(), principal, workspace_id, params)
         }
+        "session/dispatch-turn" => {
+            session_dispatch_turn(context.service.as_ref(), principal, workspace_id, params)
+        }
         "session/steer" => session_steer(context.service.as_ref(), principal, workspace_id, params),
         "session/withdraw-input" => {
             session_withdraw_input(context.service.as_ref(), principal, workspace_id, params)
@@ -181,6 +219,27 @@ fn dispatch(
             session_preview(&context.service, principal, workspace_id, method, params)
         }
         "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
+        "file/preview"
+        | "file/download-chunk"
+        | "code-collab/open-current-diff"
+        | "code-collab/open-all-changes-diff"
+        | "code-collab/open-turn-diff" => {
+            let sid = session_id(
+                params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )?;
+            let scoped_caller =
+                scoped_code_collab_principal(principal, workspace_id, &context.machine_id, &sid)?;
+            context.service.code_collab_extended_rpc(
+                &scoped_caller,
+                workspace_id,
+                None,
+                method,
+                params,
+            )
+        }
         method if method.starts_with("code-collab/") => {
             let port = context
                 .code_collab
@@ -188,6 +247,7 @@ fn dispatch(
             dispatch_code_collab(
                 port,
                 principal,
+                caller_is_owner,
                 workspace_id,
                 &context.machine_id,
                 method,
@@ -386,20 +446,25 @@ struct SessionSteerParams {
     input_config: Value,
 }
 
-pub(crate) fn session_steer(
-    service: &dyn ApplicationService,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SessionDispatchTurnParams {
+    session_id: String,
+    user_turn_id: String,
+    user_id: String,
+    timestamp: String,
+    input_config: Value,
+    #[serde(default)]
+    #[allow(dead_code)]
+    e2ee_intent: Option<Value>,
+}
+
+fn build_pending_user_turn(
     principal: &VerifiedPrincipal,
-    workspace_id: &WorkspaceId,
-    params: &Value,
-) -> PortResult<Value> {
-    let params: SessionSteerParams = parse_params(params, "session/steer")?;
-    let session_id = session_id(&params.session_id)?;
-    let user_turn_id = require_non_empty(params.user_turn_id, "userTurnId")?;
-    let expected_turn_id = require_non_empty(params.expected_turn_id, "expectedTurnId")?;
-    require_non_empty(params.user_id, "userId")?;
-    require_non_empty(params.timestamp, "timestamp")?;
-    let input_config = params
-        .input_config
+    user_turn_id: &str,
+    input_config_val: &Value,
+) -> PortResult<LoroPendingUserTurn> {
+    let input_config = input_config_val
         .as_object()
         .ok_or_else(|| invalid_input("params.inputConfig must be an object"))?;
     let user_id = principal
@@ -428,8 +493,8 @@ pub(crate) fn session_steer(
             }
         }
     }
-    let turn = LoroPendingUserTurn {
-        turn_id: user_turn_id.clone(),
+    Ok(LoroPendingUserTurn {
+        turn_id: user_turn_id.to_string(),
         user_id: Some(user_id),
         prompt,
         input_blocks: blocks,
@@ -450,7 +515,48 @@ pub(crate) fn session_steer(
         model_id: string_field(input_config, "modelId"),
         config_option_values,
         status: "pending".to_string(),
-    };
+    })
+}
+
+fn session_dispatch_turn(
+    service: &dyn ApplicationService,
+    principal: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    params: &Value,
+) -> PortResult<Value> {
+    let params: SessionDispatchTurnParams = parse_params(params, "session/dispatch-turn")?;
+    let session_id = session_id(&params.session_id)?;
+    let user_turn_id = require_non_empty(params.user_turn_id, "userTurnId")?;
+    require_non_empty(params.user_id, "userId")?;
+    require_non_empty(params.timestamp, "timestamp")?;
+    let turn = build_pending_user_turn(principal, &user_turn_id, &params.input_config)?;
+    let disposition = service.dispatch_session_turn(principal, workspace_id, &session_id, turn)?;
+    let accepted = matches!(
+        disposition.as_str(),
+        "accepted" | "duplicate" | "already-terminal"
+    );
+    Ok(json!({
+        "type": "session/dispatch-turn_response",
+        "sessionId": session_id.0,
+        "userTurnId": user_turn_id,
+        "accepted": accepted,
+        "disposition": disposition,
+    }))
+}
+
+pub(crate) fn session_steer(
+    service: &dyn ApplicationService,
+    principal: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    params: &Value,
+) -> PortResult<Value> {
+    let params: SessionSteerParams = parse_params(params, "session/steer")?;
+    let session_id = session_id(&params.session_id)?;
+    let user_turn_id = require_non_empty(params.user_turn_id, "userTurnId")?;
+    let expected_turn_id = require_non_empty(params.expected_turn_id, "expectedTurnId")?;
+    require_non_empty(params.user_id, "userId")?;
+    require_non_empty(params.timestamp, "timestamp")?;
+    let turn = build_pending_user_turn(principal, &user_turn_id, &params.input_config)?;
     let outcome = service.steer_session_rpc(
         principal,
         workspace_id,
@@ -719,12 +825,111 @@ struct OpenTextParams {
 fn dispatch_code_collab(
     rpc: Arc<dyn CodeCollabRpcPort>,
     caller: &VerifiedPrincipal,
+    caller_is_owner: bool,
     workspace_id: &WorkspaceId,
     machine_id: &MachineId,
     method: &str,
     params: &Value,
 ) -> PortResult<Value> {
     match method {
+        "code-collab/v3-query" => {
+            let Ok(request) = CodeCollabV3QueryRequest::deserialize(params) else {
+                return json_value(CodeCollabV3QueryResponse::error(
+                    CodeCollabV3ErrorCode::InvalidRequest,
+                ));
+            };
+            if !lody_ports::validate_v3_query_request_with_file(&request) {
+                return json_value(CodeCollabV3QueryResponse::error(
+                    CodeCollabV3ErrorCode::InvalidRequest,
+                ));
+            }
+            let ctx = CodeCollabCallContext {
+                caller,
+                workspace_id,
+                owner_session_id_hint: None,
+            };
+            let response =
+                rpc.v3_query(ctx, &request, CodeCollabV3MessageBudget::E2EE_FEATURE_RPC)?;
+            json_value(response)
+        }
+        "code-collab/v3-read" => {
+            let Ok(request) = lody_ports::CodeCollabV3ReadRequest::deserialize(params) else {
+                return json_value(lody_ports::CodeCollabV3ReadResponse::error(
+                    CodeCollabV3ErrorCode::InvalidRequest,
+                ));
+            };
+            if !lody_ports::validate_v3_read_request(&request) {
+                return json_value(lody_ports::CodeCollabV3ReadResponse::error(
+                    CodeCollabV3ErrorCode::InvalidRequest,
+                ));
+            }
+            let ctx = CodeCollabCallContext {
+                caller,
+                workspace_id,
+                owner_session_id_hint: None,
+            };
+            let response =
+                rpc.v3_read(ctx, &request, CodeCollabV3MessageBudget::E2EE_FEATURE_RPC)?;
+            json_value(response)
+        }
+        "code-collab/v3-diff" => {
+            let request = match lody_app::parse_v3_diff_request(params) {
+                Ok(req) => req,
+                Err(err_resp) => return json_value(*err_resp),
+            };
+            let ctx = CodeCollabCallContext {
+                caller,
+                workspace_id,
+                owner_session_id_hint: None,
+            };
+            let needs_exclusive_root =
+                matches!(request.source, CodeCollabV3DiffSource::Current { .. })
+                    && !caller_is_owner;
+            if needs_exclusive_root
+                && !rpc.v3_root_is_session_exclusive(ctx, &request.session_id, &request.root_id)?
+            {
+                return json_value(CodeCollabV3DiffResponse::error(
+                    CodeCollabV3ErrorCode::PermissionDenied,
+                ));
+            }
+            let response = rpc.v3_e2ee_diff(
+                ctx,
+                caller_is_owner,
+                &request,
+                CodeCollabV3MessageBudget::E2EE_FEATURE_RPC,
+            )?;
+            // Re-verify current root exclusivity after execution (including cached cursor replays
+            // and mid-flight root rebinding) before delivering the diff response.
+            if needs_exclusive_root
+                && !rpc.v3_root_is_session_exclusive(ctx, &request.session_id, &request.root_id)?
+            {
+                return json_value(CodeCollabV3DiffResponse::error(
+                    CodeCollabV3ErrorCode::PermissionDenied,
+                ));
+            }
+            json_value(response)
+        }
+        "code-collab/v3-diff-read" => {
+            let request = match lody_ports::parse_v3_diff_read_request(params) {
+                Ok(req) => req,
+                Err(err_resp) => return json_value(*err_resp),
+            };
+            let ctx = CodeCollabCallContext {
+                caller,
+                workspace_id,
+                owner_session_id_hint: None,
+            };
+            // Handle/comparison principal binding and current-root exclusivity for non-owner
+            // SessionRead callers are enforced by `CodeCollabRpcPort::v3_e2ee_diff_read` using `ctx`;
+            // gateway post-execution re-verifies ledger device and MachineSharingV4 revocation.
+            let response = rpc.v3_e2ee_diff_read(
+                ctx,
+                caller_is_owner,
+                &request,
+                CodeCollabV3MessageBudget::E2EE_FEATURE_RPC,
+            )?;
+            json_value(response)
+        }
         "code-collab/get-file-index" => {
             let params: FileIndexParams = parse_params(params, method)?;
             validate_root_id(params.root_id.as_deref())?;

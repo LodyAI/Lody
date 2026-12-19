@@ -1,11 +1,19 @@
 //! Ordinary workspaces use the existing workspace-scoped JSON RPC streams.
 //! Configuration content travels in sealed prepare/execute exchanges.
-use super::{CloudCoordinator, DataPlaneRoom, WorkspaceCloudLink, WorkspaceId};
+use super::code_collab_v3_streams::{
+    CodeCollabV3StreamsAuthCache, is_code_collab_v3_remote_method,
+    parse_rpc_request_batch_with_raw_sizes,
+};
+use super::{
+    CloudCoordinator, DataPlaneRoom, WorkspaceCloudLink, WorkspaceId,
+    code_collab_envelope::OwnerEnvelopeCipher,
+};
 use crate::loro_streams::durable_stream_url;
 use lody_core::e2ee::rpc_secret::{
     RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS as LIMIT, RpcSecretPublicKeyV2, RpcSecretRecipientV2,
     agent_config_exchange_context, encrypt_rpc_secret_v2_with_max_chars,
 };
+use lody_ports::{PortError, PortErrorKind};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
@@ -17,6 +25,10 @@ struct Receiver {
     seen: BTreeMap<String, u64>,
     wake: Arc<tokio::sync::Notify>,
     preview_slots: Arc<tokio::sync::Semaphore>,
+    safe_slots: Arc<tokio::sync::Semaphore>,
+    code_collab_v3_read_slots: Arc<tokio::sync::Semaphore>,
+    code_collab_v3_write_slots: Arc<tokio::sync::Semaphore>,
+    code_collab_v3_auth_cache: Arc<CodeCollabV3StreamsAuthCache>,
 }
 
 impl Default for Receiver {
@@ -27,11 +39,16 @@ impl Default for Receiver {
             seen: BTreeMap::new(),
             wake: Arc::new(tokio::sync::Notify::new()),
             preview_slots: Arc::new(tokio::sync::Semaphore::new(6)),
+            safe_slots: Arc::new(tokio::sync::Semaphore::new(64)),
+            code_collab_v3_read_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            code_collab_v3_write_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            code_collab_v3_auth_cache: Arc::new(CodeCollabV3StreamsAuthCache::default()),
         }
     }
 }
 type Exchanges = BTreeMap<String, (u64, RpcSecretRecipientV2)>;
 
+#[cfg(test)]
 fn parse_rpc_request_batch(body: &[u8]) -> Option<Vec<Value>> {
     let mut requests = Vec::new();
     for item in serde_json::Deserializer::from_slice(body).into_iter::<Value>() {
@@ -44,10 +61,32 @@ fn parse_rpc_request_batch(body: &[u8]) -> Option<Vec<Value>> {
     Some(requests)
 }
 
+fn is_safe_machine_rpc_method(method: &str) -> bool {
+    matches!(
+        method,
+        "local-project/control"
+            | "local-project/git-state"
+            | "local-project/list-branches"
+            | "session/live-status"
+            | "machine/provider-rate-limits-refresh"
+            | "file/list-dir"
+            | "file/preview"
+            | "file/download-chunk"
+            | "code-collab/open-current-diff"
+            | "code-collab/open-all-changes-diff"
+            | "code-collab/open-turn-diff"
+    )
+}
+
+fn uses_owner_content_envelope(method: &str) -> bool {
+    method.starts_with("file/") || method.starts_with("code-collab/")
+}
+
 fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<&'a str> {
     let expires = req["expiresAt"].as_u64()?;
-    if !matches!(
-        req["method"].as_str()?,
+    let method = req["method"].as_str()?;
+    let supported = matches!(
+        method,
         METHOD
             | "machine/preview-control"
             | "session/preview-create"
@@ -62,7 +101,10 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
             | "machine/acp-binary-install"
             | "machine/acp-authenticate"
             | "machine/acp-capabilities-refresh"
-    ) || req["jsonrpc"] != "2.0"
+    ) || is_safe_machine_rpc_method(method)
+        || is_code_collab_v3_remote_method(method);
+    if !supported
+        || req["jsonrpc"] != "2.0"
         || req["rpcVersion"] != "1"
         || req["machineId"] != mid
         || req["workspaceId"] != ws
@@ -70,17 +112,13 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
         || expires <= now
         || expires
             > now
-                + if matches!(
-                    req["method"].as_str(),
-                    Some(
-                        "machine/acp-capabilities-refresh"
-                            | "machine/acp-binary-install"
-                            | "machine/acp-authenticate"
-                    )
-                ) {
-                    3_600_000
-                } else {
-                    120_000
+                + match method {
+                    "machine/acp-capabilities-refresh"
+                    | "machine/acp-binary-install"
+                    | "machine/acp-authenticate" => 3_600_000,
+                    // WebView `createPreview` allows a tunnel start 290 seconds.
+                    "local-project/control" | "session/preview-create" => 300_000,
+                    _ => 120_000,
                 }
     {
         return None;
@@ -88,6 +126,11 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
     let reply = req["replyTo"].as_str()?;
     let prefix = format!("{ws}:rpc:res");
     let suffix = reply.strip_prefix(&prefix)?;
+    // Code Collab v3 on plain Streams forbids bare `{ws}:rpc:res` broadcast replyTo;
+    // it requires a strict per-client nonce suffix (`:{nonce}` or `:{mid}:{nonce}`).
+    if suffix.is_empty() && is_code_collab_v3_remote_method(method) {
+        return None;
+    }
     if !suffix.is_empty()
         && !suffix.strip_prefix(':').is_some_and(|s| {
             // Direct CLI clients append a client nonce to the machine response
@@ -106,6 +149,16 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
         return None;
     }
     Some(reply)
+}
+
+#[cfg(test)]
+pub(super) fn response_target_for_test<'a>(
+    req: &'a Value,
+    ws: &str,
+    mid: &str,
+    now: u64,
+) -> Option<&'a str> {
+    response_target(req, ws, mid, now)
 }
 
 #[cfg(test)]
@@ -408,6 +461,10 @@ impl CloudCoordinator {
             seen,
             wake,
             preview_slots,
+            safe_slots,
+            code_collab_v3_read_slots,
+            code_collab_v3_write_slots,
+            code_collab_v3_auth_cache,
         } = receiver;
         if offset.is_none() {
             let Ok(made) = client
@@ -555,7 +612,7 @@ impl CloudCoordinator {
             }
             return AgentPollOutcome::Ok;
         }
-        let Some(requests) = parse_rpc_request_batch(&body) else {
+        let Some(requests) = parse_rpc_request_batch_with_raw_sizes(&body) else {
             return AgentPollOutcome::RetryBackoff;
         };
         if let Some(next) = next {
@@ -563,8 +620,9 @@ impl CloudCoordinator {
         }
         seen.retain(|_, exp| *exp > self.ctx.clock.now_epoch_ms().as_u64());
         open.retain(|_, (exp, _)| *exp > self.ctx.clock.now_epoch_ms().as_u64());
-        for req in requests {
+        for (req, raw_request_bytes) in requests {
             if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                code_collab_v3_auth_cache.purge_workspace(ws);
                 return AgentPollOutcome::RetryBackoff;
             }
             let Some(reply) =
@@ -575,16 +633,23 @@ impl CloudCoordinator {
             let Some(id) = req["id"].as_str() else {
                 return AgentPollOutcome::RetryBackoff;
             };
-            if id.is_empty() || seen.contains_key(id) {
-                continue;
-            }
-            let Some(exp_at) = req["expiresAt"].as_u64() else {
-                return AgentPollOutcome::RetryBackoff;
-            };
-            seen.insert(id.to_owned(), exp_at);
             let Some(method) = req["method"].as_str() else {
                 return AgentPollOutcome::RetryBackoff;
             };
+            if id.is_empty() {
+                continue;
+            }
+            // V3 claims IDs only after verifying the signed request. Untrusted IDs
+            // must never reserve space in another method's replay cache.
+            if !is_code_collab_v3_remote_method(method) {
+                if seen.contains_key(id) {
+                    continue;
+                }
+                let Some(exp_at) = req["expiresAt"].as_u64() else {
+                    return AgentPollOutcome::RetryBackoff;
+                };
+                seen.insert(id.to_owned(), exp_at);
+            }
             if matches!(
                 method,
                 "machine/acp-authenticate"
@@ -661,7 +726,7 @@ impl CloudCoordinator {
                     None
                 }
                 "session/cancel" | "session/steer" | "session/withdraw-input" => {
-                    if req["params"]["requestToken"].is_string()
+                    if self.ctx.session_control.is_some()
                         && let Ok(slot) = preview_slots.clone().try_acquire_owned()
                     {
                         let owner = self.clone();
@@ -669,7 +734,12 @@ impl CloudCoordinator {
                         let target = reply.to_owned();
                         link.spawn(async move {
                             let _slot = slot;
-                            if let Some(result) = owner.run_session_control(&scope, &req).await {
+                            let result = if req["params"]["requestToken"].is_string() {
+                                owner.run_session_control(&scope, &req).await
+                            } else {
+                                owner.run_owner_session_control(&scope, &req).await
+                            };
+                            if let Some(result) = result {
                                 response["result"] = result;
                             } else {
                                 response["error"] = json!({
@@ -682,8 +752,47 @@ impl CloudCoordinator {
                         continue;
                     }
                     response["error"] = json!({
-                        "code": "method_unavailable",
-                        "message": "Use the session host for this action. This connection cannot verify the requester."
+                        "code": if self.ctx.session_control.is_none() {
+                            "method_unavailable"
+                        } else {
+                            "request_failed"
+                        },
+                        "message": if self.ctx.session_control.is_none() {
+                            "Session control is unavailable on this machine."
+                        } else {
+                            "Session control worker busy; retry."
+                        }
+                    });
+                    None
+                }
+                method if is_code_collab_v3_remote_method(method) => {
+                    let slots = if method == "code-collab/v3-save" {
+                        Arc::clone(code_collab_v3_write_slots)
+                    } else {
+                        Arc::clone(code_collab_v3_read_slots)
+                    };
+                    if let Ok(permit) = slots.try_acquire_owned() {
+                        let owner = self.clone();
+                        let scope = link.clone();
+                        let auth_cache = Arc::clone(code_collab_v3_auth_cache);
+                        let target = reply.to_owned();
+                        link.spawn(async move {
+                            let _slot = permit;
+                            owner
+                                .handle_code_collab_v3_streams_request(
+                                    &scope,
+                                    &auth_cache,
+                                    req,
+                                    raw_request_bytes,
+                                    target,
+                                )
+                                .await;
+                        });
+                        continue;
+                    }
+                    response["error"] = json!({
+                        "code": "busy",
+                        "message": "Code Collab v3 worker busy; retry."
                     });
                     None
                 }
@@ -705,6 +814,17 @@ impl CloudCoordinator {
                     }
                     Some(status)
                 }
+                m if is_safe_machine_rpc_method(m) => {
+                    self.start_safe_machine_rpc(
+                        link,
+                        safe_slots,
+                        m,
+                        &req["params"],
+                        response,
+                        reply,
+                    );
+                    continue;
+                }
                 _ => match self.start_provider(link, probes, logins, &req, response.clone()) {
                     Ok(()) => continue,
                     Err(message) => {
@@ -721,6 +841,96 @@ impl CloudCoordinator {
             self.send_provider_result(link, reply, &response).await;
         }
         AgentPollOutcome::Ok
+    }
+
+    fn start_safe_machine_rpc(
+        self: &Arc<Self>,
+        link: &Arc<WorkspaceCloudLink>,
+        slots: &Arc<tokio::sync::Semaphore>,
+        method: &str,
+        raw_params: &Value,
+        mut response: Value,
+        reply: &str,
+    ) {
+        let Some(handler) = self.ctx.provider_check.clone() else {
+            let owner = self.clone();
+            let scope = link.clone();
+            let target = reply.to_owned();
+            response["error"] = json!({
+                "code": "method_unavailable",
+                "message": "Machine RPC handler is unavailable.",
+            });
+            link.spawn(async move {
+                owner.send_provider_result(&scope, &target, &response).await;
+            });
+            return;
+        };
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            let owner = self.clone();
+            let scope = link.clone();
+            let target = reply.to_owned();
+            response["error"] = json!({
+                "code": "request_failed",
+                "message": "Machine RPC worker busy; retry.",
+            });
+            link.spawn(async move {
+                owner.send_provider_result(&scope, &target, &response).await;
+            });
+            return;
+        };
+        let owner = self.clone();
+        let scope = link.clone();
+        let method_owned = method.to_owned();
+        let raw_params_owned = raw_params.clone();
+        let target = reply.to_owned();
+        let workspace = WorkspaceId(link.workspace_id.clone());
+        link.spawn(async move {
+            let _slot = permit;
+            if scope.auth.is_revoked() || scope.cancel.is_cancelled() {
+                return;
+            }
+            let outcome = tokio::task::spawn_blocking(move || {
+                if uses_owner_content_envelope(&method_owned) {
+                    let owner_sid = raw_params_owned["ownerSessionId"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            PortError::new(PortErrorKind::Forbidden, "remote_rpc_authority_invalid")
+                        })?;
+                    let cipher = OwnerEnvelopeCipher::new(owner_sid)?;
+                    let plain = cipher.open(&raw_params_owned)?;
+                    let wrapped = json!({
+                        "ownerSessionId": cipher.owner(),
+                        "params": plain,
+                    });
+                    let result = handler(&workspace, &method_owned, &wrapped, &|_| {})?;
+                    cipher.seal(&result)
+                } else {
+                    handler(&workspace, &method_owned, &raw_params_owned, &|_| {})
+                }
+            })
+            .await;
+            match outcome {
+                Ok(Ok(result)) => response["result"] = result,
+                Ok(Err(err)) => {
+                    lody_telemetry::tracing::warn!(
+                        method = %response["method"],
+                        kind = ?err.kind,
+                        error = %err.message,
+                        "safe machine rpc failed"
+                    );
+                    response["error"] = preview_error_json(&err);
+                }
+                Err(err) => {
+                    response["error"] = json!({
+                        "code": "request_failed",
+                        "message": format!("Machine RPC failed: {err}"),
+                    });
+                }
+            }
+            owner.send_provider_result(&scope, &target, &response).await;
+        });
     }
 
     pub(super) fn spawn_agent_rpc(self: &Arc<Self>, link: Arc<WorkspaceCloudLink>) {
@@ -1104,6 +1314,8 @@ mod tests {
                     }))
                 })),
                 provider_check: None,
+                code_collab_rpc: None,
+                code_collab_streams_auth: None,
                 data_dir: PathBuf::from("/nonexistent-agent-rpc-test"),
                 machine_id: "m_test".to_string(),
                 default_machine_name: "TestHost".to_string(),
@@ -1244,5 +1456,60 @@ mod tests {
         }
         root_cancel.cancel();
         server.abort();
+    }
+
+    #[test]
+    fn response_target_admits_safe_machine_rpcs_with_bounded_deadline() {
+        let now = 1_760_000_000_000u64;
+        for method in [
+            "local-project/control",
+            "local-project/git-state",
+            "local-project/list-branches",
+            "session/live-status",
+            "machine/provider-rate-limits-refresh",
+            "file/list-dir",
+            "file/preview",
+            "file/download-chunk",
+            "code-collab/open-current-diff",
+            "code-collab/open-all-changes-diff",
+            "code-collab/open-turn-diff",
+            "session/preview-create",
+        ] {
+            let max_ttl = if matches!(method, "local-project/control" | "session/preview-create") {
+                300_000
+            } else {
+                120_000
+            };
+            let ok = json!({
+                "jsonrpc": "2.0",
+                "rpcVersion": "1",
+                "id": "req-safe",
+                "method": method,
+                "machineId": "m_1",
+                "workspaceId": "ws_1",
+                "expiresAt": now + max_ttl,
+                "replyTo": "ws_1:rpc:res:client-a",
+            });
+            assert_eq!(
+                response_target(&ok, "ws_1", "m_1", now),
+                Some("ws_1:rpc:res:client-a"),
+                "{method} within max TTL should be admitted"
+            );
+            let over = json!({
+                "jsonrpc": "2.0",
+                "rpcVersion": "1",
+                "id": "req-safe",
+                "method": method,
+                "machineId": "m_1",
+                "workspaceId": "ws_1",
+                "expiresAt": now + max_ttl + 1,
+                "replyTo": "ws_1:rpc:res:client-a",
+            });
+            assert_eq!(
+                response_target(&over, "ws_1", "m_1", now),
+                None,
+                "{method} past max TTL should be dropped"
+            );
+        }
     }
 }

@@ -1900,9 +1900,9 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
   it('syncStream({ pullOnly: true }) returns false when remote is paused even under sticky error, and closeAsync drains in-flight purge/dispose without post-wipe resurrection', async () => {
     const bucket = 'lody';
     const streams = await startRealStreamsServer([bucket]);
-    let rejectWith401 = false;
+    let rejectWritesWith401 = false;
     const gateProxy = createServer((req, res) => {
-      if (rejectWith401) {
+      if (rejectWritesWith401 && req.method !== 'GET' && req.method !== 'HEAD') {
         res.writeHead(401);
         res.end();
         return;
@@ -1953,6 +1953,9 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
     });
     cleanups.push(() => adapter.closeAsync());
 
+    // Keep write 401 rejection active before pausing through pullOnly verification so an
+    // in-flight background outbox push cannot succeed in between and flip health to catching_up/paused.
+    rejectWritesWith401 = true;
     await host.client.configureRemote(ws, {
       remote_id: NATIVE_CLOUD_REMOTE_ID,
       base_url: proxyBaseUrl,
@@ -1965,13 +1968,12 @@ describe('Slice 3 zero-mock integration (real LoroDocumentManager + real Session
       await adapter.stream(streamId).create([], encodeRoostContentText('paused-drain'))
     ).updates[0]!.turnId;
     await adapter.stream(streamId).seal(pausedTurn, 1n);
-    rejectWith401 = true;
     await host.client.syncNamespace(ws, NATIVE_CLOUD_REMOTE_ID).catch(() => undefined);
-    rejectWith401 = false;
     const statuses = await host.client.getRemoteStatus(ws, NATIVE_CLOUD_REMOTE_ID);
     expect(statuses[0]?.paused).toBe(true);
     expect(statuses[0]?.health).toBe('auth_required');
     expect(await adapter.syncStream(streamId, { pullOnly: true })).toBe(false);
+    rejectWritesWith401 = false;
 
     const nsFile = namespaceFilePath(host.dataDir, ws);
     await adapter.stream(streamId).create([], encodeRoostContentText('before-wipe-drain'));

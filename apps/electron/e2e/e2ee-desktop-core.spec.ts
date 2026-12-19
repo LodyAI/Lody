@@ -16,6 +16,7 @@ const test = base.extend<{ desktop: Desktop }>({
 })
 test.setTimeout(120000)
 test.beforeAll(async () => {
+  if (process.env.LODY_E2E_DESKTOP_PREBUILT === '1') return
   test.setTimeout(600000)
   const { buildDesktop } = await fixture()
   buildDesktop()
@@ -169,13 +170,36 @@ test('E3 encrypted attachment, remote file preview and Today persistence', async
   await section.getByRole('textbox').pressSequentially(note, { timeout: 10000 })
   await section.getByRole('textbox').press('Enter')
   expect(await d.invoke('nativeWorkspaceMeta.ownsTodayPages', { workspaceId })).toBe(true)
-  await d.waitForStream(
-    workspaceId +
-      ':td:' +
-      d.server.readyInfo.testAccount.userId +
-      ':' +
-      (await section.getAttribute('data-today-date'))
+  const { getTodayDocId, parseTodayDate } =
+    await import('../../../packages/shared/src/today-types.ts')
+  const { desktopRoom } = await import('./e2ee-ios-interop-helper.mts')
+  const date = parseTodayDate((await section.getAttribute('data-today-date')) ?? '')
+  if (!date) throw new Error('Missing Today date')
+  const { testAccount, workerUrl } = d.server.readyInfo
+  await d.waitForStream(workspaceId + ':td:' + testAccount.userId + ':' + date)
+  const room = await desktopRoom(
+    d.invoke,
+    workspaceId,
+    getTodayDocId(testAccount.userId, date),
+    workerUrl
   )
+  try {
+    await expect
+      .poll(
+        async () => {
+          await room.sync()
+          const texts: string[] = []
+          for (const node of room.doc.getTree('outline').roots())
+            texts.push(node.data.get('text')?.toString() ?? '')
+          return texts
+        },
+        { timeout: 30000 }
+      )
+      .toContain(note)
+    expect(room.decrypted()).toBeGreaterThan(0)
+  } finally {
+    await room.close()
+  }
   await d.restart(workspaceId)
   await navigate(d, '/desktop-core/today')
   await expect(d.page.getByText(note, { exact: true })).toBeVisible({ timeout: 20000 })

@@ -190,6 +190,8 @@ fn setup_coordinator(gw_origin: &str) -> TestHarness {
             session_control: None,
             preview_control: None,
             provider_check: None,
+            code_collab_rpc: None,
+            code_collab_streams_auth: None,
             data_dir: PathBuf::from("/nonexistent-synth-dir"),
             machine_id: "m_synth".to_string(),
             default_machine_name: "SynthHost".to_string(),

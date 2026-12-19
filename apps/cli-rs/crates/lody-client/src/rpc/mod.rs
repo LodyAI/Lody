@@ -2,9 +2,15 @@
 
 mod catalog;
 mod collab;
+pub(crate) mod roost_access;
+pub(crate) mod roost_ops;
+pub(crate) mod roost_write;
 mod session;
+mod session_preview;
 mod settings;
+mod steer;
 mod turns;
+mod turns_helpers;
 
 pub(crate) use crate::util::{decode_params, encode_result};
 
@@ -80,6 +86,18 @@ pub(crate) async fn handle_runtime_call(
             catalog::handle_agent_providers(runtime, effective_workspace, params).await
         }
         "agentRoles" => catalog::handle_agent_roles(runtime, effective_workspace, params).await,
+        "agentProviderOperation" => {
+            catalog::handle_agent_provider_operation(runtime, effective_workspace, params).await
+        }
+        "agentProviderDetail" => {
+            catalog::handle_agent_provider_detail(runtime, effective_workspace, params).await
+        }
+        "agentProviderProbe" => {
+            catalog::handle_agent_provider_probe(runtime, effective_workspace, params).await
+        }
+        "agentProviderAuth" => {
+            catalog::handle_agent_provider_auth(runtime, effective_workspace, params).await
+        }
         "mcpCatalog" => catalog::handle_mcp_catalog(runtime, effective_workspace).await,
         // Session Subscriptions & Lifecycle (S2 + S4 tree ops)
         "openSession" => session::handle_open_session(runtime, effective_workspace, params).await,
@@ -158,7 +176,7 @@ pub(crate) async fn handle_runtime_call(
             collab::handle_session_automation(runtime, effective_workspace, params).await
         }
         "sessionPreview" => {
-            collab::handle_session_preview(runtime, effective_workspace, params).await
+            session_preview::handle_session_preview(runtime, effective_workspace, params).await
         }
         "sessionWorkspacePath" => {
             collab::handle_session_workspace_path(runtime, effective_workspace, params).await
@@ -183,6 +201,12 @@ pub(crate) async fn handle_runtime_call(
         }
         "scheduleCommand" => {
             settings::handle_schedule_command(runtime, effective_workspace, params).await
+        }
+        "inspectProposal" => {
+            session::handle_inspect_proposal(runtime, effective_workspace, params).await
+        }
+        "decideProposal" => {
+            session::handle_decide_proposal(runtime, effective_workspace, params).await
         }
         "machineSettings" => {
             settings::handle_machine_settings(runtime, effective_workspace, params).await
@@ -213,8 +237,8 @@ pub(crate) async fn handle_runtime_call(
 
 pub(super) const S3_S4_CAS_RETRIES: usize = 8;
 
-pub(super) fn require_writable(runtime: &LodyClientRuntime) -> PortResult<()> {
-    if runtime.role_policy() == WorkspaceRolePolicy::ReadOnlyRole
+pub(super) fn require_writable(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> PortResult<()> {
+    if runtime.role_policy_for(ws) == WorkspaceRolePolicy::ReadOnlyRole
         || matches!(
             runtime.connectivity_mode(),
             ConnectivityMode::OfflineLocalOnly
@@ -345,6 +369,47 @@ pub(crate) async fn load_session_meta_fields_cas(
     Ok((scan.room_tx_id, fields))
 }
 
+/// Loads session `:meta` fields for `sid`, performing a strict bounded remote pull of
+/// `RoomKey::meta()` on `NotFound` when online with a configured remote (`INV-2`, `REQ-CONS-02`).
+///
+/// Prevents cold or warm-behind `:meta` rooms from silently coercing Roost sessions into
+/// `is_roost = false` and propagates `Forbidden` / `Unavailable` / `ReceiveHalted` failures.
+pub(crate) async fn load_session_meta_fields_strict(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+) -> PortResult<(TxId, BTreeMap<String, Value>)> {
+    match load_session_meta_fields_cas(runtime, ws, sid).await {
+        Ok(loaded) => Ok(loaded),
+        Err(err) if err.kind == PortErrorKind::NotFound => {
+            if runtime.read_only_offline() {
+                return Err(err);
+            }
+            let ns = runtime.open_namespace(ws).await?;
+            if !runtime.namespace_has_remote(ws) {
+                return Err(err);
+            }
+            let encrypted = matches!(
+                runtime.e2ee_engine().workspace_security_mode(ws),
+                lody_ports::WorkspaceSecurityMode::Encrypted { .. }
+            );
+            roost_ops::pull_room_strict_bounded(
+                runtime,
+                &ns,
+                ws,
+                sid,
+                RoomKey::meta(),
+                encrypted,
+                roost_ops::ROOST_RECOVERY_PULL_TIMEOUT_MS,
+                "meta_sync_timeout",
+            )
+            .await?;
+            load_session_meta_fields_cas(runtime, ws, sid).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) async fn batch_session_meta_cas(
     ns: &Namespace,
     room_tx_id: TxId,
@@ -445,7 +510,7 @@ pub(crate) async fn read_machine_acp_capability(
     cached_rows.and_then(|rows| find_in_rows(rows))
 }
 
-pub(super) fn derive_owner_hex_from_seed(seed_b64: &str) -> PortResult<String> {
+pub(crate) fn derive_owner_hex_from_seed(seed_b64: &str) -> PortResult<String> {
     let bytes = STANDARD.decode(seed_b64.trim()).map_err(|err| {
         PortError::new(PortErrorKind::InvalidInput, format!("invalid_seed: {err}"))
     })?;
@@ -489,4 +554,39 @@ pub(super) fn trimmed_str(val: Option<&Value>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+/// One `local-project/control` request on the machine; unwraps the daemon's
+/// `{ ok, result }` envelope and surfaces its error.
+pub(crate) async fn project_control(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    machine_id: &str,
+    mut request: Value,
+) -> PortResult<Value> {
+    request["machineId"] = Value::String(machine_id.to_string());
+    request["workspaceId"] = Value::String(ws.0.clone());
+    if request.get("requestedByUserId").is_none_or(Value::is_null) {
+        request["requestedByUserId"] = Value::String(require_user_id(runtime, None).await?);
+    }
+    let mut reply = best_effort_feature_rpc(
+        runtime,
+        ws,
+        machine_id,
+        "local-project/control",
+        serde_json::json!({ "request": request }),
+    )
+    .await?;
+    match reply.get("ok").and_then(Value::as_bool) {
+        Some(true) => Ok(reply["result"].take()),
+        Some(false) => Err(PortError::new(
+            PortErrorKind::Unavailable,
+            reply["error"]["code"]
+                .as_str()
+                .or_else(|| reply["error"].as_str())
+                .unwrap_or("project_control_failed")
+                .to_string(),
+        )),
+        None => Ok(reply),
+    }
 }

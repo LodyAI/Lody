@@ -491,6 +491,10 @@ pub struct ScheduleSummary {
     pub trigger: Value,
     pub destination: ScheduleDestination,
     pub agent_config_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_role_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_role_snapshot: Option<Value>,
     pub definition_fingerprint: String,
     pub elevated_permissions: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1660,6 +1664,32 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(LoroSessionControlSnapshot::default())
     }
 
+    /// Publish a targeted, non-pausing cancellation only while the admitted
+    /// input is still ready and the observed control has not been superseded.
+    fn interrupt_queued_turn(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _user_turn_id: &str,
+        _assistant_turn_id: &str,
+        _previous_request_id: Option<&str>,
+        _request_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    /// Atomically publish a diff summary only while the owner metadata still matches.
+    /// Unsupported writers must skip the refresh instead of replacing a stale projectRun.
+    fn compare_and_update_diff_stats(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _expected: &serde_json::Map<String, Value>,
+        _fields: &std::collections::BTreeMap<String, Value>,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
     fn update_loro_session_meta_fields(
         &self,
         _workspace_id: &WorkspaceId,
@@ -2119,6 +2149,8 @@ pub struct RemoteSyncContext {
     pub session_control: Option<SessionControl>,
     pub preview_control: Option<PreviewControl>,
     pub provider_check: Option<ProviderCheck>,
+    pub code_collab_rpc: Option<Arc<dyn crate::CodeCollabRpcPort>>,
+    pub code_collab_streams_auth: Option<Arc<dyn crate::CodeCollabV3StreamsAuthPort>>,
     pub data_dir: std::path::PathBuf,
     pub machine_id: String,
     pub default_machine_name: String,
@@ -2244,6 +2276,14 @@ pub trait RemoteSyncHandle: DataPlanePushSink {
 }
 
 pub trait RemoteSyncBridge: Send + Sync {
+    /// Connected bridges may verify Session access. Writes require explicit Host opt-in.
+    fn code_collab_streams_auth(
+        &self,
+        _writes_enabled: bool,
+    ) -> Option<Arc<dyn crate::CodeCollabV3StreamsAuthPort>> {
+        None
+    }
+
     fn bootstrap_catalog(
         &self,
         data_dir: &Path,

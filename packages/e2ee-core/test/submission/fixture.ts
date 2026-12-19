@@ -3,7 +3,13 @@ import { Effect, Result } from 'effect';
 import * as Bytes from '../../src/internal/foundation/bytes';
 import { deriveXWingPublicKey } from '../../src/internal/crypto/xwing';
 import { bytesEqual, type CborValue } from '../../src/internal/foundation/cbor';
-import { hashRecordBytes, verifyLedger, type LedgerTip } from '../../src/internal/ledger';
+import {
+  extendLedger,
+  hashRecordBytes,
+  verifyLedger,
+  type LedgerTip,
+  type LedgerView,
+} from '../../src/internal/ledger';
 import {
   admitDeviceOperation,
   deviceEvidence,
@@ -69,14 +75,32 @@ export function host(path: string) {
     (
       db.prepare('SELECT record FROM records ORDER BY position').all() as { record: Uint8Array }[]
     ).map((r) => new Uint8Array(r.record));
+  let cachedView: LedgerView | undefined;
+  const verifyCurrent = (records: readonly Uint8Array[]): LedgerView => {
+    const tip = checkpoint(records);
+    if (
+      cachedView &&
+      records.length >= cachedView.length &&
+      hashRecordBytes(records[cachedView.length - 1]!).equals(cachedView.head)
+    ) {
+      cachedView =
+        records.length === cachedView.length
+          ? cachedView
+          : ok(extendLedger(cachedView, records.slice(cachedView.length), tip));
+      return cachedView;
+    }
+    cachedView = ok(verifyLedger({ anchor, records, checkpoint: tip }));
+    return cachedView;
+  };
   const append = db.transaction((expected: LedgerTip, record: Uint8Array) => {
     const records = read();
     // Exact-body idempotency is independent of the submitted CAS position.
     if (records.some((r) => bytesEqual(r, record))) return;
     if (records.length !== expected.length || !checkpoint(records).head.equals(expected.head))
       return;
-    const next = [...records, record];
-    ok(verifyLedger({ anchor, records: next, checkpoint: checkpoint(next) }));
+    const base = verifyCurrent(records);
+    const nextTip: LedgerTip = { head: hashRecordBytes(record), length: records.length + 1 };
+    cachedView = ok(extendLedger(base, [record], nextTip));
     db.prepare('INSERT INTO records VALUES(?, ?)').run(records.length, record);
   });
   return {

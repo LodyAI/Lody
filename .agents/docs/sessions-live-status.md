@@ -28,9 +28,9 @@ this page is the full text of the rules summarised there.
   active presence, old unanswered history must not relight activity.
 - Explicit `running + phase: finalizing` presence displays “Finalizing…” /
   “收尾中…” until the execution owner clears presence or starts another phase.
-  It still counts as busy for submission routing and Stop; a finished history
+  It still counts as busy for submission routing. A finished history
   row alone never selects this label. See [finalizing status note](../notes/implemented/bug-fix/2026-10-06-finalizing-status-label.md).
-- Live working/waiting UI (spinners, permission badges, Stop visibility, tab/dock
+- Live working/waiting UI (spinners, permission badges, tab/dock
   status) must use presence (`sessionLiveStatusAtomFamily` or an explicit
   `liveSessionStatuses` map), not `SessionMeta.status` / `lastRunningSeen`.
   Session meta status is durable/historical state and can be stale until a write
@@ -71,19 +71,27 @@ this page is the full text of the rules summarised there.
   lifecycle; they never enter pending-apply history or issue a steer RPC. Native
   requests already submitted keep the delivery/recovery rules in the
   [history-write contract](../../specs/session-history-writes.md). This barrier
-  affects routing only; it must not relight Working UI or enable
-  Stop. That pre-start label is additionally suppressed whenever the
+  must not relight Working. Stop reads the latest assistant ID and completion
+  fields directly from the conversation index, even across a body loading gap.
+  It remains available without presence so the daemon can close a dead turn.
+  Automatic steering requires fresh presence and an unfinished assistant.
+  The pre-start label is additionally suppressed whenever the
   status chip has an active connection/machine problem (`statusStripState !=
 null`: browser offline, machine removed or offline) — the chip owns that story,
   and "Starting…" next to "machine offline" is a contradiction. `isSessionWorking`
-  (Stop visibility, busy-send queue routing) shares the SAME time-bounded
+  (busy-send queue routing) shares the SAME time-bounded
   pre-start signal, so a stalled dispatch no longer holds the composer in a busy
   state either.
 
 ## Stop and retained queue drafts
 
 Stop pauses existing queue rows without removing their content or adding them to model context.
-The queue keeps editing and removal, and offers Send while idle or Steer while working. Explicitly
+The queue keeps editing and removal, and offers Send while idle. The first queued row
+and paused drafts offer Interrupt & Send whenever the latest assistant is unfinished,
+including when native Steer is available. A normal row keeps its ID and position
+until daemon promotion. A missing cancellation reply leaves the action retryable.
+The [owner handles cleanup and queue wakeup](../../apps/cli/src/session/README.md#dead-turns).
+Explicitly
 sending a paused row creates a fresh input with its frozen configuration; other paused rows stay
 out of automatic dispatch even when a later message clears the Inbox pause. Host cancellation
 receipts remain final. The [Inbox decision](../notes/implemented/architecture/2026-10-12-operation-inbox.md)

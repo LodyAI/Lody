@@ -9,7 +9,7 @@ use lody_ports::{
 use loro_json_patch::codec::JsonCodecOptions;
 use loro_json_patch::{JsonValue, json_value_to_serde, serde_to_json_value};
 use loro_repo_engine::{
-    AtRestKey, ClientRequest, ContentProtector, DocRootContainerKind, EncryptionPolicy, KeyEpoch,
+    ClientRequest, ContentProtector, DocRootContainerKind, EncryptionPolicy, KeyEpoch,
     LodyKeyringProtector, OpenDirOptions, RemoteConfig, RepoEngine, RepoError, RoomKey, RoomKind,
     RpcResult, SuspendOptions,
 };
@@ -155,7 +155,11 @@ type SessionDocLockMap = Mutex<BTreeMap<(String, String), Arc<Mutex<()>>>>;
 type RemoteRoomGenerationKey = (String, RoomKind, String);
 type RemoteRoomGenerationMap = RwLock<BTreeMap<RemoteRoomGenerationKey, (u64, bool)>>;
 
+type ActiveV3Contexts = Mutex<
+    BTreeMap<(WorkspaceId, String), std::sync::Weak<lody_ports::E2eeCodeCollabV3ContextSnapshot>>,
+>;
 pub struct LoroEngineHub {
+    pub(crate) active_v3_contexts: ActiveV3Contexts,
     engine: Arc<RepoEngine>,
     keyring: Arc<LodyKeyringProtector>,
     at_rest_keys: Arc<AtRestKeyRegistry>,
@@ -245,9 +249,43 @@ fn read_catalog_workspace_hints(loro_dir: &Path) -> (Option<String>, Vec<String>
     (active_ws, active_rows)
 }
 
+/// Legacy migration key types accepted by [`LoroEngineHub::open_dir_with_migration_provider`].
+pub use loro_repo_engine::{AtRestKey, AtRestKeyProvider};
+
+/// Prefer the daemon's migration key, then consult the composition root's external ring.
+struct ChainedAtRestKeys {
+    registry: Arc<AtRestKeyRegistry>,
+    external: Arc<dyn AtRestKeyProvider>,
+}
+
+impl AtRestKeyProvider for ChainedAtRestKeys {
+    fn at_rest_key(&self, namespace: &str) -> Result<Option<AtRestKey>, RepoError> {
+        match self.registry.at_rest_key(namespace)? {
+            Some(key) => Ok(Some(key)),
+            None => self.external.at_rest_key(namespace),
+        }
+    }
+}
+
 impl LoroEngineHub {
     pub fn open_dir(data_dir: impl AsRef<Path>, machine_id: MachineId) -> PortResult<Arc<Self>> {
-        let data_dir = data_dir.as_ref();
+        Self::open_dir_inner(data_dir.as_ref(), machine_id, None)
+    }
+
+    /// Consults the external provider for legacy schema 2 files without a hub-installed key.
+    pub fn open_dir_with_migration_provider(
+        data_dir: impl AsRef<Path>,
+        machine_id: MachineId,
+        provider: Arc<dyn AtRestKeyProvider>,
+    ) -> PortResult<Arc<Self>> {
+        Self::open_dir_inner(data_dir.as_ref(), machine_id, Some(provider))
+    }
+
+    fn open_dir_inner(
+        data_dir: &Path,
+        machine_id: MachineId,
+        external_at_rest: Option<Arc<dyn AtRestKeyProvider>>,
+    ) -> PortResult<Arc<Self>> {
         let root = data_dir.join("loro");
         let legacy_dir = data_dir.join("loro-repo");
         if !root.exists() && legacy_dir.exists() {
@@ -261,14 +299,21 @@ impl LoroEngineHub {
         let keyring = Arc::new(LodyKeyringProtector::new());
         let protector: Arc<dyn ContentProtector> = keyring.clone();
         let at_rest_keys = Arc::new(AtRestKeyRegistry::default());
-        let engine = RepoEngine::open_dir_with_at_rest_keys(
+        let provider: Arc<dyn AtRestKeyProvider> = match external_at_rest {
+            Some(external) => Arc::new(ChainedAtRestKeys {
+                registry: Arc::clone(&at_rest_keys),
+                external,
+            }),
+            None => Arc::clone(&at_rest_keys) as Arc<dyn AtRestKeyProvider>,
+        };
+        let engine = RepoEngine::open_dir_with_at_rest_migration_keys(
             &root,
             OpenDirOptions {
                 lock_directory: true,
                 protector: Some(protector),
                 default_streams_url: None,
             },
-            Arc::clone(&at_rest_keys) as Arc<dyn loro_repo_engine::AtRestKeyProvider>,
+            provider,
         )
         .map_err(map_v2_err)?;
         let session_peer_id = derive_session_peer_id(&machine_id);
@@ -288,6 +333,7 @@ impl LoroEngineHub {
             next_sync_generation: AtomicU64::new(1),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
             workspace_e2ee_lifecycle: RwLock::new(BTreeMap::new()),
+            active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
@@ -315,6 +361,7 @@ impl LoroEngineHub {
             next_sync_generation: AtomicU64::new(1),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
             workspace_e2ee_lifecycle: RwLock::new(BTreeMap::new()),
+            active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
@@ -465,15 +512,27 @@ impl LoroEngineHub {
         &self.keyring
     }
 
-    /// Installs the R19 at-rest key of an encrypted workspace. Call it before the workspace's
-    /// namespace is first opened in this process (including `configure_workspace_e2ee`, which
-    /// writes the mode pin): a namespace already open keeps its current storage until reopened.
-    pub fn install_workspace_at_rest_key(&self, workspace_id: &WorkspaceId, key: [u8; 32]) {
-        self.at_rest_keys
-            .install(&workspace_id.0, AtRestKey::from_bytes(key));
+    /// Keyring updates alone need not open storage. Probe an existing namespace locally so
+    /// migration completes during unlock, without creating a database or starting sync.
+    pub fn install_workspace_at_rest_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        key: AtRestKey,
+    ) -> PortResult<()> {
+        self.at_rest_keys.install(&workspace_id.0, key);
+        if self.has_namespace_loaded_or_on_disk(workspace_id)
+            && let Err(error) = self.execute(ClientRequest::GetRemoteStatus {
+                namespace: workspace_id.0.clone(),
+                remote_id: None,
+            })
+        {
+            self.forget_workspace_at_rest_key(workspace_id);
+            return Err(error);
+        }
+        Ok(())
     }
 
-    /// Forgets a workspace's at-rest key so later opens of its sealed namespace fail closed.
+    /// Discards the in-memory migration key on lock or removal.
     pub fn forget_workspace_at_rest_key(&self, workspace_id: &WorkspaceId) {
         self.at_rest_keys.forget(&workspace_id.0);
     }

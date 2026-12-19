@@ -3,9 +3,11 @@ import { act, createElement, type ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { getDefaultStore } from 'jotai';
-import { agentConfigMetaCacheAtom } from '../src/atoms/doc-meta';
+import { agentConfigMetaCacheAtom, machineMetaCacheAtom } from '../src/atoms/doc-meta';
 import {
   AGENT_ROLE_VERSION,
+  getMachineRoomId,
+  getRateLimitEntryKey,
   type AgentConfigId,
   type AgentConfigMeta,
   type AgentRole,
@@ -408,6 +410,101 @@ describe('DesktopRunConfigMenu role face', () => {
     const actualSelection = view.querySelector<HTMLElement>('[data-run-config-trigger]');
     expect(actualSelection?.dataset.agentConfigId).toBe(second.id);
     expect(actualSelection?.dataset.machineId).toBe(second.machineId);
+  });
+
+  it('displays weekly used quota percentages and tones on desktop Harness agent rows', async () => {
+    const claudeCfg: AgentConfigMeta = {
+      id: 'cfg-claude' as AgentConfigId,
+      machineId,
+      name: 'Claude Code',
+      cliType: 'builtin',
+      agentType: 'claude',
+      env: {},
+    };
+    const codexCfg: AgentConfigMeta = {
+      id: 'cfg-codex' as AgentConfigId,
+      machineId,
+      name: 'Codex',
+      cliType: 'builtin',
+      agentType: 'codex',
+      env: {},
+    };
+    const store = getDefaultStore();
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        name: 'MacBook Pro',
+        cliVersion: '1.0.0',
+        os: 'darwin',
+        sessions: [],
+        acpCapabilities: {
+          [claudeCfg.id]: { rateLimits: { version: 1, query: true } },
+          [codexCfg.id]: { rateLimits: { version: 1, query: true } },
+        },
+        raceLimits: {
+          [getRateLimitEntryKey('claude', 'claude', claudeCfg.id)]: {
+            limitId: 'claude',
+            scope: { providerId: 'claude' },
+            planName: 'Claude Max',
+            windows: [
+              { usedPercent: 36, windowDurationSeconds: 5 * 60 * 60, resetsAtEpochSeconds: null },
+              { usedPercent: 22, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null },
+            ],
+          },
+          [getRateLimitEntryKey('codex', 'codex', codexCfg.id)]: {
+            limitId: 'codex',
+            scope: { providerId: 'codex' },
+            planName: 'ChatGPT Pro',
+            windows: [
+              { usedPercent: 72, windowDurationSeconds: 5 * 60 * 60, resetsAtEpochSeconds: null },
+              { usedPercent: 86, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null },
+            ],
+          },
+        },
+      } as unknown as Record<string, never>,
+    });
+
+    try {
+      const view = await render({
+        availableAgentConfigs: [claudeCfg, codexCfg],
+        agentSelection: { agentId: claudeCfg.id, machineId },
+      });
+      await act(async () => {
+        view
+          .querySelector('button[aria-label="Run configuration"]')
+          ?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      });
+      await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).not.toBeNull());
+      const agent = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+        el.textContent?.startsWith('Agent')
+      );
+      expect(agent).toBeDefined();
+      await act(async () => {
+        agent!.focus();
+        agent!.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true })
+        );
+      });
+      await vi.waitFor(() =>
+        expect(document.querySelectorAll('[data-testid="chat-agent-option"]')).toHaveLength(2)
+      );
+      const options = [
+        ...document.querySelectorAll<HTMLElement>('[data-testid="chat-agent-option"]'),
+      ];
+      const claudeRow = options.find((el) => el.dataset.agentConfigId === claudeCfg.id)!;
+      const codexRow = options.find((el) => el.dataset.agentConfigId === codexCfg.id)!;
+
+      expect(claudeRow.querySelector('[data-quota-tone]')?.textContent).toBe('22%');
+      expect(claudeRow.querySelector('[data-quota-tone]')?.getAttribute('data-quota-tone')).toBe(
+        'normal'
+      );
+      expect(codexRow.querySelector('[data-quota-tone]')?.textContent).toBe('86%');
+      expect(codexRow.querySelector('[data-quota-tone]')?.getAttribute('data-quota-tone')).toBe(
+        'warning'
+      );
+    } finally {
+      store.set(machineMetaCacheAtom, {});
+    }
   });
 });
 

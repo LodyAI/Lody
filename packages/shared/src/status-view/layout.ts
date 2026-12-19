@@ -316,3 +316,27 @@ export function buildStatusViewLayout(input: StatusViewLayoutInput): StatusViewL
 export function flattenStatusViewRows(rows: readonly StatusViewRow[]): StatusViewRow[] {
   return rows.flatMap((row) => [row, ...row.children]);
 }
+
+/**
+ * Visible sub-conversation row ids rendered under `sessionId` in the same
+ * Status view partition (the same Focus / Later / Settled tier, or the same
+ * Pinned section). A nested row has none of its own.
+ */
+export function statusViewVisibleChildIds(
+  layout: Pick<StatusViewLayout, 'pinned' | 'focus' | 'later' | 'settled'>,
+  sessionId: string
+): string[] {
+  const lists: readonly (readonly StatusViewRow[])[] = [
+    ...layout.pinned.map((section) => section.rows),
+    layout.focus,
+    layout.later,
+    layout.settled,
+  ];
+  for (const rows of lists) {
+    for (const row of rows) {
+      if (row.id === sessionId) return row.children.map((child) => child.id);
+      if (row.children.some((child) => child.id === sessionId)) return [];
+    }
+  }
+  return [];
+}

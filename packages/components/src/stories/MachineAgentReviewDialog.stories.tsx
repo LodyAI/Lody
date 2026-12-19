@@ -13,7 +13,7 @@ const custom: OwnerAgentConfigView = {
   customAcp: { command: 'npx', args: ['-y', 'example-acp-agent', '--profile', 'release'] },
   env: {
     EXAMPLE_API_KEY: { set: true },
-    EXAMPLE_BASE_URL: { set: true, value: 'https://api.example.com/v1' },
+    EXAMPLE_BASE_URL: { set: true },
   },
   revision: 3,
 };

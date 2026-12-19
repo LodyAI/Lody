@@ -275,6 +275,29 @@ machines act after metadata sync; this is not an instantaneous cross-machine sto
 The scope follows creation/containment edges, not every unrelated session that
 has exchanged a message. See the [decision](../notes/implemented/feature/2026-10-11-stop-conversation-tree.md).
 
+## Auto delivery in the context More menu
+
+Auto delivery no longer renders a standing switch in the cluster. Instead,
+`resolveSessionInfoBarAutoDeliveryAction` (`session-info-action-state.ts`) threads
+an `autoDeliveryAction` into the context stage's right-side More menu
+(`ContextChipActions` in `session-info-chips.tsx` and `PrMergeButton` in
+`pr-merge-button.tsx`). It appears for every GitHub or GitLab repository — even
+before a PR/MR or local changes exist and while the agent works — and is omitted
+for non-GitHub/GitLab or purely local repositories. `autoDeliveryAction` participates
+in `hasContext` (so the bar mounts when it is the only context) but stays out of
+`contextSignature` so toggling Auto delivery never steals stage focus from a staged
+Goal or Schedule. When a primary repository action leads, Auto delivery sits below
+a separator inside its chevron dropdown (including Merge and Merge Queue buttons,
+through the shared `ContextOverflowMenu`); when no primary action is shown, a
+compact standalone `⋯` trigger keeps it reachable. An encrypted workspace or an
+unreachable automation owner leaves the menu item visible and disabled with its
+reason (`encrypted-workspace` takes precedence over `machine-unreachable`, and
+offline non-merged `SessionMeta.autoDelivery` remains fallback evidence that it is
+on). Selecting Auto delivery opens `AutoDeliveryDialog`, which detects whether
+an open or draft PR/MR is linked and shows neutral guidance to create one (or make
+changes first) when none is linked, or lets the user retune or turn off an active
+delivery. Intent: [Spec](../../specs/session-auto-delivery.md).
+
 ## Repositories panel and the active repository
 
 `session-project-members-chip.tsx` renders a multi-repository conversation's

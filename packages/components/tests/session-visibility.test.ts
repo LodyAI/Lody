@@ -3,8 +3,12 @@ import type { LocalProjectId, MachineId } from '@lody/shared';
 import {
   filterSessionsByVisibility,
   isSessionInMyScope,
+  isSessionInTaskMachineFilter,
   isSessionInTaskOwnerFilter,
+  resolveTaskMachineFilter,
   resolveTaskOwnerFilter,
+  selectSidebarFilterMachines,
+  toggleTaskMachineSelection,
   toggleTaskOwnerSelection,
   isSessionVisibleToUser,
   isSessionEditableToUser,
@@ -431,6 +435,69 @@ describe('task owner filter', () => {
     expect(
       toggleTaskOwnerSelection({ scope: 'team', memberIds: ['me', 'alice'] }, 'alice', 'me')
     ).toEqual({ scope: 'my', memberIds: [] });
+  });
+});
+
+describe('task machine filter', () => {
+  const sessions = [
+    { id: 's-local', machineId: m1 },
+    { id: 's-remote', machineId: m2 },
+    { id: 's-none' },
+  ];
+  const shown = (filter: ReturnType<typeof resolveTaskMachineFilter>) =>
+    sessions.filter((session) => isSessionInTaskMachineFilter(session, filter)).map((s) => s.id);
+
+  it('admits every session when empty and narrows to the chosen machines otherwise', () => {
+    expect(shown(resolveTaskMachineFilter([], [m1, m2]))).toEqual([
+      's-local',
+      's-remote',
+      's-none',
+    ]);
+    expect(shown(resolveTaskMachineFilter([m1], [m1, m2]))).toEqual(['s-local']);
+    expect(shown(resolveTaskMachineFilter([m1, m2], [m1, m2]))).toEqual(['s-local', 's-remote']);
+  });
+
+  it('prunes machines removed from the workspace and preserves choices while loading', () => {
+    expect(shown(resolveTaskMachineFilter([m1, 'removed'], [m1, m2]))).toEqual(['s-local']);
+    expect(shown(resolveTaskMachineFilter(['removed'], [m1, m2]))).toEqual([
+      's-local',
+      's-remote',
+      's-none',
+    ]);
+    // An unloaded catalog keeps the saved selection rather than flashing unfiltered rows.
+    expect(shown(resolveTaskMachineFilter([m2, 'removed'], []))).toEqual(['s-remote']);
+  });
+
+  it('toggles machines on and off without duplicates', () => {
+    const one = toggleTaskMachineSelection([], m1);
+    expect(one).toEqual([m1]);
+    const two = toggleTaskMachineSelection(one, m2);
+    expect(two).toEqual([m1, m2]);
+    expect(toggleTaskMachineSelection(two, m1)).toEqual([m2]);
+    expect(toggleTaskMachineSelection(one, m1)).toEqual([]);
+  });
+
+  it('lists online machines first (this device first), keeps offline machines with sessions, and hides empty offline machines', () => {
+    const m3 = 'machine-3' as MachineId;
+    const m4 = 'machine-4' as MachineId;
+    const machines = new Map([
+      [m1, { name: 'Studio' }],
+      [m2, { name: 'MacBook Pro' }],
+      [m3, { name: 'Old Linux' }],
+      [m4, { name: 'Retired Box' }],
+    ]);
+    const candidates = selectSidebarFilterMachines({
+      machines,
+      onlineMachineIds: new Set([m1, m2]),
+      localMachineId: m2,
+      sessions: [{ machineId: m3 }, { machineId: 'unknown-host' }],
+    });
+    expect(candidates).toEqual([
+      { machineId: m2, name: 'MacBook Pro', online: true, isCurrentMachine: true },
+      { machineId: m1, name: 'Studio', online: true, isCurrentMachine: false },
+      { machineId: m3, name: 'Old Linux', online: false, isCurrentMachine: false },
+      { machineId: 'unknown-host', name: 'unknown-host', online: false, isCurrentMachine: false },
+    ]);
   });
 });
 

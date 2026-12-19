@@ -184,3 +184,27 @@ void test('renderer entries do not allow the retired codex-resets.com third-part
     assert.ok(!getDirectiveSources(html, 'connect-src').includes('https://codex-resets.com'))
   }
 })
+
+void test('only the cloud pilot permits the two additional Streams origins', async () => {
+  const { cloudRendererCspHtmlPlugin } = await import('../../renderer-csp.ts')
+  for (const flag of ['0', '1']) {
+    const plugin = cloudRendererCspHtmlPlugin({
+      env: {
+        VITE_CONVEX_SITE_URL: 'https://auth.example.test',
+        VITE_CONVEX_DEPLOY_URL: 'https://deploy.example.test',
+        VITE_SERVER_URL: 'https://server.example.test',
+        VITE_LODY_STREAMS_PILOT: flag
+      }
+    })
+    const transform =
+      typeof plugin.transformIndexHtml === 'function'
+        ? plugin.transformIndexHtml
+        : plugin.transformIndexHtml.handler
+    const html = transform(rendererHtml, { path: '/index.html', filename: 'index.html' })
+    const sources = getDirectiveSources(html, 'connect-src')
+    for (const host of ['streams-api.loro.dev', 'tokyo-streams.lody.ai']) {
+      for (const scheme of ['https', 'wss'])
+        assert.equal(sources.includes(scheme + '://' + host), flag === '1')
+    }
+  }
+})

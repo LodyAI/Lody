@@ -1,3 +1,5 @@
+import { cliStreamsHost } from '@/utils/streams-attribution';
+import { streamsClientHeader } from '@lody/shared/streams-attribution';
 import type { PluginRuntime } from '../../plugins/plugin-runtime';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -65,6 +67,7 @@ import {
   SessionStatusFactory,
   SessionId,
   WorkspaceId,
+  getLoroStreamIdForDocId,
   getSessionRoomId,
   getSessionIdFromRoomId,
   SESSION_DOC_PREFIX,
@@ -227,6 +230,7 @@ import {
 } from '@/lib/machine-agent-rows';
 import type { MachineAgentStore } from '@/lib/machine-agent-store';
 import { installCliHttpGlobalDispatcher } from '@/utils/http-transport';
+import { DocumentReadDeadline } from '@/utils/document-read';
 import { createCliStreamsTransport } from './streams-transport';
 import { resolveCliLoroStreamsWebSocketEnabled } from '@/platform/presence';
 
@@ -425,6 +429,11 @@ class ProxiedWebSocket extends WebSocketOriginal {
 
     super(urlString, protocols as ConstructorParameters<typeof WebSocketOriginal>[1], {
       agent,
+      ...(Array.isArray(protocols) &&
+      protocols.includes('loro-ds-v1') &&
+      new URL(urlString).pathname === '/ds/ws'
+        ? { headers: { 'X-Loro-Client': streamsClientHeader(cliStreamsHost) } }
+        : {}),
       handshakeTimeout: 15000,
       perMessageDeflate: false,
     });
@@ -2792,6 +2801,7 @@ export class LoroDocumentManager {
       ? createLoroStreamsWebSocketAuth(streamsTokens.legacy.createAuthCallback())
       : undefined;
     const streamsTransport = await createCliStreamsTransport({
+      userId: this.userId,
       incompleteRecoveryScope: this.incompleteRecoveryScope,
       incompleteRecoveryStore: createCliIncompleteRecoveryStore(
         this.sqliteRepoStore,
@@ -3219,14 +3229,22 @@ export class LoroDocumentManager {
       readTimeoutEnv('LODY_LORO_SYNC_DOC_TIMEOUT_MS', SYNC_CONFIRMATION_TIMEOUT_MS);
     const timeoutMessage = `Timeout waiting for document sync (doc=${docId})`;
     let syncSettled = false;
-    const syncPromise = this.repo
-      .sync({
-        scope: 'doc',
-        docIds: [docId],
-      })
-      .finally(() => {
-        syncSettled = true;
-      });
+    const sync = (signal?: AbortSignal) =>
+      this.repo
+        .sync({ scope: 'doc', docIds: [docId], ...(signal ? { signal } : {}) })
+        .finally(() => {
+          syncSettled = true;
+        });
+    const read =
+      timeoutMs > 0 && this.documentRemoteCursorStore instanceof ProcessDocumentRemoteCursorStore
+        ? new DocumentReadDeadline(
+            getLoroStreamIdForDocId(this.workspaceId, docId),
+            timeoutMs,
+            timeoutMessage,
+            options.timeoutMs
+          ).start(sync)
+        : undefined;
+    const syncPromise = read?.raw ?? sync();
     const releasePromise =
       options.retainLoadedDocs === false
         ? syncPromise.then(
@@ -3249,7 +3267,7 @@ export class LoroDocumentManager {
 
     const deadline = Date.now() + timeoutMs;
     try {
-      await withTimeout(syncPromise, timeoutMs, timeoutMessage);
+      await (read?.wait ?? withTimeout(syncPromise, timeoutMs, timeoutMessage));
       if (this.nativeRoost) {
         const sessionId = getSessionIdFromRoomId(docId);
         if (sessionId) {
@@ -3261,7 +3279,10 @@ export class LoroDocumentManager {
             sessionMeta?.historyBackend === 'roost' &&
             !this.isRemotePlaintextSessionMeta(sessionMeta)
           ) {
-            const remainingMs = Math.max(1, deadline - Date.now());
+            const remainingMs =
+              read && options.timeoutMs === undefined
+                ? timeoutMs
+                : Math.max(1, deadline - Date.now());
             await this.pullNativeRoostHistoryOrThrow(sessionId, {
               timeoutMs: remainingMs,
               reason,

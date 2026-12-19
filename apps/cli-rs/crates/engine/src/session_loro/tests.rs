@@ -2165,4 +2165,79 @@ mod cases {
             );
         }
     }
+
+    #[test]
+    fn update_session_meta_preserves_explicit_null_for_tristate_fields_and_deletes_cleared_fields()
+    {
+        let hub = LoroEngineHub::in_memory(MachineId("m-tristate".into()));
+        let ws = WorkspaceId("ws-tristate".into());
+        let sid = "sess-standalone-null";
+
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            sid,
+            true,
+            &BTreeMap::from([
+                ("id".into(), json!(sid)),
+                ("openedBySessionId".into(), json!("sess-opener")),
+                ("parentConversationId".into(), Value::Null),
+                ("unreadMessageAt".into(), Value::Null),
+                ("processingUserMsgId".into(), json!("turn-1")),
+            ]),
+        )
+        .expect("create session meta");
+
+        let initial = read_session_meta_fields(&hub, &ws, sid)
+            .expect("read initial meta")
+            .expect("session meta present");
+        assert_eq!(
+            initial.get("parentConversationId"),
+            Some(&Value::Null),
+            "parentConversationId=null must persist verbatim instead of being absent"
+        );
+        assert_eq!(
+            initial.get("unreadMessageAt"),
+            Some(&Value::Null),
+            "unreadMessageAt=null must persist verbatim instead of being absent"
+        );
+        assert_eq!(initial.get("processingUserMsgId"), Some(&json!("turn-1")));
+
+        // Clearing a non-tristate field with Value::Null still deletes the key, while
+        // detaching parentConversationId with Value::Null persists explicit null.
+        update_loro_session_meta_fields(
+            &hub,
+            &ws,
+            sid,
+            &BTreeMap::from([
+                ("parentConversationId".into(), json!("sess-other")),
+                ("processingUserMsgId".into(), Value::Null),
+            ]),
+        )
+        .expect("reparent and clear processingUserMsgId");
+        let reparented = read_session_meta_fields(&hub, &ws, sid)
+            .expect("read reparented meta")
+            .expect("session meta present");
+        assert_eq!(
+            reparented.get("parentConversationId"),
+            Some(&json!("sess-other"))
+        );
+        assert!(!reparented.contains_key("processingUserMsgId"));
+
+        update_loro_session_meta_fields(
+            &hub,
+            &ws,
+            sid,
+            &BTreeMap::from([("parentConversationId".into(), Value::Null)]),
+        )
+        .expect("detach parentConversationId to null");
+        let detached = read_session_meta_fields(&hub, &ws, sid)
+            .expect("read detached meta")
+            .expect("session meta present");
+        assert_eq!(
+            detached.get("parentConversationId"),
+            Some(&Value::Null),
+            "detaching parentConversationId must persist explicit null rather than deleting the key"
+        );
+    }
 }

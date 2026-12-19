@@ -5,7 +5,7 @@ import type { Meta, StoryObj } from '@storybook/react';
 import { useState } from 'react';
 import type { PinSection } from '@lody/shared';
 import { LoroSidebar } from '@/components/loro-sidebar';
-import { SidebarIdleSessionsContext } from '@/components/sidebar-row-shared';
+import { SidebarIdleSessionsSync } from '@/components/sidebar-row-shared';
 import { isSidebarBucketCollapsed } from '@/lib/sidebar-status-group';
 import type {
   SidebarUpdatedBucketKey,
@@ -196,49 +196,48 @@ function StatusViewPlayground({
 
   return (
     <div {...stylex.props(themeStyles.row)}>
-      <SidebarIdleSessionsContext.Provider value={state.idleSessionIds}>
-        <LoroSidebar
-          workspaceName="Lody"
-          userEmail="alex@lody.ai"
-          workspaces={[{ id: 'ws-1', name: 'Lody' }]}
-          currentWorkspaceId="ws-1"
-          organizeMode="status"
-          showUpdatedProjectNames
-          pinnedSections={state.pinnedSections}
-          pinnedSectionCollapsed={pinnedCollapsed}
-          onTogglePinnedSection={() => setPinnedCollapsed((prev) => !prev)}
-          collapsedPinSectionIds={collapsedPinSectionIds}
-          onTogglePinSection={(id) =>
-            setCollapsedPinSectionIds((prev) => ({ ...prev, [id]: !prev[id] }))
-          }
-          pinSectionActions={state.pinSectionActions}
-          updatedItems={state.updatedItems}
-          statusTiers={state.statusTiers}
-          updatedSelectedItemId={selectedId}
-          updatedBucketsCollapsed={collapsedBuckets}
-          onToggleUpdatedBucket={(key) =>
-            setCollapsedBuckets((prev) => ({
-              ...prev,
-              [key]: !isSidebarBucketCollapsed(key, prev),
-            }))
-          }
-          onSelectUpdatedItem={(id) => setSelectedId(id)}
-          onToggleUpdatedItemPinned={state.togglePin}
-          onSnoozeUpdatedItem={state.snooze}
-          onSettleUpdatedItem={state.settle}
-          onMoveUpdatedItemToFocus={state.moveToFocus}
-          onDropFocusItem={state.onDropFocusItem}
-          onRenameUpdatedItem={(id, nextTitle) =>
-            setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, title: nextTitle } : s)))
-          }
-          onArchiveUpdatedItem={(id) => setSessions((prev) => prev.filter((s) => s.id !== id))}
-          onMarkUpdatedItemUnread={(id) =>
-            setSessions((prev) =>
-              prev.map((s) => (s.id === id ? { ...s, hasUnreadMessages: true } : s))
-            )
-          }
-        />
-      </SidebarIdleSessionsContext.Provider>
+      <SidebarIdleSessionsSync idleSessionIds={state.idleSessionIds} />
+      <LoroSidebar
+        workspaceName="Lody"
+        userEmail="alex@lody.ai"
+        workspaces={[{ id: 'ws-1', name: 'Lody' }]}
+        currentWorkspaceId="ws-1"
+        organizeMode="status"
+        showUpdatedProjectNames
+        pinnedSections={state.pinnedSections}
+        pinnedSectionCollapsed={pinnedCollapsed}
+        onTogglePinnedSection={() => setPinnedCollapsed((prev) => !prev)}
+        collapsedPinSectionIds={collapsedPinSectionIds}
+        onTogglePinSection={(id) =>
+          setCollapsedPinSectionIds((prev) => ({ ...prev, [id]: !prev[id] }))
+        }
+        pinSectionActions={state.pinSectionActions}
+        updatedItems={state.updatedItems}
+        statusTiers={state.statusTiers}
+        updatedSelectedItemId={selectedId}
+        updatedBucketsCollapsed={collapsedBuckets}
+        onToggleUpdatedBucket={(key) =>
+          setCollapsedBuckets((prev) => ({
+            ...prev,
+            [key]: !isSidebarBucketCollapsed(key, prev),
+          }))
+        }
+        onSelectUpdatedItem={(id) => setSelectedId(id)}
+        onToggleUpdatedItemPinned={state.togglePin}
+        onSnoozeUpdatedItem={state.snooze}
+        onSettleUpdatedItem={state.settle}
+        onMoveUpdatedItemToFocus={state.moveToFocus}
+        onDropFocusItem={state.onDropFocusItem}
+        onRenameUpdatedItem={(id, nextTitle) =>
+          setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, title: nextTitle } : s)))
+        }
+        onArchiveUpdatedItem={(id) => setSessions((prev) => prev.filter((s) => s.id !== id))}
+        onMarkUpdatedItemUnread={(id) =>
+          setSessions((prev) =>
+            prev.map((s) => (s.id === id ? { ...s, hasUnreadMessages: true } : s))
+          )
+        }
+      />
 
       <div {...stylex.props(previewStyles.column)}>
         <div {...stylex.props(themeStyles.copy)}>

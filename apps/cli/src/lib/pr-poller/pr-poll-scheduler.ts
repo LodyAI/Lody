@@ -1,4 +1,4 @@
-import { statusRefreshInterval } from './pr-poll-priority';
+import { discoveryRefreshInterval, statusRefreshInterval } from './pr-poll-priority';
 import { collectStatusTargets } from './pr-poll-targets';
 import { selectWorkflowHead } from './workflow-runs';
 import {
@@ -36,7 +36,7 @@ import {
   type PrPollScopeGate,
 } from './pr-poll-quota';
 import { emptyPrPollerState, type PrPollerState, type PrPollerStateStore } from './pr-poller-state';
-import { selectHighOwners } from './pr-poll-priority';
+import { selectHighOwners, type PrPollLane } from './pr-poll-priority';
 import {
   computeNextWakeAtMs,
   pickNextBatch,
@@ -178,8 +178,17 @@ export class PrPollScheduler {
   private state: PrPollerState = emptyPrPollerState();
   /** In-memory attempt stamps (spacing between attempts, incl. failures). */
   private readonly lastAttemptAtMs = new Map<string, number>();
-  /** Anti-starvation streak across wakes (see `pickNextBatch`). */
+  /** Anti-starvation streaks across wakes (see `pickNextBatch`). */
   private consecutiveHighDispatches = 0;
+  /** Consecutive status-batch dispatches keyed by `${credentialScope}|${lane}`. */
+  private readonly consecutiveStatusDispatches = new Map<string, number>();
+  /**
+   * Last observed `(workspace, repo) → credential scope` retained across wake
+   * intervals (pruned against live targets rather than `SCOPE_MAPPING_TTL_MS`),
+   * used solely for intra-lane status-vs-discovery fairness so low-lane status
+   * targets (>= 60s cadence) cannot evade throttling by outliving the 60s gate TTL.
+   */
+  private readonly lastObservedRepoScopes = new Map<string, string>();
   /**
    * Last observed `(workspace, repo) → credential scope`, with the observation
    * time. Credentials decide scopes, so this is the only way to know which
@@ -227,6 +236,8 @@ export class PrPollScheduler {
     }
     this.started = false;
     this.clearWake();
+    this.lastObservedRepoScopes.clear();
+    this.consecutiveStatusDispatches.clear();
     for (const workspaceId of Array.from(this.workspaces.keys())) {
       this.unregisterWorkspace(workspaceId);
     }
@@ -498,6 +509,15 @@ export class PrPollScheduler {
       undefined,
       this.deps.gitHostService?.listDescriptors() ?? []
     );
+    for (const entry of runtime.entries) {
+      for (const zeroKey of entry.prunedZeroWorkDiscoveryKeys ?? []) {
+        const stateKey = `${runtime.handle.workspaceId}:${zeroKey}`;
+        if (stateKey in this.state.discoveryFingerprints) {
+          delete this.state.discoveryFingerprints[stateKey];
+          this.deps.stateStore.deleteDiscoveryFingerprint(stateKey);
+        }
+      }
+    }
   }
 
   /** Re-project targets and schedule a wake (e.g. after Git host instance or PAT updates). */
@@ -585,6 +605,11 @@ export class PrPollScheduler {
             ? collectStatusTargets(ownerMeta, true, knownInstances)
             : entry.statusTargets;
         for (const statusTarget of statusTargets) {
+          const prState = ownerMeta?.pullRequestState?.[statusTarget.url];
+          const activePrSignal =
+            statusTarget.pendingLink === 'checking' ||
+            ((statusTarget.status === 'open' || statusTarget.status === 'draft') &&
+              (prState?.m === 'q' || prState?.s === 'p' || prState?.s === 'x'));
           targets.push(
             this.makeTarget(runtime, entry, {
               kind: 'status',
@@ -595,7 +620,7 @@ export class PrPollScheduler {
               desiredIntervalMs:
                 statusTarget.pendingLink === 'unreadable'
                   ? config.lowDiscoveryIntervalMs
-                  : statusRefreshInterval(lane, workflowDemand, config),
+                  : statusRefreshInterval(lane, workflowDemand, config, activePrSignal),
               qualifier: String(statusTarget.prNumber),
               status: statusTarget,
             })
@@ -603,20 +628,43 @@ export class PrPollScheduler {
         }
         for (const discoveryTarget of entry.discoveryTargets ??
           (entry.discoveryTarget ? [entry.discoveryTarget] : [])) {
-          // A discovery target with open/draft PRs rides the status cadence
-          // (same batch, zero extra requests); a bare discovery target uses
-          // the slower discovery cadence.
-          const lowIntervalMs =
-            entry.statusTargets.length > 0
-              ? config.lowStatusIntervalMs
-              : config.lowDiscoveryIntervalMs;
+          // A discovery target in a repository that already has an open/draft PR
+          // rides that repository's status cadence (same batch, zero extra calls);
+          // bare discovery targets back off and pause once long-idle & confirmed.
+          const hasRepoStatusTarget = statusTargets.some(
+            (statusTarget) =>
+              (statusTarget.status === 'open' || statusTarget.status === 'draft') &&
+              statusTarget.pendingLink !== 'unreadable' &&
+              remoteReposEqual(statusTarget.remoteRepo, discoveryTarget.remoteRepo)
+          );
+          const fingerprintKey = `${runtime.handle.workspaceId}:${discoveryOwnerKey(entry.ownerSessionId, discoveryTarget.memberId)}`;
+          const expectedFingerprint = computeDiscoveryFingerprint(
+            discoveryTarget.repoFullName,
+            discoveryTarget.branch,
+            discoveryTarget.activityAtMs ?? null,
+            discoveryTarget.remoteRepo
+          );
+          const fingerprintConfirmed =
+            this.state.discoveryFingerprints[fingerprintKey] === expectedFingerprint;
+          const idleAgeMs =
+            entry.lastMessageAtMs !== null ? Math.max(0, nowMs - entry.lastMessageAtMs) : null;
+          const desiredIntervalMs = discoveryRefreshInterval({
+            lane,
+            hasRepoStatusTarget,
+            fingerprintConfirmed,
+            idleAgeMs,
+            config,
+          });
+          if (desiredIntervalMs === null) {
+            continue;
+          }
           targets.push(
             this.makeTarget(runtime, entry, {
               kind: 'discovery',
               repoFullName: discoveryTarget.repoFullName,
               remoteRepo: discoveryTarget.remoteRepo,
               lane,
-              desiredIntervalMs: lane === 'high' ? config.highIntervalMs : lowIntervalMs,
+              desiredIntervalMs,
               qualifier: discoveryTarget.memberId
                 ? JSON.stringify([discoveryTarget.memberId, discoveryTarget.branch])
                 : discoveryTarget.branch,
@@ -751,16 +799,29 @@ export class PrPollScheduler {
       const batch = pickNextBatch(
         remaining,
         this.consecutiveHighDispatches,
-        this.deps.config.lowLaneEveryNBatches
+        this.deps.config.lowLaneEveryNBatches,
+        (candidate) => this.batchStatusStreak(candidate)
       );
       if (!batch) {
         break;
       }
       remaining.splice(remaining.indexOf(batch), 1);
-      const dispatched = await this.pollBatch(batch, deferredHints);
-      if (dispatched) {
+      const result = await this.pollBatch(batch, deferredHints);
+      if (result.dispatched) {
         this.consecutiveHighDispatches =
           batch.lane === 'high' ? this.consecutiveHighDispatches + 1 : 0;
+        if (result.scope) {
+          const streakKey = this.statusStreakKey(result.scope, batch.lane);
+          const batchHasStatus = batch.targets.some((target) => target.kind === 'status');
+          if (batchHasStatus) {
+            this.consecutiveStatusDispatches.set(
+              streakKey,
+              (this.consecutiveStatusDispatches.get(streakKey) ?? 0) + 1
+            );
+          } else {
+            this.consecutiveStatusDispatches.delete(streakKey);
+          }
+        }
       }
     }
     const afterMs = this.nowMs();
@@ -875,6 +936,36 @@ export class PrPollScheduler {
         this.deps.stateStore.deleteDiscoveryFingerprint(key);
       }
     }
+    const liveRepoScopeKeys = new Set(
+      targets.map((target) =>
+        this.repoScopeKey(
+          target.workspaceId,
+          target.repoFullName,
+          target.kind === 'status'
+            ? target.status.nativeCredentials
+            : target.discovery.nativeCredentials,
+          target.remoteRepo
+        )
+      )
+    );
+    for (const key of this.lastObservedRepoScopes.keys()) {
+      const workspaceId = key.split('|')[0] ?? '';
+      if (readyWorkspaceIds.has(workspaceId) && !liveRepoScopeKeys.has(key)) {
+        this.lastObservedRepoScopes.delete(key);
+      }
+    }
+    if (this.consecutiveStatusDispatches.size > 0) {
+      const activeScopes = new Set<string>(this.lastObservedRepoScopes.values());
+      for (const known of this.knownRepoScopes.values()) {
+        activeScopes.add(known.scope);
+      }
+      for (const key of this.consecutiveStatusDispatches.keys()) {
+        const scope = key.slice(0, key.lastIndexOf('|'));
+        if (!activeScopes.has(scope)) {
+          this.consecutiveStatusDispatches.delete(key);
+        }
+      }
+    }
   }
 
   /**
@@ -896,12 +987,34 @@ export class PrPollScheduler {
     }
   }
 
-  /** Returns true when a provider request was actually dispatched. */
-  private async pollBatch(batch: PrPollBatchPlan, deferredHints: number[]): Promise<boolean> {
+  private statusStreakKey(scope: string, lane: PrPollLane): string {
+    return `${scope}|${lane}`;
+  }
+
+  private batchStatusStreak(batch: PrPollBatchPlan): number {
+    const scope = this.lastObservedRepoScopes.get(
+      this.repoScopeKey(
+        batch.workspaceId,
+        batch.repoFullName,
+        batch.nativeCredentials,
+        batch.remoteRepo
+      )
+    );
+    if (!scope) {
+      return 0;
+    }
+    return this.consecutiveStatusDispatches.get(this.statusStreakKey(scope, batch.lane)) ?? 0;
+  }
+
+  /** Returns whether a provider request was actually dispatched and on which credential scope. */
+  private async pollBatch(
+    batch: PrPollBatchPlan,
+    deferredHints: number[]
+  ): Promise<{ dispatched: boolean; scope?: string }> {
     const { config, logger } = this.deps;
     const runtime = this.workspaces.get(batch.workspaceId);
     if (!runtime) {
-      return false;
+      return { dispatched: false };
     }
     const provider =
       batch.remoteRepo.provider === 'gitlab' ? this.gitlabProvider : this.githubProvider;
@@ -912,7 +1025,7 @@ export class PrPollScheduler {
       this.markAttempt(batch.targets, nowMs);
       deferredHints.push(nowMs + CREDENTIAL_RETRY_MS);
       await this.recordUnreadableLinks(runtime, batch.targets);
-      return false;
+      return { dispatched: false };
     }
 
     const credential = await provider.resolveCredential(batch, runtime.handle);
@@ -926,21 +1039,21 @@ export class PrPollScheduler {
       this.markAttempt(batch.targets, nowMs);
       deferredHints.push(nowMs + CREDENTIAL_RETRY_MS);
       await this.recordUnreadableLinks(runtime, batch.targets);
-      return false;
+      return { dispatched: false };
     }
     this.rememberRepoScope(batch, credential.credentialScope, nowMs);
 
     const gate = this.preflightScope(credential, repoId, deferredHints);
     if (!gate) {
       this.counters.skips += 1;
-      return false;
+      return { dispatched: false };
     }
 
     const prepared = provider.prepareBatch(batch, config.maxAliasesPerQuery);
     if (!prepared) {
       logger.debug(`[pr-poller] Malformed or empty batch for "${repoId}"; skipping batch`);
       this.markAttempt(batch.targets, nowMs);
-      return false;
+      return { dispatched: false };
     }
     if (prepared.truncatedCount > 0) {
       logger.debug(
@@ -969,12 +1082,12 @@ export class PrPollScheduler {
       // charged to the scope that actually made the call.
       provider.invalidateCredential(batch, runtime.handle, credential);
       const retried = await provider.resolveCredential(batch, runtime.handle);
-      if (retried) {
+      if (retried && retried.token !== credential.token) {
         this.rememberRepoScope(batch, retried.credentialScope, this.nowMs());
         const retryGate = this.preflightScope(retried, repoId, deferredHints);
         if (!retryGate) {
           this.counters.skips += 1;
-          return true;
+          return { dispatched: true, scope: gate.scope };
         }
         activeCredential = retried;
         outcome = await prepared.execute(retried.token);
@@ -1062,7 +1175,7 @@ export class PrPollScheduler {
         }
       }
     }
-    return true;
+    return { dispatched: true, scope: outcomeScope };
   }
 
   private includedTargets(batch: PrPollBatchPlan, query: IncludedBatchQuery): SchedulableTarget[] {
@@ -1146,18 +1259,17 @@ export class PrPollScheduler {
   }
 
   private rememberRepoScope(batch: PrPollBatchPlan, scope: string, nowMs: number): void {
-    this.knownRepoScopes.set(
-      this.repoScopeKey(
-        batch.workspaceId,
-        batch.repoFullName,
-        batch.nativeCredentials,
-        batch.remoteRepo
-      ),
-      {
-        scope,
-        observedAtMs: nowMs,
-      }
+    const key = this.repoScopeKey(
+      batch.workspaceId,
+      batch.repoFullName,
+      batch.nativeCredentials,
+      batch.remoteRepo
     );
+    this.knownRepoScopes.set(key, {
+      scope,
+      observedAtMs: nowMs,
+    });
+    this.lastObservedRepoScopes.set(key, scope);
   }
 
   private deferGatedBatch(batch: PrPollBatchPlan, nowMs: number, deferredHints: number[]): boolean {
@@ -1598,10 +1710,14 @@ export class PrPollScheduler {
           )
           .map((alive) => alive.meta),
       ];
+      const recordedByUrl = new Map<string, PrObservation>();
+      for (const observation of [...args.observations, ...discovered, ...newlyAssociated]) {
+        recordedByUrl.set(observation.url, observation);
+      }
       await runtime.handle.recordObservations?.(
         freshMeta,
         repoFullName,
-        [...args.observations, ...discovered],
+        [...recordedByUrl.values()],
         this.nowMs(),
         memberMetas
       );

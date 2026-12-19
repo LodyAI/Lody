@@ -1,0 +1,96 @@
+{
+  "fileDiff": {
+    "schemaVersion": 1,
+    "command": {
+      "schema_version": 1,
+      "payload": {
+        "cursor": "d1",
+        "path": "A.kt",
+        "sessionId": "s1",
+        "workspaceId": "ws-1"
+      },
+      "domain": "extended",
+      "namespace": "runtime",
+      "action": "fileDiff"
+    }
+  },
+  "readFile": {
+    "schemaVersion": 1,
+    "command": {
+      "schema_version": 1,
+      "payload": {
+        "path": "A.kt",
+        "sessionId": "s1",
+        "workspaceId": "ws-1"
+      },
+      "domain": "extended",
+      "namespace": "runtime",
+      "action": "readFile"
+    }
+  },
+  "listDir": {
+    "schemaVersion": 1,
+    "command": {
+      "schema_version": 1,
+      "payload": {
+        "cursor": "c1",
+        "relativePath": "src",
+        "limit": 128,
+        "sessionId": "s1",
+        "userId": "user-1",
+        "workspaceId": "ws-1"
+      },
+      "domain": "extended",
+      "namespace": "runtime",
+      "action": "listDir"
+    }
+  },
+  "workspaceChanges": {
+    "schemaVersion": 1,
+    "command": {
+      "schema_version": 1,
+      "payload": {
+        "cursor": "w1",
+        "scope": "uncommitted",
+        "limit": 64,
+        "sessionId": "s1",
+        "workspaceId": "ws-1"
+      },
+      "domain": "extended",
+      "namespace": "runtime",
+      "action": "workspaceChanges"
+    }
+  },
+  "turnDiff": {
+    "schemaVersion": 1,
+    "command": {
+      "schema_version": 1,
+      "payload": {
+        "cursor": "t1",
+        "path": "A.kt",
+        "sessionId": "s1",
+        "workspaceId": "ws-1",
+        "entryId": "e1"
+      },
+      "domain": "extended",
+      "namespace": "runtime",
+      "action": "turnDiff"
+    }
+  },
+  "readFileChunk": {
+    "schemaVersion": 1,
+    "command": {
+      "schema_version": 1,
+      "payload": {
+        "path": "A.kt",
+        "offset": 65536,
+        "sessionId": "s1",
+        "workspaceId": "ws-1",
+        "revision": "rev-1"
+      },
+      "domain": "extended",
+      "namespace": "runtime",
+      "action": "readFileChunk"
+    }
+  }
+}

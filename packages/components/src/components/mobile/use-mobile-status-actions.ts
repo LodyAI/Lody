@@ -19,6 +19,7 @@ import {
   useVisibleLocalProjectKeySet,
   useVisibleMachineIdSet,
 } from '@/hooks/use-visible-session-metas';
+import { readWarmArchiveTreeTargets } from '@/atoms/doc-meta';
 import {
   useMoveToFocusWithConfirmation,
   useSettleSessionWithConfirmation,
@@ -64,10 +65,11 @@ export function planStatusUndo(
 }
 
 async function readStatusFields(
+  store: ReturnType<typeof useStore>,
   runtime: WorkspaceRuntime,
   sessionId: SessionId
 ): Promise<Map<string, StatusFields>> {
-  const targets = await runtime.readSessionOperationTargets(sessionId, 'archive-tree');
+  const targets = await readWarmArchiveTreeTargets(store, runtime, sessionId);
   return new Map(targets.map((meta) => [meta.id, fieldsOf(meta)]));
 }
 
@@ -106,7 +108,7 @@ export function useMobileStatusActions() {
   const withUndo = useCallback(
     async (sessionId: SessionId, run: () => Promise<boolean>, notice: string) => {
       const runtime = store.get(activeWorkspaceRuntimeAtom);
-      const before = runtime ? await readStatusFields(runtime, sessionId) : new Map();
+      const before = runtime ? await readStatusFields(store, runtime, sessionId) : new Map();
       if (!(await run())) return;
       if (!runtime) return;
       const after = await rereadStatusFields(runtime, before.keys());

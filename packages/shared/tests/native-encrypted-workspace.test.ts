@@ -739,6 +739,76 @@ describe('native encrypted workspace', () => {
     expect(existsSync(namespaceFile(daemon.dataDir))).toBe(false);
   }, 60_000);
 
+  it('attach waits for initial live-room setup so a subsequent cross-connection wipe cannot be resurrected by in-flight createRoom', async () => {
+    const baseUrl = await streamsServer();
+    const daemon = await device('a', baseUrl, { kind: 'machine' });
+    const main = await device('b', baseUrl, { kind: 'personal', dataDir: daemon.dataDir });
+    const delayedLiveRoomId = nativeFlockDocIds(ws)[0]!;
+    let markReached!: () => void;
+    const delayedRoomReached = new Promise<void>((resolve) => {
+      markReached = resolve;
+    });
+    let releaseDelayedRoom!: () => void;
+    const delayedRoomGate = new Promise<void>((resolve) => {
+      releaseDelayedRoom = resolve;
+    });
+
+    const origCreateRoom = daemon.client.createRoom.bind(daemon.client);
+    let createRoomAfterAttach = 0;
+    let attachSettled = false;
+    (
+      daemon.client as unknown as {
+        createRoom: typeof daemon.client.createRoom;
+      }
+    ).createRoom = async (...args) => {
+      if (attachSettled && args[0] === ws && args[1].id !== room.id) {
+        createRoomAfterAttach += 1;
+      }
+      if (args[0] === ws && args[1].kind === 'flock' && args[1].id === delayedLiveRoomId) {
+        markReached();
+        await delayedRoomGate;
+      }
+      return origCreateRoom(...args);
+    };
+
+    try {
+      const attaching = daemon.attach(nativePendingWipeMarker(daemon.dataDir, ws));
+      void attaching.finally(() => {
+        attachSettled = true;
+      });
+
+      await delayedRoomReached;
+      expect(attachSettled).toBe(false);
+
+      releaseDelayedRoom();
+      const wd = await attaching;
+      cleanups.push(async () => wd.close());
+
+      await createDocRoom(daemon.client, ws, room.id);
+      await write(daemon.client, 'before-removal');
+      expect(existsSync(namespaceFile(daemon.dataDir))).toBe(true);
+
+      await removeNativeLocalIdentity({
+        workspaceId: ws,
+        reason: 'member_removed',
+        dataDir: main.dataDir,
+        writer: main.writer,
+        stillCurrent: async () => false,
+        connect: async () => ({ client: main.client }),
+      });
+      expect(createRoomAfterAttach).toBe(0);
+      expect(await nativePendingWipeMarker(daemon.dataDir, ws).read()).toBe(false);
+      expect(existsSync(namespaceFile(daemon.dataDir))).toBe(false);
+    } finally {
+      releaseDelayedRoom();
+      (
+        daemon.client as unknown as {
+          createRoom: typeof daemon.client.createRoom;
+        }
+      ).createRoom = origCreateRoom;
+    }
+  }, 60_000);
+
   it('revoking the last identity while the host is down drops the namespace once it is back', async () => {
     const baseUrl = await streamsServer();
     const main = await device('b', baseUrl, { kind: 'personal' });

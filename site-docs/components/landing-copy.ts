@@ -4,7 +4,6 @@ import type { PlatformDownloadLabels } from './landing-platform-download';
 export type FeatureCopy = {
   title: string;
   body: string;
-  link: string;
   example?: string;
 };
 
@@ -74,7 +73,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       alt: 'Four connected machines with CPU, memory and free disk space. Mac mini is selected at 6% CPU',
       title: 'Connect all your devices',
       body: 'Add a laptop or a shared server with one command',
-      link: 'End-to-end encrypted workspaces',
     },
     delegation: {
       title: 'Let one agent coordinate the rest',
@@ -91,7 +89,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       replay: 'Replay the launch test',
       example:
         '“Before we ship, compare app launch times with the last release on Windows, macOS and Linux”',
-      link: 'See how agents collaborate',
     },
     github: 'View on GitHub',
     community: 'From the community',
@@ -133,8 +130,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'Live progress alerts on mobile',
         'Follow agent progress in the Dynamic Island on iPhone or in Android notifications',
       ],
-      schedule: ['Schedule reviews', 'Have an agent review commits every morning'],
-      today: ['Turn notes into tasks', 'Send a checklist item from Today to an agent'],
+      schedule: ['Scheduled tasks', 'Have an agent review commits every morning'],
+      today: ['Daily outlines', 'Send a checklist item from Today to an agent'],
       mcp: ['Connect your tools', 'Link Linear and Sentry through MCP'],
       repositories: ['GitHub and GitLab', 'Work across repositories in one session'],
       switching: ['Try another agent', 'Switch mid-chat or fork from an earlier turn'],
@@ -174,7 +171,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       alt: '四台已连接机器的 CPU、内存使用率和剩余磁盘空间，已选择 CPU 使用率为 6% 的 Mac mini',
       title: '轻松连接你的所有设备',
       body: '一条命令就能接入自己的电脑或团队的服务器',
-      link: '端到端加密工作区',
     },
     delegation: {
       title: '让 Agent 跨设备协作',
@@ -190,7 +186,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       skip: '直接查看报告',
       replay: '重播启动测试',
       example: '「发版前，帮我对比新旧版本在 Windows、macOS 和 Linux 上的启动耗时」',
-      link: '了解 Agent 如何协作',
     },
     github: '在 GitHub 查看源码',
     community: '社区评价',
@@ -217,8 +212,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         '移动端实时进度通知',
         '从 iPhone 灵动岛或 Android 通知栏就能看到哪些任务还在跑，哪些已经完成',
       ],
-      schedule: ['定时审查', '让 Agent 每天早上检查新提交'],
-      today: ['把笔记变成任务', '从每日笔记里选一条待办交给 Agent'],
+      schedule: ['定时任务', '让 Agent 每天早上检查新提交'],
+      today: ['每日大纲笔记', '用大纲整理每天的笔记，把待办交给 Agent'],
       mcp: ['接入常用工具', '通过 MCP 连接 Linear 和 Sentry'],
       repositories: ['GitHub 和 GitLab', '在同一会话里同时修改多个仓库'],
       switching: ['换个 Agent 试试', '在对话中切换，或从之前某一轮分叉'],
@@ -255,7 +250,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       alt: '四台已連線電腦的 CPU、記憶體使用率和剩餘磁碟空間，已選取 CPU 使用率為 6% 的 Mac mini',
       title: '輕鬆連接你的所有裝置',
       body: '用一行指令就能連接自己的電腦或團隊的伺服器',
-      link: '端對端加密工作區',
     },
     delegation: {
       title: '讓 Agent 跨裝置協作',
@@ -271,7 +265,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       skip: '直接查看報告',
       replay: '重播啟動測試',
       example: '「發版前，幫我比較新舊版本在 Windows、macOS 和 Linux 上的啟動時間」',
-      link: '瞭解 Agent 如何協作',
     },
     github: '在 GitHub 查看原始碼',
     community: '社群回饋',
@@ -298,8 +291,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         '行動裝置即時進度通知',
         '在 iPhone 動態島或 Android 通知列查看哪些任務仍在執行、哪些已完成',
       ],
-      schedule: ['排程審查', '讓 Agent 每天早上檢查新提交'],
-      today: ['將筆記轉成任務', '從每日筆記選一項待辦交給 Agent'],
+      schedule: ['排程任務', '讓 Agent 每天早上檢查新提交'],
+      today: ['每日大綱筆記', '用大綱整理每天的筆記，把待辦交給 Agent'],
       mcp: ['連接常用工具', '透過 MCP 連接 Linear 和 Sentry'],
       repositories: ['GitHub 和 GitLab', '在同一個對話中修改多個儲存庫'],
       switching: ['換個 Agent 試試', '在對話中切換，或從先前的回合分支'],
@@ -331,7 +324,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       alt: '接続済みの 4 台から CPU 使用率 6% の Mac mini を選択',
       title: 'すべてのデバイスを接続',
       body: '手元のパソコンもチームのサーバーも、コマンドひとつで接続できます',
-      link: 'エンドツーエンド暗号化されたワークスペース',
     },
     delegation: {
       title: 'エージェントに分担を任せる',
@@ -348,7 +340,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       replay: '起動テストを再生',
       example:
         '「リリース前に、Windows、macOS、Linux でアプリの起動時間を前のバージョンと比較して」',
-      link: 'エージェントの連携を見る',
     },
     github: 'GitHub で見る',
     community: 'コミュニティの声',
@@ -381,8 +372,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'スマホのリアルタイム進捗通知',
         'iPhone の Dynamic Island や Android の通知で、実行中のタスクや完了したタスクを確認できます',
       ],
-      schedule: ['レビューを予約', '毎朝、新しいコミットの確認を依頼'],
-      today: ['メモをタスクに', 'Today の項目をエージェントに依頼'],
+      schedule: ['定期タスク', '毎朝、新しいコミットの確認を依頼'],
+      today: ['毎日のアウトラインノート', 'Today の項目をエージェントに依頼'],
       mcp: ['ツール連携', 'MCP 経由で Linear と Sentry に接続'],
       repositories: ['GitHub と GitLab', '1 つのセッションで複数のリポジトリを編集'],
       switching: ['別のエージェントを試す', '会話の途中で切り替えたり、過去の発言から分岐'],
@@ -414,7 +405,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       alt: '연결된 기기 4대 중 CPU 사용률이 6%인 Mac mini 선택',
       title: '모든 기기를 간편하게 연결',
       body: '명령어 하나로 내 컴퓨터나 팀 서버를 연결하세요',
-      link: '종단 간 암호화 워크스페이스',
     },
     delegation: {
       title: '한 에이전트에게 작업 분배 맡기기',
@@ -430,7 +420,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       skip: '보고서 보기',
       replay: '실행 테스트 다시 보기',
       example: '“출시 전에 Windows, macOS, Linux에서 앱 실행 시간을 이전 버전과 비교해 줘”',
-      link: '에이전트 협업 방식 보기',
     },
     github: 'GitHub에서 보기',
     community: '커뮤니티 후기',
@@ -463,8 +452,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         '모바일 실시간 진행 알림',
         'iPhone의 Dynamic Island 또는 Android 알림에서 진행 중인 작업과 완료된 작업을 확인하세요',
       ],
-      schedule: ['검토 예약', '매일 아침 새 커밋 검토를 맡기세요'],
-      today: ['메모를 작업으로', 'Today에서 할 일을 골라 에이전트에게 맡기세요'],
+      schedule: ['예약 작업', '매일 아침 새 커밋 검토를 맡기세요'],
+      today: ['일일 아웃라인 노트', 'Today에서 할 일을 골라 에이전트에게 맡기세요'],
       mcp: ['도구 연결', 'MCP로 Linear와 Sentry를 연결하세요'],
       repositories: ['GitHub 및 GitLab', '한 세션에서 여러 저장소를 수정하세요'],
       switching: ['다른 에이전트 사용', '대화 도중 전환하거나 이전 턴에서 분기하세요'],
@@ -497,7 +486,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       alt: 'Cuatro equipos conectados. Se ha elegido el Mac mini con un uso de CPU del 6 %',
       title: 'Conecta todos tus dispositivos',
       body: 'Añade tu portátil o el servidor de tu equipo con un solo comando',
-      link: 'Espacios de trabajo con cifrado de extremo a extremo',
     },
     delegation: {
       title: 'Delega la coordinación en un agente',
@@ -514,7 +502,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       replay: 'Repetir la prueba de arranque',
       example:
         '«Compara el tiempo de arranque de la app con la versión anterior en Windows, macOS y Linux»',
-      link: 'Ver cómo colaboran los agentes',
     },
     github: 'Ver en GitHub',
     community: 'Opiniones de la comunidad',
@@ -559,8 +546,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'Avisos de progreso en el móvil',
         'Consulta el progreso de tus agentes en la Dynamic Island del iPhone o en las notificaciones de Android',
       ],
-      schedule: ['Revisiones programadas', 'Encarga la revisión de cambios cada mañana'],
-      today: ['De notas a tareas', 'Asigna al agente una tarea de Today'],
+      schedule: ['Tareas programadas', 'Encarga la revisión de cambios cada mañana'],
+      today: ['Notas diarias en esquema', 'Asigna al agente una tarea de Today'],
       mcp: ['Conecta tus herramientas', 'Conecta Linear y Sentry por MCP'],
       repositories: ['GitHub y GitLab', 'Edita varios repositorios en una sesión'],
       switching: [
@@ -599,7 +586,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       alt: 'Quatre machines connectées. Le Mac mini sélectionné utilise 6 % de son processeur',
       title: 'Connectez tous vos appareils',
       body: 'Ajoutez votre ordinateur ou le serveur de votre équipe en une seule commande',
-      link: 'Espaces de travail chiffrés de bout en bout',
     },
     delegation: {
       title: 'Confiez la coordination à un agent',
@@ -616,7 +602,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       replay: 'Revoir le test de démarrage',
       example:
         '« Compare le temps de démarrage de l’appli avec la version précédente sous Windows, macOS et Linux »',
-      link: 'Découvrir la collaboration entre agents',
     },
     github: 'Voir sur GitHub',
     community: 'Avis de la communauté',
@@ -661,8 +646,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'Alertes de progression sur mobile',
         'Suivez vos agents dans la Dynamic Island de votre iPhone ou dans les notifications Android',
       ],
-      schedule: ['Revues planifiées', 'Faites relire les commits chaque matin'],
-      today: ['Des notes aux tâches', 'Confiez une tâche de Today à un agent'],
+      schedule: ['Tâches planifiées', 'Faites relire les commits chaque matin'],
+      today: ['Notes quotidiennes structurées', 'Confiez une tâche de Today à un agent'],
       mcp: ['Connectez vos outils', 'Reliez Linear et Sentry via MCP'],
       repositories: ['GitHub et GitLab', 'Modifiez plusieurs dépôts dans une même session'],
       switching: ['Essayez un autre agent', 'Changez d’agent ou repartez d’un échange précédent'],
@@ -697,7 +682,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       alt: 'Из четырёх подключённых машин выбран Mac mini с загрузкой процессора 6 %',
       title: 'Подключите все свои устройства',
       body: 'Добавьте ноутбук или сервер команды одной командой',
-      link: 'Рабочие пространства со сквозным шифрованием',
     },
     delegation: {
       title: 'Поручите координацию одному агенту',
@@ -713,7 +697,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       skip: 'Перейти к отчёту',
       replay: 'Повторить тест запуска',
       example: '«Сравни время запуска приложения с прошлой версией в Windows, macOS и Linux»',
-      link: 'Как агенты работают вместе',
     },
     github: 'Код на GitHub',
     community: 'Отзывы сообщества',
@@ -752,8 +735,8 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
         'Уведомления о ходе задач на телефоне',
         'Следите за работой агентов в Dynamic Island на iPhone или в уведомлениях Android',
       ],
-      schedule: ['Ревью по расписанию', 'Поручите агенту проверять коммиты каждое утро'],
-      today: ['От заметок к задачам', 'Передайте агенту задачу из Today'],
+      schedule: ['Задачи по расписанию', 'Поручите агенту проверять коммиты каждое утро'],
+      today: ['Ежедневные заметки с планом', 'Передайте агенту задачу из Today'],
       mcp: ['Подключение сервисов', 'Подключите Linear и Sentry через MCP'],
       repositories: ['GitHub и GitLab', 'Меняйте несколько репозиториев в одном сеансе'],
       switching: ['Другой агент', 'Смените агента или создайте ветку с прошлого хода'],

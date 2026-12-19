@@ -6,9 +6,10 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use lody_ports::{
-    DiffCaptureScope, DiffFileEntry, DiffStorePort, PortError, PortErrorKind, PortResult,
-    SessionId, TurnDiffCompression, TurnDiffEventInput, TurnDiffSummary, TurnFileTexts, TurnId,
-    WorkspaceId,
+    DiffCaptureScope, DiffDescriptorList, DiffFileEntry, DiffStoreOldSnapshot, DiffStorePort,
+    NonGitCurrentDiffDescriptor, PortError, PortErrorKind, PortResult, SessionId,
+    TurnDiffCompression, TurnDiffEventInput, TurnDiffFileDescriptor, TurnDiffSummary,
+    TurnFileTexts, TurnId, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -746,6 +747,187 @@ impl SqliteTurnDiffStore {
         query_turn_files(&conn, owner_id, turn_id, now_ms)
     }
 
+    pub fn list_changed_paths(
+        &self,
+        owner_ids: &[&str],
+        now_ms: i64,
+        limit: usize,
+    ) -> PortResult<Vec<String>> {
+        if owner_ids.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let placeholders = (0..owner_ids.len())
+            .map(|idx| format!("?{}", idx + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT DISTINCT tf.path
+             FROM turn_files AS tf
+             JOIN turns AS t ON t.id = tf.turn_id
+             WHERE t.evicted = 0 AND t.expires_at_ms > ?1
+               AND t.owner_id IN ({placeholders})
+             ORDER BY tf.path ASC
+             LIMIT ?2"
+        );
+        let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(owner_ids.len() + 2);
+        bound.push(now_ms.into());
+        bound.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
+        for owner_id in owner_ids {
+            bound.push((*owner_id).to_string().into());
+        }
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&sql).map_err(map_sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bound), |r| r.get::<_, String>(0))
+            .map_err(map_sql)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(map_sql)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_earliest_old_snapshot(
+        &self,
+        owner_ids: &[&str],
+        path: &str,
+        now_ms: i64,
+        max_raw_bytes: usize,
+    ) -> PortResult<DiffStoreOldSnapshot> {
+        if owner_ids.is_empty() {
+            return Ok(DiffStoreOldSnapshot::Unavailable);
+        }
+        let placeholders = (0..owner_ids.len())
+            .map(|idx| format!("?{}", idx + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT tf.old_snapshot_id, COALESCE(os.raw_size, 0)
+             FROM turn_files AS tf
+             JOIN turns AS t ON t.id = tf.turn_id
+             LEFT JOIN snapshots AS os ON os.id = tf.old_snapshot_id
+             WHERE t.evicted = 0 AND t.expires_at_ms > ?1
+               AND tf.path = ?2
+               AND t.owner_id IN ({placeholders})
+             ORDER BY t.order_key ASC, t.id ASC
+             LIMIT 1"
+        );
+        let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(owner_ids.len() + 2);
+        bound.push(now_ms.into());
+        bound.push(path.to_string().into());
+        for owner_id in owner_ids {
+            bound.push((*owner_id).to_string().into());
+        }
+        let conn = self.conn.lock();
+        let row: Option<(Option<i64>, i64)> = conn
+            .query_row(&sql, rusqlite::params_from_iter(bound), |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(map_sql)?;
+        let Some((old_sid, old_sz)) = row else {
+            return Ok(DiffStoreOldSnapshot::Unavailable);
+        };
+        let Some(id) = old_sid else {
+            return Ok(DiffStoreOldSnapshot::Missing);
+        };
+        let raw_bytes = usize::try_from(old_sz).unwrap_or(usize::MAX);
+        if raw_bytes > max_raw_bytes {
+            return Ok(DiffStoreOldSnapshot::TooLarge);
+        }
+        let bytes = read_snapshot_bytes(&conn, id)?;
+        match String::from_utf8(bytes) {
+            Ok(text) => Ok(DiffStoreOldSnapshot::Text(text)),
+            Err(_) => Ok(DiffStoreOldSnapshot::TooLarge),
+        }
+    }
+
+    pub fn get_earliest_old_raw_bytes(
+        &self,
+        owner_ids: &[&str],
+        path: &str,
+        now_ms: i64,
+        max_raw_bytes: usize,
+    ) -> PortResult<lody_ports::DiffStoreOldRawBytes> {
+        if owner_ids.is_empty() {
+            return Ok(lody_ports::DiffStoreOldRawBytes::Unavailable);
+        }
+        let placeholders = (0..owner_ids.len())
+            .map(|idx| format!("?{}", idx + 3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT tf.old_snapshot_id, COALESCE(os.raw_size, 0)
+             FROM turn_files AS tf
+             JOIN turns AS t ON t.id = tf.turn_id
+             LEFT JOIN snapshots AS os ON os.id = tf.old_snapshot_id
+             WHERE t.evicted = 0 AND t.expires_at_ms > ?1
+               AND tf.path = ?2
+               AND t.owner_id IN ({placeholders})
+             ORDER BY t.order_key ASC, t.id ASC
+             LIMIT 1"
+        );
+        let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(owner_ids.len() + 2);
+        bound.push(now_ms.into());
+        bound.push(path.to_string().into());
+        for owner_id in owner_ids {
+            bound.push((*owner_id).to_string().into());
+        }
+        let conn = self.conn.lock();
+        let row: Option<(Option<i64>, i64)> = conn
+            .query_row(&sql, rusqlite::params_from_iter(bound), |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(map_sql)?;
+        let Some((old_sid, old_sz)) = row else {
+            return Ok(lody_ports::DiffStoreOldRawBytes::Unavailable);
+        };
+        let Some(id) = old_sid else {
+            return Ok(lody_ports::DiffStoreOldRawBytes::Missing);
+        };
+        let raw_bytes = usize::try_from(old_sz).unwrap_or(usize::MAX);
+        if raw_bytes > max_raw_bytes {
+            return Ok(lody_ports::DiffStoreOldRawBytes::TooLarge);
+        }
+        let bytes = read_snapshot_bytes(&conn, id)?;
+        Ok(lody_ports::DiffStoreOldRawBytes::Bytes(bytes))
+    }
+
+    pub fn turn_exists(&self, owner_id: &str, turn_id: &str, now_ms: i64) -> PortResult<bool> {
+        let conn = self.conn.lock();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM turns
+                 WHERE owner_id = ?1 AND turn_key = ?2 AND evicted = 0 AND expires_at_ms > ?3
+                 LIMIT 1",
+                params![owner_id, turn_id, now_ms],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql)?;
+        Ok(found.is_some())
+    }
+
+    pub fn list_turn_file_descriptors(
+        &self,
+        owner_id: &str,
+        turn_id: &str,
+        now_ms: i64,
+    ) -> PortResult<Option<DiffDescriptorList<TurnDiffFileDescriptor>>> {
+        let conn = self.conn.lock();
+        query_turn_file_descriptors(&conn, owner_id, turn_id, now_ms)
+    }
+
+    pub fn list_non_git_diff_descriptors(
+        &self,
+        owner_id: &str,
+        now_ms: i64,
+    ) -> PortResult<DiffDescriptorList<NonGitCurrentDiffDescriptor>> {
+        let conn = self.conn.lock();
+        query_non_git_diff_descriptors(&conn, owner_id, now_ms)
+    }
+
     pub fn get_turn_snapshot(
         &self,
         owner_id: &str,
@@ -791,6 +973,55 @@ impl SqliteTurnDiffStore {
             None => None,
         };
         Ok(ReconstructedSnapshotPair::Ready { old_text, new_text })
+    }
+
+    pub fn get_turn_snapshot_raw_bytes(
+        &self,
+        owner_id: &str,
+        turn_id: &str,
+        path: &str,
+        now_ms: i64,
+        max_raw_bytes: usize,
+    ) -> PortResult<lody_ports::TurnFileRawBytes> {
+        let conn = self.conn.lock();
+        let row: Option<(Option<i64>, Option<i64>, i64, i64)> = conn
+            .query_row(
+                "SELECT tf.old_snapshot_id, tf.new_snapshot_id,
+                        COALESCE(os.raw_size, 0), COALESCE(ns.raw_size, 0)
+                 FROM turn_files AS tf
+                 JOIN turns AS t ON t.id = tf.turn_id
+                 LEFT JOIN snapshots AS os ON os.id = tf.old_snapshot_id
+                 LEFT JOIN snapshots AS ns ON ns.id = tf.new_snapshot_id
+                 WHERE t.owner_id = ?1 AND t.turn_key = ?2 AND t.evicted = 0
+                   AND tf.path = ?3 AND t.expires_at_ms > ?4
+                 LIMIT 1",
+                params![owner_id, turn_id, path, now_ms],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(map_sql)?;
+
+        let Some((old_sid, new_sid, old_sz, new_sz)) = row else {
+            return Ok(lody_ports::TurnFileRawBytes::Unavailable);
+        };
+        let old_len = usize::try_from(old_sz).unwrap_or(usize::MAX);
+        let new_len = usize::try_from(new_sz).unwrap_or(usize::MAX);
+        if old_len > max_raw_bytes || new_len > max_raw_bytes {
+            return Ok(lody_ports::TurnFileRawBytes::TooLarge);
+        }
+
+        let old_bytes = match old_sid {
+            Some(id) => Some(read_snapshot_bytes(&conn, id)?),
+            None => None,
+        };
+        let new_bytes = match new_sid {
+            Some(id) => Some(read_snapshot_bytes(&conn, id)?),
+            None => None,
+        };
+        Ok(lody_ports::TurnFileRawBytes::Ready {
+            old_bytes,
+            new_bytes,
+        })
     }
 
     pub fn get_latest_text(
@@ -1299,7 +1530,7 @@ where
     Ok((deleted_snapshots, deleted_chunks))
 }
 
-fn read_snapshot_utf8(conn: &Connection, snapshot_id: i64) -> PortResult<String> {
+fn read_snapshot_bytes(conn: &Connection, snapshot_id: i64) -> PortResult<Vec<u8>> {
     let (expected_hash, raw_sz): (Vec<u8>, i64) = conn
         .query_row(
             "SELECT content_hash, raw_size FROM snapshots WHERE id = ?1",
@@ -1358,6 +1589,11 @@ fn read_snapshot_utf8(conn: &Connection, snapshot_id: i64) -> PortResult<String>
         ));
     }
 
+    Ok(output)
+}
+
+fn read_snapshot_utf8(conn: &Connection, snapshot_id: i64) -> PortResult<String> {
+    let output = read_snapshot_bytes(conn, snapshot_id)?;
     String::from_utf8(output).map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
 }
 
@@ -1402,6 +1638,162 @@ fn query_turn_files(
         out.push(item.map_err(map_sql)?);
     }
     Ok(out)
+}
+
+const MAX_DESCRIPTOR_ROWS: i64 = 32_768;
+const MAX_DESCRIPTOR_BYTES: usize = 8 * 1024 * 1024;
+// Stored member paths include the root namespace in addition to the wire path.
+const MAX_STORED_PATH_BYTES: i64 = 4096 + 256 + 32;
+
+fn query_turn_file_descriptors(
+    conn: &Connection,
+    owner_id: &str,
+    turn_id: &str,
+    now_ms: i64,
+) -> PortResult<Option<DiffDescriptorList<TurnDiffFileDescriptor>>> {
+    // One statement keeps retention and file membership on the same SQLite snapshot.
+    // An empty retained turn emits one null file row. An unavailable turn emits none.
+    let mut stmt = conn.prepare(
+            "SELECT tf.id, CASE WHEN octet_length(tf.path) <= ?4 THEN tf.path END,
+                    tf.add_count, tf.del_count, os.raw_size, os.content_hash, ns.raw_size, ns.content_hash
+             FROM turns AS t
+             LEFT JOIN turn_files AS tf ON tf.turn_id = t.id
+             LEFT JOIN snapshots AS os ON os.id = tf.old_snapshot_id
+             LEFT JOIN snapshots AS ns ON ns.id = tf.new_snapshot_id
+             WHERE t.owner_id = ?1 AND t.turn_key = ?2 AND t.evicted = 0 AND t.expires_at_ms > ?3
+             ORDER BY tf.path ASC LIMIT ?5",
+        ).map_err(map_sql)?;
+    let mut rows = stmt
+        .query(params![
+            owner_id,
+            turn_id,
+            now_ms,
+            MAX_STORED_PATH_BYTES,
+            MAX_DESCRIPTOR_ROWS + 1
+        ])
+        .map_err(map_sql)?;
+    let mut list = DiffDescriptorList {
+        entries: Vec::new(),
+        truncated: false,
+    };
+    let mut present = false;
+    let mut remaining = MAX_DESCRIPTOR_BYTES;
+    let mut scanned = 0;
+    while let Some(row) = rows.next().map_err(map_sql)? {
+        present = true;
+        if scanned == MAX_DESCRIPTOR_ROWS {
+            list.truncated = true;
+            break;
+        }
+        scanned += 1;
+        if row.get::<_, Option<i64>>(0).map_err(map_sql)?.is_none() {
+            continue;
+        }
+        let Some(relative_path) = row.get::<_, Option<String>>(1).map_err(map_sql)? else {
+            list.truncated = true;
+            continue;
+        };
+        // Account for spare Vec capacity and both 32-byte hashes encoded as hex.
+        let cost = 2 * size_of::<TurnDiffFileDescriptor>() + relative_path.len() + 128;
+        let Some(rest) = remaining.checked_sub(cost) else {
+            list.truncated = true;
+            break;
+        };
+        remaining = rest;
+        list.entries.push(TurnDiffFileDescriptor {
+            relative_path,
+            additions: row.get(2).map_err(map_sql)?,
+            deletions: row.get(3).map_err(map_sql)?,
+            old_raw_bytes: row
+                .get::<_, Option<i64>>(4)
+                .map_err(map_sql)?
+                .map(i64::unsigned_abs),
+            old_hash_hex: row
+                .get::<_, Option<Vec<u8>>>(5)
+                .map_err(map_sql)?
+                .map(hex::encode),
+            new_raw_bytes: row
+                .get::<_, Option<i64>>(6)
+                .map_err(map_sql)?
+                .map(i64::unsigned_abs),
+            new_hash_hex: row
+                .get::<_, Option<Vec<u8>>>(7)
+                .map_err(map_sql)?
+                .map(hex::encode),
+        });
+    }
+    Ok(present.then_some(list))
+}
+
+fn query_non_git_diff_descriptors(
+    conn: &Connection,
+    owner_id: &str,
+    now_ms: i64,
+) -> PortResult<DiffDescriptorList<NonGitCurrentDiffDescriptor>> {
+    // Walk the existing (owner_id, order_key) index oldest-first. The first occurrence
+    // is the baseline even on a truncated scan. Empty/expired turns also cost a row.
+    let mut stmt = conn.prepare(
+        "SELECT tf.id, CASE WHEN octet_length(tf.path) <= ?3 THEN tf.path END, os.raw_size, os.content_hash
+         FROM turns AS t
+         LEFT JOIN turn_files AS tf ON tf.turn_id = CASE WHEN t.evicted = 0 AND t.expires_at_ms > ?2 THEN t.id END
+         LEFT JOIN snapshots AS os ON os.id = tf.old_snapshot_id
+         WHERE t.owner_id = ?1
+         ORDER BY t.order_key ASC LIMIT ?4",
+    ).map_err(map_sql)?;
+    let mut rows = stmt
+        .query(params![
+            owner_id,
+            now_ms,
+            MAX_STORED_PATH_BYTES,
+            MAX_DESCRIPTOR_ROWS + 1
+        ])
+        .map_err(map_sql)?;
+    let mut seen = BTreeSet::new();
+    let mut remaining = MAX_DESCRIPTOR_BYTES;
+    let mut scanned = 0;
+    let mut list = DiffDescriptorList {
+        entries: Vec::new(),
+        truncated: false,
+    };
+    while let Some(row) = rows.next().map_err(map_sql)? {
+        if scanned == MAX_DESCRIPTOR_ROWS {
+            list.truncated = true;
+            break;
+        }
+        scanned += 1;
+        if row.get::<_, Option<i64>>(0).map_err(map_sql)?.is_none() {
+            continue;
+        }
+        let Some(relative_path) = row.get::<_, Option<String>>(1).map_err(map_sql)? else {
+            list.truncated = true;
+            continue;
+        };
+        if seen.contains(&relative_path) {
+            continue;
+        }
+        // Include the temporary de-duplication key, its tree node and the old hash.
+        let cost = 2 * size_of::<NonGitCurrentDiffDescriptor>() + 2 * relative_path.len() + 192;
+        let Some(rest) = remaining.checked_sub(cost) else {
+            list.truncated = true;
+            break;
+        };
+        remaining = rest;
+        seen.insert(relative_path.clone());
+        list.entries.push(NonGitCurrentDiffDescriptor {
+            relative_path,
+            old_raw_bytes: row
+                .get::<_, Option<i64>>(2)
+                .map_err(map_sql)?
+                .map(i64::unsigned_abs),
+            old_hash_hex: row
+                .get::<_, Option<Vec<u8>>>(3)
+                .map_err(map_sql)?
+                .map(hex::encode),
+        });
+    }
+    list.entries
+        .sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(list)
 }
 
 fn select_turn_batch<P: rusqlite::Params>(
@@ -1787,6 +2179,35 @@ impl LocalTurnDiffStore {
                 .or_insert_with(|| Arc::clone(&store)),
         ))
     }
+
+    fn get_open_or_read_only_workspace_store(
+        &self,
+        workspace_id: &str,
+    ) -> PortResult<Option<Arc<SqliteTurnDiffStore>>> {
+        if let Some(existing) = self.stores.lock().get(workspace_id).cloned() {
+            return Ok(Some(existing));
+        }
+        self.open_read_only_workspace_store(workspace_id)
+    }
+
+    fn open_read_only_workspace_store(
+        &self,
+        workspace_id: &str,
+    ) -> PortResult<Option<Arc<SqliteTurnDiffStore>>> {
+        let db_path = workspace_diff_db_path(&self.data_dir, workspace_id);
+        if !db_path
+            .try_exists()
+            .map_err(|err| PortError::new(PortErrorKind::Unavailable, err.to_string()))?
+        {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(SqliteTurnDiffStore::open(
+            TurnDiffStoreConfig {
+                read_only: true,
+                ..TurnDiffStoreConfig::new(db_path)
+            },
+        )?)))
+    }
 }
 
 impl Default for LocalTurnDiffStore {
@@ -1796,6 +2217,77 @@ impl Default for LocalTurnDiffStore {
 }
 
 impl DiffStorePort for LocalTurnDiffStore {
+    fn turn_exists(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        now_ms: i64,
+    ) -> PortResult<bool> {
+        let Some(store) = self.open_read_only_workspace_store(&workspace_id.0)? else {
+            return Ok(false);
+        };
+        store.turn_exists(&session_id.0, &turn_id.0, now_ms)
+    }
+
+    fn list_turn_file_descriptors(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        now_ms: i64,
+    ) -> PortResult<Option<DiffDescriptorList<TurnDiffFileDescriptor>>> {
+        let Some(store) = self.open_read_only_workspace_store(&workspace_id.0)? else {
+            return Ok(None);
+        };
+        store.list_turn_file_descriptors(&session_id.0, &turn_id.0, now_ms)
+    }
+
+    fn list_non_git_diff_descriptors(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        now_ms: i64,
+    ) -> PortResult<DiffDescriptorList<NonGitCurrentDiffDescriptor>> {
+        let Some(store) = self.open_read_only_workspace_store(&workspace_id.0)? else {
+            return Ok(DiffDescriptorList {
+                entries: Vec::new(),
+                truncated: false,
+            });
+        };
+        store.list_non_git_diff_descriptors(&session_id.0, now_ms)
+    }
+
+    fn read_turn_file_raw_bytes(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        path: &str,
+        now_ms: i64,
+        max_raw_bytes: usize,
+    ) -> PortResult<lody_ports::TurnFileRawBytes> {
+        let Some(store) = self.open_read_only_workspace_store(&workspace_id.0)? else {
+            return Ok(lody_ports::TurnFileRawBytes::Unavailable);
+        };
+        store.get_turn_snapshot_raw_bytes(&session_id.0, &turn_id.0, path, now_ms, max_raw_bytes)
+    }
+
+    fn read_earliest_old_raw_bytes(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_ids: &[SessionId],
+        path: &str,
+        now_ms: i64,
+        max_raw_bytes: usize,
+    ) -> PortResult<lody_ports::DiffStoreOldRawBytes> {
+        let Some(store) = self.open_read_only_workspace_store(&workspace_id.0)? else {
+            return Ok(lody_ports::DiffStoreOldRawBytes::Unavailable);
+        };
+        let owner_refs: Vec<&str> = session_ids.iter().map(|s| s.0.as_str()).collect();
+        store.get_earliest_old_raw_bytes(&owner_refs, path, now_ms, max_raw_bytes)
+    }
+
     fn read_turn_file_texts(
         &self,
         workspace_id: &WorkspaceId,
@@ -1824,6 +2316,37 @@ impl DiffStorePort for LocalTurnDiffStore {
                 ReconstructedSnapshotPair::Unavailable => TurnFileTexts::Unavailable,
             },
         )
+    }
+
+    fn list_changed_paths(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_ids: &[SessionId],
+        now_ms: i64,
+        limit: usize,
+    ) -> PortResult<Option<Vec<String>>> {
+        let Some(store) = self.get_open_or_read_only_workspace_store(&workspace_id.0)? else {
+            return Ok(Some(Vec::new()));
+        };
+        let owner_refs: Vec<&str> = session_ids.iter().map(|s| s.0.as_str()).collect();
+        store
+            .list_changed_paths(&owner_refs, now_ms, limit)
+            .map(Some)
+    }
+
+    fn read_earliest_old_snapshot(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_ids: &[SessionId],
+        path: &str,
+        now_ms: i64,
+        max_raw_bytes: usize,
+    ) -> PortResult<DiffStoreOldSnapshot> {
+        let Some(store) = self.get_open_or_read_only_workspace_store(&workspace_id.0)? else {
+            return Ok(DiffStoreOldSnapshot::Unavailable);
+        };
+        let owner_refs: Vec<&str> = session_ids.iter().map(|s| s.0.as_str()).collect();
+        store.get_earliest_old_snapshot(&owner_refs, path, now_ms, max_raw_bytes)
     }
 
     fn capture_turn_snapshot(

@@ -1909,15 +1909,17 @@ mod moved_tests {
             });
             let mut headers = HeaderMap::new();
             headers.insert(IPC_TOKEN_HEADER, "tok".parse().expect("header"));
+            let raw_body = serde_json::to_vec(&json!({
+                "machineId": "m-local",
+                "workspaceId": "ws-fork",
+                "method": "session/fork",
+                "params": params,
+            }))
+            .expect("serialize request");
             let resp = crate::machine_rpc_ipc::handle_machine_rpc(
                 State(shared),
                 headers,
-                Json(json!({
-                    "machineId": "m-local",
-                    "workspaceId": "ws-fork",
-                    "method": "session/fork",
-                    "params": params,
-                })),
+                axum::body::Bytes::from(raw_body),
             )
             .await
             .into_response();

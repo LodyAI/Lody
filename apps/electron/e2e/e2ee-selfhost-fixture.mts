@@ -9,7 +9,7 @@ import type { ElectronApplication, Page } from '../../../e2e/node_modules/@playw
 import '../scripts/node-test-ts-resolve.mjs'
 
 const require = createRequire(import.meta.url)
-const { _electron, expect } =
+const { _electron, expect, test } =
   require('../../../e2e/node_modules/@playwright/test') as typeof import('../../../e2e/node_modules/@playwright/test')
 const electronDir = resolve(import.meta.dirname, '..')
 const executablePath = require('electron') as string
@@ -22,7 +22,51 @@ export function buildDesktop() {
   })
 }
 
-export async function createDesktop() {
+// macOS can take over a minute to reap Chromium after quit(0).
+export async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000) {
+  const child = app.process()
+  const info = test.info()
+  const timeout = info.timeout
+  const marker = 'desktop-quit-' + randomUUID()
+  const drainLimit = 120000
+  let quitAt: number | undefined
+  const kill = () => child.kill('SIGKILL')
+  let deadline = setTimeout(kill, quitTimeoutMs)
+  const onOutput = (data: Buffer) => {
+    if (quitAt !== undefined || !data.includes(marker)) return
+    quitAt = performance.now()
+    clearTimeout(deadline)
+    deadline = setTimeout(kill, drainLimit)
+    if (timeout) info.setTimeout(timeout + drainLimit)
+  }
+  try {
+    try {
+      if (process.platform === 'darwin') {
+        child.stdout?.on('data', onOutput)
+        await app.evaluate(({ app }, marker) => {
+          app.once('quit', (_, code) => {
+            if (code === 0) process.getBuiltinModule('fs')!.writeSync(1, marker + '\n')
+          })
+        }, marker)
+      }
+    } finally {
+      await app.close()
+    }
+  } finally {
+    clearTimeout(deadline)
+    child.stdout?.off('data', onOutput)
+    if (quitAt !== undefined && timeout)
+      info.setTimeout(timeout + Math.min(drainLimit, Math.ceil(performance.now() - quitAt)))
+  }
+  expect(child.signalCode).toBeNull()
+  expect(child.exitCode).toBe(0)
+}
+
+export async function createDesktop(appServer?: {
+  binary: string
+  modules: 'step2' | 'step3'
+  attach?: () => Promise<{ endpoint: string; uiToken: string }>
+}) {
   const { startMobileSelfhostServer } =
     await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
   const {
@@ -123,8 +167,18 @@ export async function createDesktop() {
       )
     )
   async function launch() {
+    const attachment = await appServer?.attach?.()
     env = box.env({
       ...(await allocateE2eeHostEndpoint()),
+      ...(appServer && {
+        LODY_DESKTOP_APP_SERVER: '1',
+        LODY_DESKTOP_APP_SERVER_MODULES: appServer.modules,
+        LODY_APP_SERVER_BIN: appServer.binary
+      }),
+      ...(attachment && {
+        LODY_APP_SERVER_ENDPOINT: attachment.endpoint,
+        LODY_APP_SERVER_UI_TOKEN: attachment.uiToken
+      }),
       LODY_E2E_SELFHOST_URL: url,
       LODY_CLI_RUNTIME: 'rust-strict',
       LODY_RUST_CLI_BIN: binary,
@@ -171,38 +225,32 @@ export async function createDesktop() {
   }
   async function close() {
     if (!app) return
-    const child = app.process()
-    const pid = child.pid!
+    const pid = app.process().pid!
     const run = await readDaemonInfo(box.dataDir).catch(() => null)
     const host = await engine().catch(() => null)
-    // A quit event can precede a hung Chromium shutdown. Bound cleanup and
-    // fail the journey on any forced exit, including during a cold restart.
-    const deadline = setTimeout(() => child.kill('SIGKILL'), 20000)
+    const quitTimeoutMs = process.env.LODY_E2E_SLOW_QUIT === '1' ? 45000 : 20000
     try {
-      await app.close()
+      await closeDesktopApp(app, quitTimeoutMs)
     } finally {
-      clearTimeout(deadline)
-    }
-    app = undefined
-    for (const id of new Set([pid, ...daemonPids, run?.pid]))
-      if (id) await expect(async () => assertProcessGone(id)).toPass({ timeout: 15000 })
-    daemonPids.clear()
-    daemonPid = undefined
-    // The native host intentionally outlives the last Electron connection for
-    // a minute. Ask this sandbox's host to drain before removing its files.
-    if (host) {
-      const current = await engine().catch(() => null)
-      if (current && host.run_id && current.run_id === host.run_id && current.pid === host.pid) {
-        try {
-          process.kill(host.pid, 'SIGTERM')
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+      app = undefined
+      for (const id of new Set([pid, ...daemonPids, run?.pid]))
+        if (id) await expect(async () => assertProcessGone(id)).toPass({ timeout: 15000 })
+      daemonPids.clear()
+      daemonPid = undefined
+      // The native host intentionally outlives the last Electron connection for
+      // a minute. Ask this sandbox's host to drain before removing its files.
+      if (host) {
+        const current = await engine().catch(() => null)
+        if (current && host.run_id && current.run_id === host.run_id && current.pid === host.pid) {
+          try {
+            process.kill(host.pid, 'SIGTERM')
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+          }
         }
+        await expect(async () => assertProcessGone(host.pid)).toPass({ timeout: 15000 })
       }
-      await expect(async () => assertProcessGone(host.pid)).toPass({ timeout: 15000 })
     }
-    expect(child.signalCode).toBeNull()
-    expect(child.exitCode).toBe(0)
   }
   async function owned() {
     await expect
@@ -388,20 +436,38 @@ export async function createDesktop() {
         })
       )
     })
-    await page.evaluate(
-      ({ command, log }) => {
-        const bridge = Reflect.get(window, '__LODY_E2E_BRIDGE__')
-        return bridge.seedCustomAgent({
-          name: 'Desktop Scripted ACP',
-          command,
-          args: ['--event-log', log]
-        })
-      },
-      { command: scripted, log: server.acpEventLogPath }
-    )
-    await expect
-      .poll(async () => (await state()).localProjects.length, { timeout: 15000 })
-      .toBeGreaterThan(0)
+    const { DataPlaneTestClient, Flock } = await import('../../cli-rs/parity-e2e/harness.mts')
+    const { getMachineFlockDocId } = await import('../../../packages/shared/src/machine-flock.ts')
+    if (!('dataPlaneSocketPath' in run) || typeof run.dataPlaneSocketPath !== 'string')
+      throw new Error('Paired daemon did not advertise a data plane')
+    const dp = new DataPlaneTestClient(run.dataPlaneSocketPath, run.token)
+    const { agentConfigId: id, agentType } = server.readyInfo
+    try {
+      await dp.connect()
+      const room = {
+        scope: 'flock-doc' as const,
+        flockDocId: getMachineFlockDocId(workspaceId, machineId)
+      }
+      const peer = randomUUID()
+      await dp.join(workspaceId, peer, room)
+      const flock = new Flock(peer)
+      flock.set(['agentConfig', id], {
+        id,
+        machineId,
+        agentType,
+        cliType: 'custom',
+        name: 'Desktop Scripted ACP',
+        env: {},
+        customAcp: { command: scripted, args: ['--event-log', server.acpEventLogPath] }
+      })
+      dp.sendUpdate(workspaceId, peer, room, { kind: 'flock-json', bundle: flock.exportJson() })
+      await expect.poll(state, { timeout: 15000 }).toMatchObject({
+        agentConfigs: expect.arrayContaining([expect.objectContaining({ id, machineId })]),
+        localProjects: expect.arrayContaining([expect.objectContaining({ machineId })])
+      })
+    } finally {
+      await dp.close()
+    }
     const name = (await state()).localProjects[0].name
     if (await page.getByRole('button', { name: 'Select a project' }).isVisible()) {
       await page.getByRole('button', { name: 'Select a project' }).click()
@@ -446,6 +512,7 @@ export async function createDesktop() {
   }
   return {
     transfers,
+    launch,
     setup,
     configure,
     restart,

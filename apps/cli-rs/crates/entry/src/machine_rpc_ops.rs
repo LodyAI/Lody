@@ -5,13 +5,31 @@ use lody_app::{
 };
 use lody_wire::{
     LocalProjectBranchListPayloadWire, LocalProjectGitStatePayloadWire,
-    LocalProjectGitStateRpcResponse, LocalProjectListBranchesRpcResponse,
+    LocalProjectGitStateRpcResponse, LocalProjectListBranchesRpcResponse, SessionLiveActivityWire,
+    SessionLiveStateWire, SessionLiveStatusErrResponse, SessionLiveStatusOkResponse,
     SessionPreviewConnectionWire, SessionPreviewRevokeResponse, SessionPreviewStatusResponse,
     SessionPreviewTargetWire,
 };
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
+
+#[derive(Clone)]
+pub(crate) struct MachineRpcHost {
+    pub(crate) service: Arc<dyn lody_app::ApplicationService>,
+    pub(crate) machine_id: String,
+    pub(crate) local_user_id: String,
+}
+
+impl From<&ServerState> for MachineRpcHost {
+    fn from(st: &ServerState) -> Self {
+        Self {
+            service: Arc::clone(&st.service),
+            machine_id: st.machine_id.clone(),
+            local_user_id: st.local_user_id.clone(),
+        }
+    }
+}
 
 pub(crate) enum MachineRpcOpOutcome {
     Ok(Value),
@@ -86,11 +104,11 @@ fn assert_owner_session_matches(
 }
 
 async fn workspace_is_encrypted(
-    st: &Arc<ServerState>,
+    service: &Arc<dyn lody_app::ApplicationService>,
     caller: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
 ) -> PortResult<bool> {
-    let service = Arc::clone(&st.service);
+    let service = Arc::clone(service);
     let caller_owned = caller.clone();
     let res = tokio::task::spawn_blocking(move || {
         service.query(&caller_owned, AppQuery::ListAttachedWorkspaces)
@@ -295,8 +313,8 @@ async fn handle_rpc_preview_revoke(
     Ok(MachineRpcOpOutcome::Ok(serialize_wire_value(resp)?))
 }
 
-async fn handle_rpc_local_project_git_state(
-    st: &Arc<ServerState>,
+pub(crate) async fn handle_rpc_local_project_git_state(
+    st: &MachineRpcHost,
     caller: &VerifiedPrincipal,
     workspace_id: WorkspaceId,
     owner_session_id: Option<&str>,
@@ -311,7 +329,7 @@ async fn handle_rpc_local_project_git_state(
     }
     let local_project_id = parse_nonempty_str(params, "localProjectId")?;
     let requested_by = parse_nonempty_str(params, "requestedByUserId")?;
-    if workspace_is_encrypted(st, caller, &workspace_id).await? {
+    if workspace_is_encrypted(&st.service, caller, &workspace_id).await? {
         return Ok(MachineRpcOpOutcome::Err200(
             "e2ee_feature_unavailable".to_string(),
         ));
@@ -417,8 +435,8 @@ async fn handle_rpc_local_project_git_state(
     Ok(MachineRpcOpOutcome::Ok(serialize_wire_value(resp)?))
 }
 
-async fn handle_rpc_local_project_list_branches(
-    st: &Arc<ServerState>,
+pub(crate) async fn handle_rpc_local_project_list_branches(
+    st: &MachineRpcHost,
     caller: &VerifiedPrincipal,
     workspace_id: WorkspaceId,
     owner_session_id: Option<&str>,
@@ -495,7 +513,7 @@ async fn handle_rpc_local_project_list_branches(
         }
     };
 
-    if workspace_is_encrypted(st, caller, &workspace_id).await? {
+    if workspace_is_encrypted(&st.service, caller, &workspace_id).await? {
         return Ok(MachineRpcOpOutcome::Err200(
             "e2ee_feature_unavailable".to_string(),
         ));
@@ -654,12 +672,18 @@ pub(crate) async fn dispatch_machine_rpc_op(
             handle_rpc_preview_revoke(st, caller, workspace_id, owner_session_id, params).await,
         ),
         "local-project/git-state" => Some(
-            handle_rpc_local_project_git_state(st, caller, workspace_id, owner_session_id, params)
-                .await,
+            handle_rpc_local_project_git_state(
+                &MachineRpcHost::from(st.as_ref()),
+                caller,
+                workspace_id,
+                owner_session_id,
+                params,
+            )
+            .await,
         ),
         "local-project/list-branches" => Some(
             handle_rpc_local_project_list_branches(
-                st,
+                &MachineRpcHost::from(st.as_ref()),
                 caller,
                 workspace_id,
                 owner_session_id,
@@ -681,4 +705,218 @@ pub(crate) async fn dispatch_machine_rpc_op(
         }
         _ => None,
     }
+}
+
+pub(crate) fn is_plaintext_streams_machine_rpc(method: &str) -> bool {
+    matches!(
+        method,
+        "local-project/control"
+            | "local-project/git-state"
+            | "local-project/list-branches"
+            | "session/live-status"
+            | "machine/provider-rate-limits-refresh"
+            | "file/list-dir"
+            | "file/preview"
+            | "file/download-chunk"
+            | "code-collab/open-current-diff"
+            | "code-collab/open-all-changes-diff"
+            | "code-collab/open-turn-diff"
+    )
+}
+
+fn verify_optional_requested_by_user_id(params: &Value, local_user_id: &str) -> PortResult<()> {
+    if let Some(raw) = params.get("requestedByUserId")
+        && !raw.is_null()
+    {
+        let uid = raw.as_str().map(str::trim).ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "params.requestedByUserId must be a string",
+            )
+        })?;
+        if !uid.is_empty() && uid != local_user_id {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "requestedByUserId does not match local machine user",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn dispatch_plaintext_streams_rpc(
+    rt_handle: &tokio::runtime::Handle,
+    project_host: crate::project_ipc::ProjectControlHost,
+    rpc_host: MachineRpcHost,
+    ws: &WorkspaceId,
+    method: &str,
+    params: &Value,
+) -> PortResult<Value> {
+    reject_wildcard_workspace(ws)?;
+    if rpc_host.service.is_workspace_encrypted(&ws.0) {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_feature_unavailable",
+        ));
+    }
+    let caller = VerifiedPrincipal::ConnectedMember {
+        profile_id: lody_app::ProfileId("cloud".into()),
+        user_id: lody_app::UserId(rpc_host.local_user_id.clone()),
+    };
+    match method {
+        "local-project/control" => {
+            rt_handle.block_on(crate::project_ipc::execute_remote_project_control(
+                project_host,
+                &rpc_host.local_user_id,
+                ws,
+                params,
+            ))
+        }
+        "local-project/git-state" => match rt_handle.block_on(
+            handle_rpc_local_project_git_state(&rpc_host, &caller, ws.clone(), None, params),
+        )? {
+            MachineRpcOpOutcome::Ok(val) => Ok(val),
+            MachineRpcOpOutcome::Err200(code) => {
+                Err(PortError::new(PortErrorKind::Forbidden, code))
+            }
+        },
+        "local-project/list-branches" => {
+            match rt_handle.block_on(handle_rpc_local_project_list_branches(
+                &rpc_host,
+                &caller,
+                ws.clone(),
+                None,
+                params,
+            ))? {
+                MachineRpcOpOutcome::Ok(val) => Ok(val),
+                MachineRpcOpOutcome::Err200(code) => {
+                    Err(PortError::new(PortErrorKind::Forbidden, code))
+                }
+            }
+        }
+        "session/live-status" => {
+            verify_optional_requested_by_user_id(params, &rpc_host.local_user_id)?;
+            let sid_str = parse_nonempty_str(params, "sessionId")?;
+            let include_activity = params
+                .get("includeActivity")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let session_id = SessionId(sid_str.clone());
+            match rpc_host
+                .service
+                .session_live_status(&caller, ws, &session_id, include_activity)
+            {
+                Ok(live) => serialize_wire_value(SessionLiveStatusOkResponse::new(
+                    rpc_host.machine_id,
+                    sid_str,
+                    SessionLiveStateWire::from_status_str(&live.state),
+                    live.observed_at_ms,
+                    live.reason,
+                    live.activity.map(SessionLiveActivityWire::from),
+                )),
+                Err(err) => serialize_wire_value(SessionLiveStatusErrResponse::new(
+                    rpc_host.machine_id,
+                    sid_str,
+                    err.to_string(),
+                )),
+            }
+        }
+        "machine/provider-rate-limits-refresh" => {
+            #[derive(Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct ProviderRateLimitsRefreshResponse<'a> {
+                #[serde(rename = "type")]
+                kind: &'a str,
+                machine_id: &'a str,
+                config_id: &'a str,
+                success: bool,
+            }
+            verify_optional_requested_by_user_id(params, &rpc_host.local_user_id)?;
+            let config_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+            serialize_wire_value(ProviderRateLimitsRefreshResponse {
+                kind: "machine/provider-rate-limits-refresh_response",
+                machine_id: &rpc_host.machine_id,
+                config_id,
+                success: true,
+            })
+        }
+        "file/list-dir"
+        | "file/preview"
+        | "file/download-chunk"
+        | "code-collab/open-current-diff"
+        | "code-collab/open-all-changes-diff"
+        | "code-collab/open-turn-diff" => {
+            let owner_session_id = params.get("ownerSessionId").and_then(Value::as_str);
+            let inner = params.get("params").unwrap_or(params);
+            verify_optional_requested_by_user_id(inner, &rpc_host.local_user_id)?;
+            rpc_host
+                .service
+                .code_collab_extended_rpc(&caller, ws, owner_session_id, method, inner)
+        }
+        _ => Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            format!("unsupported streams RPC method: {method}"),
+        )),
+    }
+}
+
+type ProviderCheckFn = Arc<
+    dyn Fn(&WorkspaceId, &str, &Value, &(dyn Fn(Value) + Send + Sync)) -> PortResult<Value>
+        + Send
+        + Sync,
+>;
+
+pub(crate) fn build_remote_provider_check(
+    rt_handle: tokio::runtime::Handle,
+    service: Arc<dyn lody_app::ApplicationService>,
+    data_dir: std::path::PathBuf,
+    home_dir: String,
+    machine_id: String,
+    local_user_id: String,
+    host: std::collections::BTreeMap<String, String>,
+) -> ProviderCheckFn {
+    let project_host = crate::project_ipc::ProjectControlHost {
+        service: Arc::clone(&service),
+        data_dir,
+        home_dir,
+        machine_id: machine_id.clone(),
+    };
+    let rpc_host = MachineRpcHost {
+        service: Arc::clone(&service),
+        machine_id: machine_id.clone(),
+        local_user_id,
+    };
+    Arc::new(move |ws, method, params, emit| {
+        if is_plaintext_streams_machine_rpc(method) {
+            return dispatch_plaintext_streams_rpc(
+                &rt_handle,
+                project_host.clone(),
+                rpc_host.clone(),
+                ws,
+                method,
+                params,
+            );
+        }
+        service.cloud_provider_check(
+            ws,
+            method,
+            params,
+            &host,
+            &|mut p| {
+                p.error = None;
+                emit(crate::acp_ipc::format_acp_binary_progress_response(
+                    &machine_id,
+                    &p,
+                ))
+            },
+            &|mut p| {
+                p.output = None;
+                p.error = None;
+                emit(crate::acp_ipc::format_acp_authentication_progress(
+                    &machine_id,
+                    &p,
+                ))
+            },
+        )
+    })
 }

@@ -16,6 +16,8 @@ import {
   experimentalFeaturesEnabledAtom,
   LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY,
   lodyAgentBetaEnabledAtom,
+  lodyAgentFeatureEnabledAtom,
+  lodyAgentSpotlightEnabledAtom,
   lodyAgentSpotlightSeenAtom,
   roostHistoryExperimentEnabledAtom,
   roostHistoryFeatureEnabledAtom,
@@ -571,6 +573,74 @@ describe('SettingsCategoryList', () => {
     expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
     expect(store.get(settingsDialogOpenAtom)).toBe(false);
     expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+  });
+
+  it('does not auto-open the Lody Agent spotlight without explicit Beta opt-in and Developer mode', async () => {
+    if (!store) throw new Error('Missing test store');
+    store.set(currentWorkspaceSlugAtom, 'acme');
+    store.set(agentConfigMetaCacheAtom, {});
+    store.set(lodyAgentSpotlightSeenAtom, false);
+    store.set(developerModeEnabledAtom, true);
+    store.set(lodyAgentBetaEnabledAtom, false);
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <LodyAgentSpotlightHost />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+      await vi.dynamicImportSettled();
+    });
+
+    expect(store.get(lodyAgentSpotlightEnabledAtom)).toBe(false);
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+
+    // Beta opt-in alone without Developer mode also stays gated.
+    await act(async () => {
+      store?.set(developerModeEnabledAtom, false);
+      store?.set(lodyAgentBetaEnabledAtom, true);
+      await vi.dynamicImportSettled();
+    });
+
+    expect(store.get(lodyAgentSpotlightEnabledAtom)).toBe(false);
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+
+    // Even if Lody Agent were broadly enabled by default without explicit Beta opt-in,
+    // Spotlight must never fire as an unsolicited modal on workspace load.
+    const originalRead = lodyAgentFeatureEnabledAtom.read;
+    try {
+      const freshStore = createStore();
+      freshStore.set(currentWorkspaceSlugAtom, 'acme');
+      freshStore.set(agentConfigMetaCacheAtom, {});
+      freshStore.set(lodyAgentSpotlightSeenAtom, false);
+      freshStore.set(developerModeEnabledAtom, false);
+      freshStore.set(lodyAgentBetaEnabledAtom, false);
+      lodyAgentFeatureEnabledAtom.read = () => true;
+
+      expect(freshStore.get(lodyAgentFeatureEnabledAtom)).toBe(true);
+      expect(freshStore.get(lodyAgentSpotlightEnabledAtom)).toBe(false);
+
+      await act(async () => {
+        root?.render(
+          <TestCloudPlatformProvider>
+            <Provider store={freshStore}>
+              <LodyAgentSpotlightHost />
+            </Provider>
+          </TestCloudPlatformProvider>
+        );
+        await vi.dynamicImportSettled();
+      });
+
+      expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+    } finally {
+      lodyAgentFeatureEnabledAtom.read = originalRead;
+    }
   });
 
   function getButton(name: string): HTMLButtonElement {

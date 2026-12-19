@@ -1,3 +1,4 @@
+import { FileIconContext } from '../components/icons/file-icons/context';
 import { commands } from '../lib/commands/registry';
 import { useVisibleLocalProjects } from '../hooks/use-visible-local-projects';
 import { getLocalProjectVisibilityKey } from '../lib/visible-local-project-index';
@@ -20,6 +21,7 @@ import {
   type ComponentType,
   type ReactNode,
 } from 'react';
+import { Alert } from '@lody/ui/alert';
 import { Button } from '@lody/ui/button';
 import { useTranslation } from 'react-i18next';
 import {
@@ -42,10 +44,11 @@ type Slot = {
   kind: string;
   title?: string;
   order?: number;
+  iconUrl?: string;
   machineId?: string;
   pluginId?: string;
   version?: string;
-  render: (props: unknown, onCrash?: (stack: string) => void) => ReactNode;
+  render: (props: unknown, onCrash?: (stack: string) => void, fallback?: ReactNode) => ReactNode;
 };
 let slots: Slot[] = [];
 const listeners = new Set<() => void>();
@@ -83,7 +86,8 @@ export function scopedSlots(
     id: string,
     C: ComponentType<P>,
     title?: string,
-    order?: number
+    order?: number,
+    iconUrl?: string
   ) => {
     signal.throwIfAborted();
     const key = JSON.stringify([source, id, kind]);
@@ -99,9 +103,11 @@ export function scopedSlots(
       kind,
       title,
       order,
-      render: (props: unknown, onCrash?: (stack: string) => void) => (
+      iconUrl,
+      render: (props: unknown, onCrash?: (stack: string) => void, fallback?: ReactNode) => (
         <SurfaceErrorBoundary
           key={key}
+          fallback={fallback}
           onCrash={(stack) => {
             report?.(stack);
             onCrash?.(stack);
@@ -396,6 +402,14 @@ export function ProjectPluginSettings(props: {
   machineId: string;
   projectId: string;
 }) {
+  const { t } = useTranslation();
+  const fallback = (
+    <Alert.Root tone="danger">
+      <Alert.Description>
+        {t('settings.plugins.surfaceCrashed', 'This extension settings view failed to render.')}
+      </Alert.Description>
+    </Alert.Root>
+  );
   return useSyncExternalStore(subscribe, snapshot, snapshot)
     .filter(
       (s) =>
@@ -407,7 +421,11 @@ export function ProjectPluginSettings(props: {
       <section key={s.key}>
         <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3>
         <div {...stylex.props(pluginPageStyles.body)}>
-          {s.render({ workspace: { workspaceId: props.workspaceId }, project: props, params: {} })}
+          {s.render(
+            { workspace: { workspaceId: props.workspaceId }, project: props, params: {} },
+            undefined,
+            fallback
+          )}
         </div>
       </section>
     ));
@@ -477,22 +495,56 @@ export function PluginInstallationSettings({
   workspacePages?: boolean;
   entry: import('./client-host-provider').ClientCatalogInstallation;
 }) {
+  const { t } = useTranslation();
   useSyncExternalStore(subscribe, snapshot, snapshot);
+  const fallback = (
+    <Alert.Root tone="danger">
+      <Alert.Description>
+        {t('settings.plugins.surfaceCrashed', 'This extension settings view failed to render.')}
+      </Alert.Description>
+    </Alert.Root>
+  );
   return installationSettingsSlots(entry, { workspacePages, page }).map((s) => (
     <section key={s.key}>
       {s.title ? <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3> : null}
       <div {...stylex.props(pluginPageStyles.body)}>
-        {s.render({
-          workspace: { workspaceId: entry.workspaceId },
-          ...(s.kind === 'settings'
-            ? { machine: { workspaceId: entry.workspaceId, machineId: entry.dev.machineId } }
-            : {}),
-          pluginId: entry.pluginId,
-          version: s.version ?? entry.dev.manifest.version,
-        })}
+        {s.render(
+          {
+            workspace: { workspaceId: entry.workspaceId },
+            ...(s.kind === 'settings'
+              ? { machine: { workspaceId: entry.workspaceId, machineId: entry.dev.machineId } }
+              : {}),
+            pluginId: entry.pluginId,
+            version: s.version ?? entry.dev.manifest.version,
+          },
+          undefined,
+          fallback
+        )}
       </div>
     </section>
   ));
+}
+
+// File rows only carry paths, so only workspace-wide editors can supply their icons.
+export function PluginFileIcons({
+  workspaceId,
+  children,
+}: {
+  workspaceId?: string;
+  children: ReactNode;
+}) {
+  const all = useSyncExternalStore(subscribe, snapshot, snapshot);
+  const resolve = useMemo(() => {
+    const editors = all.filter(
+      (s) => s.kind === 'fileEditor' && s.workspaceId === workspaceId && !s.machineId
+    );
+    if (!editors.some((s) => s.iconUrl)) return undefined;
+    return (path: string) => {
+      const name = path.toLowerCase();
+      return editors.find((s) => name.endsWith(s.id))?.iconUrl;
+    };
+  }, [all, workspaceId]);
+  return <FileIconContext.Provider value={resolve}>{children}</FileIconContext.Provider>;
 }
 
 export function usePluginFileEditor(session: FileEditorProps['session'] | undefined, path: string) {

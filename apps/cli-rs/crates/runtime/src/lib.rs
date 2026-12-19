@@ -65,6 +65,8 @@ mod ts_schedule_params;
 mod ts_schedule_runner;
 mod ts_schedule_sync_gate;
 mod ts_schedule_targets;
+mod turn_diff_stats;
+mod turn_execution_content;
 mod web_preview;
 pub mod workspace;
 mod workspace_bundle;
@@ -219,6 +221,13 @@ pub struct DaemonRuntime {
     launch_mode: String,
     schedules_disabled_override: Arc<std::sync::atomic::AtomicBool>,
     tonbo_hold: Arc<TonboHoldManager>,
+    code_collab_v3_host_instance: String,
+    code_collab_v3_diff_slots: Arc<Semaphore>,
+    code_collab_v3_diff: Arc<parking_lot::Mutex<code_collab_rpc::DiffV3Registry>>,
+    code_collab_v3_diff_detail: Arc<parking_lot::Mutex<code_collab_rpc::DiffDetailV3Registry>>,
+    code_collab_v3_browse: Arc<code_collab_rpc::BrowseV3Registry>,
+    code_collab_v3_files: Arc<code_collab_rpc::FilesV3Registry>,
+    pub(crate) diff_stats: Arc<turn_diff_stats::DiffStatsCoordinator>,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
     // Keep last so runtime-held data-plane/runner handles drop before `deps.storage_lease`.
     pub(crate) deps: Arc<DaemonDependencies>,
@@ -253,6 +262,19 @@ impl DaemonRuntime {
             Arc::clone(&deps.clock),
             tokio_handle,
         ));
+        let root_scope = TaskScope::root("daemon_runtime");
+        let root_cancel = root_scope.token().clone();
+        let deps = Arc::new(deps);
+        let workspaces = Arc::new(RwLock::new(FleetWorkspaceTable::default()));
+        let data_plane_slot = Arc::new(RwLock::new(None));
+        let push_sink_slot = Arc::new(RwLock::new(None));
+        let diff_stats = Arc::new(turn_diff_stats::DiffStatsCoordinator::new(
+            Arc::clone(&deps),
+            Arc::clone(&data_plane_slot),
+            Arc::clone(&push_sink_slot),
+            None,
+            root_cancel.child_token(),
+        ));
         let machine_monitor: Arc<dyn MachineMonitorSampler> =
             Arc::new(machine_monitor::HostMachineMonitorSampler::new(
                 deps.machine_id.0.clone(),
@@ -270,12 +292,6 @@ impl DaemonRuntime {
             deps.machine_id.0.clone(),
             Arc::clone(&deps.clock),
         ));
-        let root_scope = TaskScope::root("daemon_runtime");
-        let root_cancel = root_scope.token().clone();
-        let deps = Arc::new(deps);
-        let workspaces = Arc::new(RwLock::new(FleetWorkspaceTable::default()));
-        let data_plane_slot = Arc::new(RwLock::new(None));
-        let push_sink_slot = Arc::new(RwLock::new(None));
         let store_mirror_sink = Arc::new(DaemonStoreMirrorSink::new(
             deps.machine_id.clone(),
             Arc::clone(&deps.clock),
@@ -333,6 +349,13 @@ impl DaemonRuntime {
             launch_mode: "unknown".to_string(),
             schedules_disabled_override: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tonbo_hold,
+            code_collab_v3_host_instance: uuid::Uuid::new_v4().simple().to_string(),
+            code_collab_v3_diff_slots: Arc::new(Semaphore::new(8)),
+            code_collab_v3_diff: Arc::default(),
+            code_collab_v3_diff_detail: Arc::default(),
+            code_collab_v3_browse: Arc::new(code_collab_rpc::BrowseV3Registry::default()),
+            code_collab_v3_files: Arc::new(code_collab_rpc::FilesV3Registry::default()),
+            diff_stats,
             owned_tokio,
         }
     }
@@ -414,16 +437,6 @@ impl DaemonRuntime {
             sink.on_store_mirror_changed(mirror);
         }
         Ok(())
-    }
-
-    pub async fn execute_remote_e2ee_rpc_async(
-        &self,
-        request: lody_app::RemoteE2eeRpcEnvelope,
-    ) -> PortResult<Value> {
-        let _hold = self
-            .tonbo_hold
-            .enter_work(format!("e2ee-rpc:{}", request.method));
-        self.e2ee_gateway.authorize_and_execute_async(request).await
     }
 
     pub fn with_mcp_stdio_mount_builder(mut self, builder: Arc<McpStdioMountBuilder>) -> Self {
@@ -684,7 +697,10 @@ impl DaemonRuntime {
         let Some(mount) = guard.get_mut(workspace_id) else {
             return;
         };
-        if mount.supervisor_is_alive() {
+        // The supervisor's first Meta scan opens the workspace namespace.
+        if matches!(mount.security_mode(), WorkspaceSecurityMode::Unknown)
+            || mount.supervisor_is_alive()
+        {
             return;
         }
         let Some(resources) = mount.supervisor_resources() else {
@@ -1001,6 +1017,7 @@ impl DaemonRuntime {
                 cancel_drain_timeout: self.cancel_drain_timeout,
                 supervisor_wake,
                 tonbo_hold: Some(Arc::clone(&self.tonbo_hold)),
+                data_dir: self.project_catalog_data_dir.clone(),
             },
             Arc::clone(&self.deps),
             &spawner,
@@ -1009,6 +1026,7 @@ impl DaemonRuntime {
             Arc::clone(&self.acp_start_semaphore),
             self.data_plane.clone(),
             Some(self.mcp_workspace_trust()),
+            Some(Arc::clone(&self.diff_stats)),
         );
         mount.insert_session(session_id.clone(), handle.clone());
         drop(guard);

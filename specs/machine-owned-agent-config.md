@@ -47,8 +47,8 @@ machine that belongs to the workspace, as before.
 - An edit names the revision it started from. If another device changed the Agent in
   the meantime, the edit is refused instead of overwriting it. The window that adds an
   Agent can correct it during and after setup under the same rule.
-- Environment values are write-only. The owner sees that a value is set and can replace
-  or remove it. A base URL that cannot carry a credential is shown.
+- Environment values are write-only and are never returned over RPC. The owner sees
+  which names are set and can replace or remove them.
 
 ## Agents that already exist
 

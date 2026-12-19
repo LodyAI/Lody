@@ -13,6 +13,7 @@ import {
   CircleX,
   GitMerge,
   GitPullRequest,
+  GitPullRequestArrow,
   GitPullRequestDraft,
   Hand,
   ChevronDown,
@@ -267,6 +268,8 @@ const REASON_GLYPH: Record<HomeNowReason, { glyph: LucideIcon | null; tone: styl
     ciFailed: { glyph: CircleX, tone: styles.failed },
     // The unread dot is not a lucide glyph; ReasonMark draws it.
     finished: { glyph: null, tone: styles.quiet },
+    // Settled with its pull request still open: left before it landed.
+    awaitingMerge: { glyph: GitPullRequestArrow, tone: styles.waiting },
     draft: { glyph: GitPullRequestDraft, tone: styles.quiet },
     readyToMerge: { glyph: GitMerge, tone: styles.good },
     openPr: { glyph: GitPullRequest, tone: styles.quiet },
@@ -340,6 +343,8 @@ function useRowMeta(nowMs: number) {
         return t('home.now.waiting', 'Needs your reply');
       case 'ciFailed':
         return t('home.now.ciFailed', 'CI failed{{pr}}', { pr: pr(item) });
+      case 'awaitingMerge':
+        return t('home.now.awaitingMerge', 'Awaiting merge{{pr}}', { pr: pr(item) });
       case 'draft':
         return t('home.now.draft', 'Draft{{pr}}', { pr: pr(item) });
       case 'readyToMerge':

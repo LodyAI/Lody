@@ -62,13 +62,13 @@ export interface DaemonStatusResult {
 }
 
 export interface ServerShutdownParams {
-  reason?: string
+  reason: 'upgrade_handoff' | 'user_exit' | 'host_restart'
   drainTimeoutMs?: number
 }
 
 export interface ServerShutdownResult {
-  shuttingDown?: boolean
-  stopped?: boolean
+  accepted: boolean
+  shuttingDown: boolean
   message?: string
 }
 
@@ -152,8 +152,12 @@ export class AppServerHostControl {
   private closed = false
 
   readonly agentSubsystem = {
-    enable: (params: DaemonStartParams = {}): Promise<DaemonStatusResult> =>
-      this.request<DaemonStatusResult>(METHOD_DAEMON_START, params),
+    enable: async (params: DaemonStartParams = {}): Promise<DaemonStatusResult> => {
+      const daemon = await this.request<DaemonStatusResult>(METHOD_DAEMON_START, params)
+      const agent = await this.request<{ enabled: boolean }>('agentSubsystem/enable', params)
+      if (!agent.enabled) throw new Error('app_server_agent_subsystem_disabled')
+      return daemon
+    },
     disable: (params: DaemonStopParams = {}): Promise<DaemonStopResult> =>
       this.request<DaemonStopResult>(METHOD_DAEMON_STOP, params),
     status: (): Promise<DaemonStatusResult> =>
@@ -302,7 +306,7 @@ export class AppServerHostControl {
     return this.request<ProfileSwitchResult>(METHOD_PROFILE_SWITCH, params)
   }
 
-  async shutdownServer(params: ServerShutdownParams = {}): Promise<ServerShutdownResult> {
+  async shutdownServer(params: ServerShutdownParams): Promise<ServerShutdownResult> {
     return this.request<ServerShutdownResult>(METHOD_SERVER_SHUTDOWN, params)
   }
 

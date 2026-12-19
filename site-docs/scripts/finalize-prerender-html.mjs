@@ -96,6 +96,12 @@ export function deferNonCriticalStylesheets(html) {
 // modulepreload fetches the entry in parallel. Let the browser paint before it
 // discovers the rest of the module graph and downloads the full site CSS.
 function startLanding(entry) {
+  // The theme bootstrap has run. Start only the visible responsive picture
+  // before hydration and the shared stylesheet compete for bandwidth.
+  const theme = document.documentElement.classList.contains('light') ? 'light' : 'dark';
+  const hero = document.querySelector(`.landing-screen picture[data-theme="${theme}"] img`);
+  if (hero) hero.loading = 'eager';
+
   let observer;
   let started = false;
   function start() {

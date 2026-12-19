@@ -7,8 +7,10 @@
 //! dependencies; aligns camelCase wire shapes with `packages/cloud-runtime/src/contract/`.
 
 pub mod catalog;
+mod js_text;
 pub mod publication;
 pub mod roost_history;
+mod roost_history_blocks;
 pub mod s1;
 pub mod s3_s4;
 pub mod s5;
@@ -32,8 +34,13 @@ pub use publication::{
     creation_options_changed_envelope, machine_presence_envelope, sync_error_envelope,
 };
 pub use roost_history::{
-    RawRoostTurn, merge_loro_and_roost_entries, normalize_history_entry_records,
-    reconstruct_roost_entries,
+    ProjectedRoostEntry, RawRoostTurn, RoostIndexTurnInfo, RoostProjectionOptions,
+    RoostTurnClassification, classify_raw_roost_turn, classify_raw_roost_turn_with_options,
+    inspect_roost_turn_for_index, is_valid_encrypted_proposal_outcome_update,
+    merge_loro_and_roost_entries, normalize_history_entry_records,
+    preserves_immutable_encrypted_user_fields, reconstruct_roost_entries,
+    reconstruct_roost_entries_detailed_with_options, reconstruct_roost_entries_with_options,
+    select_authoritative_primary_turn_id,
 };
 pub use s1::{
     AgentProvidersResult, AgentRoleAgent, AgentRoleItem, AgentRoleRunConfig, AgentRoleSnapshot,
@@ -60,7 +67,7 @@ pub use session::{
     SessionLiveSource, SessionLiveState, SessionLiveStatusBanner, SessionLiveStatusParams,
     SessionLiveStatusResult, SessionProjectionEnvelope, SessionProjectionInput,
     SessionProjectionOutput, SessionSubscriptionsEventPayload,
-    UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS, build_item_detail,
+    UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS, build_item_detail, build_item_detail_with_options,
     has_fresh_pending_user_turn_activation, has_pending_user_turn_activation,
     inspect_session_live_status, is_s2_supported_method, next_older_window_start, page_start,
     parse_live_session_status, project_session_snapshot, resolve_session_presence_detail,
@@ -70,7 +77,8 @@ pub use session::{
 pub use session_items::{
     ContextWindowUsageSummary, MessageQuote, MessageReference, SessionComposerProjection,
     SessionProjectionTracker, SessionUsage, SteerReceipt, present_message_text,
-    resolve_session_composer_state, split_message_quotes,
+    resolve_session_composer_state, resolve_session_composer_state_with_fallback,
+    split_message_quotes,
 };
 
 use serde::{Deserialize, Serialize};

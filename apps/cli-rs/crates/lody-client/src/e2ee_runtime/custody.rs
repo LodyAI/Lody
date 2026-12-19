@@ -6,7 +6,9 @@
 
 use super::lifecycle::{WorkspaceE2eeSlot, map_runtime_err};
 use super::{DEFAULT_KEK_ID, LoroE2eeRuntimeEngine};
-use crate::e2ee::ClientE2eeEngine;
+use crate::e2ee::{
+    ClientE2eeEngine, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_UPGRADE_REQUIRED,
+};
 use crate::util::{is_lowercase_hex_64, random_bytes};
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -148,7 +150,7 @@ pub(super) async fn unseal_custody_blob(
     if container.wiped {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
-            "e2ee workspace custody container wiped",
+            format!("{E2EE_REASON_REVOKED}workspace custody container wiped"),
         ));
     }
     let aad = custody_kek_aad(scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
@@ -259,7 +261,7 @@ impl LoroE2eeRuntimeEngine {
         if let Some(reason) = revoked_reason {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
-                format!("e2ee workspace revoked ({})", reason.as_str()),
+                format!("{E2EE_REASON_REVOKED}{}", reason.as_str()),
             ));
         }
 
@@ -287,13 +289,13 @@ impl LoroE2eeRuntimeEngine {
         if let Some(wipe) = loaded.safety_flags.effective_wipe_reason() {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
-                format!("e2ee workspace wiped ({})", wipe.as_str()),
+                format!("{E2EE_REASON_PENDING_WIPE}{}", wipe.as_str()),
             ));
         }
         if loaded.upgrade_required || !loaded.safety_flags.upgrade_halts.is_empty() {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
-                "e2ee workspace upgrade required",
+                format!("{E2EE_REASON_UPGRADE_REQUIRED}workspace upgrade required"),
             ));
         }
         if loaded.custody_blob.is_empty() {

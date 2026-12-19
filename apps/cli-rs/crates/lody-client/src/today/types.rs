@@ -151,29 +151,8 @@ pub fn build_today_link(workspace_id: &str, user_id: &str, date: &TodayDate) -> 
 }
 
 /// To-do state stored on an outline node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TodayTodoState {
-    Todo,
-    Done,
-}
-
-impl TodayTodoState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Todo => "todo",
-            Self::Done => "done",
-        }
-    }
-
-    pub fn from_str_value(value: &str) -> Option<Self> {
-        match value {
-            "todo" => Some(Self::Todo),
-            "done" => Some(Self::Done),
-            _ => None,
-        }
-    }
-}
+pub use lody_core::today::TodayTodoState;
+pub use lody_core::today::{TodayImageRef, TodayNodeBlock};
 
 /// Cycles a to-do state (`None -> Todo -> Done -> None`).
 pub fn next_today_todo_state(state: Option<TodayTodoState>) -> Option<TodayTodoState> {
@@ -252,6 +231,12 @@ pub struct TodayNodeView {
     pub has_children: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub todo: Option<TodayTodoState>,
+    /// A code or table block (`kind`/`lang`); absent for text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<TodayNodeBlock>,
+    /// The node's image (`image` data key), validated; absent when missing or malformed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<TodayImageRef>,
 }
 
 /// Snapshot of visible rows for a Today page or zoomed subtree.
@@ -275,6 +260,12 @@ pub struct TodayFragment {
     pub collapsed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub todo: Option<TodayTodoState>,
+    /// A code or table block (`kind`/`lang`); absent for text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<TodayNodeBlock>,
+    /// The node's image (`image` data key), validated; absent when missing or malformed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<TodayImageRef>,
     #[serde(default)]
     pub children: Vec<TodayFragment>,
 }
@@ -355,6 +346,12 @@ pub struct TodayRow {
     pub descendant_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub todo: Option<TodayTodoState>,
+    /// A code or table block (`kind`/`lang`); absent for text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<TodayNodeBlock>,
+    /// The node's image (`image` data key), validated; absent when missing or malformed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<TodayImageRef>,
 }
 
 /// Contract focus intent emitted to UI shells.

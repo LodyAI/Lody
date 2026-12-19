@@ -194,6 +194,13 @@ runs afterwards under the existing session, reports failures, and cannot reopen 
 closed reader. Automatic pairing borrows its own temporary reader when activation
 has already closed, then releases only that reader after checking or receiving keys.
 
+A joining device can switch to another invitation while its earlier request still waits
+for approval. `cancelPendingMemberJoin(workspaceId, expectedRequestId)` refuses with
+`conflict` unless the retained request is the one the page observed, then asks the relay
+to retire it with `cancelPending`. Only a `cancelled` reply writes the terminal claim
+receipt, so the next invitation prepares a replacement identity; an `admitting` or
+`committed` reply is returned unchanged and the earlier join continues.
+
 ## Post-quantum identities and possession evidence
 
 A client identity holds four wrapped originals: the 32-byte signature seed, the Ed25519

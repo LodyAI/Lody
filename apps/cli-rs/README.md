@@ -21,6 +21,83 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 - `crates/scripted-acp` (`lody-scripted-acp`) — Pure-Rust deterministic `ACP over stdio` agent double with explicit file barriers.
 - `crates/conformance` (`lody-conformance`) — Black-box business behavior harness for single-target runs, A/B baseline-vs-candidate comparison, and shared-directory handoff (`Node -> Rust -> Node`).
 
+## Code Collab v3
+
+Electron probes `code-collab/v3-context` over authenticated local IPC. The Rust
+daemon advertises Browse and DiffList independently. `v3-query` pages directory
+entries, search hits and path checks. `v3-diff` pages current or retained Turn
+metadata. Both cap the complete request and response at 262,144 bytes each.
+Continuation and replay recheck access to the session and registered root.
+An expired Turn cannot substitute a comparison with current disk contents.
+
+Local Files and Diff use verified references, optional inline content and
+independently encoded blocks of up to 64 KiB. A completed range ends even if
+the file continues. An omitted inline range requests the first block.
+Local Save requires a working receipt store. Small edits use a single conditional
+write. Larger edits stage blocks under a save ID before committing. A lost reply
+is resolved by querying that ID. Conflicts return metadata and an optional read
+handle while the client keeps its draft.
+
+These requests do not start watches or publish FI or FIS. Turn settlement
+refreshes owner and member statistics with a conditional Meta write. The
+ordinary Streams read adapter is enabled by default on connected Rust hosts.
+Set `LODY_CODE_COLLAB_V3_STREAMS_READ=0` to disable it. Only an unset value
+or an explicit `1` enables it. It requires an HTTPS grant
+verifier and successful registration of the current capability
+snapshot. Older backends can still register the machine without v3.
+The host verifies each signed RPC locally and checks the target and parent
+Sessions. Concurrent reads share the backend decision for the same identity
+and Session. Authorization expires at the backend deadline, within two minutes.
+The response uses a secret shared by the broker with the requesting device
+and target host over HTTPS. AES-GCM binds the result to the exact signed
+request. The public Session-derived key wraps read requests. Ordinary workspace
+stream readers can observe read parameters.
+No revocation subscription is required. Known local revocation and archival
+still stop delivery immediately.
+
+Ordinary remote saves require `LODY_CODE_COLLAB_V3_STREAMS_SAVE=1`, enabled
+reads, a working receipt ledger and successful registration of the Save
+capability. Hosts retry read-only registration when a backend rejects Save.
+Only a non-guest machine owner with a separate write grant can save. The
+client encrypts each save payload with a machine key derived for this request
+and signs the ciphertext. The Host caches read and write grants separately,
+checks the device proof for every operation and rechecks access before
+replacement. On a lost reply, query the original save ID before retrying.
+If the outcome is unknown, preserve the draft.
+
+An active encrypted RPC worker advertises Browse, Files, DiffList and Diff
+in encrypted machine metadata. These hints select a protocol. The host verifies the signed
+request, current device and grants on every call. Browse and Files require machine
+owner access. Session read access covers retained turn diffs and current diffs on
+session-exclusive roots. Shared roots also require machine read access for
+current diffs. Each request and reply fits one frame, including the hex-encoded
+JSON envelope within 256 KiB. A continuation rechecks the caller, root and
+underlying comparison before returning blocks. E2EE v3 Save remains disabled. See the [protocol proposal](../../specs/code-collab-v3.md) for rollout requirements.
+
+### Native mobile reads
+
+For ordinary workspaces, the Rust mobile client checks the authenticated
+machine directory for a unique owner entry with read capabilities. It shares
+that result across machines and pages for up to two minutes within one
+workspace and login. It signs each request with an ephemeral device key and
+accepts only a reply bound to the signature and target machine. Switching
+workspaces or accounts discards the cached directory and credentials.
+
+The client uses the signed E2EE read methods when both the
+machine and the active encrypted worker advertise the matching version.
+`listDir` and `workspaceChanges` accept a limit of 1–128 entries. Follow
+`nextCursor` even on an empty page. A `limited` result cannot establish a
+complete total. A stale cursor requires reopening the first page.
+
+`fileDiff` and `turnDiff` return appendable UTF-8 windows for each side.
+The client verifies v3 block digests and checks each completed side.
+`readFile` never reports a prefix as a complete file. Larger previews use
+`readFileChunk` with the same revision. For hosts with only DiffBlobs v1,
+the client reads the selected file in 64 KiB ranges and verifies a whole
+side before display, with a 1 MiB limit per side. Legacy methods remain
+available on older hosts. Verification failures never select a weaker
+protocol. These reads do not subscribe to file-index streams.
+
 ## Single-file CLI and Web preview
 
 After installing the workspace dependencies and initializing the ACP submodules,
@@ -107,7 +184,6 @@ the same vault. Password-only setup uses `method: "password"`.
 For `vaultRestore`, supply the workspace ID and either `fileBase64` or
 `password`. The runtime verifies the package against the signed ledger and
 retrieves R's epoch envelope. R signs a fresh personal device admission.
-The client installs the device's R19 key before opening local content.
 `vaultReplace` rotates R for one unlocked workspace within the same vault.
 It keeps the file and password valid. Whole-account vault replacement is
 separate and remains unavailable through this RPC.
@@ -116,6 +192,16 @@ The Convex append uses `signerCredential` for R and `credentialHash` for the
 new device. Mailbox fetch uses `credential`. The self-host server keeps a
 digest for append retries so it can compare requests without retaining the
 signer secret. Never log recovery inputs or file results.
+
+## Local namespace storage
+
+Following [whitepaper §1.2](../../specs/e2ee/whitepaper.md#12-scope-and-assumptions),
+the daemon, app server and mobile client keep local namespace databases in standard
+SQLite (`schema_version = 1`), readable by local tools. On first access after unlock,
+the engine atomically decrypts legacy `schema_version = 2` files in place using the
+original device custody. A missing or incorrect key leaves the file sealed for retry.
+Subsequent opens need no storage key. Workspace unlock, device key protection and
+encrypted sync still apply.
 
 ## Build and verification
 

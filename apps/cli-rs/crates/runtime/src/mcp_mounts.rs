@@ -660,6 +660,7 @@ pub(crate) struct McpMachineAccount {
     pub(crate) requester: UserId,
     pub(crate) backend: Arc<dyn BackendPort>,
     pub(crate) clock: Arc<dyn ClockPort>,
+    pub(crate) data_dir: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -703,15 +704,18 @@ pub(crate) async fn resolve_external_mcp_for_turn(
     let workspace_id = workspace_id.clone();
     let session_id = session_id.clone();
     match tokio::task::spawn_blocking(move || {
-        let host = match HostEnv::from_process() {
-            Ok(host) => MountEnv(host.automation_command_env()),
+        let (host, host_data_dir) = match HostEnv::from_process() {
+            Ok(host) => {
+                let data_dir = host.data_dir.clone();
+                (MountEnv(host.automation_command_env()), Some(data_dir))
+            }
             Err(_) => {
                 lody_telemetry::tracing::warn!(
                     workspace_id = %workspace_id.0,
                     session_id = %session_id.0,
                     "could not read daemon environment for external MCP servers"
                 );
-                MountEnv(BTreeMap::new())
+                (MountEnv(BTreeMap::new()), None)
             }
         };
         let resolver =
@@ -721,6 +725,7 @@ pub(crate) async fn resolve_external_mcp_for_turn(
                 .map(|account| SystemMcpCredentialResolver {
                     account: &account.requester,
                     backend: account.backend.control_plane(),
+                    data_dir: account.data_dir.clone().or_else(|| host_data_dir.clone()),
                     verified: Default::default(),
                 });
         let now_ms = || {

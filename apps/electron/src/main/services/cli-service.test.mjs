@@ -29,6 +29,7 @@ import * as localCliWorkerLease from '@lody/shared/node/local-cli-worker-lease'
 import * as localIpc from '@lody/shared/node/local-ipc'
 import * as localProjectControl from '@lody/shared/node/local-project-control'
 import * as localSessionControl from '@lody/shared/node/local-session-control'
+import * as electronUtils from '../utils.ts'
 
 const require = createRequire(import.meta.url)
 const RUST_BIN_NAME = process.platform === 'win32' ? 'lody.exe' : 'lody'
@@ -84,7 +85,8 @@ async function loadCliServiceModule({
   startProcessLegacy: customStartProcessLegacy,
   probeRuntimeState,
   localControlClient,
-  logs
+  logs,
+  consoleErrors
 } = {}) {
   const source = await readFile(new URL('./cli-service.ts', import.meta.url), 'utf8')
   const exports = {}
@@ -225,7 +227,8 @@ async function loadCliServiceModule({
     },
     './local-session-control-budget': {
       resolveLocalSessionControlTimeoutMs: () => 10_000
-    }
+    },
+    '../utils': electronUtils
   }
 
   runInNewContext(
@@ -247,7 +250,14 @@ async function loadCliServiceModule({
       Buffer,
       DOMException,
       URL,
-      console: { log() {}, info() {}, warn() {}, error() {} },
+      console: {
+        log() {},
+        info() {},
+        warn() {},
+        error(...args) {
+          consoleErrors?.push(args)
+        }
+      },
       Date,
       performance,
       Promise,
@@ -1563,4 +1573,155 @@ void test('desktop control uses the authenticated account and local host without
   assert.deepEqual(sent, [
     { requesterUserId: 'owner', requesterMachineId: 'here', verifiedSessionControl: true, request }
   ])
+})
+
+void test('CliService contains renderer disposal races and preserves healthy cli.state listeners', async (t) => {
+  const fixture = createCliFixtureWorkspace(t)
+  const consoleErrors = []
+  const { module } = await loadCliServiceModule({
+    dataDir: fixture.dataDir,
+    appPath: fixture.appPath,
+    consoleErrors
+  })
+  const service = new module.CliService()
+
+  const makeSender = (onSend) => {
+    const emitter = new EventEmitter()
+    const states = []
+    let sendCalls = 0
+    return {
+      states,
+      get sendCalls() {
+        return sendCalls
+      },
+      isDestroyed: () => false,
+      send: (channel, value) => {
+        sendCalls += 1
+        onSend?.(channel, value, sendCalls)
+        if (channel === 'cli.state') states.push(value)
+      },
+      once: (name, fn) => emitter.once(name, fn),
+      off: (name, fn) => emitter.off(name, fn),
+      listenerCount: (name) => emitter.listenerCount(name)
+    }
+  }
+
+  const deadOnAttach = makeSender(() => {
+    throw new Error('Object has been destroyed')
+  })
+  const deadOnPublish = makeSender((_channel, _value, calls) => {
+    if (calls > 1)
+      throw new Error('Render frame was disposed before WebFrameMain could be accessed')
+  })
+  const failingOnPublish = makeSender((_channel, _value, calls) => {
+    if (calls > 1) throw new Error('An object could not be cloned')
+  })
+  const healthy = makeSender()
+
+  service.attachCliStateSender(deadOnAttach)
+  assert.equal(deadOnAttach.listenerCount('destroyed'), 0)
+
+  service.attachCliStateSender(deadOnPublish)
+  service.attachCliStateSender(failingOnPublish)
+  service.attachCliStateSender(healthy)
+
+  service.setCliAutoStartEnabled(false)
+  assert.equal(deadOnPublish.listenerCount('destroyed'), 0)
+  assert.equal(healthy.states.at(-1)?.localAgentEnabled, false)
+  assert.equal(consoleErrors.length, 1)
+  assert.match(String(consoleErrors[0][0]), /cli\.state/)
+
+  const deadPublishCalls = deadOnPublish.sendCalls
+  service.setCliAutoStartEnabled(true)
+  assert.equal(deadOnPublish.sendCalls, deadPublishCalls)
+  assert.equal(healthy.states.at(-1)?.localAgentEnabled, true)
+
+  await service.shutdownForQuit(1_000)
+})
+
+void test('sendLocalMachineRpc enforces 262,144-byte bounds and local-agent gating for Code Collab v3', async (t) => {
+  const fixture = createCliFixtureWorkspace(t)
+  const sent = []
+  let nextReply = {
+    ok: true,
+    result: {
+      status: 'ok',
+      hostInstance: '0123456789abcdef0123456789abcdef',
+      capabilityGeneration: 1,
+      capabilities: { codeCollabV3LocalBrowse: 1, codeCollabV3LocalDiffList: 1 }
+    }
+  }
+  const { module } = await loadCliServiceModule({
+    dataDir: fixture.dataDir,
+    appPath: fixture.appPath,
+    localControlClient: {
+      machineRpc: (message) => {
+        sent.push(message)
+        return effectMod.Effect.succeed(nextReply)
+      }
+    }
+  })
+  const service = new module.CliService()
+
+  const validContext = {
+    machineId: 'machine-local',
+    workspaceId: 'ws-1',
+    ownerSessionId: 'owner-1',
+    method: 'code-collab/v3-context',
+    params: { sessionId: 'session-1' }
+  }
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(await service.sendLocalMachineRpc(validContext))),
+    nextReply
+  )
+  assert.equal(sent.length, 1)
+
+  // Request exceeding 262,144 UTF-8 bytes fails before hitting localControlClient.
+  const hugeQuery = {
+    machineId: 'machine-local',
+    workspaceId: 'ws-1',
+    ownerSessionId: 'owner-1',
+    method: 'code-collab/v3-query',
+    params: {
+      sessionId: 'session-1',
+      rootId: 'main',
+      hostInstance: '0123456789abcdef0123456789abcdef',
+      capabilityGeneration: 1,
+      kind: 'check',
+      paths: Array.from({ length: 128 }, (_, i) => `p${i}-${'中'.repeat(700)}`)
+    }
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(await service.sendLocalMachineRpc(hugeQuery))), {
+    ok: false,
+    error: 'invalid_request'
+  })
+  assert.equal(sent.length, 1)
+
+  // Oversized response from localControlClient is rejected before returning to renderer.
+  nextReply = {
+    ok: true,
+    result: {
+      status: 'ok',
+      revision: 'rev-1',
+      entries: Array.from({ length: 128 }, (_, i) => ({
+        name: `f${i}-${'a'.repeat(2100)}`,
+        kind: 'file'
+      })),
+      nextCursor: null,
+      coverage: 'partial',
+      consistency: 'live'
+    }
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(await service.sendLocalMachineRpc(validContext))), {
+    ok: false,
+    error: 'response_too_large'
+  })
+
+  // Disabling local agent blocks local v3 calls before hitting localControlClient.
+  service.setCliAutoStartEnabled(false)
+  assert.deepEqual(JSON.parse(JSON.stringify(await service.sendLocalMachineRpc(validContext))), {
+    ok: false,
+    error: 'local_agent_disabled'
+  })
+  assert.equal(sent.length, 2)
 })

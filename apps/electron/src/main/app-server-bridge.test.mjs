@@ -299,6 +299,10 @@ function makeFakeUdsServer(options = {}) {
             })
             continue
           }
+          if (parsed.method === 'agentSubsystem/enable') {
+            sendRpcResponse(parsed.id, { enabled: !parsed.params?.readOnlyOffline })
+            continue
+          }
           if (parsed.method === METHOD_DAEMON_STOP) {
             sendRpcResponse(parsed.id, { stopped: true })
             continue
@@ -698,6 +702,10 @@ void test('AppServerHostControl exercises DesktopHost role over UDS independentl
 
   const enabled = await host.agentSubsystem.setEnabled(true)
   assert.equal(enabled.running, true)
+  await assert.rejects(
+    host.agentSubsystem.setEnabled(true, { readOnlyOffline: true }),
+    /app_server_agent_subsystem_disabled/
+  )
 
   const disabled = await host.agentSubsystem.setEnabled(false)
   assert.equal(disabled.stopped, true)

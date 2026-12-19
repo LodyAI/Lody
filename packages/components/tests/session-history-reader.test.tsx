@@ -19,6 +19,7 @@ import { userAtom } from '../src/atoms';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
+import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '../src/atoms/presence';
 import { createConversationViewFromHistory } from '../src/lib/conversation-view/create-conversation-view-from-history';
 import {
   SessionHistoryReader,
@@ -560,4 +561,207 @@ it('reserves the Windows caption inset on desktop read-only headers but not on n
     window.__LODY_ELECTRON__ = prevElectron;
     window.__LODY_PLATFORM__ = prevPlatform;
   }
+});
+
+it('shows pending ask_question content to read-only viewers without allowing selection or machine writes', async () => {
+  const questionMeta = (id: string, question: string, options: string[]) => ({
+    lody: {
+      elicitation: {
+        version: 1,
+        source: 'lody',
+        allowCustomAnswer: true,
+        questions: [
+          {
+            id,
+            header: 'Decision',
+            question,
+            options: options.map((label) => ({ label })),
+            multiSelect: false,
+            note: { fieldId: `${id}_note`, title: 'Additional context' },
+          },
+        ],
+      },
+    },
+  });
+
+  let currentHistory: SessionHistory[] = [
+    {
+      id: 'user-1',
+      role: 'user',
+      timestamp: '2026-10-01T00:00:00Z',
+      fileDiff: [],
+      items: [{ type: 'text', text: 'Help me pick a strategy.' }],
+    },
+    {
+      id: 'assistant-1',
+      role: 'assistant',
+      timestamp: '2026-10-01T00:00:01Z',
+      fileDiff: [],
+      finished: false,
+      items: [
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-exec',
+          title: 'Run shell command',
+          kind: 'execute',
+          status: 'pending',
+          permissionRequest: {
+            requestId: 'req-exec',
+            options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+          },
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-q1',
+          title: 'Ask user question',
+          kind: 'other',
+          status: 'pending',
+          permissionRequest: {
+            requestId: 'req-q1',
+            options: [
+              { optionId: 'answer', name: 'Submit', kind: 'allow_once' },
+              { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+            ],
+            _meta: questionMeta('strategy', 'Which rollout strategy should we pick?', [
+              'Canary',
+              'Blue-green',
+            ]),
+          },
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-q2',
+          title: 'Ask user question',
+          kind: 'other',
+          status: 'pending',
+          permissionRequest: {
+            requestId: 'req-q2',
+            options: [{ optionId: 'answer', name: 'Submit', kind: 'allow_once' }],
+            _meta: questionMeta('region', 'Which region first?', ['US-East', 'EU-West']),
+          },
+        },
+      ],
+    },
+  ];
+  const historyListeners = new Set<() => void>();
+  view.dispose();
+  view = createConversationViewFromHistory({
+    sessionId,
+    getHistory: () => currentHistory,
+    subscribe: (listener) => {
+      historyListeners.add(listener);
+      return () => {
+        historyListeners.delete(listener);
+      };
+    },
+  });
+
+  const nowMs = 1_765_800_000_000;
+  store.set(lodyPresenceNowMsAtom, nowMs);
+  store.set(lodyPresenceStatesAtom, {
+    [`session:${sessionId}:inst-1`]: {
+      kind: 'session',
+      sessionId,
+      machineId: 'unshared-owner-machine' as never,
+      instanceId: 'inst-1' as never,
+      status: { type: 'requestPermission' },
+      updatedAt: nowMs,
+    },
+  });
+
+  await render();
+
+  expect(container.textContent).toContain('Which rollout strategy should we pick?');
+  expect(container.textContent).toContain('Canary');
+  expect(container.textContent).toContain('Blue-green');
+  expect(container.textContent).toContain('Waiting for the author');
+  expect(container.textContent).not.toContain('Run shell command');
+  expect(container.textContent).not.toContain('Submit');
+  expect(container.querySelector('textarea, input, [contenteditable="true"]')).toBeNull();
+
+  const canaryOption = [...container.querySelectorAll<HTMLElement>('[role="button"]')].find((el) =>
+    el.textContent?.includes('Canary')
+  );
+  expect(canaryOption).toBeDefined();
+  expect(canaryOption!.getAttribute('aria-disabled')).toBe('true');
+  expect(canaryOption!.getAttribute('aria-pressed')).toBe('false');
+  await act(async () => {
+    canaryOption!.click();
+  });
+  expect(canaryOption!.getAttribute('aria-pressed')).toBe('false');
+  expect(machineOperations).toBe(0);
+
+  const nextRequestButton = container.querySelector<HTMLButtonElement>(
+    'button[aria-label="Next request"]'
+  );
+  expect(nextRequestButton).not.toBeNull();
+  await act(async () => {
+    nextRequestButton!.click();
+  });
+  expect(container.textContent).toContain('Which region first?');
+  expect(container.textContent).toContain('US-East');
+
+  // Survives missing live presence while durable awaitingUserSince is set on meta.
+  await act(async () => {
+    store.set(lodyPresenceStatesAtom, {});
+    const cached = store.get(sessionMetaCacheAtom);
+    const roomId = getSessionRoomId(sessionId);
+    store.set(sessionMetaCacheAtom, {
+      ...cached,
+      [roomId]: { ...cached[roomId]!, awaitingUserSince: nowMs },
+    });
+  });
+  expect(container.textContent).toContain('Which region first?');
+
+  // Fresh non-waiting live presence overrides a stale durable awaitingUserSince marker.
+  await act(async () => {
+    store.set(lodyPresenceStatesAtom, {
+      [`session:${sessionId}:inst-1`]: {
+        kind: 'session',
+        sessionId,
+        machineId: 'unshared-owner-machine' as never,
+        instanceId: 'inst-1' as never,
+        status: { type: 'initializing' },
+        updatedAt: nowMs,
+      },
+    });
+  });
+  expect(container.textContent).not.toContain('Which region first?');
+
+  // Restore awaiting state before verifying outcome sync clears the card.
+  await act(async () => {
+    store.set(lodyPresenceStatesAtom, {});
+  });
+  expect(container.textContent).toContain('Which rollout strategy should we pick?');
+
+  // Clears once all questions have outcomes (flush the animation-frame subscription deterministically).
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      currentHistory = [
+        currentHistory[0]!,
+        {
+          ...currentHistory[1]!,
+          items: (currentHistory[1]!.items as Array<Record<string, unknown>>).map((item) =>
+            item.type === 'tool_call' && item.permissionRequest
+              ? {
+                  ...item,
+                  permissionRequest: {
+                    ...(item.permissionRequest as Record<string, unknown>),
+                    outcome: { outcome: 'selected', optionId: 'answer' },
+                  },
+                }
+              : item
+          ) as SessionHistory['items'],
+        },
+      ];
+      for (const listener of historyListeners) listener();
+      vi.advanceTimersToNextFrame();
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(container.textContent).not.toContain('Which region first?');
+  expect(container.textContent).not.toContain('Which rollout strategy should we pick?');
+  expect(machineOperations).toBe(0);
 });

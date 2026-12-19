@@ -1,6 +1,9 @@
 import {
+  getProjectRefBranch,
   githubRemoteRepoRef,
+  hasWorkspaceChanges,
   isDefaultGitHubRemoteRepo,
+  isWorktreeSessionMeta,
   parsePullRequestUrl,
   readSessionPullRequestLinks,
   remoteRepoKey,
@@ -74,6 +77,13 @@ export type PrPollSessionEntry = {
   discoveryTarget: PrPollDiscoveryTarget | null;
   discoveryTargets?: PrPollDiscoveryTarget[];
   projectMemberIds?: string[];
+  /**
+   * Discovery owner keys (`ownerSessionId` or `ownerSessionId:memberId`) pruned
+   * because the managed worktree has confirmed zero local work. Used to clear
+   * stale no-PR fingerprints so future local edits wake discovery even on
+   * long-idle sessions without new chat messages.
+   */
+  prunedZeroWorkDiscoveryKeys?: string[];
 };
 
 export type AliveSessionMeta = {
@@ -200,13 +210,77 @@ export function getCurrentPullRequest(
  * write pays a full wake, and with an exhausted quota that is thousands of
  * pointless credential resolutions a day.
  */
+const LOCAL_BRANCH_SELECTOR_PREFIX = 'lody:branch:local:';
+const REMOTE_BRANCH_SELECTOR_PREFIX = 'lody:branch:remote:';
+
+function normalizeBaseBranchName(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  try {
+    if (trimmed.startsWith(LOCAL_BRANCH_SELECTOR_PREFIX)) {
+      const branch = decodeURIComponent(trimmed.slice(LOCAL_BRANCH_SELECTOR_PREFIX.length)).trim();
+      return branch || null;
+    }
+    if (trimmed.startsWith(REMOTE_BRANCH_SELECTOR_PREFIX)) {
+      const encoded = trimmed.slice(REMOTE_BRANCH_SELECTOR_PREFIX.length);
+      const separator = encoded.indexOf(':');
+      if (separator >= 0) {
+        const branch = decodeURIComponent(encoded.slice(separator + 1)).trim();
+        return branch || null;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return trimmed;
+}
+
+function resolveOwnerBaseBranch(meta: SessionMeta): string | null {
+  return (
+    normalizeBaseBranchName(meta.baseBranch) ??
+    normalizeBaseBranchName(getProjectRefBranch(meta.project))
+  );
+}
+
+/**
+ * True only when the owner is a Lody-managed worktree whose diff against base
+ * has been measured and is empty, with no uncommitted or unpushed work.
+ * Absent `diffStats` returns false (unknown, keep discovery eligible).
+ */
+function hasConfirmedZeroOwnerWork(meta: SessionMeta): boolean {
+  if (!isWorktreeSessionMeta(meta)) return false;
+  const allChange = meta.diffStats?.allChange;
+  if (!allChange) return false;
+  return !hasWorkspaceChanges(allChange) && !meta.workspaceDirty && !meta.workspaceUnpushed;
+}
+
+function isMemberManagedWorktree(member: ProjectRunMember): boolean {
+  return member.access !== 'additional' && member.access !== 'link';
+}
+
+function hasConfirmedZeroMemberWork(member: ProjectRunMember): boolean {
+  if (!isMemberManagedWorktree(member)) return false;
+  if (!member.diff) return false;
+  return !hasWorkspaceChanges(member.diff) && !member.dirty && !member.unpushed;
+}
+
+function isActivePullRequestState(meta: SessionMeta, url: string, status: PrStatus): boolean {
+  if (status !== 'open' && status !== 'draft') return false;
+  const state = meta.pullRequestState?.[url];
+  return state?.m === 'q' || state?.s === 'p' || state?.s === 'x';
+}
+
 export function computePrPollMetaSignature(
   meta: SessionMeta,
   resolveGitHubRepo: ResolveSessionGitHubRepo = defaultResolveGitHubRepo
 ): string {
-  const pullRequests = resolveSessionPullRequests(meta)
+  const resolvedPullRequests = resolveSessionPullRequests(meta);
+  const pullRequests = resolvedPullRequests
     .map(
-      (pr, index) => `${pr.url}\u0000${pr.status}\u0000${meta.pullRequests?.[index]?.status ?? ''}`
+      (pr, index) =>
+        `${pr.url}\u0000${pr.status}\u0000${meta.pullRequests?.[index]?.status ?? ''}\u0000${
+          isActivePullRequestState(meta, pr.url, pr.status) ? '1' : '0'
+        }`
     )
     .join('\u0001');
   return [
@@ -226,6 +300,11 @@ export function computePrPollMetaSignature(
     meta.autoDelivery ? '1' : '0',
     meta.lastMessageAt ?? '',
     resolveDiscoveryBranch(meta) ?? '',
+    resolveOwnerBaseBranch(meta) ?? '',
+    isWorktreeSessionMeta(meta) ? '1' : '0',
+    // Only the zero ↔ non-zero local work transition affects discovery eligibility;
+    // raw line counts must not re-project or wake on every edit.
+    hasConfirmedZeroOwnerWork(meta) ? '0' : '1',
     (() => {
       const remote = resolveEffectiveRemoteRepo(meta, resolveGitHubRepo);
       return remote ? remoteRepoKey(remote) : '';
@@ -241,6 +320,9 @@ export function computePrPollMetaSignature(
                 ? remoteRepoKey(member.remoteRepo)
                 : member.repoFullName,
             member.branch,
+            normalizeBaseBranchName(member.base),
+            member.access,
+            hasConfirmedZeroMemberWork(member) ? '0' : '1',
             member.repositoryCheckout,
             member.src.kind,
           ])
@@ -304,18 +386,25 @@ export function enumeratePrPollTargets(
   return Array.from(entries.values()).map((entry) => {
     const ownerMeta = metaBySessionId.get(entry.ownerSessionId)!;
     // Fold every child tab's activity before deciding whether discovery is idle.
-    if (!ownerMeta.projectRun)
+    if (!ownerMeta.projectRun) {
+      const outcome = collectDiscoveryTarget(
+        ownerMeta,
+        entry.runtimeBranch,
+        discoveryFingerprints[entry.ownerSessionId],
+        resolveGitHubRepo,
+        entry.lastMessageAtMs,
+        knownInstances
+      );
       return {
         ...entry,
-        discoveryTarget: collectDiscoveryTarget(
-          ownerMeta,
-          entry.runtimeBranch,
-          discoveryFingerprints[entry.ownerSessionId],
-          resolveGitHubRepo,
-          entry.lastMessageAtMs
-        ),
+        discoveryTarget: outcome.target,
+        ...(outcome.prunedByZeroWork
+          ? { prunedZeroWorkDiscoveryKeys: [entry.ownerSessionId] }
+          : {}),
       };
+    }
     const discoveryTargets: PrPollDiscoveryTarget[] = [];
+    const prunedZeroWorkDiscoveryKeys: string[] = [];
     for (const [memberId, member] of Object.entries(ownerMeta.projectRun.members)) {
       const context = projectMemberRepositoryContext(ownerMeta, memberId);
       if (!context.repoFullName || !context.remoteRepo) continue;
@@ -332,20 +421,30 @@ export function enumeratePrPollTargets(
         const parsed = parsePullRequestUrl(pr.url, knownInstances);
         return parsed !== null && remoteReposEqual(parsed.remoteRepo, context.remoteRepo!);
       });
-      const target = collectDiscoveryTargetForRepo(
+      const memberDiscoveryKey = discoveryOwnerKey(entry.ownerSessionId, memberId);
+      const outcome = collectDiscoveryTargetForRepo(
         context.remoteRepo,
-        memberPrs.at(-1),
+        memberPrs,
         context.branch,
-        discoveryFingerprints[discoveryOwnerKey(entry.ownerSessionId, memberId)],
-        entry.lastMessageAtMs
+        discoveryFingerprints[memberDiscoveryKey],
+        entry.lastMessageAtMs,
+        {
+          isManagedWorktree: isMemberManagedWorktree(member),
+          baseBranch: normalizeBaseBranchName(member.base),
+          confirmedZeroLocalWork: hasConfirmedZeroMemberWork(member),
+        }
       );
-      if (target) discoveryTargets.push({ ...target, memberId, nativeCredentials });
+      if (outcome.prunedByZeroWork) {
+        prunedZeroWorkDiscoveryKeys.push(memberDiscoveryKey);
+      }
+      if (outcome.target) discoveryTargets.push({ ...outcome.target, memberId, nativeCredentials });
     }
     return {
       ...entry,
       discoveryTarget: null,
       discoveryTargets,
       projectMemberIds: Object.keys(ownerMeta.projectRun.members),
+      ...(prunedZeroWorkDiscoveryKeys.length > 0 ? { prunedZeroWorkDiscoveryKeys } : {}),
     };
   });
 }
@@ -418,14 +517,39 @@ export function collectStatusTargets(
 
 function collectDiscoveryTargetForRepo(
   remoteRepo: RemoteRepoRef | null | undefined,
-  currentPr: { status?: string } | undefined,
+  repoPullRequests: readonly { status?: string }[],
   runtimeBranch: string | null,
   ownerFingerprint: string | undefined,
-  activityAtMs: number | null
-): PrPollDiscoveryTarget | null {
-  if (!remoteRepo || !runtimeBranch) {
-    return null;
+  activityAtMs: number | null,
+  localFacts?: {
+    isManagedWorktree?: boolean;
+    baseBranch?: string | null;
+    confirmedZeroLocalWork?: boolean;
   }
+): { target: PrPollDiscoveryTarget | null; prunedByZeroWork: boolean } {
+  if (!remoteRepo || !runtimeBranch) {
+    return { target: null, prunedByZeroWork: false };
+  }
+  const hasOpenOrDraftPr = repoPullRequests.some(
+    (pr) => pr.status === 'open' || pr.status === 'draft'
+  );
+  if (!hasOpenOrDraftPr) {
+    // Only Lody-managed worktrees know their base ref is a starting point rather
+    // than an existing user feature branch (Direct Local may open directly on `feat/x`).
+    if (
+      localFacts?.isManagedWorktree &&
+      localFacts.baseBranch &&
+      runtimeBranch === localFacts.baseBranch
+    ) {
+      return { target: null, prunedByZeroWork: false };
+    }
+    // A managed worktree with confirmed zero diff, clean working tree, and no
+    // unpushed commits has no local work to back a PR.
+    if (localFacts?.confirmedZeroLocalWork) {
+      return { target: null, prunedByZeroWork: true };
+    }
+  }
+  const currentPr = repoPullRequests.at(-1);
   const repoFullName = remoteRepo.repoPath;
   if (
     currentPr &&
@@ -433,13 +557,16 @@ function collectDiscoveryTargetForRepo(
     ownerFingerprint ===
       computeDiscoveryFingerprint(repoFullName, runtimeBranch, activityAtMs, remoteRepo)
   ) {
-    return null;
+    return { target: null, prunedByZeroWork: false };
   }
   return {
-    repoFullName,
-    remoteRepo,
-    branch: runtimeBranch,
-    ...(activityAtMs === null ? {} : { activityAtMs }),
+    target: {
+      repoFullName,
+      remoteRepo,
+      branch: runtimeBranch,
+      ...(activityAtMs === null ? {} : { activityAtMs }),
+    },
+    prunedByZeroWork: false,
   };
 }
 
@@ -448,13 +575,26 @@ function collectDiscoveryTarget(
   runtimeBranch: string | null,
   ownerFingerprint: string | undefined,
   resolveGitHubRepo: ResolveSessionGitHubRepo,
-  activityAtMs: number | null
-): PrPollDiscoveryTarget | null {
+  activityAtMs: number | null,
+  knownInstances: readonly GitHostInstanceDescriptor[]
+): { target: PrPollDiscoveryTarget | null; prunedByZeroWork: boolean } {
+  const remoteRepo = resolveEffectiveRemoteRepo(ownerMeta, resolveGitHubRepo);
+  const repoPullRequests = remoteRepo
+    ? resolveSessionPullRequests(ownerMeta).filter((pr) => {
+        const parsed = parsePullRequestUrl(pr.url, knownInstances);
+        return parsed !== null && remoteReposEqual(parsed.remoteRepo, remoteRepo);
+      })
+    : [];
   return collectDiscoveryTargetForRepo(
-    resolveEffectiveRemoteRepo(ownerMeta, resolveGitHubRepo),
-    resolveSessionPullRequests(ownerMeta).at(-1),
+    remoteRepo,
+    repoPullRequests,
     runtimeBranch,
     ownerFingerprint,
-    activityAtMs
+    activityAtMs,
+    {
+      isManagedWorktree: isWorktreeSessionMeta(ownerMeta),
+      baseBranch: resolveOwnerBaseBranch(ownerMeta),
+      confirmedZeroLocalWork: hasConfirmedZeroOwnerWork(ownerMeta),
+    }
   );
 }

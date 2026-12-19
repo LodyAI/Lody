@@ -1,8 +1,10 @@
 import {
   buildAgentMessageAuthor,
   buildExternalMessageAuthor,
+  DEFAULT_EXTERNAL_MESSAGE_AUTHOR_NAME,
   enrichAgentMessageAuthorModel,
   formatAgentAuthorModelDisplayName,
+  formatExternalMessageAuthorName,
   readMessageAuthor,
 } from '../src/message-author';
 import { applyOpenAssistantTurn, createAssistantTurn } from '../src/session-data/planner';
@@ -739,21 +741,34 @@ describe('single history writer', () => {
     expect(mirror.getState().history[0]?.author).toEqual({ v: 1, kind: 'human', userId: 'editor' });
     const namedHuman = { v: 1, kind: 'human', userId: 'editor', name: 'Alice Chen' } as const;
     mirror.historyWriter.updateEntry('turn', (turn) => ({ ...turn, author: namedHuman }));
-    const external = buildExternalMessageAuthor({
-      source: 'ryugi',
-      label: 'Ryugi',
+    const unlabeledExternal = buildExternalMessageAuthor({
+      source: 'artideck',
       artifact: 'document/design',
       eventType: 'ryugi-comments',
     });
-    mirror.historyWriter.append({ ...entry('ryugi-turn'), author: external });
+    expect(formatExternalMessageAuthorName(unlabeledExternal)).toBe(
+      DEFAULT_EXTERNAL_MESSAGE_AUTHOR_NAME
+    );
+    const external = buildExternalMessageAuthor({
+      source: 'artideck',
+      label: 'Artideck',
+      artifact: 'document/design',
+      eventType: 'ryugi-comments',
+    });
+    expect(formatExternalMessageAuthorName(external)).toBe('Artideck');
+    mirror.historyWriter.append({ ...entry('external-default-turn'), author: unlabeledExternal });
+    mirror.historyWriter.append({ ...entry('external-labeled-turn'), author: external });
     const reopened = new Loro();
     reopened.import(doc.export({ mode: 'snapshot' }));
     const reopenedMirror = open(reopened);
     try {
       expect(reopenedMirror.getState().history[0]?.author).toEqual(namedHuman);
-      expect(readMessageAuthor(reopenedMirror.historyWriter.read('ryugi-turn')?.author)).toEqual(
-        external
-      );
+      expect(
+        readMessageAuthor(reopenedMirror.historyWriter.read('external-default-turn')?.author)
+      ).toEqual(unlabeledExternal);
+      expect(
+        readMessageAuthor(reopenedMirror.historyWriter.read('external-labeled-turn')?.author)
+      ).toEqual(external);
     } finally {
       reopenedMirror.dispose();
     }

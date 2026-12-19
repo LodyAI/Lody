@@ -59,6 +59,30 @@ function asNullableSessionId(value: unknown): SessionId | null | undefined {
   return asNonEmptySessionId(value);
 }
 
+function readRelationStubFromFlock(
+  scanner: MetaFlockTargetScanner,
+  id: SessionId,
+  docId: string,
+  legacy: Record<string, unknown> | null,
+  needsLogicalParent: boolean
+): SessionMeta {
+  const parentSessionId = asNonEmptySessionId(
+    readMetaField(scanner, docId, 'parentSessionId', legacy)
+  );
+  const parentConversationId = needsLogicalParent
+    ? asNullableSessionId(readMetaField(scanner, docId, 'parentConversationId', legacy))
+    : undefined;
+  const openedBySessionId = needsLogicalParent
+    ? asNonEmptySessionId(readMetaField(scanner, docId, 'openedBySessionId', legacy))
+    : undefined;
+  return {
+    id,
+    ...(parentSessionId ? { parentSessionId } : {}),
+    ...(parentConversationId !== undefined ? { parentConversationId } : {}),
+    ...(openedBySessionId ? { openedBySessionId } : {}),
+  } as SessionMeta;
+}
+
 function readFullSessionMetaFromFlock(
   scanner: MetaFlockTargetScanner,
   id: SessionId
@@ -85,6 +109,37 @@ function readFullSessionMetaFromFlock(
   }
   if (!sawRow) return { id } as SessionMeta;
   return { ...meta, id } as SessionMeta;
+}
+
+/**
+ * Resolves operation targets from an already-materialized `SessionMeta` snapshot
+ * (shared by `listDoc` fallback and warm renderer UI-cache confirmation paths).
+ */
+export function resolveSessionOperationTargetsFromMetas(
+  metas: Iterable<SessionMeta>,
+  sessionId: SessionId,
+  operation: SessionOperation
+): [SessionMeta, ...SessionMeta[]] {
+  const byId = new Map<SessionId, SessionMeta>();
+  for (const meta of metas) {
+    byId.set(meta.id, meta);
+  }
+  if (!byId.has(sessionId)) throw new Error(`Session metadata missing for ${sessionId}`);
+
+  const sessions = Array.from(byId.values());
+  const { rootId, descendantIds } = selectSessionOperationTargetIds({
+    sessionId,
+    operation,
+    sessions,
+  });
+  const root = byId.get(rootId);
+  if (!root) throw new Error(`Session metadata missing for ${rootId}`);
+  const descendants: SessionMeta[] = [];
+  for (const id of descendantIds) {
+    const meta = byId.get(id);
+    if (meta) descendants.push(meta);
+  }
+  return [root, ...descendants];
 }
 
 async function tryReadSessionOperationTargetsFromFlock(
@@ -118,21 +173,7 @@ async function tryReadSessionOperationTargetsFromFlock(
     const rawLegacy = scanner.get(['m', docId]);
     const legacy = isPlainRecord(rawLegacy) ? rawLegacy : null;
     if (operation === 'collaboration') legacyById.set(id, legacy);
-    const parentSessionId = asNonEmptySessionId(
-      readMetaField(scanner, docId, 'parentSessionId', legacy)
-    );
-    const parentConversationId = needsLogicalParent
-      ? asNullableSessionId(readMetaField(scanner, docId, 'parentConversationId', legacy))
-      : undefined;
-    const openedBySessionId = needsLogicalParent
-      ? asNonEmptySessionId(readMetaField(scanner, docId, 'openedBySessionId', legacy))
-      : undefined;
-    relationStubs.push({
-      id,
-      ...(parentSessionId ? { parentSessionId } : {}),
-      ...(parentConversationId !== undefined ? { parentConversationId } : {}),
-      ...(openedBySessionId ? { openedBySessionId } : {}),
-    } as SessionMeta);
+    relationStubs.push(readRelationStubFromFlock(scanner, id, docId, legacy, needsLogicalParent));
   }
 
   const { rootId, descendantIds } = selectSessionOperationTargetIds({
@@ -181,22 +222,7 @@ export async function readSessionOperationTargets(
     if (id === null) continue;
     sessions.push({ ...entry.meta, id } as SessionMeta);
   }
-  const byId = new Map(sessions.map((session) => [session.id, session]));
-  if (!byId.has(sessionId)) throw new Error(`Session metadata missing for ${sessionId}`);
-
-  const { rootId, descendantIds } = selectSessionOperationTargetIds({
-    sessionId,
-    operation,
-    sessions,
-  });
-  const root = byId.get(rootId);
-  if (!root) throw new Error(`Session metadata missing for ${rootId}`);
-  const descendants: SessionMeta[] = [];
-  for (const id of descendantIds) {
-    const meta = byId.get(id);
-    if (meta) descendants.push(meta);
-  }
-  return [root, ...descendants];
+  return resolveSessionOperationTargetsFromMetas(sessions, sessionId, operation);
 }
 
 /** Read the live ancestry, including ancestors that became archived after a stop. */

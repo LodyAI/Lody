@@ -5,7 +5,7 @@ import { Worker } from 'node:worker_threads';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 const require = createRequire(import.meta.url);
 const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-native-probe-'));
 try {
@@ -18,8 +18,6 @@ try {
   } finally {
     db.close();
   }
-  const keyring = require('@napi-rs/keyring');
-  if (typeof keyring.AsyncEntry !== 'function') throw new Error('Keyring binding unavailable');
   if (typeof require('@lydell/node-pty').spawn !== 'function')
     throw new Error('PTY binding unavailable');
   require('@loro-dev/roost-node/native');
@@ -35,7 +33,49 @@ try {
     'package.json'
   );
   const sorbetManifest = JSON.parse(await fs.readFile(sorbetManifestPath, 'utf8'));
+  const sorbetRoot = path.dirname(sorbetManifestPath);
+  const sorbetKoffiDir = path.join(sorbetRoot, 'node_modules', 'koffi');
+  const sorbetKoromixDir = path.join(sorbetRoot, 'node_modules', '@koromix');
   const nodeExecutable = globalThis[Symbol.for('lody.sea.context')]?.nodePath ?? process.execPath;
+  if (process.platform === 'win32') {
+    if (process.arch !== 'ia32') {
+      const koffiNodePath = path.join(
+        sorbetKoromixDir,
+        `koffi-win32-${process.arch}`,
+        `win32_${process.arch}`,
+        'koffi.node'
+      );
+      await fs.access(path.join(sorbetKoffiDir, 'index.js'));
+      await fs.access(koffiNodePath);
+      const koffiProbe = execFileSync(
+        nodeExecutable,
+        [
+          '--input-type=module',
+          '-e',
+          `import { createRequire } from 'node:module';
+           const req = createRequire(${JSON.stringify(path.join(sorbetRoot, 'dist', 'index.js'))});
+           if (typeof req('koffi').load !== 'function') throw new Error('koffi CJS load missing');
+           const { default: koffi } = await import(${JSON.stringify(pathToFileURL(path.join(sorbetKoffiDir, 'index.js')).href)});
+           koffi.load('kernel32.dll');
+           process.stdout.write('ok');`,
+        ],
+        { encoding: 'utf8', timeout: 20000 }
+      ).trim();
+      if (koffiProbe !== 'ok') {
+        throw new Error(`Sorbet Windows koffi probe failed: ${koffiProbe}`);
+      }
+    }
+  } else {
+    for (const unexpected of [sorbetKoffiDir, sorbetKoromixDir]) {
+      const exists = await fs
+        .access(unexpected)
+        .then(() => true)
+        .catch(() => false);
+      if (exists) {
+        throw new Error(`Unexpected Windows koffi artifact in non-win32 SEA stage: ${unexpected}`);
+      }
+    }
+  }
   const sorbetVersion = execFileSync(nodeExecutable, [sorbetStdioEntry, '--version'], {
     encoding: 'utf8',
     timeout: 20000,

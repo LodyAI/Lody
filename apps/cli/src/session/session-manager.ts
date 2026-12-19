@@ -27,6 +27,7 @@ import { applyNonOwnerShellEnv } from '@/lib/non-owner-shell-env';
 import path from 'node:path';
 import {
   ensureCredentialHelperAtPath,
+  getCredentialHelperPath,
   buildCredentialHelperValueForPath,
 } from '@/lib/git-credential-helper-script';
 import { EventEmitter } from 'eventemitter3';
@@ -362,10 +363,7 @@ export interface CreateAgentConfig {
   abortSignal?: AbortSignal;
   onStartupStage?: (event: AcpStartupStageEvent) => void;
   onUpdateMessage: (message: AcpSessionNotification) => void;
-  onRequestPermission: (
-    requestId: string,
-    request: RequestPermissionRequest
-  ) => Promise<RequestPermissionResponse>;
+  onRequestPermission: AgentClientOptions['onRequestPermission'];
   onUsageUpdate: (usage: SessionUsageUpdate, accountingId?: string) => void;
   onContextWindowUsageUpdate: (usage: SessionContextWindowUsage) => void;
   onRateLimitUpdate: (snapshot: RateLimitsSnapshot) => void;
@@ -524,7 +522,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     sessionId: SessionId,
     requestId: string,
     request: RequestPermissionRequest,
-    agentClient: AgentClient
+    agentClient: AgentClient,
+    signal?: AbortSignal
   ) => Promise<RequestPermissionResponse>;
 
   constructor(
@@ -850,12 +849,18 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       onUpdateMessage: (update) => {
         this.emit('onACPUpdateMessage', sessionId, update);
       },
-      onRequestPermission: (requestId, request) => {
+      onRequestPermission: (requestId, request, signal) => {
         if (!this.requestPermissionHandler) {
           this.logger.debug(`[${sessionId}] Permission handler not configured`);
           return Promise.resolve({ outcome: { outcome: 'cancelled' } });
         }
-        return this.requestPermissionHandler(sessionId, requestId, request, session.agentClient!);
+        return this.requestPermissionHandler(
+          sessionId,
+          requestId,
+          request,
+          session.agentClient!,
+          signal
+        );
       },
       onUsageUpdate: (usage: SessionUsageUpdate, accountingId?: string) => {
         const currentAcpSessionId = session.acpSessionId;
@@ -1659,10 +1664,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       }
       Object.assign(sessionEnv, localConfig);
       // Checkout filters and LFS ask Git for credentials directly, outside HTTP transport.
-      const helperPath = path.join(
-        getGhShimHostBinDir(brokerStateFilePath),
-        'git-credential-lody.cjs'
-      );
+      const helperPath = getCredentialHelperPath(brokerStateFilePath);
       ensureCredentialHelperAtPath(helperPath);
       const helperValue = buildCredentialHelperValueForPath(helperPath);
       Object.assign(
@@ -2921,7 +2923,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       sessionId: SessionId,
       requestId: string,
       request: RequestPermissionRequest,
-      agentClient: AgentClient
+      agentClient: AgentClient,
+      signal?: AbortSignal
     ) => Promise<RequestPermissionResponse>
   ) {
     this.requestPermissionHandler = handler;

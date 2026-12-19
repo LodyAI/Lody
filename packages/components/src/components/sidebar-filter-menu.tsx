@@ -10,6 +10,7 @@ import {
   FolderX,
   GitBranch,
   LayoutGrid,
+  Monitor,
   SlidersHorizontal,
   UserRound,
   Users,
@@ -26,8 +27,13 @@ import type { LucideIcon } from 'lucide-react';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
 import type { SidebarChatScope } from '@/atoms/sidebar-state';
 import type { SidebarFilterMember } from '@/components/sidebar-owner-filter';
+import {
+  MachineStatusDot,
+  summarizeMachines,
+  type SidebarFilterMachine,
+} from '@/components/sidebar-machine-filter';
 
-export type { SidebarOrganizeMode, SidebarChatScope, SidebarFilterMember };
+export type { SidebarOrganizeMode, SidebarChatScope, SidebarFilterMember, SidebarFilterMachine };
 
 export type SidebarFilterLabels = {
   triggerAriaLabel: string;
@@ -42,6 +48,10 @@ export type SidebarFilterLabels = {
   showMyTasks: string;
   showAllTasks: string;
   memberYou: string;
+  machinesLabel: string;
+  allMachines: string;
+  machineOffline: string;
+  machineThisDevice: string;
   emptyMyTasks: string;
   emptyMyTasksHint: string;
   emptyAllTasks: string;
@@ -64,6 +74,10 @@ const defaultLabels: SidebarFilterLabels = {
   showMyTasks: 'My Tasks',
   showAllTasks: 'All Tasks',
   memberYou: 'You',
+  machinesLabel: 'Machine',
+  allMachines: 'All Machines',
+  machineOffline: 'Offline',
+  machineThisDevice: 'This device',
   emptyMyTasks: 'No tasks match this view',
   emptyMyTasksHint: 'Try showing every task in this workspace.',
   emptyAllTasks: 'No tasks yet',
@@ -84,6 +98,14 @@ export type SidebarFilterMenuProps = {
   selectedMemberIds?: readonly string[];
   /** Ticks or unticks one person without closing the menu. */
   onToggleMember?: (userId: string) => void;
+  /** Machine candidates in the Machine submenu, shown with two or more machines. */
+  machines?: readonly SidebarFilterMachine[];
+  /** Machines chosen to narrow the sidebar; empty means every machine. */
+  selectedMachineIds?: readonly string[];
+  /** Ticks or unticks one machine without closing the menu. */
+  onToggleMachine?: (machineId: string) => void;
+  /** Clears the machine filter back to every machine. */
+  onClearMachines?: () => void;
   showUpdatedProjectNames?: boolean;
   onShowUpdatedProjectNamesChange?: (next: boolean) => void;
   showBranchNames?: boolean;
@@ -303,6 +325,42 @@ function MemberRow({
   );
 }
 
+/* Multi-select machine rows keep the menu open; All Machines above resets. */
+function MachineRow({
+  machine,
+  checked,
+  offline,
+  thisDevice,
+  onToggle,
+}: {
+  machine: SidebarFilterMachine;
+  checked: boolean;
+  offline: string;
+  thisDevice: string;
+  onToggle?: (machineId: string) => void;
+}) {
+  const hint = !machine.online ? offline : machine.isCurrentMachine ? thisDevice : null;
+  return (
+    <Menu.Item
+      role="menuitemcheckbox"
+      aria-checked={checked}
+      closeOnClick={false}
+      onClick={() => onToggle?.(machine.machineId)}
+      icon={<MachineStatusDot online={machine.online} />}
+      data-sidebar-filter-machine-row=""
+      endContent={
+        checked ? (
+          <Check {...stylex.props(styles.checkMark)} aria-hidden="true" />
+        ) : hint ? (
+          <span {...stylex.props(styles.youHint)}>{hint}</span>
+        ) : null
+      }
+    >
+      {machine.name}
+    </Menu.Item>
+  );
+}
+
 export function SidebarFilterMenu({
   organize,
   scope,
@@ -311,6 +369,10 @@ export function SidebarFilterMenu({
   members,
   selectedMemberIds = [],
   onToggleMember,
+  machines,
+  selectedMachineIds = [],
+  onToggleMachine,
+  onClearMachines,
   showUpdatedProjectNames = true,
   onShowUpdatedProjectNamesChange,
   showBranchNames = false,
@@ -334,6 +396,9 @@ export function SidebarFilterMenu({
 
   const ownerMembers = members && members.length > 1 ? members : null;
   const filtersByMember = scope === 'team' && selectedMemberIds.length > 0;
+  const filterMachines = machines && machines.length > 1 ? machines : null;
+  const filtersByMachine = Boolean(filterMachines && selectedMachineIds.length > 0);
+  const hasActiveFilter = filtersByMember || filtersByMachine;
   // My Tasks is "owner is you": ticking a teammate keeps you (see `toggleTaskOwnerSelection`).
   const currentUserId = members?.find((member) => member.isCurrentUser)?.userId;
   const ownerSelectedIds =
@@ -344,6 +409,13 @@ export function SidebarFilterMenu({
         (a, b) => Number(b.isCurrentUser ?? false) - Number(a.isCurrentUser ?? false)
       )
     : null;
+  const machineValue = (() => {
+    if (!filterMachines || selectedMachineIds.length === 0) return merged.allMachines;
+    const summary = summarizeMachines(filterMachines, selectedMachineIds);
+    return summary.extra > 0
+      ? `${summary.names.join(', ')} +${summary.extra}`
+      : summary.names.join(', ');
+  })();
   const organizeValue =
     organize === 'workspace'
       ? merged.organizeProject
@@ -363,7 +435,7 @@ export function SidebarFilterMenu({
               icon
               aria-label={merged.triggerAriaLabel}
               data-state-open={open || undefined}
-              data-filter-active={filtersByMember || undefined}
+              data-filter-active={hasActiveFilter || undefined}
               className={triggerClassName}
             >
               <span {...stylex.props(styles.triggerGlyphWrap)}>
@@ -372,7 +444,7 @@ export function SidebarFilterMenu({
                   strokeWidth={1.5}
                   aria-hidden="true"
                 />
-                {filtersByMember ? (
+                {hasActiveFilter ? (
                   <span {...stylex.props(styles.triggerActiveDot)} aria-hidden="true" />
                 ) : null}
               </span>
@@ -440,6 +512,33 @@ export function SidebarFilterMenu({
               : null}
           </Menu.Content>
         </Menu.Submenu>
+        {filterMachines ? (
+          <Menu.Submenu>
+            <ValueSubTrigger
+              icon={menuIcon(Monitor)}
+              label={merged.machinesLabel}
+              value={machineValue}
+            />
+            <Menu.Content {...SUBMENU_PLACEMENT}>
+              <PickRow
+                icon={menuIcon(Monitor)}
+                label={merged.allMachines}
+                selected={selectedMachineIds.length === 0}
+                onSelect={() => onClearMachines?.()}
+              />
+              {filterMachines.map((machine) => (
+                <MachineRow
+                  key={machine.machineId}
+                  machine={machine}
+                  checked={selectedMachineIds.includes(machine.machineId)}
+                  offline={merged.machineOffline}
+                  thisDevice={merged.machineThisDevice}
+                  onToggle={onToggleMachine}
+                />
+              ))}
+            </Menu.Content>
+          </Menu.Submenu>
+        ) : null}
         <ToggleRow
           icon={menuIcon(Eye)}
           label={merged.updatedProjectNames}

@@ -383,6 +383,7 @@ struct PreparedBatchChatItem {
     prompt: String,
     input_config: Value,
     remote_target_busy: Option<bool>,
+    remote_interrupt: Option<crate::mcp_remote_dispatch::RemoteInterrupt>,
     canonical_item: Value,
 }
 
@@ -1315,7 +1316,9 @@ impl DaemonRuntime {
         if let Some(proj) = project_value {
             meta_fields.insert("project".to_string(), proj);
         }
-        if !standalone {
+        if standalone {
+            meta_fields.insert("parentConversationId".to_string(), Value::Null);
+        } else {
             match parent_conv_explicit_id {
                 Some(Some(pid)) => {
                     meta_fields.insert("parentConversationId".to_string(), json!(pid));
@@ -1612,6 +1615,7 @@ impl DaemonRuntime {
             }
         };
 
+        let mut deliveries = Vec::new();
         for (idx, res) in prepared_results.into_iter().enumerate() {
             match res {
                 Err((_, _, err)) => {
@@ -1734,7 +1738,9 @@ impl DaemonRuntime {
                             )?;
                             Ok(())
                         }
-                    } else if has_ready_mq {
+                    } else if has_ready_mq
+                        || (p.is_remote && p.delivery_mode == "interrupt" && target_busy)
+                    {
                         data_plane.mutate_loro_session_doc(
                             &req.workspace_id,
                             &p.target_sid,
@@ -1743,16 +1749,20 @@ impl DaemonRuntime {
                                 item: json!({
                                     "task": p.prompt,
                                     "userTurnId": p.user_turn_id,
-                                    "operationId": operation_id,
+                                    // Each item needs its own queue promotion identity, even
+                                    // when two items target the same Session.
+                                    "operationId": p.user_turn_id,
                                     "userId": requester_uid.0,
                                     "author": author,
                                     "acpSessionConfig": p.input_config,
                                     "paused": false,
+                                    "timestamp": now_iso,
                                     "createdAt": now_ms,
                                 }),
                             },
                         )?;
                         let mut meta_patch = BTreeMap::new();
+                        meta_patch.insert("messageQueueUpdatedAt".to_string(), Value::from(now_ms));
                         meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
                         meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
                         data_plane.update_loro_session_meta_fields(
@@ -1844,24 +1854,41 @@ impl DaemonRuntime {
                     let tsid = p.target_sid.clone();
                     let tid = p.user_turn_id.clone();
                     let idx_u32 = idx as u32;
-                    if let Err(err) = tokio::task::spawn_blocking(move || {
-                        deps_u
-                            .inbox
-                            .update_operation_item_target(
-                                &req_sid,
-                                &op_id,
-                                idx_u32,
-                                Some(&tsid),
-                                Some(&tid),
-                                true,
-                                now_ms,
-                            )
-                            .log_warn_if_err("mcp_orchestration.batch_chat_update_item");
+                    let updated = tokio::task::spawn_blocking(move || {
+                        deps_u.inbox.update_operation_item_target(
+                            &req_sid,
+                            &op_id,
+                            idx_u32,
+                            Some(&tsid),
+                            Some(&tid),
+                            true,
+                            now_ms,
+                        )
                     })
                     .await
-                    {
-                        Err::<(), _>(PortError::new(PortErrorKind::Internal, err.to_string()))
-                            .log_warn_if_err("mcp_orchestration.batch_chat_update_join");
+                    .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))
+                    .and_then(|op| op);
+                    match updated {
+                        Ok(Some(op)) if p.is_remote && p.delivery_mode == "interrupt" => {
+                            let delivery = if let Some(target) = &p.remote_interrupt
+                                && self
+                                    .interrupt_remote_chat(target, &op, &p.user_turn_id)
+                                    .await
+                            {
+                                "interrupt_requested"
+                            } else if target_busy || has_ready_mq {
+                                "queued"
+                            } else {
+                                "dispatched"
+                            };
+                            deliveries.push(Value::Object(Map::from_iter([
+                                ("index".to_string(), Value::from(idx)),
+                                ("delivery".to_string(), Value::from(delivery)),
+                            ])));
+                        }
+                        result => {
+                            result.log_warn_if_err("mcp_orchestration.batch_chat_update_item")
+                        }
                     }
                 }
             }
@@ -1879,7 +1906,11 @@ impl DaemonRuntime {
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??
         .unwrap_or(op_record);
 
-        Ok(ok_json(with_batch_id_snapshot(&final_op, &batch_id)))
+        let mut snapshot = with_batch_id_snapshot(&final_op, &batch_id);
+        if !deliveries.is_empty() {
+            snapshot["deliveries"] = Value::Array(deliveries);
+        }
+        Ok(ok_json(snapshot))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2007,6 +2038,7 @@ impl DaemonRuntime {
         };
 
         let req_mcp_server_ids = parse_string_vec(item_obj.get("mcpServerIds"), "mcpServerIds")?;
+        let mut remote_interrupt = None;
         let (target_machine_id, entries, agent_cfg, mcp_server_ids, remote_target_busy) =
             if is_remote {
                 let prepared = self
@@ -2021,6 +2053,7 @@ impl DaemonRuntime {
                         Some(wake_cache),
                     )
                     .await?;
+                remote_interrupt = prepared.interrupt;
                 (
                     prepared.target_machine_id,
                     prepared.entries,
@@ -2163,6 +2196,7 @@ impl DaemonRuntime {
             prompt,
             input_config: Value::Object(cfg_obj),
             remote_target_busy,
+            remote_interrupt,
             canonical_item,
         })
     }

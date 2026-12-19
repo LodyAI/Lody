@@ -4,7 +4,7 @@
  * Isolates legacy V1 workarounds (Devin `cognition.ai/subagent_context` filtering,
  * Grok `clientIdentifier` + Always Approve `allow_once` policy + default terminal off,
  * Codex V1 `codex-retry` synthetic rows + `set_mode`, Kimi/Pi `resume` over `load`,
- * Antigravity `update.name` tool projection + `update_steps` -> `plan` translation, and V1 legacy AskUserQuestion dual-write
+ * Antigravity `update.name` tool projection + `update_steps` -> `plan` translation + verification error banner recognition, and V1 legacy AskUserQuestion dual-write
  * metadata) strictly inside `drivers/v1/` so `runtime/` and `drivers/v2/` remain
  * 100% provider-neutral.
  */
@@ -136,6 +136,31 @@ export const shouldDropV1DevinSubagentInternalUpdate = (
     trackedDevinTaskIds.has(ownerId) &&
     !hasOtherDevinSubagentMeta(update._meta ?? undefined);
   return isInternal && !isToolUpdate;
+};
+
+const ANTIGRAVITY_VERIFICATION_BANNER =
+  /^\s*⚠\uFE0F?\s*(?:Verification Required|Verify your account to continue(?:\s+using Antigravity)?\.?)\s*$/i;
+
+/**
+ * agy reports terminal upstream failures as a normal assistant chunk shaped
+ * like `\n⚠ <title>\n` and returns `end_turn`. Recognize only the account
+ * verification banner so AgentClient can fail the turn as auth-required
+ * instead of saving provider error copy as assistant text. Returns the
+ * user-facing auth error message; the verification URL is deliberately not
+ * carried into durable history or logs.
+ */
+export const readV1AntigravityVerificationError = (
+  notification: AcpSessionNotification,
+  isAntigravity: boolean
+): string | null => {
+  if (!isAntigravity) return null;
+  const update = notification.update;
+  if (update.sessionUpdate !== 'agent_message_chunk') return null;
+  const content = update.content;
+  if (!content || content.type !== 'text' || typeof content.text !== 'string') return null;
+  return ANTIGRAVITY_VERIFICATION_BANNER.test(content.text)
+    ? 'Verify your account to continue using Antigravity.'
+    : null;
 };
 
 /** Project Antigravity V1 non-standard `update.name` onto `_meta.lody.toolName`. */

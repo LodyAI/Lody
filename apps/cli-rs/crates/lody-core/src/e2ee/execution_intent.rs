@@ -10,6 +10,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 
+pub use super::execution_intent_normalize::{
+    canonicalize_permission_response_prompt, has_unsafe_proto_key, is_js_whitespace,
+    is_member_signable_input, js_trim, js_trim_start, permission_prompt_binding,
+    permission_response_content, strip_mirror_metadata, turn_execution_content,
+};
+
 /// Wire format version for v2 execution intent records.
 pub const EXECUTION_INTENT_V2_VERSION: u8 = 2;
 
@@ -299,7 +305,7 @@ impl ExecutionIntentV2 {
 
     /// Parses and validates a 170-byte v2 execution intent record.
     pub fn decode_bytes(raw: &[u8]) -> PortResult<Self> {
-        if raw.len() != EXECUTION_INTENT_V2_BYTES {
+        let Ok(bytes): Result<&[u8; EXECUTION_INTENT_V2_BYTES], _> = raw.try_into() else {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 format!(
@@ -307,21 +313,21 @@ impl ExecutionIntentV2 {
                     raw.len()
                 ),
             ));
-        }
-        if raw[0] != EXECUTION_INTENT_V2_VERSION {
+        };
+        let version = bytes[0];
+        if version != EXECUTION_INTENT_V2_VERSION {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 format!(
-                    "unsupported ExecutionIntentV2 version {}, expected {EXECUTION_INTENT_V2_VERSION}",
-                    raw[0]
+                    "unsupported ExecutionIntentV2 version {version}, expected {EXECUTION_INTENT_V2_VERSION}",
                 ),
             ));
         }
-        let kind = IntentKind::try_from(raw[1])?;
+        let kind = IntentKind::try_from(bytes[1])?;
         let mut signer_device_id = [0u8; 32];
-        signer_device_id.copy_from_slice(&raw[2..34]);
+        signer_device_id.copy_from_slice(&bytes[2..34]);
         let mut pos_bytes = [0u8; 8];
-        pos_bytes.copy_from_slice(&raw[34..42]);
+        pos_bytes.copy_from_slice(&bytes[34..42]);
         let ledger_position = u64::from_be_bytes(pos_bytes);
         if ledger_position > EXECUTION_INTENT_MAX_LEDGER_POSITION {
             return Err(PortError::new(
@@ -332,9 +338,9 @@ impl ExecutionIntentV2 {
             ));
         }
         let mut ledger_head = [0u8; 32];
-        ledger_head.copy_from_slice(&raw[42..74]);
+        ledger_head.copy_from_slice(&bytes[42..74]);
         let mut signature = [0u8; 96];
-        signature.copy_from_slice(&raw[74..170]);
+        signature.copy_from_slice(&bytes[74..170]);
         Ok(Self {
             version: EXECUTION_INTENT_V2_VERSION,
             kind,
@@ -414,7 +420,7 @@ fn ecma_array_index(key: &str) -> Option<u64> {
     if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    if key.len() > 1 && key.as_bytes()[0] == b'0' {
+    if key.len() > 1 && key.starts_with('0') {
         return None;
     }
     let parsed = key.parse::<u64>().ok()?;
@@ -461,11 +467,16 @@ pub fn format_ecma_number(x: f64) -> PortResult<String> {
         (trimmed, exp)
     } else if let Some((int_part, frac_part)) = abs_repr.split_once('.') {
         if int_part == "0" {
-            let leading_zeros = frac_part.bytes().take_while(|&b| b == b'0').count();
-            let trimmed = frac_part[leading_zeros..].trim_end_matches('0').to_string();
-            let exp = -i32::try_from(leading_zeros + 1).map_err(|_| {
-                PortError::new(PortErrorKind::Internal, "exponent out of i32 range")
-            })?;
+            let trimmed_leading = frac_part.trim_start_matches('0');
+            let leading_zeros = frac_part.len().saturating_sub(trimmed_leading.len());
+            let trimmed = trimmed_leading.trim_end_matches('0').to_string();
+            let exp = leading_zeros
+                .checked_add(1)
+                .and_then(|n| i32::try_from(n).ok())
+                .and_then(i32::checked_neg)
+                .ok_or_else(|| {
+                    PortError::new(PortErrorKind::Internal, "exponent out of i32 range")
+                })?;
             (trimmed, exp)
         } else {
             let exp = i32::try_from(int_part.len().saturating_sub(1)).map_err(|_| {
@@ -489,32 +500,39 @@ pub fn format_ecma_number(x: f64) -> PortResult<String> {
         let exp_abs = exp.unsigned_abs();
         return if digits.len() <= 1 {
             Ok(format!("{sign}{digits}e{exp_sign}{exp_abs}"))
+        } else if let Some((head, tail)) = digits.split_at_checked(1) {
+            Ok(format!("{sign}{head}.{tail}e{exp_sign}{exp_abs}"))
         } else {
-            Ok(format!(
-                "{sign}{}.{}e{exp_sign}{exp_abs}",
-                &digits[..1],
-                &digits[1..]
+            Err(PortError::new(
+                PortErrorKind::Internal,
+                "invalid scientific digit split",
             ))
         };
     }
 
     if exp < 0 {
-        let zero_count = usize::try_from((-exp) - 1)
-            .map_err(|_| PortError::new(PortErrorKind::Internal, "invalid negative exponent"))?;
+        let zero_count = exp
+            .checked_neg()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "invalid negative exponent"))?;
         let zeros = "0".repeat(zero_count);
         return Ok(format!("{sign}0.{zeros}{digits}"));
     }
 
-    let dot_pos = usize::try_from(exp + 1)
-        .map_err(|_| PortError::new(PortErrorKind::Internal, "invalid exponent"))?;
+    let dot_pos = exp
+        .checked_add(1)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "invalid exponent"))?;
     if dot_pos >= digits.len() {
-        let zeros = "0".repeat(dot_pos - digits.len());
+        let zeros = "0".repeat(dot_pos.saturating_sub(digits.len()));
         Ok(format!("{sign}{digits}{zeros}"))
+    } else if let Some((head, tail)) = digits.split_at_checked(dot_pos) {
+        Ok(format!("{sign}{head}.{tail}"))
     } else {
-        Ok(format!(
-            "{sign}{}.{}",
-            &digits[..dot_pos],
-            &digits[dot_pos..]
+        Err(PortError::new(
+            PortErrorKind::Internal,
+            "invalid decimal split",
         ))
     }
 }

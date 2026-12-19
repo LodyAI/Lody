@@ -1,5 +1,6 @@
 import { productWindows } from '../window-state'
-import { Notification, shell, systemPreferences, type BrowserWindow } from 'electron'
+import { app, Notification, shell, systemPreferences, type BrowserWindow } from 'electron'
+import { resolveProcessMainWindowRuntimePolicy } from '../window-runtime-policy'
 import type { DevicePairingNotificationLanguage } from '@lody/shared/electron-ipc'
 import { normalizeSupportedLanguage, type SupportedLanguage } from '@lody/shared/language'
 import type {
@@ -78,6 +79,9 @@ function normalizeNotificationAuthorizationStatus(
 }
 
 function focusWindow(window: BrowserWindow): void {
+  if (!resolveProcessMainWindowRuntimePolicy(app.isPackaged).showWhenReady) {
+    return
+  }
   if (window.isMinimized()) {
     window.restore()
   }

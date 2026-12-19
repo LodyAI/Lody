@@ -5,6 +5,7 @@ import * as stylex from '@stylexjs/stylex';
 import {
   CheckCircle2,
   Ellipsis,
+  ExternalLink,
   PlugZap,
   Plus,
   RefreshCw,
@@ -176,12 +177,20 @@ const styles = stylex.create({
   },
   tokenBar: {
     display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
     fontSize: '11px',
     color: colors.secondaryLabel,
   },
+  tokenBarActions: {
+    marginInlineStart: 'auto',
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+  },
+  tokenLinkIcon: { width: '12px', height: '12px', flexShrink: 0 },
   testBanner: {
     display: 'flex',
     alignItems: 'flex-start',
@@ -763,6 +772,11 @@ function GitHostEditorDialog({
     }
   };
 
+  const normalizedDraftBaseUrl = normalizeUserGitHostUrl(draft.baseUrl);
+  const createTokenUrl = normalizedDraftBaseUrl
+    ? `${normalizedDraftBaseUrl}/-/user_settings/personal_access_tokens?name=Lody&scopes=api`
+    : null;
+
   return (
     <Dialog.Root
       open
@@ -911,36 +925,54 @@ function GitHostEditorDialog({
                     })
                   }
                 />
-                {hasExistingToken ? (
+                {hasExistingToken || createTokenUrl ? (
                   <div {...stylex.props(styles.tokenBar)}>
-                    <span>
-                      {draft.tokenAction.kind === 'clear'
-                        ? t(
-                            'settings.gitHosts.tokenWillClear',
-                            'Stored token will be cleared on save.'
-                          )
-                        : t(
-                            'settings.gitHosts.tokenStored',
-                            'A token is currently stored on this machine.'
-                          )}
-                    </span>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="mini"
-                      onClick={() =>
-                        patchDraft({
-                          tokenAction:
-                            draft.tokenAction.kind === 'clear'
-                              ? { kind: 'keep' }
-                              : { kind: 'clear' },
-                        })
-                      }
-                    >
-                      {draft.tokenAction.kind === 'clear'
-                        ? t('settings.gitHosts.undoClearToken', 'Keep token')
-                        : t('settings.gitHosts.clearToken', 'Clear stored token')}
-                    </Button>
+                    {hasExistingToken ? (
+                      <span>
+                        {draft.tokenAction.kind === 'clear'
+                          ? t(
+                              'settings.gitHosts.tokenWillClear',
+                              'Stored token will be cleared on save.'
+                            )
+                          : t(
+                              'settings.gitHosts.tokenStored',
+                              'A token is currently stored on this machine.'
+                            )}
+                      </span>
+                    ) : null}
+                    <div {...stylex.props(styles.tokenBarActions)}>
+                      {createTokenUrl ? (
+                        <Button
+                          variant="ghost"
+                          size="mini"
+                          render={
+                            <a href={createTokenUrl} target="_blank" rel="noopener noreferrer" />
+                          }
+                        >
+                          {t('settings.gitHosts.createTokenLink', 'Create token on GitLab')}
+                          <ExternalLink {...stylex.props(styles.tokenLinkIcon)} />
+                        </Button>
+                      ) : null}
+                      {hasExistingToken ? (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="mini"
+                          onClick={() =>
+                            patchDraft({
+                              tokenAction:
+                                draft.tokenAction.kind === 'clear'
+                                  ? { kind: 'keep' }
+                                  : { kind: 'clear' },
+                            })
+                          }
+                        >
+                          {draft.tokenAction.kind === 'clear'
+                            ? t('settings.gitHosts.undoClearToken', 'Keep token')
+                            : t('settings.gitHosts.clearToken', 'Clear stored token')}
+                        </Button>
+                      ) : null}
+                    </div>
                   </div>
                 ) : null}
               </Field>

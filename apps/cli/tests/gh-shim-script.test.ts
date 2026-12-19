@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { execFileSync, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -513,6 +514,44 @@ describe('generated gh command boundary', () => {
     expect(await h.execute(['pr', 'view', '1', '-R', 'owner/repo'])).toBe(0);
     expect(h.identities).toEqual(['personal:owner/repo', 'native-token']);
   });
+  it.each([
+    'Unknown JSON field: "isInMergeQueue"\n',
+    'no pull requests found for branch "feature"\n',
+    'error connecting to api.github.com\n',
+  ])(
+    'a read that fails for a reason another identity cannot fix (%s) returns gh’s own error instead of credentials_exhausted',
+    async (stderr) => {
+      const h = harness({
+        personal: true,
+        localToken: 'native-token',
+        executions: [
+          { code: 1, stderr },
+          { code: 1, stderr },
+          { code: 1, stderr },
+        ],
+      });
+      expect(await h.execute(['pr', 'view', '1', '-R', 'owner/repo', '--json', 'state'])).toBe(1);
+      expect(h.identities).toEqual(['personal:owner/repo']);
+      const diagnostics = h.stderr.mock.calls.map((args: unknown[]) => args.join(' ')).join('\n');
+      expect(diagnostics).not.toContain('credentials_exhausted');
+    }
+  );
+  it('a read denied by every identity keeps gh’s exit status and does not report credentials_exhausted', async () => {
+    const h = harness({
+      personal: true,
+      localToken: 'native-token',
+      executions: [
+        { code: 4, stderr: 'HTTP 404: Not Found' },
+        { code: 4, stderr: 'HTTP 404: Not Found' },
+        { code: 4, stderr: 'HTTP 404: Not Found' },
+      ],
+    });
+    expect(await h.execute(['pr', 'view', '1', '-R', 'owner/repo'])).toBe(4);
+    expect(h.identities).toEqual(['personal:owner/repo', 'native-token', 'app:owner/repo']);
+    const diagnostics = h.stderr.mock.calls.map((args: unknown[]) => args.join(' ')).join('\n');
+    expect(diagnostics).not.toContain('credentials_exhausted');
+    expect(diagnostics).toContain('personal, local, app');
+  });
   it.each(['HTTP 403: Forbidden', 'connection reset'])(
     'never replays a compound write after %s',
     async (stderr) => {
@@ -541,13 +580,44 @@ describe('generated gh command boundary', () => {
     expect(h.actual).toEqual([]);
     expect(h.calls.map((call) => call.path)).toEqual(['/github-token']);
   });
-  it('generates syntactically valid standalone gh and Git transports', () => {
-    for (const command of ['gh', 'git', 'git-remote-https'])
-      expect(
-        () =>
-          new vm.Script(fs.readFileSync(path.join(getGhShimHostBinDir(statePath), command), 'utf8'))
-      ).not.toThrow();
-  });
+  it.skipIf(process.platform === 'win32')(
+    'runs managed Git, HTTP adapters and gh without node on PATH',
+    () => {
+      const runtime = path.join(directory, "Lody's $Desktop");
+      fs.writeFileSync(
+        runtime,
+        `#!/bin/sh
+[ "$ELECTRON_RUN_AS_NODE" = 1 ] || exit 42
+exec "${process.execPath}" "$@"
+`,
+        { mode: 0o755 }
+      );
+      fs.writeFileSync(
+        path.join(directory, 'gh'),
+        `#!/bin/sh
+[ -z "$ELECTRON_RUN_AS_NODE" ] || exit 43
+echo "native gh $1"
+`,
+        { mode: 0o755 }
+      );
+      vi.spyOn(process, 'execPath', 'get').mockReturnValue(runtime);
+      vi.stubEnv('ELECTRON_RUN_AS_NODE', '1');
+      vi.stubEnv('PATH', directory + path.delimiter + process.env.PATH);
+      ensureGhShimScript(statePath);
+      const bin = getGhShimHostBinDir(statePath);
+      const options = {
+        cwd: directory,
+        env: { PATH: bin, HOME: directory, GIT_CONFIG_NOSYSTEM: '1' },
+        encoding: 'utf8',
+      } as const;
+      expect(execFileSync('gh', ['--version'], options)).toBe('native gh --version\n');
+      expect(execFileSync('git', ['--version'], options)).toMatch(/^git version /);
+      // Native Git must redispatch through the adapter and reject missing context offline.
+      const result = spawnSync('git', ['ls-remote', 'https://github.com/org/repo.git'], options);
+      expect(result.stderr).toContain('context_missing');
+      expect(result.status).not.toBe(0);
+    }
+  );
   it.each([
     { args: ['pr', 'view', '1', '-R', 'other/repo'], repo: 'other/repo' },
     { args: ['pr', 'view', 'https://github.com/url/repo/pull/1'], repo: 'url/repo' },

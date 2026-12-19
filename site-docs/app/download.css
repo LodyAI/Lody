@@ -61,6 +61,7 @@
   font-weight: 550;
 }
 .download-card__header p,
+.download-nightly-callout__description,
 .download-nightly__switching,
 .download-nightly__description {
   margin-top: 5px;
@@ -124,6 +125,37 @@
   gap: 16px;
   align-items: center;
   color: hsl(var(--landing-ink-muted));
+}
+.download-nightly-callout__body,
+.download-nightly-callout__heading {
+  display: flex;
+  gap: 12px;
+}
+.download-nightly-callout__body > svg {
+  flex: none;
+  margin-top: 3px;
+}
+.download-nightly-callout__heading {
+  flex-wrap: wrap;
+  align-items: baseline;
+}
+.download-nightly-callout h2 {
+  font-size: 20px;
+  font-weight: 550;
+}
+.download-nightly-callout__eyebrow {
+  font-size: 13px;
+  color: var(--page-focus);
+}
+@media (min-width: 651px) {
+  .download-nightly-callout {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .download-nightly-callout__action {
+    flex-shrink: 0;
+  }
 }
 @media (max-width: 940px) {
   .download-grid {

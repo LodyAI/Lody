@@ -48,7 +48,10 @@ import {
 } from '@lody/shared/node/local-cli-host-lease'
 import { isLocalCliWorkerAlive } from '@lody/shared/node/local-cli-worker-lease'
 import {
+  CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
   LocalMachineRpcRequestSchema,
+  isCodeCollabV3Method,
+  measureCodeCollabV3MessageBytes,
   type LocalMachineRpcRequest
 } from '@lody/shared/local-machine-rpc'
 import {
@@ -100,6 +103,7 @@ import {
 import { getUserShellEnvCachedLegacy, shouldUseWindowsShell } from './shell-env'
 import { applyProxyEnvFallback, hasProxyEnv, resolveSystemProxyEnvCached } from './system-proxy-env'
 import type { CliOutputEvent, CliRunResult } from '../types'
+import { isWebContentsUnavailable, removeWebContentsListener, sendToWebContents } from '../utils'
 import { resolveLocalSessionControlTimeoutMs } from './local-session-control-budget'
 
 const CLI_OUTPUT_BUFFER_MAX_EVENTS = 2000
@@ -1227,6 +1231,7 @@ function buildCliRuntimeEnvOverrides(dataDir: string = LODY_DATA_DIR): NodeJS.Pr
   assignEnvIfPresent(env, 'LODY_LORO_STREAMS_BASE_URL', import.meta.env.VITE_LORO_STREAMS_BASE_URL)
   assignEnvIfPresent(env, 'LODY_POSTHOG_KEY', import.meta.env.VITE_PUBLIC_POSTHOG_KEY)
   assignEnvIfPresent(env, 'POSTHOG_HOST', import.meta.env.VITE_PUBLIC_POSTHOG_HOST)
+  env.LODY_STREAMS_PILOT = import.meta.env.VITE_LODY_STREAMS_PILOT === '1' ? '1' : '0'
   env.LODY_LORO_STREAMS_WS_ENABLED = import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
   // The embedded CLI serves encrypted RPC over iroh only with the same relays and
   // a native module that exists on this host; otherwise it keeps Streams RPC.
@@ -1321,6 +1326,7 @@ export class CliService {
   private readonly trackedCliChildren = new Map<ChildProcess, ProcessHandleLegacy>()
   private readonly cliOutputBuffer: CliOutputEvent[] = []
   private readonly cliStateSenders = new Set<WebContents>()
+  private cliStateSenderCleanups?: Map<WebContents, () => void>
   private cliState: ElectronCliState = {
     phase: 'stopped',
     desiredState: 'stopped',
@@ -1633,16 +1639,46 @@ export class CliService {
   }
 
   attachCliStateSender(sender: WebContents | undefined): void {
-    if (!sender || sender.isDestroyed()) return
+    if (!sender) return
+    if (isWebContentsUnavailable(sender)) {
+      this.detachCliStateSender(sender)
+      return
+    }
 
     if (!this.cliStateSenders.has(sender)) {
       this.cliStateSenders.add(sender)
-      sender.once('destroyed', () => {
-        this.cliStateSenders.delete(sender)
-      })
+      const onDestroyed = (): void => this.detachCliStateSender(sender)
+      const cleanups = (this.cliStateSenderCleanups ??= new Map())
+      cleanups.set(sender, () => removeWebContentsListener(sender, 'destroyed', onDestroyed))
+      try {
+        sender.once('destroyed', onDestroyed)
+      } catch {
+        this.detachCliStateSender(sender)
+        return
+      }
     }
 
-    sender.send('cli.state', this.cliState)
+    this.deliverCliState(sender, this.cliState)
+  }
+
+  private detachCliStateSender(sender: WebContents): void {
+    this.cliStateSenders.delete(sender)
+    const cleanup = this.cliStateSenderCleanups?.get(sender)
+    if (cleanup) {
+      this.cliStateSenderCleanups?.delete(sender)
+      cleanup()
+    }
+  }
+
+  private deliverCliState(sender: WebContents, state: ElectronCliState): void {
+    const result = sendToWebContents(sender, 'cli.state', state)
+    if (result.status === 'disposed') {
+      this.detachCliStateSender(sender)
+      return
+    }
+    if (result.status === 'failed') {
+      console.error('[CLI] failed to send cli.state to renderer', result.error)
+    }
   }
 
   async restartAutoStart(): Promise<RestartCliResult> {
@@ -1938,6 +1974,15 @@ export class CliService {
     if (!LocalMachineRpcRequestSchema.safeParse(message).success) {
       return { ok: false, error: 'invalid_request' }
     }
+    const isCodeCollabV3 = isCodeCollabV3Method(message.method)
+    if (isCodeCollabV3) {
+      if (!this.cliAutoStartEnabled) {
+        return { ok: false, error: 'local_agent_disabled' }
+      }
+      if (measureCodeCollabV3MessageBytes(message) > CODE_COLLAB_V3_MAX_MESSAGE_BYTES) {
+        return { ok: false, error: 'invalid_request' }
+      }
+    }
 
     try {
       const result = await Effect.runPromise(
@@ -1955,6 +2000,12 @@ export class CliService {
 
       if (!result.ok && result.error === 'machine_mismatch') {
         this.clearMachineIdCache()
+      }
+      if (
+        isCodeCollabV3 &&
+        measureCodeCollabV3MessageBytes(result) > CODE_COLLAB_V3_MAX_MESSAGE_BYTES
+      ) {
+        return { ok: false, error: 'response_too_large' }
       }
 
       return result
@@ -2659,12 +2710,8 @@ export class CliService {
 
     nextState.updatedAtMs = Date.now()
     this.cliState = nextState
-    for (const sender of this.cliStateSenders) {
-      if (sender.isDestroyed()) {
-        this.cliStateSenders.delete(sender)
-        continue
-      }
-      sender.send('cli.state', nextState)
+    for (const sender of [...this.cliStateSenders]) {
+      this.deliverCliState(sender, nextState)
     }
   }
 

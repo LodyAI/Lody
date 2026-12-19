@@ -42,6 +42,8 @@ describe('schedule-proposal-target', () => {
     id: 'role-1',
     name: 'Release manager',
     emoji: '🚀',
+    revision: 2,
+    promptPrefix: 'Follow release checklist.',
     machineId: 'studio',
     agentConfigId: 'writer',
     runConfig: { modeId: 'plan', modelId: 'sonnet', configOptionValues: { verbose: true } },
@@ -157,12 +159,33 @@ describe('schedule-proposal-target', () => {
 
       expect(resolve({ agentRoleId: 'role-1', machineId: 'studio' })).toMatchObject({
         ok: true,
-        target: { agent: { agentConfigId: 'writer', modelId: 'sonnet' } },
+        target: {
+          agent: {
+            agentConfigId: 'writer',
+            modelId: 'sonnet',
+            agentRole: {
+              id: 'role-1',
+              revision: 2,
+              snapshot: { id: 'role-1', revision: 2, name: 'Release manager', emoji: '🚀' },
+              promptPrefix: 'Follow release checklist.',
+            },
+          },
+        },
       });
       // The conversation runs on the MacBook, where the Role also runs.
       expect(resolve({ agentRoleId: 'role-1' })).toMatchObject({
         ok: true,
-        target: { agent: { agentConfigId: 'reviewer', modelId: 'haiku' } },
+        target: {
+          agent: {
+            agentConfigId: 'reviewer',
+            modelId: 'haiku',
+            agentRole: {
+              id: 'role-1',
+              revision: 2,
+              promptPrefix: 'Follow release checklist.',
+            },
+          },
+        },
       });
       const elsewhere = {
         ...conversation,
@@ -453,9 +476,37 @@ describe('schedule-save-blockers', () => {
           t
         )
       ).toContain(en['schedules.mcp.upgrade']);
-      // Current protocol (v4) allows explicit selections.
+      // Current protocol (v4+) allows explicit selections.
       expect(
         collectScheduleSaveBlockers(ready({ mcpServerIds: ['mcp-github' as never] }), t)
+      ).toEqual([]);
+    });
+
+    it('requires schedules v5 only when an Agent Role is selected on the schedule', () => {
+      const v4Machine = {
+        ...machine!,
+        protocolCapabilities: { schedules: 4 },
+      };
+      // Schedules without a Role remain compatible with v4 machines.
+      expect(collectScheduleSaveBlockers(ready({ machine: v4Machine }), t)).toEqual([]);
+      // Role-bound schedules require v5.
+      expect(
+        collectScheduleSaveBlockers(
+          ready({
+            machine: v4Machine,
+            agent: { agentConfigId: 'agent' as never, agentRole: { id: 'role-1' } },
+          }),
+          t
+        )
+      ).toContain(en['schedules.agentRole.upgrade']);
+      // Current protocol (v5) allows Role-bound schedules.
+      expect(
+        collectScheduleSaveBlockers(
+          ready({
+            agent: { agentConfigId: 'agent' as never, agentRole: { id: 'role-1' } },
+          }),
+          t
+        )
       ).toEqual([]);
     });
   });

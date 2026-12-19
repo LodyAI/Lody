@@ -349,7 +349,27 @@ impl E2eeMachineLifecycleController {
             Arc::clone(&custody),
         )?;
 
+        if let Err(err) = self
+            .install_workspace_at_rest_key(
+                ws_id,
+                &genesis_hash,
+                &container.device_id,
+                &unsealed.encryption_seed,
+            )
+            .await
+        {
+            self.record_incompatible_workspace(
+                ws_id,
+                acc_prefix,
+                "local_data_incompatible",
+                format!("at-rest key install failed: {err}"),
+                false,
+            )
+            .await;
+            return Ok(false);
+        }
         if let Err(err) = runtime.unlock().await {
+            self.forget_workspace_at_rest_key(ws_id);
             self.record_incompatible_workspace(
                 ws_id,
                 acc_prefix,
@@ -424,6 +444,7 @@ impl E2eeMachineLifecycleController {
                 return Ok(false);
             }
             Err(err) => {
+                self.forget_workspace_at_rest_key(ws_id);
                 self.record_incompatible_workspace(
                     ws_id,
                     acc_prefix,
@@ -965,6 +986,36 @@ impl E2eeMachineLifecycleController {
             )
         })?;
         Ok((base_url, attachment_token))
+    }
+
+    /// Uploads one encrypted Today asset chunk to the main API origin with the workspace
+    /// attachment grant.
+    pub async fn put_today_asset_chunk(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        index: u32,
+        ciphertext: &[u8],
+    ) -> PortResult<()> {
+        let (_attachment_service, attachment_token) =
+            self.resolve_attachment_endpoint(workspace_id).await?;
+        self.machine_backend
+            .put_today_asset_chunk(&attachment_token, workspace_id, asset_id, index, ciphertext)
+            .await
+    }
+
+    /// Downloads one encrypted Today asset chunk with the workspace attachment grant.
+    pub async fn get_today_asset_chunk(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        index: u32,
+    ) -> PortResult<Vec<u8>> {
+        let (_attachment_service, attachment_token) =
+            self.resolve_attachment_endpoint(workspace_id).await?;
+        self.machine_backend
+            .get_today_asset_chunk(&attachment_token, workspace_id, asset_id, index)
+            .await
     }
 
     /// Streams, encrypts (4 MiB AES-256-GCM chunks), and uploads `file_path` to the cloud relay.

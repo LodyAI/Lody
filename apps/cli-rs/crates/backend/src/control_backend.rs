@@ -1,4 +1,7 @@
 use crate::cloud_config::{CloudCredentials, CloudSessionConfig};
+use crate::convex_auth::{
+    ConvexAuthProvider, parse_jwt_sub, post_convex_rpc, with_convex_auth_retry,
+};
 use crate::convex_client::{
     ConvexAsyncClient, build_async_http_client, decode_can_use_machine_reply,
 };
@@ -173,6 +176,7 @@ pub fn discover_server_profile_blocking(
 pub struct ConvexControlBackend {
     profile: ServerProfile,
     convex: Arc<RwLock<Arc<ConvexAsyncClient>>>,
+    auth_provider: Option<Arc<dyn ConvexAuthProvider>>,
     clock: Arc<dyn ClockPort>,
     auth_revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
     scm_provider_kind: ScmProviderKind,
@@ -221,6 +225,7 @@ impl ConvexControlBackend {
         Ok(Self {
             profile,
             convex,
+            auth_provider: None,
             clock,
             auth_revoked: None,
             scm_provider_kind,
@@ -268,6 +273,7 @@ impl ConvexControlBackend {
         Ok(Self {
             profile,
             convex,
+            auth_provider: None,
             clock,
             auth_revoked,
             scm_provider_kind,
@@ -335,6 +341,14 @@ impl ConvexControlBackend {
             network: profile.network.clone(),
         };
         Self::new(profile, session, clock)
+    }
+
+    /// Uses a live account JWT for identity and encrypted content grants. CLI-only
+    /// operations still require their own CLI credential.
+    #[must_use]
+    pub fn with_auth_provider(mut self, provider: Arc<dyn ConvexAuthProvider>) -> Self {
+        self.auth_provider = Some(provider);
+        self
     }
 
     /// Overrides the advertised [`ScmProviderKind`] (e.g., GitHub Enterprise or GitLab).
@@ -680,6 +694,10 @@ impl AuthAndAccessPort for ConvexControlBackend {
     }
 
     async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+        if let Some(provider) = &self.auth_provider {
+            let bearer = provider.convex_bearer().await?;
+            return Ok(bearer.as_deref().and_then(parse_jwt_sub).map(UserId));
+        }
         let Some(token) = self.optional_token() else {
             return Ok(None);
         };
@@ -708,8 +726,24 @@ impl AuthAndAccessPort for ConvexControlBackend {
             .map(UserId))
     }
 
+    fn cached_user_id(&self) -> Option<UserId> {
+        if let Some(provider) = &self.auth_provider {
+            return provider
+                .cached_convex_bearer()
+                .as_deref()
+                .and_then(parse_jwt_sub)
+                .map(UserId);
+        }
+        self.optional_token()
+            .as_deref()
+            .and_then(parse_jwt_sub)
+            .map(UserId)
+    }
+
     fn has_local_auth_credential(&self) -> Option<bool> {
-        Some(self.optional_token().is_some())
+        self.auth_provider
+            .is_none()
+            .then(|| self.optional_token().is_some())
     }
 
     async fn ensure_cloud_machine_awake(
@@ -927,15 +961,30 @@ impl E2eeControlPort for ConvexControlBackend {
             "workspaceId": workspace_id.0,
             "credential": trimmed_cred,
         });
-        if let Some(tok) = self.optional_token()
-            && let Some(obj) = args.as_object_mut()
-        {
-            obj.insert("cliToken".to_string(), Value::String(tok));
-        }
-        let val = self
-            .current_convex()
-            .call_convex("action", "e2eeContent:contentStreamsToken", args)
+        let path = "e2eeContent:contentStreamsToken";
+        let convex = self.current_convex();
+        let val = if let Some(provider) = &self.auth_provider {
+            let url = self.profile.control_api_url()?.convex_rpc_url("action")?;
+            let (http, url, args) = (convex.http_client(), &url, &args);
+            let grant = with_convex_auth_retry(provider.as_ref(), |bearer| async move {
+                let token =
+                    bearer.ok_or_else(|| PortError::auth_revoked("missing account token"))?;
+                post_convex_rpc(http, url, path, args, Some(&token)).await
+            })
             .await?;
+            if grant["bucketId"] != crate::loro_streams::LORO_STREAMS_E2EE_BUCKET_ID {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "invalid encrypted content bucket",
+                ));
+            }
+            grant
+        } else {
+            if let Some(tok) = self.optional_token() {
+                args["cliToken"] = Value::String(tok);
+            }
+            convex.call_convex("action", path, args).await?
+        };
         let reply: ConvexE2eeContentTokenReply = serde_json::from_value(val).map_err(|e| {
             PortError::from_source(
                 PortErrorKind::Internal,

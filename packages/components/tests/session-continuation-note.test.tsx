@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SessionContinuationNote } from '../src/components/sessions/session-continuation-note';
 import {
+  AutoDeliveryDialog,
   autoDeliveryStatusLabel,
   SessionAutoDeliveryNote,
 } from '../src/components/sessions/session-auto-delivery';
@@ -147,6 +148,108 @@ describe('SessionContinuationNote', () => {
     expect(onTurnOff).toHaveBeenCalledTimes(1);
   });
 
+  it('guides PR creation inside AutoDeliveryDialog when no PR is linked yet', async () => {
+    const onStart = vi.fn();
+    const onCreatePrOnly = vi.fn();
+    const onOpenChange = vi.fn();
+
+    // Case 1: has local/branch changes, no PR linked yet
+    act(() => {
+      root.render(
+        withTestI18n(
+          <AutoDeliveryDialog
+            open
+            mode="start"
+            prState={{ kind: 'no-pr-has-changes', onCreatePrOnly }}
+            onOpenChange={onOpenChange}
+            onStart={onStart}
+          />,
+          testI18n
+        )
+      );
+    });
+
+    const findBtn = (label: string) =>
+      Array.from(document.body.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes(label)
+      );
+
+    expect(findBtn('Create PR only')).toBeDefined();
+    expect(findBtn('Create PR & Start')).toBeDefined();
+
+    await act(async () => {
+      findBtn('Create PR only')?.click();
+    });
+    expect(onCreatePrOnly).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(onStart).not.toHaveBeenCalled();
+
+    await act(async () => {
+      findBtn('Create PR & Start')?.click();
+    });
+    expect(onStart).toHaveBeenCalledWith({
+      fixCi: true,
+      resolveConflicts: true,
+      merge: true,
+      mergeMethod: 'auto',
+    });
+
+    // Case 2: clean branch with no changes and no PR linked yet -> blocks start
+    act(() => {
+      root.render(
+        withTestI18n(
+          <AutoDeliveryDialog
+            open
+            mode="start"
+            prState={{ kind: 'no-pr-no-changes' }}
+            onOpenChange={onOpenChange}
+            onStart={onStart}
+          />,
+          testI18n
+        )
+      );
+    });
+
+    const blockedBtn = findBtn('Create changes or a PR first');
+    expect(blockedBtn?.disabled).toBe(true);
+    await act(async () => {
+      blockedBtn?.click();
+    });
+    expect(onStart).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows turning off an active Auto delivery from AutoDeliveryDialog', async () => {
+    const onTurnOff = vi.fn();
+    const onOpenChange = vi.fn();
+
+    act(() => {
+      root.render(
+        withTestI18n(
+          <AutoDeliveryDialog
+            open
+            mode="manage"
+            openPullRequests={[{ url: 'https://github.com/o/r/pull/1', label: 'o/r#1' }]}
+            onOpenChange={onOpenChange}
+            onSave={vi.fn()}
+            onTurnOff={onTurnOff}
+          />,
+          testI18n
+        )
+      );
+    });
+
+    expect(document.body.querySelector('[data-auto-delivery-no-pr]')).toBeNull();
+    const turnOffBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Turn off')
+    );
+    expect(turnOffBtn).toBeDefined();
+    await act(async () => {
+      turnOffBtn?.click();
+    });
+    expect(onTurnOff).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
   it('formats blocked Auto delivery labels for localized, unknown, and omitted block reasons', () => {
     const localizedI18n = createTestI18n({ language: 'zh-CN' });
     localizedI18n.addResourceBundle('zh-CN', 'translation', {
@@ -183,5 +286,13 @@ describe('SessionContinuationNote', () => {
     expect(
       autoDeliveryStatusLabel({ state: 'stalled', reason: 'request_blocked', updatedAt: NOW }, t)
     ).toBe('停住了，等你：请求被阻塞，暂无法下发');
+
+    expect(autoDeliveryStatusLabel({ state: 'pr', updatedAt: NOW }, t)).toBe('等待创建 PR');
+    expect(
+      autoDeliveryStatusLabel(
+        { state: 'pr', prUrl: 'https://github.com/o/r/pull/1', updatedAt: NOW },
+        t
+      )
+    ).toBe('正在将 PR 标记为可审阅');
   });
 });

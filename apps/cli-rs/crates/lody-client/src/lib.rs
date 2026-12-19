@@ -19,9 +19,12 @@ mod event_bus;
 pub mod host_bridge;
 pub mod port;
 pub mod rooms;
+pub(crate) mod roost_index_client;
 mod rpc;
 pub mod runtime;
 mod session_sync;
+mod session_sync_recovery;
+mod session_sync_roost;
 pub mod streams_remote_rpc;
 pub use streams_remote_rpc::StreamsRemoteMachineRpc;
 pub mod today;
@@ -60,6 +63,9 @@ pub use lody_mobile_projection::{
 pub use port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,
     ClientStatus, ConnectivityMode, E2eeState, LodyClientPort, SessionEvent, WorkspaceRolePolicy,
+};
+pub use rpc::roost_access::{
+    check_e2ee_read_pregate_for_engine, check_e2ee_write_pregate_for_policy,
 };
 pub use runtime::{LodyClientRuntime, RuntimeRpcAccessClass, RuntimeRpcMethod};
 pub use today::{MetaSessionTitleResolver, RepoTodayMetaStore};

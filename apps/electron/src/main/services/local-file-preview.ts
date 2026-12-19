@@ -1,9 +1,9 @@
 import { resolveMarkdownFileLink } from '@lody/shared/node/file-link-resolution'
-import { readFile } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
 import { resolveFilePreviewPath } from '@lody/shared/node/file-preview-path-policy'
 import type { LocalFileResources } from './local-file-resource'
+import { refusesPreviewMachine } from './local-machine-identity'
 
 export const LocalFilePreviewRequestSchema = z
   .object({
@@ -16,20 +16,6 @@ export const LocalFilePreviewRequestSchema = z
 
 export type LocalFilePreviewRequest = z.infer<typeof LocalFilePreviewRequestSchema>
 
-/** Disk identity, not daemon liveness. Never expose the other credential fields. */
-export async function readFileMachineId(credentialsPath: string): Promise<string | null> {
-  try {
-    const raw: unknown = JSON.parse(await readFile(credentialsPath, 'utf8'))
-    const parsed = z
-      .object({ machine: z.object({ machineId: z.string().trim().min(1) }) })
-      .safeParse(raw)
-    return parsed.success ? parsed.data.machine.machineId : null
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
-    throw error
-  }
-}
-
 /** Null means this desktop cannot serve the target; no path has been inspected. */
 export async function previewLocalFile(
   resources: LocalFileResources,
@@ -37,7 +23,7 @@ export async function previewLocalFile(
   request: LocalFilePreviewRequest,
   localMachineId: string | null
 ) {
-  if (!localMachineId || request.machineId !== localMachineId) return null
+  if (refusesPreviewMachine('file-preview', request.machineId, localMachineId)) return null
   if (request.workspaceRoot != null && !isAbsolute(request.workspaceRoot))
     return {
       status: 'error' as const,
