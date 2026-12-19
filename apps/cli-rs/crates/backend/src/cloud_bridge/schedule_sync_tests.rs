@@ -242,6 +242,7 @@ fn setup_coordinator(gw_origin: &str) -> TestHarness {
         known_cloud_workspaces: Mutex::new(BTreeMap::new()),
         e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
         active_session_presence: Mutex::new(BTreeMap::new()),
+        on_working_presence_heartbeat: Arc::new(parking_lot::RwLock::new(None)),
         presence_states: Mutex::new(BTreeMap::new()),
         registration: super::super::registration::CloudRegistrationTracker::default(),
         registration_wakeup_tx,

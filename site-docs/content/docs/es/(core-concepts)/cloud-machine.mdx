@@ -1,6 +1,6 @@
 ---
 title: Lody Cloud Machine
-description: 'Un entorno Linux administrado en la nube integrado en tu espacio de trabajo de Lody: entra en suspensión en caliente tras 5 minutos de inactividad conservando memoria y disco, usa directamente tus repositorios autorizados de GitHub y avanzará hacia facturación por uso real de CPU y memoria.'
+description: 'Un entorno Linux administrado en la nube integrado en tu espacio de trabajo de Lody: entra en suspensión en caliente tras 10 minutos de inactividad conservando memoria y disco, usa directamente tus repositorios autorizados de GitHub y avanzará hacia facturación por uso real de CPU y memoria.'
 ---
 
 # Lody Cloud Machine
@@ -32,7 +32,7 @@ Cada Cloud Machine incluye almacenamiento persistente y viene con Node.js, pnpm,
 Lody Cloud Machine gestiona automáticamente la suspensión y la activación según si hay trabajo real en curso:
 
 - **Nunca se suspende a mitad de una tarea**: mientras un turno del agente siga ejecutándose —ya sea corriendo compilaciones y pruebas largas o esperando la respuesta del modelo— o haya operaciones remotas en curso (archivos, Git o sincronización de sesión), Lody mantiene la máquina despierta y **no** inicia el temporizador de inactividad.
-- **Cómo se determinan los «5 minutos de inactividad»**: la cuenta atrás de 5 minutos solo empieza cuando todas las tareas en ejecución han terminado (o el agente se ha detenido esperando tu aprobación) y no hay nuevos mensajes, aprobaciones ni interacciones. Cualquier nueva actividad reinicia el contador al instante; solo tras 5 minutos seguidos sin actividad entra automáticamente en suspensión en caliente.
+- **Cómo se determinan los «10 minutos de inactividad»**: la cuenta atrás de 10 minutos solo empieza cuando todas las tareas en ejecución han terminado (o el agente se ha detenido esperando tu aprobación) y no hay nuevos mensajes, aprobaciones ni interacciones. Cualquier nueva actividad reinicia el contador al instante; solo tras 10 minutos seguidos sin actividad entra automáticamente en suspensión en caliente.
 - **La suspensión en caliente conserva memoria y disco**: además de preservar los archivos en disco (repositorios clonados, [worktrees](/es/docs/worktrees), dependencias y cachés), **también conserva el estado en memoria y los procesos en ejecución**. Al despertar, continúa donde lo dejó en lugar de arrancar en frío desde cero.
 - **Activación automática sin fricción**: no hace falta encender una VM manualmente. Seleccionar la máquina en Lody, abrir una sesión existente, enviar un mensaje o aprobar una acción la despierta automáticamente.
 - **Las tareas programadas también la despiertan**: cuando una [tarea programada](/es/docs/scheduled-tasks) (cron, intervalo o ejecución única) apunta a una Cloud Machine, Lody la despierta justo antes de la hora programada y permite que vuelva a suspenderse al terminar.
@@ -58,7 +58,7 @@ El trabajo de desarrollo y verificación con agentes es **intermitente por natur
 
 La futura facturación de Lody Cloud Machine será estrictamente **por uso**, vinculada únicamente al **consumo real de CPU y memoria**:
 
-- **Cero consumo de cómputo mientras duerme**: junto con la suspensión en caliente tras 5 minutos de inactividad, las noches, esperas de revisión y pausas entre tareas programadas no generan uso de cómputo.
+- **Cero consumo de cómputo mientras duerme**: junto con la suspensión en caliente tras 10 minutos de inactividad, las noches, esperas de revisión y pausas entre tareas programadas no generan uso de cómputo.
 - **Pago por consumo real al estar despierta**: no hace falta elegir una máquina demasiado pequeña que sufra con las pruebas para ahorrar costes, ni pagar por capacidad ociosa mientras el agente espera al modelo.
 
 ## Estado actual y limitaciones
@@ -70,7 +70,7 @@ La futura facturación de Lody Cloud Machine será estrictamente **por uso**, vi
 
 ### ¿Se suspenderá la máquina en medio de una compilación o batería de pruebas larga?
 
-No. Mientras un turno del agente siga ejecutándose —incluidas compilaciones largas, pruebas o esperas de respuesta del modelo—, Lody mantiene la máquina despierta y no inicia el temporizador de 5 minutos. La cuenta atrás solo comienza cuando terminan todas las tareas activas (o el agente pausa esperando tu aprobación) y pasan 5 minutos seguidos sin nueva actividad.
+No. Mientras un turno del agente siga ejecutándose —incluidas compilaciones largas, pruebas o esperas de respuesta del modelo—, Lody mantiene la máquina despierta y no inicia el temporizador de 10 minutos. La cuenta atrás solo comienza cuando terminan todas las tareas activas (o el agente pausa esperando tu aprobación) y pasan 10 minutos seguidos sin nueva actividad.
 
 ### ¿Se pierden las herramientas instaladas, los repositorios o los procesos al suspenderse?
 

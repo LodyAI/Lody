@@ -521,16 +521,18 @@ async fn wait_for_live_state(
     sid: &SessionId,
     expected_state: &str,
 ) {
+    let mut last_state = String::new();
     for _ in 0..200 {
-        if let Ok(status) = runtime.session_live_status(caller, ws, sid, false)
-            && status.state == expected_state
-        {
-            return;
+        if let Ok(status) = runtime.session_live_status(caller, ws, sid, false) {
+            if status.state == expected_state {
+                return;
+            }
+            last_state = status.state;
         }
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("timed out waiting for session live status {expected_state}");
+    panic!("timed out waiting for session live status {expected_state} (last={last_state:?})");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -966,6 +968,290 @@ async fn preview_hook_non_tonbo_degradation_and_shutdown_release() {
     );
     assert_eq!(timers.pending_count(), 0);
 
+    engine_hub.suspend_storage().await.expect("suspend engine");
+    server.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loro_session_keeps_hold_across_post_turn_native_work_and_reacquires_on_late_updates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket_path = dir.path().join("hold.sock");
+    let server = FakeUnixHoldServer::start_ok(&socket_path).await;
+    let timers = FakeClockAndTimers::new(1_760_000_000_000);
+    let hold = Arc::new(TonboHoldManager::new(TonboHoldOptions {
+        socket_path: Some(socket_path),
+        hold_path: None,
+        ttl_seconds: Some(600),
+        idle_window_ms: Some(180_000),
+        renew_interval_ms: Some(60_000),
+        request_timeout_ms: None,
+        enabled: Some(true),
+        clock: Arc::clone(&timers) as Arc<dyn ClockPort>,
+        runtime_handle: Some(tokio::runtime::Handle::current()),
+        sleep_driver: Some(Arc::clone(&timers) as Arc<dyn TonboHoldSleep>),
+    }));
+
+    let machine_id = "m_tonbo_hold_out_of_turn";
+    let engine_hub = LoroEngineHub::open_dir(dir.path(), MachineId(machine_id.to_string()))
+        .expect("open loro engine hub");
+    let acp_state = Arc::new(ControlledAcpState::default());
+    let deps = build_test_deps(
+        dir.path(),
+        machine_id,
+        &engine_hub,
+        Arc::clone(&acp_state),
+        Arc::clone(&timers) as Arc<dyn ClockPort>,
+        Arc::new(UnavailableAutomationStore),
+    );
+    let dp: Arc<dyn DataPlaneSyncPort> = Arc::clone(&engine_hub) as Arc<dyn DataPlaneSyncPort>;
+    let runtime = DaemonRuntime::with_settling_timeout(deps, Duration::from_secs(2))
+        .with_data_dir(dir.path().to_path_buf())
+        .with_data_plane(Arc::clone(&dp))
+        .with_tonbo_hold(Arc::clone(&hold));
+
+    let ws = WorkspaceId("ws-tonbo-out-of-turn".to_string());
+    let sid_native = SessionId("sess-tonbo-native".to_string());
+    let sid_late = SessionId("sess-tonbo-late".to_string());
+    let mf_room = lody_ports::DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{machine_id}", ws.0),
+    };
+    let cfg_val = json!({
+        "id": "cfg-1",
+        "machineId": machine_id,
+        "cliType": "custom",
+        "agentType": "custom",
+        "name": "Custom",
+        "customAcp": { "command": "true", "args": [] }
+    });
+    engine_hub
+        .flock_put_batch(&ws, &mf_room, &[(&["agentConfig", "cfg-1"], &cfg_val)])
+        .expect("seed agentConfig");
+
+    for sid in [&sid_native, &sid_late] {
+        let room_id = format!("session-{}", sid.0);
+        engine_hub
+            .flock_put_batch(
+                &ws,
+                &lody_ports::DataPlaneRoom::Meta,
+                &[
+                    (&["e", &room_id], &json!(true)),
+                    (&["m", &room_id, "id"], &json!(sid.0)),
+                    (&["m", &room_id, "machineId"], &json!(machine_id)),
+                    (&["m", &room_id, "userId"], &json!("user-owner")),
+                    (&["m", &room_id, "cliType"], &json!("custom")),
+                    (&["m", &room_id, "agentType"], &json!("custom")),
+                    (&["m", &room_id, "agentConfigId"], &json!("cfg-1")),
+                    (&["m", &room_id, "isArchived"], &json!(false)),
+                    (&["m", &room_id, "status"], &json!({ "type": "idle" })),
+                ],
+            )
+            .expect("seed meta");
+    }
+
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+
+    // --- Part 1: Post-turn subagent / native work keeps hold active past idle window ---
+    let make_turn = |tid: &str| LoroPendingUserTurn {
+        turn_id: tid.to_string(),
+        user_id: Some("user-owner".to_string()),
+        prompt: "run task".to_string(),
+        input_blocks: Vec::new(),
+        mcp_server_ids: Vec::new(),
+        agent_config_id: Some("cfg-1".to_string()),
+        cli_type: Some("custom".to_string()),
+        agent_type: Some("custom".to_string()),
+        mode_id: None,
+        model_id: None,
+        config_option_values: BTreeMap::new(),
+        status: "pending".to_string(),
+    };
+
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(&caller, &ws, &sid_native, make_turn("turn-native-1"))
+            .expect("dispatch native turn"),
+        "accepted"
+    );
+    let native_sink = wait_for_sink(&acp_state, 0).await;
+    wait_for_prompt_count(&acp_state, 1).await;
+    hold.flush().await;
+
+    // Agent reports native running work (e.g. background subagent) and then parent turn finishes.
+    native_sink.on_acp_event(AcpInboundEvent::SessionActivity {
+        activity: lody_ports::AcpNativeActivity::Running,
+    });
+    native_sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    // Live state remains "running" due to out-of-turn native work.
+    wait_for_live_state(&runtime, &caller, &ws, &sid_native, "running").await;
+    hold.flush().await;
+
+    // Advance 300s (> 180s idle window) with NO ACP events: hold must stay active and renew with PUT!
+    timers.advance_by(&hold, 300_000).await;
+    let during_native = server.snapshot();
+    assert!(
+        during_native.iter().all(|r| r.method == "PUT"),
+        "expected only PUT while post-turn native work is running, got {during_native:?}"
+    );
+    assert!(during_native.len() >= 5);
+
+    // Native work waiting on permission (`RequiresAction`) must release the active hold
+    // and enter the idle window rather than keeping the machine awake forever.
+    native_sink.on_acp_event(AcpInboundEvent::SessionActivity {
+        activity: lody_ports::AcpNativeActivity::RequiresAction,
+    });
+    wait_for_live_state(&runtime, &caller, &ws, &sid_native, "waiting").await;
+    hold.flush().await;
+
+    timers.advance_by(&hold, 179_000).await;
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("PUT")
+    );
+    timers.advance_by(&hold, 1_000).await;
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("DELETE")
+    );
+
+    // Resuming native running work immediately re-acquires PUT, then finishing sleeps cleanly.
+    let count_after_native_wait_sleep = server.snapshot().len();
+    native_sink.on_acp_event(AcpInboundEvent::SessionActivity {
+        activity: lody_ports::AcpNativeActivity::Running,
+    });
+    wait_for_live_state(&runtime, &caller, &ws, &sid_native, "running").await;
+    hold.flush().await;
+    assert_eq!(server.snapshot().len(), count_after_native_wait_sleep + 1);
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("PUT")
+    );
+
+    native_sink.on_acp_event(AcpInboundEvent::SessionActivity {
+        activity: lody_ports::AcpNativeActivity::Idle,
+    });
+    wait_for_live_state(&runtime, &caller, &ws, &sid_native, "idle").await;
+    hold.flush().await;
+
+    timers.advance_by(&hold, 179_000).await;
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("PUT")
+    );
+    timers.advance_by(&hold, 1_000).await;
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("DELETE")
+    );
+
+    // --- Part 2: Late ACP update after turn finished re-activates hold ---
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(&caller, &ws, &sid_late, make_turn("turn-late-1"))
+            .expect("dispatch late turn"),
+        "accepted"
+    );
+    let late_sink = wait_for_sink(&acp_state, 1).await;
+    wait_for_prompt_count(&acp_state, 2).await;
+    late_sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "initial reply".to_string(),
+    });
+    late_sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_for_live_state(&runtime, &caller, &ws, &sid_late, "idle").await;
+    hold.flush().await;
+
+    // Let the post-turn idle window expire completely -> DELETE.
+    timers.advance_by(&hold, 180_000).await;
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("DELETE")
+    );
+    let count_before_late = server.snapshot().len();
+
+    // Late visible ACP update arrives -> session resumes "running" and immediately re-acquires PUT!
+    late_sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "late background result".to_string(),
+    });
+    wait_for_live_state(&runtime, &caller, &ws, &sid_late, "running").await;
+    hold.flush().await;
+    let after_late = server.snapshot();
+    assert_eq!(after_late.len(), count_before_late + 1);
+    assert_eq!(after_late.last().map(|r| r.method.as_str()), Some("PUT"));
+
+    // Advance 30s so late stream activity expires -> idle_acp_pump ticks AdvanceClock -> live state returns to idle.
+    timers.advance_by(&hold, 30_000).await;
+    wait_for_live_state(&runtime, &caller, &ws, &sid_late, "idle").await;
+    // Allow idle_acp_pump's bounded late-activity timer tick to process AdvanceClock and release the work hold.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    hold.flush().await;
+
+    // Now the full 180s idle window runs out cleanly and sends DELETE.
+    timers.advance_by(&hold, 179_000).await;
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("PUT")
+    );
+    timers.advance_by(&hold, 1_000).await;
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("DELETE")
+    );
+
+    // --- Part 3: Late ToolCallDetail restores working state, and an early-failing next turn
+    //     (deleted agent config) restores idle_acp_pump so the hold still expires cleanly ---
+    let count_before_tool_late = server.snapshot().len();
+    late_sink.on_acp_event(AcpInboundEvent::ToolCallDetail {
+        tool_call_id: "tc-late-1".to_string(),
+        title: Some("Late background check".to_string()),
+        status: "in_progress".to_string(),
+        kind: Some("execute".to_string()),
+        raw_input: None,
+        raw_output: None,
+        content: None,
+        meta: None,
+        locations: Vec::new(),
+        tool_name: Some("bash".to_string()),
+    });
+    wait_for_live_state(&runtime, &caller, &ws, &sid_late, "running").await;
+    hold.flush().await;
+    assert_eq!(server.snapshot().len(), count_before_tool_late + 1);
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("PUT")
+    );
+
+    // Dispatch a follow-up turn referencing a missing agent config -> execute_turn fails early.
+    let mut bad_turn = make_turn("turn-late-bad-cfg");
+    bad_turn.agent_config_id = Some("deleted-cfg-missing".to_string());
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(&caller, &ws, &sid_late, bad_turn)
+            .expect("dispatch bad-cfg turn"),
+        "accepted"
+    );
+    // Allow the early-failing turn to run and reconcile_post_turn_idle_pump to restore the idle pump.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Advance past the 30s late-activity window: the restored idle pump must expire it and release the hold.
+    timers.advance_by(&hold, 30_000).await;
+    wait_for_live_state(&runtime, &caller, &ws, &sid_late, "idle").await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    hold.flush().await;
+
+    timers.advance_by(&hold, 180_000).await;
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("DELETE"),
+        "early-failing next turn must not leak out-of-turn Tonbo hold"
+    );
+
+    runtime.shutdown().await;
     engine_hub.suspend_storage().await.expect("suspend engine");
     server.close().await;
 }

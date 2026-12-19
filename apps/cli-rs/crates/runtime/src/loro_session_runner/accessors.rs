@@ -67,6 +67,52 @@ impl LoroSessionRunner {
         Arc::clone(&self.tonbo_hold.read())
     }
 
+    /// Restores the idle ACP pump after any exit path of `execute_turn` when a live warm agent
+    /// remains in `SessionPhase::Idle`, or clears stale out-of-turn activity and releases its
+    /// Tonbo hold if no pump can run (archived, ownership lost, shutdown, or exited warm agent).
+    pub(super) fn reconcile_post_turn_idle_pump(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        slot: &Arc<Mutex<SessionSlot>>,
+    ) {
+        let should_spawn = {
+            let mut guard = slot.lock();
+            if !matches!(guard.state.phase, SessionPhase::Idle { .. }) {
+                false
+            } else {
+                let can_pump = !self.shutdown_token.is_cancelled()
+                    && !guard.ownership_lost
+                    && !guard.state.is_archived()
+                    && guard
+                        .warm
+                        .as_ref()
+                        .is_some_and(|w| !w.exited.load(Ordering::SeqCst));
+                if !can_pump {
+                    if let SessionPhase::Idle {
+                        retained_turn: Some(retained),
+                        ..
+                    } = &mut guard.state.phase
+                    {
+                        retained.late_activity_until_ms = None;
+                    }
+                    guard.state.native_activity = lody_kernel::NativeSessionActivity::Unsupported;
+                    guard.sync_work_hold(session_id);
+                    false
+                } else {
+                    guard.idle_pump.is_none()
+                }
+            }
+        };
+        if should_spawn {
+            self.spawn_idle_pump_if_warm(
+                workspace_id.clone(),
+                session_id.to_string(),
+                Arc::clone(slot),
+            );
+        }
+    }
+
     pub(crate) async fn reply_permission(
         &self,
         workspace_id: &WorkspaceId,

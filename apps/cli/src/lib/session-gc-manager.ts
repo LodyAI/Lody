@@ -137,7 +137,7 @@ export interface MemoryPressureVerdict {
 }
 
 /** Native agent work outside Lody's turns; see `AgentClient.getNativeWork`. */
-export type SessionNativeWork = 'running' | 'background' | null;
+export type SessionNativeWork = 'running' | 'requires_action' | 'background' | null;
 
 type CleanupPurpose = 'idle' | 'memory_pressure';
 
@@ -1017,7 +1017,7 @@ export class SessionGCManager {
     }
 
     const nativeWork = this.deps.getNativeWork(sessionId);
-    if (nativeWork === 'running') {
+    if (nativeWork === 'running' || nativeWork === 'requires_action') {
       return false;
     }
     if (

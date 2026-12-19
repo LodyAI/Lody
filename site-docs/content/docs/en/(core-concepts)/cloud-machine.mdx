@@ -1,6 +1,6 @@
 ---
 title: Lody Cloud Machine
-description: A managed Linux cloud environment built into your Lody workspace — auto hot-sleeps after 5 minutes idle while preserving memory and disk, connects directly to GitHub-authorized repos, and moves toward pay-as-you-go billing based on real CPU and memory usage.
+description: A managed Linux cloud environment built into your Lody workspace — auto hot-sleeps after 10 minutes idle while preserving memory and disk, connects directly to GitHub-authorized repos, and moves toward pay-as-you-go billing based on real CPU and memory usage.
 ---
 
 # Lody Cloud Machine
@@ -31,8 +31,8 @@ Each Cloud Machine includes persistent storage and comes preinstalled with Node.
 
 Lody Cloud Machine manages sleep and wake automatically based on whether real work is happening on the machine:
 
-- **Never sleeps mid-task**: As long as an agent turn is actively running — whether it is running a 15-minute build and test suite or waiting on a model response — or a remote operation (file, Git, or session sync) is in flight, Lody keeps the machine awake and **does not** start the idle timer.
-- **How "5 minutes idle" is judged**: The 5-minute idle countdown only begins once all running tasks have finished (or the agent has paused waiting for your approval) and no new messages, approvals, or interactions are happening. Any new activity immediately resets the countdown. Only after 5 continuous minutes with no activity does the machine automatically enter hot sleep.
+- **Never sleeps mid-task**: As long as an agent turn, subagent, or post-turn background work is actively running — whether it is running a 15-minute build and test suite or waiting on a model response — or a remote operation (file, Git, or session sync) is in flight, Lody keeps the machine awake and **does not** start the idle timer.
+- **How "10 minutes idle" is judged**: The 10-minute idle countdown only begins once all running tasks have finished (or the agent has paused waiting for your approval) and no new messages, approvals, or working updates are happening. Any new activity immediately resets the countdown. Only after 10 continuous minutes with no activity does the machine automatically enter hot sleep.
 - **Hot sleep preserves memory and disk**: Sleeping preserves not only your files on disk (cloned repos, [worktrees](/docs/worktrees), dependencies, and build caches), but also **in-memory state and running processes**. On the next wake, the machine resumes from where it left off rather than cold-booting from scratch.
 - **Zero-friction auto-wake**: You do not need to manually boot a VM. Selecting the machine in Lody, opening an existing session, sending a message, or approving an action wakes it automatically.
 - **Scheduled tasks auto-wake too**: When a [scheduled task](/docs/scheduled-tasks) (cron, interval, or one-shot) targets a Cloud Machine, Lody automatically pre-wakes the machine before the scheduled slot and lets it return to sleep once the run completes.
@@ -58,7 +58,7 @@ Agent-driven development is inherently **bursty**: builds and full test suites n
 
 Upcoming billing for Lody Cloud Machine will be purely **usage-based**, tied directly to your **actual CPU and memory consumption**:
 
-- **Zero compute usage while asleep**: Combined with 5-minute auto hot-sleep, overnight hours, time spent waiting for teammate reviews, and gaps between scheduled runs incur no active compute usage.
+- **Zero compute usage while asleep**: Combined with 10-minute auto hot-sleep, overnight hours, time spent waiting for teammate reviews, and gaps between scheduled runs incur no active compute usage.
 - **Pay for real usage while awake**: You do not need to under-provision a machine that struggles to run tests just to save money, nor pay for peak spec headroom while an agent waits on model responses.
 
 ## Current Status and Limitations
@@ -70,7 +70,7 @@ Upcoming billing for Lody Cloud Machine will be purely **usage-based**, tied dir
 
 ### Will the machine fall asleep in the middle of a long build or test run?
 
-No. While an agent turn is actively running — including long builds, test suites, or waiting for model responses — Lody keeps the machine awake and does not start the 5-minute idle timer. The countdown only starts once all running tasks finish (or pause waiting for your approval) and no new activity occurs for 5 consecutive minutes.
+No. While an agent turn, subagent, or post-turn task is actively running — including long builds, test suites, or waiting for model responses — Lody keeps the machine awake and does not start the 10-minute idle timer. The countdown only starts once all running tasks finish (or pause waiting for your approval) and no new activity occurs for 10 consecutive minutes.
 
 ### Do my installed tools, repos, or running processes get wiped when it sleeps?
 

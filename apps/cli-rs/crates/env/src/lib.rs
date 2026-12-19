@@ -72,10 +72,10 @@ pub mod keys {
 }
 
 pub const DEFAULT_TONBO_HOLD_SOCKET: &str = "/run/tonbo-hold.sock";
-pub const DEFAULT_TONBO_HOLD_TTL_SECONDS: u64 = 300;
+pub const DEFAULT_TONBO_HOLD_TTL_SECONDS: u64 = 600;
 pub const MIN_TONBO_HOLD_TTL_SECONDS: u64 = 60;
 pub const MAX_TONBO_HOLD_TTL_SECONDS: u64 = 3_600;
-pub const DEFAULT_TONBO_HOLD_IDLE_MS: u64 = 300_000;
+pub const DEFAULT_TONBO_HOLD_IDLE_MS: u64 = 600_000;
 pub const DEFAULT_TONBO_HOLD_RENEW_INTERVAL_MS: u64 = 60_000;
 pub const MIN_TONBO_HOLD_RENEW_INTERVAL_MS: u64 = 15_000;
 pub const DEFAULT_TONBO_HOLD_REQUEST_TIMEOUT_MS: u64 = 5_000;
@@ -1165,8 +1165,8 @@ mod tests {
     fn tonbo_hold_env_resolves_socket_clamped_ttl_and_idle_window() {
         let empty = TonboHoldEnv::from_lookup(|_| None);
         assert_eq!(empty.socket_path, PathBuf::from(DEFAULT_TONBO_HOLD_SOCKET));
-        assert_eq!(empty.ttl_seconds, 300);
-        assert_eq!(empty.idle_window_ms, 300_000);
+        assert_eq!(empty.ttl_seconds, 600);
+        assert_eq!(empty.idle_window_ms, 600_000);
 
         let custom = BTreeMap::from([
             (
@@ -1196,7 +1196,7 @@ mod tests {
         ]);
         let parsed_upper = TonboHoldEnv::from_lookup(|k| upper.get(k).cloned());
         assert_eq!(parsed_upper.ttl_seconds, 3600);
-        assert_eq!(parsed_upper.idle_window_ms, 300_000);
+        assert_eq!(parsed_upper.idle_window_ms, 600_000);
 
         let bad = BTreeMap::from([(
             keys::LODY_TONBO_HOLD_TTL_SECONDS.to_string(),
@@ -1204,9 +1204,9 @@ mod tests {
         )]);
         assert_eq!(
             TonboHoldEnv::from_lookup(|k| bad.get(k).cloned()).ttl_seconds,
-            300
+            600
         );
         assert_eq!(resolve_tonbo_hold_renew_interval_ms(60), 20_000);
-        assert_eq!(resolve_tonbo_hold_renew_interval_ms(300), 60_000);
+        assert_eq!(resolve_tonbo_hold_renew_interval_ms(600), 60_000);
     }
 }

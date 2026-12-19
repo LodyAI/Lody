@@ -627,6 +627,9 @@ impl SharedInner {
                                 );
                             }
                             Err(detail) => {
+                                if is_put {
+                                    guard.remote_hold = RemoteHoldState::Unknown;
+                                }
                                 if !guard.has_logged_socket_error {
                                     guard.has_logged_socket_error = true;
                                     lody_telemetry::tracing::warn!(
@@ -1167,7 +1170,7 @@ mod tests {
                 method: "PUT".to_string(),
                 path: "/holds/lody-active".to_string(),
                 host: Some("tonbo".to_string()),
-                body: "{\"seconds\":300}".to_string(),
+                body: "{\"seconds\":600}".to_string(),
             }]
         );
 
@@ -1176,23 +1179,23 @@ mod tests {
         assert_eq!(server.snapshot().len(), 5);
         assert!(server.snapshot().iter().all(|r| r.method == "PUT"));
 
-        // New activity at t=240s extends idle window to t=540s without duplicate PUT.
+        // New activity at t=240s extends idle window to t=840s without duplicate PUT.
         manager.mark_activity("machine-rpc");
         manager.flush().await;
         assert_eq!(server.snapshot().len(), 5);
 
-        // Advance 299s to t=539s: renewals at 300s, 360s, 420s, 480s.
-        timers.advance_by(&manager, 299_000).await;
-        assert_eq!(server.snapshot().len(), 9);
+        // Advance 599s to t=839s: renewals at 300s..780s (9 renewals).
+        timers.advance_by(&manager, 599_000).await;
+        assert_eq!(server.snapshot().len(), 14);
         assert!(server.snapshot().iter().all(|r| r.method == "PUT"));
 
-        // Advance 1s to t=540s: idle window expires and sends DELETE without spurious PUT.
+        // Advance 1s to t=840s: idle window expires and sends DELETE without spurious PUT.
         timers.advance_by(&manager, 1_000).await;
         let reqs = server.snapshot();
-        assert_eq!(reqs.len(), 10);
-        assert_eq!(reqs[9].method, "DELETE");
-        assert_eq!(reqs[9].path, "/holds/lody-active");
-        assert_eq!(reqs[9].host.as_deref(), Some("tonbo"));
+        assert_eq!(reqs.len(), 15);
+        assert_eq!(reqs[14].method, "DELETE");
+        assert_eq!(reqs[14].path, "/holds/lody-active");
+        assert_eq!(reqs[14].host.as_deref(), Some("tonbo"));
         assert_eq!(timers.pending_count(), 0);
 
         manager.stop().await;
