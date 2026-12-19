@@ -231,6 +231,10 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            lody_engine::configure_daemon_loro_memory_budget(
+                host_env.loro_max_heap_mb,
+                lody_runtime::machine_monitor::effective_host_memory_bytes(),
+            );
             let app_env = AppServerEnv::from_process();
             let effective_data_dir = data_dir.unwrap_or(host_env.data_dir.clone());
             let locks_dir = host_env.locks_dir(&effective_data_dir);

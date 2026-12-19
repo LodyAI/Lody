@@ -50,6 +50,23 @@ impl HostMachineMonitorSampler {
     }
 }
 
+/// Returns the effective host/cgroup memory limit in bytes, or `0` when unavailable.
+pub fn effective_host_memory_bytes() -> u64 {
+    let mut sys = System::new();
+    sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+    let total = sys.total_memory();
+    if let Some(cgroup) = sys.cgroup_limits()
+        && cgroup.total_memory > 0
+    {
+        return if total > 0 {
+            total.min(cgroup.total_memory)
+        } else {
+            cgroup.total_memory
+        };
+    }
+    total
+}
+
 fn host_platform_name() -> &'static str {
     match std::env::consts::OS {
         "macos" => "darwin",
