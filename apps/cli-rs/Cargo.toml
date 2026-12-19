@@ -121,12 +121,12 @@ zstd = "=0.14.5"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 loro = "=1.21.0"
 flock-rs = { git = "https://github.com/loro-dev/flock", rev = "928f7f95b2ebb71e2e701d13daea05438888fbcd" }
-loro-e2ee = { git = "https://github.com/loro-dev/loro-repo", rev = "4cd6fa428b88e0cbcb1198e43e5c28146fee790b", default-features = false }
-loro-e2ee-core = { git = "https://github.com/loro-dev/loro-repo", rev = "4cd6fa428b88e0cbcb1198e43e5c28146fee790b", features = ["content"] }
-loro-repo-client = { git = "https://github.com/loro-dev/loro-repo", rev = "4cd6fa428b88e0cbcb1198e43e5c28146fee790b", default-features = false }
-loro-json-patch = { git = "https://github.com/loro-dev/loro-repo", rev = "4cd6fa428b88e0cbcb1198e43e5c28146fee790b" }
-loro-repo-engine = { git = "https://github.com/loro-dev/loro-repo", rev = "4cd6fa428b88e0cbcb1198e43e5c28146fee790b" }
-loro-repo-types = { git = "https://github.com/loro-dev/loro-repo", rev = "4cd6fa428b88e0cbcb1198e43e5c28146fee790b" }
+loro-e2ee = { git = "https://github.com/loro-dev/loro-repo", rev = "b70b0faca8ea6980450f9a4c162bf263394c6bae", default-features = false }
+loro-e2ee-core = { git = "https://github.com/loro-dev/loro-repo", rev = "b70b0faca8ea6980450f9a4c162bf263394c6bae", features = ["content"] }
+loro-repo-client = { git = "https://github.com/loro-dev/loro-repo", rev = "b70b0faca8ea6980450f9a4c162bf263394c6bae", default-features = false }
+loro-json-patch = { git = "https://github.com/loro-dev/loro-repo", rev = "b70b0faca8ea6980450f9a4c162bf263394c6bae" }
+loro-repo-engine = { git = "https://github.com/loro-dev/loro-repo", rev = "b70b0faca8ea6980450f9a4c162bf263394c6bae" }
+loro-repo-types = { git = "https://github.com/loro-dev/loro-repo", rev = "b70b0faca8ea6980450f9a4c162bf263394c6bae" }
 zip = { version = "=9.9.0", default-features = false }
 
 # Optimize external dependencies (crypto, CRDT, Roost/Flock, compression, SQLite)

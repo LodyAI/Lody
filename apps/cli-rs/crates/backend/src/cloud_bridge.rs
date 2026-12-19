@@ -572,31 +572,37 @@ impl CloudCoordinator {
         }
     }
 
-    fn decode_deltas(
-        is_flock: bool,
-        snapshot: Option<&[u8]>,
-        items: &[Vec<u8>],
-    ) -> Vec<DataPlaneDelta> {
-        snapshot
-            .into_iter()
-            .chain(items.iter().map(Vec::as_slice))
-            .filter_map(|raw| Self::decode_raw_delta(is_flock, raw))
-            .collect()
-    }
-
-    async fn import_deltas_into_local(
+    async fn import_raw_deltas_and_merge_versions(
         &self,
         workspace_id: &str,
         room: &DataPlaneRoom,
-        deltas: &[DataPlaneDelta],
-    ) -> PortResult<()> {
-        for delta in deltas {
+        entry: &RoomSyncEntry,
+        snapshot: Option<Vec<u8>>,
+        items: Vec<Vec<u8>>,
+    ) -> PortResult<(bool, bool)> {
+        let mut imported_any = false;
+        let mut timestamps_only = matches!(room, DataPlaneRoom::Meta) && snapshot.is_none();
+        let mut have_ver = entry.last_pushed_version.lock().clone();
+        for raw in snapshot.into_iter().chain(items) {
+            let Some(delta) = Self::decode_raw_delta(entry.is_flock, &raw) else {
+                timestamps_only = false;
+                continue;
+            };
+            // Free raw bytes before importing so snapshot buffers do not stack in RAM.
+            drop(raw);
+            timestamps_only =
+                timestamps_only && remote_dispatch::meta_delta_skips_owner_sync(&delta);
             let sync_port = Arc::clone(&self.ctx.sync_port);
             let ws = WorkspaceId(workspace_id.to_string());
             let room_owned = room.clone();
-            let delta_owned = delta.clone();
+            let have_req = have_ver.clone();
             let join_res = tokio::task::spawn_blocking(move || {
-                sync_port.import_room_delta(&ws, &room_owned, delta_owned)
+                sync_port.import_room_delta_and_merge_version(
+                    &ws,
+                    &room_owned,
+                    have_req.as_deref(),
+                    delta,
+                )
             })
             .await
             .map_err(|e| {
@@ -605,32 +611,14 @@ impl CloudCoordinator {
                     format!("cloud_bridge.import_delta join failed: {e}"),
                 )
             })?;
-            drop(join_res?);
+            let merged = join_res?;
+            imported_any = true;
+            if let Some(next_ver) = merged {
+                have_ver = Some(next_ver);
+                *entry.last_pushed_version.lock() = have_ver.clone();
+            }
         }
-        Ok(())
-    }
-
-    async fn merge_imported_versions(
-        &self,
-        room: &DataPlaneRoom,
-        have_version: Option<&str>,
-        deltas: &[DataPlaneDelta],
-    ) -> Option<String> {
-        let sync_port = Arc::clone(&self.ctx.sync_port);
-        let room_owned = room.clone();
-        let have_owned = have_version.map(str::to_string);
-        let deltas_owned = deltas.to_vec();
-        tokio::task::spawn_blocking(move || {
-            sync_port.merge_imported_delta_versions(
-                &room_owned,
-                have_owned.as_deref(),
-                &deltas_owned,
-            )
-        })
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .flatten()
+        Ok((imported_any, imported_any && timestamps_only))
     }
 
     fn merge_version_strings(
@@ -719,18 +707,139 @@ impl CloudCoordinator {
             let ws = WorkspaceId(workspace_id.to_string());
             let room_owned = room.clone();
             let have_ver_req = have_ver.clone();
-            let exp = tokio::task::spawn_blocking(move || {
-                sync_port.export_room_delta(&ws, &room_owned, have_ver_req.as_deref())
-            })
-            .await
-            .map_err(|e| {
+            const OUTBOUND_FLOCK_CHUNK_BYTES: usize = 256 * 1024;
+            let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+            let export_handle = tokio::task::spawn_blocking(move || {
+                let mut send_chunk = |chunk: Vec<u8>| -> PortResult<()> {
+                    if chunk.is_empty() {
+                        return Ok(());
+                    }
+                    chunk_tx
+                        .blocking_send(chunk)
+                        .map_err(|_| PortError::retryable("outbound chunk consumer closed", None))
+                };
+                match sync_port.stream_room_delta_wire_chunks(
+                    &ws,
+                    &room_owned,
+                    have_ver_req.as_deref(),
+                    OUTBOUND_FLOCK_CHUNK_BYTES,
+                    &mut send_chunk,
+                )? {
+                    lody_ports::WireChunkExportOutcome::Streamed { server_version, .. } => {
+                        Ok(server_version)
+                    }
+                    lody_ports::WireChunkExportOutcome::Unsupported => {
+                        let res = sync_port.export_room_delta(
+                            &ws,
+                            &room_owned,
+                            have_ver_req.as_deref(),
+                        )?;
+                        let raw_opt = match res.payload {
+                            None => None,
+                            Some(DataPlaneDelta::FlockJson { bundle }) => {
+                                serde_json::to_vec(&bundle).ok()
+                            }
+                            Some(
+                                DataPlaneDelta::DocUpdate { data_base64 }
+                                | DataPlaneDelta::FlockBinary { data_base64 },
+                            ) => STANDARD.decode(&data_base64).ok(),
+                        };
+                        if let Some(raw) = raw_opt
+                            && !raw.is_empty()
+                        {
+                            send_chunk(raw)?;
+                        }
+                        Ok(res.server_version)
+                    }
+                }
+            });
+
+            let mut snap_opt: Option<TokenSnapshot> = None;
+            let mut send_err: Option<PortError> = None;
+            while let Some(raw) = chunk_rx.recv().await {
+                if raw.is_empty() {
+                    continue;
+                }
+                let wire = match self.seal_outbound_room_delta(workspace_id, room, raw) {
+                    Ok(wire) => wire,
+                    Err(err) => {
+                        send_err = Some(err);
+                        break;
+                    }
+                };
+                let snap = match snap_opt.as_mut() {
+                    Some(existing) => existing,
+                    None => match link.auth.current_or_proactive_refresh(self).await {
+                        Ok(fresh) => snap_opt.insert(fresh),
+                        Err(err) => {
+                            send_err = Some(err);
+                            break;
+                        }
+                    },
+                };
+                let mut chunk_pushed = false;
+                let mut last_err = None;
+                for _auth_attempt in 0..3 {
+                    match self
+                        .streams
+                        .append_items(
+                            &entry.stream_url,
+                            snap.token.expose_secret(),
+                            std::slice::from_ref(&wire),
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            link.auth.mark_auth_healthy(snap.generation);
+                            chunk_pushed = true;
+                            break;
+                        }
+                        Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                            match link
+                                .auth
+                                .on_gateway_unauthorized(snap.generation, &err.message, self)
+                                .await
+                            {
+                                Ok(fresh) => *snap = fresh,
+                                Err(auth_err) => {
+                                    last_err = Some(auth_err);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if !chunk_pushed {
+                    send_err = Some(last_err.unwrap_or_else(|| {
+                        PortError::retryable(
+                            "cloud_bridge.push_room_delta exhausted auth retries",
+                            None,
+                        )
+                    }));
+                    break;
+                }
+            }
+            // Drop receiver before joining so a failed upload unblocks any pending producer send.
+            drop(chunk_rx);
+            let export_res = export_handle.await.map_err(|e| {
                 PortError::new(
                     PortErrorKind::Internal,
                     format!("cloud_bridge.export_room_delta join failed: {e}"),
                 )
             });
-            let res = match exp {
-                Ok(Ok(r)) => r,
+            if let Some(err) = send_err {
+                if !err.disposition.is_auth_revoked() && err.kind != PortErrorKind::Forbidden {
+                    entry.dirty.store(true, Ordering::SeqCst);
+                }
+                Err::<(), _>(err.clone()).log_warn_if_err("cloud_bridge.push_room_delta");
+                return Err(err);
+            }
+            let server_version = match export_res {
+                Ok(Ok(ver)) => ver,
                 Ok(Err(e)) | Err(e) => {
                     if !e.disposition.is_auth_revoked() && e.kind != PortErrorKind::Forbidden {
                         entry.dirty.store(true, Ordering::SeqCst);
@@ -738,105 +847,10 @@ impl CloudCoordinator {
                     return Err(e);
                 }
             };
-            let Some(delta) = res.payload else {
-                let merged = self.merge_version_strings(
-                    room,
-                    have_ver.as_deref(),
-                    res.server_version.as_deref(),
-                );
-                if merged.is_some() {
-                    *entry.last_pushed_version.lock() = merged;
-                }
-                if !entry.dirty.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-                continue;
-            };
-            let raw_opt = match delta {
-                DataPlaneDelta::FlockJson { bundle } => serde_json::to_vec(&bundle).ok(),
-                DataPlaneDelta::DocUpdate { data_base64 }
-                | DataPlaneDelta::FlockBinary { data_base64 } => STANDARD.decode(&data_base64).ok(),
-            };
-            let Some(raw) = raw_opt else {
-                return Ok(());
-            };
-            if raw.is_empty() {
-                return Ok(());
-            }
-            let wire = match self.seal_outbound_room_delta(workspace_id, room, raw) {
-                Ok(wire) => wire,
-                Err(err) => {
-                    if !err.disposition.is_auth_revoked() && err.kind != PortErrorKind::Forbidden {
-                        entry.dirty.store(true, Ordering::SeqCst);
-                    }
-                    return Err(err);
-                }
-            };
-
-            let mut snap = match link.auth.current_or_proactive_refresh(self).await {
-                Ok(s) => s,
-                Err(err) => {
-                    if !err.disposition.is_auth_revoked() && err.kind != PortErrorKind::Forbidden {
-                        entry.dirty.store(true, Ordering::SeqCst);
-                    }
-                    return Err(err);
-                }
-            };
-
-            let mut pushed = false;
-            let mut last_err = None;
-            for _auth_attempt in 0..3 {
-                match self
-                    .streams
-                    .append_items(
-                        &entry.stream_url,
-                        snap.token.expose_secret(),
-                        std::slice::from_ref(&wire),
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        link.auth.mark_auth_healthy(snap.generation);
-                        let merged = self.merge_version_strings(
-                            room,
-                            have_ver.as_deref(),
-                            res.server_version.as_deref(),
-                        );
-                        *entry.last_pushed_version.lock() = merged;
-                        pushed = true;
-                        break;
-                    }
-                    Err(err) if err.kind == PortErrorKind::Unauthorized => {
-                        match link
-                            .auth
-                            .on_gateway_unauthorized(snap.generation, &err.message, self)
-                            .await
-                        {
-                            Ok(fresh) => snap = fresh,
-                            Err(auth_err) => {
-                                last_err = Some(auth_err);
-                                break;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        last_err = Some(err);
-                        break;
-                    }
-                }
-            }
-            if !pushed {
-                let err = last_err.unwrap_or_else(|| {
-                    PortError::retryable(
-                        "cloud_bridge.push_room_delta exhausted auth retries",
-                        None,
-                    )
-                });
-                if !err.disposition.is_auth_revoked() && err.kind != PortErrorKind::Forbidden {
-                    entry.dirty.store(true, Ordering::SeqCst);
-                }
-                Err::<(), _>(err.clone()).log_warn_if_err("cloud_bridge.push_room_delta");
-                return Err(err);
+            let merged =
+                self.merge_version_strings(room, have_ver.as_deref(), server_version.as_deref());
+            if merged.is_some() {
+                *entry.last_pushed_version.lock() = merged;
             }
             if !entry.dirty.load(Ordering::SeqCst) {
                 return Ok(());
@@ -1104,18 +1118,15 @@ impl CloudCoordinator {
             boot.snapshot_offset.as_deref(),
             boot.items,
         )?;
-        let deltas = Self::decode_deltas(entry.is_flock, opened_snapshot.as_deref(), &opened_items);
-        if !deltas.is_empty() {
-            self.import_deltas_into_local(workspace_id, room, &deltas)
-                .await?;
-            let have_ver = entry.last_pushed_version.lock().clone();
-            if let Some(merged) = self
-                .merge_imported_versions(room, have_ver.as_deref(), &deltas)
-                .await
-            {
-                *entry.last_pushed_version.lock() = Some(merged);
-            }
-        }
+        let _imported = self
+            .import_raw_deltas_and_merge_versions(
+                workspace_id,
+                room,
+                entry,
+                opened_snapshot,
+                opened_items,
+            )
+            .await?;
         Ok(boot.next_offset)
     }
 
@@ -1130,36 +1141,33 @@ impl CloudCoordinator {
         if items.is_empty() {
             return Ok(());
         }
+        let skip_owner_sync;
         let mut pending_push_err = None;
-        let mut skip_owner_sync = false;
         {
             let _guard = entry.lock.lock().await;
-            if let Err(err) = self
-                .push_room_delta_locked(workspace_id, room, entry, link)
-                .await
+            let needs_pre_push =
+                entry.dirty.load(Ordering::SeqCst) || entry.last_pushed_version.lock().is_none();
+            if needs_pre_push
+                && let Err(err) = self
+                    .push_room_delta_locked(workspace_id, room, entry, link)
+                    .await
             {
                 pending_push_err = Some(err);
             }
             let opened_items = self.open_inbound_room_items(workspace_id, room, items)?;
-            let deltas = Self::decode_deltas(entry.is_flock, None, &opened_items);
-            if !deltas.is_empty() {
-                skip_owner_sync = matches!(room, DataPlaneRoom::Meta)
-                    && remote_dispatch::meta_deltas_skip_owner_sync(&deltas);
-                self.import_deltas_into_local(workspace_id, room, &deltas)
-                    .await?;
-                let have_ver = entry.last_pushed_version.lock().clone();
-                if let Some(new_ver) = self
-                    .merge_imported_versions(room, have_ver.as_deref(), &deltas)
-                    .await
-                {
-                    *entry.last_pushed_version.lock() = Some(new_ver);
-                }
-                if let Err(err) = self
+            let (imported_any, timestamps_only) = self
+                .import_raw_deltas_and_merge_versions(workspace_id, room, entry, None, opened_items)
+                .await?;
+            skip_owner_sync = timestamps_only;
+            let needs_post_push = imported_any
+                && (entry.dirty.load(Ordering::SeqCst)
+                    || entry.last_pushed_version.lock().is_none());
+            if needs_post_push
+                && let Err(err) = self
                     .push_room_delta_locked(workspace_id, room, entry, link)
                     .await
-                {
-                    pending_push_err = Some(err);
-                }
+            {
+                pending_push_err = Some(err);
             }
         }
         if let Some(err) = pending_push_err {

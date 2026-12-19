@@ -686,6 +686,7 @@ pub(super) fn meta_delta_skips_owner_sync(delta: &DataPlaneDelta) -> bool {
     })
 }
 
+#[cfg(test)]
 pub(super) fn meta_deltas_skip_owner_sync(deltas: &[DataPlaneDelta]) -> bool {
     !deltas.is_empty() && deltas.iter().all(meta_delta_skips_owner_sync)
 }

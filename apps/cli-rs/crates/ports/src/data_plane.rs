@@ -893,6 +893,19 @@ pub struct DataPlaneSyncResult {
     pub payload: Option<DataPlaneDelta>,
 }
 
+/// Result of [`DataPlaneSyncPort::stream_room_delta_wire_chunks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireChunkExportOutcome {
+    /// Implementation does not support direct wire chunk streaming; callers fall back to
+    /// [`DataPlaneSyncPort::export_room_delta`].
+    Unsupported,
+    /// Streamed `chunk_count` wire items (0 when already up-to-date) via the callback.
+    Streamed {
+        server_version: Option<String>,
+        chunk_count: usize,
+    },
+}
+
 /// Deployment type published in machine metadata. It does not confer permissions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1399,6 +1412,25 @@ pub trait DataPlaneSyncPort: Send + Sync {
         have_version: Option<&str>,
     ) -> PortResult<DataPlaneSyncResult>;
 
+    /// Optional low-memory path that streams outbound wire items directly as bounded
+    /// raw JSON/binary chunks to `on_chunk` without materializing a `serde_json::Value`
+    /// tree or holding all chunks in memory simultaneously.
+    ///
+    /// `max_chunk_bytes` is a soft chunking target rather than a hard ceiling: a chunk
+    /// is flushed before appending an entry that would push it over `max_chunk_bytes`,
+    /// while any single valid record larger than `max_chunk_bytes` is emitted intact in
+    /// its own 1-entry chunk and is never truncated or dropped.
+    fn stream_room_delta_wire_chunks(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _have_version: Option<&str>,
+        _max_chunk_bytes: usize,
+        _on_chunk: &mut dyn FnMut(Vec<u8>) -> PortResult<()>,
+    ) -> PortResult<WireChunkExportOutcome> {
+        Ok(WireChunkExportOutcome::Unsupported)
+    }
+
     fn import_room_delta(
         &self,
         workspace_id: &WorkspaceId,
@@ -1413,6 +1445,23 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _payloads: &[DataPlaneDelta],
     ) -> PortResult<Option<String>> {
         Ok(have_version.map(str::to_string))
+    }
+
+    /// Imports one remote delta and merges its version vector into `have_version`
+    /// in a single pass so large snapshots are neither cloned nor decoded twice.
+    fn import_room_delta_and_merge_version(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        have_version: Option<&str>,
+        payload: DataPlaneDelta,
+    ) -> PortResult<Option<String>> {
+        let delta_for_merge = payload.clone();
+        drop(self.import_room_delta(workspace_id, room, payload)?);
+        Ok(self
+            .merge_imported_delta_versions(room, have_version, &[delta_for_merge])
+            .ok()
+            .flatten())
     }
 
     fn flock_get_value(
