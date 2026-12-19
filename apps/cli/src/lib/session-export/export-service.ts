@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { ScheduleRepository } from '@lody/shared/schedule-repository';
-import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { workspaceSupports } from '@lody/shared/workspace-streams-content';
 import { isLoroRepoDocDeleted, type SessionMeta, type WorkspaceId } from '@lody/shared';
@@ -9,7 +8,11 @@ import { buildSessionArtifacts, toExportSessionSummary } from './formatters';
 import { mapWithConcurrency } from './concurrency';
 import { downloadSessionAttachment } from './image-downloader';
 import { buildTranscriptMarkdown } from './markdown';
-import { prepareExportOutputDir } from './output-dir';
+import {
+  prepareExportOutputDir,
+  writeExportFile,
+  type ExportPermissionOptions,
+} from './output-dir';
 import { encodeExportPathSegment, joinExportPath } from './path-utils';
 import { fetchWorkspaceUsageBundle } from './workspace-usage';
 import type { ExportManifest, ExportSessionSummary } from './types';
@@ -57,24 +60,38 @@ function sortSessionsByCreatedAt(sessions: SessionMeta[]): SessionMeta[] {
   });
 }
 
-async function writeJson(filePath: string, value: unknown): Promise<void> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+async function writeJson(
+  filePath: string,
+  value: unknown,
+  options?: ExportPermissionOptions
+): Promise<void> {
+  await writeExportFile(filePath, `${JSON.stringify(value, null, 2)}\n`, options);
 }
 
-async function writeText(filePath: string, value: string): Promise<void> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, value, 'utf8');
+async function writeText(
+  filePath: string,
+  value: string,
+  options?: ExportPermissionOptions
+): Promise<void> {
+  await writeExportFile(filePath, value, options);
 }
 
-async function writeRepoMetaJson(manager: LoroDocumentManager, outputDir: string): Promise<void> {
+async function writeRepoMetaJson(
+  manager: LoroDocumentManager,
+  outputDir: string,
+  options?: ExportPermissionOptions
+): Promise<void> {
   if (manager.repo.metadataMode === 'external') {
-    await writeJson(path.join(outputDir, 'meta.json'), { docs: await manager.repo.listDoc() });
+    await writeJson(
+      path.join(outputDir, 'meta.json'),
+      { docs: await manager.repo.listDoc() },
+      options
+    );
     return;
   }
   const meta = (manager.repo as unknown as RepoWithMetaFlock).metaFlock;
   const exported = await Promise.resolve(meta.exportJson(undefined, Date.now()));
-  await writeJson(path.join(outputDir, 'meta.json'), exported);
+  await writeJson(path.join(outputDir, 'meta.json'), exported, options);
 }
 
 async function loadSessionMetas(manager: LoroDocumentManager): Promise<SessionMeta[]> {
@@ -160,19 +177,33 @@ async function exportSession(args: {
     }));
   }
 
-  await writeJson(path.join(sessionDir, 'transcript.json'), {
-    session: summary,
-    turns: artifacts.transcript,
-  });
+  const permissionOptions: ExportPermissionOptions = {
+    encrypted: args.contentMode === 'e2ee',
+    rootDir: args.outputDir,
+  };
+
+  await writeJson(
+    path.join(sessionDir, 'transcript.json'),
+    {
+      session: summary,
+      turns: artifacts.transcript,
+    },
+    permissionOptions
+  );
   await writeText(
     path.join(sessionDir, 'transcript.md'),
     buildTranscriptMarkdown({
       session: summary,
       turns: artifacts.transcript,
       attachments,
-    })
+    }),
+    permissionOptions
   );
-  await writeJson(path.join(sessionDir, 'artifacts', 'attachments', 'index.json'), attachments);
+  await writeJson(
+    path.join(sessionDir, 'artifacts', 'attachments', 'index.json'),
+    attachments,
+    permissionOptions
+  );
 
   return {
     ...summary,
@@ -184,10 +215,15 @@ export async function exportWorkspaceData(
   options: ExportWorkspaceDataOptions
 ): Promise<{ manifest: ExportManifest; sessionIndex: SessionIndexEntry[]; warnings: string[] }> {
   const contentMode = z.enum(['plaintext', 'e2ee']).optional().parse(options.workspace.contentMode);
+  const encrypted = contentMode === 'e2ee';
+  const permissionOptions: ExportPermissionOptions = {
+    encrypted,
+    rootDir: options.outputDir,
+  };
   const downloadImages = options.downloadImages !== false;
   const warnings: string[] = [];
-  await prepareExportOutputDir(options.outputDir);
-  await writeRepoMetaJson(options.manager, options.outputDir);
+  await prepareExportOutputDir(options.outputDir, { encrypted });
+  await writeRepoMetaJson(options.manager, options.outputDir, permissionOptions);
 
   const allSessions = await loadSessionMetas(options.manager);
   const selectedSessions = sortSessionsByCreatedAt(allSessions);
@@ -207,7 +243,11 @@ export async function exportWorkspaceData(
       })
   );
 
-  await writeJson(path.join(options.outputDir, 'sessions', 'index.json'), sessionIndex);
+  await writeJson(
+    path.join(options.outputDir, 'sessions', 'index.json'),
+    sessionIndex,
+    permissionOptions
+  );
 
   const scheduleIndex: { scheduleId: string; title: string }[] = [];
   if (
@@ -232,22 +272,33 @@ export async function exportWorkspaceData(
         'schedules',
         encodeExportPathSegment(id, 'schedule')
       );
-      await writeJson(path.join(directory, 'schedule.json'), document);
+      await writeJson(path.join(directory, 'schedule.json'), document, permissionOptions);
       await writeText(
         path.join(directory, 'schedule.md'),
-        `# ${document.definition.title}\n\n${document.prompt}\n`
+        `# ${document.definition.title}\n\n${document.prompt}\n`,
+        permissionOptions
       );
       scheduleIndex.push({ scheduleId: id, title: document.definition.title });
     }
-    await writeJson(path.join(options.outputDir, 'schedules', 'index.json'), scheduleIndex);
+    await writeJson(
+      path.join(options.outputDir, 'schedules', 'index.json'),
+      scheduleIndex,
+      permissionOptions
+    );
     const scheduleRegistry = await options.manager.repo.openFlockDoc(
       getScheduleRegistryFlockDocId(options.workspace.id as WorkspaceId)
     );
-    await writeJson(path.join(options.outputDir, 'schedules', 'registry.json'), [
-      ...scheduleRegistry.flock.scan(),
-    ]);
+    await writeJson(
+      path.join(options.outputDir, 'schedules', 'registry.json'),
+      [...scheduleRegistry.flock.scan()],
+      permissionOptions
+    );
   } else {
-    await writeJson(path.join(options.outputDir, 'schedules', 'index.json'), scheduleIndex);
+    await writeJson(
+      path.join(options.outputDir, 'schedules', 'index.json'),
+      scheduleIndex,
+      permissionOptions
+    );
   }
 
   let usageExported = false;
@@ -258,11 +309,13 @@ export async function exportWorkspaceData(
     });
     await writeJson(
       path.join(options.outputDir, 'usage', 'workspace-summary.json'),
-      usageBundle.summary
+      usageBundle.summary,
+      permissionOptions
     );
     await writeJson(
       path.join(options.outputDir, 'usage', 'workspace-timeline.json'),
-      usageBundle.timelines
+      usageBundle.timelines,
+      permissionOptions
     );
     usageExported = true;
   } catch (error) {
@@ -284,6 +337,6 @@ export async function exportWorkspaceData(
     usageExported,
   };
 
-  await writeJson(path.join(options.outputDir, 'manifest.json'), manifest);
+  await writeJson(path.join(options.outputDir, 'manifest.json'), manifest, permissionOptions);
   return { manifest, sessionIndex, warnings };
 }
