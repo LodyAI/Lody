@@ -91,31 +91,38 @@ export async function runIncompatibleE2eeResetAndPrepare(input: {
     }
   }
 
-  let resetHandled = false
-  if (hasDeviceCredential) {
-    try {
-      await ipc.e2ee.resetLocalAgent({ workspaceId, resetId, confirm: true })
-      resetHandled = true
-    } catch (resetError) {
-      const code = readRepairErrorCode(resetError)
-      if (!DESKTOP_CREDENTIAL_UNAVAILABLE_CODES.has(code)) {
-        throw resetError
+  try {
+    let resetHandled = false
+    if (hasDeviceCredential) {
+      try {
+        await ipc.e2ee.resetLocalAgent({ workspaceId, resetId, confirm: true })
+        resetHandled = true
+      } catch (resetError) {
+        const code = readRepairErrorCode(resetError)
+        if (!DESKTOP_CREDENTIAL_UNAVAILABLE_CODES.has(code)) {
+          throw resetError
+        }
+        hasDeviceCredential = false
       }
-      hasDeviceCredential = false
     }
-  }
 
-  if (!resetHandled) {
-    await ipc.cli.resetIncompatibleLocalE2ee({ workspaceId, resetId })
-    return { outcome: 'reset_only_done', openedForRepair }
-  }
+    if (!resetHandled) {
+      await ipc.cli.resetIncompatibleLocalE2ee({ workspaceId, resetId })
+      return { outcome: 'reset_only_done', openedForRepair }
+    }
 
-  const material = await ipc.e2ee.prepareLocalAgent(workspaceId)
-  return {
-    outcome: 'confirm_pair',
-    pairingSessionId: material.pairingSessionId,
-    protection: material.protection,
-    openedForRepair
+    const material = await ipc.e2ee.prepareLocalAgent(workspaceId)
+    return {
+      outcome: 'confirm_pair',
+      pairingSessionId: material.pairingSessionId,
+      protection: material.protection,
+      openedForRepair
+    }
+  } catch (error) {
+    if (openedForRepair) {
+      await ipc.e2ee.close(workspaceId).catch(() => {})
+    }
+    throw error
   }
 }
 
