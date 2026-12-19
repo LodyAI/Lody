@@ -17,7 +17,7 @@ use loro_repo_client::loro_repo_types::{RoomKey, WireValue};
 use loro_repo_client::{Namespace, ReadMode};
 use serde_json::{Value, json};
 
-use super::roost_access::pregate_workspace_write;
+use super::roost_access::{is_doc_soft_deleted, pregate_workspace_write};
 use super::{best_effort_feature_rpc, now_epoch_ms, read_mode, resolve_s1_ctx};
 use super::{decode_params, encode_result};
 use crate::catalog_sync::{CatalogMutationOps, map_to_flock_rows, scan_flock_room_all};
@@ -170,7 +170,11 @@ pub(super) async fn handle_schedules(
     if let Ok(meta_scan) = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await {
         let meta_rows = map_to_flock_rows(&meta_scan.rows);
         for mid in online_machines_or_known_ids(&online_machines, &meta_rows) {
-            let m = doc_fields_from_meta(&meta_rows, &format!("machine-{mid}"));
+            let doc_id = format!("machine-{mid}");
+            if is_doc_soft_deleted(&meta_rows, &doc_id) {
+                continue;
+            }
+            let m = doc_fields_from_meta(&meta_rows, &doc_id);
             if let Some(tz) = m.get("timeZone").and_then(Value::as_str) {
                 machine_time_zones.insert(mid.clone(), Value::String(tz.to_string()));
             }
@@ -446,7 +450,11 @@ async fn read_machine_os(
         .await
         .ok()?;
     let rows = map_to_flock_rows(&scan.rows);
-    doc_fields_from_meta(&rows, &format!("machine-{machine_id}"))
+    let doc_id = format!("machine-{machine_id}");
+    if is_doc_soft_deleted(&rows, &doc_id) {
+        return None;
+    }
+    doc_fields_from_meta(&rows, &doc_id)
         .into_iter()
         .find(|(k, _)| k == "os")
         .and_then(|(_, v)| v.as_str().map(ToOwned::to_owned))
@@ -2004,7 +2012,11 @@ pub(super) fn schedule_machine(
     meta_rows: &[FlockRow],
     machine_id: &str,
 ) -> (String, Option<String>) {
-    let fields = doc_fields_from_meta(meta_rows, &format!("machine-{machine_id}"));
+    let doc_id = format!("machine-{machine_id}");
+    if is_doc_soft_deleted(meta_rows, &doc_id) {
+        return (String::new(), None);
+    }
+    let fields = doc_fields_from_meta(meta_rows, &doc_id);
     let text = |k: &str| {
         fields
             .get(k)

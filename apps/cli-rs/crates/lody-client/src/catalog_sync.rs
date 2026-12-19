@@ -13,7 +13,7 @@ use lody_mobile_projection::{
     Catalog, CatalogDeltaEmitter, CatalogLabels, FlockRow, MachinePresence, Project,
     SyncErrorReason, build_creation_options, creation_options_changed_envelope,
     doc_fields_from_meta, machine_presence_envelope, project_machine_presence, project_rows,
-    sync_error_envelope,
+    session_present, sync_error_envelope,
 };
 use lody_ports::{
     ClockPort, MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
@@ -598,6 +598,9 @@ impl WorkspaceCatalogCoordinator {
         let data = self.data.lock();
         let meta_flock = map_to_flock_rows(&data.meta.rows);
         let doc_id = session_doc_id(&SessionId(session_id.to_string()));
+        if !session_present(&meta_flock, &doc_id) {
+            return None;
+        }
         let fields = doc_fields_from_meta(&meta_flock, &doc_id);
         if fields.is_empty() {
             None

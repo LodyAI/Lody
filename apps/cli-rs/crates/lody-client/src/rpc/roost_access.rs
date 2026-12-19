@@ -76,6 +76,24 @@ fn parse_positive_protocol_version(value: Option<&Value>) -> u64 {
     0
 }
 
+/// Returns `true` when `:meta` explicitly marks `doc_id` as soft-deleted (`["e", doc_id] = false`).
+///
+/// Matches `session_present` semantics: omitting `["e", doc_id]` returns `false` so unit tests
+/// seeding only `["m", doc_id, ...]` rows remain valid, while production `mark_doc_deleted` /
+/// `machineSettings(remove)` tombstones fail closed immediately.
+pub(crate) fn is_doc_soft_deleted(meta_rows: &[FlockRow], doc_id: &str) -> bool {
+    let mut e_val: Option<&Value> = None;
+    for row in meta_rows {
+        if row.key.len() == 2
+            && row.key[0].as_str() == Some("e")
+            && row.key[1].as_str() == Some(doc_id)
+        {
+            e_val = row.value.as_ref();
+        }
+    }
+    e_val == Some(&Value::Bool(false))
+}
+
 pub(crate) fn machine_fields_from_rows(
     meta_rows: &[FlockRow],
     machine_id: &str,
@@ -85,6 +103,9 @@ pub(crate) fn machine_fields_from_rows(
         return None;
     }
     let doc_id = format!("machine-{trimmed}");
+    if is_doc_soft_deleted(meta_rows, &doc_id) {
+        return None;
+    }
     let fields: BTreeMap<String, Value> = doc_fields_from_meta(meta_rows, &doc_id)
         .into_iter()
         .collect();
@@ -2483,6 +2504,33 @@ mod tests {
                 Some(&stale_mf_v5),
                 &other_machine_meta,
                 "m-deleted",
+                true,
+                true,
+            ),
+            "loro"
+        );
+
+        // 7. Production soft-delete (`["e", "machine-{mid}"] = false`) with surviving
+        //    `["m", "machine-{mid}", "protocolCapabilities"]` fails closed (`None`) and cannot be
+        //    resurrected by stale `:mf:`, while omitting `["e", ...]` preserves test compatibility.
+        let soft_deleted_meta = vec![
+            FlockRow {
+                key: vec![json!("e"), json!("machine-m-tomb")],
+                value: Some(Value::Bool(false)),
+            },
+            machine_row(
+                "m-tomb",
+                "protocolCapabilities",
+                json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+            ),
+        ];
+        assert!(is_doc_soft_deleted(&soft_deleted_meta, "machine-m-tomb"));
+        assert!(machine_fields_from_rows(&soft_deleted_meta, "m-tomb").is_none());
+        assert_eq!(
+            resolve_new_session_history_backend_from_sources(
+                Some(&stale_mf_v5),
+                &soft_deleted_meta,
+                "m-tomb",
                 true,
                 true,
             ),

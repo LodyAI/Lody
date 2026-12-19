@@ -1138,6 +1138,17 @@ async fn resolve_session_coord(
             "invalid_params: workspaceId is required",
         ));
     };
+    // Dispatch directly to an attached S2 coordinator so `openSession`/`ensureSession`/
+    // `loadOlderSession` run `resolve_e2ee_custody_state`, halt/purge/emit
+    // `SessionEventPayload(offline, refused)`, and return canonical `Forbidden("e2ee_*")`
+    // without failing upstream in `open_namespace`/`enforce_workspace_gate`.
+    if let Some(coord) = runtime.get_s2_workspace(&ws) {
+        return Ok(coord);
+    }
+    // Cold workspace: enforce canonical E2EE read pre-gate before `ensure_s2_workspace`
+    // so locked/upgrade/revoked/unknown/corrupt workspaces return canonical `Forbidden("e2ee_*")`
+    // without emitting spurious `E2eeStateEvent(Error)`.
+    check_workspace_e2ee_read_pregate(runtime, &ws).await?;
     let (_, _, coord) = runtime.ensure_s2_workspace(&ws).await?;
     Ok(coord)
 }
@@ -2015,7 +2026,11 @@ async fn create_proposed_schedule(
     };
     let scan = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await?;
     let meta_rows = map_to_flock_rows(&scan.rows);
-    let session = doc_fields_from_meta(&meta_rows, &format!("session-{session_id}"));
+    let session_room = format!("session-{session_id}");
+    if !session_present(&meta_rows, &session_room) {
+        return Err(proposal_error("proposal_unavailable"));
+    }
+    let session = doc_fields_from_meta(&meta_rows, &session_room);
     if session.is_empty() {
         return Err(proposal_error("proposal_unavailable"));
     }

@@ -2199,6 +2199,20 @@ impl WorkspaceSessionCoordinator {
         st.tasks = spawned;
     }
 
+    async fn verify_custody_before_session_access(self: &Arc<Self>) -> PortResult<()> {
+        if let CustodyVerdict::Terminal {
+            reason,
+            sync_state,
+            purge_cache,
+        } = resolve_e2ee_custody_state(self.e2ee_engine.as_ref(), &self.workspace_id).await
+        {
+            let err = PortError::new(PortErrorKind::Forbidden, reason.clone());
+            self.halt_for_e2ee_with_source(&reason, sync_state, purge_cache, HaltSource::Custody);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn open_session(
         self: &Arc<Self>,
         params: OpenSessionParams,
@@ -2242,6 +2256,7 @@ impl WorkspaceSessionCoordinator {
         };
         self.prune_session_refresh_gates(&evicted);
 
+        self.verify_custody_before_session_access().await?;
         self.spawn_session_observers(&sid);
         self.emit_subscriptions_if_changed(false);
         self.refresh_session(&sid, true, true).await?;
@@ -2282,7 +2297,7 @@ impl WorkspaceSessionCoordinator {
 
     pub(crate) async fn ensure_session(self: &Arc<Self>, session_id: String) -> PortResult<()> {
         let sid = SessionId(session_id.clone());
-        let already_synced = {
+        {
             let mut store = self.store.lock();
             store.reserved.insert(sid.clone());
             let order_seq = store.bump_order();
@@ -2302,7 +2317,15 @@ impl WorkspaceSessionCoordinator {
                 created
             });
             entry.order_seq = order_seq;
-            entry.synced && !entry.e2ee_halted && active_halt.is_none()
+        }
+        self.verify_custody_before_session_access().await?;
+        let already_synced = {
+            let store = self.store.lock();
+            store.workspace_e2ee_halt.is_none()
+                && store
+                    .sessions
+                    .get(&sid)
+                    .is_some_and(|st| st.synced && !st.e2ee_halted)
         };
         self.spawn_session_observers(&sid);
         self.emit_subscriptions_if_changed(false);
@@ -2345,16 +2368,7 @@ impl WorkspaceSessionCoordinator {
     ) -> PortResult<()> {
         let sid = SessionId(params.session_id.clone());
         let encrypted = self.is_encrypted_workspace();
-        if let CustodyVerdict::Terminal {
-            reason: term_reason,
-            sync_state: term_sync,
-            purge_cache: purge,
-        } = resolve_e2ee_custody_state(self.e2ee_engine.as_ref(), &self.workspace_id).await
-        {
-            let err = PortError::new(PortErrorKind::Forbidden, term_reason.clone());
-            self.halt_for_e2ee_with_source(&term_reason, term_sync, purge, HaltSource::Custody);
-            return Err(err);
-        }
+        self.verify_custody_before_session_access().await?;
         enum Mode {
             NotReady,
             NoOp,

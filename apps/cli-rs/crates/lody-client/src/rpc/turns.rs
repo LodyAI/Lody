@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use super::roost_access::{
     RoostReadSync, assert_roost_write_allowed, assert_roost_write_allowed_local,
     check_encrypted_e2ee_write_gate, check_workspace_e2ee_read_pregate,
-    find_latest_roost_user_turn, is_roost_session, machine_fields_from_rows,
+    find_latest_roost_user_turn, is_doc_soft_deleted, is_roost_session, machine_fields_from_rows,
     machine_rows_declare_protocol_capabilities, pregate_workspace_write,
     read_session_doc_root_strict, resolve_new_session_history_backend_from_sources,
     roost_read_sync,
@@ -1158,6 +1158,14 @@ async fn handle_create_session_inner(
             "createSession",
             CreateSessionResult::Rejected {
                 reason: Some(CreateSessionRejectReason::AgentUnavailable),
+            },
+        );
+    }
+    if is_doc_soft_deleted(&meta_rows, &format!("machine-{machine_id}")) {
+        return encode_result(
+            "createSession",
+            CreateSessionResult::Rejected {
+                reason: Some(CreateSessionRejectReason::MachineUnavailable),
             },
         );
     }

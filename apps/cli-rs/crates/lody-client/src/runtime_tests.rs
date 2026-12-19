@@ -1207,3 +1207,456 @@ async fn execute_fail_closed_allowlist_blocks_all_mutations_unknowns_and_non_pla
 
     drop(std::fs::remove_dir_all(&dir));
 }
+
+/// Simulates production `LoroE2eeRuntimeEngine::open_inbound_bytes` unnormalized errors
+/// (`upgrade_required:*`, `pending_wipe:*`, `revoked:*`, `Unavailable("e2ee workspace is locked")`,
+/// `Internal("corrupt_custody")`) so any regression calling `open_namespace`/`enforce_workspace_gate`
+/// ahead of `get_s2_workspace` or `check_workspace_e2ee_read_pregate` fails immediately.
+struct ProdLikeCustodyE2eeEngine {
+    modes: RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
+    states_v2: RwLock<BTreeMap<WorkspaceId, PortResult<Option<E2eeStateV2>>>>,
+}
+
+impl ProdLikeCustodyE2eeEngine {
+    fn new() -> Self {
+        Self {
+            modes: RwLock::new(BTreeMap::new()),
+            states_v2: RwLock::new(BTreeMap::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl ClientE2eeEngine for ProdLikeCustodyE2eeEngine {
+    fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+        self.modes.read().get(workspace_id).cloned()
+    }
+
+    fn verify_and_pin_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+        mode: &WorkspaceSecurityMode,
+    ) -> PortResult<()> {
+        self.modes
+            .write()
+            .insert(workspace_id.clone(), mode.clone());
+        Ok(())
+    }
+
+    fn workspace_security_mode(&self, workspace_id: &WorkspaceId) -> WorkspaceSecurityMode {
+        self.modes
+            .read()
+            .get(workspace_id)
+            .cloned()
+            .unwrap_or(WorkspaceSecurityMode::Unknown)
+    }
+
+    async fn open_inbound_bytes(&self, ws: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
+        match self.workspace_security_mode(ws) {
+            WorkspaceSecurityMode::Plaintext => Ok(bytes.to_vec()),
+            WorkspaceSecurityMode::Unknown => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!("workspace '{}' security mode is unverified", ws.0),
+            )),
+            WorkspaceSecurityMode::Encrypted { .. } => match self.state_v2(ws).await {
+                Ok(Some(E2eeStateV2::Unlocked { .. } | E2eeStateV2::SealingHeld { .. })) => {
+                    Ok(bytes.to_vec())
+                }
+                Ok(Some(E2eeStateV2::UpgradeRequired {
+                    upgrade_required, ..
+                })) => Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!("upgrade_required:{upgrade_required}"),
+                )),
+                Ok(Some(E2eeStateV2::PendingWipe { wiped_reason, .. })) => Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!("pending_wipe:{wiped_reason}"),
+                )),
+                Ok(Some(E2eeStateV2::Wiped { wiped_reason, .. })) => Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!("revoked:{wiped_reason}"),
+                )),
+                Ok(Some(E2eeStateV2::Locked { .. })) => Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "e2ee workspace is locked",
+                )),
+                Ok(_) => Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "e2ee workspace is locked or uninitialized",
+                )),
+                Err(err) => Err(err),
+            },
+        }
+    }
+
+    async fn seal_outbound_bytes(&self, _ws: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
+        Ok(bytes.to_vec())
+    }
+
+    async fn state_v2(&self, workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
+        match self.states_v2.read().get(workspace_id) {
+            Some(Ok(state)) => Ok(state.clone()),
+            Some(Err(err)) => Err(PortError::new(err.kind, err.message.clone())),
+            None => Ok(None),
+        }
+    }
+}
+
+fn spawn_minimal_session_repo_server(
+    server_io: tokio::io::DuplexStream,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        loop {
+            let mut len_buf = [0u8; 4];
+            if reader.read_exact(&mut len_buf).await.is_err() {
+                break;
+            }
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                break;
+            };
+            let reply = match env.request {
+                ClientRequest::DocRead { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::DocSnapshot {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        value: serde_json::from_value(json!({ "history": [] })).expect("doc"),
+                    },
+                },
+                ClientRequest::RoostRead { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::DocSnapshot {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        value: serde_json::from_value(json!({
+                            "data": { "headers": [], "has_more": false }
+                        }))
+                        .expect("roost"),
+                    },
+                },
+                _ => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                    },
+                },
+            };
+            if let Ok(frame) = encode_length_prefixed(&reply) {
+                drop(writer.write_all(&frame).await);
+            }
+        }
+    })
+}
+
+/// Regression for `#435` P1-1 (`REQ-E2EE-26/28/29/30`):
+/// `runtime_call(Some(&ws), "openSession" | "ensureSession" | "loadOlderSession", ...)` on BOTH
+/// cold (`get_s2_workspace == None`) and warm attached (`get_s2_workspace == Some`) workspaces in
+/// `UpgradeRequired`, `PendingWipe`, `Locked`, `Unknown`, and `CorruptCustody` MUST:
+/// 1. Return exact canonical `PortErrorKind::Forbidden("e2ee_*")` (never raw `open_inbound_bytes`
+///    errors or `Unavailable`),
+/// 2. Emit ZERO spurious `E2eeStateEvent(Error)`, and
+/// 3. When warm, route directly to `WorkspaceSessionCoordinator` so it halts/purges and broadcasts
+///    `SessionEventPayload(offline, refused, reason="e2ee_*")`.
+#[tokio::test]
+async fn open_ensure_load_older_session_custody_routing_warm_and_cold_canonical_errors_and_broadcast()
+ {
+    let dir = std::env::temp_dir().join(format!("lody-rt-p1-1-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let (client_io, server_io) = duplex(65_536);
+    let srv = spawn_minimal_session_repo_server(server_io);
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ProdLikeCustodyE2eeEngine::new());
+    let profile = test_profile();
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    struct CustodyScenario {
+        label: &'static str,
+        mode: WorkspaceSecurityMode,
+        state_res: PortResult<Option<E2eeStateV2>>,
+        expected_reason: &'static str,
+        expected_http: Option<u64>,
+    }
+
+    let g = "a".repeat(64);
+    let scenarios = [
+        CustodyScenario {
+            label: "UpgradeRequired",
+            mode: WorkspaceSecurityMode::Encrypted {
+                genesis_hash: g.clone(),
+            },
+            state_res: Ok(Some(E2eeStateV2::UpgradeRequired {
+                workspace_id: WorkspaceId("placeholder".to_string()),
+                upgrade_required: "v99".to_string(),
+            })),
+            expected_reason: "e2ee_upgrade_required",
+            expected_http: None,
+        },
+        CustodyScenario {
+            label: "PendingWipe",
+            mode: WorkspaceSecurityMode::Encrypted {
+                genesis_hash: g.clone(),
+            },
+            state_res: Ok(Some(E2eeStateV2::PendingWipe {
+                workspace_id: WorkspaceId("placeholder".to_string()),
+                wiped_reason: "device_removed".to_string(),
+            })),
+            expected_reason: "e2ee_device_revoked",
+            expected_http: Some(403),
+        },
+        CustodyScenario {
+            label: "Locked",
+            mode: WorkspaceSecurityMode::Encrypted {
+                genesis_hash: g.clone(),
+            },
+            state_res: Ok(Some(E2eeStateV2::Locked {
+                workspace_id: WorkspaceId("placeholder".to_string()),
+                genesis_hash: Some(g.clone()),
+            })),
+            expected_reason: "e2ee_workspace_locked",
+            expected_http: None,
+        },
+        CustodyScenario {
+            label: "Unknown",
+            mode: WorkspaceSecurityMode::Unknown,
+            state_res: Ok(None),
+            expected_reason: "e2ee_workspace_locked",
+            expected_http: None,
+        },
+        CustodyScenario {
+            label: "CorruptCustody",
+            mode: WorkspaceSecurityMode::Encrypted {
+                genesis_hash: g.clone(),
+            },
+            state_res: Err(PortError::new(
+                PortErrorKind::Internal,
+                "corrupt_custody: sqlite page checksum failed",
+            )),
+            expected_reason: "e2ee_workspace_locked",
+            expected_http: None,
+        },
+    ];
+
+    let methods = ["openSession", "ensureSession", "loadOlderSession"];
+
+    // Part A: Cold workspaces (`get_s2_workspace == None`) -> canonical `Forbidden("e2ee_*")` and
+    // zero spurious `E2eeStateEvent(Error)`.
+    for (idx, sc) in scenarios.iter().enumerate() {
+        let label = sc.label;
+        let expected_reason = sc.expected_reason;
+        let ws_cold = WorkspaceId(format!("ws-cold-{idx}"));
+        if !matches!(sc.mode, WorkspaceSecurityMode::Unknown) {
+            e2ee.modes.write().insert(ws_cold.clone(), sc.mode.clone());
+        }
+        let adapted = match &sc.state_res {
+            Ok(Some(E2eeStateV2::UpgradeRequired {
+                upgrade_required, ..
+            })) => Ok(Some(E2eeStateV2::UpgradeRequired {
+                workspace_id: ws_cold.clone(),
+                upgrade_required: upgrade_required.clone(),
+            })),
+            Ok(Some(E2eeStateV2::PendingWipe { wiped_reason, .. })) => {
+                Ok(Some(E2eeStateV2::PendingWipe {
+                    workspace_id: ws_cold.clone(),
+                    wiped_reason: wiped_reason.clone(),
+                }))
+            }
+            Ok(Some(E2eeStateV2::Locked { genesis_hash, .. })) => Ok(Some(E2eeStateV2::Locked {
+                workspace_id: ws_cold.clone(),
+                genesis_hash: genesis_hash.clone(),
+            })),
+            Ok(other) => Ok(other.clone()),
+            Err(err) => Err(PortError::new(err.kind, err.message.clone())),
+        };
+        e2ee.states_v2.write().insert(ws_cold.clone(), adapted);
+        assert!(runtime.get_s2_workspace(&ws_cold).is_none());
+
+        for method in methods {
+            let mut rx = runtime.event_bus.subscribe();
+            let err = runtime
+                .runtime_call(
+                    Some(&ws_cold),
+                    method,
+                    json!({ "workspaceId": ws_cold.0, "sessionId": "s-cold" }),
+                )
+                .await
+                .expect_err(&format!("cold {label}/{method} must fail closed"));
+            assert_eq!(
+                err.kind,
+                PortErrorKind::Forbidden,
+                "cold {label}/{method}: {err:?}"
+            );
+            assert_eq!(
+                err.message, expected_reason,
+                "cold {label}/{method}: {err:?}"
+            );
+            assert!(
+                runtime.get_s2_workspace(&ws_cold).is_none(),
+                "cold {label}/{method} must not attach S2 workspace"
+            );
+            while let Ok(ev) = rx.try_recv() {
+                if let ClientEventKind::Runtime { event_json } = ev.kind
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&event_json)
+                {
+                    assert!(
+                        !(val["method"] == "e2eeState" && val["payload"]["state"] == "error"),
+                        "cold {label}/{method} emitted spurious E2eeStateEvent(Error): {val}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Part B: Warm attached workspaces (`get_s2_workspace == Some`) -> dispatches straight to
+    // coordinator, returns canonical `Forbidden("e2ee_*")`, emits zero spurious
+    // `E2eeStateEvent(Error)`, and broadcasts `SessionEventPayload(offline, refused, reason)`.
+    for (s_idx, sc) in scenarios.iter().enumerate() {
+        let label = sc.label;
+        let expected_reason = sc.expected_reason;
+        let expected_http = sc.expected_http;
+        for (m_idx, method) in methods.iter().enumerate() {
+            let ws_warm = WorkspaceId(format!("ws-warm-{s_idx}-{m_idx}"));
+            e2ee.modes.write().insert(
+                ws_warm.clone(),
+                WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: g.clone(),
+                },
+            );
+            e2ee.states_v2.write().insert(
+                ws_warm.clone(),
+                Ok(Some(E2eeStateV2::Unlocked {
+                    workspace_id: ws_warm.clone(),
+                    genesis_hash: g.clone(),
+                    epoch: Some(1),
+                    can_seal_writes: true,
+                    installed_epochs: vec![1],
+                    write_grace_deadline_ms: None,
+                })),
+            );
+            runtime
+                .runtime_call(
+                    Some(&ws_warm),
+                    "openSession",
+                    json!({ "workspaceId": ws_warm.0, "sessionId": "s-warm" }),
+                )
+                .await
+                .expect("warm openSession while unlocked");
+            assert!(runtime.get_s2_workspace(&ws_warm).is_some());
+
+            // Transition custody WITHOUT pre-latching `workspace_e2ee_halt`.
+            if matches!(sc.mode, WorkspaceSecurityMode::Unknown) {
+                e2ee.modes.write().remove(&ws_warm);
+                e2ee.states_v2.write().remove(&ws_warm);
+            } else {
+                let adapted = match &sc.state_res {
+                    Ok(Some(E2eeStateV2::UpgradeRequired {
+                        upgrade_required, ..
+                    })) => Ok(Some(E2eeStateV2::UpgradeRequired {
+                        workspace_id: ws_warm.clone(),
+                        upgrade_required: upgrade_required.clone(),
+                    })),
+                    Ok(Some(E2eeStateV2::PendingWipe { wiped_reason, .. })) => {
+                        Ok(Some(E2eeStateV2::PendingWipe {
+                            workspace_id: ws_warm.clone(),
+                            wiped_reason: wiped_reason.clone(),
+                        }))
+                    }
+                    Ok(Some(E2eeStateV2::Locked { genesis_hash, .. })) => {
+                        Ok(Some(E2eeStateV2::Locked {
+                            workspace_id: ws_warm.clone(),
+                            genesis_hash: genesis_hash.clone(),
+                        }))
+                    }
+                    Ok(other) => Ok(other.clone()),
+                    Err(err) => Err(PortError::new(err.kind, err.message.clone())),
+                };
+                e2ee.states_v2.write().insert(ws_warm.clone(), adapted);
+            }
+
+            let mut rx = runtime.event_bus.subscribe();
+            let err = runtime
+                .runtime_call(
+                    Some(&ws_warm),
+                    method,
+                    json!({ "workspaceId": ws_warm.0, "sessionId": "s-warm" }),
+                )
+                .await
+                .expect_err(&format!("warm {label}/{method} must fail closed"));
+            assert_eq!(
+                err.kind,
+                PortErrorKind::Forbidden,
+                "warm {label}/{method}: {err:?}"
+            );
+            assert_eq!(
+                err.message, expected_reason,
+                "warm {label}/{method}: {err:?}"
+            );
+
+            let mut saw_refused_broadcast = false;
+            while let Ok(ev) = rx.try_recv() {
+                if let ClientEventKind::Runtime { event_json } = ev.kind
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&event_json)
+                {
+                    assert!(
+                        !(val["method"] == "e2eeState" && val["payload"]["state"] == "error"),
+                        "warm {label}/{method} emitted spurious E2eeStateEvent(Error): {val}"
+                    );
+                    if val["method"] == "session"
+                        && val["workspaceId"] == ws_warm.0
+                        && val["payload"]["sessionId"] == "s-warm"
+                        && let Some(raw_sess) = val["payload"]["session"].as_str()
+                        && let Ok(sess) = serde_json::from_str::<serde_json::Value>(raw_sess)
+                    {
+                        let http_matches = match expected_http {
+                            Some(code) => sess["historySync"]["httpStatus"] == json!(code),
+                            None => sess["historySync"]["httpStatus"].is_null(),
+                        };
+                        if sess["status"] == "offline"
+                            && sess["reason"] == expected_reason
+                            && sess["historySync"]["phase"] == "refused"
+                            && http_matches
+                        {
+                            saw_refused_broadcast = true;
+                        }
+                    }
+                }
+            }
+            assert!(
+                saw_refused_broadcast,
+                "warm {label}/{method} MUST broadcast SessionEventPayload(offline, refused, reason={expected_reason})"
+            );
+        }
+    }
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}

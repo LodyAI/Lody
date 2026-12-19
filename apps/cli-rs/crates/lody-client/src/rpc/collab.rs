@@ -31,8 +31,9 @@ use loro_repo_client::ReadMode;
 use serde_json::{Value, json};
 
 use super::roost_access::{
-    check_workspace_e2ee_read_pregate, is_roost_session, pregate_workspace_write,
-    read_full_roost_history, read_session_doc_root_strict, roost_read_sync,
+    check_workspace_e2ee_read_pregate, is_doc_soft_deleted, is_roost_session,
+    pregate_workspace_write, read_full_roost_history, read_session_doc_root_strict,
+    roost_read_sync,
 };
 use super::roost_ops::map_roost_read_error;
 use super::{
@@ -1573,10 +1574,15 @@ async fn resolve_file_target(
 
     let encrypted = runtime.is_workspace_e2ee(&ws);
 
-    let meta = Value::Object(lody_mobile_projection::doc_fields_from_meta(
-        &rows,
-        &format!("machine-{machine_id}"),
-    ));
+    let machine_room = format!("machine-{machine_id}");
+    let meta = if is_doc_soft_deleted(&rows, &machine_room) {
+        Value::Object(serde_json::Map::new())
+    } else {
+        Value::Object(lody_mobile_projection::doc_fields_from_meta(
+            &rows,
+            &machine_room,
+        ))
+    };
     let caps = &meta["protocolCapabilities"];
     let user_id = runtime.resolved_user_id().await;
     let plain_reads = runtime.plain_reads.lock().clone();
@@ -1721,6 +1727,9 @@ async fn meta_protocol_capability(
     {
         let rows = map_to_flock_rows(&scan.rows);
         let room = format!("machine-{machine_id}");
+        if is_doc_soft_deleted(&rows, &room) {
+            return 0;
+        }
         let fields = lody_mobile_projection::doc_fields_from_meta(&rows, &room);
         if let Some(v) = fields
             .get("protocolCapabilities")

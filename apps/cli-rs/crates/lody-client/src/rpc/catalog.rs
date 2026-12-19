@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::roost_access::pregate_workspace_write;
+use super::roost_access::{is_doc_soft_deleted, pregate_workspace_write};
 use super::{
     best_effort_feature_rpc, decode_params, encode_result, require_writable, resolve_s1_ctx,
 };
@@ -1880,7 +1880,11 @@ async fn read_provider_target(
     };
     let (ws, _ns, coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
-    let fields = doc_fields_from_meta(&snap.meta_rows, &format!("machine-{machine_id}"));
+    let machine_doc_id = format!("machine-{machine_id}");
+    if is_doc_soft_deleted(&snap.meta_rows, &machine_doc_id) {
+        return Err(provider_error("machine_unavailable"));
+    }
+    let fields = doc_fields_from_meta(&snap.meta_rows, &machine_doc_id);
     if fields.is_empty() {
         return Err(provider_error("machine_unavailable"));
     }

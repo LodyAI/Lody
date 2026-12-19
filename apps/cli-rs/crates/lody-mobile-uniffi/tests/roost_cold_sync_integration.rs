@@ -1740,3 +1740,238 @@ fn warm_client_create_session_and_tab_strictly_pull_meta_on_downgrade_deletion_a
         drop(std::fs::remove_dir_all(&dir_a));
     });
 }
+
+/// Regression for `#434` P1-1 (`REQ-WRITE-12`):
+/// Production machine removal (`machineSettings(action: "remove")`, which writes
+/// `["e", "machine-{mid}"] = false` in `:meta` WITHOUT deleting
+/// `["m", "machine-{mid}", "protocolCapabilities"]`) MUST fail closed on warm/remote clients for:
+/// 1. `assert_roost_write_allowed` (`sendTurn` -> `CapabilityUnavailable("roost_input_unsupported")`,
+///    never resurrected by leftover `["m", ...]` or stale local `{ws}:mf:{mid}`).
+/// 2. `createSession(preferRoost: true)` and `createTab` on a Roost parent owned by the removed
+///    machine -> `CreateSessionResult::Rejected { reason: Some(MachineUnavailable) }` with zero
+///    new `:meta` or Roost turns written.
+#[test]
+fn soft_deleted_machine_tombstone_blocks_roost_writes_and_session_creation() {
+    shared_test_runtime().block_on(async {
+        let dir_a = make_temp_dir("soft-del-a");
+        let dir_b = make_temp_dir("soft-del-b");
+        let cloud = SimStreamsCloud::new();
+        let ds_url = "http://sim.test".to_string();
+        let ws = WorkspaceId("ws-soft-del".to_string());
+        let sid_existing = SessionId("22222222-2222-4222-8222-222222222201".to_string());
+        let seed_a = [0x91u8; 32];
+        let seed_b = [0x92u8; 32];
+
+        let e2ee_a = Arc::new(PlaintextE2eeEngine::new(seed_a));
+        let e2ee_b = Arc::new(PlaintextE2eeEngine::new(seed_b));
+        e2ee_a.set_plaintext(&ws);
+        e2ee_b.set_plaintext(&ws);
+
+        let (eng_a, client_a, rt_a) = start_runtime(
+            &dir_a,
+            Some(ds_url.clone()),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_a),
+        )
+        .await;
+        let (eng_b, client_b, rt_b) = start_runtime(
+            &dir_b,
+            Some(ds_url),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_b),
+        )
+        .await;
+        attach_workspace(&rt_a, &ws).await;
+        attach_workspace(&rt_b, &ws).await;
+
+        let ns_a = client_a.namespace(&ws.0, NamespaceConfig::default());
+        let ns_b = client_b.namespace(&ws.0, NamespaceConfig::default());
+        let v5_caps = json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 });
+
+        // Seed both `:meta` AND `{ws}:mf:m-tomb` with v5 caps (plus `m-keep` so `:meta` stays
+        // non-empty), and an active Roost session owned by `m-tomb`.
+        seed_machine(&ns_a, &ws, "m-tomb", v5_caps.clone(), Some(v5_caps.clone())).await;
+        seed_machine(&ns_a, &ws, "m-keep", v5_caps, None).await;
+        seed_session_meta(&ns_a, &sid_existing, "m-tomb", true).await;
+        let _ = ns_a.sync_all(None).await.expect("Engine A initial push");
+
+        // Warm Engine B with cached `:meta` + stale `{ws}:mf:m-tomb`.
+        let _ = ns_b
+            .flock(machine_flock_id(&ws, "m-tomb"))
+            .scan(Default::default(), ReadMode::LocalOnly)
+            .await
+            .expect("b mf ensure");
+        let _ = ns_b
+            .sync_rooms(
+                vec![RoomKey::flock(machine_flock_id(&ws, "m-tomb"))],
+                Some("default"),
+                true,
+            )
+            .await
+            .expect("Engine B pulls :mf:m-tomb");
+        let _ = rt_b
+            .runtime_call(Some(&ws), "requestCatalog", json!({ "workspaceId": ws.0 }))
+            .await
+            .expect("warm Engine B catalog");
+
+        // Remove `m-tomb` via the REAL production `machineSettings(remove)` RPC on Engine A,
+        // which writes `["e", "machine-m-tomb"] = false` and leaves
+        // `["m", "machine-m-tomb", "protocolCapabilities"]` intact.
+        let _ = rt_a
+            .runtime_call(
+                Some(&ws),
+                "machineSettings",
+                json!({
+                    "action": "remove",
+                    "workspaceId": ws.0,
+                    "machineId": "m-tomb",
+                    "userId": "user-1",
+                }),
+            )
+            .await
+            .expect("machineSettings remove");
+        let _ = ns_a
+            .sync_all(None)
+            .await
+            .expect("Engine A pushes soft-delete tombstone");
+
+        // Verify the real tombstone writes `["e", "machine-m-tomb"] = false` while leaving
+        // `["m", "machine-m-tomb", "protocolCapabilities"]` intact.
+        let meta_a = ns_a
+            .meta()
+            .read(ReadMode::LocalOnly)
+            .await
+            .expect("read Engine A :meta");
+        let rec_tomb = meta_a
+            .docs
+            .get("machine-m-tomb")
+            .expect("machine-m-tomb record still present in :meta");
+        assert_eq!(
+            rec_tomb.exists,
+            Some(false),
+            "machineSettings(remove) must write [\"e\", \"machine-m-tomb\"] = false"
+        );
+        assert!(
+            rec_tomb.meta.contains_key("protocolCapabilities"),
+            "machineSettings(remove) leaves [\"m\", \"machine-m-tomb\", \"protocolCapabilities\"] intact"
+        );
+
+        // (a) `assert_roost_write_allowed` via `sendTurn` MUST reject with `roost_input_unsupported`
+        //     despite surviving `["m", "machine-m-tomb", "protocolCapabilities"]` and stale `:mf:m-tomb`.
+        let send_res: SendTurnResult = serde_json::from_value(
+            rt_b.runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_existing.0,
+                    "id": "u-tomb-reject",
+                    "userId": "user-1",
+                    "text": "must reject soft-deleted machine",
+                    "billingEntitlement": { "effectivePlanTier": "pro", "checkoutPending": false }
+                }),
+            )
+            .await
+            .expect("sendTurn returns NotSent on soft-deleted machine"),
+        )
+        .expect("decode send_res");
+        assert!(
+            matches!(
+                send_res,
+                SendTurnResult::NotSent { ref reason, .. } if reason == "roost_input_unsupported"
+            ),
+            "soft-deleted machine tombstone must fail closed with roost_input_unsupported; got {send_res:?}"
+        );
+
+        // (b) `createSession(preferRoost: true)` on soft-deleted `m-tomb` MUST reject with
+        //     `MachineUnavailable` and write neither `:meta` nor any Roost turn.
+        let sid_new = SessionId("22222222-2222-4222-8222-222222222202".to_string());
+        let create_res: CreateSessionResult = serde_json::from_value(
+            rt_b.runtime_call(
+                Some(&ws),
+                "createSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_new.0,
+                    "machineId": "m-tomb",
+                    "agentConfigId": "cfg-codex",
+                    "preferRoost": true,
+                    "prompt": "must not create session on removed machine",
+                    "turnId": "t-tomb-new",
+                }),
+            )
+            .await
+            .expect("createSession returns structured rejection"),
+        )
+        .expect("decode createSession result");
+        assert_eq!(
+            create_res,
+            CreateSessionResult::Rejected {
+                reason: Some(lody_mobile_projection::CreateSessionRejectReason::MachineUnavailable),
+            },
+            "createSession on soft-deleted machine must return MachineUnavailable"
+        );
+        assert!(read_session_meta_fields(&ns_b, &sid_new).await.is_empty());
+        let headers_new: Value = serde_json::to_value(WireValue(
+            ns_b.roost(session_roost_id(&ws, &sid_new))
+                .read(
+                    RoostQuery::Headers {
+                        before: None,
+                        after: None,
+                        limit: 64,
+                    },
+                    ReadMode::LocalOnly,
+                )
+                .await
+                .expect("read roost headers for rejected createSession"),
+        ))
+        .expect("encode headers");
+        assert!(
+            headers_new
+                .get("data")
+                .unwrap_or(&headers_new)
+                .get("headers")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+                .is_empty(),
+            "rejected createSession must not write any Roost turn, got {headers_new}"
+        );
+
+        // (c) `createTab` on a Roost parent owned by soft-deleted `m-tomb` MUST also reject with
+        //     `MachineUnavailable` and write neither `:meta` nor any Roost turn.
+        let sid_tab = SessionId("22222222-2222-4222-8222-222222222203".to_string());
+        let tab_res: CreateSessionResult = serde_json::from_value(
+            rt_b.runtime_call(
+                Some(&ws),
+                "createTab",
+                json!({
+                    "workspaceId": ws.0,
+                    "parentSessionId": sid_existing.0,
+                    "sessionId": sid_tab.0,
+                    "title": "Tab on soft-deleted machine",
+                    "prompt": "must not create tab on removed machine",
+                    "turnId": "t-tomb-tab",
+                }),
+            )
+            .await
+            .expect("createTab returns structured rejection"),
+        )
+        .expect("decode createTab result");
+        assert_eq!(
+            tab_res,
+            CreateSessionResult::Rejected {
+                reason: Some(lody_mobile_projection::CreateSessionRejectReason::MachineUnavailable),
+            },
+            "createTab on soft-deleted machine must return MachineUnavailable"
+        );
+        assert!(read_session_meta_fields(&ns_b, &sid_tab).await.is_empty());
+
+        drop(rt_b.stop().await);
+        drop(rt_a.stop().await);
+        drop(eng_b);
+        drop(eng_a);
+        drop(std::fs::remove_dir_all(&dir_b));
+        drop(std::fs::remove_dir_all(&dir_a));
+    });
+}

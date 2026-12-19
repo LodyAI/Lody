@@ -1671,3 +1671,419 @@ async fn p1_2_multi_session_sticky_halt_gates_sibling_local_offline_refresh_and_
     hub.stop_all();
     srv_task.abort();
 }
+
+/// Regression for `#435` P1-2:
+/// 1. `coord.ensure_session(s1)` when `already_synced == true` after custody transitions to
+///    `UpgradeRequired` / `Locked` / `StoreError` MUST run `resolve_e2ee_custody_state`, halt `s1`,
+///    broadcast `SessionEventPayload(offline, refused, reason="e2ee_*")`, and return canonical
+///    `Err(Forbidden("e2ee_*"))` (never returning `Ok(())` or spawning observers).
+/// 2. Cold `coord.open_session(s2)` and `coord.ensure_session(s3)` MUST await custody verification
+///    BEFORE calling `spawn_session_observers`, so zero observers exist while `state_v2().await` is
+///    in flight or after custody returns `Terminal`.
+#[tokio::test]
+async fn p1_2_open_and_ensure_session_verify_custody_before_observers_and_already_synced() {
+    struct GatedCustodyEngine {
+        ws: WorkspaceId,
+        genesis: String,
+        state: parking_lot::RwLock<PortResult<Option<E2eeStateV2>>>,
+        gate: parking_lot::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ClientE2eeEngine for GatedCustodyEngine {
+        fn pinned_mode(&self, ws: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+            (ws == &self.ws).then(|| WorkspaceSecurityMode::Encrypted {
+                genesis_hash: self.genesis.clone(),
+            })
+        }
+
+        fn verify_and_pin_mode(
+            &self,
+            _ws: &WorkspaceId,
+            _mode: &WorkspaceSecurityMode,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn workspace_security_mode(&self, ws: &WorkspaceId) -> WorkspaceSecurityMode {
+            if ws == &self.ws {
+                WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: self.genesis.clone(),
+                }
+            } else {
+                WorkspaceSecurityMode::Unknown
+            }
+        }
+
+        async fn open_inbound_bytes(&self, _ws: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
+            Ok(bytes.to_vec())
+        }
+
+        async fn seal_outbound_bytes(
+            &self,
+            _ws: &WorkspaceId,
+            bytes: &[u8],
+        ) -> PortResult<Vec<u8>> {
+            Ok(bytes.to_vec())
+        }
+
+        async fn state_v2(&self, _ws: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
+            let pair = self.gate.lock().take();
+            if let Some((entered, release)) = pair {
+                entered.notify_one();
+                release.notified().await;
+            }
+            match &*self.state.read() {
+                Ok(state) => Ok(state.clone()),
+                Err(err) => Err(PortError::new(err.kind, err.message.clone())),
+            }
+        }
+    }
+
+    let ws = WorkspaceId("ws-p1-2-custody-precheck".to_string());
+    let g = "cd".repeat(32);
+
+    // Part A: `already_synced == true` `ensure_session(s1)` across UpgradeRequired / Locked / StoreError.
+    let transitions: [(&str, PortResult<Option<E2eeStateV2>>, &str, bool); 3] = [
+        (
+            "UpgradeRequired",
+            Ok(Some(E2eeStateV2::UpgradeRequired {
+                workspace_id: ws.clone(),
+                upgrade_required: "v99".to_string(),
+            })),
+            "e2ee_upgrade_required",
+            false,
+        ),
+        (
+            "Locked",
+            Ok(Some(E2eeStateV2::Locked {
+                workspace_id: ws.clone(),
+                genesis_hash: Some(g.clone()),
+            })),
+            "e2ee_workspace_locked",
+            true,
+        ),
+        (
+            "StoreError",
+            Err(PortError::new(
+                PortErrorKind::Internal,
+                "sqlite_e2ee_store_io_error",
+            )),
+            "e2ee_workspace_locked",
+            true,
+        ),
+    ];
+
+    for (idx, (label, next_state, expected_reason, expect_purge)) in
+        transitions.into_iter().enumerate()
+    {
+        let (client_io, server_io) = duplex(65_536);
+        let srv = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            loop {
+                let mut len_buf = [0u8; 4];
+                if reader.read_exact(&mut len_buf).await.is_err() {
+                    break;
+                }
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut body = vec![0u8; len];
+                if reader.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                    break;
+                };
+                let msg = match env.request {
+                    ClientRequest::DocRead { .. } => ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data: RpcResult::DocSnapshot {
+                            tx_id: TxId(1),
+                            room_tx_id: TxId(1),
+                            value: serde_json::from_value(serde_json::json!({
+                                "history": [{ "id": "t-1", "role": "user", "text": "secret" }]
+                            }))
+                            .expect("doc"),
+                        },
+                    },
+                    ClientRequest::RoostRead { .. } => ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data: RpcResult::DocSnapshot {
+                            tx_id: TxId(1),
+                            room_tx_id: TxId(1),
+                            value: serde_json::from_value(serde_json::json!({
+                                "data": { "headers": [], "has_more": false }
+                            }))
+                            .expect("roost"),
+                        },
+                    },
+                    _ => ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data: RpcResult::Ack {
+                            tx_id: TxId(1),
+                            room_tx_id: TxId(1),
+                        },
+                    },
+                };
+                if let Ok(frame) = encode_length_prefixed(&msg) {
+                    drop(writer.write_all(&frame).await);
+                }
+            }
+        });
+
+        let repo_client = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 64));
+        let e2ee = Arc::new(GatedCustodyEngine {
+            ws: ws.clone(),
+            genesis: g.clone(),
+            state: parking_lot::RwLock::new(Ok(Some(E2eeStateV2::Unlocked {
+                workspace_id: ws.clone(),
+                genesis_hash: g.clone(),
+                epoch: Some(1),
+                can_seal_writes: true,
+                installed_epochs: vec![1],
+                write_grace_deadline_ms: None,
+            }))),
+            gate: parking_lot::Mutex::new(None),
+        });
+        let (role_policies, default_role_policy) = default_role_policies();
+        let hub = SessionSyncHub::new(
+            clock,
+            Arc::clone(&bus),
+            Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+            role_policies,
+            default_role_policy,
+        );
+        let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
+        let coord = hub.ensure_workspace(&ws, ns, None, false);
+
+        let sid = SessionId(format!("s-already-synced-{idx}"));
+        coord
+            .open_session(
+                OpenSessionParams {
+                    session_id: sid.0.clone(),
+                    history_start: None,
+                    history_anchor_id: None,
+                },
+                true,
+            )
+            .await
+            .expect("open s1 while unlocked");
+        {
+            let store = coord.store.lock();
+            let st = &store.sessions[&sid];
+            assert!(st.synced && !st.e2ee_halted && store.workspace_e2ee_halt.is_none());
+            assert!(st.doc_value.is_some());
+            assert!(!st.tasks.is_empty());
+        }
+
+        // Transition custody WITHOUT latching `workspace_e2ee_halt`, then call `ensure_session`.
+        *e2ee.state.write() = next_state;
+        let mut rx = bus.subscribe();
+        let err = coord
+            .ensure_session(sid.0.clone())
+            .await
+            .expect_err(&format!(
+                "{label}: ensure_session on already_synced must fail closed"
+            ));
+        assert_eq!(err.kind, PortErrorKind::Forbidden, "{label}: {err:?}");
+        assert_eq!(err.message, expected_reason, "{label}: {err:?}");
+
+        {
+            let store = coord.store.lock();
+            let st = &store.sessions[&sid];
+            assert!(
+                store.workspace_e2ee_halt.is_some(),
+                "{label}: workspace_e2ee_halt must latch"
+            );
+            assert!(st.e2ee_halted, "{label}: s1 must be e2ee_halted");
+            assert!(st.tasks.is_empty(), "{label}: s1 observers must be aborted");
+            assert_eq!(st.status, "offline");
+            assert_eq!(st.roost_sync_state.phase, "refused");
+            if expect_purge {
+                assert!(
+                    st.doc_value.is_none(),
+                    "{label}: decrypted cache must be purged"
+                );
+            } else {
+                assert!(
+                    st.doc_value.is_some(),
+                    "{label}: UpgradeRequired preserves local decrypted cache"
+                );
+            }
+        }
+
+        let mut saw_refused = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let ClientEventKind::Runtime { event_json } = ev.kind
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&event_json)
+                && val["method"] == "session"
+                && val["payload"]["sessionId"] == sid.0
+                && let Some(raw) = val["payload"]["session"].as_str()
+                && let Ok(sess) = serde_json::from_str::<serde_json::Value>(raw)
+                && sess["status"] == "offline"
+                && sess["reason"] == expected_reason
+                && sess["historySync"]["phase"] == "refused"
+            {
+                saw_refused = true;
+            }
+        }
+        assert!(
+            saw_refused,
+            "{label}: ensure_session must broadcast SessionEventPayload(offline, refused, reason={expected_reason})"
+        );
+        hub.stop_all();
+        srv.abort();
+    }
+
+    // Part B: Cold `open_session(s2)` and `ensure_session(s3)` MUST NOT spawn any observers while
+    // `state_v2().await` is in flight or when custody resolves to `Terminal`.
+    let (client_io, server_io) = duplex(65_536);
+    let srv = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        loop {
+            let mut len_buf = [0u8; 4];
+            if reader.read_exact(&mut len_buf).await.is_err() {
+                break;
+            }
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                break;
+            };
+            let msg = ServerMessage::Ok {
+                req_id: env.req_id,
+                data: RpcResult::Ack {
+                    tx_id: TxId(1),
+                    room_tx_id: TxId(1),
+                },
+            };
+            if let Ok(frame) = encode_length_prefixed(&msg) {
+                drop(writer.write_all(&frame).await);
+            }
+        }
+    });
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 64));
+    let e2ee = Arc::new(GatedCustodyEngine {
+        ws: ws.clone(),
+        genesis: g.clone(),
+        state: parking_lot::RwLock::new(Ok(Some(E2eeStateV2::Locked {
+            workspace_id: ws.clone(),
+            genesis_hash: Some(g.clone()),
+        }))),
+        gate: parking_lot::Mutex::new(None),
+    });
+    let (role_policies, default_role_policy) = default_role_policies();
+    let hub = SessionSyncHub::new(
+        clock,
+        bus,
+        Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+        role_policies,
+        default_role_policy,
+    );
+    let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
+    let coord = hub.ensure_workspace(&ws, ns, None, false);
+
+    // Cold `open_session(s2)` paused inside `state_v2().await`.
+    let sid_open = SessionId("s-cold-open-no-obs".to_string());
+    let entered_open = Arc::new(tokio::sync::Notify::new());
+    let release_open = Arc::new(tokio::sync::Notify::new());
+    *e2ee.gate.lock() = Some((Arc::clone(&entered_open), Arc::clone(&release_open)));
+    let coord_open = Arc::clone(&coord);
+    let sid_open_task = sid_open.0.clone();
+    let open_handle = tokio::spawn(async move {
+        coord_open
+            .open_session(
+                OpenSessionParams {
+                    session_id: sid_open_task,
+                    history_start: None,
+                    history_anchor_id: None,
+                },
+                true,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered_open.notified())
+        .await
+        .expect("open_session must enter state_v2 custody check");
+    {
+        let store = coord.store.lock();
+        let st = store
+            .sessions
+            .get(&sid_open)
+            .expect("s2 tracked before custody check");
+        assert!(
+            st.tasks.is_empty(),
+            "open_session MUST NOT spawn observers while state_v2().await is in flight"
+        );
+    }
+    release_open.notify_one();
+    let open_err = open_handle
+        .await
+        .expect("join open_session")
+        .expect_err("locked open_session must fail closed");
+    assert_eq!(open_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(open_err.message, "e2ee_workspace_locked");
+    {
+        let store = coord.store.lock();
+        let st = &store.sessions[&sid_open];
+        assert!(st.e2ee_halted);
+        assert!(st.tasks.is_empty());
+    }
+
+    // Clear workspace halt to test cold `ensure_session(s3)` with `StoreError` paused mid-flight.
+    coord.store.lock().workspace_e2ee_halt = None;
+    *e2ee.state.write() = Err(PortError::new(
+        PortErrorKind::Internal,
+        "sqlite_e2ee_store_corrupt",
+    ));
+    let sid_ensure = SessionId("s-cold-ensure-no-obs".to_string());
+    let entered_ensure = Arc::new(tokio::sync::Notify::new());
+    let release_ensure = Arc::new(tokio::sync::Notify::new());
+    *e2ee.gate.lock() = Some((Arc::clone(&entered_ensure), Arc::clone(&release_ensure)));
+    let coord_ensure = Arc::clone(&coord);
+    let sid_ensure_task = sid_ensure.0.clone();
+    let ensure_handle =
+        tokio::spawn(async move { coord_ensure.ensure_session(sid_ensure_task).await });
+    tokio::time::timeout(Duration::from_secs(2), entered_ensure.notified())
+        .await
+        .expect("ensure_session must enter state_v2 custody check");
+    {
+        let store = coord.store.lock();
+        let st = store
+            .sessions
+            .get(&sid_ensure)
+            .expect("s3 tracked before custody check");
+        assert!(
+            st.tasks.is_empty(),
+            "ensure_session MUST NOT spawn observers while state_v2().await is in flight"
+        );
+    }
+    release_ensure.notify_one();
+    let ensure_err = ensure_handle
+        .await
+        .expect("join ensure_session")
+        .expect_err("store-error ensure_session must fail closed");
+    assert_eq!(ensure_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(ensure_err.message, "e2ee_workspace_locked");
+    {
+        let store = coord.store.lock();
+        let st = &store.sessions[&sid_ensure];
+        assert!(st.e2ee_halted);
+        assert!(st.tasks.is_empty());
+    }
+
+    hub.stop_all();
+    srv.abort();
+}
