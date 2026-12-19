@@ -17,6 +17,8 @@ import { button } from '@lody/ui/button/button.tokens.stylex';
 import { Tooltip } from '@lody/ui/tooltip';
 import { Menu } from '@/ui/menu';
 import { MCP_TRANSPORT_LABELS } from '@/components/shared/mcp-transport';
+import { McpAvailabilityDot, mcpAvailabilityTone } from '@/components/settings/mcp-machine-access';
+import { summarizeMcpSelection, type McpAvailability } from '@/components/settings/mcp-row-state';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontSize, themeSpace } from '../../style/theme-scale.stylex';
 
@@ -43,6 +45,14 @@ export interface AttachmentAddMenuMcp {
   onManageMcp?: () => void;
   onOpenServer?: (serverId: McpServerId) => void;
   disabled?: boolean;
+  /**
+   * The machine this turn or schedule runs on and what it last observed of each
+   * server. A checkbox is only a wish; this is what says whether it will load.
+   */
+  target?: {
+    machineName: string;
+    availability: ReadonlyMap<string, McpAvailability>;
+  };
 }
 
 export interface AttachmentAddMenuProps {
@@ -162,6 +172,41 @@ const styles = stylex.create({
     lineHeight: '1.375',
     color: themeColors.mutedForeground,
   },
+  target: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '1px',
+    margin: 0,
+    paddingInline: themeSpace[2.5],
+    paddingBlock: themeSpace[1.5],
+    fontSize: themeFontSize.xs,
+    lineHeight: '1.375',
+    color: themeColors.mutedForeground,
+    userSelect: 'none',
+  },
+  targetMachine: { color: themeColors.foreground, fontWeight: 'var(--font-weight-medium)' },
+  tally: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: themeSpace[2] },
+  tallyItem: { display: 'inline-flex', alignItems: 'center', gap: themeSpace[1] },
+  /** Name on the left, this machine's state on the right of the same line. */
+  rowLine: {
+    display: 'flex',
+    alignItems: 'baseline',
+    gap: themeSpace[2],
+    minWidth: 0,
+  },
+  rowState: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    flexShrink: 0,
+    gap: themeSpace[1],
+    marginInlineStart: 'auto',
+    fontSize: themeFontSize.xs,
+    lineHeight: '1.375',
+    whiteSpace: 'nowrap',
+    color: themeColors.mutedForeground,
+  },
+  rowStateAttention: { color: 'hsl(var(--status-warning) / 1)' },
+  rowStateError: { color: themeColors.destructive },
   checkboxMobile: { paddingBlock: 'calc(var(--spacing) * 2.5)' },
   emptyNote: {
     margin: 0,
@@ -234,8 +279,8 @@ export function AttachmentAddMenu({
   const mcpLabel =
     mcp?.menuLabel ??
     (selectedCount > 0
-      ? t('session.mcp.loadCount', { count: selectedCount })
-      : t('session.mcp.loadNone'));
+      ? t('session.mcp.selectedCount', { count: selectedCount })
+      : t('session.mcp.selectedNone'));
 
   const scheduleDisabled = Boolean(scheduleFeatureReason || scheduleDisabledReason);
   const scheduleItem = onScheduleSend ? (
@@ -419,8 +464,18 @@ function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile
     );
   };
 
+  const target = mcp.target;
   return (
     <>
+      {target ? (
+        <>
+          <McpTargetHeader
+            machineName={target.machineName}
+            summary={summarizeMcpSelection(mcp.servers, mcp.selectedIds, target.availability)}
+          />
+          <Menu.Separator />
+        </>
+      ) : null}
       {mcp.followDefault ? (
         <Menu.CheckboxItem
           checked={mcp.followDefault.active}
@@ -467,6 +522,7 @@ function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile
             const opensServerSettings =
               missingConnection && !selected.has(server.id) && mcp.onOpenServer !== undefined;
             const description = describeMcpServer(server, i18n.language);
+            const state = target?.availability.get(server.id);
             const detail = missingConnection
               ? t('schedules.mcp.missingConnection', 'No connection configured')
               : (description ??
@@ -475,6 +531,7 @@ function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile
             return (
               <Menu.CheckboxItem
                 key={server.id}
+                title={target && !missingConnection ? detail : undefined}
                 checked={selected.has(server.id)}
                 disabled={mcp.disabled}
                 xstyle={isMobile && styles.checkboxMobile}
@@ -488,18 +545,35 @@ function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile
                 }}
               >
                 <span {...stylex.props(styles.rowBody)}>
-                  <span {...stylex.props(styles.rowName, isMobile && styles.rowNameMobile)}>
-                    {server.name}
+                  <span {...stylex.props(styles.rowLine)}>
+                    <span {...stylex.props(styles.rowName, isMobile && styles.rowNameMobile)}>
+                      {server.name}
+                    </span>
+                    {state && target && !missingConnection ? (
+                      <span
+                        {...stylex.props(
+                          styles.rowState,
+                          mcpAvailabilityTone(state) === 'error' && styles.rowStateError,
+                          mcpAvailabilityTone(state) === 'attention' && styles.rowStateAttention
+                        )}
+                        data-mcp-availability={state}
+                      >
+                        <McpAvailabilityDot state={state} />
+                        {t(`settings.mcp.availability.${state}`)}
+                      </span>
+                    ) : null}
                   </span>
-                  <span
-                    {...stylex.props(
-                      styles.rowDetail,
-                      !missingConnection && !description && styles.rowMono,
-                      missingConnection && styles.rowWarning
-                    )}
-                  >
-                    {detail}
-                  </span>
+                  {missingConnection || !target ? (
+                    <span
+                      {...stylex.props(
+                        styles.rowDetail,
+                        !missingConnection && !description && styles.rowMono,
+                        missingConnection && styles.rowWarning
+                      )}
+                    >
+                      {detail}
+                    </span>
+                  ) : null}
                 </span>
               </Menu.CheckboxItem>
             );
@@ -554,5 +628,63 @@ function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile
         </>
       ) : null}
     </>
+  );
+}
+
+/**
+ * The machine, once, and what is known of the selection on it: how many the
+ * machine listed recently, how many it reported a problem with, and how many
+ * nothing is known about. Unknown is never folded into "not available".
+ */
+function McpTargetHeader({
+  machineName,
+  summary,
+}: {
+  machineName: string;
+  summary: ReturnType<typeof summarizeMcpSelection>;
+}) {
+  const { t } = useTranslation();
+  const { selectedCount, availableCount, issues, unknownCount } = summary;
+  const parts: { key: string; state: McpAvailability; text: string }[] = [];
+  if (availableCount > 0)
+    parts.push({
+      key: 'available',
+      state: 'available',
+      text: t('session.mcp.tally.available', { count: availableCount }),
+    });
+  if (issues.length > 0)
+    parts.push({
+      key: 'attention',
+      state: 'needs_sign_in',
+      text: t('session.mcp.tally.attention', { count: issues.length }),
+    });
+  if (unknownCount > 0)
+    parts.push({
+      key: 'unknown',
+      state: 'not_reported',
+      text: t('session.mcp.tally.unknown', { count: unknownCount }),
+    });
+  return (
+    <div {...stylex.props(styles.target)} data-mcp-target>
+      <span {...stylex.props(styles.targetMachine)}>
+        {t('session.mcp.targetMachine', { machine: machineName })}
+      </span>
+      {selectedCount === 0 ? (
+        <span>{t('session.mcp.selectedNone')}</span>
+      ) : unknownCount === selectedCount ? (
+        <span data-mcp-tally="unknown-only">
+          {t('session.mcp.tally.allUnknown', { count: selectedCount })}
+        </span>
+      ) : (
+        <span {...stylex.props(styles.tally)} data-mcp-tally="mixed">
+          {parts.map((part) => (
+            <span key={part.key} {...stylex.props(styles.tallyItem)} data-mcp-tally-part={part.key}>
+              <McpAvailabilityDot state={part.state} />
+              {part.text}
+            </span>
+          ))}
+        </span>
+      )}
+    </div>
   );
 }

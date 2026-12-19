@@ -1,3 +1,9 @@
+import {
+  McpSendAttentionDialog,
+  type McpSendAttentionRequest,
+} from '@/components/chat/mcp-send-attention';
+import { summarizeMcpSelection } from '@/components/settings/mcp-row-state';
+import { useMcpTargetAvailability } from '@/hooks/use-mcp-target-availability';
 import { useGithubWorkspaceQuery } from '@/hooks/use-github-workspace';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { ScheduleMentionForm } from './schedule-mention-form';
@@ -1351,6 +1357,12 @@ function ScheduleEditor({
     () => getMissingScheduleMcpIds(mcpServerIds, mcpCatalog.servers, mcpCatalog.synced),
     [mcpCatalog.servers, mcpCatalog.synced, mcpServerIds]
   );
+  const mcpTarget = useMcpTargetAvailability(mcpCatalog.servers, machineId);
+  /** The servers a run will select: explicit, or the defaults; a chat's own selection is not ours to judge. */
+  const effectiveMcpIds = mcpServerIds ?? (inheritsChatMcp ? [] : defaultMcpIds);
+  const [mcpAttentionRequest, setMcpAttentionRequest] = useState<
+    (McpSendAttentionRequest & { value: ScheduleFormValue; ids: McpServerId[] }) | null
+  >(null);
   const mcpMenu = useMemo(
     () =>
       buildScheduleMcpMenu({
@@ -1364,9 +1376,11 @@ function ScheduleEditor({
         catalogFailed: mcpCatalog.failed,
         disabled: !!disabledReason,
         onManageMcp: () => openSettings('mcp', { machineId: machineId ?? undefined }),
+        ...(mcpTarget ? { target: mcpTarget } : {}),
         t,
       }),
     [
+      mcpTarget,
       defaultMcpIds,
       disabledReason,
       inheritsChatMcp,
@@ -1432,8 +1446,26 @@ function ScheduleEditor({
         : newScheduleFormValue(),
     [document]
   );
-  const save = async (value: ScheduleFormValue) => {
+  const save = async (
+    value: ScheduleFormValue,
+    mcpChoice: { acknowledged?: boolean; ids?: McpServerId[] } = {}
+  ) => {
     if (saving || issues.length || !runtime || !user || !selected || !agent) return;
+    if (!mcpChoice.acknowledged && mcpTarget) {
+      const ids = [...effectiveMcpIds];
+      const blocked = summarizeMcpSelection(mcpCatalog.servers, ids, mcpTarget.availability).issues;
+      if (blocked.length > 0) {
+        setMcpAttentionRequest({
+          machineName: mcpTarget.machineName,
+          remote: mcpTarget.remote,
+          issues: blocked,
+          value,
+          ids,
+        });
+        return;
+      }
+    }
+    const savedMcpServerIds = mcpChoice.ids ?? mcpServerIds;
     const savedWorkspaceId = runtime.workspaceId;
     const isEncrypted = runtime.contentMode === 'e2ee';
     const targetMachine = machines.get(selected.machineId as never);
@@ -1498,7 +1530,7 @@ function ScheduleEditor({
                 machineId: selected.machineId,
                 agent: savedAgent,
                 ...(project && destination.kind === 'new_session' ? { project } : {}),
-                ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
+                ...(savedMcpServerIds !== undefined ? { mcpServerIds: savedMcpServerIds } : {}),
                 destination,
                 misfirePolicy: { kind: value.misfire },
                 overlapPolicy: value.overlap,
@@ -1595,6 +1627,33 @@ function ScheduleEditor({
               : undefined;
   return (
     <>
+      <McpSendAttentionDialog
+        mode="schedule"
+        scheduleMachine={machine}
+        request={mcpAttentionRequest}
+        onCancel={() => setMcpAttentionRequest(null)}
+        onOpenSettings={(serverId) => {
+          setMcpAttentionRequest(null);
+          openSettings('mcp', {
+            machineId: machineId ?? undefined,
+            action: { kind: 'settings', tab: 'mcp', serverId: serverId as McpServerId },
+          });
+        }}
+        onWithout={() => {
+          const request = mcpAttentionRequest;
+          setMcpAttentionRequest(null);
+          if (!request) return;
+          const blocked = new Set(request.issues.map((issue) => issue.serverId));
+          const ids = request.ids.filter((id) => !blocked.has(id));
+          setMcpServerIds(ids);
+          void save(request.value, { acknowledged: true, ids });
+        }}
+        onContinue={() => {
+          const request = mcpAttentionRequest;
+          setMcpAttentionRequest(null);
+          if (request) void save(request.value, { acknowledged: true });
+        }}
+      />
       <ScheduleMentionForm
         mentionSource={
           mentionProject?.kind === 'github'

@@ -800,3 +800,116 @@ fn legacy_flok_v1_snapshot_upgrades_to_v2_and_reopens_cleanly() {
         "final snapshot on disk must remain FLK2 v2"
     );
 }
+
+#[test]
+#[ignore = "manual RSS/CPU benchmark for Flock sync hot path"]
+#[allow(clippy::disallowed_methods)]
+fn flock_sync_hot_path_bench() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    let _guard = rt.enter();
+
+    let machine_ids = ["m-bench-01", "m-bench-02", "m-bench-03"];
+    let mut seed_flock = populate_meta_flock_corpus(2_500, &machine_ids);
+    let flk2_bytes = seed_flock.export_file_v2_bytes().expect("export FLK2");
+    let flk2_len = flk2_bytes.len();
+    drop(seed_flock);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = WorkspaceId("ws-flock-sync-bench".to_string());
+    let mid = MachineId("m-bench-01".to_string());
+    let hub = LoroEngineHub::open_dir(tmp.path(), mid).expect("open hub");
+    let meta = DataPlaneRoom::Meta;
+
+    let t_boot = Instant::now();
+    let snap_delta = DataPlaneDelta::FlockBinary {
+        data_base64: STANDARD.encode(&flk2_bytes),
+    };
+    drop(flk2_bytes);
+    let mut have_ver = hub
+        .import_room_delta_and_merge_version(&ws, &meta, None, snap_delta)
+        .expect("bootstrap import");
+    let boot_ms = t_boot.elapsed().as_secs_f64() * 1000.0;
+
+    // Seed initial export baseline (mirrors post-bootstrap push check).
+    let t_first_exp = Instant::now();
+    let first = hub
+        .export_room_delta(&ws, &meta, have_ver.as_deref())
+        .expect("first export");
+    assert!(
+        first.payload.is_none(),
+        "post-bootstrap export must not echo imported snapshot"
+    );
+    if let Some(v) = first.server_version {
+        have_ver = Some(v);
+    }
+    let first_exp_ms = t_first_exp.elapsed().as_secs_f64() * 1000.0;
+
+    let rounds = 40usize;
+    let t_loop = Instant::now();
+    let mut noop_exports = 0usize;
+    let mut delta_exports = 0usize;
+    for r in 0..rounds {
+        // 1) Remote FLKD update (1 key) + 2x no-op export (mirrors handle_remote_crdt_items)
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(
+            format!("[\"m\",\"session-sess_{:04}\",\"title\"]", r % 2_500),
+            flock::ExportRecord {
+                d: Some(json!(format!("remote-title-{r}"))),
+                c: format!("{},0,peer-remote", 1_700_900_000_000i64 + r as i64 * 100),
+                m: None,
+            },
+        );
+        let flkd = flock::ChangeReport::from_export_bundle(flock::ExportBundle {
+            version: 0,
+            entries,
+        })
+        .expect("report")
+        .to_compact_delta()
+        .expect("flkd");
+        let delta = DataPlaneDelta::FlockBinary {
+            data_base64: STANDARD.encode(flkd),
+        };
+        have_ver = hub
+            .import_room_delta_and_merge_version(&ws, &meta, have_ver.as_deref(), delta)
+            .expect("import flkd");
+
+        for _ in 0..2 {
+            let res = hub
+                .export_room_delta(&ws, &meta, have_ver.as_deref())
+                .expect("noop export");
+            assert!(res.payload.is_none(), "expected no-op export after import");
+            noop_exports += 1;
+        }
+
+        // 2) Local write (2 keys) + incremental export (mirrors notify_room_updated -> push)
+        let sid = format!("session-sess_{:04}", (r * 7) % 2_500);
+        let status_val = json!({ "type": "running", "round": r });
+        let ts_val = json!(1_700_999_000_000i64 + r as i64);
+        let k1 = ["m", sid.as_str(), "status"];
+        let k2 = ["m", sid.as_str(), "updatedAt"];
+        hub.flock_put_batch(&ws, &meta, &[(&k1[..], &status_val), (&k2[..], &ts_val)])
+            .expect("local put batch");
+        let pushed = hub
+            .export_room_delta(&ws, &meta, have_ver.as_deref())
+            .expect("incremental export");
+        let Some(DataPlaneDelta::FlockJson { bundle }) = pushed.payload else {
+            panic!("expected FlockJson delta after local write");
+        };
+        let exported_count = bundle
+            .get("entries")
+            .and_then(Value::as_object)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(exported_count, 2, "must export only the 2 changed keys");
+        have_ver = pushed.server_version;
+        delta_exports += 1;
+    }
+    let loop_ms = t_loop.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "BENCH_RESULT flk2_bytes={flk2_len} boot_ms={boot_ms:.1} first_exp_ms={first_exp_ms:.1} loop_ms={loop_ms:.1} rounds={rounds} noop_exports={noop_exports} delta_exports={delta_exports}"
+    );
+}

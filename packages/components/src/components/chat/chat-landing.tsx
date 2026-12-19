@@ -1,3 +1,4 @@
+import { McpSendAttentionDialog, type McpSendAttentionRequest } from './mcp-send-attention';
 import { v4 as uuidv4 } from 'uuid';
 import {
   useWorkspaceNotificationQuery,
@@ -78,6 +79,7 @@ import {
   buildSessionProjectRun,
   type WorkspaceId,
   deriveDraftSessionTitle,
+  type McpServerId,
 } from '@lody/shared';
 import { useCloudQuery, usePlatform } from '@lody/platform/react';
 import { usePostHog } from '@/lib/posthog-context';
@@ -1701,6 +1703,9 @@ function WorkspaceChatLanding({
       : (selectedMachineId ?? selectedAgent?.machineId ?? null);
   // A new conversation starts from its target project's or machine's defaults.
   // Branch and worktree are not part of the project's identity, so they are left out.
+  const [mcpAttentionRequest, setMcpAttentionRequest] = useState<
+    (McpSendAttentionRequest & { ids: McpServerId[] }) | null
+  >(null);
   const mcpSelection = useSessionMcpSelection(undefined, {
     agent: selectedConfig,
     disabled: submitting,
@@ -3696,7 +3701,10 @@ function WorkspaceChatLanding({
     ]
   );
 
-  const handleSubmit = async (withoutMcp = false) => {
+  const handleSubmit = async (
+    withoutMcp = false,
+    mcpChoice: { acknowledged?: boolean; ids?: readonly McpServerId[] } = {}
+  ) => {
     if (submitting || preparingPrompt.current) return;
     const submitStartedAtMs = getPerformanceNowMs();
     if (hasBlockingImages || hasBlockingFiles) {
@@ -3773,6 +3781,19 @@ function WorkspaceChatLanding({
       captureSessionInputBlocked('missing_machine');
       setComposerError(t('chat.validation.missingMachine'));
       return;
+    }
+    if (!withoutMcp && !mcpChoice.acknowledged && mcpSelection.attention) {
+      const ids = [...(mcpChoice.ids ?? mcpSelection.selectedIds)];
+      const issues = mcpSelection.attention.issuesFor(ids);
+      if (issues.length > 0) {
+        setMcpAttentionRequest({
+          machineName: mcpSelection.attention.machineName,
+          remote: mcpSelection.attention.remote,
+          issues,
+          ids,
+        });
+        return;
+      }
     }
     if (!machineSupportsInlineAttachments(machine)) {
       inputBlocks = stripInlineAttachmentSpansFromInputBlocks(inputBlocks);
@@ -3961,7 +3982,7 @@ function WorkspaceChatLanding({
         modelId: modelOptions.length > 0 ? (selectedModelId ?? undefined) : undefined,
         configOptionValues: dispatchConfigOptionValues,
         issuePRMentions,
-        mcpServerIds: withoutMcp ? [] : mcpSelection.selectedIds,
+        mcpServerIds: withoutMcp ? [] : [...(mcpChoice.ids ?? mcpSelection.selectedIds)],
         agentRoleId: activeAgentRole?.id ?? null,
         agentRoleRevision: activeAgentRole?.revision,
         memory: activeAgentRole?.runConfig.memory,
@@ -8037,6 +8058,32 @@ function WorkspaceChatLanding({
       </>
     ) : null;
 
+  const mcpAttentionDialogNode = mcpSelection.attention ? (
+    <McpSendAttentionDialog
+      request={mcpAttentionRequest}
+      onCancel={() => setMcpAttentionRequest(null)}
+      onOpenSettings={(serverId) => {
+        setMcpAttentionRequest(null);
+        mcpSelection.attention?.openSettings(serverId as McpServerId);
+      }}
+      onWithout={() => {
+        const request = mcpAttentionRequest;
+        setMcpAttentionRequest(null);
+        if (!request) return;
+        const blocked = new Set(request.issues.map((issue) => issue.serverId));
+        void handleSubmit(false, {
+          acknowledged: true,
+          ids: request.ids.filter((id) => !blocked.has(id)),
+        });
+      }}
+      onContinue={() => {
+        const request = mcpAttentionRequest;
+        setMcpAttentionRequest(null);
+        if (request) void handleSubmit(false, { acknowledged: true, ids: request.ids });
+      }}
+    />
+  ) : null;
+
   const mobileNewChatSheetContentProps: MobileNewChatSheetContentProps | null = viewportIsMobile
     ? (() => {
         const mobileProjectChoices = getMobileProjectOptions({
@@ -8877,6 +8924,7 @@ function WorkspaceChatLanding({
           </>
         ) : null}
         {mobileNewChatSheetNode}
+        {mcpAttentionDialogNode}
         <AddLocalProjectDialogContainer
           open={addProjectOpen}
           onOpenChange={handleAddProjectOpenChange}
@@ -9023,6 +9071,7 @@ function WorkspaceChatLanding({
           />
         </>
       )}
+      {mcpAttentionDialogNode}
       <AddLocalProjectDialogContainer
         open={addProjectOpen}
         onOpenChange={handleAddProjectOpenChange}

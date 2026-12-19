@@ -259,8 +259,8 @@ function formatMcpSummaryDesc(
     return t('slashHub.mcp.disabledAll', 'All disabled');
   }
   const count = mcp.selectedIds.filter((id) => mcp.servers.some((s) => s.id === id)).length;
-  if (count === 0) return t('session.mcp.loadNone', 'No servers enabled');
-  return t('slashHub.mcp.enabledCount', '{{count}} servers enabled', { count });
+  if (count === 0) return t('session.mcp.selectedNone', 'No MCP servers selected');
+  return t('session.mcp.selectedCount', '{{count}} selected', { count });
 }
 
 function buildRoleMenuItem(
