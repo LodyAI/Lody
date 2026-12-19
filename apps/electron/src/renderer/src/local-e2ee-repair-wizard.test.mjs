@@ -10,6 +10,7 @@ import {
 } from '../../shared/rust-e2ee-incompatibility.ts'
 import {
   formatRepairWizardError,
+  readRepairErrorCode,
   runIncompatibleE2eeAdmit,
   runIncompatibleE2eeResetAndPrepare
 } from './local-e2ee-repair-wizard-core.ts'
@@ -177,7 +178,7 @@ void test('runIncompatibleE2eeResetAndPrepare + runIncompatibleE2eeAdmit run ful
     e2ee: {
       status: async () => {
         calls.push(['e2ee.status'])
-        throw new Error('e2ee_not_open')
+        throw new Error("Error invoking remote method 'e2ee.status': Error: e2ee_not_open")
       },
       open: async () => {
         calls.push(['e2ee.open'])
@@ -259,4 +260,294 @@ void test('runIncompatibleE2eeResetAndPrepare + runIncompatibleE2eeAdmit run ful
 
   assert.match(formatRepairWizardError('e2ee_machine_binding_conflict', false), /conflicts/)
   assert.match(formatRepairWizardError('e2ee_account_unavailable', true), /账号/)
+
+  assert.equal(
+    readRepairErrorCode(
+      new Error("Error invoking remote method 'e2ee.open': Error: e2ee_custody_locked")
+    ),
+    'e2ee_custody_locked'
+  )
+  assert.equal(
+    readRepairErrorCode("Error invoking remote method 'e2ee.status': Error: e2ee_storage"),
+    'e2ee_storage'
+  )
+  assert.equal(
+    readRepairErrorCode(
+      new Error("Error invoking remote method 'e2ee.open': Error: e2ee_permissions")
+    ),
+    'e2ee_permissions'
+  )
+  assert.equal(
+    readRepairErrorCode(
+      new Error("Error invoking remote method 'e2ee.open': Error: e2ee_upgrade-required")
+    ),
+    'e2ee_upgrade-required'
+  )
+
+  const hostOpenCalls = []
+  const hostOpenOutcome = await runIncompatibleE2eeResetAndPrepare({
+    workspaceId: 'ws-host-masked',
+    resetId: 'reset-uuid-3',
+    ipc: {
+      cli: {
+        getState: async () => makeCliState(),
+        resetIncompatibleLocalE2ee: async () => {
+          hostOpenCalls.push('cli.reset')
+          return { ok: true, workspaceId: 'ws-host-masked', removed: true }
+        }
+      },
+      e2ee: {
+        status: async () => {
+          hostOpenCalls.push('e2ee.status')
+          throw new Error(
+            "Error invoking remote method 'e2ee.status': Error: e2ee_host_operation_failed"
+          )
+        },
+        open: async () => {
+          hostOpenCalls.push('e2ee.open')
+          return { state: 'ready', hasDeviceCredential: true }
+        },
+        close: async () => {},
+        resetLocalAgent: async () => {
+          hostOpenCalls.push('e2ee.resetLocalAgent')
+          return { ok: true }
+        },
+        prepareLocalAgent: async () => {
+          hostOpenCalls.push('e2ee.prepareLocalAgent')
+          return { pairingSessionId: 'pair-host', protection: 'os-keystore' }
+        },
+        admitLocalAgent: async () => ({ ready: true })
+      }
+    }
+  })
+  assert.equal(hostOpenOutcome.outcome, 'confirm_pair')
+  assert.deepEqual(hostOpenCalls, [
+    'e2ee.status',
+    'e2ee.open',
+    'e2ee.resetLocalAgent',
+    'e2ee.prepareLocalAgent'
+  ])
+
+  let hostCliResetCalled = false
+  await assert.rejects(
+    runIncompatibleE2eeResetAndPrepare({
+      workspaceId: 'ws-host-fail',
+      resetId: 'reset-uuid-4',
+      ipc: {
+        cli: {
+          getState: async () => makeCliState(),
+          resetIncompatibleLocalE2ee: async () => {
+            hostCliResetCalled = true
+            return { ok: true, workspaceId: 'ws-host-fail', removed: true }
+          }
+        },
+        e2ee: {
+          status: async () => {
+            throw new Error(
+              "Error invoking remote method 'e2ee.status': Error: e2ee_host_operation_failed"
+            )
+          },
+          open: async () => {
+            throw new Error(
+              "Error invoking remote method 'e2ee.open': Error: e2ee_host_operation_failed"
+            )
+          },
+          close: async () => {},
+          resetLocalAgent: async () => ({ ok: true }),
+          prepareLocalAgent: async () => ({ pairingSessionId: 'pair-x', protection: 'file' }),
+          admitLocalAgent: async () => ({ ready: false })
+        }
+      }
+    }),
+    /e2ee_host_operation_failed/
+  )
+  assert.equal(hostCliResetCalled, false)
+
+  let conflictCliResetCalled = false
+  await assert.rejects(
+    runIncompatibleE2eeResetAndPrepare({
+      workspaceId: 'ws-conflict',
+      resetId: 'reset-uuid-5',
+      ipc: {
+        cli: {
+          getState: async () => makeCliState(),
+          resetIncompatibleLocalE2ee: async () => {
+            conflictCliResetCalled = true
+            return { ok: true, workspaceId: 'ws-conflict', removed: true }
+          }
+        },
+        e2ee: {
+          status: async () => {
+            throw new Error(
+              "Error invoking remote method 'e2ee.status': Error: e2ee_host_operation_failed"
+            )
+          },
+          open: async () => {
+            throw new Error("Error invoking remote method 'e2ee.open': Error: e2ee_conflict")
+          },
+          close: async () => {},
+          resetLocalAgent: async () => ({ ok: true }),
+          prepareLocalAgent: async () => ({ pairingSessionId: 'pair-x', protection: 'file' }),
+          admitLocalAgent: async () => ({ ready: false })
+        }
+      }
+    }),
+    /e2ee_conflict/
+  )
+  assert.equal(conflictCliResetCalled, false)
+
+  const genericEn = formatRepairWizardError('e2ee_local_agent_unavailable', false)
+  assert.notEqual(formatRepairWizardError('e2ee_custody_locked', false), genericEn)
+  assert.notEqual(formatRepairWizardError('e2ee_storage', false), genericEn)
+  assert.notEqual(formatRepairWizardError('e2ee_permissions', false), genericEn)
+  assert.notEqual(formatRepairWizardError('e2ee_upgrade-required', false), genericEn)
+  assert.match(formatRepairWizardError('e2ee_custody_locked', false), /keychain/i)
+  assert.match(formatRepairWizardError('e2ee_storage', false), /storage|disk/i)
+  assert.match(formatRepairWizardError('e2ee_permissions', false), /permissions/i)
+  assert.match(formatRepairWizardError('e2ee_upgrade-required', false), /Update/i)
+  assert.match(formatRepairWizardError('e2ee_conflict', false), /security codes/i)
+  assert.match(formatRepairWizardError('e2ee_conflict', true), /安全码/)
+})
+
+void test('runIncompatibleE2eeResetAndPrepare releases repair-opened reader on later failure without closing pre-existing readers', async () => {
+  const closedAfterPrepare = []
+  await assert.rejects(
+    runIncompatibleE2eeResetAndPrepare({
+      workspaceId: 'ws-leak-prepare',
+      resetId: 'reset-leak-1',
+      ipc: {
+        cli: {
+          getState: async () => makeCliState(),
+          resetIncompatibleLocalE2ee: async () => ({
+            ok: true,
+            workspaceId: 'ws-leak-prepare',
+            removed: true
+          })
+        },
+        e2ee: {
+          status: async () => {
+            throw new Error(
+              "Error invoking remote method 'e2ee.status': Error: e2ee_host_operation_failed"
+            )
+          },
+          open: async () => ({ state: 'ready', hasDeviceCredential: true }),
+          close: async (workspaceId) => {
+            closedAfterPrepare.push(workspaceId)
+            throw new Error('close failed')
+          },
+          resetLocalAgent: async () => ({ ok: true }),
+          prepareLocalAgent: async () => {
+            throw new Error(
+              "Error invoking remote method 'e2ee.prepareLocalAgent': Error: e2ee_storage"
+            )
+          },
+          admitLocalAgent: async () => ({ ready: false })
+        }
+      }
+    }),
+    /e2ee_storage/
+  )
+  assert.deepEqual(closedAfterPrepare, ['ws-leak-prepare'])
+
+  const closedAfterReset = []
+  await assert.rejects(
+    runIncompatibleE2eeResetAndPrepare({
+      workspaceId: 'ws-leak-reset',
+      resetId: 'reset-leak-2',
+      ipc: {
+        cli: {
+          getState: async () => makeCliState(),
+          resetIncompatibleLocalE2ee: async () => ({
+            ok: true,
+            workspaceId: 'ws-leak-reset',
+            removed: true
+          })
+        },
+        e2ee: {
+          status: async () => {
+            throw new Error(
+              "Error invoking remote method 'e2ee.status': Error: e2ee_host_operation_failed"
+            )
+          },
+          open: async () => ({ state: 'ready', hasDeviceCredential: true }),
+          close: async (workspaceId) => {
+            closedAfterReset.push(workspaceId)
+          },
+          resetLocalAgent: async () => {
+            throw new Error(
+              "Error invoking remote method 'e2ee.resetLocalAgent': Error: e2ee_conflict"
+            )
+          },
+          prepareLocalAgent: async () => ({ pairingSessionId: 'pair-unused', protection: 'file' }),
+          admitLocalAgent: async () => ({ ready: false })
+        }
+      }
+    }),
+    /e2ee_conflict/
+  )
+  assert.deepEqual(closedAfterReset, ['ws-leak-reset'])
+
+  const closedAfterCliReset = []
+  await assert.rejects(
+    runIncompatibleE2eeResetAndPrepare({
+      workspaceId: 'ws-leak-cli',
+      resetId: 'reset-leak-3',
+      ipc: {
+        cli: {
+          getState: async () => makeCliState(),
+          resetIncompatibleLocalE2ee: async () => {
+            throw new Error('e2ee_local_agent_unavailable')
+          }
+        },
+        e2ee: {
+          status: async () => {
+            throw new Error("Error invoking remote method 'e2ee.status': Error: e2ee_not_open")
+          },
+          open: async () => ({ state: 'ready', hasDeviceCredential: false }),
+          close: async (workspaceId) => {
+            closedAfterCliReset.push(workspaceId)
+          },
+          resetLocalAgent: async () => ({ ok: true }),
+          prepareLocalAgent: async () => ({ pairingSessionId: 'pair-unused', protection: 'file' }),
+          admitLocalAgent: async () => ({ ready: false })
+        }
+      }
+    }),
+    /e2ee_local_agent_unavailable/
+  )
+  assert.deepEqual(closedAfterCliReset, ['ws-leak-cli'])
+
+  const closedPreexisting = []
+  await assert.rejects(
+    runIncompatibleE2eeResetAndPrepare({
+      workspaceId: 'ws-existing-reader',
+      resetId: 'reset-leak-4',
+      ipc: {
+        cli: {
+          getState: async () => makeCliState(),
+          resetIncompatibleLocalE2ee: async () => ({
+            ok: true,
+            workspaceId: 'ws-existing-reader',
+            removed: true
+          })
+        },
+        e2ee: {
+          status: async () => ({ state: 'ready', hasDeviceCredential: true }),
+          open: async () => {
+            throw new Error('should not open pre-existing reader')
+          },
+          close: async (workspaceId) => {
+            closedPreexisting.push(workspaceId)
+          },
+          resetLocalAgent: async () => ({ ok: true }),
+          prepareLocalAgent: async () => {
+            throw new Error('e2ee_custody_locked')
+          },
+          admitLocalAgent: async () => ({ ready: false })
+        }
+      }
+    }),
+    /e2ee_custody_locked/
+  )
+  assert.deepEqual(closedPreexisting, [])
 })

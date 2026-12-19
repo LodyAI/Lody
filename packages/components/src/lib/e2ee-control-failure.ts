@@ -1,4 +1,5 @@
 import { decodeE2eeIpcError } from '@lody/shared/e2ee-ipc-error';
+import { isLocalStorageFailure, requestFailureCode } from './e2ee-actionable-failure';
 import { E2eeHistoryError, type VerifiedLedgerHistory } from './e2ee-ledger-history';
 import {
   E2eeLocalEvidenceConflictError,
@@ -20,6 +21,11 @@ import {
 export type E2eeControlFailureKind =
   | 'approval-required'
   | 'local-identity'
+  | 'storage'
+  | 'identity-busy'
+  | 'permissions'
+  | 'protection-unavailable'
+  | 'restart-required'
   | 'custody-locked'
   | 'custody-indeterminate'
   | 'custody-unavailable'
@@ -117,9 +123,9 @@ const portableKinds: Partial<Record<string, E2eeControlFailureKind>> = {
   // Data handed to the host (normally a server reply) failed its strict validation.
   'invalid-input': 'server',
   corrupt: 'local-identity',
-  storage: 'local-identity',
-  'protection-unavailable': 'local-identity',
-  'restart-required': 'local-identity',
+  storage: 'storage',
+  'protection-unavailable': 'protection-unavailable',
+  'restart-required': 'restart-required',
   unsupported: 'upgrade',
   'upgrade-required': 'upgrade',
   'wasm-unavailable': 'wasm-unavailable',
@@ -156,7 +162,13 @@ export function classifyE2eeControlFailure(error: unknown): E2eeControlFailure {
   if (portableKind)
     return {
       kind: portableKind,
-      code: portableKind === 'local-identity' ? `e2ee_${portable}` : portable!,
+      code:
+        portableKind === 'local-identity' ||
+        portableKind === 'storage' ||
+        portableKind === 'protection-unavailable' ||
+        portableKind === 'restart-required'
+          ? `e2ee_${portable}`
+          : portable!,
     };
   const message = error instanceof Error ? error.message : '';
   if (/\be2ee_upgrade-required\b/.test(message))
@@ -180,10 +192,26 @@ export function classifyE2eeControlFailure(error: unknown): E2eeControlFailure {
   if (decodedIpc?.code === 'custody_locked')
     return { kind: 'custody-locked', code: 'e2ee_custody_locked' };
   const local =
-    /\be2ee_(permissions|identity-lost|corrupt|rewrap-failed|custody_unavailable|identity-busy|local-history-recovery-required|trusted-pin-unavailable|local-data-incompatible|restart-required|storage)\b/.exec(
+    /\be2ee_(permissions|identity-lost|corrupt|rewrap-failed|custody_unavailable|identity-busy|local-history-recovery-required|trusted-pin-unavailable|local-data-incompatible|restart-required|storage|protection-unavailable)\b/.exec(
       message
     );
-  if (local) return { kind: 'local-identity', code: `e2ee_${local[1]}` };
+  if (local) {
+    const code = `e2ee_${local[1]}`;
+    switch (local[1]) {
+      case 'storage':
+        return { kind: 'storage', code };
+      case 'identity-busy':
+        return { kind: 'identity-busy', code };
+      case 'permissions':
+        return { kind: 'permissions', code };
+      case 'protection-unavailable':
+        return { kind: 'protection-unavailable', code };
+      case 'restart-required':
+        return { kind: 'restart-required', code };
+      default:
+        return { kind: 'local-identity', code };
+    }
+  }
 
   if (error instanceof E2eeHistoryError) {
     if (error.kind === 'local-conflict')
@@ -221,6 +249,11 @@ export function classifyE2eeControlFailure(error: unknown): E2eeControlFailure {
     error instanceof Error && error.message.startsWith('e2ee_') ? error.message : serverCode(error);
   if (code && transientServerCodes.has(code)) return { kind: 'network', code };
   if (code) return { kind: 'server', code };
+  if (isLocalStorageFailure(error))
+    return {
+      kind: 'storage',
+      code: requestFailureCode(error) ?? (error instanceof Error ? error.name : 'storage'),
+    };
   return { kind: 'network', code: error instanceof Error ? error.name : typeof error };
 }
 

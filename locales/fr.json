@@ -8942,5 +8942,17 @@
   "e2ee.web.joinUpgrade": "Actualisez la page pour obtenir la dernière version de Lody et rejoindre cette équipe chiffrée.",
   "e2ee.accountPair.upgrade.help": "Mettez à jour Lody pour continuer le jumelage.",
   "e2ee.accountPair.upgrade.web": "Actualisez la page pour obtenir la dernière version de Lody et continuer le jumelage.",
-  "e2ee.accountPair.copyFailed": "Impossible de copier automatiquement. Sélectionnez et copiez le code manuellement."
+  "e2ee.accountPair.copyFailed": "Impossible de copier automatiquement. Sélectionnez et copiez le code manuellement.",
+  "e2ee.security.setupRecoveryFirst": "Configurer la récupération d’abord",
+  "e2ee.security.revokeAnyway": "Révoquer quand même",
+  "e2ee.security.lastPersonalIrreversible": "Cette action est irréversible. Sans sauvegarde de récupération, révoquer cet appareil bloquera l’accès de ce membre à cet espace de travail.",
+  "e2ee.security.lastPersonalTypeToConfirm": "Saisissez « {{workspace}} » pour confirmer la révocation définitive",
+  "e2ee.failure.storage.title": "Stockage local indisponible",
+  "e2ee.failure.storage.body": "Vos clés de chiffrement enregistrées sont intactes, mais cet appareil n’a pas pu lire ni écrire le stockage local. Libérez de l’espace disque ou vérifiez l’accès au stockage, puis réessayez.",
+  "e2ee.failure.identityBusy.title": "L’identité de chiffrement de cet appareil est occupée",
+  "e2ee.failure.identityBusy.body": "Une autre fenêtre ou opération Lody utilise actuellement les clés de chiffrement de cet espace de travail. Patientez un instant puis réessayez.",
+  "e2ee.failure.protectionUnavailable.title": "La protection des clés du système est indisponible",
+  "e2ee.failure.protectionUnavailable.body": "Vos clés de chiffrement enregistrées sont intactes, mais la protection des identifiants de cet appareil est inaccessible. Déverrouillez ou vérifiez votre trousseau système, puis réessayez.",
+  "e2ee.audit.networkError": "La vérification des enregistrements n’a pas pu se terminer car le serveur est inaccessible. L’identité enregistrée et l’état de synchronisation ont été conservés. Vérifiez votre connexion et réessayez.",
+  "e2ee.audit.mismatch": "Le journal rejoué ne correspond pas à l’état vérifié de cet appareil. L’identité enregistrée et l’état de synchronisation ont été conservés. Ne réinitialisez pas cet appareil ; transmettez le code de diagnostic au support."
 }
