@@ -3524,7 +3524,7 @@ describe('LoroDocumentManager.create degraded startup behavior', () => {
         readCallbackCalled = true;
         return 'should-not-run';
       },
-      { remoteSyncTimeoutMs: 5_000 }
+      { mode: 'remote', syncTimeoutMs: 5_000 }
     );
     await syncEntered.promise;
     await manager2.cleanUp({ fast: true });

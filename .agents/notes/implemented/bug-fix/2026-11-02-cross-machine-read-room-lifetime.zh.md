@@ -45,17 +45,35 @@ Streams 补丁只在启用 payload protection 时生效，解释不了 plaintext
    baseline，也不再重试。闲置 reader 仍在释放时到来的读取会启动新的 reader，而不是续租正在退出的那个；
    关闭时仍会等待正在退出的释放完成。释放出现 defect 时会在关闭时报告，
    但不会被缓存：下一次读取会启动新的 reader。
-3. **读取其他 Machine 的会话改为临时读。** `readSessionDocTransiently` 对已缓存或正在初始化的
-   doc 直接读取；否则在该 doc 的本地所有权链下，于 `sessions` 之外打开一个临时
+3. **读取其他 Machine 的会话改为临时读。** 对已缓存或正在初始化的文档，
+   `readSessionDocTransiently` 使用 `getOrCreateSessionDoc`，取用缓存文档会刷新闲置时间。
+   否则在该文档的本地所有权链下，于 `sessions` 之外打开一个临时
    `SessionDocument`，读完以保留状态的方式销毁。云端 room 在该 wrapper 之外 join。
-   history 最多等待 8 s 完成首次同步，但如果之前读取保留的 room 仍在等待，就不再重复等待；list 和 status 不等待。随后 room 会保留到首次同步完成，
+   传输层连接建立后，历史、引用消息和队列详情最多等待 8 秒完成首次同步。列表和状态查询跳过这段等待。
+   若渲染器或其他读取方已通过 bridge 持有连接，后续读取可以直接使用本地副本。随后 room 会保留到首次同步完成，
    或经过 `TRANSIENT_DOC_ROOM_RETAIN_MS`（150 s，长于 Streams 的 120 s 期限）为止。如果读完立即释放，
    每次较慢的首次同步都会被中止：大型对话记录永远到不了本地副本，已结束的 turn 也会一直显示忙碌。
    保留的 room 与 renderer bridge 共用登记表，因此正式的 `getOrCreateSessionDoc`、renderer 离开以及
    manager 清理都会取消它。临时 wrapper 清理失败只记录日志，绝不替换已完成的读取结果。
-   本地 renderer room 或保留中的 room 仍在使用该 doc 时，不会卸载它。当前 Machine 自己的会话继续使用
-   缓存中的执行 doc。某个会话的 doc 读不出来时，只降级它自己那一项：list 退回到实时
-   presence/RPC 状态，status 在该项上报告原始错误；不影响同批其他会话，也不缓存这次失败。
+   本地 renderer room 或保留中的 room 仍在使用该 doc 时，不会卸载它。某个会话的 doc 读不出来时，
+   只降级它自己那一项。list 退回到实时 presence/RPC 状态，status 在该项上报告原始错误。
+   同批其他会话不受影响，这次失败也不会被缓存。
+4. **本地列表和状态查询不把会话文档加入执行缓存。** 在线信号消失后仍可能有排队任务，
+   因此按忙碌状态筛选时可能需要检查所有本地会话。优先使用空闲会话的原生读取接口。
+   其他情况下，借用已打开的文档且不刷新闲置时间，或临时读取本地副本且不加入 room。
+   本地历史、引用消息和队列详情沿用常规读取接口。
+
+### 本地读取与清理并发
+
+过去，`getOrCreateSessionDoc` 可以重试失败的清理，随后立即缓存新文档。现在扫描只与执行路径
+共用清理步骤。并发调用会等待同一次 `cleanSessionDoc` 操作，每次最多等 1 秒。超时后管理器
+继续负责清理。若后端释放失败，原文档可能仍持有写入器，后续扫描、激活或 GC 会重试释放。
+后端已经释放时，即使卸载持续失败，也能在同一个 Repo 上临时读取。管理器记录清理失败，
+关闭时仍按原有流程等待未完成的操作。
+
+借用常驻文档不会阻止 GC 在读取期间关闭它。如果读取因此失败，或清理仍未完成，状态查询
+只对该项报错，列表改用实时信号。此时按忙碌状态筛选可能漏掉没有实时信号的排队任务，
+直到下一次成功读取。其他项继续处理，失败结果不会进入缓存。
 
 ## 备选方案
 
@@ -72,6 +90,9 @@ Streams 补丁只在启用 payload protection 时生效，解释不了 plaintext
 ## 权衡
 
 - 闲置 5 分钟后，第一次 catalog 读取会重新返回 `catalog_syncing`，直到新 reader 达到 baseline。
+- 重复扫描会重新打开未缓存的副本。Loro 文档内的历史越大，重新打开的成本可能越高。
+  让出事件循环给已排队的清理回调执行机会。V8 决定何时回收，WebAssembly 线性内存仍可能保持分配。
+  见[本地扫描实测](https://github.com/boris-w/Lody/pull/2)。
 - 其他 Machine 会话的 list 和 status 按本地副本现状作答，保留的 room 会为下一次读取刷新副本；
   活跃状态仍来自 presence 和所属 Machine 的 RPC 快照。
 - 始终无法同步的 room 会在之后每次读取时重新 join，并在 150 s 后释放；它的失败只表现为
@@ -91,4 +112,7 @@ Streams 补丁只在启用 payload protection 时生效，解释不了 plaintext
   直到首次同步后释放；首次同步卡住时 history 用本地副本作答，该 room 保留期间不再重复等待，并在上限时
   释放；之后的读取会重新 join；临时 wrapper 清理失败时保留已完成的读取结果；当前 Machine 正式接管该 doc
   时会释放保留的 room；单个会话读不出来时，list 和 status 的其他条目不受影响，下一次调用即可恢复。
-- 未在真实 Streams 和卡住的 room 上验证。保留 room 时保护 renderer 的分支只经过代码审查，没有测试覆盖。
+- 同一套件还验证排队任务、本地与远端闲置时间、清理和读取并发、等待超时、后端释放失败后恢复、
+  持续卸载失败时的读取，以及翻页前下一页的 room 保持未打开。
+- `apps/cli/tests/loro-doc-unload-data-plane-integration.test.ts` 模拟 renderer 加入云端 room
+  时发生阻塞，验证这时读取会话仍然保持 renderer 使用的副本不变。

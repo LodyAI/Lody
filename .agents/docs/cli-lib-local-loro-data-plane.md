@@ -100,8 +100,11 @@ them until GC. So it uses a bounded, one-shot raw `joinDocRoom` reconciliation t
 never creates a `SessionDocument`, releases after the first remote sync or local leave,
 and unloads the repo doc after the last local peer leaves unless dispatch has activated
 the Session. That preserves CLI-authored offline backfill without retaining every
-historical cloud room. Raw join/leave and `SessionDocument` activation are serialized
-per doc id so an in-flight renderer-only release cannot evict a handle dispatch retains.
+historical cloud room. The start of a raw join, local leave and `SessionDocument`
+activation serialize per doc id so a prior release cannot evict a handle dispatch
+retains. The renderer and its bridge pin the replica while cloud reconciliation
+continues in the bounded hydration queue. A local observation can borrow that
+replica even if the cloud join stalls.
 
 ## Two planes, not one
 

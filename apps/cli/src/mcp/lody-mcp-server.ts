@@ -316,6 +316,7 @@ const DAEMON_SESSION_TOOL_WAIT_TIMEOUT_MS =
   MAX_MCP_SESSION_WAIT_TIMEOUT_SECONDS * 1000 + DAEMON_SESSION_TOOL_TIMEOUT_MS;
 const MAX_MCP_COMMAND_BATCH_SIZE = 20;
 const MAX_MCP_STATUS_BATCH_SIZE = 50;
+const SESSION_READ_CONCURRENCY = 4;
 const MAX_MCP_CREATE_OPTION_MATCHES = 20;
 const DEFAULT_MCP_SESSION_LIST_LIMIT = 20;
 const MAX_MCP_SESSION_LIST_LIMIT = 100;
@@ -2429,33 +2430,34 @@ const resolveSessionLiveWorkingFromSignals = (
   });
 };
 
-/** Bounded first-sync wait for reading another Machine's transcript once. */
-const REMOTE_SESSION_HISTORY_SYNC_WAIT_MS = 8_000;
+/** History, quoted messages and queued inputs can wait briefly for first sync. */
+const REMOTE_SESSION_DETAIL_SYNC_WAIT_MS = 8_000;
 
-/**
- * Reads another Machine's Session doc without keeping its cloud room joined.
- * This Machine's own Sessions keep the shared cached doc that execution uses.
- */
-/**
- * Reads one Session for MCP. An idle native Session of this machine is read
- * from the engine without a replica, so status and history reads over many
- * Sessions neither load nor retain their documents; otherwise the cached or
- * opened replica (or another machine's transient read) serves it.
- */
+/** Local list/status scans must not turn every candidate into a resident Session. */
 const readSessionDocForMcp = async <T>(
   manager: LoroDocumentManager,
   session: SessionMeta,
   localMachineId: string,
   read: (session: SessionReadPort) => Promise<T>,
-  remoteSyncTimeoutMs: number
+  strategy: 'scan' | 'detail'
 ): Promise<T> => {
-  if (session.machineId !== localMachineId)
-    return await manager.readSessionDocTransiently(
-      session.id,
-      async (sessionDoc) => await read(await createSessionBackend(sessionDoc, session)),
-      { remoteSyncTimeoutMs }
-    );
-  return await read(await openSessionReadPort(manager, session.id, session));
+  const local = session.machineId === localMachineId;
+  if (local) {
+    if (strategy === 'detail')
+      return await read(await openSessionReadPort(manager, session.id, session));
+    const idle = await manager.openIdleSessionReader(session.id);
+    if (idle) return await read(idle);
+  }
+  return await manager.readSessionDocTransiently(
+    session.id,
+    async (sessionDoc) => await read(await createSessionBackend(sessionDoc, session)),
+    local
+      ? { mode: 'local' }
+      : {
+          mode: 'remote',
+          syncTimeoutMs: strategy === 'detail' ? REMOTE_SESSION_DETAIL_SYNC_WAIT_MS : 0,
+        }
+  );
 };
 
 const FAILURE_DIRECTORY_SCAN_ROWS = 64;
@@ -2521,7 +2523,8 @@ const readSessionExecutionSnapshot = async (
   manager: LoroDocumentManager,
   session: SessionMeta,
   live: SessionLiveWorking,
-  localMachineId: string
+  localMachineId: string,
+  { includeFailure }: { includeFailure: boolean }
 ): Promise<SessionExecutionSnapshot> =>
   await readSessionDocForMcp(
     manager,
@@ -2538,7 +2541,9 @@ const readSessionExecutionSnapshot = async (
       const queuedTurnCount =
         queue?.length ?? (hasPendingUserTurnActivation(session) && !activeTurnId ? 1 : 0);
       // A malformed body degrades the optional failure hint, not the status item.
-      const lastTurnFailure = await readLastTurnFailure(backend, directory).catch(() => undefined);
+      const lastTurnFailure = includeFailure
+        ? await readLastTurnFailure(backend, directory).catch(() => undefined)
+        : undefined;
       return resolveSessionExecutionSnapshot({
         live,
         ...(activeTurnId ? { activeTurnId } : {}),
@@ -2546,9 +2551,7 @@ const readSessionExecutionSnapshot = async (
         ...(lastTurnFailure ? { lastTurnFailure } : {}),
       });
     },
-    // Status does not wait: presence and RPC carry liveness, and the briefly
-    // retained room refreshes the replica for the next read.
-    0
+    'scan'
   );
 
 /**
@@ -2861,9 +2864,10 @@ const buildSessionList = async (input: SessionListToolInput): Promise<unknown> =
       /** Undefined when the doc could not be read; the summary uses `live`. */
       execution: SessionExecutionSnapshot | undefined;
     }> = [];
-    const readChunkSize = MAX_MCP_STATUS_BATCH_SIZE;
-    for (let offset = 0; offset < candidates.length && matches.length <= limit;) {
-      const chunk = candidates.slice(offset, offset + readChunkSize);
+    // Only the execution filter needs to inspect candidates beyond this page.
+    const scanEnd = input.executionState ? candidates.length : Math.min(limit, candidates.length);
+    for (let offset = 0; offset < scanEnd && matches.length <= limit;) {
+      const chunk = candidates.slice(offset, Math.min(offset + MAX_MCP_STATUS_BATCH_SIZE, scanEnd));
       offset += chunk.length;
       const liveStatuses = await readSessionLiveStatusesMany({
         auth,
@@ -2871,7 +2875,7 @@ const buildSessionList = async (input: SessionListToolInput): Promise<unknown> =
         sessions: chunk,
         manager,
       });
-      const entries = await mapWithConcurrency(chunk, 5, async (session) => {
+      const entries = await mapWithConcurrency(chunk, SESSION_READ_CONCURRENCY, async (session) => {
         const live = resolveSessionLiveWorkingFromSignals(session, {
           presence: findFreshSessionPresenceState(presence, session.id, nowMs),
           viewed: viewed.has(session.id),
@@ -2884,7 +2888,8 @@ const buildSessionList = async (input: SessionListToolInput): Promise<unknown> =
           manager,
           session,
           live,
-          auth.machineId
+          auth.machineId,
+          { includeFailure: false }
         ).catch(() => undefined);
         return { session, live, execution };
       });
@@ -2907,7 +2912,7 @@ const buildSessionList = async (input: SessionListToolInput): Promise<unknown> =
           ...(execution ? { executionState: execution.executionState } : {}),
         })
       ),
-      ...(matches.length > page.length && last
+      ...((matches.length > page.length || scanEnd < candidates.length) && last
         ? {
             nextCursor: encodeCursor({
               v: 1,
@@ -3000,8 +3005,10 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
       sessionId: ctx.sessionId,
       userId: requester.userId,
     });
-    const items = await Promise.all(
-      targets.map(async ({ sessionId, session, error: resolveError }) => {
+    const items = await mapWithConcurrency(
+      targets,
+      SESSION_READ_CONCURRENCY,
+      async ({ sessionId, session, error: resolveError }) => {
         if (resolveError !== undefined) {
           return { sessionId, ok: false as const, error: normalizeMcpError(resolveError) };
         }
@@ -3029,7 +3036,8 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
             manager,
             session,
             liveWorking,
-            auth.machineId
+            auth.machineId,
+            { includeFailure: true }
           );
         } catch (error) {
           // Items are independently fallible: report this one with its original
@@ -3083,7 +3091,7 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
                   },
           },
         };
-      })
+      }
     );
     return { items };
   });
@@ -3183,7 +3191,7 @@ const buildSessionHistory = async (
             verbose: input.verbose,
           });
         },
-        REMOTE_SESSION_HISTORY_SYNC_WAIT_MS
+        'detail'
       );
       acknowledgeOnHistoryRead(
         inboxStoreAccessFor(ctx),
@@ -4923,7 +4931,7 @@ const appendQuotedMessages = async (
               const read = await backend.history.readTurn(quote.messageId);
               return read.state === 'ready' ? read.turn : undefined;
             },
-            REMOTE_SESSION_HISTORY_SYNC_WAIT_MS
+            'detail'
           )
         : undefined;
       const text = turn ? toSessionTranscriptEntry(0, turn)?.text : undefined;
@@ -5419,7 +5427,7 @@ const listQueuedSessionInputs = async (
       }
       return { sessionId: session.id, items };
     },
-    REMOTE_SESSION_HISTORY_SYNC_WAIT_MS
+    'detail'
   );
 
 /**
