@@ -334,6 +334,36 @@ describe('native session presence leases', () => {
         })
       )
   );
+
+  it.effect(
+    'publishes requestPermission presence for out-of-turn permission waits and restores running or clears when resolved',
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const h = yield* harness({ intervalMs: 3_000 });
+          h.owner.setNativeWork(sessionId, 'running');
+          yield* TestClock.adjust(1_000);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+
+          h.owner.setOutOfTurnPermissionWaiting(sessionId, true);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+          expect(h.owner.getStatus(sessionId)).toEqual({ type: 'requestPermission' });
+          expect(h.owner.activeSessionCount()).toBe(1);
+
+          h.owner.setOutOfTurnPermissionWaiting(sessionId, false);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'running' });
+          expect(h.owner.getStatus(sessionId)).toEqual({ type: 'running' });
+
+          h.owner.setNativeWork(sessionId, null);
+          h.owner.setOutOfTurnPermissionWaiting(sessionId, true);
+          expect(h.entries.get(sessionId)).toEqual({ type: 'requestPermission' });
+          h.owner.setOutOfTurnPermissionWaiting(sessionId, false);
+          expect(h.entries.has(sessionId)).toBe(false);
+          expect(h.owner.getStatus(sessionId)).toBeNull();
+          expect(h.owner.activeSessionCount()).toBe(0);
+        })
+      )
+  );
 });
 
 describe('Legacy entry ownership', () => {

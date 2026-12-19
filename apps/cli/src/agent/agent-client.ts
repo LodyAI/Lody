@@ -584,7 +584,8 @@ export interface AgentClientOptions {
   onUpdateMessage(message: AcpSessionNotification): void;
   onRequestPermission(
     requestId: string,
-    request: acp.RequestPermissionRequest
+    request: acp.RequestPermissionRequest,
+    signal?: AbortSignal
   ): Promise<acp.RequestPermissionResponse>;
   onUsageUpdate?(usage: SessionUsageUpdate, accountingId?: string): void;
   onContextWindowUsageUpdate?(usage: SessionContextWindowUsage): void;
@@ -1022,7 +1023,7 @@ export class AgentClient {
       `[${this.options.sessionId}] Bridging AskUserQuestion elicitation (toolCallId=${toolCallId ?? '<none>'}, questions=${elicitation.meta.questions.length})`
     );
     const answerPromise = this.options
-      .onRequestPermission(requestId, syntheticRequest)
+      .onRequestPermission(requestId, syntheticRequest, args.signal)
       .then((res) => buildAskUserQuestionElicitationResponse(elicitation, res));
 
     return await raceWithAbortSignal(answerPromise, args.signal, () => ({ action: 'cancel' }));
@@ -1534,7 +1535,7 @@ export class AgentClient {
     } as acp.RequestPermissionRequest;
 
     const response = await raceWithAbortSignal(
-      this.options.onRequestPermission(requestId, legacyRequest),
+      this.options.onRequestPermission(requestId, legacyRequest, signal),
       signal,
       () => ({ outcome: { outcome: 'cancelled' } })
     );

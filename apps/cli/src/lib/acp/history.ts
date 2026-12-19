@@ -2009,12 +2009,20 @@ export const ensurePermissionRequestOnToolCall = async (
   requestId: string,
   request: RequestPermissionRequest,
   _model?: ModelInfo,
-  backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>
+  backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>,
+  options?: {
+    readonly targetAssistantEntryId?: string;
+    readonly allowFinalizedTarget?: boolean;
+  }
 ): Promise<boolean> => {
   const action = {
     kind: 'permission-request',
     requestId,
     request,
+    ...(options?.targetAssistantEntryId
+      ? { targetAssistantEntryId: options.targetAssistantEntryId }
+      : {}),
+    ...(options?.allowFinalizedTarget ? { allowFinalizedTarget: true } : {}),
   } as const;
   const boundBackend = resolveBoundHistoryBackend(doc, backend);
   const result = boundBackend

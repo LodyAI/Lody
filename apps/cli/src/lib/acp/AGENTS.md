@@ -87,8 +87,9 @@ Turn finalization cancels unanswered permission/question requests in the owning
 assistant entry through the existing history write. Preserve answered outcomes
 and other turns; the history subscription releases the waiter and the renderer
 withdraws the card. Do not add a parallel cancellation registry or Pi-only path.
-Permission writes targeting a finished entry are refused, never attached to a
-newer turn; the existing failed-persistence path returns cancellation to ACP.
+Permission writes refuse finished entries unless an out-of-turn continuation
+explicitly targets `lateACPUpdateTarget` with `allowFinalizedTarget`; other
+persistence failures return cancellation to ACP.
 
 Parse tool content before enrichment inspects known fields. Unknown protocol blocks
 remain JSON, while malformed known blocks are rejected. Deterministic HistoryWriteError

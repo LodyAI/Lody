@@ -199,17 +199,31 @@ export function selectHistoryActionRows(
     row.items?.some(predicate) === true;
   switch (action.kind) {
     case 'permission-request': {
+      const canAttach = (row: HistoryQueryRow) =>
+        (row.finished !== true && typeof row.endedAt !== 'number') ||
+        (action.allowFinalizedTarget === true &&
+          Boolean(action.targetAssistantEntryId) &&
+          row.role === 'assistant' &&
+          row.id === action.targetAssistantEntryId);
       addWhere(
         (row) =>
-          row.finished !== true &&
-          typeof row.endedAt !== 'number' &&
+          canAttach(row) &&
           has(
             row,
             (item) =>
               item.type === 'tool_call' && item.toolCallId === action.request.toolCall.toolCallId
           )
       );
-      if (!result.size && rows.length) result.add(rows.length - 1);
+      if (!result.size) {
+        if (action.targetAssistantEntryId) {
+          addWhere(
+            (row) =>
+              row.role === 'assistant' && row.id === action.targetAssistantEntryId && canAttach(row)
+          );
+        } else {
+          last((row) => row.role === 'assistant');
+        }
+      }
       break;
     }
     case 'upsert-goal':

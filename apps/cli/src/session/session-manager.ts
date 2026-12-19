@@ -365,7 +365,8 @@ export interface CreateAgentConfig {
   onUpdateMessage: (message: AcpSessionNotification) => void;
   onRequestPermission: (
     requestId: string,
-    request: RequestPermissionRequest
+    request: RequestPermissionRequest,
+    signal?: AbortSignal
   ) => Promise<RequestPermissionResponse>;
   onUsageUpdate: (usage: SessionUsageUpdate, accountingId?: string) => void;
   onContextWindowUsageUpdate: (usage: SessionContextWindowUsage) => void;
@@ -525,7 +526,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     sessionId: SessionId,
     requestId: string,
     request: RequestPermissionRequest,
-    agentClient: AgentClient
+    agentClient: AgentClient,
+    signal?: AbortSignal
   ) => Promise<RequestPermissionResponse>;
 
   constructor(
@@ -851,12 +853,18 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       onUpdateMessage: (update) => {
         this.emit('onACPUpdateMessage', sessionId, update);
       },
-      onRequestPermission: (requestId, request) => {
+      onRequestPermission: (requestId, request, signal) => {
         if (!this.requestPermissionHandler) {
           this.logger.debug(`[${sessionId}] Permission handler not configured`);
           return Promise.resolve({ outcome: { outcome: 'cancelled' } });
         }
-        return this.requestPermissionHandler(sessionId, requestId, request, session.agentClient!);
+        return this.requestPermissionHandler(
+          sessionId,
+          requestId,
+          request,
+          session.agentClient!,
+          signal
+        );
       },
       onUsageUpdate: (usage: SessionUsageUpdate, accountingId?: string) => {
         const currentAcpSessionId = session.acpSessionId;
@@ -2919,7 +2927,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       sessionId: SessionId,
       requestId: string,
       request: RequestPermissionRequest,
-      agentClient: AgentClient
+      agentClient: AgentClient,
+      signal?: AbortSignal
     ) => Promise<RequestPermissionResponse>
   ) {
     this.requestPermissionHandler = handler;

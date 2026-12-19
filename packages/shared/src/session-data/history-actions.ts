@@ -43,7 +43,13 @@ export type HistoryAction =
       fallback: SessionEntry;
     }
   | { kind: 'clear-goal'; threadId: string; updatedAt: number }
-  | { kind: 'permission-request'; requestId: string; request: RequestPermissionRequest }
+  | {
+      kind: 'permission-request';
+      requestId: string;
+      request: RequestPermissionRequest;
+      targetAssistantEntryId?: string;
+      allowFinalizedTarget?: boolean;
+    }
   | { kind: 'assistant-items'; turnId: string; mode: 'append' | 'replace'; items: MessageContent[] }
   | {
       kind: 'user-status';
@@ -254,10 +260,18 @@ export function applyHistoryAction(
       return { turns: history, matched };
     }
     case 'permission-request': {
+      const isActiveEntry = (entry: SessionEntry): boolean =>
+        entry.finished !== true && typeof entry.endedAt !== 'number';
+      const canAttachToEntry = (entry: SessionEntry): boolean =>
+        isActiveEntry(entry) ||
+        (action.allowFinalizedTarget === true &&
+          Boolean(action.targetAssistantEntryId) &&
+          entry.role === 'assistant' &&
+          entry.id === action.targetAssistantEntryId);
       let ownerFound = false;
       let matched = false;
       for (const entry of history) {
-        if (entry.finished === true || typeof entry.endedAt === 'number') continue;
+        if (!canAttachToEntry(entry)) continue;
         entry.items = entry.items?.map((item) => {
           if (item.type !== 'tool_call' || item.toolCallId !== action.request.toolCall.toolCallId)
             return item;
@@ -266,18 +280,30 @@ export function applyHistoryAction(
           return mergeToolCallWithPermission(item, action.requestId, action.request);
         });
       }
-      const last = history.at(-1);
-      if (
-        !ownerFound &&
-        last?.role === 'assistant' &&
-        last.finished !== true &&
-        typeof last.endedAt !== 'number'
-      ) {
-        last.items = [
-          ...(last.items ?? []),
-          buildToolCallFromPermissionRequest(action.requestId, action.request),
-        ];
-        matched = true;
+      if (!ownerFound) {
+        let target: SessionEntry | undefined;
+        if (action.targetAssistantEntryId) {
+          target = history.find(
+            (entry) =>
+              entry.role === 'assistant' &&
+              entry.id === action.targetAssistantEntryId &&
+              canAttachToEntry(entry)
+          );
+        } else {
+          for (let index = history.length - 1; index >= 0; index--) {
+            const candidate = history[index];
+            if (candidate?.role !== 'assistant') continue;
+            if (isActiveEntry(candidate)) target = candidate;
+            break;
+          }
+        }
+        if (target) {
+          target.items = [
+            ...(target.items ?? []),
+            buildToolCallFromPermissionRequest(action.requestId, action.request),
+          ];
+          matched = true;
+        }
       }
       return { turns: history, matched };
     }

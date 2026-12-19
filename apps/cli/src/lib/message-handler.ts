@@ -4238,14 +4238,16 @@ export class MessageHandler {
           this.resolveEncryptedCodeCollabV2Workspace(sessionId, { rootId }),
       });
     }
-    this.sessionManager.setRequestPermissionHandler((sessionId, requestId, request, agentClient) =>
-      this.handleAgentPermissionRequest(
-        sessionId,
-        requestId,
-        request,
-        agentClient?.currentModel,
-        agentClient
-      )
+    this.sessionManager.setRequestPermissionHandler(
+      (sessionId, requestId, request, agentClient, signal) =>
+        this.handleAgentPermissionRequest(
+          sessionId,
+          requestId,
+          request,
+          agentClient?.currentModel,
+          agentClient,
+          signal
+        )
     );
     this.turnPostProcessingService = new TurnPostProcessingService({
       logger: this.logger,
@@ -5190,6 +5192,7 @@ export class MessageHandler {
       userResolver: this.sessionUserResolver,
       workspaceDocument: this.workspaceDocument,
       executionService: this.executionService,
+      hasPendingPermissionRequest: (sessionId) => this.pendingPermissionRequests.has(sessionId),
       accessPolicy: makeSessionAccessPolicy(this.localWorkspaceCatalog),
       canUseMachine: async (args) => await this.verifyMachineAccess(args),
       ...(this.encryptedExecution
@@ -7979,6 +7982,7 @@ export class MessageHandler {
 
   private clearSessionActivePresence(sessionId: SessionId): void {
     this.sessionActivePresence.clearUnleased(sessionId);
+    this.sessionActivePresence.native.setOutOfTurnPermissionWaiting(sessionId, false);
     this.sessionActivePresence.native.clearLateActivity(sessionId);
   }
 
@@ -13384,9 +13388,14 @@ export class MessageHandler {
     requestId: string,
     request: RequestPermissionRequest,
     model?: ModelInfo,
-    agentClient?: Pick<AgentClient, 'getAutomaticToolPermissionOutcome' | 'subscribeConfigOptions'>
+    agentClient?: Pick<AgentClient, 'getAutomaticToolPermissionOutcome' | 'subscribeConfigOptions'>,
+    signal?: AbortSignal
   ): Promise<RequestPermissionResponse> {
     const permissionTurnId = this.store.getTurnId(sessionId);
+    const permissionTarget = this.store.getCurrentACPUpdateTarget?.(sessionId);
+    const permissionAssistantEntryId = permissionTurnId ?? permissionTarget?.assistantEntryId;
+    const allowFinalizedTarget =
+      permissionTurnId === undefined && permissionTarget?.source === 'finalized_turn';
     const permissionHold = this.executionService.capturePermissionWaitHandle(sessionId);
     const isAskUserQuestionRequest = isAskUserQuestionPermissionRequest(request);
     const askUserQuestionMeta = isAskUserQuestionRequest
@@ -13447,6 +13456,13 @@ export class MessageHandler {
       );
     };
 
+    if (signal?.aborted) {
+      capturePermissionResolved('cancelled', {
+        resolutionSource: 'agent_aborted',
+      });
+      return { outcome: { outcome: 'cancelled' } };
+    }
+
     const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
     const backend = await this.getSessionBackend(doc);
     let sessionTitle: string | undefined;
@@ -13461,9 +13477,14 @@ export class MessageHandler {
       await this.awaitTurnHistoryGate(sessionId);
       await this.flushSessionContextWindowUsage(sessionId);
       await this.flushACPUpdatesNow(sessionId);
+      const currentTarget = this.store.getCurrentACPUpdateTarget?.(sessionId);
       if (
         this.deletedSessionIds.has(sessionId) ||
-        this.store.getTurnId(sessionId) !== permissionTurnId
+        signal?.aborted ||
+        this.store.getTurnId(sessionId) !== permissionTurnId ||
+        (allowFinalizedTarget &&
+          (currentTarget?.assistantEntryId !== permissionAssistantEntryId ||
+            currentTarget?.turnEpoch !== permissionTarget?.turnEpoch))
       ) {
         throw new Error('Permission owner changed while draining ACP history');
       }
@@ -13478,7 +13499,13 @@ export class MessageHandler {
         requestId,
         request,
         model,
-        backend
+        backend,
+        {
+          ...(permissionAssistantEntryId
+            ? { targetAssistantEntryId: permissionAssistantEntryId }
+            : {}),
+          ...(allowFinalizedTarget ? { allowFinalizedTarget: true } : {}),
+        }
       );
       await doc.setLastMessageAt();
       const meta = await backend.getMetaState();
@@ -13494,6 +13521,13 @@ export class MessageHandler {
           error
         )}`
       );
+    }
+
+    if (signal?.aborted) {
+      capturePermissionResolved('cancelled', {
+        resolutionSource: 'agent_aborted',
+      });
+      return { outcome: { outcome: 'cancelled' } };
     }
 
     if (
@@ -13530,7 +13564,7 @@ export class MessageHandler {
           this.workspaceDocument.isEncryptedWorkspace?.()
         ) {
           await backend.adoptPermissionOutcome(requestId, automaticOutcome, {
-            ...(permissionTurnId ? { turnId: permissionTurnId } : {}),
+            ...(permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : {}),
           });
         } else {
           await updatePermissionOutcomeInHistory(
@@ -13592,7 +13626,7 @@ export class MessageHandler {
       );
       const initialToolCall = this.recordAuthenticEncryptedPermissionToolCall(
         sessionId,
-        permissionTurnId,
+        permissionAssistantEntryId,
         requestId,
         request
       );
@@ -13612,6 +13646,9 @@ export class MessageHandler {
         awaitingUserSince: getServerNow(),
       });
       this.setSessionActivePresencePhase(sessionId, 'requestPermission');
+      if (!this.hasSessionActivePresence(sessionId)) {
+        this.sessionActivePresence?.native?.setOutOfTurnPermissionWaiting?.(sessionId, true);
+      }
     } catch (error) {
       this.logger.error(
         `[${sessionId}] Failed to mark session as waiting for permission: ${formatErrorMessage(
@@ -13679,8 +13716,13 @@ export class MessageHandler {
       let unsubscribeConfig: (() => void) | undefined;
       let timeoutId: NodeJS.Timeout | null = null;
       let resolving = false;
+      const onSignalAbort = () => {
+        if (resolved) return;
+        void resolveWithOutcome({ outcome: 'cancelled' }, 'agent_aborted', true);
+      };
 
       const cleanup = () => {
+        signal?.removeEventListener('abort', onSignalAbort);
         unsubscribeAuthenticToolCall?.();
         unsubscribeAuthenticToolCall = undefined;
         permissionHold?.endPermissionWait(requestId);
@@ -13755,7 +13797,7 @@ export class MessageHandler {
         if (backend.kind === 'roost' && backend.adoptPermissionOutcome) {
           try {
             await backend.adoptPermissionOutcome(requestId, effectiveOutcome, {
-              ...(permissionTurnId ? { turnId: permissionTurnId } : {}),
+              ...(permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : {}),
             });
           } catch (error) {
             this.logger.debug(
@@ -13784,6 +13826,7 @@ export class MessageHandler {
         pendingRequests.delete(requestId);
         if (pendingRequests.size === 0) {
           this.pendingPermissionRequests.delete(sessionId);
+          this.sessionActivePresence?.native?.setOutOfTurnPermissionWaiting?.(sessionId, false);
           try {
             await doc.clearAwaitingUser();
           } catch (error) {
@@ -13847,17 +13890,27 @@ export class MessageHandler {
 
           // This callback fires from a mirror subscription and can run after
           // the visible active scope ended; only restore `running` while active
-          // presence is still owned locally.
-          if (
-            !this.pendingPermissionRequests.has(sessionId) &&
-            shouldRestoreRunningAfterPermission({
-              hasActivePresence: this.hasSessionActivePresence(sessionId),
-              status: currentStatus,
-            })
-          ) {
-            await doc.setStatus(SessionStatusFactory.running());
-            this.setSessionActivePresencePhase(sessionId, 'thinking');
-            void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
+          // presence is still owned locally. Out-of-turn permission prompts
+          // (background continuations) clear durable `requestPermission` back to
+          // `idle` while live presence follows native work.
+          if (!this.pendingPermissionRequests.has(sessionId)) {
+            if (
+              shouldRestoreRunningAfterPermission({
+                hasActivePresence: this.hasSessionActivePresence(sessionId),
+                status: currentStatus,
+              })
+            ) {
+              await doc.setStatus(SessionStatusFactory.running());
+              this.setSessionActivePresencePhase(sessionId, 'thinking');
+              void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
+            } else if (
+              !this.hasSessionActivePresence(sessionId) &&
+              currentStatus !== 'unknown' &&
+              currentStatus?.type === 'requestPermission'
+            ) {
+              await doc.setStatus(SessionStatusFactory.idle());
+              void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
+            }
           }
         } catch (error) {
           this.logger.debug(
@@ -13878,9 +13931,9 @@ export class MessageHandler {
         RequestPermissionResponse['outcome'] | undefined
       > => {
         const readTurnOutcome = async () => {
-          const history = permissionTurnId
+          const history = permissionAssistantEntryId
             ? await backend
-                .readTurn(permissionTurnId)
+                .readTurn(permissionAssistantEntryId)
                 .then((read) => (read.state === 'ready' ? [read.turn as SessionHistoryInput] : []))
             : await backend.readHistorySelection((rows) => {
                 const first = rows.findIndex((row) =>
@@ -13903,7 +13956,7 @@ export class MessageHandler {
           candidates.push(
             ...(await backend.readPermissionResponses(
               requestId,
-              permissionTurnId ? { turnId: permissionTurnId } : undefined
+              permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : undefined
             ))
           );
         }
@@ -13921,7 +13974,7 @@ export class MessageHandler {
         }
         const latestTrackedToolCall = this.findAuthenticEncryptedToolCall(
           sessionId,
-          permissionTurnId,
+          permissionAssistantEntryId,
           request.toolCall.toolCallId
         );
         if (latestTrackedToolCall) {
@@ -14008,7 +14061,12 @@ export class MessageHandler {
 
       // Check immediately in case outcome was already written
       // or the config changed while history/status/notifications were being prepared.
-      void checkAutomaticOutcome(false);
+      if (signal?.aborted) {
+        onSignalAbort();
+      } else {
+        signal?.addEventListener('abort', onSignalAbort, { once: true });
+        void checkAutomaticOutcome(false);
+      }
 
       timeoutId = setTimeout(() => {
         void (async () => {

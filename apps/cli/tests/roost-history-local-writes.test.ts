@@ -1129,18 +1129,15 @@ describe('local Roost release-candidate binding', () => {
           items: [{ type: 'text', text: 'bulk-0' }],
           fileDiff: [],
         },
-        ...Array.from(
-          { length: 31 },
-          (_, idx): SessionHistoryInput => ({
-            id: `bulk-a-${String(idx + 1).padStart(2, '0')}`,
-            role: 'assistant',
-            userTurnId: bulkStart,
-            timestamp: `2026-11-01T00:01:${String(idx + 1).padStart(2, '0')}.000Z`,
-            finished: true,
-            items: [{ type: 'text', text: `bulk-reply-${idx + 1}` }],
-            fileDiff: [],
-          })
-        ),
+        ...Array.from({ length: 31 }, (_, idx): SessionHistoryInput => ({
+          id: `bulk-a-${String(idx + 1).padStart(2, '0')}`,
+          role: 'assistant',
+          userTurnId: bulkStart,
+          timestamp: `2026-11-01T00:01:${String(idx + 1).padStart(2, '0')}.000Z`,
+          finished: true,
+          items: [{ type: 'text', text: `bulk-reply-${idx + 1}` }],
+          fileDiff: [],
+        })),
       ];
       for (const turn of bulkTurns) {
         await backendA.appendHistoryTurn(turn);
@@ -1795,6 +1792,132 @@ describe('local Roost release-candidate binding', () => {
       await ownerLease?.release();
       await repo.destroy();
       if (!clientBClosed) await clientB.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('attaches permission requests on unencrypted Roost across a queued user tail and on an explicit finalized continuation target', async () => {
+    const [
+      { installRoostNodeSessionBackend },
+      { createSessionBackend },
+      { SessionDocument },
+      { LoroRepo },
+      { getSessionRoomId, SessionStatusFactory },
+    ] = await Promise.all([
+      import('../src/session/roost-node-session'),
+      import('../src/session/session-backend'),
+      import('../src/lib/loro/doc'),
+      import('loro-repo'),
+      import('@lody/shared'),
+    ]);
+    const directory = await mkdtemp(join(tmpdir(), 'lody-roost-perm-attach-'));
+    const sessionId = 'roost-perm-attach-session' as import('@lody/shared').SessionId;
+    installRoostNodeSessionBackend({ dbPath: join(directory, 'history.db') });
+    const repo = await LoroRepo.create({});
+    let doc: InstanceType<typeof SessionDocument> | undefined;
+    try {
+      await repo.upsertDocMeta(getSessionRoomId(sessionId), {
+        id: sessionId,
+        historyBackend: 'roost',
+        userId: 'test-user',
+        machineId: 'test-machine',
+        status: SessionStatusFactory.idle(),
+      });
+      doc = new SessionDocument(repo, sessionId, (room) => repo.unloadDoc(room));
+      doc.handle = await repo.openPersistedDoc(getSessionRoomId(sessionId));
+      doc.composeSessionData(doc.handle.doc, undefined, { historyBackend: 'roost' });
+      const backend = await createSessionBackend(doc, { historyBackend: 'roost' });
+
+      await backend.appendHistoryTurn({
+        id: 'u1',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-01T00:00:00.000Z',
+        status: 'handled',
+        items: [{ type: 'text', text: 'start' }],
+        fileDiff: [],
+      });
+      await backend.openAssistantTurn({
+        turnId: 'assistant:u1',
+        userTurnId: 'u1',
+        timestamp: '2026-11-01T00:00:01.000Z',
+      });
+      await backend.appendHistoryTurn({
+        id: 'u2-queued',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-11-01T00:00:02.000Z',
+        status: 'pending',
+        items: [{ type: 'text', text: 'queued follow-up' }],
+        fileDiff: [],
+      });
+
+      const activeQueuedAttach = await backend.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'req-queued-tail',
+        request: {
+          sessionId,
+          toolCall: { toolCallId: 'tc-queued', title: 'Bash', kind: 'execute' },
+          options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+        },
+      });
+      expect(activeQueuedAttach.matched).toBe(true);
+      expect(await backend.readTurn('assistant:u1')).toMatchObject({
+        state: 'ready',
+        turn: {
+          items: [
+            {
+              type: 'tool_call',
+              toolCallId: 'tc-queued',
+              permissionRequest: { requestId: 'req-queued-tail' },
+            },
+          ],
+        },
+      });
+
+      await backend.applyHistoryAction({
+        kind: 'finish-assistant',
+        turnId: 'assistant:u1',
+        endedAt: Date.parse('2026-11-01T00:00:10.000Z'),
+      });
+
+      const continuationRequest = {
+        sessionId,
+        toolCall: { toolCallId: 'tc-bg', title: 'Follow-up Bash', kind: 'execute' as const },
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' as const }],
+      };
+      const refusedWithoutFlag = await backend.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'req-bg-refused',
+        request: continuationRequest,
+        targetAssistantEntryId: 'assistant:u1',
+      });
+      expect(refusedWithoutFlag.matched).toBe(false);
+
+      const attachedContinuation = await backend.applyHistoryAction({
+        kind: 'permission-request',
+        requestId: 'req-bg-ok',
+        request: continuationRequest,
+        targetAssistantEntryId: 'assistant:u1',
+        allowFinalizedTarget: true,
+      });
+      expect(attachedContinuation.matched).toBe(true);
+      expect(await backend.readTurn('assistant:u1')).toMatchObject({
+        state: 'ready',
+        turn: {
+          finished: true,
+          items: expect.arrayContaining([
+            expect.objectContaining({
+              type: 'tool_call',
+              toolCallId: 'tc-bg',
+              permissionRequest: expect.objectContaining({ requestId: 'req-bg-ok' }),
+            }),
+          ]),
+        },
+      });
+    } finally {
+      await doc?.destroy({ preserveStatus: true });
+      await repo.destroy();
       await rm(directory, { recursive: true, force: true });
     }
   });

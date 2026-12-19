@@ -208,6 +208,8 @@ export interface SessionActivePresenceService {
     detail?: string
   ) => Effect.Effect<SessionActivePresenceLease, SessionPresenceUnavailable, Scope.Scope>;
   readonly setNativeWork: (sessionId: SessionId, work: 'running' | 'background' | null) => void;
+  /** Marks a live out-of-turn permission wait (e.g. background continuation) while no turn lease is held. */
+  readonly setOutOfTurnPermissionWaiting: (sessionId: SessionId, waiting: boolean) => void;
   /** Records visible output (server clock ms) in memory only; piggybacked on existing heartbeats. */
   readonly noteOutput: (sessionId: SessionId, serverNowMs: number) => void;
   readonly noteLateActivity: (sessionId: SessionId, serverNowMs?: number) => void;
@@ -241,9 +243,10 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
   const parent = yield* Scope.Scope;
   const active = new Map<SessionId, ActivePresenceState>();
   const nativeWork = new Map<SessionId, 'running'>();
+  const outOfTurnPermissionWaiting = new Set<SessionId>();
   const lateActivityUntil = new Map<SessionId, number>();
   const outOfTurnLastOutputAt = new Map<SessionId, number>();
-  const nativePublished = new Map<SessionId, number>();
+  const nativePublished = new Map<SessionId, { atMs: number; type: SessionStatus['type'] }>();
   let idle = yield* Deferred.make<void>();
   yield* Deferred.succeed(idle, undefined);
   let retired = false;
@@ -262,6 +265,13 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
 
   const hasLiveOutOfTurnWork = (sessionId: SessionId, nowMs: number): boolean =>
     nativeWork.has(sessionId) || hasActiveLateActivity(sessionId, nowMs);
+
+  const outOfTurnStatus = (sessionId: SessionId, nowMs: number): SessionStatus | null => {
+    if (outOfTurnPermissionWaiting.has(sessionId)) {
+      return SessionStatusFactory.requestPermission();
+    }
+    return hasLiveOutOfTurnWork(sessionId, nowMs) ? SessionStatusFactory.running() : null;
+  };
 
   const tick = (sessionId: SessionId, state: ActivePresenceState): void => {
     if (active.get(sessionId) !== state || state.closing || state.stallReported) return;
@@ -313,11 +323,12 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
     Effect.sync(() => {
       if (active.get(sessionId) !== state) return;
       const nowMs = now();
-      if (hasLiveOutOfTurnWork(sessionId, nowMs) && !retired) {
+      const nextStatus = retired ? null : outOfTurnStatus(sessionId, nowMs);
+      if (nextStatus) {
         const inherited = outOfTurnLastOutputAt.get(sessionId) ?? state.lastOutputAt;
         if (inherited !== undefined) outOfTurnLastOutputAt.set(sessionId, inherited);
-        host.publish(sessionId, SessionStatusFactory.running(), inherited);
-        nativePublished.set(sessionId, nowMs);
+        host.publish(sessionId, nextStatus, inherited);
+        nativePublished.set(sessionId, { atMs: nowMs, type: nextStatus.type });
       } else {
         host.clear(sessionId);
         nativePublished.delete(sessionId);
@@ -356,6 +367,7 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
         };
         if (active.size === 0) idle = Deferred.makeUnsafe<void>();
         lateActivityUntil.delete(sessionId);
+        outOfTurnPermissionWaiting.delete(sessionId);
         outOfTurnLastOutputAt.delete(sessionId);
         active.set(sessionId, state);
         yield* Scope.addFinalizer(
@@ -403,26 +415,25 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
       const nowMs = now();
       for (const sessionId of new Set([
         ...nativeWork.keys(),
+        ...outOfTurnPermissionWaiting.keys(),
         ...lateActivityUntil.keys(),
         ...nativePublished.keys(),
       ])) {
         if (active.has(sessionId)) continue;
         try {
           const lastPublished = nativePublished.get(sessionId);
-          if (!hasLiveOutOfTurnWork(sessionId, nowMs)) {
+          const nextStatus = outOfTurnStatus(sessionId, nowMs);
+          if (!nextStatus) {
             if (lastPublished !== undefined) host.clear(sessionId);
             nativePublished.delete(sessionId);
             outOfTurnLastOutputAt.delete(sessionId);
           } else if (
             lastPublished === undefined ||
-            nowMs - lastPublished >= (options.intervalMs ?? LODY_PRESENCE_HEARTBEAT_MS)
+            lastPublished.type !== nextStatus.type ||
+            nowMs - lastPublished.atMs >= (options.intervalMs ?? LODY_PRESENCE_HEARTBEAT_MS)
           ) {
-            host.publish(
-              sessionId,
-              SessionStatusFactory.running(),
-              outOfTurnLastOutputAt.get(sessionId)
-            );
-            nativePublished.set(sessionId, nowMs);
+            host.publish(sessionId, nextStatus, outOfTurnLastOutputAt.get(sessionId));
+            nativePublished.set(sessionId, { atMs: nowMs, type: nextStatus.type });
           }
         } catch (error) {
           host.report({ kind: 'heartbeat-failed', sessionId, cause: Cause.die(error) });
@@ -448,6 +459,40 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
       if (retired) return;
       if (work === 'running') nativeWork.set(sessionId, work);
       else nativeWork.delete(sessionId);
+    },
+    setOutOfTurnPermissionWaiting: (sessionId, waiting) => {
+      if (retired) return;
+      const nowMs = now();
+      if (waiting) {
+        outOfTurnPermissionWaiting.add(sessionId);
+        if (!active.has(sessionId)) {
+          try {
+            host.publish(
+              sessionId,
+              SessionStatusFactory.requestPermission(),
+              outOfTurnLastOutputAt.get(sessionId)
+            );
+            nativePublished.set(sessionId, { atMs: nowMs, type: 'requestPermission' });
+          } catch (error) {
+            host.report({ kind: 'heartbeat-failed', sessionId, cause: Cause.die(error) });
+          }
+        }
+        return;
+      }
+      if (!outOfTurnPermissionWaiting.delete(sessionId)) return;
+      if (active.has(sessionId)) return;
+      try {
+        const nextStatus = outOfTurnStatus(sessionId, nowMs);
+        if (nextStatus) {
+          host.publish(sessionId, nextStatus, outOfTurnLastOutputAt.get(sessionId));
+          nativePublished.set(sessionId, { atMs: nowMs, type: nextStatus.type });
+        } else if (nativePublished.delete(sessionId)) {
+          host.clear(sessionId);
+          outOfTurnLastOutputAt.delete(sessionId);
+        }
+      } catch (error) {
+        host.report({ kind: 'heartbeat-failed', sessionId, cause: Cause.die(error) });
+      }
     },
     noteOutput: (sessionId, serverNowMs) => {
       if (retired || !Number.isFinite(serverNowMs)) return;
@@ -495,15 +540,15 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
     has: (sessionId) => active.has(sessionId),
     getStatus: (sessionId) => {
       const state = active.get(sessionId);
-      return state
-        ? phaseToStatus(state.phase, state.detail)
-        : hasLiveOutOfTurnWork(sessionId, now())
-          ? SessionStatusFactory.running()
-          : null;
+      return state ? phaseToStatus(state.phase, state.detail) : outOfTurnStatus(sessionId, now());
     },
     activeSessionCount: () => {
       const nowMs = now();
-      const ids = new Set<SessionId>([...active.keys(), ...nativeWork.keys()]);
+      const ids = new Set<SessionId>([
+        ...active.keys(),
+        ...nativeWork.keys(),
+        ...outOfTurnPermissionWaiting.keys(),
+      ]);
       for (const sessionId of lateActivityUntil.keys()) {
         if (hasLiveOutOfTurnWork(sessionId, nowMs)) ids.add(sessionId);
       }
@@ -515,6 +560,7 @@ export const makeSessionActivePresence = Effect.fnUntraced(function* (
         if (!active.has(sessionId)) host.clear(sessionId);
       }
       nativeWork.clear();
+      outOfTurnPermissionWaiting.clear();
       lateActivityUntil.clear();
       outOfTurnLastOutputAt.clear();
       nativePublished.clear();

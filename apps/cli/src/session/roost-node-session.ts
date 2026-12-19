@@ -4538,6 +4538,15 @@ const createNodeServicesForLease = async (
           const before = await inspectAtCursor(
             operationCursor!,
             async (index, checkpoint, source) => {
+              const canAttachScalars = (
+                row: RoostDispatchRow,
+                scalars: ReturnType<typeof index.inspection>['scalars']
+              ): boolean =>
+                (scalars.finished !== true && typeof scalars.endedAt !== 'number') ||
+                (action.allowFinalizedTarget === true &&
+                  Boolean(action.targetAssistantEntryId) &&
+                  scalars.role === 'assistant' &&
+                  row.entry.id === action.targetAssistantEntryId);
               const rawOwners = await index.owners(
                 checkpoint,
                 'tool',
@@ -4546,12 +4555,24 @@ const createNodeServicesForLease = async (
               const owners = isEncryptedExecutionSession
                 ? await filterLocalOwnedDispatchRows(source, rawOwners)
                 : rawOwners;
-              const selected = owners.filter((row) => {
-                const scalars = index.inspection(row).scalars;
-                return scalars.finished !== true && typeof scalars.endedAt !== 'number';
-              });
+              const selected = owners.filter((row) =>
+                canAttachScalars(row, index.inspection(row).scalars)
+              );
               if (!selected.length && totalHistoryCount) {
-                if (isEncryptedExecutionSession) {
+                if (action.targetAssistantEntryId) {
+                  const candidate = await index.row(action.targetAssistantEntryId, checkpoint);
+                  if (candidate) {
+                    const allowed = isEncryptedExecutionSession
+                      ? (await filterLocalOwnedDispatchRows(source, [candidate]))[0]
+                      : candidate;
+                    if (allowed) {
+                      const scalars = index.inspection(allowed).scalars;
+                      if (scalars.role === 'assistant' && canAttachScalars(allowed, scalars)) {
+                        selected.push(allowed);
+                      }
+                    }
+                  }
+                } else {
                   for (let end = totalHistoryCount; end > 0 && !selected.length; end -= 64) {
                     const start = Math.max(0, end - 64);
                     const slice = await index.range(checkpoint, start, end);
@@ -4559,31 +4580,17 @@ const createNodeServicesForLease = async (
                       (row) => index.inspection(row).scalars.role === 'assistant'
                     );
                     if (!assistantRows.length) continue;
-                    const localAssistants = await filterLocalOwnedDispatchRows(
-                      source,
-                      assistantRows
-                    );
-                    const latestLocalAssistant = localAssistants.at(-1);
-                    if (!latestLocalAssistant) continue;
-                    const scalars = index.inspection(latestLocalAssistant).scalars;
+                    const ownedAssistants = isEncryptedExecutionSession
+                      ? await filterLocalOwnedDispatchRows(source, assistantRows)
+                      : assistantRows;
+                    const latestAssistant = ownedAssistants.at(-1);
+                    if (!latestAssistant) continue;
+                    const scalars = index.inspection(latestAssistant).scalars;
                     if (scalars.finished !== true && typeof scalars.endedAt !== 'number') {
-                      selected.push(latestLocalAssistant);
+                      selected.push(latestAssistant);
                     }
                     break;
                   }
-                } else {
-                  const [last] = await index.range(
-                    checkpoint,
-                    totalHistoryCount - 1,
-                    totalHistoryCount
-                  );
-                  const scalars = index.inspection(last!).scalars;
-                  if (
-                    scalars.role === 'assistant' &&
-                    scalars.finished !== true &&
-                    typeof scalars.endedAt !== 'number'
-                  )
-                    selected.push(last!);
                 }
               }
               return readIndexedEntries(source, selected);

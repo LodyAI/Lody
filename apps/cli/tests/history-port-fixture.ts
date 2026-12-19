@@ -8,7 +8,13 @@ import {
 } from '../../../packages/shared/src/session-data/directory';
 import type { LoroDoc } from 'loro-crdt';
 import { applyHistoryAction } from '../../../packages/shared/src/session-data/history-actions';
-import type { SessionData, SessionEntry, HistoryAction } from '@lody/shared/session-data';
+import {
+  applyRespondPermission,
+  type SessionData,
+  type SessionEntry,
+  type HistoryAction,
+} from '@lody/shared/session-data';
+import type { PermissionOutcome } from '@lody/shared';
 
 /** Service-test storage owner. Preserve each fixture's injected persistence
  * failures while exposing the same data-only history commands as production.
@@ -49,6 +55,19 @@ export function withHistoryPort<T extends object>(
     async appendTurn(turn: SessionEntry) {
       if (!storage.updateHistory) throw new Error('Fixture has no history writer');
       await storage.updateHistory((history) => [...history, turn]);
+    },
+    async respondPermission(requestId: string, outcome: PermissionOutcome) {
+      if (!storage.updateHistory) throw new Error('Fixture has no history writer');
+      let matched = false;
+      await storage.updateHistory((history) =>
+        history.map((entry) => {
+          const draft = structuredClone(entry) as Record<string, unknown>;
+          if (!applyRespondPermission(draft, requestId, outcome)) return entry;
+          matched = true;
+          return draft as SessionEntry;
+        })
+      );
+      return matched;
     },
   };
   storage.sessionData = {
