@@ -1178,7 +1178,11 @@ const delegateModeValidation =
     }
   };
 
-const isBatchModeInput = (value: object) => 'items' in value || 'defaults' in value;
+const hasDefinedField = (value: Record<string, unknown>, key: string): boolean =>
+  value[key] !== undefined && value[key] !== null;
+
+const isBatchModeInput = (value: Record<string, unknown>) =>
+  hasDefinedField(value, 'items') || hasDefinedField(value, 'defaults');
 
 const BATCH_FIELD = { [HELP_SECTION_KEY]: 'batch' } as const;
 /**
@@ -1414,7 +1418,9 @@ const SessionRenameCombinedToolInputSchema = z
   .strict()
   .superRefine(
     delegateModeValidation((value) =>
-      'items' in value ? SessionRenameManyToolInputSchema : SessionRenameToolInputSchema
+      hasDefinedField(value, 'items')
+        ? SessionRenameManyToolInputSchema
+        : SessionRenameToolInputSchema
     )
   );
 
@@ -7515,7 +7521,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     inputSchema: SessionRenameCombinedToolInputSchema,
     run: async (input) => {
       try {
-        if ('items' in input) {
+        if (hasDefinedField(input, 'items')) {
           const batch: SessionRenameManyToolInput = SessionRenameManyToolInputSchema.parse(input);
           return jsonTextResult({ items: await renameSessionItems(batch) });
         }
