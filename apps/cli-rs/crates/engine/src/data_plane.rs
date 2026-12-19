@@ -1139,11 +1139,26 @@ fn stream_flock_replica_to_json_chunks(
     if let Some(err) = stream_err {
         return Err(err);
     }
-    if visit_res.is_err() {
-        return Err(PortError::new(
-            PortErrorKind::Internal,
-            "flock visit_export_json storage scan failed",
-        ));
+    match visit_res {
+        Ok(report) if report.is_empty() => {}
+        Ok(report) => {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                format!(
+                    "flock visit_export_json skipped {} entries during export",
+                    report.skipped.len()
+                ),
+            ));
+        }
+        Err(report) => {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                format!(
+                    "flock visit_export_json storage scan failed ({} skipped)",
+                    report.skipped.len()
+                ),
+            ));
+        }
     }
     if chunk_entries > 0 {
         buf.extend_from_slice(b"}}");
@@ -1244,8 +1259,18 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 let (snap_tx, mut replica) = self.load_flock_replica(workspace_id, &key)?;
                 let server_vv = replica.version();
                 let server_version = encode_flock_vv(&server_vv)?;
-                let bundle = replica.export_json(have_vv.as_ref(), None, None);
+                let exported = replica.export_json_with_report(have_vv.as_ref(), None, None);
                 drop(replica);
+                if !exported.report.is_empty() {
+                    return Err(PortError::new(
+                        PortErrorKind::Internal,
+                        format!(
+                            "flock export_json skipped {} entries during export",
+                            exported.report.skipped.len()
+                        ),
+                    ));
+                }
+                let bundle = exported.bundle;
                 self.flock_sync_cache.seed_room(
                     &workspace_id.0,
                     &key,
