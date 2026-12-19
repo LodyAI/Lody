@@ -1,5 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  getBotConnectionBoundIdentityCount,
   maskExternalId,
   type BotChannelContextSummary,
   type BotChannelSettings,
@@ -266,6 +267,7 @@ export function ChannelConnectionDetailView({
   const status = resolveConnectionStatus(connection, runtimeStatus, t);
   const statusTone = getStatusPillToneStyle(status.tone);
   const effectiveError = status.detail ?? runtimeStatus?.lastError ?? connection.lastError;
+  const boundIdentityCount = getBotConnectionBoundIdentityCount(connection);
 
   const handleToggleEnabled = (enabled: boolean) =>
     runWithSaving(onSavingChange, () =>
@@ -428,6 +430,13 @@ export function ChannelConnectionDetailView({
               <AlertCircle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
               <span>{effectiveError}</span>
             </div>
+          ) : boundIdentityCount > 0 ? (
+            <span {...stylex.props(connectorStyles.fieldHint)}>
+              {t(
+                'bot.triggers.feishu.identityDetailsHostOnly',
+                'Bound identity details stay on the host machine and load when it is online.'
+              )}
+            </span>
           ) : null}
         </div>
 
@@ -437,13 +446,13 @@ export function ChannelConnectionDetailView({
               <KeyRound size={13} />
               {t('bot.triggers.feishu.pairingTitle', 'Owner Identity Binding')}
             </span>
-            {connection.boundIdentities.length > 0 ? (
+            {boundIdentityCount > 0 ? (
               <span
                 {...stylex.props(connectorStyles.statusPill, connectorStyles.statusPillSuccess)}
               >
                 <UserCheck size={11} />
                 {t('bot.triggers.feishu.pairedCount', '{{count}} bound', {
-                  count: connection.boundIdentities.length,
+                  count: boundIdentityCount,
                 })}
               </span>
             ) : null}
@@ -464,7 +473,7 @@ export function ChannelConnectionDetailView({
             </div>
           ))}
 
-          {connection.boundIdentities.length === 0 ? (
+          {boundIdentityCount === 0 ? (
             <span {...stylex.props(connectorStyles.fieldHint)}>
               {t(
                 'bot.triggers.feishu.pairingHint',
@@ -527,6 +536,13 @@ export function ChannelConnectionDetailView({
                 </div>
               ))}
             </div>
+          ) : boundIdentityCount > 0 ? (
+            <span {...stylex.props(connectorStyles.fieldHint)}>
+              {t(
+                'bot.triggers.feishu.identityDetailsHostOnly',
+                'Bound identity details stay on the host machine and load when it is online.'
+              )}
+            </span>
           ) : null}
         </div>
 
@@ -667,7 +683,7 @@ export function ChannelConnectionDetailView({
                       </div>
                       <Switch
                         checked={isAllowed}
-                        disabled={saving || connection.boundIdentities.length === 0}
+                        disabled={saving || boundIdentityCount === 0}
                         onCheckedChange={(checked) =>
                           void handleToggleGroupAuthorized(group.chatId, checked)
                         }

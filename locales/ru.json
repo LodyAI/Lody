@@ -9349,6 +9349,7 @@
   "bot.triggers.feishu.groupAuthStatusAllowed": "Все участники группы",
   "bot.triggers.feishu.groupAuthStatusOwnerOnly": "Только владелец",
   "bot.triggers.feishu.groupAuthTitle": "Доступ участников групп",
+  "bot.triggers.feishu.identityDetailsHostOnly": "Сведения о привязанных учётных записях хранятся только на хост-машине и загружаются, когда она в сети.",
   "bot.triggers.feishu.invalidCode": "Введите 6-значный код привязки из Feishu.",
   "bot.triggers.feishu.machineLabel": "Хост-машина",
   "bot.triggers.feishu.manageChannel": "Канал и привязка",

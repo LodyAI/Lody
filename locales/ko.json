@@ -9209,6 +9209,7 @@
   "bot.triggers.feishu.groupAuthStatusAllowed": "그룹 전체 멤버 허용",
   "bot.triggers.feishu.groupAuthStatusOwnerOnly": "소유자만 가능",
   "bot.triggers.feishu.groupAuthTitle": "그룹 멤버 권한",
+  "bot.triggers.feishu.identityDetailsHostOnly": "연결된 계정 세부 정보는 호스트 머신에만 저장되며 온라인 상태일 때 불러옵니다.",
   "bot.triggers.feishu.invalidCode": "Feishu에서 받은 6자리 페어링 코드를 입력하세요.",
   "bot.triggers.feishu.machineLabel": "실행 머신",
   "bot.triggers.feishu.manageChannel": "채널 및 페어링",

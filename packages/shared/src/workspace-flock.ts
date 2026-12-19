@@ -12,7 +12,11 @@ import {
   type BotWorkItemDoc,
 } from './bot-work-items';
 import { normalizeBotTriggerDoc, type BotTriggerDoc } from './bot-triggers';
-import { normalizeBotConnectionDoc, type BotConnectionDoc } from './bot-connectors';
+import {
+  normalizeBotConnectionDoc,
+  toBotConnectionFlockProjection,
+  type BotConnectionDoc,
+} from './bot-connectors';
 import {
   normalizeBotCollabRequestDoc,
   normalizeBotCollabRequestId,
@@ -769,12 +773,60 @@ export const readWorkspaceBotTriggersFromFlock = botTriggerAccessors.readForBot;
 export const writeWorkspaceBotTriggerToFlock = botTriggerAccessors.write;
 export const deleteWorkspaceBotTriggerFromFlock = botTriggerAccessors.remove;
 
+const hasRawBoundIdentities = (
+  flock: WorkspaceFlockReadableFlock,
+  key: WorkspaceFlockBotConnectionKey
+): boolean => {
+  for (const candidate of flock.scan({ prefix: key })) {
+    if (
+      candidate.key.length !== key.length ||
+      candidate.key[0] !== key[0] ||
+      candidate.key[1] !== key[1] ||
+      candidate.key[2] !== key[2]
+    ) {
+      continue;
+    }
+    const raw = candidate.value;
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      Array.isArray((raw as { boundIdentities?: unknown }).boundIdentities) &&
+      (raw as { boundIdentities: unknown[] }).boundIdentities.length > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
 const botConnectionAccessors = createBotScopedFlockAccessors('botConnection');
 /** All Bot connector connection projections grouped by owning `botId`. */
 export const getAllWorkspaceBotConnections = botConnectionAccessors.groupByBot;
 /** Prefix-scans a single Bot's connection projections directly from a readable Flock. */
 export const readWorkspaceBotConnectionsFromFlock = botConnectionAccessors.readForBot;
-export const writeWorkspaceBotConnectionToFlock = botConnectionAccessors.write;
+/**
+ * Writes a Bot connection projection to Workspace Flock, stripping raw
+ * `boundIdentities` while preserving `boundIdentityCount` (and rewriting legacy
+ * raw rows that still contain `boundIdentities`).
+ */
+export const writeWorkspaceBotConnectionToFlock = (
+  flock: WorkspaceFlockWritableFlock,
+  botId: BotId,
+  value: BotConnectionDoc
+): boolean => {
+  const projected = toBotConnectionFlockProjection(value);
+  const key = workspaceFlockKeys.botConnection(botId, projected.id);
+  if (!hasRawBoundIdentities(flock, key)) {
+    return botConnectionAccessors.write(flock, botId, projected);
+  }
+  const row = parseWorkspaceFlockRow(key, projected);
+  if (!row) {
+    return false;
+  }
+  flock.set(row.key, row.value);
+  flock.commit();
+  return true;
+};
 export const deleteWorkspaceBotConnectionFromFlock = botConnectionAccessors.remove;
 
 const botRequestAccessors = createBotScopedFlockAccessors('botRequest');

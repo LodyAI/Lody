@@ -9209,6 +9209,7 @@
   "bot.triggers.feishu.groupAuthStatusAllowed": "Todos los miembros del grupo",
   "bot.triggers.feishu.groupAuthStatusOwnerOnly": "Solo propietario",
   "bot.triggers.feishu.groupAuthTitle": "Acceso para miembros de grupo",
+  "bot.triggers.feishu.identityDetailsHostOnly": "Los detalles de las identidades vinculadas permanecen en el equipo anfitrión y se cargan cuando está en línea.",
   "bot.triggers.feishu.invalidCode": "Introduce el código de vinculación de 6 dígitos recibido en Feishu.",
   "bot.triggers.feishu.machineLabel": "Máquina anfitriona",
   "bot.triggers.feishu.manageChannel": "Canal y vinculación",

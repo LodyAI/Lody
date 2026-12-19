@@ -9206,6 +9206,7 @@
   "bot.triggers.feishu.groupAuthStatusAllowed": "All group members",
   "bot.triggers.feishu.groupAuthStatusOwnerOnly": "Owner only",
   "bot.triggers.feishu.groupAuthTitle": "Group Member Access",
+  "bot.triggers.feishu.identityDetailsHostOnly": "Bound identity details stay on the host machine and load when it is online.",
   "bot.triggers.feishu.invalidCode": "Enter the 6-digit pairing code shown in Feishu.",
   "bot.triggers.feishu.machineLabel": "Host Machine",
   "bot.triggers.feishu.manageChannel": "Channel & Pairing",

@@ -9209,6 +9209,7 @@
   "bot.triggers.feishu.groupAuthStatusAllowed": "Tous les membres du groupe",
   "bot.triggers.feishu.groupAuthStatusOwnerOnly": "Propriétaire uniquement",
   "bot.triggers.feishu.groupAuthTitle": "Accès des membres de groupe",
+  "bot.triggers.feishu.identityDetailsHostOnly": "Les détails des identités associées restent sur la machine hôte et se chargent lorsqu'elle est en ligne.",
   "bot.triggers.feishu.invalidCode": "Saisissez le code d'association à 6 chiffres reçu dans Feishu.",
   "bot.triggers.feishu.machineLabel": "Machine hôte",
   "bot.triggers.feishu.manageChannel": "Canal et association",

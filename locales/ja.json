@@ -9209,6 +9209,7 @@
   "bot.triggers.feishu.groupAuthStatusAllowed": "グループ全員が利用可能",
   "bot.triggers.feishu.groupAuthStatusOwnerOnly": "オーナーのみ",
   "bot.triggers.feishu.groupAuthTitle": "グループメンバー権限",
+  "bot.triggers.feishu.identityDetailsHostOnly": "連携済み ID の詳細はホストマシン上にのみ保存され、オンライン時に読み込まれます。",
   "bot.triggers.feishu.invalidCode": "Feishu に届いた 6 桁のペアリングコードを入力してください。",
   "bot.triggers.feishu.machineLabel": "実行マシン",
   "bot.triggers.feishu.manageChannel": "チャンネルと連携",

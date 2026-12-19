@@ -114,6 +114,20 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(feishu.sent).toHaveLength(2);
     expect(feishu.sent[1]!.text).toContain('身份绑定');
 
+    const flockConnAfterPair = readWorkspaceBotConnectionsFromFlock(h.flock, h.botId)[
+      'conn_feishu_poc'
+    ];
+    expect(flockConnAfterPair?.boundIdentities).toEqual([]);
+    expect(flockConnAfterPair?.boundIdentityCount).toBe(1);
+    expect(JSON.stringify(flockConnAfterPair)).not.toContain('ou_owner_feishu');
+
+    const statusAfterPair = await h.service.handleAction(h.coordinatorId, { kind: 'status' });
+    const rpcConnAfterPair = statusAfterPair.connections?.find((c) => c.id === 'conn_feishu_poc');
+    expect(rpcConnAfterPair?.boundIdentityCount).toBe(1);
+    expect(rpcConnAfterPair?.boundIdentities).toEqual([
+      expect.objectContaining({ externalUserId: 'ou_owner_feishu', displayName: 'Owner' }),
+    ]);
+
     await feishu.emit(
       makeFeishuMessageInput({
         connectionId: 'conn_feishu_poc',

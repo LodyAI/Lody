@@ -4,6 +4,7 @@ import {
   GITHUB_TRIGGER_EVENT_KINDS,
   applyScheduleRecurrence,
   defaultScheduleRecurrence,
+  getBotConnectionBoundIdentityCount,
   getDeviceTimeZone,
   getServerNow,
   getSessionRoomId,
@@ -1804,11 +1805,16 @@ export function BotConnectorsPanel({
   const viewedConnectionState = viewedConnection
     ? connectionRuntimeById[viewedConnection.id]?.state
     : undefined;
+  const viewedBoundIdentityCount = viewedConnection
+    ? getBotConnectionBoundIdentityCount(viewedConnection)
+    : 0;
   const shouldPollConnectionDetail =
     active &&
     view.kind === 'connection_detail' &&
     Boolean(viewedConnection) &&
-    (viewedConnection!.boundIdentities.length === 0 ||
+    (viewedBoundIdentityCount === 0 ||
+      (viewedConnection!.machineId === effectiveMachineId &&
+        viewedConnection!.boundIdentities.length < viewedBoundIdentityCount) ||
       viewedConnectionState === 'connecting' ||
       viewedConnectionState === 'reconnecting');
 
@@ -2254,10 +2260,11 @@ export function BotConnectorsPanel({
                   const status = resolveConnectionStatus(conn, connectionRuntimeById[conn.id], t);
                   const connPending = pendingPairings.filter((p) => p.connectionId === conn.id);
                   const connContexts = channelContexts.filter((c) => c.connectionId === conn.id);
-                  const isPaired = conn.boundIdentities.length > 0;
+                  const boundIdentityCount = getBotConnectionBoundIdentityCount(conn);
+                  const isPaired = boundIdentityCount > 0;
                   const metaBase = isPaired
                     ? t('bot.triggers.feishu.pairedSummary', 'Owner bound ({{count}})', {
-                        count: conn.boundIdentities.length,
+                        count: boundIdentityCount,
                       })
                     : connPending.length > 0
                       ? t(

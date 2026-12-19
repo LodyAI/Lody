@@ -119,6 +119,7 @@ export const BotConnectionDocSchema = z
     remoteBotName: z.string().max(BOT_CONNECTION_REMOTE_BOT_NAME_MAX_CHARS).optional(),
     remoteBotId: z.string().max(BOT_CONNECTION_REMOTE_BOT_ID_MAX_CHARS).optional(),
     boundIdentities: z.array(BotConnectionIdentityBindingSchema),
+    boundIdentityCount: z.number().int().nonnegative().optional(),
     lastConnectedAt: z.number().finite().nonnegative().optional(),
     lastError: z.string().max(500).optional(),
     createdAt: z.number().finite().nonnegative(),
@@ -248,6 +249,25 @@ export function maskExternalId(raw: string): string {
   return `${trimmed.slice(0, 6)}…${trimmed.slice(-4)}`;
 }
 
+export function getBotConnectionBoundIdentityCount(
+  connection: Pick<BotConnectionDoc, 'boundIdentities' | 'boundIdentityCount'>
+): number {
+  return Math.max(connection.boundIdentityCount ?? 0, connection.boundIdentities.length);
+}
+
+/**
+ * Strips raw external identity bindings before projecting a connection into
+ * workspace-wide Flock; full `boundIdentities` are served only on demand over
+ * the owner-checked `session/bot-triggers` daemon RPC.
+ */
+export function toBotConnectionFlockProjection(doc: BotConnectionDoc): BotConnectionDoc {
+  return {
+    ...doc,
+    boundIdentities: [],
+    boundIdentityCount: getBotConnectionBoundIdentityCount(doc),
+  };
+}
+
 export function normalizeBotConnectionDoc(
   raw: unknown,
   fallbackId?: string
@@ -268,15 +288,21 @@ export function normalizeBotConnectionDoc(
   if (!id || !pluginParsed.success || !configParsed.success || !machineId) return undefined;
   if (configParsed.data.pluginId !== pluginParsed.data) return undefined;
 
-  const boundIdentities: BotConnectionIdentityBinding[] = [];
+  const rawBoundIdentityCount =
+    typeof raw.boundIdentityCount === 'number' &&
+    Number.isSafeInteger(raw.boundIdentityCount) &&
+    raw.boundIdentityCount >= 0
+      ? raw.boundIdentityCount
+      : 0;
+  let legacyBoundIdentityCount = 0;
   if (Array.isArray(raw.boundIdentities)) {
     for (const candidate of raw.boundIdentities) {
-      const parsed = BotConnectionIdentityBindingSchema.safeParse(candidate);
-      if (parsed.success) {
-        boundIdentities.push(parsed.data);
+      if (BotConnectionIdentityBindingSchema.safeParse(candidate).success) {
+        legacyBoundIdentityCount += 1;
       }
     }
   }
+  const boundIdentityCount = Math.max(rawBoundIdentityCount, legacyBoundIdentityCount);
 
   const accountLabel = normalizeBoundedText(
     raw.accountLabel,
@@ -300,7 +326,8 @@ export function normalizeBotConnectionDoc(
     ...(accountLabel ? { accountLabel } : {}),
     ...(remoteBotName ? { remoteBotName } : {}),
     ...(remoteBotId ? { remoteBotId } : {}),
-    boundIdentities,
+    boundIdentities: [],
+    boundIdentityCount,
     ...(lastConnectedAt !== undefined ? { lastConnectedAt } : {}),
     ...(lastError ? { lastError } : {}),
     createdAt: normalizeNonNegativeTimestamp(raw.createdAt, 0),

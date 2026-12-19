@@ -503,11 +503,14 @@ export class BotConnectionRuntime {
   private async syncAllConnections(): Promise<void> {
     if (!this.lifecycle.isRunning) return;
     const rows = this.deps.connection.raw
-      .prepare(`SELECT * FROM bot_connections WHERE enabled = 1`)
+      .prepare(`SELECT * FROM bot_connections`)
       .all() as StoredConnectionRow[];
     for (const row of rows) {
       if (!this.lifecycle.isRunning) return;
-      await this.syncConnectionHandle(row);
+      await this.syncConnectionDoc(row);
+      if (row.enabled === 1) {
+        await this.syncConnectionHandle(row);
+      }
     }
   }
 

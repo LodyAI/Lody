@@ -1039,14 +1039,37 @@ describe('WorkspaceBot first-class catalog rows', () => {
       updatedAt: 1_700_000_000_000,
     };
 
+    const expectedFlockConn: BotConnectionDoc = {
+      ...conn,
+      boundIdentities: [],
+      boundIdentityCount: 1,
+    };
+
     expect(writeWorkspaceBotConnectionToFlock(flock, botId, conn)).toBe(true);
     expect(writeWorkspaceBotConnectionToFlock(flock, botId, conn)).toBe(false);
-    expect(readWorkspaceBotConnectionsFromFlock(flock, botId)['conn_feishu_1']).toEqual(conn);
+    expect(readWorkspaceBotConnectionsFromFlock(flock, botId)['conn_feishu_1']).toEqual(
+      expectedFlockConn
+    );
 
     const rows = readWorkspaceFlockRowsFromFlock(flock);
     const allConnections = getAllWorkspaceBotConnections(rows);
     expect(allConnections[botId]?.['conn_feishu_1']?.remoteBotName).toBe('Chief');
+    expect(JSON.stringify(allConnections)).not.toContain('ou_owner_1');
+    expect(JSON.stringify(allConnections)).not.toContain('tenant_1');
     expect(Object.keys(allConnections)).toEqual([botId]);
+
+    // Legacy raw Flock rows carrying `boundIdentities` are stripped on read and scrubbed on write.
+    const rawKey = workspaceFlockKeys.botConnection(botId, 'conn_feishu_1');
+    flock.set(rawKey, conn);
+    flock.commit();
+    expect(readWorkspaceBotConnectionsFromFlock(flock, botId)['conn_feishu_1']).toEqual(
+      expectedFlockConn
+    );
+    expect(writeWorkspaceBotConnectionToFlock(flock, botId, conn)).toBe(true);
+    expect(writeWorkspaceBotConnectionToFlock(flock, botId, conn)).toBe(false);
+    const storedRaw = [...flock.scan({ prefix: rawKey })][0]?.value as BotConnectionDoc | undefined;
+    expect(storedRaw?.boundIdentities).toEqual([]);
+    expect(storedRaw?.boundIdentityCount).toBe(1);
 
     expect(deleteWorkspaceBotConnectionFromFlock(flock, botId, 'conn_feishu_1')).toBe(true);
     expect(readWorkspaceBotConnectionsFromFlock(flock, botId)).toEqual({});

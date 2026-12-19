@@ -125,6 +125,16 @@ export function pluginDisplayName(
   return registry.get(pluginId as ConnectorPluginId)?.displayName || pluginId;
 }
 
+function countConnectionIdentities(
+  connection: OrchestrationConnection,
+  connectionId: string
+): number {
+  const row = connection.raw
+    .prepare(`SELECT COUNT(*) AS count FROM bot_connector_identities WHERE connection_id = ?`)
+    .get(connectionId) as { count: number } | undefined;
+  return Number(row?.count ?? 0);
+}
+
 export function listConnectionIdentities(
   connection: OrchestrationConnection,
   connectionId: string
@@ -557,13 +567,21 @@ export async function recordKnownGroup(
 
 export function toConnectionDoc(
   ctx: Pick<ChannelRuntimeContext, 'connection' | 'registry' | 'machineId' | 'logger'>,
-  row: StoredConnectionRow
+  row: StoredConnectionRow,
+  options?: { readonly includeBoundIdentities?: boolean }
 ): BotConnectionDoc | null {
   try {
     const config = parseConnectionConfig(row.config_json, row.id, ctx.logger);
     if (!config) return null;
     const plugin = ctx.registry.get(config.pluginId);
     const accountLabel = plugin?.formatConnectionSummary?.(config);
+    const includeBoundIdentities = options?.includeBoundIdentities === true;
+    const boundIdentities = includeBoundIdentities
+      ? listConnectionIdentities(ctx.connection, row.id)
+      : [];
+    const boundIdentityCount = includeBoundIdentities
+      ? boundIdentities.length
+      : countConnectionIdentities(ctx.connection, row.id);
     return {
       id: row.id,
       pluginId: row.plugin_id as ConnectorPluginId,
@@ -574,7 +592,8 @@ export function toConnectionDoc(
       ...(accountLabel ? { accountLabel } : {}),
       ...(row.remote_bot_name ? { remoteBotName: row.remote_bot_name } : {}),
       ...(row.remote_bot_id ? { remoteBotId: row.remote_bot_id } : {}),
-      boundIdentities: listConnectionIdentities(ctx.connection, row.id),
+      boundIdentities,
+      boundIdentityCount,
       ...(row.last_connected_at !== null ? { lastConnectedAt: row.last_connected_at } : {}),
       ...(row.last_error ? { lastError: row.last_error } : {}),
       createdAt: row.created_at,
@@ -602,7 +621,7 @@ export function readConnectionStatusSnapshot(
 
   for (const row of rows) {
     connectionIds.push(row.id);
-    const doc = toConnectionDoc(ctx, row);
+    const doc = toConnectionDoc(ctx, row, { includeBoundIdentities: true });
     if (doc) connections.push(doc);
     const live = ctx.getHandle(row.id)?.getRuntimeStatus() ?? ctx.getLiveStatus(row.id);
     const status: BotConnectionRuntimeStatus = live ?? {
