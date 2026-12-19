@@ -119,6 +119,12 @@ const styles = stylex.create({
   },
 });
 
+const TOOLTIP_COLLISION_AVOIDANCE = {
+  side: 'shift',
+  align: 'shift',
+  fallbackAxisSide: 'none',
+} as const;
+
 const getDisplayHost = (rawUrl: string): string => {
   try {
     return new URL(rawUrl).hostname || rawUrl;
@@ -276,7 +282,9 @@ export function PublicBrowserSessionMenu({
             />
           }
         />
-        <Tooltip.Content>{triggerLabel}</Tooltip.Content>
+        <Tooltip.Content side="top" collisionAvoidance={TOOLTIP_COLLISION_AVOIDANCE}>
+          {triggerLabel}
+        </Tooltip.Content>
       </Tooltip.Root>
       <Popover.Content align="end" width={300}>
         <div {...stylex.props(styles.content)}>

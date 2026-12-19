@@ -1415,4 +1415,253 @@ describe('SessionBrowserPanel controller', () => {
       window.__LODY_ELECTRON__ = prevElectron;
     }
   });
+
+  it('keeps preview toolbar tooltips on top without flipping under WebContentsView and hides PublicBrowserSurface for toolbar popovers and menus', async () => {
+    const [{ PublicBrowserSurface: RealPublicBrowserSurface }, { SessionBrowserToolbar }, ipc] =
+      await Promise.all([
+        vi.importActual<typeof import('../src/components/sessions/public-browser-surface')>(
+          '../src/components/sessions/public-browser-surface'
+        ),
+        import('../src/components/sessions/session-browser-toolbar'),
+        import('../src/lib/electron-ipc-client'),
+      ]);
+
+    const prevElectron = window.__LODY_ELECTRON__;
+    const prevCheckVisibility = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      'checkVisibility'
+    );
+    const prevGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect;
+    const prevRaf = window.requestAnimationFrame;
+    let viewVisible = false;
+    const browserId = 'public-browser-toolbar-overlays-test';
+
+    Object.defineProperty(HTMLElement.prototype, 'checkVisibility', {
+      configurable: true,
+      value(this: HTMLElement, options?: { checkOpacity?: boolean; checkVisibilityCSS?: boolean }) {
+        for (let node: HTMLElement | null = this; node; node = node.parentElement) {
+          if (node.hidden || node.style.display === 'none') return false;
+          if (options?.checkVisibilityCSS && node.style.visibility === 'hidden') return false;
+          if (
+            options?.checkOpacity &&
+            (node.style.opacity === '0' || node.hasAttribute('data-starting-style'))
+          ) {
+            return false;
+          }
+        }
+        return true;
+      },
+    });
+    HTMLElement.prototype.getBoundingClientRect = function getBoundingClientRect() {
+      if (this.hasAttribute('data-public-browser-surface')) {
+        return {
+          x: 0,
+          y: 80,
+          left: 0,
+          top: 80,
+          right: 600,
+          bottom: 580,
+          width: 600,
+          height: 500,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      // Simulate the docked toolbar sitting near the top edge (y=46px) and a tall 2-line tooltip
+      // (48px), which would trigger Floating UI's default top->bottom flip if flip were enabled.
+      if (
+        this.getAttribute('data-testid') === 'preview-focus-indicator' ||
+        this.getAttribute('data-testid') === 'preview-status-trigger'
+      ) {
+        return {
+          x: 320,
+          y: 46,
+          left: 320,
+          top: 46,
+          right: 420,
+          bottom: 70,
+          width: 100,
+          height: 24,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (this.hasAttribute('data-side') && !this.hasAttribute('role')) {
+        return {
+          x: 0,
+          y: 0,
+          left: 0,
+          top: 0,
+          right: 260,
+          bottom: 48,
+          width: 260,
+          height: 48,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return prevGetBoundingClientRect.call(this);
+    };
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      queueMicrotask(() => cb(performance.now()));
+      return 1;
+    }) as typeof window.requestAnimationFrame;
+
+    const host = document.body.appendChild(document.createElement('div'));
+    const toolbarRoot = createRoot(host);
+    const store = createStore();
+    const flushAsync = async () => {
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    };
+
+    window.__LODY_ELECTRON__ = true;
+    ipc.setElectronIpcBridgeOverride({
+      invoke: async (channel, payload) => {
+        const state: S.ElectronPublicBrowserState = {
+          browserId,
+          phase: 'ready',
+          url: 'https://example.com/',
+          canGoBack: false,
+          canGoForward: false,
+        };
+        if (channel === 'publicBrowser.create') {
+          viewVisible = true;
+          return { ok: true, state };
+        }
+        if (channel === 'publicBrowser.captureSnapshot') {
+          return { ok: true, dataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==' };
+        }
+        if (channel === 'publicBrowser.setVisible') {
+          viewVisible = Boolean((payload as { visible?: boolean }).visible);
+          return { ok: true, state };
+        }
+        return { ok: true, state };
+      },
+      on: () => () => {},
+    });
+
+    try {
+      await act(async () => {
+        toolbarRoot.render(
+          <Provider store={store}>
+            <div>
+              <SessionBrowserToolbar
+                address="https://example.com/"
+                previewStatus={{ local: true, onStopSharing: () => {} }}
+                canGoBack={false}
+                canGoForward={false}
+                loading={false}
+                annotationEnabled={false}
+                annotationAvailable={false}
+                sharing={false}
+                shareAvailable={false}
+                hasShareUrl={false}
+                hasLocalPreview
+                publicBrowserSession={{ browserId, url: 'https://example.com/' }}
+                busy={false}
+                previewFocused
+                onExitPreviewFocus={() => {}}
+                onAddressChange={() => {}}
+                onRestoreAddress={() => {}}
+                onNavigate={() => {}}
+                onBack={() => {}}
+                onForward={() => {}}
+                onReload={() => {}}
+                onStop={() => {}}
+                onToggleAnnotation={() => {}}
+                onShare={() => {}}
+                onStopSharing={() => {}}
+                onStopPreviewAndProcess={() => {}}
+              />
+              <RealPublicBrowserSurface
+                browserId={browserId}
+                navigationRequest={null}
+                active
+                onStateChange={() => {}}
+                onNavigationRequestConsumed={() => {}}
+              />
+            </div>
+          </Provider>
+        );
+        await flushAsync();
+      });
+      expect(viewVisible).toBe(true);
+
+      // Focus indicator tooltip stays on side="top" (never flips under WebContentsView) and leaves
+      // the native view visible so preview focus is not dismissed on hover/focus.
+      const focusPill = q<HTMLButtonElement>(host, '[data-testid="preview-focus-indicator"]');
+      expect(focusPill).not.toBeNull();
+      await act(async () => {
+        focusPill!.focus();
+        await flushAsync();
+      });
+      const focusTooltip = Array.from(
+        document.querySelectorAll<HTMLElement>('[data-open][data-side]')
+      ).find((el) => el.textContent?.includes('Shortcuts are active in preview'));
+      expect(focusTooltip).not.toBeUndefined();
+      expect(focusTooltip!.getAttribute('data-side')).toBe('top');
+      expect(viewVisible).toBe(true);
+      await act(async () => {
+        focusPill!.blur();
+        await flushAsync();
+      });
+
+      // Preview connection status tooltip also stays on side="top", and clicking its trigger opens
+      // the status popover which hides WebContentsView until closed.
+      const statusTrigger = q<HTMLButtonElement>(host, '[data-testid="preview-status-trigger"]');
+      expect(statusTrigger).not.toBeNull();
+      await act(async () => {
+        statusTrigger!.focus();
+        await flushAsync();
+      });
+      const statusTooltip = Array.from(
+        document.querySelectorAll<HTMLElement>('[data-open][data-side]')
+      ).find((el) => el.textContent?.includes('Local direct'));
+      expect(statusTooltip).not.toBeUndefined();
+      expect(statusTooltip!.getAttribute('data-side')).toBe('top');
+
+      await act(async () => {
+        statusTrigger!.click();
+        await flushAsync();
+      });
+      expect(document.querySelector('[role="dialog"][data-open]')).not.toBeNull();
+      expect(viewVisible).toBe(false);
+      await act(async () => {
+        statusTrigger!.click();
+        await flushAsync();
+      });
+      expect(document.querySelector('[role="dialog"][data-open]')).toBeNull();
+      expect(viewVisible).toBe(true);
+
+      // Disconnect split-button menu hides WebContentsView while open and restores it on close.
+      const disconnectMenuTrigger = q<HTMLButtonElement>(
+        host,
+        '[data-testid="browser-disconnect-button-menu"]'
+      );
+      expect(disconnectMenuTrigger).not.toBeNull();
+      await act(async () => {
+        disconnectMenuTrigger!.click();
+        await flushAsync();
+      });
+      expect(document.querySelector('[role="menu"][data-open]')).not.toBeNull();
+      expect(viewVisible).toBe(false);
+      await act(async () => {
+        disconnectMenuTrigger!.click();
+        await flushAsync();
+      });
+      expect(document.querySelector('[role="menu"][data-open]')).toBeNull();
+      expect(viewVisible).toBe(true);
+    } finally {
+      await act(async () => {
+        toolbarRoot.unmount();
+      });
+      host.remove();
+      ipc.setElectronIpcBridgeOverride(null);
+      window.__LODY_ELECTRON__ = prevElectron;
+      window.requestAnimationFrame = prevRaf;
+      HTMLElement.prototype.getBoundingClientRect = prevGetBoundingClientRect;
+      if (prevCheckVisibility) {
+        Object.defineProperty(HTMLElement.prototype, 'checkVisibility', prevCheckVisibility);
+      } else {
+        delete (HTMLElement.prototype as { checkVisibility?: unknown }).checkVisibility;
+      }
+    }
+  });
 });
