@@ -1064,7 +1064,8 @@ fn stream_flock_replica_to_json_chunks(
     on_chunk: &mut dyn FnMut(Vec<u8>) -> PortResult<()>,
 ) -> PortResult<usize> {
     let limit = max_chunk_bytes.max(16 * 1024);
-    let mut buf: Vec<u8> = Vec::with_capacity(limit.min(512 * 1024));
+    let mut buf: Vec<u8> = Vec::with_capacity(limit.min(256 * 1024));
+    let mut entry_buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut chunk_entries = 0usize;
     let mut chunk_count = 0usize;
@@ -1081,10 +1082,29 @@ fn stream_flock_replica_to_json_chunks(
                 return;
             }
         };
-        // If `visit_export_json` emits the same key again (e.g. multi-table overlay),
-        // flush the current chunk first so every chunk is a canonical duplicate-free JSON
-        // object and the later emission cleanly overwrites the earlier one on CRDT import.
-        if chunk_entries > 0 && chunk_seen.contains(&key_json) {
+        entry_buf.clear();
+        if let Err(e) = serde_json::to_writer(&mut entry_buf, &key_json) {
+            stream_err = Some(PortError::new(PortErrorKind::Internal, e.to_string()));
+            return;
+        }
+        entry_buf.push(b':');
+        let rec = BorrowedExportRecord {
+            c: format!(
+                "{},{},{}",
+                raw.clock.hlc.physical_time, raw.clock.hlc.logical_counter, raw.clock.peer_id
+            ),
+            d: raw.data.as_ref(),
+            m: raw.metadata.as_ref(),
+        };
+        if let Err(e) = serde_json::to_writer(&mut entry_buf, &rec) {
+            stream_err = Some(PortError::new(PortErrorKind::Internal, e.to_string()));
+            return;
+        }
+        // Flush before appending if the key already appeared in this chunk (multi-table
+        // overlay) or if appending would exceed the soft target `limit`. A single valid
+        // record larger than `limit` is always emitted intact in its own 1-entry chunk.
+        let would_exceed = buf.len() + entry_buf.len() + 3 > limit;
+        if chunk_entries > 0 && (chunk_seen.contains(&key_json) || would_exceed) {
             buf.extend_from_slice(b"}}");
             match on_chunk(std::mem::take(&mut buf)) {
                 Ok(()) => {
@@ -1103,26 +1123,10 @@ fn stream_flock_replica_to_json_chunks(
         } else {
             buf.push(b',');
         }
-        if let Err(e) = serde_json::to_writer(&mut buf, &key_json) {
-            stream_err = Some(PortError::new(PortErrorKind::Internal, e.to_string()));
-            return;
-        }
+        buf.extend_from_slice(&entry_buf);
         chunk_seen.insert(key_json);
-        buf.push(b':');
-        let rec = BorrowedExportRecord {
-            c: format!(
-                "{},{},{}",
-                raw.clock.hlc.physical_time, raw.clock.hlc.logical_counter, raw.clock.peer_id
-            ),
-            d: raw.data.as_ref(),
-            m: raw.metadata.as_ref(),
-        };
-        if let Err(e) = serde_json::to_writer(&mut buf, &rec) {
-            stream_err = Some(PortError::new(PortErrorKind::Internal, e.to_string()));
-            return;
-        }
         chunk_entries += 1;
-        if buf.len() >= limit {
+        if buf.len() + 2 >= limit {
             buf.extend_from_slice(b"}}");
             match on_chunk(std::mem::take(&mut buf)) {
                 Ok(()) => {

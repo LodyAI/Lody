@@ -1398,6 +1398,11 @@ pub trait DataPlaneSyncPort: Send + Sync {
     /// Optional low-memory path that streams outbound wire items directly as bounded
     /// raw JSON/binary chunks to `on_chunk` without materializing a `serde_json::Value`
     /// tree or holding all chunks in memory simultaneously.
+    ///
+    /// `max_chunk_bytes` is a soft chunking target rather than a hard ceiling: a chunk
+    /// is flushed before appending an entry that would push it over `max_chunk_bytes`,
+    /// while any single valid record larger than `max_chunk_bytes` is emitted intact in
+    /// its own 1-entry chunk and is never truncated or dropped.
     fn stream_room_delta_wire_chunks(
         &self,
         _workspace_id: &WorkspaceId,

@@ -2801,10 +2801,17 @@ fn flock_wire_chunk_export_splits_large_room_and_converges_on_fresh_replica() {
     src.flock_delete_key(&ws, &meta, &["m", "session-chunk-0003", "title"])
         .unwrap();
     let overwritten = json!("overwritten-title-0004");
+    let oversized_value = json!("X".repeat(24 * 1024));
     src.flock_put_batch(
         &ws,
         &meta,
-        &[(&["m", "session-chunk-0004", "title"][..], &overwritten)],
+        &[
+            (&["m", "session-chunk-0004", "title"][..], &overwritten),
+            (
+                &["m", "session-chunk-0006", "bigPayload"][..],
+                &oversized_value,
+            ),
+        ],
     )
     .unwrap();
 
@@ -2880,6 +2887,26 @@ fn flock_wire_chunk_export_splits_large_room_and_converges_on_fresh_replica() {
         dst.flock_get_value(&ws, &meta, &["m", "session-chunk-0005", "metaField"])
             .unwrap(),
         Some(json!("with-metadata"))
+    );
+    assert_eq!(
+        dst.flock_get_value(&ws, &meta, &["m", "session-chunk-0006", "bigPayload"])
+            .unwrap(),
+        Some(oversized_value),
+        "single record larger than soft chunk target must be emitted intact without truncation"
+    );
+    let oversized_chunk_entries = chunks
+        .iter()
+        .filter_map(|chunk| serde_json::from_slice::<Value>(chunk).ok())
+        .find_map(|bundle| {
+            let entries = bundle.get("entries")?.as_object()?;
+            entries
+                .contains_key("[\"m\",\"session-chunk-0006\",\"bigPayload\"]")
+                .then_some(entries.len())
+        });
+    assert_eq!(
+        oversized_chunk_entries,
+        Some(1),
+        "oversized record must flush preceding entries and emit in its own 1-entry chunk"
     );
 
     for i in [0, 79, 159] {

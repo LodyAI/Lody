@@ -356,29 +356,42 @@ impl FlockSyncCache {
 
             let limit = max_chunk_bytes.max(16 * 1024);
             let mut buf: Vec<u8> = Vec::new();
+            let mut entry_buf: Vec<u8> = Vec::with_capacity(1024);
             let mut chunk_entries = 0usize;
             let mut chunk_count = 0usize;
             for (k, record) in pending {
+                entry_buf.clear();
+                if let Err(err) = serde_json::to_writer(&mut entry_buf, &k) {
+                    return Some(Err(PortError::new(
+                        PortErrorKind::Internal,
+                        err.to_string(),
+                    )));
+                }
+                entry_buf.push(b':');
+                if let Err(err) = serde_json::to_writer(&mut entry_buf, &record) {
+                    return Some(Err(PortError::new(
+                        PortErrorKind::Internal,
+                        err.to_string(),
+                    )));
+                }
+                // Flush before appending if adding this record would exceed the soft target
+                // `limit`; a single valid record larger than `limit` is emitted intact alone.
+                if chunk_entries > 0 && buf.len() + entry_buf.len() + 3 > limit {
+                    buf.extend_from_slice(b"}}");
+                    if let Err(err) = on_chunk(std::mem::take(&mut buf)) {
+                        return Some(Err(err));
+                    }
+                    chunk_count += 1;
+                    chunk_entries = 0;
+                }
                 if chunk_entries == 0 {
                     buf.extend_from_slice(br#"{"version":0,"entries":{"#);
                 } else {
                     buf.push(b',');
                 }
-                if let Err(err) = serde_json::to_writer(&mut buf, &k) {
-                    return Some(Err(PortError::new(
-                        PortErrorKind::Internal,
-                        err.to_string(),
-                    )));
-                }
-                buf.push(b':');
-                if let Err(err) = serde_json::to_writer(&mut buf, &record) {
-                    return Some(Err(PortError::new(
-                        PortErrorKind::Internal,
-                        err.to_string(),
-                    )));
-                }
+                buf.extend_from_slice(&entry_buf);
                 chunk_entries += 1;
-                if buf.len() >= limit {
+                if buf.len() + 2 >= limit {
                     buf.extend_from_slice(b"}}");
                     if let Err(err) = on_chunk(std::mem::take(&mut buf)) {
                         return Some(Err(err));
