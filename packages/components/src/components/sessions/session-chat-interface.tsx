@@ -319,6 +319,7 @@ import SessionChatStream, {
   type UserMessageEditMentionContext,
   type UserMessageEditSubmission,
 } from '../ai-gui';
+import { createGenuiCapabilities } from '../ai-gui/genui/genui-capabilities';
 import { GenuiCapabilitiesContext } from '../ai-gui/genui/genui-capabilities-context';
 import {
   appendGenuiDiagnosticsNote,
@@ -332,7 +333,7 @@ import type { Locale } from 'date-fns';
 import { getDateFnsLocale } from '@/lib/date-fns-locale';
 import { buildSessionLink } from '@lody/shared/session-link';
 import { buildAppSessionUrl } from '@/lib/session-app-url';
-import { openSessionDeepLink } from '@/lib/session-deep-link';
+import { openSessionDeepLink, openTodayDeepLink } from '@/lib/session-deep-link';
 import { resolveSessionOpenInIdePathTarget } from '@/lib/session-open-in-ide-path';
 import {
   normalizeSessionFileActionPlatform,
@@ -6302,20 +6303,65 @@ export const SessionChatInterface = memo(
     );
 
     /**
-     * The `lody.*` manifest surfaces expose to genui programs. `sendPrompt`
-     * rides the ordinary send admission (queue/guide/dispatch routing), so a
-     * surface button behaves like the composer — fire-and-forget, since the
-     * confined evaluator cannot consume a promise.
+     * The `lody.*` manifest surfaces expose to genui programs. Every member is
+     * fire-and-forget (the confined evaluator is synchronous) and gated by
+     * `GenuiSurface` to run only inside user-triggered event handlers.
      */
     const genuiCapabilities = useMemo<Record<string, unknown>>(
-      () => ({
-        sendPrompt: (prompt: unknown) => {
-          void dispatchPrompt(String(prompt)).catch((error: unknown) => {
-            console.warn('genui lody.sendPrompt failed', { sessionId: session.id, error });
-          });
-        },
-      }),
-      [dispatchPrompt, session.id]
+      () =>
+        ({
+          ...createGenuiCapabilities({
+            workspaceId,
+            currentUserId: currentUser?.id ?? session.userId,
+            sendPrompt: (prompt) => {
+              void dispatchPrompt(prompt).catch((error: unknown) => {
+                console.warn('genui lody.sendPrompt failed', { sessionId: session.id, error });
+              });
+            },
+            fillPrompt: isArchivedSession
+              ? undefined
+              : (text) => {
+                  inputAreaRef.current?.setInputText(text);
+                  inputAreaRef.current?.focusInput();
+                },
+            copyText: copyTextToClipboard,
+            openFile: onFilePathClick ? (filePath) => onFilePathClick(filePath) : undefined,
+            openSession: onNavigateSession
+              ? (target) => {
+                  if (target.workspaceId && target.workspaceId !== workspaceId) {
+                    openSessionDeepLink(target);
+                    return;
+                  }
+                  onNavigateSession(target);
+                }
+              : undefined,
+            openToday: onNavigateSession ? openTodayDeepLink : undefined,
+            showToast: (message, tone) => {
+              if (tone === 'success') toast.success(message);
+              else if (tone === 'warning') toast.warning(message);
+              else if (tone === 'danger') toast.error(message);
+              else toast.info(message);
+            },
+            copiedLabel: t('common.copied', 'Copied'),
+            copyFailedLabel: t('sessions.copyFailed', 'Unable to copy'),
+            downloadTooLargeLabel: t(
+              'sessions.genui.downloadTooLarge',
+              'Download content exceeds size limit'
+            ),
+          }),
+        }) satisfies Record<string, unknown>,
+      [
+        copyTextToClipboard,
+        currentUser?.id,
+        dispatchPrompt,
+        isArchivedSession,
+        onFilePathClick,
+        onNavigateSession,
+        session.id,
+        session.userId,
+        t,
+        workspaceId,
+      ]
     );
 
     const capacityRetry = useCapacityAutoRetry({

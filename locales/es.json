@@ -2942,6 +2942,7 @@
   "sessions.subagentTasks.toolCalls_one": "{{count}} llamada a herramienta",
   "sessions.subagentTasks.toolCalls_other": "{{count}} llamadas a herramientas",
   "sessions.fixPrComment": "Corregir comentarios del PR",
+  "sessions.genui.downloadTooLarge": "El contenido de la descarga supera el límite de tamaño",
   "sessions.genui.error": "No se pudo renderizar este bloque.",
   "sessions.goal.actions.clear": "Limpiar",
   "sessions.goal.actions.dismiss": "Descartar banner de la meta",

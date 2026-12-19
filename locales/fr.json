@@ -2942,6 +2942,7 @@
   "sessions.subagentTasks.toolCalls_one": "{{count}} appel d’outil",
   "sessions.subagentTasks.toolCalls_other": "{{count}} appels d’outil",
   "sessions.fixPrComment": "Corriger les commentaires de la PR",
+  "sessions.genui.downloadTooLarge": "Le contenu à télécharger dépasse la taille maximale",
   "sessions.genui.error": "Ce bloc n’a pas pu être affiché.",
   "sessions.goal.actions.clear": "Effacer",
   "sessions.goal.actions.dismiss": "Masquer la bannière d’objectif",

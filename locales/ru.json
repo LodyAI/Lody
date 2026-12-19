@@ -2944,6 +2944,7 @@
   "sessions.subagentTasks.toolCalls_one": "{{count}} вызов инструмента",
   "sessions.subagentTasks.toolCalls_other": "Вызовов инструментов: {{count}}",
   "sessions.fixPrComment": "Исправить комментарии к PR",
+  "sessions.genui.downloadTooLarge": "Содержимое для загрузки превышает ограничение по размеру",
   "sessions.genui.error": "Не удалось отобразить этот блок.",
   "sessions.goal.actions.clear": "Очистить",
   "sessions.goal.actions.dismiss": "Скрыть баннер цели",

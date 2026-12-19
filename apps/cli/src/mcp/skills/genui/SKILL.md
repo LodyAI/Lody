@@ -205,7 +205,7 @@ The catalog is the whole vocabulary: any tag missing from this index does not ex
 
 | Tag | Use when | Key props |
 |---|---|---|
-| `Button` | Reset, apply, or dispatch a `lody.sendPrompt` turn | `onClick`, `variant`, `size`, `disabled` |
+| `Button` | Reset, apply, or trigger a `lody.*` host action (`sendPrompt`, `fillPrompt`, `copy`, `openFile`, `openSession`, `openToday`, `downloadText`, `toast`) | `onClick`, `variant`, `size`, `disabled` |
 | `Input` | Single-line text entry or filter | `value`, `onValueChange(v)`, `placeholder`, `disabled` |
 | `Checkbox` / `Switch` | Confirmation or multi-item toggle / instant mode switch | `checked`, `onCheckedChange(v)`, `disabled` |
 | `Select` | One choice from a short list | `items`, `value`, `onValueChange(v)`, `placeholder`, `disabled` |
