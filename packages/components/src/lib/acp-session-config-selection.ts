@@ -63,6 +63,8 @@ export type AcpSessionUserConfigEdits = {
   modelConfigOptions?: Record<string, Record<string, AcpConfigOptionValue>>;
 };
 
+export const EMPTY_ACP_SESSION_CONFIG_PREFERENCES: AcpSessionConfigPreferences = {};
+
 export const EMPTY_ACP_SESSION_USER_CONFIG_EDITS: AcpSessionUserConfigEdits = {
   configOptions: {},
 };
