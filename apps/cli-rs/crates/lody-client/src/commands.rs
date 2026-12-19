@@ -760,8 +760,12 @@ async fn reject_legacy_session_write_if_roost(
     read_mode: ReadMode,
 ) -> PortResult<()> {
     let doc_id = session_doc_id(sid);
-    if let Ok(meta_snap) = ns.meta().read(read_mode).await
-        && let Some(rec) = meta_snap.docs.get(&doc_id)
+    let meta_snap = ns
+        .meta()
+        .read(read_mode)
+        .await
+        .map_err(crate::error::map_client_err)?;
+    if let Some(rec) = meta_snap.docs.get(&doc_id)
         && !rec.deleted
         && rec
             .meta
@@ -987,27 +991,32 @@ async fn execute_session(
                 .as_ref()
                 .map(|t| t.0.clone())
                 .or_else(|| optional_str(&payload, "turnId").map(str::to_owned));
-            if resolved_turn_id.is_none()
-                && let Ok(meta_snap) = ns.meta().read(ReadMode::PullOnce).await
-                && let Some(rec) = meta_snap.docs.get(&doc_id)
-                && !rec.deleted
-            {
-                resolved_turn_id = rec
-                    .meta
-                    .get("processingUserMsgId")
-                    .or_else(|| rec.meta.get("latestUserMsgId"))
-                    .and_then(|v| {
-                        serde_json::to_value(loro_repo_client::loro_repo_types::WireValue(
-                            v.clone(),
-                        ))
-                        .ok()
-                    })
-                    .and_then(|v| {
-                        v.as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    });
+            if resolved_turn_id.is_none() {
+                let meta_snap = ns
+                    .meta()
+                    .read(meta_read_mode)
+                    .await
+                    .map_err(crate::error::map_client_err)?;
+                if let Some(rec) = meta_snap.docs.get(&doc_id)
+                    && !rec.deleted
+                {
+                    resolved_turn_id = rec
+                        .meta
+                        .get("processingUserMsgId")
+                        .or_else(|| rec.meta.get("latestUserMsgId"))
+                        .and_then(|v| {
+                            serde_json::to_value(loro_repo_client::loro_repo_types::WireValue(
+                                v.clone(),
+                            ))
+                            .ok()
+                        })
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        });
+                }
             }
             let mut ops = vec![
                 json!({ "op": "set", "path": ["cancelRequest", "id"], "value": request_id }),

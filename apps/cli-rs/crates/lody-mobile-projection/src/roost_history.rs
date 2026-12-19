@@ -63,6 +63,7 @@ pub enum RoostIndexTurnInfo {
         role: Option<String>,
         user_turn_id: Option<String>,
         abandoned: bool,
+        has_goal: bool,
         sealed: bool,
         owner_hex: String,
         uses_lody_envelope: bool,
@@ -70,6 +71,7 @@ pub enum RoostIndexTurnInfo {
     State {
         primary_turn_id: String,
         business_id: String,
+        has_goal: bool,
     },
     PermissionResponse {
         request_id: String,
@@ -753,6 +755,62 @@ fn classify_non_envelope_primary(turn: &RawRoostTurn) -> Option<PrimaryTurnCandi
     None
 }
 
+fn json_value_contains_goal_item(root: &Value) -> bool {
+    let mut stack: Vec<&Value> = vec![root];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Object(map) => {
+                if map.get("type").and_then(Value::as_str) == Some("goal") {
+                    return true;
+                }
+                for val in map.values() {
+                    if matches!(val, Value::Object(_) | Value::Array(_)) {
+                        stack.push(val);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    if matches!(item, Value::Object(_) | Value::Array(_)) {
+                        stack.push(item);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn entry_items_has_goal(entry: &Value) -> bool {
+    entry
+        .get("items")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("goal"))
+        })
+}
+
+fn state_patches_has_goal(content: &Value) -> bool {
+    let Some(patches) = content.get("patches").and_then(Value::as_array) else {
+        return false;
+    };
+    for patch in patches {
+        for field in ["contentJson", "valuesJson"] {
+            if let Some(raw) = patch.get(field).and_then(Value::as_str)
+                && raw.contains("\"goal\"")
+                && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+                && json_value_contains_goal_item(&parsed)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Classifies one raw Roost turn with plaintext defaults.
 pub fn classify_raw_roost_turn(turn: &RawRoostTurn) -> RoostTurnClassification {
     classify_raw_roost_turn_with_options(turn, &RoostProjectionOptions::default())
@@ -821,19 +879,23 @@ pub fn inspect_roost_turn_for_index(turn: &RawRoostTurn, encrypted: bool) -> Roo
                         .map(ToOwned::to_owned);
                     let abandoned =
                         content.get("status").and_then(Value::as_str) == Some("abandoned");
+                    let has_goal = entry_items_has_goal(&content);
                     RoostIndexTurnInfo::Primary {
                         business_id: Some(business_id),
                         role,
                         user_turn_id,
                         abandoned,
+                        has_goal,
                         sealed: turn.sealed,
                         owner_hex: turn.owner_hex.to_ascii_lowercase(),
                         uses_lody_envelope: true,
                     }
                 } else if let Some((primary_hex, _, _)) = parse_state_segment_id(&segment_id) {
+                    let has_goal = state_patches_has_goal(&content);
                     RoostIndexTurnInfo::State {
                         primary_turn_id: primary_hex.to_string(),
                         business_id,
+                        has_goal,
                     }
                 } else {
                     RoostIndexTurnInfo::Invalid
@@ -868,11 +930,13 @@ pub fn inspect_roost_turn_for_index(turn: &RawRoostTurn, encrypted: bool) -> Roo
             .get("status")
             .and_then(Value::as_str)
             == Some("abandoned");
+        let has_goal = entry_items_has_goal(&candidate.primary_entry);
         RoostIndexTurnInfo::Primary {
             business_id: candidate.business_id,
             role,
             user_turn_id,
             abandoned,
+            has_goal,
             sealed: candidate.sealed,
             owner_hex: candidate.owner_hex.to_ascii_lowercase(),
             uses_lody_envelope: false,

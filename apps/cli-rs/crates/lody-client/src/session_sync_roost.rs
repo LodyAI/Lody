@@ -498,7 +498,9 @@ pub(crate) fn classify_blocked_sync_decision(
             };
         }
 
-        // Paused remote MUST never be treated as `UnrelatedRoomsOnly` or `"ready"` (`REQ-SYNC-06`).
+        // Workspace-wide Paused, AuthRequired (401), and Retrying MUST take precedence over
+        // per-room Guest `ReadAllowedWriteBlocked` (`REQ-SYNC-06`), preserving `write_blocked`.
+        let effective_write_blocked = write_blocked || first_read_only_write_blocked.is_some();
         if remote_status.paused || remote_status.health == RemoteHealthState::Paused {
             return RoostBlockedSyncDecision::TransientRetrying {
                 reason: remote_status
@@ -506,7 +508,27 @@ pub(crate) fn classify_blocked_sync_decision(
                     .clone()
                     .unwrap_or_else(|| "sync_paused".to_string()),
                 should_refresh_e2ee: false,
-                sync_state: retrying_roost_sync_state(write_blocked, None),
+                sync_state: retrying_roost_sync_state(effective_write_blocked, None),
+            };
+        }
+        if remote_status.health == RemoteHealthState::AuthRequired {
+            return RoostBlockedSyncDecision::TransientRetrying {
+                reason: remote_status
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "auth_required".to_string()),
+                should_refresh_e2ee: false,
+                sync_state: retrying_roost_sync_state(effective_write_blocked, Some(401)),
+            };
+        }
+        if remote_status.health == RemoteHealthState::Retrying {
+            return RoostBlockedSyncDecision::TransientRetrying {
+                reason: remote_status
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "sync_retrying".to_string()),
+                should_refresh_e2ee: false,
+                sync_state: retrying_roost_sync_state(effective_write_blocked, None),
             };
         }
 
@@ -531,16 +553,6 @@ pub(crate) fn classify_blocked_sync_decision(
         }
 
         match remote_status.health {
-            RemoteHealthState::AuthRequired => {
-                return RoostBlockedSyncDecision::TransientRetrying {
-                    reason: remote_status
-                        .last_error
-                        .clone()
-                        .unwrap_or_else(|| "auth_required".to_string()),
-                    should_refresh_e2ee: false,
-                    sync_state: retrying_roost_sync_state(write_blocked, Some(401)),
-                };
-            }
             RemoteHealthState::WriteDenied => {
                 if read_only_role {
                     return RoostBlockedSyncDecision::ReadAllowedWriteBlocked {
@@ -566,26 +578,6 @@ pub(crate) fn classify_blocked_sync_decision(
                     },
                 };
             }
-            RemoteHealthState::Retrying => {
-                return RoostBlockedSyncDecision::TransientRetrying {
-                    reason: remote_status
-                        .last_error
-                        .clone()
-                        .unwrap_or_else(|| "sync_retrying".to_string()),
-                    should_refresh_e2ee: false,
-                    sync_state: retrying_roost_sync_state(write_blocked, None),
-                };
-            }
-            RemoteHealthState::Paused => {
-                return RoostBlockedSyncDecision::TransientRetrying {
-                    reason: remote_status
-                        .last_error
-                        .clone()
-                        .unwrap_or_else(|| "sync_paused".to_string()),
-                    should_refresh_e2ee: false,
-                    sync_state: retrying_roost_sync_state(write_blocked, None),
-                };
-            }
             RemoteHealthState::ProtectionBlocked
                 if matches!(
                     e2ee_state,
@@ -598,7 +590,7 @@ pub(crate) fn classify_blocked_sync_decision(
                         .clone()
                         .unwrap_or_else(|| "e2ee_key_pending".to_string()),
                     should_refresh_e2ee: true,
-                    sync_state: retrying_roost_sync_state(write_blocked, None),
+                    sync_state: retrying_roost_sync_state(effective_write_blocked, None),
                 };
             }
             _ => {}
@@ -1695,5 +1687,100 @@ mod tests {
         assert_eq!(all_entries[54]["id"], "msg-60");
 
         srv_task.abort();
+    }
+
+    #[test]
+    fn guest_read_allowed_write_blocked_does_not_mask_auth_required_or_retrying() {
+        let ws = WorkspaceId("ws-guest-prec".to_string());
+        let sid = SessionId("s-guest-prec".to_string());
+        let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(&ws, &sid));
+        let blocked_entry = BlockedRoomStatus {
+            room: roost_room,
+            direction: BlockedDirection::Seal,
+            writer: Some("default".to_string()),
+            kind: ProtectFailureKind::Unauthorized,
+            message: "guest cannot seal".to_string(),
+            open_failures: 0,
+        };
+
+        // 1. Guest with AuthRequired (401) MUST surface TransientRetrying(401, write_blocked=true).
+        let auth_status = vec![RemoteStatus {
+            namespace: ws.0.clone(),
+            remote_id: crate::rooms::DEFAULT_REMOTE_ID.to_string(),
+            health: RemoteHealthState::AuthRequired,
+            paused: false,
+            pending_outbox: 0,
+            unsealed_outbox: 0,
+            sealed_outbox: 0,
+            blocked_rooms: vec![blocked_entry.clone()],
+            last_error: Some("token_expired".to_string()),
+        }];
+        match classify_blocked_sync_decision(&ws, &sid, &auth_status, None, true, 1, false, false) {
+            RoostBlockedSyncDecision::TransientRetrying {
+                reason, sync_state, ..
+            } => {
+                assert_eq!(reason, "token_expired");
+                assert_eq!(sync_state.phase, "retrying");
+                assert_eq!(sync_state.http_status, Some(401));
+                assert_eq!(sync_state.write_blocked, Some(true));
+            }
+            other => {
+                panic!("expected TransientRetrying(401) for Guest AuthRequired, got {other:?}")
+            }
+        }
+
+        // 2. Guest with Retrying MUST surface TransientRetrying(write_blocked=true), NOT ready.
+        let retrying_status = vec![RemoteStatus {
+            namespace: ws.0.clone(),
+            remote_id: crate::rooms::DEFAULT_REMOTE_ID.to_string(),
+            health: RemoteHealthState::Retrying,
+            paused: false,
+            pending_outbox: 0,
+            unsealed_outbox: 0,
+            sealed_outbox: 0,
+            blocked_rooms: vec![blocked_entry.clone()],
+            last_error: Some("upstream_503".to_string()),
+        }];
+        match classify_blocked_sync_decision(
+            &ws,
+            &sid,
+            &retrying_status,
+            None,
+            true,
+            1,
+            false,
+            false,
+        ) {
+            RoostBlockedSyncDecision::TransientRetrying {
+                reason, sync_state, ..
+            } => {
+                assert_eq!(reason, "upstream_503");
+                assert_eq!(sync_state.phase, "retrying");
+                assert_eq!(sync_state.http_status, None);
+                assert_eq!(sync_state.write_blocked, Some(true));
+            }
+            other => panic!("expected TransientRetrying for Guest Retrying, got {other:?}"),
+        }
+
+        // 3. Guest with healthy/ProtectionBlocked remote still gets ReadAllowedWriteBlocked(ready).
+        let healthy_guest = vec![RemoteStatus {
+            namespace: ws.0.clone(),
+            remote_id: crate::rooms::DEFAULT_REMOTE_ID.to_string(),
+            health: RemoteHealthState::ProtectionBlocked,
+            paused: false,
+            pending_outbox: 0,
+            unsealed_outbox: 0,
+            sealed_outbox: 0,
+            blocked_rooms: vec![blocked_entry],
+            last_error: None,
+        }];
+        match classify_blocked_sync_decision(&ws, &sid, &healthy_guest, None, true, 1, false, false)
+        {
+            RoostBlockedSyncDecision::ReadAllowedWriteBlocked { sync_state, .. } => {
+                assert_eq!(sync_state.phase, "ready");
+                assert_eq!(sync_state.write_blocked, Some(true));
+            }
+            other => panic!("expected ReadAllowedWriteBlocked for healthy Guest, got {other:?}"),
+        }
     }
 }

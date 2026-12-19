@@ -20,17 +20,19 @@ use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2, VerifiedNamespaceEncrypti
 use lody_client::host_bridge::ClientHostBridge;
 use lody_client::{ClientEventKind, ClientStartConfig, LodyClientPort, LodyClientRuntime};
 use lody_core::{
-    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
-    ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, ExecutionIntentSubject,
+    IntentKind, LodyControlBackend, ServerId, ServerProfile, StreamsTokenPort,
+    WellKnownDiscoveryDoc, canonical_intent_digest,
 };
 use lody_mobile_uniffi::{
-    MobileAuthBridge, MobileEventListener, MobileProductionConfig,
+    MobileAuthBridge, MobileClientStatus, MobileEventListener, MobileProductionConfig,
     open_mobile_lody_client_production,
 };
 use lody_ports::{
     MachineAccessCheck, MachineAccessDecision, PortError, PortResult, SessionId, StreamsSyncToken,
     UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
 };
+use loro_e2ee::loro_e2ee_core::ProtocolProfile;
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{
     DocNodeKind, DocRootContainerKind, DocSchema, RoostBatchWrite, RoostQuery, WirePatternSeg,
@@ -267,6 +269,12 @@ impl ClientE2eeEngine for StaticE2eeEngine {
         }
         Err(PortError::capability_unavailable(action))
     }
+    async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
+        if method == "lodyInternal/roostWriterSeed" {
+            return Ok(json!({ "seedB64": STANDARD.encode(self.writer_seed) }));
+        }
+        Err(PortError::capability_unavailable(method))
+    }
 }
 
 fn test_profile() -> ServerProfile {
@@ -447,7 +455,19 @@ fn real_repo_engine_over_128_turns_cross_page_anti_hijack_state_and_perm_hydrati
         )
         .await;
 
-        // 2. Write an older assistant turn `a-perm-001` with a permission_request on page 2.
+        // 2. Write an older assistant turn `a-perm-001` with a permission_request on page 2
+        //    (explicitly without `outcome` so overlay can be verified non-vacuously).
+        let perm_prompt_item = json!({
+            "type": "permission_request",
+            "requestId": "perm-cross-page-1",
+            "toolCallId": "tc-1",
+            "title": "Run shell command",
+            "options": [{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }]
+        });
+        assert!(
+            perm_prompt_item.get("outcome").is_none(),
+            "a-perm-001 permission_request must initially have no outcome"
+        );
         let _orig_perm_tid = seal_roost_turn(
             &roost,
             seed_honest,
@@ -461,13 +481,7 @@ fn real_repo_engine_over_128_turns_cross_page_anti_hijack_state_and_perm_hydrati
                 "status": "processing",
                 "finished": false,
                 "timestamp": "2026-12-18T00:00:02Z",
-                "items": [{
-                    "type": "permission_request",
-                    "requestId": "perm-cross-page-1",
-                    "toolCallId": "tc-1",
-                    "title": "Run shell command",
-                    "options": [{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }]
-                }]
+                "items": [perm_prompt_item]
             }),
         )
         .await;
@@ -545,16 +559,41 @@ fn real_repo_engine_over_128_turns_cross_page_anti_hijack_state_and_perm_hydrati
             json!({ "id": "probe-1", "role": "user", "status": "handled", "items": [] }),
         )
         .await;
+        let perm_digest = canonical_intent_digest(&json!({
+            "v": 1,
+            "requestId": "perm-cross-page-1",
+            "outcome": { "outcome": "selected", "optionId": "allow" }
+        }))
+        .expect("canonical perm digest");
+        let perm_intent_b64 = ExecutionIntentSubject {
+            kind: IntentKind::PermissionResponse,
+            genesis: [0x11u8; 32],
+            workspace_id: ws.0.clone(),
+            target_machine_id: "m-1".to_string(),
+            scope: sid.0.clone(),
+            message_id: "perm-cross-page-1".to_string(),
+            content_digest: perm_digest,
+            ledger_position: 1,
+            ledger_head: [0x33u8; 32],
+        }
+        .sign_record_with_device_seed(&seed_local, [0x22u8; 32], &ProtocolProfile::LODY_V1)
+        .expect("sign v2 permission ExecutionIntent")
+        .encode_base64url()
+        .expect("encode v2 permission ExecutionIntent");
         let _cross_page_perm_tid = seal_roost_turn(
             &roost,
             seed_local,
             "permission_response",
-            "a-perm-001:perm-cross-page-1",
+            "perm-cross-page-1",
             &format!("response:{local_owner_hex}"),
             json!({
                 "assistantBusinessId": "a-perm-001",
                 "requestId": "perm-cross-page-1",
-                "outcome": { "outcome": "selected", "optionId": "allow" }
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": "allow",
+                    "e2eeIntent": perm_intent_b64
+                }
             }),
         )
         .await;
@@ -654,10 +693,45 @@ fn real_repo_engine_over_128_turns_cross_page_anti_hijack_state_and_perm_hydrati
             .iter()
             .find(|e| e["id"].as_str() == Some("a-perm-001"))
             .expect("a-perm-001 loaded");
-        let perm_entry_json = serde_json::to_string(perm_entry).expect("perm entry json");
-        assert!(
-            perm_entry_json.contains("allow"),
-            "cross-page lody_mc_perm_v1 must hydrate tail permission_response onto older page entry: {perm_entry_json}"
+        let perm_item = perm_entry["items"]
+            .as_array()
+            .expect("a-perm-001 items array")
+            .iter()
+            .find(|item| item["permission"]["requestId"].as_str() == Some("perm-cross-page-1"))
+            .expect("permission item present on a-perm-001");
+        assert_eq!(
+            perm_item["permission"]["pending"],
+            json!(false),
+            "cross-page encrypted lody_mc_perm_v1 must resolve pending permission: {perm_item:?}"
+        );
+        assert_eq!(
+            perm_item["permission"]["chosenOptionId"],
+            json!("allow"),
+            "cross-page encrypted lody_mc_perm_v1 must overlay chosenOptionId=allow: {perm_item:?}"
+        );
+        let perm_item_id = perm_item["itemId"].as_str().expect("perm itemId");
+        let detail = runtime
+            .runtime_call(
+                Some(&ws),
+                "itemDetail",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "entryId": "a-perm-001",
+                    "itemId": perm_item_id
+                }),
+            )
+            .await
+            .expect("itemDetail for a-perm-001");
+        assert_eq!(
+            detail["outcome"]["value"]["outcome"],
+            json!("selected"),
+            "itemDetail must expose overlaid outcome.outcome=selected: {detail:?}"
+        );
+        assert_eq!(
+            detail["outcome"]["value"]["optionId"],
+            json!("allow"),
+            "itemDetail must expose overlaid outcome.optionId=allow: {detail:?}"
         );
 
         drop(runtime.stop().await);
@@ -876,6 +950,118 @@ fn mobile_lody_client_set_workspace_read_only_for_isolates_workspaces_and_replay
     assert!(
         err_b_after.to_string().contains("workspace_read_only"),
         "expected workspace_read_only after flip, got {err_b_after:?}"
+    );
+
+    client.stop().expect("stop mobile client");
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn mobile_lody_client_legacy_set_workspace_read_only_tracks_switched_active_workspace() {
+    let dir = make_temp_dir("uniffi-active-ws-switch");
+    let client = open_mobile_lody_client_production(MobileProductionConfig {
+        server_id: String::new(),
+        base_data_dir: dir.to_string_lossy().into_owned(),
+        initial_workspace_id: Some("ws-init-a".to_string()),
+        read_only_offline: false,
+        instance_id: "inst-active-ws-switch".to_string(),
+        control_api_url: "http://127.0.0.1:1/api".to_string(),
+        auth_issuer_url: "http://127.0.0.1:1".to_string(),
+        streams_sync_url: None,
+        user_id: Some("u-mobile-switch".to_string()),
+    })
+    .expect("open production mobile client");
+
+    client
+        .start(
+            Box::new(StubMobileAuth),
+            None,
+            None,
+            Box::new(NoopMobileListener),
+        )
+        .expect("start mobile client");
+
+    client
+        .verify_plaintext_workspace("ws-init-a".to_string())
+        .expect("pin ws-init-a");
+    client
+        .verify_plaintext_workspace("ws-switch-b".to_string())
+        .expect("pin ws-switch-b");
+
+    // Switch active workspace from `ws-init-a` -> `ws-switch-b` on the live runtime.
+    let switch_to_b = serde_json::to_string(&json!({
+        "schemaVersion": 1,
+        "command": lody_client::ClientCommand::Workspace {
+            action: "set_active".to_string(),
+            workspace_id: Some(WorkspaceId("ws-switch-b".to_string())),
+            payload: json!({}),
+        },
+    }))
+    .expect("encode set_active ws-switch-b");
+    drop(
+        client
+            .execute_json(switch_to_b)
+            .expect("switch active workspace to ws-switch-b"),
+    );
+    assert_eq!(
+        client.status(),
+        MobileClientStatus::Ready {
+            active_workspace: Some("ws-switch-b".to_string()),
+        },
+        "status() must resolve active_workspace from live LodyClientRuntime, not stale initial state"
+    );
+
+    // Legacy `set_workspace_read_only(true)` MUST target `ws-switch-b`, NOT stale `ws-init-a`!
+    client
+        .set_workspace_read_only(true)
+        .expect("mark switched active workspace read-only");
+    assert!(
+        client.workspace_read_only(),
+        "workspace_read_only() must reflect active ws-switch-b == true"
+    );
+
+    let err_b = client
+        .runtime_call(
+            "renameSession".to_string(),
+            json!({ "workspaceId": "ws-switch-b", "sessionId": "s-1", "title": "x" }).to_string(),
+        )
+        .expect_err("ws-switch-b write must fail closed with workspace_read_only");
+    assert!(
+        err_b.to_string().contains("workspace_read_only"),
+        "expected workspace_read_only on ws-switch-b, got {err_b:?}"
+    );
+
+    // `ws-init-a` must remain writable (reaches handler, returning session_not_found instead of workspace_read_only).
+    let err_a = client
+        .runtime_call(
+            "renameSession".to_string(),
+            json!({ "workspaceId": "ws-init-a", "sessionId": "s-missing", "title": "x" })
+                .to_string(),
+        )
+        .expect_err("ws-init-a missing session should not hit workspace_read_only");
+    assert!(
+        !err_a.to_string().contains("workspace_read_only"),
+        "ws-init-a must NOT be marked read-only when active workspace is ws-switch-b: {err_a:?}"
+    );
+
+    // Switching back to `ws-init-a` makes `workspace_read_only()` reflect `ws-init-a` (`false`).
+    let switch_to_a = serde_json::to_string(&json!({
+        "schemaVersion": 1,
+        "command": lody_client::ClientCommand::Workspace {
+            action: "set_active".to_string(),
+            workspace_id: Some(WorkspaceId("ws-init-a".to_string())),
+            payload: json!({}),
+        },
+    }))
+    .expect("encode set_active ws-init-a");
+    drop(
+        client
+            .execute_json(switch_to_a)
+            .expect("switch active workspace back to ws-init-a"),
+    );
+    assert!(
+        !client.workspace_read_only(),
+        "workspace_read_only() must reflect ws-init-a == false after switching back"
     );
 
     client.stop().expect("stop mobile client");

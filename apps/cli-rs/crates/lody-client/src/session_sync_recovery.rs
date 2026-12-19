@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use lody_mobile_projection::RoostHistorySyncState;
@@ -75,10 +75,16 @@ pub(crate) enum RefreshPriority {
 }
 
 /// Per-session refresh serialization gate + coalescing dirty flags (`REQ-SYNC-01`).
+///
+/// `waiting_token` tracks at most one queued async recovery waiter (`0` = none, non-zero = waiter
+/// generation token) so `spawn_recovery_task` never relies on `try_lock()` bailouts and never
+/// loses wakeups across lock release, coalesced passes, or `replace_namespace` task aborts.
 pub(crate) struct SessionRefreshGate {
     pub lock: AsyncMutex<()>,
     pub dirty_pull: AtomicBool,
     pub dirty_local: AtomicBool,
+    waiting_token: AtomicU64,
+    next_waiting_token: AtomicU64,
 }
 
 impl SessionRefreshGate {
@@ -87,6 +93,8 @@ impl SessionRefreshGate {
             lock: AsyncMutex::new(()),
             dirty_pull: AtomicBool::new(false),
             dirty_local: AtomicBool::new(false),
+            waiting_token: AtomicU64::new(0),
+            next_waiting_token: AtomicU64::new(1),
         }
     }
 
@@ -98,6 +106,34 @@ impl SessionRefreshGate {
         }
     }
 
+    /// Atomically claims the single queued recovery-waiter slot, returning its generation token
+    /// if no waiter is currently queued, or `None` if an existing waiter will drain our dirty flag.
+    pub(crate) fn try_claim_waiter(&self) -> Option<u64> {
+        let mut token = self.next_waiting_token.fetch_add(1, Ordering::Relaxed);
+        if token == 0 {
+            token = self
+                .next_waiting_token
+                .fetch_add(1, Ordering::Relaxed)
+                .max(1);
+        }
+        self.waiting_token
+            .compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| token)
+    }
+
+    /// Releases the queued waiter slot only if `token` is still the active waiter.
+    pub(crate) fn release_waiter(&self, token: u64) {
+        self.waiting_token
+            .compare_exchange(token, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .ok();
+    }
+
+    /// Clears the queued waiter slot synchronously when all recovery tasks are aborted.
+    pub(crate) fn clear_waiter(&self) {
+        self.waiting_token.store(0, Ordering::Release);
+    }
+
     /// Consumes coalesced pending dirty work, returning `Some(pull_once)` if another pass is needed.
     pub(crate) fn take_pending(&self) -> Option<bool> {
         if self.dirty_pull.swap(false, Ordering::AcqRel) {
@@ -107,6 +143,38 @@ impl SessionRefreshGate {
             Some(false)
         } else {
             None
+        }
+    }
+}
+
+/// Drop guard ensuring an aborted or cancelled recovery waiter never leaves `waiting_token` stuck.
+pub(crate) struct RecoveryWaiterGuard {
+    gate: Arc<SessionRefreshGate>,
+    token: u64,
+    armed: bool,
+}
+
+impl RecoveryWaiterGuard {
+    pub(crate) fn new(gate: Arc<SessionRefreshGate>, token: u64) -> Self {
+        Self {
+            gate,
+            token,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn release_now(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.gate.release_waiter(self.token);
+        }
+    }
+}
+
+impl Drop for RecoveryWaiterGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.release_waiter(self.token);
         }
     }
 }
@@ -412,6 +480,7 @@ pub(crate) enum SessionRoomPullOutcome {
         write_blocked: bool,
         next_sync_state: RoostHistorySyncState,
         remote_sync_err: Option<PortError>,
+        sync_had_zero_blocked_rooms: bool,
     },
     ReceiveHalted,
     TerminalE2ee {
@@ -451,6 +520,7 @@ pub(crate) async fn pull_session_rooms_with_catchup(
     let mut write_blocked = read_only_role || sealing_held;
     let mut remote_sync_err: Option<PortError> = None;
     let mut next_sync_state = healthy_roost_sync_state(true, write_blocked);
+    let mut sync_had_zero_blocked_rooms = false;
 
     let map_terminal_decision = |reason: String, sync_state: RoostHistorySyncState| {
         let is_e2ee_terminal = matches!(
@@ -542,8 +612,22 @@ pub(crate) async fn pull_session_rooms_with_catchup(
                             .await
                         {
                             Ok(retry_report) if retry_report.blocked_rooms == 0 => {
-                                resolved_sync_state = healthy_roost_sync_state(true, write_blocked);
-                                resolved_reason = None;
+                                sync_had_zero_blocked_rooms = true;
+                                if let Ok(retry_statuses) =
+                                    ns.remote_status(Some(DEFAULT_REMOTE_ID)).await
+                                    && let Some(ws_status) =
+                                        find_workspace_remote_status(workspace_id, &retry_statuses)
+                                    && let Some((reason_msg, http_status)) =
+                                        remote_status_prevents_ready(ws_status)
+                                {
+                                    resolved_sync_state =
+                                        retrying_roost_sync_state(write_blocked, http_status);
+                                    resolved_reason = Some(reason_msg);
+                                } else {
+                                    resolved_sync_state =
+                                        healthy_roost_sync_state(true, write_blocked);
+                                    resolved_reason = None;
+                                }
                             }
                             Ok(retry_report) => {
                                 let retry_statuses = ns
@@ -629,6 +713,7 @@ pub(crate) async fn pull_session_rooms_with_catchup(
             }
         }
         Ok(_) => {
+            sync_had_zero_blocked_rooms = true;
             if let Ok(statuses) = ns.remote_status(Some(DEFAULT_REMOTE_ID)).await
                 && let Some(ws_status) = find_workspace_remote_status(workspace_id, &statuses)
                 && let Some((reason_msg, http_status)) = remote_status_prevents_ready(ws_status)
@@ -668,6 +753,7 @@ pub(crate) async fn pull_session_rooms_with_catchup(
         write_blocked,
         next_sync_state,
         remote_sync_err,
+        sync_had_zero_blocked_rooms,
     }
 }
 
@@ -822,6 +908,7 @@ pub(crate) fn merge_latest_roost_turns_into(
 ) -> RoostWindowMergeOutcome {
     if existing.is_empty() {
         *existing = latest_page;
+        existing.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
         return RoostWindowMergeOutcome::DiscontinuousReset;
     }
     if latest_page.is_empty() {
@@ -840,11 +927,15 @@ pub(crate) fn merge_latest_roost_turns_into(
     });
     if !has_overlap && !directly_chains {
         *existing = latest_page;
+        existing.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
         return RoostWindowMergeOutcome::DiscontinuousReset;
     }
     existing.retain(|t| !latest_ids.contains(&t.turn_id));
     let subsumed = existing.is_empty();
     existing.extend(latest_page);
+    // Keep canonical ascending lowercase `turn_id` order so cross-page hydrated `state:*` patches
+    // never get overwritten by older in-window patches (`REQ-E2EE-22`).
+    existing.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
     if subsumed {
         RoostWindowMergeOutcome::Subsumed
     } else {
@@ -867,5 +958,8 @@ pub(crate) fn prepend_older_roost_turns_into(
         }
     }
     combined.append(existing);
+    // Keep canonical ascending lowercase `turn_id` order so cross-page hydrated `state:*` patches
+    // (whose `turn_id` is newer than existing in-window patches) apply in chronological order.
+    combined.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
     *existing = combined;
 }

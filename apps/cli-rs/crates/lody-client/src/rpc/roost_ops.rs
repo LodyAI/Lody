@@ -39,7 +39,7 @@ use super::roost_write::{
 use super::turns::{publish_send_meta_cas, same_permission_outcome};
 use super::{
     best_effort_feature_rpc, derive_owner_hex_from_seed, load_session_meta_fields_cas,
-    now_epoch_ms, read_mode, read_session_doc_root, trimmed_str,
+    now_epoch_ms, read_session_doc_root, trimmed_str,
 };
 use crate::catalog_sync::WorkspaceCatalogCoordinator;
 use crate::e2ee_runtime::SIGN_PERMISSION_RESPONSE;
@@ -49,6 +49,7 @@ use crate::rooms::{
 };
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
+use crate::session_sync_recovery::find_workspace_remote_status;
 use crate::session_sync_roost::{
     MAX_ROOST_RAW_PAGES, RoostBlockedSyncDecision, RoostReadError, classify_blocked_sync_decision,
     fetch_roost_turns_batch,
@@ -710,13 +711,11 @@ where
 /// `sync_rooms(..., pull_only: true)` skips rooms absent from local `storage.room_meta`, so
 /// calling `read(..., ReadMode::LocalOnly)` on the typed handle creates the local room entry
 /// (with schema for `:s:<sid>`) before any remote pull runs.
-async fn ensure_room_for_strict_pull(
-    runtime: &LodyClientRuntime,
+async fn ensure_room_for_strict_pull_raw(
     ns: &Namespace,
-    ws: &WorkspaceId,
     sid: &SessionId,
     room: &RoomKey,
-) -> PortResult<()> {
+) -> Result<(), RoostReadError> {
     match room.kind {
         RoomKind::RoostStream => {
             let roost = ns.roost(room.id.clone());
@@ -733,14 +732,14 @@ async fn ensure_room_for_strict_pull(
             {
                 Ok(_) => Ok(()),
                 Err(ClientError::Rpc(RepoError::ReceiveHalted { .. })) => {
-                    Err(map_roost_read_error(runtime, ws, RoostReadError::ReceiveHalted).await)
+                    Err(RoostReadError::ReceiveHalted)
                 }
                 Err(err) => {
                     let mapped = map_client_err(err);
                     if mapped.kind == PortErrorKind::NotFound {
                         Ok(())
                     } else {
-                        Err(mapped)
+                        Err(RoostReadError::Port(mapped))
                     }
                 }
             }
@@ -750,14 +749,14 @@ async fn ensure_room_for_strict_pull(
             match doc.read(Vec::new(), ReadMode::LocalOnly).await {
                 Ok(_) => Ok(()),
                 Err(ClientError::Rpc(RepoError::ReceiveHalted { .. })) => {
-                    Err(map_roost_read_error(runtime, ws, RoostReadError::ReceiveHalted).await)
+                    Err(RoostReadError::ReceiveHalted)
                 }
                 Err(err) => {
                     let mapped = map_client_err(err);
                     if mapped.kind == PortErrorKind::NotFound {
                         Ok(())
                     } else {
-                        Err(mapped)
+                        Err(RoostReadError::Port(mapped))
                     }
                 }
             }
@@ -767,26 +766,25 @@ async fn ensure_room_for_strict_pull(
 }
 
 /// Performs an explicit bounded remote pull of `room` (`pull_only: true`) and fails closed
-/// on timeout, transport error, paused remote, `ReceiveHalted`, or `blocked_rooms > 0`
-/// affecting this session.
+/// on timeout, transport error, paused/auth-required/retrying remote, `ReceiveHalted`, or
+/// `blocked_rooms > 0` affecting this session, while allowing Guests (`ReadAllowedWriteBlocked`).
 ///
 /// Ensures cold rooms exist locally before calling `ns.sync_rooms` so cold sessions (never opened
 /// locally yet) never silently skip remote pulls, and allows at most one immediate idempotent
 /// retry within the same `timeout_ms` deadline so stale HTTP/1.1 keep-alive connections recover
 /// cleanly while real 5xx/offline/paused/blocked remotes still fail closed.
 #[allow(clippy::too_many_arguments)]
-async fn pull_room_strict_bounded(
+pub(crate) async fn pull_room_strict_bounded_raw(
     runtime: &LodyClientRuntime,
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
     room: RoomKey,
-    _encrypted: bool,
     timeout_ms: u64,
     timeout_reason: &'static str,
-) -> PortResult<()> {
+) -> Result<(), RoostReadError> {
     let run = async {
-        ensure_room_for_strict_pull(runtime, ns, ws, sid, &room).await?;
+        ensure_room_for_strict_pull_raw(ns, sid, &room).await?;
         let mut attempt = 0u8;
         loop {
             attempt += 1;
@@ -795,19 +793,20 @@ async fn pull_room_strict_bounded(
                 .await
             {
                 Err(ClientError::Rpc(RepoError::ReceiveHalted { .. })) => {
-                    return Err(
-                        map_roost_read_error(runtime, ws, RoostReadError::ReceiveHalted).await,
-                    );
+                    return Err(RoostReadError::ReceiveHalted);
                 }
                 Err(raw) => {
                     let mapped = map_client_err(raw);
                     if mapped.kind == PortErrorKind::Forbidden {
-                        return Err(mapped);
+                        return Err(RoostReadError::Port(mapped));
                     }
                     if attempt < 2 {
                         continue;
                     }
-                    return Err(PortError::new(PortErrorKind::Unavailable, mapped.message));
+                    return Err(RoostReadError::Port(PortError::new(
+                        PortErrorKind::Unavailable,
+                        mapped.message,
+                    )));
                 }
                 Ok(report) if report.blocked_rooms > 0 => {
                     let statuses = ns
@@ -823,7 +822,10 @@ async fn pull_room_strict_bounded(
                         super::roost_access::CustodyVerdict::Plaintext => None,
                         super::roost_access::CustodyVerdict::Active(state) => Some(state),
                         super::roost_access::CustodyVerdict::Terminal { reason, .. } => {
-                            return Err(PortError::new(PortErrorKind::Forbidden, reason));
+                            return Err(RoostReadError::Port(PortError::new(
+                                PortErrorKind::Forbidden,
+                                reason,
+                            )));
                         }
                     };
                     let read_only_role = runtime.role_policy_for(ws)
@@ -841,19 +843,22 @@ async fn pull_room_strict_bounded(
                         false,
                         false,
                     ) {
-                        RoostBlockedSyncDecision::Terminal { reason, .. } => {
-                            Err(PortError::new(PortErrorKind::Forbidden, reason))
-                        }
+                        RoostBlockedSyncDecision::Terminal { reason, .. } => Err(
+                            RoostReadError::Port(PortError::new(PortErrorKind::Forbidden, reason)),
+                        ),
                         RoostBlockedSyncDecision::TransientRetrying { reason, .. } => {
-                            Err(PortError::new(PortErrorKind::Unavailable, reason))
+                            Err(RoostReadError::Port(PortError::new(
+                                PortErrorKind::Unavailable,
+                                reason,
+                            )))
                         }
                         RoostBlockedSyncDecision::ReadAllowedWriteBlocked { .. } => Ok(()),
                         RoostBlockedSyncDecision::UnrelatedRoomsOnly => {
                             if target_room_blocked {
-                                Err(PortError::new(
+                                Err(RoostReadError::Port(PortError::new(
                                     PortErrorKind::Unavailable,
                                     "room_sync_blocked",
-                                ))
+                                )))
                             } else {
                                 Ok(())
                             }
@@ -861,31 +866,51 @@ async fn pull_room_strict_bounded(
                     };
                 }
                 Ok(_) => {
-                    // `sync_rooms(..., pull_only: true)` returns `Ok(blocked_rooms: 0)` with zero
-                    // pull work when the remote is paused. Fail closed rather than reading stale
-                    // local state.
+                    // `sync_rooms(..., pull_only: true)` skips pulling and still returns
+                    // `Ok(blocked_rooms: 0)` when the remote is `Paused`, and workspace-wide
+                    // `AuthRequired` or empty-list `ProtectionBlocked` also prevents trusting
+                    // local state. By contrast, `RemoteHealthState::Retrying` from an unrelated
+                    // room's outbox push (e.g. write-only 503 while GET pull succeeded) does NOT
+                    // invalidate a successful `pull_listed_rooms` for `room`.
                     let statuses =
                         ns.remote_status(Some(DEFAULT_REMOTE_ID))
                             .await
                             .map_err(|err| {
-                                PortError::new(
+                                RoostReadError::Port(PortError::new(
                                     PortErrorKind::Unavailable,
                                     map_client_err(err).message,
-                                )
+                                ))
                             })?;
-                    if let Some(status) = statuses
-                        .iter()
-                        .find(|s| s.namespace == ws.0 && s.remote_id == DEFAULT_REMOTE_ID)
-                        .or_else(|| statuses.iter().find(|s| s.namespace == ws.0))
-                        && (status.paused || status.health == RemoteHealthState::Paused)
-                    {
-                        return Err(PortError::new(
-                            PortErrorKind::Unavailable,
-                            status
-                                .last_error
-                                .clone()
-                                .unwrap_or_else(|| "sync_paused".to_string()),
-                        ));
+                    if let Some(status) = find_workspace_remote_status(ws, &statuses) {
+                        if status.paused || status.health == RemoteHealthState::Paused {
+                            return Err(RoostReadError::Port(PortError::new(
+                                PortErrorKind::Unavailable,
+                                status
+                                    .last_error
+                                    .clone()
+                                    .unwrap_or_else(|| "sync_paused".to_string()),
+                            )));
+                        }
+                        if status.health == RemoteHealthState::AuthRequired {
+                            return Err(RoostReadError::Port(PortError::new(
+                                PortErrorKind::Unavailable,
+                                status
+                                    .last_error
+                                    .clone()
+                                    .unwrap_or_else(|| "sync_auth_required".to_string()),
+                            )));
+                        }
+                        if status.health == RemoteHealthState::ProtectionBlocked
+                            && status.blocked_rooms.is_empty()
+                        {
+                            return Err(RoostReadError::Port(PortError::new(
+                                PortErrorKind::Unavailable,
+                                status
+                                    .last_error
+                                    .clone()
+                                    .unwrap_or_else(|| "e2ee_key_pending".to_string()),
+                            )));
+                        }
                     }
                     return Ok(());
                 }
@@ -894,7 +919,32 @@ async fn pull_room_strict_bounded(
     };
     tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), run)
         .await
-        .unwrap_or_else(|_| Err(PortError::new(PortErrorKind::Unavailable, timeout_reason)))
+        .unwrap_or_else(|_| {
+            Err(RoostReadError::Port(PortError::new(
+                PortErrorKind::Unavailable,
+                timeout_reason,
+            )))
+        })
+}
+
+/// Performs an explicit bounded remote pull of `room` (`pull_only: true`) and maps any
+/// `RoostReadError` (including `ReceiveHalted`) via [`map_roost_read_error`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pull_room_strict_bounded(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    room: RoomKey,
+    _encrypted: bool,
+    timeout_ms: u64,
+    timeout_reason: &'static str,
+) -> PortResult<()> {
+    match pull_room_strict_bounded_raw(runtime, ns, ws, sid, room, timeout_ms, timeout_reason).await
+    {
+        Ok(()) => Ok(()),
+        Err(err) => Err(map_roost_read_error(runtime, ws, err).await),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1333,26 +1383,34 @@ pub(crate) async fn find_roost_notice_in_stream(
         };
     }
 
-    let mode = read_mode(runtime);
-    match scan_roost_stream_backward(ns, ws, sid, mode, |turns| {
+    if !runtime.read_only_offline() && runtime.namespace_has_remote(ws) {
+        let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
+        match pull_room_strict_bounded(
+            runtime,
+            ns,
+            ws,
+            sid,
+            roost_room,
+            encrypted,
+            ROOST_RECOVERY_PULL_TIMEOUT_MS,
+            "roost_sync_timeout",
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(err) if err.kind == PortErrorKind::Unavailable => {
+                // `inspectProposal` (`pull_fresh == false`) may still inspect cached local notices
+                // during transient network unavailability while failing closed on E2EE/403.
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    match scan_roost_stream_backward(ns, ws, sid, ReadMode::LocalOnly, |turns| {
         find_roost_notice_in_turns(turns, entry_id, item_id, &roost_opts)
     })
     .await
     {
         Ok(outcome) => Ok(extract(outcome)),
-        Err(RoostReadError::ReceiveHalted) => {
-            Err(map_roost_read_error(runtime, ws, RoostReadError::ReceiveHalted).await)
-        }
-        Err(_) if mode != ReadMode::LocalOnly => {
-            match scan_roost_stream_backward(ns, ws, sid, ReadMode::LocalOnly, |turns| {
-                find_roost_notice_in_turns(turns, entry_id, item_id, &roost_opts)
-            })
-            .await
-            {
-                Ok(outcome) => Ok(extract(outcome)),
-                Err(err) => Err(map_roost_read_error(runtime, ws, err).await),
-            }
-        }
         Err(err) => Err(map_roost_read_error(runtime, ws, err).await),
     }
 }

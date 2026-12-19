@@ -23,9 +23,10 @@ use loro_repo_client::loro_repo_types::{RoomKey, WritePrecondition};
 use serde_json::{Value, json};
 
 use super::roost_access::{
-    assert_roost_write_allowed, check_encrypted_e2ee_write_gate, check_workspace_e2ee_read_pregate,
-    find_latest_roost_user_turn, is_roost_session, pregate_workspace_write,
-    resolve_new_session_history_backend_from_sources,
+    RoostReadSync, assert_roost_write_allowed, check_encrypted_e2ee_write_gate,
+    check_workspace_e2ee_read_pregate, find_latest_roost_user_turn, is_roost_session,
+    pregate_workspace_write, read_session_doc_root_strict,
+    resolve_new_session_history_backend_from_sources, roost_read_sync,
 };
 use super::roost_ops::{
     RoostRespondPermissionArgs, find_loro_permission_item, map_roost_read_error,
@@ -296,7 +297,7 @@ pub(super) async fn handle_send_turn(
         .unwrap_or((false, None, Vec::new()));
     let session_root = match tracked_doc.clone() {
         Some(root) if tracked_synced => root,
-        _ => match read_session_doc_root(&doc, mode).await {
+        _ => match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
             Ok((_, root)) => root,
             Err(err) if err.kind == PortErrorKind::NotFound => Value::Null,
             Err(err) if is_roost => {
@@ -319,16 +320,16 @@ pub(super) async fn handle_send_turn(
     let latest_user_turn = if parsed.mcp_server_ids.is_some() {
         None
     } else if is_roost {
-        let mcp_roost_mode = if !tracked_synced && !runtime.read_only_offline() {
-            mode
+        let mcp_roost_sync = if !tracked_synced {
+            roost_read_sync(runtime, &ws)
         } else {
-            ReadMode::LocalOnly
+            RoostReadSync::LocalOnly
         };
         match find_latest_roost_user_turn(
             &ns,
             &ws,
             &sid,
-            mcp_roost_mode,
+            mcp_roost_sync,
             encrypted,
             roost_opts.local_owner_hex.clone(),
         )
@@ -408,6 +409,7 @@ pub(super) async fn handle_send_turn(
     }
 
     let effective_roost = match hydrate_roost_turns_if_cold(
+        runtime,
         &ns,
         &ws,
         &sid,
@@ -415,7 +417,7 @@ pub(super) async fn handle_send_turn(
         tracked_synced,
         tracked_roost,
         roost_opts.encrypted,
-        mode,
+        roost_opts.local_owner_hex.clone(),
     )
     .await
     {
@@ -1722,13 +1724,23 @@ pub(super) async fn handle_control_turn(
 
     let doc = session_doc(&ns, &sid);
     let mode = read_mode(runtime);
-    let (_tx_id, root_val) = read_session_doc_root(&doc, mode).await?;
+    let (_tx_id, root_val) = match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
+        Ok(pair) => pair,
+        Err(err)
+            if parsed.action != ControlTurnAction::Steer
+                && err.kind == PortErrorKind::Unavailable =>
+        {
+            read_session_doc_root(&doc, ReadMode::LocalOnly).await?
+        }
+        Err(err) => return Err(err),
+    };
     let (tracked_synced, _tracked_doc, tracked_roost) = session_coord
         .session_doc_and_roost_snapshot(&sid)
         .unwrap_or((false, None, Vec::new()));
 
     let roost_opts = session_coord.roost_projection_options();
     let effective_roost = match hydrate_roost_turns_if_cold(
+        runtime,
         &ns,
         &ws,
         &sid,
@@ -1736,7 +1748,7 @@ pub(super) async fn handle_control_turn(
         tracked_synced,
         tracked_roost.clone(),
         roost_opts.encrypted,
-        mode,
+        roost_opts.local_owner_hex.clone(),
     )
     .await
     {

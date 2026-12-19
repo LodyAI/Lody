@@ -20,14 +20,16 @@ use lody_ports::{
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use serde_json::{Map, Value, json};
 
-use super::roost_access::count_roost_billable_user_turns;
+use super::roost_access::{
+    count_roost_billable_user_turns, read_session_doc_root_strict, roost_read_sync,
+};
 use super::roost_ops::map_roost_read_error;
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, load_session_meta_fields_cas,
-    read_mode, read_session_doc_root, trimmed_str,
+    read_session_doc_root, trimmed_str,
 };
 use crate::e2ee_runtime::SIGN_MEMBER_TURN;
-use crate::rooms::{session_doc, session_doc_id, wire_value_from_json};
+use crate::rooms::{session_doc_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
 
@@ -55,30 +57,33 @@ pub(super) async fn resolve_turn_quota_reason(
         return Ok(None);
     }
 
-    let mode = read_mode(runtime);
     if is_roost {
         let encrypted = is_encrypted_workspace(runtime, ws);
         if encrypted {
             session_coord.ensure_local_owner_hex().await;
         }
         let local_owner_hex = session_coord.roost_projection_options().local_owner_hex;
-        let roost_user_count =
-            match count_roost_billable_user_turns(ns, ws, sid, mode, encrypted, local_owner_hex)
-                .await
-            {
-                Ok(n) => n,
-                Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
-            };
+        let roost_user_count = match count_roost_billable_user_turns(
+            ns,
+            ws,
+            sid,
+            roost_read_sync(runtime, ws),
+            encrypted,
+            local_owner_hex,
+            Some(runtime.billable_count_cache()),
+        )
+        .await
+        {
+            Ok(n) => n,
+            Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
+        };
         let mq_len = match cached_doc_root {
             Some(root) => root.get("mq").and_then(Value::as_array).map_or(0, Vec::len),
-            None => {
-                let doc = session_doc(ns, sid);
-                match read_session_doc_root(&doc, mode).await {
-                    Ok((_, root)) => root.get("mq").and_then(Value::as_array).map_or(0, Vec::len),
-                    Err(err) if err.kind == PortErrorKind::NotFound => 0,
-                    Err(err) => return Err(err),
-                }
-            }
+            None => match read_session_doc_root_strict(runtime, ns, ws, sid).await {
+                Ok((_, root)) => root.get("mq").and_then(Value::as_array).map_or(0, Vec::len),
+                Err(err) if err.kind == PortErrorKind::NotFound => 0,
+                Err(err) => return Err(err),
+            },
         };
         let total = roost_user_count.saturating_add(mq_len);
         return Ok(check_turn_quota_reason(entitlement, Some(total)));
@@ -88,15 +93,12 @@ pub(super) async fn resolve_turn_quota_reason(
         Some(n) => Some(n),
         None => match cached_doc_root {
             Some(root) => Some(count_billable_from_doc_root(root)),
-            None => {
-                let doc = session_doc(ns, sid);
-                match read_session_doc_root(&doc, mode).await {
-                    Ok((_, root)) => Some(count_billable_from_doc_root(&root)),
-                    Err(err) if err.kind == PortErrorKind::NotFound => Some(0),
-                    Err(err) if err.kind == PortErrorKind::Forbidden => return Err(err),
-                    Err(_) => None,
-                }
-            }
+            None => match read_session_doc_root_strict(runtime, ns, ws, sid).await {
+                Ok((_, root)) => Some(count_billable_from_doc_root(&root)),
+                Err(err) if err.kind == PortErrorKind::NotFound => Some(0),
+                Err(err) if err.kind == PortErrorKind::Forbidden => return Err(err),
+                Err(_) => None,
+            },
         },
     };
     Ok(check_turn_quota_reason(entitlement, count))

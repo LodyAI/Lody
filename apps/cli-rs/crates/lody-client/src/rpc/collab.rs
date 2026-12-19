@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 
 use super::roost_access::{
     check_workspace_e2ee_read_pregate, is_roost_session, pregate_workspace_write,
-    read_full_roost_history,
+    read_full_roost_history, read_session_doc_root_strict, roost_read_sync,
 };
 use super::roost_ops::map_roost_read_error;
 use super::{
@@ -827,7 +827,6 @@ pub(super) async fn handle_conversation_markdown(
     check_workspace_e2ee_read_pregate(runtime, &ws_for_gate).await?;
     let (ws, ns, coord) = resolve_s2_ctx(runtime, Some(ws_for_gate)).await?;
     let (_tx_id, meta_fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
-    let mode = read_mode(runtime);
     let mut history = if is_roost_session(&meta_fields) {
         let encrypted = matches!(
             runtime.e2ee_engine().workspace_security_mode(&ws),
@@ -837,13 +836,21 @@ pub(super) async fn handle_conversation_markdown(
             coord.ensure_local_owner_hex().await;
         }
         let local_owner_hex = coord.roost_projection_options().local_owner_hex;
-        match read_full_roost_history(&ns, &ws, &sid, mode, encrypted, local_owner_hex).await {
+        match read_full_roost_history(
+            &ns,
+            &ws,
+            &sid,
+            roost_read_sync(runtime, &ws),
+            encrypted,
+            local_owner_hex,
+        )
+        .await
+        {
             Ok(entries) => entries,
             Err(err) => return Err(map_roost_read_error(runtime, &ws, err).await),
         }
     } else {
-        let doc = session_doc(&ns, &sid);
-        let (_doc_tx, root_val) = read_session_doc_root(&doc, mode).await?;
+        let (_doc_tx, root_val) = read_session_doc_root_strict(runtime, &ns, &ws, &sid).await?;
         root_val
             .get("history")
             .and_then(Value::as_array)
@@ -967,10 +974,8 @@ pub(super) async fn handle_conversation_share_messages(
     check_workspace_e2ee_read_pregate(runtime, &ws_for_gate).await?;
     let (ws, ns, coord) = resolve_s2_ctx(runtime, Some(ws_for_gate)).await?;
     let (_tx_id, meta_fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
-    let mode = read_mode(runtime);
     let is_roost = is_roost_session(&meta_fields);
-    let doc = session_doc(&ns, &sid);
-    let root_val = match read_session_doc_root(&doc, mode).await {
+    let root_val = match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
         Ok((_, root)) => root,
         Err(err) if is_roost && err.kind == PortErrorKind::NotFound => Value::Null,
         Err(err) => return Err(err),
@@ -984,7 +989,16 @@ pub(super) async fn handle_conversation_share_messages(
             coord.ensure_local_owner_hex().await;
         }
         let local_owner_hex = coord.roost_projection_options().local_owner_hex;
-        match read_full_roost_history(&ns, &ws, &sid, mode, encrypted, local_owner_hex).await {
+        match read_full_roost_history(
+            &ns,
+            &ws,
+            &sid,
+            roost_read_sync(runtime, &ws),
+            encrypted,
+            local_owner_hex,
+        )
+        .await
+        {
             Ok(entries) => entries,
             Err(err) => return Err(map_roost_read_error(runtime, &ws, err).await),
         }

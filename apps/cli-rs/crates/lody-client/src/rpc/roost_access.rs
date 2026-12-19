@@ -6,8 +6,7 @@
 //! 3. Target machine protocol capabilities (`sessionHistory >= 5`, plus `e2eeRoostStreams >= 1`
 //!    for encrypted workspaces -> `roost_input_unsupported`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use lody_mobile_projection::roost_history::{
@@ -18,8 +17,8 @@ use lody_mobile_projection::{FlockRow, RoostHistorySyncState, doc_fields_from_me
 use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
 };
-use loro_repo_client::loro_repo_types::{RepoError, RoomKey, RoostQuery};
-use loro_repo_client::{ClientError, Namespace, ReadMode};
+use loro_repo_client::loro_repo_types::{RoomKey, RoomKind, TxId};
+use loro_repo_client::{Namespace, ReadMode};
 use parking_lot::Mutex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -29,15 +28,17 @@ use crate::e2ee::{
     ClientE2eeEngine, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_UPGRADE_REQUIRED,
     E2eeStateV2,
 };
-use crate::error::map_client_err;
 use crate::port::WorkspaceRolePolicy;
-use crate::rooms::{DEFAULT_REMOTE_ID, session_roost_id};
+use crate::rooms::{DEFAULT_REMOTE_ID, session_doc, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
     McTurnIndex, McTurnKind, ensure_client_roost_index_caught_up, load_suppressed_turn_ids,
     read_perm_turn_ids_for_assistants, read_state_turn_ids_for_primaries,
     resolve_authoritative_primary_turn_ids, scan_all_turn_entries, scan_turn_entries,
 };
-use crate::rpc::read_machine_rows;
+use crate::rpc::roost_ops::{
+    ROOST_RECOVERY_PULL_TIMEOUT_MS, pull_room_strict_bounded, pull_room_strict_bounded_raw,
+};
+use crate::rpc::{read_machine_rows, read_session_doc_root};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync_roost::{
     RoostReadError, RoostVisiblePage, fetch_roost_turns_batch, read_visible_roost_page,
@@ -92,9 +93,11 @@ fn machine_fields_from_rows(
         return Some(fields);
     }
     // Also tolerate machine-scoped flock rows (`["protocolCapabilities", cap]` or
-    // `["protocolCapabilities"]`) when callers pass a machine flock snapshot directly.
+    // `["protocolCapabilities"]`, including explicit `Value::Null`) when callers pass a
+    // machine flock snapshot directly (`REQ-WRITE-12`).
     let mut caps = serde_json::Map::new();
     let mut saw_direct = false;
+    let mut direct_null = false;
     for row in meta_rows {
         let Some(val) = row.value.as_ref() else {
             continue;
@@ -105,19 +108,32 @@ fn machine_fields_from_rows(
         {
             caps.insert(cap_name.to_string(), val.clone());
             saw_direct = true;
-        } else if row.key.len() == 1
-            && row.key[0].as_str() == Some("protocolCapabilities")
-            && let Some(obj) = val.as_object()
-        {
-            for (k, v) in obj {
-                caps.insert(k.clone(), v.clone());
+            direct_null = false;
+        } else if row.key.len() == 1 && row.key[0].as_str() == Some("protocolCapabilities") {
+            if let Some(obj) = val.as_object() {
+                caps.clear();
+                for (k, v) in obj {
+                    caps.insert(k.clone(), v.clone());
+                }
+                saw_direct = true;
+                direct_null = false;
+            } else if val.is_null() {
+                caps.clear();
+                saw_direct = true;
+                direct_null = true;
             }
-            saw_direct = true;
         }
     }
     if saw_direct {
         let mut out = BTreeMap::new();
-        out.insert("protocolCapabilities".to_string(), Value::Object(caps));
+        out.insert(
+            "protocolCapabilities".to_string(),
+            if direct_null {
+                Value::Null
+            } else {
+                Value::Object(caps)
+            },
+        );
         Some(out)
     } else {
         None
@@ -693,13 +709,13 @@ pub(crate) async fn assert_roost_write_allowed(
                 .await,
             );
         }
-        if let Ok(scan) = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await {
+        if let Ok(scan) = scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await
+            && !scan.rows.is_empty()
+        {
             let live_meta = map_to_flock_rows(&scan.rows);
-            if let Some(fields) = machine_fields_from_rows(&live_meta, mid) {
-                // Authoritative `:meta` entry for `machine-{mid}` replaces older `:meta` caches
-                // wholesale so removing/downgrading `protocolCapabilities` takes effect.
-                resolved_machine_fields = Some(fields);
-            }
+            // Authoritative non-empty live `:meta` replaces older `:meta` caches wholesale,
+            // including `None` when `machine-{mid}` was removed from `:meta` (`REQ-WRITE-12`).
+            resolved_machine_fields = machine_fields_from_rows(&live_meta, mid);
         }
 
         // 4. Catalog snapshot `machine_rows[mid]` (overrides `"protocolCapabilities"` ONLY when
@@ -734,37 +750,78 @@ pub(crate) async fn assert_roost_write_allowed(
 // 5 Explicit Roost Read APIs (`REQ-CONS-01..08`, Foundation for Stage 2)
 // ---------------------------------------------------------------------------
 
-async fn sync_roost_before_index_read(
-    roost: &loro_repo_client::RoostHandle,
-    read_mode: ReadMode,
+/// Strict pull strategy for Roost and cold session-doc consumers (`REQ-CONS-01..06`).
+///
+/// Replaces `ReadMode::PullOnce` (`cold_pull_once`), which swallows HTTP 503/403/network errors
+/// into empty local SQLite reads and caches `cold_pulled` skipping subsequent remote pulls.
+#[derive(Clone, Copy)]
+pub(crate) enum RoostReadSync<'a> {
+    LocalOnly,
+    StrictOnline(&'a LodyClientRuntime),
+}
+
+/// Returns `StrictOnline(runtime)` when online with a configured remote for `ws`, else `LocalOnly`.
+pub(crate) fn roost_read_sync<'a>(
+    runtime: &'a LodyClientRuntime,
+    ws: &WorkspaceId,
+) -> RoostReadSync<'a> {
+    if !runtime.read_only_offline() && runtime.namespace_has_remote(ws) {
+        RoostReadSync::StrictOnline(runtime)
+    } else {
+        RoostReadSync::LocalOnly
+    }
+}
+
+/// Performs a bounded strict remote pull of `{ws}:sh:{sid}` when `sync_mode` is `StrictOnline`,
+/// surfacing HTTP 503/403/timeout/paused/`ReceiveHalted` failures instead of reading empty local
+/// SQLite, while allowing Guests (`ReadAllowedWriteBlocked`).
+pub(crate) async fn sync_roost_before_index_read(
+    sync_mode: RoostReadSync<'_>,
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
 ) -> Result<(), RoostReadError> {
-    if read_mode == ReadMode::LocalOnly {
-        return Ok(());
+    match sync_mode {
+        RoostReadSync::LocalOnly => Ok(()),
+        RoostReadSync::StrictOnline(runtime) => {
+            let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
+            pull_room_strict_bounded_raw(
+                runtime,
+                ns,
+                ws,
+                sid,
+                roost_room,
+                ROOST_RECOVERY_PULL_TIMEOUT_MS,
+                "roost_sync_timeout",
+            )
+            .await
+        }
     }
-    match roost
-        .read(
-            RoostQuery::Headers {
-                before: None,
-                after: None,
-                limit: 1,
-            },
-            read_mode,
+}
+
+/// Reads the root JSON of `:s:<sid>` after a bounded strict pull when online with a remote,
+/// avoiding `ReadMode::PullOnce` error-swallowing and stale `cold_pulled` caching.
+pub(crate) async fn read_session_doc_root_strict(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+) -> PortResult<(TxId, Value)> {
+    if !runtime.read_only_offline() && runtime.namespace_has_remote(ws) {
+        pull_room_strict_bounded(
+            runtime,
+            ns,
+            ws,
+            sid,
+            RoomKey::doc(session_doc_id(sid)),
+            false,
+            ROOST_RECOVERY_PULL_TIMEOUT_MS,
+            "session_doc_sync_timeout",
         )
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(ClientError::Rpc(RepoError::ReceiveHalted { .. })) => {
-            Err(RoostReadError::ReceiveHalted)
-        }
-        Err(err) => {
-            let mapped = map_client_err(err);
-            if mapped.kind == PortErrorKind::NotFound {
-                Ok(())
-            } else {
-                Err(RoostReadError::Port(mapped))
-            }
-        }
+        .await?;
     }
+    let doc = session_doc(ns, sid);
+    read_session_doc_root(&doc, ReadMode::LocalOnly).await
 }
 
 /// API 1: Reads a visible UI page of `{ws}:sh:{sid}` with full-stream cross-page anti-hijack
@@ -797,65 +854,284 @@ pub(crate) async fn read_roost_ui_window(
     .await
 }
 
-/// Helper for `editSession` (`REQ-CONS-06`): reads a tail slice covering at least the latest
-/// visible `role == "user"` turn and its immediately preceding user/assistant turn (if one
-/// exists), expanding backward on demand without pulling the entire stream.
+fn turn_index_visible_for_owner(
+    info: &McTurnIndex,
+    encrypted: bool,
+    local_owner_lower: Option<&str>,
+) -> bool {
+    if !encrypted || info.sealed {
+        return true;
+    }
+    local_owner_lower.is_some_and(|local| !local.is_empty() && info.owner_hex == local)
+}
+
+/// Reconstructed Roost edit context returned by [`read_roost_tail_for_edit`] (`REQ-CONS-06`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RoostEditContext {
+    /// Chronological projected entries containing the preceding user/assistant turn (if any),
+    /// the latest authoritative user turn, and any newer/intervening goal-bearing non-user turn.
+    pub entries: Vec<Value>,
+    /// Latest reconstructed `"goal"` item across the entire Roost stream (if any).
+    pub latest_goal: Option<Value>,
+}
+
+/// Helper for `editSession` (`REQ-CONS-06`): performs a full-stream `lody_mc_turn_v1` scan
+/// (zero 128-turn cap) locating:
+/// 1. The latest authoritative non-suppressed `role == "user"` primary + its immediately
+///    preceding authoritative `role ∈ {"user", "assistant"}` primary (with `lody_mc_st_v1` patches).
+/// 2. The latest `"goal"` item across the entire stream (tracked via `McTurnIndex::has_goal`,
+///    incurring zero extra turn reads for non-goal sessions).
 pub(crate) async fn read_roost_tail_for_edit(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    read_mode: ReadMode,
+    sync_mode: RoostReadSync<'_>,
     encrypted: bool,
     local_owner_hex: Option<String>,
-) -> Result<RoostVisiblePage, RoostReadError> {
-    let empty = HashSet::new();
-    let mut target = 8usize;
-    let mut active_mode = read_mode;
-    loop {
-        let page = read_visible_roost_page(
-            ns,
-            ws,
-            sid,
-            None,
-            target,
-            active_mode,
-            encrypted,
-            local_owner_hex.clone(),
-            &empty,
-            &empty,
-        )
-        .await?;
-        if !page.has_more || target >= 128 {
-            return Ok(page);
-        }
-        let proj_opts = RoostProjectionOptions {
-            encrypted,
-            local_owner_hex: local_owner_hex.clone(),
-            suppressed_turn_ids: page.suppressed_turn_ids.clone(),
-            authoritative_primary_by_business_id: Some(
-                page.authoritative_primary_by_business_id.clone(),
-            ),
-        };
-        let entries = reconstruct_roost_entries_with_options(&page.turns, &proj_opts);
-        let latest_user_pos = entries
-            .iter()
-            .rposition(|e| e.get("role").and_then(Value::as_str) == Some("user"));
-        let has_preceding_turn = latest_user_pos.is_some_and(|pos| {
-            entries.get(..pos).is_some_and(|prefix| {
-                prefix.iter().any(|e| {
-                    matches!(
-                        e.get("role").and_then(Value::as_str),
-                        Some("user" | "assistant")
-                    )
-                })
-            })
-        });
-        if has_preceding_turn {
-            return Ok(page);
-        }
-        target = target.saturating_mul(2).min(128);
-        active_mode = ReadMode::LocalOnly;
+) -> Result<RoostEditContext, RoostReadError> {
+    sync_roost_before_index_read(sync_mode, ns, ws, sid).await?;
+    let roost = ns.roost(session_roost_id(ws, sid));
+    let _meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
+    let suppressed = load_suppressed_turn_ids(&roost).await?;
+    let local_owner_lower = local_owner_hex.as_deref().map(str::to_ascii_lowercase);
+    let proj_opts = RoostProjectionOptions {
+        encrypted,
+        local_owner_hex,
+        suppressed_turn_ids: suppressed.clone(),
+        authoritative_primary_by_business_id: None,
+    };
+
+    let all_turns = scan_all_turn_entries(&roost).await?;
+    if all_turns.is_empty() {
+        return Ok(RoostEditContext::default());
     }
+
+    let mut by_tid: HashMap<String, McTurnIndex> = HashMap::with_capacity(all_turns.len());
+    let mut goal_primary_tids: BTreeSet<String> = BTreeSet::new();
+    let mut candidates_rev: Vec<(String, String, Option<String>)> = Vec::new();
+
+    for (tid, info) in &all_turns {
+        if info.kind == McTurnKind::Primary
+            && info.has_goal
+            && !info.superseded
+            && !suppressed.contains(tid)
+            && turn_index_visible_for_owner(info, encrypted, local_owner_lower.as_deref())
+        {
+            goal_primary_tids.insert(tid.clone());
+        } else if info.kind == McTurnKind::State
+            && info.has_goal
+            && !info.superseded
+            && !suppressed.contains(tid)
+            && let Some(ref p_tid) = info.state_primary_turn_id
+        {
+            let lower = p_tid.to_ascii_lowercase();
+            if !suppressed.contains(&lower) {
+                goal_primary_tids.insert(lower);
+            }
+        }
+        by_tid.insert(tid.clone(), info.clone());
+    }
+
+    for (tid, info) in all_turns.iter().rev() {
+        if info.kind == McTurnKind::Primary
+            && !info.superseded
+            && !suppressed.contains(tid)
+            && turn_index_visible_for_owner(info, encrypted, local_owner_lower.as_deref())
+            && let Some(role) = info.role.as_deref()
+            && matches!(role, "user" | "assistant")
+        {
+            candidates_rev.push((tid.clone(), role.to_string(), info.business_id.clone()));
+        }
+    }
+
+    let mut latest_user: Option<(String, Option<String>)> = None;
+    let mut preceding_turn: Option<(String, Option<String>)> = None;
+    let empty_loaded = HashMap::new();
+
+    'find_pair: for chunk in candidates_rev.chunks(32) {
+        let mut chunk_biz: HashSet<String> = HashSet::new();
+        for (_, _, biz_opt) in chunk {
+            if let Some(biz) = biz_opt {
+                chunk_biz.insert(biz.clone());
+            }
+        }
+        let resolved =
+            resolve_authoritative_primary_turn_ids(&roost, &chunk_biz, &empty_loaded, &proj_opts)
+                .await?;
+        for (tid, role, biz_opt) in chunk {
+            if resolved.superseded_turn_ids.contains(tid) {
+                continue;
+            }
+            if let Some(biz) = biz_opt {
+                if resolved.eliminated_business_ids.contains(biz) {
+                    continue;
+                }
+                if let Some(auth_tid) = resolved.authoritative.get(biz)
+                    && !auth_tid.eq_ignore_ascii_case(tid)
+                {
+                    continue;
+                }
+            }
+            if latest_user.is_none() {
+                if role == "user" {
+                    latest_user = Some((tid.clone(), biz_opt.clone()));
+                }
+            } else {
+                preceding_turn = Some((tid.clone(), biz_opt.clone()));
+                break 'find_pair;
+            }
+        }
+    }
+
+    let Some((user_tid, user_biz)) = latest_user else {
+        return Ok(RoostEditContext::default());
+    };
+
+    // Locate the latest `"goal"` item across the entire stream (zero extra reads when no turn
+    // in the session carries `has_goal == true`).
+    let mut latest_goal_hit: Option<(String, Value, Value)> = None;
+    if !goal_primary_tids.is_empty() {
+        let mut live_goal_tids: Vec<(String, Option<String>)> = Vec::new();
+        let mut goal_biz: HashSet<String> = HashSet::new();
+        for p_tid in goal_primary_tids.iter().rev() {
+            if let Some(info) = by_tid.get(p_tid)
+                && info.kind == McTurnKind::Primary
+                && !info.superseded
+                && !suppressed.contains(p_tid)
+                && turn_index_visible_for_owner(info, encrypted, local_owner_lower.as_deref())
+            {
+                if let Some(ref biz) = info.business_id {
+                    goal_biz.insert(biz.clone());
+                }
+                live_goal_tids.push((p_tid.clone(), info.business_id.clone()));
+            }
+        }
+        if !live_goal_tids.is_empty() {
+            let resolved_goals = resolve_authoritative_primary_turn_ids(
+                &roost,
+                &goal_biz,
+                &empty_loaded,
+                &proj_opts,
+            )
+            .await?;
+            for (g_tid, g_biz) in live_goal_tids {
+                if resolved_goals.superseded_turn_ids.contains(&g_tid) {
+                    continue;
+                }
+                if let Some(ref biz) = g_biz {
+                    if resolved_goals.eliminated_business_ids.contains(biz) {
+                        continue;
+                    }
+                    if let Some(auth_tid) = resolved_goals.authoritative.get(biz)
+                        && !auth_tid.eq_ignore_ascii_case(&g_tid)
+                    {
+                        continue;
+                    }
+                }
+                let st_map =
+                    read_state_turn_ids_for_primaries(&roost, std::slice::from_ref(&g_tid)).await?;
+                let mut fetch_ids = vec![g_tid.clone()];
+                if let Some(st_ids) = st_map.get(&g_tid) {
+                    for st_id in st_ids {
+                        let lower = st_id.to_ascii_lowercase();
+                        if !suppressed.contains(&lower) {
+                            fetch_ids.push(lower);
+                        }
+                    }
+                }
+                let fetched =
+                    fetch_roost_turns_batch(&roost, fetch_ids, ReadMode::LocalOnly).await?;
+                let mut ordered: Vec<RawRoostTurn> = fetched.into_values().collect();
+                ordered.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
+                let mut recon_opts = proj_opts.clone();
+                if let Some(biz) = g_biz {
+                    recon_opts.authoritative_primary_by_business_id =
+                        Some(HashMap::from([(biz, g_tid.clone())]));
+                }
+                let recon = reconstruct_roost_entries_with_options(&ordered, &recon_opts);
+                if let Some(entry) = recon.into_iter().next_back()
+                    && let Some(goal_item) = entry
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .and_then(|items| {
+                            items.iter().rfind(|item| {
+                                item.get("type").and_then(Value::as_str) == Some("goal")
+                            })
+                        })
+                        .cloned()
+                {
+                    latest_goal_hit = Some((g_tid, entry, goal_item));
+                    break;
+                }
+            }
+        }
+    }
+
+    // Reconstruct `[preceding_turn?, latest_user]` with all their `lody_mc_st_v1` patches.
+    let mut target_primaries: Vec<String> = Vec::with_capacity(2);
+    let mut auth_map: HashMap<String, String> = HashMap::new();
+    let preceding_tid = preceding_turn.as_ref().map(|(tid, _)| tid.clone());
+    if let Some((ref p_tid, ref p_biz)) = preceding_turn {
+        target_primaries.push(p_tid.clone());
+        if let Some(biz) = p_biz {
+            auth_map.insert(biz.clone(), p_tid.clone());
+        }
+    }
+    target_primaries.push(user_tid.clone());
+    if let Some(ref biz) = user_biz {
+        auth_map.insert(biz.clone(), user_tid.clone());
+    }
+
+    let state_map = read_state_turn_ids_for_primaries(&roost, &target_primaries).await?;
+    let mut fetch_ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for tid in &target_primaries {
+        if seen.insert(tid.clone()) {
+            fetch_ids.push(tid.clone());
+        }
+    }
+    for st_ids in state_map.into_values() {
+        for st_id in st_ids {
+            let lower = st_id.to_ascii_lowercase();
+            if !suppressed.contains(&lower) && seen.insert(lower.clone()) {
+                fetch_ids.push(lower);
+            }
+        }
+    }
+    let fetched = fetch_roost_turns_batch(&roost, fetch_ids, ReadMode::LocalOnly).await?;
+    let mut ordered: Vec<RawRoostTurn> = fetched.into_values().collect();
+    ordered.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
+
+    let recon_opts = RoostProjectionOptions {
+        encrypted: proj_opts.encrypted,
+        local_owner_hex: proj_opts.local_owner_hex,
+        suppressed_turn_ids: suppressed,
+        authoritative_primary_by_business_id: (!auth_map.is_empty()).then_some(auth_map),
+    };
+    let mut entries = reconstruct_roost_entries_with_options(&ordered, &recon_opts);
+
+    let mut latest_goal: Option<Value> = None;
+    if let Some((g_tid, g_entry, goal_item)) = latest_goal_hit {
+        latest_goal = Some(goal_item);
+        let already_present = g_tid == user_tid || preceding_tid.as_deref() == Some(g_tid.as_str());
+        if !already_present {
+            if g_tid > user_tid {
+                // Newer non-user turn after `latest_user` (e.g. assistant completing an active goal).
+                entries.push(g_entry);
+            } else if preceding_tid.as_deref().is_some_and(|p| g_tid.as_str() > p)
+                && !entries.is_empty()
+            {
+                // System turn between `preceding_turn` and `latest_user` updating the goal.
+                let insert_pos = entries.len().saturating_sub(1);
+                entries.insert(insert_pos, g_entry);
+            }
+        }
+    }
+
+    Ok(RoostEditContext {
+        entries,
+        latest_goal,
+    })
 }
 
 /// API 2: Finds the newest visible authoritative `role == "user"` projected entry in `{ws}:sh:{sid}`
@@ -865,14 +1141,15 @@ pub(crate) async fn find_latest_roost_user_turn(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    read_mode: ReadMode,
+    sync_mode: RoostReadSync<'_>,
     encrypted: bool,
     local_owner_hex: Option<String>,
 ) -> Result<Option<Value>, RoostReadError> {
+    sync_roost_before_index_read(sync_mode, ns, ws, sid).await?;
     let roost = ns.roost(session_roost_id(ws, sid));
-    sync_roost_before_index_read(&roost, read_mode).await?;
     let _meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
     let suppressed = load_suppressed_turn_ids(&roost).await?;
+    let local_owner_lower = local_owner_hex.as_deref().map(str::to_ascii_lowercase);
     let proj_opts = RoostProjectionOptions {
         encrypted,
         local_owner_hex,
@@ -882,7 +1159,7 @@ pub(crate) async fn find_latest_roost_user_turn(
 
     let mut cursor: Option<String> = None;
     loop {
-        let rows = scan_turn_entries(&roost, true, 64, cursor.as_deref()).await?;
+        let (rows, used_limit) = scan_turn_entries(&roost, true, 64, cursor.as_deref()).await?;
         if rows.is_empty() {
             return Ok(None);
         }
@@ -895,6 +1172,7 @@ pub(crate) async fn find_latest_roost_user_turn(
                 && info.role.as_deref() == Some("user")
                 && !info.superseded
                 && !suppressed.contains(tid)
+                && turn_index_visible_for_owner(info, encrypted, local_owner_lower.as_deref())
             {
                 if let Some(ref biz) = info.business_id {
                     biz_ids.insert(biz.clone());
@@ -954,7 +1232,7 @@ pub(crate) async fn find_latest_roost_user_turn(
             }
         }
 
-        if rows.len() < 64 || next_cursor == cursor {
+        if rows.len() < used_limit || next_cursor == cursor {
             return Ok(None);
         }
         cursor = next_cursor;
@@ -969,7 +1247,7 @@ pub(crate) async fn find_roost_turn_by_id(
     ws: &WorkspaceId,
     sid: &SessionId,
     business_id: &str,
-    read_mode: ReadMode,
+    sync_mode: RoostReadSync<'_>,
     encrypted: bool,
     local_owner_hex: Option<String>,
 ) -> Result<Option<ProjectedRoostEntry>, RoostReadError> {
@@ -977,8 +1255,8 @@ pub(crate) async fn find_roost_turn_by_id(
     if target.is_empty() {
         return Ok(None);
     }
+    sync_roost_before_index_read(sync_mode, ns, ws, sid).await?;
     let roost = ns.roost(session_roost_id(ws, sid));
-    sync_roost_before_index_read(&roost, read_mode).await?;
     let _meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
     let suppressed = load_suppressed_turn_ids(&roost).await?;
     let proj_opts = RoostProjectionOptions {
@@ -1037,20 +1315,58 @@ pub(crate) async fn find_roost_turn_by_id(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct BillableCountCacheKey {
-    workspace_id: String,
+pub(crate) struct BillableCountCacheKey {
     session_id: String,
     encrypted: bool,
     local_owner_hex: Option<String>,
+    index_generation: u64,
     event_cursor: u64,
     suppressed_digest: [u8; 32],
 }
 
-const MAX_BILLABLE_COUNT_CACHE_ENTRIES: usize = 256;
+const MAX_BILLABLE_COUNT_CACHE_ENTRIES_PER_WS: usize = 256;
 
-fn billable_count_cache() -> &'static Mutex<BTreeMap<BillableCountCacheKey, usize>> {
-    static CACHE: OnceLock<Mutex<BTreeMap<BillableCountCacheKey, usize>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+/// Runtime-scoped, per-workspace billable-turn count cache cleared on `evict_workspace`,
+/// `detach_workspace`, and `stop()`, keyed by persistent `McIndexMeta::generation` so room
+/// resets and `drop_namespace` + re-pair can never return stale counts (`REQ-CONS-02`, `REQ-SYNC-07`).
+#[derive(Default)]
+pub(crate) struct RoostBillableCountCache {
+    by_workspace: Mutex<BTreeMap<WorkspaceId, BTreeMap<BillableCountCacheKey, usize>>>,
+}
+
+impl RoostBillableCountCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get(&self, ws: &WorkspaceId, key: &BillableCountCacheKey) -> Option<usize> {
+        self.by_workspace
+            .lock()
+            .get(ws)
+            .and_then(|entries| entries.get(key).copied())
+    }
+
+    pub(crate) fn insert(&self, ws: &WorkspaceId, key: BillableCountCacheKey, count: usize) {
+        let mut map = self.by_workspace.lock();
+        let entries = map.entry(ws.clone()).or_default();
+        if entries.len() >= MAX_BILLABLE_COUNT_CACHE_ENTRIES_PER_WS {
+            entries.clear();
+        }
+        entries.insert(key, count);
+    }
+
+    pub(crate) fn evict_workspace(&self, ws: &WorkspaceId) {
+        drop(self.by_workspace.lock().remove(ws));
+    }
+
+    pub(crate) fn clear_all(&self) {
+        self.by_workspace.lock().clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn workspace_entry_count(&self, ws: &WorkspaceId) -> usize {
+        self.by_workspace.lock().get(ws).map_or(0, BTreeMap::len)
+    }
 }
 
 fn digest_suppressed_set(suppressed: &HashSet<String>) -> [u8; 32] {
@@ -1066,28 +1382,33 @@ fn digest_suppressed_set(suppressed: &HashSet<String>) -> [u8; 32] {
 
 /// API 4: Counts ALL visible authoritative `role == "user"` primaries across the full Roost stream
 /// excluding `supersession`, `suppressed`, `__proto__`, `abandoned`, and unverified sealed turns,
-/// cached by `(ws, sid, encrypted, local_owner_hex, event_cursor, suppressed_digest)` (`REQ-CONS-02`).
+/// cached in the runtime-owned per-workspace [`RoostBillableCountCache`] keyed by
+/// `(sid, encrypted, local_owner_hex, index_generation, event_cursor, suppressed_digest)`
+/// (`REQ-CONS-02`, `REQ-SYNC-07`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn count_roost_billable_user_turns(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    read_mode: ReadMode,
+    sync_mode: RoostReadSync<'_>,
     encrypted: bool,
     local_owner_hex: Option<String>,
+    cache: Option<&RoostBillableCountCache>,
 ) -> Result<usize, RoostReadError> {
+    sync_roost_before_index_read(sync_mode, ns, ws, sid).await?;
     let roost = ns.roost(session_roost_id(ws, sid));
-    sync_roost_before_index_read(&roost, read_mode).await?;
     let meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
     let suppressed = load_suppressed_turn_ids(&roost).await?;
+    let local_owner_lower = local_owner_hex.as_deref().map(str::to_ascii_lowercase);
     let cache_key = BillableCountCacheKey {
-        workspace_id: ws.0.clone(),
         session_id: sid.0.clone(),
         encrypted,
-        local_owner_hex: local_owner_hex.as_deref().map(str::to_ascii_lowercase),
+        local_owner_hex: local_owner_lower.clone(),
+        index_generation: meta.generation,
         event_cursor: meta.event_cursor,
         suppressed_digest: digest_suppressed_set(&suppressed),
     };
-    if let Some(cached) = billable_count_cache().lock().get(&cache_key).copied() {
+    if let Some(cached) = cache.and_then(|c| c.get(ws, &cache_key)) {
         return Ok(cached);
     }
 
@@ -1097,7 +1418,11 @@ pub(crate) async fn count_roost_billable_user_turns(
     let mut anonymous_user_count = 0usize;
 
     for (tid, info) in all_turns {
-        if info.kind == McTurnKind::Primary && !info.superseded && !suppressed.contains(&tid) {
+        if info.kind == McTurnKind::Primary
+            && !info.superseded
+            && !suppressed.contains(&tid)
+            && turn_index_visible_for_owner(&info, encrypted, local_owner_lower.as_deref())
+        {
             match &info.business_id {
                 Some(biz) => {
                     if info.role.as_deref() == Some("user") {
@@ -1132,16 +1457,15 @@ pub(crate) async fn count_roost_billable_user_turns(
             && !info.superseded
             && info.role.as_deref() == Some("user")
             && !info.abandoned
+            && turn_index_visible_for_owner(info, encrypted, local_owner_lower.as_deref())
         {
             total = total.saturating_add(1);
         }
     }
 
-    let mut cache = billable_count_cache().lock();
-    if cache.len() >= MAX_BILLABLE_COUNT_CACHE_ENTRIES {
-        cache.clear();
+    if let Some(c) = cache {
+        c.insert(ws, cache_key, total);
     }
-    cache.insert(cache_key, total);
     Ok(total)
 }
 
@@ -1151,12 +1475,12 @@ pub(crate) async fn read_full_roost_history(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    read_mode: ReadMode,
+    sync_mode: RoostReadSync<'_>,
     encrypted: bool,
     local_owner_hex: Option<String>,
 ) -> Result<Vec<Value>, RoostReadError> {
+    sync_roost_before_index_read(sync_mode, ns, ws, sid).await?;
     let roost = ns.roost(session_roost_id(ws, sid));
-    sync_roost_before_index_read(&roost, read_mode).await?;
     let _meta = ensure_client_roost_index_caught_up(&roost, encrypted).await?;
     let suppressed = load_suppressed_turn_ids(&roost).await?;
     let proj_opts = RoostProjectionOptions {
@@ -2012,5 +2336,59 @@ mod tests {
             ),
             "loro"
         );
+
+        // 5. Explicit `Value::Null` on `["protocolCapabilities"]` in `:mf:` wholesale-replaces
+        // `:meta`'s stale capabilities and blocks Roost (`REQ-WRITE-12`).
+        let machine_rows_null_caps = vec![FlockRow {
+            key: vec![json!("protocolCapabilities")],
+            value: Some(Value::Null),
+        }];
+        let mf_null = machine_fields_from_rows(&machine_rows_null_caps, "m-1")
+            .expect("explicit null protocolCapabilities must be recognized");
+        assert_eq!(mf_null.get("protocolCapabilities"), Some(&Value::Null));
+        assert_eq!(
+            resolve_new_session_history_backend_from_sources(
+                Some(&machine_rows_null_caps),
+                &meta_rows,
+                "m-1",
+                true,
+                true,
+            ),
+            "loro"
+        );
+    }
+
+    #[test]
+    fn roost_billable_count_cache_is_workspace_scoped_and_evicted() {
+        let cache = RoostBillableCountCache::new();
+        let ws_a = WorkspaceId("ws-a".to_string());
+        let ws_b = WorkspaceId("ws-b".to_string());
+        let key_a = BillableCountCacheKey {
+            session_id: "s-1".to_string(),
+            encrypted: false,
+            local_owner_hex: None,
+            index_generation: 101,
+            event_cursor: 30,
+            suppressed_digest: [0u8; 32],
+        };
+        let key_a_reset = BillableCountCacheKey {
+            index_generation: 202,
+            ..key_a.clone()
+        };
+
+        cache.insert(&ws_a, key_a.clone(), 15);
+        cache.insert(&ws_b, key_a.clone(), 29);
+        assert_eq!(cache.get(&ws_a, &key_a), Some(15));
+        assert_eq!(cache.get(&ws_a, &key_a_reset), None);
+        assert_eq!(cache.workspace_entry_count(&ws_a), 1);
+        assert_eq!(cache.workspace_entry_count(&ws_b), 1);
+
+        cache.evict_workspace(&ws_a);
+        assert_eq!(cache.workspace_entry_count(&ws_a), 0);
+        assert_eq!(cache.get(&ws_a, &key_a), None);
+        assert_eq!(cache.get(&ws_b, &key_a), Some(29));
+
+        cache.clear_all();
+        assert_eq!(cache.workspace_entry_count(&ws_b), 0);
     }
 }

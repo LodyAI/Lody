@@ -542,6 +542,7 @@ struct WorkspaceEvictionHandles {
     state: Arc<Mutex<RuntimePhase>>,
     plain_reads: Arc<Mutex<Option<Arc<crate::streams_remote_rpc::plain_reads::PlainReads>>>>,
     role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
+    billable_count_cache: Arc<crate::rpc::roost_access::RoostBillableCountCache>,
 }
 
 impl WorkspaceEvictionHandles {
@@ -596,6 +597,7 @@ impl WorkspaceEvictionHandles {
             }
         }
         let _removed_policy = self.role_policies.write().remove(workspace_id);
+        self.billable_count_cache.evict_workspace(workspace_id);
 
         if reason == WorkspaceEvictionReason::Revoked
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -656,6 +658,7 @@ pub struct LodyClientRuntime {
     session_sync: Arc<SessionSyncHub>,
     role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
     default_role_policy: Arc<RwLock<WorkspaceRolePolicy>>,
+    billable_count_cache: Arc<crate::rpc::roost_access::RoostBillableCountCache>,
     state: Arc<Mutex<RuntimePhase>>,
     provider_auth_flows: ProviderAuthFlows,
 }
@@ -704,6 +707,8 @@ impl LodyClientRuntime {
             Arc::clone(&default_role_policy),
         ));
         let plain_reads = Arc::new(Mutex::new(None));
+        let billable_count_cache =
+            Arc::new(crate::rpc::roost_access::RoostBillableCountCache::new());
         let state = Arc::new(Mutex::new(RuntimePhase::Stopped));
         let eviction = WorkspaceEvictionHandles {
             repo_client: Arc::clone(&repo_client),
@@ -713,6 +718,7 @@ impl LodyClientRuntime {
             state: Arc::clone(&state),
             plain_reads: Arc::clone(&plain_reads),
             role_policies: Arc::clone(&role_policies),
+            billable_count_cache: Arc::clone(&billable_count_cache),
         };
         let bus_for_e2ee_v1 = Arc::clone(&event_bus);
         let session_sync_v1 = Arc::clone(&session_sync);
@@ -789,6 +795,7 @@ impl LodyClientRuntime {
             session_sync,
             role_policies,
             default_role_policy,
+            billable_count_cache,
             state,
             provider_auth_flows: Arc::default(),
         };
@@ -878,7 +885,14 @@ impl LodyClientRuntime {
             state: Arc::clone(&self.state),
             plain_reads: Arc::clone(&self.plain_reads),
             role_policies: Arc::clone(&self.role_policies),
+            billable_count_cache: Arc::clone(&self.billable_count_cache),
         }
+    }
+
+    pub(crate) fn billable_count_cache(
+        &self,
+    ) -> &crate::rpc::roost_access::RoostBillableCountCache {
+        &self.billable_count_cache
     }
 
     /// Convenience constructor backed by [`PlaintextStubE2eeEngine`] for Phase 1
@@ -1957,6 +1971,7 @@ impl LodyClientPort for LodyClientRuntime {
         self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();
+        self.billable_count_cache.clear_all();
         self.doc_bridge.close_all();
 
         let remote_id = connectivity
@@ -2013,6 +2028,7 @@ impl LodyClientPort for LodyClientRuntime {
         self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();
+        self.billable_count_cache.clear_all();
         self.doc_bridge.close_all();
         self.doc_bridge.set_active_workspace(None);
         if was_started {

@@ -51,7 +51,7 @@ const DERIVED_TABLES: [&str; 5] = [
 ];
 
 const MC_IDX_META_KEY: &[u8] = b"state";
-const MC_IDX_VERSION: u32 = 1;
+const MC_IDX_VERSION: u32 = 2;
 const EVENTS_PAGE_LIMIT: usize = 128;
 const MAX_CAS_KEYS: usize = 500;
 const MAX_CAS_RETRIES: usize = 8;
@@ -69,6 +69,10 @@ pub(crate) struct McIndexMeta {
     pub event_cursor: u64,
     #[serde(default)]
     pub rebuilding: bool,
+    /// Random non-zero generation token regenerated on init and every derived-table reset,
+    /// binding billable-count caches against room resets or `drop_namespace` + re-pair.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 /// Per-`businessId` entry persisted in `lody_mc_biz_v1` under `sha256(business_id)`.
@@ -100,6 +104,10 @@ pub(crate) struct McTurnIndex {
     pub business_id: Option<String>,
     pub role: Option<String>,
     pub user_turn_id: Option<String>,
+    #[serde(default)]
+    pub state_primary_turn_id: Option<String>,
+    #[serde(default)]
+    pub has_goal: bool,
     #[serde(default)]
     pub abandoned: bool,
     #[serde(default)]
@@ -405,19 +413,110 @@ async fn cas_index(
         .map_err(map_roost_client_err)
 }
 
+fn fresh_index_generation() -> Result<u64, RoostReadError> {
+    let bytes = crate::util::random_bytes::<8>().map_err(RoostReadError::Port)?;
+    let val = u64::from_le_bytes(bytes);
+    Ok(if val == 0 { 1 } else { val })
+}
+
+fn remove_sorted_item(list: &mut Vec<String>, item: &str) -> bool {
+    if let Ok(idx) = list.binary_search_by(|v| v.as_str().cmp(item)) {
+        list.remove(idx);
+        true
+    } else {
+        let before = list.len();
+        list.retain(|v| v != item);
+        list.len() != before
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prune_previous_turn_refs(
+    tid: &str,
+    prev: &McTurnIndex,
+    next: &McTurnIndex,
+    biz_map: &mut HashMap<String, McBizIndex>,
+    dirty_biz: &mut HashSet<String>,
+    reply_map: &mut HashMap<String, Vec<String>>,
+    dirty_replies: &mut HashSet<String>,
+    state_map: &mut HashMap<String, Vec<String>>,
+    dirty_states: &mut HashSet<String>,
+    perm_map: &mut HashMap<String, Vec<String>>,
+    dirty_perms: &mut HashSet<String>,
+) {
+    match prev.kind {
+        McTurnKind::Primary => {
+            if let Some(ref old_biz) = prev.business_id {
+                let kept_same = next.kind == McTurnKind::Primary
+                    && next.business_id.as_deref() == Some(old_biz.as_str());
+                if !kept_same
+                    && let Some(biz) = biz_map.get_mut(old_biz)
+                    && remove_sorted_item(&mut biz.primary_turn_ids, tid)
+                {
+                    dirty_biz.insert(old_biz.clone());
+                }
+            }
+            if prev.role.as_deref() == Some("assistant")
+                && let Some(ref old_utid) = prev.user_turn_id
+            {
+                let kept_same = next.kind == McTurnKind::Primary
+                    && next.role.as_deref() == Some("assistant")
+                    && next.user_turn_id.as_deref() == Some(old_utid.as_str());
+                if !kept_same
+                    && let Some(replies) = reply_map.get_mut(old_utid)
+                    && remove_sorted_item(replies, tid)
+                {
+                    dirty_replies.insert(old_utid.clone());
+                }
+            }
+        }
+        McTurnKind::State => {
+            if let Some(ref old_primary) = prev.state_primary_turn_id {
+                let old_lower = old_primary.to_ascii_lowercase();
+                let kept_same = next.kind == McTurnKind::State
+                    && next
+                        .state_primary_turn_id
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&old_lower));
+                if !kept_same
+                    && let Some(states) = state_map.get_mut(&old_lower)
+                    && remove_sorted_item(states, tid)
+                {
+                    dirty_states.insert(old_lower);
+                }
+            }
+        }
+        McTurnKind::PermissionResponse => {
+            if let Some(ref old_asst) = prev.business_id {
+                let kept_same = next.kind == McTurnKind::PermissionResponse
+                    && next.business_id.as_deref() == Some(old_asst.as_str());
+                if !kept_same
+                    && let Some(perms) = perm_map.get_mut(old_asst)
+                    && remove_sorted_item(perms, tid)
+                {
+                    dirty_perms.insert(old_asst.clone());
+                }
+            }
+        }
+        McTurnKind::Supersession | McTurnKind::Tombstone | McTurnKind::Other => {}
+    }
+}
+
 /// Clears ONLY the 5 derived tables (`lody_mc_biz_v1`, `lody_mc_turn_v1`, `lody_mc_st_v1`,
-/// `lody_mc_perm_v1`, `lody_mc_reply_v1`) and resets `lody_mc_meta_v1` to `event_cursor = 0`.
-/// NEVER touches `lody_mc_supp_v1`.
+/// `lody_mc_perm_v1`, `lody_mc_reply_v1`) and resets `lody_mc_meta_v1` to `event_cursor = 0`
+/// with a fresh random `generation`. NEVER touches `lody_mc_supp_v1`.
 async fn reset_derived_tables_and_cursor(
     roost: &RoostHandle,
     encrypted: bool,
     expected_meta_bytes: Option<Vec<u8>>,
 ) -> Result<Option<(McIndexMeta, Vec<u8>)>, RoostReadError> {
+    let generation = fresh_index_generation()?;
     let rebuilding_meta = McIndexMeta {
         version: MC_IDX_VERSION,
         encrypted,
         event_cursor: 0,
         rebuilding: true,
+        generation,
     };
     let rebuilding_bytes = encode_json_bytes(&rebuilding_meta)?;
     let marked = cas_index(
@@ -470,6 +569,7 @@ async fn reset_derived_tables_and_cursor(
         encrypted,
         event_cursor: 0,
         rebuilding: false,
+        generation,
     };
     let clean_bytes = encode_json_bytes(&clean_meta)?;
     let finalized = cas_index(
@@ -607,6 +707,7 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
     roost: &RoostHandle,
     encrypted: bool,
 ) -> Result<McIndexMeta, RoostReadError> {
+    let mut did_cursor_reset = false;
     'cas_retry: for _attempt in 0..MAX_CAS_RETRIES {
         let raw_meta_opt =
             index_read_batch(roost, &[index_key(MC_IDX_META_TABLE, MC_IDX_META_KEY)])
@@ -620,7 +721,8 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                 Ok(parsed)
                     if parsed.version == MC_IDX_VERSION
                         && parsed.encrypted == encrypted
-                        && !parsed.rebuilding =>
+                        && !parsed.rebuilding
+                        && parsed.generation != 0 =>
                 {
                     (parsed, Some(bytes))
                 }
@@ -639,6 +741,7 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                     encrypted,
                     event_cursor: 0,
                     rebuilding: false,
+                    generation: fresh_index_generation()?,
                 },
                 None,
             ),
@@ -666,21 +769,28 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                     return Err(RoostReadError::ReceiveHalted);
                 }
                 Err(ClientError::Rpc(RepoError::InvalidPatch(_))) => {
-                    if meta.event_cursor > 0 {
-                        // Cursor ahead of stream (e.g. room reset/compaction): rebuild 5 derived tables.
-                        let Some((clean_meta, clean_bytes)) = reset_derived_tables_and_cursor(
-                            roost,
-                            encrypted,
-                            expected_meta_bytes.clone(),
-                        )
-                        .await?
-                        else {
-                            continue 'cas_retry;
-                        };
-                        meta = clean_meta;
-                        expected_meta_bytes = Some(clean_bytes);
-                        page_limit = EVENTS_PAGE_LIMIT;
-                        continue;
+                    // Distinguish cursor-ahead-of-stream (`meta.event_cursor > stream_cursor`)
+                    // from frame-budget overflow (`Events` returns `InvalidPatch` for both!):
+                    // reset derived tables ONLY when the cursor is genuinely ahead (capped to 1
+                    // reset per call); otherwise halve `page_limit` so large pages never spin.
+                    if meta.event_cursor > 0 && !did_cursor_reset {
+                        let stream_cursor = read_roost_event_cursor(roost).await?;
+                        if meta.event_cursor > stream_cursor {
+                            did_cursor_reset = true;
+                            let Some((clean_meta, clean_bytes)) = reset_derived_tables_and_cursor(
+                                roost,
+                                encrypted,
+                                expected_meta_bytes.clone(),
+                            )
+                            .await?
+                            else {
+                                continue 'cas_retry;
+                            };
+                            meta = clean_meta;
+                            expected_meta_bytes = Some(clean_bytes);
+                            page_limit = EVENTS_PAGE_LIMIT;
+                            continue;
+                        }
                     }
                     if page_limit > 1 {
                         page_limit = (page_limit / 2).max(1);
@@ -688,7 +798,10 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                     }
                     return Err(RoostReadError::Port(PortError::new(
                         PortErrorKind::Internal,
-                        "roost events query failed at cursor 0 with limit 1",
+                        format!(
+                            "roost events query failed at cursor {} with limit 1",
+                            meta.event_cursor
+                        ),
                     )));
                 }
                 Err(other) => return Err(map_roost_client_err(other)),
@@ -756,6 +869,36 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
             let mut needed_reply_users: HashSet<String> = HashSet::new();
             let mut sup_targets_to_load: Vec<String> = Vec::new();
 
+            // Preload previously indexed secondary-table references for every `tid` in this
+            // batch so repeated `Event::Changed` downgrades or re-keys prune stale entries.
+            for tid in &unique_turn_ids {
+                if let Some(prev) = turn_map.get(tid) {
+                    match prev.kind {
+                        McTurnKind::Primary => {
+                            if let Some(ref biz) = prev.business_id {
+                                needed_biz.insert(biz.clone());
+                            }
+                            if prev.role.as_deref() == Some("assistant")
+                                && let Some(ref utid) = prev.user_turn_id
+                            {
+                                needed_reply_users.insert(utid.clone());
+                            }
+                        }
+                        McTurnKind::State => {
+                            if let Some(ref p_tid) = prev.state_primary_turn_id {
+                                needed_state_primaries.insert(p_tid.to_ascii_lowercase());
+                            }
+                        }
+                        McTurnKind::PermissionResponse => {
+                            if let Some(ref asst_id) = prev.business_id {
+                                needed_perm_assts.insert(asst_id.clone());
+                            }
+                        }
+                        McTurnKind::Supersession | McTurnKind::Tombstone | McTurnKind::Other => {}
+                    }
+                }
+            }
+
             for tid in &unique_turn_ids {
                 let Some(turn) = fetched_turns.get(tid).cloned() else {
                     continue;
@@ -796,6 +939,7 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                     RoostIndexTurnInfo::State {
                         primary_turn_id,
                         business_id,
+                        ..
                     } => {
                         needed_biz.insert(business_id.clone());
                         needed_state_primaries.insert(primary_turn_id.to_ascii_lowercase());
@@ -858,7 +1002,8 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
             let mut dirty_turns: HashSet<String> = HashSet::new();
 
             for (tid, turn, info, segment_id) in inspected {
-                let prev_superseded = turn_map.get(&tid).is_some_and(|t| t.superseded);
+                let prev_opt = turn_map.get(&tid).cloned();
+                let prev_superseded = prev_opt.as_ref().is_some_and(|t| t.superseded);
                 match info {
                     RoostIndexTurnInfo::Supersession { supersedes } => {
                         let next_turn = McTurnIndex {
@@ -866,11 +1011,28 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                             business_id: None,
                             role: None,
                             user_turn_id: None,
+                            state_primary_turn_id: None,
+                            has_goal: false,
                             abandoned: false,
                             superseded: prev_superseded,
                             sealed: turn.sealed,
                             owner_hex: turn.owner_hex.to_ascii_lowercase(),
                         };
+                        if let Some(ref prev) = prev_opt {
+                            prune_previous_turn_refs(
+                                &tid,
+                                prev,
+                                &next_turn,
+                                &mut biz_map,
+                                &mut dirty_biz,
+                                &mut reply_map,
+                                &mut dirty_replies,
+                                &mut state_map,
+                                &mut dirty_states,
+                                &mut perm_map,
+                                &mut dirty_perms,
+                            );
+                        }
                         if turn_map.get(&tid) != Some(&next_turn) {
                             turn_map.insert(tid.clone(), next_turn);
                             dirty_turns.insert(tid.clone());
@@ -893,6 +1055,8 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                                         business_id: None,
                                         role: None,
                                         user_turn_id: None,
+                                        state_primary_turn_id: None,
+                                        has_goal: false,
                                         abandoned: false,
                                         superseded: true,
                                         sealed: false,
@@ -922,11 +1086,28 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                             business_id: assistant_business_id.clone(),
                             role: None,
                             user_turn_id: None,
+                            state_primary_turn_id: None,
+                            has_goal: false,
                             abandoned: false,
                             superseded: prev_superseded,
                             sealed: turn.sealed,
                             owner_hex: turn.owner_hex.to_ascii_lowercase(),
                         };
+                        if let Some(ref prev) = prev_opt {
+                            prune_previous_turn_refs(
+                                &tid,
+                                prev,
+                                &next_turn,
+                                &mut biz_map,
+                                &mut dirty_biz,
+                                &mut reply_map,
+                                &mut dirty_replies,
+                                &mut state_map,
+                                &mut dirty_states,
+                                &mut perm_map,
+                                &mut dirty_perms,
+                            );
+                        }
                         if turn_map.get(&tid) != Some(&next_turn) {
                             turn_map.insert(tid.clone(), next_turn);
                             dirty_turns.insert(tid.clone());
@@ -946,6 +1127,7 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                         role,
                         user_turn_id,
                         abandoned,
+                        has_goal,
                         sealed,
                         owner_hex,
                         uses_lody_envelope,
@@ -955,11 +1137,28 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                             business_id: business_id.clone(),
                             role: role.clone(),
                             user_turn_id: user_turn_id.clone(),
+                            state_primary_turn_id: None,
+                            has_goal,
                             abandoned,
                             superseded: prev_superseded,
                             sealed,
                             owner_hex,
                         };
+                        if let Some(ref prev) = prev_opt {
+                            prune_previous_turn_refs(
+                                &tid,
+                                prev,
+                                &next_turn,
+                                &mut biz_map,
+                                &mut dirty_biz,
+                                &mut reply_map,
+                                &mut dirty_replies,
+                                &mut state_map,
+                                &mut dirty_states,
+                                &mut perm_map,
+                                &mut dirty_perms,
+                            );
+                        }
                         if turn_map.get(&tid) != Some(&next_turn) {
                             turn_map.insert(tid.clone(), next_turn);
                             dirty_turns.insert(tid.clone());
@@ -1001,6 +1200,7 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                     RoostIndexTurnInfo::State {
                         primary_turn_id,
                         business_id,
+                        has_goal,
                     } => {
                         let primary_lower = primary_turn_id.to_ascii_lowercase();
                         let next_turn = McTurnIndex {
@@ -1008,11 +1208,28 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                             business_id: Some(business_id.clone()),
                             role: None,
                             user_turn_id: None,
+                            state_primary_turn_id: Some(primary_lower.clone()),
+                            has_goal,
                             abandoned: false,
                             superseded: prev_superseded,
                             sealed: turn.sealed,
                             owner_hex: turn.owner_hex.to_ascii_lowercase(),
                         };
+                        if let Some(ref prev) = prev_opt {
+                            prune_previous_turn_refs(
+                                &tid,
+                                prev,
+                                &next_turn,
+                                &mut biz_map,
+                                &mut dirty_biz,
+                                &mut reply_map,
+                                &mut dirty_replies,
+                                &mut state_map,
+                                &mut dirty_states,
+                                &mut perm_map,
+                                &mut dirty_perms,
+                            );
+                        }
                         if turn_map.get(&tid) != Some(&next_turn) {
                             turn_map.insert(tid.clone(), next_turn);
                             dirty_turns.insert(tid.clone());
@@ -1035,19 +1252,45 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                         }
                     }
                     RoostIndexTurnInfo::Invalid => {
-                        // Skip invalid / unverified sealed turns: never index them into biz/st/perm/reply
-                        // and preserve any pre-existing supersession tombstone.
-                        if !prev_superseded && !turn_map.contains_key(&tid) {
-                            let next_turn = McTurnIndex {
-                                kind: McTurnKind::Other,
-                                business_id: None,
-                                role: None,
-                                user_turn_id: None,
-                                abandoned: false,
-                                superseded: false,
-                                sealed: turn.sealed,
-                                owner_hex: turn.owner_hex.to_ascii_lowercase(),
-                            };
+                        // Downgrade any previously indexed entry (e.g. unsealed turn later sealed
+                        // with invalid signature or edited with `__proto__`) to `McTurnKind::Other`
+                        // while preserving `superseded` / `Tombstone`, and prune stale secondary
+                        // links from biz/reply/state/perm tables (`REQ-E2EE-16`, `REQ-E2EE-20`).
+                        let next_turn = McTurnIndex {
+                            kind: if prev_opt
+                                .as_ref()
+                                .is_some_and(|p| p.kind == McTurnKind::Tombstone)
+                            {
+                                McTurnKind::Tombstone
+                            } else {
+                                McTurnKind::Other
+                            },
+                            business_id: None,
+                            role: None,
+                            user_turn_id: None,
+                            state_primary_turn_id: None,
+                            has_goal: false,
+                            abandoned: false,
+                            superseded: prev_superseded,
+                            sealed: turn.sealed,
+                            owner_hex: turn.owner_hex.to_ascii_lowercase(),
+                        };
+                        if let Some(ref prev) = prev_opt {
+                            prune_previous_turn_refs(
+                                &tid,
+                                prev,
+                                &next_turn,
+                                &mut biz_map,
+                                &mut dirty_biz,
+                                &mut reply_map,
+                                &mut dirty_replies,
+                                &mut state_map,
+                                &mut dirty_states,
+                                &mut perm_map,
+                                &mut dirty_perms,
+                            );
+                        }
+                        if turn_map.get(&tid) != Some(&next_turn) {
                             turn_map.insert(tid.clone(), next_turn);
                             dirty_turns.insert(tid);
                         }
@@ -1121,6 +1364,7 @@ pub(crate) async fn ensure_client_roost_index_caught_up(
                 encrypted,
                 event_cursor: next_cursor,
                 rebuilding: false,
+                generation: meta.generation,
             };
             let new_meta_bytes = encode_json_bytes(&candidate_meta)?;
             let expected = vec![index_entry(
@@ -1415,13 +1659,14 @@ pub(crate) async fn read_reply_turn_ids_for_users(
 }
 
 /// Scans `lody_mc_turn_v1` in chronological (`reverse == false`) or reverse chronological
-/// (`reverse == true`) order.
+/// (`reverse == true`) order, returning `(entries, used_limit)` so callers compare against the
+/// adaptive page limit actually used by `index_scan_page` rather than the requested limit.
 pub(crate) async fn scan_turn_entries(
     roost: &RoostHandle,
     reverse: bool,
     limit: usize,
     cursor_turn_id: Option<&str>,
-) -> Result<Vec<(String, McTurnIndex)>, RoostReadError> {
+) -> Result<(Vec<(String, McTurnIndex)>, usize), RoostReadError> {
     let (start_buf, end_buf) = if reverse {
         (
             None,
@@ -1435,7 +1680,7 @@ pub(crate) async fn scan_turn_entries(
         });
         (s, None)
     };
-    let (page, _used_limit) = index_scan_page(
+    let (page, used_limit) = index_scan_page(
         roost,
         MC_IDX_TURN_TABLE,
         start_buf.as_deref(),
@@ -1455,7 +1700,7 @@ pub(crate) async fn scan_turn_entries(
         let info = decode_index_json::<McTurnIndex>(&v, MC_IDX_TURN_TABLE)?;
         out.push((tid, info));
     }
-    Ok(out)
+    Ok((out, used_limit))
 }
 
 /// Scans ALL entries in `lody_mc_turn_v1` in chronological order (oldest first).
@@ -1681,8 +1926,8 @@ pub(crate) async fn take_burned_primary(
 mod tests {
     use super::*;
     use crate::rpc::roost_access::{
-        count_roost_billable_user_turns, find_latest_roost_user_turn, find_roost_turn_by_id,
-        read_full_roost_history,
+        RoostBillableCountCache, RoostReadSync, count_roost_billable_user_turns,
+        find_latest_roost_user_turn, find_roost_turn_by_id, read_full_roost_history,
     };
     use base64::engine::general_purpose::STANDARD;
     use lody_ports::{SessionId, WorkspaceId};
@@ -1690,9 +1935,7 @@ mod tests {
         ClientEnvelope, ClientRequest, RepoError, RoostQuery, RpcResult, ServerMessage, TxId,
         decode_json_body, encode_length_prefixed,
     };
-    use loro_repo_client::{
-        ClientOptions, FramedStreamTransport, NamespaceConfig, ReadMode, RepoClient,
-    };
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
     use parking_lot::Mutex;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -1706,6 +1949,10 @@ mod tests {
         events: Vec<(u64, String)>,
         /// Local non-replicated index tables `(table, key) -> value`.
         index_tables: BTreeMap<(String, Vec<u8>), Vec<u8>>,
+        /// Optional simulated frame-budget cap for `RoostQuery::Events`.
+        max_events_limit: Option<usize>,
+        /// Optional simulated frame-budget cap for `RoostQuery::IndexScan`.
+        max_scan_limit: Option<usize>,
     }
 
     impl MockRoostState {
@@ -1714,6 +1961,8 @@ mod tests {
                 turns_oldest_first: Vec::new(),
                 events: Vec::new(),
                 index_tables: BTreeMap::new(),
+                max_events_limit: None,
+                max_scan_limit: None,
             }
         }
 
@@ -1791,6 +2040,13 @@ mod tests {
                                         error: RepoError::InvalidPatch(
                                             "event cursor ahead of stream; reset snapshot"
                                                 .to_string(),
+                                        ),
+                                    }
+                                } else if st.max_events_limit.is_some_and(|cap| limit > cap) {
+                                    ServerMessage::Err {
+                                        req_id: env.req_id,
+                                        error: RepoError::InvalidPatch(
+                                            "events frame budget exceeded".to_string(),
                                         ),
                                     }
                                 } else {
@@ -1913,47 +2169,67 @@ mod tests {
                                 reverse,
                                 limit,
                             } => {
-                                let start = start_b64.and_then(|s| STANDARD.decode(s).ok());
-                                let end = end_b64.and_then(|e| STANDARD.decode(e).ok());
-                                let mut rows: Vec<(&Vec<u8>, &Vec<u8>)> = st
-                                    .index_tables
-                                    .iter()
-                                    .filter(|((t, k), _)| {
-                                        t == &table
-                                            && start
-                                                .as_ref()
-                                                .is_none_or(|s| k.as_slice() >= s.as_slice())
-                                            && end
-                                                .as_ref()
-                                                .is_none_or(|e| k.as_slice() < e.as_slice())
-                                    })
-                                    .map(|((_, k), v)| (k, v))
-                                    .collect();
-                                if reverse {
-                                    rows.reverse();
-                                }
-                                let out: Vec<Value> = rows
-                                    .into_iter()
-                                    .take(limit)
-                                    .map(|(k, v)| {
-                                        json!({
-                                            "key_b64": STANDARD.encode(k),
-                                            "value_b64": STANDARD.encode(v)
+                                if st.max_scan_limit.is_some_and(|cap| limit > cap) {
+                                    ServerMessage::Err {
+                                        req_id: env.req_id,
+                                        error: RepoError::InvalidPatch(
+                                            "index_scan frame budget exceeded".to_string(),
+                                        ),
+                                    }
+                                } else {
+                                    let start = start_b64.and_then(|s| STANDARD.decode(s).ok());
+                                    let end = end_b64.and_then(|e| STANDARD.decode(e).ok());
+                                    let mut rows: Vec<(&Vec<u8>, &Vec<u8>)> = st
+                                        .index_tables
+                                        .iter()
+                                        .filter(|((t, k), _)| {
+                                            t == &table
+                                                && start
+                                                    .as_ref()
+                                                    .is_none_or(|s| k.as_slice() >= s.as_slice())
+                                                && end
+                                                    .as_ref()
+                                                    .is_none_or(|e| k.as_slice() < e.as_slice())
                                         })
-                                    })
-                                    .collect();
-                                ServerMessage::Ok {
-                                    req_id: env.req_id,
-                                    data: RpcResult::DocSnapshot {
-                                        tx_id: TxId(1),
-                                        room_tx_id: TxId(1),
-                                        value: serde_json::from_value(json!({
-                                            "data": { "rows": out }
-                                        }))
-                                        .expect("index_scan"),
-                                    },
+                                        .map(|((_, k), v)| (k, v))
+                                        .collect();
+                                    if reverse {
+                                        rows.reverse();
+                                    }
+                                    let out: Vec<Value> = rows
+                                        .into_iter()
+                                        .take(limit)
+                                        .map(|(k, v)| {
+                                            json!({
+                                                "key_b64": STANDARD.encode(k),
+                                                "value_b64": STANDARD.encode(v)
+                                            })
+                                        })
+                                        .collect();
+                                    ServerMessage::Ok {
+                                        req_id: env.req_id,
+                                        data: RpcResult::DocSnapshot {
+                                            tx_id: TxId(1),
+                                            room_tx_id: TxId(1),
+                                            value: serde_json::from_value(json!({
+                                                "data": { "rows": out }
+                                            }))
+                                            .expect("index_scan"),
+                                        },
+                                    }
                                 }
                             }
+                            RoostQuery::Changes => ServerMessage::Ok {
+                                req_id: env.req_id,
+                                data: RpcResult::DocSnapshot {
+                                    tx_id: TxId(1),
+                                    room_tx_id: TxId(1),
+                                    value: serde_json::from_value(json!({
+                                        "data": { "cursor": st.max_cursor().to_string() }
+                                    }))
+                                    .expect("changes"),
+                                },
+                            },
                             _ => ServerMessage::Ok {
                                 req_id: env.req_id,
                                 data: RpcResult::DocSnapshot {
@@ -2319,7 +2595,7 @@ mod tests {
 
         // 1. find_roost_turn_by_id MUST apply `lody_mc_st_v1` patches!
         let found_u1 =
-            find_roost_turn_by_id(&ns, &ws, &sid, "u-1", ReadMode::LocalOnly, false, None)
+            find_roost_turn_by_id(&ns, &ws, &sid, "u-1", RoostReadSync::LocalOnly, false, None)
                 .await
                 .expect("find u-1")
                 .expect("u-1 exists");
@@ -2328,7 +2604,7 @@ mod tests {
 
         // 2. find_latest_roost_user_turn finds `u-5` behind assistant turn `a-1`.
         let latest_user =
-            find_latest_roost_user_turn(&ns, &ws, &sid, ReadMode::LocalOnly, false, None)
+            find_latest_roost_user_turn(&ns, &ws, &sid, RoostReadSync::LocalOnly, false, None)
                 .await
                 .expect("find latest user")
                 .expect("latest user exists");
@@ -2336,23 +2612,38 @@ mod tests {
 
         // 3. count_roost_billable_user_turns counts ONLY `u-1` and `u-5` (excludes abandoned,
         // unverified sealed, suppressed, and assistant turns!), and recalculates when suppression clears!
-        let count_suppressed =
-            count_roost_billable_user_turns(&ns, &ws, &sid, ReadMode::LocalOnly, false, None)
-                .await
-                .expect("count with suppression");
+        let billable_cache = RoostBillableCountCache::new();
+        let count_suppressed = count_roost_billable_user_turns(
+            &ns,
+            &ws,
+            &sid,
+            RoostReadSync::LocalOnly,
+            false,
+            None,
+            Some(&billable_cache),
+        )
+        .await
+        .expect("count with suppression");
         assert_eq!(count_suppressed, 2);
 
         clear_room_unconfirmed_uploads(&roost, &HashSet::new())
             .await
             .expect("clear suppression");
-        let count_after_clear =
-            count_roost_billable_user_turns(&ns, &ws, &sid, ReadMode::LocalOnly, false, None)
-                .await
-                .expect("count after clear");
+        let count_after_clear = count_roost_billable_user_turns(
+            &ns,
+            &ws,
+            &sid,
+            RoostReadSync::LocalOnly,
+            false,
+            None,
+            Some(&billable_cache),
+        )
+        .await
+        .expect("count after clear");
         assert_eq!(count_after_clear, 3);
 
         // 4. read_full_roost_history returns all non-abandoned/verified visible turns including state patches!
-        let full = read_full_roost_history(&ns, &ws, &sid, ReadMode::LocalOnly, false, None)
+        let full = read_full_roost_history(&ns, &ws, &sid, RoostReadSync::LocalOnly, false, None)
             .await
             .expect("full history");
         let ids: Vec<&str> = full.iter().filter_map(|e| e["id"].as_str()).collect();
@@ -2360,6 +2651,255 @@ mod tests {
         assert!(ids.contains(&"u-5"));
         assert!(ids.contains(&"a-1"));
         assert!(!ids.contains(&"u-unverified"));
+
+        srv.abort();
+    }
+
+    fn mk_primary_turn(
+        tid: &str,
+        owner: &str,
+        sealed: bool,
+        verified: bool,
+        biz: &str,
+        role: &str,
+        status: &str,
+    ) -> Value {
+        json!({
+            "turn_id": tid,
+            "owner": owner,
+            "parents": [],
+            "next_seq": 1,
+            "sealed": sealed,
+            "body_verified": verified,
+            "hash_verified": verified,
+            "content": {
+                "lodyHistory": {
+                    "version": "1",
+                    "kind": "message",
+                    "businessId": biz,
+                    "segmentId": "primary"
+                },
+                "content": {
+                    "id": biz,
+                    "role": role,
+                    "status": status,
+                    "timestamp": "2026-12-18T00:00:00Z",
+                    "items": [{ "type": "text", "text": biz }]
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn frame_budget_invalid_patch_halves_without_reset_and_scan_uses_adaptive_limit() {
+        let state = Arc::new(Mutex::new(MockRoostState::new()));
+        let t1 = "01900000000000000000000000000001";
+        let t2 = "01900000000000000000000000000002";
+        let t3 = "01900000000000000000000000000003";
+        let t4 = "01900000000000000000000000000004";
+        let t5 = "01900000000000000000000000000005";
+        {
+            let mut st = state.lock();
+            st.push_turn(mk_primary_turn(
+                t1, "owner1", true, true, "u-early", "user", "handled",
+            ));
+            st.push_turn(mk_primary_turn(
+                t2,
+                "owner1",
+                true,
+                true,
+                "a-1",
+                "assistant",
+                "handled",
+            ));
+        }
+
+        let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+        let ws = WorkspaceId("ws-budget".to_string());
+        let sid = SessionId("s-budget".to_string());
+        let ns = client.namespace(&ws.0, NamespaceConfig::default());
+        let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+
+        let meta1 = ensure_client_roost_index_caught_up(&roost, false)
+            .await
+            .expect("initial catchup");
+        assert_eq!(meta1.event_cursor, 2);
+        assert_ne!(meta1.generation, 0);
+
+        // Append more turns AND enforce frame budget cap (<= 2) on `Events` and `IndexScan`.
+        {
+            let mut st = state.lock();
+            st.push_turn(mk_primary_turn(
+                t3,
+                "owner1",
+                true,
+                true,
+                "a-2",
+                "assistant",
+                "handled",
+            ));
+            st.push_turn(mk_primary_turn(
+                t4,
+                "owner1",
+                true,
+                true,
+                "a-3",
+                "assistant",
+                "handled",
+            ));
+            st.push_turn(mk_primary_turn(
+                t5,
+                "owner1",
+                true,
+                true,
+                "a-4",
+                "assistant",
+                "handled",
+            ));
+            st.max_events_limit = Some(2);
+            st.max_scan_limit = Some(2);
+        }
+
+        // Frame-budget InvalidPatch at cursor=2 (< stream_cursor=5) MUST halve page_limit without
+        // resetting derived tables (preserving `meta1.generation` and advancing cleanly to cursor 5).
+        let meta2 = ensure_client_roost_index_caught_up(&roost, false)
+            .await
+            .expect("halves page_limit cleanly without infinite reset");
+        assert_eq!(meta2.event_cursor, 5);
+        assert_eq!(
+            meta2.generation, meta1.generation,
+            "frame-budget InvalidPatch must NOT wipe/reset index generation"
+        );
+
+        // `find_latest_roost_user_turn` must continue scanning past halved `used_limit == 2` pages
+        // to find `u-early` (at t1 behind 4 assistant turns t2..t5).
+        let latest =
+            find_latest_roost_user_turn(&ns, &ws, &sid, RoostReadSync::LocalOnly, false, None)
+                .await
+                .expect("find latest user across halved pages")
+                .expect("u-early must be found");
+        assert_eq!(latest["id"], json!("u-early"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn repeated_event_changed_downgrade_and_room_reset_generation_invalidate_index_and_cache()
+    {
+        let state = Arc::new(Mutex::new(MockRoostState::new()));
+        let t1 = "01900000000000000000000000000011";
+        let t2 = "01900000000000000000000000000012";
+        {
+            let mut st = state.lock();
+            // Initially unsealed valid user primary `u-1` and valid user primary `u-2`.
+            st.push_turn(mk_primary_turn(
+                t1, "owner1", false, true, "u-1", "user", "handled",
+            ));
+            st.push_turn(mk_primary_turn(
+                t2, "owner1", true, true, "u-2", "user", "handled",
+            ));
+        }
+
+        let (client, srv) = spawn_mock_roost_server(Arc::clone(&state));
+        let ws = WorkspaceId("ws-downgrade".to_string());
+        let sid = SessionId("s-downgrade".to_string());
+        let ns = client.namespace(&ws.0, NamespaceConfig::default());
+        let roost = ns.roost(crate::rooms::session_roost_id(&ws, &sid));
+        let cache = RoostBillableCountCache::new();
+
+        let count_initial = count_roost_billable_user_turns(
+            &ns,
+            &ws,
+            &sid,
+            RoostReadSync::LocalOnly,
+            false,
+            None,
+            Some(&cache),
+        )
+        .await
+        .expect("initial count");
+        assert_eq!(count_initial, 2);
+
+        // Mutate `t1` into an unverified seal (`sealed=true, body_verified=false`) and emit Event::Changed!
+        {
+            let mut st = state.lock();
+            st.turns_oldest_first[0] =
+                mk_primary_turn(t1, "owner1", true, false, "u-1", "user", "handled");
+            let next_c = st.max_cursor() + 1;
+            st.events.push((next_c, t1.to_string()));
+        }
+
+        let count_after_downgrade = count_roost_billable_user_turns(
+            &ns,
+            &ws,
+            &sid,
+            RoostReadSync::LocalOnly,
+            false,
+            None,
+            Some(&cache),
+        )
+        .await
+        .expect("count after downgrade");
+        assert_eq!(
+            count_after_downgrade, 1,
+            "downgraded unverified-seal primary must be removed from biz/turn index and billable count"
+        );
+        let biz_u1 = read_biz_entries_batch(&roost, &["u-1".to_string()])
+            .await
+            .expect("read biz u-1");
+        assert!(
+            biz_u1
+                .get("u-1")
+                .is_none_or(|b| b.primary_turn_ids.is_empty()),
+            "u-1 primary_turn_ids must be pruned on Invalid downgrade: {biz_u1:?}"
+        );
+
+        // Simulate room reset/compaction: cursor shrinks below stored cursor (3 -> 2), then grows
+        // back to cursor 3 with 3 valid user turns -> new random `generation` busts cache at same cursor!
+        let meta_before_reset = ensure_client_roost_index_caught_up(&roost, false)
+            .await
+            .expect("meta before reset");
+        {
+            let mut st = state.lock();
+            st.turns_oldest_first.clear();
+            st.events.clear();
+            st.push_turn(mk_primary_turn(
+                t1, "owner1", true, true, "u-a", "user", "handled",
+            ));
+            st.push_turn(mk_primary_turn(
+                t2, "owner1", true, true, "u-b", "user", "handled",
+            ));
+        }
+        let meta_after_reset = ensure_client_roost_index_caught_up(&roost, false)
+            .await
+            .expect("reset rebuilds derived tables");
+        assert_ne!(
+            meta_after_reset.generation, meta_before_reset.generation,
+            "room reset must regenerate McIndexMeta::generation"
+        );
+        // Push a 3rd user turn so event_cursor == 3 (identical to pre-reset cursor!) with count == 3.
+        {
+            let mut st = state.lock();
+            let t3 = "01900000000000000000000000000013";
+            st.push_turn(mk_primary_turn(
+                t3, "owner1", true, true, "u-c", "user", "handled",
+            ));
+        }
+        let count_same_cursor = count_roost_billable_user_turns(
+            &ns,
+            &ws,
+            &sid,
+            RoostReadSync::LocalOnly,
+            false,
+            None,
+            Some(&cache),
+        )
+        .await
+        .expect("count at same cursor after reset");
+        assert_eq!(
+            count_same_cursor, 3,
+            "fresh index generation must prevent stale cache hit at identical event_cursor=3"
+        );
 
         srv.abort();
     }

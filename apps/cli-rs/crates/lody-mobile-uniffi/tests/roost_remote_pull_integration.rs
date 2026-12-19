@@ -1,0 +1,1420 @@
+//! Real-`RepoEngine` + deterministic `SimStreamsCloud` Durable Streams integration tests for
+//! Round-1 Class-Sweep Remediation (`REQ-CONS-01..06`, `REQ-WRITE-12`, `REQ-GATE-12`):
+//! 1. Class 1 (`#394` P1-1): Remote 503 (`SimFault::Retryable`) and network drop
+//!    (`SimFault::Drop`) fail closed on cold Roost consumers (`editSession`,
+//!    `sendTurn(guide=true)`, free-tier `checkTurnQuota`, `conversationMarkdown`, `forkSession`)
+//!    instead of swallowing errors into empty local SQLite via `ReadMode::PullOnce`; Guest
+//!    reads succeed once the remote recovers.
+//! 2. Class 1 (`#394` P1-1): Two real `RepoEngine` instances synced over a shared Durable Streams
+//!    cloud proving post-first-pull remote appends (peer pushes turn #30 after cold client checked
+//!    quota at turn #29) are pulled fresh on the 2nd call rather than skipped by `ReadMode::PullOnce`
+//!    `cold_pulled` caching.
+//! 3. Class 1 (`commands.rs:763`): Legacy session write commands propagate `ns.meta().read(...)`
+//!    `ReceiveHalted` errors instead of swallowing via `if let Ok(...)`.
+//! 4. Class 4 (`#394` P1-2): Full-stream `editSession` detects an early turn-1 active goal (>8
+//!    turns ago, `:meta.latestGoal` absent), unblocks once completed via `state:` patch / newer
+//!    turn, and handles >128 separator AND >128 trailing system turns accurately.
+//! 5. Class 6 (`#394` P1-4): Non-monotonic `protocolCapabilities`: explicit `Value::Null` in
+//!    `{ws}:mf:{mid}` and removed machine in non-empty live `:meta` both reject Roost writes
+//!    with `roost_input_unsupported` despite stale `:meta` / `catalog_snap` caches.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2};
+use lody_client::host_bridge::{ClientHostBridge, RemoteFeatureRpcReply, RemoteMachineRpcPort};
+use lody_client::{ClientCommand, ClientStartConfig, LodyClientPort, LodyClientRuntime};
+use lody_core::{
+    AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
+    ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
+};
+use lody_mobile_projection::{
+    CheckTurnQuotaResult, EditSessionResult, QuotaReason, SendTurnResult,
+};
+use lody_ports::{
+    MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult,
+    SessionId, StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
+};
+use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
+use loro_repo_client::loro_repo_types::{
+    ClientEnvelope, ClientRequest, DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp,
+    RepoError, RoomKey, RoomKind, RoostBatchWrite, RoostQuery, RpcResult, ServerMessage, TxId,
+    WirePatternSeg, WireValue, decode_json_body, encode_length_prefixed,
+};
+use loro_repo_client::{
+    ClientOptions, DocHandle, FramedStreamTransport, Namespace, NamespaceConfig, ReadMode,
+    RepoClient, RoostWriteBatchOpts,
+};
+use loro_repo_engine::{RepoEngine, SimFault, SimOp, SimStreamsCloud, StreamsBackend};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn shared_test_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("build shared tokio test runtime")
+    })
+}
+
+fn make_temp_dir(label: &str) -> std::path::PathBuf {
+    let seq = DIR_SEQ.fetch_add(1, Ordering::SeqCst);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("lody-roost-r1-{label}-{pid}-{seq}"));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn wire_val(value: &Value) -> WireValue {
+    serde_json::from_value(value.clone()).expect("encode WireValue")
+}
+
+fn flock_key(parts: &[&str]) -> FlockKey {
+    serde_json::from_value(json!(parts)).expect("flock key")
+}
+
+fn session_doc_id(sid: &SessionId) -> String {
+    format!("session-{}", sid.0)
+}
+
+fn session_roost_id(ws: &WorkspaceId, sid: &SessionId) -> String {
+    format!("{}:sh:{}", ws.0, sid.0)
+}
+
+fn machine_flock_id(ws: &WorkspaceId, mid: &str) -> String {
+    format!("{}:mf:{mid}", ws.0)
+}
+
+fn session_doc(ns: &Namespace, sid: &SessionId) -> DocHandle {
+    let schema = DocSchema {
+        roots: BTreeMap::from([
+            ("session".to_string(), DocRootContainerKind::Map),
+            ("history".to_string(), DocRootContainerKind::List),
+            ("mq".to_string(), DocRootContainerKind::MovableList),
+            ("meta".to_string(), DocRootContainerKind::Map),
+            ("control".to_string(), DocRootContainerKind::Map),
+            ("humanInputReceipts".to_string(), DocRootContainerKind::Map),
+            ("cancelRequest".to_string(), DocRootContainerKind::Map),
+            ("forkOperation".to_string(), DocRootContainerKind::Map),
+            ("notification".to_string(), DocRootContainerKind::Map),
+            ("preview".to_string(), DocRootContainerKind::Map),
+            (
+                "externalHistoryCursor".to_string(),
+                DocRootContainerKind::Map,
+            ),
+            ("acpRuntimeConfig".to_string(), DocRootContainerKind::Map),
+        ]),
+        rules: Vec::new(),
+        default_object: Some(DocNodeKind::Map),
+        default_array: Some(DocNodeKind::List),
+        default_string: Some(DocNodeKind::Value),
+        cid_patterns: vec![vec![WirePatternSeg::Key("mq".into()), WirePatternSeg::Any]],
+    };
+    let roots = schema.roots.clone();
+    ns.doc(session_doc_id(sid), Some(schema))
+        .with_root_containers(roots)
+}
+
+struct TestBackend {
+    profile: ServerProfile,
+}
+
+#[async_trait]
+impl AuthAndAccessPort for TestBackend {
+    async fn verify_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+    async fn verify_delegated_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+    async fn register_machine(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &MachineId,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+    async fn current_user_id(&self) -> PortResult<Option<UserId>> {
+        Ok(Some(UserId("user-1".to_string())))
+    }
+}
+
+#[async_trait]
+impl StreamsTokenPort for TestBackend {
+    async fn mint_streams_sync_token(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<StreamsSyncToken> {
+        if let Some(sync_url) = self.profile.discovery.streams_sync_url.clone() {
+            Ok(StreamsSyncToken {
+                token: "tok-streams-r1".to_string(),
+                sync_url,
+                expires_at_epoch_ms: 1_900_000_000_000,
+            })
+        } else {
+            Err(PortError::capability_unavailable("offline"))
+        }
+    }
+    async fn mint_streams_sync_token_with_host_auth(
+        &self,
+        workspace_id: &WorkspaceId,
+        _host_auth_token: &str,
+    ) -> PortResult<StreamsSyncToken> {
+        self.mint_streams_sync_token(workspace_id).await
+    }
+}
+
+impl LodyControlBackend for TestBackend {
+    fn profile(&self) -> &ServerProfile {
+        &self.profile
+    }
+    fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
+        self
+    }
+    fn streams_tokens(&self) -> &dyn StreamsTokenPort {
+        self
+    }
+}
+
+struct NoopRpcPort;
+
+#[async_trait]
+impl RemoteMachineRpcPort for NoopRpcPort {
+    async fn send_feature_rpc(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &MachineId,
+        _request_id: &str,
+        _method: &str,
+        _params: Value,
+        _e2ee_intent: Option<String>,
+    ) -> PortResult<RemoteFeatureRpcReply> {
+        Ok(RemoteFeatureRpcReply {
+            result: json!({ "ok": true, "accepted": true }),
+            responder_device_id: "dev-peer".to_string(),
+        })
+    }
+}
+
+struct TestHostBridge {
+    rpc: NoopRpcPort,
+}
+
+#[async_trait]
+impl ClientHostBridge for TestHostBridge {
+    async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+        Ok(Some("tok-auth-r1".to_string()))
+    }
+    fn remote_machine_rpc(&self) -> Option<&dyn RemoteMachineRpcPort> {
+        Some(&self.rpc)
+    }
+}
+
+struct PlaintextE2eeEngine {
+    modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
+    writer_seed: [u8; 32],
+}
+
+impl PlaintextE2eeEngine {
+    fn new(seed: [u8; 32]) -> Self {
+        Self {
+            modes: Mutex::new(BTreeMap::new()),
+            writer_seed: seed,
+        }
+    }
+
+    fn set_plaintext(&self, ws: &WorkspaceId) {
+        self.modes
+            .lock()
+            .expect("lock")
+            .insert(ws.clone(), WorkspaceSecurityMode::Plaintext);
+    }
+}
+
+#[async_trait]
+impl ClientE2eeEngine for PlaintextE2eeEngine {
+    fn workspace_security_mode(&self, workspace_id: &WorkspaceId) -> WorkspaceSecurityMode {
+        self.modes
+            .lock()
+            .expect("lock")
+            .get(workspace_id)
+            .cloned()
+            .unwrap_or(WorkspaceSecurityMode::Unknown)
+    }
+    fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+        self.modes.lock().expect("lock").get(workspace_id).cloned()
+    }
+    fn verify_and_pin_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+        mode: &WorkspaceSecurityMode,
+    ) -> PortResult<()> {
+        self.modes
+            .lock()
+            .expect("lock")
+            .insert(workspace_id.clone(), mode.clone());
+        Ok(())
+    }
+    async fn state_v2(&self, _ws: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
+        Ok(None)
+    }
+    async fn open_inbound_bytes(&self, _ws: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
+        Ok(bytes.to_vec())
+    }
+    async fn seal_outbound_bytes(&self, _ws: &WorkspaceId, bytes: &[u8]) -> PortResult<Vec<u8>> {
+        Ok(bytes.to_vec())
+    }
+    async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
+        if method == "lodyInternal/roostWriterSeed" {
+            return Ok(json!({ "seedB64": STANDARD.encode(self.writer_seed) }));
+        }
+        Err(PortError::capability_unavailable(method))
+    }
+}
+
+fn test_profile(streams_url: Option<String>) -> ServerProfile {
+    ServerProfile {
+        server_id: ServerId::official_cloud(),
+        server_origin: "https://api.lody.ai".to_string(),
+        discovery: WellKnownDiscoveryDoc {
+            schema_version: 1,
+            instance_id: "inst-roost-r1".to_string(),
+            control_api_url: "https://api.lody.ai/api".to_string(),
+            auth_issuer_url: "https://api.lody.ai".to_string(),
+            site_origin: None,
+            auth_methods: Vec::new(),
+            streams_sync_url: streams_url,
+            blob_service_url: None,
+            artifact_mirror_url: None,
+            preview_tunnel_url: None,
+            iroh_relays: None,
+            capabilities: BackendCapabilities::local_only(),
+        },
+        network: BackendNetworkPolicy::default(),
+    }
+}
+
+async fn start_runtime(
+    dir: &std::path::Path,
+    streams_url: Option<String>,
+    streams_backend: Option<Arc<dyn StreamsBackend>>,
+    e2ee: Arc<PlaintextE2eeEngine>,
+) -> (Arc<RepoEngine>, Arc<RepoClient>, Arc<LodyClientRuntime>) {
+    let engine = match streams_backend {
+        Some(backend) => RepoEngine::open_dir_with_streams_backend(dir, None, backend)
+            .expect("open real RepoEngine with SimStreamsCloud"),
+        None => RepoEngine::open_dir(dir).expect("open real RepoEngine"),
+    };
+    let client = engine.connect_in_process(ClientOptions::default());
+    let profile = test_profile(streams_url);
+    let runtime = Arc::new(LodyClientRuntime::new(
+        client.clone(),
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestHostBridge { rpc: NoopRpcPort }),
+        e2ee as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    ));
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.to_path_buf(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+    (engine, client, runtime)
+}
+
+async fn seal_roost_turn(
+    roost: &loro_repo_client::RoostHandle,
+    seed: [u8; 32],
+    kind: &str,
+    business_id: &str,
+    segment_id: &str,
+    payload: Value,
+) -> (String, String) {
+    let key_b64 = STANDARD
+        .encode(serde_json::to_vec(&json!([kind, business_id, segment_id])).expect("key json"));
+    let envelope = json!({
+        "lodyHistory": {
+            "version": "1",
+            "kind": kind,
+            "businessId": business_id,
+            "segmentId": segment_id,
+        },
+        "content": payload,
+    });
+    let res = roost
+        .write_batch(
+            vec![
+                RoostBatchWrite::CreateOnce {
+                    key_b64: key_b64.clone(),
+                    parents: Vec::new(),
+                    content_json: serde_json::to_string(&envelope).expect("envelope json"),
+                },
+                RoostBatchWrite::SealOnce {
+                    key_b64,
+                    expected_next_seq: 1,
+                },
+            ],
+            RoostWriteBatchOpts {
+                writer_seed_b64: STANDARD.encode(seed),
+                ..RoostWriteBatchOpts::default()
+            },
+        )
+        .await
+        .expect("seal roost turn");
+    let tid = res.updates[0].turn_id_hex.to_ascii_lowercase();
+    let wire = roost
+        .read(
+            RoostQuery::Turns {
+                turn_ids: vec![tid.clone()],
+            },
+            ReadMode::LocalOnly,
+        )
+        .await
+        .expect("read sealed turn");
+    let val: Value = serde_json::to_value(WireValue(wire)).expect("turn json");
+    let root = val.get("data").unwrap_or(&val);
+    let owner_hex = root["turns"][0]["turn"]["owner"]
+        .as_str()
+        .expect("owner")
+        .to_ascii_lowercase();
+    (tid, owner_hex)
+}
+
+async fn seed_machine_and_roost_session(
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    machine_id: &str,
+    caps: Value,
+) {
+    let mdoc = format!("machine-{machine_id}");
+    let sdoc = session_doc_id(sid);
+    ns.meta()
+        .batch(
+            vec![
+                FlockOp::Put {
+                    key: flock_key(&["e", &mdoc]),
+                    value: wire_val(&json!(true)),
+                },
+                set_doc_meta_field(&mdoc, "id", wire_val(&json!(machine_id))),
+                set_doc_meta_field(&mdoc, "name", wire_val(&json!(format!("Mac-{machine_id}")))),
+                set_doc_meta_field(&mdoc, "ownerUserId", wire_val(&json!("user-1"))),
+                set_doc_meta_field(&mdoc, "protocolCapabilities", wire_val(&caps)),
+                FlockOp::Put {
+                    key: flock_key(&["e", &sdoc]),
+                    value: wire_val(&json!(true)),
+                },
+                set_doc_meta_field(&sdoc, "id", wire_val(&json!(sid.0))),
+                set_doc_meta_field(&sdoc, "machineId", wire_val(&json!(machine_id))),
+                set_doc_meta_field(&sdoc, "agentConfigId", wire_val(&json!("cfg-codex"))),
+                set_doc_meta_field(&sdoc, "cliType", wire_val(&json!("builtin"))),
+                set_doc_meta_field(&sdoc, "agentType", wire_val(&json!("codex"))),
+                set_doc_meta_field(&sdoc, "historyBackend", wire_val(&json!("roost"))),
+            ],
+            None,
+        )
+        .await
+        .expect("seed machine & session meta");
+
+    ns.flock(machine_flock_id(ws, machine_id))
+        .batch(
+            vec![
+                FlockOp::Put {
+                    key: flock_key(&["agentConfig", "cfg-codex"]),
+                    value: wire_val(&json!({
+                        "id": "cfg-codex",
+                        "name": "Codex",
+                        "enabled": true,
+                        "machineId": machine_id,
+                        "cliType": "builtin",
+                        "agentType": "codex",
+                    })),
+                },
+                FlockOp::Put {
+                    key: flock_key(&["acpCapability", "cfg-codex"]),
+                    value: wire_val(&json!({
+                        "provenance": "runtime",
+                        "sessionFork": true,
+                    })),
+                },
+            ],
+            None,
+        )
+        .await
+        .expect("seed machine flock");
+    let _doc = session_doc(ns, sid);
+}
+
+#[test]
+fn real_http_503_fails_closed_on_cold_roost_consumers_and_guest_reads_succeed_on_200() {
+    shared_test_runtime().block_on(async {
+        let dir = make_temp_dir("http-503-cold");
+        let cloud = SimStreamsCloud::new();
+        let ds_url = "http://sim.test".to_string();
+
+        let ws = WorkspaceId("ws-http-503".to_string());
+        let sid = SessionId("sess-http-503".to_string());
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x51u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let (engine, client, runtime) = start_runtime(
+            &dir,
+            Some(ds_url),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee),
+        )
+        .await;
+
+        let ns = client.namespace(&ws.0, NamespaceConfig::default());
+        seed_machine_and_roost_session(
+            &ns,
+            &ws,
+            &sid,
+            "m-1",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )
+        .await;
+        // Attach workspace while remote is healthy so `configure_remote` wires the remote.
+        let _ = runtime
+            .execute(ClientCommand::Workspace {
+                action: "set_active".to_string(),
+                workspace_id: Some(ws.clone()),
+                payload: json!({}),
+            })
+            .await
+            .expect("attach workspace with remote");
+
+        // Inject HTTP 503 (`SimFault::Retryable`) on Roost stream reads before any cold consumer touches `sess-http-503`!
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Ash%3A", Some(SimFault::Retryable))
+            .await;
+
+        // 1. Cold `editSession(Read)` MUST return `NotSent("session_not_ready")`, NOT `NotFound("turn_not_editable")`!
+        let edit_val = runtime
+            .runtime_call(
+                Some(&ws),
+                "editSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "action": "read",
+                    "userId": "user-1",
+                    "expectedUserTurnId": "u-1"
+                }),
+            )
+            .await
+            .expect("editSession returns structured NotSent on 503");
+        let edit_res: EditSessionResult =
+            serde_json::from_value(edit_val).expect("decode EditSessionResult");
+        assert!(
+            matches!(edit_res, EditSessionResult::NotSent { ref reason } if reason == "session_not_ready"),
+            "cold editSession under HTTP 503 must return NotSent(session_not_ready), got {edit_res:?}"
+        );
+
+        // 2. Cold `sendTurn(guide=true)` MUST fail closed with `NotSent`, NOT bypass guide into a direct turn!
+        let send_val = runtime
+            .runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "id": "u-guide-503",
+                    "text": "guide while 503",
+                    "guide": true
+                }),
+            )
+            .await
+            .expect("sendTurn returns structured NotSent on 503");
+        let send_res: SendTurnResult =
+            serde_json::from_value(send_val).expect("decode SendTurnResult");
+        assert!(
+            matches!(send_res, SendTurnResult::NotSent { .. }),
+            "cold sendTurn(guide=true) under HTTP 503 must return NotSent, got {send_res:?}"
+        );
+
+        // 3. Cold free-tier `checkTurnQuota` MUST fail closed with `Unavailable`, NOT fail-open with count 0!
+        let quota_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect_err("cold free-tier checkTurnQuota under HTTP 503 must fail closed");
+        assert_eq!(quota_err.kind, PortErrorKind::Unavailable);
+
+        // 4. Cold `conversationMarkdown` MUST fail closed with `Unavailable`, NOT return empty markdown!
+        let md_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "conversationMarkdown",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "incompleteNotice": ""
+                }),
+            )
+            .await
+            .expect_err("cold conversationMarkdown under HTTP 503 must fail closed");
+        assert_eq!(md_err.kind, PortErrorKind::Unavailable);
+
+        // 5. Cold `forkSession` MUST fail closed with `Unavailable`, NOT `turn_not_found`!
+        let fork_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "forkSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sourceSessionId": sid.0,
+                    "action": "read",
+                    "sourceTurnId": "u-1"
+                }),
+            )
+            .await
+            .expect_err("cold forkSession under HTTP 503 must fail closed");
+        assert_eq!(fork_err.kind, PortErrorKind::Unavailable);
+
+        // 5b. Network drop (`SimFault::Drop`) MUST also fail closed with `Unavailable`.
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Ash%3A", Some(SimFault::Drop))
+            .await;
+        let drop_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect_err("cold checkTurnQuota under network drop must fail closed");
+        assert_eq!(drop_err.kind, PortErrorKind::Unavailable);
+
+        // 6. Recover HTTP 200, seed a Roost turn, and verify Guest (`read_only`) CAN read `conversationMarkdown`!
+        cloud.clear_faults().await;
+        let roost = ns.roost(session_roost_id(&ws, &sid));
+        let _ = seal_roost_turn(
+            &roost,
+            [0x51u8; 32],
+            "message",
+            "u-guest-ok",
+            "primary",
+            json!({
+                "id": "u-guest-ok",
+                "role": "user",
+                "status": "handled",
+                "timestamp": "2026-12-18T00:00:01Z",
+                "items": [{ "type": "text", "text": "hello guest" }]
+            }),
+        )
+        .await;
+        runtime.set_workspace_read_only_for(&ws, true);
+        let md_ok = runtime
+            .runtime_call(
+                Some(&ws),
+                "conversationMarkdown",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "incompleteNotice": ""
+                }),
+            )
+            .await
+            .expect("Guest conversationMarkdown succeeds on HTTP 200");
+        assert!(
+            md_ok.to_string().contains("hello guest"),
+            "Guest markdown must include Roost turn: {md_ok:?}"
+        );
+
+        drop(runtime.stop().await);
+        drop(engine);
+        drop(std::fs::remove_dir_all(&dir));
+    });
+}
+
+#[test]
+fn real_http_two_engine_post_first_pull_remote_append_defeats_cold_pulled_cache() {
+    shared_test_runtime().block_on(async {
+        let dir_peer = make_temp_dir("two-eng-peer");
+        let dir_client = make_temp_dir("two-eng-client");
+        let cloud = SimStreamsCloud::new();
+        let ds_url = "http://sim.test".to_string();
+
+        let ws = WorkspaceId("ws-two-eng".to_string());
+        let sid = SessionId("sess-two-eng".to_string());
+
+        // Peer Engine B writes 29 user turns and pushes to the shared Durable Streams cloud.
+        let peer_e2ee = Arc::new(PlaintextE2eeEngine::new([0x61u8; 32]));
+        peer_e2ee.set_plaintext(&ws);
+        let (peer_engine, peer_client, peer_runtime) = start_runtime(
+            &dir_peer,
+            Some(ds_url.clone()),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&peer_e2ee),
+        )
+        .await;
+        let _ = peer_runtime
+            .execute(ClientCommand::Workspace {
+                action: "set_active".to_string(),
+                workspace_id: Some(ws.clone()),
+                payload: json!({}),
+            })
+            .await
+            .expect("attach peer workspace");
+        let peer_ns = peer_client.namespace(&ws.0, NamespaceConfig::default());
+        seed_machine_and_roost_session(
+            &peer_ns,
+            &ws,
+            &sid,
+            "m-1",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )
+        .await;
+        let peer_roost = peer_ns.roost(session_roost_id(&ws, &sid));
+        let seed_peer = [0x61u8; 32];
+        for i in 1..=29u32 {
+            let _ = seal_roost_turn(
+                &peer_roost,
+                seed_peer,
+                "message",
+                &format!("u-{i:02}"),
+                "primary",
+                json!({
+                    "id": format!("u-{i:02}"),
+                    "role": "user",
+                    "status": "handled",
+                    "timestamp": "2026-12-18T00:00:01Z",
+                    "items": [{ "type": "text", "text": format!("turn {i}") }]
+                }),
+            )
+            .await;
+        }
+        let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(&ws, &sid));
+        peer_ns
+            .sync_rooms(
+                vec![
+                    RoomKey::meta(),
+                    RoomKey::doc(session_doc_id(&sid)),
+                    roost_room.clone(),
+                ],
+                Some("default"),
+                false,
+            )
+            .await
+            .expect("peer pushes 29 turns");
+
+        // Client Engine A starts cold (never opened `sess-two-eng`!), pulls `:meta` + calls `checkTurnQuota`.
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x62u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let (client_engine, client_repo, runtime) = start_runtime(
+            &dir_client,
+            Some(ds_url),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee),
+        )
+        .await;
+        let _ = runtime
+            .execute(ClientCommand::Workspace {
+                action: "set_active".to_string(),
+                workspace_id: Some(ws.clone()),
+                payload: json!({}),
+            })
+            .await
+            .expect("attach client workspace");
+        let client_ns = client_repo.namespace(&ws.0, NamespaceConfig::default());
+        seed_machine_and_roost_session(
+            &client_ns,
+            &ws,
+            &sid,
+            "m-1",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )
+        .await;
+
+        let quota1_val = runtime
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect("first cold checkTurnQuota");
+        let quota1: CheckTurnQuotaResult =
+            serde_json::from_value(quota1_val).expect("decode quota1");
+        assert!(
+            matches!(quota1, CheckTurnQuotaResult::Allowed),
+            "at 29 turns free-tier quota must allow, got {quota1:?}"
+        );
+
+        // Now Peer Engine B appends the 30th user turn remotely AFTER Client Engine A's first pull!
+        let _ = seal_roost_turn(
+            &peer_roost,
+            seed_peer,
+            "message",
+            "u-30",
+            "primary",
+            json!({
+                "id": "u-30",
+                "role": "user",
+                "status": "handled",
+                "timestamp": "2026-12-18T00:01:00Z",
+                "items": [{ "type": "text", "text": "turn 30 from peer" }]
+            }),
+        )
+        .await;
+        peer_ns
+            .sync_rooms(vec![roost_room], Some("default"), false)
+            .await
+            .expect("peer pushes 30th turn");
+
+        // Client Engine A calls `checkTurnQuota` a 2nd time on the STILL-UNOPENED cold session:
+        // strict pull MUST fetch turn #30 (defeating `cold_pulled`!) and reject at the 30-turn cap!
+        let quota2_val = runtime
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect("second cold checkTurnQuota");
+        let quota2: CheckTurnQuotaResult =
+            serde_json::from_value(quota2_val).expect("decode quota2");
+        assert!(
+            matches!(
+                quota2,
+                CheckTurnQuotaResult::NotSent {
+                    reason: QuotaReason::FreeSessionTurnLimitReached
+                }
+            ),
+            "2nd cold checkTurnQuota must pull peer's 30th turn and hit 30-turn limit, got {quota2:?}"
+        );
+
+        // `sendTurn` with free-tier entitlement must also be blocked at 30 turns.
+        let send_val = runtime
+            .runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "id": "u-31-blocked",
+                    "text": "31st turn should be blocked",
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
+                    }
+                }),
+            )
+            .await
+            .expect("sendTurn returns NotSent");
+        let send_res: SendTurnResult = serde_json::from_value(send_val).expect("decode send");
+        assert!(
+            matches!(send_res, SendTurnResult::NotSent { ref reason, .. } if reason == "free_session_turn_limit_reached"),
+            "sendTurn must enforce pulled 30-turn cap, got {send_res:?}"
+        );
+
+        drop(runtime.stop().await);
+        drop(peer_runtime.stop().await);
+        drop(client_engine);
+        drop(peer_engine);
+        drop(std::fs::remove_dir_all(&dir_client));
+        drop(std::fs::remove_dir_all(&dir_peer));
+    });
+}
+
+#[test]
+fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
+    shared_test_runtime().block_on(async {
+        let dir = make_temp_dir("full-stream-edit");
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x71u8; 32]));
+        let ws = WorkspaceId("ws-edit-scan".to_string());
+        e2ee.set_plaintext(&ws);
+        let (engine, client, runtime) = start_runtime(&dir, None, None, Arc::clone(&e2ee)).await;
+        let ns = client.namespace(&ws.0, NamespaceConfig::default());
+
+        // --- Scenario A: Active goal on turn 1 in a >8-turn session (`:meta.latestGoal` absent) ---
+        let sid_goal = SessionId("sess-goal-early".to_string());
+        seed_machine_and_roost_session(
+            &ns,
+            &ws,
+            &sid_goal,
+            "m-1",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )
+        .await;
+        let roost_goal = ns.roost(session_roost_id(&ws, &sid_goal));
+        let seed = [0x71u8; 32];
+        let (g_tid, g_owner) = seal_roost_turn(
+            &roost_goal,
+            seed,
+            "message",
+            "a-goal-1",
+            "primary",
+            json!({
+                "id": "a-goal-1",
+                "role": "assistant",
+                "status": "handled",
+                "finished": true,
+                "acpTurnId": "acp-goal-1",
+                "timestamp": "2026-12-18T00:00:01Z",
+                "items": [{ "type": "goal", "status": "active", "title": "Ship release" }]
+            }),
+        )
+        .await;
+        // Write 5 more user+assistant exchanges (10 turns -> pushes turn 1 past the old `target = 8` slice).
+        for idx in 1..=5u32 {
+            let _ = seal_roost_turn(
+                &roost_goal,
+                seed,
+                "message",
+                &format!("u-ex-{idx}"),
+                "primary",
+                json!({
+                    "id": format!("u-ex-{idx}"),
+                    "role": "user",
+                    "status": "handled",
+                    "timestamp": "2026-12-18T00:01:00Z",
+                    "items": [{ "type": "text", "text": format!("msg {idx}") }]
+                }),
+            )
+            .await;
+            let _ = seal_roost_turn(
+                &roost_goal,
+                seed,
+                "message",
+                &format!("a-ex-{idx}"),
+                "primary",
+                json!({
+                    "id": format!("a-ex-{idx}"),
+                    "role": "assistant",
+                    "status": "handled",
+                    "finished": true,
+                    "acpTurnId": format!("acp-ex-{idx}"),
+                    "timestamp": "2026-12-18T00:01:05Z",
+                    "items": [{ "type": "text", "text": format!("reply {idx}") }]
+                }),
+            )
+            .await;
+        }
+        let _ = seal_roost_turn(
+            &roost_goal,
+            seed,
+            "message",
+            "u-final",
+            "primary",
+            json!({
+                "id": "u-final",
+                "role": "user",
+                "status": "handled",
+                "timestamp": "2026-12-18T00:02:00Z",
+                "items": [{ "type": "text", "text": "edit me" }]
+            }),
+        )
+        .await;
+
+        let locked_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "editSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_goal.0,
+                    "action": "read",
+                    "userId": "user-1",
+                    "expectedUserTurnId": "u-final"
+                }),
+            )
+            .await
+            .expect_err("early turn-1 active goal must lock editSession even >8 turns later");
+        assert_eq!(locked_err.kind, PortErrorKind::NotFound);
+        assert_eq!(locked_err.message, "turn_not_editable");
+
+        // Now complete turn-1's goal via a `state:` patch -> editSession MUST unlock and return Ready!
+        let _ = seal_roost_turn(
+            &roost_goal,
+            seed,
+            "message",
+            "a-goal-1",
+            &format!("state:{g_tid}:{g_owner}:1"),
+            json!({
+                "format": "lody-message-state",
+                "version": 1,
+                "primaryTurnId": g_tid,
+                "patches": [{
+                    "kind": "set",
+                    "path": [{ "key": "items" }, { "index": 0 }, { "key": "status" }],
+                    "contentJson": "\"completed\""
+                }]
+            }),
+        )
+        .await;
+        let unlocked_val = runtime
+            .runtime_call(
+                Some(&ws),
+                "editSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_goal.0,
+                    "action": "read",
+                    "userId": "user-1",
+                    "expectedUserTurnId": "u-final"
+                }),
+            )
+            .await
+            .expect("editSession unlocks once turn-1 goal completes via state patch");
+        let unlocked: EditSessionResult =
+            serde_json::from_value(unlocked_val).expect("decode unlocked");
+        assert!(
+            matches!(unlocked, EditSessionResult::Ready { ref text, .. } if text == "edit me"),
+            "expected Ready after goal completion, got {unlocked:?}"
+        );
+
+        // --- Scenario B: >128 separator system turns after unfinished `a-bad` MUST reject `u-last` ---
+        let sid_sep_bad = SessionId("sess-sep-bad".to_string());
+        seed_machine_and_roost_session(
+            &ns,
+            &ws,
+            &sid_sep_bad,
+            "m-1",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )
+        .await;
+        let roost_bad = ns.roost(session_roost_id(&ws, &sid_sep_bad));
+        let _ = seal_roost_turn(
+            &roost_bad,
+            seed,
+            "message",
+            "a-unfinished",
+            "primary",
+            json!({
+                "id": "a-unfinished",
+                "role": "assistant",
+                "status": "processing",
+                "finished": false,
+                "timestamp": "2026-12-18T00:00:01Z",
+                "items": [{ "type": "text", "text": "still running" }]
+            }),
+        )
+        .await;
+        for idx in 1..=135u32 {
+            let _ = seal_roost_turn(
+                &roost_bad,
+                seed,
+                "message",
+                &format!("sys-sep-{idx:03}"),
+                "primary",
+                json!({
+                    "id": format!("sys-sep-{idx:03}"),
+                    "role": "system",
+                    "status": "handled",
+                    "timestamp": "2026-12-18T00:00:10Z",
+                    "items": [{ "type": "system_notice", "name": "info", "meta": {} }]
+                }),
+            )
+            .await;
+        }
+        let _ = seal_roost_turn(
+            &roost_bad,
+            seed,
+            "message",
+            "u-after-135",
+            "primary",
+            json!({
+                "id": "u-after-135",
+                "role": "user",
+                "status": "handled",
+                "timestamp": "2026-12-18T00:02:00Z",
+                "items": [{ "type": "text", "text": "cannot edit" }]
+            }),
+        )
+        .await;
+        let sep_err = runtime
+            .runtime_call(
+                Some(&ws),
+                "editSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_sep_bad.0,
+                    "action": "read",
+                    "userId": "user-1",
+                    "expectedUserTurnId": "u-after-135"
+                }),
+            )
+            .await
+            .expect_err("unfinished assistant >128 system turns behind u-after-135 must block edit");
+        assert_eq!(sep_err.kind, PortErrorKind::NotFound);
+        assert_eq!(sep_err.message, "turn_not_editable");
+
+        // --- Scenario C: >128 separator AND >128 trailing system turns with valid `a-ok` MUST return Ready ---
+        let sid_sep_ok = SessionId("sess-sep-ok".to_string());
+        seed_machine_and_roost_session(
+            &ns,
+            &ws,
+            &sid_sep_ok,
+            "m-1",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )
+        .await;
+        let roost_ok = ns.roost(session_roost_id(&ws, &sid_sep_ok));
+        let _ = seal_roost_turn(
+            &roost_ok,
+            seed,
+            "message",
+            "a-finished",
+            "primary",
+            json!({
+                "id": "a-finished",
+                "role": "assistant",
+                "status": "handled",
+                "finished": true,
+                "acpTurnId": "acp-ok-1",
+                "timestamp": "2026-12-18T00:00:01Z",
+                "items": [{ "type": "text", "text": "done" }]
+            }),
+        )
+        .await;
+        for idx in 1..=135u32 {
+            let _ = seal_roost_turn(
+                &roost_ok,
+                seed,
+                "message",
+                &format!("sys-mid-{idx:03}"),
+                "primary",
+                json!({
+                    "id": format!("sys-mid-{idx:03}"),
+                    "role": "system",
+                    "status": "handled",
+                    "timestamp": "2026-12-18T00:00:10Z",
+                    "items": [{ "type": "system_notice", "name": "info", "meta": {} }]
+                }),
+            )
+            .await;
+        }
+        let _ = seal_roost_turn(
+            &roost_ok,
+            seed,
+            "message",
+            "u-editable-deep",
+            "primary",
+            json!({
+                "id": "u-editable-deep",
+                "role": "user",
+                "status": "handled",
+                "timestamp": "2026-12-18T00:01:00Z",
+                "items": [{ "type": "text", "text": "deep editable" }]
+            }),
+        )
+        .await;
+        for idx in 1..=135u32 {
+            let _ = seal_roost_turn(
+                &roost_ok,
+                seed,
+                "message",
+                &format!("sys-tail-{idx:03}"),
+                "primary",
+                json!({
+                    "id": format!("sys-tail-{idx:03}"),
+                    "role": "system",
+                    "status": "handled",
+                    "timestamp": "2026-12-18T00:02:00Z",
+                    "items": [{ "type": "system_notice", "name": "info", "meta": {} }]
+                }),
+            )
+            .await;
+        }
+        let deep_val = runtime
+            .runtime_call(
+                Some(&ws),
+                "editSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_sep_ok.0,
+                    "action": "read",
+                    "userId": "user-1",
+                    "expectedUserTurnId": "u-editable-deep"
+                }),
+            )
+            .await
+            .expect("editSession finds user + preceding assistant across >270 system turns");
+        let deep_res: EditSessionResult = serde_json::from_value(deep_val).expect("decode deep");
+        assert!(
+            matches!(deep_res, EditSessionResult::Ready { ref text, .. } if text == "deep editable"),
+            "expected Ready across >128 separator + >128 trailing system turns, got {deep_res:?}"
+        );
+
+        drop(runtime.stop().await);
+        drop(engine);
+        drop(std::fs::remove_dir_all(&dir));
+    });
+}
+
+#[test]
+fn real_repo_engine_non_monotonic_null_mf_and_removed_live_meta_block_roost_writes() {
+    shared_test_runtime().block_on(async {
+        let dir = make_temp_dir("non-mono-caps");
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x81u8; 32]));
+        let ws = WorkspaceId("ws-caps-edge".to_string());
+        e2ee.set_plaintext(&ws);
+        let (engine, client, runtime) = start_runtime(&dir, None, None, Arc::clone(&e2ee)).await;
+        let ns = client.namespace(&ws.0, NamespaceConfig::default());
+
+        // --- Case 1: Explicit `Value::Null` on `["protocolCapabilities"]` in `{ws}:mf:{mid}` ---
+        let sid_null = SessionId("sess-caps-null".to_string());
+        seed_machine_and_roost_session(
+            &ns,
+            &ws,
+            &sid_null,
+            "m-null",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )
+        .await;
+        ns.flock(machine_flock_id(&ws, "m-null"))
+            .batch(
+                vec![FlockOp::Put {
+                    key: flock_key(&["protocolCapabilities"]),
+                    value: wire_val(&Value::Null),
+                }],
+                None,
+            )
+            .await
+            .expect("put explicit null protocolCapabilities in :mf:");
+        let send_null_val = runtime
+            .runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_null.0,
+                    "machineId": "m-null",
+                    "text": "should be blocked by null caps"
+                }),
+            )
+            .await
+            .expect("sendTurn returns structured NotSent");
+        let send_null: SendTurnResult =
+            serde_json::from_value(send_null_val).expect("decode send_null");
+        assert!(
+            matches!(send_null, SendTurnResult::NotSent { ref reason, .. } if reason == "roost_input_unsupported"),
+            "explicit null protocolCapabilities in :mf: must block Roost writes, got {send_null:?}"
+        );
+
+        // --- Case 2: `catalog_snap` cached `machine-m-removed`, then all `machine-m-removed` rows
+        //     are deleted from live `:meta` (leaving session rows so `:meta` is non-empty!) ---
+        let sid_rem = SessionId("sess-caps-removed".to_string());
+        seed_machine_and_roost_session(
+            &ns,
+            &ws,
+            &sid_rem,
+            "m-removed",
+            json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 }),
+        )
+        .await;
+        // Hydrate `catalog_snap` while `machine-m-removed` still advertises sessionHistory=5.
+        drop(
+            runtime
+                .runtime_call(Some(&ws), "hello", json!({ "workspaceId": ws.0 }))
+                .await
+                .expect("hello hydrates catalog_snap"),
+        );
+        // Remove all `machine-m-removed` rows from live `:meta` (keeping `session-sess-caps-removed`
+        // so live `:meta` scan is non-empty!).
+        let mdoc = "machine-m-removed";
+        ns.meta()
+            .batch(
+                vec![
+                    FlockOp::Delete {
+                        key: flock_key(&["e", mdoc]),
+                    },
+                    FlockOp::Delete {
+                        key: flock_key(&["m", mdoc, "id"]),
+                    },
+                    FlockOp::Delete {
+                        key: flock_key(&["m", mdoc, "name"]),
+                    },
+                    FlockOp::Delete {
+                        key: flock_key(&["m", mdoc, "ownerUserId"]),
+                    },
+                    FlockOp::Delete {
+                        key: flock_key(&["m", mdoc, "protocolCapabilities"]),
+                    },
+                ],
+                None,
+            )
+            .await
+            .expect("delete machine-m-removed rows from live :meta");
+
+        let send_rem_val = runtime
+            .runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_rem.0,
+                    "machineId": "m-removed",
+                    "text": "should be blocked after machine removed from live :meta"
+                }),
+            )
+            .await
+            .expect("sendTurn returns structured NotSent");
+        let send_rem: SendTurnResult =
+            serde_json::from_value(send_rem_val).expect("decode send_rem");
+        assert!(
+            matches!(send_rem, SendTurnResult::NotSent { ref reason, .. } if reason == "roost_input_unsupported"),
+            "removed machine in non-empty live :meta must override stale catalog_snap, got {send_rem:?}"
+        );
+
+        drop(runtime.stop().await);
+        drop(engine);
+        drop(std::fs::remove_dir_all(&dir));
+    });
+}
+
+#[test]
+fn legacy_session_command_propagates_meta_receive_halted_instead_of_swallowing() {
+    shared_test_runtime().block_on(async {
+        let dir = make_temp_dir("cmd-meta-halted");
+        let ws = WorkspaceId("ws-cmd-halt".to_string());
+        let sid = SessionId("sess-cmd-halt".to_string());
+
+        let ws_srv = ws.0.clone();
+        let (client_io, server_io) = duplex(128 * 1024);
+        let srv = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let mut len_buf = [0u8; 4];
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut body = vec![0u8; len];
+                if reader.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                    continue;
+                };
+                let reply = match env.request {
+                    ClientRequest::FlockScanPage { .. } | ClientRequest::FlockScan { .. } => {
+                        ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::ReceiveHalted {
+                                namespace: ws_srv.clone(),
+                            },
+                        }
+                    }
+                    _ => ServerMessage::Ok {
+                        req_id: env.req_id,
+                        data: RpcResult::Ack {
+                            tx_id: TxId(1),
+                            room_tx_id: TxId(1),
+                        },
+                    },
+                };
+                let encoded = encode_length_prefixed(&reply).expect("encode");
+                if writer.write_all(&encoded).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let repo_client = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x91u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let profile = test_profile(None);
+        let runtime = Arc::new(LodyClientRuntime::new(
+            repo_client,
+            Arc::new(TestBackend {
+                profile: profile.clone(),
+            }),
+            Arc::new(TestHostBridge { rpc: NoopRpcPort }),
+            e2ee as Arc<dyn ClientE2eeEngine>,
+            Arc::new(VirtualClock::new(1_760_000_000_000)),
+        ));
+        runtime
+            .start(ClientStartConfig {
+                server_profile: profile,
+                base_data_dir: dir.clone(),
+                initial_workspace_id: None,
+                read_only_offline: false,
+            })
+            .await
+            .expect("start runtime");
+
+        let err = runtime
+            .execute(ClientCommand::Session {
+                action: "send_message".to_string(),
+                workspace_id: ws.clone(),
+                session_id: Some(sid),
+                turn_id: None,
+                payload: json!({ "prompt": "must not swallow MetaRead ReceiveHalted" }),
+            })
+            .await
+            .expect_err(
+                "reject_legacy_session_write_if_roost must propagate MetaRead ReceiveHalted",
+            );
+        assert!(
+            matches!(
+                err.kind,
+                PortErrorKind::Forbidden | PortErrorKind::Unavailable | PortErrorKind::Internal
+            ),
+            "expected propagated ReceiveHalted error, got {err:?}"
+        );
+        assert!(
+            err.message.contains("receive halted")
+                || err.message.contains("ReceiveHalted")
+                || err.message.contains("halted")
+                || err.message.contains(&ws.0),
+            "error message should preserve ReceiveHalted reason, got {err:?}"
+        );
+
+        drop(runtime.stop().await);
+        srv.abort();
+        drop(std::fs::remove_dir_all(&dir));
+    });
+}

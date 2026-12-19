@@ -648,6 +648,7 @@ impl MobileLodyClient {
             *guard = Some(Arc::clone(&port));
         }
         self.spawn_event_forwarder_if_started(&port)?;
+        let active_ws = self.resolved_active_workspace();
         let promote_ready = {
             let mut state = self
                 .state
@@ -658,11 +659,7 @@ impl MobileLodyClient {
                 MobileFacadeState::Degraded { .. } | MobileFacadeState::Starting { .. }
             ) && state.facade.transition_to_running(true)
             {
-                Some(
-                    state
-                        .facade
-                        .to_mobile_status(state.active_workspace.as_ref()),
-                )
+                Some(state.facade.to_mobile_status(active_ws.as_ref()))
             } else {
                 None
             }
@@ -886,6 +883,18 @@ impl MobileLodyClient {
                 "storage RepoEngine is not attached on this mobile client",
             )
         })
+    }
+
+    fn resolved_active_workspace(&self) -> Option<WorkspaceId> {
+        if let Ok(guard) = self.client_runtime.read()
+            && let Some(ref rt) = *guard
+        {
+            return rt.active_workspace();
+        }
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.active_workspace.clone())
     }
 
     pub(crate) fn require_writable_for(&self, workspace_id: &str) -> Result<(), MobileClientError> {
@@ -1367,6 +1376,7 @@ impl MobileLodyClient {
             })?;
         }
         let has_port = self.attached_port()?.is_some();
+        let active_ws = self.resolved_active_workspace();
         let next_status = {
             let mut state = self
                 .state
@@ -1381,21 +1391,13 @@ impl MobileLodyClient {
                 MobileFacadeState::Running { .. } => None,
                 _ if has_port => {
                     state.facade.transition_to_running(true);
-                    Some(
-                        state
-                            .facade
-                            .to_mobile_status(state.active_workspace.as_ref()),
-                    )
+                    Some(state.facade.to_mobile_status(active_ws.as_ref()))
                 }
                 _ => {
                     let reason =
                         "unavailable: client_port or production storage not attached".to_string();
                     state.facade.transition_to_degraded(reason);
-                    Some(
-                        state
-                            .facade
-                            .to_mobile_status(state.active_workspace.as_ref()),
-                    )
+                    Some(state.facade.to_mobile_status(active_ws.as_ref()))
                 }
             }
         };
@@ -1754,10 +1756,9 @@ impl MobileLodyClient {
 
     /// Returns the current lifecycle status of this mobile client handle.
     pub fn status(&self) -> MobileClientStatus {
+        let active_ws = self.resolved_active_workspace();
         match self.state.lock() {
-            Ok(state) => state
-                .facade
-                .to_mobile_status(state.active_workspace.as_ref()),
+            Ok(state) => state.facade.to_mobile_status(active_ws.as_ref()),
             Err(_) => MobileClientStatus::Degraded {
                 reason: "client state lock poisoned".to_string(),
             },
@@ -1806,11 +1807,7 @@ impl MobileLodyClient {
     /// Updates whether the active workspace role is read-only (`viewer`/`guest`) without
     /// disabling Streams sync or E2EE unlock/ledger verification.
     pub fn set_workspace_read_only(&self, read_only: bool) -> Result<(), MobileClientError> {
-        let active_ws = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|st| st.active_workspace.clone());
+        let active_ws = self.resolved_active_workspace();
         if let Some(ws) = active_ws {
             if let Ok(mut by_ws) = self.workspace_read_only_by_ws.write() {
                 by_ws.insert(ws.clone(), read_only);
@@ -1859,16 +1856,22 @@ impl MobileLodyClient {
     /// Returns whether write operations are gated by a read-only workspace role for the active
     /// workspace (or default policy when no active workspace is selected).
     pub fn workspace_read_only(&self) -> bool {
-        let active_ws = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|st| st.active_workspace.clone());
-        if let Some(ws) = active_ws
-            && let Ok(by_ws) = self.workspace_read_only_by_ws.read()
-            && let Some(ro) = by_ws.get(&ws).copied()
+        let active_ws = self.resolved_active_workspace();
+        if let Some(ws) = active_ws {
+            if let Ok(guard) = self.client_runtime.read()
+                && let Some(ref rt) = *guard
+            {
+                return rt.workspace_read_only_for(&ws);
+            }
+            if let Ok(by_ws) = self.workspace_read_only_by_ws.read()
+                && let Some(ro) = by_ws.get(&ws).copied()
+            {
+                return ro;
+            }
+        } else if let Ok(guard) = self.client_runtime.read()
+            && let Some(ref rt) = *guard
         {
-            return ro;
+            return rt.workspace_read_only();
         }
         self.workspace_read_only.load(Ordering::Acquire)
     }
