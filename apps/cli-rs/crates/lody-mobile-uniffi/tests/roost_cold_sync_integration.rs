@@ -32,7 +32,9 @@ use lody_core::{
     AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
     ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
 };
-use lody_mobile_projection::{CheckTurnQuotaResult, QuotaReason, SendTurnResult};
+use lody_mobile_projection::{
+    CheckTurnQuotaResult, CreateSessionResult, QuotaReason, SendTurnResult,
+};
 use lody_ports::{
     MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult,
     SessionId, StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
@@ -40,7 +42,7 @@ use lody_ports::{
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{
     ClientRequest, DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp, RoomKey,
-    RoostBatchWrite, WirePatch, WirePatternSeg, WireValue,
+    RoostBatchWrite, RoostQuery, WirePatch, WirePatternSeg, WireValue,
 };
 use loro_repo_client::{
     ClientOptions, DocHandle, Namespace, NamespaceConfig, ReadMode, RepoClient, RoostWriteBatchOpts,
@@ -1366,6 +1368,370 @@ fn cold_roost_inspect_proposal_returns_unavailable_on_503_and_preserves_cached_o
             .expect("cached local Roost proposal notice MUST remain inspectable during transient 503");
         assert_eq!(cached_503_ok, warm_ok);
 
+        drop(rt_b.stop().await);
+        drop(rt_a.stop().await);
+        drop(eng_b);
+        drop(eng_a);
+        drop(std::fs::remove_dir_all(&dir_b));
+        drop(std::fs::remove_dir_all(&dir_a));
+    });
+}
+
+async fn read_session_meta_fields(ns: &Namespace, sid: &SessionId) -> BTreeMap<String, Value> {
+    let sdoc = session_doc_id(sid);
+    let snap = ns
+        .meta()
+        .read(ReadMode::LocalOnly)
+        .await
+        .expect("read local meta");
+    let Some(rec) = snap.docs.get(&sdoc) else {
+        return BTreeMap::new();
+    };
+    if rec.deleted || rec.exists != Some(true) {
+        return BTreeMap::new();
+    }
+    rec.meta
+        .iter()
+        .map(|(k, v)| {
+            let json_val: Value =
+                serde_json::to_value(WireValue(v.clone())).expect("encode wire value");
+            (k.clone(), json_val)
+        })
+        .collect()
+}
+
+#[test]
+fn warm_client_create_session_and_tab_strictly_pull_meta_on_downgrade_deletion_and_http_faults() {
+    shared_test_runtime().block_on(async {
+        let dir_a = make_temp_dir("create-warm-a");
+        let dir_b = make_temp_dir("create-warm-b");
+        let cloud = SimStreamsCloud::new();
+        let ds_url = "http://sim.test".to_string();
+        let ws = WorkspaceId("ws-create-warm".to_string());
+        let sid_parent = SessionId("11111111-1111-4111-8111-111111111101".to_string());
+        let seed_a = [0x81u8; 32];
+        let seed_b = [0x82u8; 32];
+
+        let e2ee_a = Arc::new(PlaintextE2eeEngine::new(seed_a));
+        let e2ee_b = Arc::new(PlaintextE2eeEngine::new(seed_b));
+        e2ee_a.set_plaintext(&ws);
+        e2ee_b.set_plaintext(&ws);
+
+        let (eng_a, client_a, rt_a) = start_runtime(
+            &dir_a,
+            Some(ds_url.clone()),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_a),
+        )
+        .await;
+        let (eng_b, client_b, rt_b) = start_runtime(
+            &dir_b,
+            Some(ds_url),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_b),
+        )
+        .await;
+        attach_workspace(&rt_a, &ws).await;
+        attach_workspace(&rt_b, &ws).await;
+
+        let ns_a = client_a.namespace(&ws.0, NamespaceConfig::default());
+        let ns_b = client_b.namespace(&ws.0, NamespaceConfig::default());
+        let v5_caps = json!({ "sessionHistory": 5, "e2eeRoostStreams": 1 });
+
+        // Seed standard daemons (`protocolCapabilities` ONLY in `:meta`, omitted in `{ws}:mf:{mid}`).
+        seed_machine(&ns_a, &ws, "m-down", v5_caps.clone(), None).await;
+        seed_machine(&ns_a, &ws, "m-del", v5_caps, None).await;
+        seed_session_meta(&ns_a, &sid_parent, "m-down", true).await;
+        let _ = ns_a.sync_all(None).await.expect("Engine A initial push");
+
+        // Warm Engine B's catalog (`CatalogSyncCoordinator::remote_pulled == true`) and pull local
+        // `{ws}:mf:` rooms so Engine B holds warm cached `:meta` + `:mf:` snapshots.
+        for mid in ["m-down", "m-del"] {
+            let _ = ns_b
+                .flock(machine_flock_id(&ws, mid))
+                .scan(Default::default(), ReadMode::LocalOnly)
+                .await
+                .expect("b mf ensure");
+        }
+        let _ = ns_b
+            .sync_rooms(
+                vec![
+                    RoomKey::flock(machine_flock_id(&ws, "m-down")),
+                    RoomKey::flock(machine_flock_id(&ws, "m-del")),
+                ],
+                Some("default"),
+                true,
+            )
+            .await
+            .expect("Engine B pulls :mf: rooms");
+        let _ = rt_b
+            .runtime_call(Some(&ws), "requestCatalog", json!({ "workspaceId": ws.0 }))
+            .await
+            .expect("warm Engine B catalog");
+
+        // Warm baseline: before remote downgrade, `createSession(preferRoost: true)` creates Roost.
+        let sid_baseline = SessionId("11111111-1111-4111-8111-111111111102".to_string());
+        let baseline_res: CreateSessionResult = serde_json::from_value(
+            rt_b.runtime_call(
+                Some(&ws),
+                "createSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_baseline.0,
+                    "machineId": "m-down",
+                    "agentConfigId": "cfg-codex",
+                    "preferRoost": true,
+                }),
+            )
+            .await
+            .expect("baseline createSession"),
+        )
+        .expect("decode baseline createSession");
+        assert!(matches!(baseline_res, CreateSessionResult::Created { .. }));
+        assert_eq!(
+            read_session_meta_fields(&ns_b, &sid_baseline)
+                .await
+                .get("historyBackend"),
+            Some(&json!("roost")),
+            "baseline v5 machine must create a Roost session"
+        );
+
+        // Remote `:meta` mutations pushed by Engine A WITHOUT any WS push to warm Engine B:
+        // 1. Downgrade `m-down` in `:meta` to `{ sessionHistory: 4 }` (`:mf:` still omits caps).
+        // 2. Delete `machine-m-del` from `:meta` (leaving Engine B's stale local `:mf:` intact).
+        ns_a.meta()
+            .batch(
+                vec![
+                    set_doc_meta_field(
+                        "machine-m-down",
+                        "protocolCapabilities",
+                        wire_val(&json!({ "sessionHistory": 4 })),
+                    ),
+                    FlockOp::Delete {
+                        key: flock_key(&["e", "machine-m-del"]),
+                    },
+                    FlockOp::Delete {
+                        key: flock_key(&["m", "machine-m-del", "id"]),
+                    },
+                    FlockOp::Delete {
+                        key: flock_key(&["m", "machine-m-del", "name"]),
+                    },
+                    FlockOp::Delete {
+                        key: flock_key(&["m", "machine-m-del", "ownerUserId"]),
+                    },
+                    FlockOp::Delete {
+                        key: flock_key(&["m", "machine-m-del", "protocolCapabilities"]),
+                    },
+                ],
+                None,
+            )
+            .await
+            .expect("downgrade m-down and delete m-del in :meta");
+        let _ = ns_a
+            .sync_all(None)
+            .await
+            .expect("Engine A push :meta mutations");
+
+        // (a) Warm Engine B `createSession(preferRoost: true)` on downgraded standard daemon
+        //     `m-down` MUST strictly pull `:meta` and fall back to `"loro"` (no Roost turns).
+        let sid_after_down = SessionId("11111111-1111-4111-8111-111111111103".to_string());
+        let down_res: CreateSessionResult = serde_json::from_value(
+            rt_b.runtime_call(
+                Some(&ws),
+                "createSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_after_down.0,
+                    "machineId": "m-down",
+                    "agentConfigId": "cfg-codex",
+                    "preferRoost": true,
+                    "prompt": "hello after remote downgrade",
+                    "turnId": "t-after-down",
+                }),
+            )
+            .await
+            .expect("createSession after downgrade"),
+        )
+        .expect("decode createSession after downgrade");
+        assert!(matches!(down_res, CreateSessionResult::Created { .. }));
+        assert_eq!(
+            read_session_meta_fields(&ns_b, &sid_after_down)
+                .await
+                .get("historyBackend"),
+            Some(&json!("loro")),
+            "warm createSession MUST pull live :meta and fall back to loro on remote v4 downgrade"
+        );
+        let roost_headers_down = ns_b
+            .roost(session_roost_id(&ws, &sid_after_down))
+            .read(
+                RoostQuery::Headers {
+                    before: None,
+                    after: None,
+                    limit: 64,
+                },
+                ReadMode::LocalOnly,
+            )
+            .await
+            .expect("read local roost headers");
+        let headers_json: Value =
+            serde_json::to_value(WireValue(roost_headers_down)).expect("encode roost headers");
+        let headers_arr = headers_json
+            .get("data")
+            .unwrap_or(&headers_json)
+            .get("headers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            headers_arr.is_empty(),
+            "downgraded createSession must not write any Roost turn, got {headers_json}"
+        );
+
+        // (b) Warm Engine B `createTab` on Roost parent (`preferRoost` inherited from parent)
+        //     MUST also strictly pull `:meta` and fall back to `"loro"` after remote downgrade.
+        let sid_tab_down = SessionId("11111111-1111-4111-8111-111111111104".to_string());
+        let tab_down_res: CreateSessionResult = serde_json::from_value(
+            rt_b.runtime_call(
+                Some(&ws),
+                "createTab",
+                json!({
+                    "workspaceId": ws.0,
+                    "parentSessionId": sid_parent.0,
+                    "sessionId": sid_tab_down.0,
+                    "title": "Tab after downgrade",
+                }),
+            )
+            .await
+            .expect("createTab after downgrade"),
+        )
+        .expect("decode createTab after downgrade");
+        assert!(matches!(tab_down_res, CreateSessionResult::Created { .. }));
+        assert_eq!(
+            read_session_meta_fields(&ns_b, &sid_tab_down)
+                .await
+                .get("historyBackend"),
+            Some(&json!("loro")),
+            "warm createTab on Roost parent MUST fall back to loro after remote :meta downgrade"
+        );
+
+        // (c) Warm Engine B `createSession(preferRoost: true)` on machine deleted from live `:meta`
+        //     MUST NOT commit `"roost"` via stale `snap.machine_rows` or local `{ws}:mf:m-del`.
+        let sid_after_del = SessionId("11111111-1111-4111-8111-111111111105".to_string());
+        let del_res: CreateSessionResult = serde_json::from_value(
+            rt_b.runtime_call(
+                Some(&ws),
+                "createSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_after_del.0,
+                    "machineId": "m-del",
+                    "agentConfigId": "cfg-codex",
+                    "preferRoost": true,
+                }),
+            )
+            .await
+            .expect("createSession after machine deletion"),
+        )
+        .expect("decode createSession after deletion");
+        assert!(matches!(del_res, CreateSessionResult::Created { .. }));
+        assert_eq!(
+            read_session_meta_fields(&ns_b, &sid_after_del)
+                .await
+                .get("historyBackend"),
+            Some(&json!("loro")),
+            "warm createSession MUST NOT resurrect a machine deleted from live :meta as roost"
+        );
+
+        // (d) Under `:meta` HTTP 403 (`SimFault::Forbidden`), BOTH `createSession(preferRoost: true)`
+        //     and `createTab` on a Roost parent MUST fail closed with `Forbidden` without writing `:meta`.
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Forbidden))
+            .await;
+        let sid_403 = SessionId("11111111-1111-4111-8111-111111111106".to_string());
+        let err_403 = rt_b
+            .runtime_call(
+                Some(&ws),
+                "createSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_403.0,
+                    "machineId": "m-down",
+                    "agentConfigId": "cfg-codex",
+                    "preferRoost": true,
+                }),
+            )
+            .await
+            .expect_err("createSession(preferRoost: true) must fail closed on :meta 403");
+        assert_eq!(err_403.kind, PortErrorKind::Forbidden);
+        assert!(read_session_meta_fields(&ns_b, &sid_403).await.is_empty());
+
+        let sid_tab_403 = SessionId("11111111-1111-4111-8111-111111111107".to_string());
+        let tab_err_403 = rt_b
+            .runtime_call(
+                Some(&ws),
+                "createTab",
+                json!({
+                    "workspaceId": ws.0,
+                    "parentSessionId": sid_parent.0,
+                    "sessionId": sid_tab_403.0,
+                    "title": "Tab 403",
+                }),
+            )
+            .await
+            .expect_err("createTab on Roost parent must fail closed on :meta 403");
+        assert_eq!(tab_err_403.kind, PortErrorKind::Forbidden);
+        assert!(
+            read_session_meta_fields(&ns_b, &sid_tab_403)
+                .await
+                .is_empty()
+        );
+
+        // (e) Under `:meta` HTTP 503 (`SimFault::Retryable`), BOTH `createSession(preferRoost: true)`
+        //     and `createTab(preferRoost: true)` MUST fail closed with `Unavailable` without writing `:meta`.
+        cloud
+            .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
+            .await;
+        let sid_503 = SessionId("11111111-1111-4111-8111-111111111108".to_string());
+        let err_503 = rt_b
+            .runtime_call(
+                Some(&ws),
+                "createSession",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_503.0,
+                    "machineId": "m-down",
+                    "agentConfigId": "cfg-codex",
+                    "preferRoost": true,
+                }),
+            )
+            .await
+            .expect_err("createSession(preferRoost: true) must fail closed on :meta 503");
+        assert_eq!(err_503.kind, PortErrorKind::Unavailable);
+        assert!(read_session_meta_fields(&ns_b, &sid_503).await.is_empty());
+
+        let sid_tab_503 = SessionId("11111111-1111-4111-8111-111111111109".to_string());
+        let tab_err_503 = rt_b
+            .runtime_call(
+                Some(&ws),
+                "createTab",
+                json!({
+                    "workspaceId": ws.0,
+                    "parentSessionId": sid_parent.0,
+                    "sessionId": sid_tab_503.0,
+                    "title": "Tab 503",
+                    "preferRoost": true,
+                }),
+            )
+            .await
+            .expect_err("createTab(preferRoost: true) must fail closed on :meta 503");
+        assert_eq!(tab_err_503.kind, PortErrorKind::Unavailable);
+        assert!(
+            read_session_meta_fields(&ns_b, &sid_tab_503)
+                .await
+                .is_empty()
+        );
+
+        cloud.set_sticky_fault(SimOp::Any, "%3Ameta", None).await;
         drop(rt_b.stop().await);
         drop(rt_a.stop().await);
         drop(eng_b);

@@ -76,7 +76,7 @@ fn parse_positive_protocol_version(value: Option<&Value>) -> u64 {
     0
 }
 
-fn machine_fields_from_rows(
+pub(crate) fn machine_fields_from_rows(
     meta_rows: &[FlockRow],
     machine_id: &str,
 ) -> Option<BTreeMap<String, Value>> {

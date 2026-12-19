@@ -25,9 +25,10 @@ use serde_json::{Value, json};
 use super::roost_access::{
     RoostReadSync, assert_roost_write_allowed, assert_roost_write_allowed_local,
     check_encrypted_e2ee_write_gate, check_workspace_e2ee_read_pregate,
-    find_latest_roost_user_turn, is_roost_session, machine_rows_declare_protocol_capabilities,
-    pregate_workspace_write, read_session_doc_root_strict,
-    resolve_new_session_history_backend_from_sources, roost_read_sync,
+    find_latest_roost_user_turn, is_roost_session, machine_fields_from_rows,
+    machine_rows_declare_protocol_capabilities, pregate_workspace_write,
+    read_session_doc_root_strict, resolve_new_session_history_backend_from_sources,
+    roost_read_sync,
 };
 use super::roost_ops::{
     RoostRespondPermissionArgs, find_loro_permission_item, map_roost_read_error,
@@ -1066,6 +1067,15 @@ pub(super) async fn handle_create_session(
     params: Value,
 ) -> PortResult<Value> {
     let parsed: CreateSessionParams = decode_params("createSession", params)?;
+    handle_create_session_inner(runtime, effective_workspace, parsed, false).await
+}
+
+async fn handle_create_session_inner(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    parsed: CreateSessionParams,
+    meta_already_pulled_strict: bool,
+) -> PortResult<Value> {
     let Some(ref ws_for_gate) = effective_workspace else {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
@@ -1081,6 +1091,27 @@ pub(super) async fn handle_create_session(
     let snap = catalog_coord
         .ensure_snapshot(!runtime.read_only_offline())
         .await?;
+    let security_mode = runtime.e2ee_engine().workspace_security_mode(&ws);
+    let encrypted = matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. });
+    let machine_id = parsed.machine_id.trim().to_string();
+    let agent_config_id = parsed.agent_config_id.trim().to_string();
+    let online_roost_remote = parsed.prefer_roost == Some(true)
+        && !runtime.read_only_offline()
+        && runtime.namespace_has_remote(&ws);
+    if online_roost_remote && !meta_already_pulled_strict {
+        let meta_sid = SessionId(format!("meta-cap-{machine_id}"));
+        super::roost_ops::pull_room_strict_bounded(
+            runtime,
+            &ns,
+            &ws,
+            &meta_sid,
+            RoomKey::meta(),
+            encrypted,
+            super::roost_ops::ROOST_RECOVERY_PULL_TIMEOUT_MS,
+            "meta_capability_sync_timeout",
+        )
+        .await?;
+    }
     let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
     let meta_rows = map_to_flock_rows(&scan.rows);
 
@@ -1122,8 +1153,6 @@ pub(super) async fn handle_create_session(
         ));
     }
 
-    let machine_id = parsed.machine_id.trim().to_string();
-    let agent_config_id = parsed.agent_config_id.trim().to_string();
     if machine_id.is_empty() || agent_config_id.is_empty() {
         return encode_result(
             "createSession",
@@ -1133,16 +1162,19 @@ pub(super) async fn handle_create_session(
         );
     }
 
-    let security_mode = runtime.e2ee_engine().workspace_security_mode(&ws);
-    let encrypted = matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. });
+    let meta_rows_non_empty = !meta_rows.is_empty();
+    let machine_omitted_from_live_meta =
+        meta_rows_non_empty && machine_fields_from_rows(&meta_rows, &machine_id).is_none();
     let mut fresh_rows = read_machine_rows(runtime, &ws, &machine_id).await;
-    if parsed.prefer_roost == Some(true)
-        && !runtime.read_only_offline()
-        && runtime.namespace_has_remote(&ws)
-        && fresh_rows
-            .as_deref()
-            .is_some_and(|rows| machine_rows_declare_protocol_capabilities(rows, &machine_id))
-    {
+    let local_mf_declares_caps = fresh_rows
+        .as_deref()
+        .or_else(|| {
+            (!meta_rows_non_empty)
+                .then(|| snap.machine_rows.get(&machine_id).map(Vec::as_slice))
+                .flatten()
+        })
+        .is_some_and(|rows| machine_rows_declare_protocol_capabilities(rows, &machine_id));
+    if online_roost_remote && !machine_omitted_from_live_meta && local_mf_declares_caps {
         let mf_sid = SessionId(format!("mf-cap-{machine_id}"));
         let mf_room = RoomKey::flock(crate::rooms::machine_flock_id(
             &ws,
@@ -1161,11 +1193,11 @@ pub(super) async fn handle_create_session(
         .await?;
         fresh_rows = read_machine_rows(runtime, &ws, &machine_id).await;
     }
-    let rows = fresh_rows
+    let agent_rows = fresh_rows
         .as_ref()
         .or_else(|| snap.machine_rows.get(&machine_id));
     let Some((cli_type, agent_type)) =
-        rows.and_then(|rows| resolve_agent_identity(rows, &machine_id, &agent_config_id))
+        agent_rows.and_then(|rows| resolve_agent_identity(rows, &machine_id, &agent_config_id))
     else {
         return encode_result(
             "createSession",
@@ -1174,8 +1206,17 @@ pub(super) async fn handle_create_session(
             },
         );
     };
+    let capability_rows = if machine_omitted_from_live_meta {
+        None
+    } else if meta_rows_non_empty {
+        fresh_rows.as_deref()
+    } else {
+        fresh_rows
+            .as_deref()
+            .or_else(|| snap.machine_rows.get(&machine_id).map(Vec::as_slice))
+    };
     let history_backend = resolve_new_session_history_backend_from_sources(
-        rows.map(Vec::as_slice),
+        capability_rows,
         &meta_rows,
         &machine_id,
         parsed.prefer_roost == Some(true)
@@ -1653,12 +1694,34 @@ pub(super) async fn handle_create_tab(
         ));
     };
     pregate_workspace_write(runtime, ws_for_gate).await?;
-    let (ws, _ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
+    let (ws, ns, catalog_coord) = resolve_s1_ctx(runtime, effective_workspace.clone()).await?;
     drop(
         catalog_coord
             .ensure_snapshot(!runtime.read_only_offline())
             .await?,
     );
+    let mut meta_already_pulled_strict = false;
+    if parsed.prefer_roost == Some(true)
+        && !runtime.read_only_offline()
+        && runtime.namespace_has_remote(&ws)
+    {
+        let security_mode = runtime.e2ee_engine().workspace_security_mode(&ws);
+        let encrypted = matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. });
+        let parent_trimmed = parsed.parent_session_id.trim();
+        let meta_sid = SessionId(format!("meta-cap-tab-{parent_trimmed}"));
+        super::roost_ops::pull_room_strict_bounded(
+            runtime,
+            &ns,
+            &ws,
+            &meta_sid,
+            RoomKey::meta(),
+            encrypted,
+            super::roost_ops::ROOST_RECOVERY_PULL_TIMEOUT_MS,
+            "meta_capability_sync_timeout",
+        )
+        .await?;
+        meta_already_pulled_strict = true;
+    }
     let scan = scan_flock_room_all(runtime.repo_client(), &ws, RoomKey::meta()).await?;
     let meta_rows = map_to_flock_rows(&scan.rows);
 
@@ -1734,14 +1797,13 @@ pub(super) async fn handle_create_tab(
         mcp_server_ids: None,
     };
 
-    let delegated_val = serde_json::to_value(delegated).map_err(|err| {
-        PortError::from_source(
-            PortErrorKind::Internal,
-            format!("serialize delegated createTab params: {err}"),
-            err,
-        )
-    })?;
-    handle_create_session(runtime, effective_workspace, delegated_val).await
+    handle_create_session_inner(
+        runtime,
+        effective_workspace,
+        delegated,
+        meta_already_pulled_strict,
+    )
+    .await
 }
 
 pub(super) async fn handle_control_turn(

@@ -15,19 +15,27 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2, ListedDeviceEntry};
 use lody_client::host_bridge::ClientHostBridge;
 use lody_client::{
     ClientCommand, ClientReply, ClientStartConfig, LodyClientPort, LodyClientRuntime,
 };
+use lody_core::today::seal_today_asset;
 use lody_core::{
     AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
     ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
 };
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientConfig, MobileClientError, MobileClientEvent,
-    MobileEventListener, MobileLodyClient, MobileProductionConfig, MobileTodayCommand,
-    create_mobile_lody_client, open_mobile_lody_client_production,
+    MobileEventListener, MobileKekCustodyBridge, MobileLodyClient, MobileProductionConfig,
+    MobileTodayCommand, MobileTodayPasteKind, create_mobile_lody_client,
+    open_mobile_lody_client_production,
 };
 use lody_ports::{
     MachineAccessCheck, MachineAccessDecision, PortError, PortErrorKind, PortResult,
@@ -141,10 +149,12 @@ impl ClientHostBridge for DummyHostBridge {
 struct RecordingE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     states: Mutex<BTreeMap<WorkspaceId, E2eeStateV2>>,
+    state_errors: Mutex<BTreeMap<WorkspaceId, PortError>>,
     write_device_note_calls: AtomicUsize,
     rpc_secret_send_calls: AtomicUsize,
     agent_config_rpc_calls: AtomicUsize,
     execute_write_calls: AtomicUsize,
+    content_grant_calls: AtomicUsize,
 }
 
 impl RecordingE2eeEngine {
@@ -152,10 +162,12 @@ impl RecordingE2eeEngine {
         Self {
             modes: Mutex::new(BTreeMap::new()),
             states: Mutex::new(BTreeMap::new()),
+            state_errors: Mutex::new(BTreeMap::new()),
             write_device_note_calls: AtomicUsize::new(0),
             rpc_secret_send_calls: AtomicUsize::new(0),
             agent_config_rpc_calls: AtomicUsize::new(0),
             execute_write_calls: AtomicUsize::new(0),
+            content_grant_calls: AtomicUsize::new(0),
         }
     }
 
@@ -167,15 +179,34 @@ impl RecordingE2eeEngine {
     }
 
     fn set_state(&self, ws: &WorkspaceId, state: E2eeStateV2) {
+        self.state_errors
+            .lock()
+            .expect("lock state_errors")
+            .remove(ws);
         self.states
             .lock()
             .expect("lock states")
             .insert(ws.clone(), state);
     }
 
+    fn set_state_error(&self, ws: &WorkspaceId, err: PortError) {
+        self.state_errors
+            .lock()
+            .expect("lock state_errors")
+            .insert(ws.clone(), err);
+    }
+
     fn clear_mode(&self, ws: &WorkspaceId) {
         self.modes.lock().expect("lock modes").remove(ws);
         self.states.lock().expect("lock states").remove(ws);
+        self.state_errors
+            .lock()
+            .expect("lock state_errors")
+            .remove(ws);
+    }
+
+    fn content_grant_calls(&self) -> usize {
+        self.content_grant_calls.load(Ordering::SeqCst)
     }
 
     fn total_write_calls(&self) -> usize {
@@ -247,12 +278,34 @@ impl ClientE2eeEngine for RecordingE2eeEngine {
     }
 
     async fn state_v2(&self, workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
+        if let Some(err) = self
+            .state_errors
+            .lock()
+            .expect("lock state_errors")
+            .get(workspace_id)
+            .cloned()
+        {
+            return Err(err);
+        }
         Ok(self
             .states
             .lock()
             .expect("lock states")
             .get(workspace_id)
             .cloned())
+    }
+
+    async fn content_grant(
+        &self,
+        workspace: &WorkspaceId,
+        _genesis: &str,
+    ) -> PortResult<StreamsSyncToken> {
+        self.content_grant_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(StreamsSyncToken {
+            token: format!("grant-{}", workspace.0),
+            sync_url: "http://127.0.0.1:9/streams".to_string(),
+            expires_at_epoch_ms: 4_102_444_800_000,
+        })
     }
 
     async fn list_devices_typed(
@@ -977,5 +1030,670 @@ fn p0_2_e2ee_write_uniffi_methods_and_client_command_e2ee_enforce_guest_offline_
     );
 
     client.stop().expect("stop client");
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[derive(Default)]
+struct MockAttachmentCloudInner {
+    ws_seq: usize,
+    reject_new_mints: bool,
+    workspaces: BTreeMap<String, MockAttachmentWs>,
+    chunks: BTreeMap<(String, String, u32), (String, Vec<u8>)>,
+}
+
+struct MockAttachmentWs {
+    genesis_hash: String,
+    records: Vec<Vec<u8>>,
+    record_hashes: Vec<String>,
+}
+
+#[derive(Clone)]
+struct MockAttachmentCloud {
+    origin: String,
+    jwt: String,
+    inner: Arc<Mutex<MockAttachmentCloudInner>>,
+}
+
+fn mock_convex_ok(value: Value) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::OK,
+        Json(json!({ "status": "success", "value": value })),
+    )
+}
+
+async fn handle_mock_convex_token(State(cloud): State<MockAttachmentCloud>) -> Json<Value> {
+    Json(json!({ "token": cloud.jwt }))
+}
+
+async fn handle_mock_convex_rpc(
+    State(cloud): State<MockAttachmentCloud>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let path = body
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
+    let mut guard = cloud.inner.lock().expect("lock mock attachment cloud");
+    match path.as_str() {
+        "e2eeWorkspaces:create" => {
+            let genesis_hex = args
+                .get("genesisRecordHex")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let genesis_bytes = hex::decode(genesis_hex).expect("decode genesis hex");
+            let hash_bytes = loro_e2ee::loro_e2ee_core::protocol::ledger::hash_record_bytes(
+                &genesis_bytes,
+                &loro_e2ee::loro_e2ee_core::ProtocolProfile::LODY_V1,
+            )
+            .expect("hash genesis");
+            let hash = hex::encode(hash_bytes);
+            guard.ws_seq += 1;
+            let ws_id = format!("ws-att-{}", guard.ws_seq);
+            guard.workspaces.insert(
+                ws_id.clone(),
+                MockAttachmentWs {
+                    genesis_hash: hash.clone(),
+                    records: vec![genesis_bytes],
+                    record_hashes: vec![hash.clone()],
+                },
+            );
+            mock_convex_ok(json!({
+                "workspaceId": ws_id,
+                "contentMode": "e2ee",
+                "contentModeVersion": 1,
+                "cryptoOrgId": hash,
+                "genesisHash": hash,
+                "activation": "control-only",
+                "name": args.get("name").and_then(Value::as_str).unwrap_or("ws"),
+                "slug": args.get("slug").and_then(Value::as_str).unwrap_or("ws"),
+            }))
+        }
+        "e2eeWorkspaces:appendRecord" => {
+            let ws_id = args
+                .get("workspaceId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let rec_hex = args.get("recordHex").and_then(Value::as_str).unwrap_or("");
+            let rec_bytes = hex::decode(rec_hex).expect("decode record hex");
+            let rec_hash_bytes = loro_e2ee::loro_e2ee_core::protocol::ledger::hash_record_bytes(
+                &rec_bytes,
+                &loro_e2ee::loro_e2ee_core::ProtocolProfile::LODY_V1,
+            )
+            .expect("hash record");
+            let rec_hash = hex::encode(rec_hash_bytes);
+            let ws = guard.workspaces.get_mut(&ws_id).expect("ws exists");
+            ws.records.push(rec_bytes);
+            ws.record_hashes.push(rec_hash.clone());
+            mock_convex_ok(json!({
+                "status": "committed",
+                "recordHash": rec_hash,
+                "historyPage": {
+                    "workspaceId": ws_id,
+                    "genesisHash": ws.genesis_hash,
+                    "checkpoint": {
+                        "headHash": ws.record_hashes.last().cloned().unwrap_or_default(),
+                        "length": ws.records.len(),
+                    },
+                    "startIndex": ws.records.len().saturating_sub(1),
+                    "recordsHex": [rec_hex],
+                    "position": format!("p1:{ws_id}:{}", ws.records.len()),
+                    "nextCursor": null,
+                }
+            }))
+        }
+        "e2eeWorkspaces:describe" => {
+            let ws_id = args
+                .get("workspaceId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ws = guard.workspaces.get(ws_id).expect("ws exists");
+            mock_convex_ok(json!({
+                "workspaceId": ws_id,
+                "contentMode": "e2ee",
+                "contentModeVersion": 1,
+                "cryptoOrgId": ws.genesis_hash,
+                "genesisHash": ws.genesis_hash,
+                "activation": "control-only",
+            }))
+        }
+        "e2eeWorkspaces:ledgerHead" => {
+            let ws_id = args
+                .get("workspaceId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ws = guard.workspaces.get(ws_id).expect("ws exists");
+            mock_convex_ok(json!({
+                "workspaceId": ws_id,
+                "genesisHash": ws.genesis_hash,
+                "checkpoint": {
+                    "headHash": ws.record_hashes.last().cloned().unwrap_or_default(),
+                    "length": ws.records.len(),
+                },
+            }))
+        }
+        "e2eeWorkspaces:history" => {
+            let ws_id = args
+                .get("workspaceId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let ws = guard.workspaces.get(ws_id).expect("ws exists");
+            let start = args.get("fromIndex").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let total = ws.records.len();
+            let head_hash = ws.record_hashes.last().cloned().unwrap_or_default();
+            let records_hex: Vec<String> = if start >= total {
+                Vec::new()
+            } else {
+                ws.records[start..].iter().map(hex::encode).collect()
+            };
+            mock_convex_ok(json!({
+                "workspaceId": ws_id,
+                "genesisHash": ws.genesis_hash,
+                "checkpoint": { "headHash": head_hash, "length": total },
+                "startIndex": start,
+                "recordsHex": records_hex,
+                "position": format!("p1:{ws_id}:{total}:{head_hash}"),
+                "nextCursor": null,
+            }))
+        }
+        "e2eeContent:contentStreamsToken" => {
+            if guard.reject_new_mints {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(
+                        json!({ "status": "error", "errorMessage": "minting frozen for phase 2" }),
+                    ),
+                );
+            }
+            let ws_id = args
+                .get("workspaceId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            mock_convex_ok(json!({
+                "bucketId": "lody-ec",
+                "token": format!("streams-tok-{ws_id}"),
+                "gatewayBaseUrl": format!("{}/streams", cloud.origin),
+                "expiresIn": 3600,
+                "attachmentToken": format!("att-tok-{ws_id}"),
+            }))
+        }
+        other => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "status": "error", "errorMessage": format!("unknown rpc {other}") })),
+        ),
+    }
+}
+
+async fn handle_mock_today_chunk(
+    State(cloud): State<MockAttachmentCloud>,
+    AxumPath((ws_id, asset_id, idx)): AxumPath<(String, String, u32)>,
+    headers: HeaderMap,
+) -> (StatusCode, Vec<u8>) {
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let guard = cloud.inner.lock().expect("lock mock attachment cloud");
+    match guard.chunks.get(&(ws_id, asset_id, idx)) {
+        Some((expected_tok, bytes)) if bearer == expected_tok => (StatusCode::OK, bytes.clone()),
+        Some(_) => (StatusCode::UNAUTHORIZED, Vec::new()),
+        None => (StatusCode::NOT_FOUND, Vec::new()),
+    }
+}
+
+fn sample_png_bytes(seed: u32) -> Vec<u8> {
+    let pixels = image::RgbaImage::from_fn(16, 16, |x, y| {
+        let v = x.wrapping_mul(31) ^ y.wrapping_mul(97) ^ seed;
+        image::Rgba([v as u8, (v >> 8) as u8, 128, 255])
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    pixels
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("encode png");
+    out.into_inner()
+}
+
+fn sample_asset_id(n: u32) -> String {
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut seed = u64::from(std::process::id()) << 20 | u64::from(n);
+    let tail: String = (0..26)
+        .map(|_| {
+            let c = ALPHABET[(seed % 32) as usize] as char;
+            seed = seed / 32 + 0x9E37_79B9;
+            c
+        })
+        .collect();
+    format!("ta_{tail}")
+}
+
+fn make_test_convex_jwt(sub: &str) -> String {
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"sub":"{sub}","exp":4102444800}}"#));
+    format!("{header}.{payload}.sig")
+}
+
+struct MockKekCustody;
+
+impl MobileKekCustodyBridge for MockKekCustody {
+    fn wrap_kek(&self, _: String, _: String, kek: Vec<u8>) -> Result<Vec<u8>, MobileClientError> {
+        Ok([&[0xA5][..], &kek].concat())
+    }
+    fn unwrap_kek(&self, _: String, _: String, w: Vec<u8>) -> Result<Vec<u8>, MobileClientError> {
+        match w.split_first() {
+            Some((0xA5, kek)) => Ok(kek.to_vec()),
+            _ => Err(MobileClientError::invalid_input("bad kek frame")),
+        }
+    }
+    fn delete_kek(&self, _: String, _: String) -> Result<(), MobileClientError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn p1_attachment_token_and_today_resolve_image_enforce_canonical_read_pregate_and_eviction() {
+    let rt = shared_test_runtime();
+    let dir = make_temp_dir("att-token-pregate");
+    let overlay_dir = make_temp_dir("att-token-overlay");
+
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let origin = format!("http://{addr}");
+    let cloud = MockAttachmentCloud {
+        origin: origin.clone(),
+        jwt: make_test_convex_jwt("u-gates"),
+        inner: Arc::new(Mutex::new(MockAttachmentCloudInner::default())),
+    };
+    let app = Router::new()
+        .route("/api/auth/convex/token", get(handle_mock_convex_token))
+        .route("/api/action", post(handle_mock_convex_rpc))
+        .route("/api/mutation", post(handle_mock_convex_rpc))
+        .route("/api/query", post(handle_mock_convex_rpc))
+        .route(
+            "/api/workspaces/{ws}/today-assets/{asset}/chunks/{idx}",
+            get(handle_mock_today_chunk),
+        )
+        .with_state(cloud.clone());
+    let server_task = rt.spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    // 1. Open real production `MobileLodyClient` backed by `MobileConvexControlBackend`.
+    let client = open_mobile_lody_client_production(MobileProductionConfig {
+        server_id: "selfhost-gates".to_string(),
+        base_data_dir: dir.to_string_lossy().into_owned(),
+        instance_id: "inst-att".to_string(),
+        control_api_url: origin.clone(),
+        auth_issuer_url: origin.clone(),
+        streams_sync_url: Some(format!("{origin}/streams")),
+        user_id: Some("u-gates".to_string()),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .expect("open production client");
+    client
+        .start(
+            Box::new(MockAuthBridge),
+            Some(Box::new(MockKekCustody)),
+            None,
+            Box::new(NoopEventListener),
+        )
+        .expect("start production client");
+
+    // 2. Create 6 real encrypted workspaces, mint & cache real attachment tokens in
+    //    `client.mobile_backend`, and paste one uncached encrypted Today image per workspace.
+    let date = "2026-12-19";
+    let mut seeded = Vec::new();
+    for idx in 1..=6u32 {
+        let created_json = client
+            .runtime_call(
+                "e2eeCreateWorkspace".to_string(),
+                json!({ "name": format!("Vault {idx}") }).to_string(),
+            )
+            .expect("e2eeCreateWorkspace");
+        let created: Value = serde_json::from_str(&created_json).expect("decode created ws");
+        let ws_id = WorkspaceId(
+            created["workspaceId"]
+                .as_str()
+                .expect("workspaceId")
+                .to_string(),
+        );
+        let genesis = created["genesisHash"]
+            .as_str()
+            .expect("genesisHash")
+            .to_string();
+        let token = client
+            .e2ee_attachment_token(ws_id.0.clone())
+            .expect("mint initial cached attachment token");
+        assert_eq!(token, format!("att-tok-{}", ws_id.0));
+
+        let png_bytes = sample_png_bytes(idx);
+        let asset = sample_asset_id(idx);
+        let sealed =
+            seal_today_asset(&ws_id.0, &asset, "image/png", &png_bytes).expect("seal today image");
+        {
+            let mut guard = cloud.inner.lock().expect("lock cloud");
+            for (chunk_idx, bytes) in sealed.chunks.iter().enumerate() {
+                guard.chunks.insert(
+                    (ws_id.0.clone(), asset.clone(), chunk_idx as u32),
+                    (token.clone(), bytes.clone()),
+                );
+            }
+        }
+        client
+            .today_open_page(
+                ws_id.0.clone(),
+                "u-gates".to_string(),
+                date.to_string(),
+                None,
+            )
+            .expect("open today page");
+        let pasted = client
+            .today_command(
+                ws_id.0.clone(),
+                "u-gates".to_string(),
+                date.to_string(),
+                MobileTodayCommand::PasteFragments {
+                    position_kind: MobileTodayPasteKind::PageEnd,
+                    node_id: None,
+                    offset: None,
+                    fragments_json: json!([{
+                        "text": format!("secret image {idx}"),
+                        "image": {
+                            "assetId": asset,
+                            "transport": "cloud",
+                            "mime": "image/png",
+                            "bytes": png_bytes.len(),
+                            "width": 16,
+                            "height": 16,
+                            "encryption": sealed.encryption,
+                        },
+                        "children": [],
+                    }])
+                    .to_string(),
+                },
+            )
+            .expect("paste encrypted today image");
+        let node_id = pasted
+            .page
+            .visible
+            .iter()
+            .find(|row| row.image.as_ref().is_some_and(|img| img.encrypted))
+            .expect("pasted encrypted image row")
+            .id
+            .clone();
+        seeded.push((ws_id, genesis, token, node_id, png_bytes));
+    }
+
+    // 3. Freeze background minting on the loopback cloud, then swap in a controlled
+    //    `RecordingE2eeEngine` port while keeping the real `client.mobile_backend` (with all 6
+    //    cached attachment tokens), `client.today`, and `client.production_plan` intact!
+    cloud.inner.lock().expect("lock cloud").reject_new_mints = true;
+    let e2ee = Arc::new(RecordingE2eeEngine::new());
+    let (helper_client, overlay_rt) = build_wired_client(&overlay_dir, false, Arc::clone(&e2ee));
+    client
+        .attach_client_port(Arc::clone(&overlay_rt) as Arc<dyn LodyClientPort>)
+        .expect("attach controlled client port");
+
+    let (ws_sealing, g_sealing, tok_sealing, node_sealing, png_sealing) = &seeded[0];
+    let (ws_upgrade, g_upgrade, _tok_upgrade, node_upgrade, _) = &seeded[1];
+    let (ws_wipe, g_wipe, _tok_wipe, node_wipe, _) = &seeded[2];
+    let (ws_locked, g_locked, _tok_locked, node_locked, _) = &seeded[3];
+    let (ws_unknown, g_unknown, _tok_unknown, node_unknown, _) = &seeded[4];
+    let (ws_corrupt, g_corrupt, _tok_corrupt, node_corrupt, _) = &seeded[5];
+
+    // --- Case 1: `SealingHeld` unlocked Guest reader MUST SUCCEED on both `e2ee_attachment_token`
+    //     (cached + force-refresh) AND `today_resolve_image`! ---
+    e2ee.set_mode(
+        ws_sealing,
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: g_sealing.clone(),
+        },
+    );
+    e2ee.set_state(
+        ws_sealing,
+        E2eeStateV2::SealingHeld {
+            workspace_id: ws_sealing.clone(),
+            epoch: Some(1),
+        },
+    );
+    client
+        .set_workspace_read_only_for(ws_sealing.0.clone(), true)
+        .expect("mark sealing_held ws as Guest");
+    overlay_rt.set_workspace_read_only_for(ws_sealing, true);
+
+    let untrimmed_sealing = format!("  {}  ", ws_sealing.0);
+    let sealing_tok = client
+        .e2ee_attachment_token(untrimmed_sealing.clone())
+        .expect("SealingHeld Guest must be allowed to read cached e2ee_attachment_token");
+    assert_eq!(sealing_tok, *tok_sealing);
+    assert_eq!(e2ee.content_grant_calls(), 0);
+
+    let resolved_path = client
+        .today_resolve_image(
+            untrimmed_sealing,
+            "u-gates".to_string(),
+            date.to_string(),
+            node_sealing.clone(),
+        )
+        .expect("SealingHeld Guest must be allowed to resolve & decrypt Today image");
+    assert_eq!(
+        std::fs::read(&resolved_path).expect("read decrypted today image"),
+        *png_sealing,
+        "today_resolve_image under SealingHeld must decrypt exact PNG bytes"
+    );
+
+    // Force-refresh under `SealingHeld` must pass the read pre-gate and invoke `content_grant`
+    // (rather than rejecting with Forbidden before reaching `content_grant`).
+    let grants_before = e2ee.content_grant_calls();
+    let force_err = client
+        .refresh_e2ee_attachment_token(ws_sealing.0.clone(), true)
+        .expect_err("RecordingE2eeEngine content_grant does not populate mobile_backend cache");
+    assert!(
+        matches!(
+            force_err,
+            MobileClientError::Failed { ref code, .. } if code == "upstream_unavailable"
+        ),
+        "SealingHeld force-refresh must pass canonical read pre-gate and reach post-grant cache check, got {force_err:?}"
+    );
+    assert_eq!(
+        e2ee.content_grant_calls(),
+        grants_before + 1,
+        "SealingHeld force-refresh must pass canonical read pre-gate and call content_grant"
+    );
+
+    // --- Cases 2..6: Terminal / blocked custody states MUST return exact canonical error AND
+    //     evict the cached attachment token from `mobile_backend`! ---
+    let blocked_cases: Vec<(&str, &WorkspaceId, &str, &str, &str)> = vec![
+        (
+            "UpgradeRequired",
+            ws_upgrade,
+            g_upgrade.as_str(),
+            node_upgrade.as_str(),
+            "e2ee_upgrade_required",
+        ),
+        (
+            "PendingWipe",
+            ws_wipe,
+            g_wipe.as_str(),
+            node_wipe.as_str(),
+            "e2ee_device_revoked",
+        ),
+        (
+            "Locked",
+            ws_locked,
+            g_locked.as_str(),
+            node_locked.as_str(),
+            "e2ee_workspace_locked",
+        ),
+        (
+            "Unknown",
+            ws_unknown,
+            g_unknown.as_str(),
+            node_unknown.as_str(),
+            "e2ee_workspace_locked",
+        ),
+        (
+            "CorruptCustody",
+            ws_corrupt,
+            g_corrupt.as_str(),
+            node_corrupt.as_str(),
+            "e2ee_workspace_locked",
+        ),
+    ];
+
+    e2ee.set_mode(
+        ws_upgrade,
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: g_upgrade.clone(),
+        },
+    );
+    e2ee.set_state(
+        ws_upgrade,
+        E2eeStateV2::UpgradeRequired {
+            workspace_id: ws_upgrade.clone(),
+            upgrade_required: "v99".to_string(),
+        },
+    );
+
+    e2ee.set_mode(
+        ws_wipe,
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: g_wipe.clone(),
+        },
+    );
+    e2ee.set_state(
+        ws_wipe,
+        E2eeStateV2::PendingWipe {
+            workspace_id: ws_wipe.clone(),
+            wiped_reason: "revoked".to_string(),
+        },
+    );
+
+    e2ee.set_mode(
+        ws_locked,
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: g_locked.clone(),
+        },
+    );
+    e2ee.set_state(
+        ws_locked,
+        E2eeStateV2::Locked {
+            workspace_id: ws_locked.clone(),
+            genesis_hash: Some(g_locked.clone()),
+        },
+    );
+
+    e2ee.clear_mode(ws_unknown);
+
+    e2ee.set_mode(
+        ws_corrupt,
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: g_corrupt.clone(),
+        },
+    );
+    e2ee.set_state_error(
+        ws_corrupt,
+        PortError::new(PortErrorKind::Internal, "corrupt custody store"),
+    );
+
+    for (label, ws, genesis, node_id, expected_msg) in blocked_cases {
+        let grants_pre = e2ee.content_grant_calls();
+        let tok_err = client
+            .e2ee_attachment_token(format!("  {}  ", ws.0))
+            .expect_err("blocked state e2ee_attachment_token must fail");
+        assert_forbidden_msg(
+            tok_err,
+            expected_msg,
+            &format!("{label} e2ee_attachment_token"),
+        );
+
+        let refresh_err = client
+            .refresh_e2ee_attachment_token(ws.0.clone(), true)
+            .expect_err("blocked state refresh_e2ee_attachment_token must fail");
+        assert_forbidden_msg(
+            refresh_err,
+            expected_msg,
+            &format!("{label} refresh_e2ee_attachment_token"),
+        );
+
+        let img_err = client
+            .today_resolve_image(
+                ws.0.clone(),
+                "u-gates".to_string(),
+                date.to_string(),
+                node_id.to_string(),
+            )
+            .expect_err("blocked state today_resolve_image must fail");
+        assert_forbidden_msg(
+            img_err,
+            expected_msg,
+            &format!("{label} today_resolve_image"),
+        );
+        assert_eq!(
+            e2ee.content_grant_calls(),
+            grants_pre,
+            "{label}: blocked state must fail BEFORE invoking content_grant"
+        );
+
+        // Prove cached attachment token was EVICTED from `mobile_backend`: switching back to
+        // `Unlocked` and calling `e2ee_attachment_token(..., false)` MUST NOT return the old
+        // cached token — it must call `engine.content_grant` again!
+        e2ee.set_mode(
+            ws,
+            WorkspaceSecurityMode::Encrypted {
+                genesis_hash: genesis.to_string(),
+            },
+        );
+        e2ee.set_state(
+            ws,
+            E2eeStateV2::Unlocked {
+                workspace_id: ws.clone(),
+                genesis_hash: genesis.to_string(),
+                epoch: Some(1),
+                can_seal_writes: true,
+                installed_epochs: vec![1],
+                write_grace_deadline_ms: None,
+            },
+        );
+        let post_evict_err = client.e2ee_attachment_token(ws.0.clone()).expect_err(
+            "evicted token must miss cache and call RecordingE2eeEngine::content_grant",
+        );
+        assert!(
+            matches!(
+                post_evict_err,
+                MobileClientError::Failed { ref code, .. } if code == "upstream_unavailable"
+            ),
+            "{label}: expected cache miss -> content_grant -> upstream_unavailable, got {post_evict_err:?}"
+        );
+        assert_eq!(
+            e2ee.content_grant_calls(),
+            grants_pre + 1,
+            "{label}: cached attachment token MUST have been evicted on failure"
+        );
+    }
+
+    // --- Case 7: Plaintext workspace still returns InvalidInput and evicts any stale token ---
+    let ws_plain = WorkspaceId("ws-att-plain".to_string());
+    e2ee.set_mode(&ws_plain, WorkspaceSecurityMode::Plaintext);
+    let plain_err = client
+        .e2ee_attachment_token(ws_plain.0.clone())
+        .expect_err("plaintext e2ee_attachment_token must fail with invalid_input");
+    assert!(
+        matches!(
+            plain_err,
+            MobileClientError::Failed { ref code, .. } if code == "invalid_input"
+        ),
+        "plaintext e2ee_attachment_token expected invalid_input, got {plain_err:?}"
+    );
+
+    server_task.abort();
+    client.stop().expect("stop client");
+    helper_client.stop().expect("stop helper client");
+    drop(std::fs::remove_dir_all(&overlay_dir));
     drop(std::fs::remove_dir_all(&dir));
 }

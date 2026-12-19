@@ -1946,13 +1946,16 @@ impl MobileLodyClient {
     }
 
     /// Mints (or returns cached unless `force_refresh` is true) a scoped encrypted attachment
-    /// token for `workspace_id`, failing closed when the workspace is locked or revoked.
+    /// token for `workspace_id`, enforcing the canonical E2EE read custody pre-gate
+    /// (`e2ee_upgrade_required` > `e2ee_device_revoked` > `e2ee_workspace_locked`) while
+    /// permitting unlocked `SealingHeld` / Guest readers.
     pub fn refresh_e2ee_attachment_token(
         &self,
         workspace_id: String,
         force_refresh: bool,
     ) -> Result<String, MobileClientError> {
-        if workspace_id.trim().is_empty() {
+        let trimmed = workspace_id.trim();
+        if trimmed.is_empty() {
             return Err(MobileClientError::invalid_input(
                 "workspace_id must not be empty",
             ));
@@ -1971,39 +1974,29 @@ impl MobileLodyClient {
             .ok_or_else(|| {
                 MobileClientError::unavailable("production backend is not attached on this client")
             })?;
-        let ws_id = WorkspaceId(workspace_id.trim().to_string());
-        let genesis_hash = match engine.workspace_security_mode(&ws_id) {
-            WorkspaceSecurityMode::Encrypted { genesis_hash } => genesis_hash,
-            WorkspaceSecurityMode::Plaintext => {
-                drop(backend.evict_attachment_token(&ws_id));
-                return Err(MobileClientError::invalid_input(format!(
-                    "workspace '{}' is plaintext; e2ee attachment token not applicable",
-                    ws_id.0
-                )));
-            }
-            WorkspaceSecurityMode::Unknown => {
-                drop(backend.evict_attachment_token(&ws_id));
-                return Err(MobileClientError::new(
-                    lody_ports::ErrorCode::Forbidden.as_str(),
-                    format!(
-                        "workspace '{}' security mode is unverified; attachment token blocked",
-                        ws_id.0
-                    ),
-                ));
-            }
-        };
-
-        let state = self.tokio_runtime.block_on(engine.state_v2(&ws_id))?;
-        if !matches!(state, Some(E2eeStateV2::Unlocked { .. })) {
+        let ws_id = WorkspaceId(trimmed.to_string());
+        let security_mode = engine.workspace_security_mode(&ws_id);
+        if matches!(security_mode, WorkspaceSecurityMode::Plaintext) {
+            drop(backend.evict_attachment_token(&ws_id));
+            return Err(MobileClientError::invalid_input(format!(
+                "workspace '{}' is plaintext; e2ee attachment token not applicable",
+                ws_id.0
+            )));
+        }
+        if let Err(err) = self
+            .tokio_runtime
+            .block_on(check_e2ee_read_pregate_for_engine(engine, &ws_id))
+        {
+            drop(backend.evict_attachment_token(&ws_id));
+            return Err(err.into());
+        }
+        let WorkspaceSecurityMode::Encrypted { genesis_hash } = security_mode else {
             drop(backend.evict_attachment_token(&ws_id));
             return Err(MobileClientError::new(
                 lody_ports::ErrorCode::Forbidden.as_str(),
-                format!(
-                    "workspace '{}' is locked or revoked; attachment token blocked",
-                    ws_id.0
-                ),
+                "e2ee_workspace_locked",
             ));
-        }
+        };
 
         if force_refresh {
             backend.evict_attachment_token(&ws_id)?;
