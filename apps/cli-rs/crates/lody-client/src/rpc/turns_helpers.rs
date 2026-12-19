@@ -472,6 +472,11 @@ pub(super) async fn publish_send_meta_cas(
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let next_updated = prev_updated.max(now_ms);
+        let prev_activity = fields
+            .get("lastUserActivityAt")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let next_activity = prev_activity.max(now_ms);
 
         let mut ops = vec![
             set_doc_meta_field(
@@ -482,7 +487,7 @@ pub(super) async fn publish_send_meta_cas(
             set_doc_meta_field(
                 &doc_id,
                 "lastUserActivityAt",
-                wire_value_from_json(&json!(now_ms))?,
+                wire_value_from_json(&json!(next_activity))?,
             ),
         ];
         if set_latest_pointer {
