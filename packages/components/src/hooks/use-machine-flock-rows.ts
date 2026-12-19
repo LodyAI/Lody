@@ -3,10 +3,12 @@ import { useAtomValue, useSetAtom, useStore } from 'jotai';
 import {
   getMachineFlockDocId,
   machineFlockKeys,
+  projectMachineAgentRow,
   readMachineFlockRowsFromFlock,
   serializeMachineFlockKey,
   type AcpCapabilityCacheEntry,
   type AgentConfigId,
+  type BuiltinRuntimeOverrides,
   type MachineFlockEvent,
   type MachineFlockRowFamily,
   type MachineFlockRow,
@@ -772,6 +774,7 @@ export function applyRefreshedCapability(
     | {
         configId: AgentConfigId;
         value: AcpCapabilityCacheEntry;
+        runtimeOverrides?: BuiltinRuntimeOverrides;
       }
     | null
     | undefined
@@ -782,9 +785,12 @@ export function applyRefreshedCapability(
   const key = machineFlockKeys.acpCapability(refreshedCapability.configId);
   const rowKey = serializeMachineFlockKey(key);
   const row = { key, value: refreshedCapability.value };
-  recordAppliedCapabilityOverride(runtime, normalizedMachineId, rowKey, row);
+  // Legacy configs expose the override and need its exact suffix for selector matching.
+  const normalizedRow = refreshedCapability.runtimeOverrides ? row : projectMachineAgentRow(row);
+  if (!normalizedRow) return;
+  recordAppliedCapabilityOverride(runtime, normalizedMachineId, rowKey, normalizedRow);
   notifyMachineFlockRowsCache(cacheKey, {
-    rows: { [rowKey]: row },
+    rows: { [rowKey]: normalizedRow },
     mode: 'merge',
   });
 }
@@ -861,6 +867,7 @@ export async function resyncMachineFlockRows(
     refreshedCapability?: {
       configId: AgentConfigId;
       value: AcpCapabilityCacheEntry;
+      runtimeOverrides?: BuiltinRuntimeOverrides;
     };
   } = {}
 ): Promise<void> {

@@ -273,9 +273,11 @@ export function useSessionDefaults(): SessionDefaults {
           });
           return;
         }
-        void refreshCapabilities({ machineId: config.machineId, configId: config.id }).catch(
-          () => {}
-        );
+        void refreshCapabilities({
+          machineId: config.machineId,
+          configId: config.id,
+          runtimeOverrides: config.runtimeOverrides,
+        }).catch(() => {});
       } finally {
         setOptimisticWrites((prev) => {
           if (prev[entryKey]?.token !== token) return prev;

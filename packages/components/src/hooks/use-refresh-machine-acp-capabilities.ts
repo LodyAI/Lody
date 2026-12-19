@@ -1,7 +1,12 @@
 import { useCallback } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import type { AgentConfigId, MachineAcpBinaryProgressMessage, MachineId } from '@lody/shared';
+import type {
+  AgentConfigId,
+  BuiltinRuntimeOverrides,
+  MachineAcpBinaryProgressMessage,
+  MachineId,
+} from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import {
@@ -51,6 +56,7 @@ export function useRefreshMachineAcpCapabilities() {
     async (args: {
       machineId: MachineId;
       configId: AgentConfigId;
+      runtimeOverrides?: BuiltinRuntimeOverrides;
       readModelOptions?: boolean;
       onModelOptionsProgress?: (progress: AcpModelOptionsRefreshProgress) => void;
     }) => {
@@ -95,7 +101,11 @@ export function useRefreshMachineAcpCapabilities() {
       // rooms receive Machine Flock updates directly, while unjoined callers
       // catch up asynchronously without blocking local UI on remote sync.
       const refreshedCapability = response.capability
-        ? { configId: response.configId, value: response.capability }
+        ? {
+            configId: response.configId,
+            value: response.capability,
+            runtimeOverrides: args.runtimeOverrides,
+          }
         : undefined;
       if (refreshedCapability) {
         applyRefreshedCapability(runtime, args.machineId, refreshedCapability);

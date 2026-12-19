@@ -1123,7 +1123,7 @@ describe('session ACP catalogs from Machine Flock', () => {
           { key: machineFlockKeys.acpCapability(configId), value: capability },
         ].map((row) => [serializeMachineFlockKey(row.key), row])
       );
-    store.set(runtimeAtom, {
+    const runtime = {
       workspaceId,
       workspaceSlug: workspaceId,
       repo: {
@@ -1138,7 +1138,8 @@ describe('session ACP catalogs from Machine Flock', () => {
           joinRoom: liveRoom().joinRoom,
         }),
       },
-    } as unknown as WorkspaceRuntime);
+    } as unknown as WorkspaceRuntime;
+    store.set(runtimeAtom, runtime);
     store.set(currentWorkspaceIdAtom, workspaceId);
     store.set(currentWorkspaceSlugAtom, workspaceId);
     store.set(machineMetaCacheAtom, {
@@ -1208,6 +1209,14 @@ describe('session ACP catalogs from Machine Flock', () => {
     config = { ...config, runtimeOverrides: undefined };
     await publish();
     expectCatalog(false);
+    act(() => {
+      applyRefreshedCapability(runtime, machineId, {
+        configId,
+        value: capability,
+      });
+    });
+    await flushMicrotasks();
+    expectCatalog(true);
     capability = { ...capability, sourceVersion: 'builtin-pi:test' };
     await publish();
     expectCatalog(true);
