@@ -14,7 +14,7 @@ import {
   type ProviderSetupTask,
   type WorkspaceId,
 } from '@lody/shared';
-import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms';
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom, userAtom } from '../src/atoms';
 import {
   cloudMachinesBetaEnabledAtom,
   developerModeEnabledAtom,
@@ -1394,8 +1394,19 @@ describe('CloudMachinesBetaPanel active lifecycle views', () => {
 
   it('renders empty, provisioning, error (member vs admin), and ready views without auto-creating', async () => {
     const store = createStore();
+    store.set(userAtom, { id: 'user-1' } as never);
     store.set(currentWorkspaceIdAtom, 'ws-beta' as WorkspaceId);
     store.set(currentWorkspaceSlugAtom, 'acme');
+    store.set(workspaceContentModeAtom, {
+      accountId: 'user-1',
+      workspaceId: 'ws-beta',
+      workspaceSlug: 'acme',
+      descriptor: {
+        workspaceId: 'ws-beta',
+        contentMode: 'plaintext',
+        contentModeVersion: 1,
+      },
+    });
     store.set(settingsDialogOpenAtom, true);
     store.set(developerModeEnabledAtom, true);
     store.set(cloudMachinesBetaEnabledAtom, true);
