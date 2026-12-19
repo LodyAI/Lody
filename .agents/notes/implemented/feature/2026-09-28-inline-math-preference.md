@@ -20,11 +20,12 @@ their dedicated renderers.
 
 `inlineMathEnabledAtom` stores the local preference under
 `lody-inline-math-enabled`. `MarkdownRenderer` reads it for every shared
-Markdown surface. When enabled, `normalizeTexMathDelimiters` also rewrites
-complete `\\(...\\)` pairs and the renderer adds the existing narrow
-`remarkSingleDollarTextMath` AST pass for single-dollar formulas. The pass skips
-code, links, existing math nodes, and other non-prose nodes; display math keeps
-its prior normalization and rendering.
+Markdown surface. When enabled, `normalizeTexMathDelimiters` normalizes
+complete `\\(...\\)` and single-dollar `$...$` pairs into `remark-math`'s
+inline double-dollar form before Markdown parsing so emphasis, angle brackets,
+backslash escapes, and autolinks cannot split or mangle formulas. The scanner
+skips code spans/blocks, Markdown links, bare URLs, and existing display/inline
+`$$...$$` math; display math keeps its prior normalization and rendering.
 
 This is an opt-in follow-up to the earlier [inline math simplification](../simplification/2026-09-16-remove-inline-markdown-math.md); that record remains the rationale for the default-off behavior.
 

@@ -403,6 +403,139 @@ End of synthetic document.`,
     expect(container?.querySelectorAll('.katex-display')).toHaveLength(0);
   });
 
+  it.each([false, true])(
+    'renders inline dollar math with emphasis, angle brackets, strikethrough, and TeX escapes when enabled (streaming=%s)',
+    async (isStreaming) => {
+      const store = createStore();
+      store.set(inlineMathEnabledAtom, true);
+      await renderMarkdownWithStore(
+        [
+          String.raw`Products $a*b + c*d$ and $x^* + y^*$, vectors $\mathbf{x}_i + x_{j}$,`,
+          String.raw`angle brackets $x <y> z$, strikethrough $a~~b + c~~d$, set $\{a, b\}$,`,
+          String.raw`matrix $\begin{pmatrix} a \\ b \end{pmatrix}$, prices $\$5$ and $\$$,`,
+          String.raw`and ratio $a/b.ts$.`,
+        ].join(' '),
+        store,
+        { isStreaming }
+      );
+      if (isStreaming) {
+        await act(async () => {
+          await import('@lobehub/streamdown');
+        });
+      }
+
+      const katexElements = container?.querySelectorAll('.katex') ?? [];
+      expect(katexElements).toHaveLength(10);
+      expect(container?.querySelectorAll('.katex-display')).toHaveLength(0);
+      expect(container?.querySelectorAll('.katex-error')).toHaveLength(0);
+      expect(container?.querySelector('em')).toBeNull();
+      expect(container?.querySelector('del')).toBeNull();
+      expect(container?.querySelector('button[title="a/b.ts"]')).toBeNull();
+
+      const annotations = Array.from(
+        container?.querySelectorAll('annotation[encoding="application/x-tex"]') ?? []
+      ).map((node) => node.textContent);
+      expect(annotations).toEqual([
+        'a*b + c*d',
+        'x^* + y^*',
+        String.raw`\mathbf{x}_i + x_{j}`,
+        'x <y> z',
+        'a~~b + c~~d',
+        String.raw`\{a, b\}`,
+        String.raw`\begin{pmatrix} a \\ b \end{pmatrix}`,
+        String.raw`\$5`,
+        String.raw`\$`,
+        'a/b.ts',
+      ]);
+    }
+  );
+
+  it.each([false, true])(
+    'renders multiline inline parenthesis math as inline KaTeX and stops at blank lines (streaming=%s)',
+    async (isStreaming) => {
+      const store = createStore();
+      store.set(inlineMathEnabledAtom, true);
+      await renderMarkdownWithStore(
+        [
+          'Before \\(a +',
+          'b\\) after.',
+          '',
+          '\\(c +',
+          'd\\)',
+          '',
+          'CRLF \\(e +\r',
+          'f\\) end.',
+          '',
+          '> Quote \\(g +',
+          '> h\\) tail.',
+          '',
+          'Unclosed \\(u +',
+          '',
+          'next paragraph v\\).',
+        ].join('\n'),
+        store,
+        { isStreaming }
+      );
+      if (isStreaming) {
+        await act(async () => {
+          await import('@lobehub/streamdown');
+        });
+      }
+
+      expect(container?.querySelectorAll('.katex')).toHaveLength(4);
+      expect(container?.querySelectorAll('.katex-display')).toHaveLength(0);
+      expect(container?.querySelectorAll('.katex-error')).toHaveLength(0);
+
+      const annotations = Array.from(
+        container?.querySelectorAll('annotation[encoding="application/x-tex"]') ?? []
+      ).map((node) => node.textContent);
+      expect(annotations).toEqual(['a + b', 'c + d', 'e + f', 'g + h']);
+      expect(container?.querySelector('blockquote .katex')).not.toBeNull();
+      expect(container?.textContent).toContain('Unclosed (u +');
+      expect(container?.textContent).toContain('next paragraph v).');
+    }
+  );
+
+  it('keeps default-off literal behavior and protects code, links, bare URLs, escaped dollars, and sibling formulas when enabled', async () => {
+    const complexOff = String.raw`Literal $a*b + c*d$ and \(a +` + '\n' + String.raw`b\).`;
+    await renderMarkdown(complexOff);
+    expect(container?.querySelectorAll('.katex')).toHaveLength(0);
+    expect(container?.querySelector('em')?.textContent).toBe('b + c');
+    expect(container?.textContent).toContain('(a +\nb).');
+
+    const store = createStore();
+    store.set(inlineMathEnabledAtom, true);
+    await renderMarkdownWithStore(
+      [
+        String.raw`Escaped \$5 and \$10 stay literal; single-tilde math $a~b + c~d$ renders.`,
+        '',
+        'Link [routes/$org/$repo.tsx](https://example.com/$a/$b) and bare https://example.com/$x/$y and `$a*b + c*d$`.',
+        '',
+        String.raw`Lone $5 does not block \(x + y\).`,
+        '',
+        String.raw`Lone \( does not block $z + 1$.`,
+        '',
+        '$$',
+        String.raw`\text{price} = \$5`,
+        '$$',
+      ].join('\n'),
+      store
+    );
+
+    expect(container?.querySelectorAll('.katex')).toHaveLength(4);
+    expect(container?.querySelectorAll('.katex-display')).toHaveLength(1);
+    expect(container?.querySelectorAll('.katex-error')).toHaveLength(0);
+    expect(container?.querySelector('del')).toBeNull();
+    expect(container?.textContent).toContain('Escaped $5 and $10 stay literal;');
+    expect(container?.querySelector('code')?.textContent).toBe('$a*b + c*d$');
+    const links = Array.from(container?.querySelectorAll('a') ?? []);
+    expect(links.map((link) => link.getAttribute('href'))).toEqual([
+      'https://example.com/$a/$b',
+      'https://example.com/$x/$y',
+    ]);
+    expect(links[0]?.textContent).toBe('routes/$org/$repo.tsx');
+  });
+
   const copyRange = async (range: Range) => {
     await vi.dynamicImportSettled();
     const selection = document.getSelection()!;
