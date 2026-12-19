@@ -2731,3 +2731,122 @@ void test('makeDesktopKeyDelivery persists failed tasks across restarts and clea
   assert.deepEqual(afterDelivery.list('A', 'team'), [])
   afterDelivery.dropWorkspace('team', 'A')
 })
+
+void test('makeDesktopKeyDelivery does not write terminated or dropped in-flight tasks back to SQLite', async (t) => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { makeDesktopKeyDelivery, makeSqliteDesktopKeyDeliveryStore } =
+    await import('./e2ee-key-delivery.mts')
+  const dir = mkdtempSync(join(tmpdir(), 'lody-e2ee-delivery-term-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'key-delivery.sqlite')
+  const requestId = 'cc'.repeat(16)
+  const device = 'dd'.repeat(32)
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const makeDelivery = (generation, mode) => {
+    const clock = fakeKeyDeliveryTimers()
+    return makeDesktopKeyDelivery({
+      identity: () => ({ userId: 'A', generation }),
+      now: () => 1_000,
+      timers: () => clock.timers,
+      remember: () => {},
+      code: (err) => (err instanceof Error ? err.message : 'e2ee_network'),
+      scope: () => (work) =>
+        Effect.runPromise(
+          work({
+            accountId: 'A',
+            readers: new Map(),
+            bootstrap: { deviceCredential: () => Effect.succeed('cred') },
+            host: {
+              open: () => Effect.void,
+              beginCloseWorkspace: () => Effect.succeed(Effect.void),
+              status: () => Effect.succeed({ hasCurrentKey: true, position: 'p1' }),
+              keyDeliveryTarget: () => Effect.succeed(true),
+              distributeKeys: () =>
+                mode === 'terminal'
+                  ? Effect.fail(new Error('e2ee_member_removed'))
+                  : Effect.tryPromise({
+                      try: async () => {
+                        entered.resolve()
+                        await release.promise
+                        throw new Error('AbortError')
+                      },
+                      catch: (err) => err
+                    }),
+              keyDeliveryEvidence: () => Effect.succeed('delivered')
+            }
+          })
+        ),
+      cloud: async () => ({
+        accountId: 'A',
+        client: {
+          mailbox: () => ({}),
+          staging: () => ({}),
+          history: () => Effect.succeed({ recordsHex: [], nextCursor: null })
+        }
+      }),
+      run: (_account, effect) => Effect.runPromise(effect),
+      store: makeSqliteDesktopKeyDeliveryStore(() => dbPath)
+    })
+  }
+
+  // Case 1: permanent terminal failure mid-round must not resurrect as interrupted.
+  const first = makeDelivery(1, 'terminal')
+  first.track('A', 'team', requestId, device)
+  await first.idle('A', 'team')
+  assert.deepEqual(makeDelivery(2, 'terminal').list('A', 'team'), [])
+
+  // Case 2: workspace drop mid-round must not resurrect as interrupted.
+  const second = makeDelivery(3, 'drop')
+  second.track('A', 'team', requestId, device)
+  await entered.promise
+  const wait = second.idle('A', 'team')
+  second.dropWorkspace('team', 'A')
+  release.resolve()
+  await wait
+  assert.deepEqual(makeDelivery(4, 'drop').list('A', 'team'), [])
+})
+
+void test('makeSqliteDesktopKeyDeliveryStore scopes workspace removal to accountId and preserves other accounts on reset', async (t) => {
+  const { existsSync, mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { makeSqliteDesktopKeyDeliveryStore } = await import('./e2ee-key-delivery.mts')
+  const dir = mkdtempSync(join(tmpdir(), 'lody-e2ee-delivery-acct-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const sharedDb = join(dir, 'shared-key-delivery.sqlite')
+  const store = makeSqliteDesktopKeyDeliveryStore(() => sharedDb)
+  const reqA = '11'.repeat(16)
+  const reqB = '22'.repeat(16)
+  store.upsert('A', 'team', {
+    requestId: reqA,
+    device: 'aa'.repeat(32),
+    state: 'failed',
+    code: 'e2ee_network',
+    attempts: 1,
+    retryAt: 5_000
+  })
+  store.upsert('B', 'team', {
+    requestId: reqB,
+    device: 'bb'.repeat(32),
+    state: 'pending',
+    attempts: 0,
+    retryAt: 0
+  })
+
+  // Resetting Account B on a fresh store instance (cold start) deletes only B's row.
+  const coldStore = makeSqliteDesktopKeyDeliveryStore(() => sharedDb)
+  coldStore.removeWorkspace('team', 'B')
+  assert.deepEqual(coldStore.list('B', 'team'), [])
+  assert.deepEqual(
+    coldStore.list('A', 'team').map((r) => r.requestId),
+    [reqA]
+  )
+
+  // Cold-start delete on a nonexistent per-account DB does not create an empty file.
+  const missingDb = join(dir, 'missing.sqlite')
+  makeSqliteDesktopKeyDeliveryStore(() => missingDb).removeWorkspace('team', 'C')
+  assert.equal(existsSync(missingDb), false)
+})

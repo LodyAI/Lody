@@ -56,18 +56,13 @@ export function WorkspaceJoinRequestRoute() {
       appOrigin,
       loginPathname: `${basePath}/login`,
     });
-    const send = (
-      authClient as {
-        sendVerificationEmail?: (input: {
-          email: string;
-          callbackURL?: string;
-        }) => Promise<unknown>;
-      }
-    ).sendVerificationEmail;
-    if (typeof send !== 'function') {
+    const client = authClient as {
+      sendVerificationEmail?: (input: { email: string; callbackURL?: string }) => Promise<unknown>;
+    };
+    if (typeof client.sendVerificationEmail !== 'function') {
       throw new Error('verification_unavailable');
     }
-    const response = await send.call(authClient, { email: targetEmail, callbackURL });
+    const response = await client.sendVerificationEmail({ email: targetEmail, callbackURL });
     const authError = getAuthResponseError(response);
     if (authError) {
       throw new Error(authError.message ?? 'verification_failed');

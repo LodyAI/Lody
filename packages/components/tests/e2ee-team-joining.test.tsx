@@ -2110,6 +2110,41 @@ describe('encrypted team joining', () => {
       expect(container.textContent).toContain('e2ee.team.desktopRequired');
       expect(button('e2ee.team.openDesktop')).toBeDefined();
       expect(button('e2ee.team.signIn')).toBeDefined();
+
+      // Even when Web injects a browser runtime, unauthenticated Web users can hand off to Desktop.
+      const browserRuntime = {
+        prepareMemberJoin: async () => ({ requestId: 'r1', state: 'pending' as const }),
+        pendingMemberJoin: async () => null,
+        claimMemberJoin: async () => ({ state: 'pending' as const, ready: false }),
+      };
+      await render(
+        <E2eeMemberJoin
+          key="with-browser-runtime"
+          offer={offer}
+          runtime={browserRuntime}
+          accountId={null}
+          preview={{
+            status: 'available',
+            offer,
+            workspaceName: 'Team',
+            workspaceSlug: 'team',
+            recipientEmailMasked: null,
+            matchesRecipient: null,
+          }}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={() => {}}
+          onHomeRequested={() => {}}
+        />
+      );
+      await settle();
+      expect(button('e2ee.team.openDesktop')).toBeDefined();
+      expect(
+        Array.from(container.querySelectorAll('a')).find(
+          (a) => a.textContent === 'e2ee.team.downloadDesktop'
+        )
+      ).toBeDefined();
+      expect(button('e2ee.team.signIn')).toBeDefined();
     } finally {
       (window as unknown as { __LODY_ELECTRON__?: boolean }).__LODY_ELECTRON__ = prevElectron;
     }

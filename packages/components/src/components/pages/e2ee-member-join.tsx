@@ -818,11 +818,10 @@ function JoinSession({
   const showDesktopHandoff =
     !loading &&
     !previewError &&
-    webDesktopOnly &&
     canOpenDesktop &&
     offerReadyForDesktop &&
     !request &&
-    (!accountId || emailVerified);
+    (!accountId || (webDesktopOnly && emailVerified));
   const descriptionText =
     message === 'e2ee.team.wrongEmail' && available?.recipientEmailMasked
       ? t('e2ee.team.wrongEmailFor', { invited: available.recipientEmailMasked })

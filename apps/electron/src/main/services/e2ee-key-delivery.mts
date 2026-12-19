@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { chmodSync, mkdirSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Cause, Deferred, Effect } from 'effect'
@@ -138,10 +138,11 @@ export function makeSqliteDesktopKeyDeliveryStore(
   databasePath: (accountId: string) => string
 ): DesktopKeyDeliveryStore {
   const handles = new Map<string, { accountId: string; db: DatabaseSync }>()
-  const open = (accountId: string): DatabaseSync | null => {
+  const open = (accountId: string, create = false): DatabaseSync | null => {
     const path = databasePath(accountId)
     const existing = handles.get(path)
     if (existing) return existing.db
+    if (!create && !existsSync(path)) return null
     try {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
       const db = new DatabaseSync(path)
@@ -211,7 +212,7 @@ export function makeSqliteDesktopKeyDeliveryStore(
       }
     },
     upsert(accountId, workspaceId, entry) {
-      const db = open(accountId)
+      const db = open(accountId, true)
       if (!db) return
       try {
         db.prepare(
@@ -630,6 +631,7 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
         active.abort = () => {}
         if (active.waking) {
           active.waking = false
+          if (slot.aborted) return
           for (const delivery of covered) {
             if (delivery.state !== 'delivering') continue
             delivery.state = 'pending'
@@ -659,38 +661,43 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
   function finish(accountId: string, workspaceId: string, slot: KeyDeliverySlot) {
     const waking = slot.active?.waking === true
     slot.active = undefined
-    // An unexpected exception must not leave a request shown as sending forever:
-    // anything still delivering becomes retryable on the next due poll.
-    const now = nowOrZero()
-    for (const [requestId, delivery] of slot.requests) {
-      if (delivery.state !== 'delivering') continue
-      if (waking) {
-        delivery.state = 'pending'
-        delivery.retryAt = 0
-        delete delivery.code
-        slot.autoRetries = 0
+    const owned = slots.get(keyOf(accountId, workspaceId)) === slot
+    const persistAllowed = owned && !slot.aborted && current(accountId, slot)
+    if (persistAllowed) {
+      // An unexpected exception must not leave a request shown as sending forever:
+      // anything still delivering becomes retryable on the next due poll.
+      const now = nowOrZero()
+      for (const [requestId, delivery] of slot.requests) {
+        if (delivery.state !== 'delivering') continue
+        if (waking) {
+          delivery.state = 'pending'
+          delivery.retryAt = 0
+          delete delivery.code
+          slot.autoRetries = 0
+          persist(accountId, workspaceId, requestId, delivery)
+          continue
+        }
+        delivery.attempts += 1
+        delivery.state = 'failed'
+        delivery.code = KEY_DELIVERY_INTERRUPTED
+        delivery.retryAt = retryAt(now, delivery.attempts)
         persist(accountId, workspaceId, requestId, delivery)
-        continue
-      }
-      delivery.attempts += 1
-      delivery.state = 'failed'
-      delivery.code = KEY_DELIVERY_INTERRUPTED
-      delivery.retryAt = retryAt(now, delivery.attempts)
-      persist(accountId, workspaceId, requestId, delivery)
-      try {
-        logMemberKeys('key-delivery', requestId, {
-          state: 'failed',
-          code: KEY_DELIVERY_INTERRUPTED
-        })
-      } catch {
-        /* Diagnostics never block the reset. */
+        try {
+          logMemberKeys('key-delivery', requestId, {
+            state: 'failed',
+            code: KEY_DELIVERY_INTERRUPTED
+          })
+        } catch {
+          /* Diagnostics never block the reset. */
+        }
       }
     }
     for (const requestId of [...slot.firstPasses.keys()]) {
       const delivery = slot.requests.get(requestId)
-      if (!delivery || delivery.state !== 'pending') settleFirstPass(slot, requestId)
+      if (!delivery || delivery.state !== 'pending' || !persistAllowed)
+        settleFirstPass(slot, requestId)
     }
-    schedule(accountId, workspaceId)
+    if (persistAllowed) schedule(accountId, workspaceId)
   }
   /** Never rejects: every outcome is recorded on the covered requests. One fiber per slot;
    * a call while it runs asks for the follow-up pass and shares its completion. */

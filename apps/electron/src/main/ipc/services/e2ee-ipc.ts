@@ -3055,8 +3055,10 @@ export class E2eeIpc extends ProductWindowIpcService {
       (input.workspaceId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(input.workspaceId))
     )
       throw new Error('e2ee_invalid-input')
+    const { userId: accountId } = getIpcServiceDeps().authService.getCachedSessionIdentity()
+    if (!accountId) throw new Error('e2ee_account_unavailable')
     // A reset identity cannot deliver; its pending deliveries end and never reopen it.
-    this.dropKeyDeliveryWorkspace(input.workspaceId)
+    this.dropKeyDeliveryWorkspace(input.workspaceId, accountId)
     return resetDesktopE2eeIdentity({ workspaceId: input.workspaceId, resetId: input.resetId })
   }
   @IpcMethod()
