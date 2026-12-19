@@ -493,111 +493,74 @@ for (const backend of ['loro'] as const)
       });
       data.dispose();
     });
-    it('attaches fallback permissions past queued user tail only when latest assistant is active', async () => {
+    it('routes fallback permissions past queued user tail and only targets finalized entries with finalized-continuation', async () => {
       const data = create();
-      await data.commands.appendTurn(row('u1', 'user'));
-      await data.commands.appendTurn({ ...row('active-assistant'), items: [] });
-      await data.commands.appendTurn({ ...row('u2-queued', 'user'), status: 'pending' });
-      const request = {
-        sessionId: 'acp',
-        toolCall: { toolCallId: 'tc-before-stream', title: 'Bash', kind: 'execute' as const },
-        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' as const }],
-      };
-      expect(
-        (
-          await data.commands.applyHistoryAction({
+      const applyPerm = (
+        requestId: string,
+        toolCallId: string,
+        target?: { mode: 'active' | 'finalized-continuation'; assistantEntryId: string }
+      ) =>
+        data.commands
+          .applyHistoryAction({
             kind: 'permission-request',
-            requestId: 'req-queued-tail',
-            request,
+            requestId,
+            request: {
+              sessionId: 'acp',
+              toolCall: { toolCallId, title: 'Bash', kind: 'execute' },
+              options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+            },
+            ...(target ? { target } : {}),
           })
-        ).matched
-      ).toBe(true);
-      expect((await data.history.readAll())[1]?.items).toMatchObject([
-        { toolCallId: 'tc-before-stream', permissionRequest: { requestId: 'req-queued-tail' } },
-      ]);
+          .then((r) => r.matched);
 
-      await data.commands.applyHistoryAction({
-        kind: 'finish-assistant',
-        turnId: 'active-assistant',
-        endedAt: 100,
-      });
-      expect(
-        (
-          await data.commands.applyHistoryAction({
-            kind: 'permission-request',
-            requestId: 'req-after-finish',
-            request: { ...request, toolCall: { ...request.toolCall, toolCallId: 'tc-late' } },
-          })
-        ).matched
-      ).toBe(false);
-      data.dispose();
-    });
-    it('attaches to a finalized assistant only with an explicit finalized-continuation target (existing and fallback tool)', async () => {
-      const data = create();
       await data.commands.appendTurn({
         ...row('earlier-finished'),
         finished: true,
         endedAt: 50,
         items: [{ type: 'tool_call', toolCallId: 'tc-bg', status: 'completed' }],
       });
+      await data.commands.appendTurn(row('u1', 'user'));
       await data.commands.appendTurn({
-        ...row('continuation-assistant'),
-        finished: true,
-        endedAt: 100,
+        ...row('current-assistant'),
         items: [{ type: 'tool_call', toolCallId: 'tc-bg', status: 'pending' }],
       });
-      const request = {
-        sessionId: 'acp',
-        toolCall: { toolCallId: 'tc-bg', title: 'Run follow-up', kind: 'execute' as const },
-        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' as const }],
-      };
+      await data.commands.appendTurn({ ...row('u2-queued', 'user'), status: 'pending' });
+
+      // Walks past queued user turn while latest assistant is active.
+      expect(await applyPerm('req-queued', 'tc-queued')).toBe(true);
+
+      // Once finalized: unaddressed fallback and active mode refuse; finalized-continuation attaches
+      // both to existing tool_call and missing-tool fallback without touching earlier finished entries.
+      await data.commands.applyHistoryAction({
+        kind: 'finish-assistant',
+        turnId: 'current-assistant',
+        endedAt: 100,
+      });
+      expect(await applyPerm('req-late', 'tc-late')).toBe(false);
       expect(
-        (
-          await data.commands.applyHistoryAction({
-            kind: 'permission-request',
-            requestId: 'req-active-mode',
-            request,
-            target: { mode: 'active', assistantEntryId: 'continuation-assistant' },
-          })
-        ).matched
+        await applyPerm('req-active-mode', 'tc-bg', {
+          mode: 'active',
+          assistantEntryId: 'current-assistant',
+        })
       ).toBe(false);
 
-      const continuationTarget = {
+      const target = {
         mode: 'finalized-continuation',
-        assistantEntryId: 'continuation-assistant',
+        assistantEntryId: 'current-assistant',
       } as const;
-      expect(
-        (
-          await data.commands.applyHistoryAction({
-            kind: 'permission-request',
-            requestId: 'req-bg',
-            request,
-            target: continuationTarget,
-          })
-        ).matched
-      ).toBe(true);
-      expect(
-        (
-          await data.commands.applyHistoryAction({
-            kind: 'permission-request',
-            requestId: 'req-bg-fallback',
-            request: {
-              ...request,
-              toolCall: { toolCallId: 'tc-bg-new', title: 'Ask follow-up', kind: 'execute' },
-            },
-            target: continuationTarget,
-          })
-        ).matched
-      ).toBe(true);
+      expect(await applyPerm('req-bg', 'tc-bg', target)).toBe(true);
+      expect(await applyPerm('req-bg-new', 'tc-bg-new', target)).toBe(true);
+
       const turns = await data.history.readAll();
       expect(turns[0]?.items?.[0]).toEqual({
         type: 'tool_call',
         toolCallId: 'tc-bg',
         status: 'completed',
       });
-      expect(turns[1]?.items).toMatchObject([
+      expect(turns[2]?.items).toMatchObject([
         { toolCallId: 'tc-bg', permissionRequest: { requestId: 'req-bg' } },
-        { toolCallId: 'tc-bg-new', permissionRequest: { requestId: 'req-bg-fallback' } },
+        { toolCallId: 'tc-queued', permissionRequest: { requestId: 'req-queued' } },
+        { toolCallId: 'tc-bg-new', permissionRequest: { requestId: 'req-bg-new' } },
       ]);
       data.dispose();
     });

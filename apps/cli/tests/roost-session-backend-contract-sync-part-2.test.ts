@@ -680,46 +680,38 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     await fixture.backend.appendHistoryTurn(nativeAssistant('a-2'));
     await fixture.backend.appendHistoryTurn({ ...nativeUser('u-queued'), status: 'pending' });
 
-    const req = (toolCallId: string) => ({
-      sessionId: 'acp-test',
-      toolCall: { toolCallId, title: 'Bash', kind: 'execute' as const },
-      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' as const }],
-    });
-    // Fallback walks past the queued user turn to the active assistant a-2.
-    expect(
-      (
-        await fixture.backend.applyHistoryAction({
+    const applyPerm = (
+      requestId: string,
+      toolCallId: string,
+      target?: { mode: 'active' | 'finalized-continuation'; assistantEntryId: string }
+    ) =>
+      fixture.backend
+        .applyHistoryAction({
           kind: 'permission-request',
-          requestId: 'req-queued',
-          request: req('tc-queued'),
+          requestId,
+          request: {
+            sessionId: 'acp-test',
+            toolCall: { toolCallId, title: 'Bash', kind: 'execute' },
+            options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+          },
+          ...(target ? { target } : {}),
         })
-      ).matched
-    ).toBe(true);
-    // Finalize a-2: active target refuses, finalized-continuation attaches to a-2 without touching a-1.
+        .then((r) => r.matched);
+
+    expect(await applyPerm('req-queued', 'tc-queued')).toBe(true);
     await fixture.backend.applyHistoryAction({
       kind: 'finish-assistant',
       turnId: 'a-2',
       endedAt: 200,
     });
     expect(
-      (
-        await fixture.backend.applyHistoryAction({
-          kind: 'permission-request',
-          requestId: 'req-refused',
-          request: req('tc-shared'),
-          target: { mode: 'active', assistantEntryId: 'a-2' },
-        })
-      ).matched
+      await applyPerm('req-refused', 'tc-shared', { mode: 'active', assistantEntryId: 'a-2' })
     ).toBe(false);
     expect(
-      (
-        await fixture.backend.applyHistoryAction({
-          kind: 'permission-request',
-          requestId: 'req-bg',
-          request: req('tc-shared'),
-          target: { mode: 'finalized-continuation', assistantEntryId: 'a-2' },
-        })
-      ).matched
+      await applyPerm('req-bg', 'tc-shared', {
+        mode: 'finalized-continuation',
+        assistantEntryId: 'a-2',
+      })
     ).toBe(true);
     expect(await fixture.backend.readTurn('a-1')).toMatchObject({
       state: 'ready',
