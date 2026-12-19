@@ -153,6 +153,8 @@ type SessionDispatchWatcherDeps = {
   // keeps failing with an auth-looking error (likely an invalid/revoked token),
   // so a sustained problem is surfaced rather than silently retried forever.
   onFatalAuthFailure?: (error: Error) => void;
+  /** Returns true while this daemon owns a live in-flight permission/question prompt for the session. */
+  hasPendingPermissionRequest?: (sessionId: SessionId) => boolean;
   tonboHold?: TonboHoldHandle;
 };
 
@@ -1450,6 +1452,7 @@ export class SessionDispatchWatcher {
         meta,
         history: [] as SessionHistoryInput[], // deferred — only needed after guard checks
         ...this.deps.executionService.getExecutionSnapshot(sessionId),
+        hasPendingPermissionRequest: this.deps.hasPendingPermissionRequest?.(sessionId) ?? false,
       };
 
       const guardAction = resolveSessionDispatchAction(
