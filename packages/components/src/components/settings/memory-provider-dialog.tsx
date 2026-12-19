@@ -667,7 +667,10 @@ function MemoryProviderPane({
             <span {...stylex.props(catalog.meta)}>
               {t(
                 stage.kind === 'local_only'
-                  ? 'settings.memory.everme.otherMachine'
+                  ? [
+                      `settings.memory.everme.otherMachine.${provider.id}`,
+                      'settings.memory.everme.otherMachine',
+                    ]
                   : 'settings.memory.everme.updateLody',
                 { provider: provider.name }
               )}
