@@ -22,6 +22,7 @@ use store::{
 
 use crate::cloud_link::{E2eeWorkspaceAccessProvider, SecretString, WorkspaceStreamMode};
 use crate::convex_client::LoroStreamsAuthToken;
+use crate::convex_client::RemotePairingExpired;
 use crate::e2ee_backend::{ConvexE2eeBackend, ConvexE2eeBackendConfig};
 use crate::e2ee_machine_backend::{
     E2eeDeviceAccessArgs, E2eeMachineBackend, E2eeMachineBackendConfig,
@@ -2915,13 +2916,11 @@ async fn fetch_and_verify_ledger_for_join(
 }
 
 fn map_remote_pairing_error(err: PortError, claimed: bool) -> PortError {
-    if err
-        .message()
-        .contains("e2ee_pairing_expired_create_new_command")
-    {
-        return PortError::new(
+    if RemotePairingExpired::is_error(&err) {
+        return PortError::from_source(
             PortErrorKind::InvalidInput,
             "e2ee_pairing_expired_create_new_command",
+            RemotePairingExpired,
         );
     }
     match err.code {
@@ -2977,18 +2976,23 @@ mod map_remote_pairing_error_tests {
 
     #[test]
     fn explicit_server_expiry_never_becomes_retry_or_invalid_command() {
-        for (code, claimed) in [
-            (ErrorCode::Timeout, false),
-            (ErrorCode::Timeout, true),
-            (ErrorCode::InvalidInput, false),
-            (ErrorCode::InvalidInput, true),
+        for (kind, claimed) in [
+            (PortErrorKind::Timeout, false),
+            (PortErrorKind::Timeout, true),
+            (PortErrorKind::InvalidInput, false),
+            (PortErrorKind::InvalidInput, true),
         ] {
             let mapped = map_remote_pairing_error(
-                PortError::with_code(code, "e2ee_pairing_expired_create_new_command"),
+                PortError::from_source(
+                    kind,
+                    "e2ee_pairing_expired_create_new_command",
+                    RemotePairingExpired,
+                ),
                 claimed,
             );
             assert_eq!(mapped.kind, PortErrorKind::InvalidInput);
             assert_eq!(mapped.message(), "e2ee_pairing_expired_create_new_command");
+            assert!(RemotePairingExpired::is_error(&mapped));
         }
     }
 }

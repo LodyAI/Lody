@@ -1,5 +1,6 @@
 //! Remote claim routing and polling. Only locally computed confirmation fields leave this boundary.
 use super::{CustodyProtection, E2eeMachineLifecycleController, map_remote_pairing_error};
+use crate::convex_client::RemotePairingExpired;
 use lody_core::e2ee::machine_pairing::{
     E2eeMachinePairingClaimRequest, RemoteMachineCommandV2, RemoteMachinePairingState,
 };
@@ -11,9 +12,7 @@ use lody_ports::{ErrorCode, PortError, PortErrorKind, PortResult};
 const PAIRING_CLAIM_TIMEOUT_RETRIES: u32 = 3;
 
 fn is_transient_pairing_timeout(err: &PortError) -> bool {
-    !err.message()
-        .contains("e2ee_pairing_expired_create_new_command")
-        && err.code == ErrorCode::Timeout
+    !RemotePairingExpired::is_error(err) && err.code == ErrorCode::Timeout
 }
 
 async fn claim_with_timeout_retries<'a, R: ?Sized, T, F, Fut>(
@@ -324,7 +323,8 @@ mod custody_prepare_tests {
 #[cfg(test)]
 mod timeout_retry_tests {
     use super::{PAIRING_CLAIM_TIMEOUT_RETRIES, claim_with_timeout_retries};
-    use lody_ports::{ErrorCode, PortError, PortErrorKind};
+    use crate::convex_client::RemotePairingExpired;
+    use lody_ports::{PortError, PortErrorKind};
     use std::cell::Cell;
     use std::time::Duration;
 
@@ -392,9 +392,10 @@ mod timeout_retry_tests {
             assert!(std::ptr::eq(seen, &req));
             calls.set(calls.get() + 1);
             async move {
-                Err::<(), _>(PortError::with_code(
-                    ErrorCode::Timeout,
+                Err::<(), _>(PortError::from_source(
+                    PortErrorKind::Timeout,
                     "e2ee_pairing_expired_create_new_command",
+                    RemotePairingExpired,
                 ))
             }
         })
