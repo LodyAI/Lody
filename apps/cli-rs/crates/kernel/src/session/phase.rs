@@ -164,8 +164,39 @@ impl SessionState {
         }
     }
 
-    /// Returns `true` if `requested_turn_id` targets the currently active turn (or live
-    /// out-of-turn retained work).
+    fn last_allocated_generation(&self) -> Option<Generation> {
+        self.next_generation
+            .0
+            .checked_sub(1)
+            .filter(|&g| g > 0)
+            .map(Generation)
+    }
+
+    /// Generation of the warm agent performing live out-of-turn work, if any.
+    /// Returns `None` for quiet idle sessions and never fabricates `Generation(0)`.
+    fn live_out_of_turn_generation(&self, now_ms: u64) -> Option<Generation> {
+        if !self.has_live_out_of_turn_work(now_ms) {
+            return None;
+        }
+        match &self.phase {
+            SessionPhase::Idle {
+                retained_turn: Some(r),
+                warm_agent: Some(_),
+            } => Some(r.generation),
+            SessionPhase::Idle {
+                retained_turn: None,
+                warm_agent: Some(_),
+            } => self.last_allocated_generation(),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `requested_turn_id` targets the currently active turn or live
+    /// out-of-turn work.
+    ///
+    /// Invariant: when `Idle { retained_turn: None }` still has live out-of-turn work (for
+    /// example after `SilentNoOutput`), any non-blank target matches because no retained
+    /// turn ID exists; blank/whitespace targets never match in any phase.
     pub fn cancel_target_matches(&self, requested_turn_id: &str) -> bool {
         match &self.phase {
             SessionPhase::Preparing { invocation, .. } => {
@@ -187,7 +218,10 @@ impl SessionState {
             SessionPhase::Idle {
                 retained_turn: None,
                 ..
-            } => self.has_live_out_of_turn_work(self.last_observed_clock_ms),
+            } => {
+                !requested_turn_id.trim().is_empty()
+                    && self.has_live_out_of_turn_work(self.last_observed_clock_ms)
+            }
             SessionPhase::Archived => false,
         }
     }
@@ -1776,8 +1810,8 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                 return actions;
             }
             state.inbox.paused |= pause_inbox;
-            let had_live_out_of_turn =
-                state.has_live_out_of_turn_work(state.last_observed_clock_ms);
+            let out_of_turn_interrupt_gen =
+                state.live_out_of_turn_generation(state.last_observed_clock_ms);
             if matches!(
                 state.native_activity,
                 NativeSessionActivity::Running | NativeSessionActivity::Background
@@ -1792,11 +1826,7 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                     if let Some(r) = &mut retained_turn {
                         r.late_activity_until_ms = None;
                     }
-                    if had_live_out_of_turn && warm_agent.is_some() {
-                        let generation = retained_turn
-                            .as_ref()
-                            .map(|r| r.generation)
-                            .unwrap_or(Generation(state.next_generation.0.saturating_sub(1)));
+                    if let Some(generation) = out_of_turn_interrupt_gen {
                         actions.push(KernelAction::InterruptAgent { generation });
                     }
                     actions.push(KernelAction::ClearRunningPresence);

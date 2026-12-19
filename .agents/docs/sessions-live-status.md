@@ -71,14 +71,18 @@ this page is the full text of the rules summarised there.
   lifecycle; they never enter pending-apply history or issue a steer RPC. Native
   requests already submitted keep the delivery/recovery rules in the
   [history-write contract](../../specs/session-history-writes.md). This barrier
-  affects routing only; it must not relight Working UI or enable
-  Stop. That pre-start label is additionally suppressed whenever the
-  status chip has an active connection/machine problem (`statusStripState !=
-null`: browser offline, machine removed or offline) — the chip owns that story,
-  and "Starting…" next to "machine offline" is a contradiction. `isSessionWorking`
-  (Stop visibility, busy-send queue routing) shares the SAME time-bounded
-  pre-start signal, so a stalled dispatch no longer holds the composer in a busy
-  state either.
+  affects busy-send routing only; it must not relight Working UI. Stop
+  availability and its target turn are resolved together by
+  `resolveSessionStopAction` (`session-context-compaction.ts`), which exposes
+  Stop for an unfinished assistant turn (so a dead turn can still be closed),
+  for live presence including out-of-turn activity, or for a pausable goal —
+  never for the time-bounded `hasPendingDispatch` pre-start window. That
+  pre-start label is additionally suppressed whenever the status chip has an
+  active connection/machine problem (`statusStripState != null`: browser
+  offline, machine removed or offline) — the chip owns that story, and
+  "Starting…" next to "machine offline" is a contradiction. `isSessionWorking`
+  (busy-send queue routing) shares the SAME time-bounded pre-start signal, so a
+  stalled dispatch no longer holds the composer in a busy state either.
 
 ## Stop and retained queue drafts
 

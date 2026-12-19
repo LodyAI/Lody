@@ -13,7 +13,7 @@ import {
   AgentPromptRejectedBeforeInsertError,
   AgentPromptTransportAmbiguousError,
 } from '@/agent/runtime/session-runtime';
-import { Cause, Duration, Effect, Exit, Fiber } from 'effect';
+import { Cause, Deferred, Duration, Effect, Exit, Fiber } from 'effect';
 import { TestClock } from 'effect/testing';
 import { describe, expect, it } from 'vitest';
 import {
@@ -22,6 +22,10 @@ import {
   createPromptHandoffRun,
   drainCancelledPromptEffect,
   resolveOperationBatchDeliveryStatus,
+  stopOutOfTurnActivityEffect,
+  type OutOfTurnRetireReason,
+  type OutOfTurnStopMode,
+  type StopOutOfTurnActivityHooks,
 } from './turn-prompt-lifecycle';
 
 describe('turn-prompt-lifecycle (L5 Effect v4)', () => {
@@ -218,5 +222,185 @@ describe('turn-prompt-lifecycle (L5 Effect v4)', () => {
     );
 
     expect(result).toEqual(['active:turn-1', 'handoff:turn-1->turn-2', 'abortSteerWait', 'drain']);
+  });
+
+  it('stops out-of-turn activity deterministically with TestClock across compliant, unresponsive, failure, and interrupt paths', async () => {
+    const runScenario = <A>(
+      body: (
+        makeHooks: (
+          mode: OutOfTurnStopMode,
+          overrides?: Partial<StopOutOfTurnActivityHooks>
+        ) => {
+          hooks: StopOutOfTurnActivityHooks;
+          cleared: Array<'late-stream' | 'all'>;
+          retires: OutOfTurnRetireReason[];
+          cancelErrors: string[];
+          retireErrors: string[];
+          setLateActive: (v: boolean) => void;
+          setNativeRunning: (v: boolean) => void;
+          settleSignal: Deferred.Deferred<void>;
+          isUnsubscribed: () => boolean;
+        }
+      ) => Effect.Effect<A>
+    ) =>
+      Effect.runPromise(
+        Effect.gen(function* () {
+          const makeHooks = (
+            mode: OutOfTurnStopMode,
+            overrides: Partial<StopOutOfTurnActivityHooks> = {}
+          ) => {
+            let lateActive = mode._tag === 'LateStream';
+            let nativeRunning = mode._tag === 'NativeRunning';
+            let unsubscribed = false;
+            const cleared: Array<'late-stream' | 'all'> = [];
+            const retires: OutOfTurnRetireReason[] = [];
+            const cancelErrors: string[] = [];
+            const retireErrors: string[] = [];
+            const settleSignal = Deferred.makeUnsafe<void>();
+            const hooks: StopOutOfTurnActivityHooks = {
+              mode,
+              cancelDrainMs: 5_000,
+              agentCleanupMs: 5_000,
+              isStillEligible: () => true,
+              canClearOutOfTurnPresence: () => true,
+              isNativeWorkRunning: () => nativeRunning,
+              isLateActivityActive: () => lateActive,
+              clearOutOfTurnPresence: (scope) => {
+                cleared.push(scope);
+                lateActive = false;
+                if (scope === 'all') nativeRunning = false;
+              },
+              sendCancel: () => Effect.void,
+              awaitSettled: Deferred.await(settleSignal).pipe(
+                Effect.onInterrupt(() =>
+                  Effect.sync(() => {
+                    unsubscribed = true;
+                  })
+                )
+              ),
+              retireSession: () => Effect.void,
+              onCancelFailed: (err) =>
+                Effect.sync(() => {
+                  cancelErrors.push(err instanceof Error ? err.message : String(err));
+                }),
+              onRetire: (reason) =>
+                Effect.sync(() => {
+                  retires.push(reason);
+                }),
+              onRetireFailed: (err) =>
+                Effect.sync(() => {
+                  retireErrors.push(err instanceof Error ? err.message : String(err));
+                }),
+              ...overrides,
+            };
+            return {
+              hooks,
+              cleared,
+              retires,
+              cancelErrors,
+              retireErrors,
+              setLateActive: (v: boolean) => {
+                lateActive = v;
+              },
+              setNativeRunning: (v: boolean) => {
+                nativeRunning = v;
+              },
+              settleSignal,
+              isUnsubscribed: () => unsubscribed,
+            };
+          };
+          return yield* body(makeHooks);
+        }).pipe(Effect.provide(TestClock.layer()))
+      );
+
+    // 1. LateStream compliant (trailing frame in 1s grace, silent thereafter) preserves warm agent.
+    await runScenario((makeHooks) =>
+      Effect.gen(function* () {
+        const s = makeHooks({ _tag: 'LateStream' });
+        const fiber = yield* Effect.forkChild(stopOutOfTurnActivityEffect(s.hooks));
+        yield* Effect.yieldNow;
+        s.setLateActive(true); // trailing in-flight chunk during 1s grace
+        yield* TestClock.adjust(Duration.millis(1_000));
+        expect(s.cleared).toEqual(['late-stream', 'late-stream']);
+        yield* TestClock.adjust(Duration.millis(4_000));
+        expect(yield* Fiber.join(fiber)).toEqual({ _tag: 'Settled' });
+        expect(s.retires).toEqual([]);
+      })
+    );
+
+    // 2. LateStream unresponsive (keeps streaming past 1s grace) retires at cancelDrainMs and clears 'all'.
+    await runScenario((makeHooks) =>
+      Effect.gen(function* () {
+        const s = makeHooks({ _tag: 'LateStream' });
+        const fiber = yield* Effect.forkChild(stopOutOfTurnActivityEffect(s.hooks));
+        yield* TestClock.adjust(Duration.millis(1_000));
+        s.setLateActive(true);
+        yield* TestClock.adjust(Duration.millis(4_000));
+        expect(yield* Fiber.join(fiber)).toEqual({
+          _tag: 'Retired',
+          reason: 'late-stream-continued',
+        });
+        expect(s.retires).toEqual(['late-stream-continued']);
+        expect(s.cleared.at(-1)).toBe('all');
+      })
+    );
+
+    // 3. NativeRunning compliant (settles via signal before deadline) preserves warm agent and clears 'all'.
+    await runScenario((makeHooks) =>
+      Effect.gen(function* () {
+        const s = makeHooks({ _tag: 'NativeRunning' });
+        const fiber = yield* Effect.forkChild(stopOutOfTurnActivityEffect(s.hooks));
+        yield* TestClock.adjust(Duration.millis(1_500));
+        s.setNativeRunning(false);
+        yield* Deferred.succeed(s.settleSignal, undefined);
+        expect(yield* Fiber.join(fiber)).toEqual({ _tag: 'Settled' });
+        expect(s.retires).toEqual([]);
+        expect(s.cleared).toEqual(['late-stream', 'all']);
+      })
+    );
+
+    // 4. NativeRunning unresponsive (still running past cancelDrainMs) retires; retire failure still clears 'all'.
+    await runScenario((makeHooks) =>
+      Effect.gen(function* () {
+        const s = makeHooks(
+          { _tag: 'NativeRunning' },
+          { retireSession: () => Effect.fail(new Error('terminate failed')) }
+        );
+        const fiber = yield* Effect.forkChild(stopOutOfTurnActivityEffect(s.hooks));
+        yield* TestClock.adjust(Duration.millis(5_000));
+        expect(yield* Fiber.join(fiber)).toEqual({
+          _tag: 'Retired',
+          reason: 'native-work-remained-active',
+        });
+        expect(s.retireErrors).toEqual(['terminate failed']);
+        expect(s.cleared.at(-1)).toBe('all');
+      })
+    );
+
+    // 5. sendCancel rejection / timeout escalates immediately to retirement.
+    await runScenario((makeHooks) =>
+      Effect.gen(function* () {
+        const s = makeHooks({ _tag: 'LateStream' }, { sendCancel: () => Effect.never });
+        const fiber = yield* Effect.forkChild(stopOutOfTurnActivityEffect(s.hooks));
+        yield* TestClock.adjust(Duration.millis(5_000));
+        expect(yield* Fiber.join(fiber)).toEqual({
+          _tag: 'Retired',
+          reason: 'cancel-timed-out',
+        });
+        expect(s.cancelErrors).toEqual(['Out-of-turn ACP cancel timed out']);
+      })
+    );
+
+    // 6. Mid-drain fiber interruption (new turn / shutdown) runs awaitSettled cleanup and never retires.
+    await runScenario((makeHooks) =>
+      Effect.gen(function* () {
+        const s = makeHooks({ _tag: 'NativeRunning' });
+        const fiber = yield* Effect.forkChild(stopOutOfTurnActivityEffect(s.hooks));
+        yield* TestClock.adjust(Duration.millis(1_000));
+        yield* Fiber.interrupt(fiber);
+        expect(s.isUnsubscribed()).toBe(true);
+        expect(s.retires).toEqual([]);
+      })
+    );
   });
 });

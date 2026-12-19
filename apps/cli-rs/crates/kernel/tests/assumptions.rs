@@ -1454,81 +1454,93 @@ fn d04_kernel_cancel_validates_target_turn_id_dedups_markers_and_guards_pause_in
     let _ = s9;
 }
 
+fn finish_turn_to_idle(
+    state: SessionState,
+    turn_id: &str,
+    generation: Generation,
+    agent: WarmAgentHandle,
+    output: Option<(&str, u64)>,
+) -> SessionState {
+    let (s1, _) = step(
+        state,
+        KernelEvent::SubmitInput {
+            invocation: human_turn(turn_id, "run"),
+        },
+    );
+    let (mut s2, _) = step(s1, KernelEvent::AgentPrepared { generation, agent });
+    if let Some((text, observed_at_ms)) = output {
+        let (next, _) = step(
+            s2,
+            KernelEvent::AgentOutputChunk {
+                generation,
+                text: text.to_string(),
+                observed_at_ms,
+            },
+        );
+        s2 = next;
+    }
+    let (s3, _) = step(s2, KernelEvent::AgentPromptFinished { generation });
+    let (s4, _) = step(s3, KernelEvent::SettlingCompleted { generation });
+    s4
+}
+
 #[test]
 fn cancel_requested_interrupts_live_out_of_turn_work_and_leaves_quiet_idle_warm_agent_alone() {
     let mut s0 = SessionState::new("s_oot_cancel", false, 0);
     s0.last_observed_clock_ms = 10_000;
 
-    // 1. Completed turn with late stream activity (retained_turn = Some, warm_agent = Some).
-    let (s1, _) = step(
+    // 1. Completed turn with late stream activity (retained_turn = Some): stale target is a no-op,
+    // matching target interrupts Generation(1) and clears the lease.
+    let s1 = finish_turn_to_idle(
         s0,
-        KernelEvent::SubmitInput {
-            invocation: human_turn("turn_1", "run"),
-        },
+        "turn_1",
+        Generation(1),
+        agent_handle("a1"),
+        Some(("hello", 10_100)),
     );
     let (s2, _) = step(
         s1,
-        KernelEvent::AgentPrepared {
-            generation: Generation(1),
-            agent: agent_handle("a1"),
-        },
-    );
-    let (s3, _) = step(
-        s2,
-        KernelEvent::AgentOutputChunk {
-            generation: Generation(1),
-            text: "hello".to_string(),
-            observed_at_ms: 10_100,
-        },
-    );
-    let (s4, _) = step(
-        s3,
-        KernelEvent::AgentPromptFinished {
-            generation: Generation(1),
-        },
-    );
-    let (s5, _) = step(
-        s4,
-        KernelEvent::SettlingCompleted {
-            generation: Generation(1),
-        },
-    );
-    let (s6, _) = step(
-        s5,
         KernelEvent::AgentOutputChunk {
             generation: Generation(1),
             text: "late chunk".to_string(),
             observed_at_ms: 10_200,
         },
     );
-    assert!(s6.has_live_out_of_turn_work(10_200));
-    assert!(s6.cancel_target_matches("assistant-turn_1"));
-    assert!(!s6.cancel_target_matches("assistant-stale"));
+    let (s3, stale_actions) = step(
+        s2,
+        KernelEvent::CancelRequested {
+            target_turn_id: Some("assistant-stale".to_string()),
+            pause_inbox: false,
+            marker: Some("cancel-request:c-oot-stale".to_string()),
+        },
+    );
+    assert!(stale_actions.is_empty());
+    assert!(s3.has_live_out_of_turn_work(10_200));
 
-    let (s7, cancel_actions) = step(
-        s6,
+    let (s4, late_actions) = step(
+        s3,
         KernelEvent::CancelRequested {
             target_turn_id: Some("assistant-turn_1".to_string()),
             pause_inbox: false,
             marker: Some("cancel-request:c-oot-late".to_string()),
         },
     );
+    assert!(late_actions.iter().any(|a| matches!(
+        a,
+        KernelAction::InterruptAgent {
+            generation: Generation(1)
+        }
+    )));
     assert!(
-        cancel_actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::InterruptAgent { generation: Generation(1) })),
-        "out-of-turn late activity cancel must interrupt the warm agent"
-    );
-    assert!(
-        cancel_actions
+        late_actions
             .iter()
             .any(|a| matches!(a, KernelAction::ClearRunningPresence))
     );
-    assert!(!s7.has_live_out_of_turn_work(10_200));
+    assert!(!s4.has_live_out_of_turn_work(10_200));
 
     // 2. Quiet idle warm session: untargeted CancelRequested must NOT emit InterruptAgent.
-    let (s8, idle_actions) = step(
-        s7,
+    let (s5, idle_actions) = step(
+        s4,
         KernelEvent::CancelRequested {
             target_turn_id: None,
             pause_inbox: false,
@@ -1538,72 +1550,41 @@ fn cancel_requested_interrupts_live_out_of_turn_work_and_leaves_quiet_idle_warm_
     assert!(
         !idle_actions
             .iter()
-            .any(|a| matches!(a, KernelAction::InterruptAgent { .. })),
-        "quiet idle warm agent must not be interrupted"
+            .any(|a| matches!(a, KernelAction::InterruptAgent { .. }))
     );
 
-    // 3. SilentNoOutput leaves retained_turn = None; live native running activity still matches and interrupts.
-    let (s9, _) = step(
-        s8,
-        KernelEvent::SubmitInput {
-            invocation: human_turn("turn_2", "second"),
-        },
-    );
-    let (s9b, _) = step(
-        s9,
-        KernelEvent::AgentPrepared {
-            generation: Generation(2),
-            agent: agent_handle("a1"),
-        },
-    );
-    let (s10, _) = step(
-        s9b,
-        KernelEvent::AgentPromptFinished {
-            generation: Generation(2),
-        },
-    );
-    let (s11, _) = step(
-        s10,
-        KernelEvent::SettlingCompleted {
-            generation: Generation(2),
-        },
-    );
-    assert!(matches!(
-        s11.phase,
-        SessionPhase::Idle {
-            retained_turn: None,
-            warm_agent: Some(_),
-        }
-    ));
-    let (s12, _) = step(
-        s11,
+    // 3. SilentNoOutput leaves retained_turn = None; blank target is rejected, fallback target interrupts.
+    let mut native_agent = agent_handle("a1");
+    native_agent.advertises_session_activity = true;
+    let s6 = finish_turn_to_idle(s5, "turn_2", Generation(2), native_agent, None);
+    let (s7, _) = step(
+        s6,
         KernelEvent::AgentNativeActivityUpdated {
             generation: Generation(2),
             activity: NativeSessionActivity::Running,
         },
     );
-    assert!(s12.has_live_out_of_turn_work(11_000));
-    assert!(s12.cancel_target_matches("s_oot_cancel"));
+    assert!(!s7.cancel_target_matches("   "));
 
-    let (s13, native_cancel_actions) = step(
-        s12,
+    let (s8, native_actions) = step(
+        s7,
         KernelEvent::CancelRequested {
             target_turn_id: Some("s_oot_cancel".to_string()),
             pause_inbox: false,
             marker: Some("cancel-request:c-oot-native".to_string()),
         },
     );
+    assert!(native_actions.iter().any(|a| matches!(
+        a,
+        KernelAction::InterruptAgent {
+            generation: Generation(2)
+        }
+    )));
     assert!(
-        native_cancel_actions
-            .iter()
-            .any(|a| matches!(a, KernelAction::InterruptAgent { generation: Generation(2) })),
-        "out-of-turn native running work after SilentNoOutput must interrupt the warm agent"
-    );
-    assert!(
-        native_cancel_actions
+        native_actions
             .iter()
             .any(|a| matches!(a, KernelAction::ClearRunningPresence))
     );
-    assert!(!s13.has_live_out_of_turn_work(11_000));
-    assert_eq!(s13.native_activity, NativeSessionActivity::Idle);
+    assert!(!s8.has_live_out_of_turn_work(11_000));
+    assert_eq!(s8.native_activity, NativeSessionActivity::Idle);
 }

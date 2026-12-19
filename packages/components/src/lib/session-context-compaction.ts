@@ -14,49 +14,83 @@ export const isSessionContextCompacting = (
   return false;
 };
 
-export type CanStopAgentOptions = {
-  activeAssistantTurnId: string | null;
+export type SessionStopAction<
+  TGoal extends { turnId?: string | null } = { turnId?: string | null },
+> =
+  | {
+      readonly kind: 'cancel';
+      readonly cancelTurnId: string;
+      readonly pauseGoal: TGoal | null;
+    }
+  | {
+      readonly kind: 'pause_goal';
+      readonly pauseGoal: TGoal;
+    };
+
+export type ResolveSessionStopActionOptions<TGoal extends { turnId?: string | null }> = {
+  activeAssistantTurnId: string | null | undefined;
   isSessionActive?: boolean;
-  isGoalActive: boolean;
-  canPauseGoal: boolean;
+  pausableGoal?: TGoal | null;
+  history: ReadonlyArray<Pick<SessionHistory, 'id' | 'role'> | undefined>;
+  fallbackSessionId: string;
+};
+
+const normalizeNonEmptyId = (value: string | null | undefined): string | null => {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : null;
+};
+
+const findLatestAssistantTurnId = (
+  history: ReadonlyArray<Pick<SessionHistory, 'id' | 'role'> | undefined>
+): string | null => {
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const entry = history[index];
+    if (entry?.role === 'assistant') {
+      const id = normalizeNonEmptyId(entry.id);
+      if (id) return id;
+    }
+  }
+  return null;
 };
 
 /**
- * Stop is exposed while the last assistant turn is unfinished, while live
- * session presence reports out-of-turn activity, or while a goal can be paused.
- * Keeping `activeAssistantTurnId` independent of presence ensures a turn whose
- * agent died stays stoppable so the daemon closes it, while `isSessionActive`
- * prevents out-of-turn running activity from being stranded without Stop.
+ * Single source of truth for both Stop availability (`action !== null`) and
+ * execution target so visibility and dispatch cannot drift.
+ *
+ * Invariants:
+ * - An unfinished assistant turn stays stoppable even without presence so the
+ *   daemon can close a dead turn.
+ * - Live out-of-turn presence targets the latest finalized assistant turn first
+ *   (matching a warm agent's retained turn even across multi-turn goals),
+ *   falling back to `pausableGoal.turnId` and then `fallbackSessionId`.
+ * - A quiescent pausable goal cancels its `turnId` if present, or pauses directly.
  */
-export const canStopAgentEnabled = ({
+export const resolveSessionStopAction = <TGoal extends { turnId?: string | null }>({
   activeAssistantTurnId,
   isSessionActive = false,
-  isGoalActive,
-  canPauseGoal,
-}: CanStopAgentOptions): boolean =>
-  activeAssistantTurnId != null || isSessionActive || (isGoalActive && canPauseGoal);
-
-export const resolveStopTurnId = ({
-  activeAssistantTurnId,
-  goalTurnId,
-  isSessionActive = false,
+  pausableGoal = null,
   history,
   fallbackSessionId,
-}: {
-  activeAssistantTurnId: string | null | undefined;
-  goalTurnId?: string | null;
-  isSessionActive?: boolean;
-  history: ReadonlyArray<Pick<SessionHistory, 'id' | 'role'> | undefined>;
-  fallbackSessionId: string;
-}): string | null => {
-  if (activeAssistantTurnId) return activeAssistantTurnId;
-  if (goalTurnId) return goalTurnId;
-  if (!isSessionActive) return null;
-  for (let index = history.length - 1; index >= 0; index -= 1) {
-    const entry = history[index];
-    if (entry?.role === 'assistant' && entry.id) {
-      return entry.id;
+}: ResolveSessionStopActionOptions<TGoal>): SessionStopAction<TGoal> | null => {
+  const activeTurnId = normalizeNonEmptyId(activeAssistantTurnId);
+  if (activeTurnId) {
+    return { kind: 'cancel', cancelTurnId: activeTurnId, pauseGoal: pausableGoal };
+  }
+
+  const goalTurnId = normalizeNonEmptyId(pausableGoal?.turnId);
+  if (isSessionActive) {
+    const cancelTurnId =
+      findLatestAssistantTurnId(history) ?? goalTurnId ?? normalizeNonEmptyId(fallbackSessionId);
+    if (cancelTurnId) {
+      return { kind: 'cancel', cancelTurnId, pauseGoal: pausableGoal };
     }
   }
-  return fallbackSessionId;
+
+  if (goalTurnId) {
+    return { kind: 'cancel', cancelTurnId: goalTurnId, pauseGoal: pausableGoal };
+  }
+  if (pausableGoal) {
+    return { kind: 'pause_goal', pauseGoal: pausableGoal };
+  }
+  return null;
 };

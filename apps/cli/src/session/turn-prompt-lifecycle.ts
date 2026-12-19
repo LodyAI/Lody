@@ -15,6 +15,7 @@
 import type { TurnStopReason } from '@lody/plugin-sdk';
 import type { SubmissionOutcome } from '@lody/shared/agent-domain';
 import { getSubmissionOutcomeFromError } from '@/agent/runtime/session-runtime';
+import type { OutOfTurnPresenceKind } from '@/lib/loro/session-active-presence';
 import { isAgentDisconnectedError } from './acp-error-classification';
 import { Cause, Deferred, Duration, Effect, Exit } from 'effect';
 
@@ -125,6 +126,163 @@ export const drainCancelledPromptEffect = Effect.fnUntraced(function* (
     yield* hooks.onTerminateFailed(cause);
     return yield* Effect.fail(cause);
   }
+});
+
+export type OutOfTurnStopMode =
+  | { readonly _tag: 'Orphaned' }
+  | { readonly _tag: 'NativeRunning' }
+  | { readonly _tag: 'LateStream' };
+
+export type OutOfTurnRetireReason =
+  | 'cancel-failed'
+  | 'cancel-timed-out'
+  | 'native-work-remained-active'
+  | 'late-stream-continued';
+
+export type OutOfTurnStopOutcome =
+  | { readonly _tag: 'ClearedOrphaned' }
+  | { readonly _tag: 'Settled' }
+  | { readonly _tag: 'Retired'; readonly reason: OutOfTurnRetireReason }
+  | { readonly _tag: 'SkippedStale' };
+
+/**
+ * Classify whether an inactive session has live out-of-turn work to stop.
+ * Returns `null` for ordinary idle warm sessions so Stop never disturbs them.
+ */
+export const classifyOutOfTurnStop = (input: {
+  readonly hasLiveAcpSession: boolean;
+  readonly nativeWorkRunning: boolean;
+  readonly reportsSessionActivity: boolean;
+  readonly outOfTurnPresence: OutOfTurnPresenceKind | null;
+}): OutOfTurnStopMode | null => {
+  if (!input.nativeWorkRunning && input.outOfTurnPresence === null) return null;
+  if (!input.hasLiveAcpSession) return { _tag: 'Orphaned' };
+  if (input.nativeWorkRunning || input.reportsSessionActivity) return { _tag: 'NativeRunning' };
+  return { _tag: 'LateStream' };
+};
+
+export interface StopOutOfTurnActivityHooks {
+  readonly mode: OutOfTurnStopMode;
+  readonly cancelDrainMs: number;
+  readonly trailingGraceMs?: number;
+  readonly agentCleanupMs: number;
+  /** False once shutdown starts, a newer Turn registers, or the live session changes/exits. */
+  readonly isStillEligible: () => boolean;
+  /** False once shutdown starts or a newer Turn registers (safe to clear presence after exit). */
+  readonly canClearOutOfTurnPresence: () => boolean;
+  readonly isNativeWorkRunning: () => boolean;
+  readonly isLateActivityActive: () => boolean;
+  readonly clearOutOfTurnPresence: (scope: 'late-stream' | 'all') => void;
+  readonly sendCancel: () => Effect.Effect<void, unknown>;
+  /** Resolves when the session exits/terminates (or native work leaves `running`). */
+  readonly awaitSettled: Effect.Effect<void>;
+  readonly retireSession: () => Effect.Effect<void, unknown>;
+  readonly onCancelFailed?: (error: unknown) => Effect.Effect<void>;
+  readonly onRetire?: (reason: OutOfTurnRetireReason) => Effect.Effect<void>;
+  readonly onRetireFailed?: (error: unknown) => Effect.Effect<void>;
+}
+
+const awaitBoundedExit = <A, E>(
+  effect: Effect.Effect<A, E>,
+  timeoutMs: number
+): Effect.Effect<Exit.Exit<A, E> | 'timed_out'> =>
+  Effect.raceFirst(
+    Effect.exit(effect),
+    Effect.sleep(Duration.millis(Math.max(0, timeoutMs))).pipe(Effect.as('timed_out' as const))
+  );
+
+/**
+ * Stop out-of-turn agent activity on Effect `Clock` (`TestClock`-deterministic):
+ * 1. `Orphaned`: clears presence immediately without touching ACP.
+ * 2. `NativeRunning`: sends ACP cancel, then waits up to `cancelDrainMs` for
+ *    native work to leave `running` before retiring the unresponsive process.
+ * 3. `LateStream`: sends ACP cancel, waits a short trailing-wire grace (`1s`
+ *    default) and clears late activity again, then waits the remainder of
+ *    `cancelDrainMs`; continued late output proves the agent ignored cancel and
+ *    retires the process, while silence preserves the warm process for reuse.
+ */
+export const stopOutOfTurnActivityEffect = Effect.fnUntraced(function* (
+  hooks: StopOutOfTurnActivityHooks
+): Effect.fn.Return<OutOfTurnStopOutcome> {
+  if (hooks.mode._tag === 'Orphaned') {
+    hooks.clearOutOfTurnPresence('all');
+    return { _tag: 'ClearedOrphaned' };
+  }
+
+  hooks.clearOutOfTurnPresence('late-stream');
+
+  const retireIfEligible = Effect.fnUntraced(function* (
+    reason: OutOfTurnRetireReason
+  ): Effect.fn.Return<OutOfTurnStopOutcome> {
+    if (!hooks.isStillEligible()) return { _tag: 'SkippedStale' };
+    if (hooks.onRetire) yield* hooks.onRetire(reason);
+    const retireResult = yield* awaitBoundedExit(hooks.retireSession(), hooks.agentCleanupMs);
+    if (retireResult === 'timed_out') {
+      if (hooks.onRetireFailed) {
+        yield* hooks.onRetireFailed(new Error('Retiring unresponsive out-of-turn agent timed out'));
+      }
+    } else if (Exit.isFailure(retireResult) && hooks.onRetireFailed) {
+      yield* hooks.onRetireFailed(Cause.squash(retireResult.cause));
+    }
+    if (hooks.canClearOutOfTurnPresence()) {
+      hooks.clearOutOfTurnPresence('all');
+    }
+    return { _tag: 'Retired', reason };
+  });
+
+  const cancelBudgetMs = Math.max(0, hooks.cancelDrainMs);
+  const cancelResult = yield* awaitBoundedExit(hooks.sendCancel(), cancelBudgetMs);
+  if (cancelResult === 'timed_out') {
+    if (hooks.onCancelFailed) {
+      yield* hooks.onCancelFailed(new Error('Out-of-turn ACP cancel timed out'));
+    }
+    return yield* retireIfEligible('cancel-timed-out');
+  }
+  if (Exit.isFailure(cancelResult)) {
+    if (hooks.onCancelFailed) {
+      yield* hooks.onCancelFailed(Cause.squash(cancelResult.cause));
+    }
+    return yield* retireIfEligible('cancel-failed');
+  }
+
+  if (!hooks.isStillEligible()) return { _tag: 'SkippedStale' };
+
+  if (hooks.mode._tag === 'NativeRunning') {
+    if (!hooks.isNativeWorkRunning()) {
+      if (hooks.canClearOutOfTurnPresence()) hooks.clearOutOfTurnPresence('all');
+      return { _tag: 'Settled' };
+    }
+    const raced = yield* Effect.raceFirst(
+      hooks.awaitSettled.pipe(Effect.as('settled' as const)),
+      Effect.sleep(Duration.millis(cancelBudgetMs)).pipe(Effect.as('timed_out' as const))
+    );
+    if (raced === 'settled' || !hooks.isNativeWorkRunning()) {
+      if (hooks.canClearOutOfTurnPresence()) hooks.clearOutOfTurnPresence('all');
+      return { _tag: 'Settled' };
+    }
+    return yield* retireIfEligible('native-work-remained-active');
+  }
+
+  const trailingGraceMs = Math.min(Math.max(0, hooks.trailingGraceMs ?? 1_000), cancelBudgetMs);
+  const graceRaced = yield* Effect.raceFirst(
+    hooks.awaitSettled.pipe(Effect.as('settled' as const)),
+    Effect.sleep(Duration.millis(trailingGraceMs)).pipe(Effect.as('timed_out' as const))
+  );
+  if (graceRaced === 'settled') return { _tag: 'Settled' };
+  if (!hooks.isStillEligible()) return { _tag: 'SkippedStale' };
+  hooks.clearOutOfTurnPresence('late-stream');
+
+  const remainingMs = Math.max(0, cancelBudgetMs - trailingGraceMs);
+  const verifyRaced = yield* Effect.raceFirst(
+    hooks.awaitSettled.pipe(Effect.as('settled' as const)),
+    Effect.sleep(Duration.millis(remainingMs)).pipe(Effect.as('timed_out' as const))
+  );
+  if (verifyRaced === 'settled') return { _tag: 'Settled' };
+  if (!hooks.isStillEligible()) return { _tag: 'SkippedStale' };
+  if (hooks.isLateActivityActive()) {
+    return yield* retireIfEligible('late-stream-continued');
+  }
+  return { _tag: 'Settled' };
 });
 
 /** Outcome of one logical prompt promise tracked by `PromptHandoffRun`. */

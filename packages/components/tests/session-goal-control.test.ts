@@ -9,9 +9,8 @@ import {
 } from '../src/components/sessions/session-continuation';
 import type { SessionHistory, SessionId } from '@lody/shared';
 import {
-  canStopAgentEnabled,
   isSessionContextCompacting,
-  resolveStopTurnId,
+  resolveSessionStopAction,
 } from '../src/lib/session-context-compaction';
 import { getSessionDetailInitialTabState } from '../src/lib/session-detail-initial-state';
 import type { PersistedLastActiveTabState } from '../src/lib/session-draft-tabs';
@@ -97,109 +96,88 @@ describe('session-context-compaction', () => {
     });
   });
 
-  describe('canStopAgentEnabled', () => {
-    const base = {
-      activeAssistantTurnId: null,
-      isGoalActive: false,
-      canPauseGoal: false,
-    };
+  describe('resolveSessionStopAction', () => {
+    const history = [
+      { id: 'user-1', role: 'user' as const },
+      { id: 'assistant:turn-1', role: 'assistant' as const },
+      { id: 'assistant:turn-2', role: 'assistant' as const },
+      { id: 'system-notice-1', role: 'system' as const },
+    ];
 
-    it('exposes Stop while an assistant turn is unfinished even when presence is absent', () => {
+    it('keeps an unfinished turn stoppable without presence and returns null when quiescent or blank', () => {
       // A turn whose agent died is still unfinished and must stay stoppable.
-      expect(canStopAgentEnabled({ ...base, activeAssistantTurnId: 'turn-1' })).toBe(true);
       expect(
-        canStopAgentEnabled({
-          ...base,
-          activeAssistantTurnId: 'turn-1',
+        resolveSessionStopAction({
+          activeAssistantTurnId: 'assistant:dead',
           isSessionActive: false,
-        })
-      ).toBe(true);
-      expect(canStopAgentEnabled(base)).toBe(false);
-    });
-
-    it('exposes Stop when live presence is active after the last assistant turn already finalized', () => {
-      expect(
-        canStopAgentEnabled({
-          ...base,
-          activeAssistantTurnId: null,
-          isSessionActive: true,
-        })
-      ).toBe(true);
-    });
-
-    it('exposes Stop for a pausable goal', () => {
-      expect(
-        canStopAgentEnabled({
-          ...base,
-          isGoalActive: true,
-          canPauseGoal: true,
-        })
-      ).toBe(true);
-    });
-
-    it('does not expose Stop for an unpausable goal', () => {
-      expect(
-        canStopAgentEnabled({
-          ...base,
-          isGoalActive: true,
-          canPauseGoal: false,
-        })
-      ).toBe(false);
-    });
-  });
-
-  describe('resolveStopTurnId', () => {
-    it('prefers an unfinished assistant turn, then goal turn, then latest finalized assistant turn while live', () => {
-      const history = [
-        { id: 'user-1', role: 'user' as const },
-        { id: 'assistant:user-1', role: 'assistant' as const },
-        { id: 'system-notice-1', role: 'system' as const },
-      ];
-      expect(
-        resolveStopTurnId({
-          activeAssistantTurnId: 'assistant:active',
-          goalTurnId: 'goal-1',
-          isSessionActive: true,
           history,
           fallbackSessionId: 'session-1',
         })
-      ).toBe('assistant:active');
+      ).toEqual({ kind: 'cancel', cancelTurnId: 'assistant:dead', pauseGoal: null });
+
       expect(
-        resolveStopTurnId({
-          activeAssistantTurnId: null,
-          goalTurnId: 'goal-1',
-          isSessionActive: true,
-          history,
-          fallbackSessionId: 'session-1',
-        })
-      ).toBe('goal-1');
-      expect(
-        resolveStopTurnId({
-          activeAssistantTurnId: null,
-          goalTurnId: null,
-          isSessionActive: true,
-          history,
-          fallbackSessionId: 'session-1',
-        })
-      ).toBe('assistant:user-1');
-      expect(
-        resolveStopTurnId({
-          activeAssistantTurnId: null,
-          goalTurnId: null,
-          isSessionActive: true,
-          history: [{ id: 'user-1', role: 'user' as const }],
-          fallbackSessionId: 'session-1',
-        })
-      ).toBe('session-1');
-      expect(
-        resolveStopTurnId({
-          activeAssistantTurnId: null,
-          goalTurnId: null,
+        resolveSessionStopAction({
+          activeAssistantTurnId: '   ',
           isSessionActive: false,
           history,
           fallbackSessionId: 'session-1',
         })
       ).toBeNull();
+    });
+
+    it('targets the latest finalized assistant turn (or session fallback) for live out-of-turn activity', () => {
+      expect(
+        resolveSessionStopAction({
+          activeAssistantTurnId: null,
+          isSessionActive: true,
+          history,
+          fallbackSessionId: 'session-1',
+        })
+      ).toEqual({ kind: 'cancel', cancelTurnId: 'assistant:turn-2', pauseGoal: null });
+
+      expect(
+        resolveSessionStopAction({
+          activeAssistantTurnId: null,
+          isSessionActive: true,
+          history: [{ id: 'user-1', role: 'user' as const }],
+          fallbackSessionId: 'session-1',
+        })
+      ).toEqual({ kind: 'cancel', cancelTurnId: 'session-1', pauseGoal: null });
+    });
+
+    it('coordinates goal pausing and prefers the latest finalized turn over an older goal turn while live', () => {
+      const olderGoal = { threadId: 'goal-1', turnId: 'assistant:turn-1' };
+      const turnlessGoal = { threadId: 'goal-2', turnId: null };
+
+      expect(
+        resolveSessionStopAction({
+          activeAssistantTurnId: null,
+          isSessionActive: true,
+          pausableGoal: olderGoal,
+          history,
+          fallbackSessionId: 'session-1',
+        })
+      ).toEqual({ kind: 'cancel', cancelTurnId: 'assistant:turn-2', pauseGoal: olderGoal });
+
+      expect(
+        resolveSessionStopAction({
+          activeAssistantTurnId: null,
+          isSessionActive: false,
+          pausableGoal: olderGoal,
+          history,
+          fallbackSessionId: 'session-1',
+        })
+      ).toEqual({ kind: 'cancel', cancelTurnId: 'assistant:turn-1', pauseGoal: olderGoal });
+
+      expect(
+        resolveSessionStopAction({
+          activeAssistantTurnId: null,
+          isSessionActive: false,
+          pausableGoal: turnlessGoal,
+          history,
+          fallbackSessionId: 'session-1',
+        })
+      ).toEqual({ kind: 'pause_goal', pauseGoal: turnlessGoal });
     });
   });
 });
