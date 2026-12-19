@@ -2426,6 +2426,7 @@
   "sessions.settledHistory.count": "Settled {{count}} sessions",
   "sessions.settledHistory.count_one": "Settled {{count}} session",
   "sessions.settledHistory.count_other": "Settled {{count}} sessions",
+  "sessions.operationActivity.settledTag": "Settled",
   "sessions.settledHistory.deferred": "Settles on completion",
   "sessions.settledHistory.showMore": "Show more",
   "sessions.settledHistory.showLess": "Show less",

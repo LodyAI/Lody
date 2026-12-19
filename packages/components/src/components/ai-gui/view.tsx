@@ -287,17 +287,16 @@ import type { TurnIndexRow } from '@/lib/conversation-view';
 import { TurnPlaceholderRow, estimatePlaceholderHeight } from './turn-placeholder-row';
 import {
   CreatedSessionList,
-  getOperationProgressGroup,
   getOperationProgressGroupKind,
   summarizeOperationOutput,
 } from './created-session-list';
 import {
   SessionSettledInlineNotice,
   SettledSessionList,
-  getSettledSessionGroup,
   isSettledSessionCardItem,
   parseSessionSettledMeta,
 } from './settled-session-list';
+import { SessionActivityPanel, getSessionActivitySections } from './session-activity-panel';
 import { OperationReplyCard } from './operation-reply-card';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { AcpAuthenticationPanel } from '@/components/settings/acp-authentication-panel';
@@ -2658,30 +2657,13 @@ export const buildChatVirtualRows = ({
       continue;
     if (item.message.role !== 'assistant') {
       const groupedItems = [item];
-      const progressGroup = groupCreatedSessions ? getOperationProgressGroup(item.message) : null;
-      const settledGroup =
-        !progressGroup && groupCreatedSessions
-          ? getSettledSessionGroup(item.message, item.sessionId)
-          : null;
-      if (progressGroup) {
+      if (groupCreatedSessions && getSessionActivitySections(item.message, item.sessionId)) {
         while (position + 1 < items.length) {
           const next = items[position + 1];
           if (
             next?.type !== 'message' ||
             next.sessionId !== item.sessionId ||
-            getOperationProgressGroup(next.message)?.kind !== progressGroup.kind
-          )
-            break;
-          groupedItems.push(next);
-          position += 1;
-        }
-      } else if (settledGroup) {
-        while (position + 1 < items.length) {
-          const next = items[position + 1];
-          if (
-            next?.type !== 'message' ||
-            next.sessionId !== item.sessionId ||
-            !getSettledSessionGroup(next.message, next.sessionId)
+            !getSessionActivitySections(next.message, next.sessionId)
           )
             break;
           groupedItems.push(next);
@@ -4993,19 +4975,11 @@ const SystemMessageRowView = ({
   onNavigateSession?: (target: SessionNavigationTarget) => void;
   capacityRetry?: CapacityRetryControl;
 }) => {
-  const progressGroup = getOperationProgressGroup(message);
-  if (progressGroup) {
+  const activitySections = getSessionActivitySections(message, sessionId);
+  if (activitySections) {
     return (
-      <CreatedSessionList
-        cards={progressGroup.cards}
-        kind={progressGroup.kind}
-        onNavigateSession={onNavigateSession}
-      />
+      <SessionActivityPanel sections={activitySections} onNavigateSession={onNavigateSession} />
     );
-  }
-  const settledGroup = getSettledSessionGroup(message, sessionId);
-  if (settledGroup) {
-    return <SettledSessionList targets={settledGroup} onNavigateSession={onNavigateSession} />;
   }
   const systemItems = message.items.flatMap((item, itemIndex) =>
     shouldRenderSystemRowItem(item) && hasVisibleOperationContent(item) ? [{ item, itemIndex }] : []

@@ -2300,6 +2300,7 @@
   "sessions.settledHistory.count": "대화 {{count}}개를 완료됨으로 표시",
   "sessions.settledHistory.count_one": "대화 {{count}}개를 완료됨으로 표시",
   "sessions.settledHistory.count_other": "대화 {{count}}개를 완료됨으로 표시",
+  "sessions.operationActivity.settledTag": "정리됨",
   "sessions.settledHistory.deferred": "완료 시 자동 표시",
   "sessions.settledHistory.showMore": "더 보기",
   "sessions.settledHistory.showLess": "접기",
