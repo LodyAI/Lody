@@ -920,6 +920,46 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
     sessionSharing: createCloudSessionSharingPort(options),
     identity: options.identity,
     access: {
+      ...(authSiteUrl.startsWith('https://')
+        ? {
+            authorizeCollabRead: async (request, signal) => {
+              const endpoint = new URL('/api/rpc/authorize-session-read', authSiteUrl);
+              if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password)
+                return null;
+              const response = await getCliHttpFetch({ logger: options.logger })(endpoint, {
+                method: 'POST',
+                redirect: 'error',
+                credentials: 'omit',
+                cache: 'no-store',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: 'Bearer ' + options.token,
+                },
+                body: JSON.stringify(request),
+                signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+              });
+              if (response.status !== 200 || !response.body) {
+                await response.body?.cancel();
+                return null;
+              }
+              const reader = response.body.getReader();
+              const chunks: Uint8Array[] = [];
+              let size = 0;
+              try {
+                for (;;) {
+                  const { value, done } = await reader.read();
+                  if (done) break;
+                  size += value.length;
+                  if (size > 8192) return null;
+                  chunks.push(value);
+                }
+                return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+              } finally {
+                await reader.cancel();
+              }
+            },
+          }
+        : {}),
       verifySessionHistoryRead: async (request) => {
         const response = await getCliHttpFetch({ logger: options.logger })(
           new URL(
@@ -997,6 +1037,7 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
       },
       registerMachineAccess: async (request) => {
         await registerMachineAccessForCliToken({
+          codeCollabV3StreamsContext: request.codeCollabV3StreamsContext,
           token: options.token,
           workspaceId: request.workspaceId,
           machineId: request.machineId,

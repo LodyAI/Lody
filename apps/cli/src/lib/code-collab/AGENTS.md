@@ -7,6 +7,10 @@ File-by-file responsibilities: [README.md](README.md).
 
 ## Invariants
 
+- Node v3 reads require explicit opt-in. Ordinary Streams requires a signed
+  request and a verified owner grant per machine and Session. Keep handles
+  scoped to the principal and root. Never advertise Save or proxy these requests.
+
 - Turn-end filesystem refresh runs before Turn release within the execution owner's statistics budget.
   Refresh/publication attempts have configurable deadlines and cancellation;
   worker cancellation drains Git children. Late results cannot resume snapshot writes.

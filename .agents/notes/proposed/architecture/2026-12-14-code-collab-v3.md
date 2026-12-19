@@ -7,7 +7,7 @@ Translation: current
 
 ## Abstract
 
-Strict separation of listing and content can add two round trips for a small Turn Diff. One uncompressed request per 64 KiB can also inflate traffic. The Rust daemon would serve [Code Collab v3](../../../../specs/code-collab-v3.md) with metadata by default, optional focused inline reads and independently compressed blocks packed within one 256 KiB budget. The TS daemon continues serving legacy clients. Offline samples support compression. Network latency and mobile overhead remain unmeasured.
+Strict separation of listing and content can add two round trips for a small Turn Diff. One uncompressed request per 64 KiB can also inflate traffic. The Rust daemon would serve [Code Collab v3](../../../../specs/code-collab-v3.md) with metadata by default, optional focused inline reads and independently compressed blocks packed within one 256 KiB budget. The TS daemon keeps legacy clients and adds opt-in reads with raw blocks. Offline samples support compression. Network latency and mobile overhead remain unmeasured.
 
 ## Why a separate contract
 
@@ -41,7 +41,7 @@ Thus even 96 KiB uncompressed fails. A 64 KiB block leaves room for bounded meta
 
 ## Turn Diff read cost
 
-**Migration.** [#4430](https://github.com/LodyAI/Lody/pull/4430) wired ten legacy local methods including v1 manifests and blobs. [#4454](https://github.com/LodyAI/Lody/pull/4454) contains E2EE dispatch. A separate Turn Diff v2 protocol would duplicate authorization, budgeting, invalidation and negotiation. Use Turn as a v3 source with a Rust-only Host. Freeze the TS daemon on legacy protocols while adapting TS clients and shared transports. Target 1.0 with per-capability enablement.
+**Migration.** [#4430](https://github.com/LodyAI/Lody/pull/4430) wired ten legacy local methods including v1 manifests and blobs. [#4454](https://github.com/LodyAI/Lody/pull/4454) contains E2EE dispatch. A separate Turn Diff v2 protocol would duplicate authorization, budgeting, invalidation and negotiation. Use Turn as a v3 source. Restricting the Host to Rust would leave Node users behind even after updating all clients. Negotiate reads separately from writes so Node can reuse the read-only Diff store and serve the same clients without a second writer. Target 1.0 with per-capability enablement.
 
 **Reduce disk work first.** [Rust v1](https://github.com/LodyAI/Lody/blob/64cfbc1186c98c00ec63b4180ecf6a850e7867c7/apps/cli-rs/crates/runtime/src/code_collab_rpc/diff.rs#L390-L444) calls describe_file for each manifest item and reads both texts for a Turn. [Blob reads](https://github.com/LodyAI/Lody/blob/64cfbc1186c98c00ec63b4180ecf6a850e7867c7/apps/cli-rs/crates/runtime/src/code_collab_rpc/diff.rs#L483-L531) use gzip and Base64 with a fixed 256-byte wrapper allowance. List records and metadata only in v3 and prepare content for requested paths. Keep [LTD1 schema 2](https://github.com/LodyAI/Lody/blob/64cfbc1186c98c00ec63b4180ecf6a850e7867c7/apps/cli-rs/crates/worktree/src/turn_diff.rs#L24-L35) and its 8/32/128 KiB FastCDC storage boundaries. Locate intersecting storage chunks from the manifest, charge actual decompression and verify chunks before slicing. Encode independent transport blocks of at most 64 KiB. Storage chunks cannot directly authorize network access. Keep SHA-256 verification for complete reconstruction and check retention on every access.
 

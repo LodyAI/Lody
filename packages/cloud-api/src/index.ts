@@ -1211,7 +1211,13 @@ export type CloudApi = {
       { revokedCredentialCount: number; removedWorkspaceCount: number }
     >;
     upsertMachineRegistrationFromCliToken: Mutation<
-      { machineName?: string; workspaceId: string; machineId: string; cliToken: string },
+      {
+        codeCollabV3StreamsContext?: import('@lody/shared/code-collab-v3').CodeCollabV3TrustedRemoteContext;
+        machineName?: string;
+        workspaceId: string;
+        machineId: string;
+        cliToken: string;
+      },
       { success: true; existing: boolean; sharedWithTeam: boolean }
     >;
     canUseMachineFromCliToken: Query<

@@ -45,6 +45,7 @@ import {
   LocalProjectControlRequestSchema,
   LocalProjectControlResponseSchema,
   LocalSessionControlResponseSchema,
+  CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
   isCodeCollabV3Method,
   safeParseLocalMachineRpcProxyRequest,
   safeParseLocalMachineRpcRequest,
@@ -324,7 +325,16 @@ async function handleMachineRpcRequest(
     );
     return handlerResponse(403, { ok: false, error: 'machine_mismatch' });
   }
-  if (isCodeCollabV3Method(message.method)) {
+  if (
+    isCodeCollabV3Method(message.method) &&
+    Buffer.byteLength(raw) > CODE_COLLAB_V3_MAX_MESSAGE_BYTES
+  )
+    return handlerResponse(413, { ok: false, error: 'too_large' });
+  if (
+    isCodeCollabV3Method(message.method) &&
+    (message.method === 'code-collab/v3-save' ||
+      process.env.LODY_CODE_COLLAB_V3_STREAMS_READ !== '1')
+  ) {
     return handlerResponse(501, {
       ok: false,
       code: 'method_unavailable',
@@ -341,6 +351,11 @@ async function handleMachineRpcRequest(
         return handlerResponse(403, { ok: false, error: 'plugin_approval_required' });
     }
     const response = await config.dispatchMachineRpc(message, signal);
+    if (
+      isCodeCollabV3Method(message.method) &&
+      Buffer.byteLength(JSON.stringify(response)) > CODE_COLLAB_V3_MAX_MESSAGE_BYTES
+    )
+      return handlerResponse(200, { ok: true, result: { status: 'error', code: 'too_large' } });
     const validated = LocalMachineRpcResponseSchema.safeParse(response).success;
     if (!validated) {
       config.logger.error('Local machine RPC produced invalid response payload');

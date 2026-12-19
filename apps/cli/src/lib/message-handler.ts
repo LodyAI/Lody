@@ -491,6 +491,8 @@ import {
   type AcpSessionRunConfigApplyResult,
 } from '@/session/acp-session-config-applier';
 import type { MachineAccessVerification } from '@/session/session-access-retry';
+import { CodeCollabV3Reader } from './code-collab/v3-reader';
+import { createStreamsReadHost } from './code-collab/streams-v3-read';
 import {
   CodeCollabV2Service,
   CodeCollabV2ServiceError,
@@ -1232,6 +1234,7 @@ export class MessageHandler {
   private readonly codeCollabV2TurnPersistChains = new Map<string, Promise<void>>();
   private readonly codeCollabV2TurnRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly codeCollabV2TurnRetryFailures = new Map<string, number>();
+  private readonly collabReads?: CodeCollabV3Reader;
   private codeCollabV2Service: CodeCollabV2Service;
   // File Preview v3. Separate from Code Collab on purpose: previewing a file must
   // not start a workspace watcher or publish a file index.
@@ -4612,6 +4615,14 @@ export class MessageHandler {
         } satisfies Partial<SessionMeta>);
       },
     });
+    if (!config.encryptedWorkspace && process.env.LODY_CODE_COLLAB_V3_STREAMS_READ === '1') {
+      this.collabReads = new CodeCollabV3Reader({
+        now: getServerNow,
+        writer: this.codeCollabV2Service,
+        diffStore: this.diffBlobStoreReader,
+        resolveWorkspace: this.resolveEncryptedCodeCollabV2Workspace,
+      });
+    }
     const streamsTokens = config.encryptedWorkspace ? null : this.cloudPort.streamsTokens;
     if (streamsTokens || config.encryptedWorkspace) {
       const cliHttpFetch = getCliHttpFetch({ logger: this.logger });
@@ -4659,7 +4670,22 @@ export class MessageHandler {
       this.machineRpcJsonStreamClient = jsonStreamClient ?? null;
       const fileReader = this.encryptedFileReader ?? this.filePreviewService;
       const codeReader = this.encryptedCodeCollabReader ?? this.codeCollabV2Service;
+      const authorize = this.cloudPort.access.authorizeCollabRead;
+      const serveCollabRead =
+        jsonStreamClient && this.collabReads && authorize
+          ? createStreamsReadHost({
+              workspaceId: this.workspaceId,
+              machineId: this.machineId,
+              userId: this.userId,
+              now: getServerNow,
+              reader: this.collabReads,
+              authorize,
+              active: () => !this.cleanedUp && this.machineAccessRegistrationEnabled,
+              target: this.resolveV3ReadTarget,
+            })
+          : undefined;
       const queryServer = new LoroStreamsMachineRpcServer({
+        serveCollabRead,
         logger: this.logger,
         workspaceId: this.workspaceId,
         machineId: this.machineId,
@@ -8172,6 +8198,11 @@ export class MessageHandler {
     const startedAtMs = now;
     const registration = this.cloudPort.access
       .registerMachineAccess({
+        ...(this.collabReads &&
+        this.machineRpcJsonStreamClient &&
+        this.cloudPort.access.authorizeCollabRead
+          ? { codeCollabV3StreamsContext: this.collabReads.streams }
+          : {}),
         workspaceId: this.workspaceId,
         machineId: this.machineId,
       })
@@ -8897,6 +8928,29 @@ export class MessageHandler {
       return { ok: true, ownerSessionId, workspaceRoot: null };
     }
     return resolved;
+  };
+
+  private readonly resolveV3ReadTarget = async (sessionId: SessionId, rootId: string) => {
+    const workspace = await this.resolveEncryptedCodeCollabV2Workspace(sessionId, { rootId });
+    if (!workspace.ok) throw new Error('permission_denied');
+    const ownerSessionId = workspace.ownerSessionId;
+    const meta = await this.resolveCodeCollabOwnerSessionMeta(ownerSessionId);
+    if (!meta || meta.machineId !== this.machineId || meta.isArchived || meta.parentSessionId)
+      throw new Error('permission_denied');
+    if (sessionId !== ownerSessionId) {
+      const child = await this.resolveCodeCollabOwnerSessionMeta(sessionId);
+      if (
+        !child ||
+        !isContainedSession({ ...child, id: sessionId }, { ...meta, id: ownerSessionId })
+      )
+        throw new Error('permission_denied');
+    }
+    return {
+      ownerSessionId,
+      workspaceRoot: workspace.workspaceRoot,
+      sessionOwnerUserId: meta.userId,
+      localProjectId: meta.project?.kind === 'local' ? meta.project.localProjectId : undefined,
+    };
   };
 
   private readonly resolveEncryptedCodeCollabOwnerSessionId = async (
@@ -9703,6 +9757,39 @@ export class MessageHandler {
     signal?: AbortSignal
   ): Promise<LocalMachineRpcResponse> {
     if (!isPluginMachineRequest(request) && isCodeCollabV3Method(request.method)) {
+      const reader = this.collabReads;
+      const { method, params } = request;
+      if (
+        reader &&
+        !this.cleanedUp &&
+        request.workspaceId === this.workspaceId &&
+        request.machineId === this.machineId &&
+        method !== 'code-collab/v3-save'
+      ) {
+        try {
+          const rootId =
+            'rootId' in params && typeof params.rootId === 'string' ? params.rootId : 'main';
+          if (!('sessionId' in params) || typeof params.sessionId !== 'string')
+            throw new Error('invalid_request');
+          const sessionId = params.sessionId as SessionId;
+          signal?.throwIfAborted();
+          const target = await this.resolveV3ReadTarget(sessionId, rootId);
+          const result =
+            method === 'code-collab/v3-context'
+              ? reader.local
+              : await reader.run(method, params, 'local', target);
+          if (
+            signal?.aborted ||
+            this.cleanedUp ||
+            JSON.stringify(target) !==
+              JSON.stringify(await this.resolveV3ReadTarget(sessionId, rootId))
+          )
+            throw new Error('permission_denied');
+          return { ok: true, result };
+        } catch {
+          return { ok: true, result: { status: 'error', code: 'permission_denied' } };
+        }
+      }
       return {
         ok: false,
         code: 'method_unavailable',
@@ -14968,6 +15055,7 @@ export class MessageHandler {
     this.encryptedQueryServer?.stop();
     this.sessionDispatchWatcher.stop();
     this.diffBlobReader?.dispose();
+    this.collabReads?.dispose();
     this.codeCollabV2Service.dispose();
     for (const handle of this.sessionLifecycleWatchHandles) handle.unsubscribe();
     this.sessionLifecycleWatchHandles = [];

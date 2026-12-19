@@ -7,7 +7,7 @@ Translation: current
 
 ## 摘要
 
-严格分离清单和正文会让很小的 Turn Diff 多等两轮，固定按 64 KiB 原始块逐次请求还可能放大流量。[Code Collab v3](../../../../specs/code-collab-v3.zh.md) 建议由 Rust daemon 统一提供，默认只列元数据，指定目标可以内联，独立压缩后在同一 256 KiB 预算里合并多块。TS daemon 继续服务旧客户端。离线样本支持保留压缩，实际网络延迟和移动端开销仍待测量。
+严格分离清单和正文会让很小的 Turn Diff 多等两轮，固定按 64 KiB 原始块逐次请求还可能放大流量。[Code Collab v3](../../../../specs/code-collab-v3.zh.md) 最初建议由 Rust daemon 统一提供，默认只列元数据，指定目标可以内联，独立压缩后在同一 256 KiB 预算里合并多块。TS daemon 继续服务旧客户端，也可显式开启原始块读取。离线样本支持保留压缩，实际网络延迟和移动端开销仍待测量。
 
 ## 为什么需要独立契约
 
@@ -41,7 +41,7 @@ E2EE 复用 [RPC 帧签名者](../../../../packages/loro-streams-rpc/src/e2ee-cl
 
 ## Turn Diff 的读取成本
 
-**迁移。** [#4430](https://github.com/LodyAI/Lody/pull/4430) 已接入十个本地旧方法，包含 v1 清单和 blob。[#4454](https://github.com/LodyAI/Lody/pull/4454) 有 E2EE 分发代码。单独定义 Turn Diff v2 会再次处理授权、预算、失效和客户端协商。建议把 Turn 作为 v3 的一个来源，仅实现 Rust Host。TS daemon 冻结旧协议，TS 客户端与共享传输仍适配 v3。以 1.0 为发布目标，按能力逐项启用。
+**迁移。** [#4430](https://github.com/LodyAI/Lody/pull/4430) 已接入十个本地旧方法，包含 v1 清单和 blob。[#4454](https://github.com/LodyAI/Lody/pull/4454) 有 E2EE 分发代码。单独定义 Turn Diff v2 会再次处理授权、预算、失效和客户端协商。建议把 Turn 作为 v3 的一个来源。只实现 Rust 主机会导致所有客户端升级后仍无法从 Node 主机读取 v3。读写分开协商，Node 可复用只读 Diff 存储，为相同客户端提供服务，避免增加写入方。以 1.0 为发布目标，按能力逐项启用。
 
 **先减少磁盘工作。** [Rust v1](https://github.com/LodyAI/Lody/blob/64cfbc1186c98c00ec63b4180ecf6a850e7867c7/apps/cli-rs/crates/runtime/src/code_collab_rpc/diff.rs#L390-L444) 清单逐项调用 describe_file，Turn 路径读取新旧文本。[读取 blob](https://github.com/LodyAI/Lody/blob/64cfbc1186c98c00ec63b4180ecf6a850e7867c7/apps/cli-rs/crates/runtime/src/code_collab_rpc/diff.rs#L483-L531) 使用 gzip 和 Base64，以固定 256 字节估算外围开销。v3 列表只读记录及元数据，只为明确请求的路径准备内容。保留 [LTD1 schema 2](https://github.com/LodyAI/Lody/blob/64cfbc1186c98c00ec63b4180ecf6a850e7867c7/apps/cli-rs/crates/worktree/src/turn_diff.rs#L24-L35) 及 FastCDC 的 8/32/128 KiB 存储分块。范围读根据清单定位相交存储块，计入实际解压预算，校验存储块后切出所需范围。跨网络仍按最多 64 KiB 独立编码。不能将任意存储块直接当成可授权的网络引用。保留完整重建的 SHA-256 校验及每次访问的保留期检查。
 

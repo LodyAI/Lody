@@ -1,3 +1,11 @@
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createStreamsReadHost } from './streams-v3-read';
+import { CodeCollabV3Reader } from './v3-reader';
+import {
+  createEd25519CodeCollabV3ReadProofSigner,
+  createPlainStreamsCodeCollabV3Transport,
+  type LoroStreamsRpcRequest,
+} from '@lody/loro-streams-rpc';
 import {
   LoroStreamsMachineRpcClient,
   LoroStreamsMachineRpcServer,
@@ -40,6 +48,33 @@ import {
 } from './code-collab-v2-service';
 import { batchReadGitBaseBlobs } from './git-batch-reader';
 
+function makeTransport() {
+  const receivers = new Map<string, LoroJsonLiveBatchHandler>();
+  const streamClient: LoroStreamsJsonStreamClient = {
+    ensureJsonStream: async () => undefined,
+    appendJson: async (streamId, value) => {
+      const receive = receivers.get(streamId);
+      if (!receive) throw new Error(`Synthetic stream ${streamId} has no receiver`);
+      await receive({ messages: [JSON.parse(JSON.stringify(value))], upToDate: true });
+      return 'synthetic-offset';
+    },
+    readJsonLive: (streamId, _state, receive, options) =>
+      new Promise<void>((resolve) => {
+        if (options?.signal?.aborted) return resolve();
+        receivers.set(streamId, receive);
+        options?.signal?.addEventListener(
+          'abort',
+          () => {
+            receivers.delete(streamId);
+            resolve();
+          },
+          { once: true }
+        );
+      }),
+  };
+
+  return streamClient;
+}
 registerCodeCollabSeedCleanup();
 describe('CodeCollabV2Service openAllChangesDiff', () => {
   it('isolates a failed Git comparison to its file and recovers on the next read', async () => {
@@ -337,6 +372,55 @@ describe('Project group extra-root files', () => {
           { path: key, base: { key: digestText('old') }, head: { key: digestText('new') } },
         ],
       });
+      const reader = new CodeCollabV3Reader({
+        now: () => 1000,
+        resolveWorkspace: makeResolver(extra),
+        diffStore: store,
+      });
+      try {
+        const route = {
+          sessionId: SESSION_ID,
+          rootId,
+          hostInstance: reader.local.hostInstance,
+          capabilityGeneration: 1,
+        };
+        const target = { ownerSessionId: SESSION_ID, workspaceRoot: extra };
+        const source = { kind: 'turn', turnId: 'turn' };
+        const detail = await reader.run(
+          'code-collab/v3-diff',
+          { ...route, source, path: 'a.txt' },
+          'local',
+          target
+        );
+        if (detail.status !== 'ok' || !('details' in detail))
+          throw new Error('expected turn details ' + JSON.stringify(detail));
+        const { base: before, head: after } = detail.details[0]!;
+        const reads = [before!, after!].map((side) => ({
+          handle: side.handle,
+          offset: 0,
+          length: side.rawBytes,
+        }));
+        const batch = await reader.run(
+          'code-collab/v3-diff-read',
+          { ...route, comparisonId: detail.comparisonId, reads },
+          'local',
+          target
+        );
+        if (batch.status !== 'ok' || !('results' in batch)) throw new Error('expected turn bytes');
+        expect(
+          batch.results.map((item) => Buffer.from(item.blocks![0]!.data, 'base64').toString())
+        ).toEqual(['old', 'new']);
+        expect(
+          await reader.run(
+            'code-collab/v3-diff-read',
+            { ...route, rootId: 'main', comparisonId: detail.comparisonId, reads },
+            'local',
+            target
+          )
+        ).toMatchObject({ code: 'permission_denied' });
+      } finally {
+        reader.dispose();
+      }
       const allChanges = await service.openDiffManifest({ sessionId: SESSION_ID });
       expect(allChanges).toMatchObject({
         status: 'ok',
@@ -1109,30 +1193,7 @@ describe('CodeCollabV2Service on-demand queries and batched manifest generation'
             writerService.getPublishedDiffGeneration(ownerSessionId, fileKey),
         });
 
-        const receivers = new Map<string, LoroJsonLiveBatchHandler>();
-        const streamClient: LoroStreamsJsonStreamClient = {
-          ensureJsonStream: async () => undefined,
-          appendJson: async (streamId, value) => {
-            const receive = receivers.get(streamId);
-            if (!receive) throw new Error(`Synthetic stream ${streamId} has no receiver`);
-            await receive({ messages: [JSON.parse(JSON.stringify(value))], upToDate: true });
-            return 'synthetic-offset';
-          },
-          readJsonLive: (streamId, _state, receive, options) =>
-            new Promise<void>((resolve) => {
-              if (options?.signal?.aborted) return resolve();
-              receivers.set(streamId, receive);
-              options?.signal?.addEventListener(
-                'abort',
-                () => {
-                  receivers.delete(streamId);
-                  resolve();
-                },
-                { once: true }
-              );
-            }),
-        };
-
+        const streamClient = makeTransport();
         const workspaceId = 'ws-contract' as WorkspaceId;
         const machineId = 'machine-contract' as MachineId;
         const server = new LoroStreamsMachineRpcServer({
@@ -1259,6 +1320,327 @@ describe('CodeCollabV2Service on-demand queries and batched manifest generation'
         }
       } finally {
         await rm(memberRoot, { recursive: true, force: true });
+      }
+    });
+  });
+});
+
+describe('Code Collab v3 Node Host', () => {
+  it('serves verified owner reads to a shared login across two targets, revalidating only expired scopes', async () => {
+    await withWorkspace(async (root) => {
+      const bytes = Buffer.from('abcdefghijklmnop'.repeat(8192));
+      await writeFile(path.join(root, 'file.txt'), bytes);
+      await writeFile(path.join(root, '.npmrc'), 'restricted');
+      const workspaceId = 'v3-workspace' as WorkspaceId;
+      const streamClient = makeTransport();
+      let clock = 1800000000000;
+      const now = () => clock;
+      const life = new AbortController();
+      const replyRootKey = randomBytes(32);
+      const proofs = new Set<string>();
+      const signProof = createEd25519CodeCollabV3ReadProofSigner({
+        workspaceId,
+        signal: life.signal,
+        now,
+        onGeneration: () => {},
+        issueIdentity: async (input) => {
+          const claims = {
+            ...input,
+            subjectUserId: 'owner',
+            authGeneration: randomUUID(),
+            expiresAt: clock + 900000,
+          };
+          const grantToken =
+            'rpc-identity-v1.' +
+            Buffer.from(JSON.stringify(claims)).toString('base64url') +
+            '.' +
+            randomBytes(32).toString('base64url');
+          proofs.add(grantToken);
+          return { ...claims, grantToken, replyRootKey: replyRootKey.toString('base64url') };
+        },
+      });
+      const grants: string[] = [];
+      const hosts = ['node-a', 'node-b'].map((name) => {
+        const machineId = name as MachineId;
+        const reader = new CodeCollabV3Reader({ now, resolveWorkspace: makeResolver(root) });
+        const captured: LoroStreamsRpcRequest[] = [];
+        const serve = createStreamsReadHost({
+          workspaceId,
+          machineId,
+          reader,
+          userId: 'owner',
+          now,
+          active: () => true,
+          target: async () => ({ ownerSessionId: SESSION_ID, workspaceRoot: root }),
+          authorize: async (input) => {
+            if (!proofs.has(input.grantToken) || input.machineId !== name) return null;
+            const claims = JSON.parse(
+              Buffer.from(input.grantToken.split('.')[1]!, 'base64url').toString('utf8')
+            );
+            grants.push(input.machineId);
+            return {
+              allowed: true,
+              popPublicKey: claims.popPublicKey,
+              callerDeviceId: claims.callerDeviceId,
+              authGeneration: claims.authGeneration,
+              subjectUserId: claims.subjectUserId,
+              expiresAt: clock + 120000,
+              replyKey: createHmac('sha256', replyRootKey)
+                .update('lody.rpc.machine.v1\0' + name)
+                .digest('base64url'),
+            };
+          },
+        });
+        const server = new LoroStreamsMachineRpcServer({
+          workspaceId,
+          machineId,
+          streamClient,
+          now,
+          logger: getDefaultLogger(),
+          getMachineStatus: async () => {
+            throw new Error('unused');
+          },
+          refreshMachineAcpCapabilities: async () => {
+            throw new Error('unused');
+          },
+          serveCollabRead: async (req, signal) => {
+            captured.push(req);
+            return serve(req, signal);
+          },
+        });
+        const client = new LoroStreamsMachineRpcClient({
+          workspaceId,
+          machineId,
+          streamClient,
+          now,
+        });
+        const transport = createPlainStreamsCodeCollabV3Transport({
+          client,
+          ownerSessionId: SESSION_ID,
+          signProof,
+          getTrustedRemoteContext: () => reader.streams,
+        });
+        return { client, server, reader, transport, captured, serve };
+      });
+      try {
+        await Promise.all(
+          hosts.map(async (h) => {
+            await h.server.start();
+            await h.client.start();
+          })
+        );
+        const target = { sessionId: SESSION_ID, rootId: 'main' };
+        const opened = await Promise.all(
+          hosts.map(async (h) => {
+            const result = await h.transport.query({
+              ...target,
+              kind: 'file',
+              path: 'file.txt',
+              requireDigest: true,
+            });
+            if (result?.status !== 'ok' || !('file' in result))
+              throw new Error('expected file descriptor ' + JSON.stringify(result));
+            expect(result.file.digest).toBe(digestText(bytes.toString()));
+            return { ...h, handle: result.file.handle };
+          })
+        );
+        expect(proofs.size).toBe(1);
+        expect(grants.toSorted()).toEqual(['node-a', 'node-b']);
+        await Promise.all(
+          opened.map(async (h) => {
+            for (let i = 0; i < 100; i++) {
+              const read = await h.transport.read({
+                ...target,
+                handle: h.handle,
+                offset: i * 1024,
+                length: 1024,
+                acceptEncodings: ['raw'],
+              });
+              if (read?.status !== 'ok') throw new Error('expected authorized block');
+              expect(
+                Buffer.from(read.blocks[0]!.data, 'base64').equals(
+                  bytes.subarray(i * 1024, i * 1024 + 1024)
+                )
+              ).toBe(true);
+            }
+            expect(
+              await h.transport.query({ ...target, kind: 'file', path: '.npmrc' })
+            ).toMatchObject({ status: 'error', code: 'permission_denied' });
+            const request = h.captured[0]!;
+            if (request.method !== 'code-collab/v3-query') throw new Error('expected query');
+            expect(await h.serve(request, life.signal)).toBeNull();
+            expect(await h.serve({ ...request, id: 'another-id' }, life.signal)).toBeNull();
+            const nonOwner = createStreamsReadHost({
+              workspaceId,
+              machineId: request.machineId,
+              reader: h.reader,
+              userId: 'other-owner',
+              now,
+              active: () => true,
+              target: async () => ({ ownerSessionId: SESSION_ID, workspaceRoot: root }),
+              authorize: async () => {
+                throw new Error('must reject a signed non-owner before lookup');
+              },
+            });
+            expect(await nonOwner(request, life.signal)).toBeNull();
+            const denied = createStreamsReadHost({
+              workspaceId,
+              machineId: request.machineId,
+              reader: h.reader,
+              userId: 'owner',
+              now,
+              active: () => true,
+              target: async () => ({ ownerSessionId: SESSION_ID, workspaceRoot: root }),
+              authorize: async () => ({ allowed: false }),
+            });
+            expect(await denied(request, life.signal)).toBeNull();
+          })
+        );
+        expect(grants).toHaveLength(2);
+        expect(
+          await opened[0]!.transport.read({
+            ...target,
+            handle: opened[1]!.handle,
+            offset: 0,
+            length: 100,
+          })
+        ).toMatchObject({ status: 'error', code: 'stale' });
+        clock += 120000;
+        for (const h of opened)
+          expect(
+            await h.transport.read({ ...target, handle: h.handle, offset: 0, length: 1024 })
+          ).toMatchObject({ status: 'ok' });
+        expect(proofs.size).toBe(1);
+        expect(grants.toSorted()).toEqual(['node-a', 'node-a', 'node-b', 'node-b']);
+        clock += 780000;
+        const first = opened[0]!;
+        expect(
+          await first.transport.query({ ...target, kind: 'file', path: 'file.txt' })
+        ).toMatchObject({ status: 'ok' });
+        expect(proofs.size).toBe(2);
+        expect(
+          await first.transport.read({ ...target, handle: first.handle, offset: 0, length: 1024 })
+        ).toMatchObject({ status: 'error' });
+      } finally {
+        life.abort();
+        for (const h of hosts) {
+          await h.client.stop();
+          await h.server.stop();
+          h.reader.dispose();
+        }
+      }
+    });
+  });
+  it('pages one root, fences other principals, rejects stale files and reads both diff sides', async () => {
+    await withWorkspace(async (root) => {
+      await initGitRepoWithCommit(root);
+      await writeFile(path.join(root, 'a.txt'), 'before\n');
+      await gitCommitAll(root, 'original');
+      await writeFile(path.join(root, 'a.txt'), 'after\n');
+      await writeFile(path.join(root, 'b.txt'), 'second\n');
+      await symlink('.npmrc', path.join(root, 'alias.txt'));
+      await writeFile(path.join(root, '.npmrc'), 'restricted');
+      const reader = new CodeCollabV3Reader({
+        now: () => 1000,
+        resolveWorkspace: makeResolver(root),
+      });
+      const target = { ownerSessionId: SESSION_ID, workspaceRoot: root };
+      const route = {
+        sessionId: SESSION_ID,
+        rootId: 'main',
+        hostInstance: reader.local.hostInstance,
+        capabilityGeneration: 1,
+      };
+      const query = (params: object, principal = 'local') =>
+        reader.run('code-collab/v3-query', { ...route, ...params }, principal, target);
+      try {
+        expect(await query({ kind: 'file', path: 'alias.txt' })).toMatchObject({
+          code: 'permission_denied',
+        });
+        expect(await query({ kind: 'check', paths: ['.npmrc'] })).toMatchObject({
+          entries: [{ kind: 'unavailable' }],
+        });
+        const first = await query({ kind: 'dir', path: '', limit: 1 });
+        if (
+          first.status !== 'ok' ||
+          !('nextCursor' in first) ||
+          !('revision' in first) ||
+          !first.nextCursor
+        )
+          throw new Error('expected directory cursor');
+        expect(
+          await query({ kind: 'dir', path: '', limit: 1, cursor: first.nextCursor }, 'other')
+        ).toMatchObject({ code: 'stale' });
+        expect(
+          await query({ kind: 'dir', path: '', limit: 1, cursor: first.nextCursor })
+        ).toMatchObject({ status: 'ok', revision: first.revision });
+        expect(await query({ kind: 'check', paths: ['a.txt', 'not-here'] })).toMatchObject({
+          entries: [{ kind: 'file' }, { kind: 'missing' }],
+        });
+        expect(await query({ kind: 'search', q: 'a.txt' })).toMatchObject({
+          entries: expect.arrayContaining([expect.objectContaining({ path: 'a.txt' })]),
+        });
+        const source = { kind: 'current', scope: 'uncommitted' };
+        const page = await reader.run('code-collab/v3-diff', { ...route, source }, 'local', target);
+        if (page.status !== 'ok' || !('comparisonId' in page))
+          throw new Error('expected current diff');
+        const comparisonId = page.comparisonId;
+        expect(
+          await reader.run(
+            'code-collab/v3-diff',
+            { ...route, source, path: '.npmrc' },
+            'local',
+            target
+          )
+        ).toMatchObject({ code: 'permission_denied' });
+        const files = await reader.run(
+          'code-collab/v3-diff',
+          { ...route, source, path: 'a.txt', comparisonId },
+          'local',
+          target
+        );
+        if (files.status !== 'ok' || !('details' in files))
+          throw new Error('expected details ' + JSON.stringify(files));
+        const file = files.details[0]!;
+        const reads = [file.base!, file.head!].map((v) => ({
+          handle: v.handle,
+          offset: 0,
+          length: v.rawBytes,
+        }));
+        const sides = await reader.run(
+          'code-collab/v3-diff-read',
+          { ...route, comparisonId, reads },
+          'local',
+          target
+        );
+        if (sides.status !== 'ok' || !('results' in sides)) throw new Error('expected sides');
+        expect(
+          sides.results.map((r) => Buffer.from(r.blocks![0]!.data, 'base64').toString())
+        ).toEqual(['before\n', 'after\n']);
+        expect(
+          await reader.run(
+            'code-collab/v3-diff',
+            { ...route, source: { kind: 'turn', turnId: 'unknown' } },
+            'local',
+            target
+          )
+        ).toMatchObject({ code: 'turn_unavailable' });
+        const opened = await query({ kind: 'file', path: 'a.txt' });
+        if (opened.status !== 'ok' || !('file' in opened)) throw new Error('expected file');
+        await writeFile(path.join(root, 'a.txt'), 'edited again');
+        expect(
+          await reader.run(
+            'code-collab/v3-read',
+            { ...route, handle: opened.file.handle, offset: 0, length: 1 },
+            'local',
+            target
+          )
+        ).toMatchObject({ code: 'stale' });
+        expect(await reader.run('code-collab/v3-save', {}, 'local', target)).toMatchObject({
+          code: 'permission_denied',
+        });
+      } finally {
+        reader.dispose();
       }
     });
   });

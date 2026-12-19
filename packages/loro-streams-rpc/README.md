@@ -24,6 +24,12 @@ also binds the reply stream. The owner-session content key alone cannot
 authenticate a caller. The public daemon leaves the ordinary adapter off
 without a trusted grant verifier. E2EE v3 Save stays disabled.
 
+An opt-in Node Host injects its own read handler at the ordinary Streams boundary.
+It checks the signed device identity and requires HTTPS authorization scoped to
+the owner, machine and Session. The shorter of the identity lifetime and 120
+seconds limits reuse. Dropped or unauthenticated requests receive no plaintext
+error. The registration advertises reads only.
+
 The ordinary renderer borrows the authenticated Session access subscription.
 Only the registered machine owner (`canManage: true`) with a matching, valid
 `codeCollabV3StreamsContext` selects v3. Machines first seen as shared or on an

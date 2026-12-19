@@ -9,7 +9,7 @@ Expanding a directory with 100,000 entries fetches the first screen. Opening a f
 
 Add five strictly typed data methods and a local handshake over existing Machine RPC routing, identity and encryption. Old protocols keep operating independently. The bound applies to negotiated v3 calls. A legacy whole-body API cannot guarantee both its existing behavior and this limit. This is a draft for review.
 
-**Scope.** Only the Rust daemon serves v3. The TS daemon retains legacy protocols. Desktop, Web and mobile clients and shared contracts negotiate both generations. Turn Diff uses these same v3 methods and the existing LTD1 store without a separate Turn Diff v2 protocol.
+**Scope.** Rust and Node/TS Hosts can serve v3 reads. Node retains legacy protocols and opts in to read-only v3 for local access and ordinary Streams. Remote reads require a paired machine and its owner. Desktop, Web and mobile clients and shared contracts negotiate both generations. Turn Diff uses these same v3 methods and the existing LTD1 store without a separate Turn Diff v2 protocol.
 
 ## 1. From user actions to RPC
 
