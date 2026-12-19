@@ -11,6 +11,7 @@ pub(crate) mod automation_dispatch;
 pub mod automation_runner;
 mod cloud_provider;
 mod code_collab_rpc;
+pub(crate) mod delivery_runner;
 pub mod e2ee_gateway;
 mod finalize_runner;
 pub mod github_poller;
@@ -768,6 +769,24 @@ impl DaemonRuntime {
                 .entry(workspace_id.clone())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    /// Serializes `SessionMeta.autoDelivery` and `DeliveryProgress` writes per workspace.
+    /// Invariant (AB-BA): always release this lock before cancelling receipts or acquiring
+    /// `automation_dispatch_lock`.
+    pub(crate) fn delivery_status_lock_for(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(lock) = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .and_then(|m| m.delivery_status_lock().cloned())
+        {
+            return lock;
+        }
+        Arc::new(tokio::sync::Mutex::new(()))
     }
 
     #[allow(clippy::type_complexity)]
@@ -1755,18 +1774,54 @@ impl DaemonRuntime {
                     machine_id: self.deps.machine_id.clone(),
                     workspace_id: workspace_id.clone(),
                 };
-                let deps = Arc::clone(&self.deps);
-                let payload = tokio::task::spawn_blocking(move || {
-                    deps.automation_store.configure_session_settings(
-                        &scope,
-                        &session_id,
-                        &principal_uid,
-                        &settings,
-                        now_ms,
-                    )
-                })
-                .await
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+                let delivery_lock = self.delivery_status_lock_for(&workspace_id);
+                let (payload, cancel_event_id) = {
+                    let _status_guard = delivery_lock.lock().await;
+                    let deps = Arc::clone(&self.deps);
+                    let rt_clone = self.clone();
+                    let scope_c = scope.clone();
+                    let sid_c = session_id.clone();
+                    let settings_c = settings.clone();
+                    tokio::task::spawn_blocking(move || -> PortResult<(Value, Option<String>)> {
+                        let previous = deps
+                            .automation_store
+                            .read_session_settings(&scope_c, &sid_c)
+                            .unwrap_or(Value::Null);
+                        let updated = deps.automation_store.configure_session_settings(
+                            &scope_c,
+                            &sid_c,
+                            &principal_uid,
+                            &settings_c,
+                            now_ms,
+                        )?;
+                        let cancel_ev = crate::delivery_runner::apply_auto_deliver_configure_locked(
+                            &rt_clone,
+                            &scope_c,
+                            &sid_c,
+                            &previous,
+                            &settings_c,
+                            now_ms,
+                        );
+                        Ok((updated, cancel_ev))
+                    })
+                    .await
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??
+                };
+                // Release `delivery_status_lock` before cancelling receipts (AB-BA lock order).
+                if let Some(event_id) = cancel_event_id {
+                    let deps = Arc::clone(&self.deps);
+                    let scope_c = scope.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::delivery_runner::cancel_unsent_delivery_receipts(
+                            deps.automation_store.as_ref(),
+                            &scope_c,
+                            &event_id,
+                            now_ms,
+                        );
+                    })
+                    .await
+                    .log_warn_if_err("delivery.cancel_receipts_join");
+                }
                 self.wake_workspace_supervisor(&workspace_id);
                 Ok(AppResponse::AutomationResult { payload })
             }

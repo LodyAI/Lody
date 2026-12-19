@@ -1,6 +1,7 @@
 use crate::DaemonRuntime;
 use crate::actor::SessionHandle;
 use crate::automation_runner::{ManagedRunRegistry, tick_workspace_automations};
+use crate::delivery_runner::advance_workspace_delivery;
 use crate::pr_poller_runner::{collect_workspace_pr_poll_targets, poll_github_targets};
 use crate::remote_sync_runner::{
     RemoteSyncWakeReason, WorkspaceRemoteSyncState, tick_workspace_remote_sync_at,
@@ -90,6 +91,7 @@ pub struct RemoteSyncState {
     pub managed_runs: Arc<ManagedRunRegistry>,
     pub active_automation_checks: Arc<Mutex<HashSet<String>>>,
     pub automation_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
+    pub delivery_status_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for RemoteSyncState {
@@ -101,6 +103,7 @@ impl Default for RemoteSyncState {
             managed_runs: Arc::new(ManagedRunRegistry::default()),
             active_automation_checks: Arc::new(Mutex::new(HashSet::new())),
             automation_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            delivery_status_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -231,6 +234,13 @@ impl WorkspaceMount {
     pub fn automation_dispatch_lock(&self) -> Option<&Arc<tokio::sync::Mutex<()>>> {
         match &self.state {
             MountState::Active { sync, .. } => Some(&sync.automation_dispatch_lock),
+            MountState::Detaching { .. } => None,
+        }
+    }
+
+    pub fn delivery_status_lock(&self) -> Option<&Arc<tokio::sync::Mutex<()>>> {
+        match &self.state {
+            MountState::Active { sync, .. } => Some(&sync.delivery_status_lock),
             MountState::Detaching { .. } => None,
         }
     }
@@ -599,10 +609,24 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let combined = [remote_next, inbox_next, sched_next, auto_next, pr_next]
-                    .into_iter()
-                    .flatten()
-                    .min();
+                let delivery_next = advance_workspace_delivery(&rt_clone, &ws_clone, now_ms)
+                    .await
+                    .ok()
+                    .flatten();
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let combined = [
+                    remote_next,
+                    inbox_next,
+                    sched_next,
+                    auto_next,
+                    pr_next,
+                    delivery_next,
+                ]
+                .into_iter()
+                .flatten()
+                .min();
                 let after_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
                 let deadline_ms = next_supervisor_wake_deadline_ms(after_ms, combined);
                 let sleep_dur = Duration::from_millis((deadline_ms - after_ms).max(10) as u64);
