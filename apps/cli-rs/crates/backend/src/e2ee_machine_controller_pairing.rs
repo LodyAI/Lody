@@ -1,10 +1,23 @@
 //! Remote claim routing and polling. Only locally computed confirmation fields leave this boundary.
-use super::{CustodyProtection, E2eeMachineLifecycleController, map_remote_pairing_error};
+use super::{
+    CustodyProtection, DEFAULT_BASE_KEY_ID, E2eeMachineLifecycleController, MachineKeyProtection,
+    PREPARED_DIR_NAME, PREPARED_KEK_ID_PREFIX, SealedPreparedMaterial, generate_prepare_material,
+    identity_directory, open_device_credential, open_device_secrets, prepare_contexts_match,
+    random_32, seal_device_credential, seal_device_secrets,
+};
 use crate::convex_client::RemotePairingExpired;
+use lody_core::e2ee::machine_custody::{MachineKekCustody, WrappedKekBlob as CoreWrappedKekBlob};
 use lody_core::e2ee::machine_pairing::{
-    E2eeMachinePairingClaimRequest, RemoteMachineCommandV2, RemoteMachinePairingState,
+    E2eeMachinePairingClaimRequest, LocalE2eePrepareRequestV2, LocalE2eePrepareResponseV2,
+    RemoteMachineCommandV2, RemoteMachinePairingState, RemoteMachineStatusV2,
 };
 use lody_ports::{ErrorCode, PortError, PortErrorKind, PortResult};
+use loro_e2ee::loro_e2ee_core::ProtocolProfile;
+use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::{NodeDeviceKind, NodeDeviceSecrets};
+use loro_e2ee::{CustodyScope, custody_kek_aad, scoped_kek_key_id};
+use std::fs;
+use std::sync::Arc;
+use zeroize::Zeroizing;
 
 /// Maximum in-process retries when a `pairing_claim` request fails with a transient
 /// transport timeout, reusing the identical signed `claim_req` so a lost response
@@ -85,6 +98,20 @@ impl E2eeMachineLifecycleController {
             if offer.ingress_url.trim().is_empty() {
                 &offer.deployment_url
             } else {
+                if !matches_ingress_origin(
+                    &offer.ingress_url,
+                    &offer.deployment_url,
+                    control_url,
+                    &self.cfg.profile.server_origin,
+                    self.cfg.profile.discovery.blob_service_url.as_deref(),
+                    self.cfg.profile.discovery.streams_sync_url.as_deref(),
+                    Some(self.cfg.profile.discovery.auth_issuer_url.as_str()),
+                ) {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "e2ee_pairing_conflict_create_new_command",
+                    ));
+                }
                 &offer.ingress_url
             }
         };
@@ -116,11 +143,7 @@ impl E2eeMachineLifecycleController {
                     "e2ee_pairing_claimed_by_another_machine",
                 ));
             }
-            if let Some(secret) = command.claim_secret.as_ref()
-                && status.claim_mac.is_some()
-            {
-                status.verify_claim_mac(secret, &offer.genesis_hash)?;
-            }
+            verify_claim_status_mac(&status, command.claim_secret.as_ref(), &offer.genesis_hash)?;
             match status.status {
                 RemoteMachinePairingState::Admitted | RemoteMachinePairingState::Ready => {
                     return Ok(summary);
@@ -132,10 +155,12 @@ impl E2eeMachineLifecycleController {
                     ));
                 }
                 RemoteMachinePairingState::Conflict => {
-                    return Err(PortError::new(
-                        PortErrorKind::Conflict,
-                        "e2ee_pairing_conflict_create_new_command",
-                    ));
+                    let code = if status.no_admission_reserved == Some(true) {
+                        "e2ee_pairing_claimed_by_another_machine"
+                    } else {
+                        "e2ee_pairing_conflict_create_new_command"
+                    };
+                    return Err(PortError::new(PortErrorKind::Conflict, code));
                 }
                 RemoteMachinePairingState::Expired => {
                     return Err(PortError::new(
@@ -172,6 +197,305 @@ impl E2eeMachineLifecycleController {
             },
         ))
     }
+
+    pub(super) async fn load_or_prepare_remote_material(
+        &self,
+        prep_req: &LocalE2eePrepareRequestV2,
+        custody: &Arc<dyn MachineKekCustody>,
+        protection: MachineKeyProtection,
+    ) -> PortResult<(
+        NodeDeviceSecrets,
+        Zeroizing<[u8; 32]>,
+        LocalE2eePrepareResponseV2,
+    )> {
+        let id_dir = identity_directory(
+            &self.cfg.data_dir,
+            &prep_req.account_id,
+            &prep_req.workspace_id,
+        )?;
+        let session_hex = hex::encode(prep_req.pairing_session_id);
+        let prep_path = id_dir
+            .join(PREPARED_DIR_NAME)
+            .join(format!("{session_hex}.json"));
+        let scope = CustodyScope {
+            server_id: self.cfg.profile.server_id.to_string(),
+            group_id: prep_req.genesis_hash,
+        };
+
+        if let Ok(raw) = fs::read(&prep_path) {
+            let sealed: SealedPreparedMaterial = serde_json::from_slice(&raw).map_err(|err| {
+                PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("e2ee_pairing_conflict: corrupt sealed prepared material: {err}"),
+                )
+            })?;
+            let existing_req: LocalE2eePrepareRequestV2 =
+                serde_json::from_value(sealed.prepare_request_json).map_err(|_| {
+                    PortError::new(PortErrorKind::Conflict, "e2ee_pairing_conflict")
+                })?;
+            if !prepare_contexts_match(&existing_req, prep_req) {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "e2ee_pairing_conflict",
+                ));
+            }
+            let wrapped_dek = hex::decode(&sealed.wrapped_dek_hex)
+                .map_err(|_| PortError::new(PortErrorKind::Conflict, "e2ee_pairing_conflict"))?;
+            let encrypted_secrets_blob = hex::decode(&sealed.encrypted_secrets_blob_hex)
+                .map_err(|_| PortError::new(PortErrorKind::Conflict, "e2ee_pairing_conflict"))?;
+            let encrypted_credential_blob = hex::decode(&sealed.encrypted_credential_blob_hex)
+                .map_err(|_| PortError::new(PortErrorKind::Conflict, "e2ee_pairing_conflict"))?;
+            let kek_aad = custody_kek_aad(&scope, &sealed.prepare_response.device_id)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, format!("kek aad: {e}")))?;
+            let dek = custody
+                .unwrap_kek(
+                    &sealed.key_id,
+                    &kek_aad,
+                    &CoreWrappedKekBlob {
+                        provider_id: sealed.dek_provider_id,
+                        ciphertext: wrapped_dek,
+                    },
+                )
+                .await
+                .map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        format!("unwrap prepared kek: {e}"),
+                    )
+                })?;
+            let (secrets, identity) = open_device_secrets(
+                &dek,
+                &prep_req.genesis_hash,
+                NodeDeviceKind::Personal,
+                &ProtocolProfile::LODY_V1,
+                &encrypted_secrets_blob,
+            )
+            .map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("open prepared device secrets: {e}"),
+                )
+            })?;
+            if identity.device_id != sealed.prepare_response.device_id {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "e2ee_pairing_conflict",
+                ));
+            }
+            let device_credential = open_device_credential(
+                &dek,
+                &prep_req.genesis_hash,
+                &sealed.prepare_response.device_id,
+                &encrypted_credential_blob,
+            )
+            .map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("open prepared device credential: {e}"),
+                )
+            })?;
+            return Ok((secrets, device_credential, sealed.prepare_response));
+        }
+
+        let (secrets, device_credential, _cred_hash, material) =
+            generate_prepare_material(prep_req, &self.cfg.machine_id, protection)?;
+        let dek = Zeroizing::new(random_32()?);
+        let identity = secrets
+            .derive_identity(&ProtocolProfile::LODY_V1)
+            .map_err(|e| {
+                PortError::new(PortErrorKind::Internal, format!("derive identity: {e}"))
+            })?;
+        let mut rng = loro_e2ee::OsCryptoRng;
+        let (_sealed_id, encrypted_secrets_blob) = seal_device_secrets(
+            &dek,
+            &prep_req.genesis_hash,
+            NodeDeviceKind::Personal,
+            &secrets,
+            &ProtocolProfile::LODY_V1,
+            &mut rng,
+        )
+        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("seal secrets: {e}")))?;
+        let encrypted_credential_blob = seal_device_credential(
+            &dek,
+            &prep_req.genesis_hash,
+            &identity.device_id,
+            &device_credential,
+            &mut rng,
+        )
+        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("seal credential: {e}")))?;
+        let key_id = format!(
+            "{}:{}:{}",
+            PREPARED_KEK_ID_PREFIX,
+            scoped_kek_key_id(DEFAULT_BASE_KEY_ID, &scope),
+            session_hex
+        );
+        let kek_aad = custody_kek_aad(&scope, &identity.device_id)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, format!("kek aad: {e}")))?;
+        let wrapped_dek = custody
+            .wrap_kek(&key_id, &kek_aad, &dek)
+            .await
+            .map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    format!("wrap prepared kek: {e}"),
+                )
+            })?;
+        let req_json = serde_json::to_value(prep_req).unwrap_or(serde_json::Value::Null);
+        self.persist_prepared_sealed(
+            &prep_req.account_id,
+            &prep_req.workspace_id,
+            &SealedPreparedMaterial {
+                pairing_session_hex: session_hex,
+                prepare_request_json: req_json,
+                prepare_response: material.clone(),
+                dek_provider_id: wrapped_dek.provider_id,
+                wrapped_dek_hex: hex::encode(wrapped_dek.ciphertext),
+                encrypted_secrets_blob_hex: hex::encode(encrypted_secrets_blob),
+                encrypted_credential_blob_hex: hex::encode(encrypted_credential_blob),
+                key_id,
+            },
+        )?;
+        Ok((secrets, device_credential, material))
+    }
+
+    pub(super) fn remove_prepared_sealed(
+        &self,
+        account_id: &str,
+        workspace_id: &str,
+        pairing_session_id: [u8; 16],
+    ) {
+        if let Ok(id_dir) = identity_directory(&self.cfg.data_dir, account_id, workspace_id) {
+            let path = id_dir
+                .join(PREPARED_DIR_NAME)
+                .join(format!("{}.json", hex::encode(pairing_session_id)));
+            if let Err(err) = fs::remove_file(path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %workspace_id,
+                    error = %err,
+                    "failed to remove sealed prepared pairing material"
+                );
+            }
+        }
+    }
+}
+
+fn known_pairing_error_code(message: &str) -> Option<&'static str> {
+    let prefix = message
+        .split([':', ' ', '\t', '\r', '\n'])
+        .next()
+        .unwrap_or("");
+    match prefix {
+        "e2ee_waiting_for_key" => Some("e2ee_waiting_for_key"),
+        "e2ee_pairing_claimed_by_another_machine" => {
+            Some("e2ee_pairing_claimed_by_another_machine")
+        }
+        "e2ee_pairing_expired_create_new_command" => {
+            Some("e2ee_pairing_expired_create_new_command")
+        }
+        "e2ee_pairing_cancelled_create_new_command" => {
+            Some("e2ee_pairing_cancelled_create_new_command")
+        }
+        "e2ee_pairing_conflict_create_new_command" => {
+            Some("e2ee_pairing_conflict_create_new_command")
+        }
+        "e2ee_pairing_conflict" => Some("e2ee_pairing_conflict"),
+        "e2ee_pairing_superseded_create_new_command" => {
+            Some("e2ee_pairing_superseded_create_new_command")
+        }
+        "e2ee_pairing_invalid_command" => Some("e2ee_pairing_invalid_command"),
+        "e2ee_binding_conflict" => Some("e2ee_binding_conflict"),
+        "e2ee_member_removed" => Some("e2ee_member_removed"),
+        "e2ee_identity_lost" => Some("e2ee_identity_lost"),
+        "e2ee_pairing_unavailable_retry_same_command" => {
+            Some("e2ee_pairing_unavailable_retry_same_command")
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn map_remote_pairing_error(err: PortError, claimed: bool) -> PortError {
+    if RemotePairingExpired::is_error(&err) {
+        return PortError::from_source(
+            PortErrorKind::InvalidInput,
+            "e2ee_pairing_expired_create_new_command",
+            RemotePairingExpired,
+        );
+    }
+    if let Some(specific) = known_pairing_error_code(err.message()) {
+        return PortError::new(err.kind, specific);
+    }
+    match err.code {
+        ErrorCode::Timeout => {
+            // Once an offer is claimed, re-running `lody pair --offer` generates fresh
+            // device keys and conflicts; only pre-claim transport timeouts can retry.
+            let code = if claimed {
+                "e2ee_pairing_conflict_create_new_command"
+            } else {
+                "e2ee_pairing_unavailable_retry_same_command"
+            };
+            PortError::new(err.kind, code)
+        }
+        ErrorCode::Conflict => PortError::new(err.kind, "e2ee_pairing_conflict"),
+        ErrorCode::InvalidInput => PortError::new(err.kind, "e2ee_pairing_invalid_command"),
+        ErrorCode::Forbidden => PortError::new(err.kind, "e2ee_member_removed"),
+        _ => err,
+    }
+}
+
+fn verify_claim_status_mac(
+    status: &RemoteMachineStatusV2,
+    claim_secret: Option<&[u8; 32]>,
+    genesis_hash: &[u8; 32],
+) -> PortResult<()> {
+    let Some(secret) = claim_secret else {
+        return Ok(());
+    };
+    let requires_claim_mac = matches!(
+        status.status,
+        RemoteMachinePairingState::Claimed
+            | RemoteMachinePairingState::Admitting
+            | RemoteMachinePairingState::Admitted
+            | RemoteMachinePairingState::Ready
+    );
+    if requires_claim_mac || status.claim_mac.is_some() {
+        status.verify_claim_mac(secret, genesis_hash)?;
+    }
+    Ok(())
+}
+
+fn matches_ingress_origin(
+    ingress: &str,
+    deployment: &str,
+    control: &str,
+    server: &str,
+    blob: Option<&str>,
+    streams: Option<&str>,
+    auth_issuer: Option<&str>,
+) -> bool {
+    let Ok(candidate) = lody_core::normalize_server_origin(ingress) else {
+        return false;
+    };
+    let official = |origin: &str| {
+        lody_core::ServerId::from_origin(origin).is_ok_and(|id| id.is_official_cloud())
+    };
+    [
+        Some(deployment),
+        Some(control),
+        Some(server),
+        blob,
+        streams,
+        auth_issuer,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|endpoint| {
+        reqwest::Url::parse(endpoint).is_ok_and(|url| {
+            let trusted = url.origin().ascii_serialization();
+            candidate == trusted || (official(&candidate) && official(&trusted))
+        })
+    })
 }
 
 fn matches_deployment(deployment: &str, control: &str, server: &str) -> bool {
@@ -207,6 +531,144 @@ fn pairing_matches_only_discovered_or_official_origins() {
     assert!(discovered(host));
     assert!(!discovered("https://api.example.org"));
     assert!(!discovered(cloud));
+}
+
+#[cfg(test)]
+#[test]
+fn pairing_ingress_rejects_unverified_origins_and_requires_claim_mac_after_claim() {
+    assert!(matches_ingress_origin(
+        "https://ingress.lody.ai",
+        "https://convex.lody.ai",
+        "https://lody.ai",
+        "https://lody.ai",
+        None,
+        None,
+        None,
+    ));
+    assert!(!matches_ingress_origin(
+        "https://attacker.example",
+        "https://convex.lody.ai",
+        "https://lody.ai",
+        "https://lody.ai",
+        Some("https://blob.lody.ai"),
+        Some("https://streams.lody.ai"),
+        Some("https://auth.lody.ai"),
+    ));
+    assert!(matches_ingress_origin(
+        "https://streams.example.org",
+        "https://api.example.org",
+        "https://api.example.org",
+        "https://app.example.org",
+        None,
+        Some("https://streams.example.org/ds"),
+        None,
+    ));
+
+    let secret = [0x42u8; 32];
+    let genesis = [0x11u8; 32];
+    for state in [
+        RemoteMachinePairingState::Claimed,
+        RemoteMachinePairingState::Admitting,
+        RemoteMachinePairingState::Admitted,
+        RemoteMachinePairingState::Ready,
+    ] {
+        let status = RemoteMachineStatusV2 {
+            pairing_session_id: [0x22; 16],
+            status: state,
+            expires_at: 0,
+            material: None,
+            claim_mac: None,
+            location: None,
+            no_admission_reserved: None,
+        };
+        let err = verify_claim_status_mac(&status, Some(&secret), &genesis)
+            .expect_err("omitted claim_mac must fail closed for claimed/admitted states");
+        assert_eq!(err.kind, PortErrorKind::Unauthorized);
+    }
+
+    // Pending without claim_mac is allowed before any claim has been recorded.
+    let pending = RemoteMachineStatusV2 {
+        pairing_session_id: [0x22; 16],
+        status: RemoteMachinePairingState::Pending,
+        expires_at: 0,
+        material: None,
+        claim_mac: None,
+        location: None,
+        no_admission_reserved: None,
+    };
+    verify_claim_status_mac(&pending, Some(&secret), &genesis).unwrap();
+}
+
+#[cfg(test)]
+mod map_remote_pairing_error_tests {
+    use super::*;
+
+    #[test]
+    fn pre_claim_timeout_maps_to_retry_same_command() {
+        let mapped =
+            map_remote_pairing_error(PortError::new(PortErrorKind::Timeout, "timed out"), false);
+        assert_eq!(mapped.kind, PortErrorKind::Timeout);
+        assert_eq!(
+            mapped.message(),
+            "e2ee_pairing_unavailable_retry_same_command"
+        );
+    }
+
+    #[test]
+    fn post_claim_timeout_advises_new_command_instead_of_retry() {
+        let mapped =
+            map_remote_pairing_error(PortError::new(PortErrorKind::Timeout, "timed out"), true);
+        assert_eq!(mapped.kind, PortErrorKind::Timeout);
+        assert_eq!(mapped.message(), "e2ee_pairing_conflict_create_new_command");
+    }
+
+    #[test]
+    fn explicit_server_expiry_never_becomes_retry_or_invalid_command() {
+        for (kind, claimed) in [
+            (PortErrorKind::Timeout, false),
+            (PortErrorKind::Timeout, true),
+            (PortErrorKind::InvalidInput, false),
+            (PortErrorKind::InvalidInput, true),
+        ] {
+            let mapped = map_remote_pairing_error(
+                PortError::from_source(
+                    kind,
+                    "e2ee_pairing_expired_create_new_command",
+                    RemotePairingExpired,
+                ),
+                claimed,
+            );
+            assert_eq!(mapped.kind, PortErrorKind::InvalidInput);
+            assert_eq!(mapped.message(), "e2ee_pairing_expired_create_new_command");
+            assert!(RemotePairingExpired::is_error(&mapped));
+        }
+    }
+
+    #[test]
+    fn preserves_specific_pairing_error_codes() {
+        let claimed_other = map_remote_pairing_error(
+            PortError::new(
+                PortErrorKind::Conflict,
+                "e2ee_pairing_claimed_by_another_machine",
+            ),
+            true,
+        );
+        assert_eq!(
+            claimed_other.message(),
+            "e2ee_pairing_claimed_by_another_machine"
+        );
+        let cancelled = map_remote_pairing_error(
+            PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_pairing_cancelled_create_new_command",
+            ),
+            false,
+        );
+        assert_eq!(
+            cancelled.message(),
+            "e2ee_pairing_cancelled_create_new_command"
+        );
+    }
 }
 
 #[cfg(test)]

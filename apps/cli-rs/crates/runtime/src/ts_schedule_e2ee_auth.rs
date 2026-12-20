@@ -83,6 +83,55 @@ fn plaintext_catalog_marks_inactive(data_dir: &Path, workspace_id: &WorkspaceId)
     })
 }
 
+fn resolve_remote_paired_account_id(
+    data_dir: &Path,
+    machine_id: &str,
+    workspace_id: &WorkspaceId,
+    expected_genesis_hex: &str,
+) -> Option<String> {
+    if !is_safe_workspace_segment(&workspace_id.0)
+        || plaintext_catalog_marks_inactive(data_dir, workspace_id)
+    {
+        return None;
+    }
+    let e2ee_dir = data_dir.join("e2ee");
+    let accounts = std::fs::read_dir(&e2ee_dir).ok()?;
+    for account_dir in accounts.flatten() {
+        let Some(dir_hash) = account_dir.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let boot_path = account_dir
+            .path()
+            .join(&workspace_id.0)
+            .join("remote-bootstrap.json");
+        let Some(boot) = read_json_file(&boot_path) else {
+            continue;
+        };
+        let Some(account_id) = boot
+            .get("accountId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "local-host" && !s.starts_with("local:"))
+        else {
+            continue;
+        };
+        if boot.get("workspaceId").and_then(Value::as_str) != Some(workspace_id.0.as_str())
+            || boot.get("machineId").and_then(Value::as_str) != Some(machine_id)
+            || boot.get("genesisHash").and_then(Value::as_str) != Some(expected_genesis_hex)
+        {
+            continue;
+        }
+        let expected_dir_hash = hex::encode(Sha256::digest(account_id.as_bytes()));
+        if dir_hash != expected_dir_hash {
+            continue;
+        }
+        if has_active_e2ee_binding(data_dir, account_id, workspace_id, expected_genesis_hex) {
+            return Some(account_id.to_string());
+        }
+    }
+    None
+}
+
 /// Resolves the authenticated local owner user ID for an unlocked connected E2EE workspace.
 pub(crate) fn resolve_connected_e2ee_user_id(
     runtime: &DaemonRuntime,
@@ -123,7 +172,18 @@ pub(crate) fn resolve_connected_e2ee_user_id(
         return None;
     }
 
-    let credentials_doc = read_json_file(&data_dir.join("credentials.json"))?;
+    let credentials_path = data_dir.join("credentials.json");
+    let Some(credentials_doc) = read_json_file(&credentials_path) else {
+        if credentials_path.try_exists().unwrap_or(true) {
+            return None;
+        }
+        return resolve_remote_paired_account_id(
+            data_dir,
+            &runtime.deps.machine_id.0,
+            workspace_id,
+            expected_genesis_hex,
+        );
+    };
     credentials_doc
         .get("token")
         .and_then(Value::as_str)
@@ -1163,5 +1223,66 @@ mod tests {
         .await
         .unwrap();
         assert!(ok_man.is_ok());
+    }
+
+    #[test]
+    fn remote_paired_headless_daemon_resolves_account_id_without_credentials_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = WorkspaceId("ws_headless_sched".into());
+        let account_id = "u_headless_owner";
+        let machine_id = "m_headless_1";
+        let genesis_hex = "ab".repeat(32);
+        let account_hash = hex::encode(Sha256::digest(account_id.as_bytes()));
+        let ws_dir = dir.path().join("e2ee").join(&account_hash).join(&ws.0);
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        // Without binding.json, resolution fails closed.
+        std::fs::write(
+            ws_dir.join("remote-bootstrap.json"),
+            serde_json::to_vec(&json!({
+                "accountId": account_id,
+                "workspaceId": ws.0,
+                "machineId": machine_id,
+                "genesisHash": genesis_hex,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_remote_paired_account_id(dir.path(), machine_id, &ws, &genesis_hex),
+            None
+        );
+
+        // With matching binding.json, resolution succeeds.
+        std::fs::write(
+            ws_dir.join("binding.json"),
+            serde_json::to_vec(&json!({
+                "workspaceId": ws.0,
+                "genesisHash": genesis_hex,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_remote_paired_account_id(dir.path(), machine_id, &ws, &genesis_hex).as_deref(),
+            Some(account_id)
+        );
+
+        // Mismatched machineId or genesisHash fails closed.
+        assert_eq!(
+            resolve_remote_paired_account_id(dir.path(), "other_machine", &ws, &genesis_hex),
+            None
+        );
+        assert_eq!(
+            resolve_remote_paired_account_id(dir.path(), machine_id, &ws, &"cd".repeat(32)),
+            None
+        );
+
+        // pending_wipe.json fails closed.
+        std::fs::write(ws_dir.join("pending_wipe.json"), b"{}").unwrap();
+        assert_eq!(
+            resolve_remote_paired_account_id(dir.path(), machine_id, &ws, &genesis_hex),
+            None
+        );
     }
 }

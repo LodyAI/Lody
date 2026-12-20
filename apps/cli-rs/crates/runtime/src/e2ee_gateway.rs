@@ -1629,29 +1629,41 @@ impl E2eeRemoteRpcGateway {
             && let Some(quota) = self.member_derivation_quota()
             && let Some(requester) = authorized.principal.effective_user_id()
         {
-            let session_id = match &authorized.target {
+            let (session_id, local_project_id) = match &authorized.target {
                 E2eeFeatureTarget::Session { session_id }
-                | E2eeFeatureTarget::SessionRead { session_id } => session_id.clone(),
-                E2eeFeatureTarget::Project { local_project_id } => local_project_id.clone(),
-                E2eeFeatureTarget::Machine => "machine".to_string(),
+                | E2eeFeatureTarget::SessionRead { session_id } => (session_id.clone(), None),
+                E2eeFeatureTarget::Project { local_project_id } => {
+                    (local_project_id.clone(), Some(local_project_id.as_str()))
+                }
+                E2eeFeatureTarget::Machine => ("machine".to_string(), None),
             };
-            let turn_id = request
+            let root = if let Some(candidate_root_turn_id) = request
                 .params
                 .get("rootTurnId")
-                .or_else(|| request.params.get("turnId"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(&session_id)
-                .to_string();
-            let root = HumanExecutionRoot {
-                workspace_id: request.workspace_id.clone(),
-                genesis: trust_state.genesis,
-                session_id,
-                turn_id,
-                requester: requester.clone(),
-                target_machine_id: self.machine_id.clone(),
-                owner: false,
+            {
+                quota.resolve_verified_root(
+                    &request.workspace_id,
+                    trust_state.genesis,
+                    requester,
+                    &session_id,
+                    candidate_root_turn_id,
+                    local_project_id,
+                )?
+            } else {
+                // Direct member writes without a verified continuation root are bucketed strictly
+                // to the authorized target scope; never trust caller-supplied `turnId`.
+                HumanExecutionRoot {
+                    workspace_id: request.workspace_id.clone(),
+                    genesis: trust_state.genesis,
+                    session_id: session_id.clone(),
+                    turn_id: session_id,
+                    requester: requester.clone(),
+                    target_machine_id: self.machine_id.clone(),
+                    owner: false,
+                }
             };
             quota.reserve(&root, &request.request_id, &self.machine_id)?
         } else {

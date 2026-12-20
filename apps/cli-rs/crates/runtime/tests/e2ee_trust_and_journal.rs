@@ -784,6 +784,27 @@ fn build_gateway(
     )
     .expect("configure encrypted workspace");
     let engine: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    engine
+        .upsert_session_meta(&lody_ports::SessionMetaSnapshot {
+            workspace_id: fixture.workspace_id.clone(),
+            session_id: lody_ports::SessionId("session-quota".into()),
+            root_session_id: lody_ports::SessionId("session-quota".into()),
+            owner_user_id: UserId("owneracct".into()),
+            owner_machine_id: fixture.machine_id.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: Some("Quota Session".into()),
+            status: lody_ports::SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        })
+        .expect("seed session-quota");
     let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
     let data_plane = Arc::new(RwLock::new(Some(hub as Arc<dyn DataPlaneSyncPort>)));
     let workspaces = Arc::new(RwLock::new(FleetWorkspaceTable::default()));
@@ -1068,4 +1089,234 @@ async fn realtime_journal_enforces_feature_clock_skew_but_execution_records_skip
         .await
         .expect("expires_at=0 skips skew checks");
     assert_eq!(outcome, vec![0xE0, 0x00]);
+}
+
+#[tokio::test]
+async fn realtime_journal_wakes_waiters_and_clears_active_slot_on_owner_cancellation() {
+    let fixture = trust_fixture();
+    let journal = Arc::new(RealtimeJournal::new(Arc::new(
+        InMemoryRealtimeJournalStore::new(),
+    )));
+    let req = journal_request(&fixture, "req-cancel-owner", 0);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let owner_journal = Arc::clone(&journal);
+    let owner_req = req.clone();
+    let owner = tokio::spawn(async move {
+        owner_journal
+            .execute_async(owner_req, 100_000, Some(100_000), move || async move {
+                started_tx.send(()).expect("signal owner start");
+                std::future::pending::<PortResult<Vec<u8>>>().await
+            })
+            .await
+    });
+    started_rx.await.expect("owner entered execute closure");
+
+    let waiter_journal = Arc::clone(&journal);
+    let waiter_req = req.clone();
+    let waiter = tokio::spawn(async move {
+        waiter_journal
+            .execute_async(waiter_req, 100_000, Some(100_000), || async {
+                Ok(vec![0xFF])
+            })
+            .await
+    });
+    // Yield so waiter subscribes to the active flight before owner is aborted.
+    tokio::task::yield_now().await;
+    owner.abort();
+    assert!(owner.await.is_err());
+
+    let waiter_err = waiter
+        .await
+        .expect("waiter task joined")
+        .expect_err("waiter must wake with uncertain error when owner is cancelled");
+    assert_eq!(waiter_err.kind, PortErrorKind::Conflict);
+    assert!(waiter_err.message.contains("e2ee_realtime_uncertain"));
+
+    // Subsequent execution with the same key must not hang on a leaked active slot.
+    let retry_err = journal
+        .execute_async(req, 100_000, Some(100_000), || async { Ok(vec![0xAA]) })
+        .await
+        .expect_err("cancelled flight must leave durable Uncertain state, not hang");
+    assert_eq!(retry_err.kind, PortErrorKind::Conflict);
+    assert!(retry_err.message.contains("e2ee_realtime_uncertain"));
+}
+
+#[tokio::test]
+async fn shared_member_cannot_bypass_derivation_quota_by_rotating_root_turn_id() {
+    let fixture = trust_fixture();
+    let (trust, _snapshots) = make_trust(&fixture);
+    let gateway = build_gateway(&fixture, Arc::clone(&trust));
+    let provenance = Arc::new(TestContinuationProvenance::default());
+    let quota_store = Arc::new(InMemoryMemberDerivationQuotaStore::default());
+    let quota = Arc::new(MemberDerivationQuota::new(
+        fixture.machine_id.clone(),
+        quota_store as Arc<dyn MemberDerivationQuotaStorePort>,
+        provenance as Arc<dyn ContinuationProvenancePort>,
+    ));
+    gateway.set_member_derivation_quota(quota);
+
+    // Enable team sharing policy so the shared member is authorized to call session/steer.
+    let trust_state = trust
+        .workspace_trust(&fixture.workspace_id)
+        .unwrap()
+        .unwrap();
+    let scope = MachineSharingScope {
+        workspace_id: fixture.workspace_id.clone(),
+        genesis_hash: hex::encode(fixture.ledger.genesis()),
+        machine_id: fixture.machine_id.clone(),
+        owner_membership_id: hex::encode(fixture.owner_membership_id),
+        generation: trust_state.generation,
+    };
+    let sharing_reader = Arc::new(MutableSharingReader::default());
+    sharing_reader.set(sharing_reply(&fixture, &scope, 1, None, true));
+
+    let snapshots = Arc::new(MutableSnapshotSource::default());
+    snapshots.set(
+        fixture.workspace_id.clone(),
+        VerifiedLedgerSnapshot {
+            ledger: fixture.ledger.clone(),
+            lifecycle: VerifiedWorkspaceLifecycle::Ready,
+        },
+    );
+    let keys = Arc::new(TestKeyProvider {
+        machine_device_id: fixture.machine.key_set.device_id,
+        machine_seed: fixture.machine.seed,
+    });
+    let shared_trust = Arc::new(LedgerE2eeWorkspaceTrust::new(
+        fixture.machine_id.clone(),
+        snapshots,
+        keys,
+        Some(sharing_reader as Arc<dyn MachineSharingReadPort>),
+    ));
+    let shared_gateway = build_gateway(&fixture, shared_trust);
+    let shared_quota = Arc::new(MemberDerivationQuota::new(
+        fixture.machine_id.clone(),
+        Arc::new(InMemoryMemberDerivationQuotaStore::default()),
+        Arc::new(TestContinuationProvenance::default()),
+    ));
+    shared_gateway.set_member_derivation_quota(shared_quota);
+
+    let make_member_write = |req_id: &str, params: serde_json::Value| {
+        let subject = ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis: fixture.ledger.genesis(),
+            workspace_id: fixture.workspace_id.0.clone(),
+            target_machine_id: fixture.machine_id.0.clone(),
+            scope: "session-quota".into(),
+            message_id: req_id.to_string(),
+            content_digest: canonical_intent_digest(&serde_json::json!({
+                "v": 1,
+                "method": "session/steer",
+                "params": params,
+            }))
+            .unwrap(),
+            ledger_position: fixture.ledger.position(),
+            ledger_head: fixture.ledger.head(),
+        };
+        let intent = subject
+            .sign_record_with_device_seed(
+                &fixture.member.seed,
+                fixture.member.key_set.device_id,
+                &ProtocolProfile::lody_v1(),
+            )
+            .unwrap()
+            .encode_base64url()
+            .unwrap();
+        RemoteE2eeRpcEnvelope {
+            workspace_id: fixture.workspace_id.clone(),
+            machine_id: fixture.machine_id.clone(),
+            request_id: req_id.to_string(),
+            method: "session/steer".into(),
+            params,
+            requester_device_id_hex: hex::encode(fixture.member.key_set.device_id),
+            e2ee_intent: Some(intent),
+        }
+    };
+
+    // Rotating unverified `params.rootTurnId` MUST be rejected immediately.
+    let unverified_err = shared_gateway
+        .authorize_and_execute_async(make_member_write(
+            "req-unverified-root",
+            serde_json::json!({
+                "sessionId": "session-quota",
+                "localProjectId": "proj-quota",
+                "rootTurnId": "forged-root-turn-1",
+            }),
+        ))
+        .await
+        .expect_err("unverified rootTurnId must be rejected");
+    assert_eq!(unverified_err.kind, PortErrorKind::Forbidden);
+    assert!(
+        unverified_err
+            .message
+            .contains("e2ee_derivation_root_unverified"),
+        "unexpected error: {}",
+        unverified_err.message
+    );
+
+    // Rotating `params.turnId` without `rootTurnId` must NOT create fresh quota buckets:
+    // the 21st write must be denied by MEMBER_DERIVATION_LIMIT (20).
+    for i in 0..20usize {
+        let req = make_member_write(
+            &format!("req-turn-rot-{i}"),
+            serde_json::json!({
+                "sessionId": "session-quota",
+                "localProjectId": "proj-quota",
+                "turnId": format!("rotated-turn-{i}"),
+            }),
+        );
+        // No business executor is wired in this unit gateway, so a passing quota check reaches
+        // the "business RPC executor is not wired" error (Unavailable), not Forbidden.
+        let err = shared_gateway
+            .authorize_and_execute_async(req)
+            .await
+            .expect_err("gateway without executor returns Unavailable after quota check");
+        assert_eq!(err.kind, PortErrorKind::CapabilityUnavailable);
+    }
+    // Since no business executor succeeded, reservations were released on execution error;
+    // verify directly with a mock business executor that 20 succeed and 21st hits Forbidden.
+    struct OkBusinessExecutor;
+    #[async_trait::async_trait]
+    impl lody_runtime::e2ee_gateway::E2eeBusinessRpcExecutor for OkBusinessExecutor {
+        async fn execute(
+            &self,
+            _principal: &lody_ports::VerifiedPrincipal,
+            _workspace_id: &WorkspaceId,
+            _method: &str,
+            _params: &serde_json::Value,
+        ) -> PortResult<serde_json::Value> {
+            Ok(serde_json::json!({ "ok": true }))
+        }
+    }
+    let ok_exec: Arc<dyn lody_runtime::e2ee_gateway::E2eeBusinessRpcExecutor> =
+        Arc::new(OkBusinessExecutor);
+    shared_gateway.set_business_rpc_executor(Arc::clone(&ok_exec));
+    for i in 0..20usize {
+        let req = make_member_write(
+            &format!("req-ok-{i}"),
+            serde_json::json!({
+                "sessionId": "session-quota",
+                "localProjectId": "proj-quota",
+                "turnId": format!("rotated-turn-ok-{i}"),
+            }),
+        );
+        let res = shared_gateway
+            .authorize_and_execute_async(req)
+            .await
+            .expect("first 20 writes within session bucket succeed");
+        assert_eq!(res["ok"], serde_json::json!(true));
+    }
+    let quota_err = shared_gateway
+        .authorize_and_execute_async(make_member_write(
+            "req-ok-20",
+            serde_json::json!({
+                "sessionId": "session-quota",
+                "localProjectId": "proj-quota",
+                "turnId": "rotated-turn-ok-20",
+            }),
+        ))
+        .await
+        .expect_err("21st write must be blocked even with a fresh params.turnId");
+    assert_eq!(quota_err.kind, PortErrorKind::Forbidden);
+    assert!(quota_err.message.contains("e2ee_derivation_quota_exceeded"));
 }

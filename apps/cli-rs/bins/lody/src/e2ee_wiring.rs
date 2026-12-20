@@ -231,6 +231,7 @@ impl WiredE2eeBundle {
         let keyring_bridge = Arc::clone(&self.keyring_bridge);
         let sync_controller = Arc::clone(&self.controller);
         let sync_shutdown = shutdown.clone();
+        let clock = Arc::clone(&self.clock);
         let machine_id = self.machine_id.clone();
 
         Ok(tokio::spawn(async move {
@@ -265,6 +266,7 @@ impl WiredE2eeBundle {
                 },
                 transport,
                 handler,
+                clock,
                 machine_id,
                 live_mode,
                 shutdown,
@@ -693,6 +695,15 @@ impl RealtimeJournalStorePort for SqliteJournalPortAdapter {
         let completed = self
             .store
             .complete_with_claim(&sql_key, &claim_id, &encrypted_outcome)?;
+        {
+            let mut claims = self.live_claims.lock();
+            if claims
+                .get(permit.key())
+                .is_some_and(|(expected, _)| expected == permit)
+            {
+                claims.remove(permit.key());
+            }
+        }
         Self::to_record(completed)
     }
 
@@ -1297,10 +1308,12 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
             return Ok(None);
         };
         if hex::encode(req_body.request_id) != inbound.envelope.id {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                "e2ee_rpc_request_id_mismatch",
-            ));
+            lody_telemetry::tracing::warn!(
+                workspace_id = %inbound.workspace_id,
+                envelope_id = %inbound.envelope.id,
+                "discarding e2ee rpc request frame with mismatched request id"
+            );
+            return Ok(None);
         }
         let requester_device_id = meta.signer_pubkey;
         let requester_device_id_hex = hex::encode(requester_device_id);
@@ -1779,17 +1792,22 @@ struct CodeCollabV3Publisher {
     snapshot: lody_ports::E2eeCodeCollabV3ContextSnapshot,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_streams_supervisor(
     controller: Arc<E2eeMachineLifecycleController>,
     publisher: CodeCollabV3Publisher,
     transport: Arc<E2eeStreamsRpcTransport>,
     handler: Arc<dyn E2eeRpcRequestHandler>,
+    clock: Arc<dyn ClockPort>,
     machine_id: String,
     live_mode: E2eeRpcLiveMode,
     shutdown: CancellationToken,
 ) {
     let mut state_rx = controller.subscribe_state_changes();
     let mut workers: BTreeMap<String, (CancellationToken, JoinHandle<()>)> = BTreeMap::new();
+    let mut backoffs: BTreeMap<String, lody_backend::StreamBackoff> = BTreeMap::new();
+    let mut retry_after_mono_ms: BTreeMap<String, u64> = BTreeMap::new();
+    let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
     loop {
         reconcile_rpc_workers(
@@ -1797,15 +1815,58 @@ async fn run_streams_supervisor(
             &publisher,
             &transport,
             &handler,
+            &clock,
             &machine_id,
             live_mode,
             &shutdown,
+            &exit_tx,
             &mut workers,
+            &mut backoffs,
+            &mut retry_after_mono_ms,
         )
         .await;
 
+        let next_retry_delay =
+            {
+                let now_mono = clock.now_monotonic_ms().as_u64();
+                retry_after_mono_ms.values().copied().min().map(|deadline| {
+                    std::time::Duration::from_millis(deadline.saturating_sub(now_mono))
+                })
+            };
+
         tokio::select! {
             _ = shutdown.cancelled() => break,
+            Some(exited_ws) = exit_rx.recv() => {
+                if let Some((_, handle)) = workers.remove(&exited_ws) {
+                    handle
+                        .await
+                        .log_debug_if_err("e2ee_wiring.reap_exited_worker");
+                }
+                if controller.allows_remote_pulls(&exited_ws).unwrap_or(false) {
+                    let now_mono = clock.now_monotonic_ms().as_u64();
+                    let backoff = backoffs.entry(exited_ws.clone()).or_insert_with(|| {
+                        lody_backend::StreamBackoff::new(lody_backend::StreamBackoff::seed_for(
+                            0x4532_4552_5043_5355,
+                            &[&exited_ws, &machine_id],
+                        ))
+                    });
+                    let delay = backoff.on_connection_closed(None, now_mono, None);
+                    let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+                    retry_after_mono_ms.insert(exited_ws, now_mono.saturating_add(delay_ms));
+                } else {
+                    backoffs.remove(&exited_ws);
+                    retry_after_mono_ms.remove(&exited_ws);
+                }
+            }
+            () = async {
+                match next_retry_delay {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let now_mono = clock.now_monotonic_ms().as_u64();
+                retry_after_mono_ms.retain(|_, deadline| *deadline > now_mono);
+            }
             changed = async {
                 match state_rx.as_mut() {
                     Some(rx) => rx.changed().await.is_ok(),
@@ -1815,6 +1876,8 @@ async fn run_streams_supervisor(
                 if !changed {
                     state_rx = controller.subscribe_state_changes();
                 }
+                // State transitions (e.g. unlock or key install) clear pending respawn backoff.
+                retry_after_mono_ms.clear();
             }
         }
     }
@@ -1827,16 +1890,36 @@ async fn run_streams_supervisor(
     }
 }
 
+struct WorkerExitSignal {
+    ws_id: String,
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+impl Drop for WorkerExitSignal {
+    fn drop(&mut self) {
+        if self.tx.send(self.ws_id.clone()).is_err() {
+            lody_telemetry::tracing::debug!(
+                workspace_id = %self.ws_id,
+                "e2ee streams rpc supervisor closed before worker exit notification"
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_rpc_workers(
     controller: &Arc<E2eeMachineLifecycleController>,
     publisher: &CodeCollabV3Publisher,
     transport: &Arc<E2eeStreamsRpcTransport>,
     handler: &Arc<dyn E2eeRpcRequestHandler>,
+    clock: &Arc<dyn ClockPort>,
     machine_id: &str,
     live_mode: E2eeRpcLiveMode,
     shutdown: &CancellationToken,
+    exit_tx: &tokio::sync::mpsc::UnboundedSender<String>,
     workers: &mut BTreeMap<String, (CancellationToken, JoinHandle<()>)>,
+    backoffs: &mut BTreeMap<String, lody_backend::StreamBackoff>,
+    retry_after_mono_ms: &mut BTreeMap<String, u64>,
 ) {
     let mut desired = BTreeSet::new();
     for ws_id in controller.list_managed_workspace_ids() {
@@ -1851,6 +1934,8 @@ async fn reconcile_rpc_workers(
         .cloned()
         .collect();
     for ws_id in stale {
+        backoffs.remove(&ws_id);
+        retry_after_mono_ms.remove(&ws_id);
         if let Some((worker_cancel, handle)) = workers.remove(&ws_id) {
             worker_cancel.cancel();
             if let Err(err) = handle.await {
@@ -1862,7 +1947,10 @@ async fn reconcile_rpc_workers(
             }
         }
     }
+    backoffs.retain(|ws_id, _| desired.contains(ws_id));
+    retry_after_mono_ms.retain(|ws_id, _| desired.contains(ws_id));
 
+    let now_mono = clock.now_monotonic_ms().as_u64();
     for ws_id in desired {
         if workers.get(&ws_id).is_some_and(|(_, h)| h.is_finished())
             && let Some((_, old)) = workers.remove(&ws_id)
@@ -1871,6 +1959,12 @@ async fn reconcile_rpc_workers(
                 .log_debug_if_err("e2ee_wiring.reap_finished_worker");
         }
         if workers.contains_key(&ws_id) {
+            continue;
+        }
+        if retry_after_mono_ms
+            .get(&ws_id)
+            .is_some_and(|deadline| *deadline > now_mono)
+        {
             continue;
         }
         let context = publisher.bridge.engine_hub().and_then(|hub| {
@@ -1886,7 +1980,12 @@ async fn reconcile_rpc_workers(
         let h = Arc::clone(handler);
         let mid = machine_id.to_string();
         let ws = ws_id.clone();
+        let exit_signal = WorkerExitSignal {
+            ws_id: ws_id.clone(),
+            tx: exit_tx.clone(),
+        };
         let handle = tokio::spawn(async move {
+            let _exit_signal = exit_signal;
             let _active_context = context;
             if let Err(err) = tx.run_loop(&ws, &mid, live_mode, h, worker_token).await {
                 lody_telemetry::tracing::debug!(

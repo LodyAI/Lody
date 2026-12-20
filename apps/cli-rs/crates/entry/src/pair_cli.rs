@@ -31,7 +31,11 @@ impl fmt::Debug for PairArgs {
 }
 
 fn classify_pairing_error_code(message: &str) -> &str {
-    match message {
+    let prefix = message
+        .split([':', ' ', '\t', '\r', '\n'])
+        .next()
+        .unwrap_or("");
+    match prefix {
         code @ ("e2ee_waiting_for_key"
         | "e2ee_pairing_claimed_by_another_machine"
         | "e2ee_pairing_expired_create_new_command"
@@ -42,8 +46,8 @@ fn classify_pairing_error_code(message: &str) -> &str {
         | "e2ee_pairing_invalid_command"
         | "e2ee_binding_conflict"
         | "e2ee_member_removed"
+        | "e2ee_identity_lost"
         | "e2ee_pairing_unavailable_retry_same_command") => code,
-        msg if msg.starts_with("e2ee_identity_lost") => "e2ee_identity_lost",
         _ => UNAVAILABLE,
     }
 }
@@ -95,8 +99,16 @@ fn format_human_pairing_error(code: &str) -> &'static str {
 pub(crate) fn invalid_offer_input() -> PortError {
     PortError::new(
         PortErrorKind::InvalidInput,
-        "e2ee_pairing_invalid_command (usage: lody machine pair --offer <TOKEN|-> [--json])",
+        "e2ee_pairing_invalid_command (usage: lody pair --offer <TOKEN|-> [--json])",
     )
+}
+
+fn invalid_offer_input_for(json: bool) -> PortError {
+    if json {
+        PortError::new(PortErrorKind::InvalidInput, "e2ee_pairing_invalid_command")
+    } else {
+        invalid_offer_input()
+    }
 }
 
 impl PairArgs {
@@ -135,7 +147,7 @@ impl PairArgs {
                 .lock()
                 .take((MAX_OFFER_BYTES + 3) as u64)
                 .read_to_string(&mut input)
-                .map_err(|_| invalid_offer_input())?;
+                .map_err(|_| invalid_offer_input_for(self.json))?;
             input.truncate(input.trim_end_matches(['\r', '\n']).len());
             input
         } else {
@@ -147,7 +159,7 @@ impl PairArgs {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
         {
-            return Err(invalid_offer_input());
+            return Err(invalid_offer_input_for(self.json));
         }
         let receipt = service
             .pair_remote_machine_offer(&offer, self.json)
@@ -163,7 +175,14 @@ impl PairArgs {
         if self.json {
             return Ok(receipt.to_string());
         }
-        let mut output = "Paired. Current workspace key installed.".to_owned();
+        let key_installed = receipt["keyInstalled"]
+            .as_bool()
+            .unwrap_or_else(|| receipt["activeEpoch"].is_number());
+        let mut output = if key_installed {
+            "Paired. Current workspace key installed.".to_owned()
+        } else {
+            "Paired. Waiting for the current workspace key from an approving device.".to_owned()
+        };
         if let Some(reference) = receipt["reference"].as_str()
             && let Some((account, workspace)) = reference.split_once('/')
             && [account, workspace].iter().all(|part| {
@@ -319,5 +338,77 @@ mod tests {
         let retry = format_human_pairing_error("e2ee_pairing_unavailable_retry_same_command");
         assert!(retry.contains("e2ee_pairing_unavailable_retry_same_command"));
         assert!(retry.contains("same command"));
+
+        // Specific codes with appended details are preserved without leaking details.
+        assert_eq!(
+            classify_pairing_error_code("e2ee_pairing_claimed_by_another_machine: extra detail"),
+            "e2ee_pairing_claimed_by_another_machine"
+        );
+        assert_eq!(
+            classify_pairing_error_code("e2ee_pairing_conflict: corrupt prepared material"),
+            "e2ee_pairing_conflict"
+        );
+        assert!(
+            invalid_offer_input()
+                .message()
+                .contains("lody pair --offer")
+        );
+        assert_eq!(
+            invalid_offer_input_for(true).message(),
+            "e2ee_pairing_invalid_command"
+        );
+    }
+
+    #[test]
+    fn awaiting_key_install_receipt_does_not_claim_key_is_installed() {
+        struct ReceiptService(Value);
+        impl ApplicationService for ReceiptService {
+            fn query(
+                &self,
+                _caller: &lody_app::VerifiedPrincipal,
+                _query: lody_app::AppQuery,
+            ) -> PortResult<lody_app::AppResponse> {
+                unreachable!()
+            }
+
+            fn execute(
+                &self,
+                _caller: &lody_app::VerifiedPrincipal,
+                _command: lody_app::AppCommand,
+            ) -> PortResult<lody_app::AppResponse> {
+                unreachable!()
+            }
+
+            fn pair_remote_machine_offer(&self, _offer: &str, _json: bool) -> PortResult<Value> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let awaiting = PairArgs {
+            offer: "valid_offer_token".to_owned(),
+            json: false,
+        }
+        .execute(&ReceiptService(json!({
+            "ok": true,
+            "reference": "acct_a/ws_1",
+            "activeEpoch": null,
+            "keyInstalled": false,
+        })))
+        .unwrap();
+        assert!(awaiting.contains("Waiting for the current workspace key"));
+        assert!(!awaiting.contains("Current workspace key installed"));
+
+        let unlocked = PairArgs {
+            offer: "valid_offer_token".to_owned(),
+            json: false,
+        }
+        .execute(&ReceiptService(json!({
+            "ok": true,
+            "reference": "acct_a/ws_1",
+            "activeEpoch": 1,
+            "keyInstalled": true,
+        })))
+        .unwrap();
+        assert!(unlocked.contains("Current workspace key installed"));
     }
 }
