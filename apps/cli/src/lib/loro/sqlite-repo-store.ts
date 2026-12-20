@@ -1,3 +1,6 @@
+import type { MetaPeerPool } from '@lody/shared/meta-peer-lease';
+import { lstatSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import type { CursorReason } from '@lody/shared/streams-attribution';
 import {
   LegacyConfirmationUnavailableError,
@@ -245,6 +248,46 @@ const initializeNewSqliteAutoVacuum = async (dbPath: string): Promise<void> => {
     database?.close();
   }
 };
+
+// Short-lived commands share a private disposable pool outside the workspace,
+// its SQLite backups and migration paths. Never store Meta keys or values here.
+// A committed DELETE is the grant. A crash afterwards only loses the ID.
+export function cliMetaPeers(dbPath: string, temp = tmpdir()): MetaPeerPool {
+  const scope = createHash('sha256').update(path.resolve(dbPath)).digest('hex');
+  function access<T>(work: (db: Database.Database) => T): T {
+    const uid = process.getuid?.();
+    const dir = path.join(temp, 'lody-meta-peers-v1-' + (uid ?? 'user'));
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const stat = lstatSync(dir);
+    if (!stat.isDirectory() || (uid !== undefined && (stat.uid !== uid || stat.mode & 0o077)))
+      throw new Error('Unsafe Meta peer pool directory');
+    const db = new Database(path.join(dir, 'pool.sqlite3'), { timeout: 0 });
+    try {
+      db.pragma('synchronous = EXTRA');
+      db.exec('CREATE TABLE IF NOT EXISTS idle (scope TEXT, peer TEXT PRIMARY KEY, digest TEXT)');
+      return db.transaction(() => work(db)).immediate();
+    } finally {
+      db.close();
+    }
+  }
+  return {
+    take: () =>
+      access((db) => {
+        const row = db
+          .prepare('SELECT peer, digest FROM idle WHERE scope = ? ORDER BY rowid DESC LIMIT 1')
+          .get(scope) as { peer: string; digest: string } | undefined;
+        if (row) db.prepare('DELETE FROM idle WHERE peer = ?').run(row.peer);
+        return row;
+      }),
+    put: ({ peer, digest }) =>
+      access((db) => {
+        db.prepare('INSERT INTO idle VALUES (?, ?, ?)').run(scope, peer, digest);
+        db.exec(
+          'DELETE FROM idle WHERE rowid IN (SELECT rowid FROM idle ORDER BY rowid DESC LIMIT -1 OFFSET 256)'
+        );
+      }),
+  };
+}
 
 export const createCliSqliteRepoStore = async (
   workspaceId: WorkspaceId,

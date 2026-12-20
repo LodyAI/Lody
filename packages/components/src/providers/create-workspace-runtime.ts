@@ -1,3 +1,8 @@
+import {
+  leaseMetaPeer,
+  rendererMetaPeers,
+  destroyWorkspaceRepo,
+} from '@lody/shared/meta-peer-lease';
 import { createStreamsAttribution } from '@lody/shared/streams-attribution';
 import { rendererStreamsHost } from '@/lib/streams-host';
 import { streamsSnapshotCodec } from '@lody/shared/streams-snapshot-codec';
@@ -825,6 +830,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     })) === true;
   const ownsNativeDoc = (docId: string) =>
     isNativeDocId(docId) && (nativeOwnsToday || !isNativeTodayDocId(docId));
+  const legacyOptions = {
+    ...repoOptions,
+    metaPeerPool: rendererMetaPeers(JSON.stringify([deps.accountId, cacheIdentity.repoDbName])),
+  };
   const repo =
     nativeMeta && nativeFlockDocs
       ? await LoroRepo.createWithExternalMetadata(
@@ -840,7 +849,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           },
           nativeMeta
         )
-      : await LoroRepo.create(repoOptions);
+      : await LoroRepo.create(legacyOptions);
+  if (!nativeMeta) await leaseMetaPeer(repo, legacyOptions.metaPeerPool);
   const machineFlockRuntime = {
     repo,
     workspaceId: deps.workspaceId,
@@ -7415,7 +7425,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       }
       await closeStep('repo', async () => {
         try {
-          await repo.destroy();
+          await destroyWorkspaceRepo(repo);
         } catch (error) {
           uncertainRepoClose = repo.destroyed;
           throw error;

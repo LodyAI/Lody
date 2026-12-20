@@ -54,6 +54,9 @@ wrappers. Use it for observation in an isolated command manager, never to change
 a cached execution wrapper's policy. Read-only release must preserve status;
 see [observe scopes](../../commands/session-observe-runtime.ts).
 
+Lease legacy Meta peers through `cliMetaPeers` before transport attachment. Only
+confirmed Repo destruction may return a peer. Never copy the [pool](../../../../../.agents/docs/meta-peer-lease.md) with a workspace.
+
 ## Streams cursors are replica-bound
 
 Each identity shares SQLite. Meta/Flock use `createRepoStreamsPersistence`.
