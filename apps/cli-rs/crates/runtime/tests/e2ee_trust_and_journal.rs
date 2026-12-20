@@ -1189,14 +1189,35 @@ async fn shared_member_cannot_bypass_derivation_quota_by_rotating_root_turn_id()
         Some(sharing_reader as Arc<dyn MachineSharingReadPort>),
     ));
     let shared_gateway = build_gateway(&fixture, shared_trust);
+    let shared_provenance = Arc::new(TestContinuationProvenance::default());
+    *shared_provenance
+        .project_allowed
+        .lock()
+        .expect("scope lock") = true;
+    let verified_root = HumanExecutionRoot {
+        workspace_id: fixture.workspace_id.clone(),
+        genesis: fixture.ledger.genesis(),
+        session_id: "session-quota".into(),
+        turn_id: "verified-human-root-1".into(),
+        requester: UserId("memberacct".into()),
+        target_machine_id: fixture.machine_id.clone(),
+        owner: false,
+    };
+    shared_provenance.roots.lock().expect("roots lock").insert(
+        ContinuationSourceTurn {
+            session_id: "session-quota".into(),
+            turn_id: "verified-human-root-1".into(),
+        },
+        verified_root,
+    );
     let shared_quota = Arc::new(MemberDerivationQuota::new(
         fixture.machine_id.clone(),
         Arc::new(InMemoryMemberDerivationQuotaStore::default()),
-        Arc::new(TestContinuationProvenance::default()),
+        shared_provenance,
     ));
     shared_gateway.set_member_derivation_quota(shared_quota);
 
-    let make_member_write = |req_id: &str, params: serde_json::Value| {
+    let make_member_rpc = |method: &str, req_id: &str, params: serde_json::Value| {
         let subject = ExecutionIntentSubject {
             kind: IntentKind::MemberMessage,
             genesis: fixture.ledger.genesis(),
@@ -1206,7 +1227,7 @@ async fn shared_member_cannot_bypass_derivation_quota_by_rotating_root_turn_id()
             message_id: req_id.to_string(),
             content_digest: canonical_intent_digest(&serde_json::json!({
                 "v": 1,
-                "method": "session/steer",
+                "method": method,
                 "params": params,
             }))
             .unwrap(),
@@ -1226,16 +1247,17 @@ async fn shared_member_cannot_bypass_derivation_quota_by_rotating_root_turn_id()
             workspace_id: fixture.workspace_id.clone(),
             machine_id: fixture.machine_id.clone(),
             request_id: req_id.to_string(),
-            method: "session/steer".into(),
+            method: method.into(),
             params,
             requester_device_id_hex: hex::encode(fixture.member.key_set.device_id),
             e2ee_intent: Some(intent),
         }
     };
 
-    // Rotating unverified `params.rootTurnId` MUST be rejected immediately.
+    // (a) Rotating unverified/forged `params.rootTurnId` MUST be rejected immediately.
     let unverified_err = shared_gateway
-        .authorize_and_execute_async(make_member_write(
+        .authorize_and_execute_async(make_member_rpc(
+            "session/steer",
             "req-unverified-root",
             serde_json::json!({
                 "sessionId": "session-quota",
@@ -1254,27 +1276,6 @@ async fn shared_member_cannot_bypass_derivation_quota_by_rotating_root_turn_id()
         unverified_err.message
     );
 
-    // Rotating `params.turnId` without `rootTurnId` must NOT create fresh quota buckets:
-    // the 21st write must be denied by MEMBER_DERIVATION_LIMIT (20).
-    for i in 0..20usize {
-        let req = make_member_write(
-            &format!("req-turn-rot-{i}"),
-            serde_json::json!({
-                "sessionId": "session-quota",
-                "localProjectId": "proj-quota",
-                "turnId": format!("rotated-turn-{i}"),
-            }),
-        );
-        // No business executor is wired in this unit gateway, so a passing quota check reaches
-        // the "business RPC executor is not wired" error (Unavailable), not Forbidden.
-        let err = shared_gateway
-            .authorize_and_execute_async(req)
-            .await
-            .expect_err("gateway without executor returns Unavailable after quota check");
-        assert_eq!(err.kind, PortErrorKind::CapabilityUnavailable);
-    }
-    // Since no business executor succeeded, reservations were released on execution error;
-    // verify directly with a mock business executor that 20 succeed and 21st hits Forbidden.
     struct OkBusinessExecutor;
     #[async_trait::async_trait]
     impl lody_runtime::e2ee_gateway::E2eeBusinessRpcExecutor for OkBusinessExecutor {
@@ -1291,32 +1292,65 @@ async fn shared_member_cannot_bypass_derivation_quota_by_rotating_root_turn_id()
     let ok_exec: Arc<dyn lody_runtime::e2ee_gateway::E2eeBusinessRpcExecutor> =
         Arc::new(OkBusinessExecutor);
     shared_gateway.set_business_rpc_executor(Arc::clone(&ok_exec));
+
+    // Verified derived continuations share the 20-derivation cap per human-signed root turn.
     for i in 0..20usize {
-        let req = make_member_write(
-            &format!("req-ok-{i}"),
+        let req = make_member_rpc(
+            "session/steer",
+            &format!("req-derived-{i}"),
             serde_json::json!({
                 "sessionId": "session-quota",
-                "localProjectId": "proj-quota",
-                "turnId": format!("rotated-turn-ok-{i}"),
+                "rootTurnId": "verified-human-root-1",
+                "turnId": format!("rotated-turn-{i}"),
             }),
         );
         let res = shared_gateway
             .authorize_and_execute_async(req)
             .await
-            .expect("first 20 writes within session bucket succeed");
+            .expect("first 20 derived writes under verified root succeed");
         assert_eq!(res["ok"], serde_json::json!(true));
     }
     let quota_err = shared_gateway
-        .authorize_and_execute_async(make_member_write(
-            "req-ok-20",
+        .authorize_and_execute_async(make_member_rpc(
+            "session/steer",
+            "req-derived-20",
             serde_json::json!({
                 "sessionId": "session-quota",
-                "localProjectId": "proj-quota",
-                "turnId": "rotated-turn-ok-20",
+                "rootTurnId": "verified-human-root-1",
+                "turnId": "rotated-turn-20",
             }),
         ))
         .await
-        .expect_err("21st write must be blocked even with a fresh params.turnId");
+        .expect_err("21st derived write under the same root must be blocked");
     assert_eq!(quota_err.kind, PortErrorKind::Forbidden);
     assert!(quota_err.message.contains("e2ee_derivation_quota_exceeded"));
+
+    // (b) Direct human-signed operations (e.g. `session/cancel` or direct human turns without
+    // `rootTurnId`/`derivedFrom`) must NOT be permanently locked out after 20 derived writes.
+    let cancel_res = shared_gateway
+        .authorize_and_execute_async(make_member_rpc(
+            "session/cancel",
+            "req-human-cancel-after-20",
+            serde_json::json!({
+                "sessionId": "session-quota",
+            }),
+        ))
+        .await
+        .expect("direct human-signed session/cancel must succeed even after 20 derived writes");
+    assert_eq!(cancel_res["ok"], serde_json::json!(true));
+
+    for i in 0..25usize {
+        let direct_res = shared_gateway
+            .authorize_and_execute_async(make_member_rpc(
+                "session/steer",
+                &format!("req-direct-human-{i}"),
+                serde_json::json!({
+                    "sessionId": "session-quota",
+                    "userTurnId": format!("direct-turn-{i}"),
+                }),
+            ))
+            .await
+            .expect("direct human-signed writes must not be capped at 20 per session lifetime");
+        assert_eq!(direct_res["ok"], serde_json::json!(true));
+    }
 }

@@ -84,8 +84,8 @@ fn plaintext_catalog_marks_inactive(data_dir: &Path, workspace_id: &WorkspaceId)
 }
 
 fn resolve_remote_paired_account_id(
+    runtime: &DaemonRuntime,
     data_dir: &Path,
-    machine_id: &str,
     workspace_id: &WorkspaceId,
     expected_genesis_hex: &str,
 ) -> Option<String> {
@@ -94,6 +94,7 @@ fn resolve_remote_paired_account_id(
     {
         return None;
     }
+    let machine_id = runtime.deps.machine_id.0.as_str();
     let e2ee_dir = data_dir.join("e2ee");
     let accounts = std::fs::read_dir(&e2ee_dir).ok()?;
     for account_dir in accounts.flatten() {
@@ -104,20 +105,37 @@ fn resolve_remote_paired_account_id(
             .path()
             .join(&workspace_id.0)
             .join("remote-bootstrap.json");
-        let Some(boot) = read_json_file(&boot_path) else {
+        let Some(boot_json) = read_json_file(&boot_path) else {
             continue;
         };
-        let Some(account_id) = boot
-            .get("accountId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "local-host" && !s.starts_with("local:"))
+        let Some(device_id_hex) = boot_json.get("deviceId").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(device_id) = decode_hex_32(device_id_hex) else {
+            continue;
+        };
+        let Some(device) = runtime
+            .e2ee_gateway()
+            .resolve_verified_device(workspace_id, &device_id)
         else {
             continue;
         };
-        if boot.get("workspaceId").and_then(Value::as_str) != Some(workspace_id.0.as_str())
-            || boot.get("machineId").and_then(Value::as_str) != Some(machine_id)
-            || boot.get("genesisHash").and_then(Value::as_str) != Some(expected_genesis_hex)
+        let Ok(verified_boot) =
+            lody_core::e2ee::machine_pairing::MachineBootstrapV2::verify_from_json_value(
+                boot_json,
+                &device.signing_public_key,
+            )
+        else {
+            continue;
+        };
+        let account_id = verified_boot.data.account_id.trim();
+        if account_id.is_empty() || account_id == "local-host" || account_id.starts_with("local:") {
+            continue;
+        }
+        if verified_boot.data.workspace_id != workspace_id.0
+            || verified_boot.data.machine_id != machine_id
+            || hex::encode(verified_boot.data.genesis_hash) != expected_genesis_hex
+            || verified_boot.data.device_id != device_id
         {
             continue;
         }
@@ -138,10 +156,6 @@ pub(crate) fn resolve_connected_e2ee_user_id(
     workspace_id: &WorkspaceId,
     expected_genesis_hex: &str,
 ) -> Option<String> {
-    let backend = runtime.deps.backend.as_ref()?;
-    if backend.control_plane().has_authenticated_session() == Some(false) {
-        return None;
-    }
     if !runtime
         .e2ee_gateway()
         .has_verified_workspace_trust(workspace_id, expected_genesis_hex)
@@ -150,6 +164,10 @@ pub(crate) fn resolve_connected_e2ee_user_id(
     }
 
     let Some(data_dir) = runtime.project_catalog_data_dir.as_deref() else {
+        let backend = runtime.deps.backend.as_ref()?;
+        if backend.control_plane().has_authenticated_session() == Some(false) {
+            return None;
+        }
         let uid = backend
             .control_plane()
             .authenticated_user_id()
@@ -177,13 +195,20 @@ pub(crate) fn resolve_connected_e2ee_user_id(
         if credentials_path.try_exists().unwrap_or(true) {
             return None;
         }
+        // Headless remote-paired daemons authenticate via per-workspace E2EE device custody
+        // and signed `remote-bootstrap.json` rather than `credentials.json`, so they must not
+        // be blocked by `has_authenticated_session() == Some(false)`.
         return resolve_remote_paired_account_id(
+            runtime,
             data_dir,
-            &runtime.deps.machine_id.0,
             workspace_id,
             expected_genesis_hex,
         );
     };
+    let backend = runtime.deps.backend.as_ref()?;
+    if backend.control_plane().has_authenticated_session() == Some(false) {
+        return None;
+    }
     credentials_doc
         .get("token")
         .and_then(Value::as_str)
@@ -1227,33 +1252,59 @@ mod tests {
 
     #[test]
     fn remote_paired_headless_daemon_resolves_account_id_without_credentials_json() {
+        use lody_core::e2ee::machine_pairing::{MachineBootstrapV2, UnsignedMachineBootstrapV2};
+        use loro_e2ee_core::SignatureSeed;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = WorkspaceId("ws_headless_sched".into());
-        let account_id = "u_headless_owner";
-        let machine_id = "m_headless_1";
-        let genesis_hex = "ab".repeat(32);
+        let account_id = "u_owner";
+        let mid = MachineId("m_headless_1".into());
+        let genesis = [0xABu8; 32];
+        let genesis_hex = hex::encode(genesis);
+        let owner_keys = derive_dev_keys(0x55);
+        let other_keys = derive_dev_keys(0x56);
+        let revoked_keys = derive_dev_keys(0x57);
+        let recovery_keys = derive_dev_keys(0x58);
+
+        let (mut runtime, _hub) = setup_runtime(
+            &mid,
+            &ws,
+            genesis,
+            1,
+            [0x11; 32],
+            &owner_keys,
+            &other_keys,
+            &revoked_keys,
+            &recovery_keys,
+        );
+        runtime.project_catalog_data_dir = Some(dir.path().to_path_buf());
+
         let account_hash = hex::encode(Sha256::digest(account_id.as_bytes()));
         let ws_dir = dir.path().join("e2ee").join(&account_hash).join(&ws.0);
         std::fs::create_dir_all(&ws_dir).unwrap();
 
-        // Without binding.json, resolution fails closed.
-        std::fs::write(
-            ws_dir.join("remote-bootstrap.json"),
-            serde_json::to_vec(&json!({
-                "accountId": account_id,
-                "workspaceId": ws.0,
-                "machineId": machine_id,
-                "genesisHash": genesis_hex,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        let unsigned_boot = UnsignedMachineBootstrapV2 {
+            account_id: account_id.to_string(),
+            workspace_id: ws.0.clone(),
+            genesis_hash: genesis,
+            device_id: owner_keys.device_id,
+            machine_id: mid.0.clone(),
+            deployment_url: "https://convex.lody.ai".to_string(),
+            ingress_url: Some("https://ingress.lody.ai".to_string()),
+        };
+        let sig_seed = SignatureSeed::from_bytes(owner_keys.seed);
+        let signed_boot =
+            MachineBootstrapV2::sign(unsigned_boot, &sig_seed, &ProtocolProfile::LODY_V1).unwrap();
+        let boot_bytes = serde_json::to_vec_pretty(&signed_boot).unwrap();
+        std::fs::write(ws_dir.join("remote-bootstrap.json"), &boot_bytes).unwrap();
+
+        // Without binding.json, resolution through the real schedule auth entry point fails closed.
         assert_eq!(
-            resolve_remote_paired_account_id(dir.path(), machine_id, &ws, &genesis_hex),
+            resolve_connected_e2ee_user_id(&runtime, &ws, &genesis_hex),
             None
         );
 
-        // With matching binding.json, resolution succeeds.
+        // With matching binding.json + verified signed remote-bootstrap.json, succeeds without credentials.json!
         std::fs::write(
             ws_dir.join("binding.json"),
             serde_json::to_vec(&json!({
@@ -1264,24 +1315,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            resolve_remote_paired_account_id(dir.path(), machine_id, &ws, &genesis_hex).as_deref(),
+            resolve_connected_e2ee_user_id(&runtime, &ws, &genesis_hex).as_deref(),
             Some(account_id)
         );
 
-        // Mismatched machineId or genesisHash fails closed.
+        // Tampered signature in remote-bootstrap.json fails closed!
+        let mut tampered: Value = serde_json::from_slice(&boot_bytes).unwrap();
+        tampered["signature"] = json!("00".repeat(96));
+        std::fs::write(
+            ws_dir.join("remote-bootstrap.json"),
+            serde_json::to_vec(&tampered).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
-            resolve_remote_paired_account_id(dir.path(), "other_machine", &ws, &genesis_hex),
-            None
-        );
-        assert_eq!(
-            resolve_remote_paired_account_id(dir.path(), machine_id, &ws, &"cd".repeat(32)),
+            resolve_connected_e2ee_user_id(&runtime, &ws, &genesis_hex),
             None
         );
 
-        // pending_wipe.json fails closed.
+        // Restore valid signed bootstrap, then verify pending_wipe.json fails closed.
+        std::fs::write(ws_dir.join("remote-bootstrap.json"), &boot_bytes).unwrap();
         std::fs::write(ws_dir.join("pending_wipe.json"), b"{}").unwrap();
         assert_eq!(
-            resolve_remote_paired_account_id(dir.path(), machine_id, &ws, &genesis_hex),
+            resolve_connected_e2ee_user_id(&runtime, &ws, &genesis_hex),
             None
         );
     }

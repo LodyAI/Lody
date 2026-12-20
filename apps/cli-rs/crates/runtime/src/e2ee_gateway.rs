@@ -883,6 +883,18 @@ impl E2eeRemoteRpcGateway {
         )
     }
 
+    pub(crate) fn resolve_verified_device(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &[u8; 32],
+    ) -> Option<E2eeLedgerDeviceRecord> {
+        let trust = Arc::clone(&self.trust.read());
+        match trust.resolve_device(workspace_id, device_id) {
+            Ok(Some(dev)) if !dev.revoked && !dev.is_recovery => Some(dev),
+            _ => None,
+        }
+    }
+
     /// Configures whether the daemon advertises `e2eeRemoteControl` capability.
     pub fn set_remote_control_enabled(&self, enabled: bool) {
         self.e2ee_remote_control_enabled
@@ -1629,7 +1641,7 @@ impl E2eeRemoteRpcGateway {
             && let Some(quota) = self.member_derivation_quota()
             && let Some(requester) = authorized.principal.effective_user_id()
         {
-            let (session_id, local_project_id) = match &authorized.target {
+            let (target_session_id, local_project_id) = match &authorized.target {
                 E2eeFeatureTarget::Session { session_id }
                 | E2eeFeatureTarget::SessionRead { session_id } => (session_id.clone(), None),
                 E2eeFeatureTarget::Project { local_project_id } => {
@@ -1637,35 +1649,23 @@ impl E2eeRemoteRpcGateway {
                 }
                 E2eeFeatureTarget::Machine => ("machine".to_string(), None),
             };
-            let root = if let Some(candidate_root_turn_id) = request
-                .params
-                .get("rootTurnId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                quota.resolve_verified_root(
+            let derived_claim = extract_derived_root_claim(&request.params, &target_session_id)?;
+            if let Some((source_session_id, source_turn_id)) = derived_claim {
+                let root = quota.resolve_verified_root(
                     &request.workspace_id,
                     trust_state.genesis,
                     requester,
-                    &session_id,
-                    candidate_root_turn_id,
+                    &source_session_id,
+                    &source_turn_id,
                     local_project_id,
-                )?
+                )?;
+                quota.reserve(&root, &request.request_id, &self.machine_id)?
             } else {
-                // Direct member writes without a verified continuation root are bucketed strictly
-                // to the authorized target scope; never trust caller-supplied `turnId`.
-                HumanExecutionRoot {
-                    workspace_id: request.workspace_id.clone(),
-                    genesis: trust_state.genesis,
-                    session_id: session_id.clone(),
-                    turn_id: session_id,
-                    requester: requester.clone(),
-                    target_machine_id: self.machine_id.clone(),
-                    owner: false,
-                }
-            };
-            quota.reserve(&root, &request.request_id, &self.machine_id)?
+                // Direct human-signed operations (e.g. `session/cancel` or direct member turns
+                // without `rootTurnId`/`derivedFrom`) are authorized directly by ExecutionIntentV2
+                // and do not consume the 20-derivation continuation quota.
+                None
+            }
         } else {
             None
         };
@@ -1749,6 +1749,56 @@ impl E2eeRemoteRpcGateway {
         }
         result
     }
+}
+
+fn extract_derived_root_claim(
+    params: &Value,
+    target_session_id: &str,
+) -> PortResult<Option<(String, String)>> {
+    if let Some(root_val) = params.get("rootTurnId").filter(|v| !v.is_null()) {
+        let Some(turn_id) = root_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_derivation_root_unverified: rootTurnId must be a non-empty string",
+            ));
+        };
+        let session_id = params
+            .get("derivedFrom")
+            .and_then(|v| v.get("sessionId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(target_session_id);
+        return Ok(Some((session_id.to_string(), turn_id.to_string())));
+    }
+    if let Some(derived_val) = params.get("derivedFrom").filter(|v| !v.is_null()) {
+        let Some(obj) = derived_val.as_object() else {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_derivation_root_unverified: derivedFrom must be an object",
+            ));
+        };
+        let Some(turn_id) = obj
+            .get("userTurnId")
+            .or_else(|| obj.get("turnId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_derivation_root_unverified: derivedFrom requires userTurnId or turnId",
+            ));
+        };
+        let session_id = obj
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(target_session_id);
+        return Ok(Some((session_id.to_string(), turn_id.to_string())));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

@@ -136,7 +136,12 @@ impl WiredE2eeBundle {
         let quota_store = Arc::new(SqliteQuotaPortAdapter::open(
             effective_data_dir.join(E2EE_DERIVATION_QUOTA_DB),
         )?);
-        let provenance = Arc::new(ControllerProvenanceAdapter::new(Arc::clone(&controller)));
+        let provenance = Arc::new(ControllerProvenanceAdapter::new(
+            Arc::clone(&controller),
+            Arc::clone(&trust),
+            Arc::clone(&keyring_bridge),
+            MachineId(machine_id.clone()),
+        ));
         let quota = Arc::new(MemberDerivationQuota::new(
             MachineId(machine_id.clone()),
             quota_store,
@@ -773,21 +778,187 @@ impl MemberDerivationQuotaStorePort for SqliteQuotaPortAdapter {
 
 pub struct ControllerProvenanceAdapter {
     controller: Arc<E2eeMachineLifecycleController>,
+    trust: Arc<dyn E2eeWorkspaceTrustPort>,
+    keyring_bridge: Arc<HubKeyringBridgeAdapter>,
+    machine_id: MachineId,
 }
 
 impl ControllerProvenanceAdapter {
-    pub fn new(controller: Arc<E2eeMachineLifecycleController>) -> Self {
-        Self { controller }
+    pub fn new(
+        controller: Arc<E2eeMachineLifecycleController>,
+        trust: Arc<dyn E2eeWorkspaceTrustPort>,
+        keyring_bridge: Arc<HubKeyringBridgeAdapter>,
+        machine_id: MachineId,
+    ) -> Self {
+        Self {
+            controller,
+            trust,
+            keyring_bridge,
+            machine_id,
+        }
+    }
+
+    fn verify_stored_turn_intent(
+        &self,
+        workspace_id: &WorkspaceId,
+        genesis: [u8; 32],
+        session_id: &str,
+        turn_id: &str,
+        entry: &Value,
+        require_member_message: bool,
+    ) -> PortResult<Option<lody_runtime::E2eeLedgerDeviceRecord>> {
+        let Some(encoded) = entry
+            .get("e2eeIntent")
+            .or_else(|| entry.get("e2ee_intent"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(None);
+        };
+        let Ok(intent) = lody_core::ExecutionIntentV2::decode_base64url(encoded) else {
+            return Ok(None);
+        };
+        if require_member_message && intent.kind != lody_core::IntentKind::MemberMessage {
+            return Ok(None);
+        }
+        let Some(device) = self
+            .trust
+            .resolve_device(workspace_id, &intent.signer_device_id)?
+        else {
+            return Ok(None);
+        };
+        if device.revoked || device.is_recovery {
+            return Ok(None);
+        }
+        if !self.trust.verify_ledger_position(
+            workspace_id,
+            intent.ledger_position,
+            &intent.ledger_head,
+        )? {
+            return Ok(None);
+        }
+        let input_val = entry.get("inputConfig").unwrap_or(entry);
+        let derived_from = entry.get("derivedFrom").filter(|v| v.is_object());
+        let schedule_run = entry.get("scheduleRun").filter(|v| v.is_object());
+        let Ok(canon_str) =
+            lody_core::e2ee::turn_execution_content(input_val, derived_from, schedule_run)
+        else {
+            return Ok(None);
+        };
+        let Ok(canon_val) = serde_json::from_str::<Value>(&canon_str) else {
+            return Ok(None);
+        };
+        let Ok(content_digest) = lody_core::e2ee::canonical_intent_digest(&canon_val) else {
+            return Ok(None);
+        };
+        let subject = lody_core::ExecutionIntentSubject {
+            kind: intent.kind,
+            genesis,
+            workspace_id: workspace_id.0.clone(),
+            target_machine_id: self.machine_id.0.clone(),
+            scope: session_id.to_string(),
+            message_id: turn_id.to_string(),
+            content_digest,
+            ledger_position: intent.ledger_position,
+            ledger_head: intent.ledger_head,
+        };
+        if intent.verify(&device.signing_public_key, &subject).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(device))
     }
 }
+
+const MAX_DERIVED_PROVENANCE_HOPS: usize = 32;
 
 impl ContinuationProvenancePort for ControllerProvenanceAdapter {
     fn resolve_human_root(
         &self,
-        _workspace_id: &WorkspaceId,
-        _source: &ContinuationSourceTurn,
+        workspace_id: &WorkspaceId,
+        source: &ContinuationSourceTurn,
     ) -> PortResult<Option<HumanExecutionRoot>> {
-        // Closed fail-safe default unless signed continuation lineage is verified in engine history.
+        let Some(snap) = self
+            .controller
+            .verified_ledger_snapshot_sync(&workspace_id.0)?
+        else {
+            return Ok(None);
+        };
+        if !snap.mount_state.allows_reads() {
+            return Ok(None);
+        }
+        let Some(hub) = self.keyring_bridge.engine_hub() else {
+            return Ok(None);
+        };
+        let mut current_session = source.session_id.clone();
+        let mut current_turn = source.turn_id.clone();
+        let mut visited = BTreeSet::new();
+
+        for _ in 0..MAX_DERIVED_PROVENANCE_HOPS {
+            if !visited.insert((current_session.clone(), current_turn.clone())) {
+                return Ok(None);
+            }
+            let Some(entry) = hub.find_session_turn_provenance_entry(
+                workspace_id,
+                &current_session,
+                &current_turn,
+            )?
+            else {
+                return Ok(None);
+            };
+            if let Some(derived) = entry.get("derivedFrom").filter(|v| v.is_object()) {
+                if self
+                    .verify_stored_turn_intent(
+                        workspace_id,
+                        snap.ledger.genesis,
+                        &current_session,
+                        &current_turn,
+                        &entry,
+                        false,
+                    )?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                let Some(next_turn) = derived
+                    .get("userTurnId")
+                    .or_else(|| derived.get("turnId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(None);
+                };
+                let next_session = derived
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&current_session);
+                current_session = next_session.to_string();
+                current_turn = next_turn.to_string();
+                continue;
+            }
+
+            let Some(device) = self.verify_stored_turn_intent(
+                workspace_id,
+                snap.ledger.genesis,
+                &current_session,
+                &current_turn,
+                &entry,
+                true,
+            )?
+            else {
+                return Ok(None);
+            };
+            return Ok(Some(HumanExecutionRoot {
+                workspace_id: workspace_id.clone(),
+                genesis: snap.ledger.genesis,
+                session_id: current_session,
+                turn_id: current_turn,
+                requester: device.user_id,
+                target_machine_id: self.machine_id.clone(),
+                owner: device.is_owner,
+            }));
+        }
         Ok(None)
     }
 
@@ -1792,6 +1963,32 @@ struct CodeCollabV3Publisher {
     snapshot: lody_ports::E2eeCodeCollabV3ContextSnapshot,
 }
 
+struct ManagedRpcWorker {
+    worker_id: u64,
+    cancel: CancellationToken,
+    handle: JoinHandle<()>,
+}
+
+async fn reap_exited_worker_if_current(
+    workers: &mut BTreeMap<String, ManagedRpcWorker>,
+    exited_ws: &str,
+    exited_worker_id: u64,
+) -> bool {
+    let matches_current = workers
+        .get(exited_ws)
+        .is_some_and(|worker| worker.worker_id == exited_worker_id);
+    if !matches_current {
+        return false;
+    }
+    if let Some(worker) = workers.remove(exited_ws) {
+        worker
+            .handle
+            .await
+            .log_debug_if_err("e2ee_wiring.reap_exited_worker");
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_streams_supervisor(
     controller: Arc<E2eeMachineLifecycleController>,
@@ -1804,10 +2001,11 @@ async fn run_streams_supervisor(
     shutdown: CancellationToken,
 ) {
     let mut state_rx = controller.subscribe_state_changes();
-    let mut workers: BTreeMap<String, (CancellationToken, JoinHandle<()>)> = BTreeMap::new();
+    let mut workers: BTreeMap<String, ManagedRpcWorker> = BTreeMap::new();
+    let mut next_worker_id: u64 = 1;
     let mut backoffs: BTreeMap<String, lody_backend::StreamBackoff> = BTreeMap::new();
     let mut retry_after_mono_ms: BTreeMap<String, u64> = BTreeMap::new();
-    let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<(String, u64)>();
 
     loop {
         reconcile_rpc_workers(
@@ -1820,6 +2018,7 @@ async fn run_streams_supervisor(
             live_mode,
             &shutdown,
             &exit_tx,
+            &mut next_worker_id,
             &mut workers,
             &mut backoffs,
             &mut retry_after_mono_ms,
@@ -1836,11 +2035,9 @@ async fn run_streams_supervisor(
 
         tokio::select! {
             _ = shutdown.cancelled() => break,
-            Some(exited_ws) = exit_rx.recv() => {
-                if let Some((_, handle)) = workers.remove(&exited_ws) {
-                    handle
-                        .await
-                        .log_debug_if_err("e2ee_wiring.reap_exited_worker");
+            Some((exited_ws, exited_worker_id)) = exit_rx.recv() => {
+                if !reap_exited_worker_if_current(&mut workers, &exited_ws, exited_worker_id).await {
+                    continue;
                 }
                 if controller.allows_remote_pulls(&exited_ws).unwrap_or(false) {
                     let now_mono = clock.now_monotonic_ms().as_u64();
@@ -1882,9 +2079,9 @@ async fn run_streams_supervisor(
         }
     }
 
-    for (_, (worker_cancel, handle)) in workers {
-        worker_cancel.cancel();
-        if let Err(err) = handle.await {
+    for (_, worker) in workers {
+        worker.cancel.cancel();
+        if let Err(err) = worker.handle.await {
             lody_telemetry::tracing::debug!(error = %err, "e2ee streams rpc worker join error");
         }
     }
@@ -1892,14 +2089,16 @@ async fn run_streams_supervisor(
 
 struct WorkerExitSignal {
     ws_id: String,
-    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    worker_id: u64,
+    tx: tokio::sync::mpsc::UnboundedSender<(String, u64)>,
 }
 
 impl Drop for WorkerExitSignal {
     fn drop(&mut self) {
-        if self.tx.send(self.ws_id.clone()).is_err() {
+        if self.tx.send((self.ws_id.clone(), self.worker_id)).is_err() {
             lody_telemetry::tracing::debug!(
                 workspace_id = %self.ws_id,
+                worker_id = self.worker_id,
                 "e2ee streams rpc supervisor closed before worker exit notification"
             );
         }
@@ -1916,8 +2115,9 @@ async fn reconcile_rpc_workers(
     machine_id: &str,
     live_mode: E2eeRpcLiveMode,
     shutdown: &CancellationToken,
-    exit_tx: &tokio::sync::mpsc::UnboundedSender<String>,
-    workers: &mut BTreeMap<String, (CancellationToken, JoinHandle<()>)>,
+    exit_tx: &tokio::sync::mpsc::UnboundedSender<(String, u64)>,
+    next_worker_id: &mut u64,
+    workers: &mut BTreeMap<String, ManagedRpcWorker>,
     backoffs: &mut BTreeMap<String, lody_backend::StreamBackoff>,
     retry_after_mono_ms: &mut BTreeMap<String, u64>,
 ) {
@@ -1936,9 +2136,9 @@ async fn reconcile_rpc_workers(
     for ws_id in stale {
         backoffs.remove(&ws_id);
         retry_after_mono_ms.remove(&ws_id);
-        if let Some((worker_cancel, handle)) = workers.remove(&ws_id) {
-            worker_cancel.cancel();
-            if let Err(err) = handle.await {
+        if let Some(worker) = workers.remove(&ws_id) {
+            worker.cancel.cancel();
+            if let Err(err) = worker.handle.await {
                 lody_telemetry::tracing::debug!(
                     workspace_id = %ws_id,
                     error = %err,
@@ -1952,10 +2152,11 @@ async fn reconcile_rpc_workers(
 
     let now_mono = clock.now_monotonic_ms().as_u64();
     for ws_id in desired {
-        if workers.get(&ws_id).is_some_and(|(_, h)| h.is_finished())
-            && let Some((_, old)) = workers.remove(&ws_id)
+        if workers.get(&ws_id).is_some_and(|w| w.handle.is_finished())
+            && let Some(old) = workers.remove(&ws_id)
         {
-            old.await
+            old.handle
+                .await
                 .log_debug_if_err("e2ee_wiring.reap_finished_worker");
         }
         if workers.contains_key(&ws_id) {
@@ -1974,6 +2175,8 @@ async fn reconcile_rpc_workers(
                 lody_telemetry::tracing::debug!(workspace_id = %ws_id, error = %err.message, "failed to publish e2ee code collab v3 context snapshot");
             }).ok()
         });
+        let worker_id = *next_worker_id;
+        *next_worker_id = next_worker_id.wrapping_add(1).max(1);
         let worker_cancel = shutdown.child_token();
         let worker_token = worker_cancel.clone();
         let tx = Arc::clone(transport);
@@ -1982,6 +2185,7 @@ async fn reconcile_rpc_workers(
         let ws = ws_id.clone();
         let exit_signal = WorkerExitSignal {
             ws_id: ws_id.clone(),
+            worker_id,
             tx: exit_tx.clone(),
         };
         let handle = tokio::spawn(async move {
@@ -1995,7 +2199,14 @@ async fn reconcile_rpc_workers(
                 );
             }
         });
-        workers.insert(ws_id, (worker_cancel, handle));
+        workers.insert(
+            ws_id,
+            ManagedRpcWorker {
+                worker_id,
+                cancel: worker_cancel,
+                handle,
+            },
+        );
     }
 }
 
@@ -2083,5 +2294,35 @@ mod tests {
             profile.discovery.streams_sync_url.as_deref(),
             Some("https://worker.example")
         );
+    }
+
+    #[tokio::test]
+    async fn stale_worker_exit_notification_does_not_reap_or_await_replacement_worker() {
+        let mut workers = BTreeMap::new();
+        let cancel = CancellationToken::new();
+        let child = cancel.clone();
+        let replacement = tokio::spawn(async move {
+            child.cancelled().await;
+        });
+        workers.insert(
+            "ws_b".to_string(),
+            ManagedRpcWorker {
+                worker_id: 2,
+                cancel: cancel.clone(),
+                handle: replacement,
+            },
+        );
+
+        // Stale exit notification for worker_id 1 must NOT reap or block awaiting worker_id 2.
+        let reaped_stale = reap_exited_worker_if_current(&mut workers, "ws_b", 1).await;
+        assert!(!reaped_stale);
+        assert_eq!(workers.get("ws_b").map(|w| w.worker_id), Some(2));
+        assert!(!workers["ws_b"].handle.is_finished());
+
+        // Matching exit notification after cancellation reaps worker_id 2 cleanly.
+        cancel.cancel();
+        let reaped_current = reap_exited_worker_if_current(&mut workers, "ws_b", 2).await;
+        assert!(reaped_current);
+        assert!(!workers.contains_key("ws_b"));
     }
 }
