@@ -1374,13 +1374,18 @@ export function useSessionActions(): SessionActions {
           return false;
         }
       );
+      let resolveWritesSettled!: () => void;
+      const writesSettled = new Promise<void>((resolve) => {
+        resolveWritesSettled = resolve;
+      });
       for (const id of targetIds) lifecycle.cleanups.set(id, cleanup);
       void cleanup
         .then(async (confirmed) => {
           if (!confirmed) return;
           for (const id of targetIds)
             if (lifecycle.cleanups.get(id) === cleanup) lifecycle.cleanups.delete(id);
-          if (lateTabPossible)
+          if (lateTabPossible) {
+            await writesSettled;
             await archiveLateCreatedTabs(
               runtime,
               archiveTargets,
@@ -1388,6 +1393,7 @@ export function useSessionActions(): SessionActions {
               stillArchived,
               updateSessionMetadata
             );
+          }
         })
         .catch((error: unknown) => {
           recordClientError('session.archive_late_tabs_failed', error, { sessionId }, 'warn');
@@ -1395,6 +1401,7 @@ export function useSessionActions(): SessionActions {
       try {
         for (const id of targetIds) await writeSessionArchived(updateSessionMetadata, id);
       } finally {
+        resolveWritesSettled();
         // Start persistence now rather than after the meta debounce; nothing waits
         // for it, so unrelated dirty documents never delay the archive.
         flushArchiveInBackground(runtime, store, `archive-flush-failed:${sessionId}`, {
@@ -1543,14 +1550,36 @@ export function useSessionActions(): SessionActions {
                 await assertCanManageSessions(allTargetIds);
               } catch (batchGuardError) {
                 // One unmanageable session must not block the rest of the chunk.
+                // Check groups concurrently, then re-verify the surviving set in
+                // one batch immediately before writing so no target's authority
+                // can go stale across sequential awaits.
+                const checks = await Promise.allSettled(
+                  eligibleGroups.map((group) =>
+                    assertCanManageSessions(group.targets.map((s) => s.id))
+                  )
+                );
                 authorizedGroups = [];
-                for (const group of eligibleGroups) {
-                  if (store.get(activeWorkspaceRuntimeAtom) !== runtime) break;
+                for (let i = 0; i < checks.length; i++) {
+                  const outcome = checks[i]!;
+                  if (outcome.status === 'fulfilled') {
+                    authorizedGroups.push(eligibleGroups[i]!);
+                  } else {
+                    firstError ??= outcome.reason;
+                  }
+                }
+                if (
+                  authorizedGroups.length > 0 &&
+                  store.get(activeWorkspaceRuntimeAtom) === runtime
+                ) {
                   try {
-                    await assertCanManageSessions(group.targets.map((s) => s.id));
-                    authorizedGroups.push(group);
-                  } catch (error) {
-                    firstError ??= error;
+                    await assertCanManageSessions([
+                      ...new Set(
+                        authorizedGroups.flatMap((group) => group.targets.map((s) => s.id))
+                      ),
+                    ]);
+                  } catch (recheckError) {
+                    firstError ??= recheckError;
+                    authorizedGroups = [];
                   }
                 }
                 if (authorizedGroups.length === 0) firstError ??= batchGuardError;
@@ -1565,71 +1594,105 @@ export function useSessionActions(): SessionActions {
                 ];
                 const lifecycle = archiveLifecycle(runtime);
                 const pendingSnapshot = runtime.pendingSends?.getSnapshot() ?? [];
+                const activePendingSessionIds = new Set<SessionId>();
                 const pendingCreationParentIds = new Set<SessionId>();
                 for (const send of pendingSnapshot) {
+                  activePendingSessionIds.add(send.sessionId);
                   if (send.creation?.parentSessionId) {
+                    activePendingSessionIds.add(send.creation.parentSessionId);
                     pendingCreationParentIds.add(send.creation.parentSessionId);
                   }
                 }
-                const lateTabRepairs = authorizedGroups.flatMap((group) => {
+
+                let resolveWritesSettled!: () => void;
+                const writesSettled = new Promise<void>((resolve) => {
+                  resolveWritesSettled = resolve;
+                });
+
+                const startCleanup = (ids: readonly SessionId[]): Promise<boolean> => {
+                  const cleanup = (
+                    runtime.pendingSends?.cancelSessions(ids) ?? Promise.resolve()
+                  ).then(
+                    () => true,
+                    (error: unknown) => {
+                      const teardown =
+                        (error instanceof DOMException && error.name === 'AbortError') ||
+                        store.get(activeWorkspaceRuntimeAtom) !== runtime;
+                      recordClientError(
+                        'session.archive_cleanup_failed',
+                        error,
+                        { sessionCount: ids.length },
+                        teardown ? 'info' : 'error'
+                      );
+                      return false;
+                    }
+                  );
+                  for (const id of ids) lifecycle.cleanups.set(id, cleanup);
+                  void cleanup.then((confirmed) => {
+                    if (!confirmed) return;
+                    for (const id of ids) {
+                      if (lifecycle.cleanups.get(id) === cleanup) lifecycle.cleanups.delete(id);
+                    }
+                  });
+                  return cleanup;
+                };
+
+                // Keep one shared storage cancellation for idle sessions, while isolating
+                // any session with active local/in-flight sends so its slow RPC never
+                // delays restoring an unrelated session from the same chunk.
+                const activeIds: SessionId[] = [];
+                const idleIds: SessionId[] = [];
+                for (const id of authorizedTargetIds) {
+                  if (activePendingSessionIds.has(id)) activeIds.push(id);
+                  else idleIds.push(id);
+                }
+                const cleanupById = new Map<SessionId, Promise<boolean>>();
+                if (idleIds.length > 0) {
+                  const sharedCleanup = startCleanup(idleIds);
+                  for (const id of idleIds) cleanupById.set(id, sharedCleanup);
+                }
+                for (const id of activeIds) {
+                  cleanupById.set(id, startCleanup([id]));
+                }
+
+                for (const group of authorizedGroups) {
                   const hasLateTab = group.targets.some((session) =>
                     pendingCreationParentIds.has(session.id)
                   );
-                  if (!hasLateTab) return [];
+                  if (!hasLateTab) continue;
                   const generation = lifecycle.restores.get(group.rootId) ?? 0;
-                  return [
-                    {
-                      rootId: group.rootId,
-                      targets: group.targets,
-                      stillArchived: () =>
-                        store.get(activeWorkspaceRuntimeAtom) === runtime &&
-                        (lifecycle.restores.get(group.rootId) ?? 0) === generation,
-                    },
+                  const stillArchived = () =>
+                    store.get(activeWorkspaceRuntimeAtom) === runtime &&
+                    (lifecycle.restores.get(group.rootId) ?? 0) === generation;
+                  const groupCleanups = [
+                    ...new Set(
+                      group.targets.flatMap((session) => {
+                        const c = cleanupById.get(session.id);
+                        return c ? [c] : [];
+                      })
+                    ),
                   ];
-                });
-
-                const cleanup = (
-                  runtime.pendingSends?.cancelSessions(authorizedTargetIds) ?? Promise.resolve()
-                ).then(
-                  () => true,
-                  (error: unknown) => {
-                    const teardown =
-                      (error instanceof DOMException && error.name === 'AbortError') ||
-                      store.get(activeWorkspaceRuntimeAtom) !== runtime;
-                    recordClientError(
-                      'session.archive_cleanup_failed',
-                      error,
-                      { sessionCount: authorizedTargetIds.length },
-                      teardown ? 'info' : 'error'
-                    );
-                    return false;
-                  }
-                );
-                for (const id of authorizedTargetIds) lifecycle.cleanups.set(id, cleanup);
-                void cleanup
-                  .then(async (confirmed) => {
-                    if (!confirmed) return;
-                    for (const id of authorizedTargetIds) {
-                      if (lifecycle.cleanups.get(id) === cleanup) lifecycle.cleanups.delete(id);
-                    }
-                    for (const repair of lateTabRepairs) {
+                  void Promise.all(groupCleanups)
+                    .then(async (outcomes) => {
+                      if (outcomes.includes(false)) return;
+                      await writesSettled;
                       await archiveLateCreatedTabs(
                         runtime,
-                        repair.targets,
+                        group.targets,
                         'archive',
-                        repair.stillArchived,
+                        stillArchived,
                         updateSessionMetadata
                       );
-                    }
-                  })
-                  .catch((error: unknown) => {
-                    recordClientError(
-                      'session.archive_late_tabs_failed',
-                      error,
-                      { sessionCount: lateTabRepairs.length },
-                      'warn'
-                    );
-                  });
+                    })
+                    .catch((error: unknown) => {
+                      recordClientError(
+                        'session.archive_late_tabs_failed',
+                        error,
+                        { sessionId: group.rootId },
+                        'warn'
+                      );
+                    });
+                }
 
                 const writeResults = new Map<SessionId, boolean>();
                 try {
@@ -1653,6 +1716,7 @@ export function useSessionActions(): SessionActions {
                     }
                   });
                 } finally {
+                  resolveWritesSettled();
                   flushArchiveInBackground(runtime, store, 'archive-batch-flush-failed', {
                     sessionCount: authorizedTargetIds.length,
                   });

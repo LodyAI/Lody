@@ -1071,4 +1071,50 @@ describe('session metadata identity projection', () => {
       await repo.destroy();
     }
   });
+
+  it('preserves a newer remote restore that arrives while an older local archive is buffered in a batch', async () => {
+    const repo = (await LoroRepo.create({})) as RepoWithSyncRunner;
+    const remote = await LoroRepo.create({});
+    const sessionId = 'race-restore-session' as SessionId;
+    const docId = getSessionRoomId(sessionId);
+
+    await repo.upsertDocMeta(docId, {
+      id: sessionId,
+      title: 'Race Session',
+      createdAt: '2026-07-21T00:00:00.000Z',
+      isArchived: false,
+    });
+    remote.getMeta().importJson(repo.getMeta().exportJson());
+
+    const store = createStore();
+    const unmount = store.sub(docMetaSubscriptionAtom, () => {});
+    try {
+      store.set(runtimeAtom, createRuntime(repo));
+      await vi.waitFor(() => {
+        expect(store.get(docMetaCacheReadyAtom)).toBe(true);
+      });
+      expect(store.get(sessionListAtom).map((s) => s.id)).toContain(sessionId);
+
+      await withBatchedLocalDocMetaEvents(repo, async () => {
+        await repo.upsertDocMeta(docId, { isArchived: true });
+        // Simulate a newer remote restore arriving while the batch is still open,
+        // and let any scheduled remote flush timer tick before the batch exits.
+        await importRemoteMeta(repo, remote, () => {
+          remote.getMeta().importJson(repo.getMeta().exportJson());
+          remote.getMeta().put(['m', docId, 'isArchived'], false);
+        });
+        await flushMetaHydration(repo);
+        await flush();
+      });
+
+      expect((await repo.getDocMeta(docId))?.meta.isArchived).toBe(false);
+      expect(store.get(sessionMetaCacheAtom)[docId]?.isArchived).toBe(false);
+      expect(store.get(sessionListAtom).map((s) => s.id)).toContain(sessionId);
+      expect(store.get(archivedSessionListAtom).map((s) => s.id)).not.toContain(sessionId);
+    } finally {
+      unmount();
+      await remote.destroy();
+      await repo.destroy();
+    }
+  });
 });

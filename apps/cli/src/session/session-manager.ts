@@ -516,8 +516,11 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   private readonly nativeArchiveJobs = new Map<SessionId, Promise<unknown>>();
   private activeNativeArchiveSyncs = 0;
   private readonly nativeArchiveSyncQueue: Array<{
+    sessionId: SessionId;
+    archived: boolean;
     priority: number;
     wake: () => void;
+    supersede: () => void;
   }> = [];
   // Shutdown aborts archive transitions, whose ACP children do not belong to a Session.
   private readonly archiveTransitionLifetime = new AbortController();
@@ -2723,6 +2726,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     const existing = this.archiveObservations.get(sessionId);
     if (existing) {
       existing.repeat = true;
+      // If an earlier archive for this session is still waiting in the queue,
+      // release it immediately so a restore does not wait behind the backlog.
+      this.supersedeQueuedArchive(sessionId);
       return existing.done;
     }
 
@@ -2774,6 +2780,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     archived: boolean,
     signal?: AbortSignal
   ): Promise<AgentSessionWarning | undefined> {
+    if (!archived) this.supersedeQueuedArchive(sessionId);
     return await this.enqueueArchiveTransition(sessionId, signal, (transitionSignal) =>
       this.applyNativeSessionArchive(sessionId, archived, transitionSignal)
     );
@@ -2826,28 +2833,49 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   }
 
   /**
+   * Drops a not-yet-started queued archive for `sessionId` without consuming a
+   * concurrency slot, allowing an incoming restore to re-enter at high priority.
+   */
+  private supersedeQueuedArchive(sessionId: SessionId): void {
+    for (let i = this.nativeArchiveSyncQueue.length - 1; i >= 0; i -= 1) {
+      const entry = this.nativeArchiveSyncQueue[i]!;
+      if (entry.sessionId === sessionId && entry.archived) {
+        this.nativeArchiveSyncQueue.splice(i, 1);
+        entry.supersede();
+      }
+    }
+  }
+
+  /**
    * Caps simultaneous standalone ACP archive/restore child processes during bulk
    * archives while letting restores jump ahead of queued archives and aborting
    * queued waiters immediately on shutdown.
    */
   private async runBoundedNativeArchiveSync<T>(
+    sessionId: SessionId,
     archived: boolean,
     signal: AbortSignal | undefined,
     work: () => Promise<T>
-  ): Promise<T> {
+  ): Promise<T | undefined> {
     const MAX_CONCURRENT_NATIVE_ARCHIVE_SYNCS = 4;
     if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
 
     if (this.activeNativeArchiveSyncs < MAX_CONCURRENT_NATIVE_ARCHIVE_SYNCS) {
       this.activeNativeArchiveSyncs += 1;
     } else {
-      await new Promise<void>((resolve, reject) => {
+      const acquired = await new Promise<boolean>((resolve, reject) => {
         const priority = archived ? 0 : 1;
         const entry = {
+          sessionId,
+          archived,
           priority,
           wake: () => {
             signal?.removeEventListener('abort', onAbort);
-            resolve();
+            resolve(true);
+          },
+          supersede: () => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve(false);
           },
         };
         const onAbort = () => {
@@ -2862,6 +2890,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         else this.nativeArchiveSyncQueue.splice(insertAt, 0, entry);
         signal?.addEventListener('abort', onAbort, { once: true });
       });
+      if (!acquired) return undefined;
     }
 
     try {
@@ -2891,7 +2920,23 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     );
     if (!provider || provider.id !== meta.agentConfigId || provider.machineId !== this.machineId)
       return;
-    const result = await this.runBoundedNativeArchiveSync(archived, signal, async () => {
+    const result = await this.runBoundedNativeArchiveSync(sessionId, archived, signal, async () => {
+      // Re-check live metadata after waiting in the queue so a superseded
+      // archive never resolves profiles or spawns an ACP child process.
+      const currentSnapshot = await this.workspaceDocument.repo.getDocMeta(
+        getSessionRoomId(sessionId)
+      );
+      const currentMeta = currentSnapshot?.meta as SessionMeta | undefined;
+      if (
+        !currentMeta ||
+        isLoroRepoDocDeleted(currentSnapshot) ||
+        currentMeta.machineId !== this.machineId ||
+        currentMeta.agentConfigId !== provider.id ||
+        (currentMeta.isArchived === true) !== archived ||
+        resolveSessionAcpTargetId(currentMeta) !== nativeSessionId
+      ) {
+        return undefined;
+      }
       const managedProfile = await resolveProfileForProvider(
         { workspaceId: this.workspaceId, machineId: this.machineId },
         provider

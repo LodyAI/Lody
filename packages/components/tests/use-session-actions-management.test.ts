@@ -3074,4 +3074,84 @@ describe('useSessionActions', () => {
       await repo.destroy();
     }
   });
+
+  it('archiveSessions isolates an active slow send cleanup from restoring an idle sibling and archives late tabs after async root writes', async () => {
+    const repo = await LoroRepo.create({});
+    try {
+      const slowRoot = existingSession('slow-send-root' as SessionId);
+      const idleRoot = existingSession('idle-sibling-root' as SessionId);
+      const lateParentRoot = existingSession('late-tab-parent' as SessionId);
+      const lateTab: SessionMeta = {
+        ...existingSession('late-tab-child' as SessionId),
+        parentSessionId: lateParentRoot.id,
+        isArchived: false,
+      };
+      for (const s of [slowRoot, idleRoot, lateParentRoot]) {
+        await repo.upsertDocMeta(getSessionRoomId(s.id), s);
+      }
+
+      const slowCleanupGate = createDeferred();
+      const lateParentWriteGate = createDeferred();
+      const baseWriter = createDirectWorkspaceWriter({
+        repo,
+        acquireSessionStore: vi.fn(),
+        releaseSessionStoreRef: vi.fn(),
+        acquirePreviewVisualCommentStore: vi.fn(),
+        releasePreviewVisualCommentStoreRef: vi.fn(),
+      });
+      const writer = {
+        ...baseWriter,
+        upsertDocMeta: vi.fn(async (roomId: string, patch: Record<string, unknown>) => {
+          if (roomId === getSessionRoomId(lateParentRoot.id) && patch.isArchived === true) {
+            await lateParentWriteGate.promise;
+          }
+          await baseWriter.upsertDocMeta(roomId, patch);
+        }),
+      } as unknown as WorkspaceRuntime['writer'];
+
+      const runtime = createRuntime({ repo, writer });
+      vi.spyOn(runtime.pendingSends!, 'getSnapshot').mockReturnValue([
+        { id: 'pending-slow', sessionId: slowRoot.id } as never,
+        {
+          id: 'pending-late-tab',
+          sessionId: lateTab.id,
+          creation: { parentSessionId: lateParentRoot.id },
+        } as never,
+      ]);
+      vi.spyOn(runtime.pendingSends!, 'cancelSessions').mockImplementation(async (ids) => {
+        const list = [...ids];
+        if (list.includes(slowRoot.id)) {
+          await slowCleanupGate.promise;
+        }
+        if (list.includes(lateParentRoot.id)) {
+          // Simulate a Tab committing right as cancellation joins, before the
+          // root's async archive write has completed.
+          await repo.upsertDocMeta(getSessionRoomId(lateTab.id), lateTab);
+        }
+      });
+
+      const actions = await renderActions(runtime, { docMetaCacheReady: true });
+      const batchPromise = actions.archiveSessions([slowRoot.id, idleRoot.id, lateParentRoot.id], {
+        chunkSize: 10,
+      });
+
+      // Let cancelSessions for lateParentRoot finish while its root write is still pending.
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      lateParentWriteGate.resolve();
+      await batchPromise;
+
+      // Restoring idleRoot must complete immediately even while slowRoot's cleanup is still pending.
+      await actions.restoreSession(idleRoot.id);
+      expect((await repo.getDocMeta(getSessionRoomId(idleRoot.id)))?.meta.isArchived).toBe(false);
+
+      // Late Tab committed while root write was in flight must still be archived once both settle.
+      await vi.waitFor(async () => {
+        expect((await repo.getDocMeta(getSessionRoomId(lateTab.id)))?.meta.isArchived).toBe(true);
+      });
+
+      slowCleanupGate.resolve();
+    } finally {
+      await repo.destroy();
+    }
+  });
 });

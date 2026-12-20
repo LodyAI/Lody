@@ -1095,7 +1095,15 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
           return;
         }
 
-        // Merge remote/live patches for the same docId within the same batch.
+        // Merge remote/live patches for the same docId in arrival order. If a
+        // local patch for this docId is still buffered (e.g. inside an active
+        // local batch), fold the newer remote patch onto it so the later local
+        // batch flush cannot overwrite newer remote state.
+        const bufferedLocal = pendingLocalPatches.get(event.docId);
+        if (bufferedLocal) {
+          Object.assign(bufferedLocal, patch);
+          return;
+        }
         const existing = pendingPatches.get(event.docId);
         if (existing) {
           Object.assign(existing, patch);
@@ -1111,9 +1119,9 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
           // Invalidate edit leases immediately, not after the metadata batch.
           clearDeletedSessionDraft(e.docId.slice(SESSION_DOC_PREFIX.length));
         }
-        if (e.to === 'deleted') {
-          pendingLocalPatches.delete(e.docId);
-        }
+        // Any existence transition supersedes an earlier buffered local patch:
+        // deletion/missing clears the doc and activation triggers a full fetch.
+        pendingLocalPatches.delete(e.docId);
         pendingExistenceCounts.set(e.docId, (pendingExistenceCounts.get(e.docId) ?? 0) + 1);
         setProjectionPending(e.docId, true);
         if (e.to === 'deleted') {
