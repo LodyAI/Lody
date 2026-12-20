@@ -944,6 +944,7 @@ export class E2eeIpc extends ProductWindowIpcService {
                   decodeMemberKeyPackage(pending.keyPackageHex).request.requestId.toBytes()
                 ).toString('hex')
               : null,
+            ...(pending.submitted ? {} : { submitted: false }),
             ...(upgradeHalted ? { upgradeRequired: true } : {})
           }
         }
@@ -1109,6 +1110,17 @@ export class E2eeIpc extends ProductWindowIpcService {
             token: offer.token,
             keyPackageHex: original.keyPackageHex
           })
+    if (requestMac !== undefined) {
+      await joining((owner) =>
+        owner.accountId === cloud.accountId
+          ? owner.bootstrap.recordMemberJoinRequestMac(
+              offer.workspaceId,
+              original.keyPackageHex,
+              requestMac
+            )
+          : Effect.fail(new Error('e2ee_account_mismatch'))
+      )
+    }
     const result = await Effect.runPromise(
       cloud.client.memberSubmit({
         token: offer.token,
@@ -1126,6 +1138,11 @@ export class E2eeIpc extends ProductWindowIpcService {
       result.keyPackageHex !== original.keyPackageHex
     )
       throw new Error('e2ee_conflict')
+    await joining((owner) =>
+      owner.accountId === cloud.accountId
+        ? owner.bootstrap.markMemberJoinSubmitted(offer.workspaceId, original.keyPackageHex)
+        : Effect.fail(new Error('e2ee_account_mismatch'))
+    )
     return result
   }
   @IpcMethod()
@@ -1307,13 +1324,53 @@ export class E2eeIpc extends ProductWindowIpcService {
     )
     if (accepted === requestId)
       return this.readyMemberJoin(workspaceId, requestId, reader, scope, cloud, [], true)
-    const result = await Effect.runPromise(cloud.client.memberClaim({ workspaceId, requestId }))
+    const pendingBeforeClaim = await scope((owner) =>
+      owner.accountId === cloud.accountId
+        ? owner.bootstrap.pendingMemberJoin(workspaceId)
+        : Effect.fail(new Error('e2ee_account_mismatch'))
+    ).catch((error) => {
+      if (error instanceof Error && error.message === 'e2ee_missing-binding') return null
+      throw error
+    })
+    const unsubmittedMatch =
+      pendingBeforeClaim &&
+      !pendingBeforeClaim.legacy &&
+      !pendingBeforeClaim.submitted &&
+      pendingBeforeClaim.keyPackageHex &&
+      Buffer.from(
+        decodeMemberKeyPackage(pendingBeforeClaim.keyPackageHex).request.requestId.toBytes()
+      ).toString('hex') === requestId
+        ? {
+            token: pendingBeforeClaim.offer.token,
+            keyPackageHex: pendingBeforeClaim.keyPackageHex,
+            requestMac: pendingBeforeClaim.requestMac
+          }
+        : null
+    const result = unsubmittedMatch
+      ? await Effect.runPromise(
+          cloud.client.memberSubmit({
+            token: unsubmittedMatch.token,
+            keyPackageHex: unsubmittedMatch.keyPackageHex,
+            ...(unsubmittedMatch.requestMac === undefined
+              ? {}
+              : { requestMac: unsubmittedMatch.requestMac })
+          })
+        )
+      : await Effect.runPromise(cloud.client.memberClaim({ workspaceId, requestId }))
     if (
       result.accountId !== cloud.accountId ||
       result.workspaceId !== workspaceId ||
-      result.requestId !== requestId
+      result.requestId !== requestId ||
+      (unsubmittedMatch && result.keyPackageHex !== unsubmittedMatch.keyPackageHex)
     )
       throw new Error('e2ee_conflict')
+    if (unsubmittedMatch) {
+      await scope((owner) =>
+        owner.accountId === cloud.accountId
+          ? owner.bootstrap.markMemberJoinSubmitted(workspaceId, unsubmittedMatch.keyPackageHex)
+          : Effect.fail(new Error('e2ee_account_mismatch'))
+      )
+    }
     if (result.state !== 'committed') {
       logMemberKeys('member-claim', requestId, { phase: 'relay', state: result.state })
       return { ready: false, state: result.state }

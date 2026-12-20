@@ -452,6 +452,22 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
       return decoded?.kind === 'upgrade-required';
     });
   const memberUpgradeRequired = new Set<string>();
+  const memberSubmitted = new Set<string>();
+  const memberSubmitFailed = new Set<string>();
+  const isMissingMemberRequest = (cause: unknown): boolean => {
+    const inspect = (value: unknown, depth: number): boolean => {
+      if (!value || typeof value !== 'object' || depth > 4) return false;
+      const obj = value as { reason?: unknown; code?: unknown; cause?: unknown };
+      if (obj.reason === 'not-found') return true;
+      if (
+        typeof obj.code === 'string' &&
+        /^(?:e2ee_)?(?:(?:member[-_]join|invite|invitation)[-_])?not[-_]found$/.test(obj.code)
+      )
+        return true;
+      return inspect(obj.cause, depth + 1);
+    };
+    return inspect(cause, 0);
+  };
   const acceptCheckpointWithIdentity = (
     p: PreparedPersonalIdentity,
     identity: Effect.Success<ReturnType<typeof openPreparedIdentity>>,
@@ -1244,6 +1260,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
             }),
           });
           memberUpgradeRequired.delete(entry.key.pairingSessionId);
+          memberSubmitted.delete(entry.key.pairingSessionId);
+          memberSubmitFailed.delete(entry.key.pairingSessionId);
         }
         if (listed.next === null) break;
         if (listed.next === cursor) return yield* fail('corrupt');
@@ -1370,6 +1388,14 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           keyPackageHex: saved.keyPackageHex,
           ...(requestMac === undefined ? {} : { requestMac }),
         })
+      ).pipe(
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            if (!memberSubmitted.has(pairingOffer.pairingSessionId)) {
+              memberSubmitFailed.add(pairingOffer.pairingSessionId);
+            }
+          })
+        )
       );
       yield* guard;
       if (
@@ -1379,6 +1405,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         reply.requestId !== pairingOffer.pairingSessionId
       )
         return yield* fail('scope-mismatch');
+      memberSubmitFailed.delete(pairingOffer.pairingSessionId);
+      memberSubmitted.add(pairingOffer.pairingSessionId);
       return { request: reply, offer: pairingOffer };
     });
   /** The join retained behind an identity offer: only an offer this account derived from
@@ -1429,7 +1457,19 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           return yield* fail('invalid-input');
       }
       yield* guard;
-      const reply = yield* bounded(ports.claim({ workspaceId: p.binding.workspaceId, requestId }));
+      const resubmitSaved = () =>
+        bounded(
+          ports.submit({
+            token: saved.offer.token,
+            keyPackageHex: saved.keyPackageHex,
+            ...(saved.requestMac === undefined ? {} : { requestMac: saved.requestMac }),
+          })
+        );
+      const reply = memberSubmitFailed.has(requestId)
+        ? yield* resubmitSaved()
+        : yield* bounded(ports.claim({ workspaceId: p.binding.workspaceId, requestId })).pipe(
+            Effect.catchIf(isMissingMemberRequest, () => resubmitSaved())
+          );
       yield* guard;
       if (
         reply.accountId !== platform.scope.accountId ||
@@ -1438,6 +1478,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         reply.keyPackageHex !== saved.keyPackageHex
       )
         return yield* fail('scope-mismatch');
+      memberSubmitFailed.delete(requestId);
+      memberSubmitted.add(requestId);
       if (reply.state !== 'committed') return { state: reply.state };
       if (!joinSource) return yield* fail('unsupported');
       const invitation = yield* Effect.try({
@@ -1547,6 +1589,8 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
         });
       }
       memberUpgradeRequired.delete(p.offer.pairingSessionId);
+      memberSubmitted.delete(p.offer.pairingSessionId);
+      memberSubmitFailed.delete(p.offer.pairingSessionId);
       return { state: 'cancelled' as const };
     });
   return Object.freeze({
@@ -1575,10 +1619,12 @@ export const makePersonalDeviceHost = Effect.fnUntraced(function* () {
           // which still claims once; it grants nothing.
           const joined = !!(yield* pairings.load(key(found.p, 'approval')));
           const upgradeRequired = memberUpgradeRequired.has(found.p.offer.pairingSessionId);
+          const unsubmitted = !joined && memberSubmitFailed.has(found.p.offer.pairingSessionId);
           return {
             offer: found.saved.offer,
             requestId: found.p.offer.pairingSessionId,
             ...(joined ? { joined: true as const } : {}),
+            ...(unsubmitted ? { submitted: false as const } : {}),
             ...(upgradeRequired ? { upgradeRequired: true as const } : {}),
           };
         })

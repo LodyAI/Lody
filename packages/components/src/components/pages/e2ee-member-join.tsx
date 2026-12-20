@@ -566,13 +566,15 @@ function JoinSession({
           return;
         }
         if (pending?.requestId && sameMemberOffer(pending.offer, offer)) {
-          setRequest({
-            requestId: pending.requestId,
-            state: pending.joined ? 'committed' : 'pending',
-          });
-          if (pending.joined) {
-            setReady(true);
-            setUnconfirmed(true);
+          if (pending.joined || pending.submitted !== false) {
+            setRequest({
+              requestId: pending.requestId,
+              state: pending.joined ? 'committed' : 'pending',
+            });
+            if (pending.joined) {
+              setReady(true);
+              setUnconfirmed(true);
+            }
           }
         } else if (pending?.requestId && !pending.joined) {
           setOtherPending({ requestId: pending.requestId });
@@ -732,9 +734,14 @@ function JoinSession({
       try {
         const pending = await runtime.pendingMemberJoin?.(offer.workspaceId);
         if (current() && pending?.requestId) {
-          if (sameMemberOffer(pending.offer, offer))
-            setRequest({ requestId: pending.requestId, state: 'pending' });
-          else if (!pending.joined) setOtherPending({ requestId: pending.requestId });
+          if (sameMemberOffer(pending.offer, offer)) {
+            if (pending.joined || pending.submitted !== false) {
+              setRequest({
+                requestId: pending.requestId,
+                state: pending.joined ? 'committed' : 'pending',
+              });
+            }
+          } else if (!pending.joined) setOtherPending({ requestId: pending.requestId });
         }
       } catch {
         /* Keep saved originals and the first failure. */

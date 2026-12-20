@@ -2453,4 +2453,102 @@ describe('encrypted team joining', () => {
     expect(pollCalls).toBeGreaterThan(callsBefore);
     expect(container.textContent).not.toContain('e2ee.team.loadFailed');
   });
+
+  it('keeps submit available after a network drop on first submit and idempotently resubmits the saved request', async () => {
+    const link = { ...offer, genesisHash: ledgerVector.anchor };
+    const available = {
+      status: 'available' as const,
+      offer: link,
+      genesisRecordHex: ledgerVector.records[0]!.hex,
+      workspaceName: 'Team',
+      workspaceSlug: 'team',
+      recipientEmailMasked: null,
+      matchesRecipient: null,
+    };
+    const savedRequestId = 'a1'.repeat(16);
+    let persisted: { offer: E2eeMemberOffer; requestId: string; submitted?: boolean } | null = null;
+    let serverSubmittedRequestId: string | null = null;
+    let failSubmit = true;
+    const submittedIds: string[] = [];
+    let claimCalls = 0;
+
+    const runtime = {
+      pendingMemberJoin: async () => persisted,
+      prepareMemberJoin: async () => {
+        // Host persists the request locally before touching the network.
+        if (!persisted) {
+          persisted = { offer: link, requestId: savedRequestId, submitted: false };
+        }
+        submittedIds.push(persisted.requestId);
+        if (failSubmit) {
+          throw new TypeError('Failed to fetch');
+        }
+        serverSubmittedRequestId = persisted.requestId;
+        persisted = { ...persisted, submitted: true };
+        return { requestId: persisted.requestId, state: 'pending' as const };
+      },
+      claimMemberJoin: async (_workspaceId: string, requestId: string) => {
+        claimCalls++;
+        if (serverSubmittedRequestId !== requestId) {
+          throw new Error('e2ee_member_join_not_found');
+        }
+        return { state: 'committed' as const, ready: true };
+      },
+    };
+
+    await render(
+      <E2eeMemberJoin
+        offer={link}
+        runtime={runtime}
+        accountId="account"
+        emailVerified
+        preview={available}
+        onSignInRequested={() => {}}
+        onEmailVerificationRequested={() => {}}
+        onWorkspaceRequested={() => {}}
+        onHomeRequested={() => {}}
+      />
+    );
+    await settle();
+
+    // First submit persists locally, then fails over the network before reaching the server.
+    await act(async () => button('e2ee.team.submit').click());
+    await settle();
+    expect(persisted?.requestId).toBe(savedRequestId);
+    expect(serverSubmittedRequestId).toBeNull();
+    expect(claimCalls).toBe(0);
+    expect(container.textContent).toContain('e2ee.team.error.network');
+    // Submit button must remain visible (never dead-end in waitingApproval).
+    expect(button('e2ee.team.submit')).toBeDefined();
+    expect(container.textContent).not.toContain('e2ee.team.waitingApproval');
+
+    // Simulate page reload while the locally persisted request is still unsubmitted.
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await render(
+      <E2eeMemberJoin
+        offer={link}
+        runtime={runtime}
+        accountId="account"
+        emailVerified
+        preview={available}
+        onSignInRequested={() => {}}
+        onEmailVerificationRequested={() => {}}
+        onWorkspaceRequested={() => {}}
+        onHomeRequested={() => {}}
+      />
+    );
+    await settle();
+    expect(button('e2ee.team.submit')).toBeDefined();
+    expect(claimCalls).toBe(0);
+
+    // Network recovers: retrying submits the exact saved request id and completes.
+    failSubmit = false;
+    await act(async () => button('e2ee.team.submit').click());
+    await settle();
+    expect(submittedIds).toEqual([savedRequestId, savedRequestId]);
+    expect(serverSubmittedRequestId).toBe(savedRequestId);
+    expect(claimCalls).toBeGreaterThanOrEqual(1);
+    expect(button('e2ee.team.openWorkspace')).toBeDefined();
+  });
 });
