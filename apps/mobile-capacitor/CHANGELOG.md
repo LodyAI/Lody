@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.123.0](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.122.0...lody-mobile-v0.123.0) (2026-12-20)
+
+
+### Features
+
+* add opt-in Streams routing across Lody clients and native builds ([#4771](https://github.com/LodyAI/Lody/issues/4771)) ([e05b930](https://github.com/LodyAI/Lody/commit/e05b9305143c5e489651bead73b85e45d6947e9d))
+* **components:** adopt TanStack Query v5 for Machine RPCs and refactor Sorbet harness ([#4686](https://github.com/LodyAI/Lody/issues/4686)) ([f60be86](https://github.com/LodyAI/Lody/commit/f60be864ca44bb7299094251b3dc9f7fb1fabd97))
+
+
+### Bug Fixes
+
+* **mobile:** resolve shared worker imports in Capacitor Vite build ([#4791](https://github.com/LodyAI/Lody/issues/4791)) ([e8401da](https://github.com/LodyAI/Lody/commit/e8401daa9f55625a2e1ff3ca72ef163c5d7fbcd7))
+
+
+### Performance
+
+* **ci:** accelerate E2EE/Roost suites, static checks, ARM64 runners, and merge queue ([#4716](https://github.com/LodyAI/Lody/issues/4716)) ([c719411](https://github.com/LodyAI/Lody/commit/c71941159cc1e3a9f0fc57fbb6298b19f3bb16f0))
+
 ## [0.122.0](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.121.0...lody-mobile-v0.122.0) (2026-12-15)
 
 
