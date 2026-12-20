@@ -80,6 +80,7 @@ import {
   createAccountRecoveryVaultWithPasskey,
   createAccountRecoveryVaultWithPassword,
   inspectRecoveryFile,
+  isMobileRecoveryBundleJson,
   recentAccountSecurityEvents,
   recoveryReplacementPlan,
   recoveryRestoreTarget,
@@ -3862,11 +3863,16 @@ export class E2eeIpc extends ProductWindowIpcService {
     try {
       const buffer = new Uint8Array(MAX_RECOVERY_FILE_BYTES + 1)
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+      const slice = buffer.subarray(0, bytesRead)
+      if (isMobileRecoveryBundleJson(slice)) {
+        buffer.fill(0)
+        throw new Error('e2ee_recovery_mobile-bundle')
+      }
       if (bytesRead > MAX_RECOVERY_FILE_BYTES) {
         buffer.fill(0)
         throw new Error('e2ee_recovery_invalid-input')
       }
-      return buffer.subarray(0, bytesRead)
+      return slice
     } finally {
       await handle.close()
     }

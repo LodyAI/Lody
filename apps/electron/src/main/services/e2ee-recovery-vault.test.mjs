@@ -258,6 +258,38 @@ void test('creates an account vault, reopens it from the saved file through the 
     assert.equal(
       recoveryVaultFailure(Exit.isFailure(wrongFormat) ? wrongFormat.cause.reasons[0]?.error : null)
         .message,
+      'e2ee_recovery_mobile-bundle'
+    )
+
+    const oversizedBundleJson = new TextEncoder().encode(
+      JSON.stringify({ v: 2, kind: 'lody-e2ee-recovery-bundle', pad: 'a'.repeat(5000) })
+    )
+    const oversizedMobile = await withClient(service, (store) =>
+      Effect.runPromise(
+        Effect.exit(
+          inspectRecoveryFile({ journalPath, store, locator: SITE, file: oversizedBundleJson })
+        )
+      )
+    )
+    assert.equal(Exit.isFailure(oversizedMobile), true)
+    assert.equal(
+      recoveryVaultFailure(
+        Exit.isFailure(oversizedMobile) ? oversizedMobile.cause.reasons[0]?.error : null
+      ).message,
+      'e2ee_recovery_mobile-bundle'
+    )
+
+    const unrelatedJson = new TextEncoder().encode(JSON.stringify({ hello: 'world' }))
+    const unrelatedFormat = await withClient(service, (store) =>
+      Effect.runPromise(
+        Effect.exit(inspectRecoveryFile({ journalPath, store, locator: SITE, file: unrelatedJson }))
+      )
+    )
+    assert.equal(Exit.isFailure(unrelatedFormat), true)
+    assert.equal(
+      recoveryVaultFailure(
+        Exit.isFailure(unrelatedFormat) ? unrelatedFormat.cause.reasons[0]?.error : null
+      ).message,
       'e2ee_recovery_invalid-input'
     )
   } finally {

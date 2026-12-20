@@ -99,6 +99,7 @@ export const MAX_RECOVERY_FILE_BYTES = 4096
 const publicCodes = new Set([
   'disabled',
   'invalid-input',
+  'mobile-bundle',
   'exists',
   'replacing',
   'authentication',
@@ -1096,6 +1097,29 @@ export const restoreAccountWorkspaces = (
     }).pipe(Effect.provide(vaults(io)))
   )
 
+const MOBILE_RECOVERY_BUNDLE_KIND = 'lody-e2ee-recovery-bundle'
+
+/** Detect an iOS/mobile v2 JSON recovery bundle before CBOR `parseRecoveryFile`. */
+export function isMobileRecoveryBundleJson(bytes: Uint8Array): boolean {
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes).trimStart()
+  if (!text.startsWith('{')) return false
+  try {
+    const parsed: unknown = JSON.parse(text)
+    return (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      (parsed as Record<string, unknown>).kind === MOBILE_RECOVERY_BUNDLE_KIND
+    )
+  } catch {
+    // A truncated oversized bundle read still carries its top-level `kind` field.
+    return (
+      bytes.length > MAX_RECOVERY_FILE_BYTES &&
+      /"kind"\s*:\s*"lody-e2ee-recovery-bundle"/.test(text)
+    )
+  }
+}
+
 /**
  * Open a vault from a user-supplied recovery file and authenticate its index.
  * This proves the file and the service ciphertext still unlock together; it does
@@ -1109,6 +1133,7 @@ export const inspectRecoveryFile = (
     (file) =>
       Effect.scoped(
         Effect.gen(function* () {
+          if (isMobileRecoveryBundleJson(file)) return yield* Effect.fail({ code: 'mobile-bundle' })
           if (file.length === 0 || file.length > MAX_RECOVERY_FILE_BYTES)
             return yield* Effect.fail({ code: 'invalid-input' })
           const vault = yield* (yield* RecoveryVaults).open({

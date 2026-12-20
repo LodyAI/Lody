@@ -18,8 +18,26 @@ import {
 export { E2eePasskeyCancelled, type E2eePasskeyPort } from '@lody/platform/e2ee-passkey';
 
 const PASSKEY_USER_NAME = 'Lody recovery vault';
+const passkeyUserName = (now: Date = new Date()) =>
+  `${PASSKEY_USER_NAME} · ${now.toISOString().slice(0, 10)}`;
 
 const ceremony = <A>(work: () => Promise<A>) => Effect.tryPromise({ try: work, catch: (e) => e });
+
+const signalUnknownCredential = (port: E2eePasskeyPort, credentialId: string) =>
+  port.signalUnknown
+    ? Effect.ignore(
+        Effect.tryPromise({
+          try: () => port.signalUnknown!({ rpId: E2EE_PASSKEY_RP_ID, credentialId }),
+          catch: () => undefined,
+        })
+      )
+    : Effect.void;
+
+const isMissingVaultError = (error: unknown): boolean => {
+  if (typeof error === 'object' && error !== null && 'code' in error)
+    return (error as { code?: unknown }).code === 'missing';
+  return error instanceof Error && error.message.includes('e2ee_recovery_missing');
+};
 
 /** Copy into a fresh ArrayBuffer for core, and wipe the host's copy either way. */
 const verifiedAssertion = (assertion: {
@@ -58,27 +76,29 @@ export const createVaultWithPasskey = Effect.fnUntraced(function* <A, E, R>(inpu
     input.port.register({
       rpId: E2EE_PASSKEY_RP_ID,
       userHandle: passkeyUserHandle(vaultId),
-      userName: PASSKEY_USER_NAME,
+      userName: passkeyUserName(),
       prfInput,
       excludeCredentialIds: [],
     })
   );
-  const registration = yield* verifiedPasskeyRegistration({
-    credentialId: created.credentialId,
-    extension: { enabled: created.prfEnabled },
-  });
-  const assertion = yield* ceremony(() =>
-    input.port.authenticate({
-      rpId: E2EE_PASSKEY_RP_ID,
-      prfInput,
-      allowCredentialIds: [created.credentialId],
-    })
-  );
-  return yield* Effect.acquireUseRelease(
-    verifiedAssertion(assertion),
-    (prf) => input.create({ vaultId, registration, assertion: prf, label: input.label }),
-    (prf) => Effect.sync(() => disposePrf(prf))
-  );
+  return yield* Effect.gen(function* () {
+    const registration = yield* verifiedPasskeyRegistration({
+      credentialId: created.credentialId,
+      extension: { enabled: created.prfEnabled },
+    });
+    const assertion = yield* ceremony(() =>
+      input.port.authenticate({
+        rpId: E2EE_PASSKEY_RP_ID,
+        prfInput,
+        allowCredentialIds: [created.credentialId],
+      })
+    );
+    return yield* Effect.acquireUseRelease(
+      verifiedAssertion(assertion),
+      (prf) => input.create({ vaultId, registration, assertion: prf, label: input.label }),
+      (prf) => Effect.sync(() => disposePrf(prf))
+    );
+  }).pipe(Effect.onError(() => signalUnknownCredential(input.port, created.credentialId)));
 });
 
 /**
@@ -97,27 +117,29 @@ export const enrollVaultPasskey = Effect.fnUntraced(function* (input: {
     input.port.register({
       rpId: E2EE_PASSKEY_RP_ID,
       userHandle: passkeyUserHandle(input.vault.vaultId),
-      userName: PASSKEY_USER_NAME,
+      userName: passkeyUserName(),
       prfInput,
       excludeCredentialIds: known.map((row) => row.credentialId),
     })
   );
-  const registration = yield* verifiedPasskeyRegistration({
-    credentialId: created.credentialId,
-    extension: { enabled: created.prfEnabled },
-  });
-  const assertion = yield* ceremony(() =>
-    input.port.authenticate({
-      rpId: E2EE_PASSKEY_RP_ID,
-      prfInput,
-      allowCredentialIds: [created.credentialId],
-    })
-  );
-  return yield* Effect.acquireUseRelease(
-    verifiedAssertion(assertion),
-    (prf) => input.vault.addPasskey({ registration, assertion: prf, label: input.label }),
-    (prf) => Effect.sync(() => disposePrf(prf))
-  );
+  return yield* Effect.gen(function* () {
+    const registration = yield* verifiedPasskeyRegistration({
+      credentialId: created.credentialId,
+      extension: { enabled: created.prfEnabled },
+    });
+    const assertion = yield* ceremony(() =>
+      input.port.authenticate({
+        rpId: E2EE_PASSKEY_RP_ID,
+        prfInput,
+        allowCredentialIds: [created.credentialId],
+      })
+    );
+    return yield* Effect.acquireUseRelease(
+      verifiedAssertion(assertion),
+      (prf) => input.vault.addPasskey({ registration, assertion: prf, label: input.label }),
+      (prf) => Effect.sync(() => disposePrf(prf))
+    );
+  }).pipe(Effect.onError(() => signalUnknownCredential(input.port, created.credentialId)));
 });
 
 /**
@@ -143,5 +165,11 @@ export const unlockVaultWithPasskey = Effect.fnUntraced(function* <A, E, R>(inpu
     verifiedAssertion(assertion),
     (credential) => input.open({ vaultId, credential }),
     (credential) => Effect.sync(() => disposePrf(credential))
+  ).pipe(
+    Effect.tapError((error) =>
+      isMissingVaultError(error)
+        ? signalUnknownCredential(input.port, assertion.credentialId)
+        : Effect.void
+    )
   );
 });

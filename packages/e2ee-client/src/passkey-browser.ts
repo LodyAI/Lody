@@ -142,5 +142,25 @@ export function browserPasskeyPort(): E2eePasskeyPort {
         prfFirst: first ? bytesOf(first) : null,
       };
     },
+    signalUnknown: async (request): Promise<void> => {
+      if (typeof PublicKeyCredential === 'undefined') return;
+      const signal = (
+        PublicKeyCredential as unknown as {
+          signalUnknownCredential?: (options: {
+            rpId: string;
+            credentialId: string;
+          }) => Promise<void>;
+        }
+      ).signalUnknownCredential;
+      if (typeof signal !== 'function') return;
+      try {
+        await signal.call(PublicKeyCredential, {
+          rpId: request.rpId,
+          credentialId: request.credentialId,
+        });
+      } catch {
+        // Best-effort cleanup: never mask the original ceremony or vault error.
+      }
+    },
   };
 }
