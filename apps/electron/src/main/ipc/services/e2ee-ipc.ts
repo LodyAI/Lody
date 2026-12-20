@@ -9,7 +9,7 @@ import {
 } from '@lody/e2ee-machine-sharing/schemas'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync, readdirSync } from 'node:fs'
-import { open as openFile, readFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -67,7 +67,6 @@ import {
   type AccountPairingWorkspaceHint
 } from '../../services/e2ee-account-pairing-host.mjs'
 import {
-  MAX_RECOVERY_FILE_BYTES,
   abandonAccountVaultReplacement,
   beginAccountVaultReplacement,
   continueAccountVaultReplacement,
@@ -75,6 +74,7 @@ import {
   enrollRecoveryPasskey,
   listRecoveryPasskeys,
   passkeyLabel,
+  readRecoveryFile,
   removeRecoveryPasskey,
   removeRecoveryPassword,
   createAccountRecoveryVault,
@@ -3881,18 +3881,7 @@ export class E2eeIpc extends ProductWindowIpcService {
   }
   /** Read a chosen recovery file, bounded before any parsing. */
   private async readRecoveryFile(path: string) {
-    const handle = await openFile(path, 'r')
-    try {
-      const buffer = new Uint8Array(MAX_RECOVERY_FILE_BYTES + 1)
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
-      if (bytesRead > MAX_RECOVERY_FILE_BYTES) {
-        buffer.fill(0)
-        throw new Error('e2ee_recovery_invalid-input')
-      }
-      return buffer.subarray(0, bytesRead)
-    } finally {
-      await handle.close()
-    }
+    return readRecoveryFile(path)
   }
   /** This device's recovery targets: the workspaces it holds an identity for. */
   private async recoveryTargets(

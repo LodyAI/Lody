@@ -23,6 +23,15 @@ export function isWebBrowserStorageRuntime(): boolean {
   return true;
 }
 
+/** Returns `localStorage`, or `null` when unavailable or blocked (e.g. `SecurityError`). */
+export function safeStorage(): Storage | null {
+  try {
+    return typeof localStorage === 'undefined' ? null : localStorage;
+  } catch {
+    return null;
+  }
+}
+
 export function localStorageFailureKey(surface: 'recovery' | 'create' | 'team'): string {
   const web = isWebBrowserStorageRuntime();
   if (surface === 'recovery')
