@@ -13,7 +13,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DemoAcpControlServer } from './acp-control-server.ts';
 import { resolveDemoScenario } from './scenarios/index.ts';
@@ -183,9 +183,41 @@ function formatLocalDate(offsetDays = 0): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+async function allocateIsolatedLocalCliHost(): Promise<{
+  env: Record<string, string>;
+  label: string;
+}> {
+  if (process.platform === 'win32') {
+    const pipe = `\\\\.\\pipe\\lody-e2e-${randomUUID()}`;
+    return {
+      env: { LODY_E2E_LOCAL_CLI_HOST_PIPE: pipe },
+      label: `pipe=${pipe}`,
+    };
+  }
+  const port = await reserveTcpPort();
+  return {
+    env: { LODY_E2E_LOCAL_CLI_HOST_PORT: String(port) },
+    label: `port=${port}`,
+  };
+}
+
+function assertSessionHistoryWriteOk(
+  res: { status: number; data: unknown },
+  context: string
+): void {
+  const body = res.data as {
+    ok?: boolean;
+    responses?: Array<{ success?: boolean; error?: string; result?: unknown }>;
+  };
+  const inner = body?.responses?.[0];
+  if (res.status !== 200 || body?.ok === false || inner?.success === false) {
+    throw new Error(`${context}: ${JSON.stringify(res.data)}`);
+  }
+}
+
 function computePresetHash(scenario: DemoScenario): string {
   const hash = createHash('sha256');
-  hash.update('lody-demo-preset-v2\0');
+  hash.update('lody-demo-preset-v3\0');
   hash.update(formatLocalDate(0));
   hash.update('\0');
   hash.update(JSON.stringify(scenario));
@@ -683,9 +715,15 @@ async function seedPresetIntoCache(
   }
 
   const acpServer = await DemoAcpControlServer.start(scenario, { seedingMode: true });
+  const seedAllowedRoots = [dataDir, reposDir];
   writeFileSync(join(dataDir, 'demo-acp-url.txt'), `${acpServer.url}\n`, 'utf8');
+  writeFileSync(
+    join(dataDir, 'demo-allowed-roots.txt'),
+    `${seedAllowedRoots.join('\n')}\n`,
+    'utf8'
+  );
 
-  const hostPort = await reserveTcpPort();
+  const isolatedHost = await allocateIsolatedLocalCliHost();
   const isolatedPath =
     process.platform === 'win32'
       ? (process.env.PATH ?? '')
@@ -695,11 +733,12 @@ async function seedPresetIntoCache(
     LODY_PLATFORM: 'local',
     LODY_DATA_DIR: dataDir,
     LODY_E2E: '1',
-    LODY_E2E_LOCAL_CLI_HOST_PORT: String(hostPort),
+    ...isolatedHost.env,
     LODY_DISABLE_SHELL_ENV: '1',
     LODY_SCHEDULES_DISABLED: '1',
     LODY_MCP_HTTP_DISABLED: '1',
     LODY_DEMO_ACP_URL: acpServer.url,
+    LODY_DEMO_ALLOWED_ROOTS: seedAllowedRoots.join(delimiter),
   });
 
   const daemon = spawn(
@@ -916,11 +955,9 @@ async function seedPresetIntoCache(
         const createdMs = Date.now() - offsetMs;
         const projectRef = repoInfo?.localProjectId
           ? {
-              type: 'local',
+              kind: 'local' as const,
               localProjectId: repoInfo.localProjectId,
-              name: repoInfo.name,
-              rootPath: repoInfo.rootPath,
-              worktree: true,
+              useWorktree: true,
             }
           : undefined;
         return {
@@ -990,16 +1027,10 @@ async function seedPresetIntoCache(
               },
             },
           });
-          const writeBody = writeRes.data as {
-            ok?: boolean;
-            responses?: Array<{ success?: boolean; error?: string; result?: unknown }>;
-          };
-          const writeInner = writeBody.responses?.[0];
-          if (writeRes.status !== 200 || writeBody.ok === false || writeInner?.success === false) {
-            throw new Error(
-              `Failed to dispatch turn in session "${session.title}": ${JSON.stringify(writeRes.data)}`
-            );
-          }
+          assertSessionHistoryWriteOk(
+            writeRes,
+            `Failed to dispatch turn in session "${session.title}"`
+          );
           await waitForTurnHandled(sessionId, userTurnId);
         }
 
@@ -1042,55 +1073,75 @@ async function seedPresetIntoCache(
               const assistantTurnId = randomUUID();
               const turnMs = baseMs + t * 20_000;
 
-              await udsJsonRequest(controlSocket, token, 'POST', '/session-control', {
-                type: 'session/history-write',
-                machineId,
-                workspaceId,
-                sessionId,
-                operation: 'append',
-                payload: {
-                  entry: {
-                    id: userTurnId,
-                    role: 'user',
-                    timestamp: new Date(turnMs).toISOString(),
-                    status: 'handled',
-                    items: [{ type: 'text', text: turn.user }],
-                    userId: turn.authorId ?? localUserId,
-                    author: {
-                      v: 1,
-                      kind: 'human',
+              const userAppendRes = await udsJsonRequest(
+                controlSocket,
+                token,
+                'POST',
+                '/session-control',
+                {
+                  type: 'session/history-write',
+                  machineId,
+                  workspaceId,
+                  sessionId,
+                  operation: 'append',
+                  payload: {
+                    entry: {
+                      id: userTurnId,
+                      role: 'user',
+                      timestamp: new Date(turnMs).toISOString(),
+                      status: 'handled',
+                      items: [{ type: 'text', text: turn.user }],
                       userId: turn.authorId ?? localUserId,
-                      name: turn.authorName ?? 'Hannah Cho',
-                    },
-                    inputOrigin: 'human',
-                    inputConfig: {
-                      agentConfigId: session.agentId,
-                      cliType: 'custom',
-                      agentType: `custom-${session.agentId}`,
+                      author: {
+                        v: 1,
+                        kind: 'human',
+                        userId: turn.authorId ?? localUserId,
+                        name: turn.authorName ?? 'Hannah Cho',
+                      },
+                      inputOrigin: 'human',
+                      inputConfig: {
+                        agentConfigId: session.agentId,
+                        cliType: 'custom',
+                        agentType: `custom-${session.agentId}`,
+                      },
                     },
                   },
-                },
-              });
+                }
+              );
+              assertSessionHistoryWriteOk(
+                userAppendRes,
+                `Failed to append user turn ${t} in session "${session.title}"`
+              );
 
-              await udsJsonRequest(controlSocket, token, 'POST', '/session-control', {
-                type: 'session/history-write',
-                machineId,
-                workspaceId,
-                sessionId,
-                operation: 'append',
-                payload: {
-                  entry: {
-                    id: assistantTurnId,
-                    role: 'assistant',
-                    userTurnId,
-                    timestamp: new Date(turnMs + 4_000).toISOString(),
-                    startedAt: turnMs + 500,
-                    endedAt: turnMs + 4_000,
-                    status: 'handled',
-                    items: [{ type: 'text', text: turn.reply }],
+              const assistantAppendRes = await udsJsonRequest(
+                controlSocket,
+                token,
+                'POST',
+                '/session-control',
+                {
+                  type: 'session/history-write',
+                  machineId,
+                  workspaceId,
+                  sessionId,
+                  operation: 'append',
+                  payload: {
+                    entry: {
+                      id: assistantTurnId,
+                      role: 'assistant',
+                      userTurnId,
+                      timestamp: new Date(turnMs + 4_000).toISOString(),
+                      startedAt: turnMs + 500,
+                      endedAt: turnMs + 4_000,
+                      status: 'handled',
+                      items: [{ type: 'text', text: turn.reply }],
+                    },
                   },
-                },
-              });
+                }
+              );
+              assertSessionHistoryWriteOk(
+                assistantAppendRes,
+                `Failed to append assistant turn ${t} in session "${session.title}"`
+              );
             }
           }
         };
@@ -1141,11 +1192,13 @@ async function seedPresetIntoCache(
       metaWriter.close();
     }
 
-    // 4. Seed Schedules via /schedule-control (best-effort)
+    // 4. Seed Schedules via /schedule-control (best-effort with explicit warning on failure)
+    const scheduleTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
     for (const schedule of scenario.schedules ?? []) {
       const repoInfo = schedule.repoId ? reposById[schedule.repoId] : undefined;
       try {
         const res = await udsJsonRequest(controlSocket, token, 'POST', '/schedule-control', {
+          machineId,
           workspaceId,
           command: {
             action: 'create',
@@ -1153,13 +1206,14 @@ async function seedPresetIntoCache(
             requestId: randomUUID(),
             draft: {
               title: schedule.name,
-              prompt: schedule.prompt,
               machineId,
               trigger: {
-                kind: 'interval',
-                everyMinutes: 1440,
-                timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+                kind: 'cron',
+                expression: schedule.cron,
+                timeZone: scheduleTimeZone,
               },
+              misfirePolicy: { kind: 'skip' },
+              overlapPolicy: 'skip',
               agent: {
                 agentConfigId: schedule.agentId ?? scenario.agents[0]?.id,
               },
@@ -1168,17 +1222,30 @@ async function seedPresetIntoCache(
                     project: {
                       kind: 'local',
                       localProjectId: repoInfo.localProjectId,
+                      useWorktree: true,
                     },
                   }
                 : {}),
+              destination: { kind: 'new_session' },
+              retryPolicy: {
+                dispatchMaxAttempts: 3,
+                dispatchMaxAgeMs: 60 * 60 * 1000,
+              },
+              prompt: schedule.prompt,
             },
           },
         });
         if (res.status === 200 && (res.data as { ok?: boolean })?.ok !== false) {
           console.log(`[demo:seed] Seeded schedule "${schedule.name}"`);
+        } else {
+          console.warn(
+            `[demo:seed] Failed to seed schedule "${schedule.name}" (status=${res.status}): ${JSON.stringify(res.data)}`
+          );
         }
-      } catch {
-        // Non-fatal
+      } catch (error) {
+        console.warn(
+          `[demo:seed] Failed to seed schedule "${schedule.name}": ${error instanceof Error ? error.message : String(error)}`
+        );
       }
     }
 
@@ -1282,56 +1349,13 @@ async function main(): Promise<void> {
   const runtimeRoot = makeShortTempDir(`ld-${shortId}-`);
   const runtimeDataDir = join(runtimeRoot, 'd');
   const runtimeUserDataDir = join(runtimeRoot, 'u');
-  mkdirSync(runtimeUserDataDir, { recursive: true });
-  cpSync(join(cacheDir, 'lody-data'), runtimeDataDir, { recursive: true });
-
-  // 4. Start live deterministic ACP control server
-  const acpServer = await DemoAcpControlServer.start(scenario, { seedingMode: false });
-  writeFileSync(join(runtimeDataDir, 'demo-acp-url.txt'), `${acpServer.url}\n`, 'utf8');
-
-  const hostPort = await reserveTcpPort();
-  const initialPath = resolveTargetRoute(args.route, scenario, meta);
-  const electronExe = resolveElectronExecutable();
-
-  const electronEnv = createIsolatedEnv({
-    LODY_PLATFORM: 'local',
-    LODY_DATA_DIR: runtimeDataDir,
-    LODY_ELECTRON_USER_DATA_DIR: runtimeUserDataDir,
-    LODY_E2E: '1',
-    LODY_E2E_SHOW_WINDOW: process.env.LODY_E2E_SHOW_WINDOW ?? '1',
-    LODY_E2E_LOCAL_CLI_HOST_PORT: String(hostPort),
-    LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1',
-    LODY_ELECTRON_DISABLE_SHELL_ENV: '1',
-    LODY_DISABLE_SHELL_ENV: '1',
-    LODY_SCHEDULES_DISABLED: '1',
-    LODY_DEMO_ACP_URL: acpServer.url,
-    LODY_ELECTRON_INITIAL_PATH: initialPath,
-    ...(args.onboarding || scenario.skipOnboarding === false
-      ? { LODY_ELECTRON_FORCE_ONBOARDING: '1' }
-      : {}),
-  });
-
-  const electronArgs = [
-    MAIN_ENTRY,
-    `--user-data-dir=${runtimeUserDataDir}`,
-    ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
-  ];
-
-  console.log(
-    `[demo] Launching "${scenario.name}" -> ${initialPath} (port=${hostPort}, ready in ${((Date.now() - startedAt) / 1000).toFixed(2)}s)`
-  );
-  console.log(
-    `[demo] Connectable agents: ${scenario.agents.map((a) => a.name).join(', ')} | Press Ctrl+C or close window to exit.`
-  );
-
-  const electronChild = spawn(electronExe, electronArgs, {
-    cwd: ELECTRON_DIR,
-    env: electronEnv,
-    stdio: 'inherit',
-  });
+  let acpServer: DemoAcpControlServer | undefined;
+  let cleanedUp = false;
 
   const cleanup = async () => {
-    await acpServer.close().catch(() => undefined);
+    if (cleanedUp) return;
+    cleanedUp = true;
+    await acpServer?.close().catch(() => undefined);
     if (!args.keepTemp) {
       rmSync(runtimeRoot, { recursive: true, force: true });
     } else {
@@ -1339,18 +1363,85 @@ async function main(): Promise<void> {
     }
   };
 
-  const onSignal = () => {
-    electronChild.kill('SIGTERM');
-  };
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  try {
+    mkdirSync(runtimeUserDataDir, { recursive: true });
+    cpSync(join(cacheDir, 'lody-data'), runtimeDataDir, { recursive: true });
 
-  await new Promise<void>((resolveExit) => {
-    electronChild.once('exit', () => resolveExit());
-  });
-  process.off('SIGINT', onSignal);
-  process.off('SIGTERM', onSignal);
-  await cleanup();
+    // 4. Start live deterministic ACP control server
+    acpServer = await DemoAcpControlServer.start(scenario, { seedingMode: false });
+    const runtimeAllowedRoots = [runtimeDataDir, join(cacheDir, 'repos')];
+    writeFileSync(join(runtimeDataDir, 'demo-acp-url.txt'), `${acpServer.url}\n`, 'utf8');
+    writeFileSync(
+      join(runtimeDataDir, 'demo-allowed-roots.txt'),
+      `${runtimeAllowedRoots.join('\n')}\n`,
+      'utf8'
+    );
+
+    const isolatedHost = await allocateIsolatedLocalCliHost();
+    const initialPath = resolveTargetRoute(args.route, scenario, meta);
+    const electronExe = resolveElectronExecutable();
+
+    const electronEnv = createIsolatedEnv({
+      LODY_PLATFORM: 'local',
+      LODY_DATA_DIR: runtimeDataDir,
+      LODY_ELECTRON_USER_DATA_DIR: runtimeUserDataDir,
+      LODY_E2E: '1',
+      LODY_E2E_SHOW_WINDOW: process.env.LODY_E2E_SHOW_WINDOW ?? '1',
+      ...isolatedHost.env,
+      LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1',
+      LODY_ELECTRON_DISABLE_SHELL_ENV: '1',
+      LODY_DISABLE_SHELL_ENV: '1',
+      LODY_SCHEDULES_DISABLED: '1',
+      LODY_DEMO_ACP_URL: acpServer.url,
+      LODY_DEMO_ALLOWED_ROOTS: runtimeAllowedRoots.join(delimiter),
+      LODY_ELECTRON_INITIAL_PATH: initialPath,
+      ...(args.onboarding || scenario.skipOnboarding === false
+        ? { LODY_ELECTRON_FORCE_ONBOARDING: '1' }
+        : {}),
+    });
+
+    const electronArgs = [
+      MAIN_ENTRY,
+      `--user-data-dir=${runtimeUserDataDir}`,
+      ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
+    ];
+
+    const quitHint =
+      process.platform === 'darwin'
+        ? 'Press Cmd+Q in the app or Ctrl+C here to exit.'
+        : 'Press Ctrl+C here or quit the app from the tray/menu to exit.';
+
+    console.log(
+      `[demo] Launching "${scenario.name}" -> ${initialPath} (${isolatedHost.label}, ready in ${((Date.now() - startedAt) / 1000).toFixed(2)}s)`
+    );
+    console.log(
+      `[demo] Connectable agents: ${scenario.agents.map((a) => a.name).join(', ')} | ${quitHint}`
+    );
+
+    const electronChild = spawn(electronExe, electronArgs, {
+      cwd: ELECTRON_DIR,
+      env: electronEnv,
+      stdio: 'inherit',
+    });
+
+    const onSignal = () => {
+      electronChild.kill('SIGTERM');
+    };
+    process.once('SIGINT', onSignal);
+    process.once('SIGTERM', onSignal);
+
+    try {
+      await new Promise<void>((resolveExit, rejectExit) => {
+        electronChild.once('error', rejectExit);
+        electronChild.once('exit', () => resolveExit());
+      });
+    } finally {
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+    }
+  } finally {
+    await cleanup();
+  }
 }
 
 await main().catch((error) => {
