@@ -4293,7 +4293,7 @@
   "settings.appIcon.default": "デフォルト",
   "settings.appIcon.alternate": "アイコン {{number}}",
   "settings.appIcon.error": "アプリアイコンを更新できませんでした。もう一度お試しください。",
-  "settings.notifications.desktopHint.darwin": "macOS: 通知設定画面が自動的に開きます。Lody の通知を許可してください。",
+  "settings.notifications.desktopHint.darwin": "「システム設定 → 通知 → {{appName}}」で「通知を許可」をオンにしてください。",
   "settings.notifications.desktopHint.linux": "Linux: デスクトップ環境の通知設定を開き、Lody の通知を許可してください。",
   "settings.notifications.desktopHint.unknown": "システムの通知設定を開き、Lody の通知を許可してください。",
   "settings.notifications.desktopHint.win32": "Windows: 通知設定画面が自動的に開きます。Lody の通知をオンにしてください。",

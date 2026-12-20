@@ -2,7 +2,7 @@
 
 Lody desktop application built with Electron, React, and TypeScript.
 
-The desktop pins Electron 44.9.3 and requires macOS 13 or newer on Mac.
+The desktop pins Electron in `package.json` and requires macOS 13 or newer on Mac.
 This runtime is compatible with the pinned DeepSeek Harness native loader;
 see the [runtime compatibility decision](../../.agents/notes/implemented/bug-fix/2026-10-10-dsh-electron-runtime.md).
 
@@ -26,9 +26,14 @@ resource and callback protocols; see the [deep-link contract](../../specs/deep-l
 $ pnpm install
 ```
 
-Postinstall prepares the Electron binary and, on macOS, builds Sparkle through its
-own installer. SQLite and the embedded CLI native packages use their shipped
-Node-API prebuilds; installation does not rebuild them for an Electron ABI.
+Postinstall prepares the Electron binary. On macOS it builds Sparkle through its
+own installer and compiles the notification permission module with Xcode's command
+line tools and the active Node installation's headers. The main process uses this
+module to read the running app's authorization from UserNotifications. For packaged
+Mac apps, `eb-after-pack.mjs` builds it for the target architecture before signing.
+
+SQLite and the embedded CLI native packages use their shipped Node-API prebuilds.
+Installation does not rebuild them for an Electron ABI.
 Packaging stages the target platform/architecture binaries and probes them before
 signing.
 

@@ -53,6 +53,15 @@ PR review Markdown offers per-image HTTPS loading; automatic loading is a
 device-local preference, off by default. The isolated desktop image document
 keeps the main renderer's image policy unchanged. [Decision](../../../../../.agents/notes/implemented/feature/2026-11-02-pr-remote-images.md).
 
+## Desktop notifications
+
+Both Preferences layouts use `useNotificationSettings`. The switch is on when
+the local preference and system permission both allow notifications. Turning it
+off changes only the local preference. On macOS, enabling it requests access if
+the system has no decision yet. After a denial, the next attempt opens notification
+settings for this installation (for example, Lody Nightly). Returning to Lody
+refreshes permission without prompting or overriding a deliberate local opt-out.
+
 ## Plugins
 
 Settings → Plugins lists workspace pins and machine installations. Open a plugin to see its workspace page without an online machine, or select an installation for its machine page. Machine detail also hosts machine pages; Project Settings hosts project pages. `useLody().settings.open()` opens the caller's detail; pass `pageId` or `pluginId:pageId` to select a custom page.

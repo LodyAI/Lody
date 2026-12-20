@@ -4295,7 +4295,7 @@
   "settings.appIcon.default": "По умолчанию",
   "settings.appIcon.alternate": "Иконка {{number}}",
   "settings.appIcon.error": "Не удалось обновить иконку приложения. Попробуйте ещё раз.",
-  "settings.notifications.desktopHint.darwin": "macOS: раздел настроек «Уведомления» должен открыться автоматически. Разрешите уведомления для Lody.",
+  "settings.notifications.desktopHint.darwin": "В разделе «Системные настройки → Уведомления → {{appName}}» включите параметр «Разрешить уведомления».",
   "settings.notifications.desktopHint.linux": "Linux: откройте настройки уведомлений вашей среды рабочего стола и разрешите уведомления для Lody.",
   "settings.notifications.desktopHint.unknown": "Откройте системные настройки уведомлений и разрешите уведомления для Lody.",
   "settings.notifications.desktopHint.win32": "Windows: страница настроек уведомлений должна открыться автоматически. Включите уведомления для Lody.",

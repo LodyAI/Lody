@@ -4293,7 +4293,7 @@
   "settings.appIcon.default": "기본값",
   "settings.appIcon.alternate": "아이콘 {{number}}",
   "settings.appIcon.error": "앱 아이콘을 업데이트할 수 없습니다. 다시 시도해 주세요.",
-  "settings.notifications.desktopHint.darwin": "macOS: 알림 설정 페이지가 자동으로 열립니다. Lody의 알림을 허용해 주세요.",
+  "settings.notifications.desktopHint.darwin": "시스템 설정 → 알림 → {{appName}}에서 알림 허용을 켜세요.",
   "settings.notifications.desktopHint.linux": "Linux: 데스크톱 환경의 알림 설정을 열고 Lody의 알림을 허용해 주세요.",
   "settings.notifications.desktopHint.unknown": "시스템 알림 설정을 열고 Lody의 알림을 허용해 주세요.",
   "settings.notifications.desktopHint.win32": "Windows: 알림 설정 페이지가 자동으로 열립니다. Lody의 알림을 켜 주세요.",

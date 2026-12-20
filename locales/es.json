@@ -4293,7 +4293,7 @@
   "settings.appIcon.default": "Predeterminado",
   "settings.appIcon.alternate": "Icono {{number}}",
   "settings.appIcon.error": "No se pudo actualizar el icono de la aplicación. Inténtalo de nuevo.",
-  "settings.notifications.desktopHint.darwin": "macOS: la página de configuración de Notificaciones debería abrirse automáticamente. Permite las notificaciones para Lody.",
+  "settings.notifications.desktopHint.darwin": "En Ajustes del Sistema → Notificaciones → {{appName}}, activa «Permitir notificaciones».",
   "settings.notifications.desktopHint.linux": "Linux: abre la configuración de notificaciones de tu entorno de escritorio y permite las notificaciones para Lody.",
   "settings.notifications.desktopHint.unknown": "Abre la configuración de notificaciones del sistema y permite las notificaciones para Lody.",
   "settings.notifications.desktopHint.win32": "Windows: la página de configuración de Notificaciones debería abrirse automáticamente. Activa las notificaciones para Lody.",
