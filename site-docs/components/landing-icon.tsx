@@ -59,7 +59,7 @@ export function useLandingEgg(onSwitch: () => void) {
   const [phase, setPhase] = useState<'idle' | number>('idle');
 
   const tap = useCallback((target: 'icon' | 'jellyfish') => {
-    if (target === 'icon' && !taps.current.icon.count && !trigger.current) {
+    if (!taps.current[target].count && !trigger.current) {
       // Start loading the optional theme on the first tap, before the switch.
       void import('./landing-memphis').catch(() => {});
     }
@@ -85,7 +85,7 @@ export function useLandingEgg(onSwitch: () => void) {
           setPhase(phase + 1);
           return;
         }
-        if (trigger.current === 'icon') onSwitch();
+        onSwitch();
         trigger.current = null;
         setPhase('idle');
       },

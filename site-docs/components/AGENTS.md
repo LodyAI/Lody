@@ -35,7 +35,8 @@ Screenshot notes live in
   first-paint CSS so only the visible picture loads initially. Warm both themes'
   gallery posters before the section comes into view on phones and at idle
   after load on desktop. Skip warming on data saver or 2G. Load the Memphis
-  theme on the first closing icon tap. Keep native screenshots,
+  theme on the first tap on either closing jellyfish. Three taps on the same
+  jellyfish toggle the theme after the glitch. Keep native screenshots,
   gallery links and the enlarged view in the same theme.
 - Only the machine picker and parent session report tilt toward the mouse.
   Keep touch scrolling native and never request motion sensors. Render the
