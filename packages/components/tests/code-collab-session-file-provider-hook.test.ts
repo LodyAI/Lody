@@ -2160,6 +2160,113 @@ describe('useCodeCollabSessionFileProvider', () => {
     expect(lateResult.status).toBe('unavailable');
     expect(emittedAfterRevoke).toEqual([]);
   });
+
+  it('keeps the provider instance stable when SessionMeta clones equal project and projectRun objects, and rebuilds when mounts change', async () => {
+    const store = createStore();
+    const sessionId = 'stable-mounts-session' as SessionId;
+    const machineId = 'stable-mounts-machine' as MachineId;
+    const HOST_A = 'c'.repeat(32);
+
+    store.set(
+      runtimeAtom,
+      createRuntime({
+        prepareSessionTarget: async () => 'local',
+        requestLocalCodeCollabV3Context: async () => ({
+          status: 'ok' as const,
+          hostInstance: HOST_A,
+          capabilityGeneration: 1,
+          capabilities: {
+            codeCollabV3LocalBrowse: 1,
+            codeCollabV3LocalFiles: 1,
+          },
+        }),
+        requestLocalCodeCollabV3Query: async () => ({
+          status: 'ok' as const,
+          revision: 'r1',
+          entries: [],
+          nextCursor: null,
+          coverage: 'complete' as const,
+          consistency: 'live' as const,
+        }),
+        requestLocalCodeCollabV3Read: async () => ({
+          status: 'error' as const,
+          code: 'unavailable',
+        }),
+      })
+    );
+    store.set(sessionMetaCacheAtom, {
+      [getSessionRoomId(sessionId)]: {
+        id: sessionId,
+        machineId,
+        userId: 'user-1',
+        title: 'Initial title',
+        project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
+        projectRun: {
+          members: {
+            docs: { access: 'additional', path: 'docs' },
+          },
+        },
+      } as unknown as SessionMeta,
+    });
+
+    const updates: UseCodeCollabSessionFileProviderResult[] = [];
+    render(
+      createElement(
+        Provider,
+        { store },
+        createElement(ProviderHarness, {
+          sessionId,
+          machineId,
+          onUpdate: (result) => updates.push(result),
+        })
+      )
+    );
+    await flushMicrotasks(10);
+    const initialProvider = updates.at(-1)?.provider;
+    expect(initialProvider).toBeTruthy();
+
+    // Update unrelated SessionMeta fields with freshly cloned equal project & projectRun objects.
+    act(() => {
+      store.set(sessionMetaCacheAtom, {
+        [getSessionRoomId(sessionId)]: {
+          id: sessionId,
+          machineId,
+          userId: 'user-1',
+          title: 'Updated title after agent turn',
+          project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
+          projectRun: {
+            members: {
+              docs: { access: 'additional', path: 'docs' },
+            },
+          },
+        } as unknown as SessionMeta,
+      });
+    });
+    await flushMicrotasks(6);
+    expect(updates.at(-1)?.provider).toBe(initialProvider);
+
+    // Changing the actual mounted roots rebuilds the provider so requests remap the new mount.
+    act(() => {
+      store.set(sessionMetaCacheAtom, {
+        [getSessionRoomId(sessionId)]: {
+          id: sessionId,
+          machineId,
+          userId: 'user-1',
+          title: 'Added extra mount',
+          project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
+          projectRun: {
+            members: {
+              docs: { access: 'additional', path: 'docs' },
+              notes: { access: 'additional', path: 'notes' },
+            },
+          },
+        } as unknown as SessionMeta,
+      });
+    });
+    await flushMicrotasks(6);
+    expect(updates.at(-1)?.provider).toBeTruthy();
+    expect(updates.at(-1)?.provider).not.toBe(initialProvider);
+  });
 });
 
 function ProviderHarness({
