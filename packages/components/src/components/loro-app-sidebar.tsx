@@ -2439,10 +2439,12 @@ export function LoroAppSidebar({
     },
     [postHog, setHideEmptyProjects]
   );
+  const store = useStore();
   const sessionSidebarCodeChangesOnly = useAtomValue(sessionSidebarCodeChangesOnlyAtom);
   const {
     archiveSession,
-    archiveSettledSession,
+    archiveSessions,
+    archiveSettledSessions,
     markSessionRead,
     markSessionUnread,
     runStatusViewCommand,
@@ -2825,23 +2827,32 @@ export function LoroAppSidebar({
 
   const handleArchiveProjectChats = useCallback(
     (sessionIds: string[]) => {
-      if (rejectHistoryWrite(sessionIds)) return;
+      if (rejectHistoryWrite(sessionIds) || !runtime) return;
       void (async () => {
-        for (const sessionId of sessionIds) {
-          await archiveSession(sessionId as SessionId);
-        }
-        if (!workspaceSlug) return;
-        const currentSelected = selectedSessionIdRef.current;
-        if (!currentSelected || !sessionIds.includes(currentSelected)) return;
-        await router.navigate({
-          to: '/$workspaceName/chat',
-          params: { workspaceName: workspaceSlug },
+        let navigatedAway = false;
+        const navigateIfSelectedArchived = (batchIds: readonly SessionId[]) => {
+          if (navigatedAway || !workspaceSlug) return;
+          if (store.get(activeWorkspaceRuntimeAtom) !== runtime) return;
+          const currentSelected = selectedSessionIdRef.current;
+          if (!currentSelected || !batchIds.includes(currentSelected as SessionId)) return;
+          navigatedAway = true;
+          void router.navigate({
+            to: '/$workspaceName/chat',
+            params: { workspaceName: workspaceSlug },
+          });
+        };
+        const { firstError } = await archiveSessions(sessionIds as SessionId[], {
+          onBatchArchived: navigateIfSelectedArchived,
         });
+        if (store.get(activeWorkspaceRuntimeAtom) !== runtime) return;
+        if (firstError) {
+          toast.error(firstError instanceof Error ? firstError.message : String(firstError));
+        }
       })().catch((error: unknown) => {
         toast.error(error instanceof Error ? error.message : String(error));
       });
     },
-    [archiveSession, rejectHistoryWrite, router, workspaceSlug]
+    [archiveSessions, rejectHistoryWrite, router, runtime, store, workspaceSlug]
   );
 
   const handleRevealProject = useCallback(
@@ -3643,7 +3654,6 @@ export function LoroAppSidebar({
     return previous && next && jsonValueEqual(previous, next) ? previous : next;
   }, [statusLayout]);
   previousPinnedHiddenCountsRef.current = pinnedHiddenCounts;
-  const store = useStore();
   const statusViewInputRef = useRef(statusViewInput);
   statusViewInputRef.current = statusViewInput;
   useEffect(() => {
@@ -3793,32 +3803,33 @@ export function LoroAppSidebar({
     (targets) => {
       if (!runtime) return;
       void (async () => {
-        const archived = new Set<string>();
-        let firstError: unknown;
-        for (const { id, settledAt } of targets) {
+        let navigatedAway = false;
+        const navigateIfSelectedArchived = (batchIds: readonly SessionId[]) => {
+          if (navigatedAway || !workspaceSlug) return;
           if (store.get(activeWorkspaceRuntimeAtom) !== runtime) return;
-          // A pin or filter change can move even an unpinned descendant out of this group.
-          if (!archivableSettledIds.current.has(id)) continue;
-          try {
-            if (await archiveSettledSession(id as SessionId, settledAt)) archived.add(id);
-          } catch (error) {
-            firstError ??= error;
-          }
-        }
-        if (store.get(activeWorkspaceRuntimeAtom) !== runtime) return;
-        if (firstError) reportStatusViewError(firstError);
-        const selected = selectedSessionIdRef.current;
-        if (workspaceSlug && selected && archived.has(selected)) {
-          await router.navigate({
+          const selected = selectedSessionIdRef.current;
+          if (!selected || !batchIds.includes(selected as SessionId)) return;
+          navigatedAway = true;
+          void router.navigate({
             to: '/$workspaceName/chat',
             params: { workspaceName: workspaceSlug },
           });
-        }
+        };
+        const { firstError } = await archiveSettledSessions(
+          targets.map(({ id, settledAt }) => ({ id: id as SessionId, settledAt })),
+          {
+            // A pin or filter change can move even an unpinned descendant out of this group.
+            canArchive: (id) => archivableSettledIds.current.has(id),
+            onBatchArchived: navigateIfSelectedArchived,
+          }
+        );
+        if (store.get(activeWorkspaceRuntimeAtom) !== runtime) return;
+        if (firstError) reportStatusViewError(firstError);
       })().catch(reportStatusViewError);
     },
     [
       archivableSettledIds,
-      archiveSettledSession,
+      archiveSettledSessions,
       reportStatusViewError,
       router,
       runtime,

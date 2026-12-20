@@ -110,7 +110,7 @@ describe('SessionManager agent archive (#1537)', () => {
       workspace,
       { cloudPort: createTestCloudPort(), syncAgentSessionArchive: sync }
     );
-    return { manager, meta, provider, cleaned: () => clean };
+    return { manager, meta, provider, workspace, cleaned: () => clean };
   }
 
   it('does not archive the parent native session when archiving an unmaterialized deferred fork', async () => {
@@ -377,6 +377,186 @@ describe('SessionManager agent archive (#1537)', () => {
       ).resolves.toBeUndefined();
     }
   );
+
+  it('bounds concurrent native archive syncs, prioritizes restores, and aborts queued jobs on shutdown', async () => {
+    const metas = new Map<SessionId, SessionMeta>();
+    const makeMeta = (id: SessionId, isArchived: boolean): SessionMeta => ({
+      id,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      agentConfigId: 'codex-provider' as AgentConfigId,
+      acpSessionId: `native-${id}` as ACPSessionId,
+      isArchived,
+      createdAt: '2026-07-21T00:00:00.000Z',
+    });
+    for (let i = 0; i < 8; i++) {
+      const id = `bulk-${i}` as SessionId;
+      metas.set(id, makeMeta(id, true));
+    }
+    const restoreId = 'restore-priority' as SessionId;
+    metas.set(restoreId, makeMeta(restoreId, false));
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const startedOrder: string[] = [];
+    const gates = new Map<string, ReturnType<typeof deferred<void>>>();
+
+    const state = fixture(async (input) => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      startedOrder.push(`${input.archived ? 'archive' : 'restore'}:${input.nativeSessionId}`);
+      const gate = deferred<void>();
+      gates.set(input.nativeSessionId, gate);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          if (input.signal?.aborted) {
+            reject(input.signal.reason ?? new Error('aborted'));
+            return;
+          }
+          const onAbort = () => reject(input.signal?.reason ?? new Error('aborted'));
+          input.signal?.addEventListener('abort', onAbort, { once: true });
+          void gate.promise.then(() => {
+            input.signal?.removeEventListener('abort', onAbort);
+            resolve();
+          });
+        });
+        return 'native';
+      } finally {
+        inFlight -= 1;
+      }
+    });
+
+    const restoreRead = deferred<void>();
+    vi.spyOn(state.workspace.repo, 'getDocMeta').mockImplementation(async (roomId) => {
+      const id = roomId.replace(/^session-/, '') as SessionId;
+      if (id === restoreId) restoreRead.resolve();
+      const meta = metas.get(id);
+      return meta ? { meta, deleted: false } : undefined;
+    });
+
+    // Launch 6 bulk archives simultaneously: only 4 should enter syncAgentSessionArchive.
+    const archives = Array.from({ length: 6 }, (_, i) =>
+      state.manager.archiveSession(`bulk-${i}` as SessionId)
+    );
+    await vi.waitFor(() => {
+      expect(startedOrder).toHaveLength(4);
+    });
+    expect(peakInFlight).toBe(4);
+
+    // Queue a restore behind the 2 waiting bulk archives; wait until it has entered the queue.
+    const restore = state.manager.syncNativeSessionArchive(restoreId, false);
+    await restoreRead.promise;
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    gates.get('native-bulk-0')!.resolve();
+    await vi.waitFor(() => {
+      expect(startedOrder).toHaveLength(5);
+    });
+    expect(startedOrder[4]).toBe(`restore:native-${restoreId}`);
+    expect(peakInFlight).toBe(4);
+
+    // Release the remaining active syncs, and verify shutdown aborts queued archives without starting them.
+    gates.get(`native-${restoreId}`)!.resolve();
+    await restore;
+    // Queue 2 more archives, then trigger shutdown while slots are full.
+    const extraArchives = [
+      state.manager.archiveSession('bulk-6' as SessionId),
+      state.manager.archiveSession('bulk-7' as SessionId),
+    ];
+    await state.manager.cleanUp({ keepWorkspaceDocumentOpen: true });
+    await Promise.all([...archives, ...extraArchives]);
+    // Queued bulk-6 and bulk-7 were aborted before ever spawning a native sync.
+    expect(startedOrder).not.toContain('archive:native-bulk-6');
+    expect(startedOrder).not.toContain('archive:native-bulk-7');
+  });
+
+  it('supersedes a queued archive for the same session when a restore arrives via observeArchiveChange', async () => {
+    const metas = new Map<SessionId, SessionMeta>();
+    for (let i = 0; i < 7; i++) {
+      const id = `same-${i}` as SessionId;
+      metas.set(id, {
+        id,
+        machineId: 'machine-1' as MachineId,
+        userId: 'user-1',
+        agentConfigId: 'codex-provider' as AgentConfigId,
+        acpSessionId: `native-${id}` as ACPSessionId,
+        isArchived: true,
+        createdAt: '2026-07-21T00:00:00.000Z',
+      });
+    }
+
+    const startedOrder: string[] = [];
+    const gates = new Map<string, ReturnType<typeof deferred<void>>>();
+
+    const state = fixture(async (input) => {
+      const key = `${input.archived ? 'archive' : 'restore'}:${input.nativeSessionId}`;
+      startedOrder.push(key);
+      const gate = deferred<void>();
+      gates.set(key, gate);
+      await new Promise<void>((resolve, reject) => {
+        if (input.signal?.aborted) {
+          reject(input.signal.reason ?? new Error('aborted'));
+          return;
+        }
+        const onAbort = () => reject(input.signal?.reason ?? new Error('aborted'));
+        input.signal?.addEventListener('abort', onAbort, { once: true });
+        void gate.promise.then(() => {
+          input.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        });
+      });
+      return 'native';
+    });
+
+    let restoreMetaReads = 0;
+    const restoreEnteringSync = deferred<void>();
+    vi.spyOn(state.workspace.repo, 'getDocMeta').mockImplementation(async (roomId) => {
+      const id = roomId.replace(/^session-/, '') as SessionId;
+      const meta = metas.get(id);
+      if (id === 'same-6' && meta && !meta.isArchived) {
+        restoreMetaReads += 1;
+        // 1st read: cleanArchivedSessionDoc; 2nd read: applyNativeSessionArchive(same-6, false).
+        if (restoreMetaReads >= 2) restoreEnteringSync.resolve();
+      }
+      return meta ? { meta, deleted: false } : undefined;
+    });
+
+    const reconcile = (id: SessionId) => async () => {
+      const meta = metas.get(id);
+      if (!meta) return;
+      if (meta.isArchived) await state.manager.archiveSession(id);
+      else await state.manager.syncNativeSessionArchive(id, false);
+    };
+
+    // Enqueue 7 archives via observeArchiveChange: 0..3 start, 4..6 queue.
+    const observations = Array.from({ length: 7 }, (_, i) => {
+      const id = `same-${i}` as SessionId;
+      return state.manager.observeArchiveChange(id, reconcile(id));
+    });
+    await vi.waitFor(() => {
+      expect(startedOrder).toHaveLength(4);
+    });
+
+    // Immediately restore same-6 while its archive is still queued at the back.
+    const targetId = 'same-6' as SessionId;
+    metas.get(targetId)!.isArchived = false;
+    const restoreObservation = state.manager.observeArchiveChange(targetId, reconcile(targetId));
+    await restoreEnteringSync.promise;
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+
+    // Free one slot: restore of same-6 must jump ahead of same-4 and same-5,
+    // and same-6's superseded archive must never spawn.
+    gates.get('archive:native-same-0')!.resolve();
+    await vi.waitFor(() => {
+      expect(startedOrder).toHaveLength(5);
+    });
+    expect(startedOrder[4]).toBe('restore:native-same-6');
+    expect(startedOrder).not.toContain('archive:native-same-6');
+
+    gates.get('restore:native-same-6')!.resolve();
+    await restoreObservation;
+    await state.manager.cleanUp({ keepWorkspaceDocumentOpen: true });
+    await Promise.allSettled(observations);
+  });
 });
 
 type FakeSessionDoc = {
