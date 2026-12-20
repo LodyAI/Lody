@@ -609,6 +609,42 @@ it('requires confirmation, carries the member incarnation, and hides forbidden m
   expect(document.querySelector('[role="dialog"]')).toBeNull();
 });
 
+it('offers Make member and Make admin choices for a guest member', async () => {
+  const member = {
+    ordinal: 2,
+    membershipId: '78'.repeat(16),
+    userId: '89'.repeat(32),
+    role: 'guest' as const,
+    devices: [],
+  };
+  const setRole = vi.fn(async () => {});
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  await act(() =>
+    root!.render(
+      withTestI18n(
+        <E2eeMemberActions
+          member={member}
+          name="Taylor"
+          management={{ actorRole: 'owner', remove: vi.fn(async () => {}), setRole }}
+          replaceKey={async () => {}}
+        />,
+        testI18n
+      )
+    )
+  );
+  await act(async () => container!.querySelector('button')!.click());
+  const makeMember = document.querySelector<HTMLElement>(
+    '[data-testid="e2ee-member-role-member"]'
+  )!;
+  const makeAdmin = document.querySelector<HTMLElement>('[data-testid="e2ee-member-role-admin"]')!;
+  expect(makeMember.textContent).toBe('e2ee.members.makeMember');
+  expect(makeAdmin.textContent).toBe('e2ee.members.promote');
+  await act(async () => makeMember.click());
+  expect(setRole.mock.calls).toEqual([[member.membershipId, 'member']]);
+});
+
 it('lets only the owner transfer ownership, after a confirmation that states the outcome', async () => {
   const workspace = { owner: 'self' };
   const member = {

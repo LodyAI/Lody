@@ -2217,4 +2217,240 @@ describe('encrypted team joining', () => {
       expect(container.textContent).not.toContain('e2ee.team.retryOriginal');
     }
   });
+
+  it('fails fast on expired and pin-mismatched links before sign-in/verification and suppresses loading on upgrade-required', async () => {
+    await render(
+      <E2eeMemberJoin
+        offer={offer}
+        accountId={null}
+        preview={{ status: 'unavailable' }}
+        onSignInRequested={() => {}}
+        onEmailVerificationRequested={() => {}}
+        onWorkspaceRequested={() => {}}
+        onHomeRequested={() => {}}
+      />
+    );
+    await settle();
+    expect(container.textContent).toContain('e2ee.team.inviteExpired');
+    expect(button('e2ee.team.signIn')).toBeUndefined();
+
+    await render(
+      <E2eeMemberJoin
+        offer={offer}
+        accountId="u1"
+        emailVerified={false}
+        preview={{
+          status: 'available',
+          workspaceName: 'Team',
+          workspaceSlug: 'team-slug',
+          offer: { ...offer, genesisHash: 'ff'.repeat(32) },
+          recipientEmailMasked: null,
+          matchesRecipient: true,
+        }}
+        onSignInRequested={() => {}}
+        onEmailVerificationRequested={() => {}}
+        onWorkspaceRequested={() => {}}
+        onHomeRequested={() => {}}
+      />
+    );
+    await settle();
+    expect(container.textContent).toContain('e2ee.team.pinMismatch');
+    expect(button('e2ee.team.verify')).toBeUndefined();
+
+    await render(
+      <E2eeMemberJoin
+        offer={offer}
+        accountId="u1"
+        emailVerified
+        initialUpgradeRequired
+        preview={undefined}
+        onSignInRequested={() => {}}
+        onEmailVerificationRequested={() => {}}
+        onWorkspaceRequested={() => {}}
+        onHomeRequested={() => {}}
+      />
+    );
+    await settle();
+    expect(container.querySelector('[data-testid="e2ee-upgrade-required-panel"]')).not.toBeNull();
+    expect(container.textContent).not.toContain('e2ee.team.loading');
+  });
+
+  it('uses common.retry for retryable preview failures and hides retry on terminal preview failures', async () => {
+    const onRetry = vi.fn();
+    await render(
+      <E2eeMemberJoin
+        offer={offer}
+        accountId="u1"
+        emailVerified
+        previewError={Object.assign(new Error('network'), { code: 'network' })}
+        onRetryPreview={onRetry}
+        onSignInRequested={() => {}}
+        onEmailVerificationRequested={() => {}}
+        onWorkspaceRequested={() => {}}
+        onHomeRequested={() => {}}
+      />
+    );
+    await settle();
+    expect(button('common.retry')).toBeDefined();
+    expect(button('e2ee.team.retry')).toBeUndefined();
+    await act(async () => button('common.retry').click());
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    for (const code of ['invitation-expired', 'invitation-revoked', 'already_member']) {
+      await render(
+        <E2eeMemberJoin
+          key={code}
+          offer={offer}
+          accountId="u1"
+          emailVerified
+          previewError={Object.assign(new Error(code), { code })}
+          onRetryPreview={onRetry}
+          onSignInRequested={() => {}}
+          onEmailVerificationRequested={() => {}}
+          onWorkspaceRequested={() => {}}
+          onHomeRequested={() => {}}
+        />
+      );
+      await settle();
+      expect(button('common.retry')).toBeUndefined();
+      expect(button('e2ee.team.retry')).toBeUndefined();
+    }
+  });
+
+  it('explains snapshot-budget-exceeded with a labeled anchor input and validates bad anchors', async () => {
+    const emailOffer = { ...offer, mode: 'email' as const };
+    const runtime = {
+      prepareMemberJoin: async () => ({ requestId: 'r-budget-copy', state: 'pending' as const }),
+      pendingMemberJoin: async () => ({
+        offer: emailOffer,
+        requestId: 'r-budget-copy',
+        joined: false,
+      }),
+      claimMemberJoin: async () => {
+        throw new Error('e2ee_snapshot-budget-exceeded');
+      },
+    };
+    await render(
+      <E2eeMemberJoin
+        offer={emailOffer}
+        runtime={runtime}
+        accountId="u1"
+        emailVerified
+        preview={{
+          status: 'available',
+          workspaceName: 'Team',
+          workspaceSlug: 'team-slug',
+          offer: emailOffer,
+          recipientEmailMasked: null,
+          matchesRecipient: true,
+        }}
+        onSignInRequested={() => {}}
+        onEmailVerificationRequested={() => {}}
+        onWorkspaceRequested={() => {}}
+        onHomeRequested={() => {}}
+      />
+    );
+    await settle();
+    expect(container.textContent).toContain('e2ee.team.snapshotBudgetExceeded');
+    const input = container.querySelector<HTMLInputElement>(
+      '[data-testid="e2ee-recovery-anchor-input"]'
+    )!;
+    const label = container.querySelector<HTMLLabelElement>(
+      'label[for="e2ee-recovery-anchor-input"]'
+    );
+    expect(label?.textContent).toBe('e2ee.team.recoveryAnchorLabel');
+    expect(input.placeholder).toBe('e2ee.team.recoveryAnchorPlaceholder');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setter.call(input, 'not-an-anchor');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="e2ee-recovery-anchor-submit"]')!
+        .click();
+    });
+    expect(container.textContent).toContain('e2ee.team.recoveryAnchorInvalid');
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+  });
+
+  it('clears the displayed invitation link on revoke or refresh removal and offers retry on loadFailed', async () => {
+    const createdOffer = { ...offer, mode: 'email' as const, email: 'invitee@synthetic.test' };
+    let invitations = [createdOffer];
+    let failPoll = false;
+    let pollCalls = 0;
+    let onHint: (() => void) | undefined;
+    const runtime = {
+      createMemberInvitation: async () => {
+        invitations = [createdOffer];
+        return createdOffer;
+      },
+      memberJoinRequests: async () => {
+        pollCalls++;
+        if (failPoll) throw new Error('offline');
+        return { ...empty, items: [], invitations };
+      },
+      subscribePendingMemberRequests: (_workspaceId: string, changed: () => void) => {
+        onHint = changed;
+        return () => {};
+      },
+      approveMemberJoin: async () => ({ admitted: true, keyPending: false }),
+      rejectMemberJoin: async () => ({ state: 'rejected' as const }),
+      revokeMemberInvitation: async () => {
+        invitations = [];
+        return { revoked: true as const };
+      },
+    };
+    await render(
+      <E2eeTeamSettings workspaceId="team" runtime={runtime} onOpenBilling={() => {}} />
+    );
+    await settle();
+    const fillEmail = async () => {
+      const input = container.querySelector('input[type="email"]') as HTMLInputElement;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+          input,
+          'invitee@synthetic.test'
+        );
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+    await fillEmail();
+    await act(async () => button('e2ee.team.invite').click());
+    await settle();
+    expect(container.querySelector('[data-testid="e2ee-invitation-link"]')).not.toBeNull();
+
+    // Revoking clears the displayed link immediately.
+    await act(async () => button('e2ee.team.revoke').click());
+    await settle();
+    expect(container.querySelector('[data-testid="e2ee-invitation-link"]')).toBeNull();
+
+    // Re-create link, then disappear from refreshed invitations -> clears link.
+    invitations = [createdOffer];
+    await fillEmail();
+    await act(async () => button('e2ee.team.invite').click());
+    await settle();
+    expect(container.querySelector('[data-testid="e2ee-invitation-link"]')).not.toBeNull();
+    invitations = [];
+    await act(async () => onHint?.());
+    await settle();
+    expect(container.querySelector('[data-testid="e2ee-invitation-link"]')).toBeNull();
+
+    // Poll loadFailed clears billing action and renders a retry button that re-reads.
+    failPoll = true;
+    const callsBefore = pollCalls;
+    await act(async () => onHint?.());
+    await settle();
+    expect(container.textContent).toContain('e2ee.team.loadFailed');
+    expect(button('workspace.invite.seat.manageBilling')).toBeUndefined();
+    const retryBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="e2ee-team-load-retry"]'
+    );
+    expect(retryBtn?.textContent).toBe('common.retry');
+    failPoll = false;
+    await act(async () => retryBtn!.click());
+    await settle();
+    expect(pollCalls).toBeGreaterThan(callsBefore);
+    expect(container.textContent).not.toContain('e2ee.team.loadFailed');
+  });
 });

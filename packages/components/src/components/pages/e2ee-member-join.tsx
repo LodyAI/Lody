@@ -440,6 +440,7 @@ function errorMessage(cause: unknown) {
 function memberJoinFailureKey(cause: unknown) {
   if (isWasmUnavailableError(cause)) return 'e2ee.failure.wasmUnavailable.body';
   if (isLocalStorageFailure(cause)) return localStorageFailureKey('team');
+  if (isSnapshotBudgetExceeded(cause)) return 'e2ee.team.snapshotBudgetExceeded';
   const code = requestFailureCode(cause) ?? errorMessage(cause) ?? '';
   if (code === 'already_member') return 'e2ee.team.alreadyMember';
   if (
@@ -523,7 +524,9 @@ function JoinSession({
   const [unconfirmed, setUnconfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [recovering, setRecovering] = useState(Boolean(accountId && runtime?.pendingMemberJoin));
-  const [error, setError] = useState<ReturnType<typeof memberJoinFailureKey> | null>(null);
+  const [error, setError] = useState<
+    ReturnType<typeof memberJoinFailureKey> | 'e2ee.team.recoveryAnchorInvalid' | null
+  >(null);
   const [checkingKey, setCheckingKey] = useState(false);
   const [budgetExceeded, setBudgetExceeded] = useState(false);
   const [upgradeRequiredState, setUpgradeRequired] = useState(Boolean(initialUpgradeRequired));
@@ -801,6 +804,8 @@ function JoinSession({
       previewFailure === 'e2ee.team.error.network' ? 'invite.error.network' : previewFailure;
   else if (ready) message = 'e2ee.team.ready';
   else if (alreadyMember && !request) message = 'e2ee.team.alreadyMember';
+  else if (!request && !available) message = 'e2ee.team.inviteExpired';
+  else if (!request && !pinMatches) message = 'e2ee.team.pinMismatch';
   else if (webDesktopOnly && !accountId && offerReadyForDesktop)
     message = 'e2ee.team.desktopRequired';
   else if (!accountId) message = 'e2ee.team.signInHelp';
@@ -810,9 +815,14 @@ function JoinSession({
   else if (terminal) message = 'e2ee.team.rejected';
   else if (request?.state === 'committed') message = 'e2ee.team.waitingKey';
   else if (request) message = 'e2ee.team.waitingApproval';
-  else if (!available) message = 'e2ee.team.inviteExpired';
-  else if (!pinMatches) message = 'e2ee.team.pinMismatch';
   else if (available?.matchesRecipient === false) message = 'e2ee.team.wrongEmail';
+  const inviteInvalid =
+    message === 'e2ee.team.inviteExpired' || message === 'e2ee.team.pinMismatch';
+  const terminalPreviewFailure =
+    previewFailure === 'e2ee.team.unavailable' ||
+    previewFailure === 'e2ee.team.inviteExpired' ||
+    previewFailure === 'e2ee.team.inviteRevoked' ||
+    previewFailure === 'e2ee.team.alreadyMember';
   const wasmUnavailable =
     (!isElectronRenderer() && !isWebAssemblyCryptoAvailable()) ||
     error === 'e2ee.failure.wasmUnavailable.body';
@@ -852,9 +862,10 @@ function JoinSession({
                 ? t('e2ee.team.joinTitle', { workspace: available.workspaceName })
                 : t('e2ee.team.join')}
             </Card.Title>
-            {message !== 'e2ee.team.waitingKey' && (
-              <Card.Description>{descriptionText}</Card.Description>
-            )}
+            {message !== 'e2ee.team.waitingKey' &&
+              !(message === 'e2ee.team.loading' && (upgradeRequired || wasmUnavailable)) && (
+                <Card.Description>{descriptionText}</Card.Description>
+              )}
           </Card.Header>
           <div {...stylex.props(styles.stack)}>
             {!loading &&
@@ -919,16 +930,22 @@ function JoinSession({
             ) : budgetExceeded && requestId ? (
               <div data-testid="e2ee-recovery-anchor-panel" {...stylex.props(styles.waitingPanel)}>
                 {error && (
-                  <p role="status" {...stylex.props(styles.muted)}>
+                  <p id="e2ee-recovery-anchor-error" role="status" {...stylex.props(styles.muted)}>
                     {t(error)}
                   </p>
                 )}
+                <label htmlFor="e2ee-recovery-anchor-input" {...stylex.props(styles.muted)}>
+                  {t('e2ee.team.recoveryAnchorLabel')}
+                </label>
                 <input
+                  id="e2ee-recovery-anchor-input"
                   data-testid="e2ee-recovery-anchor-input"
                   type="text"
                   value={anchorInput}
                   onChange={(event) => setAnchorInput(event.target.value)}
-                  placeholder="position:checkpointHash"
+                  placeholder={t('e2ee.team.recoveryAnchorPlaceholder')}
+                  aria-invalid={error === 'e2ee.team.recoveryAnchorInvalid' || undefined}
+                  aria-describedby={error ? 'e2ee-recovery-anchor-error' : undefined}
                   {...stylex.props(styles.anchorInput)}
                 />
                 <div {...stylex.props(styles.actions)}>
@@ -941,7 +958,7 @@ function JoinSession({
                         genesisHash: offer.genesisHash,
                       });
                       if (!parsed) {
-                        setError('e2ee.team.retryOriginal');
+                        setError('e2ee.team.recoveryAnchorInvalid');
                         return;
                       }
                       setError(null);
@@ -986,8 +1003,8 @@ function JoinSession({
               )
             )}
             <div {...stylex.props(styles.actions)}>
-              {previewFailed && previewFailure !== 'e2ee.team.unavailable' && onRetryPreview && (
-                <Button onClick={onRetryPreview}>{t('e2ee.team.retry')}</Button>
+              {previewFailed && !terminalPreviewFailure && onRetryPreview && (
+                <Button onClick={onRetryPreview}>{t('common.retry')}</Button>
               )}
               {showDesktopHandoff && (
                 <>
@@ -1008,7 +1025,7 @@ function JoinSession({
                   </Button>
                 </>
               )}
-              {!accountId && !loading && !previewError && (
+              {!accountId && !loading && !previewError && !inviteInvalid && (
                 <Button
                   variant={showDesktopHandoff ? 'secondary' : 'primary'}
                   onClick={onSignInRequested}
@@ -1016,7 +1033,7 @@ function JoinSession({
                   {t('e2ee.team.signIn')}
                 </Button>
               )}
-              {!loading && accountId && !emailVerified && (
+              {!loading && accountId && !emailVerified && !inviteInvalid && (
                 <Button
                   disabled={verifyState === 'sending'}
                   onClick={() => void startEmailVerification()}

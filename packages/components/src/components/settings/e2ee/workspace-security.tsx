@@ -1,9 +1,14 @@
 import { notifyE2eeLedgerChanged } from '../../../providers/e2ee-runtime-notifications';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { useNavigate } from '@tanstack/react-router';
 import { usePlatformWorkspaces } from '@lody/platform/react';
-import { settingsDialogOpenAtom, type EncryptionSettingsSection } from '@/atoms';
+import {
+  currentWorkspaceSlugAtom,
+  settingsDialogOpenAtom,
+  type EncryptionSettingsSection,
+} from '@/atoms';
+import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { getIpcServices } from '@/lib/electron-ipc-client';
@@ -269,12 +274,35 @@ export function WorkspaceSettings({
 }) {
   const scope = useSecurityState();
   const { workspaceId } = scope;
+  const navigate = useNavigate();
+  const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const mode = useAtomValue(workspaceContentModeAtom);
+  const targetSlug = workspaceSlug || mode?.workspaceSlug || null;
+  // Redirect once admission confirms the routed workspace is not encrypted.
+  const redirectPlaintext =
+    surface === 'encryption' &&
+    !scope.encrypted &&
+    mode !== null &&
+    mode.descriptor !== null &&
+    Boolean(targetSlug) &&
+    (!workspaceSlug || mode.workspaceSlug === workspaceSlug);
+  useEffect(() => {
+    if (!redirectPlaintext || !targetSlug) return;
+    void navigate({
+      to: '/$workspaceName/settings/workspace',
+      params: { workspaceName: targetSlug },
+      replace: true,
+    });
+  }, [redirectPlaintext, targetSlug, navigate]);
   // Keyed by account and workspace: a reader or failure never carries over to another one.
   const key = `${scope.accountId}:${workspaceId}`;
-  if (surface === 'encryption')
-    return scope.encrypted && workspaceId ? (
-      <EncryptionSettings key={key} scope={scope} workspaceId={workspaceId} section={section} />
-    ) : null;
+  if (surface === 'encryption') {
+    if (scope.encrypted && workspaceId)
+      return (
+        <EncryptionSettings key={key} scope={scope} workspaceId={workspaceId} section={section} />
+      );
+    return redirectPlaintext ? <AccountSettingsComponent surface="workspace" /> : null;
+  }
   if (!scope.encrypted) return <AccountSettingsComponent surface={surface} />;
   if (surface === 'workspace') return <GeneralSettings key={key} scope={scope} />;
   return (

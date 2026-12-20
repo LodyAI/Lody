@@ -630,7 +630,7 @@
   "e2ee.accountPair.error.failed": "Pairing failed. Try again.",
   "e2ee.accountPair.error.unavailable": "Couldn't reach the Lody service right now. Your devices and data are safe. Check your connection and try again.",
   "e2ee.accountPair.request.title": "Add this device to your encrypted workspaces",
-  "e2ee.recovery.manage": "Recovery file and passkeys",
+  "e2ee.recovery.manage": "Account recovery",
   "e2ee.recovery.unavailable": "Recovery is unavailable on this platform.",
   "e2ee.browserUnlock.help": "Open with your Passkey, recovery password, or recovery file, or ask your phone or another approved device to approve this browser.",
   "e2ee.browserUnlock.personal": "This is my own device",
@@ -7238,7 +7238,7 @@
   "e2ee.recovery.restorePasskey": "Restore with passkey",
   "e2ee.recovery.setupDone": "Recovery is set up and tested for this workspace.",
   "e2ee.recovery.restore": "Restore from file",
-  "e2ee.recovery.restoreNone": "This file covers no workspace that needs restoring on this device.",
+  "e2ee.recovery.restoreNone": "This recovery method covers no workspace that needs restoring on this device.",
   "e2ee.recovery.restoreProgressTitle": "Restore progress",
   "e2ee.recovery.restoreStatus.restoring": "Restoring…",
   "e2ee.recovery.restoreStatus.restored": "Restored",
@@ -7247,7 +7247,7 @@
   "e2ee.recovery.restoreStatus.waiting": "Waiting for keys",
   "e2ee.recovery.restoreStatus.waitingHelp": "Please try again shortly.",
   "e2ee.recovery.restoreStatus.notBackedUp": "Not in this backup",
-  "e2ee.recovery.restoreStatus.notBackedUpHelp": "The recovery file does not cover this workspace yet.",
+  "e2ee.recovery.restoreStatus.notBackedUpHelp": "Recovery does not cover this workspace yet.",
   "e2ee.recovery.restoreStatus.failed": "Couldn't restore",
   "e2ee.recovery.securityEvents": "Recent security activity on this account",
   "e2ee.recovery.eventRecovered": "{{time}}: a new device was restored with your recovery file, passkey or recovery password.",
@@ -9029,5 +9029,10 @@
   "e2ee.machineSharing.forkConflict.title": "Machine execution halted by ledger fork conflict",
   "e2ee.machineSharing.forkConflict.detail": "Position {{position}} · local {{local}} · claimed {{claimed}}",
   "e2ee.machineSharing.forkConflict.resolving": "Resolving...",
-  "e2ee.machineSharing.forkConflict.resolve": "Resolve conflict and resume machine"
+  "e2ee.machineSharing.forkConflict.resolve": "Resolve conflict and resume machine",
+  "e2ee.team.snapshotBudgetExceeded": "This workspace's security history has grown past the snapshot limit for this invitation. Ask an admin for a fresh invitation link, or paste a recent checkpoint anchor below to continue.",
+  "e2ee.team.recoveryAnchorLabel": "Checkpoint anchor or fresh invitation link",
+  "e2ee.team.recoveryAnchorPlaceholder": "Paste a fresh invitation link or checkpoint anchor",
+  "e2ee.team.recoveryAnchorInvalid": "This anchor is invalid or does not match this workspace. Paste a fresh invitation link, checkpoint JSON, or position and hash pair.",
+  "e2ee.members.makeMember": "Make member"
 }

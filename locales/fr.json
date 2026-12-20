@@ -505,7 +505,7 @@
   "e2ee.accountPair.error.failed": "L’appairage a échoué. Réessayez.",
   "e2ee.accountPair.error.unavailable": "Impossible de joindre le service Lody pour le moment. Vos appareils et vos données sont en sécurité. Vérifiez votre connexion et réessayez.",
   "e2ee.accountPair.request.title": "Ajouter cet appareil à vos espaces de travail chiffrés",
-  "e2ee.recovery.manage": "Fichier de récupération et passkeys",
+  "e2ee.recovery.manage": "Récupération du compte",
   "e2ee.recovery.unavailable": "La récupération n’est pas disponible sur cette plateforme.",
   "e2ee.browserUnlock.help": "Ouvrez avec votre Passkey, mot de passe de récupération ou fichier de récupération, ou demandez à votre téléphone ou à un autre appareil approuvé d'autoriser ce navigateur.",
   "e2ee.browserUnlock.personal": "Ceci est mon propre appareil",
@@ -7001,7 +7001,7 @@
   "e2ee.recovery.restorePasskey": "Restaurer avec une passkey",
   "e2ee.recovery.setupDone": "La récupération est configurée et testée pour cet espace de travail.",
   "e2ee.recovery.restore": "Restaurer depuis un fichier",
-  "e2ee.recovery.restoreNone": "Ce fichier ne couvre aucun espace de travail nécessitant une restauration sur cet appareil.",
+  "e2ee.recovery.restoreNone": "Cette méthode de récupération ne couvre aucun espace de travail nécessitant une restauration sur cet appareil.",
   "e2ee.recovery.restoreProgressTitle": "Progression de la restauration",
   "e2ee.recovery.restoreStatus.restoring": "Restauration…",
   "e2ee.recovery.restoreStatus.restored": "Restauré",
@@ -7010,7 +7010,7 @@
   "e2ee.recovery.restoreStatus.waiting": "En attente des clés",
   "e2ee.recovery.restoreStatus.waitingHelp": "Réessayez dans un instant.",
   "e2ee.recovery.restoreStatus.notBackedUp": "Absent de cette sauvegarde",
-  "e2ee.recovery.restoreStatus.notBackedUpHelp": "Le fichier de récupération ne couvre pas encore cet espace.",
+  "e2ee.recovery.restoreStatus.notBackedUpHelp": "La récupération ne couvre pas encore cet espace.",
   "e2ee.recovery.restoreStatus.failed": "Restauration impossible",
   "e2ee.recovery.securityEvents": "Activité de sécurité récente sur ce compte",
   "e2ee.recovery.eventRecovered": "{{time}} : un nouvel appareil a été restauré avec votre fichier de récupération, votre passkey ou votre mot de passe de récupération.",
@@ -9032,5 +9032,10 @@
   "e2ee.machineSharing.forkConflict.title": "Exécution de la machine interrompue par un conflit de bifurcation du registre",
   "e2ee.machineSharing.forkConflict.detail": "Position {{position}} · local {{local}} · revendiqué {{claimed}}",
   "e2ee.machineSharing.forkConflict.resolving": "Résolution...",
-  "e2ee.machineSharing.forkConflict.resolve": "Résoudre le conflit et reprendre la machine"
+  "e2ee.machineSharing.forkConflict.resolve": "Résoudre le conflit et reprendre la machine",
+  "e2ee.team.snapshotBudgetExceeded": "L'historique de sécurité de cet espace a dépassé la limite d'instantanés de cette invitation. Demandez un nouveau lien à un administrateur ou collez ci-dessous une ancre de point de contrôle récente pour continuer.",
+  "e2ee.team.recoveryAnchorLabel": "Ancre de point de contrôle ou nouveau lien d'invitation",
+  "e2ee.team.recoveryAnchorPlaceholder": "Collez un nouveau lien d'invitation ou une ancre de point de contrôle",
+  "e2ee.team.recoveryAnchorInvalid": "Cette ancre n'est pas valide ou ne correspond pas à cet espace. Collez un nouveau lien d'invitation, le JSON du point de contrôle ou la paire position et empreinte.",
+  "e2ee.members.makeMember": "Passer en membre"
 }

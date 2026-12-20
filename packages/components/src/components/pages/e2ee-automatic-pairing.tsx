@@ -1196,6 +1196,16 @@ export function E2eeAutomaticPairingInbox({
                           {current.workspaceName}
                         </span>
                       )}
+                      {current.unavailable && current.unavailable.length > 0 && (
+                        <p
+                          data-testid="e2ee-approval-unavailable"
+                          {...stylex.props(themeStyles.infoSecondary)}
+                        >
+                          {t('e2ee.accountPair.approve.unavailable', {
+                            names: current.unavailable.map((item) => item.name).join(', '),
+                          })}
+                        </p>
+                      )}
                       <span {...stylex.props(themeStyles.infoSecondary)}>
                         {t('e2ee.auto.scope')}
                       </span>

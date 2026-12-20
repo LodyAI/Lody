@@ -62,7 +62,12 @@ export function E2eeMemberActions(props: {
   const { member, management } = props;
   if (member.role === 'owner') return null;
   const mayRemove = management.actorRole === 'owner' || member.role !== 'admin';
-  const role = member.role === 'admin' ? 'member' : 'admin';
+  const roleChoices: readonly ('member' | 'admin')[] =
+    member.role === 'guest'
+      ? ['member', 'admin']
+      : member.role === 'admin'
+        ? ['member']
+        : ['admin'];
   const run = async (work: () => Promise<void>, inDialog = false) => {
     setPending(true);
     setFailure(undefined);
@@ -103,17 +108,27 @@ export function E2eeMemberActions(props: {
           }
         />
         <Menu.Content align="end" width="compact">
-          {management.actorRole === 'owner' && (
-            <Menu.Item
-              data-testid="e2ee-member-role"
-              data-membership-id={member.membershipId}
-              onClick={() => {
-                void run(() => management.setRole(member.membershipId, role));
-              }}
-            >
-              {t(role === 'admin' ? 'e2ee.members.promote' : 'e2ee.members.demote')}
-            </Menu.Item>
-          )}
+          {management.actorRole === 'owner' &&
+            roleChoices.map((nextRole) => (
+              <Menu.Item
+                key={nextRole}
+                data-testid={
+                  member.role === 'guest' ? `e2ee-member-role-${nextRole}` : 'e2ee-member-role'
+                }
+                data-membership-id={member.membershipId}
+                onClick={() => {
+                  void run(() => management.setRole(member.membershipId, nextRole));
+                }}
+              >
+                {t(
+                  nextRole === 'admin'
+                    ? 'e2ee.members.promote'
+                    : member.role === 'guest'
+                      ? 'e2ee.members.makeMember'
+                      : 'e2ee.members.demote'
+                )}
+              </Menu.Item>
+            ))}
           {management.actorRole === 'owner' && management.transfer && member.role !== 'guest' && (
             <Menu.Item
               data-testid="e2ee-member-transfer"
