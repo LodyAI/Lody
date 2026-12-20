@@ -28,6 +28,7 @@ use loro_e2ee::loro_e2ee_core::protocol::ledger::{
 };
 use loro_e2ee::{E2eeBackend, E2eeRuntime, RuntimeError};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -219,6 +220,57 @@ fn incomplete_role_change_error(
     )
 }
 
+/// A failed `SetRole` attempt: `Retry` may be transient; `Abort` means the
+/// pending intent no longer applies and is returned to the caller unchanged.
+enum SetRoleAttemptError {
+    Retry(PortError),
+    Abort(PortError),
+}
+
+impl From<PortError> for SetRoleAttemptError {
+    fn from(err: PortError) -> Self {
+        Self::Retry(err)
+    }
+}
+
+/// Where the admitted member stands before a `SetRole` attempt.
+enum PostAdmitRole {
+    Reached,
+    NeedsSetRole,
+    Superseded(PortError),
+}
+
+/// Re-checked after every ledger sync: `SetRole` only ever moves the member this
+/// admission created from the `Member` role `AdmitMember` grants. Any other
+/// role means an Owner decided since, and that decision is never overwritten.
+fn classify_post_admit_member(
+    member: Option<(&UserId, Role)>,
+    expected_user: &UserId,
+    membership_id: &MembershipId,
+    target: Role,
+) -> PostAdmitRole {
+    let superseded = |msg: String| {
+        PostAdmitRole::Superseded(PortError::new(
+            PortErrorKind::Conflict,
+            format!(
+                "member {} {msg}; pending SetRole({}) superseded",
+                hex::encode(membership_id),
+                role_label(target)
+            ),
+        ))
+    };
+    match member {
+        // Not yet visible after AdmitMember: head resolution decides whether to sign.
+        None => PostAdmitRole::NeedsSetRole,
+        Some((user, _)) if user != expected_user => {
+            superseded("belongs to a different user than this admission".to_owned())
+        }
+        Some((_, role)) if role == target => PostAdmitRole::Reached,
+        Some((_, Role::Member)) => PostAdmitRole::NeedsSetRole,
+        Some((_, role)) => superseded(format!("role changed to {}", role_label(role))),
+    }
+}
+
 async fn run_set_role_retries<F, Fut>(
     max_attempts: usize,
     membership_id: &MembershipId,
@@ -227,14 +279,15 @@ async fn run_set_role_retries<F, Fut>(
 ) -> PortResult<[u8; 32]>
 where
     F: FnMut(usize) -> Fut,
-    Fut: std::future::Future<Output = PortResult<[u8; 32]>>,
+    Fut: std::future::Future<Output = Result<[u8; 32], SetRoleAttemptError>>,
 {
     let attempts = max_attempts.max(1);
     let mut last_err: Option<PortError> = None;
     for attempt in 0..attempts {
         match attempt_fn(attempt).await {
             Ok(hash) => return Ok(hash),
-            Err(err) => {
+            Err(SetRoleAttemptError::Abort(err)) => return Err(err),
+            Err(SetRoleAttemptError::Retry(err)) => {
                 if matches!(
                     err.kind,
                     PortErrorKind::Unauthorized | PortErrorKind::Forbidden
@@ -298,26 +351,34 @@ impl LoroE2eeRuntimeEngine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn apply_set_role_with_retry(
         &self,
         workspace_id: &WorkspaceId,
         rt: &Arc<E2eeRuntime>,
         membership_id: MembershipId,
+        user_id: UserId,
         role: Role,
         admit_rec_hash: [u8; 32],
         pre_admit_length: Option<u64>,
     ) -> PortResult<[u8; 32]> {
+        let superseded = AtomicBool::new(false);
         let result = run_set_role_retries(SET_ROLE_MAX_ATTEMPTS, &membership_id, role, |_| async {
             let snapshot = rt
                 .sync_ledger()
                 .await
                 .map_err(|e| self.handle_runtime_err(workspace_id, e))?;
-            if snapshot
+            let member = snapshot
                 .members
                 .get(&membership_id)
-                .is_some_and(|member| member.role == role)
-            {
-                return Ok(admit_rec_hash);
+                .map(|member| (&member.user_id, member.role));
+            match classify_post_admit_member(member, &user_id, &membership_id, role) {
+                PostAdmitRole::Reached => return Ok(admit_rec_hash),
+                PostAdmitRole::Superseded(err) => {
+                    superseded.store(true, Ordering::Relaxed);
+                    return Err(SetRoleAttemptError::Abort(err));
+                }
+                PostAdmitRole::NeedsSetRole => {}
             }
             let member_present = snapshot.members.contains_key(&membership_id);
             let custody = self.unseal_workspace_custody(workspace_id).await?;
@@ -361,12 +422,13 @@ impl LoroE2eeRuntimeEngine {
                 return Err(PortError::new(
                     PortErrorKind::Conflict,
                     "SetRole record was not reflected in verified ledger",
-                ));
+                )
+                .into());
             }
             Ok(set_role_hash)
         })
         .await;
-        if result.is_ok() {
+        if result.is_ok() || superseded.load(Ordering::Relaxed) {
             drop(
                 self.clear_pending_role_change(workspace_id, &membership_id)
                     .await,
@@ -457,6 +519,7 @@ impl LoroE2eeRuntimeEngine {
                     workspace_id,
                     &rt,
                     membership_id,
+                    user_id,
                     role,
                     resume_hash,
                     None,
@@ -576,6 +639,7 @@ impl LoroE2eeRuntimeEngine {
                     workspace_id,
                     &rt,
                     membership_id,
+                    user_id,
                     role,
                     rec_hash,
                     pre_admit_length,
@@ -762,6 +826,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn set_role_retry_never_overwrites_a_role_an_owner_changed_after_admission() {
+        let membership: MembershipId = [0x05; 16];
+        let user: UserId = [0x06; 32];
+        let target = Role::Admin;
+        assert!(matches!(
+            classify_post_admit_member(Some((&user, Role::Member)), &user, &membership, target),
+            PostAdmitRole::NeedsSetRole
+        ));
+        assert!(matches!(
+            classify_post_admit_member(Some((&user, Role::Admin)), &user, &membership, target),
+            PostAdmitRole::Reached
+        ));
+        assert!(matches!(
+            classify_post_admit_member(None, &user, &membership, target),
+            PostAdmitRole::NeedsSetRole
+        ));
+        // Another Owner made the member a Guest while this retry was pending.
+        let PostAdmitRole::Superseded(err) =
+            classify_post_admit_member(Some((&user, Role::Guest)), &user, &membership, target)
+        else {
+            panic!("an Owner's later Guest decision must stop the Admin retry");
+        };
+        assert_eq!(err.kind, PortErrorKind::Conflict);
+        assert!(err.message.contains("superseded"));
+        // The membership now belongs to a different user.
+        assert!(matches!(
+            classify_post_admit_member(
+                Some((&[0x07; 32], Role::Member)),
+                &user,
+                &membership,
+                target
+            ),
+            PostAdmitRole::Superseded(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_set_role_retries_stops_at_once_when_the_intent_is_superseded() {
+        let member: MembershipId = [0xef; 16];
+        let mut calls = 0usize;
+        let err = run_set_role_retries(3, &member, Role::Admin, |_| {
+            calls += 1;
+            async {
+                Err(SetRoleAttemptError::Abort(PortError::new(
+                    PortErrorKind::Conflict,
+                    "role changed to guest; pending SetRole(admin) superseded",
+                )))
+            }
+        })
+        .await
+        .expect_err("a superseded intent is never retried");
+        assert_eq!(calls, 1);
+        assert_eq!(err.kind, PortErrorKind::Conflict);
+        assert!(err.message.contains("superseded"));
+        assert!(!err.message.contains("incomplete_role_change"));
+    }
+
     #[tokio::test]
     async fn run_set_role_retries_recovers_on_transient_failure() {
         let member: MembershipId = [0xab; 16];
@@ -772,10 +894,10 @@ mod tests {
             calls += 1;
             async move {
                 if attempt == 0 {
-                    Err(PortError::new(
+                    Err(SetRoleAttemptError::Retry(PortError::new(
                         PortErrorKind::Conflict,
                         "transient head conflict",
-                    ))
+                    )))
                 } else {
                     Ok(expected_hash)
                 }
@@ -795,7 +917,12 @@ mod tests {
 
         let err = run_set_role_retries(3, &member, Role::Guest, |_| {
             calls += 1;
-            async { Err(PortError::new(PortErrorKind::Unavailable, "relay down")) }
+            async {
+                Err(SetRoleAttemptError::Retry(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "relay down",
+                )))
+            }
         })
         .await
         .expect_err("exhausted retries should return explicit incomplete_role_change");

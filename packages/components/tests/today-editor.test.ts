@@ -1971,6 +1971,45 @@ describe('Today block selection on the surface', () => {
     ctx.surface.remove();
   });
 
+  it('a read-only page keeps block selection and copy but Delete, Cut, Paste and moves write nothing', async () => {
+    const ctx = await setup();
+    ctx.controller.readOnly = true;
+    ctx.controller.selectBlocks(ctx.store, ctx.ids);
+    expect(ctx.controller.getBlockSelection()?.ids).toEqual(ctx.ids);
+    const before = JSON.stringify(ctx.store.outline.getAllNodes());
+
+    ctx.press('Backspace');
+    ctx.press('Delete');
+    ctx.press('Tab');
+    ctx.press('Tab', { shiftKey: true });
+    ctx.press('ArrowUp', { altKey: true, shiftKey: true });
+
+    const written: Record<string, string> = {};
+    const clipboard = (type: 'cut' | 'paste') => {
+      const event = new Event(type, { cancelable: true }) as ClipboardEvent;
+      Object.defineProperty(event, 'clipboardData', {
+        value: {
+          getData: (t: string) => (t === 'text/plain' ? 'pasted line' : ''),
+          setData: (t: string, value: string) => void (written[t] = value),
+          types: ['text/plain'],
+          files: [],
+          items: [],
+        },
+      });
+      return event;
+    };
+    expect(ctx.controller.onBlockClipboard(clipboard('cut'), true)).toBe(true);
+    expect(written['text/plain']).toContain('a');
+    ctx.controller.onBlockPaste(clipboard('paste'));
+    ctx.controller.deleteSelection();
+
+    expect(JSON.stringify(ctx.store.outline.getAllNodes())).toBe(before);
+    expect(ctx.texts()).toEqual(['a', 'b']);
+    expect(ctx.controller.getBlockSelection()?.ids).toEqual(ctx.ids);
+    ctx.controller.dispose();
+    ctx.surface.remove();
+  });
+
   it('clears the selection in the window that owns the outline', async () => {
     const ctx = await setup();
     const frame = document.createElement('iframe');

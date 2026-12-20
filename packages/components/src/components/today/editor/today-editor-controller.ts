@@ -71,6 +71,7 @@ import {
   serializeTodayFragments,
   todayRichToPlain,
   topLevelSelection,
+  type BlockIntent,
   type TodayMentionText,
 } from './block-selection';
 import { MENTION_KEYS, resolveMentionKey } from './mention-keys';
@@ -276,6 +277,18 @@ const TODAY_EMPTY_TABLE = '|  |  |\n| --- | --- |\n|  |  |';
 
 /** A table cell by row (0 = header) and column. */
 export type TodayTableCell = { row: number; col: number };
+
+/** Block-selection keys that write the page; a read-only page ignores them. */
+const READ_ONLY_BLOCKED_KEYS: ReadonlySet<BlockIntent['type']> = new Set<BlockIntent['type']>([
+  'undo',
+  'redo',
+  'delete',
+  'cycle-todo',
+  'indent',
+  'outdent',
+  'move-up',
+  'move-down',
+]);
 
 export class TodayEditorController {
   readonly editor: LexicalEditor;
@@ -1444,6 +1457,11 @@ export class TodayEditorController {
   onBlockKey(event: KeyboardEvent): boolean {
     const intent = resolveBlockKey(event, isMac() ? 'mac' : 'other');
     if (!intent) return false;
+    // A read-only page keeps selection and navigation keys; every block write is swallowed.
+    if (this._readOnly && READ_ONLY_BLOCKED_KEYS.has(intent.type)) {
+      event.preventDefault();
+      return true;
+    }
     // Undo works on the surface whether or not blocks are still selected (a
     // deleted selection leaves none, and an emptied page mounts no editor).
     if (intent.type === 'undo' || intent.type === 'redo') {
@@ -1556,7 +1574,8 @@ export class TodayEditorController {
     const roots = topLevelSelection(this.rowsOf(store), selection.ids);
     event.preventDefault();
     this.writeBlockCopy(event.clipboardData, store, roots, true);
-    if (cut) this.deleteBlocks(store, roots);
+    // Read-only: a cut still copies, but never removes the blocks.
+    if (cut && !this._readOnly) this.deleteBlocks(store, roots);
     return true;
   }
 
@@ -1888,6 +1907,7 @@ export class TodayEditorController {
   }
 
   private deleteBlocks(store: TodayPageStore, roots: TodayNodeId[]) {
+    if (this._readOnly) return;
     this.clearBlockSelection();
     this.apply(
       store,
@@ -1899,6 +1919,10 @@ export class TodayEditorController {
 
   /** Paste after the selected blocks. */
   onBlockPaste(event: ClipboardEvent): boolean {
+    if (this._readOnly) {
+      event.preventDefault();
+      return true;
+    }
     const selection = this.selection;
     const images =
       event.clipboardData && todayClipboardJson(event.clipboardData)
@@ -2988,6 +3012,7 @@ export class TodayEditorController {
   }
 
   private history(direction: 'undo' | 'redo'): boolean {
+    if (this._readOnly) return false;
     const store = this.active?.store ?? this.selection?.store ?? this.pinned?.store;
     if (!store) return false;
     queueMicrotask(() => {
