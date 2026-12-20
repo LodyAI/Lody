@@ -993,12 +993,12 @@ function TodayNodeMenu(props: {
         >
           {t('today.zoomIn', 'Zoom in')}
         </Menu.Item>
-        {node.todo === 'todo' ? (
+        {node.todo === 'todo' && !controller.readOnly ? (
           <Menu.Item
             icon={<SquareCheck size={16} />}
             shortcut={formatKeyBinding('Mod+Enter')}
             onClick={() => {
-              store.undo.structural(() => store.outline.cycleTodo([nodeId]));
+              controller.cycleNodeTodo(store, nodeId);
               props.onClose(false);
             }}
           >
@@ -1619,10 +1619,12 @@ export function TodayNodeActions(props: {
       if (!target) return;
       const { store, nodeId, snapshot } = target;
       const mention = { kind: 'session', id: sessionId };
-      const converted = store.undo.structural(() =>
-        store.outline.convertToMention(nodeId, mention, snapshot)
-      );
-      if (!converted) {
+      // A read-only page keeps its node; the new conversation still opens below.
+      const writable = !controller?.readOnly;
+      const converted =
+        writable &&
+        store.undo.structural(() => store.outline.convertToMention(nodeId, mention, snapshot));
+      if (writable && !converted) {
         store.undo.structural(() =>
           store.outline.insertMentionNode(
             { parentId: null, index: Number.MAX_SAFE_INTEGER },

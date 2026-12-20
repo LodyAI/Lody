@@ -1321,7 +1321,7 @@ export function TodayMobileNodeMenuSheet(props: {
           },
         ]
       : []),
-    ...(node.block
+    ...(node.block || controller.readOnly
       ? []
       : [
           {
@@ -1329,7 +1329,7 @@ export function TodayMobileNodeMenuSheet(props: {
             icon: todo.icon,
             label: todo.label,
             onClick: () => {
-              store.undo.structural(() => store.outline.cycleTodo([nodeId]));
+              controller.cycleNodeTodo(store, nodeId);
               close(false);
             },
           },

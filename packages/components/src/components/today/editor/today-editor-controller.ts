@@ -617,6 +617,7 @@ export class TodayEditorController {
       | 'zoom-in'
       | 'block-select'
   ) {
+    if (this._readOnly) return;
     const active = this.active;
     if (!active) return;
     if (type === 'toggle-fold') {
@@ -629,10 +630,11 @@ export class TodayEditorController {
     this.notify();
   }
   insertNewline() {
-    if (!this.active) return;
+    if (this._readOnly || !this.active) return;
     this.editor.dispatchCommand(INSERT_LINE_BREAK_COMMAND, false);
   }
   triggerMentionPicker() {
+    if (this._readOnly) return;
     const active = this.active;
     const root = this.root;
     if (!active || !root) return;
@@ -670,6 +672,7 @@ export class TodayEditorController {
     if (ids.length > 0) this.selectBlocks(store, ids);
   }
   runSelectionMove(type: 'indent' | 'outdent' | 'move-up' | 'move-down') {
+    if (this._readOnly) return;
     const selection = this.selection;
     if (!selection) return;
     const { store } = selection;
@@ -790,6 +793,7 @@ export class TodayEditorController {
     sessionId?: string,
     source: TodayPageStore = store
   ) {
+    if (this._readOnly) return;
     const moving = new Set<string>(source === store ? (ids ?? []) : []);
     const parentId = (target.parentId ?? this.zoomRoot(store)) as TodayNodeId | null;
     const siblings = store.outline.childIds(parentId).filter((id) => !moving.has(id));
@@ -821,6 +825,7 @@ export class TodayEditorController {
     at: TodayMoveTarget,
     expandParent = false
   ): TodayNodeId[] {
+    if (this._readOnly) return [];
     const keepMultiSelect = this.isMultiSelecting();
     this.clearBlockSelection();
     source.undo.setSelection({ blockSelect: [...ids] });
@@ -848,6 +853,7 @@ export class TodayEditorController {
   }
 
   canMoveToToday(store: TodayPageStore): boolean {
+    if (this._readOnly) return false;
     return this.today !== null && store.date !== this.today;
   }
 
@@ -1015,6 +1021,7 @@ export class TodayEditorController {
     rowElement: HTMLElement,
     start: { clientX: number; clientY: number }
   ) {
+    if (this._readOnly) return;
     const day = rowElement.closest('[data-today-date]');
     const view = rowElement.ownerDocument.defaultView;
     if (!day || !view) return;
@@ -1272,6 +1279,7 @@ export class TodayEditorController {
 
   /** Replace the `@query` with a mention; one undo brings `@query` back. */
   acceptPicker(target: TodayMentionTarget) {
+    if (this._readOnly) return;
     const picker = this.picker;
     if (!picker) return;
     this.picker = null;
@@ -1838,6 +1846,12 @@ export class TodayEditorController {
   /** Stop a running image upgrade, leaving the text payload on the clipboard. */
   cancelCopyUpgrade(reason: 'skipped' | 'aborted' | 'superseded' = 'skipped') {
     this.endCopyUpgrade?.(reason);
+  }
+
+  /** A node menu's to-do toggle (none → to-do → done → none), as one undo step. */
+  cycleNodeTodo(store: TodayPageStore, nodeId: TodayNodeId) {
+    if (this._readOnly) return;
+    store.undo.structural(() => store.outline.cycleTodo([nodeId]));
   }
 
   cycleSelectionTodo() {
@@ -2606,6 +2620,7 @@ export class TodayEditorController {
    * `trailing` characters (triple Enter's blank lines) off its end; one undo step.
    */
   private exitCode(store: TodayPageStore, nodeId: TodayNodeId, trailing = 0) {
+    if (this._readOnly) return;
     this.apply(
       store,
       store.undo.structural(() => {
@@ -2835,6 +2850,7 @@ export class TodayEditorController {
     goalX: number,
     end = offset
   ) {
+    if (this._readOnly) return;
     const { store, nodeId } = active;
     const outline = store.outline;
     const keepCaret = () => this.activate(store, nodeId, offset);

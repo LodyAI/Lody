@@ -2296,6 +2296,40 @@ describe('Today moves between days', () => {
     return { cache, controller, yesterday, today, id, render, mod, press, pointer, drag, done };
   }
 
+  it('a read-only page moves nothing: selection moves, Move to Today, drags and menu to-dos are no-ops', async () => {
+    const ctx = await setup();
+    const before = { yesterday: ctx.render(ctx.yesterday), today: ctx.render(ctx.today) };
+    const todos = () => ctx.yesterday.outline.getAllNodes().map((node) => node.todo ?? null);
+    const todosBefore = todos();
+    ctx.controller.readOnly = true;
+    const wish = ctx.id(ctx.yesterday, 'wish');
+    ctx.controller.selectBlocks(ctx.yesterday, [wish]);
+
+    for (const type of ['indent', 'outdent', 'move-up', 'move-down'] as const) {
+      ctx.controller.runSelectionMove(type);
+    }
+    expect(ctx.controller.canMoveToToday(ctx.yesterday)).toBe(false);
+    expect(await ctx.controller.moveToToday(ctx.yesterday, [wish])).toEqual([]);
+    expect(await ctx.controller.moveSelectionToToday()).toEqual([]);
+    ctx.drag('wish', [
+      [450, 150],
+      [450, 10],
+    ]);
+    ctx.pointer('pointerup', 450, 10);
+    ctx.controller.cycleNodeTodo(ctx.yesterday, wish);
+    ctx.controller.cycleSelectionTodo();
+
+    expect(ctx.render(ctx.yesterday)).toBe(before.yesterday);
+    expect(ctx.render(ctx.today)).toBe(before.today);
+    expect(todos()).toEqual(todosBefore);
+
+    // Writable again, the same menu toggle writes the to-do.
+    ctx.controller.readOnly = false;
+    ctx.controller.cycleNodeTodo(ctx.yesterday, wish);
+    expect(ctx.yesterday.outline.getNode(wish)?.todo).toBe('todo');
+    ctx.done();
+  });
+
   it('drags a node with its children into another day, and one undo puts both days back', async () => {
     const ctx = await setup();
     ctx.drag('wish', [
