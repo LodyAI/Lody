@@ -265,14 +265,23 @@ describe('initial capability declaration', () => {
     const P = await import('@lody/e2ee-core/protocol');
     const f = envelopeFixture();
     const records: Uint8Array[] = [f.genesisRecord];
-    const view = () =>
-      ok(
-        P.verifyLedger({
-          anchor: f.context.genesis,
-          records,
-          checkpoint: { head: P.hashRecordBytes(records.at(-1)!), length: records.length },
-        })
-      );
+    let cachedView: import('@lody/e2ee-core/protocol').LedgerView | undefined;
+    const view = () => {
+      const tip = { head: P.hashRecordBytes(records.at(-1)!), length: records.length };
+      if (
+        cachedView &&
+        records.length >= cachedView.length &&
+        P.hashRecordBytes(records[cachedView.length - 1]!).equals(cachedView.head)
+      ) {
+        cachedView =
+          records.length === cachedView.length
+            ? cachedView
+            : ok(P.extendLedger(cachedView, records.slice(cachedView.length), tip));
+        return cachedView;
+      }
+      cachedView = ok(P.verifyLedger({ anchor: f.context.genesis, records, checkpoint: tip }));
+      return cachedView;
+    };
     const state = () =>
       Effect.sync(() => ({ view: view(), bootstrap: false, offset: String(records.length) }));
     let entry: {
@@ -370,14 +379,23 @@ describe('checkpoint positions', () => {
         for (let epoch = 1; f.records().length < 129; epoch++)
           f.append([7, epoch, new Uint8Array(32).fill(epoch), new Uint8Array(72).fill(1)]);
         const records: Uint8Array[] = f.records();
-        const view = () =>
-          ok(
-            P.verifyLedger({
-              anchor: f.context.genesis,
-              records,
-              checkpoint: { head: P.hashRecordBytes(records.at(-1)!), length: records.length },
-            })
-          );
+        let cachedView: import('@lody/e2ee-core/protocol').LedgerView | undefined;
+        const view = () => {
+          const tip = { head: P.hashRecordBytes(records.at(-1)!), length: records.length };
+          if (
+            cachedView &&
+            records.length >= cachedView.length &&
+            P.hashRecordBytes(records[cachedView.length - 1]!).equals(cachedView.head)
+          ) {
+            cachedView =
+              records.length === cachedView.length
+                ? cachedView
+                : ok(P.extendLedger(cachedView, records.slice(cachedView.length), tip));
+            return cachedView;
+          }
+          cachedView = ok(P.verifyLedger({ anchor: f.context.genesis, records, checkpoint: tip }));
+          return cachedView;
+        };
         const other = await Effect.runPromise(
           P.signLedgerRecord(
             ok(P.prepareLedgerCommand(view(), f.phone.deviceId, { _tag: 'Checkpoint' })),

@@ -21,6 +21,7 @@ import { ensureOrdinaryAgentFile, MachineAgentStore } from '@/lib/machine-agent-
 import { MachineRuntime } from '@/lib/machine-runtime';
 import { createSorbetCredentialsHandler } from '@/lib/sorbet-credentials';
 import { startSorbetStoreMirrorLoop, type SorbetStoreMirrorLoop } from '@/lib/sorbet-store-mirror';
+import { retireSorbetAcpService } from '@/lib/sorbet-service-retire';
 import { Logger } from '@/utils/logger';
 import {
   getServerNow,
@@ -961,6 +962,19 @@ export class Lody {
       try {
         await this.runtime.cleanup();
       } finally {
+        // The Sorbet ACP service is a detached daemon, not a child of this
+        // process; only an explicit retire releases its install-tree file
+        // locks (the NSIS upgrade path) instead of waiting out its idle
+        // timeout. Unconditional and best-effort: the drain behavior is the
+        // service's own, and an exit path must never fail.
+        try {
+          const retired = await retireSorbetAcpService();
+          this.logger.debug(
+            `[sorbet-acp-service] Retire ${retired ? 'acknowledged' : 'not acknowledged'}`
+          );
+        } catch (error) {
+          this.logger.debug(`[sorbet-acp-service] Retire failed: ${formatErrorMessage(error)}`);
+        }
         try {
           if (!this.startReceipt) await this.documentManager.cleanUp?.();
         } finally {

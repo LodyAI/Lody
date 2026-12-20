@@ -357,11 +357,15 @@ export const parseLodyPresenceStates = (
 };
 
 export const isFreshLodyPresenceState = (
-  state: Pick<LodyPresenceState, 'updatedAt'>,
+  state: Pick<LodyPresenceState, 'updatedAt'> & { kind?: LodyPresenceState['kind'] },
   nowMs: number,
   ttlMs: number = LODY_PRESENCE_TTL_MS
 ): boolean => {
-  return Number.isFinite(state.updatedAt) && nowMs - state.updatedAt < ttlMs;
+  const age = nowMs - state.updatedAt;
+  // A badly skewed sender must not reserve a session for hours after it exits.
+  return (
+    Number.isFinite(state.updatedAt) && age < ttlMs && (state.kind !== 'session' || age > -ttlMs)
+  );
 };
 
 export const findFreshMachinePresenceState = (

@@ -6,7 +6,7 @@
  */
 
 import http from 'node:http';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import * as v1 from '@agentclientprotocol/sdk/unstable';
@@ -64,7 +64,8 @@ import {
   negotiateWireDriverOnStream,
   withStandaloneNegotiatedConnection,
 } from '../negotiate-connection';
-import { assembleV2SessionPorts } from './v2-driver';
+import { connectV1WireDriver } from '../v1/v1-driver';
+import { assembleV2SessionPorts, encodeMcpServersForV2 } from './v2-driver';
 import { mapV2NegotiatedCapabilities, mapV2SessionNotification } from './v2-event-mapper';
 import {
   V2_LEGACY_DIFFS_META_KEY,
@@ -170,6 +171,56 @@ const withTestClient = async <Conn extends { readonly closed: Promise<void>; clo
 };
 
 describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
+  it('delivers a V1 answer queued behind an in-flight update before prompt completion', async () => {
+    const sessionId = 'v1-tail-output';
+    const answerSent = createDeferred();
+    const releaseUpdate = createDeferred();
+    const output: string[] = [];
+    const { agentStream, clientStream } = createDuplexStreams();
+    const agent = v1
+      .agent({ name: 'v1-tail-output', version: '1.0.0' })
+      .onRequest(v1.methods.agent.session.prompt, async ({ client }) => {
+        await client.notify(v1.methods.client.session.update, {
+          sessionId,
+          update: { sessionUpdate: 'current_mode_update', currentModeId: 'auto' },
+        });
+        await client.notify(v1.methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Answer' },
+          },
+        });
+        answerSent.resolve();
+        return { stopReason: 'end_turn' };
+      })
+      .onRequest(v1.methods.agent.session.list, () => ({ sessions: [] }))
+      .connect(agentStream);
+    const connection = connectV1WireDriver(clientStream, {
+      sessionUpdate: async ({ update }) => {
+        if (update.sessionUpdate === 'current_mode_update') await releaseUpdate.promise;
+        if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
+          output.push(update.content.text);
+        }
+      },
+      requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+    });
+    const prompt = connection
+      .prompt({ sessionId, prompt: [{ type: 'text', text: 'Reply' }] })
+      .then(({ stopReason }) => ({ stopReason, output: [...output] }));
+    try {
+      await answerSent.promise;
+      await connection.listSessions({});
+      releaseUpdate.resolve();
+      expect(await prompt).toEqual({ stopReason: 'end_turn', output: ['Answer'] });
+    } finally {
+      releaseUpdate.resolve();
+      connection.close();
+      agent.close();
+      await Promise.allSettled([prompt, connection.closed, agent.closed]);
+    }
+  });
+
   it('negotiates V2 in 1 RTT, probes session/options without session/new, filters MCP transports, and encodes /skill blocks', async () => {
     const v1Calls: string[] = [];
     const v2Calls: string[] = [];
@@ -1430,6 +1481,76 @@ describe('ACP v2 wire protocol E2E over duplex SDK streams', () => {
     }
 
     expect(standaloneLog).toEqual(['v2:archive:native-s-42', 'ext:rate_limits']);
+  });
+
+  it('resolves bare stdio MCP commands via PATH before V2 session/new and emits configWarning for unresolvable or relative commands', async () => {
+    const tempBin = await mkdtemp(path.join(os.tmpdir(), 'lody-v2-stdio-mcp-'));
+    const previousPath = process.env.PATH;
+    try {
+      const binName = process.platform === 'win32' ? 'fake-nmem.cmd' : 'fake-nmem';
+      const binPath = path.join(tempBin, binName);
+      await writeFile(binPath, '#!/bin/sh\nexit 0\n', 'utf8');
+      if (process.platform !== 'win32') await chmod(binPath, 0o755);
+      process.env.PATH = `${tempBin}${path.delimiter}${previousPath ?? ''}`;
+
+      let receivedServers: v2.McpServer[] = [];
+      const agent = v2
+        .agent({ name: 'codex-v2', version: '2.0.0' })
+        .onRequest(v2.methods.agent.initialize, async () => ({
+          protocolVersion: 2,
+          info: { name: 'codex-v2', version: '2.0.0' },
+          capabilities: { session: { mcp: { stdio: {}, http: {} } } },
+        }))
+        .onRequest(v2.methods.agent.session.new, async ({ params }) => {
+          receivedServers = params.mcpServers;
+          return { sessionId: 'v2-stdio-sess' };
+        });
+
+      const warnings: Array<{ message: string; source?: string }> = [];
+      await withTestClient(
+        agent,
+        {
+          sessionId: 'sess-v2-stdio-mcp' as SessionId,
+          onAgentWarning: (warning) => warnings.push(warning),
+          loadExternalMcpServers: async () => () => ({
+            servers: [
+              { name: 'nowledge-mem', command: 'fake-nmem', args: ['serve'], env: [] },
+              { name: 'missing-nmem', command: 'definitely-missing-nmem-cmd', args: [], env: [] },
+              { name: 'relative-nmem', command: './bin/nmem', args: [], env: [] },
+            ],
+            problems: [],
+          }),
+        },
+        async ({ client, clientStream }) => {
+          await client.startSession(clientStream, '/workspace');
+        }
+      );
+
+      expect(receivedServers).toEqual([
+        expect.objectContaining({
+          type: 'stdio',
+          name: 'nowledge-mem',
+          command: expect.stringMatching(
+            process.platform === 'win32' ? /fake-nmem\.cmd$/i : /\/fake-nmem$/
+          ),
+          args: ['serve'],
+        }),
+      ]);
+      expect(warnings).toEqual([
+        expect.objectContaining({
+          source: 'configWarning',
+          message: expect.stringContaining('missing-nmem'),
+        }),
+        expect.objectContaining({
+          source: 'configWarning',
+          message: expect.stringContaining('relative-nmem'),
+        }),
+      ]);
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      await rm(tempBin, { recursive: true, force: true });
+    }
   });
 });
 
@@ -2741,5 +2862,106 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
       await diffStore.close();
       await rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('preserves structured _meta.lody.notice source and message on V2 notice updates and falls back to agentNotice', async () => {
+    const warnings: Array<{ message: string; source?: string }> = [];
+    const agent = v2
+      .agent({ name: 'v2-notice-agent', version: '1.0.0' })
+      .onRequest(v2.methods.agent.initialize, async () => ({
+        protocolVersion: 2,
+        info: { name: 'v2-notice-agent', version: '1.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2.methods.agent.session.new, async () => ({ sessionId: 'v2-notice-sess' }))
+      .onRequest(v2.methods.agent.session.prompt, async ({ params, client }) => {
+        queueMicrotask(() => {
+          void (async () => {
+            await client.notify(v2.methods.client.session.update, {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: 'notice',
+                severity: 'warning',
+                title: 'Sandbox unavailable',
+                description: 'Missing bwrap',
+                _meta: {
+                  lody: {
+                    notice: {
+                      level: 'warning',
+                      source: 'sandboxUnavailable',
+                      message: 'OS sandboxing is unavailable (missing bwrap)',
+                    },
+                  },
+                },
+              },
+            });
+            await client.notify(v2.methods.client.session.update, {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: 'notice',
+                severity: 'warning',
+                title: 'Heads up',
+                description: 'Plain warning',
+              },
+            });
+            await client.notify(v2.methods.client.session.update, {
+              sessionId: params.sessionId,
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            });
+          })();
+        });
+        return { messageId: 'msg-notice-1' };
+      })
+      .onNotification(v2.methods.agent.session.cancel, async () => {});
+
+    await withTestClient(
+      agent,
+      {
+        sessionId: 'sess-v2-notice' as SessionId,
+        onAgentWarning: (warning) => {
+          warnings.push({ message: warning.message, source: warning.source });
+        },
+      },
+      async ({ client, clientStream }) => {
+        const started = await client.startSession(clientStream, '/workspace');
+        await client.prompt(started.sessionId, [{ type: 'text', text: 'check notices' }]);
+      }
+    );
+
+    expect(warnings).toEqual([
+      {
+        source: 'sandboxUnavailable',
+        message: 'OS sandboxing is unavailable (missing bwrap)',
+      },
+      {
+        source: 'agentNotice',
+        message: 'Heads up: Plain warning',
+      },
+    ]);
+  });
+
+  it('filters stdio MCP servers strictly to NUL-free absolute wire paths in encodeMcpServersForV2', () => {
+    const capabilities = mapV2NegotiatedCapabilities({
+      initResponse: {
+        protocolVersion: 2,
+        info: { name: 'codex-v2', version: '2.0.0' },
+        capabilities: { session: { mcp: { stdio: {}, http: {} } } },
+      },
+      lodyCapabilities: {},
+    });
+
+    const encoded = encodeMcpServersForV2(
+      [
+        { type: 'stdio', name: 'posix', command: '/usr/local/bin/nmem', args: [], env: [] },
+        { type: 'stdio', name: 'win', command: 'C:\\Tools\\nmem.exe', args: [], env: [] },
+        { type: 'stdio', name: 'unc', command: '\\\\files\\tools\\nmem.exe', args: [], env: [] },
+        { type: 'stdio', name: 'bare', command: 'nmem', args: [], env: [] },
+        { type: 'stdio', name: 'drive-rel', command: '\\bin\\nmem.exe', args: [], env: [] },
+        { type: 'stdio', name: 'nul', command: '/usr/bin/nmem\0', args: [], env: [] },
+      ],
+      capabilities
+    );
+
+    expect(encoded.map((server) => server.name)).toEqual(['posix', 'win', 'unc']);
   });
 });

@@ -1,32 +1,20 @@
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 import type { BaseLayoutProps } from 'fumadocs-ui/layouts/shared';
 
-function docsNavTitle() {
-  return (
-    <span className="inline-flex items-center gap-2 ps-2 text-fd-foreground">
-      <img
-        alt=""
-        aria-hidden="true"
-        className="size-6 rounded-md"
-        decoding="async"
-        fetchPriority="high"
-        height={24}
-        src="/_docs-assets/logo-96.png"
-        width={24}
-      />
-      <span>Lody</span>
-    </span>
-  );
-}
+import { BookOpen } from 'lucide-react';
 
-export function baseOptions(locale: SiteLocale): BaseLayoutProps {
+export function baseOptions(locale: SiteLocale, label: string): BaseLayoutProps {
   return {
     nav: {
-      title: docsNavTitle(),
-      url: localizeSitePath('/', locale),
+      title: (
+        <>
+          <BookOpen size={17} aria-hidden="true" />
+          {label}
+        </>
+      ),
+      url: localizeSitePath('/docs', locale),
     },
-    // Social + theme live only in `DocsSidebarFooter` (sidebar.footer).
-    // Empty links + disabled themeSwitch avoid fumadocs' dual sun/moon pill.
+    // Locale, theme and social links live in the shared header and footer.
     links: [],
     searchToggle: { enabled: true },
     themeSwitch: {

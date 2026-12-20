@@ -1,0 +1,932 @@
+#![forbid(unsafe_code)]
+
+use crate::DaemonRuntime;
+use lody_app::{PortErrorKind, PortResult, SessionId, StorageLeaseMode, WorkspaceId};
+use lody_kernel::{
+    PollTargetCandidate, PrCheckStatus, PrMergeability, PrStatus, RepoCooldownState,
+    TokenBucketConfig, TokenBucketState, TokenConsumeOutcome, parse_github_pr_url,
+    pull_request_checkpoint_id, record_repo_failure, select_due_targets_fairly, target_due_at_ms,
+    try_consume_scope_token, workflow_checkpoint_id,
+};
+use lody_ports::{
+    AutomationReceiptState, AutomationWorkspaceScope, GithubPollError, GithubPullRequestSnapshot,
+    MachinePrPollSessionMeta, PrPollerRepoCooldown, PrPollerScopeBucket, SessionRunStatus,
+};
+use lody_telemetry::ResultObserveExt as _;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::process::Stdio;
+use std::time::Duration;
+
+const DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS: i64 = 10_000;
+const MAX_PR_POLL_BATCH_SIZE: usize = 16;
+const AMBIENT_GH_TOKEN_CACHE_TTL_MS: u64 = 60_000;
+const GH_CLI_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrPollTargetSpec {
+    pub workspace_id: WorkspaceId,
+    pub session_id: SessionId,
+    pub pr_url: String,
+    pub scope_key: String,
+    pub interval_ms: i64,
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrPollPassSummary {
+    pub polled: usize,
+    pub throttled: usize,
+    pub failed: usize,
+    pub next_due_at_ms: Option<i64>,
+}
+
+fn target_storage_key(workspace_id: &WorkspaceId, session_id: &SessionId, pr_url: &str) -> String {
+    format!("{}:{}:{}", workspace_id.0, session_id.0, pr_url)
+}
+
+fn repo_lane_key(scope_key: &str, repository: &str) -> String {
+    format!("{}:{}", scope_key, repository.to_ascii_lowercase())
+}
+
+fn actions_lane_key(scope_key: &str, repository: &str) -> String {
+    format!("actions:{}:{}", scope_key, repository.to_ascii_lowercase())
+}
+
+fn effective_pr_status(snap: &GithubPullRequestSnapshot) -> &str {
+    if snap.merged {
+        "merged"
+    } else if snap.state == "open" && snap.draft {
+        "draft"
+    } else {
+        snap.state.as_str()
+    }
+}
+
+fn canonical_github_pr_key(repo: &str, pr_number: u64) -> String {
+    format!(
+        "https://github.com/{}/pull/{pr_number}",
+        repo.to_ascii_lowercase()
+    )
+}
+
+fn canonical_github_pr_url(repo: &str, pr_number: u64) -> String {
+    format!("https://github.com/{repo}/pull/{pr_number}")
+}
+
+async fn harvest_gh_cli_token() -> Option<String> {
+    let mut cmd = tokio::process::Command::new("gh");
+    cmd.args(["auth", "token", "--hostname", "github.com"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(GH_CLI_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Resolves an optional host GitHub token without exposing or logging credentials.
+pub async fn resolve_ambient_github_token(runtime: &DaemonRuntime) -> Option<String> {
+    if let Some(tok) = lody_env::github_env_token() {
+        return Some(tok);
+    }
+    let now_mono = runtime.deps.clock.now_monotonic_ms().as_u64();
+    {
+        let guard = runtime.gh_token_cache.lock();
+        if let Some((at, ref cached)) = *guard
+            && now_mono.saturating_sub(at) < AMBIENT_GH_TOKEN_CACHE_TTL_MS
+        {
+            return cached.clone();
+        }
+    }
+    let token = harvest_gh_cli_token().await;
+    let mut guard = runtime.gh_token_cache.lock();
+    *guard = Some((
+        runtime.deps.clock.now_monotonic_ms().as_u64(),
+        token.clone(),
+    ));
+    token
+}
+
+fn is_pr_unlinked_in_raw_meta(raw: &serde_json::Map<String, Value>, key: &str) -> bool {
+    raw.get(&format!("prLink:{key}"))
+        .and_then(|v| v.get("k"))
+        .and_then(Value::as_str)
+        == Some("u")
+}
+
+async fn append_session_pr_targets(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    sess: MachinePrPollSessionMeta,
+    is_active_demand: bool,
+    cached_token: &mut Option<Option<String>>,
+    targets: &mut Vec<PrPollTargetSpec>,
+) {
+    let scope_key = format!("{}:{}", workspace_id.0, sess.owner_user_id.0);
+    let interval_ms = if is_active_demand { 15_000 } else { 60_000 };
+    let mut seen_keys = HashSet::new();
+    let mut session_urls = Vec::new();
+
+    for pr in sess.linked_pull_requests {
+        let trimmed = pr.url.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((repo, num)) = parse_github_pr_url(trimmed) else {
+            continue;
+        };
+        let key = canonical_github_pr_key(&repo, num);
+        if sess.unlinked_pr_keys.contains(&key) {
+            continue;
+        }
+        let is_terminal = matches!(pr.status.as_str(), "merged" | "closed");
+        if is_terminal && !is_active_demand {
+            continue;
+        }
+        if seen_keys.insert(key) {
+            session_urls.push(pr.url);
+        }
+    }
+
+    for raw_key in sess.pr_link_raw_keys {
+        let Some((repo, num)) = parse_github_pr_url(&raw_key) else {
+            continue;
+        };
+        let key = canonical_github_pr_key(&repo, num);
+        if seen_keys.insert(key) {
+            session_urls.push(canonical_github_pr_url(&repo, num));
+        }
+    }
+
+    if session_urls.is_empty() {
+        return;
+    }
+    let token = match cached_token {
+        Some(existing) => existing.clone(),
+        None => {
+            let resolved = resolve_ambient_github_token(runtime).await;
+            *cached_token = Some(resolved.clone());
+            resolved
+        }
+    };
+    for pr_url in session_urls {
+        targets.push(PrPollTargetSpec {
+            workspace_id: workspace_id.clone(),
+            session_id: sess.session_id.clone(),
+            pr_url,
+            scope_key: scope_key.clone(),
+            interval_ms,
+            token: token.clone(),
+        });
+    }
+}
+
+/// Collects machine-owned PR polling targets from confirmed `pullRequests` and unconfirmed `prLink:*` records.
+pub async fn collect_workspace_pr_poll_targets(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+) -> Vec<PrPollTargetSpec> {
+    let auto_scope = AutomationWorkspaceScope {
+        machine_id: runtime.deps.machine_id.clone(),
+        workspace_id: workspace_id.clone(),
+    };
+    let mut active_pr_sessions = runtime
+        .deps
+        .automation_store
+        .wants_read_sessions(&auto_scope, "github.pullRequests")
+        .unwrap_or_default();
+    if let Ok(wf_sessions) = runtime
+        .deps
+        .automation_store
+        .wants_read_sessions(&auto_scope, "github.workflowRuns")
+    {
+        active_pr_sessions.extend(wf_sessions);
+    }
+    if let Ok(delivery_rules) = runtime
+        .deps
+        .automation_store
+        .list_enabled_policy_rules(&auto_scope, "auto-deliver")
+    {
+        for rule in delivery_rules {
+            if let Some(sid) = rule.pointer("/scope/sessionId").and_then(Value::as_str) {
+                active_pr_sessions.insert(SessionId(sid.to_string()));
+            }
+        }
+    }
+
+    let dp = runtime
+        .loro_runner
+        .as_ref()
+        .map(|r| std::sync::Arc::clone(&r.data_plane));
+    let mut targets = Vec::new();
+    let mut cached_token: Option<Option<String>> = None;
+
+    if let Some(ref plane) = dp {
+        match tokio::task::spawn_blocking({
+            let plane = std::sync::Arc::clone(plane);
+            let ws = workspace_id.clone();
+            let mid = runtime.deps.machine_id.0.clone();
+            move || plane.list_machine_pr_poll_sessions(&ws, &mid)
+        })
+        .await
+        {
+            Ok(Ok(Some(pr_sessions))) => {
+                for sess in pr_sessions {
+                    let is_active_demand = active_pr_sessions.contains(&sess.session_id);
+                    append_session_pr_targets(
+                        runtime,
+                        workspace_id,
+                        sess,
+                        is_active_demand,
+                        &mut cached_token,
+                        &mut targets,
+                    )
+                    .await;
+                }
+                return targets;
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                Err::<(), _>(err).log_warn_if_err("pr_poller.list_machine_pr_poll_sessions");
+                return targets;
+            }
+            Err(err) => {
+                Err::<(), _>(lody_app::PortError::new(
+                    PortErrorKind::Internal,
+                    err.to_string(),
+                ))
+                .log_warn_if_err("pr_poller.list_machine_pr_poll_sessions_join");
+                return targets;
+            }
+        }
+    }
+
+    let metas = runtime
+        .deps
+        .engine
+        .list_session_metas(workspace_id)
+        .unwrap_or_default();
+    if metas.is_empty() {
+        return Vec::new();
+    }
+
+    for m in metas {
+        if m.deleted
+            || m.status == SessionRunStatus::Archived
+            || m.owner_machine_id != runtime.deps.machine_id
+        {
+            continue;
+        }
+        let sid = m.session_id.clone();
+        let is_active_demand = active_pr_sessions.contains(&sid);
+        let raw_meta = dp.as_ref().and_then(|plane| {
+            plane
+                .read_session_meta_fields_map(workspace_id, &sid.0)
+                .ok()
+                .flatten()
+        });
+        let mut unlinked_pr_keys = std::collections::BTreeSet::new();
+        let mut pr_link_raw_keys = Vec::new();
+        if let Some(ref raw) = raw_meta {
+            for (field, val) in raw {
+                let Some(raw_key) = field.strip_prefix("prLink:") else {
+                    continue;
+                };
+                match val.get("k").and_then(Value::as_str) {
+                    Some("u") => {
+                        unlinked_pr_keys.insert(raw_key.to_string());
+                    }
+                    Some("l") => {
+                        pr_link_raw_keys.push(raw_key.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        append_session_pr_targets(
+            runtime,
+            workspace_id,
+            MachinePrPollSessionMeta {
+                session_id: sid,
+                owner_user_id: m.owner_user_id,
+                linked_pull_requests: m.linked_pull_requests,
+                unlinked_pr_keys,
+                pr_link_raw_keys,
+            },
+            is_active_demand,
+            &mut cached_token,
+            &mut targets,
+        )
+        .await;
+    }
+
+    targets
+}
+
+fn record_poll_failure_cooldown(
+    deps: &crate::DaemonDependencies,
+    lane_key: &str,
+    scope_key: &str,
+    err: &GithubPollError,
+    now_ms: i64,
+    freeze_scope_on_rate_limit: bool,
+) -> PortResult<i64> {
+    let prior_cd = deps
+        .pr_poller_store
+        .read_repo_cooldown(lane_key)?
+        .map(|c| RepoCooldownState {
+            consecutive_failures: c.consecutive_failures,
+            next_retry_at_ms: c.next_retry_at_ms,
+            last_error_kind: c.last_error_kind,
+        });
+    let next_cd = record_repo_failure(prior_cd.as_ref(), &err.kind, now_ms, err.retry_after_ms);
+    deps.pr_poller_store.write_repo_cooldown(
+        lane_key,
+        &PrPollerRepoCooldown {
+            consecutive_failures: next_cd.consecutive_failures,
+            next_retry_at_ms: next_cd.next_retry_at_ms,
+            last_error_kind: next_cd.last_error_kind,
+        },
+    )?;
+    if freeze_scope_on_rate_limit
+        && err.kind == "rate_limited"
+        && let Some(until) = err.retry_after_ms.filter(|t| *t > now_ms)
+    {
+        let cur = deps.pr_poller_store.read_scope(scope_key)?;
+        deps.pr_poller_store.write_scope(
+            scope_key,
+            &PrPollerScopeBucket {
+                tokens: cur.as_ref().map_or(0.0, |c| c.tokens),
+                updated_at_ms: now_ms,
+                frozen_until_ms: Some(until),
+            },
+        )?;
+    }
+    Ok(next_cd.next_retry_at_ms)
+}
+
+fn lifecycle_status_rank(status: &str) -> u8 {
+    PrStatus::parse(status).map_or(0, PrStatus::lifecycle_rank)
+}
+
+fn reconcile_session_pr_meta(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    pr_snap: &GithubPullRequestSnapshot,
+    effective_status: &str,
+) -> bool {
+    let Some(runner) = runtime.loro_runner.as_ref() else {
+        return false;
+    };
+    let dp = &runner.data_plane;
+    let Ok(Some(meta_entry)) = dp.read_session_meta_entry(workspace_id, &session_id.0) else {
+        return false;
+    };
+    if meta_entry.machine_id != runtime.deps.machine_id.0
+        || meta_entry.is_archived
+        || meta_entry.is_deleted
+    {
+        return false;
+    }
+    let Ok(Some(raw_fields)) = dp.read_session_meta_fields_map(workspace_id, &session_id.0) else {
+        return false;
+    };
+
+    let key = canonical_github_pr_key(&pr_snap.repository, pr_snap.pr_number);
+    if is_pr_unlinked_in_raw_meta(&raw_fields, &key) {
+        return false;
+    }
+    let is_explicitly_linked = raw_fields
+        .get(&format!("prLink:{key}"))
+        .and_then(|v| v.get("k"))
+        .and_then(Value::as_str)
+        == Some("l");
+
+    let mut patch = BTreeMap::new();
+    let mut existing_prs = raw_fields
+        .get("pullRequests")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut matched_idx = None;
+    for (idx, item) in existing_prs.iter().enumerate() {
+        if let Some(url) = item.get("url").and_then(Value::as_str)
+            && let Some((repo, num)) = parse_github_pr_url(url)
+            && canonical_github_pr_key(&repo, num) == key
+        {
+            matched_idx = Some(idx);
+            break;
+        }
+    }
+
+    if let Some(idx) = matched_idx {
+        if existing_prs[idx].get("status").and_then(Value::as_str) != Some(effective_status)
+            && let Some(obj) = existing_prs[idx].as_object_mut()
+        {
+            obj.insert("status".to_string(), json!(effective_status));
+            patch.insert("pullRequests".to_string(), Value::Array(existing_prs));
+        }
+    } else if is_explicitly_linked {
+        existing_prs.push(json!({
+            "url": canonical_github_pr_url(&pr_snap.repository, pr_snap.pr_number),
+            "status": effective_status,
+        }));
+        patch.insert("pullRequests".to_string(), Value::Array(existing_prs));
+    }
+
+    if pr_snap.updated_at_ms > 0 {
+        let machine_field = format!("prLifecycle:machine:{key}");
+        let webhook_field = format!("prLifecycle:webhook:{key}");
+        let webhook_u = raw_fields
+            .get(&webhook_field)
+            .and_then(|v| v.get("u"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let existing_machine = raw_fields.get(&machine_field).and_then(Value::as_object);
+        let existing_u = existing_machine
+            .and_then(|m| m.get("u"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let existing_s = existing_machine
+            .and_then(|m| m.get("s"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let newest_u = webhook_u.max(existing_u);
+        let should_write = if newest_u > pr_snap.updated_at_ms || existing_u > pr_snap.updated_at_ms
+        {
+            false
+        } else if existing_u == pr_snap.updated_at_ms {
+            existing_s != effective_status
+                && lifecycle_status_rank(effective_status) >= lifecycle_status_rank(existing_s)
+        } else {
+            true
+        };
+        if should_write {
+            patch.insert(
+                machine_field,
+                json!({ "s": effective_status, "u": pr_snap.updated_at_ms }),
+            );
+        }
+    }
+
+    if patch.is_empty() {
+        return false;
+    }
+    dp.update_loro_session_meta_fields(workspace_id, &session_id.0, &patch)
+        .is_ok()
+}
+
+pub async fn poll_github_targets(
+    runtime: &DaemonRuntime,
+    targets: &[PrPollTargetSpec],
+    now_ms: i64,
+) -> PortResult<PrPollPassSummary> {
+    if runtime.deps.storage_lease_mode != StorageLeaseMode::OnlineHost || targets.is_empty() {
+        return Ok(PrPollPassSummary::default());
+    }
+
+    let mut summary = PrPollPassSummary::default();
+    let mut record_next = |candidate: i64| {
+        summary.next_due_at_ms = Some(match summary.next_due_at_ms {
+            Some(cur) => cur.min(candidate),
+            None => candidate,
+        });
+    };
+
+    let deps = std::sync::Arc::clone(&runtime.deps);
+    let targets_owned = targets.to_vec();
+    let (pre_scan_early_stop, mut parsed_targets, candidates, pre_scan_next) =
+        tokio::task::spawn_blocking(move || -> PortResult<_> {
+            let mut parsed_targets: HashMap<String, (PrPollTargetSpec, String, u64, String)> =
+                HashMap::new();
+            let mut candidates = Vec::new();
+            let mut pre_next: Option<i64> = None;
+
+            for spec in targets_owned {
+                let Some((repo, pr_number)) = parse_github_pr_url(&spec.pr_url) else {
+                    continue;
+                };
+                let t_key = target_storage_key(&spec.workspace_id, &spec.session_id, &spec.pr_url);
+                let lane = repo_lane_key(&spec.scope_key, &repo);
+                let last_success = match deps.pr_poller_store.read_target_last_success(&t_key) {
+                    Ok(v) => v,
+                    Err(err) if err.kind == PortErrorKind::Unavailable => {
+                        return Ok((true, parsed_targets, candidates, pre_next));
+                    }
+                    Err(err) => return Err(err),
+                };
+                let cooldown = match deps.pr_poller_store.read_repo_cooldown(&lane) {
+                    Ok(v) => v,
+                    Err(err) if err.kind == PortErrorKind::Unavailable => {
+                        return Ok((true, parsed_targets, candidates, pre_next));
+                    }
+                    Err(err) => return Err(err),
+                };
+                let candidate = PollTargetCandidate {
+                    target_key: t_key.clone(),
+                    repo_lane: lane.clone(),
+                    last_success_at_ms: last_success,
+                    last_attempt_at_ms: None,
+                    interval_ms: spec.interval_ms.max(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS),
+                    attempt_floor_ms: DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS,
+                    repo_cooldown_until_ms: cooldown.as_ref().map(|c| c.next_retry_at_ms),
+                };
+                let due = target_due_at_ms(&candidate);
+                if due > now_ms {
+                    pre_next = Some(pre_next.map_or(due, |cur| cur.min(due)));
+                }
+                candidates.push(candidate);
+                parsed_targets.insert(t_key, (spec, repo, pr_number, lane));
+            }
+            Ok((false, parsed_targets, candidates, pre_next))
+        })
+        .await
+        .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))??;
+
+    if let Some(due) = pre_scan_next {
+        record_next(due);
+    }
+    if pre_scan_early_stop {
+        return Ok(summary);
+    }
+
+    let selected = select_due_targets_fairly(&candidates, now_ms, MAX_PR_POLL_BATCH_SIZE);
+    let bucket_cfg = TokenBucketConfig::default();
+
+    for target_key in selected {
+        let Some((spec, repo, pr_number, lane)) = parsed_targets.remove(&target_key) else {
+            continue;
+        };
+        let deps = std::sync::Arc::clone(&runtime.deps);
+        let scope_key = spec.scope_key.clone();
+        let throttled_retry = tokio::task::spawn_blocking(move || -> PortResult<Option<i64>> {
+            let prior_scope =
+                deps.pr_poller_store
+                    .read_scope(&scope_key)?
+                    .map(|b| TokenBucketState {
+                        tokens: b.tokens,
+                        updated_at_ms: b.updated_at_ms,
+                        frozen_until_ms: b.frozen_until_ms,
+                    });
+            match try_consume_scope_token(prior_scope.as_ref(), bucket_cfg, 1.0, now_ms) {
+                TokenConsumeOutcome::Throttled {
+                    next_state,
+                    retry_at_ms,
+                } => {
+                    deps.pr_poller_store.write_scope(
+                        &scope_key,
+                        &PrPollerScopeBucket {
+                            tokens: next_state.tokens,
+                            updated_at_ms: next_state.updated_at_ms,
+                            frozen_until_ms: next_state.frozen_until_ms,
+                        },
+                    )?;
+                    Ok(Some(retry_at_ms))
+                }
+                TokenConsumeOutcome::Granted { next_state } => {
+                    deps.pr_poller_store.write_scope(
+                        &scope_key,
+                        &PrPollerScopeBucket {
+                            tokens: next_state.tokens,
+                            updated_at_ms: next_state.updated_at_ms,
+                            frozen_until_ms: next_state.frozen_until_ms,
+                        },
+                    )?;
+                    Ok(None)
+                }
+            }
+        })
+        .await
+        .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))??;
+
+        if let Some(retry_at_ms) = throttled_retry {
+            summary.throttled += 1;
+            record_next(retry_at_ms);
+            continue;
+        }
+
+        let client = std::sync::Arc::clone(&runtime.deps.github_poller);
+        let repo_clone = repo.clone();
+        let num = pr_number;
+        let token_clone = spec.token.clone();
+        let pr_res = tokio::task::spawn_blocking(move || {
+            client.fetch_pull_request(&repo_clone, num, token_clone.as_deref())
+        })
+        .await
+        .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))?;
+
+        let pr_snap = match pr_res {
+            Ok(snap) => snap,
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %spec.workspace_id.0,
+                    session_id = %spec.session_id.0,
+                    repository = %repo,
+                    pr_number = pr_number,
+                    error_kind = %err.kind,
+                    retry_after_ms = ?err.retry_after_ms,
+                    "github pr poll failed"
+                );
+                let deps = std::sync::Arc::clone(&runtime.deps);
+                let lane_c = lane.clone();
+                let scope_key = spec.scope_key.clone();
+                let next_retry_at_ms = tokio::task::spawn_blocking(move || {
+                    record_poll_failure_cooldown(&deps, &lane_c, &scope_key, &err, now_ms, true)
+                })
+                .await
+                .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))??;
+                summary.failed += 1;
+                record_next(next_retry_at_ms);
+                continue;
+            }
+        };
+
+        let auto_scope = AutomationWorkspaceScope {
+            machine_id: runtime.deps.machine_id.clone(),
+            workspace_id: spec.workspace_id.clone(),
+        };
+        let effective_status = effective_pr_status(&pr_snap).to_string();
+        let checks = if pr_snap.merge_queue_failure.is_some() {
+            PrCheckStatus::Failed
+        } else {
+            PrCheckStatus::from_compact_ci_state(pr_snap.ci_state.as_deref())
+        }
+        .as_str();
+        let mergeability = PrMergeability::from_compact_merge_state(
+            pr_snap.queued_for_merge,
+            pr_snap.merge_state.as_deref(),
+        )
+        .as_str();
+        let mq_rev = match pr_snap.merge_queue_failure.as_ref() {
+            Some(mq) => format!(":mqfail:{}", mq.commit_sha.as_deref().unwrap_or("")),
+            None => String::new(),
+        };
+        let pr_cp_id = pull_request_checkpoint_id(&spec.session_id.0, &spec.pr_url);
+        let mut pr_data = serde_json::Map::new();
+        pr_data.insert("provider".to_string(), json!("github"));
+        pr_data.insert("url".to_string(), json!(pr_snap.url));
+        pr_data.insert("prUrl".to_string(), json!(pr_snap.url));
+        pr_data.insert("repository".to_string(), json!(pr_snap.repository));
+        pr_data.insert("repoFullName".to_string(), json!(pr_snap.repository));
+        pr_data.insert("prNumber".to_string(), json!(pr_snap.pr_number));
+        pr_data.insert("state".to_string(), json!(pr_snap.state));
+        pr_data.insert("status".to_string(), json!(effective_status));
+        pr_data.insert("draft".to_string(), json!(pr_snap.draft));
+        pr_data.insert("merged".to_string(), json!(pr_snap.merged));
+        pr_data.insert("headSha".to_string(), json!(pr_snap.head_sha));
+        pr_data.insert("branch".to_string(), json!(pr_snap.branch));
+        pr_data.insert("headRepository".to_string(), json!(pr_snap.head_repository));
+        pr_data.insert("updatedAt".to_string(), json!(pr_snap.updated_at_ms));
+        pr_data.insert(
+            "providerUpdatedAt".to_string(),
+            json!(pr_snap.updated_at_ms),
+        );
+        pr_data.insert("checks".to_string(), json!(checks));
+        pr_data.insert("mergeability".to_string(), json!(mergeability));
+        if let Some(ref ci) = pr_snap.ci_state {
+            pr_data.insert("ciState".to_string(), json!(ci));
+        }
+        if let Some(ref ms) = pr_snap.merge_state {
+            pr_data.insert("mergeState".to_string(), json!(ms));
+        }
+        if let Some(ref mq) = pr_snap.merge_queue_failure
+            && let Ok(val) = serde_json::to_value(mq)
+        {
+            pr_data.insert("mergeQueueFailure".to_string(), val);
+        }
+        let pr_cp = json!({
+            "revision": format!("{}:{}:{}:{}:{}:{}{}", effective_status, pr_snap.merged, pr_snap.head_sha, pr_snap.updated_at_ms, checks, mergeability, mq_rev),
+            "observedAt": now_ms,
+            "data": Value::Object(pr_data),
+        });
+
+        let same_repo_head = pr_snap
+            .head_repository
+            .as_deref()
+            .is_none_or(|hr| hr.eq_ignore_ascii_case(&pr_snap.repository));
+        let actions_lane = actions_lane_key(&spec.scope_key, &pr_snap.repository);
+        let should_fetch_wf = matches!(effective_status.as_str(), "open" | "draft")
+            && !pr_snap.head_sha.is_empty()
+            && same_repo_head;
+        let actions_in_cooldown = if should_fetch_wf {
+            let deps_cd = std::sync::Arc::clone(&runtime.deps);
+            let a_lane = actions_lane.clone();
+            tokio::task::spawn_blocking(move || deps_cd.pr_poller_store.read_repo_cooldown(&a_lane))
+                .await
+                .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))??
+                .is_some_and(|cd| cd.next_retry_at_ms > now_ms)
+        } else {
+            false
+        };
+
+        let wf_res = if should_fetch_wf && !actions_in_cooldown {
+            let client = std::sync::Arc::clone(&runtime.deps.github_poller);
+            let repo_clone = pr_snap.repository.clone();
+            let sha_clone = pr_snap.head_sha.clone();
+            let token_clone = spec.token.clone();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    client.fetch_workflow_runs(&repo_clone, &sha_clone, token_clone.as_deref())
+                })
+                .await
+                .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))?,
+            )
+        } else {
+            None
+        };
+
+        let rt_clone = runtime.clone();
+        let deps = std::sync::Arc::clone(&runtime.deps);
+        let spec_ws_id = spec.workspace_id.clone();
+        let spec_session_id = spec.session_id.clone();
+        let spec_scope_key = spec.scope_key.clone();
+        let lane_c = lane;
+        let actions_lane_c = actions_lane;
+        let t_key = target_key;
+        let pr_rev = pr_cp
+            .get("revision")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let pr_head_sha = pr_snap.head_sha.clone();
+        let (should_wake, wf_retry_after) =
+            tokio::task::spawn_blocking(move || -> PortResult<(bool, Option<i64>)> {
+                let prior_pr = deps
+                    .automation_store
+                    .read_source_checkpoint(&auto_scope, &pr_cp_id)?;
+                let prior_pr_rev = prior_pr
+                    .as_ref()
+                    .and_then(|v| v.get("revision"))
+                    .and_then(Value::as_str);
+                let prior_pr_head = prior_pr
+                    .as_ref()
+                    .and_then(|v| v.pointer("/data/headSha"))
+                    .and_then(Value::as_str);
+                let pr_changed = prior_pr_rev != pr_rev.as_deref();
+                let pr_head_changed = prior_pr_head != Some(pr_head_sha.as_str());
+                deps.automation_store
+                    .write_source_checkpoint(&auto_scope, &pr_cp_id, &pr_cp)
+                    .log_warn_if_err("pr_poller.write_pr_checkpoint");
+
+                let meta_updated = reconcile_session_pr_meta(
+                    &rt_clone,
+                    &spec_ws_id,
+                    &spec_session_id,
+                    &pr_snap,
+                    &effective_status,
+                );
+
+                let mut invalidated_any = false;
+                if pr_changed {
+                    match deps.automation_store.invalidate_reads(
+                        &auto_scope,
+                        "github.pullRequests",
+                        &spec_session_id,
+                        now_ms,
+                    ) {
+                        Ok(n) if n > 0 => invalidated_any = true,
+                        Ok(_) => {}
+                        Err(err) => {
+                            Err::<(), _>(err).log_warn_if_err("pr_poller.invalidate_pr_reads")
+                        }
+                    }
+                }
+
+                let mut wf_changed = pr_changed || pr_head_changed;
+                let mut wf_transient_retry = None;
+                match wf_res {
+                    Some(Ok(wf_snap)) => {
+                        deps.pr_poller_store.clear_repo_cooldown(&actions_lane_c)?;
+                        let wf_cp_id = workflow_checkpoint_id(
+                            &spec_session_id.0,
+                            &wf_snap.repository,
+                            &wf_snap.head_sha,
+                        );
+                        let prior_wf = deps
+                            .automation_store
+                            .read_source_checkpoint(&auto_scope, &wf_cp_id)?;
+                        let prior_wf_rev = prior_wf
+                            .as_ref()
+                            .and_then(|v| v.get("revision"))
+                            .and_then(Value::as_str);
+                        if prior_wf_rev != Some(wf_snap.revision.as_str()) {
+                            wf_changed = true;
+                        }
+                        let wf_cp = json!({
+                            "revision": wf_snap.revision,
+                            "observedAt": wf_snap.observed_at_ms,
+                            "data": {
+                                "repository": wf_snap.repository,
+                                "headSha": wf_snap.head_sha,
+                                "gap": wf_snap.gap,
+                                "runs": wf_snap.runs,
+                            }
+                        });
+                        deps.automation_store
+                            .write_source_checkpoint(&auto_scope, &wf_cp_id, &wf_cp)
+                            .log_warn_if_err("pr_poller.write_workflow_checkpoint");
+                    }
+                    Some(Err(err)) => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %spec_ws_id.0,
+                            session_id = %spec_session_id.0,
+                            repository = %pr_snap.repository,
+                            head_sha = %pr_snap.head_sha,
+                            error_kind = %err.kind,
+                            retry_after_ms = ?err.retry_after_ms,
+                            "github workflow runs poll failed"
+                        );
+                        if err.kind == "auth" || err.kind == "not_found" {
+                            // Actions denial cools only Actions reads so PR lifecycle updates continue.
+                            let _actions_retry_at = record_poll_failure_cooldown(
+                                &deps,
+                                &actions_lane_c,
+                                &spec_scope_key,
+                                &err,
+                                now_ms,
+                                false,
+                            )?;
+                        } else {
+                            let retry_at = record_poll_failure_cooldown(
+                                &deps,
+                                &lane_c,
+                                &spec_scope_key,
+                                &err,
+                                now_ms,
+                                true,
+                            )?;
+                            wf_transient_retry = Some(retry_at);
+                        }
+                    }
+                    None => {}
+                }
+
+                if wf_changed {
+                    match deps.automation_store.invalidate_reads(
+                        &auto_scope,
+                        "github.workflowRuns",
+                        &spec_session_id,
+                        now_ms,
+                    ) {
+                        Ok(n) if n > 0 => invalidated_any = true,
+                        Ok(_) => {}
+                        Err(err) => {
+                            Err::<(), _>(err).log_warn_if_err("pr_poller.invalidate_wf_reads")
+                        }
+                    }
+                }
+
+                let has_waiting_receipt = !pr_changed
+                    && !wf_changed
+                    && deps
+                        .automation_store
+                        .actionable_receipts(&auto_scope, i64::MAX, 64)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .any(|r| {
+                            r.session_id.as_ref() == Some(&spec_session_id)
+                                && r.state == AutomationReceiptState::Waiting
+                                && r.evidence.as_ref().is_some_and(|ev| !ev.is_empty())
+                        });
+
+                if wf_transient_retry.is_none() {
+                    deps.pr_poller_store.clear_repo_cooldown(&lane_c)?;
+                    deps.pr_poller_store
+                        .write_target_last_success(&t_key, now_ms)?;
+                }
+                Ok((
+                    pr_changed
+                        || wf_changed
+                        || invalidated_any
+                        || meta_updated
+                        || has_waiting_receipt,
+                    wf_transient_retry,
+                ))
+            })
+            .await
+            .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))??;
+
+        if let Some(retry_at) = wf_retry_after {
+            summary.failed += 1;
+            record_next(retry_at);
+        } else {
+            summary.polled += 1;
+            record_next(
+                now_ms.saturating_add(spec.interval_ms.max(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS)),
+            );
+        }
+        if should_wake {
+            runtime.wake_workspace_supervisor(&spec.workspace_id);
+        }
+    }
+
+    Ok(summary)
+}

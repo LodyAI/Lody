@@ -67,6 +67,8 @@ function loadBuildEnv(buildMode: string): Record<string, string> {
     if (!env[key]?.trim()) throw new Error(`Cloud Electron requires ${key}`)
   }
   env.VITE_LODY_PLATFORM = 'cloud'
+  env.VITE_LODY_STREAMS_PILOT =
+    buildMode === 'production' && process.env.LODY_STREAMS_PILOT === '1' ? '1' : '0'
   const streamsWebSocket =
     process.env.LODY_LORO_STREAMS_WS_ENABLED ?? env.VITE_LORO_STREAMS_WS_ENABLED
   env.VITE_LORO_STREAMS_WS_ENABLED = isLoroStreamsWebSocketEnabled(undefined, streamsWebSocket)
@@ -143,6 +145,23 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
     applyEnvToProcess(buildEnv)
   }
 
+  // Vite also uses these expressions when materializing the whole import.meta.env
+  // object (including components that read the server URL indirectly).
+  const endpoints = {
+    VITE_CONVEX_DEPLOY_URL: buildEnv.VITE_CONVEX_DEPLOY_URL,
+    VITE_CONVEX_SITE_URL: buildEnv.VITE_CONVEX_SITE_URL,
+    VITE_SERVER_URL: buildEnv.VITE_SERVER_URL,
+    VITE_SITE_URL: buildEnv.VITE_SITE_URL,
+    VITE_LORO_STREAMS_BASE_URL: buildEnv.VITE_LORO_STREAMS_BASE_URL,
+    VITE_SESSION_SHARE_ORIGIN: resolveSessionShareOrigin(buildEnv)
+  }
+  const runtimeDefines = Object.fromEntries(
+    Object.keys(endpoints).map((key) => [
+      `import.meta.env.${key}`,
+      `globalThis.__LODY_CLOUD_ENDPOINTS__.${key}`
+    ])
+  )
+
   return {
     main: {
       root: electronDir,
@@ -167,6 +186,8 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
       envPrefix,
       define: {
         ...viteEnvDefine,
+        ...runtimeDefines,
+        __LODY_BUILD_ENDPOINTS__: JSON.stringify(endpoints),
         __LODY_DESKTOP_BUILD_JSON__: JSON.stringify(JSON.stringify(releaseProfile))
       },
       plugins: electronUpdateConfig
@@ -244,6 +265,7 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
       envPrefix,
       define: {
         ...viteEnvDefine,
+        ...runtimeDefines,
         __LODY_ELECTRON_RENDERER__: 'true',
         __BUILD_DATE__: JSON.stringify(buildDate),
         __GIT_COMMIT__: JSON.stringify(gitCommit),

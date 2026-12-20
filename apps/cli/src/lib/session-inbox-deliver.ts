@@ -6,7 +6,6 @@ import {
   getSessionRoomId,
   isLoroRepoDocDeleted,
   resolveSessionConversationConfig,
-  SESSION_INBOX_SOURCE_LABELS,
   type ACPSessionId,
   type MachineId,
   type SessionId,
@@ -155,7 +154,7 @@ export async function deliverSessionInboxMessage(
 
   const author = buildExternalMessageAuthor({
     source: request.source,
-    label: request.metadata?.label ?? SESSION_INBOX_SOURCE_LABELS[request.source],
+    label: request.metadata?.label,
     artifact: request.metadata?.artifact,
     eventType: request.metadata?.eventType,
   });

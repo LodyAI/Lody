@@ -39,7 +39,7 @@ const held: AgentConfigMeta = {
   cliType: 'custom',
   agentType: 'custom-old',
   customAcp: { command: 'old-agent', args: ['--acp'] },
-  env: { API_KEY: SECRET },
+  env: { API_KEY: SECRET, ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425' },
 };
 const { customAcp: _command, ...displayed } = { ...held, env: {} };
 
@@ -118,8 +118,8 @@ it('opens the configuration its machine holds, not the displayed row', async () 
   expect(opened).toMatchObject([
     {
       kind: 'edit',
-      config: { customAcp: { command: 'old-agent' } },
-      edit: { revision: 7, keepEnv: ['API_KEY'] },
+      config: { customAcp: { command: 'old-agent' }, env: {} },
+      edit: { revision: 7, keepEnv: ['API_KEY', 'ANTHROPIC_BASE_URL'] },
     },
   ]);
 });
@@ -131,8 +131,10 @@ it('shows what an old Agent runs before its owner keeps it, and asks for new key
   expect(opened).toEqual([]);
   expect(text).toContain('old-agent --acp');
   expect(text).toContain('API_KEY');
+  expect(text).toContain('ANTHROPIC_BASE_URL');
   expect(text).toContain('Create new keys at your provider');
   expect(text).not.toContain(SECRET);
+  expect(text).not.toContain('127.0.0.1:3425');
   await press('Keep');
   expect(operations.at(-1)).toMatchObject({
     action: 'review',

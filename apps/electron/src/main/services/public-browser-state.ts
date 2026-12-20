@@ -1,5 +1,8 @@
 import { parseBrowserAddress } from '@lody/shared/browser-url'
-import type { ElectronPublicBrowserState } from '@lody/shared/electron-ipc'
+import type {
+  ElectronPublicBrowserBounds,
+  ElectronPublicBrowserState
+} from '@lody/shared/electron-ipc'
 
 export const PUBLIC_BROWSER_PARTITION = 'persist:lody-public-browser'
 
@@ -86,4 +89,47 @@ export function shouldAllowPublicBrowserPopup(details: {
   if (!isPopupNavigationAllowed(details.url)) return false
   if (details.disposition === 'new-window') return true
   return Boolean(details.features && POPUP_FEATURE_PATTERN.test(details.features))
+}
+
+export function normalizePublicBrowserBounds(
+  contentSize: readonly [number, number],
+  bounds: ElectronPublicBrowserBounds,
+  zoomFactor = 1
+): { x: number; y: number; width: number; height: number } {
+  const contentWidth = Math.max(0, Math.floor(contentSize[0]))
+  const contentHeight = Math.max(0, Math.floor(contentSize[1]))
+  if (contentWidth < 1 || contentHeight < 1) {
+    throw new Error('Host window content area is empty.')
+  }
+  const scale = Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1
+  const scaledLeft = bounds.x * scale
+  const scaledTop = bounds.y * scale
+  const scaledRight = (bounds.x + bounds.width) * scale
+  const scaledBottom = (bounds.y + bounds.height) * scale
+  if (
+    !Number.isFinite(scaledLeft) ||
+    !Number.isFinite(scaledTop) ||
+    !Number.isFinite(scaledRight) ||
+    !Number.isFinite(scaledBottom)
+  ) {
+    throw new Error('Public browser bounds are invalid.')
+  }
+  if (
+    scaledRight <= 0 ||
+    scaledBottom <= 0 ||
+    scaledLeft >= contentWidth ||
+    scaledTop >= contentHeight
+  ) {
+    throw new Error('Public browser bounds are outside the host window content area.')
+  }
+  const left = Math.max(0, Math.min(contentWidth - 1, Math.round(scaledLeft)))
+  const top = Math.max(0, Math.min(contentHeight - 1, Math.round(scaledTop)))
+  const right = Math.max(left + 1, Math.min(contentWidth, Math.round(scaledRight)))
+  const bottom = Math.max(top + 1, Math.min(contentHeight, Math.round(scaledBottom)))
+  return {
+    x: left,
+    y: top,
+    width: right - left,
+    height: bottom - top
+  }
 }

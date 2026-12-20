@@ -63,8 +63,15 @@ export default async () => {
             };
             // Inline projects cannot contain nested projects; keep the package's
             // shared and module-mocked groups as separate root projects.
+            // Vite's mergeConfig concatenates arrays, so replace include/exclude
+            // when a child project narrows them instead of re-adding base globs.
             return projects
-              ? projects.map((project) => mergeConfig(base, { test: project.test }))
+              ? projects.map((project) => {
+                  const merged = mergeConfig(base, { test: project.test });
+                  if (project.test?.include) merged.test.include = [...project.test.include];
+                  if (project.test?.exclude) merged.test.exclude = [...project.test.exclude];
+                  return merged;
+                })
               : [base];
           })
         )

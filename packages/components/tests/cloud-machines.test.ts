@@ -25,7 +25,10 @@ import {
   buildMobileProjectMachines,
   canMachineRunScheduledMessages,
   canMachineRunSchedules,
+  canManageCloudMachinePower,
+  canSleepCloudMachineDisplayState,
   canUserRunScheduleOnMachine,
+  canWakeCloudMachineDisplayState,
   createCloudMachineProvisionTrackerState,
   detectCloudMachineProvisionTransitions,
   formatCloudMachineDisplayStateLabel,
@@ -768,7 +771,7 @@ describe('resolveCloudMachineDisplayState and status strip sleeping state', () =
     expect(
       resolveCloudMachineDisplayState({
         cloudMachine: { lifecycleState: 'ready', powerState: 'asleep' },
-        isRealOnline: true,
+        isRealOnline: false,
         isWaking: true,
       })
     ).toBe('waking');
@@ -807,6 +810,32 @@ describe('resolveCloudMachineDisplayState and status strip sleeping state', () =
         isWaking: false,
       })
     ).toBe('awake');
+  });
+
+  it('shows a machine whose daemon heartbeat is live as awake even when a wake is still recorded', () => {
+    // The backend may leave `powerState: 'waking'` behind when Tonbo finishes waking
+    // after its bounded wait; a live daemon heartbeat is stronger evidence.
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: { lifecycleState: 'ready', powerState: 'waking' },
+        isRealOnline: true,
+        isWaking: false,
+      })
+    ).toBe('awake');
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: { lifecycleState: 'ready', powerState: 'waking' },
+        isRealOnline: true,
+        isWaking: true,
+      })
+    ).toBe('awake');
+    expect(
+      resolveCloudMachineDisplayState({
+        cloudMachine: { lifecycleState: 'ready', powerState: 'waking' },
+        isRealOnline: false,
+        isWaking: false,
+      })
+    ).toBe('waking');
   });
 
   it('allows ready hosted cloud machines for schedules in standard workspaces only', () => {
@@ -1487,5 +1516,24 @@ describe('cloud machine provisioning lifecycle, decoding, error mapping, notific
       cloud: expect.objectContaining({ displayState: 'awake', provisionStage: null }),
     });
     expect(afterReady[1]?.disabled).toBeUndefined();
+  });
+
+  it('gates cloud machine wake, sleep, and admin power permissions across display and lifecycle states', () => {
+    expect(canWakeCloudMachineDisplayState('asleep', 'ready')).toBe(true);
+    expect(canWakeCloudMachineDisplayState('stopping', 'ready')).toBe(true);
+    expect(canWakeCloudMachineDisplayState('awake', 'ready')).toBe(false);
+    expect(canWakeCloudMachineDisplayState('waking', 'ready')).toBe(false);
+    expect(canWakeCloudMachineDisplayState('asleep', 'provisioning')).toBe(false);
+
+    expect(canSleepCloudMachineDisplayState('awake', 'ready')).toBe(true);
+    expect(canSleepCloudMachineDisplayState('waking', 'ready')).toBe(true);
+    expect(canSleepCloudMachineDisplayState('asleep', 'ready')).toBe(false);
+    expect(canSleepCloudMachineDisplayState('stopping', 'ready')).toBe(false);
+    expect(canSleepCloudMachineDisplayState('awake', 'updating_spec')).toBe(false);
+
+    expect(canManageCloudMachinePower('owner')).toBe(true);
+    expect(canManageCloudMachinePower('admin')).toBe(true);
+    expect(canManageCloudMachinePower('member')).toBe(false);
+    expect(canManageCloudMachinePower(null)).toBe(false);
   });
 });

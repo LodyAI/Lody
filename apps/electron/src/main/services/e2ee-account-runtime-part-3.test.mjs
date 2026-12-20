@@ -136,12 +136,10 @@ void test(
     assert.deepEqual(plain((await f.ipc.memberKeyDeliveries('team')).items), [
       { requestId: approvalRequest, state: 'delivering' }
     ])
-    // The only renderer window goes away while the key round is still running.
     f.owner().readers.get('team').delete(1)
     assert.deepEqual(f.closed, [])
     f.keyGate.resolve()
     await f.ipc.keyDeliveryIdle('A', 'team')
-    // Main's own reader kept the workspace open, then released it after delivery.
     assert.deepEqual(f.closed, ['original-A'])
     f.owner().readers.set('team', new Map([[1, 1]]))
     assert.deepEqual(plain((await f.ipc.memberKeyDeliveries('team')).items), [
@@ -161,11 +159,9 @@ void test(
     const clock = fakeKeyDeliveryTimers()
     f.ipc.keyDeliveryTimers = clock.timers
     const requestId = `account-device-${randomUUID()}`
-    // What the account-pairing host calls once the admission commits.
     f.ipc.trackKeyDelivery('A', 'team', requestId, approvalDevice)
     await f.ipc.keyDeliveryIdle('A', 'team')
     assert.equal(keyDeliveryState(f, requestId).state, 'failed')
-    // Main scheduled the next round at the failure's backoff.
     assert.deepEqual(
       clock.pending.map((timer) => timer.ms),
       [KEY_DELIVERY_RETRY_DELAYS[0]]
@@ -274,12 +270,10 @@ void test(
     let started = round()
     f.ipc.trackKeyDelivery('A', 'team', first, approvalDevice)
     await started
-    // Admitted during pass one: covered by the follow-up pass.
     f.ipc.trackKeyDelivery('A', 'team', second, approvalDevice)
     started = round()
     gates[0].resolve()
     await started
-    // Admitted during pass two, the last pass of this run.
     f.ipc.trackKeyDelivery('A', 'team', third, approvalDevice)
     gates[1].resolve()
     await f.ipc.keyDeliveryIdle('A', 'team')
@@ -1584,13 +1578,20 @@ void test(
   async (t) => {
     let path
     const calls = []
-    const f = await rotatedTeam(t, (name, { device }) => {
-      if (!path || device !== 'owner' || !name.startsWith('mailbox.')) return Effect.void
-      calls.push(name)
-      // A relay call suspends its fiber, as a network round trip does.
-      return Effect.andThen(path.call(), Effect.yieldNow)
-    })
-    path = criticalPath(t)
+    const f = await rotatedTeam(
+      t,
+      (name, { device }) => {
+        if (!path || device !== 'owner' || !name.startsWith('mailbox.')) return Effect.void
+        calls.push(name)
+        // A relay call suspends its fiber, as a network round trip does.
+        return Effect.andThen(path.call(), Effect.yieldNow)
+      },
+      {
+        beforeRotate: () => {
+          path = criticalPath(t)
+        }
+      }
+    )
     await f.approver.refresh('team')
     const tally = Object.entries(
       calls.reduce((counts, name) => ({ ...counts, [name]: (counts[name] ?? 0) + 1 }), {})
@@ -1609,17 +1610,23 @@ void test(
     let refusing = true
     let refused
     const puts = []
-    const f = await rotatedTeam(t, (name, { device, args }) => {
-      if (!watching || device !== 'owner' || name !== 'mailbox.put') return Effect.void
-      const [slot, frame] = args
-      puts.push({ slot, frame: Buffer.from(frame).toString('hex') })
-      refused ??= puts.at(-1)
-      return refusing && slot === refused.slot
-        ? Effect.fail(new BackendError({ service: 'KeyMailbox', reason: 'conflict' }))
-        : Effect.yieldNow
-    })
-    watching = true
-    await f.approver.refresh('team')
+    const f = await rotatedTeam(
+      t,
+      (name, { device, args }) => {
+        if (!watching || device !== 'owner' || name !== 'mailbox.put') return Effect.void
+        const [slot, frame] = args
+        puts.push({ slot, frame: Buffer.from(frame).toString('hex') })
+        refused ??= puts.at(-1)
+        return refusing && slot === refused.slot
+          ? Effect.fail(new BackendError({ service: 'KeyMailbox', reason: 'conflict' }))
+          : Effect.yieldNow
+      },
+      {
+        beforeRotate: () => {
+          watching = true
+        }
+      }
+    )
     refusing = false
     assert.equal(new Set(puts.map((put) => put.slot)).size, 5)
     // The next round re-sends only the refused task, with its exact original ciphertext.
@@ -2649,4 +2656,197 @@ void test('SQLite pairing store retries through brief cross-connection write loc
   const store2 = makeSqliteAccountPairingStore(db2)
   const requestEntries = await Effect.runPromise(store2.joined(lookupId))
   assert.equal(requestEntries.has('ws-a'), true)
+})
+
+void test('makeDesktopKeyDelivery persists failed tasks across restarts and clears them once delivered or dropped', async (t) => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { makeDesktopKeyDelivery, makeSqliteDesktopKeyDeliveryStore } =
+    await import('./e2ee-key-delivery.mts')
+  const dir = mkdtempSync(join(tmpdir(), 'lody-e2ee-delivery-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'key-delivery.sqlite')
+  const requestId = 'aa'.repeat(16)
+  const device = 'bb'.repeat(32)
+  let now = 1_000
+  let failRound = true
+  const createDelivery = (generation) => {
+    const clock = fakeKeyDeliveryTimers()
+    return makeDesktopKeyDelivery({
+      identity: () => ({ userId: 'A', generation }),
+      now: () => now,
+      timers: () => clock.timers,
+      remember: () => {},
+      code: () => 'e2ee_network',
+      scope: () => (work) =>
+        Effect.runPromise(
+          work({
+            accountId: 'A',
+            readers: new Map(),
+            bootstrap: { deviceCredential: () => Effect.succeed('cred') },
+            host: {
+              open: () => Effect.void,
+              beginCloseWorkspace: () => Effect.succeed(Effect.void),
+              status: () => Effect.succeed({ hasCurrentKey: true, position: 'p1' }),
+              keyDeliveryTarget: () => Effect.succeed(true),
+              distributeKeys: () =>
+                failRound ? Effect.fail(new Error('e2ee_network')) : Effect.void,
+              keyDeliveryEvidence: () => Effect.succeed('delivered')
+            }
+          })
+        ),
+      cloud: async () => ({
+        accountId: 'A',
+        client: {
+          mailbox: () => ({}),
+          staging: () => ({}),
+          history: () => Effect.succeed({ recordsHex: [], nextCursor: null })
+        }
+      }),
+      run: (_account, effect) => Effect.runPromise(effect),
+      store: makeSqliteDesktopKeyDeliveryStore(() => dbPath)
+    })
+  }
+
+  const first = createDelivery(1)
+  first.track('A', 'team', requestId, device)
+  await first.idle('A', 'team')
+  assert.deepEqual(first.list('A', 'team'), [{ requestId, state: 'failed', code: 'e2ee_network' }])
+
+  // Simulate Desktop restart with a fresh in-memory key delivery owner and a new login generation.
+  const reopened = createDelivery(2)
+  assert.deepEqual(reopened.list('A', 'team'), [
+    { requestId, state: 'failed', code: 'e2ee_network' }
+  ])
+
+  // Manual retry succeeds and removes the task from persistent storage.
+  failRound = false
+  const retried = reopened.retryNow('A', 'team', requestId)
+  assert.equal(retried?.requestId, requestId)
+  await reopened.idle('A', 'team')
+  assert.deepEqual(reopened.list('A', 'team'), [{ requestId, state: 'delivered' }])
+
+  const afterDelivery = createDelivery(3)
+  assert.deepEqual(afterDelivery.list('A', 'team'), [])
+  afterDelivery.dropWorkspace('team', 'A')
+})
+
+void test('makeDesktopKeyDelivery does not write terminated or dropped in-flight tasks back to SQLite', async (t) => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { makeDesktopKeyDelivery, makeSqliteDesktopKeyDeliveryStore } =
+    await import('./e2ee-key-delivery.mts')
+  const dir = mkdtempSync(join(tmpdir(), 'lody-e2ee-delivery-term-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'key-delivery.sqlite')
+  const requestId = 'cc'.repeat(16)
+  const device = 'dd'.repeat(32)
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const makeDelivery = (generation, mode) => {
+    const clock = fakeKeyDeliveryTimers()
+    return makeDesktopKeyDelivery({
+      identity: () => ({ userId: 'A', generation }),
+      now: () => 1_000,
+      timers: () => clock.timers,
+      remember: () => {},
+      code: (err) => (err instanceof Error ? err.message : 'e2ee_network'),
+      scope: () => (work) =>
+        Effect.runPromise(
+          work({
+            accountId: 'A',
+            readers: new Map(),
+            bootstrap: { deviceCredential: () => Effect.succeed('cred') },
+            host: {
+              open: () => Effect.void,
+              beginCloseWorkspace: () => Effect.succeed(Effect.void),
+              status: () => Effect.succeed({ hasCurrentKey: true, position: 'p1' }),
+              keyDeliveryTarget: () => Effect.succeed(true),
+              distributeKeys: () =>
+                mode === 'terminal'
+                  ? Effect.fail(new Error('e2ee_member_removed'))
+                  : Effect.tryPromise({
+                      try: async () => {
+                        entered.resolve()
+                        await release.promise
+                        throw new Error('AbortError')
+                      },
+                      catch: (err) => err
+                    }),
+              keyDeliveryEvidence: () => Effect.succeed('delivered')
+            }
+          })
+        ),
+      cloud: async () => ({
+        accountId: 'A',
+        client: {
+          mailbox: () => ({}),
+          staging: () => ({}),
+          history: () => Effect.succeed({ recordsHex: [], nextCursor: null })
+        }
+      }),
+      run: (_account, effect) => Effect.runPromise(effect),
+      store: makeSqliteDesktopKeyDeliveryStore(() => dbPath)
+    })
+  }
+
+  // Case 1: permanent terminal failure mid-round must not resurrect as interrupted.
+  const first = makeDelivery(1, 'terminal')
+  first.track('A', 'team', requestId, device)
+  await first.idle('A', 'team')
+  assert.deepEqual(makeDelivery(2, 'terminal').list('A', 'team'), [])
+
+  // Case 2: workspace drop mid-round must not resurrect as interrupted.
+  const second = makeDelivery(3, 'drop')
+  second.track('A', 'team', requestId, device)
+  await entered.promise
+  const wait = second.idle('A', 'team')
+  second.dropWorkspace('team', 'A')
+  release.resolve()
+  await wait
+  assert.deepEqual(makeDelivery(4, 'drop').list('A', 'team'), [])
+})
+
+void test('makeSqliteDesktopKeyDeliveryStore scopes workspace removal to accountId and preserves other accounts on reset', async (t) => {
+  const { existsSync, mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { makeSqliteDesktopKeyDeliveryStore } = await import('./e2ee-key-delivery.mts')
+  const dir = mkdtempSync(join(tmpdir(), 'lody-e2ee-delivery-acct-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const sharedDb = join(dir, 'shared-key-delivery.sqlite')
+  const store = makeSqliteDesktopKeyDeliveryStore(() => sharedDb)
+  const reqA = '11'.repeat(16)
+  const reqB = '22'.repeat(16)
+  store.upsert('A', 'team', {
+    requestId: reqA,
+    device: 'aa'.repeat(32),
+    state: 'failed',
+    code: 'e2ee_network',
+    attempts: 1,
+    retryAt: 5_000
+  })
+  store.upsert('B', 'team', {
+    requestId: reqB,
+    device: 'bb'.repeat(32),
+    state: 'pending',
+    attempts: 0,
+    retryAt: 0
+  })
+
+  // Resetting Account B on a fresh store instance (cold start) deletes only B's row.
+  const coldStore = makeSqliteDesktopKeyDeliveryStore(() => sharedDb)
+  coldStore.removeWorkspace('team', 'B')
+  assert.deepEqual(coldStore.list('B', 'team'), [])
+  assert.deepEqual(
+    coldStore.list('A', 'team').map((r) => r.requestId),
+    [reqA]
+  )
+
+  // Cold-start delete on a nonexistent per-account DB does not create an empty file.
+  const missingDb = join(dir, 'missing.sqlite')
+  makeSqliteDesktopKeyDeliveryStore(() => missingDb).removeWorkspace('team', 'C')
+  assert.equal(existsSync(missingDb), false)
 })

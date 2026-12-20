@@ -15,6 +15,9 @@ export function sessionFileProviderDiffResultToFileDiffData(
       status: 'ready-parsed',
       contentKey: result.contentKey,
       loadDiffFiles: result.loadDiffFiles,
+      ...(result.patchContinuation === undefined
+        ? {}
+        : { patchContinuation: result.patchContinuation }),
       fileDiff: result.fileDiff,
       oldTextLength: result.oldTextLength,
       newTextLength: result.newTextLength,

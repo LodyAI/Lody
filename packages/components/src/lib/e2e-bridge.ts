@@ -18,7 +18,7 @@ import {
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
 import { machineFlockRowsByWorkspaceAtom } from '@/atoms/machine-flock';
-import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import { settingsDialogOpenAtom } from '@/atoms';
 import { prepareAndWriteLocalProject } from '@/lib/local-project-import';
 
@@ -52,6 +52,10 @@ export type LodyE2eBridge = {
   addLocalProject: (
     rootPath: string
   ) => Promise<{ localProjectId: string; name: string; rootPath: string; machineId: string }>;
+  openRemoteText: (
+    sessionId: string,
+    path: string
+  ) => ReturnType<WorkspaceRuntime['requestCodeCollabOpenText']>;
   navigate: (to: string) => Promise<void>;
   closeOverlays: () => void;
   resetForWarmReuse: (options?: { deleteAgentIds?: string[] }) => Promise<void>;
@@ -181,6 +185,23 @@ export function E2eBridgeMount() {
           rootPath: result.rootPath,
           machineId,
         };
+      },
+
+      async openRemoteText(sessionId, path) {
+        const runtime = store.get(activeWorkspaceRuntimeAtom);
+        const machineId = store.get(localMachineIdAtom);
+        if (!runtime?.protectedRpcAvailable || !machineId)
+          throw new Error('Encrypted RPC unavailable');
+        runtime.setLocalMachineId(null);
+        try {
+          return await runtime.requestCodeCollabOpenText(
+            machineId,
+            { sessionId, rootId: 'main', path },
+            { ownerSessionId: sessionId, timeoutMs: 15000 }
+          );
+        } finally {
+          runtime.setLocalMachineId(machineId);
+        }
       },
 
       async navigate(to) {

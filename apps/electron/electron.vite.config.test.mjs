@@ -63,7 +63,11 @@ test('explicit cloud injects audited endpoints, cloud CSP and update identity', 
   assert.equal(built.main.define['import.meta.env.VITE_LODY_PLATFORM'], '"cloud"')
   assert.equal(
     built.renderer.define['import.meta.env.VITE_SERVER_URL'],
-    JSON.stringify(cloudEnv.VITE_SERVER_URL)
+    built.main.define['import.meta.env.VITE_SERVER_URL']
+  )
+  assert.equal(
+    JSON.parse(built.main.define.__LODY_BUILD_ENDPOINTS__).VITE_SERVER_URL,
+    cloudEnv.VITE_SERVER_URL
   )
   assert.equal(built.renderer.envDir, false)
   assert.ok(built.renderer.plugins.some((p) => p?.name === 'lody-electron-cloud-renderer-csp'))
@@ -102,6 +106,20 @@ test('local main and preload bundle every workspace dependency', async () => {
     const { exclude } = section.build.externalizeDeps
     for (const name of ['@lody/cloud-api', '@lody/loro-streams-rpc', '@lody/shared']) {
       assert.ok(exclude.includes(name), `${name} must be bundled, not required at runtime`)
+    }
+  }
+})
+
+test('the explicit cloud pilot flag reaches the renderer and embedded CLI host', async (t) => {
+  const old = { ...process.env }
+  t.after(() => {
+    process.env = old
+  })
+  for (const flag of ['0', '1']) {
+    Object.assign(process.env, cloudEnv, { LODY_STREAMS_PILOT: flag })
+    const built = await config('production')
+    for (const target of [built.main, built.renderer]) {
+      assert.equal(target.define['import.meta.env.VITE_LODY_STREAMS_PILOT'], JSON.stringify(flag))
     }
   }
 })

@@ -169,15 +169,18 @@ or `apps/mobile/android/runtime/package-lock.json`) rather than the root pnpm wo
 or Capacitor web bundle. Android caches Gradle using `apps/mobile/android/**/*.gradle*`,
 `apps/mobile/android/gradle/libs.versions.toml`, and `apps/mobile/android/gradle/wrapper/gradle-wrapper.properties`.
 
-Native Nightly and Stable iOS start dependency installation/archive/export after common
-validation (and Nightly version reservation), concurrently with SEA. Immediately
-before uploading, `wait-release-gate.mjs` waits up to 60 minutes for the current
-run's exact-source `verify-daemon-installation` job to succeed. Failure, cancellation,
-skip, ambiguous/wrong-source evidence or timeout prevents upload. Manual iOS checks
-the exact version's public installer at that same upload boundary. Keep the existing
-iOS lock across build and upload so concurrent builds cannot reuse an unresolved
-App Store train/build number. Stable recovery rechecks App Store admission after
-the wait, immediately before upload.
+Native Nightly iOS starts dependency installation/archive/export after common
+validation and Nightly version reservation, concurrently with SEA. Native Stable
+iOS waits for `verify-daemon-installation` via job `needs` before starting its
+`xcode-27` job so it does not compete with Electron and SEA macOS builds for
+macOS runner slots. Immediately before uploading, `wait-release-gate.mjs` verifies
+(and on Nightly waits up to 60 minutes for) the current run's exact-source
+`verify-daemon-installation` job to succeed, failing fast if an upstream gate
+fails. Failure, cancellation, skip, ambiguous/wrong-source evidence or timeout
+prevents upload. Manual iOS checks the exact version's public installer at that
+same upload boundary. Keep the existing iOS lock across build and upload so
+concurrent builds cannot reuse an unresolved App Store train/build number. Stable
+recovery rechecks App Store admission after the wait, immediately before upload.
 
 Nightly's `compile-desktop` job runs after version reservation and compiles
 Electron `out/` and CLI `dist/` once on Linux x64. The desktop matrix waits for

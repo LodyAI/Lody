@@ -1,4 +1,9 @@
 import {
+  McpSendAttentionDialog,
+  type McpSendAttentionRequest,
+} from '@/components/chat/mcp-send-attention';
+import type { McpSendAttention } from '@/hooks/use-session-mcp-selection';
+import {
   hasComposerTransforms,
   prepareComposerText,
   confirmPluginPrompt,
@@ -47,12 +52,33 @@ import { useComposerMessageRecall } from './composer-message-recall';
 import { ScheduledMessageTimeDialog } from '../schedules/scheduled-message-time';
 import { formatUpcoming } from '../schedules/schedule-format';
 import type { AgentConfigMeta } from '@lody/shared';
-import type {
-  AgentLockMode,
-  ComposerAgentState,
-  PendingSwitchNotice,
+import {
+  resolveRunConfigAgentLock,
+  type AgentLockMode,
+  type ComposerAgentState,
+  type PendingSwitchNotice,
 } from '@/lib/session-agent-switch';
-import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
+import {
+  canShowSubscriptionRateLimits,
+  getContextWindowUsageData,
+  resolveAgentQuotaSummary,
+} from '@/lib/session-usage';
+import {
+  canOpenDesktopSlashHubForElement,
+  openDesktopSlashHubForElement,
+} from '@/components/mentions/desktop-slash-command-hub';
+import {
+  buildSlashHubAgentOptions,
+  buildSlashHubRoleItems,
+  buildSlashHubRunConfigParts,
+} from '@/components/mentions/slash-hub-controller-helpers';
+import type {
+  SlashHubCloudMachinePower,
+  SlashHubController,
+  SlashHubSessionActions,
+} from '@/components/mentions/slash-hub-types';
+import { getMachineMetaMapAtom } from '@/atoms/machines';
+import { onlineMachineResourcesAtom } from '@/atoms/presence';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
 import { useSessionPromptSuggestion } from '@/hooks/use-session-prompt-suggestion';
@@ -107,12 +133,11 @@ import type { AcpSessionSelectOption } from '@/components/shared/acp-session-sel
 import { useSessionAgentRole, type SessionAgentRoleControl } from '@/hooks/use-session-agent-role';
 import { buildAgentRoleFormValueFromRunConfig } from '@/lib/agent-role-form';
 import {
-  doesAgentRolePinPermissionMode,
+  isPermissionModePinnedByRole,
   resolveTurnAgentRoleForRunConfig,
   type ComposerRunConfigOverrides,
   type SessionTurnAgentRoleSelection as ComposerTurnAgentRoleSelection,
 } from '@/lib/composer-agent-roles';
-import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import {
   AgentRoleEditorDialog,
   openAgentRoleEditorForCreate,
@@ -226,6 +251,7 @@ import {
   sanitizeConfigOptionValues,
 } from '@/lib/recent-run-configs';
 import { SessionUsagePopover } from './session-usage-popover';
+import { useDesktopComposerFooterBudget } from './use-desktop-composer-footer-budget';
 import type { MachineRateLimits } from '@/lib/session-usage';
 import {
   type ComposerInputElement,
@@ -819,6 +845,8 @@ export interface SessionChatInputAreaProps {
   mcpSelectionReady?: boolean;
   mcpDefaultsFailed?: boolean;
   onRetryMcpDefaults?: () => void;
+  /** Asks before a send whose selected MCP servers the execution machine cannot use. */
+  mcpAttention?: McpSendAttention;
   /** True when the composer run config differs through an unsent user edit. */
   runConfigHasUserEdits?: boolean;
   modeOptions: AcpSessionSelectOption[];
@@ -887,6 +915,8 @@ export interface SessionChatInputAreaProps {
   onVisualAnnotationReferencesSubmitted?: (
     references: VisualAnnotationReferencePayload[]
   ) => void | Promise<void>;
+  slashHubSessionActions?: SlashHubSessionActions;
+  slashHubCloudMachine?: SlashHubCloudMachinePower;
 }
 
 export type SessionTurnAgentRoleSelection = ComposerTurnAgentRoleSelection;
@@ -903,6 +933,8 @@ export type SessionSendMessageOptions = {
   mcpServerIds?: readonly McpServerId[];
   /** Local UI intent; never part of the durable input config. */
   skipMcpOnce?: boolean;
+  /** The user already saw which selected MCP servers cannot load and chose to continue. */
+  mcpAttentionAcknowledged?: boolean;
 };
 
 export type SessionChatInputAreaHandle = {
@@ -911,6 +943,8 @@ export type SessionChatInputAreaHandle = {
   addDocumentSelection: (selection: DocumentSelection) => boolean;
   setInputText: (text: string) => void;
   focusInput: () => void;
+  canOpenSlashHub: () => boolean;
+  openSlashHub: () => boolean;
   addCommentReference: (reference: CommentReferencePayload) => boolean;
   toggleCommentReference: (reference: CommentReferencePayload) => boolean;
   addVisualAnnotationReference: (reference: VisualAnnotationReferencePayload) => boolean;
@@ -972,6 +1006,7 @@ export const SessionChatInputArea = memo(
       mcpSelectionReady,
       mcpDefaultsFailed,
       onRetryMcpDefaults,
+      mcpAttention,
       runConfigHasUserEdits,
       modeOptions,
       modelOptions,
@@ -1006,6 +1041,8 @@ export const SessionChatInputArea = memo(
       onCommentReferencesChange,
       onVisualAnnotationReferencesChange,
       onVisualAnnotationReferencesSubmitted,
+      slashHubSessionActions,
+      slashHubCloudMachine,
     }: SessionChatInputAreaProps,
     ref: React.ForwardedRef<SessionChatInputAreaHandle>
   ) {
@@ -1366,6 +1403,9 @@ export const SessionChatInputArea = memo(
         if (!arePersistedMentionRangesEqual(getSessionMentionRanges(session.id), next)) {
           setSessionMentionRanges(session.id, next);
           setDraftMentionRevision((revision) => revision + 1);
+        }
+        if (next.length === 0) {
+          setPersistedMentionRanges((current) => (current.length === 0 ? current : []));
         }
       },
       [session.id, submissionPending]
@@ -2398,6 +2438,8 @@ export const SessionChatInputArea = memo(
         focusInput: () => {
           textareaRef.current?.focus();
         },
+        canOpenSlashHub: () => canOpenDesktopSlashHubForElement(textareaRef.current),
+        openSlashHub: () => openDesktopSlashHubForElement(textareaRef.current),
         addCommentReference,
         toggleCommentReference,
         addVisualAnnotationReference,
@@ -2479,6 +2521,9 @@ export const SessionChatInputArea = memo(
     );
 
     const queueEditRef = useLatestRef(queueEdit);
+    const [mcpAttentionRequest, setMcpAttentionRequest] = useState<
+      (McpSendAttentionRequest & { options: SessionSendMessageOptions }) | null
+    >(null);
     const preparing = useRef<AbortController | null>(null);
     useEffect(() => () => preparing.current?.abort(), [workspaceId, session.id, isVisible]);
     const sendMessage = useCallback(
@@ -2513,6 +2558,19 @@ export const SessionChatInputArea = memo(
           (mcpSelectionReady === false && options?.mcpServerIds === undefined)
         ) {
           return;
+        }
+        if (mcpAttention && !options?.mcpAttentionAcknowledged) {
+          const mcpServerIds = [...(options?.mcpServerIds ?? mcp?.selectedIds ?? [])];
+          const issues = mcpAttention.issuesFor(mcpServerIds);
+          if (issues.length > 0) {
+            setMcpAttentionRequest({
+              machineName: mcpAttention.machineName,
+              remote: mcpAttention.remote,
+              issues,
+              options: { ...options, mcpServerIds },
+            });
+            return;
+          }
         }
         if (isMachineRemoved) {
           capturePostHogEvent(postHog, 'session/input_blocked', {
@@ -2881,6 +2939,7 @@ export const SessionChatInputArea = memo(
         isArchived,
         durableAgentRoleReady,
         mcp,
+        mcpAttention,
         mcpSelectionReady,
         firstTurnPromptPrefix,
         scheduled.at,
@@ -3113,6 +3172,8 @@ export const SessionChatInputArea = memo(
        values stay changeable every turn in an existing conversation too. */
     const [agentRoleEditor, setAgentRoleEditor] = useState<AgentRoleEditorState | null>(null);
     const { roles: accessibleAgentRoles } = useWorkspaceAgentRoles();
+    const sessionMachineMetaMap = useAtomValue(getMachineMetaMapAtom);
+    const sessionOnlineMachineResources = useAtomValue(onlineMachineResourcesAtom);
     workspaceAgentRolesRef.current = accessibleAgentRoles;
     const sessionAgentRole = useSessionAgentRole({
       sessionId: session.id,
@@ -3221,14 +3282,12 @@ export const SessionChatInputArea = memo(
       const selectedRole = effectiveAgentRoleControl.items.find(
         (item) => item.role.id === effectiveAgentRoleControl.selectedRoleId
       )?.role;
-      if (!selectedRole) return false;
-      const { source } = resolvePermissionModeFace({
+      return isPermissionModePinnedByRole(selectedRole, {
         modeOptions,
         selectedModeId,
         configOptionSelectors,
         configOptionValues,
       });
-      return doesAgentRolePinPermissionMode(selectedRole, source);
     }, [
       configOptionSelectors,
       configOptionValues,
@@ -3308,12 +3367,17 @@ export const SessionChatInputArea = memo(
       configOptionSelectors,
       configOptionValues,
     });
+    const desktopFooterBudget = useDesktopComposerFooterBudget(!isMobile);
     const footerSelectorNode = (
-      <div {...stylex.props(styles.footerSelectors)}>
+      <div
+        ref={isMobile ? undefined : desktopFooterBudget.rowRef}
+        {...stylex.props(styles.footerSelectors)}
+      >
         {/* Mobile: run-config button is w-full inside this flex-1 slot so the
             model label can shrink. Desktop: two trigger buttons sit natural-
             width with gap (fragment children of this flex row). */}
         <div
+          ref={isMobile ? undefined : desktopFooterBudget.controlsRef}
           {...stylex.props(isMobile ? styles.footerSelectorMobile : styles.footerSelectorDesktop)}
         >
           {mobileFooterSelectorNode ?? desktopFooterSelectorNode}
@@ -3328,6 +3392,8 @@ export const SessionChatInputArea = memo(
           modelLabel={selectedModelLabel}
           isContextCompacting={isContextCompacting}
           showRateLimitWithoutContext
+          displayMode={isMobile ? 'compact' : 'desktop-strip'}
+          stripLayoutBudget={isMobile ? undefined : desktopFooterBudget.budget}
           xstyle={isMobile && styles.mobileUsage}
         />
       </div>
@@ -3479,6 +3545,178 @@ export const SessionChatInputArea = memo(
        footer — that footer now holds a single `MobileSessionRunConfig`
        button that opens the run-config sheet (which owns its own picker
        coordinator). So the composer renders the same on both platforms. */
+    const desktopSlashHubController = useMemo<SlashHubController | undefined>(() => {
+      if (isMobile || isArchived || submissionPending) return undefined;
+
+      const { agentLocked, presetLocked } = resolveRunConfigAgentLock({
+        agentLockMode: resolvedAgentLockMode,
+        hasChangeHandler: resolvedOnAgentConfigChange != null,
+        optionCount: machineAgentConfigs.length,
+      });
+
+      const runConfigParts = buildSlashHubRunConfigParts({
+        modelOptions,
+        selectedModelId,
+        onModelChange,
+        modeOptions,
+        selectedModeId,
+        onModeChange,
+        configOptionSelectors: configOptionSelectors ?? [],
+        configOptionValues,
+        onConfigOptionChange,
+        permissionLockedByRole: selectedAgentRolePinsPermissionMode,
+        presetLocked,
+      });
+
+      const agentOptions = buildSlashHubAgentOptions({
+        agentConfigs: machineAgentConfigs,
+        agentSelection: composerAgentSelection,
+        machineMetaMap: sessionMachineMetaMap,
+        onlineMachineResources: sessionOnlineMachineResources,
+        selectedModelId,
+      });
+
+      const currentAgentConfig =
+        resolvedComposerAgent.target.agentConfig ??
+        machineAgentConfigs.find((cfg) => cfg.id === activeAgentConfigId) ??
+        null;
+
+      const sessionRoleAvailabilityById = new Map(
+        effectiveAgentRoleControl.items.map((item) => [item.role.id, item.availability])
+      );
+      const roleItems = buildSlashHubRoleItems({
+        surface: 'session',
+        roles: accessibleAgentRoles,
+        currentMachineId: session.machineId,
+        agentConfigs: machineAgentConfigs,
+        machineMetaMap: sessionMachineMetaMap,
+        onlineMachineResources: sessionOnlineMachineResources,
+        resolveAvailability: (role) =>
+          sessionRoleAvailabilityById.get(role.id) ?? {
+            kind: 'unavailable',
+            reason: 'machine_offline',
+          },
+        t,
+      });
+
+      const usageSummary = resolveAgentQuotaSummary({
+        rateLimits,
+        agentType: activeAgentType,
+        agentConfigId: activeAgentConfigId,
+        modelId: selectedModelId,
+      });
+      const contextData = getContextWindowUsageData(session.contextWindowUsage);
+
+      const captureUndoSnapshot = () => {
+        const prevAgent = composerAgentSelection;
+        const prevModelId = selectedModelId;
+        const prevModeId = selectedModeId;
+        const prevConfigValues = { ...(configOptionValues ?? {}) };
+        const prevRoleId = effectiveAgentRoleControl.selectedRoleId;
+        const prevMcpIds = mcp ? [...mcp.selectedIds] : null;
+        return () => {
+          if (prevAgent && resolvedOnAgentConfigChange) {
+            resolvedOnAgentConfigChange(prevAgent);
+          }
+          if (prevRoleId) {
+            effectiveAgentRoleControl.onSelect(prevRoleId);
+          } else {
+            effectiveAgentRoleControl.onSelect(null);
+            if (prevModelId) onModelChange?.(prevModelId);
+            if (prevModeId) onModeChange?.(prevModeId);
+            for (const [cfgId, cfgVal] of Object.entries(prevConfigValues)) {
+              onConfigOptionChange?.(cfgId, cfgVal);
+            }
+          }
+          if (prevMcpIds && mcp) {
+            mcp.onSelectedIdsChange(prevMcpIds);
+          }
+        };
+      };
+
+      const sessionMachineMeta = sessionMachineMetaMap.get(session.machineId);
+
+      return {
+        surface: 'session',
+        currentMachineId: session.machineId,
+        currentMachineName: sessionMachineMeta?.name ?? null,
+        currentMachineResources: sessionOnlineMachineResources.get(session.machineId) ?? null,
+        agent: {
+          currentConfig: currentAgentConfig,
+          locked: agentLocked,
+          options: agentOptions,
+          onSelect: (selection) => resolvedOnAgentConfigChange?.(selection),
+        },
+        ...runConfigParts,
+        usage: {
+          summary: usageSummary,
+          contextUsedPercent: contextData?.usedPercentage ?? null,
+          onRefresh: refreshQuota,
+        },
+        roles: {
+          activeRoleId: effectiveAgentRoleControl.selectedRoleId,
+          activeRoleName: selectedAgentRoleItem?.role.name ?? null,
+          items: roleItems,
+          onSelectRole: (roleItem) => {
+            if (!roleItem.selectable) return;
+            effectiveAgentRoleControl.onSelect(roleItem.role.id);
+          },
+        },
+        mcp,
+        sessionActions: slashHubSessionActions,
+        cloudMachine: slashHubCloudMachine,
+        onAttach: attachmentAddEnabled ? handleAttachmentAddClick : undefined,
+        schedule:
+          (scheduled.available || scheduled.featureUnavailable) && !isArchived && !queueEdit
+            ? scheduled.disabledReason
+              ? { status: 'unavailable', reason: scheduled.disabledReason }
+              : { status: 'available', onRun: scheduled.openPicker }
+            : undefined,
+        captureUndoSnapshot,
+      };
+    }, [
+      accessibleAgentRoles,
+      activeAgentConfigId,
+      activeAgentType,
+      attachmentAddEnabled,
+      composerAgentSelection,
+      configOptionSelectors,
+      configOptionValues,
+      effectiveAgentRoleControl,
+      handleAttachmentAddClick,
+      isArchived,
+      isMobile,
+      machineAgentConfigs,
+      mcp,
+      modeOptions,
+      modelOptions,
+      onConfigOptionChange,
+      onModeChange,
+      onModelChange,
+      queueEdit,
+      rateLimits,
+      refreshQuota,
+      resolvedAgentLockMode,
+      resolvedComposerAgent.target.agentConfig,
+      resolvedOnAgentConfigChange,
+      scheduled.available,
+      scheduled.disabledReason,
+      scheduled.featureUnavailable,
+      scheduled.openPicker,
+      selectedAgentRoleItem?.role.name,
+      selectedAgentRolePinsPermissionMode,
+      selectedModeId,
+      selectedModelId,
+      session.contextWindowUsage,
+      session.machineId,
+      sessionMachineMetaMap,
+      sessionOnlineMachineResources,
+      slashHubCloudMachine,
+      slashHubSessionActions,
+      submissionPending,
+      t,
+    ]);
+
     const composerNode = (
       <ChatComposer
         tone={tone}
@@ -3550,6 +3788,7 @@ export const SessionChatInputArea = memo(
         fileItems={submissionPending ? [] : fileItems}
         extraAttachmentMentionItems={submissionPending ? undefined : queueEditExtraAttachmentItems}
         mcp={mcp}
+        slashHub={desktopSlashHubController}
         onScheduleSend={
           (scheduled.available || scheduled.featureUnavailable) && !isArchived && !queueEdit
             ? scheduled.openPicker
@@ -3654,6 +3893,35 @@ export const SessionChatInputArea = memo(
             />
           ) : null}
           {composerNode}
+          {mcpAttention ? (
+            <McpSendAttentionDialog
+              request={mcpAttentionRequest}
+              onCancel={() => setMcpAttentionRequest(null)}
+              onOpenSettings={(serverId) => {
+                setMcpAttentionRequest(null);
+                mcpAttention.openSettings(serverId as McpServerId);
+              }}
+              onWithout={() => {
+                const request = mcpAttentionRequest;
+                setMcpAttentionRequest(null);
+                if (!request) return;
+                const blocked = new Set(request.issues.map((issue) => issue.serverId));
+                void sendMessage({
+                  ...request.options,
+                  mcpServerIds: (request.options.mcpServerIds ?? []).filter(
+                    (id) => !blocked.has(id)
+                  ),
+                  mcpAttentionAcknowledged: true,
+                });
+              }}
+              onContinue={() => {
+                const request = mcpAttentionRequest;
+                setMcpAttentionRequest(null);
+                if (request)
+                  void sendMessage({ ...request.options, mcpAttentionAcknowledged: true });
+              }}
+            />
+          ) : null}
           {imageMarkup?.sessionId === session.id && !isArchived && !submissionPending ? (
             <PendingImageMarkupDialog
               key={imageMarkup.id}

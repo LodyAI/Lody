@@ -195,12 +195,15 @@ import {
   canDelegateMachineUseForCliToken,
   canRequestMachineForCliToken,
   canUseMachineForCliToken,
+  ensureCloudMachineAwakeForCliToken,
+  type EnsureCloudMachineAwakeForCliResult,
   type WorkspaceBillingEntitlement,
   listWorkspaceGitHubRepositoriesForCliToken,
   listWorkspacesForToken,
   type MachineAccessCheckResult,
   type WorkspaceSummary,
 } from '@/lib/workspace';
+import { LODY_AUTH_URL } from '@/utils/const';
 import { readMachineLocalProjects } from '@/lib/local-project-meta';
 import { getSessionCommandEnvironment } from '@/lib/session-command-environment';
 import { listMergedAgentConfigs } from '@/lib/agent-config-machine-flock';
@@ -362,6 +365,7 @@ export type CreateOptions = CommonOptions &
      * Materialization/replay must not add a second remote read barrier.
      */
     workspaceMetaPrewriteSatisfied?: boolean;
+    cloudMachineWakeSatisfied?: boolean;
   };
 
 export type ChatOptions = CommonOptions &
@@ -627,22 +631,27 @@ export function resolveChatDeliveryMode(options: {
   deliveryMode?: string;
   steer?: boolean;
   wait?: boolean;
-}): Exclude<SessionChatDeliveryMode, 'interrupt'> {
+}): SessionChatDeliveryMode {
   const normalizedDeliveryMode = normalizeCliValue(options.deliveryMode);
   if (
     options.deliveryMode !== undefined &&
     normalizedDeliveryMode !== 'queue' &&
-    normalizedDeliveryMode !== 'steer'
+    normalizedDeliveryMode !== 'steer' &&
+    normalizedDeliveryMode !== 'interrupt'
   ) {
     throw new Error(
-      `Invalid --delivery-mode value: ${normalizedDeliveryMode ?? JSON.stringify(options.deliveryMode)}. Expected "queue" or "steer".`
+      `Invalid --delivery-mode value: ${normalizedDeliveryMode ?? JSON.stringify(options.deliveryMode)}. Expected "queue", "steer" or "interrupt".`
     );
   }
-  if (options.steer && normalizedDeliveryMode === 'queue') {
-    throw new Error('Cannot combine --steer with --delivery-mode queue.');
+  if (options.steer && normalizedDeliveryMode && normalizedDeliveryMode !== 'steer') {
+    throw new Error(`Cannot combine --steer with --delivery-mode ${normalizedDeliveryMode}.`);
   }
-  const deliveryMode: Exclude<SessionChatDeliveryMode, 'interrupt'> =
-    options.steer || normalizedDeliveryMode === 'steer' ? 'steer' : 'queue';
+  const deliveryMode: SessionChatDeliveryMode =
+    normalizedDeliveryMode === 'interrupt'
+      ? 'interrupt'
+      : options.steer || normalizedDeliveryMode === 'steer'
+        ? 'steer'
+        : 'queue';
   if (deliveryMode === 'steer' && options.wait) {
     throw new Error(
       'Cannot combine --wait with steer delivery (--steer or --delivery-mode steer). ' +
@@ -2974,6 +2983,29 @@ async function ensureLocalRuntimeAvailable(
   }
 }
 
+export type CloudMachineWakeMemo = Map<string, Promise<EnsureCloudMachineAwakeForCliResult | null>>;
+
+export type CloudMachineWakeOptions = {
+  requesterUserId?: string;
+  localProjectId?: string;
+  memo?: CloudMachineWakeMemo;
+};
+
+function isCloudMachineWakeAuthorizationError(error: unknown): boolean {
+  const authPattern = /\b(?:not_authorized|unauthorized)\b/i;
+  if (authPattern.test(formatErrorMessage(error))) return true;
+  if (typeof error === 'object' && error !== null && 'data' in error) {
+    const data = (error as { data?: unknown }).data;
+    if (typeof data === 'string' && authPattern.test(data)) return true;
+    if (typeof data === 'object' && data !== null) {
+      const record = data as { code?: unknown; message?: unknown };
+      if (typeof record.code === 'string' && authPattern.test(record.code)) return true;
+      if (typeof record.message === 'string' && authPattern.test(record.message)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Rejects only a target that presence reports definitively offline. Delivery
  * runs through the synced Session document, so no one-shot RPC probe gates it:
@@ -2984,7 +3016,11 @@ export async function ensureTargetMachineNotOffline(args: {
   auth: AuthContext;
   workspaceId: WorkspaceId;
   machineId: MachineId;
-  manager: Pick<LoroDocumentManager, 'getMachinePresenceView'>;
+  manager: Pick<LoroDocumentManager, 'getMachinePresenceView'> & {
+    repo?: Pick<LoroDocumentManager['repo'], 'getDocMeta'>;
+    isEncryptedWorkspace?: () => boolean;
+  };
+  wakeCloudMachine?: CloudMachineWakeOptions;
 }): Promise<MachinePresence> {
   const target = await resolveDaemonTarget({
     auth: args.auth,
@@ -3006,7 +3042,85 @@ export async function ensureTargetMachineNotOffline(args: {
     return 'online';
   }
   const presence = await readMachinePresence(args.manager, args.machineId);
-  if (presence === 'offline') throw new MachineOfflineError({ machineId: args.machineId });
+  const wakeOptions = args.wakeCloudMachine;
+  if (!wakeOptions || args.manager.isEncryptedWorkspace?.()) {
+    if (presence === 'offline') throw new MachineOfflineError({ machineId: args.machineId });
+    return presence;
+  }
+  const machineRecord = await args.manager.repo
+    ?.getDocMeta(getMachineRoomId(args.machineId))
+    .catch(() => undefined);
+  const rawHostType =
+    machineRecord?.meta && !isLoroRepoDocDeleted(machineRecord)
+      ? (machineRecord.meta as MachineMeta).hostType
+      : undefined;
+  const runEnsureAwake = (callerObservedOffline: boolean) =>
+    ensureCloudMachineAwakeForCliToken({
+      cliToken: args.auth.token,
+      workspaceId: args.workspaceId,
+      lodyMachineId: args.machineId,
+      ...(wakeOptions.requesterUserId !== undefined
+        ? { requesterUserId: wakeOptions.requesterUserId }
+        : {}),
+      ...(wakeOptions.localProjectId !== undefined
+        ? { localProjectId: wakeOptions.localProjectId }
+        : {}),
+      callerObservedOffline,
+    });
+  const callEnsureAwake = (callerObservedOffline: boolean) => {
+    const memo = wakeOptions.memo;
+    if (!memo) return runEnsureAwake(callerObservedOffline);
+    const memoKey = `${args.machineId}\0${wakeOptions.requesterUserId ?? ''}\0${wakeOptions.localProjectId ?? ''}\0${callerObservedOffline ? '1' : '0'}`;
+    let pending = memo.get(memoKey);
+    if (!pending) {
+      const request = runEnsureAwake(callerObservedOffline).catch((error: unknown) => {
+        if (memo.get(memoKey) === request) {
+          memo.delete(memoKey);
+        }
+        throw error;
+      });
+      pending = request;
+      memo.set(memoKey, request);
+    }
+    return pending;
+  };
+  if (presence === 'offline') {
+    if (rawHostType === 'user' || !args.auth.token || !LODY_AUTH_URL) {
+      throw new MachineOfflineError({ machineId: args.machineId });
+    }
+    let wakeResult: EnsureCloudMachineAwakeForCliResult | null;
+    try {
+      wakeResult = await callEnsureAwake(true);
+    } catch (error) {
+      if (isCloudMachineWakeAuthorizationError(error)) {
+        throw error;
+      }
+      throw new MachineOfflineError({
+        machineId: args.machineId,
+        ...(rawHostType === 'cloud'
+          ? { detail: `Cloud Machine wake failed: ${formatErrorMessage(error)}` }
+          : {}),
+      });
+    }
+    if (wakeResult?.kind === 'cloud_machine' && wakeResult.wakeable) {
+      return 'unknown';
+    }
+    throw new MachineOfflineError({
+      machineId: args.machineId,
+      ...(wakeResult?.kind === 'cloud_machine'
+        ? { detail: `Cloud Machine is not wakeable (${wakeResult.lifecycleState})` }
+        : {}),
+    });
+  }
+  if (rawHostType === 'cloud' && args.auth.token && LODY_AUTH_URL) {
+    try {
+      await callEnsureAwake(false);
+    } catch (error) {
+      getLogger('session').warn(
+        `[session] Best-effort Cloud Machine wake failed for ${args.machineId}: ${formatErrorMessage(error)}`
+      );
+    }
+  }
   return presence;
 }
 
@@ -4125,12 +4239,23 @@ async function resolveCreateContext(args: {
     machineId: targetMachine.id,
     requester: args.requester,
   });
-  if (args.skipMachineAvailabilityCheck !== true) {
+  if (
+    args.skipMachineAvailabilityCheck !== true &&
+    args.options.cloudMachineWakeSatisfied !== true
+  ) {
+    const wakeLocalProjectId =
+      parentSession?.project?.kind === 'local'
+        ? parentSession.project.localProjectId
+        : normalizedLocalProject;
     await ensureTargetMachineNotOffline({
       auth: args.auth,
       workspaceId,
       machineId: targetMachine.id,
       manager: args.manager,
+      wakeCloudMachine: {
+        requesterUserId,
+        ...(wakeLocalProjectId ? { localProjectId: wakeLocalProjectId } : {}),
+      },
     });
   }
   const agentConfig = await resolveAgentConfigForCreate({
@@ -4882,6 +5007,7 @@ export async function validateSessionChatTarget(args: {
   requesterUserIdOverride?: string;
   delegatedRequester?: DelegatedSessionRequester;
   workspaceMetaPrewriteSatisfied?: boolean;
+  wakeMemo?: CloudMachineWakeMemo;
 }): Promise<SessionMeta> {
   const requester = resolveSessionRequester(
     args.auth,
@@ -4895,6 +5021,7 @@ export async function validateSessionChatTarget(args: {
     sessionId: args.sessionId,
     requester,
     workspaceMetaPrewriteSatisfied: args.workspaceMetaPrewriteSatisfied,
+    wakeMemo: args.wakeMemo,
   });
 }
 
@@ -4905,6 +5032,7 @@ async function validateSessionChatTargetForRequester(args: {
   sessionId: SessionId;
   requester: ResolvedSessionRequester;
   workspaceMetaPrewriteSatisfied?: boolean;
+  wakeMemo?: CloudMachineWakeMemo;
 }): Promise<SessionMeta> {
   let needsMetaSync = args.workspaceMetaPrewriteSatisfied !== true;
   if (needsMetaSync) {
@@ -4943,6 +5071,13 @@ async function validateSessionChatTargetForRequester(args: {
     workspaceId: args.workspace.id as WorkspaceId,
     machineId: session.machineId,
     manager: args.manager,
+    wakeCloudMachine: {
+      requesterUserId: args.requester.userId,
+      ...(session.project?.kind === 'local'
+        ? { localProjectId: session.project.localProjectId }
+        : {}),
+      ...(args.wakeMemo ? { memo: args.wakeMemo } : {}),
+    },
   });
   return session;
 }
@@ -5289,8 +5424,7 @@ export async function sendSessionChatResult(
       });
       return withDelivery(result, deliveryFromSteerResponse(response));
     }
-    // Bound setup separately: cold connections must not consume the offer's
-    // five-second response budget. Late setup must never send after fallback.
+    // Bound setup separately. Late setup must never send after fallback.
     let accepting = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const inputConfig = steerInputConfig;
@@ -5301,7 +5435,12 @@ export async function sendSessionChatResult(
       }, REMOTE_STEER_CONNECT_TIMEOUT_MS);
     });
     const request = withMachineRpcClient(
-      { auth, workspaceId: workspace.id as WorkspaceId, machineId: session.machineId },
+      {
+        auth,
+        workspaceId: workspace.id as WorkspaceId,
+        control: { session, manager },
+        machineId: session.machineId,
+      },
       async (client) => {
         if (!accepting) return null;
         clearTimeout(timer);
@@ -5313,7 +5452,7 @@ export async function sendSessionChatResult(
           userId: requesterUserId,
           timestamp: userTurn.timestamp,
           inputConfig,
-          timeoutMs: 5_000,
+          timeoutMs: client.sessionSteerTimeoutMs ?? 5_000,
         });
       }
     );
@@ -5410,7 +5549,7 @@ export async function sendSessionChatResult(
       delegatedRequester?.author?.sessionId !== sessionId
     ) {
       try {
-        const stopped = remoteMachine
+        const stopped = !localHost
           ? await requestRemoteChatInterrupt(
               auth,
               workspace.id as WorkspaceId,
@@ -5419,8 +5558,8 @@ export async function sendSessionChatResult(
               sessionId,
               activeTurnId
             )
-          : localHost?.readActiveTurnId(sessionId) === activeTurnId &&
-            (await localHost.cancelSession?.(sessionId, activeTurnId))?.success;
+          : localHost.readActiveTurnId(sessionId) === activeTurnId &&
+            (await localHost.cancelSession?.(sessionId, activeTurnId, 'interrupt'))?.success;
         if (stopped) ordinaryDelivery = 'interrupt_requested';
       } catch {
         // A missing stop reply does not undo the accepted chat.
@@ -6097,7 +6236,10 @@ const sessionChatCommand = new Command('chat')
     []
   )
   .option('--attach <path>', 'Attach a file from this machine; repeatable', collectListOption, [])
-  .option('--delivery-mode <mode>', 'Delivery mode for a busy target session: queue or steer')
+  .option(
+    '--delivery-mode <mode>',
+    'Delivery mode for a busy target session: queue, steer or interrupt (stop the current turn and send)'
+  )
   .option(
     '--steer',
     'Steer an active turn instead of queueing (shorthand for --delivery-mode steer)'
@@ -6161,7 +6303,7 @@ const sessionChatCommand = new Command('chat')
           });
           const shouldWaitForCompletion = shouldWaitForSessionCompletion(options);
           const result =
-            shouldWaitForCompletion && deliveryMode === 'queue'
+            shouldWaitForCompletion && deliveryMode !== 'steer'
               ? await sendSessionChatResult(
                   auth,
                   workspace,
@@ -6327,7 +6469,7 @@ export async function cancelSessionTurn(args: {
           })
         )
       : await withMachineRpcClient(
-          { auth, workspaceId, machineId: session.machineId },
+          { auth, workspaceId, control: { session, manager }, machineId: session.machineId },
           async (client) =>
             await client.requestSessionCancel({
               sessionId,

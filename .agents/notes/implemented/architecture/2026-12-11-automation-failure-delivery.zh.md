@@ -58,5 +58,17 @@ Translation: current
 - 合成覆盖：五次错误终态失败恰好接受一条携带冻结错误的 `automation.condition.failed`
   收据；位置参数形式的 `ctx.exec` 输入在第一次检查即以 `AUTOMATION_CHECK_INPUT_INVALID`
   失败（`automations.test.ts`）。
-- 限制：未做修复循环的活体 agent 复现；失败唤醒的取代行为由共享取代契约覆盖，
-  没有专门测试。
+- 当时的限制：未做修复循环的活体 agent 复现；失败唤醒的取代行为由共享取代契约
+  覆盖，没有专门测试。
+
+## 补记（2026-12-18）：准入拒绝了它本应投递的失败唤醒
+
+第一次真实的终态失败证明上述投递从未启动：`automation.wait.ready` 只接纳
+`matched` 状态的等待，而失败续航的等待处于 `failed` 状态，于是被当作 `wait_revoked`
+拒绝，在 `blocked` 重试中空转，直到被手动取消。当时的合成覆盖止步于收据被接受，
+从未跑过真实的准入条件。现在该条件在同一收据身份下接纳 `failed` 等待，取代与
+外来收据仍然撤销准入，准入路径已有直接覆盖（`automations.test.ts`）。同一事故还
+暴露了面向用户的一半：`cancelWait` 对 `failed` 等待直接提前返回，结果卡片永远无法
+消除，且活动等待清单无论续航状态如何都永久保留失败等待。现在取消会把 matched/failed
+等待退到 `cancelled`——续航由运行时属主的 fencing 路径负责——已终结的等待在续航
+结算后离开清单。

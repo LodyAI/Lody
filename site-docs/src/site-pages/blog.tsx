@@ -3,8 +3,8 @@ import type { BlogEntry, BlogLocale } from '@site/lib/blog';
 import { brandTitle, pageHead } from '@site/lib/metadata';
 import type { SiteHead } from '@site/lib/metadata';
 import { buildLocaleAlternates, localeCode, SITE_LOCALES } from './shared';
-
-const SITE_URL = 'https://lody.ai';
+import { SITE_URL, absolutePageUrl, absoluteSiteUrl } from '@site/lib/site-url.mjs';
+import { articleBreadcrumbs } from '@site/lib/json-ld';
 
 const indexCopy: Record<
   BlogLocale,
@@ -84,21 +84,12 @@ const indexCopy: Record<
 
 const blogIndexAlternates = buildLocaleAlternates('/blog');
 
-/** Matches the canonical directory form emitted by `pageHead`. */
-function absolute(path: string): string {
-  const url = new URL(path, SITE_URL);
-  if (url.pathname !== '/' && !url.pathname.endsWith('/') && !/\.[^/]+$/u.test(url.pathname)) {
-    url.pathname += '/';
-  }
-  return url.toString();
-}
-
 function feedLink(locale: BlogLocale) {
   return {
     rel: 'alternate',
     type: 'application/rss+xml',
     title: indexCopy[locale].feedTitle,
-    href: absolute(indexCopy[locale].feedPath),
+    href: absoluteSiteUrl(indexCopy[locale].feedPath),
   };
 }
 
@@ -124,12 +115,12 @@ export function blogIndexHead(locale: BlogLocale, entries: BlogEntry[] = []): Si
       '@type': 'Blog',
       name: text.feedTitle,
       description: text.description,
-      url: absolute(text.path),
+      url: absolutePageUrl(text.path),
       inLanguage: localeCode(locale),
       blogPost: entries.map((entry) => ({
         '@type': 'BlogPosting',
         headline: entry.title,
-        url: absolute(entry.url),
+        url: absolutePageUrl(entry.url),
         ...(entry.date ? { datePublished: entry.date } : {}),
         ...(entry.description ? { description: entry.description } : {}),
       })),
@@ -158,28 +149,32 @@ export function blogPostHead(locale: BlogLocale, data: BlogEntry): SiteHead {
     image: data.image,
     alternates: buildLocaleAlternates(`/blog/${data.slug}`),
     links: allFeedLinks(locale),
-    jsonLd: {
-      '@context': 'https://schema.org',
-      '@type': 'BlogPosting',
-      headline: data.title,
-      url: absolute(data.url),
-      mainEntityOfPage: absolute(data.url),
-      inLanguage: localeCode(locale),
-      ...(data.description ? { description: data.description } : {}),
-      ...(data.date ? { datePublished: data.date } : {}),
-      ...(data.image ? { image: absolute(data.image) } : {}),
-      ...(data.tag ? { articleSection: data.tag } : {}),
-      author: {
-        '@type': data.author === undefined ? 'Organization' : 'Person',
-        name: data.author ?? 'Lody',
-        ...(data.authorLink ? { url: data.authorLink } : {}),
+    jsonLd: [
+      articleBreadcrumbs(indexCopy[locale].feedTitle, indexCopy[locale].path, data.title, data.url),
+      {
+        '@context': 'https://schema.org',
+        '@type': 'BlogPosting',
+        headline: data.title,
+        url: absolutePageUrl(data.url),
+        mainEntityOfPage: absolutePageUrl(data.url),
+        inLanguage: localeCode(locale),
+        ...(data.description ? { description: data.description } : {}),
+        ...(data.date ? { datePublished: data.date } : {}),
+        ...(data.image ? { image: absoluteSiteUrl(data.image) } : {}),
+        ...(data.tag ? { articleSection: data.tag } : {}),
+        author: {
+          '@type':
+            !data.author || data.authorLink === absolutePageUrl('/') ? 'Organization' : 'Person',
+          name: data.author ?? 'Lody',
+          ...(data.authorLink ? { url: data.authorLink } : {}),
+        },
+        publisher: {
+          '@type': 'Organization',
+          name: 'Lody',
+          url: SITE_URL,
+        },
       },
-      publisher: {
-        '@type': 'Organization',
-        name: 'Lody',
-        url: SITE_URL,
-      },
-    },
+    ],
   });
 }
 

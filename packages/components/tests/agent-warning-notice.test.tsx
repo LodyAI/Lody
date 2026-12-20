@@ -39,6 +39,7 @@ describe('AgentWarningNotice', () => {
       'check what already ran and continue in a new session',
     ],
     ['sessionTerminationFailed', 'Could not stop the task', 'The task may still be running'],
+    ['sandboxUnavailable', 'Sandbox unavailable', 'running without a sandbox'],
   ])('keeps %s visible with its raw error and recovery guidance', (source, title, guidance) => {
     const error =
       source === 'sessionStopTimedOut' ? 'ACP prompt cancellation timed out' : RAW_MESSAGE;

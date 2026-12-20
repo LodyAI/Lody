@@ -107,7 +107,7 @@ export function makeEncryptedRpcReceiver(options: {
       return;
     }
     if (!deliver) return yield* Effect.fail(new Error('e2ee_rpc_unavailable'));
-    yield* deliver.deliver(options.native.responseStream(opened.requesterDevice), {
+    yield* deliver.deliver(options.native.responseStream(opened), {
       id: opened.requestId,
       frame: Buffer.from(saved).toString('hex'),
     });

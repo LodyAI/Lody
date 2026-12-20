@@ -72,6 +72,20 @@ function isLocalProjectDirectoryListResult(value) {
   );
 }
 
+function isOptionalProjectSkillLockfileMeta(value) {
+  if (typeof value === 'undefined') {
+    return true;
+  }
+  return (
+    isObjectRecord(value) &&
+    typeof value.source === 'string' &&
+    typeof value.sourceType === 'string' &&
+    isOptionalString(value.ref) &&
+    isOptionalString(value.commit) &&
+    isOptionalString(value.skillPath)
+  );
+}
+
 function isProjectSkillsResult(value) {
   return (
     isObjectRecord(value) &&
@@ -81,6 +95,9 @@ function isProjectSkillsResult(value) {
         isObjectRecord(group) &&
         (group.scope === 'project' || group.scope === 'global' || group.scope === 'system') &&
         typeof group.dir === 'string' &&
+        (typeof group.sourceKind === 'undefined' ||
+          group.sourceKind === 'directory' ||
+          group.sourceKind === 'lockfile') &&
         Array.isArray(group.skills) &&
         group.skills.every(
           (skill) =>
@@ -96,7 +113,8 @@ function isProjectSkillsResult(value) {
             typeof skill.isSymlink === 'boolean' &&
             (typeof skill.symlinkTarget === 'undefined' ||
               typeof skill.symlinkTarget === 'string') &&
-            (typeof skill.content === 'undefined' || typeof skill.content === 'string')
+            (typeof skill.content === 'undefined' || typeof skill.content === 'string') &&
+            isOptionalProjectSkillLockfileMeta(skill.lockfile)
         ) &&
         typeof group.truncated === 'boolean' &&
         (typeof group.skippedExternalSymlinks === 'undefined' ||

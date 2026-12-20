@@ -28,6 +28,7 @@ export class SessionPresenceLegacyFailure extends Error {
 export class SessionActivePresenceControllerLegacy {
   private readonly scope = Effect.runSync(Scope.make());
   private readonly legacyScopes = new Map<SessionId, Scope.Closeable>();
+  private readonly permissionWaitScopes = new Map<SessionId, Set<Scope.Closeable>>();
   private readonly monitoring = new Set<Promise<void>>();
   private closing?: Promise<void>;
   readonly native: SessionActivePresenceService;
@@ -89,8 +90,44 @@ export class SessionActivePresenceControllerLegacy {
     }
   }
 
+  /**
+   * Mark a permission wait for Legacy callers. Sets active-turn phase to
+   * `requestPermission` when leased AND holds a scoped out-of-turn fallback so
+   * background continuations still publish `requestPermission`. Returns an
+   * idempotent release callback.
+   */
+  beginPermissionWait(sessionId: SessionId): () => void {
+    this.setPhase(sessionId, 'requestPermission');
+    const scope = Effect.runSync(Scope.make());
+    Effect.runSync(Scope.provide(this.native.holdPermissionWait(sessionId), scope));
+    const scopes = this.permissionWaitScopes.get(sessionId) ?? new Set<Scope.Closeable>();
+    scopes.add(scope);
+    this.permissionWaitScopes.set(sessionId, scopes);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const tracked = this.permissionWaitScopes.get(sessionId);
+      tracked?.delete(scope);
+      if (tracked && tracked.size === 0) {
+        this.permissionWaitScopes.delete(sessionId);
+      }
+      Effect.runSync(Scope.close(scope, Exit.void));
+    };
+  }
+
+  private clearPermissionWaits(sessionId: SessionId): void {
+    const scopes = this.permissionWaitScopes.get(sessionId);
+    if (!scopes) return;
+    this.permissionWaitScopes.delete(sessionId);
+    for (const scope of scopes) {
+      Effect.runSync(Scope.close(scope, Exit.void));
+    }
+  }
+
   /** An exit/archive/GC callback cannot release a visible Turn's native lease. */
   clearUnleased(sessionId: SessionId): void {
+    this.clearPermissionWaits(sessionId);
     const scope = this.legacyScopes.get(sessionId);
     if (!scope) return;
     Effect.runSync(Scope.close(scope, Exit.void));
@@ -98,7 +135,12 @@ export class SessionActivePresenceControllerLegacy {
   }
 
   clearAllUnleased(): void {
-    for (const sessionId of this.legacyScopes.keys()) this.clearUnleased(sessionId);
+    for (const sessionId of new Set([
+      ...this.legacyScopes.keys(),
+      ...this.permissionWaitScopes.keys(),
+    ])) {
+      this.clearUnleased(sessionId);
+    }
   }
 
   setPhase(sessionId: SessionId, phase: SessionActivePresencePhase | null, detail?: string): void {

@@ -47,7 +47,7 @@ navigation, in 16px boxes. Every page header that offers to show a hidden sideba
 Cuida's source and Apache-2.0 license are retained beside the icon component.
 
 The Add folder and view controls use Lucide `FolderPlus` and `SlidersHorizontal`
-with 16px boxes and a 1.5 stroke width. Section-header actions both use the `mini`
+with 16px boxes and a 1.5 stroke width. Section-header actions use the `mini`
 ghost Button: 24px square, 6px corner radius, and shared colors and hover treatment.
 The filter accepts `triggerSize` so callers use the Button size contract rather than
 overriding its dimensions with CSS.
@@ -78,8 +78,13 @@ actions remain available in every mode: rename, pin, archive, copy URL, copy
 branch, and open PR. [`loro-sidebar.tsx`](loro-sidebar.tsx) passes these actions
 to the corresponding row lists.
 
-The sidebar filter menu is one flat list: the View and Tasks pickers open submenus that carry the current
-value beside their labels, and each second-line segment has a switch row —
+The sidebar filter menu is one flat list: the View, Tasks, and (when a workspace has
+two or more online or session-bearing machines) Machine pickers open submenus that
+carry the current value beside their labels. Machine selections persist per workspace
+(`taskMachineSelectionAtom`), auto-prune removed machines, narrow every organize mode
+and pinned section (counting hidden pinned rows under `scopeHiddenCounts`), and render
+a clearable `SidebarMachineFilterBar` above the desktop list beside
+`SidebarOwnerFilterBar`. Each second-line segment has a switch row —
 `Show Project` (folder / muted GitHub owner mark + project name) and
 `Show Branch`. Both switches are persistent content preferences and stay
 interactive in every organize mode — each segment appears on the rows that
@@ -97,6 +102,16 @@ conversations, whatever the switch says. Under `Actions`, `Mark all as read`
 closes the menu, writes a read receipt for every unread row in the current task
 scope across all organize modes (including local projects, woken snoozes, open
 child Tabs, and collapsed groups), and stays disabled while nothing is unread.
+
+On desktop, hovering a section header or focusing its **…** button reveals the
+section menu (`sidebar-section-menu.tsx`). Its **Mark all as read** uses the same
+receipts, restricted to the section after filtering and before collapse or preview
+limits. Project, repository and pin section menus keep their existing actions.
+In every organize mode, **Settled → Archive** targets manageable conversations in
+that section, either all or those settled strictly more than 30 or 7 days ago.
+The archive path checks each conversation's current settlement and Tab activity
+again before writing. Independently opened conversations qualify separately.
+
 A new or unset branch preference
 starts off; a previously saved choice is preserved. See the [default decision](../../../../.agents/notes/implemented/feature/2026-10-19-sidebar-branch-details-off-by-default.md).
 GitHub owner marks keep their original colors at a fixed

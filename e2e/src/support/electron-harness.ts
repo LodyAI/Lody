@@ -306,6 +306,7 @@ export class ElectronHarness {
         ...(options.telemetry || process.env.LODY_ACCEPTANCE_ROUND_ID
           ? ['--js-flags=--expose-gc']
           : []),
+        ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
         ...(process.platform === 'linux' && process.env.CI ? ['--no-sandbox'] : []),
         ...(options.remoteDebuggingPort
           ? [`--remote-debugging-port=${options.remoteDebuggingPort}`]

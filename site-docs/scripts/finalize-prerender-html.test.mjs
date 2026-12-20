@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   documentOwnsPageStylesheet,
   finalizePrerenderHtml,
+  legacyPageRedirects,
   injectLandingFirstPaintStyle,
   isCriticalModulePreloadHref,
   isLandingDocument,
@@ -56,11 +57,12 @@ await test('stripNonCriticalModulePreload keeps runtime and drops route chunks',
 });
 
 const landingHtml = `<!DOCTYPE html><html><head>
+<meta charSet="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
 <link rel="stylesheet" href="/assets/index.css"/>
 <link rel="stylesheet" href="/assets/pricing-abc.css"/>
 <link rel="preload" href="/_docs-assets/logo-96.png" as="image"/>
 </head><body>
-<h1 class="underwater-hero__title">Share coding agents</h1>
+<h1 class="landing-hero__title">Share coding agents</h1>
 </body></html>`;
 
 const docsHtml = `<!DOCTYPE html><html><head>
@@ -98,10 +100,17 @@ await test('page-only stylesheets are pricing and legal chunks', () => {
   assert.equal(isPageOnlyStylesheetHref('/assets/index.css'), false);
 });
 
+await test('landing pages keep UTF-8 and the mobile viewport ahead of the inlined styles', () => {
+  const next = finalizePrerenderHtml(landingHtml, '.hero{margin:0}'.repeat(100));
+  const start = Buffer.from(next).subarray(0, 1024).toString();
+  assert.match(start, /<meta charSet="utf-8"\/>/u);
+  assert.match(start, /<meta name="viewport" content="width=device-width, initial-scale=1"\/>/u);
+});
+
 await test('landing first paint inlines critical CSS and defers every stylesheet', () => {
-  const next = finalizePrerenderHtml(landingHtml, '/* c */ .underwater-hero__title{color:red}');
+  const next = finalizePrerenderHtml(landingHtml, '/* c */ .landing-hero__title{color:red}');
   assert.match(next, /data-landing-first-paint/u);
-  assert.match(next, /\.underwater-hero__title\{color:red\}/u);
+  assert.match(next, /\.landing-hero__title\{color:red\}/u);
   assert.match(next, /data-lody-defer-css/u);
   assert.match(next, /data-lody-apply-css/u);
   assert.doesNotMatch(next, /onload="this\.media='all'"/u);
@@ -173,4 +182,17 @@ await test('stripLandingImagePreloads leaves docs preloads alone', () => {
     '<link rel="preload" href="/_docs-assets/logo-96.png" as="image"/></head>'
   );
   assert.equal(stripLandingImagePreloads(withLogo), withLogo);
+});
+
+test('legacy HTML links go directly to the matching language without redirecting noindex pages', () => {
+  const rules = legacyPageRedirects([
+    '/',
+    '/download',
+    '/zh/docs/github',
+    '/404',
+    '/zh/home',
+    '/download/nightly',
+    '/changelog/v1',
+  ]);
+  assert.equal(rules, '/download.html /download/ 301\n/zh/docs/github.html /zh/docs/github/ 301\n');
 });

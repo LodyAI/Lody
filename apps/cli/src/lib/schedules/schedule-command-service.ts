@@ -3,6 +3,7 @@ import {
   DEFAULT_SCHEDULE_DESTINATION,
   applyScheduleRecurrence,
   canonicalScheduleJson,
+  extractScheduleAgentRunConfig,
   getDeviceTimeZone,
   getMachineRoomId,
   getMachineFlockDocId,
@@ -14,11 +15,13 @@ import {
   isLoroRepoDocDeleted,
   isWorkspaceServicePrincipalForWorkspace,
   machineSupportsManagedCloudSchedules,
+  machineSupportsScheduleAgentRoleProtocol,
   machineSupportsScheduleMcpProtocol,
   machineSupportsSchedulesProtocol,
   ScheduleRuntimeRowSchema,
   previewSchedule,
   readMachineFlockRowsFromFlock,
+  ScheduleAgentSchema,
   ScheduleCommandSchema,
   ScheduleDefinitionSchema,
   ScheduledMessageSchema,
@@ -97,6 +100,7 @@ const saveMatchesCommittedReplay = (args: {
     ...draft,
     title: draft.title.trim(),
     trigger: ScheduleTriggerSchema.parse(draft.trigger),
+    agent: ScheduleAgentSchema.parse(draft.agent),
     ...(draft.mcpServerIds !== undefined
       ? { mcpServerIds: ScheduleDefinitionSchema.shape.mcpServerIds.parse(draft.mcpServerIds) }
       : {}),
@@ -432,6 +436,12 @@ export async function executeScheduleCommand(
       : existingDocument?.definition.mcpServerIds !== undefined;
   if (needsTarget && needsScheduleMcp && !machineSupportsScheduleMcpProtocol(machine))
     throw new Error('Update the target machine CLI to configure MCP servers for schedules');
+  const needsScheduleAgentRole =
+    command.action === 'create' || command.action === 'edit'
+      ? command.draft.agent.agentRole !== undefined
+      : existingDocument?.definition.agent.agentRole !== undefined;
+  if (needsTarget && needsScheduleAgentRole && !machineSupportsScheduleAgentRoleProtocol(machine))
+    throw new Error('Update the target machine CLI to use Agent Roles for schedules');
   const now = getServerNow();
   if (command.action === 'create' || command.action === 'edit') {
     if (!machine) throw new Error('Target machine is unavailable');
@@ -489,7 +499,7 @@ export async function executeScheduleCommand(
         },
         dispatchConfig: {
           ...resolveTurnDispatchConfig({}),
-          ...draft.agent,
+          ...extractScheduleAgentRunConfig(draft.agent),
           ...(draft.mcpServerIds !== undefined ? { mcpServerIds: draft.mcpServerIds } : {}),
         },
         skipMachineAvailabilityCheck: true,

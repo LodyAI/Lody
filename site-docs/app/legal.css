@@ -1,19 +1,6 @@
-/* Theme via the `--landing-*` tokens (defined on `.landing-page-root`, which
-   LegalPage also carries): they flip with `html.dark`, unlike the `:root`
-   shadcn tokens that stay dark in both themes. */
-.legal-page-root {
-  min-height: 100vh;
-  background: hsl(var(--landing-bg));
-  color: hsl(var(--landing-ink));
-}
-
-.legal-page {
-  width: min(48rem, calc(100% - 2rem));
-  margin: 0 auto;
-  padding: 6.5rem 0 4rem;
-}
-
 .legal-page__article {
+  max-width: 736px;
+  overflow-wrap: anywhere;
   margin: 0 auto;
 }
 
@@ -71,7 +58,7 @@
 }
 
 .legal-page__body :where(a) {
-  color: hsl(var(--landing-primary));
+  color: inherit;
   text-decoration: underline;
   text-underline-offset: 0.15em;
 }

@@ -331,6 +331,8 @@ describe('presence helpers', () => {
     expect(findFreshMachinePresenceState(states, machineId, 100, 20)?.instanceId).toBe(
       freshInstance
     );
+    expect(findFreshSessionPresenceState(states, sessionId, 70, 20)).toBeUndefined();
+    expect(findFreshSessionPresenceState(states, sessionId, 110, 20)).toBeUndefined();
     expect(findFreshSessionPresenceState(states, sessionId, 100, 20)?.status).toEqual({
       type: 'running',
       activity: 'image_generation',

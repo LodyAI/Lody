@@ -1,0 +1,461 @@
+use super::{CloudCoordinator, CloudSessionRuntime, CloudSyncHandle};
+use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
+use crate::cloud_link::E2eeWorkspaceAccessProvider;
+use crate::cloud_monitor::CloudMachineMonitor;
+use crate::convex_client::{ConvexAsyncClient, discover_cloud_catalog_with_e2ee_blocking};
+use crate::loro_streams::StreamsHttpClient;
+use lody_ports::{
+    PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap, RemoteSyncBridge,
+    RemoteSyncContext, RemoteSyncHandle,
+};
+use parking_lot::{Mutex, RwLock};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio_util::sync::CancellationToken;
+
+pub struct CloudSyncBridge {
+    env: CloudEnvConfig,
+    cfg: Arc<RwLock<CloudSessionConfig>>,
+    reload_lock: Arc<Mutex<()>>,
+    api_base_url: String,
+    convex_base_url: String,
+    auth_base_url: String,
+    fixed_profile: Option<lody_core::ServerProfile>,
+    data_dir: PathBuf,
+    convex: Arc<RwLock<Arc<ConvexAsyncClient>>>,
+    auth_revoked: Arc<AtomicBool>,
+    e2ee_provider: Arc<RwLock<Option<Arc<dyn E2eeWorkspaceAccessProvider>>>>,
+    pending_downgrade_conflicts: Arc<RwLock<Vec<String>>>,
+    e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
+}
+
+impl CloudSyncBridge {
+    pub fn from_env_and_data_dir(env: CloudEnvConfig, data_dir: &Path) -> Option<Arc<Self>> {
+        Self::from_env_with_ca(env, data_dir, None)
+    }
+
+    pub fn from_env_with_ca(
+        env: CloudEnvConfig,
+        data_dir: &Path,
+        ca: Option<std::path::PathBuf>,
+    ) -> Option<Arc<Self>> {
+        let mut cfg = CloudSessionConfig::resolve(&env, data_dir)?;
+        cfg.network.custom_ca_bundle_path = ca;
+        let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).ok()?);
+        let api_base_url = cfg.api_base_url.clone();
+        let convex_base_url = cfg.convex_base_url.clone();
+        let auth_base_url = cfg.auth_base_url.clone();
+        Some(Arc::new(Self {
+            env,
+            cfg: Arc::new(RwLock::new(cfg)),
+            reload_lock: Arc::new(Mutex::new(())),
+            api_base_url,
+            convex_base_url,
+            auth_base_url,
+            fixed_profile: None,
+            data_dir: data_dir.to_path_buf(),
+            convex: Arc::new(RwLock::new(convex)),
+            auth_revoked: Arc::new(AtomicBool::new(false)),
+            e2ee_provider: Arc::new(RwLock::new(None)),
+            pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
+            e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
+        }))
+    }
+
+    /// Builds a [`CloudSyncBridge`] pinned strictly to an explicit persisted [`lody_core::ServerProfile`],
+    /// rejecting any conflicting `HostEnv` URLs instead of connecting to an unintended backend.
+    pub fn from_profile_and_env(
+        profile: &lody_core::ServerProfile,
+        env: &CloudEnvConfig,
+        effective_data_dir: &Path,
+    ) -> PortResult<Option<Arc<Self>>> {
+        let Some(cfg) = CloudSessionConfig::resolve_from_profile(profile, env, effective_data_dir)?
+        else {
+            return Ok(None);
+        };
+        let convex = Arc::new(ConvexAsyncClient::new(cfg.clone())?);
+        let api_base_url = cfg.api_base_url.clone();
+        let convex_base_url = cfg.convex_base_url.clone();
+        let auth_base_url = cfg.auth_base_url.clone();
+        Ok(Some(Arc::new(Self {
+            env: env.clone(),
+            cfg: Arc::new(RwLock::new(cfg)),
+            reload_lock: Arc::new(Mutex::new(())),
+            api_base_url,
+            convex_base_url,
+            auth_base_url,
+            fixed_profile: Some(profile.clone()),
+            data_dir: effective_data_dir.to_path_buf(),
+            convex: Arc::new(RwLock::new(convex)),
+            auth_revoked: Arc::new(AtomicBool::new(false)),
+            e2ee_provider: Arc::new(RwLock::new(None)),
+            pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
+            e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
+        })))
+    }
+
+    /// Attaches an [`E2eeWorkspaceAccessProvider`] so encrypted workspaces route CRDT + Roost `:sh:`
+    /// streams strictly onto the `"lody-ec"` bucket, mint tokens via `e2eeContent:contentStreamsToken`,
+    /// and immediately halt remote pulls when mount safety states require it.
+    pub fn set_e2ee_provider(&self, provider: Option<Arc<dyn E2eeWorkspaceAccessProvider>>) {
+        if let Some(ref p) = provider {
+            let pending: Vec<String> = {
+                let mut guard = self.pending_downgrade_conflicts.write();
+                std::mem::take(&mut *guard)
+            };
+            if !pending.is_empty() {
+                p.record_catalog_downgrade_conflicts(&pending);
+            }
+        }
+        *self.e2ee_provider.write() = provider;
+    }
+
+    /// Builder-style convenience wrapper around [`Self::set_e2ee_provider`].
+    #[must_use]
+    pub fn with_e2ee_provider(
+        self: Arc<Self>,
+        provider: Arc<dyn E2eeWorkspaceAccessProvider>,
+    ) -> Arc<Self> {
+        self.set_e2ee_provider(Some(provider));
+        self
+    }
+
+    fn resolve_current_session(&self, data_dir: &Path) -> PortResult<Option<CloudSessionConfig>> {
+        let _guard = self.reload_lock.lock();
+        let active_cfg = self.cfg.read().clone();
+        let expectation = active_cfg.binding_expectation(
+            self.fixed_profile.as_ref(),
+            active_cfg.credentials.user_id.as_deref(),
+            None,
+            BTreeSet::new(),
+        );
+        let reloaded = active_cfg.reload_bound_credentials(
+            data_dir,
+            Some(&self.env),
+            self.fixed_profile.as_ref(),
+            &expectation,
+        )?;
+        if let Some(ref next_cfg) = reloaded
+            && next_cfg.credentials.token != active_cfg.credentials.token
+        {
+            let next_convex = Arc::new(ConvexAsyncClient::new(next_cfg.clone())?);
+            *self.cfg.write() = next_cfg.clone();
+            *self.convex.write() = next_convex;
+        }
+        Ok(reloaded)
+    }
+
+    /// Returns the configured API/server origin for this sync bridge.
+    pub fn api_base_url(&self) -> &str {
+        &self.api_base_url
+    }
+
+    /// Returns the configured Convex control-plane URL for this sync bridge.
+    pub fn convex_base_url(&self) -> &str {
+        &self.convex_base_url
+    }
+
+    /// Returns the configured auth issuer URL for this sync bridge.
+    pub fn auth_base_url(&self) -> &str {
+        &self.auth_base_url
+    }
+
+    /// Builds a [`crate::cloud_attachments::CloudAttachmentClient`] sharing this bridge's live
+    /// reloaded cloud credentials.
+    pub fn attachment_client(&self) -> PortResult<crate::cloud_attachments::CloudAttachmentClient> {
+        let cfg = self.cfg.read().clone();
+        let client = match &self.fixed_profile {
+            Some(profile) => crate::cloud_attachments::CloudAttachmentClient::from_profile(
+                profile,
+                Some(cfg.credentials.token),
+            )?,
+            None => crate::cloud_attachments::CloudAttachmentClient::new(
+                &cfg.api_base_url,
+                Some(cfg.credentials.token),
+                &cfg.network,
+            )?,
+        };
+        Ok(client.with_shared_convex(Arc::clone(&self.convex)))
+    }
+
+    /// Builds a [`lody_ports::BackendPort`] sharing this bridge's resolved cloud session,
+    /// HTTP/Convex client connection, and live auth-revocation flag.
+    pub fn backend_port(
+        &self,
+        clock: Arc<dyn lody_ports::ClockPort>,
+    ) -> PortResult<Arc<dyn lody_ports::BackendPort>> {
+        let control = match &self.fixed_profile {
+            Some(profile) => {
+                crate::control_backend::ConvexControlBackend::from_profile_and_shared_client(
+                    profile.clone(),
+                    Arc::clone(&self.convex),
+                    clock,
+                    Some(Arc::clone(&self.auth_revoked)),
+                )?
+            }
+            None => {
+                let cfg = self.cfg.read().clone();
+                crate::control_backend::ConvexControlBackend::from_cloud_shared_client(
+                    &cfg,
+                    Arc::clone(&self.convex),
+                    clock,
+                    Some(Arc::clone(&self.auth_revoked)),
+                )?
+            }
+        };
+        Ok(Arc::new(
+            crate::control_backend::ControlBackendPortAdapter::new(Arc::new(control)),
+        ))
+    }
+}
+
+impl RemoteSyncBridge for CloudSyncBridge {
+    fn code_collab_streams_auth(
+        &self,
+        writes_enabled: bool,
+    ) -> Option<Arc<dyn lody_ports::CodeCollabV3StreamsAuthPort>> {
+        super::code_collab_v3_streams::cloud_verifier(
+            Arc::clone(&self.convex),
+            Arc::clone(&self.auth_revoked),
+            writes_enabled,
+        )
+    }
+
+    fn bootstrap_catalog(
+        &self,
+        data_dir: &Path,
+        machine_id: &str,
+    ) -> PortResult<Option<RemoteCatalogBootstrap>> {
+        let Some(cfg) = self.resolve_current_session(data_dir)? else {
+            return Ok(None);
+        };
+        match discover_cloud_catalog_with_e2ee_blocking(&cfg, Some((data_dir, machine_id))) {
+            Ok(discovery) => {
+                if !discovery.downgrade_conflicts.is_empty() {
+                    let conflict_ids: Vec<String> = discovery
+                        .downgrade_conflicts
+                        .iter()
+                        .map(|c| c.workspace_id.clone())
+                        .collect();
+                    if let Some(provider) = self.e2ee_provider.read().as_ref() {
+                        provider.record_catalog_downgrade_conflicts(&conflict_ids);
+                    } else {
+                        *self.pending_downgrade_conflicts.write() = conflict_ids;
+                    }
+                }
+                *self.e2ee_workspace_roles.write() = discovery
+                    .e2ee_workspaces
+                    .iter()
+                    .map(|ws| (ws.workspace_id.clone(), ws.role.clone()))
+                    .collect();
+                let bootstrap = discovery.bootstrap;
+                let expected_user_id = self.cfg.read().credentials.user_id.clone();
+                if let Some(expected_user) = expected_user_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !bootstrap.user_id.trim().is_empty()
+                    && bootstrap.user_id.trim() != expected_user
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        format!(
+                            "discovered catalog account '{}' does not match bound account '{}'",
+                            bootstrap.user_id, expected_user
+                        ),
+                    ));
+                }
+                self.auth_revoked.store(false, Ordering::SeqCst);
+                Ok(Some(bootstrap))
+            }
+            Err(err) => {
+                if err.disposition.is_auth_revoked() {
+                    self.auth_revoked.store(true, Ordering::SeqCst);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn start(&self, ctx: RemoteSyncContext) -> PortResult<Arc<dyn RemoteSyncHandle>> {
+        let cfg = self
+            .resolve_current_session(&self.data_dir)?
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "cloud credentials missing when starting cloud sync bridge",
+                )
+            })?;
+        let rt = tokio::runtime::Handle::try_current().map_err(|e| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("cloud bridge requires tokio runtime: {e}"),
+            )
+        })?;
+        let convex = Arc::clone(&self.convex.read());
+        let streams = StreamsHttpClient::new(&cfg.network)?;
+        let root_cancel = CancellationToken::new();
+        let monitor = CloudMachineMonitor::new(
+            ctx.machine_id.clone(),
+            ctx.machine_monitor_sampler.clone(),
+            Arc::clone(&ctx.clock),
+            streams.clone(),
+        );
+        let presence_instance_id = ctx.ids.next_uuid();
+        let initial_cloud_user_id = cfg
+            .credentials
+            .user_id
+            .clone()
+            .filter(|user_id| !user_id.trim().is_empty())
+            .unwrap_or_else(|| ctx.bootstrap.user_id.clone());
+        let initial_workspaces = ctx
+            .bootstrap
+            .workspaces
+            .iter()
+            .map(|workspace| (workspace.workspace_id.clone(), workspace.role.clone()))
+            .collect();
+        let roost = Arc::new(crate::roost_transport::RoostTransportCoordinator::new(
+            Arc::clone(&ctx.sync_port),
+            Arc::clone(&ctx.clock),
+            ctx.room_changed_notifier.clone(),
+            Arc::clone(&ctx.local_push_sink),
+            streams.clone(),
+            &cfg.network,
+            Arc::clone(&convex),
+            ctx.machine_id.clone(),
+        )?);
+        roost.set_e2ee_provider(self.e2ee_provider.read().clone());
+        let session = CloudSessionRuntime::from_shared(
+            Arc::clone(&self.convex),
+            Arc::clone(&self.cfg),
+            Arc::clone(&self.reload_lock),
+            Some(self.env.clone()),
+            self.fixed_profile.clone(),
+            self.data_dir.clone(),
+        );
+        let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+        let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+        let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
+        let coordinator = Arc::new(CloudCoordinator {
+            ctx,
+            session,
+            streams,
+            roost,
+            monitor,
+            presence_instance_id,
+            root_cancel: root_cancel.clone(),
+            auth_revoked: Arc::clone(&self.auth_revoked),
+            e2ee_provider: Arc::clone(&self.e2ee_provider),
+            cloud_user_id: Mutex::new(initial_cloud_user_id),
+            workspace_links: Mutex::new(BTreeMap::new()),
+            sync_machines: Mutex::new(BTreeMap::new()),
+            rooms: Mutex::new(BTreeMap::new()),
+            synced_schedules: Mutex::new(BTreeSet::new()),
+            room_sync_generations: Mutex::new(BTreeMap::new()),
+            synced_remote_flocks: Mutex::new(BTreeSet::new()),
+            session_watchers: Mutex::new(BTreeMap::new()),
+            pending_offline_rooms: Mutex::new(BTreeMap::new()),
+            retained_observers: Mutex::new(BTreeMap::new()),
+            bootstrap_inflight: Mutex::new(BTreeSet::new()),
+            known_cloud_workspaces: Mutex::new(initial_workspaces),
+            e2ee_workspace_roles: Arc::clone(&self.e2ee_workspace_roles),
+            active_session_presence: Mutex::new(BTreeMap::new()),
+            presence_states: Mutex::new(BTreeMap::new()),
+            registration: super::registration::CloudRegistrationTracker::default(),
+            registration_wakeup_tx,
+            _registration_wakeup_rx,
+            catalog_wakeup_tx,
+            _catalog_wakeup_rx,
+            link_ready_tx,
+            _link_ready_rx,
+        });
+        coordinator.bind_roost_token_refresher();
+        let boot_coord = Arc::clone(&coordinator);
+        rt.spawn(async move {
+            boot_coord.bootstrap_all_workspaces().await;
+        });
+        let e2ee_watch_coord = Arc::clone(&coordinator);
+        rt.spawn(async move {
+            e2ee_watch_coord.watch_e2ee_state_loop().await;
+        });
+        let refresh_coord = Arc::clone(&coordinator);
+        rt.spawn(async move {
+            refresh_coord.refresh_catalog_loop().await;
+        });
+        Ok(Arc::new(CloudSyncHandle {
+            coordinator,
+            root_cancel,
+            rt,
+        }))
+    }
+}
+
+impl CloudCoordinator {
+    pub(super) fn e2ee_unlocked_workspace_ids(&self) -> Vec<String> {
+        self.e2ee_provider
+            .read()
+            .as_ref()
+            .map(|provider| provider.list_unlocked_e2ee_workspace_ids())
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn watch_e2ee_state_loop(self: Arc<Self>) {
+        let mut rx = loop {
+            if self.root_cancel.is_cancelled() {
+                return;
+            }
+            if let Some(rx) = self
+                .e2ee_provider
+                .read()
+                .as_ref()
+                .and_then(|provider| provider.subscribe_state_changes())
+            {
+                break rx;
+            }
+            tokio::select! {
+                () = self.root_cancel.cancelled() => return,
+                () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+            }
+        };
+
+        loop {
+            let provider = self.e2ee_provider.read().clone();
+            if let Some(provider) = provider {
+                let unlocked = provider.list_unlocked_e2ee_workspace_ids();
+                for ws_id in unlocked {
+                    let existing = self.workspace_link_for(&ws_id);
+                    if existing
+                        .as_ref()
+                        .is_some_and(|link| link.cancel.is_cancelled() || link.auth.is_revoked())
+                    {
+                        self.remove_workspace(&ws_id);
+                    }
+                    if self.workspace_link_for(&ws_id).is_none()
+                        && self.reserve_workspace_bootstrap(&ws_id)
+                    {
+                        let coord = Arc::clone(&self);
+                        tokio::spawn(async move {
+                            coord.bootstrap_workspace_reserved(ws_id).await;
+                        });
+                    }
+                }
+                let linked_ws: Vec<String> = self.workspace_links.lock().keys().cloned().collect();
+                for ws_id in linked_ws {
+                    if provider.is_e2ee_workspace_removed(&ws_id) {
+                        self.remove_workspace(&ws_id);
+                    }
+                }
+            }
+            tokio::select! {
+                () = self.root_cancel.cancelled() => return,
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -680,7 +680,23 @@ export class AuthService {
       // Password login stays in Electron's own Better Auth client so its session
       // cookie is stored in the Desktop profile, never borrowed from the browser.
       // Do not log this input: it contains the user's password.
-      return await authClient.signIn.email(input)
+      const result = await authClient.signIn.email(input)
+      if (generation !== this.authGeneration) {
+        throw new Error('Dev email/password login was superseded')
+      }
+      const { token, userId } = readSessionFromResponse(result)
+      if (!result.error && token && userId) {
+        const data = asRecord(result.data)
+        const session = ElectronAuthCallbackSessionSchema.parse({
+          session: { ...asRecord(data?.session), token },
+          user: data?.user
+        })
+        this.authGeneration += 1
+        this.clearInFlightSessionRequests()
+        this.commitResolvedSession(session, token, token)
+        this.login.publishAuthenticated(session)
+      }
+      return result
     })
   }
 

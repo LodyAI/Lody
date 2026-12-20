@@ -6,7 +6,7 @@ import { appendClassName } from '../internal/class-name';
 import { ChevronDownGlyph, TickGlyph } from '../internal/glyphs';
 import { portalClassName, usePopupContainer, type PopupContainer } from '../popup/portal-container';
 import { useForcedThemeClassNames } from '../theme/theme';
-import { surface } from '../popup/surface';
+import { hiddenSurfaceForSide, surface } from '../popup/surface';
 import { rowLabel } from '../popup/row-label';
 import { field } from './field.tokens.stylex';
 import { isInvalid } from './invalid';
@@ -440,7 +440,7 @@ export const ComboboxContent = forwardRef<HTMLDivElement, ComboboxContentProps>(
               const hidden =
                 state.transitionStatus === 'starting' || state.transitionStatus === 'ending';
               return appendClassName(
-                stylex.props(surface.popup, hidden && surface.popupHidden).className,
+                stylex.props(surface.popup, hidden && hiddenSurfaceForSide(state.side)).className,
                 className
               );
             }}

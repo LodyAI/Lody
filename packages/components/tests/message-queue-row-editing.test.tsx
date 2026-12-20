@@ -104,6 +104,113 @@ describe('queued message editing commits', () => {
     for (const name of ['B', 'D', 'E', 'F']) expect(container!.textContent).toContain(name);
   });
 
+  it('labels an active-turn row Steer only when native steering is available', async () => {
+    const second = { ...makeItem(), $cid: 'cid-1', userTurnId: 'turn-1', task: 'Second' };
+    const steered: string[] = [];
+    const view = await renderQueue({
+      items: [makeItem(), second],
+      nativeSteerAvailable: true,
+      sendWhileIdle: false,
+      onSteer: (item, force) => {
+        steered.push(force ? 'interrupt:' + item.$cid : item.$cid);
+      },
+    });
+    const actions = [
+      ...view.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Steer the active response with this message"]'
+      ),
+    ];
+    expect(actions.map((button) => button.textContent)).toEqual(['Steer', 'Steer']);
+    await act(async () => actions[1]!.click());
+    expect(steered).toEqual(['cid-1']);
+    const interrupts = view.querySelectorAll<HTMLButtonElement>(
+      '[aria-label="Interrupt the active response and send this message"]'
+    );
+    expect(interrupts).toHaveLength(1);
+    await act(async () => interrupts[0]!.click());
+    expect(steered).toEqual(['cid-1', 'interrupt:cid-0']);
+  });
+
+  it('labels the interrupt-and-send fallback when native steering is unavailable', async () => {
+    const second = { ...makeItem(), $cid: 'cid-1', userTurnId: 'turn-1', task: 'Second' };
+    const steered: string[] = [];
+    const view = await renderQueue({
+      items: [makeItem(), second],
+      nativeSteerAvailable: false,
+      sendWhileIdle: false,
+      onSteer: (item) => {
+        steered.push(item.$cid);
+      },
+    });
+    const fallback = view.querySelectorAll<HTMLButtonElement>(
+      '[aria-label="Interrupt the active response and send this message"]'
+    );
+    expect([...fallback].map((button) => button.textContent)).toEqual(['Interrupt & send']);
+    const [first, later] = view.querySelectorAll<HTMLElement>('[data-message-queue-row]');
+    expect(
+      first!.querySelector('[aria-label="Interrupt the active response and send this message"]')
+    ).toBeTruthy();
+    expect(later!.querySelector('[aria-label*="Steer"]')).toBeNull();
+    expect(later!.querySelector('[aria-label*="Interrupt"]')).toBeNull();
+    await act(async () => fallback[0]!.click());
+    expect(steered).toEqual(['cid-0']);
+  });
+
+  it('hides later-row steering and labels fallback when !isSessionActive gates native steering off', async () => {
+    const isSessionActive = false;
+    const nativeSteerAvailable = true;
+    const second = { ...makeItem(), $cid: 'cid-1', userTurnId: 'turn-1', task: 'Second' };
+    const view = await renderQueue({
+      items: [makeItem(), second],
+      nativeSteerAvailable: isSessionActive && nativeSteerAvailable,
+      sendWhileIdle: false,
+    });
+    expect(
+      view.querySelector('[aria-label="Interrupt the active response and send this message"]')
+        ?.textContent
+    ).toBe('Interrupt & send');
+    const [first, later] = view.querySelectorAll<HTMLElement>('[data-message-queue-row]');
+    expect(
+      first!.querySelector('[aria-label="Steer the active response with this message"]')
+    ).toBeNull();
+    expect(later!.querySelector('[aria-label*="Steer"]')).toBeNull();
+  });
+
+  it('uses the interrupt-and-send label inside the touch More menu when steering falls back', async () => {
+    await act(async () => {
+      root?.render(
+        createElement(
+          ForceMobileLayoutProvider,
+          { force: true },
+          createElement(MessageQueueDisplay, {
+            sessionId: 'session-test' as SessionId,
+            items: [makeItem()],
+            showSteerAction: true,
+            nativeSteerAvailable: false,
+            sendWhileIdle: false,
+            onRemove: () => undefined,
+            onReorder: () => undefined,
+            onEditStart: () => undefined,
+            onSteer: () => undefined,
+            roomy: true,
+          })
+        )
+      );
+    });
+    await act(async () => {
+      container!.querySelector<HTMLButtonElement>('[aria-label="More"]')!.click();
+    });
+    const action = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) =>
+      item.textContent?.includes('Interrupt & send')
+    );
+    expect(action).toBeTruthy();
+    expect(
+      [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].some((item) =>
+        item.textContent?.includes('Steer')
+      )
+    ).toBe(false);
+  });
+
   it('renders dedicated scheduled rows in a final section without queue affordances', async () => {
     const opened: string[] = [];
     const cancelledRows: string[] = [];
@@ -317,26 +424,46 @@ describe('queued message editing commits', () => {
     });
     expect(started).toEqual(['cid-0']);
 
-    const ryugiItem = {
+    const unlabeledExternalItem = {
       ...makeItem(),
-      $cid: 'cid-ryugi',
+      $cid: 'cid-external-default',
       userName: 'Ada',
       author: {
         v: 1,
         kind: 'external',
-        source: 'ryugi',
-        label: 'Ryugi',
+        source: 'artideck',
         artifact: 'document/spec',
       },
     } as unknown as MessageQueueItem;
-    const ryugiView = await renderQueue({ items: [ryugiItem] });
-    expect(ryugiView.textContent).toContain('[From Ryugi]');
+    const unlabeledView = await renderQueue({ items: [unlabeledExternalItem] });
+    expect(unlabeledView.textContent).toContain('[External message]');
     await act(async () => {
-      ryugiView.querySelector<HTMLButtonElement>('[aria-label="Message details"]')!.click();
+      unlabeledView.querySelector<HTMLButtonElement>('[aria-label="Message details"]')!.click();
     });
-    const ryugiDetails = document.querySelector<HTMLElement>('[data-queued-message-details]');
-    expect(ryugiDetails?.textContent).toContain('Ryugi · document/spec');
-    expect(ryugiDetails?.textContent).not.toContain('Ada');
+    const unlabeledDetails = document.querySelector<HTMLElement>('[data-queued-message-details]');
+    expect(unlabeledDetails?.textContent).toContain('External message · document/spec');
+    expect(unlabeledDetails?.textContent).not.toContain('Ada');
+
+    const labeledExternalItem = {
+      ...makeItem(),
+      $cid: 'cid-external-labeled',
+      userName: 'Ada',
+      author: {
+        v: 1,
+        kind: 'external',
+        source: 'artideck',
+        label: 'Artideck',
+        artifact: 'document/spec',
+      },
+    } as unknown as MessageQueueItem;
+    const labeledView = await renderQueue({ items: [labeledExternalItem] });
+    expect(labeledView.textContent).toContain('[From Artideck]');
+    await act(async () => {
+      labeledView.querySelector<HTMLButtonElement>('[aria-label="Message details"]')!.click();
+    });
+    const labeledDetails = document.querySelector<HTMLElement>('[data-queued-message-details]');
+    expect(labeledDetails?.textContent).toContain('Artideck · document/spec');
+    expect(labeledDetails?.textContent).not.toContain('Ada');
   });
 
   it('marks a row that runs differently, and leaves the hint out on phones', async () => {

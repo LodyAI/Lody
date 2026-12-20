@@ -1,15 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ACP_CAPABILITY_CACHE_VERSION,
+  LODY_PLAN_MODE_CONFIG_ID,
+  bindAgentRoleTarget,
   getAcpCapabilityCacheKey,
   getServerNow,
   resolveSessionDefaultConfigOptionValues,
   type AgentConfigMeta,
+  type AgentRole,
   type MachineViewMeta,
 } from '@lody/shared';
+import { resolvePendingAgentRoleSelection } from '../src/lib/composer-agent-roles';
 import { agentDefaultsCache } from '../src/lib/local-storage-cache';
 import { writeChatLandingDefaults } from '../src/lib/chat-landing-defaults';
 import {
+  applyScheduleAgentEdit,
+  buildScheduleAgentRunRefFromRole,
   pickScheduleAgent,
   reconcileScheduleAgentRunRef,
   seedScheduleAgentRunRef,
@@ -299,12 +305,12 @@ describe('a new schedule starts from the chat landing’s choices', () => {
       },
     } as AgentConfigMeta;
     localStorage.clear();
-    expect(seedScheduleAgentRunRef(piWithRawPins, machine('macbook', piCapability('high')))).toEqual(
-      {
-        agentConfigId: 'pi',
-        configOptionValues: { model: 'openai/o3-mini', mode: 'auto', thinking: 'high' },
-      }
-    );
+    expect(
+      seedScheduleAgentRunRef(piWithRawPins, machine('macbook', piCapability('high')))
+    ).toEqual({
+      agentConfigId: 'pi',
+      configOptionValues: { model: 'openai/o3-mini', mode: 'auto', thinking: 'high' },
+    });
     expect(
       reconcileScheduleAgentRunRef(
         {
@@ -440,5 +446,121 @@ describe('a new schedule starts from the chat landing’s choices', () => {
     };
     expect(reconcileScheduleAgentRunRef(offline, customConfig, undefined)).toBe(offline);
     expect(reconcileScheduleAgentRunRef(offline, customConfig, machine('macbook'))).toBe(offline);
+  });
+
+  it('freezes Role settings into AgentRunRef, detaches only on pinned drift, and waits for edited revision', () => {
+    const config = {
+      id: 'claude-1',
+      machineId: 'macbook',
+      name: 'Claude',
+      cliType: 'builtin',
+      agentType: 'claude',
+    } as unknown as AgentConfigMeta;
+    const role = bindAgentRoleTarget(
+      {
+        v: 1,
+        id: 'role-reviewer',
+        ownerUserId: 'owner',
+        visibility: 'workspace',
+        name: 'Reviewer',
+        emoji: '🔍',
+        machineId: 'macbook',
+        agentConfigId: 'claude-1',
+        runConfig: {
+          modelId: 'sonnet',
+          configOptionValues: {
+            [LODY_PLAN_MODE_CONFIG_ID]: false,
+          },
+          memory: { providerId: 'mem0', memoryId: 'team' },
+        },
+        promptPrefix: 'Always review diffs thoroughly.',
+        revision: 4,
+        createdAt: 1,
+        updatedAt: 2,
+      } as unknown as AgentRole,
+      'macbook' as never
+    )!;
+
+    const withSecret = buildScheduleAgentRunRefFromRole(
+      {
+        ...role,
+        runConfig: {
+          ...role.runConfig,
+          configOptionValues: {
+            ...role.runConfig.configOptionValues,
+            api_token: 'secret-must-not-persist',
+          },
+        },
+      },
+      config,
+      machine('macbook')
+    );
+    expect(withSecret.configOptionValues?.api_token).toBeUndefined();
+
+    const frozen = buildScheduleAgentRunRefFromRole(role, config, machine('macbook'));
+    expect(frozen).toMatchObject({
+      agentConfigId: 'claude-1',
+      modelId: 'sonnet',
+      memory: { providerId: 'mem0', memoryId: 'team' },
+      agentRole: {
+        id: 'role-reviewer',
+        revision: 4,
+        snapshot: { id: 'role-reviewer', revision: 4, name: 'Reviewer', emoji: '🔍' },
+        promptPrefix: 'Always review diffs thoroughly.',
+      },
+    });
+
+    // Toggling independent Plan mode or editing an unpinned permission keeps the Role attached.
+    const planToggled = applyScheduleAgentEdit(
+      {
+        ...frozen,
+        modeId: 'acceptEdits',
+        configOptionValues: { ...frozen.configOptionValues, [LODY_PLAN_MODE_CONFIG_ID]: true },
+      },
+      role,
+      'macbook' as never
+    );
+    expect(planToggled.agentRole?.id).toBe('role-reviewer');
+
+    // Changing a Role-pinned model detaches the Role while keeping the user's model edit.
+    const modelChanged = applyScheduleAgentEdit(
+      { ...frozen, modelId: 'opus' },
+      role,
+      'macbook' as never
+    );
+    expect(modelChanged.modelId).toBe('opus');
+    expect(modelChanged.agentRole).toBeUndefined();
+
+    // Editing a schedule whose original Role was deleted detaches stale Role metadata.
+    const deletedRoleEdit = applyScheduleAgentEdit(
+      { ...frozen, modeId: 'plan' },
+      null,
+      'macbook' as never
+    );
+    expect(deletedRoleEdit.agentRole).toBeUndefined();
+
+    // In-place Role edit waits until the catalog snapshot reaches the saved revision.
+    expect(
+      resolvePendingAgentRoleSelection({
+        roleId: role.id,
+        minRevision: 5,
+        items: [{ role, availability: { kind: 'available' }, agentConfig: config }],
+        isInCatalog: true,
+      })
+    ).toBe('wait');
+    expect(
+      resolvePendingAgentRoleSelection({
+        roleId: role.id,
+        minRevision: 5,
+        items: [
+          {
+            role: { ...role, revision: 5 },
+            availability: { kind: 'available' },
+            agentConfig: config,
+          },
+        ],
+        isInCatalog: true,
+      })
+    ).toBe('select');
   });
 });

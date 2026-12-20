@@ -1,6 +1,5 @@
 import type { CliE2eeRemoteActivation } from '@/lib/e2ee/workspace-legacy';
 import { ManagedDaemonUpgradeOptionsSchema } from '@lody/shared';
-import { configureLoroWasmBudget } from '@lody/shared/loro-wasm-budget';
 import { EXIT_CODE_REMOTE_UPGRADE } from '@/lib/machine-lifecycle';
 import {
   confirmManagedProcessTreesGone,
@@ -49,7 +48,11 @@ import {
 } from '@/lib/cli-platform';
 import { normalizeCurrentProcessResourceProfile } from '@/utils/process-resource-profile';
 import { startEventLoopLagMonitor } from '@/utils/event-loop-lag-monitor';
-import { installWasmFaultMonitor, startWasmHeapMonitor } from '@/lib/loro/wasm-runtime-health';
+import {
+  configureCliLoroWasmBudget,
+  installWasmFaultMonitor,
+  startWasmHeapMonitor,
+} from '@/lib/loro/wasm-runtime-health';
 import {
   loroMemoryRestartDrainMs,
   loroWasmMemoryRecovery,
@@ -156,7 +159,7 @@ export const startCommand = new Command('start')
   )
   .option('--auth <credential>', 'Connect with a CLI API key or machine connection token')
   .action(async (options: StartOptions) => {
-    configureLoroWasmBudget();
+    configureCliLoroWasmBudget();
     createHybridLogger({ level: options.debug ? 'debug' : 'info' });
     const logger = getLogger('start');
     registerProcessExitTrace({ scope: 'start' });
@@ -1025,7 +1028,6 @@ async function startAgentService(
     }
     logger.info(`Press ${chalk.yellow('Ctrl+C')} to stop`);
 
-    // 保持进程活跃
     await new Promise<void>(() => {});
   } catch (error) {
     let failure = error;

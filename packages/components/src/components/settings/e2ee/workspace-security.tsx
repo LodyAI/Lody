@@ -188,6 +188,10 @@ function EncryptionSettings({
   const notes = useE2eeDeviceNotes(workspaceId);
   const localLabel = useLocalDeviceLabel();
   const { native } = scope;
+  const workspaceName =
+    workspaces.status === 'ready'
+      ? workspaces.workspaces.find((workspace) => workspace.id === workspaceId)?.name
+      : undefined;
   return (
     <E2eeWorkspaceConsole
       {...host.console}
@@ -228,6 +232,8 @@ function EncryptionSettings({
               notes={notes}
               localLabel={localLabel}
               machines={machines}
+              workspaceName={workspaceName}
+              onOpenRecovery={host.console.openSection('recovery')}
               onAuthorize={host.authorizeDevice}
               onRevoke={(key, confirmation) =>
                 perform('devices', async () => {

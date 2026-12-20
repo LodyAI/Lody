@@ -29,6 +29,7 @@ import {
   themeSpace,
 } from '../../style/theme-scale.stylex';
 import { useWindowClipboard } from '@/lib/popup-window-context';
+import type { usePluginFileEditor } from '../../plugins/shell-surfaces';
 
 const isMarkdownFile = (fileName: string): boolean => {
   const ext = fileName.toLowerCase().split('.').pop() ?? '';
@@ -54,6 +55,7 @@ export type SessionFilePreviewPanelProps = {
   variant?: SessionFilePreviewVariant;
   file: SessionFilePayload;
   status: SessionFilePreviewStatus;
+  editor?: ReturnType<typeof usePluginFileEditor>;
   active?: boolean;
   onDownload?: (file: SessionFilePayload) => void;
   isDownloading?: boolean;
@@ -69,6 +71,7 @@ export type SessionFilePreviewPanelProps = {
 export function SessionFilePreviewPanel({
   file,
   status,
+  editor,
   active = true,
   onDownload,
   isDownloading = false,
@@ -81,7 +84,8 @@ export function SessionFilePreviewPanel({
   const html = !video && isHtmlSessionFile(file);
   const markdown = !video && !html && isMarkdownFile(file.fileName);
   // Renderable attachments open in preview; original bytes remain one toggle away.
-  const [showRaw, setShowRaw] = useState(!markdown && !html);
+  const [showRaw, setShowRaw] = useState(false);
+  const canRenderEditor = !!editor && status.kind === 'loaded' && !status.truncated;
   const canPreviewHtml = html && status.kind === 'loaded' && !status.truncated;
   const [copied, setCopied] = useState(false);
 
@@ -111,7 +115,7 @@ export function SessionFilePreviewPanel({
 
   const actions = (
     <>
-      {canPreviewHtml ? (
+      {canPreviewHtml && !canRenderEditor ? (
         <Button
           type="button"
           variant="ghost"
@@ -128,7 +132,7 @@ export function SessionFilePreviewPanel({
           {renderHtml ? <EyeClosed size={16} /> : <Eye size={16} />}
         </Button>
       ) : null}
-      {markdown ? (
+      {markdown || canRenderEditor ? (
         <Tabs.Root
           value={showRaw ? 'raw' : 'rendered'}
           onValueChange={(value) => setShowRaw(value === 'raw')}
@@ -252,6 +256,8 @@ export function SessionFilePreviewPanel({
         />
       </div>
     );
+  } else if (canRenderEditor && !showRaw) {
+    content = editor({ active, text: status.text }, () => setShowRaw(true));
   } else if (renderHtml) {
     content = (
       <div
@@ -287,7 +293,12 @@ export function SessionFilePreviewPanel({
           <div {...stylex.props(styles.paneActions)}>{actions}</div>
         </div>
         {truncatedNotice}
-        <div {...stylex.props(styles.paneBody, (renderHtml || renderVideo) && styles.paneBodyFill)}>
+        <div
+          {...stylex.props(
+            styles.paneBody,
+            (renderHtml || renderVideo || (canRenderEditor && !showRaw)) && styles.paneBodyFill
+          )}
+        >
           {content}
         </div>
       </div>

@@ -687,6 +687,212 @@ describe('SessionChatInputArea submission feedback', () => {
     }
   });
 
+  it.each([
+    { label: 'remote', sessionMachineId: 'machine-remote', localMachineId: 'machine-local' },
+    { label: 'same-machine', sessionMachineId: 'machine-local', localMachineId: 'machine-local' },
+  ])(
+    'offers project and machine skills for a $label local-project session and expands SKILL.md on send',
+    async ({ label, sessionMachineId, localMachineId }) => {
+      const store = getDefaultStore();
+      const workspaceId = `workspace-skills-${label}`;
+      const sessionId = `skill-session-${label}-${++nextSession}`;
+      const localProjectId = `local-project-${label}`;
+      store.set(userAtom, { id: 'user-1' } as never);
+      store.set(currentWorkspaceIdAtom, workspaceId as never);
+      store.set(localProbeResultAtom, { ok: true, machineId: localMachineId });
+
+      const control = vi.fn(
+        async (request: {
+          type: string;
+          machineId?: string;
+          workspaceId?: string;
+          localProjectId?: string;
+        }) => {
+          if (request.type === 'local-project/list-skills') {
+            return {
+              ok: true,
+              type: request.type,
+              result: {
+                groups: [
+                  {
+                    scope: 'project',
+                    dir: '.agents/skills',
+                    truncated: false,
+                    skills: [
+                      {
+                        id: 'sample-skill',
+                        name: 'sample-skill',
+                        relativePath: '.agents/skills/sample-skill/SKILL.md',
+                        isSymlink: false,
+                      },
+                    ],
+                  },
+                ],
+                contentFingerprint: 'project-fingerprint',
+              },
+            };
+          }
+          if (request.type === 'local-project/list-global-skills') {
+            return {
+              ok: true,
+              type: request.type,
+              result: {
+                groups: [
+                  {
+                    scope: 'global',
+                    dir: '~/.gemini/config/skills',
+                    truncated: false,
+                    skills: [
+                      {
+                        id: 'machine-skill',
+                        name: 'machine-skill',
+                        relativePath: '~/.gemini/config/skills/machine-skill/SKILL.md',
+                        absolutePath: '~/.gemini/config/skills/machine-skill/SKILL.md',
+                        isSymlink: false,
+                      },
+                    ],
+                  },
+                ],
+                contentFingerprint: 'global-fingerprint',
+              },
+            };
+          }
+          throw new Error(`Unexpected local project control request: ${request.type}`);
+        }
+      );
+      store.set(runtimeAtom, {
+        workspaceId,
+        sendResources: resources,
+        requestLocalProjectControl: control,
+      } as never);
+
+      const submitted: SessionInputBlock[][] = [];
+      const textarea = await renderComposer({
+        sessionId,
+        onSendMessage: async (blocks) => {
+          submitted.push(blocks);
+          return true;
+        },
+        overrides: {
+          initialInputText: '',
+          session: {
+            id: sessionId,
+            userId: 'user-1',
+            machineId: sessionMachineId,
+            cliType: 'builtin',
+            agentType: 'antigravity',
+            status: { type: 'idle' },
+            isArchived: false,
+            createdAt: '2026-09-05T00:00:00.000Z',
+            project: { kind: 'local', localProjectId, branch: 'main' },
+          } as SessionMeta,
+        },
+      });
+
+      textarea.focus();
+      await act(async () => textarea.edit('¥', 1));
+      await act(async () => {});
+      await act(async () => {});
+
+      const projectRequest = control.mock.calls.find(
+        ([request]) => (request as { type: string }).type === 'local-project/list-skills'
+      )?.[0] as { machineId?: string; workspaceId?: string; localProjectId?: string } | undefined;
+      expect(projectRequest).toMatchObject({
+        machineId: sessionMachineId,
+        workspaceId,
+        localProjectId,
+      });
+      expect(
+        control.mock.calls.some(
+          ([request]) => (request as { type: string }).type === 'local-project/list-global-skills'
+        )
+      ).toBe(true);
+      expect(document.body.textContent).toContain('sample-skill');
+      expect(document.body.textContent).toContain('machine-skill');
+
+      await act(async () => textarea.edit('', 0));
+      await act(async () => {});
+      await act(async () => textarea.edit('¥sample', 7));
+      await act(async () => {});
+      await act(async () => {});
+      expect(document.body.textContent).toContain('sample-skill');
+      expect(document.body.textContent).not.toContain('machine-skill');
+      await act(async () => {
+        textarea.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+        );
+      });
+      expect(textarea.value.trimEnd()).toBe('$sample-skill');
+
+      await act(async () => {});
+      await submit('button');
+      expect(submitted).toEqual([
+        [
+          expect.objectContaining({
+            type: 'text',
+            text: 'use /sample-skill [Skill Path](.agents/skills/sample-skill/SKILL.md)',
+          }),
+        ],
+      ]);
+    }
+  );
+
+  it('keeps a no-project session free of project skill scans', async () => {
+    const store = getDefaultStore();
+    const workspaceId = 'workspace-no-project-skills';
+    const sessionId = `no-project-skill-${++nextSession}`;
+    store.set(userAtom, { id: 'user-1' } as never);
+    store.set(currentWorkspaceIdAtom, workspaceId as never);
+    const control = vi.fn(async (request: { type: string }) => {
+      if (request.type === 'local-project/list-global-skills') {
+        return {
+          ok: true,
+          type: request.type,
+          result: {
+            groups: [
+              {
+                scope: 'global',
+                dir: '~/.agents/skills',
+                truncated: false,
+                skills: [
+                  {
+                    id: 'machine-skill',
+                    name: 'machine-skill',
+                    relativePath: '~/.agents/skills/machine-skill/SKILL.md',
+                    absolutePath: '~/.agents/skills/machine-skill/SKILL.md',
+                    isSymlink: false,
+                  },
+                ],
+              },
+            ],
+            contentFingerprint: 'global-fingerprint',
+          },
+        };
+      }
+      throw new Error(`Unexpected local project control request: ${request.type}`);
+    });
+    store.set(runtimeAtom, {
+      workspaceId,
+      sendResources: resources,
+      requestLocalProjectControl: control,
+    } as never);
+
+    const textarea = await renderComposer({
+      sessionId,
+      onSendMessage: async () => true,
+      overrides: { initialInputText: '' },
+    });
+    textarea.focus();
+    textarea.type('¥');
+    await act(async () => {});
+    await act(async () => {});
+
+    expect(control.mock.calls.map(([request]) => (request as { type: string }).type)).toEqual([
+      'local-project/list-global-skills',
+    ]);
+    expect(document.body.textContent).toContain('machine-skill');
+  });
+
   async function submit(source: 'keyboard' | 'button') {
     await act(async () => {
       if (source === 'keyboard') {
@@ -1532,6 +1738,74 @@ describe('SessionChatInputArea submission feedback', () => {
       await act(async () => acceptance.resolve(true));
       expect(submissions).toHaveLength(1);
       expect(submissions[0][2]?.mcpServerIds).toEqual(['files']);
+    });
+
+    it('asks before sending when the execution machine reports a selected server cannot load', async () => {
+      const submissions: Parameters<SessionChatInputAreaProps['onSendMessage']>[] = [];
+      const onSendMessage: SessionChatInputAreaProps['onSendMessage'] = async (...args) => {
+        submissions.push(args);
+        return false; // Keep the draft so each choice is observed on its own.
+      };
+      const openSettings = vi.fn();
+      const mcpAttention = {
+        machineName: 'Tonbo',
+        remote: true,
+        issuesFor: (ids: readonly McpServerId[]) =>
+          ids.includes('search' as McpServerId)
+            ? [{ serverId: 'search', serverName: 'PostHog', state: 'needs_sign_in' as const }]
+            : [],
+        openSettings,
+      };
+      const sessionId = `mcp-attention-${++nextSession}`;
+      await renderComposer({
+        sessionId,
+        onSendMessage,
+        overrides: { mcp: mcp(['files', 'search']), mcpAttention },
+      });
+      const choose = async (label: string) => {
+        const button = [...document.querySelectorAll('button')].find(
+          (candidate) => candidate.textContent === label
+        );
+        if (!button) throw new Error(`Missing ${label}`);
+        await act(async () => button.click());
+      };
+
+      await submit('keyboard');
+      expect(submissions).toEqual([]);
+      expect(document.body.textContent).toContain(
+        'PostHog is selected, but Tonbo is not signed in.'
+      );
+      // Tonbo is another machine: a sign-in on this one would not reach it.
+      expect(document.querySelector('[data-mcp-remote-hint]')?.textContent).toBe(
+        'Sign-in has to happen on Tonbo; signing in on this machine does not make it available there.'
+      );
+      await choose('Cancel');
+      expect(submissions).toEqual([]);
+      expect(composerIn(container!).value).toBe('focus regression draft');
+
+      await submit('keyboard');
+      await choose('Send without them');
+      expect(submissions).toHaveLength(1);
+      expect(submissions[0][2]?.mcpServerIds).toEqual(['files']);
+
+      await submit('keyboard');
+      await choose('Send anyway');
+      expect(submissions).toHaveLength(2);
+      expect(submissions[1][2]?.mcpServerIds).toEqual(['files', 'search']);
+
+      await submit('keyboard');
+      await choose('Open MCP settings');
+      expect(openSettings).toHaveBeenCalledWith('search');
+      expect(submissions).toHaveLength(2);
+
+      // Unknown states never pretend to be failures: a selection without issues sends at once.
+      await renderComposer({
+        sessionId,
+        onSendMessage,
+        overrides: { mcp: mcp(['files']), mcpAttention },
+      });
+      await submit('keyboard');
+      expect(submissions).toHaveLength(3);
     });
   });
 

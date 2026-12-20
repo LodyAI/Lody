@@ -1,0 +1,64 @@
+[package]
+name = "lody"
+version = "0.121.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lody"
+path = "src/main.rs"
+
+[lib]
+name = "lody"
+path = "src/lib.rs"
+
+[features]
+default = []
+connected = ["dep:lody-backend", "dep:serde_json"]
+embedded-js = ["lody-agent/embedded-js"]
+dev-custody = ["lody-core/dev-custody", "lody-backend?/dev-custody"]
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+lody-agent.workspace = true
+lody-app.workspace = true
+lody-backend = { workspace = true, optional = true }
+lody-core.workspace = true
+lody-engine.workspace = true
+lody-entry.workspace = true
+lody-env.workspace = true
+lody-kernel.workspace = true
+lody-ports.workspace = true
+lody-runtime.workspace = true
+lody-sandbox.workspace = true
+lody-sqlite.workspace = true
+lody-telemetry.workspace = true
+lody-win-pipe-acl.workspace = true
+lody-worktree.workspace = true
+loro-e2ee.workspace = true
+loro-e2ee-core.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+loro-repo-engine.workspace = true
+rusqlite.workspace = true
+axum.workspace = true
+lody-runtime = { workspace = true, features = ["test-support"] }
+reqwest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

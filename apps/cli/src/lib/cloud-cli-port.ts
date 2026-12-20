@@ -1,3 +1,5 @@
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
+import { cliStreamsHost } from '@/utils/streams-attribution';
 import { hostname, type as osType, release as osRelease } from 'node:os';
 import { getLodyCLIVersion } from '@/utils';
 import { syncAccountUsageSharing } from '@lody/shared/node/usage-sharing';
@@ -12,7 +14,9 @@ import {
 import { Effect } from 'effect';
 import { SessionAttachmentTransfer } from './session-attachment-transfer';
 import { getCliPlatformKind } from './cli-platform';
-import { LODY_AUTH_URL, LODY_SERVER_URL } from '@/utils/const';
+import { LODY_AUTH_URL, LODY_SERVER_URL, SITE_URL } from '@/utils/const';
+import type { TodayAssetTransport } from '@lody/shared';
+import { createTodayAssetHttpTransport } from '@lody/cloud-api/today-assets';
 import { SimulatorIceServersSchema } from '@/device-preview/webrtc';
 import { ConvexClient, ConvexHttpClient } from 'convex/browser';
 import { z } from 'zod';
@@ -59,6 +63,7 @@ import type { Logger } from '@/utils/logger';
 import { getCliHttpFetch } from '@/utils/http-transport';
 import {
   canUseMachineForCliToken,
+  ensureCloudMachineAwakeForCliToken,
   getWorkspaceBillingEntitlementForCliToken,
   parseMachineWorkspaceEntitlement,
   registerMachineAccessForCliToken,
@@ -549,7 +554,10 @@ export function createCloudE2eePort(
       const streamId = getLoroStreamIdForDocId(input.workspaceId as WorkspaceId, input.docId);
       const streams = new StreamsClient({
         url: `${getLoroStreamsBaseUrl(token.gatewayBaseUrl)}/ds/${encodeURIComponent(token.bucketId)}/${encodeURIComponent(streamId)}`,
-        fetch: fetchImpl,
+        fetch: createStreamsAttribution(cliStreamsHost, {
+          target: token.gatewayBaseUrl,
+          fetch: fetchImpl,
+        }).fetch as typeof fetch,
         auth: token.token,
       });
       const result = await streams.readBackwardMessages({
@@ -912,6 +920,46 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
     sessionSharing: createCloudSessionSharingPort(options),
     identity: options.identity,
     access: {
+      ...(authSiteUrl.startsWith('https://')
+        ? {
+            authorizeCollabRead: async (request, signal) => {
+              const endpoint = new URL('/api/rpc/authorize-session-read', authSiteUrl);
+              if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password)
+                return null;
+              const response = await getCliHttpFetch({ logger: options.logger })(endpoint, {
+                method: 'POST',
+                redirect: 'error',
+                credentials: 'omit',
+                cache: 'no-store',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: 'Bearer ' + options.token,
+                },
+                body: JSON.stringify(request),
+                signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+              });
+              if (response.status !== 200 || !response.body) {
+                await response.body?.cancel();
+                return null;
+              }
+              const reader = response.body.getReader();
+              const chunks: Uint8Array[] = [];
+              let size = 0;
+              try {
+                for (;;) {
+                  const { value, done } = await reader.read();
+                  if (done) break;
+                  size += value.length;
+                  if (size > 8192) return null;
+                  chunks.push(value);
+                }
+                return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+              } finally {
+                await reader.cancel();
+              }
+            },
+          }
+        : {}),
       verifySessionHistoryRead: async (request) => {
         const response = await getCliHttpFetch({ logger: options.logger })(
           new URL(
@@ -989,6 +1037,7 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
       },
       registerMachineAccess: async (request) => {
         await registerMachineAccessForCliToken({
+          codeCollabV3StreamsContext: request.codeCollabV3StreamsContext,
           token: options.token,
           workspaceId: request.workspaceId,
           machineId: request.machineId,
@@ -1032,6 +1081,8 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
           update: input.update as SessionUsageUpdate,
         }),
       flushSessionUsage: async (sessionId) => await usageService.flushSessionUsage(sessionId),
+      flushWorkspaceUsage: async (workspaceId) =>
+        await usageService.flushWorkspaceUsage(workspaceId),
     },
     billing,
     githubTokens: {
@@ -1117,6 +1168,19 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
     runtimeArtifacts: {
       baseUrl: resolveRuntimeArtifactsBaseUrl(options.runtimeArtifactsBaseUrl),
     },
+    ensureCloudMachineAwake: async (request) =>
+      await ensureCloudMachineAwakeForCliToken({
+        cliToken: options.token,
+        workspaceId: request.workspaceId,
+        lodyMachineId: request.machineId,
+        ...(request.requesterUserId !== undefined
+          ? { requesterUserId: request.requesterUserId }
+          : {}),
+        ...(request.localProjectId !== undefined ? { localProjectId: request.localProjectId } : {}),
+        ...(request.callerObservedOffline !== undefined
+          ? { callerObservedOffline: request.callerObservedOffline }
+          : {}),
+      }),
     dispose: async () => {
       stopUsageSharingSync();
       await githubTokenManagers.shutdownAll();
@@ -1135,6 +1199,37 @@ export function createCommandAttachmentTransfer(
   if (localWorkspace || getCliPlatformKind() === 'local') return undefined;
   if (!LODY_SERVER_URL?.trim()) throw new Error('cloud_attachment_upload_unavailable');
   return new SessionAttachmentTransfer(token, LODY_SERVER_URL, encrypted);
+}
+
+/**
+ * Today's cloud half for one-shot commands and MCP: the Web app origin (node
+ * `webUrl`s and trusted https targets) and the image asset transport. Encrypted
+ * workspaces pass their attachment grant for the chunk routes. Undefined for
+ * local builds and local-only workspaces, which never construct a cloud client.
+ */
+export function createCommandTodayCloud(
+  token: string,
+  localWorkspace = false,
+  encryptedAttachmentToken?: () => Promise<string>
+): { webOrigin: string; assets?: TodayAssetTransport } | undefined {
+  if (localWorkspace || getCliPlatformKind() === 'local') return undefined;
+  const server = LODY_SERVER_URL?.trim();
+  return {
+    webOrigin: SITE_URL,
+    ...(server
+      ? {
+          assets: createTodayAssetHttpTransport({
+            apiBaseUrl: server,
+            token: async (kind) => {
+              if (kind === 'plaintext') return token;
+              if (!encryptedAttachmentToken) throw new Error('e2ee_attachment_unavailable');
+              return await encryptedAttachmentToken();
+            },
+            fetch: getCliHttpFetch(),
+          }),
+        }
+      : {}),
+  };
 }
 
 /** A cloud machine authenticated only to one admitted encrypted workspace. No account APIs. */

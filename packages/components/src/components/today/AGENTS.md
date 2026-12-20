@@ -33,9 +33,11 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
 - A mention drags out only through `startSessionMentionDrag` with `source: 'today'`, never a private
   channel; the outline surface refuses that source (no line, no drop, no editor text drop), and the
   editor's `DRAGSTART_COMMAND` leaves a drag from `[data-today-mention]` alone.
-- Nodes move between two days' pages only through `moveTodayNodesBetweenPages`, followed by recording
-  the controller's `createTodayLinkedHistory`, so one undo steps both pages; never extract and delete
-  across pages by hand.
+- Nodes move between two days' pages only through `moveTodayNodesBetweenPages` with the target's
+  `nodeLink` (so the source page records redirects), followed by recording the controller's
+  `createTodayLinkedHistory`, so one undo steps both pages; never extract and delete across pages
+  by hand. Opening a node focus or a Today mention follows redirects only through the controller's
+  `resolveTodayLink` / `todayLinkText` (`followTodayRedirects`).
 - Folds go through `TodayOutline.setCollapsed` (a `sys:` commit, never an undo step); a peer's fold
   change never refolds an open page's view (`viewFolds` in the outline).
 - `TodayToolbar` takes `surface: 'page' | 'pinned' | 'standalone'`: every surface is a window-top
@@ -59,6 +61,35 @@ Behavior: [Today Spec](../../../../../specs/today-outline.md). Files: [README.md
 - Canonical Today deep links accept optional `focus` (`TodayFocus`: `'day'` or `TodayNodeId`),
   validated via `@lody/shared`'s `parseTodayFocus` and forwarded through `useOpenToday`,
   `__root.tsx`, `today.tsx`, and `todayPinnedTargetAtom`.
+- Code and table nodes ([contract](../../../../../.agents/docs/today-rich-nodes.md)) render as static
+  rows like any other node; only the code node being edited mounts the one editor, laid transparent over the
+  same highlighted lines in one grid cell and scroller (`TodayCodeBlock`), so editing keeps the
+  colours and changes no size; an IME preedit shows the editor's own glyphs until it commits. Code tokens use
+  the chat code block's theme colours (the shared shiki palette); never give Today its own token
+  palette. Tables share the code block's border, radius and fill.
+  A table is never edited as text: activating the node selects it, and a cell edits in place in
+  `TodayTableView`, its editor overlaying the cell at the same geometry, every cell write and
+  row/column action being one `TodayOutline.editTable` call inside `undo.structural`. Text never
+  merges into a block. Blocks are made through `TodayEditorController.turnInto` (the node menu's
+  "Turn into" group) or the typed shortcuts in the contract's §4.
+- A row's handlers ignore presses whose target is outside the row's DOM: React bubbles presses
+  in portaled popups (a cell's menu, the language list) through the row, and handling them
+  remounts the popup before its click lands.
+- An image is written to a node only after its bytes are stored, through `insertImages` (pending in
+  `TodayImageUploads` with its progress until then, never in the page; one commit per paste), `replaceNodeImage` (same node, one undo step) or `setNodeImageWidth` on release (a drag
+  changes only local state until then); alt text changes through `setNodeImageAlt`, once per save.
+  The image toolbar is absolutely placed and never moves the row; a ref never carries bytes, and an image held by
+  another machine's daemon store renders a placeholder, never a remote file read.
+- Convert to task builds its prompt only through `buildConvertPrompt`: images are `![alt](<node link>)`
+  lines from the controller's `nodeLink`, never re-uploaded, plus `TODAY_CONVERT_IMAGE_HINT` once when
+  there are images. The dialog's image strip (`TodayConvertImages`) warns about local images on another
+  machine and only offers to switch machine; it never moves bytes ([why](../../../../../.agents/notes/implemented/feature/2026-12-18-today-convert-images-by-link.md)).
+- A block copy writes Markdown text, the structured payload and HTML in the `copy` event, with
+  prepared images inline as data URLs and the rest as link lines; an image is never written as an
+  asset URL. Images still preparing are added by one `navigator.clipboard.write` whose
+  `ClipboardItem` is created inside the gesture, and that upgrade stops on skip, focus loss,
+  a hidden page or any later copy, so it never replaces something copied elsewhere. Only an
+  image-only copy adds `image/png` ([contract §5](../../../../../.agents/docs/today-rich-nodes.md)).
 - Reuse `@lody/shared`'s `renderTodayRichText`, `serializeTodayOutlineMarkdown`, and
   `topLevelTodaySelection` in `editor/block-selection.ts` so UI clipboard/export and headless
   CLI/MCP stay single-source.

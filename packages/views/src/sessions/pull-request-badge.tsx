@@ -5,7 +5,7 @@ import { cn } from '../lib/cn';
 import {
   parsePullRequestUrl,
   resolveGitHostPresentationFromUrl,
-  type PrStatus,
+  type PrDisplayStatus,
 } from './git-host-presentation';
 import {
   themeDuration,
@@ -22,7 +22,7 @@ export type PullRequestBadgeSize = 'sm' | 'md';
 export type SessionPullRequestView = {
   url: string;
   number?: number;
-  status?: PrStatus;
+  status?: PrDisplayStatus;
   title?: string;
 };
 

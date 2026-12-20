@@ -1,11 +1,15 @@
 import {
   TODAY_MENTION_CHAR,
   isTodayTodoState,
-  parseTodayPasteText,
+  parseTodayPaste,
+  readTodayImageRef,
+  readTodayNodeBlock,
   renderTodayRichText,
   serializeTodayOutlineMarkdown,
+  todayNodeMarkdownLines,
   topLevelTodaySelection,
   type TodayFragment,
+  type TodayImageRef,
   type TodayMention,
   type TodayMentionTarget,
   type TodayNodeId,
@@ -120,6 +124,10 @@ export function todayMentionMarkdown(
   mention: TodayMentionTarget,
   context: { workspaceId: string | null; title?: string | null }
 ): string {
+  if (mention.kind === 'today') {
+    const label = (context.title?.trim() || mention.label || 'Today').replace(/[[\]\\]/g, '\\$&');
+    return `[${label}](${mention.id})`;
+  }
   const title = (context.title?.trim() || mention.id).replace(/[[\]\\]/g, '\\$&');
   if (mention.kind !== 'session' || !context.workspaceId) return `@${title}`;
   try {
@@ -142,7 +150,8 @@ function isMention(value: unknown): value is TodayMention {
   return (
     typeof mention.start === 'number' &&
     typeof mention.kind === 'string' &&
-    typeof mention.id === 'string'
+    typeof mention.id === 'string' &&
+    (mention.label === undefined || typeof mention.label === 'string')
   );
 }
 
@@ -157,6 +166,11 @@ function readFragment(value: unknown): TodayFragment | null {
     children.push(read);
   }
   const collapsed = fragment.collapsed === true ? { collapsed: true } : {};
+  const block = readTodayNodeBlock(
+    fragment.block && (fragment.block as { kind?: unknown }).kind,
+    fragment.block && (fragment.block as { lang?: unknown }).lang
+  );
+  const image = readTodayImageRef(fragment.image);
   const mentions = fragment.mentions;
   if (mentions !== undefined && (!Array.isArray(mentions) || !mentions.every(isMention))) {
     return null;
@@ -165,18 +179,30 @@ function readFragment(value: unknown): TodayFragment | null {
     text: fragment.text,
     ...(mentions && mentions.length > 0 ? { mentions: mentions as TodayMention[] } : {}),
     ...collapsed,
-    ...(isTodayTodoState(fragment.todo) ? { todo: fragment.todo } : {}),
+    ...(isTodayTodoState(fragment.todo) && !block ? { todo: fragment.todo } : {}),
+    ...(block ? { block } : {}),
+    ...(image ? { image } : {}),
     children,
   };
 }
 
 /**
- * A Markdown link (`[label](url)`), a bare `<scheme>://session/…` deep link, or
- * a bare `http(s)://…` URL (filtered by `resolve` so only same-workspace
- * conversation URLs become mentions).
+ * A Markdown link (`[label](url)`), a bare `<scheme>://session/…` or
+ * `<scheme>://today/…` deep link, or a bare `http(s)://…` URL (filtered by
+ * `resolve` so only same-workspace conversation and Today URLs become mentions).
  */
 const SESSION_LINK_PATTERN =
-  /\[(?:[^\]\\\n]|\\.)*\]\(([^)\s]+)\)|([a-zA-Z][a-zA-Z.+-]*:\/\/session\/[^\s)\]]+)|(https?:\/\/[^\s)\]]+)/g;
+  /\[((?:[^\]\\\n]|\\.)*)\]\(([^)\s]+)\)|([a-zA-Z][a-zA-Z.+-]*:\/\/(?:session|today)\/[^\s)\]]+)|(https?:\/\/[^\s)\]]+)/g;
+
+/**
+ * What a pasted link becomes: a conversation id (a session mention), any
+ * mention target (a Today node link), or null to keep it as text. `label` is
+ * a Markdown link's text.
+ */
+export type TodayPastedLinkResolver = (
+  link: string,
+  label?: string
+) => string | TodayMentionTarget | null;
 
 /**
  * Pasted text with every conversation link `resolve` accepts (a same-workspace
@@ -186,7 +212,7 @@ const SESSION_LINK_PATTERN =
  */
 export function linkifyTodayText(
   input: string,
-  resolve: (link: string) => string | null
+  resolve: TodayPastedLinkResolver
 ): { text: string; mentions: TodayMention[] } {
   const source = input.replaceAll(TODAY_MENTION_CHAR, '');
   let text = '';
@@ -194,18 +220,20 @@ export function linkifyTodayText(
   let cursor = 0;
   for (const match of source.matchAll(SESSION_LINK_PATTERN)) {
     let raw = match[0];
-    const bare = match[2] ?? match[3];
-    let link = match[1] ?? bare ?? '';
+    const bare = match[3] ?? match[4];
+    let link = match[2] ?? bare ?? '';
+    const label = match[2] ? match[1]!.replace(/\\(.)/gu, '$1').trim() : undefined;
     if (bare) {
       // A bare link's trailing punctuation belongs to the sentence.
       const trimmed = link.replace(/[.,;:!?'"]+$/u, '');
       raw = raw.slice(0, raw.length - (link.length - trimmed.length));
       link = trimmed;
     }
-    const id = resolve(link);
-    if (!id) continue;
+    const resolved = resolve(link, label || undefined);
+    if (!resolved) continue;
+    const target = typeof resolved === 'string' ? { kind: 'session', id: resolved } : resolved;
     text += source.slice(cursor, match.index);
-    mentions.push({ start: text.length, kind: 'session', id });
+    mentions.push({ start: text.length, ...target });
     text += TODAY_MENTION_CHAR;
     cursor = match.index + raw.length;
   }
@@ -216,11 +244,14 @@ export function linkifyTodayText(
 /** Fragments with their conversation links turned into mentions (see `linkifyTodayText`). */
 export function linkifyTodayFragments(
   fragments: readonly TodayFragment[],
-  resolve: (link: string) => string | null
+  resolve: TodayPastedLinkResolver
 ): TodayFragment[] {
   return fragments.map((fragment) => ({
     ...fragment,
-    ...(fragment.mentions?.length ? {} : linkifyTodayText(fragment.text, resolve)),
+    // Code and tables keep their text verbatim.
+    ...(fragment.mentions?.length || fragment.block
+      ? {}
+      : linkifyTodayText(fragment.text, resolve)),
     children: linkifyTodayFragments(fragment.children, resolve),
   }));
 }
@@ -244,31 +275,64 @@ export function parseTodayClipboard(data: {
     }
   }
   if (!data.text) return null;
-  const fragments = parseTodayPasteText(data.text);
+  // Markdown (a heading, fence or table) keeps its structure; other text the line rule.
+  const fragments = parseTodayPaste(data.text);
   return fragments.length > 0 ? fragments : null;
 }
 
 /**
- * "Convert to task" prompt: the node's text, then its subtree as an indented
- * list. With `ancestors` (outermost first) the whole path is one indented
- * list, the node nested under its parents with its subtree below it.
+ * Said once after a prompt that carries images: they reach the agent as links
+ * to their nodes, not as uploads, and this is how it fetches one.
+ */
+export const TODAY_CONVERT_IMAGE_HINT =
+  'Images: each ![…](link) line above is an image stored in Lody Today. To see one, call the lody_today tool with action getImage and target set to that link (the reply includes the image; out also saves it to a file), or run `lody today image get <link> --out <path>`.';
+
+/**
+ * The "Convert to task" prompt: the node itself (a code or table node as its
+ * block, a to-do with its marker), its image, and its whole subtree as an
+ * indented list, folded nodes included; with `ancestors`, the same nested under
+ * its parents. Each image is the line `![alt](<node link>)` from `imageLink`,
+ * never an upload, followed once by `TODAY_CONVERT_IMAGE_HINT`.
  */
 export function buildConvertPrompt(
   fragment: TodayFragment,
   mentionText: TodayMentionText,
-  ancestors: readonly TodayRichText[] = []
+  ancestors: readonly TodayRichText[] = [],
+  imageLink: (image: TodayImageRef) => string | null = () => null
 ): string {
+  let images = 0;
+  const imageLine = (image: TodayImageRef) => {
+    images += 1;
+    return `![${(image.alt ?? '').replace(/[[\]]/g, '')}](${imageLink(image) ?? ''})`;
+  };
+  let prompt: string;
   if (ancestors.length > 0) {
     const chain = ancestors.reduceRight<TodayFragment>(
       (child, ancestor) => ({ ...ancestor, children: [child] }),
       fragment
     );
-    return serializeTodayFragments([chain], mentionText);
+    prompt = serializeTodayFragments([chain], mentionText, 0, undefined, imageLine);
+  } else {
+    // Mentions reach the agent as conversation links.
+    const marker = fragment.todo ? (fragment.todo === 'done' ? '[x] ' : '[ ] ') : '';
+    const head = todayNodeMarkdownLines(
+      {
+        ...fragment,
+        text: fragment.block ? fragment.text : marker + todayRichToPlain(fragment, mentionText),
+      },
+      undefined,
+      imageLine
+    ).join('\n');
+    const children = serializeTodayFragments(
+      fragment.children,
+      mentionText,
+      0,
+      undefined,
+      imageLine
+    );
+    prompt = children ? `${head}\n${children}` : head;
   }
-  // Mentions reach the agent as conversation links.
-  const head = todayRichToPlain(fragment, mentionText);
-  const children = serializeTodayFragments(fragment.children, mentionText);
-  return children ? `${head}\n${children}` : head;
+  return images > 0 ? `${prompt}\n\n${TODAY_CONVERT_IMAGE_HINT}` : prompt;
 }
 
 /**

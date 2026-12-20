@@ -1,10 +1,19 @@
 import { useCallback } from 'react';
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
-import type { AgentConfigId, MachineAcpBinaryProgressMessage, MachineId } from '@lody/shared';
+import type {
+  AgentConfigId,
+  BuiltinRuntimeOverrides,
+  MachineAcpBinaryProgressMessage,
+  MachineId,
+} from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
-import { resyncMachineFlockRows } from '@/hooks/use-machine-flock-rows';
+import {
+  applyRefreshedCapability,
+  hasActiveJoinedMachineFlockRoom,
+  resyncMachineFlockRows,
+} from '@/hooks/use-machine-flock-rows';
 
 /** The model a refresh is reading options for, `index` of `total` (1-based). */
 export type AcpModelOptionsRefreshProgress = {
@@ -47,6 +56,7 @@ export function useRefreshMachineAcpCapabilities() {
     async (args: {
       machineId: MachineId;
       configId: AgentConfigId;
+      runtimeOverrides?: BuiltinRuntimeOverrides;
       readModelOptions?: boolean;
       onModelOptionsProgress?: (progress: AcpModelOptionsRefreshProgress) => void;
     }) => {
@@ -87,14 +97,27 @@ export function useRefreshMachineAcpCapabilities() {
             : t('agents.acpCapabilities.refreshError', 'Refresh failed');
         throw new Error(errorMessage);
       }
-      // The CLI wrote the fresh capabilities to the machine flock doc, which the
-      // web only syncs once per session; force a re-sync so chat landing and the
-      // settings dialog reflect the new modes/models without a reload.
-      await resyncMachineFlockRows(runtime, args.machineId, {
-        refreshedCapability: response.capability
-          ? { configId: response.configId, value: response.capability }
-          : undefined,
-      });
+      // Apply the freshly returned capability immediately; already-joined live
+      // rooms receive Machine Flock updates directly, while unjoined callers
+      // catch up asynchronously without blocking local UI on remote sync.
+      const refreshedCapability = response.capability
+        ? {
+            configId: response.configId,
+            value: response.capability,
+            runtimeOverrides: args.runtimeOverrides,
+          }
+        : undefined;
+      if (refreshedCapability) {
+        applyRefreshedCapability(runtime, args.machineId, refreshedCapability);
+      }
+      if (!hasActiveJoinedMachineFlockRoom(runtime, args.machineId)) {
+        const resync = resyncMachineFlockRows(runtime, args.machineId, {
+          refreshedCapability,
+        }).catch(() => undefined);
+        if (!refreshedCapability) {
+          await resync;
+        }
+      }
       return response;
     },
     [runtime, t, workspaceId]

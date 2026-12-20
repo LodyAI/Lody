@@ -89,7 +89,9 @@ export function resolveCloudMachineDisplayState(args: {
     return 'updating_spec';
   }
   if (isWaking || cloudMachine.powerState === 'waking') {
-    return 'waking';
+    // A wake record can outlive the wake (the backend may stop waiting before the
+    // provider reports awake). A live daemon heartbeat proves the wake finished.
+    return isRealOnline ? 'awake' : 'waking';
   }
   if (cloudMachine.powerState === 'stopping') {
     return 'stopping';
@@ -343,6 +345,29 @@ export function isCloudMachineWakeable(
   machine: { lifecycleState: CloudMachineLifecycleState | string } | null | undefined
 ): boolean {
   return machine?.lifecycleState === 'ready';
+}
+
+/** Any workspace member may wake a ready cloud machine while it is `asleep` or `stopping`. */
+export function canWakeCloudMachineDisplayState(
+  displayState: CloudMachineDisplayState,
+  lifecycleState?: CloudMachineLifecycleState
+): boolean {
+  if (lifecycleState !== undefined && lifecycleState !== 'ready') return false;
+  return displayState === 'asleep' || displayState === 'stopping';
+}
+
+/** Sleep / shut down is allowed only while a ready cloud machine is `awake` or `waking`. */
+export function canSleepCloudMachineDisplayState(
+  displayState: CloudMachineDisplayState,
+  lifecycleState?: CloudMachineLifecycleState
+): boolean {
+  if (lifecycleState !== undefined && lifecycleState !== 'ready') return false;
+  return displayState === 'awake' || displayState === 'waking';
+}
+
+/** Sleep / shut down power controls require workspace `owner` or `admin` role (unlike Wake). */
+export function canManageCloudMachinePower(workspaceRole: string | null | undefined): boolean {
+  return workspaceRole === 'owner' || workspaceRole === 'admin';
 }
 
 export function isWorkspaceServicePrincipalForWorkspace(

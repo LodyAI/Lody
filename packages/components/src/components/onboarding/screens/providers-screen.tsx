@@ -51,7 +51,11 @@ import { lodyAgentFeatureEnabledAtom } from '@/atoms/settings';
 import type { DesktopOnboardingProviderSelection } from '@/atoms/onboarding';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
-import { resyncMachineFlockRows } from '@/hooks/use-machine-flock-rows';
+import {
+  applyRefreshedCapability,
+  hasActiveJoinedMachineFlockRoom,
+  resyncMachineFlockRows,
+} from '@/hooks/use-machine-flock-rows';
 import { useMachineAcpBinaryActions } from '@/hooks/use-machine-acp-binary-actions';
 import { useProviderSetupRuntimeProgress } from '@/hooks/use-provider-setup-runtime-progress';
 import { AgentIcon } from '@/components/icons/agent-icon';
@@ -349,6 +353,8 @@ export interface ProvidersScreenViewProps {
    * omit it for a blank create flow.
    */
   onAdd: (pick?: ShowcasePick) => void;
+  /** Route into the dedicated Lody Agent Harness setup wizard. */
+  onSetupLodyAgent?: () => void;
   onBack: () => void;
   /** Defer provider setup and jump to the next step. */
   onSkip: () => void;
@@ -375,6 +381,7 @@ export function ProvidersScreenView({
   onRetrySetup,
   onDeleteSetup,
   onAdd,
+  onSetupLodyAgent,
   onBack,
   onSkip,
   onNext,
@@ -617,7 +624,11 @@ export function ProvidersScreenView({
             variant="primary"
             size="large"
             disabled={noLocalMachine}
-            onClick={() => onAdd({ kind: 'builtin', agentType: 'sorbet' })}
+            onClick={() =>
+              onSetupLodyAgent
+                ? onSetupLodyAgent()
+                : onAdd({ kind: 'builtin', agentType: 'sorbet' })
+            }
           >
             <AgentIcon
               cliType="builtin"
@@ -630,7 +641,9 @@ export function ProvidersScreenView({
 
         <Button
           type="button"
-          variant={lodyAgentEnabled && configs.length + setups.length === 0 ? 'secondary' : 'primary'}
+          variant={
+            lodyAgentEnabled && configs.length + setups.length === 0 ? 'secondary' : 'primary'
+          }
           size="large"
           disabled={noLocalMachine}
           onClick={() => onAdd()}
@@ -652,7 +665,11 @@ export function ProvidersScreenView({
 
         <AgentShowcase
           disabled={noLocalMachine}
-          onPick={onAdd}
+          onPick={(pick) =>
+            pick.kind === 'builtin' && pick.agentType === 'sorbet' && onSetupLodyAgent
+              ? onSetupLodyAgent()
+              : onAdd(pick)
+          }
           runtimeReadiness={runtimeReadiness}
           lodyAgentEnabled={lodyAgentEnabled}
         />
@@ -783,6 +800,7 @@ interface ProvidersScreenProps {
   onBack: () => void;
   onSkip: () => void;
   onNext: (selection: DesktopOnboardingProviderSelection) => void;
+  onSetupLodyAgent?: (machineId?: MachineId) => void;
   onManagedRuntimeSelected: (agentType: ManagedBuiltinAgentType) => void;
 }
 
@@ -790,6 +808,7 @@ export function ProvidersScreen({
   onBack,
   onSkip,
   onNext,
+  onSetupLodyAgent,
   onManagedRuntimeSelected,
 }: ProvidersScreenProps) {
   const { t } = useTranslation();
@@ -798,6 +817,7 @@ export function ProvidersScreen({
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const localProbeAttempted = useAtomValue(localProbeAttemptedAtom);
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const { machines } = useVisibleMachineMetas();
   const localMachineIdsForAgentConfigs = useMemo(
     () => (localMachineId === null ? [] : [localMachineId]),
@@ -1020,6 +1040,7 @@ export function ProvidersScreen({
     async (args: {
       machineId: MachineId;
       configId: AgentConfigId;
+      runtimeOverrides?: AgentConfigMeta['runtimeOverrides'];
       signal?: AbortSignal;
       onProgress?: (progress: MachineAcpBinaryProgressMessage) => void;
     }) => {
@@ -1051,13 +1072,24 @@ export function ProvidersScreen({
           response.error || t('agents.acpCapabilities.refreshError', 'Refresh failed')
         );
       }
-      // The machine flock doc only syncs once per session; force a re-sync so
-      // the freshly probed capabilities surface without a reload.
-      await resyncMachineFlockRows(runtime, args.machineId, {
-        refreshedCapability: response.capability
-          ? { configId: response.configId, value: response.capability }
-          : undefined,
-      });
+      const refreshedCapability = response.capability
+        ? {
+            configId: response.configId,
+            value: response.capability,
+            runtimeOverrides: args.runtimeOverrides,
+          }
+        : undefined;
+      if (refreshedCapability) {
+        applyRefreshedCapability(runtime, args.machineId, refreshedCapability);
+      }
+      if (!hasActiveJoinedMachineFlockRoom(runtime, args.machineId)) {
+        const resync = resyncMachineFlockRows(runtime, args.machineId, {
+          refreshedCapability,
+        }).catch(() => undefined);
+        if (!refreshedCapability) {
+          await resync;
+        }
+      }
       return response;
     },
     [localMachineId, runtime, t, workspaceId]
@@ -1084,6 +1116,7 @@ export function ProvidersScreen({
           const response = await refreshCapabilities({
             machineId: config.machineId,
             configId: config.id,
+            runtimeOverrides: config.runtimeOverrides,
             signal: run.signal,
             onProgress: (progress) => {
               if (!testRunsRef.current.isCurrent(config.id, run)) return;
@@ -1357,7 +1390,7 @@ export function ProvidersScreen({
         testActivities={testActivities}
         failureReasons={failureReasons}
         runtimeReadiness={runtimeReadiness}
-        lodyAgentEnabled={useAtomValue(lodyAgentFeatureEnabledAtom)}
+        lodyAgentEnabled={lodyAgentEnabled}
         selectedProviderId={selectedProviderId}
         noLocalMachine={!localMachine}
         localMachineId={localMachineId}
@@ -1372,6 +1405,11 @@ export function ProvidersScreen({
         onDelete={(config) => setPendingDelete(config)}
         onRetrySetup={handleRetrySetup}
         onDeleteSetup={handleDeleteSetup}
+        onSetupLodyAgent={
+          lodyAgentEnabled && onSetupLodyAgent
+            ? () => onSetupLodyAgent(localMachineId ?? undefined)
+            : undefined
+        }
         onAdd={(pick) => {
           if (!pick) {
             setDialogMode({ kind: 'create' });
@@ -1386,6 +1424,10 @@ export function ProvidersScreen({
             return;
           }
           if (pick.kind === 'builtin') {
+            if (pick.agentType === 'sorbet' && lodyAgentEnabled && onSetupLodyAgent) {
+              onSetupLodyAgent(localMachineId ?? undefined);
+              return;
+            }
             setDialogMode({
               kind: 'create',
               initialForm: {

@@ -20,6 +20,7 @@ import {
 } from '@lody/shared';
 
 import { ScheduleAgentControls } from '../src/components/schedules/schedule-agent-controls';
+import { ScheduleDestinationRows } from '../src/components/schedules/schedule-destination-rows';
 import { composerHandle } from './composer-test-utils';
 
 vi.mock('../src/components/mentions/mention-project-file-source', async (original) => ({
@@ -819,6 +820,34 @@ describe('Schedule MCP composer menu', () => {
     },
   ];
 
+  it.each([3, 4])(
+    'only offers to override inherited MCP servers on capable schedule hosts (v%i)',
+    async (schedules) => {
+      const { McpSendAttentionDialog } = await import('@/components/chat/mcp-send-attention');
+      await act(async () => {
+        root.render(
+          <McpSendAttentionDialog
+            mode="schedule"
+            scheduleMachine={{ protocolCapabilities: { schedules } }}
+            request={{
+              machineName: 'Build host',
+              issues: [{ serverId: 'mcp-github', serverName: 'GitHub', state: 'needs_sign_in' }],
+            }}
+            onCancel={vi.fn()}
+            onOpenSettings={vi.fn()}
+            onWithout={vi.fn()}
+            onContinue={vi.fn()}
+          />
+        );
+      });
+      const dialog = document.querySelector('[data-mcp-send-attention]')!;
+      expect(dialog.textContent).toContain(en['session.mcp.attention.saveAnyway']);
+      expect(dialog.textContent?.includes(en['session.mcp.attention.saveWithout'])).toBe(
+        schedules >= 4
+      );
+    }
+  );
+
   it('distinguishes follow-default (undefined), explicit empty [], and explicit server selection in the composer "+" menu', async () => {
     const { AttachmentAddMenu } = await import('@/components/chat/attachment-add-menu');
     const { buildScheduleMcpMenu } = await import('@/components/schedules/schedule-mcp-menu');
@@ -921,5 +950,53 @@ describe('Schedule MCP composer menu', () => {
     });
     expect(synced?.missingServerIds).toEqual(['mcp-deleted']);
     expect(synced?.footerHint).toBe(en['schedules.mcp.removedHint']);
+  });
+});
+
+describe('ScheduleDestinationRows', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeAll(async () => {
+    if (!i18next.isInitialized) {
+      await i18next.use(initReactI18next).init({
+        lng: 'en',
+        resources: { en: { translation: en } },
+        interpolation: { escapeValue: false },
+      });
+    }
+  });
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('displays the picked chat title even when that chat is not in the active sessions list', () => {
+    act(() => {
+      root.render(
+        <ScheduleDestinationRows
+          value={{ kind: 'existing_session', sessionId: 'archived-1' }}
+          onChange={() => {}}
+          sessions={[{ id: 'active-1', title: 'Active chat', detail: 'Claude Code · MacBook' }]}
+          pickedSession={{
+            id: 'archived-1',
+            title: 'Archived deployment chat',
+            detail: 'Codex · Studio',
+          }}
+        />
+      );
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>(
+      `[aria-label="${en['schedules.destination.chooseChat']}"]`
+    );
+    expect(trigger?.textContent).toContain('Archived deployment chat');
   });
 });

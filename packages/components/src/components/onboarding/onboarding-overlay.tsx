@@ -3,7 +3,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import * as stylex from '@stylexjs/stylex';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { usePlatformCapability } from '@lody/platform/react';
-import type { AgentConfigMeta, ManagedBuiltinAgentType, ProviderSetupTask } from '@lody/shared';
+import type {
+  AgentConfigMeta,
+  MachineId,
+  ManagedBuiltinAgentType,
+  ProviderSetupTask,
+} from '@lody/shared';
 import {
   desktopOnboardingDraftAtom,
   desktopOnboardingPhaseAtom,
@@ -16,7 +21,7 @@ import {
   getAllProviderSetupsAtom,
 } from '@/atoms/agents';
 import { localMachineIdAtom } from '@/atoms/local-probe';
-import { lodyAgentFeatureEnabledAtom, lodyAgentSpotlightSeenAtom } from '@/atoms/settings';
+import { lodyAgentSpotlightEnabledAtom, lodyAgentSpotlightSeenAtom } from '@/atoms/settings';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
 import { getDesktopOnboardingSteps, OnboardingStepsProvider } from './onboarding-steps';
 import { OnboardingCeremony } from './ceremony/ceremony';
@@ -51,9 +56,13 @@ const styles = stylex.create({
 export type DesktopOnboardingCompletion = {
   sessionId?: string;
   workspaceSlug?: string;
-  entryPoint?: 'first_task' | 'first_task_skip' | 'summary';
+  entryPoint?: 'first_task' | 'first_task_skip' | 'lody_agent_setup' | 'summary';
   sourceStep?: DesktopOnboardingResumePhase;
   sourceStepDurationMs?: number | null;
+  openSettings?: {
+    tab: 'lody-agent';
+    machineId?: MachineId;
+  };
 };
 
 export function resolveDesktopOnboardingSummaryAgent(
@@ -180,7 +189,7 @@ export function OnboardingOverlay({
   const providerSetups = useAtomValue(getAllProviderSetupsAtom);
   const agentConfigs = useAtomValue(getAllAgentConfigAtom);
   const retryProviderSetup = useSetAtom(cmdRetryProviderSetupAtom);
-  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
+  const lodyAgentSpotlightEnabled = useAtomValue(lodyAgentSpotlightEnabledAtom);
   const setLodyAgentSpotlightSeen = useSetAtom(lodyAgentSpotlightSeenAtom);
   const selectedSetupId =
     draft.provider?.kind === 'providerSetup' ? draft.provider.providerSetupId : null;
@@ -286,17 +295,21 @@ export function OnboardingOverlay({
   }, [analytics, failedProviderSetup, phase, selectedSetupId, summaryAgent.state]);
 
   const completeOnboarding = useCallback(
-    async (entryPoint: NonNullable<DesktopOnboardingCompletion['entryPoint']>) => {
-      if (lodyAgentEnabled) {
+    async (
+      entryPoint: NonNullable<DesktopOnboardingCompletion['entryPoint']>,
+      extra?: Pick<DesktopOnboardingCompletion, 'openSettings'>
+    ) => {
+      if (lodyAgentSpotlightEnabled || entryPoint === 'lody_agent_setup') {
         setLodyAgentSpotlightSeen(true);
       }
       return onCompleted({
         entryPoint,
         sourceStep: phase,
         sourceStepDurationMs: analytics.durationSince(stepStartedAtRef.current),
+        ...extra,
       });
     },
-    [analytics, lodyAgentEnabled, onCompleted, phase, setLodyAgentSpotlightSeen]
+    [analytics, lodyAgentSpotlightEnabled, onCompleted, phase, setLodyAgentSpotlightSeen]
   );
 
   useEffect(() => {
@@ -340,6 +353,11 @@ export function OnboardingOverlay({
         onNext={(provider) => {
           setDraft({ provider, project: null });
           advanceTo('projects', 'continue', { provider_selection_kind: provider.kind });
+        }}
+        onSetupLodyAgent={(machineId) => {
+          void completeOnboarding('lody_agent_setup', {
+            openSettings: { tab: 'lody-agent', machineId },
+          });
         }}
         onManagedRuntimeSelected={setPreferredBuiltinRuntime}
       />

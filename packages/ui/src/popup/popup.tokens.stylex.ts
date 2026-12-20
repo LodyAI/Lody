@@ -19,7 +19,8 @@ import { control, radius, space, text } from '../tokens/scales.stylex';
 export const popup = stylex.defineVars({
   // The floating rung: raised background plus the popover shadow, together.
   background: colors.raisedBackground,
-  shadow: shadow.popover,
+  shadow: `var(--lody-paint-popup-shadow, ${shadow.popover})`,
+  fillImage: 'var(--lody-paint-popup-fill-image, none)',
   // Nested radius is outer minus inset: a 14px surface with a 4px inset holds
   // 10px rows. The row radius is derived from that pair rather than picked.
   radius: radius.large,
@@ -72,6 +73,7 @@ export const popup = stylex.defineVars({
   // directions at once — darker in a light palette, lighter in a dark one —
   // which is the same derivation `Button` uses for a secondary button's hover.
   highlight: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 6%)`,
+  highlightImage: 'var(--lody-paint-popup-highlight-image, none)',
   selected: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 3%)`,
   indicator: colors.label,
   // The one row that is not `label`: a command that destroys something. Its
@@ -81,6 +83,7 @@ export const popup = stylex.defineVars({
   // keyboard is on it, in both palettes.
   destructive: colors.destructive,
   destructiveHighlight: `color-mix(in oklab, ${colors.raisedBackground}, ${colors.destructive} 12%)`,
+  destructiveHighlightImage: 'var(--lody-paint-popup-destructive-highlight-image, none)',
 });
 
 /**
@@ -90,7 +93,7 @@ export const popup = stylex.defineVars({
  */
 export const popupPaletteTheme = stylex.createTheme(popup, {
   background: colors.raisedBackground,
-  shadow: shadow.popover,
+  shadow: `var(--lody-paint-popup-shadow, ${shadow.popover})`,
   label: colors.label,
   hint: colors.tertiaryLabel,
   groupLabel: colors.secondaryLabel,

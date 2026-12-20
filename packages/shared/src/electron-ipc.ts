@@ -191,6 +191,10 @@ export type ElectronPublicBrowserClearSiteDataResult =
   | { ok: true; domain: string; clearedCount: number }
   | { ok: false; error: string };
 
+export type ElectronPublicBrowserSnapshotResult =
+  | { ok: true; dataUrl: string | null }
+  | { ok: false; error: string };
+
 export type ElectronPublicBrowserPhase = 'idle' | 'loading' | 'ready' | 'error' | 'crashed';
 
 export type ElectronPublicBrowserState = {
@@ -661,6 +665,8 @@ export type GetNotificationPermissionStatusResult = {
   supported: boolean;
   permission: NotificationPermissionState;
   source?: 'system' | 'renderer';
+  /** The application to select in system settings, e.g. Lody Nightly. */
+  appName?: string;
   error?: string;
 };
 

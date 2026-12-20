@@ -173,7 +173,7 @@ export async function reconcilePendingE2eeWorkspaces(
   if (!port.prepareCreation) return null;
   let pendingList: PendingE2eeWorkspace[];
   try {
-    pendingList = listPendingE2eeWorkspaces(storage, accountId);
+    pendingList = listPendingE2eeWorkspacesByArchive(storage, accountId).active;
   } catch {
     return null;
   }

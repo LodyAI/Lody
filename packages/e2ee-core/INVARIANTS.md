@@ -7,8 +7,9 @@
   regenerated. Evolve only by
   [capability declaration or a new ledger](../../specs/e2ee-foundations.md#format-compatibility).
   Ledger records carry composite ML-DSA-65 + ECDSA-P384 signatures and name devices by
-  deviceId; replay verifies them synchronously (WebAssembly ML-DSA, `@noble/curves`
-  P-384 after the shared strict pre-checks). Possession evidence stays off the ledger.
+  deviceId; replay verifies them synchronously (WebAssembly ML-DSA, Node `node:crypto`
+  OpenSSL when available or `@noble/curves` P-384 after the shared strict pre-checks).
+  Possession evidence stays off the ledger.
   Other formats are current-only: no legacy import, conversion or downgrade.
 - Enforce CBOR limits before full expansion or copying; charge shared values by
   expanded size and reject cycles without unbounded traversal.

@@ -7,7 +7,7 @@ import {
   requestId as sharingRequestId,
   sharingChangeSchema
 } from '@lody/e2ee-machine-sharing/schemas'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync, readdirSync } from 'node:fs'
 import { open as openFile, readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
@@ -102,6 +102,9 @@ import {
   type VaultReplacementUnlock
 } from '../../services/e2ee-recovery-vault.mjs'
 
+const RECOVERY_OPEN_FILE_FILTERS = [
+  { name: 'Lody recovery file', extensions: ['lodyrecovery', 'lodykey', 'json'] }
+]
 type RecoveryUnlockMethod = 'file' | 'passkey' | 'password'
 type RecoveryUnlockOptions = { readonly password?: string }
 import { desktopPasskeyPort } from '../../services/e2ee-passkey-macos.mjs'
@@ -131,7 +134,11 @@ import type {
   E2eeWorkspaceHistoryRequest
 } from '@lody/cloud-api'
 import { MemberOfferSchema, decodeMemberKeyPackage } from '../../services/e2ee-member-join.mjs'
-import { logMemberKeys, makeDesktopKeyDelivery } from '../../services/e2ee-key-delivery.mjs'
+import {
+  logMemberKeys,
+  makeDesktopKeyDelivery,
+  makeSqliteDesktopKeyDeliveryStore
+} from '../../services/e2ee-key-delivery.mjs'
 import { makeDesktopOpenKeyRound } from '../../services/e2ee-open-key-round.mjs'
 import { makeDesktopAgentPairing } from '../../services/e2ee-agent-pairing-service.mjs'
 
@@ -391,6 +398,10 @@ function sender() {
 }
 /** Main-owned reader for a joined member's first full round after its key is installed. */
 const MEMBER_SETTLE_READER = -1
+/** Management commands whose own ledger record publishes the next epoch. */
+const EPOCH_PUBLISHING_COMMANDS: ReadonlySet<string> = new Set<
+  import('../../services/e2ee-management.mjs').DesktopE2eeManagementCommand['type']
+>(['rotate', 'revokeAndRotate', 'revokeCloudMachine'])
 const REFRESH_KEY_MODES: ReadonlySet<unknown> = new Set<E2eeRefreshKeyMode>([
   'none',
   'receive',
@@ -543,7 +554,14 @@ export class E2eeIpc extends ProductWindowIpcService {
     code: keyDeliveryCode,
     scope: (workspaceId) => this.memberScope(workspaceId),
     cloud: desktopE2eeCloudClient,
-    run: runDesktopE2eeOperation
+    run: runDesktopE2eeOperation,
+    store: makeSqliteDesktopKeyDeliveryStore((accountId) => {
+      const pairing = desktopAccountPairingDatabase(accountId)
+      const hash = createHash('sha256').update(accountId).digest('hex').slice(0, 16)
+      return pairing.endsWith('account-pairing.sqlite')
+        ? join(dirname(pairing), 'key-delivery.sqlite')
+        : join(dirname(pairing), `key-delivery-${hash}.sqlite`)
+    })
   })
   private readonly openKeyRound = makeDesktopOpenKeyRound({
     identity: () => getIpcServiceDeps().authService.getCachedSessionIdentity(),
@@ -916,6 +934,58 @@ export class E2eeIpc extends ProductWindowIpcService {
       throw error
     })
   }
+  @IpcMethod()
+  async cancelPendingMemberJoin(workspaceId: string, expectedRequestId?: string) {
+    sender()
+    const identity = getIpcServiceDeps().authService.getCachedSessionIdentity()
+    const scope = this.memberScope(workspaceId, identity)
+    const cloud = await desktopE2eeCloudClient()
+    let pending: Awaited<
+      ReturnType<
+        Owner['bootstrap']['pendingMemberJoin'] extends (
+          ...a: never[]
+        ) => Effect.Effect<infer R, unknown>
+          ? () => Promise<R>
+          : never
+      >
+    >
+    try {
+      pending = await scope((owner) =>
+        owner.accountId === cloud.accountId
+          ? owner.bootstrap.pendingMemberJoin(workspaceId)
+          : Effect.fail(new Error('e2ee_account_mismatch'))
+      )
+    } catch (error) {
+      if (error instanceof Error && error.message === 'e2ee_missing-binding')
+        return { state: 'cancelled' }
+      throw error
+    }
+    if (!pending) return { state: 'cancelled' }
+    if (expectedRequestId !== undefined) {
+      const actualRequestId = pending.keyPackageHex
+        ? Buffer.from(
+            decodeMemberKeyPackage(pending.keyPackageHex).request.requestId.toBytes()
+          ).toString('hex')
+        : null
+      if (actualRequestId !== expectedRequestId) throw new Error('e2ee_conflict')
+    }
+    const retired = pending.keyPackageHex
+      ? await Effect.runPromise(
+          cloud.client.memberRetire({
+            token: pending.offer.token,
+            keyPackageHex: pending.keyPackageHex,
+            cancelPending: true
+          })
+        )
+      : { state: 'cancelled' as const }
+    if (retired.state !== 'cancelled') return { state: retired.state }
+    await scope((owner) =>
+      owner.accountId === cloud.accountId
+        ? owner.bootstrap.retireMemberJoin(pending)
+        : Effect.fail(new Error('e2ee_account_mismatch'))
+    )
+    return { state: 'cancelled' }
+  }
   /** A new invitation can reach a removed member before any refresh or token request has
    * told this device. Its accepted earlier join would refuse the offer as a conflict, so
    * this device's credential confirms the removal first; local removal erases that join.
@@ -1023,7 +1093,11 @@ export class E2eeIpc extends ProductWindowIpcService {
         keyPackageHex: original.keyPackageHex,
         ...(requestMac === undefined ? {} : { requestMac })
       })
-    )
+    ).catch((error) => {
+      if ((error as { code?: unknown })?.code === 'already_member')
+        throw new Error('already_member')
+      throw error
+    })
     if (
       result.accountId !== cloud.accountId ||
       result.workspaceId !== offer.workspaceId ||
@@ -1860,8 +1934,6 @@ export class E2eeIpc extends ProductWindowIpcService {
       this.personalApprovals.delete(approval)
     }
   }
-  // ----- Account-wide personal device pairing (default off in the renderer) -----
-
   private accountPairings = new Map<
     string,
     {
@@ -2986,8 +3058,10 @@ export class E2eeIpc extends ProductWindowIpcService {
       (input.workspaceId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(input.workspaceId))
     )
       throw new Error('e2ee_invalid-input')
+    const { userId: accountId } = getIpcServiceDeps().authService.getCachedSessionIdentity()
+    if (!accountId) throw new Error('e2ee_account_unavailable')
     // A reset identity cannot deliver; its pending deliveries end and never reopen it.
-    this.dropKeyDeliveryWorkspace(input.workspaceId)
+    this.dropKeyDeliveryWorkspace(input.workspaceId, accountId)
     return resetDesktopE2eeIdentity({ workspaceId: input.workspaceId, resetId: input.resetId })
   }
   @IpcMethod()
@@ -3325,6 +3399,17 @@ export class E2eeIpc extends ProductWindowIpcService {
           ? 'e2ee_member_management_conflict'
           : 'e2ee_management_conflict'
       )
+    // Distribute newly published epochs (including finished pending rotations) best-effort; publication already committed.
+    const published =
+      EPOCH_PUBLISHING_COMMANDS.has(command.type) ||
+      (await peekDesktopE2eeReader(workspaceId, id, (owner) => owner.host.status(workspaceId)).then(
+        (after) => after.epoch > access.status.epoch,
+        () => false
+      ))
+    if (published)
+      await this.refreshLedger(workspaceId, { keyMode: 'distribute' }).catch((error) => {
+        console.warn('[e2ee] post-rotation key distribution failed', error)
+      })
   }
   @IpcMethod()
   async updateKeys(workspaceId: string) {
@@ -3763,7 +3848,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const options = {
       properties: ['openFile' as const],
-      filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+      filters: RECOVERY_OPEN_FILE_FILTERS
     }
     const chosen = owner
       ? await dialog.showOpenDialog(owner, options)
@@ -4293,7 +4378,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const options = {
       properties: ['openFile' as const],
-      filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+      filters: RECOVERY_OPEN_FILE_FILTERS
     }
     const chosen = owner
       ? await dialog.showOpenDialog(owner, options)

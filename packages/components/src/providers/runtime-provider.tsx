@@ -1558,13 +1558,30 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
             ? { waitForContentAdmission }
             : {}),
           ...(encryptedAccess
-            ? { e2ee: encryptedAccess.e2ee, e2eeLocalIdentity: localIdentity }
+            ? {
+                e2ee: encryptedAccess.e2ee,
+                e2eeLocalIdentity: localIdentity,
+                ...(nativeLedgerStatus?.deviceId
+                  ? { e2eeDeviceId: nativeLedgerStatus.deviceId }
+                  : {}),
+              }
             : {}),
           signal: initializationAbort.signal,
           accountId,
           workspaceSlug,
           workspaceId: effectiveWorkspaceId,
           apiBaseUrl: API_BASE_URL,
+          ...(!isLocalPlatform &&
+          !encryptedAccess &&
+          platform.capabilities.has('teamSharing') &&
+          platform.sessionAccess
+            ? {
+                streamsReadAccess: {
+                  session: platform.identity.session,
+                  port: platform.sessionAccess,
+                },
+              }
+            : {}),
           eagerSyncSurface,
           backgroundWork: !isTodayWindow(),
           // Platform assembly is the only authority for room topology. Do not

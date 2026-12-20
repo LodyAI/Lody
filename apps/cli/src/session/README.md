@@ -366,18 +366,26 @@ Renderer side: [packages/components/src/components/ai-gui/AGENTS.md](../../../..
 
 ### Dead turns
 
-Whether the last assistant entry is finished is what clients use to choose Stop and
-queue-versus-send, so an entry that no execution will ever finish keeps a session busy
-forever. Only the owning daemon executes a session; with no live runtime there
-(`SessionExecutionService.closeDeadAssistantTurn` checks the active, current and runtime
-turn under the rewrite lease), the entry is dead:
+The latest unfinished assistant keeps Stop and queue controls available even after
+live presence expires. The owning daemon checks for an execution under the rewrite
+lease in `SessionExecutionService.closeDeadAssistantTurn` before closing that entry.
 
 - Stop on that turn closes it: it cancels a still-unsettled user input, then force-finishes
   the entry. Stop still does not run the queue.
 - A dispatch that settles its input before the prompt (interrupted Inbox input already ended)
   closes the entry a crashed run left open, at that failure point. A `processing` input is
   never closed this way: it still owes its crash-recovery run on the same entry. Dispatch
-  checks do not sweep for dead turns; that would read history on every trigger.
+  checks skip idle scans. A promoted queue row triggers one bounded tail check for an
+  orphaned assistant whose input has already settled.
+- Interrupt & Send targets the observed assistant with `pauseInbox: false`. An
+  ownerless interrupt rechecks the queue immediately. A live owner rechecks on
+  release even if the queue signal arrived while busy. The ACP cancellation and
+  termination waits each use their own five-second budget. Termination success
+  unwinds the owner even if the original prompt never returns. On failure the
+  [availability rule](../../../../.agents/notes/implemented/bug-fix/2026-10-29-inbox-no-durable-block.md)
+  detaches the failed instance before the next run. Cleanup uses only the old handles.
+  CLI callers can use `lody session chat <id> <prompt> --delivery-mode interrupt`.
+  The `interrupt_requested` receipt acknowledges the request only.
 - A process end (crash, kill, or shutdown during a running prompt) leaves the input's
   `processingUserMsgId` claim in Session metadata; shutdown keeps it only when the prompt
   was still in flight and the user had not stopped it. When restart dispatch finds that
@@ -407,6 +415,9 @@ agent's own session file — so `handleTurnError` never sees it. The no-output g
 backstop. It awaits the existing image upload owner before reading the current
 turn's content observation, while that epoch still owns finalization:
 metadata and checklist/status updates cannot make a silent turn successful.
+The ACP v1 driver delivers the already-received update prefix before returning a
+successful prompt response, so an answer queued behind an in-flight notification
+is attributed to the turn before the guard runs.
 Any ACP event still prevents replay. Unobservable state refuses replay and lets
 content settlement fail open; the [ACP contract](../lib/acp/AGENTS.md) owns the
 classification.
@@ -1118,28 +1129,26 @@ groups; PR polling keeps native and managed targets in separate batches. Missing
 copies fail with `project_repository_not_on_machine` when managed cloning is absent.
 
 Project preparation reports the existing `git-clone` presence stage during repository
-resolution, member checkout, submodule initialization and setup. These are actual
+resolution, member checkout (including configured submodule Members), and setup
+(without a trailing unselected-submodule pass; `{ step: 'submodules' }` remains in
+`ProjectPreparationProgress` for compatibility with older daemons). These are actual
 milestones, not periodic keepalives. Up to four independent checkouts run together;
 selected submodules wait for their parent, and siblings sharing parent Git config
 are serialized. Branch receipts publish serially, and failures drain started work
-before releasing the Project owner. Selected members initialize non-recursively
-with their own credentials. Remaining submodules borrow objects from the corresponding
-checkout inside a local parent's original tree when its remote identity matches and
-its object store is complete. References are per repository and use `--dissociate`;
-parent and child clones never share one reference argument. Unsupported or absent
-sources use ordinary recursive initialization with four Git fetch jobs per command.
-Partial clones, shallow copies and linked worktrees cannot lend objects; unselected
-sources with alternates or symlinked paths are also skipped. Preparation never
-hydrates or changes the source. Existing checkouts keep their HEAD and local edits;
-missing descendants are revisited after an interrupted preparation. Selected Members
-are excluded from their parent's traversal and initialize under their own owner.
-Remaining initialization follows current index gitlinks, ignoring residual
-`.gitmodules` entries. Archive skips unmaterialized empty selected
-submodules and verifies that populated members are independent checkouts before backup;
-unknown local content is retained. Setup retains the prior serial traversal order,
-including parents before children.
-The [submodule preparation decision](../../../../.agents/notes/implemented/bug-fix/2026-10-26-project-submodule-preparation.md)
-records the source-layout and incomplete-startup recovery boundaries.
+before releasing the Project owner. Configured submodule Members initialize
+non-recursively under their own credentials against actual index gitlinks, borrowing
+objects (`--reference` + `--dissociate`) only from complete, standalone, non-shallow
+local copies without promisor config or worktree links. Preparation never hydrates or
+changes the source, and existing checkouts keep their HEAD and local edits.
+Unselected submodules remain uninitialized during preparation so agents can fetch them
+on demand. Archive skips unmaterialized empty selected submodules, verifies that
+populated members are independent checkouts before backup, refuses to discard unsaved
+commits in any agent-initialized unselected submodule, deinitializes materialized
+members deepest-first, and retains unknown local content. Setup retains the prior
+serial traversal order, including parents before children.
+The [lazy unselected-submodule decision](../../../../.agents/notes/implemented/simplification/2026-12-17-lazy-project-unselected-submodules.md)
+and [submodule preparation decision](../../../../.agents/notes/implemented/bug-fix/2026-10-26-project-submodule-preparation.md)
+record the on-demand boundary, source-layout checks, and incomplete-startup recovery guarantees.
 
 Failed release detaches the old Agent and returns its slot; see the [Inbox availability decision](../../../../.agents/notes/implemented/bug-fix/2026-10-29-inbox-no-durable-block.md).
 

@@ -13,13 +13,13 @@ import {
   useVisibleMachineIdSet,
 } from '@/hooks/use-visible-session-metas';
 import { isSessionEditableToUser } from '@/lib/session-visibility';
-import { Menu } from '@lody/ui/menu';
+import { Menu } from '@/ui/menu';
 import {
   CustomSnoozeDialog,
   type CustomSnoozeDialogTarget,
 } from '@/components/sidebar-status-snooze-dialog';
 import { useSessionActions } from '@/hooks/use-session-actions';
-import { buildSnoozePresets, type SnoozePresetId } from '@lody/shared';
+import { buildLocalizedSnoozePresets } from '@/lib/sidebar-status-group';
 import { toast } from '@/lib/toast';
 import { useTodayEditor } from './editor/today-editor-context';
 import { useTodaySessionDisplay } from './today-session-mention';
@@ -174,21 +174,24 @@ function TodayMentionStatusMenuContent(props: {
   const now = new Date(getServerNow());
   if (display.state !== 'ok') return null;
   const laterLabel = t('sessions.contextMenu.snooze', 'Later');
-  const presetLabel: Record<SnoozePresetId, string> = {
-    oneHour: t('sessions.contextMenu.snoozeOneHour', 'In 1 hour'),
-    laterToday: t('sessions.contextMenu.snoozeLaterToday', 'In 3 hours'),
-    tomorrowMorning: t('sessions.contextMenu.snoozeTomorrowMorning', 'Tomorrow morning'),
-    nextWeek: t('sessions.contextMenu.snoozeNextWeek', 'Next week'),
-  };
   return (
     <Menu.Root
       open
-      onOpenChange={(open, details) => {
-        // Anchored without a trigger, Base UI reads its own Later submenu
-        // opening as a sibling menu opening; that must not close it.
-        if (!open && details.reason !== 'sibling-open') props.onClose();
+      onOpenChange={(open) => {
+        if (!open) props.onClose();
       }}
     >
+      {/*
+       * Base UI only binds a root menu's FloatingTree node ID through a Trigger.
+       * Without one, the Later submenu has no parent node in the tree, so
+       * moving from the Later trigger toward the submenu closes it on focus-out.
+       */}
+      <Menu.Trigger
+        nativeButton={false}
+        aria-hidden="true"
+        tabIndex={-1}
+        render={<span hidden />}
+      />
       <Menu.Content anchor={props.anchor} align="start" finalFocus={false}>
         {display.unread ? (
           <Menu.Item
@@ -213,13 +216,13 @@ function TodayMentionStatusMenuContent(props: {
                 : laterLabel}
             </Menu.SubmenuTrigger>
             <Menu.Content>
-              {buildSnoozePresets(now).map((preset) => (
+              {buildLocalizedSnoozePresets(now, t).map((preset) => (
                 <Menu.Item
                   key={preset.id}
                   shortcut={preset.countdown}
                   onClick={() => run(actions.snooze(sessionId, preset.timestamp))}
                 >
-                  {presetLabel[preset.id]}
+                  {preset.label}
                 </Menu.Item>
               ))}
               <Menu.Separator />

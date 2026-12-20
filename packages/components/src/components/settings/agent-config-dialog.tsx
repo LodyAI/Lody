@@ -122,7 +122,7 @@ import {
 } from '@/lib/agent-permission-default';
 import { permissionModeControlLabel, resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import { shouldOfferOptionSearch } from '@/lib/fuzzy-option-filter';
-import { EnvVarsTextarea, envVarsToText } from './env-vars-textarea';
+import { EnvVarsTextarea, envVarsToText, type EnvVarsTextareaHandle } from './env-vars-textarea';
 import { Tooltip } from '@lody/ui/tooltip';
 import { Badge } from '@lody/ui/badge';
 import { Radio, RadioGroup } from '@lody/ui/radio';
@@ -136,6 +136,7 @@ import {
   focus,
   radius,
   space,
+  text,
 } from '@lody/ui/tokens/scales.stylex';
 import {
   applyAccountModeSelection,
@@ -216,14 +217,106 @@ const PANEL_STYLE_NARROW: CSSProperties = {
 };
 
 const styles = stylex.create({
-  storedValue: {
+  storedValueList: {
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  storedValueRow: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[2],
+    paddingBlock: space[1.5],
     minWidth: 0,
   },
-  storedValueName: { minWidth: 0, overflowWrap: 'anywhere' },
+  storedValueMain: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[2],
+    flexGrow: 1,
+    minWidth: 0,
+  },
+  storedValueEntry: {
+    display: 'inline-flex',
+    flexWrap: 'wrap',
+    alignItems: 'baseline',
+    minWidth: 0,
+  },
+  storedValueName: {
+    minWidth: 0,
+    overflowWrap: 'anywhere',
+    fontFamily: MONO,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontWeight: 400,
+    letterSpacing: 'normal',
+    color: colors.label,
+  },
+  storedValueNameReplacing: {
+    color: colors.secondaryLabel,
+  },
+  storedValueNameRemoved: {
+    color: colors.tertiaryLabel,
+    textDecoration: 'line-through',
+  },
+  storedValueMask: {
+    fontFamily: MONO,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    letterSpacing: 'normal',
+    color: colors.tertiaryLabel,
+    userSelect: 'none',
+  },
+  storedValueActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1],
+    flexShrink: 0,
+  },
+  envDraftHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    minHeight: '24px',
+    marginTop: space[1],
+  },
+  envDraftLabel: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontWeight: 500,
+    color: colors.secondaryLabel,
+  },
+  storedEndpointRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    minHeight: control.medium,
+    paddingInlineStart: space[3],
+    paddingInlineEnd: space[1.5],
+    borderRadius: radius.medium,
+    cornerShape: corner.round,
+    backgroundColor: colors.wellBackground,
+    boxShadow: `inset 0 0 0 1px ${colors.separator}`,
+  },
+  storedEndpointMain: {
+    display: 'flex',
+    alignItems: 'center',
+    minWidth: 0,
+  },
+  storedEndpointText: {
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: colors.secondaryLabel,
+  },
+  storedEndpointChangeBar: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+  },
   /** The picker and the form, side by side. */
   layout: {
     display: 'flex',
@@ -1453,7 +1546,10 @@ function hydrateDeepSeekEndpointForm(form: AgentConfigFormData): AgentConfigForm
   };
 }
 
-function buildDeepSeekSubmitEnv(formData: AgentConfigFormData): Record<string, string> {
+function buildDeepSeekSubmitEnv(
+  formData: AgentConfigFormData,
+  keepStoredEndpoint = false
+): Record<string, string> {
   const env = omitDeepSeekProtectedEnv(formData.env);
   const apiKey = formData.env[DEEPSEEK_HARNESS_API_KEY_ENV]?.trim();
   if (apiKey) {
@@ -1461,10 +1557,14 @@ function buildDeepSeekSubmitEnv(formData: AgentConfigFormData): Record<string, s
   } else {
     delete env[DEEPSEEK_HARNESS_API_KEY_ENV];
   }
-  env[DEEPSEEK_HARNESS_BASE_URL_ENV] =
-    getDeepSeekEndpointMode(formData) === 'custom'
-      ? (formData.deepseekCustomBaseUrl ?? '').trim()
-      : DEEPSEEK_HARNESS_OFFICIAL_BASE_URL;
+  if (!keepStoredEndpoint) {
+    if (getDeepSeekEndpointMode(formData) === 'custom') {
+      const endpoint = (formData.deepseekCustomBaseUrl ?? '').trim();
+      env[DEEPSEEK_HARNESS_BASE_URL_ENV] = endpoint;
+    } else {
+      env[DEEPSEEK_HARNESS_BASE_URL_ENV] = DEEPSEEK_HARNESS_OFFICIAL_BASE_URL;
+    }
+  }
   return env;
 }
 
@@ -1679,11 +1779,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
 
   const initialForm = useMemo<AgentConfigFormData>(() => {
     if (mode.kind === 'edit') {
-      const endpointHidden = mode.edit?.keepEnv.includes(DEEPSEEK_HARNESS_BASE_URL_ENV);
       return hydrateDeepSeekEndpointForm({
-        ...(endpointHidden
-          ? { deepseekEndpointMode: 'custom' as const, deepseekCustomBaseUrl: '' }
-          : {}),
         name: mode.config.name,
         codexAuth: mode.config.codexAuth,
         accountProfile: mode.config.accountProfile,
@@ -1817,12 +1913,15 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   machineRef.current = machine;
   useKeyboardAwareScrollIntoView(formScrollRef);
 
+  const [editingStoredDeepSeekEndpoint, setEditingStoredDeepSeekEndpoint] = useState(false);
+
   useEffect(() => {
     if (open) {
       setTestingBuiltinSetup(false);
       setSaveError(null);
       setFormData(initialForm);
       setKeepEnv(initialKeepEnv);
+      setEditingStoredDeepSeekEndpoint(false);
       revisionRef.current = initialRevision;
       setExplicitAccountMode(null);
       setManuallyTested(false);
@@ -1870,6 +1969,10 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         formData.agentType === 'minimax' ||
         formData.agentType === 'sorbet'));
   const deepseekEndpointMode = getDeepSeekEndpointMode(formData);
+  const keepStoredDeepSeekEndpoint =
+    isDeepSeekBuiltin &&
+    keepEnv.includes(DEEPSEEK_HARNESS_BASE_URL_ENV) &&
+    !editingStoredDeepSeekEndpoint;
   const managedRuntime =
     formData.cliType === 'builtin'
       ? getManagedBuiltinRuntimeByAgentType(formData.agentType)
@@ -1900,9 +2003,11 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   // has a login of its own to run — this dialog is where re-authentication
   // lives, but preset / env-credential providers (DeepSeek, MiniMax, MiMo, GLM,
   // or a hand-rolled endpoint override) authenticate purely through env vars,
-  // so a sign-in would do nothing for them. Creating one only surfaces the
-  // panel when a live probe reported missing credentials, because that panel is
-  // the single way to unblock the creation-time verification gate.
+  // so a sign-in would do nothing for them. Creating a managed builtin also
+  // offers its sign-in action as soon as the managed runtime is installed
+  // (e.g. right after downloading `agy`), without waiting for a separate
+  // manual Test click; any other creation path still surfaces the panel when a
+  // live probe reports missing credentials.
   // Registry and custom providers authenticate through the standard ACP
   // exchange. Their agent publishes the available sign-in methods in its
   // `initialize` response, so the panel offers them directly: `initialize`
@@ -1915,20 +2020,15 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const usesProtocolAuthentication =
     usesAcpProtocolAuthentication(formData.cliType, formData.agentType) &&
     machineSupportsAcpProtocolAuthentication(machine);
-  const showAuthenticationPanel =
-    mode.kind === 'edit'
-      ? supportsBuiltinAuthentication({
-          cliType: formData.cliType,
-          agentType: formData.agentType,
-          brandId: resolvedBrandId,
-          env: {
-            ...Object.fromEntries(keepEnv.map((name) => [name, 'stored'])),
-            ...formData.env,
-          },
-        }) || usesProtocolAuthentication
-      : authRequired &&
-        ((isManagedBuiltin && formData.agentType !== 'pi' && formData.agentType !== 'devin') ||
-          usesProtocolAuthentication);
+  const builtinAuthenticationSupported = supportsBuiltinAuthentication({
+    cliType: formData.cliType,
+    agentType: formData.agentType,
+    brandId: resolvedBrandId,
+    env: {
+      ...Object.fromEntries(keepEnv.map((name) => [name, 'stored'])),
+      ...formData.env,
+    },
+  });
   const builtinRuntimeOverrideKey = managedRuntime?.pathKey;
   const builtinRuntimeOverrideValue = builtinRuntimeOverrideKey
     ? (effectiveRuntimeOverrides?.[builtinRuntimeOverrideKey] ?? '')
@@ -2032,7 +2132,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     if (activePreset) {
       env = buildPresetEnv(activePreset, activeCredentialMode, formData);
     } else if (isDeepSeekBuiltinForm(formData)) {
-      env = buildDeepSeekSubmitEnv(formData);
+      env = buildDeepSeekSubmitEnv(formData, keepStoredDeepSeekEndpoint);
     }
     const agentType = formData.agentType as AgentType;
     const titleGeneration = acpProvidesSessionTitle
@@ -2072,6 +2172,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   }, [
     permissionDefaultChoice,
     keepEnv,
+    keepStoredDeepSeekEndpoint,
     activeCredentialMode,
     activePreset,
     acpProvidesSessionTitle,
@@ -2095,7 +2196,11 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     revisionRef.current = (await onSubmit(payload)) ?? revisionRef.current;
     lastPersistedPayloadKeyRef.current = payloadKey;
     if (isDeepSeekBuiltinForm(formData)) {
-      const configured = !isDeepSeekOfficialBaseUrl(payload.env[DEEPSEEK_HARNESS_BASE_URL_ENV]);
+      const submittedBaseUrl = payload.env[DEEPSEEK_HARNESS_BASE_URL_ENV];
+      const configured =
+        submittedBaseUrl !== undefined
+          ? !isDeepSeekOfficialBaseUrl(submittedBaseUrl)
+          : deepSeekCustomBaseUrlConfiguredRef.current;
       if (configured !== deepSeekCustomBaseUrlConfiguredRef.current) {
         deepSeekCustomBaseUrlConfiguredRef.current = configured;
         capturePostHogEvent(postHog, 'settings/changed', {
@@ -2112,6 +2217,13 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     }
   }, [managedRuntime, mode.kind, onManagedRuntimeSelected, open, usesDefaultManagedRuntime]);
   const binaryReady = binaryStatus === 'installed' || binaryStatus === 'not-applicable';
+  const showAuthenticationPanel =
+    mode.kind === 'edit'
+      ? builtinAuthenticationSupported || usesProtocolAuthentication
+      : (builtinAuthenticationSupported && usesDefaultManagedRuntime && binaryReady) ||
+        (authRequired &&
+          ((isManagedBuiltin && formData.agentType !== 'pi' && formData.agentType !== 'devin') ||
+            usesProtocolAuthentication));
   const missingRequiredBinary = binaryRequired && !binaryReady;
   const binaryStatusBlocksReady =
     missingRequiredBinary ||
@@ -2421,15 +2533,24 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     });
   }, [isPreset, titleSelectors, formData.titleGeneration?.configOptionValues]);
 
+  const envTextareaRef = useRef<EnvVarsTextareaHandle>(null);
   const additionalEnv = isDeepSeekBuiltin ? omitDeepSeekProtectedEnv(formData.env) : formData.env;
-  const storedEnvNames = keepEnv.filter(
-    (name) =>
-      !Object.hasOwn(additionalEnv, name) &&
-      !(
-        isDeepSeekBuiltin &&
-        (name === DEEPSEEK_HARNESS_API_KEY_ENV || name === DEEPSEEK_HARNESS_BASE_URL_ENV)
-      )
-  );
+  const isDialogManagedDeepSeekKey = (name: string) =>
+    isDeepSeekBuiltin &&
+    (name === DEEPSEEK_HARNESS_API_KEY_ENV || name === DEEPSEEK_HARNESS_BASE_URL_ENV);
+  const initialStoredEnvNames = initialKeepEnv.filter((name) => !isDialogManagedDeepSeekKey(name));
+  const hasStoredEnv = initialStoredEnvNames.length > 0;
+  const storedEnvItems = initialStoredEnvNames.map((name) => ({
+    name,
+    status: Object.hasOwn(additionalEnv, name)
+      ? ('replacing' as const)
+      : keepEnv.includes(name)
+        ? ('kept' as const)
+        : ('removed' as const),
+  }));
+  const keptUnoverriddenCount = keepEnv.filter(
+    (name) => !Object.hasOwn(additionalEnv, name) && !isDialogManagedDeepSeekKey(name)
+  ).length;
   const envCount = Object.keys(additionalEnv).length;
 
   const invalidateBuiltinVerification = () => {
@@ -2445,6 +2566,34 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const updateEnvironment = (env: Record<string, string>) => {
     invalidateBuiltinVerification();
     setFormData((prev) => ({ ...prev, env }));
+  };
+
+  const removeStoredEnv = (name: string) => {
+    invalidateBuiltinVerification();
+    setKeepEnv((names) => names.filter((entry) => entry !== name));
+  };
+
+  const restoreStoredEnv = (name: string) => {
+    invalidateBuiltinVerification();
+    setKeepEnv((current) =>
+      current.includes(name)
+        ? current
+        : initialKeepEnv.filter((entry) => entry === name || current.includes(entry))
+    );
+  };
+
+  const replaceStoredEnv = (name: string) => {
+    envTextareaRef.current?.prepareKey(name);
+  };
+
+  const undoReplaceStoredEnv = (name: string) => {
+    const next = { ...additionalEnv };
+    delete next[name];
+    if (isDeepSeekBuiltin && formData.env[DEEPSEEK_HARNESS_API_KEY_ENV]) {
+      next[DEEPSEEK_HARNESS_API_KEY_ENV] = formData.env[DEEPSEEK_HARNESS_API_KEY_ENV];
+    }
+    updateEnvironment(next);
+    restoreStoredEnv(name);
   };
 
   const updateDeepSeekApiKey = (value: string) => {
@@ -2646,7 +2795,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     ) {
       return t('agents.disableReason.missingDeepseekApiKey', 'Please enter your DeepSeek API Key');
     }
-    if (isDeepSeekBuiltin && deepseekEndpointMode === 'custom') {
+    if (isDeepSeekBuiltin && !keepStoredDeepSeekEndpoint && deepseekEndpointMode === 'custom') {
       const endpoint = (formData.deepseekCustomBaseUrl ?? '').trim();
       if (!endpoint) {
         return t('agents.disableReason.missingDeepseekEndpoint', 'Please enter an API Endpoint');
@@ -3258,6 +3407,17 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
               apiKeyStored={keepEnv.includes(DEEPSEEK_HARNESS_API_KEY_ENV)}
               onApiKeyChange={updateDeepSeekApiKey}
               customBaseUrl={formData.deepseekCustomBaseUrl ?? ''}
+              baseUrlStored={keepEnv.includes(DEEPSEEK_HARNESS_BASE_URL_ENV)}
+              keepStoredEndpoint={keepStoredDeepSeekEndpoint}
+              onChangeStoredEndpoint={() => {
+                invalidateBuiltinVerification();
+                setEditingStoredDeepSeekEndpoint(true);
+              }}
+              onKeepStoredEndpoint={() => {
+                invalidateBuiltinVerification();
+                setEditingStoredDeepSeekEndpoint(false);
+                setFormData((prev) => ({ ...prev, deepseekCustomBaseUrl: '' }));
+              }}
               onCustomBaseUrlChange={updateDeepSeekCustomBaseUrl}
             />
           ) : null}
@@ -3487,15 +3647,17 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                       'settings.agent.dialog.authRequiredHint',
                       'This provider has no credentials on this machine yet.'
                     )
-                  : hasIsolatedAccount && codexAuth?.mode !== 'api-key'
-                    ? t(
-                        'settings.agent.accountMode.isolatedEditNote',
-                        'This provider is bound to an isolated account. Sign in again below to refresh its credentials, or add a new provider to switch account modes.'
-                      )
-                    : t(
-                        'settings.agent.dialog.reauthenticateHint',
-                        'Sign in again if this provider stopped accepting your account.'
-                      )
+                  : mode.kind === 'edit'
+                    ? hasIsolatedAccount && codexAuth?.mode !== 'api-key'
+                      ? t(
+                          'settings.agent.accountMode.isolatedEditNote',
+                          'This provider is bound to an isolated account. Sign in again below to refresh its credentials, or add a new provider to switch account modes.'
+                        )
+                      : t(
+                          'settings.agent.dialog.reauthenticateHint',
+                          'Sign in again if this provider stopped accepting your account.'
+                        )
+                    : undefined
               }
               icon={<KeyRound aria-hidden="true" {...stylex.props(catalog.icon)} />}
             >
@@ -3512,7 +3674,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 runtimeOverrides={effectiveRuntimeOverrides}
                 env={formData.env}
                 compact
-                reauthentication={!authRequired}
+                reauthentication={mode.kind === 'edit' && !authRequired}
                 onBeforeStart={persistConfigBeforeMachineLaunch}
                 onAuthenticated={() => {
                   setAuthRequired(false);
@@ -3671,9 +3833,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                     )
                   : t('settings.agent.dialog.section.env', 'Environment variables')
               }
-              count={envCount + storedEnvNames.length}
+              count={envCount + keptUnoverriddenCount}
               action={
-                envCount > 0 ? (
+                !hasStoredEnv && envCount > 0 ? (
                   <InlineCopyButton
                     value={envVarsToText(additionalEnv)}
                     ariaLabel={t('common.copy', 'Copy')}
@@ -3698,13 +3860,30 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 </p>
               ) : null}
               <StoredEnvValues
-                names={storedEnvNames}
-                onRemove={(name) => {
-                  invalidateBuiltinVerification();
-                  setKeepEnv((names) => names.filter((entry) => entry !== name));
-                }}
+                items={storedEnvItems}
+                onReplace={replaceStoredEnv}
+                onRemove={removeStoredEnv}
+                onRestore={restoreStoredEnv}
+                onUndoReplace={undoReplaceStoredEnv}
               />
+              {hasStoredEnv ? (
+                <div {...stylex.props(styles.envDraftHeader)}>
+                  <span {...stylex.props(styles.envDraftLabel)}>
+                    {t('settings.agent.machineOwned.addOrReplaceEnvLabel', 'Add or replace')}
+                  </span>
+                  {envCount > 0 ? (
+                    <InlineCopyButton
+                      value={envVarsToText(additionalEnv)}
+                      ariaLabel={t(
+                        'settings.agent.machineOwned.copyDraftEnv',
+                        'Copy entered variables'
+                      )}
+                    />
+                  ) : null}
+                </div>
+              ) : null}
               <EnvVarsTextarea
+                ref={envTextareaRef}
                 value={additionalEnv}
                 onChange={(env) => {
                   if (!isDeepSeekBuiltin) {
@@ -3717,8 +3896,13 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                   }
                   updateEnvironment(next);
                 }}
+                placeholder={
+                  hasStoredEnv
+                    ? t('settings.agent.machineOwned.envDraftPlaceholder', 'KEY=VALUE')
+                    : undefined
+                }
                 showLabel={false}
-                rows={5}
+                rows={hasStoredEnv ? 3 : 5}
               />
             </Section>
           </div>
@@ -4182,40 +4366,129 @@ function ProbeStatus({
   );
 }
 
+type StoredEnvItem = {
+  readonly name: string;
+  readonly status: 'kept' | 'replacing' | 'removed';
+};
+
 /** Values the machine holds but never returns: the owner can replace or remove them. */
 function StoredEnvValues({
-  names,
+  items,
+  onReplace,
   onRemove,
+  onRestore,
+  onUndoReplace,
 }: {
-  names: readonly string[];
+  items: readonly StoredEnvItem[];
+  onReplace: (name: string) => void;
   onRemove: (name: string) => void;
+  onRestore: (name: string) => void;
+  onUndoReplace: (name: string) => void;
 }) {
   const { t } = useTranslation();
-  if (names.length === 0) return null;
+  if (items.length === 0) return null;
   return (
     <div {...stylex.props(styles.stack)}>
       <p {...stylex.props(styles.note)}>
         {t(
           'settings.agent.machineOwned.storedValuesHint',
-          'These values are stored on the machine and are not shown. To replace one, enter NAME=value below.'
+          'Saved on this machine. Values are hidden.'
         )}
       </p>
-      {names.map((name) => (
-        <div key={name} {...stylex.props(styles.storedValue)}>
-          <code {...stylex.props(styles.storedValueName)}>{name}</code>
-          <Button
-            type="button"
-            variant="ghost"
-            size="small"
-            aria-label={t('settings.agent.machineOwned.removeStoredValue', 'Remove {{name}}', {
-              name,
-            })}
-            onClick={() => onRemove(name)}
-          >
-            {t('common.remove', 'Remove')}
-          </Button>
-        </div>
-      ))}
+      <div {...stylex.props(styles.storedValueList)}>
+        {items.map(({ name, status }, index) => (
+          <div key={name} {...stylex.props(styles.storedValueRow, index > 0 && surface.lineRuled)}>
+            <div {...stylex.props(styles.storedValueMain)}>
+              <span {...stylex.props(styles.storedValueEntry)}>
+                <code
+                  {...stylex.props(
+                    styles.storedValueName,
+                    status === 'replacing' && styles.storedValueNameReplacing,
+                    status === 'removed' && styles.storedValueNameRemoved
+                  )}
+                >
+                  {name}
+                </code>
+                {status === 'kept' ? (
+                  <span aria-hidden="true" {...stylex.props(styles.storedValueMask)}>
+                    =••••••
+                  </span>
+                ) : null}
+              </span>
+              {status === 'replacing' ? (
+                <Badge>{t('settings.agent.machineOwned.replacingStoredValue', 'Replacing')}</Badge>
+              ) : null}
+              {status === 'removed' ? (
+                <Badge tone="danger">
+                  {t('settings.agent.machineOwned.removingStoredValue', 'Will be removed')}
+                </Badge>
+              ) : null}
+            </div>
+            <div {...stylex.props(styles.storedValueActions)}>
+              {status === 'kept' ? (
+                <>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="small"
+                    aria-label={t(
+                      'settings.agent.machineOwned.replaceStoredValue',
+                      'Replace {{name}}',
+                      { name }
+                    )}
+                    onClick={() => onReplace(name)}
+                  >
+                    {t('settings.agent.machineOwned.replaceAction', 'Replace')}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="small"
+                    aria-label={t(
+                      'settings.agent.machineOwned.removeStoredValue',
+                      'Remove {{name}}',
+                      { name }
+                    )}
+                    onClick={() => onRemove(name)}
+                  >
+                    {t('common.remove', 'Remove')}
+                  </Button>
+                </>
+              ) : null}
+              {status === 'replacing' ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="small"
+                  aria-label={t(
+                    'settings.agent.machineOwned.undoReplaceStoredValue',
+                    'Undo replacing {{name}}',
+                    { name }
+                  )}
+                  onClick={() => onUndoReplace(name)}
+                >
+                  {t('common.undo', 'Undo')}
+                </Button>
+              ) : null}
+              {status === 'removed' ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="small"
+                  aria-label={t(
+                    'settings.agent.machineOwned.undoRemoveStoredValue',
+                    'Restore {{name}}',
+                    { name }
+                  )}
+                  onClick={() => onRestore(name)}
+                >
+                  {t('common.undo', 'Undo')}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -4269,6 +4542,10 @@ function DeepSeekHarnessPanel({
   apiKeyStored,
   onApiKeyChange,
   customBaseUrl,
+  baseUrlStored,
+  keepStoredEndpoint,
+  onChangeStoredEndpoint,
+  onKeepStoredEndpoint,
   onCustomBaseUrlChange,
 }: {
   endpointMode: DeepSeekEndpointMode;
@@ -4277,67 +4554,117 @@ function DeepSeekHarnessPanel({
   apiKeyStored: boolean;
   onApiKeyChange: (value: string) => void;
   customBaseUrl: string;
+  baseUrlStored: boolean;
+  keepStoredEndpoint: boolean;
+  onChangeStoredEndpoint: () => void;
+  onKeepStoredEndpoint: () => void;
   onCustomBaseUrlChange: (value: string) => void;
 }) {
   const { t } = useTranslation();
-  return (
-    <Tabs.Root
-      value={endpointMode}
-      onValueChange={(value) => {
-        if (value === 'official' || value === 'custom') {
-          onEndpointModeChange(value);
-        }
-      }}
-    >
-      <Tabs.List stretch>
-        <Tabs.Tab value="official">
-          {t('settings.agent.dialog.deepseek.officialTab', 'DeepSeek official')}
-        </Tabs.Tab>
-        <Tabs.Tab value="custom">
-          {t('settings.agent.dialog.deepseek.customTab', 'Custom endpoint')}
-        </Tabs.Tab>
-      </Tabs.List>
-      <Tabs.Panel value="official">
-        <DeepSeekApiKeyField value={apiKey} stored={apiKeyStored} onChange={onApiKeyChange} />
-      </Tabs.Panel>
-      <Tabs.Panel value="custom">
-        <div {...stylex.props(styles.stack)}>
-          <Field
-            htmlFor="deepseek-endpoint"
-            label={t('settings.agent.dialog.deepseek.endpointLabel', 'API endpoint')}
-            info={t(
-              'settings.agent.dialog.deepseek.endpointHelp',
-              'Required HTTP or HTTPS URL. Saved as DEEPSEEK_BASE_URL without adding or removing /v1.'
-            )}
-          >
-            <Input
-              id="deepseek-endpoint"
-              type="url"
-              autoComplete="off"
-              spellCheck={false}
-              value={customBaseUrl}
-              onChange={(event) => onCustomBaseUrlChange(event.target.value)}
-              placeholder={t(
-                'settings.agent.dialog.deepseek.endpointPlaceholder',
-                'https://example.com'
+  if (keepStoredEndpoint) {
+    return (
+      <div {...stylex.props(styles.stack)}>
+        <Field
+          label={t('settings.agent.dialog.deepseek.endpointLabel', 'API endpoint')}
+          info={t(
+            'settings.agent.dialog.deepseek.endpointHelp',
+            'Required HTTP or HTTPS URL. Saved as DEEPSEEK_BASE_URL without adding or removing /v1.'
+          )}
+        >
+          <div {...stylex.props(styles.storedEndpointRow)}>
+            <div {...stylex.props(styles.storedEndpointMain)}>
+              <span {...stylex.props(styles.storedEndpointText)}>
+                {t('settings.agent.machineOwned.endpointStored', 'Saved (hidden)')}
+              </span>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="small"
+              aria-label={t(
+                'settings.agent.machineOwned.changeStoredEndpoint',
+                'Change API endpoint'
               )}
-            />
-          </Field>
+              onClick={onChangeStoredEndpoint}
+            >
+              {t('settings.agent.machineOwned.changeAction', 'Change')}
+            </Button>
+          </div>
+        </Field>
+        <DeepSeekApiKeyField value={apiKey} stored={apiKeyStored} onChange={onApiKeyChange} />
+      </div>
+    );
+  }
+  return (
+    <div {...stylex.props(styles.stack)}>
+      {baseUrlStored ? (
+        <div {...stylex.props(styles.storedEndpointChangeBar)}>
           <p {...stylex.props(styles.note)}>
-            {t(
-              'settings.agent.dialog.deepseek.modelsDiscovered',
-              'Available models are discovered automatically from the endpoint when this provider is verified.'
-            )}
+            {t('settings.agent.machineOwned.replacingEndpointHint', 'Replacing saved endpoint')}
           </p>
-          <DeepSeekApiKeyField
-            value={apiKey}
-            stored={apiKeyStored}
-            onChange={onApiKeyChange}
-            label={t('settings.agent.dialog.deepseek.customApiKeyLabel', 'API Key')}
-          />
+          <Button type="button" variant="ghost" size="small" onClick={onKeepStoredEndpoint}>
+            {t('settings.agent.machineOwned.keepStoredEndpoint', 'Keep current')}
+          </Button>
         </div>
-      </Tabs.Panel>
-    </Tabs.Root>
+      ) : null}
+      <Tabs.Root
+        value={endpointMode}
+        onValueChange={(value) => {
+          if (value === 'official' || value === 'custom') {
+            onEndpointModeChange(value);
+          }
+        }}
+      >
+        <Tabs.List stretch>
+          <Tabs.Tab value="official">
+            {t('settings.agent.dialog.deepseek.officialTab', 'DeepSeek official')}
+          </Tabs.Tab>
+          <Tabs.Tab value="custom">
+            {t('settings.agent.dialog.deepseek.customTab', 'Custom endpoint')}
+          </Tabs.Tab>
+        </Tabs.List>
+        <Tabs.Panel value="official">
+          <DeepSeekApiKeyField value={apiKey} stored={apiKeyStored} onChange={onApiKeyChange} />
+        </Tabs.Panel>
+        <Tabs.Panel value="custom">
+          <div {...stylex.props(styles.stack)}>
+            <Field
+              htmlFor="deepseek-endpoint"
+              label={t('settings.agent.dialog.deepseek.endpointLabel', 'API endpoint')}
+              info={t(
+                'settings.agent.dialog.deepseek.endpointHelp',
+                'Required HTTP or HTTPS URL. Saved as DEEPSEEK_BASE_URL without adding or removing /v1.'
+              )}
+            >
+              <Input
+                id="deepseek-endpoint"
+                type="url"
+                autoComplete="off"
+                spellCheck={false}
+                value={customBaseUrl}
+                onChange={(event) => onCustomBaseUrlChange(event.target.value)}
+                placeholder={t(
+                  'settings.agent.dialog.deepseek.endpointPlaceholder',
+                  'https://example.com'
+                )}
+              />
+            </Field>
+            <p {...stylex.props(styles.note)}>
+              {t(
+                'settings.agent.dialog.deepseek.modelsDiscovered',
+                'Available models are discovered automatically from the endpoint when this provider is verified.'
+              )}
+            </p>
+            <DeepSeekApiKeyField
+              value={apiKey}
+              stored={apiKeyStored}
+              onChange={onApiKeyChange}
+              label={t('settings.agent.dialog.deepseek.customApiKeyLabel', 'API Key')}
+            />
+          </div>
+        </Tabs.Panel>
+      </Tabs.Root>
+    </div>
   );
 }
 

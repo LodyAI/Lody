@@ -85,7 +85,7 @@ export type AgentConfigDraft = z.infer<typeof AgentConfigDraftSchema>;
 const RevisionSchema = z.number().int().positive();
 const OwnerAgentConfigViewSchema = AgentConfigFieldsSchema.extend({
   revision: RevisionSchema,
-  env: z.record(z.string(), z.object({ set: z.literal(true), value: z.string().optional() })),
+  env: z.record(z.string(), z.object({ set: z.literal(true) })),
 });
 /** What the owner's device may see: every field except environment values. */
 export type OwnerAgentConfigView = z.infer<typeof OwnerAgentConfigViewSchema>;
@@ -279,23 +279,6 @@ export const agentConfigExchangeContext = (
     input.exchangeId,
   ]);
 
-/** Base URLs only, and only when they cannot carry a credential. */
-const readableEnvValue = (name: string, value: string): string | undefined => {
-  if (!/_BASE_URL$/i.test(name)) return undefined;
-  try {
-    const url = new URL(value);
-    return /^https?:$/.test(url.protocol) &&
-      !url.username &&
-      !url.password &&
-      !url.search &&
-      !url.hash
-      ? value
-      : undefined;
-  } catch {
-    return undefined;
-  }
-};
-
 export function toOwnerAgentConfigView(
   config: AgentConfigMeta,
   revision: number
@@ -304,12 +287,7 @@ export function toOwnerAgentConfigView(
   return {
     ...fields,
     revision,
-    env: Object.fromEntries(
-      Object.entries(env).map(([name, stored]) => {
-        const value = readableEnvValue(name, stored);
-        return [name, { set: true as const, ...(value === undefined ? {} : { value }) }];
-      })
-    ),
+    env: Object.fromEntries(Object.keys(env).map((name) => [name, { set: true as const }])),
   };
 }
 

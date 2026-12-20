@@ -53,7 +53,11 @@ import {
   validateTurnModeAndModel,
 } from '@/commands/session';
 
-import { LODY_HELP_FIRST_COMMANDS, registeredCommandSchemas } from './tool-help';
+import {
+  LODY_HELP_FIRST_COMMANDS,
+  normalizeToolInput,
+  registeredCommandSchemas,
+} from './tool-help';
 import { allDescriptions } from './tool-signature';
 import {
   __lodyMcpServerInternals,
@@ -71,6 +75,7 @@ const {
   SessionCreateCombinedToolInputSchema,
   SessionChatToolInputSchema,
   SessionChatManyToolInputSchema,
+  SessionChatCombinedToolInputSchema,
   SessionCancelToolInputSchema,
   SessionHistoryToolInputSchema,
   SessionListToolInputSchema,
@@ -450,8 +455,22 @@ describe('Lody MCP tool catalog', () => {
 
       for (const tool of tools) {
         inspect(tool.inputSchema, tool.name);
+        expect(Array.isArray(tool.inputSchema.required), `${tool.name}.required`).toBe(true);
+        expect(tool.inputSchema, `${tool.name}.$schema`).not.toHaveProperty('$schema');
       }
       expect(violations).toEqual([]);
+
+      for (const allOptionalName of [
+        'lody_help',
+        'lody_session_chat',
+        'lody_session_create',
+        'lody_session_create_options',
+        'lody_session_history',
+        'lody_session_list',
+      ]) {
+        const entry = tools.find((tool) => tool.name === allOptionalName);
+        expect(entry?.inputSchema.required, `${allOptionalName}.required`).toEqual([]);
+      }
 
       const createTool = tools.find((tool) => tool.name === 'lody_session_create');
       const createProperties = (
@@ -490,6 +509,45 @@ describe('Lody MCP tool catalog', () => {
           wait: false,
         }).success
       ).toBe(false);
+
+      // Single/batch chat calls from clients emitting explicit nulls for optional fields must not trip mode switches.
+      const singleChatNormalized = normalizeToolInput(SessionChatCombinedToolInputSchema, {
+        operationId: 'op-chat-nulls',
+        sessionId: 'sess-1',
+        prompt: 'hello',
+        deliveryMode: null,
+        mcpServerIds: null,
+        deadlineSeconds: null,
+        quotes: null,
+        attachments: null,
+        defaults: null,
+        items: null,
+      });
+      expect(SessionChatCombinedToolInputSchema.safeParse(singleChatNormalized).success).toBe(true);
+
+      const batchChatNormalized = normalizeToolInput(SessionChatCombinedToolInputSchema, {
+        operationId: 'op-chat-batch-nulls',
+        sessionId: null,
+        prompt: null,
+        deliveryMode: null,
+        mcpServerIds: null,
+        deadlineSeconds: null,
+        quotes: null,
+        attachments: null,
+        defaults: null,
+        items: [{ sessionId: 'sess-1', prompt: 'hello', label: null, deliveryMode: null }],
+      });
+      expect(SessionChatCombinedToolInputSchema.safeParse(batchChatNormalized).success).toBe(true);
+
+      const conflictingChatNormalized = normalizeToolInput(SessionChatCombinedToolInputSchema, {
+        operationId: 'op-chat-conflict',
+        sessionId: 'sess-1',
+        prompt: 'hello',
+        items: [{ sessionId: 'sess-2', prompt: 'world' }],
+      });
+      expect(SessionChatCombinedToolInputSchema.safeParse(conflictingChatNormalized).success).toBe(
+        false
+      );
     } finally {
       await Promise.all([client.close(), server.close()]);
     }

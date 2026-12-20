@@ -9,7 +9,7 @@ import { Alert } from '@lody/ui/alert';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, Plus, Trash2 } from 'lucide-react';
 import { CompactSection, CompactRow } from '../compact-layout';
 import { settingsSurface as surface } from '../surface';
 
@@ -87,6 +87,8 @@ export function MachineSharingPanel({
   onRefresh,
   onRetry,
   onOpenProject,
+  onAddFolder,
+  onRemoveProject,
 }: {
   view?: E2eeMachineSharingView;
   projects: readonly SharingProject[];
@@ -100,6 +102,8 @@ export function MachineSharingPanel({
   onRefresh: () => void;
   onRetry: () => void;
   onOpenProject?: (localProjectId: string) => void;
+  onAddFolder?: () => void;
+  onRemoveProject?: (project: SharingProject) => void;
 }) {
   const { t } = useTranslation();
   const unavailable =
@@ -139,7 +143,17 @@ export function MachineSharingPanel({
             : 'private';
   return (
     <div {...stylex.props(styles.root)} aria-busy={!!busy || !!loading}>
-      <CompactSection title={t('e2ee.machineSharing.title')}>
+      <CompactSection
+        title={t('e2ee.machineSharing.title')}
+        headerRight={
+          onAddFolder ? (
+            <Button type="button" variant="secondary" size="small" onClick={onAddFolder}>
+              <Plus aria-hidden size={14} />
+              {t('settings.machines.addFolder', 'Add folder')}
+            </Button>
+          ) : undefined
+        }
+      >
         <CompactRow
           label={t('e2ee.machineSharing.team')}
           helper={t('e2ee.machineSharing.audience')}
@@ -199,7 +213,21 @@ export function MachineSharingPanel({
               ) : (
                 <div {...stylex.props(surface.rowText)}>{text}</div>
               )}
-              <div {...stylex.props(surface.rowControl)}>{control}</div>
+              <div {...stylex.props(surface.rowControl)}>
+                {control}
+                {knownProjectIds.has(project.id) && onRemoveProject ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="small"
+                    icon
+                    aria-label={t('settings.machines.unlinkFolder', 'Remove folder')}
+                    onClick={() => onRemoveProject(project)}
+                  >
+                    <Trash2 aria-hidden size={14} />
+                  </Button>
+                ) : null}
+              </div>
             </div>
           );
         })}

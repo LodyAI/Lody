@@ -1,4 +1,7 @@
-import { PromptShortcutsList } from '../src/components/settings/prompt-shortcuts-setting';
+import {
+  hasDistinctPromptName,
+  PromptShortcutsList,
+} from '../src/components/settings/prompt-shortcuts-setting';
 import { projectShortcutIndex } from '@lody/shared/prompt-shortcuts';
 // @vitest-environment jsdom
 
@@ -113,6 +116,132 @@ describe('PromptShortcutForm command field', () => {
     );
     expect(create?.disabled).toBe(true);
     expect(container?.querySelector('[aria-label="View"]')).not.toBeNull();
+  });
+
+  it('sorts rows by slug, leads with /command, and elides matching names while keeping distinct ones', async () => {
+    const entries = [
+      projectShortcutIndex(shortcut({ id: '1', name: '主动完成任务', slug: 'gogogo' }), 'b1'),
+      projectShortcutIndex(shortcut({ id: '2', name: 'Fact Check', slug: 'fact-check' }), 'b2'),
+      projectShortcutIndex(
+        shortcut({
+          id: '3',
+          name: 'Excalidraw 仙人',
+          slug: 'excalidraw',
+          description: '画成一张真正的 Excalidraw 示意图',
+        }),
+        'b3'
+      ),
+      projectShortcutIndex(shortcut({ id: '4', name: 'any-ui', slug: 'any-ui' }), 'b4'),
+      projectShortcutIndex(shortcut({ id: '5', name: 'CTFer', slug: 'ctfer' }), 'b5'),
+      projectShortcutIndex(
+        shortcut({ id: '6', name: 'Team standup summary', slug: 'standup' }),
+        'b6'
+      ),
+    ];
+
+    expect(hasDistinctPromptName('any-ui', 'any-ui')).toBe(false);
+    expect(hasDistinctPromptName('Fact Check', 'fact-check')).toBe(false);
+    expect(hasDistinctPromptName('CTFer', 'ctfer')).toBe(false);
+    expect(hasDistinctPromptName('Excalidraw 仙人', 'excalidraw')).toBe(true);
+    expect(hasDistinctPromptName('主动完成任务', 'gogogo')).toBe(true);
+
+    await act(async () =>
+      root?.render(
+        <PromptShortcutsList
+          entries={entries}
+          currentUserId="user-1"
+          loading={false}
+          busy={false}
+          canCreate
+          onCreate={vi.fn()}
+          onOpen={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      )
+    );
+
+    const rowButtons = [...container!.querySelectorAll('button[aria-label="Edit"]')];
+    const rowTexts = rowButtons.map((button) => button.textContent ?? '');
+    expect(rowTexts).toHaveLength(6);
+    expect(rowTexts[0]).toContain('/any-ui');
+    expect(rowTexts[0]).not.toContain('any-uiReview');
+    expect(rowTexts[1]).toContain('/ctfer');
+    expect(rowTexts[1]).not.toContain('CTFer');
+    expect(rowTexts[2]).toContain('/excalidraw');
+    expect(rowTexts[2]).toContain('Excalidraw 仙人');
+    expect(rowTexts[2]).toContain('画成一张真正的 Excalidraw 示意图');
+    expect(rowTexts[2]?.indexOf('/excalidraw')).toBeLessThan(
+      rowTexts[2]!.indexOf('Excalidraw 仙人')
+    );
+    expect(rowTexts[2]?.indexOf('Excalidraw 仙人')).toBeLessThan(
+      rowTexts[2]!.indexOf('画成一张真正的 Excalidraw 示意图')
+    );
+    expect(rowTexts[3]).toContain('/fact-check');
+    expect(rowTexts[3]).not.toContain('Fact Check');
+    expect(rowTexts[4]).toContain('/gogogo');
+    expect(rowTexts[4]).toContain('主动完成任务');
+    expect(rowTexts[5]).toContain('/standup');
+    expect(rowTexts[5]).toContain('Team standup summary');
+  });
+
+  it('renders an out-of-scope badge when a dependency mismatches scope and omits scope container when unscoped', async () => {
+    const unscoped = projectShortcutIndex(
+      shortcut({ id: '1', name: 'Review PR', slug: 'review-pr', scope: {} }),
+      'b1'
+    );
+    const conflicting = projectShortcutIndex(
+      shortcut({
+        id: '2',
+        name: 'Check repo',
+        slug: 'check-repo',
+        scope: { project: { kind: 'github', repository: 'lody-dev/lody' } },
+        mentions: [
+          {
+            start: 0,
+            end: 8,
+            label: '@main.ts',
+            target: {
+              kind: 'file',
+              project: { kind: 'github', repository: 'lody-dev/site' },
+              path: 'main.ts',
+            },
+          },
+        ],
+      }),
+      'b2'
+    );
+
+    await act(async () =>
+      root?.render(
+        <PromptShortcutsList
+          entries={[unscoped, conflicting]}
+          options={{
+            projects: [
+              { value: { kind: 'github', repository: 'lody-dev/lody' }, label: 'lody-dev/lody' },
+            ],
+            machines: [],
+            providers: [],
+          }}
+          currentUserId="user-1"
+          loading={false}
+          busy={false}
+          canCreate
+          onCreate={vi.fn()}
+          onOpen={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      )
+    );
+
+    const rowButtons = [...container!.querySelectorAll('button[aria-label="Edit"]')];
+    expect(rowButtons[0]?.textContent).toContain('/check-repo');
+    expect(rowButtons[0]?.querySelector('[aria-label="Applies to"]')?.textContent).toContain(
+      'lody-dev/lody'
+    );
+    expect(rowButtons[0]?.textContent).toContain('A reference is outside this scope');
+    expect(rowButtons[1]?.textContent).toContain('/review-pr');
+    expect(rowButtons[1]?.querySelector('[aria-label="Applies to"]')).toBeNull();
+    expect(rowButtons[1]?.textContent).not.toContain('A reference is outside this scope');
   });
 
   it('keeps a mid-token dash while typing a command', async () => {

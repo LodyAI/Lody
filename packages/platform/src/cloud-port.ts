@@ -123,6 +123,13 @@ export interface CloudE2eePort {
   ): Promise<E2eeMailboxReplies[K]>;
 }
 export interface CloudPort {
+  ensureCloudMachineAwake?: (request: {
+    workspaceId: WorkspaceId;
+    machineId: MachineId;
+    requesterUserId?: string;
+    localProjectId?: string;
+    callerObservedOffline?: boolean;
+  }) => Promise<unknown>;
   /** Absent until the cloud can issue and verify scoped remote Automation proofs. */
   remoteAutomation?: {
     verifyControl(input: {
@@ -180,6 +187,7 @@ export interface MachineAccessRequest {
 }
 
 export interface MachineAccessRegistration {
+  codeCollabV3StreamsContext?: import('@lody/shared/code-collab-v3').CodeCollabV3TrustedRemoteContext;
   workspaceId: WorkspaceId;
   machineId: MachineId;
 }
@@ -215,6 +223,21 @@ export type CloudAccessSnapshot =
  * local catalog, the owner is always allowed, and no network I/O happens.
  */
 export interface CloudAccessPort {
+  /** Authenticated HTTPS only. Neither the CLI credential nor reply key may reach Streams. */
+  authorizeCollabRead?: (
+    request: {
+      workspaceId: string;
+      machineId: string;
+      sessionId: string;
+      ownerSessionId: string;
+      sessionOwnerUserId?: string;
+      localProjectId?: string;
+      callerDeviceId: string;
+      authGeneration: string;
+      grantToken: string;
+    },
+    signal: AbortSignal
+  ) => Promise<unknown>;
   /** Online verification of a short-lived, purpose-bound ordinary history proof. */
   verifySessionHistoryRead?: (request: {
     workspaceId: string;
@@ -326,6 +349,7 @@ export interface CloudUsageUpdateInput {
 export interface CloudUsagePort {
   recordSessionUsageUpdate(input: CloudUsageUpdateInput): void;
   flushSessionUsage(sessionId: string): Promise<void>;
+  flushWorkspaceUsage(workspaceId: WorkspaceId): Promise<void>;
 }
 
 export interface CloudPrAssociationInput {

@@ -1,7 +1,9 @@
 import { useId, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
-import { control } from '@lody/ui/tokens/scales.stylex';
+import { button } from '@lody/ui/button/button.tokens.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { control, space } from '@lody/ui/tokens/scales.stylex';
 import { styles as taskStyles } from './subagent-task-panel.stylex';
 import { ChevronRight, GitBranchPlus, MessageSquare } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -12,14 +14,14 @@ import { CreatedSessionOperationCard } from './created-session-operation-card';
 
 export type OperationProgressGroupKind = 'create' | 'chat';
 
-type Card = Omit<
+export type OperationProgressCard = Omit<
   ComponentProps<typeof CreatedSessionOperationCard>,
   'onNavigateSession' | 'kind'
 >;
 
 export type OperationProgressGroup = {
   kind: OperationProgressGroupKind;
-  cards: Card[];
+  cards: OperationProgressCard[];
 };
 
 export const getOperationProgressGroupKind = (
@@ -38,7 +40,7 @@ export function getOperationProgressGroup(
     groupKind = next;
     return true;
   };
-  const cards: Card[] = [];
+  const cards: OperationProgressCard[] = [];
   for (const item of message.items) {
     if (item.type === 'operation_progress') {
       if (!claimKind(getOperationProgressGroupKind(item.operationKind))) return null;
@@ -73,8 +75,33 @@ export function getOperationProgressGroup(
 
 const styles = stylex.create({
   header: { display: 'grid', minWidth: 0 },
+  headerStatic: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    width: '100%',
+    height: control.small,
+    margin: 0,
+    paddingInline: button.paddingXSmall,
+    fontFamily: 'inherit',
+    fontSize: button.text,
+    lineHeight: 1,
+    textAlign: 'start',
+    userSelect: 'none',
+    color: colors.secondaryLabel,
+    cursor: 'default',
+  },
+  headerGlyph: {
+    width: '14px',
+    height: '14px',
+    flexShrink: 0,
+    transform: 'translateY(-0.5px)',
+  },
   headerLabel: { flexGrow: 1, textAlign: 'start' },
-  list: { minWidth: 0, scrollbarGutter: 'stable' },
+  list: { minWidth: 0 },
+  // Only a list that can scroll reserves the gutter; otherwise its rows would end
+  // short of the settled-session card rows stacked beside it.
+  scrollable: { scrollbarGutter: 'stable' },
   bounded: {
     // Five compact control rows, with four separators.
     maxHeight: `calc(5 * ${control.small} + 4px)`,
@@ -86,7 +113,7 @@ export function CreatedSessionList({
   kind = 'create',
   onNavigateSession,
 }: {
-  cards: readonly Card[];
+  cards: readonly OperationProgressCard[];
   kind?: OperationProgressGroupKind;
   onNavigateSession?: ComponentProps<typeof CreatedSessionOperationCard>['onNavigateSession'];
 }) {
@@ -111,7 +138,9 @@ export function CreatedSessionList({
   return (
     <div
       {...stylex.props(taskStyles.panel)}
-      {...(kind === 'chat' ? { 'data-sent-message-list': '' } : { 'data-created-session-list': '' })}
+      {...(kind === 'chat'
+        ? { 'data-sent-message-list': '' }
+        : { 'data-created-session-list': '' })}
     >
       {overflowing ? (
         <div {...stylex.props(styles.header)}>
@@ -132,15 +161,20 @@ export function CreatedSessionList({
           </Button>
         </div>
       ) : (
-        <div {...stylex.props(taskStyles.header)}>
-          <HeaderIcon aria-hidden="true" {...stylex.props(taskStyles.glyph)} />
+        <div {...stylex.props(styles.headerStatic)}>
+          <HeaderIcon aria-hidden="true" {...stylex.props(styles.headerGlyph)} />
           <span>{countLabel}</span>
         </div>
       )}
       <div
         id={id}
         {...withClassName(
-          stylex.props(taskStyles.rows, styles.list, overflowing && !expanded && styles.bounded),
+          stylex.props(
+            taskStyles.rows,
+            styles.list,
+            overflowing && styles.scrollable,
+            overflowing && !expanded && styles.bounded
+          ),
           'scrollbar-pro'
         )}
         data-vaul-no-drag=""

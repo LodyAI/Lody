@@ -18,6 +18,7 @@ import {
   DEFAULT_SCHEDULE_DESTINATION,
   SCHEDULED_MESSAGE_RETENTION_MS,
   ScheduleActivitySchema,
+  ScheduleAgentSchema,
   ScheduleDefinitionSchema,
   ScheduleRuntimeRowSchema,
   ScheduleTriggerSchema,
@@ -257,6 +258,7 @@ export class ScheduleRepository {
       ...args.draft,
       title: args.draft.title.trim(),
       trigger: ScheduleTriggerSchema.parse(args.draft.trigger),
+      agent: ScheduleAgentSchema.parse(args.draft.agent),
       ...(args.draft.mcpServerIds !== undefined
         ? {
             mcpServerIds: ScheduleDefinitionSchema.shape.mcpServerIds.parse(

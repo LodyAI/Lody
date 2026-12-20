@@ -40,6 +40,7 @@ import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
 import { useAppCapability } from '@/lib/app-platform';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import type { MemoryConnectedAgent } from '@/lib/memory-agent-rows';
 import { openExternalUrl } from '@/lib/native-browser';
 import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
@@ -870,7 +871,7 @@ function MachineMemories({
   accountSupported: boolean;
   uninstallSupported: boolean;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const localId = useAtomValue(localMachineIdAtom);
   const associations = useMemoryAssociations(machineId);
   const { roles, synced } = useWorkspaceAgentRoles();
@@ -911,6 +912,11 @@ function MachineMemories({
   const shownItems = searchable ? filterMemoryListItems(items, query) : items;
   const probing = controllers.some((controller) => controller.stage.kind === 'loading');
   const canOpenDialog = online && supported;
+  const localOnlyProviders = canOpenDialog
+    ? controllers
+        .filter((controller) => controller.stage.kind === 'local_only')
+        .map((controller) => controller.provider.name)
+    : [];
 
   const addButton = (
     <Button
@@ -981,6 +987,17 @@ function MachineMemories({
           onAssociateRole={synced ? () => openSettings('agent-roles', { machineId }) : undefined}
         />
       )}
+
+      {localOnlyProviders.length > 0 ? (
+        <p {...stylex.props(catalog.meta)}>
+          {t('settings.memory.remoteLocalOnlyHint', {
+            providers: new Intl.ListFormat(
+              toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language),
+              { type: 'conjunction' }
+            ).format(localOnlyProviders),
+          })}
+        </p>
+      ) : null}
 
       {dialog ? (
         <MemoryProviderDialog

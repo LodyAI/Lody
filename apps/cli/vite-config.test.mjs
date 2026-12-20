@@ -57,7 +57,6 @@ test('cloud preserves flat workers, externals, WASM alias and separate adapter p
   const wsBuilt = await config();
   assert.equal(wsBuilt.define.__LODY_LORO_STREAMS_WS_DEFAULT__, 'true');
   for (const id of [
-    '@napi-rs/keyring',
     '@loro-dev/roost-node',
     'better-sqlite3',
     'loro-crdt',

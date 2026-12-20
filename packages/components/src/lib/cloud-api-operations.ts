@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CodeCollabV3TrustedRemoteContextSchema } from '@lody/shared/code-collab-v3';
 import {
   decodeExternalList,
   decodeExternalObject,
@@ -304,6 +305,10 @@ const MachineSessionAccessSchema = z
   .object({
     machineId: z.string().min(1),
     readSharedSessionIds: z.array(z.string()),
+    // Keep malformed advertisements distinct from an older Host that omitted the field.
+    codeCollabV3StreamsContext: CodeCollabV3TrustedRemoteContextSchema.nullable()
+      .optional()
+      .catch(null),
     canManage: z.boolean(),
   })
   .passthrough();

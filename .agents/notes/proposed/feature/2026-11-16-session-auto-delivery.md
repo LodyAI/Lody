@@ -33,10 +33,11 @@ instead of retrying.
   is read-only observation and the local summary path enables no mutations. Moving
   merge into the daemon would change that boundary; the agent's `gh` merge also
   follows repository rules. Cost: one short turn per merge.
-- **Bounded and honest.** Three requests per repair kind per enablement and one
-  merge per head. A request that pushed no new commit, a review requirement, a
-  behind branch, a closed or draft PR, or a merge that did not land stop delivery
-  and mark the conversation's sidebar row. This prevents the
+- **Bounded and honest.** Marking a draft PR ready once per enablement, three
+  requests per repair kind per enablement, and one merge per head. A request that
+  pushed no new commit, a review requirement, a behind branch, a closed PR, a draft
+  PR that remains draft after being asked to mark ready, or a merge that did not
+  land stop delivery and mark the conversation's sidebar row. This prevents the
   unattended chains that motivated the 2026-11-11 decision.
 - **Same automation machinery.** Auto delivery is a fourth Session policy beside
   archive-after-merge. A pass reads PR checkpoints (now including CI and merge
@@ -82,7 +83,7 @@ instead of retrying.
 ## Limits
 
 - Encrypted workspaces reject the setting because their PR poller is not
-  registered; the menu explains why.
+  registered; the Info Bar switch stays visible but disabled and says why.
 - Sessions with PRs in several repositories stop with `multiple_prs`.
 - Only the row's own mark shows stalled delivery. The sidebar's Focus / Later /
   Settled grouping ([sidebar status view](../../../../specs/sidebar-status-view.md))

@@ -333,6 +333,7 @@ export function useVisibleSettingsTabs(): SettingsTabConfig[] {
       (!tab.lodyAgent || lodyAgentEnabled) &&
       (!tab.workspaceBundleHost || Boolean(getIpcServices()?.workspaceBundle)) &&
       (!tab.encryptedWorkspace || encrypted) &&
+      (tab.id !== 'data' || !encrypted) &&
       (tab.id !== 'prompt-shortcuts' || shortcutsAllowed) &&
       (tab.id !== 'shares' || sharingAllowed)
   );

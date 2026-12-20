@@ -12,6 +12,10 @@ import type { PrPollBatchPlan } from './pr-poll-select';
 import type { PrPollerWorkspaceHandle } from './pr-poller-workspace';
 import type { WorkflowRunObservation } from './workflow-runs';
 
+export type PrMergeQueueFailure = {
+  commitSha?: string;
+};
+
 /** One PR/MR observation: lifecycle + head CI rollup + mergeability, from one response. */
 export type PrObservation = {
   number: number;
@@ -26,6 +30,8 @@ export type PrObservation = {
   /** Merge/conflict state; null while the provider is still computing it (or for drafts). */
   mergeState: SessionPullRequestMergeState | null;
   queuedForMerge?: true;
+  /** Present when checks failed in the GitHub Merge Queue (in-queue or after ejection). */
+  mergeQueueFailure?: PrMergeQueueFailure;
 };
 
 export type ParsedPrPollBatch = {
@@ -152,8 +158,10 @@ export function createGitLabPollProvider(gitHostService: GitHostService): PrPoll
           batch.targets.flatMap((t) => (t.kind === 'discovery' ? [t.discovery.branch] : []))
         ),
       ];
-      const maxBranches = Math.max(1, Math.floor(maxAliases / 3));
-      const statusIids = allStatus.slice(0, 100);
+      // Discovery uses 3 fixed GraphQL aliases regardless of branch count; cap both
+      // dimensions conservatively to stay well under GitLab's 250 complexity ceiling.
+      const maxBranches = Math.min(10, Math.max(1, maxAliases));
+      const statusIids = allStatus.slice(0, 30);
       const discoveryBranches = allBranches.slice(0, maxBranches);
       if (statusIids.length === 0 && discoveryBranches.length === 0) return null;
       return {

@@ -1,0 +1,1887 @@
+{
+  "scenario1": {
+    "peerId": 101,
+    "snapshotBase64": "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",
+    "updateBase64": "bG9ybwAAAAAAAAAAAAAAANSbXSgABKQIAKsBAKsBARgCZQAAAAAAAAD//////////wEBAAAAAAAFAQAAAQCKARkEAQMADAQAAAAABAACAAIEAAAADgQAAgAQBAAAADwEAAIAPgQAAABOBAACAFAEAAAAZAQAAgBmBAAAAHYEAAIAeAQAAACmAQQAAgCoAQQAAADAAQQAAgDCAQQAAADuAQQAAgDwAQQAAAD+AQQAAgCAAgQAAACSAgQAAgCUAgQAAACcAgQAAACgAiwEdGV4dAdtZW50aW9uBGtpbmQCaWQEdG9kbwljb2xsYXBzZWQHb3V0bGluZYQBAQIOBAAGAQ0AAgACAAIBDAByEgZ/gFZQeDkFgA6i7tgEG88enwRuM1N+BMvk7t8GgYAZI0inBMiDqm4GgoAfwqWCBJ9iEfQGg4CZHvSHBM2JG0sGgYDXSTUoBoSAY8jsoAaFgIs1928GhoA+w/6nBoeAYB+BAgaIgPnV3lAGiYCgxITUiwIBBEgBAAQCBQMGAg4AHQcKAgEJDgIBDRICExYCFwgAFwIIBAsICRoCGx4CAwYABwEZIgIEACkfAyYCASEDACoCKy4tMC8EAwAEAwQ3DAABBAQABwMKAAkGAAMIBwQAAwgHFAABCAYAAwIJEgADCgkIAAMEAwQAAQgEAxAACwoJAAoJCkw1EAsFEAsFCQUMAAUMABALBQsQCwULEAsFEAsFChAECwEIBAsrEAsFEAsFCQUMAAsQCwUMAAkQCwULBQQQDwsFEAsQCxAFBBAFCRAFOgQBAQUEAQMLBBABAQYGAQEIBgEBBwQBAQwYAQELBAEDBgsSAQEDBAEFAwEDBgEBAwoBAQcEAQUHAQcUAQMCCAAIBxaUAaEBngIFBwgODwibAwAAAwEJAgVhbHBoYQAHBQEJAg7wn5iAIEBxcnkgdGFpbAPvv7yAAQEIAgIFB3Nlc3Npb24DBQZzZXNzLTED77+8gAEBCAICBQdzZXNzaW9uAwUGc2Vzcy0xAB4IAQkCBnRhc2sgQQUEdG9kbwAnAQAAHgkCCHN1YiBkb25lBQRkb25lADIKAQkCB3BsYWluIEIAOwwBCQIMYGBgCmNvZGUKYGBgADIGAAAeADIJAQAeCwEAHgcBADICAAAABQR0b2RvBQRkb25lBQRkb25lAQBTDQEJAgtwcm9tcHQgdGV4dABgBAAAUwkCBmRldGFpbAPvv7yAAQEIAgIFB3Nlc3Npb24DBQlzZXNzLWNvbnYBAHcOAQkCA++/vIABAQgCAgUGbWVtYmVyAwUCdTEAfwAAAAAJAgNwaGEFBHRvZG8DcGhhAH8AAAH/////BwCJAQ8BCQIDZm9vAI4BEAEJAgCQAREBCQIAkAEAAAH/////BwdwbGFpbiBCADIAAAH/////BwAyAgAAAAAyAAAB/////wcHcGxhaW4gQg==",
+    "finalState": {
+      "allNodes": [
+        {
+          "id": "0@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "alphaplain B",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": "done"
+        },
+        {
+          "id": "7@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "😀 ￼￼ tail",
+          "mentions": [
+            {
+              "start": 3,
+              "kind": "session",
+              "id": "sess-1"
+            },
+            {
+              "start": 4,
+              "kind": "session",
+              "id": "sess-1"
+            }
+          ],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        },
+        {
+          "id": "30@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "task A",
+          "mentions": [],
+          "collapsed": true,
+          "hasChildren": true,
+          "todo": "done"
+        },
+        {
+          "id": "39@101",
+          "parentId": "30@101",
+          "depth": 1,
+          "text": "sub done",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        },
+        {
+          "id": "59@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "```\ncode\n```",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        },
+        {
+          "id": "83@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "￼",
+          "mentions": [
+            {
+              "start": 0,
+              "kind": "session",
+              "id": "sess-conv"
+            }
+          ],
+          "collapsed": true,
+          "hasChildren": true,
+          "todo": null
+        },
+        {
+          "id": "96@101",
+          "parentId": "83@101",
+          "depth": 1,
+          "text": "detail",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        },
+        {
+          "id": "119@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "￼",
+          "mentions": [
+            {
+              "start": 0,
+              "kind": "member",
+              "id": "u1"
+            }
+          ],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        },
+        {
+          "id": "137@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "foo",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        },
+        {
+          "id": "142@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        }
+      ],
+      "visible": [
+        {
+          "id": "0@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "alphaplain B",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": "done"
+        },
+        {
+          "id": "7@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "😀 ￼￼ tail",
+          "mentions": [
+            {
+              "start": 3,
+              "kind": "session",
+              "id": "sess-1"
+            },
+            {
+              "start": 4,
+              "kind": "session",
+              "id": "sess-1"
+            }
+          ],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        },
+        {
+          "id": "30@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "task A",
+          "mentions": [],
+          "collapsed": true,
+          "hasChildren": true,
+          "todo": "done"
+        },
+        {
+          "id": "59@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "```\ncode\n```",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        },
+        {
+          "id": "83@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "￼",
+          "mentions": [
+            {
+              "start": 0,
+              "kind": "session",
+              "id": "sess-conv"
+            }
+          ],
+          "collapsed": true,
+          "hasChildren": true,
+          "todo": null
+        },
+        {
+          "id": "119@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "￼",
+          "mentions": [
+            {
+              "start": 0,
+              "kind": "member",
+              "id": "u1"
+            }
+          ],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        },
+        {
+          "id": "137@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "foo",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        },
+        {
+          "id": "142@101",
+          "parentId": null,
+          "depth": 0,
+          "text": "",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        }
+      ],
+      "isEmpty": false,
+      "canUndo": true,
+      "canRedo": false
+    },
+    "snapshots": {
+      "insertFirst": {
+        "allNodes": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alpha",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "visible": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alpha",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "isEmpty": false,
+        "canUndo": true,
+        "canRedo": false
+      },
+      "emojiAndAdjacentMentions": {
+        "allNodes": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alpha",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "visible": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alpha",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "isEmpty": false,
+        "canUndo": true,
+        "canRedo": false
+      },
+      "pasteText": {
+        "allNodes": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alpha",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "30@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "task A",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": true,
+            "todo": "todo"
+          },
+          {
+            "id": "39@101",
+            "parentId": "30@101",
+            "depth": 1,
+            "text": "sub done",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": "done"
+          },
+          {
+            "id": "50@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "plain B",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "59@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "```\ncode\n```",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "visible": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alpha",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "30@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "task A",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": true,
+            "todo": "todo"
+          },
+          {
+            "id": "39@101",
+            "parentId": "30@101",
+            "depth": 1,
+            "text": "sub done",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": "done"
+          },
+          {
+            "id": "50@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "plain B",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "59@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "```\ncode\n```",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "isEmpty": false,
+        "canUndo": true,
+        "canRedo": false
+      },
+      "structuralMoves": {
+        "allNodes": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alpha",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": true,
+            "todo": null
+          },
+          {
+            "id": "50@101",
+            "parentId": "0@101",
+            "depth": 1,
+            "text": "plain B",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "30@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "task A",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": true,
+            "todo": "todo"
+          },
+          {
+            "id": "39@101",
+            "parentId": "30@101",
+            "depth": 1,
+            "text": "sub done",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": "done"
+          },
+          {
+            "id": "59@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "```\ncode\n```",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "visible": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alpha",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": true,
+            "todo": null
+          },
+          {
+            "id": "50@101",
+            "parentId": "0@101",
+            "depth": 1,
+            "text": "plain B",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "30@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "task A",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": true,
+            "todo": "todo"
+          },
+          {
+            "id": "39@101",
+            "parentId": "30@101",
+            "depth": 1,
+            "text": "sub done",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": "done"
+          },
+          {
+            "id": "59@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "```\ncode\n```",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "isEmpty": false,
+        "canUndo": true,
+        "canRedo": false
+      },
+      "todosAndFold": {
+        "allNodes": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alpha",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "50@101",
+            "parentId": "0@101",
+            "depth": 1,
+            "text": "plain B",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "30@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "task A",
+            "mentions": [],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "39@101",
+            "parentId": "30@101",
+            "depth": 1,
+            "text": "sub done",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "59@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "```\ncode\n```",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "visible": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alpha",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "50@101",
+            "parentId": "0@101",
+            "depth": 1,
+            "text": "plain B",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "30@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "task A",
+            "mentions": [],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "59@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "```\ncode\n```",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "isEmpty": false,
+        "canUndo": true,
+        "canRedo": false
+      },
+      "convertToMention": {
+        "allNodes": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alpha",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "50@101",
+            "parentId": "0@101",
+            "depth": 1,
+            "text": "plain B",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "30@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "task A",
+            "mentions": [],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "39@101",
+            "parentId": "30@101",
+            "depth": 1,
+            "text": "sub done",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "59@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "```\ncode\n```",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "83@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "￼",
+            "mentions": [
+              {
+                "start": 0,
+                "kind": "session",
+                "id": "sess-conv"
+              }
+            ],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": null
+          },
+          {
+            "id": "96@101",
+            "parentId": "83@101",
+            "depth": 1,
+            "text": "detail",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "visible": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alpha",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "50@101",
+            "parentId": "0@101",
+            "depth": 1,
+            "text": "plain B",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "30@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "task A",
+            "mentions": [],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "59@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "```\ncode\n```",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "83@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "￼",
+            "mentions": [
+              {
+                "start": 0,
+                "kind": "session",
+                "id": "sess-conv"
+              }
+            ],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": null
+          }
+        ],
+        "isEmpty": false,
+        "canUndo": true,
+        "canRedo": false
+      },
+      "mergesAndDeletes": {
+        "allNodes": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alphaplain B",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": "done"
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "30@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "task A",
+            "mentions": [],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "39@101",
+            "parentId": "30@101",
+            "depth": 1,
+            "text": "sub done",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "59@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "```\ncode\n```",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "83@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "￼",
+            "mentions": [
+              {
+                "start": 0,
+                "kind": "session",
+                "id": "sess-conv"
+              }
+            ],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": null
+          },
+          {
+            "id": "96@101",
+            "parentId": "83@101",
+            "depth": 1,
+            "text": "detail",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "119@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "￼",
+            "mentions": [
+              {
+                "start": 0,
+                "kind": "member",
+                "id": "u1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "137@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "foo",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "142@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "visible": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alphaplain B",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": "done"
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "30@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "task A",
+            "mentions": [],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "59@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "```\ncode\n```",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "83@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "￼",
+            "mentions": [
+              {
+                "start": 0,
+                "kind": "session",
+                "id": "sess-conv"
+              }
+            ],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": null
+          },
+          {
+            "id": "119@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "￼",
+            "mentions": [
+              {
+                "start": 0,
+                "kind": "member",
+                "id": "u1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "137@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "foo",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "142@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "isEmpty": false,
+        "canUndo": true,
+        "canRedo": false
+      },
+      "afterOneUndo": {
+        "allNodes": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alpha",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "50@101",
+            "parentId": "0@101",
+            "depth": 1,
+            "text": "plain B",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "30@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "task A",
+            "mentions": [],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "39@101",
+            "parentId": "30@101",
+            "depth": 1,
+            "text": "sub done",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "59@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "```\ncode\n```",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "83@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "￼",
+            "mentions": [
+              {
+                "start": 0,
+                "kind": "session",
+                "id": "sess-conv"
+              }
+            ],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": null
+          },
+          {
+            "id": "96@101",
+            "parentId": "83@101",
+            "depth": 1,
+            "text": "detail",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "119@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "￼",
+            "mentions": [
+              {
+                "start": 0,
+                "kind": "member",
+                "id": "u1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "137@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "foo",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "142@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "visible": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alpha",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "50@101",
+            "parentId": "0@101",
+            "depth": 1,
+            "text": "plain B",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "30@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "task A",
+            "mentions": [],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "59@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "```\ncode\n```",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "83@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "￼",
+            "mentions": [
+              {
+                "start": 0,
+                "kind": "session",
+                "id": "sess-conv"
+              }
+            ],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": null
+          },
+          {
+            "id": "119@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "￼",
+            "mentions": [
+              {
+                "start": 0,
+                "kind": "member",
+                "id": "u1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "137@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "foo",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "142@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "isEmpty": false,
+        "canUndo": true,
+        "canRedo": true
+      },
+      "afterOneRedo": {
+        "allNodes": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alphaplain B",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": "done"
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "30@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "task A",
+            "mentions": [],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "39@101",
+            "parentId": "30@101",
+            "depth": 1,
+            "text": "sub done",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "59@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "```\ncode\n```",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "83@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "￼",
+            "mentions": [
+              {
+                "start": 0,
+                "kind": "session",
+                "id": "sess-conv"
+              }
+            ],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": null
+          },
+          {
+            "id": "96@101",
+            "parentId": "83@101",
+            "depth": 1,
+            "text": "detail",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "119@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "￼",
+            "mentions": [
+              {
+                "start": 0,
+                "kind": "member",
+                "id": "u1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "137@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "foo",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "142@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "visible": [
+          {
+            "id": "0@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "alphaplain B",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": "done"
+          },
+          {
+            "id": "7@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "😀 ￼￼ tail",
+            "mentions": [
+              {
+                "start": 3,
+                "kind": "session",
+                "id": "sess-1"
+              },
+              {
+                "start": 4,
+                "kind": "session",
+                "id": "sess-1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "30@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "task A",
+            "mentions": [],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": "done"
+          },
+          {
+            "id": "59@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "```\ncode\n```",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "83@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "￼",
+            "mentions": [
+              {
+                "start": 0,
+                "kind": "session",
+                "id": "sess-conv"
+              }
+            ],
+            "collapsed": true,
+            "hasChildren": true,
+            "todo": null
+          },
+          {
+            "id": "119@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "￼",
+            "mentions": [
+              {
+                "start": 0,
+                "kind": "member",
+                "id": "u1"
+              }
+            ],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "137@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "foo",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          },
+          {
+            "id": "142@101",
+            "parentId": null,
+            "depth": 0,
+            "text": "",
+            "mentions": [],
+            "collapsed": false,
+            "hasChildren": false,
+            "todo": null
+          }
+        ],
+        "isEmpty": false,
+        "canUndo": true,
+        "canRedo": false
+      }
+    },
+    "extractedFragments": [
+      {
+        "text": "alphaplain B",
+        "todo": "done",
+        "children": []
+      },
+      {
+        "text": "😀 ￼￼ tail",
+        "mentions": [
+          {
+            "start": 3,
+            "kind": "session",
+            "id": "sess-1"
+          },
+          {
+            "start": 4,
+            "kind": "session",
+            "id": "sess-1"
+          }
+        ],
+        "children": []
+      },
+      {
+        "text": "task A",
+        "collapsed": true,
+        "todo": "done",
+        "children": [
+          {
+            "text": "sub done",
+            "children": []
+          }
+        ]
+      },
+      {
+        "text": "```\ncode\n```",
+        "children": []
+      },
+      {
+        "text": "￼",
+        "mentions": [
+          {
+            "start": 0,
+            "kind": "session",
+            "id": "sess-conv"
+          }
+        ],
+        "collapsed": true,
+        "children": [
+          {
+            "text": "detail",
+            "children": []
+          }
+        ]
+      },
+      {
+        "text": "￼",
+        "mentions": [
+          {
+            "start": 0,
+            "kind": "member",
+            "id": "u1"
+          }
+        ],
+        "children": []
+      },
+      {
+        "text": "foo",
+        "children": []
+      },
+      {
+        "text": "",
+        "children": []
+      }
+    ],
+    "markdown": "- [x] alphaplain B\n- 😀 [@Chat [One\\]](lody://session/sess-1?workspace=ws-golden)[@Chat [One\\]](lody://session/sess-1?workspace=ws-golden) tail\n- [x] task A\n  - sub done\n- ```\n  code\n  ```\n- [@Conv Title](lody://session/sess-conv?workspace=ws-golden)\n  - detail\n- @Alice\n- foo\n- ",
+    "fMentionOffset": 4
+  },
+  "scenario2": {
+    "crossMoveResult": {
+      "sourceAfterMove": [
+        {
+          "id": "0@201",
+          "parentId": null,
+          "depth": 0,
+          "text": "keep",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        }
+      ],
+      "targetAfterMove": [
+        {
+          "id": "0@202",
+          "parentId": null,
+          "depth": 0,
+          "text": "existing",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        },
+        {
+          "id": "10@202",
+          "parentId": null,
+          "depth": 0,
+          "text": "wish",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": true,
+          "todo": null
+        },
+        {
+          "id": "16@202",
+          "parentId": "10@202",
+          "depth": 1,
+          "text": "step 1",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        },
+        {
+          "id": "24@202",
+          "parentId": "10@202",
+          "depth": 1,
+          "text": "step 2",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": "done"
+        }
+      ],
+      "sourceSnapshotBase64": "bG9ybwAAAAAAAAAAAAAAAGoRoIsAA0IBAABMT1JPAAQiTRhgQIIHAQAAkgAeAB4BGALJAAEAE/8BACEBARAA4AUBAAABAC4JBAEDAAQEEwBQBAACAAIKABAMCgAQDgoAEBgKABAaCgAQKAoA8kkqEgR0ZXh0BHRvZG8Hb3V0bGluZSEBAgUHAAEAAhgEBYBSG7+QBI/To10GgYA7XdIPBIFc6+s8AQQQAQAEAhUDBgIHCgILDgIBDQUYAAMCAQ8bEAsFEAsFBgBzCxASBAEBBAQAEgYEAPABAEQAAAABCQIEa2VlcAAGAwsA9wd3aXNoAAwBAAAGCQIGc3RlcCAxABQCDwDwHDIFBGRvbmUABgAAAf////8HAAIAZnIByQE6AAIAdnYByQE8AAALARQBAwAAAAAAJtKNnAEAAAAFAAAADAAAAAAAAAAAyQAAAAABAgB2doWQK54fAQAAbwEAAExPUk8ABCJNGGBAgiwBAADzDgACAQAHb3V0bGluZQQBBHRleHQHAckBAgAAAckAAQBQAQkEAAYMAA8sAAMYDiwAXwcJBAAMLAAHGBosAFwNCQQAFCwAxQIEdG9kbwQEZG9uZY8AGCo3AHQVABwADQACnwD1AgEAAAACAwEByQEAAQRrZWVwuQByAwQCAQACAQYAOAgAADYAFQc2AHwMAQR3aXNoNgAREDwACzYAFQ02AJwYAQZzdGVwIDE4ABEcOAAAAwEHpAAVFTgAEyg4ABwyOAAVLDgANAkAg5IBJgMBhwHwDQQCAggABgEABAwBEAUFBwACBAACCAAFBwA6IRAJAIAEAQACAx4BAiMA8B4BAQAUBAGABFIbv5AEj9OjXQaBgDtd0g8AAAAlAFEAfQC2AOwAIgFaAZIBCQAAAAAAkE4BDAEAAAAFAAAADQAAyQAAAAAAAAAAAAAAAQkAgwdvdXRsaW5l4zAG90QBAAAAAAAA",
+      "targetSnapshotBase64": "bG9ybwAAAAAAAAAAAAAAAChWqKgAAzsBAABMT1JPAAQiTRhgQIIAAQAAkgAhACEBEAHKAAEAIQEBCADgBQEAAAEALgkEAQMABAQTAFAEAAIAAgoAEBQKABAWCgAQIAoAECIKABAwCgDyRzISBHRleHQEdG9kbwdvdXRsaW5lIQECBQcAAQACGAQFgAIB1aUE1HB4qwaBgK54S6MEzXCKRzgBBA8BAAQCEwMGAgcKAgsOAgEEGAABAg4ZEAsFEAsFBgDwBgsRBAEBCAQBAQQEAQEGBAEDBgEAPq4A9xkJAghleGlzdGluZwAKAgEJAgR3aXNoABAAAAAKCQIGc3RlcCAxABgDDwDwEjIFBGRvbmUAAgBmcgHKAUAAAgB2dgHKAUIAAPkAAgEDAAAAAACa+Nm1AQAAAAUAAAAMAAAAAAAAAADKAAAAAAECAHZ2BoIhvRgBAABvAQAATE9STwAEIk0YYECCLAEAAPMOAAIBAAdvdXRsaW5lBAEEdGV4dAcBygECAAABygABAFABCQQACgwADywAAxgWLABfCwkEABAsAAcYIiwAXBEJBAAYLADFAgR0b2RvBARkb25ljwAYMjcAdBkAIAANAAKfAPUGAQAAAAIDAQHKAQABCGV4aXN0aW5nvQByAwQCAQACAQYAAJkABzoAFQs6AHwUAQR3aXNoNgARGDwAGgg2ABURNgCcIAEGc3RlcCAxOAARJDgAGgw4ABUZOAATMDgAHDI4ABU0OAA0CQCDlgEmAwGLAfUDBAICCAAFBwAUDBAFBQQAAwYAEAAACQDwLQQBAgADIQECBQcAAQACGAQFgAIB1aUE1HB4qwaBgK54S6MEzXCKRwAAACUAUQB9ALYA8AAmAV4BlgEJAAAAAAAY1tWFAQAAAAUAAAANAADKAAAAAAAAAAAAAAABCQCDB291dGxpbmUURSujRAEAAAAAAAA="
+    },
+    "crossUndoResult": {
+      "sourceAfterUndo": [
+        {
+          "id": "0@201",
+          "parentId": null,
+          "depth": 0,
+          "text": "keep",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        }
+      ],
+      "targetAfterUndo": [
+        {
+          "id": "0@202",
+          "parentId": null,
+          "depth": 0,
+          "text": "existing",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        },
+        {
+          "id": "10@202",
+          "parentId": null,
+          "depth": 0,
+          "text": "wish",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": true,
+          "todo": null
+        },
+        {
+          "id": "16@202",
+          "parentId": "10@202",
+          "depth": 1,
+          "text": "step 1",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": null
+        },
+        {
+          "id": "24@202",
+          "parentId": "10@202",
+          "depth": 1,
+          "text": "step 2",
+          "mentions": [],
+          "collapsed": false,
+          "hasChildren": false,
+          "todo": "done"
+        }
+      ]
+    }
+  }
+}

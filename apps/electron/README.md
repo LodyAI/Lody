@@ -2,7 +2,7 @@
 
 Lody desktop application built with Electron, React, and TypeScript.
 
-The desktop pins Electron 44.9.3 and requires macOS 13 or newer on Mac.
+The desktop pins Electron in `package.json` and requires macOS 13 or newer on Mac.
 This runtime is compatible with the pinned DeepSeek Harness native loader;
 see the [runtime compatibility decision](../../.agents/notes/implemented/bug-fix/2026-10-10-dsh-electron-runtime.md).
 
@@ -26,9 +26,14 @@ resource and callback protocols; see the [deep-link contract](../../specs/deep-l
 $ pnpm install
 ```
 
-Postinstall prepares the Electron binary and, on macOS, builds Sparkle through its
-own installer. SQLite and the embedded CLI native packages use their shipped
-Node-API prebuilds; installation does not rebuild them for an Electron ABI.
+Postinstall prepares the Electron binary. On macOS it builds Sparkle through its
+own installer and compiles the notification permission module with Xcode's command
+line tools and the active Node installation's headers. The main process uses this
+module to read the running app's authorization from UserNotifications. For packaged
+Mac apps, `eb-after-pack.mjs` builds it for the target architecture before signing.
+
+SQLite and the embedded CLI native packages use their shipped Node-API prebuilds.
+Installation does not rebuild them for an Electron ABI.
 Packaging stages the target platform/architecture binaries and probes them before
 signing.
 
@@ -67,6 +72,28 @@ native modern renderer syntax. Outputs are isolated under `.test-build/electron/
 Main externals, renderer entries, CSP and native probes are preserved. These
 artifacts are for tests; normal build and packaging commands retain the original
 release configuration.
+
+### Self-hosted cloud E2E
+
+Build once with `VITE_LODY_PLATFORM=cloud pnpm --dir apps/electron run build:e2e`.
+Without deployment values this uses `http://127.0.0.1:18443` as a placeholder and
+enables Streams WebSocket by default. Launch the built `out/main/index.js` with
+an isolated profile and `LODY_E2E_SELFHOST_URL` set to the Convex origin.
+The headless Rust spec forwards this value into each isolated Electron launch.
+Changing ports only requires a relaunch. Local and cloud builds share output
+directories, so switching platforms invalidates the previous build.
+
+For split origins set `LODY_E2E_SELFHOST_SITE_URL` for auth and the site, and
+`LODY_E2E_SELFHOST_WORKER_URL` for the server and Streams. Both default to the
+Convex origin. Use an explicit port on HTTP or HTTPS with `127.0.0.1` or
+`localhost`, or HTTPS with a subdomain of `localhost`. Main rejects credentials,
+paths, queries and fragments. Packaged and local builds ignore these overrides.
+
+For local HTTPS, `LODY_E2E_CA_CERT` points to the PEM root CA that directly
+signed the server certificate. Chromium and Electron `net.fetch` use this trust
+only for the configured HTTPS hostnames across ports. Node and Rust transports
+retain their own trust settings. Preload receives only endpoints. The CA path
+and certificate stay out of the renderer bridge.
 
 ### Cloud builds and packaging
 
@@ -213,6 +240,12 @@ for both desktop compositions. Renderer-only `@tanstack/react-router` and `jotai
 are development dependencies because Vite ships their code in renderer assets.
 Keep Devframe resource loaders, native addons, and their runtime dependencies in
 production dependencies; Cloud composition also consumes this manifest.
+
+Both builder configs exclude dependency type declarations, the Convex CLI and
+its source tree, and the Windows Nightly installer icon from runtime files.
+The main process keeps its own unpacked SQLite package. Each platform selects
+its binding by target architecture before ASAR creation, independently of CLI
+staging. Electron's Linux targets use glibc.
 
 Run `node apps/electron/scripts/verify-runtime-dependencies.mjs` from the repository
 root to check the installed production graph using Electron Builder's traversal

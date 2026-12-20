@@ -1,113 +1,78 @@
-'use client';
-
-import { SiteAnchor } from '@site/components/site-anchor';
-
-/**
- * Hero primary CTA: same platform-aware download as the closing CTA.
- */
-
-import { useEffect, useMemo, useState } from 'react';
+import { GITHUB_REPO_URL } from '@site/lib/github';
 import { GithubMark } from './github-mark';
+import { Download } from 'lucide-react';
+import { PlatformIcon } from './platform-icon';
+import { useEffect, useState } from 'react';
+import { SiteAnchor } from '@site/components/site-anchor';
+import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
+import { LANDING_COPY } from './landing-copy';
 import {
   DOWNLOAD_BASE,
   detectPlatform,
   resolvePrimaryDownloadAction,
-  type PlatformDownloadLabels,
   type PlatformKey,
 } from './landing-platform-download';
 
-export type LandingHeroDownloadCopy = {
-  /**
-   * Ghost secondary. It is the source-repository link by contract, so the
-   * button always carries the GitHub mark.
-   */
-  secondary: string;
-  secondaryHref: string;
-  /** Set when `secondaryHref` leaves the site (source repository). */
-  secondaryExternal?: boolean;
-  webAppHref: string;
-  labels: PlatformDownloadLabels;
-  /** Link to the full multi-platform download page. */
-  otherDownloads: string;
-  otherDownloadsHref: string;
-  /** Optional Intel Mac link when primary is Apple Silicon. */
-  showIntelMac?: boolean;
-};
-
-export function LandingHeroDownload({ copy }: { copy: LandingHeroDownloadCopy }) {
+export function LandingDownloads({ locale, hero = false }: { locale: SiteLocale; hero?: boolean }) {
+  const t = LANDING_COPY[locale];
   const [platform, setPlatform] = useState<PlatformKey | null>(null);
-
   useEffect(() => {
-    setPlatform(detectPlatform(window.navigator.userAgent, window.navigator.platform));
+    setPlatform(detectPlatform(navigator.userAgent, navigator.platform));
   }, []);
 
-  const primary = useMemo(
-    () =>
-      resolvePrimaryDownloadAction({
-        platform,
-        labels: copy.labels,
-        allPlatforms: { label: copy.otherDownloads, href: copy.otherDownloadsHref },
-      }),
-    [copy.labels, copy.otherDownloads, copy.otherDownloadsHref, platform]
-  );
+  // The prerendered CTA works even if platform detection never runs.
+  const allPlatforms = { label: t.download, href: localizeSitePath('/download', locale) };
+  const primary = resolvePrimaryDownloadAction({ platform, labels: t.labels, allPlatforms });
 
   return (
-    <div className="underwater-hero__cta-wrap">
-      <div className="underwater-hero__cta">
+    <div className="landing-downloads">
+      <div className="landing-downloads__actions">
         <SiteAnchor
-          className="underwater-btn underwater-btn--primary"
+          className="landing-button"
           href={primary.href}
-          {...(primary.external
-            ? { target: '_blank', rel: 'noreferrer' }
-            : primary.download
-              ? { download: true }
-              : {})}
+          title={hero ? undefined : primary.label}
+          download={primary.download}
+          {...(primary.external ? { target: '_blank', rel: 'noreferrer' } : {})}
         >
-          {primary.label}
+          {primary.key === 'browser' ? (
+            <Download aria-hidden="true" size={18} />
+          ) : (
+            <PlatformIcon platform={primary.key} />
+          )}
+          {hero ? primary.label : t.download}
         </SiteAnchor>
-        <SiteAnchor className="underwater-btn underwater-btn--ghost" href={copy.webAppHref}>
-          {copy.labels.browser}
-        </SiteAnchor>
-        <SiteAnchor
-          className="underwater-btn underwater-btn--ghost underwater-hero__github-desktop"
-          href={copy.secondaryHref}
-          {...(copy.secondaryExternal ? { target: '_blank', rel: 'noreferrer' } : {})}
-        >
-          <GithubMark className="underwater-btn__icon" />
-          {copy.secondary}
-        </SiteAnchor>
+        {hero && (
+          <a
+            className="landing-button landing-source"
+            href={GITHUB_REPO_URL}
+            target="_blank"
+            rel="noreferrer"
+            aria-label={t.github}
+          >
+            <GithubMark />
+            GitHub
+          </a>
+        )}
       </div>
-      <div className="underwater-hero__cta-links">
-        <SiteAnchor
-          className="underwater-hero__more underwater-hero__github-mobile"
-          href={copy.secondaryHref}
-          {...(copy.secondaryExternal ? { target: '_blank', rel: 'noreferrer' } : {})}
-        >
-          <GithubMark className="underwater-btn__icon" />
-          {copy.secondary}
-        </SiteAnchor>
-        {primary.key !== 'browser' ? (
-          <SiteAnchor className="underwater-hero__more" href={copy.otherDownloadsHref}>
-            {copy.otherDownloads}
-          </SiteAnchor>
-        ) : null}
-        {copy.showIntelMac !== false && platform === 'mac-arm' ? (
+      <div className="landing-downloads__more">
+        {primary.key !== 'browser' && (
+          <SiteAnchor href={allPlatforms.href}>{t.otherPlatforms}</SiteAnchor>
+        )}
+        {primary.key === 'mac-arm' && (
           <>
-            <span className="underwater-hero__link-dot" aria-hidden="true">
-              ·
-            </span>
-            <SiteAnchor
-              className="underwater-hero__more"
-              href={`${DOWNLOAD_BASE}/Lody-latest-x64.dmg`}
-              download
-            >
-              {copy.labels.macIntel}
+            <span aria-hidden="true">·</span>
+            <SiteAnchor href={`${DOWNLOAD_BASE}/Lody-latest-x64.dmg`} download>
+              {t.labels.macIntel}
             </SiteAnchor>
           </>
-        ) : null}
+        )}
+        {!hero && (
+          <>
+            {primary.key !== 'browser' && <span aria-hidden="true">·</span>}
+            <SiteAnchor href={localizeSitePath('/price', locale)}>{t.pricing}</SiteAnchor>
+          </>
+        )}
       </div>
     </div>
   );
 }
-
-export default LandingHeroDownload;

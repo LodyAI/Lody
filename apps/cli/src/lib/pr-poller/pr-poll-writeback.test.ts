@@ -138,6 +138,56 @@ describe('planPullRequestMetaWrite', () => {
     ).toBeNull();
   });
 
+  it('writes m="q" while queuedForMerge (even without CI), reverts on dequeue, and deletes on merge', () => {
+    const initial = makeMeta({ pullRequests: [{ url: URL_1, status: 'open' }] });
+    const enqueued = planPullRequestMetaWrite({
+      meta: initial,
+      observations: [obs(1, { ciState: null, mergeState: null, queuedForMerge: true })],
+      runtimeBranch: null,
+      nowSec: NOW_SEC,
+    });
+    expect(enqueued?.pullRequestState).toEqual({ [URL_1]: { m: 'q', t: NOW_SEC } });
+
+    const queuedMeta = makeMeta({
+      ...initial,
+      pullRequestState: enqueued?.pullRequestState ?? undefined,
+    });
+    const dequeuedToClean = planPullRequestMetaWrite({
+      meta: queuedMeta,
+      observations: [obs(1, { ciState: 's', mergeState: 'c' })],
+      runtimeBranch: null,
+      nowSec: NOW_SEC + 10,
+    });
+    expect(dequeuedToClean?.pullRequestState).toEqual({
+      [URL_1]: { s: 's', m: 'c', t: NOW_SEC + 10 },
+    });
+
+    const dequeuedNoSignals = planPullRequestMetaWrite({
+      meta: queuedMeta,
+      observations: [obs(1, { ciState: null, mergeState: null })],
+      runtimeBranch: null,
+      nowSec: NOW_SEC + 20,
+    });
+    expect(dequeuedNoSignals?.removedStateUrls).toEqual([URL_1]);
+    expect(dequeuedNoSignals?.pullRequestState).toEqual({});
+
+    const mergedFromQueue = planPullRequestMetaWrite({
+      meta: queuedMeta,
+      observations: [
+        obs(1, {
+          status: 'merged',
+          updatedAt: '2026-07-17T10:05:00Z',
+          ciState: 's',
+          mergeState: 'c',
+        }),
+      ],
+      runtimeBranch: null,
+      nowSec: NOW_SEC + 30,
+    });
+    expect(mergedFromQueue?.removedStateUrls).toEqual([URL_1]);
+    expect(mergedFromQueue?.pullRequestState).toEqual({});
+  });
+
   it('an empty discovery never deletes existing associations', () => {
     const meta = makeMeta({ pullRequests: [{ url: URL_1, status: 'open' }] });
     expect(

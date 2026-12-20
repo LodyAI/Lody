@@ -33,7 +33,11 @@ import {
 import { closeRoostNativeClient } from './roost-native-client-close';
 import { createDaemonRemoteRoostSessionHistoryFactory } from './roost-remote-session';
 import { createRoostMessageState } from './roost-message-state';
-import { RoostSyncDrainIncompleteError, roostStreamsSyncRemoteId } from './roost-streams-sync';
+import {
+  pendingRoostHandleRelease,
+  RoostSyncDrainIncompleteError,
+  roostStreamsSyncRemoteId,
+} from './roost-streams-sync';
 import type { SessionBackend } from './session-backend';
 
 const formatOffset = (value: number) => String(value).padStart(20, '0');
@@ -1193,7 +1197,12 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
       } finally {
         obs.unsubscribe();
         await backend.dispose?.();
-        await sync.close();
+        await sync.close().catch(async (error: unknown) => {
+          const releaseSettled = pendingRoostHandleRelease(error);
+          if (!releaseSettled) throw error;
+          expect((error as RoostSyncDrainIncompleteError).phases).toEqual(['lease-release']);
+          expect(await releaseSettled).toBe(true);
+        });
       }
     } finally {
       await producer.close();

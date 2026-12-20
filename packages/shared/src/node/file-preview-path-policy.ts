@@ -340,6 +340,8 @@ const LODY_UNCONDITIONAL_SECRET_ENTRIES = new Set([
   'sorbet',
   'codex-profiles',
   'agent-profiles',
+  'mcp-auth',
+  'plugin-config',
   'magpie',
   'deepseek-harness',
   'share-delivery-keys',
@@ -599,6 +601,21 @@ function collectLinkedRuleTargets(
       }
     }
   }
+}
+
+// Remote Collab additionally protects credential paths when a project root is
+// itself a home directory. Project .env files keep the Rust Host's policy.
+const COLLAB_ROOT_RULES = compileSubpathRules(
+  HOME_SENSITIVE_SUBPATHS.filter(([first]) => first !== '.env' && first !== '.env.local')
+);
+export function collabPathRestricted(root: string) {
+  const sensitive = createSensitivePathMatcher({
+    homeDir: os.homedir(),
+    env: process.env,
+    sessionRoots: [root],
+  });
+  return (target: string) =>
+    sensitive(target) || matchesCompiledRules([root], COLLAB_ROOT_RULES, target);
 }
 
 function createSensitivePathMatcher(args: {

@@ -3,9 +3,11 @@ import { act, createElement, type ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { getDefaultStore } from 'jotai';
-import { agentConfigMetaCacheAtom } from '../src/atoms/doc-meta';
+import { agentConfigMetaCacheAtom, machineMetaCacheAtom } from '../src/atoms/doc-meta';
 import {
   AGENT_ROLE_VERSION,
+  getMachineRoomId,
+  getRateLimitEntryKey,
   type AgentConfigId,
   type AgentConfigMeta,
   type AgentRole,
@@ -17,8 +19,10 @@ import {
 vi.mock('../src/hooks/use-online-machines', () => ({ useOnlineMachines: () => [] }));
 import {
   DesktopMachineMenu,
+  DesktopPermissionModeButton,
   DesktopRunConfigMenu,
 } from '../src/components/sessions/desktop-run-config-menu';
+import { MobileRunConfigButton } from '../src/components/mobile/mobile-run-config-button';
 import { MobileSessionRunConfig } from '../src/components/mobile/mobile-session-run-config';
 import type { ComposerAgentRoleItem } from '../src/lib/composer-agent-roles';
 import { initI18n } from '../src/i18n';
@@ -407,6 +411,101 @@ describe('DesktopRunConfigMenu role face', () => {
     expect(actualSelection?.dataset.agentConfigId).toBe(second.id);
     expect(actualSelection?.dataset.machineId).toBe(second.machineId);
   });
+
+  it('displays weekly used quota percentages and tones on desktop Harness agent rows', async () => {
+    const claudeCfg: AgentConfigMeta = {
+      id: 'cfg-claude' as AgentConfigId,
+      machineId,
+      name: 'Claude Code',
+      cliType: 'builtin',
+      agentType: 'claude',
+      env: {},
+    };
+    const codexCfg: AgentConfigMeta = {
+      id: 'cfg-codex' as AgentConfigId,
+      machineId,
+      name: 'Codex',
+      cliType: 'builtin',
+      agentType: 'codex',
+      env: {},
+    };
+    const store = getDefaultStore();
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        name: 'MacBook Pro',
+        cliVersion: '1.0.0',
+        os: 'darwin',
+        sessions: [],
+        acpCapabilities: {
+          [claudeCfg.id]: { rateLimits: { version: 1, query: true } },
+          [codexCfg.id]: { rateLimits: { version: 1, query: true } },
+        },
+        raceLimits: {
+          [getRateLimitEntryKey('claude', 'claude', claudeCfg.id)]: {
+            limitId: 'claude',
+            scope: { providerId: 'claude' },
+            planName: 'Claude Max',
+            windows: [
+              { usedPercent: 36, windowDurationSeconds: 5 * 60 * 60, resetsAtEpochSeconds: null },
+              { usedPercent: 22, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null },
+            ],
+          },
+          [getRateLimitEntryKey('codex', 'codex', codexCfg.id)]: {
+            limitId: 'codex',
+            scope: { providerId: 'codex' },
+            planName: 'ChatGPT Pro',
+            windows: [
+              { usedPercent: 72, windowDurationSeconds: 5 * 60 * 60, resetsAtEpochSeconds: null },
+              { usedPercent: 86, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null },
+            ],
+          },
+        },
+      } as unknown as Record<string, never>,
+    });
+
+    try {
+      const view = await render({
+        availableAgentConfigs: [claudeCfg, codexCfg],
+        agentSelection: { agentId: claudeCfg.id, machineId },
+      });
+      await act(async () => {
+        view
+          .querySelector('button[aria-label="Run configuration"]')
+          ?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      });
+      await vi.waitFor(() => expect(document.querySelector('[role="menu"]')).not.toBeNull());
+      const agent = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+        el.textContent?.startsWith('Agent')
+      );
+      expect(agent).toBeDefined();
+      await act(async () => {
+        agent!.focus();
+        agent!.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true })
+        );
+      });
+      await vi.waitFor(() =>
+        expect(document.querySelectorAll('[data-testid="chat-agent-option"]')).toHaveLength(2)
+      );
+      const options = [
+        ...document.querySelectorAll<HTMLElement>('[data-testid="chat-agent-option"]'),
+      ];
+      const claudeRow = options.find((el) => el.dataset.agentConfigId === claudeCfg.id)!;
+      const codexRow = options.find((el) => el.dataset.agentConfigId === codexCfg.id)!;
+
+      expect(claudeRow.querySelector('[data-quota-tone]')?.textContent).toBe('22%');
+      expect(claudeRow.querySelector('[data-quota-tone]')?.getAttribute('data-quota-tone')).toBe(
+        'normal'
+      );
+      expect(codexRow.querySelector('[data-quota-tone]')?.textContent).toBe('86%');
+      expect(codexRow.querySelector('[data-quota-tone]')?.getAttribute('data-quota-tone')).toBe(
+        'warning'
+      );
+    } finally {
+      store.set(machineMetaCacheAtom, {});
+    }
+  });
 });
 
 describe('DesktopMachineMenu offline selection', () => {
@@ -513,5 +612,95 @@ describe('DesktopMachineMenu offline selection', () => {
     expect(trigger?.textContent).toContain('8C · 16G');
     expect(trigger?.querySelectorAll('svg').length).toBe(1);
     expect(view.querySelector('[data-testid="chat-cloud-machine-settings"]')).toBeNull();
+  });
+});
+
+describe('permission mode id aliases', () => {
+  let view: HTMLDivElement;
+  let root: Root;
+
+  const antigravityModes = [
+    { value: 'default', label: 'Default' },
+    { value: 'accept-edits', label: 'Accept edits' },
+    { value: 'auto', label: 'Auto' },
+    { value: 'plan', label: 'Plan' },
+  ];
+  const claudeModes = [
+    { value: 'default', label: 'Default' },
+    { value: 'acceptEdits', label: 'Accept Edits' },
+  ];
+
+  beforeEach(async () => {
+    await initI18n('en');
+    view = document.createElement('div');
+    document.body.append(view);
+    root = createRoot(view);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    view.remove();
+  });
+
+  const renderDesktopPermission = (
+    selectedModeId: string,
+    modeOptions = antigravityModes
+  ): { ariaLabel: string | null; icon: SVGSVGElement | null } => {
+    act(() => {
+      root.render(
+        createElement(
+          Tooltip.Provider,
+          { delayDuration: 0 },
+          createElement(DesktopPermissionModeButton, {
+            modeOptions,
+            selectedModeId,
+            onModeChange: () => undefined,
+          })
+        )
+      );
+    });
+    const button = view.querySelector<HTMLButtonElement>('button');
+    return {
+      ariaLabel: button?.getAttribute('aria-label') ?? null,
+      icon: button?.querySelector<SVGSVGElement>('svg') ?? null,
+    };
+  };
+
+  it('renders the edit icon for accept-edits exactly like acceptEdits on desktop', () => {
+    const defaultButton = renderDesktopPermission('default');
+    const kebabButton = renderDesktopPermission('accept-edits');
+    const camelButton = renderDesktopPermission('acceptEdits', claudeModes);
+
+    expect(kebabButton.ariaLabel).toBe('Mode: Accept edits');
+    expect(kebabButton.icon?.classList.contains('lucide-pen-line')).toBe(true);
+    expect(camelButton.icon?.classList.contains('lucide-pen-line')).toBe(true);
+    expect(kebabButton.icon?.innerHTML).toBe(camelButton.icon?.innerHTML);
+    expect(defaultButton.icon?.classList.contains('lucide-shield-check')).toBe(true);
+  });
+
+  it('shows the edit indicator on the mobile composer for accept-edits instead of hiding it', () => {
+    const renderMobile = (
+      selectedModeId: string,
+      modeOptions = antigravityModes
+    ): SVGSVGElement | null => {
+      act(() => {
+        root.render(
+          createElement(MobileRunConfigButton, {
+            modelOptions: [{ value: 'gemini-3', label: 'Gemini 3' }],
+            selectedModelId: 'gemini-3',
+            modeOptions,
+            selectedModeId,
+            onOpen: () => undefined,
+          })
+        );
+      });
+      return view.querySelector<SVGSVGElement>('button svg');
+    };
+
+    expect(renderMobile('default')).toBeNull();
+    const kebabIcon = renderMobile('accept-edits');
+    const camelIcon = renderMobile('acceptEdits', claudeModes);
+    expect(kebabIcon?.classList.contains('lucide-pen-line')).toBe(true);
+    expect(kebabIcon?.innerHTML).toBe(camelIcon?.innerHTML);
   });
 });

@@ -20,11 +20,34 @@ export const LORO_WASM_MAX_LINEAR_BYTES = 2048 * MIB;
 export const LORO_WASM_HIGH_WATERMARK_BYTES = 200 * MIB;
 export const LORO_WASM_TARGET_WATERMARK_BYTES = 160 * MIB;
 
-export function configureLoroWasmBudget(): void {
-  setGlobalMemoryBudget({
-    maxHeapBytes: LORO_WASM_MAX_HEAP_BYTES,
-    maxWasmLinearBytes: LORO_WASM_MAX_LINEAR_BYTES,
-    highWatermarkBytes: LORO_WASM_HIGH_WATERMARK_BYTES,
-    targetWatermarkBytes: LORO_WASM_TARGET_WATERMARK_BYTES,
-  });
+export interface LoroWasmBudget {
+  readonly maxHeapBytes: number;
+  readonly maxWasmLinearBytes: number;
+  readonly highWatermarkBytes: number;
+  readonly targetWatermarkBytes: number;
+}
+
+export const DEFAULT_LORO_WASM_BUDGET: LoroWasmBudget = {
+  maxHeapBytes: LORO_WASM_MAX_HEAP_BYTES,
+  maxWasmLinearBytes: LORO_WASM_MAX_LINEAR_BYTES,
+  highWatermarkBytes: LORO_WASM_HIGH_WATERMARK_BYTES,
+  targetWatermarkBytes: LORO_WASM_TARGET_WATERMARK_BYTES,
+};
+
+let activeLoroWasmBudget: LoroWasmBudget = DEFAULT_LORO_WASM_BUDGET;
+
+export function getActiveLoroWasmBudget(): LoroWasmBudget {
+  return activeLoroWasmBudget;
+}
+
+export function configureLoroWasmBudget(overrides?: Partial<LoroWasmBudget>): LoroWasmBudget {
+  const budget: LoroWasmBudget = {
+    maxHeapBytes: overrides?.maxHeapBytes ?? LORO_WASM_MAX_HEAP_BYTES,
+    maxWasmLinearBytes: overrides?.maxWasmLinearBytes ?? LORO_WASM_MAX_LINEAR_BYTES,
+    highWatermarkBytes: overrides?.highWatermarkBytes ?? LORO_WASM_HIGH_WATERMARK_BYTES,
+    targetWatermarkBytes: overrides?.targetWatermarkBytes ?? LORO_WASM_TARGET_WATERMARK_BYTES,
+  };
+  activeLoroWasmBudget = budget;
+  setGlobalMemoryBudget(budget);
+  return budget;
 }

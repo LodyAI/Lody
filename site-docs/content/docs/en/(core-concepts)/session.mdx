@@ -63,6 +63,7 @@ Switching Agents inside a session starts a fresh native session on the target Ag
 - **Fresh runtime state**: Model selection, session slash commands, and runtime permissions reset to the new Agent's defaults.
 
 To keep history coherent across a switch, editing/resending or native forking from turns prior to an agent switch is disabled.
+
 </Callout>
 
 ## Right Sidebar: Browser and Side Chat
@@ -80,9 +81,13 @@ See [Lody Preview](/docs/preview) for URL and remote-port access details.
 
 ## Session List
 
-In the left sidebar, Lody shows conversations from chats, GitHub worktrees, and local projects.
-You can use the default project-oriented organization, or switch to **Updated** mode to group
-everything by recency: Today, This week, and Older.
+The left sidebar lists conversations from chats, GitHub worktrees, and local projects.
+Use the sidebar filter to organize them by **Project**, **Status**, or **Updated**.
+
+On desktop, hover over a section heading and click **…** → **Mark all as read**.
+This includes collapsed conversations in that section and respects your current filters.
+In **Settled**, open **…** → **Archive** to archive conversations marked as settled
+more than 30 days ago, more than 7 days ago, or all conversations in the section.
 
 Each session includes an AI-generated semantic title and its current status. Hover a session to
 see its repository, branch, pull-request status, and line changes against the base branch in the

@@ -75,7 +75,10 @@ export const validManifest: PluginManifest = {
       label: 'Cyber War Room',
       appearance: 'dark',
       path: './assets/cyber-war-room.json',
-      tokens: { density: 'compact', radius: '4px' },
+      tokens: {
+        geometry: { buttonRadiusMedium: '4px' },
+        paint: { buttonPrimaryBackground: '#1e293b' },
+      },
     },
     {
       id: 'amber-ember',
@@ -87,7 +90,10 @@ export const validManifest: PluginManifest = {
         accent: '#f59e0b',
         surface: '#1b1916',
       },
-      tokens: { fontMono: 'JetBrains Mono', density: 'comfortable' },
+      tokens: {
+        fontMono: 'JetBrains Mono',
+        geometry: { buttonRadiusSmall: '999px' },
+      },
     },
   ],
   styles: ['./assets/war-room-snippet.css'],
@@ -162,7 +168,10 @@ export const minimalShellPlugin = defineClientPlugin((lody) => {
     label: 'Live Ocean',
     appearance: 'dark',
     seed: { bg: '#0b1220', fg: '#e2e8f0', accent: '#38bdf8' },
-    tokens: { density: 'compact', radius: '6px' },
+    tokens: {
+      geometry: { buttonRadiusMedium: '6px' },
+      paint: { buttonPrimarySheen: 'linear-gradient(#ffffff, #dbeafe)' },
+    },
   });
 
   lody.styles.add({

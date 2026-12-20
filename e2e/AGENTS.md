@@ -27,8 +27,10 @@ also applies.
   sub-2s local iteration, `pnpm e2e:warm` (`LODY_E2E_WARM=1`) reuses a worker-scoped
   Electron+CLI process across non-`@isolated` specs; mark tests that restart/kill
   Electron, change theme/shortcuts/onboarding, or install init scripts with `@isolated`.
-- Unpackaged smoke sets the existing dev-only plaintext-auth storage flag in
-  that disposable profile to avoid shared macOS Keychain approval dialogs.
+- Unpackaged smoke sets the existing dev-only plaintext-auth storage flag
+  (`LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE=1`, plus `--use-mock-keychain` on
+  macOS) in that disposable profile to avoid macOS Keychain approval and
+  "Keychain Not Found" dialogs.
   These runs do not establish native Keychain acceptance or packaged auth behavior.
 - An embedding repository may launch its own composition of the same desktop by setting
   `LODY_E2E_APP_DIR` (a directory with `package.json`, `out/` and `resources/cli/`),

@@ -2,11 +2,20 @@ import { describe, expect, it } from 'vitest';
 import { CODEX_SPARK_LIMIT_ID, getRateLimitEntryKey, type AgentConfigId } from '@lody/shared';
 
 import {
+  buildAgentQuotaDisplayWindows,
   canShowSubscriptionRateLimits,
+  estimateDesktopStripWidthPx,
   formatRateLimitWindowShortLabel,
+  formatUsageSummaryLine,
   getAgentRateLimitWindows,
   getContextWindowUsageData,
+  getQuotaUsedTone,
+  isQuotaWindowUrgent,
+  resolveAgentQuotaSummary,
   resolveAgentRateLimitForModel,
+  resolveDesktopStripUsagePlan,
+  type DesktopComposerFooterBudget,
+  type DesktopStripQuotaPill,
   type MachineRateLimits,
 } from '../src/lib/session-usage';
 
@@ -211,5 +220,403 @@ describe('session usage', () => {
         capability,
       })
     ).toBe(true);
+  });
+
+  it('resolves used 5h and weekly quota summaries whose tones escalate as usage grows, with Gemini preference', () => {
+    expect(getQuotaUsedTone(22)).toBe('normal');
+    expect(getQuotaUsedTone(75)).toBe('normal');
+    expect(getQuotaUsedTone(75.1)).toBe('warning');
+    expect(getQuotaUsedTone(86)).toBe('warning');
+    expect(getQuotaUsedTone(90.1)).toBe('critical');
+    expect(getQuotaUsedTone(100)).toBe('critical');
+
+    const codexSummary = resolveAgentQuotaSummary({
+      agentType: 'codex',
+      rateLimits: {
+        [getRateLimitEntryKey('codex', 'codex')]: usage({
+          planName: 'ChatGPT Pro',
+          windows: [
+            {
+              usedPercent: 72,
+              windowDurationSeconds: 5 * 60 * 60,
+              resetsAtEpochSeconds: 1_900_000_000,
+            },
+            {
+              usedPercent: 86,
+              windowDurationSeconds: 7 * 24 * 60 * 60,
+              resetsAtEpochSeconds: 1_900_100_000,
+            },
+          ],
+        }),
+      },
+    });
+    expect(codexSummary).toMatchObject({
+      planName: 'ChatGPT Pro',
+      isGemini: false,
+      fiveHour: { usedPercent: 72, tone: 'normal' },
+      weekly: { usedPercent: 86, tone: 'warning' },
+    });
+
+    const geminiSummary = resolveAgentQuotaSummary({
+      agentType: 'antigravity',
+      modelId: 'gemini-3.1-pro',
+      rateLimits: {
+        [getRateLimitEntryKey('antigravity', 'antigravity')]: usage({
+          scope: { providerId: 'antigravity' },
+          windows: [
+            {
+              label: 'Claude and GPT models',
+              usedPercent: 60,
+              windowDurationSeconds: 5 * 60 * 60,
+              resetsAtEpochSeconds: null,
+            },
+            {
+              label: 'Gemini Models',
+              usedPercent: 5,
+              windowDurationSeconds: 5 * 60 * 60,
+              resetsAtEpochSeconds: null,
+            },
+            {
+              label: 'Claude and GPT models',
+              usedPercent: 50,
+              windowDurationSeconds: 7 * 24 * 60 * 60,
+              resetsAtEpochSeconds: null,
+            },
+            {
+              label: 'Gemini Models',
+              usedPercent: 8,
+              windowDurationSeconds: 7 * 24 * 60 * 60,
+              resetsAtEpochSeconds: null,
+            },
+          ],
+        }),
+      },
+    });
+    expect(geminiSummary).toMatchObject({
+      isGemini: true,
+      fiveHour: { label: 'Gemini Models', usedPercent: 5, tone: 'normal' },
+      weekly: { label: 'Gemini Models', usedPercent: 8, tone: 'normal' },
+    });
+
+    const weeklyOnlySummary = resolveAgentQuotaSummary({
+      agentType: 'kimi',
+      rateLimits: {
+        [getRateLimitEntryKey('kimi', 'kimi')]: usage({
+          scope: { providerId: 'kimi' },
+          windows: [
+            {
+              usedPercent: 92,
+              windowDurationSeconds: 7 * 24 * 60 * 60,
+              resetsAtEpochSeconds: null,
+            },
+          ],
+        }),
+      },
+    });
+    expect(weeklyOnlySummary?.fiveHour).toBeNull();
+    expect(weeklyOnlySummary?.weekly).toMatchObject({ usedPercent: 92, tone: 'critical' });
+
+    const passthroughT = ((
+      _key: string,
+      defaultOrOpts?: string | Record<string, unknown>,
+      maybeOpts?: Record<string, unknown>
+    ) => {
+      const template = typeof defaultOrOpts === 'string' ? defaultOrOpts : _key;
+      const opts = typeof defaultOrOpts === 'object' ? defaultOrOpts : maybeOpts;
+      return template.replace(/\{\{(\w+)\}\}/g, (_, k) => String(opts?.[k] ?? ''));
+    }) as unknown as import('i18next').TFunction;
+
+    expect(
+      buildAgentQuotaDisplayWindows(weeklyOnlySummary!, passthroughT).map((w) => w.key)
+    ).toEqual(['weekly']);
+    expect(buildAgentQuotaDisplayWindows(geminiSummary!, passthroughT).map((w) => w.label)).toEqual(
+      ['5-hour Gemini', 'Weekly Gemini']
+    );
+    expect(formatUsageSummaryLine(codexSummary, passthroughT)).toBe(
+      '5-hour 72% used · Weekly 86% used'
+    );
+    expect(formatUsageSummaryLine(weeklyOnlySummary, passthroughT)).toBe('Weekly 92% used');
+  });
+
+  it('classifies urgent quota windows strictly below 15% remaining (>85% used)', () => {
+    expect(isQuotaWindowUrgent(75)).toBe(false);
+    expect(isQuotaWindowUrgent(85)).toBe(false);
+    expect(isQuotaWindowUrgent(85.1)).toBe(true);
+    expect(isQuotaWindowUrgent(90)).toBe(true);
+    expect(isQuotaWindowUrgent(100)).toBe(true);
+    expect(isQuotaWindowUrgent(Number.NaN)).toBe(false);
+  });
+
+  it('plans desktop usage strip visibility from footer space and quota urgency', () => {
+    const makePills = (fiveHourUsed: number, weeklyUsed: number): DesktopStripQuotaPill[] => [
+      {
+        key: 'five-hour',
+        kind: 'five-hour',
+        label: '5h',
+        usedPercent: fiveHourUsed,
+        tone: getQuotaUsedTone(fiveHourUsed),
+      },
+      {
+        key: 'weekly',
+        kind: 'weekly',
+        label: 'Weekly',
+        usedPercent: weeklyUsed,
+        tone: getQuotaUsedTone(weeklyUsed),
+      },
+    ];
+    const budget = (
+      containerWidth: number,
+      leftNaturalWidth = 220,
+      leftUnshrinkableWidth = 140,
+      hasTruncatingLeftLabel = true
+    ): DesktopComposerFooterBudget => ({
+      containerWidth,
+      leftNaturalWidth,
+      leftUnshrinkableWidth,
+      hasTruncatingLeftLabel,
+    });
+
+    // Standalone rendering without a measuring host keeps full strip.
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: 40,
+        quotaPills: makePills(30, 40),
+      })
+    ).toEqual({
+      mode: 'strip',
+      showContext: true,
+      pills: makePills(30, 40),
+    });
+
+    // Initial unmeasured frame (containerWidth === 0) stays conservative.
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: 40,
+        quotaPills: makePills(30, 89),
+        budget: budget(0),
+      })
+    ).toEqual({
+      mode: 'strip',
+      showContext: true,
+      pills: [makePills(30, 89)[1]!],
+    });
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: null,
+        quotaPills: makePills(30, 40),
+        budget: budget(0),
+      })
+    ).toEqual({ mode: 'hidden' });
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: null,
+        quotaPills: makePills(88, 40),
+        budget: budget(0),
+      })
+    ).toEqual({
+      mode: 'strip',
+      showContext: false,
+      pills: [makePills(88, 40)[0]!],
+    });
+
+    // Plentiful desktop width shows Ctx + 5h + Weekly.
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: 40,
+        quotaPills: makePills(30, 40),
+        budget: budget(680),
+      })
+    ).toEqual({
+      mode: 'strip',
+      showContext: true,
+      pills: makePills(30, 40),
+    });
+
+    // Non-urgent tight/medium widths collapse to Context only.
+    for (const width of [420, 520]) {
+      expect(
+        resolveDesktopStripUsagePlan({
+          contextLabel: 'Ctx',
+          contextPercent: 40,
+          quotaPills: makePills(52, 85),
+          budget: budget(width),
+        })
+      ).toEqual({
+        mode: 'strip',
+        showContext: true,
+        pills: [],
+      });
+    }
+
+    // A wide row with a very long model name still collapses non-urgent quotas to Context only.
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: 40,
+        quotaPills: makePills(30, 40),
+        budget: budget(680, 410, 140, true),
+      })
+    ).toEqual({
+      mode: 'strip',
+      showContext: true,
+      pills: [],
+    });
+
+    // Tight space with one urgent window keeps Context + only the urgent pill.
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: 68,
+        quotaPills: makePills(52, 89),
+        budget: budget(420),
+      })
+    ).toEqual({
+      mode: 'strip',
+      showContext: true,
+      pills: [makePills(52, 89)[1]!],
+    });
+
+    // Dual urgent windows: keep both when room allows, else pick highest used (tie-breaking 5h).
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: 68,
+        quotaPills: makePills(88, 92),
+        budget: budget(460),
+      })
+    ).toEqual({
+      mode: 'strip',
+      showContext: true,
+      pills: makePills(88, 92),
+    });
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: 68,
+        quotaPills: makePills(88, 88),
+        budget: budget(360),
+      })
+    ).toEqual({
+      mode: 'strip',
+      showContext: true,
+      pills: [makePills(88, 88)[0]!],
+    });
+    // When urgent pills would crush the run-config floor, fall back to Context only.
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: 68,
+        quotaPills: makePills(88, 92),
+        budget: budget(310, 260, 160, true),
+      })
+    ).toEqual({
+      mode: 'strip',
+      showContext: true,
+      pills: [],
+    });
+
+    // Compact face (<=280px): never shows non-urgent, fits urgent when room allows, falls back at 150px.
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: 68,
+        quotaPills: makePills(30, 40),
+        budget: budget(280, 100, 60, false),
+      })
+    ).toEqual({
+      mode: 'strip',
+      showContext: true,
+      pills: [],
+    });
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: 68,
+        quotaPills: makePills(89, 40),
+        budget: budget(270, 100, 60, false),
+      })
+    ).toEqual({
+      mode: 'strip',
+      showContext: true,
+      pills: [makePills(89, 40)[0]!],
+    });
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: 68,
+        quotaPills: makePills(89, 40),
+        budget: budget(150, 120, 110, false),
+      })
+    ).toEqual({
+      mode: 'compact-fallback',
+      percent: 68,
+      tone: 'normal',
+    });
+
+    // New chat (no context): plentiful shows all; tight non-urgent hides; tight urgent shows urgent or compact fallback.
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: null,
+        quotaPills: makePills(30, 40),
+        budget: budget(680),
+      })
+    ).toEqual({
+      mode: 'strip',
+      showContext: false,
+      pills: makePills(30, 40),
+    });
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: null,
+        quotaPills: makePills(30, 40),
+        budget: budget(420),
+      })
+    ).toEqual({ mode: 'hidden' });
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: null,
+        quotaPills: makePills(89, 40),
+        budget: budget(420),
+      })
+    ).toEqual({
+      mode: 'strip',
+      showContext: false,
+      pills: [makePills(89, 40)[0]!],
+    });
+    expect(
+      resolveDesktopStripUsagePlan({
+        contextLabel: 'Ctx',
+        contextPercent: null,
+        quotaPills: makePills(89, 40),
+        budget: budget(230, 180, 150, true),
+      })
+    ).toEqual({
+      mode: 'compact-fallback',
+      percent: 89,
+      tone: 'warning',
+    });
+
+    // Locale-aware width estimator accounts for longer French labels vs compact Chinese labels.
+    const frenchWidth = estimateDesktopStripWidthPx({
+      contextLabel: 'Ctx',
+      contextPercent: 68,
+      pills: [
+        { key: 'weekly', kind: 'weekly', label: 'Hebdomadaire', usedPercent: 40, tone: 'normal' },
+      ],
+    });
+    const chineseWidth = estimateDesktopStripWidthPx({
+      contextLabel: '上下文',
+      contextPercent: 68,
+      pills: [{ key: 'weekly', kind: 'weekly', label: '本周', usedPercent: 40, tone: 'normal' }],
+    });
+    expect(frenchWidth).toBeGreaterThan(chineseWidth);
   });
 });

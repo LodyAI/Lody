@@ -1,0 +1,23 @@
+[
+  {
+    "text": "Energy",
+    "children": [
+      {
+        "text": "Mass and energy:",
+        "children": []
+      },
+      {
+        "text": "E = mc^2",
+        "block": {
+          "kind": "code",
+          "lang": "math"
+        },
+        "children": []
+      },
+      {
+        "text": "done",
+        "children": []
+      }
+    ]
+  }
+]

@@ -113,12 +113,10 @@ export function MachineAgentReviewDialog({
           [
             t('settings.agent.machineOwned.review.env', 'Environment variables'),
             env
-              .map(([name, { value }]) =>
-                value === undefined
-                  ? t('settings.agent.machineOwned.review.hiddenValue', '{{name}} (value hidden)', {
-                      name,
-                    })
-                  : `${name}=${value}`
+              .map(([name]) =>
+                t('settings.agent.machineOwned.review.hiddenValue', '{{name}} (value hidden)', {
+                  name,
+                })
               )
               .join('\n'),
           ] as [string, string],
@@ -154,7 +152,7 @@ export function MachineAgentReviewDialog({
             </div>
           ))}
         </dl>
-        {env.some(([, { value }]) => value === undefined) ? (
+        {env.length > 0 ? (
           <FormMessage tone="warning">
             {t(
               'settings.agent.machineOwned.review.replaceKeys',

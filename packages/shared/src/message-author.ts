@@ -101,10 +101,12 @@ export function isHumanOrLegacyMessageAuthor(value: unknown): boolean {
   return value === undefined || readMessageAuthor(value)?.kind === 'human';
 }
 
+export const DEFAULT_EXTERNAL_MESSAGE_AUTHOR_NAME = 'External message';
+
 export function formatExternalMessageAuthorName(
   author: Pick<ExternalMessageAuthor, 'source' | 'label'>
 ): string {
-  return author.label ?? author.source;
+  return author.label?.trim() || DEFAULT_EXTERNAL_MESSAGE_AUTHOR_NAME;
 }
 
 const UUID_PREFIX_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\//i;

@@ -307,6 +307,68 @@ describe('buildSkillMentionRewrites', () => {
 
     expect(expandInText(text, items, null)).toBe(text);
   });
+
+  it('excludes read-only skills-lock.json entries from mention candidates and prompt expansion', () => {
+    const lockfileGroups: ProjectSkillGroup[] = [
+      ...GROUPS,
+      {
+        scope: 'project',
+        dir: 'skills-lock.json',
+        sourceKind: 'lockfile',
+        truncated: false,
+        skills: [
+          skill({
+            id: 'skills-lock.json/open-code-review',
+            name: 'open-code-review',
+            relativePath: 'skills/open-code-review/SKILL.md',
+            lockfile: {
+              source: 'example-org/open-code-review',
+              sourceType: 'github',
+              ref: 'v1.14.5',
+            },
+          }),
+          skill({
+            id: 'skills-lock.json/local-locked',
+            name: 'local-locked',
+            relativePath: 'skills/local-locked/SKILL.md',
+            lockfile: {
+              source: './skills',
+              sourceType: 'local',
+            },
+          }),
+        ],
+      },
+      {
+        scope: 'project',
+        dir: '.agents/skills',
+        truncated: false,
+        skills: [
+          skill({
+            id: '.agents/skills/tagged-locked',
+            name: 'tagged-locked',
+            relativePath: '.agents/skills/tagged-locked/SKILL.md',
+            lockfile: {
+              source: 'example-org/tagged-locked',
+              sourceType: 'github',
+            },
+          }),
+        ],
+      },
+    ];
+
+    const mentionItems = buildSkillMentionItems(lockfileGroups);
+    const allTokens = selectSkillMentionCandidates(mentionItems, '', null).map(
+      (item) => item.token
+    );
+    expect(allTokens).not.toContain('open-code-review');
+    expect(allTokens).not.toContain('local-locked');
+    expect(allTokens).not.toContain('tagged-locked');
+    expect(allTokens).toContain('code-review');
+
+    expect(expandInText('run $open-code-review and $local-locked', mentionItems, null)).toBe(
+      'run $open-code-review and $local-locked'
+    );
+  });
 });
 
 describe('system scope skills', () => {

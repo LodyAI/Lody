@@ -131,7 +131,7 @@ at cache-clear level; local file routes must never silently fall back to cloud.
   [src/components/AGENTS.md](src/components/AGENTS.md).
 - Shared primitives, emoji picker, field colors, diff viewer:
   [src/ui/AGENTS.md](src/ui/AGENTS.md).
-- Hooks: [src/hooks/AGENTS.md](src/hooks/AGENTS.md). Workspace runtime, transports, and
+- Hooks: [src/hooks/AGENTS.md](src/hooks/AGENTS.md). Queries: [src/queries/AGENTS.md](src/queries/AGENTS.md). Workspace runtime, transports, and
   presence: [src/providers/AGENTS.md](src/providers/AGENTS.md).
 - Sessions, mobile, chat, mentions, onboarding, and settings each own an
   `AGENTS.md` under `src/components/`. Commands and shortcuts:

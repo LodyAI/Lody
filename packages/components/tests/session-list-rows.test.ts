@@ -5,11 +5,12 @@ import {
 import { getSessionGitHubState } from '../src/lib/session-github-state';
 import { describe, expect, test } from 'vitest';
 
-import type { MachineId, SessionId, SessionMeta, SessionStatus } from '@lody/shared';
+import { planPullRequestLifecycle, type MachineId, type SessionId, type SessionMeta, type SessionStatus } from '@lody/shared';
 
 import {
   buildChildSessionsByParent,
   buildSessionListRows,
+  getLatestPullRequestInfo,
   planSidebarMarkAllRead,
   selectSidebarTaskSessions,
   getEffectiveSessionActivitySummary,
@@ -385,6 +386,49 @@ describe('buildSessionListRows repo + PR mapping', () => {
 
     expect(tasks[0]?.prReadiness).toBeNull();
   });
+
+  test('projects m="q" to queued status with null readiness and clears when lifecycle merges', () => {
+    const url = 'https://github.com/loro-dev/lody/pull/42';
+    const queuedSession = makeSession({
+      id: 'queued',
+      title: 'Queued PR',
+      project: { kind: 'github', repoFullName: 'loro-dev/lody', branch: 'main' },
+      pullRequests: [{ url, status: 'open' }],
+      pullRequestState: {
+        [url]: { s: 's', m: 'q', t: 1_752_000_000 },
+      },
+    });
+    expect(getLatestPullRequestInfo(queuedSession)).toMatchObject({
+      url,
+      number: 42,
+      status: 'queued',
+      ciState: 's',
+      readiness: null,
+    });
+    const [row] = buildSessionListRows([queuedSession], {
+      scope: 'my',
+      currentUserId: 'user-1',
+      defaultTitle: 'Untitled',
+    });
+    expect(row).toMatchObject({ prStatus: 'queued', prReadiness: null });
+
+    const mergedWrite = planPullRequestLifecycle(
+      { url, status: 'merged', updatedAt: '2026-07-17T10:05:00Z' },
+      undefined,
+      'webhook'
+    )!;
+    const mergedSession = makeSession({
+      ...queuedSession,
+      [mergedWrite.field]: mergedWrite.value,
+    });
+    expect(getLatestPullRequestInfo(mergedSession).status).toBe('merged');
+    const [mergedRow] = buildSessionListRows([mergedSession], {
+      scope: 'my',
+      currentUserId: 'user-1',
+      defaultTitle: 'Untitled',
+    });
+    expect(mergedRow?.prStatus).toBe('merged');
+  });
 });
 
 describe('buildSessionListRows opened-by provenance', () => {
@@ -550,5 +594,67 @@ describe('planSidebarMarkAllRead', () => {
       [{ sessionId: wokenSnooze.id, lastMessageAt: 8_000 }],
       [{ sessionId: futureSnoozeWithNewReply.id, lastMessageAt: 3_500 }],
     ]);
+  });
+});
+
+describe('buildSessionListRows machine filter', () => {
+  test('filters by machineIds in both my and team scopes, including cross-machine opened sessions', () => {
+    const parentOnA = makeSession({
+      id: 'parent-a',
+      userId: 'user-1',
+      machineId: 'machine-a' as SessionMeta['machineId'],
+    });
+    const childOnB = makeSession({
+      id: 'child-b',
+      userId: 'user-1',
+      machineId: 'machine-b' as SessionMeta['machineId'],
+      openedBySessionId: 'parent-a' as SessionId,
+    });
+    const teammateOnB = makeSession({
+      id: 'teammate-b',
+      userId: 'user-2',
+      machineId: 'machine-b' as SessionMeta['machineId'],
+    });
+    const all = [parentOnA, childOnB, teammateOnB];
+
+    expect(
+      buildSessionListRows(
+        all,
+        {
+          scope: 'my',
+          machineIds: new Set(['machine-b']),
+          currentUserId: 'user-1',
+          defaultTitle: 'Untitled',
+        },
+        all
+      ).map((row) => row.sessionId)
+    ).toEqual(['child-b']);
+
+    expect(
+      buildSessionListRows(
+        all,
+        {
+          scope: 'team',
+          ownerIds: new Set(['user-2']),
+          machineIds: new Set(['machine-b']),
+          currentUserId: 'user-1',
+          defaultTitle: 'Untitled',
+        },
+        all
+      ).map((row) => row.sessionId)
+    ).toEqual(['teammate-b']);
+
+    expect(
+      buildSessionListRows(
+        all,
+        {
+          scope: 'team',
+          machineIds: new Set(['machine-a']),
+          currentUserId: 'user-1',
+          defaultTitle: 'Untitled',
+        },
+        all
+      ).map((row) => row.sessionId)
+    ).toEqual(['parent-a']);
   });
 });

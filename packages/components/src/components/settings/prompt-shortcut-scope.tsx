@@ -50,7 +50,16 @@ export function ScopeAxisIcon({
   style?: CSSProperties;
 }) {
   const Icon = AXIS_ICONS[axis];
-  return <Icon className={className} style={style} aria-hidden="true" />;
+  return (
+    <Icon
+      className={className}
+      style={style}
+      size={12}
+      strokeWidth={1.35}
+      absoluteStrokeWidth
+      aria-hidden="true"
+    />
+  );
 }
 
 /** Human label for a saved project reference, falling back to what it stores. */

@@ -1,0 +1,438 @@
+/* Fixed capture canvas, not part of the site's CSS. */
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  color: var(--ink);
+  font:
+    400 16px/1.42 -apple-system,
+    BlinkMacSystemFont,
+    system-ui,
+    sans-serif;
+  letter-spacing: -0.01em;
+  --ink: #f6f6fa;
+}
+.light body {
+  --ink: #121216;
+}
+
+/* iPad at regular width. LodyColor supplies list tokens, LodyTint the reading canvas. */
+.split {
+  --base: #111113;
+  --primary: white;
+  --secondary: #ababab;
+  --tertiary: #8c8c8c;
+  --placeholder: #7a7a7a;
+  --selected: #ffffff1f;
+  --accent: #80abff;
+  --bubble: #1c1c1e;
+  --glass: #2e2e30;
+  --edge: #ffffff32;
+  --shadow: #0004;
+  --label: #ebebf599;
+  color: var(--primary);
+  display: grid;
+  place-items: center;
+  height: 100vh;
+}
+.light .split {
+  --base: white;
+  --primary: #1c1c1c;
+  --secondary: #646464;
+  --tertiary: #898989;
+  --placeholder: #999;
+  --selected: #00000014;
+  --accent: #345fbd;
+  --bubble: #f5f5f5;
+  --glass: #fdfdfd;
+  --edge: white;
+  --shadow: #00000017;
+  --label: #3c3c4399;
+}
+.tablet {
+  position: relative;
+  padding: 31px;
+  border: 3px solid transparent;
+  border-radius: 64px;
+  background:
+    linear-gradient(#030303, #030303) padding-box,
+    linear-gradient(128deg, #888b91, #e1e2e6 9%, #797b80 33%, #d3d4d8 60%, #81858a 88%, #d6d6d8)
+      border-box;
+  box-shadow:
+    0 0 0 1px #494c52,
+    inset 0 0 0 2px #333437,
+    0 10px 20px #03091424;
+}
+.tablet:before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 11px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: radial-gradient(#4465ae, #0d1930 37%, #18181a 65%);
+}
+.tablet:after {
+  content: '';
+  position: absolute;
+  left: 75px;
+  top: -5px;
+  width: 55px;
+  height: 3px;
+  background: #a5a9ac;
+  box-shadow: 65px 0 #979aa0;
+  border-radius: 3px;
+}
+.screen {
+  position: relative;
+  width: 1152px;
+  height: 864px;
+  border-radius: 24px;
+  background: var(--base);
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: 320px 1fr;
+  padding-top: 32px;
+}
+aside,
+main {
+  position: relative;
+}
+aside {
+  border-right: 1px solid var(--selected);
+}
+.status,
+.status div,
+nav,
+nav b,
+footer,
+footer b,
+header,
+small,
+.request,
+.author,
+.actions,
+section div,
+strong,
+.job,
+.job b {
+  display: flex;
+  align-items: center;
+}
+.status,
+nav,
+footer,
+section div {
+  justify-content: space-between;
+}
+.status {
+  position: absolute;
+  inset: 0 24px auto;
+  height: 28px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.status div {
+  gap: 5px;
+}
+.status svg {
+  width: 16px;
+}
+.status svg:last-child {
+  width: 23px;
+}
+nav {
+  padding: 0 16px;
+  height: 52px;
+  gap: 10px;
+  font-weight: 600;
+}
+nav b,
+footer b {
+  font-weight: 500;
+  height: 44px;
+  padding: 0 12px;
+  gap: 8px;
+  border-radius: 40px;
+  background: var(--glass);
+  box-shadow:
+    inset 0 1px 1px var(--edge),
+    inset 0 -1px 1px var(--edge),
+    0 4px 20px var(--shadow);
+}
+nav img {
+  width: 25px;
+}
+nav svg,
+footer svg {
+  width: 20px;
+  height: 20px;
+}
+aside nav b:last-child {
+  gap: 22px;
+}
+header {
+  margin: 22px 20px 6px;
+  font-weight: 500;
+  color: var(--tertiary);
+  gap: 5px;
+}
+header svg {
+  width: 15px;
+}
+section {
+  padding: 8px 20px;
+  line-height: 22px;
+  letter-spacing: -0.18px;
+}
+section div {
+  gap: 10px;
+}
+section span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+time {
+  font-size: 13px;
+  color: var(--tertiary);
+}
+small {
+  font:
+    400 13px/18px -apple-system,
+    system-ui,
+    sans-serif;
+  color: var(--secondary);
+  gap: 5px;
+  margin-top: 2px;
+}
+small svg,
+nav small svg {
+  width: 13px;
+  height: 13px;
+}
+.selected {
+  background: var(--selected);
+}
+footer {
+  position: absolute;
+  inset: auto 16px 22px;
+}
+aside footer b:first-child {
+  padding: 0 16px;
+  gap: 24px;
+  color: var(--tertiary);
+}
+aside footer b:last-child,
+aside footer svg:first-child {
+  color: var(--accent);
+}
+main nav div {
+  flex: 1;
+}
+main nav,
+article {
+  font-size: 17px;
+  line-height: 24px;
+}
+article {
+  width: min(100%, 800px);
+  padding: 0 16px;
+  margin: 12px auto 0;
+  display: grid;
+  gap: 12px;
+}
+.author,
+.request {
+  justify-content: flex-end;
+}
+.author,
+label,
+.actions {
+  font-size: 13px;
+  color: var(--label);
+}
+.author {
+  padding-right: 46px;
+  gap: 5px;
+  height: 22px;
+}
+.author svg {
+  width: 13px;
+}
+.request {
+  gap: 10px;
+  align-items: flex-start;
+}
+.request span {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: #637886;
+  color: white;
+  font-weight: 500;
+}
+p {
+  margin: 0;
+  padding: 12px 13px;
+  border-radius: 19px;
+  background: var(--bubble);
+}
+label {
+  display: flex;
+  align-items: center;
+  margin: 24px 0 8px;
+  font:
+    12px/18px ui-monospace,
+    monospace;
+}
+label svg {
+  width: 15px;
+  height: 15px;
+}
+.actions {
+  height: 44px;
+  gap: 22px;
+}
+.actions svg {
+  width: 16px;
+}
+main footer {
+  inset: auto 20px 24px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+main footer b {
+  font-size: 17px;
+  font-weight: 400;
+  padding: 0 18px;
+  gap: 16px;
+  height: 48px;
+}
+main footer b:first-child {
+  align-self: flex-start;
+  height: 36px;
+  font-size: 15px;
+  gap: 8px;
+}
+main footer b:first-child svg {
+  width: 16px;
+  color: var(--label);
+}
+main footer span {
+  flex: 1;
+  color: var(--placeholder);
+}
+main footer small {
+  margin: 0;
+  color: var(--label);
+}
+main footer small:before {
+  content: '';
+  width: 13px;
+  height: 13px;
+  border: 2px solid currentColor;
+  border-top-color: var(--selected);
+  border-radius: 50%;
+}
+.progress {
+  padding: 26px 104px;
+  font-weight: 500;
+}
+.platform {
+  font-size: 39px;
+  font-weight: 650;
+  margin: 17px 0 19px 28px;
+}
+.notice {
+  padding: 30px 55px 36px;
+  border-radius: 82px;
+  background: #06090d;
+  color: white;
+  box-shadow:
+    0 15px 36px #020c1717,
+    inset 0 0 0 2px #8882;
+}
+.notice:nth-child(2) {
+  padding-inline: 88px;
+  border-radius: 168px;
+  background: black;
+  margin-bottom: 45px;
+}
+strong {
+  font-size: 37px;
+  gap: 16px;
+  margin-bottom: 13px;
+}
+strong img {
+  width: 49px;
+  height: 49px;
+}
+.job {
+  font-size: 33px;
+  gap: 24px;
+  height: 78px;
+}
+.job time {
+  margin-left: auto;
+  font-size: 29px;
+  font-weight: 400;
+  color: #aaadb5;
+}
+.job b {
+  color: #60c0ff;
+  gap: 18px;
+  width: 235px;
+  font-size: 31px;
+}
+.job .done {
+  color: #52db8f;
+}
+.job b:before {
+  content: '';
+  width: 26px;
+  height: 26px;
+  border: 6px solid #0008;
+  background: currentColor;
+  border-radius: 50%;
+}
+.job span {
+  display: grid;
+  place-items: center;
+  background: #2c3035;
+  border-radius: 13px;
+  width: 58px;
+  height: 58px;
+  font-size: 29px;
+}
+.job svg {
+  width: 40px;
+  height: 40px;
+}
+.notice:nth-child(2) .job:last-child span {
+  background: #d47950;
+}
+.light .notice:last-child {
+  background: white;
+  color: var(--ink);
+}
+.light .notice:last-child time {
+  color: #64666c;
+}
+.light .notice:last-child span {
+  background: #e4e8ee;
+}
+.light .notice:last-child b {
+  color: #0079bc;
+}
+.light .notice:last-child .done {
+  color: #078446;
+}
+.light .notice:last-child b:before {
+  border-color: #ffffffae;
+}
