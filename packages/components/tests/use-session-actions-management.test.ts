@@ -1204,6 +1204,41 @@ describe('useSessionActions', () => {
     expect(metaRepo.getSession(tree.openedSession.id)).toEqual(tree.openedSession);
   });
 
+  it('rechecks settlement and tab activity before archiving each conversation in a section', async () => {
+    const tree = createContainmentSessions('settled', false);
+    const settledAt = Date.parse('2026-09-01T00:00:00Z');
+    const root = { ...tree.rootSession, settledAt };
+    const metaRepo = createSessionMetaRepo([root, ...tree.sessions.slice(1)]);
+    const actions = await renderActions(createRuntime({ repo: metaRepo.repo }));
+    const archive = () => actions.archiveSettledSession(root.id, settledAt);
+
+    for (const change of [
+      { isPinned: true },
+      { settledAt: null },
+      { settledAt: settledAt + 1 },
+      { lastMessageAt: settledAt + 1 },
+    ]) {
+      metaRepo.setMeta(getSessionRoomId(root.id), { ...root, ...change });
+      expect(await archive()).toBe(false);
+      expect(metaRepo.getSession(root.id)).toEqual({ ...root, ...change });
+      expect(metaRepo.getSession(tree.tabSession.id)).toEqual(tree.tabSession);
+    }
+
+    metaRepo.setMeta(getSessionRoomId(root.id), root);
+    const activeTab = { ...tree.tabSession, lastMessageAt: settledAt + 1 };
+    metaRepo.setMeta(getSessionRoomId(activeTab.id), activeTab);
+    expect(await archive()).toBe(false);
+    expect(metaRepo.getSession(root.id)).toEqual(root);
+    expect(metaRepo.getSession(activeTab.id)).toEqual(activeTab);
+
+    metaRepo.setMeta(getSessionRoomId(activeTab.id), tree.tabSession);
+    expect(await archive()).toBe(true);
+    expect(metaRepo.getSession(root.id)?.isArchived).toBe(true);
+    expect(metaRepo.getSession(activeTab.id)?.isArchived).toBe(true);
+    expect(metaRepo.getSession(tree.openedSession.id)).toEqual(tree.openedSession);
+    expect(metaRepo.getSession(tree.openedFromTabSession.id)).toEqual(tree.openedFromTabSession);
+  });
+
   it.each([false, true])('uses one Repo snapshot even when UI readiness is %s', async (ready) => {
     const tree = createContainmentSessions('snapshot', false);
     const unrelated = { ...tree.rootSession, id: 'unrelated' as SessionId };

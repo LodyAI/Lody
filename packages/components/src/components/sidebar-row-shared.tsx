@@ -2074,7 +2074,6 @@ export function SidebarSectionHeader({
     ) : null;
   const trailingActivityMark = menu && activityMark ? activityMark : null;
   const toggleActivityMark = !menu && activityMark ? activityMark : null;
-  const overlayMenuOnHover = Boolean(menu) && !isMobile;
   const toggle = (
     <div
       role={canToggle ? 'button' : undefined}
@@ -2128,53 +2127,73 @@ export function SidebarSectionHeader({
       )}
     >
       {wrapToggle ? wrapToggle(toggle) : toggle}
-      {menu || trailingActivityMark || action ? (
-        <div
+      {menu || action ? (
+        <SidebarSectionHeaderEnd
+          menu={menu}
+          action={action}
+          activityMark={trailingActivityMark}
+          onToggle={canToggle ? handleToggle : undefined}
+          isMobile={isMobile}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/** A folded section's status gives its slot to the menu on hover or keyboard focus. */
+export function SidebarSectionHeaderEnd({
+  menu,
+  action,
+  activityMark,
+  onToggle,
+  isMobile,
+}: {
+  menu?: ReactNode;
+  action?: ReactNode;
+  activityMark?: ReactNode;
+  onToggle?: () => void;
+  isMobile?: boolean;
+}) {
+  const overlayMenuOnHover = Boolean(menu) && !isMobile;
+  const mark = activityMark ? (
+    <span
+      onClick={onToggle}
+      {...stylex.props(
+        rowParts.sectionActivity,
+        Boolean(onToggle) && rowParts.clickable,
+        overlayMenuOnHover && rowParts.sectionActivityHide
+      )}
+    >
+      {activityMark}
+    </span>
+  ) : null;
+  return (
+    <div
+      {...stylex.props(
+        rowParts.sectionEnd,
+        Boolean(action) && rowParts.sectionEndAction,
+        !action && (overlayMenuOnHover || mark) && rowParts.sectionEndMark
+      )}
+    >
+      {overlayMenuOnHover ? (
+        <span
+          data-sidebar-section-menu=""
           {...stylex.props(
-            rowParts.sectionEnd,
-            Boolean(action) && rowParts.sectionEndAction,
-            !action && (overlayMenuOnHover || trailingActivityMark) && rowParts.sectionEndMark
+            rowParts.sectionMenu,
+            Boolean(action) && rowParts.sectionMenuWide,
+            sidebarSectionMenuMarker
           )}
         >
-          {overlayMenuOnHover ? (
-            <span
-              data-sidebar-section-menu=""
-              {...stylex.props(
-                rowParts.sectionMenu,
-                Boolean(action) && rowParts.sectionMenuWide,
-                sidebarSectionMenuMarker
-              )}
-            >
-              {trailingActivityMark ? (
-                <span
-                  onClick={canToggle ? handleToggle : undefined}
-                  {...stylex.props(
-                    rowParts.sectionActivity,
-                    canToggle && rowParts.clickable,
-                    rowParts.sectionActivityHide
-                  )}
-                >
-                  {trailingActivityMark}
-                </span>
-              ) : null}
-              <span {...stylex.props(rowParts.sectionMenuOverlay)}>{menu}</span>
-            </span>
-          ) : (
-            <>
-              {menu}
-              {trailingActivityMark ? (
-                <span
-                  onClick={canToggle ? handleToggle : undefined}
-                  {...stylex.props(rowParts.sectionActivity, canToggle && rowParts.clickable)}
-                >
-                  {trailingActivityMark}
-                </span>
-              ) : null}
-            </>
-          )}
-          {action}
-        </div>
-      ) : null}
+          {mark}
+          <span {...stylex.props(rowParts.sectionMenuOverlay)}>{menu}</span>
+        </span>
+      ) : (
+        <>
+          {menu}
+          {mark}
+        </>
+      )}
+      {action}
     </div>
   );
 }

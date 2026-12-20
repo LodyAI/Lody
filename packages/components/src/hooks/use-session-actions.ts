@@ -50,6 +50,7 @@ import {
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
   planStatusViewCommand,
+  statusViewTier,
   resolveSessionEffectiveUnreadAt,
   resolveSessionOperationTargetsFromMetas,
   resolveSessionTreeParentId,
@@ -421,6 +422,8 @@ export type SessionActions = {
     sessionId: SessionId,
     options?: { includeOpenedSessions?: boolean; prefetchedTargets?: RepoArchiveTreeTargets }
   ) => Promise<void>;
+  /** Skip a row that has left Settled or been settled again since the user selected it. */
+  archiveSettledSession: (sessionId: SessionId, settledAt: number) => Promise<boolean>;
   setTreeCollaborationStopped: (sessionId: SessionId, stopped: boolean) => Promise<void>;
   setSessionTabClosed: (sessionId: SessionId, closed: boolean) => Promise<void>;
   restoreSession: (sessionId: SessionId) => Promise<void>;
@@ -1186,10 +1189,11 @@ export function useSessionActions(): SessionActions {
     [runtime, store, assertCanManageSessions, updateSessionMetadata]
   );
 
-  const archiveSession = useCallback(
+  const archive = useCallback(
     async (
       sessionId: SessionId,
-      options?: { includeOpenedSessions?: boolean; prefetchedTargets?: RepoArchiveTreeTargets }
+      options?: { includeOpenedSessions?: boolean; prefetchedTargets?: RepoArchiveTreeTargets },
+      expectedSettledAt?: number
     ) => {
       const includeOpenedSessions = options?.includeOpenedSessions === true;
       log('[session-archive] start', { sessionId, includeOpenedSessions });
@@ -1203,6 +1207,7 @@ export function useSessionActions(): SessionActions {
       const metadataWritten = async () =>
         Boolean((await runtime.repo.getDocMeta(roomId))?.meta?.id);
       if (
+        expectedSettledAt === undefined &&
         runtime.pendingSends?.hasPendingCreation(sessionId) === true &&
         !(await metadataWritten())
       ) {
@@ -1212,7 +1217,7 @@ export function useSessionActions(): SessionActions {
         await runtime.pendingSends.cancelSessions([sessionId]);
         if (!(await metadataWritten())) {
           log('[session-archive] canceled unwritten conversation', { sessionId });
-          return;
+          return true;
         }
       }
       const operation = includeOpenedSessions ? 'archive-tree' : 'archive';
@@ -1224,6 +1229,23 @@ export function useSessionActions(): SessionActions {
         !includeOpenedSessions
           ? resolveSessionOperationTargetsFromMetas(prefetched.targets, sessionId, 'archive')
           : await runtime.readSessionOperationTargets(sessionId, operation);
+      // A long batch must not cancel new work. Reuse the same ready snapshot as
+      // archive, including Tab activity, before any cancellation or write.
+      if (expectedSettledAt !== undefined) {
+        const [row] = buildStatusViewSessionsWithPresence(
+          archiveTargets,
+          store.get(lodyPresenceStatesAtom),
+          store.get(lodyPresenceNowMsAtom)
+        );
+        if (
+          !row ||
+          row.id !== sessionId ||
+          row.isPinned ||
+          row.settledAt !== expectedSettledAt ||
+          statusViewTier(row, getServerNow()) !== 'settled'
+        )
+          return false;
+      }
       await assertCanManageSessions(archiveTargets.map((target) => target.id));
       if (store.get(activeWorkspaceRuntimeAtom) !== runtime) {
         throw new Error('Workspace changed before archiving');
@@ -1320,8 +1342,20 @@ export function useSessionActions(): SessionActions {
         sessionId,
         targetSessionIds: archiveTargets.map((session) => session.id),
       });
+      return true;
     },
     [runtime, store, assertCanManageSessions, updateSessionMetadata]
+  );
+
+  const archiveSession = useCallback<SessionActions['archiveSession']>(
+    async (sessionId, options) => {
+      await archive(sessionId, options);
+    },
+    [archive]
+  );
+  const archiveSettledSession = useCallback(
+    (sessionId: SessionId, settledAt: number) => archive(sessionId, undefined, settledAt),
+    [archive]
   );
 
   const restoreSession = useCallback(
@@ -1680,6 +1714,7 @@ export function useSessionActions(): SessionActions {
     setSessionParentConversation,
     deleteSessions,
     archiveSession,
+    archiveSettledSession,
     setTreeCollaborationStopped,
     restoreSession,
     deleteArchivedSession,
