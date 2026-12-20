@@ -1743,7 +1743,11 @@ fn classify_claim_error_code(
         }
     }
     if status.as_u16() == 410 {
-        return PortError::with_code(ErrorCode::Timeout, format!("machine pairing claim: {code}"));
+        return PortError::from_source(
+            PortErrorKind::InvalidInput,
+            "e2ee_pairing_expired_create_new_command",
+            crate::convex_client::RemotePairingExpired,
+        );
     }
     classify_http_status_error("machine pairing claim", status, body, retry_after_ms)
         .with_disposition(ErrorDisposition::Retryable { retry_after_ms })

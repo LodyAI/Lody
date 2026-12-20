@@ -634,17 +634,79 @@ impl E2eeMachineLifecycleController {
         out.sort();
         out
     }
+}
 
-    pub(super) fn scrub_workspace_rpc_seeds(&self, workspace_id: &str) {
-        let mut guard = self.rpc_secret_seeds.lock();
-        let keys: Vec<(String, String)> = guard
-            .keys()
-            .filter(|(ws, _)| ws == workspace_id)
-            .cloned()
-            .collect();
-        for k in keys {
-            guard.remove(&k);
+/// Maximum number of ephemeral `rpc-secret` v2 recipient seeds retained in memory across
+/// mounted workspaces before oldest entries are evicted.
+const MAX_RPC_SECRET_SEEDS: usize = 256;
+
+#[derive(Default)]
+pub(super) struct RpcSecretSeedCache {
+    seeds: BTreeMap<(String, String), Zeroizing<[u8; 32]>>,
+    order: std::collections::VecDeque<(String, String)>,
+}
+
+impl RpcSecretSeedCache {
+    pub(super) fn insert(&mut self, key: (String, String), seed: Zeroizing<[u8; 32]>) {
+        if self.seeds.contains_key(&key) {
+            self.order.retain(|existing| existing != &key);
         }
+        self.seeds.insert(key.clone(), seed);
+        self.order.push_back(key);
+        while self.seeds.len() > MAX_RPC_SECRET_SEEDS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seeds.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn get(&self, key: &(String, String)) -> Option<&Zeroizing<[u8; 32]>> {
+        self.seeds.get(key)
+    }
+
+    pub(super) fn remove_workspace(&mut self, workspace_id: &str) {
+        self.seeds.retain(|(ws, _), _| ws != workspace_id);
+        self.order.retain(|(ws, _)| ws != workspace_id);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.seeds.len()
+    }
+}
+
+fn effective_persisted_mount_state(
+    mount_state: &E2eeWorkspaceMountState,
+    genesis_hash: [u8; 32],
+    upgrade_required: bool,
+    has_wipe_reason: bool,
+) -> Option<E2eeWorkspaceMountState> {
+    if has_wipe_reason {
+        return Some(E2eeWorkspaceMountState::RevokedWiping {
+            genesis_hash,
+            pending_wipe_persisted: true,
+        });
+    }
+    if upgrade_required {
+        let required_version = match mount_state {
+            E2eeWorkspaceMountState::UpgradeRequired {
+                required_version, ..
+            } => *required_version,
+            _ => 2,
+        };
+        return Some(E2eeWorkspaceMountState::UpgradeRequired {
+            genesis_hash,
+            required_version,
+        });
+    }
+    None
+}
+
+impl E2eeMachineLifecycleController {
+    pub(super) fn scrub_workspace_rpc_seeds(&self, workspace_id: &str) {
+        self.rpc_secret_seeds.lock().remove_workspace(workspace_id);
     }
 
     /// Lists workspace IDs currently mounted in the lifecycle controller.
@@ -868,10 +930,15 @@ impl E2eeMachineLifecycleController {
             return Ok(None);
         };
         let ledger = disk_view.inspect_state();
-        if persisted.upgrade_required || persisted.safety_flags.effective_wipe_reason().is_some() {
+        if let Some(effective_mount_state) = effective_persisted_mount_state(
+            &mount_state,
+            genesis_hash,
+            persisted.upgrade_required,
+            persisted.safety_flags.effective_wipe_reason().is_some(),
+        ) {
             return Ok(Some(VerifiedWorkspaceLedgerSnapshot {
                 workspace_id: workspace_id.to_string(),
-                mount_state,
+                mount_state: effective_mount_state,
                 ledger,
                 ledger_view: Some(disk_view),
                 device_id: Some(device_id),
@@ -1316,5 +1383,74 @@ impl E2eeMachineLifecycleController {
             atomic_write_private_file(&dir.join(CONTROLLER_INDEX_FILE), &bytes)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recovery_safety_tests {
+    use super::*;
+
+    #[test]
+    fn persisted_wipe_and_upgrade_flags_override_stale_unlocked_mount_state() {
+        let genesis = [0x33u8; 32];
+        let unlocked = E2eeWorkspaceMountState::Unlocked {
+            genesis_hash: genesis,
+            active_epoch: 1,
+            sealing_held: false,
+        };
+
+        assert_eq!(
+            effective_persisted_mount_state(&unlocked, genesis, false, false),
+            None
+        );
+
+        let upgrade = effective_persisted_mount_state(&unlocked, genesis, true, false)
+            .expect("persisted upgrade_required must override Unlocked");
+        assert!(matches!(
+            upgrade,
+            E2eeWorkspaceMountState::UpgradeRequired {
+                genesis_hash,
+                required_version: 2,
+            } if genesis_hash == genesis
+        ));
+        assert!(upgrade.is_fail_closed());
+
+        let wiping = effective_persisted_mount_state(&unlocked, genesis, true, true)
+            .expect("persisted wipe reason must override Unlocked and UpgradeRequired");
+        assert!(matches!(
+            wiping,
+            E2eeWorkspaceMountState::RevokedWiping {
+                genesis_hash,
+                pending_wipe_persisted: true,
+            } if genesis_hash == genesis
+        ));
+        assert!(wiping.is_fail_closed());
+    }
+
+    #[test]
+    fn rpc_secret_seed_cache_enforces_bounded_capacity_and_fifo_eviction() {
+        let mut cache = RpcSecretSeedCache::default();
+        for i in 0..(MAX_RPC_SECRET_SEEDS + 16) {
+            cache.insert(
+                ("ws_1".to_string(), format!("key-{i}")),
+                Zeroizing::new([u8::try_from(i % 256).unwrap(); 32]),
+            );
+        }
+        assert_eq!(cache.len(), MAX_RPC_SECRET_SEEDS);
+        assert!(
+            cache
+                .get(&("ws_1".to_string(), "key-0".to_string()))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(&(
+                    "ws_1".to_string(),
+                    format!("key-{}", MAX_RPC_SECRET_SEEDS + 15)
+                ))
+                .is_some()
+        );
+        cache.remove_workspace("ws_1");
+        assert_eq!(cache.len(), 0);
     }
 }

@@ -577,6 +577,58 @@ impl LoroEngineHub {
         self.engine.execute(request).map_err(map_v2_err)
     }
 
+    /// Looks up a raw user turn or queued message entry by `(workspace_id, session_id, turn_id)`
+    /// across Roost session history, Loro session history, and the session message queue.
+    pub fn find_session_turn_provenance_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> PortResult<Option<Value>> {
+        let matches_turn = |entry: &Value| -> bool {
+            let role_ok = entry
+                .get("role")
+                .and_then(Value::as_str)
+                .is_none_or(|role| role == "user");
+            if !role_ok {
+                return false;
+            }
+            [
+                entry.get("id"),
+                entry.get("turnId"),
+                entry.get("userTurnId"),
+                entry.get("messageId"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|candidate| candidate == turn_id)
+        };
+
+        if let Ok(entries) =
+            crate::session_loro::roost_read_raw_entries(self, workspace_id, session_id)
+            && let Some(found) = entries.into_iter().find(matches_turn)
+        {
+            return Ok(Some(found));
+        }
+        if let Ok(Some(found)) = crate::session_loro::read_loro_session_history_entry(
+            self,
+            workspace_id,
+            session_id,
+            turn_id,
+        ) && matches_turn(&found)
+        {
+            return Ok(Some(found));
+        }
+        if let Ok(Some(rows)) =
+            crate::session_loro::read_session_doc_mq_rows(self, workspace_id, session_id)
+            && let Some(found) = rows.into_iter().find(matches_turn)
+        {
+            return Ok(Some(found));
+        }
+        Ok(None)
+    }
+
     pub fn encryption_policy(&self, workspace_id: &WorkspaceId) -> EncryptionPolicy {
         if self.workspace_e2ee.read().contains_key(workspace_id) {
             EncryptionPolicy::Encrypted
