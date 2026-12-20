@@ -1,5 +1,79 @@
 # Changelog
 
+## [0.123.0](https://github.com/LodyAI/Lody/compare/lody-cli-v0.122.0...lody-cli-v0.123.0) (2026-12-20)
+
+
+### Features
+
+* attribute Streams reads to the caller and sync phase ([#4648](https://github.com/LodyAI/Lody/issues/4648)) ([7bafc8f](https://github.com/LodyAI/Lody/commit/7bafc8f4da1d198ff1d5b6d86d89e0659bb08a41))
+* **auto-delivery:** move entry to Info Bar More menu and auto-ready draft PRs ([#4687](https://github.com/LodyAI/Lody/issues/4687)) ([7cea5de](https://github.com/LodyAI/Lody/commit/7cea5de9f74c1647458f0b07c6c78aa40495bf30))
+* **automations:** trigger auto-delivery repair on GitHub Merge Queue check failures ([#4788](https://github.com/LodyAI/Lody/issues/4788)) ([2a03e32](https://github.com/LodyAI/Lody/commit/2a03e32d289a6b86899c18b7dcfdcea51f1d948d))
+* bring bounded Code Collab v3 and owner-authenticated remote reads to main ([#4688](https://github.com/LodyAI/Lody/issues/4688)) ([5cf6573](https://github.com/LodyAI/Lody/commit/5cf6573f0f549ccbbc60baddb253bc9e4a61d8f4))
+* **cli-rs,electron,mobile:** Rust CLI daemon, E2EE runtime, mobile UniFFI, and opt-in desktop bundling ([#3066](https://github.com/LodyAI/Lody/issues/3066)) ([180503e](https://github.com/LodyAI/Lody/commit/180503eea2f7149fe996f6fab26bd71a473354eb))
+* **cli:** replace CLI/daemon OS keyring dependencies with private file storage ([#4656](https://github.com/LodyAI/Lody/issues/4656)) ([a40e152](https://github.com/LodyAI/Lody/commit/a40e152c24d2a576b35ffdaba33e8887dd7d4d82))
+* **cli:** wake sleeping Cloud Machines on CLI/MCP dispatch and delegated turn settlement ([#4543](https://github.com/LodyAI/Lody/issues/4543)) ([ce1e711](https://github.com/LodyAI/Lody/commit/ce1e7115323c716be368c396dc97066935942feb))
+* **genui:** add explanatory visual primitives and inline table visuals ([#4711](https://github.com/LodyAI/Lody/issues/4711)) ([72ad4bd](https://github.com/LodyAI/Lody/commit/72ad4bdad9be63468ce42e57fd6ce430bb9d48bc))
+* **genui:** scope surface state with bounded LRU and expand lody.* capabilities ([#4749](https://github.com/LodyAI/Lody/issues/4749)) ([52dde04](https://github.com/LodyAI/Lody/commit/52dde046e7eda661753efa22503c4ac03f6dc8f6))
+* **pr:** display GitHub merge queue status as queued ([#4107](https://github.com/LodyAI/Lody/issues/4107)) ([3f3e721](https://github.com/LodyAI/Lody/commit/3f3e721a8ecc7f799fb6f2516dee8e608579ae2f))
+* record and render session_settled notices in conversation history ([#4611](https://github.com/LodyAI/Lody/issues/4611)) ([d0a3b50](https://github.com/LodyAI/Lody/commit/d0a3b50e0295534af7599013ab03c21d1135f1fb))
+* **schedules:** support selecting Agent Roles for scheduled tasks ([#4679](https://github.com/LodyAI/Lody/issues/4679)) ([04652fc](https://github.com/LodyAI/Lody/commit/04652fcad01486d4916462fa7060cea7da42d654))
+* serve owner-only Code Collab v3 reads on Node hosts ([#4745](https://github.com/LodyAI/Lody/issues/4745)) ([38630d5](https://github.com/LodyAI/Lody/commit/38630d572c146cc9c775f7ce81539fb9e9a5dc9f))
+* **sidebar:** add multi-select machine filter and tactile filter chips ([#4728](https://github.com/LodyAI/Lody/issues/4728)) ([ca5eba1](https://github.com/LodyAI/Lody/commit/ca5eba180a52324dcc3384d61b83fedfffa7925f))
+* **sorbet:** integrate Sorbet i18n host locale and external/Pi plugin control ([#4725](https://github.com/LodyAI/Lody/issues/4725)) ([4a889d4](https://github.com/LodyAI/Lody/commit/4a889d4b05053a14c0e88c94b613cb167fcfad85))
+* support Ask and Full Access for the built-in Pi provider ([#4601](https://github.com/LodyAI/Lody/issues/4601)) ([eef356a](https://github.com/LodyAI/Lody/commit/eef356ab4f92843ccb26a9f949c44cf23b0f2f2b))
+* **today:** convert to task carries blocks and images by link ([#4714](https://github.com/LodyAI/Lody/issues/4714)) ([efb8cbe](https://github.com/LodyAI/Lody/commit/efb8cbe20524b32fd1b692b323b5273b58e13649))
+* **today:** Notion-style image toolbar, and editImage for agents ([#4671](https://github.com/LodyAI/Lody/issues/4671)) ([80e6445](https://github.com/LodyAI/Lody/commit/80e6445f344bf0c6cb4b376f53231f77f8591c46))
+* **today:** rich nodes — node links, code blocks, structured tables, images ([#4624](https://github.com/LodyAI/Lody/issues/4624)) ([5e0c204](https://github.com/LodyAI/Lody/commit/5e0c204d2729d7590b640d33f4752b800423e39b))
+
+
+### Bug Fixes
+
+* **agent:** surface Antigravity verification errors as auth failures ([#4681](https://github.com/LodyAI/Lody/issues/4681)) ([450344e](https://github.com/LodyAI/Lody/commit/450344e3e77dc40b38c18ee4ffb2dd743cef32f9))
+* **automations:** deliver terminal failure wakes and let users dismiss outcome cards ([#4726](https://github.com/LodyAI/Lody/issues/4726)) ([d38d9d2](https://github.com/LodyAI/Lody/commit/d38d9d283a95a69cb7f10232952a049aa5e82fc6))
+* **ci:** remove recurring merge-queue failures from flaky tests and the comment ratchet ([#4644](https://github.com/LodyAI/Lody/issues/4644)) ([0c29e20](https://github.com/LodyAI/Lody/commit/0c29e20fba93ad661b915861be5df50677daac62))
+* **cli,components:** resolve ACP v2 stdio MCP PATH commands and clarify remote PowerContext hints ([#4757](https://github.com/LodyAI/Lody/issues/4757)) ([04b1982](https://github.com/LodyAI/Lody/commit/04b1982b78a4da8efa8b00f620a8ab89b9850a9f))
+* **cli,components:** retry machine access registration and surface pairing stalls ([#4582](https://github.com/LodyAI/Lody/issues/4582)) ([405ae3b](https://github.com/LodyAI/Lody/commit/405ae3b30eba2ac5138acd83025b5c9f3ebaf83f))
+* **cli:** attach permission requests during background continuations and queued-tail turns ([#4762](https://github.com/LodyAI/Lody/issues/4762)) ([3b85bf7](https://github.com/LodyAI/Lody/commit/3b85bf734be4bf4fe3754a2d250038be78512241))
+* **cli:** bound stalled document reads and share cold bootstraps across commands ([#4653](https://github.com/LodyAI/Lody/issues/4653)) ([e4b5e08](https://github.com/LodyAI/Lody/commit/e4b5e083fc8effa4560553aac276e1a7618cccc6))
+* **cli:** drain received ACP v1 output before turn settlement ([#4100](https://github.com/LodyAI/Lody/issues/4100)) ([2c61114](https://github.com/LodyAI/Lody/commit/2c6111442ed8c15b0f2ce8f6a605ad01355bce09))
+* **cli:** flush staged workspace usage on Streams online and bounded cleanup ([#4655](https://github.com/LodyAI/Lody/issues/4655)) ([e68acc1](https://github.com/LodyAI/Lody/commit/e68acc103ab52d7706d20c7c2174fb9ed736de40))
+* **cli:** isolate per-batch and per-operation failures in coordinator reconciliation ([#4592](https://github.com/LodyAI/Lody/issues/4592)) ([e21e5b6](https://github.com/LodyAI/Lody/commit/e21e5b6e0900a70f5330508970c87fcf873e043c)), closes [#2622](https://github.com/LodyAI/Lody/issues/2622)
+* **cli:** probe architecture without RuntimeInformation in install.ps1 ([#4690](https://github.com/LodyAI/Lody/issues/4690)) ([ad392f0](https://github.com/LodyAI/Lody/commit/ad392f0f579e2755e7f9b8f16b86e576041a32a4))
+* **cli:** refuse Windows turns only below a 200 MB commit floor ([#4682](https://github.com/LodyAI/Lody/issues/4682)) ([555aa0e](https://github.com/LodyAI/Lody/commit/555aa0ee8c14179bc8491b7de4124c5c7f330280))
+* **cli:** run managed Git and gh scripts with the CLI interpreter ([#4643](https://github.com/LodyAI/Lody/issues/4643)) ([1be9386](https://github.com/LodyAI/Lody/commit/1be9386232d99dd0ec0a1803ffc0e42de77793c2))
+* **cli:** scale daemon Loro WASM budget and tighten memory-limit recovery ([#4787](https://github.com/LodyAI/Lody/issues/4787)) ([1f01c55](https://github.com/LodyAI/Lody/commit/1f01c55bcbc7a4ba5a467905492b8beb969ec68c))
+* **cli:** set scoped ELECTRON_RUN_AS_NODE in Windows git/gh session shims ([#4474](https://github.com/LodyAI/Lody/issues/4474)) ([0a53a80](https://github.com/LodyAI/Lody/commit/0a53a808f9476f985b2d6f06f7cee736639cd070))
+* **cli:** stop eagerly initializing unselected project submodules ([#4658](https://github.com/LodyAI/Lody/issues/4658)) ([982e64f](https://github.com/LodyAI/Lody/commit/982e64f96871f69b01106a13d867878792b416d6))
+* **cli:** stop publishing private @lody/plugin-sdk in bundleDependencies ([#4498](https://github.com/LodyAI/Lody/issues/4498)) ([2056572](https://github.com/LodyAI/Lody/commit/20565723b1d72e5fcaea33f9fcb5a85af5b6ba84))
+* **cli:** surface gh's own error instead of credentials_exhausted [risk:low] ([#4685](https://github.com/LodyAI/Lody/issues/4685)) ([b29ede3](https://github.com/LodyAI/Lody/commit/b29ede3b775775986f7d8c563988e97a5513ce4d))
+* create preview tunnels only for remote access or sharing ([#4666](https://github.com/LodyAI/Lody/issues/4666)) ([e1e6895](https://github.com/LodyAI/Lody/commit/e1e6895d524678087990d2ad55eca804b715dcd0))
+* **e2ee:** close workspace export, preview, and cloud-gating boundary leaks ([#4784](https://github.com/LodyAI/Lody/issues/4784)) ([28690f1](https://github.com/LodyAI/Lody/commit/28690f1d534cea18434fbb31e527b7f0ad1ee46b))
+* GA integration hardening — owner-only Sorbet RPC, billing/quota classification, quit-time service retire, first-turn slash commands ([#4476](https://github.com/LodyAI/Lody/issues/4476)) ([6bf1feb](https://github.com/LodyAI/Lody/commit/6bf1febc77a668403c323314a28329c31f8d0850))
+* **gitlab:** close Auto delivery, archive-after-merge, protocol, and UI parity gaps ([#4697](https://github.com/LodyAI/Lody/issues/4697)) ([295ade7](https://github.com/LodyAI/Lody/commit/295ade73b5d38db2be017b719f25db3753a6ce99))
+* **gitlab:** paginate MR diffs with 500 small-page fallback and fingerprint GitLab host discovery ([#4759](https://github.com/LodyAI/Lody/issues/4759)) ([3ad8230](https://github.com/LodyAI/Lody/commit/3ad8230bf6f31ce012c33c3c8dee86f2e888a123))
+* **inbox:** default unlabeled external messages generically and decouple receiver ([#4670](https://github.com/LodyAI/Lody/issues/4670)) ([6dca8dc](https://github.com/LodyAI/Lody/commit/6dca8dcfb0a77b4772113ec46f37051a655bd2fa))
+* **lody-agent:** polish sandbox notices, reviewer hint, and remote auth copy ([#4569](https://github.com/LodyAI/Lody/issues/4569)) ([d931604](https://github.com/LodyAI/Lody/commit/d931604e14a0bcb6e45e35876e98d07c99d77a41))
+* **mcp:** emit explicit required arrays and ignore null optional arguments ([#4763](https://github.com/LodyAI/Lody/issues/4763)) ([a847868](https://github.com/LodyAI/Lody/commit/a847868ad03a5cd6fafa2aef8a21368c78e69e24))
+* **packaging:** stage win32-only koffi for bundled @sorbetai/acp ([#4722](https://github.com/LodyAI/Lody/issues/4722)) ([d6350f1](https://github.com/LodyAI/Lody/commit/d6350f1768a8af245bc713cc901f4fd8aed94340))
+* reject self-referential Git transport wrappers ([#1754](https://github.com/LodyAI/Lody/issues/1754)) ([#4519](https://github.com/LodyAI/Lody/issues/4519)) ([70f1bef](https://github.com/LodyAI/Lody/commit/70f1bef679b898b9a32ee27759cba25d1d24d387))
+* **rpc:** default Machine RPC Streams connect and append timeouts to 30s ([#4593](https://github.com/LodyAI/Lody/issues/4593)) ([15f3ae1](https://github.com/LodyAI/Lody/commit/15f3ae1832bd7e1fda97fc48ca736b8e47cb6da3)), closes [#1311](https://github.com/LodyAI/Lody/issues/1311)
+* **session-fork:** avoid orphan target docs on dirty confirmation ([#4515](https://github.com/LodyAI/Lody/issues/4515)) ([8315529](https://github.com/LodyAI/Lody/commit/83155293c6177c67fce120d9769c83d7b191265b))
+* **sessions:** recover stuck turns with Interrupt & Send across clients ([#4770](https://github.com/LodyAI/Lody/issues/4770)) ([fe278ed](https://github.com/LodyAI/Lody/commit/fe278ed1355e680df35dbd7862674341e9024173))
+* **shared:** keep Role reasoning effort when only an older runtime omitted it ([#4596](https://github.com/LodyAI/Lody/issues/4596)) ([2487aa5](https://github.com/LodyAI/Lody/commit/2487aa5ba86397c21f7e0bd9cbaa559355f547c4))
+* **shell-env:** fall back to non-interactive login shell and degrade clean probe timeouts ([#4510](https://github.com/LodyAI/Lody/issues/4510)) ([fae54d1](https://github.com/LodyAI/Lody/commit/fae54d11535f95d286ea84e73b089db9ce5ed9c0))
+* **skills:** discover local project skills inside gitignored directories ([#4737](https://github.com/LodyAI/Lody/issues/4737)) ([d814549](https://github.com/LodyAI/Lody/commit/d814549d7646c4ed58e8bb0267abb7e683307221))
+
+
+### Performance
+
+* **ci:** accelerate E2EE/Roost suites, static checks, ARM64 runners, and merge queue ([#4716](https://github.com/LodyAI/Lody/issues/4716)) ([c719411](https://github.com/LodyAI/Lody/commit/c71941159cc1e3a9f0fc57fbb6298b19f3bb16f0))
+* **cli:** prune zero-diff PR discovery, prioritize status polling, and fix header queued badge ([#4694](https://github.com/LodyAI/Lody/issues/4694)) ([fd65742](https://github.com/LodyAI/Lody/commit/fd65742bf5237d60f124b341c4e7ce5cb43c3545))
+
+
+### Refactors
+
+* **schedules:** nest agentRole schema, consolidate Role UI/runtime, and fix 6 bugs ([#4691](https://github.com/LodyAI/Lody/issues/4691)) ([96528e1](https://github.com/LodyAI/Lody/commit/96528e186206577b9ad66944b7186582440395dc))
+
 ## [0.122.0](https://github.com/LodyAI/Lody/compare/lody-cli-v0.121.0...lody-cli-v0.122.0) (2026-12-15)
 
 

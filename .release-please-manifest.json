@@ -1,5 +1,5 @@
 {
-  "apps/cli": "0.122.0",
-  "apps/electron": "0.122.0",
-  "apps/mobile-capacitor": "0.122.0"
+  "apps/cli": "0.123.0",
+  "apps/electron": "0.123.0",
+  "apps/mobile-capacitor": "0.123.0"
 }
