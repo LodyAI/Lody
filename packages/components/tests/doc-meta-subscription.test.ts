@@ -34,6 +34,7 @@ import {
   sessionMetaCacheAtom,
   sessionMetaCountAtom,
   triggerDocMetaRescanAtom,
+  withBatchedLocalDocMetaEvents,
 } from '../src/atoms/doc-meta';
 import { createWorkspaceIncompleteRecoveryStore } from '../src/providers/workspace-repo-storage';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
@@ -1019,6 +1020,52 @@ describe('session metadata identity projection', () => {
       await flush();
       expect(store.get(archivedSessionListAtom)).toEqual([]);
       expect(store.get(sessionMetaCountAtom)).toBe(2);
+    } finally {
+      unmount();
+      await repo.destroy();
+    }
+  });
+
+  it('coalesces local doc-metadata bursts inside withBatchedLocalDocMetaEvents into one list update', async () => {
+    const repo = await LoroRepo.create({});
+    const ids = Array.from({ length: 25 }, (_, i) => `batch-session-${i}` as SessionId);
+    for (const id of ids) {
+      await repo.upsertDocMeta(getSessionRoomId(id), {
+        id,
+        title: `Session ${id}`,
+        createdAt: '2026-07-21T00:00:00.000Z',
+        isArchived: false,
+      });
+    }
+
+    const store = createStore();
+    const unmount = store.sub(docMetaSubscriptionAtom, () => {});
+    try {
+      store.set(runtimeAtom, createRuntime(repo));
+      await vi.waitFor(() => {
+        expect(store.get(docMetaCacheReadyAtom)).toBe(true);
+      });
+      expect(store.get(sessionListAtom)).toHaveLength(ids.length);
+
+      let listNotifications = 0;
+      const unsubList = store.sub(sessionListAtom, () => {
+        listNotifications += 1;
+      });
+      try {
+        await withBatchedLocalDocMetaEvents(repo, async () => {
+          for (const id of ids) {
+            await repo.upsertDocMeta(getSessionRoomId(id), { isArchived: true });
+            // Simulate an async boundary between writes (as in external/native IPC commits).
+            await Promise.resolve();
+          }
+          expect(listNotifications).toBe(0);
+        });
+        expect(listNotifications).toBe(1);
+        expect(store.get(sessionListAtom)).toEqual([]);
+        expect(store.get(archivedSessionListAtom)).toHaveLength(ids.length);
+      } finally {
+        unsubList();
+      }
     } finally {
       unmount();
       await repo.destroy();

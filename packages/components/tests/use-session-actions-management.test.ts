@@ -43,6 +43,7 @@ import {
   isLoroRepoDocDeleted,
   machineFlockKeys,
   type LocalProjectId,
+  openSessionArchiveTargetIndex,
   readSessionOperationTargets,
   isSessionCollaborationStopped,
   type MachineId,
@@ -360,6 +361,12 @@ const createRuntime = (
     readSessionOperationTargets:
       overrides.readSessionOperationTargets ??
       ((sessionId, operation) => readSessionOperationTargets(repo, sessionId, operation)),
+    ...(!overrides.readSessionOperationTargets
+      ? {
+          openSessionArchiveTargetIndex: (options?: { yieldSlice?: () => Promise<void> }) =>
+            openSessionArchiveTargetIndex(repo, options),
+        }
+      : {}),
     ensureDocStream: overrides.ensureDocStream ?? vi.fn(async () => undefined),
     releaseSessionStore: vi.fn(async () => undefined),
     // Best-effort fast paths default to a timeout; tests replace them.
@@ -2908,5 +2915,163 @@ describe('useSessionActions', () => {
       unreadMessageAt: 5_000,
       lastReadAt: 4_999,
     });
+  });
+
+  it('archiveSettledSessions archives in small yielding chunks, rechecks live settlement between chunks, and batches flush/cleanup per chunk', async () => {
+    const settledAt = Date.parse('2026-09-01T00:00:00Z');
+    const repo = await LoroRepo.create({});
+    try {
+      const roots: SessionMeta[] = [];
+      for (let i = 0; i < 7; i++) {
+        const root: SessionMeta = {
+          ...existingSession(`settled-root-${i}` as SessionId),
+          settledAt,
+          lastMessageAt: settledAt - 10_000,
+          isArchived: false,
+        };
+        roots.push(root);
+        await repo.upsertDocMeta(getSessionRoomId(root.id), root);
+      }
+      // Give root 4 a contained child Tab and an unrelated opened child.
+      const tab4: SessionMeta = {
+        ...existingSession('settled-tab-4' as SessionId),
+        parentSessionId: roots[4]!.id,
+        lastMessageAt: settledAt - 10_000,
+        isArchived: false,
+      };
+      const opened4: SessionMeta = {
+        ...existingSession('settled-opened-4' as SessionId),
+        openedBySessionId: roots[4]!.id,
+        lastMessageAt: settledAt - 10_000,
+        isArchived: false,
+      };
+      await repo.upsertDocMeta(getSessionRoomId(tab4.id), tab4);
+      await repo.upsertDocMeta(getSessionRoomId(opened4.id), opened4);
+
+      const flushSpy = vi.spyOn(repo, 'flush');
+      const runtime = createRuntime({ repo });
+      const cancelSessionsSpy = vi.spyOn(runtime.pendingSends!, 'cancelSessions');
+      const actions = await renderActions(runtime, { docMetaCacheReady: true });
+
+      const batchCallbacks: SessionId[][] = [];
+      let yieldCount = 0;
+      const result = await actions.archiveSettledSessions(
+        roots.map((r) => ({ id: r.id, settledAt })),
+        {
+          chunkSize: 3,
+          canArchive: (id) => id !== roots[5]!.id,
+          onBatchArchived: (ids) => {
+            batchCallbacks.push([...ids]);
+          },
+          yieldBatch: async () => {
+            yieldCount += 1;
+            if (yieldCount === 1) {
+              // Between chunk 1 and chunk 2, root 3 receives new activity and must be skipped.
+              await repo.upsertDocMeta(getSessionRoomId(roots[3]!.id), {
+                lastMessageAt: settledAt + 1_000,
+              });
+            }
+          },
+        }
+      );
+
+      // 7 items with chunkSize 3 => 3 chunks => 2 yields, 3 batched flushes, 3 batched cancelSessions.
+      expect(yieldCount).toBe(2);
+      expect(flushSpy).toHaveBeenCalledTimes(3);
+      expect(cancelSessionsSpy).toHaveBeenCalledTimes(3);
+      expect(batchCallbacks).toEqual([
+        [roots[0]!.id, roots[1]!.id, roots[2]!.id],
+        [roots[4]!.id],
+        [roots[6]!.id],
+      ]);
+      expect(result.firstError).toBeUndefined();
+      expect(result.archived).toEqual(
+        new Set([roots[0]!.id, roots[1]!.id, roots[2]!.id, roots[4]!.id, roots[6]!.id])
+      );
+
+      // Root 4's contained Tab was archived, while its opened session stayed active.
+      expect((await repo.getDocMeta(getSessionRoomId(tab4.id)))?.meta.isArchived).toBe(true);
+      expect((await repo.getDocMeta(getSessionRoomId(opened4.id)))?.meta.isArchived).toBe(false);
+      // Root 3 (resumed mid-batch) and root 5 (filtered by canArchive) stayed active.
+      expect((await repo.getDocMeta(getSessionRoomId(roots[3]!.id)))?.meta.isArchived).toBe(false);
+      expect((await repo.getDocMeta(getSessionRoomId(roots[5]!.id)))?.meta.isArchived).toBe(false);
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('archiveSettledSessions isolates an unauthorized session within a chunk and stops on workspace switch', async () => {
+    const settledAt = Date.parse('2026-09-01T00:00:00Z');
+    const repo = await LoroRepo.create({});
+    try {
+      const owned1: SessionMeta = {
+        ...existingSession('owned-1' as SessionId),
+        settledAt,
+        lastMessageAt: settledAt - 10_000,
+        isArchived: false,
+      };
+      const foreign: SessionMeta = {
+        ...existingSession('foreign-1' as SessionId),
+        machineId: 'machine-foreign' as MachineId,
+        userId: 'other-user',
+        settledAt,
+        lastMessageAt: settledAt - 10_000,
+        isArchived: false,
+      };
+      const owned2: SessionMeta = {
+        ...existingSession('owned-2' as SessionId),
+        settledAt,
+        lastMessageAt: settledAt - 10_000,
+        isArchived: false,
+      };
+      const laterChunk: SessionMeta = {
+        ...existingSession('later-chunk' as SessionId),
+        settledAt,
+        lastMessageAt: settledAt - 10_000,
+        isArchived: false,
+      };
+      for (const s of [owned1, foreign, owned2, laterChunk]) {
+        await repo.upsertDocMeta(getSessionRoomId(s.id), s);
+      }
+
+      visibilityIndexOverride.current = {
+        machines: new Map(),
+        accessByMachineId: new Map([
+          [
+            'machine-1' as MachineId,
+            {
+              machineId: 'machine-1' as MachineId,
+              ownerUserId: 'synthetic-session-account',
+              sharedWithTeam: false,
+              updatedAt: 1,
+            },
+          ],
+        ]),
+        isLoading: false,
+      };
+      const runtime = createRuntime({ repo });
+      const store = createStore();
+      const actions = await renderActions(runtime, { store, docMetaCacheReady: true });
+
+      const result = await actions.archiveSettledSessions(
+        [owned1, foreign, owned2, laterChunk].map((s) => ({ id: s.id, settledAt })),
+        {
+          chunkSize: 3,
+          yieldBatch: async () => {
+            // Switch workspace before chunk 2 runs.
+            store.set(runtimeAtom, null);
+          },
+        }
+      );
+
+      expect(result.firstError).toBeDefined();
+      expect(result.archived).toEqual(new Set([owned1.id, owned2.id]));
+      expect((await repo.getDocMeta(getSessionRoomId(owned1.id)))?.meta.isArchived).toBe(true);
+      expect((await repo.getDocMeta(getSessionRoomId(owned2.id)))?.meta.isArchived).toBe(true);
+      expect((await repo.getDocMeta(getSessionRoomId(foreign.id)))?.meta.isArchived).toBe(false);
+      expect((await repo.getDocMeta(getSessionRoomId(laterChunk.id)))?.meta.isArchived).toBe(false);
+    } finally {
+      await repo.destroy();
+    }
   });
 });

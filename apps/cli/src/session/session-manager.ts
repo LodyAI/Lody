@@ -514,6 +514,11 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     { done: Promise<void>; repeat: boolean }
   >();
   private readonly nativeArchiveJobs = new Map<SessionId, Promise<unknown>>();
+  private activeNativeArchiveSyncs = 0;
+  private readonly nativeArchiveSyncQueue: Array<{
+    priority: number;
+    wake: () => void;
+  }> = [];
   // Shutdown aborts archive transitions, whose ACP children do not belong to a Session.
   private readonly archiveTransitionLifetime = new AbortController();
   private readonly syncAgentSessionArchive: typeof setLocalAcpSessionArchived;
@@ -2820,6 +2825,55 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     );
   }
 
+  /**
+   * Caps simultaneous standalone ACP archive/restore child processes during bulk
+   * archives while letting restores jump ahead of queued archives and aborting
+   * queued waiters immediately on shutdown.
+   */
+  private async runBoundedNativeArchiveSync<T>(
+    archived: boolean,
+    signal: AbortSignal | undefined,
+    work: () => Promise<T>
+  ): Promise<T> {
+    const MAX_CONCURRENT_NATIVE_ARCHIVE_SYNCS = 4;
+    if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+
+    if (this.activeNativeArchiveSyncs < MAX_CONCURRENT_NATIVE_ARCHIVE_SYNCS) {
+      this.activeNativeArchiveSyncs += 1;
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        const priority = archived ? 0 : 1;
+        const entry = {
+          priority,
+          wake: () => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          },
+        };
+        const onAbort = () => {
+          const index = this.nativeArchiveSyncQueue.indexOf(entry);
+          if (index >= 0) this.nativeArchiveSyncQueue.splice(index, 1);
+          reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+        };
+        const insertAt = this.nativeArchiveSyncQueue.findIndex(
+          (queued) => queued.priority < priority
+        );
+        if (insertAt === -1) this.nativeArchiveSyncQueue.push(entry);
+        else this.nativeArchiveSyncQueue.splice(insertAt, 0, entry);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+
+    try {
+      if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+      return await work();
+    } finally {
+      const next = this.nativeArchiveSyncQueue.shift();
+      if (next) next.wake();
+      else this.activeNativeArchiveSyncs -= 1;
+    }
+  }
+
   private async applyNativeSessionArchive(
     sessionId: SessionId,
     archived: boolean,
@@ -2837,34 +2891,37 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     );
     if (!provider || provider.id !== meta.agentConfigId || provider.machineId !== this.machineId)
       return;
-    const managedProfile = await resolveProfileForProvider(
-      { workspaceId: this.workspaceId, machineId: this.machineId },
-      provider
-    );
-    const result = await this.syncAgentSessionArchive({
-      cliType: provider.cliType,
-      agentType: provider.agentType,
-      customAcp: provider.customAcp,
-      runtimeOverrides: provider.runtimeOverrides,
-      agentConfigId: provider.id,
-      magpieGatewayUrl: provider.magpieGatewayUrl,
-      managedProfile: managedProfile ? toProfileExecution(managedProfile) : undefined,
-      env: withoutElectronBootstrapCredentials({ ...process.env, ...provider.env }),
-      nativeSessionId,
-      archived,
-      signal,
-      logger: this.logger,
-      shouldApply: async () => {
-        const current = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
-        const latest = current?.meta as SessionMeta | undefined;
-        return (
-          !isLoroRepoDocDeleted(current) &&
-          latest?.machineId === this.machineId &&
-          latest.agentConfigId === provider.id &&
-          (latest.isArchived === true) === archived &&
-          resolveSessionAcpTargetId(latest) === nativeSessionId
-        );
-      },
+    const result = await this.runBoundedNativeArchiveSync(archived, signal, async () => {
+      const managedProfile = await resolveProfileForProvider(
+        { workspaceId: this.workspaceId, machineId: this.machineId },
+        provider
+      );
+      if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+      return await this.syncAgentSessionArchive({
+        cliType: provider.cliType,
+        agentType: provider.agentType,
+        customAcp: provider.customAcp,
+        runtimeOverrides: provider.runtimeOverrides,
+        agentConfigId: provider.id,
+        magpieGatewayUrl: provider.magpieGatewayUrl,
+        managedProfile: managedProfile ? toProfileExecution(managedProfile) : undefined,
+        env: withoutElectronBootstrapCredentials({ ...process.env, ...provider.env }),
+        nativeSessionId,
+        archived,
+        signal,
+        logger: this.logger,
+        shouldApply: async () => {
+          const current = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
+          const latest = current?.meta as SessionMeta | undefined;
+          return (
+            !isLoroRepoDocDeleted(current) &&
+            latest?.machineId === this.machineId &&
+            latest.agentConfigId === provider.id &&
+            (latest.isArchived === true) === archived &&
+            resolveSessionAcpTargetId(latest) === nativeSessionId
+          );
+        },
+      });
     });
     if (archived && result === 'unsupported')
       return {

@@ -129,6 +129,7 @@ import {
   resolveSessionHistoryBackendKind,
   isSessionDocRoomId,
   isLoroRepoDocDeleted,
+  openSessionArchiveTargetIndex,
   readSessionOperationTargets,
   MACHINE_DOC_PREFIX,
   readMachineFlockRowsFromFlock,
@@ -7709,6 +7710,29 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       if (disposePromise) throw new Error('Runtime disposed');
       if (!initialMetaSyncCompleted) throw new Error('Session metadata is still loading');
       return targets;
+    },
+    openSessionArchiveTargetIndex: async (options) => {
+      const assertReady = () => {
+        if (disposePromise) throw new Error('Runtime disposed');
+        if (!initialMetaSyncCompleted) throw new Error('Session metadata is still loading');
+      };
+      assertReady();
+      const index = await openSessionArchiveTargetIndex(repo, options);
+      try {
+        assertReady();
+      } catch (error) {
+        index.close();
+        throw error;
+      }
+      return {
+        readTargetsForRoots: async (rootIds) => {
+          assertReady();
+          const result = await index.readTargetsForRoots(rootIds);
+          assertReady();
+          return result;
+        },
+        close: () => index.close(),
+      };
     },
     prepareSessionTarget: (sessionId, machineId) =>
       targetRouter.prepareSessionTarget(sessionId, machineId),
