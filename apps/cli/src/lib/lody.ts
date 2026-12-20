@@ -74,6 +74,8 @@ const BUILTIN_AGENT_CONFIG_MAX_RETRY_DELAY_MS = 5 * 60_000;
 interface LodyOptions {
   resolveStandalonePluginOperation?: ResolveStandalonePluginOperation;
   localPlugin?: () => PluginRuntime | undefined;
+  /** Starts a local-IPC-only plugin host for non-E2EE workspaces without a fleet-owned host. */
+  enableLocalPlugin?: boolean;
   /** A successful authenticated ledger read of this encrypted workspace; see Fleet. */
   onEncryptedAuthorityConfirmed?: (startedAt: AuthorityStamp) => void;
   /** True while execution relies on an outage window, with that window's ends. */
@@ -154,6 +156,7 @@ export class Lody {
   private cleanedUp = false;
   private startingEncryptedHost?: PluginRuntime;
   private encryptedPlugin?: Promise<PluginRuntime | undefined>;
+  private localPluginHost?: Promise<PluginRuntime | undefined>;
   private encryptedWorkspace?: CliE2eeWorkspaceLegacy;
   private stopDeviceNote?: () => void;
   private encryptedRevocation: 'e2ee_member_removed' | 'e2ee_device_revoked' | undefined;
@@ -514,7 +517,7 @@ export class Lody {
         return undefined;
       return options.contentMode === 'e2ee'
         ? (this.startingEncryptedHost ?? (await this.encryptedPlugin))
-        : options.localPlugin?.();
+        : (options.localPlugin?.() ?? (await this.localPluginHost));
     };
     this.runtime = new MachineRuntime({
       sessionManagerFactory: () =>
@@ -533,7 +536,9 @@ export class Lody {
           if (this.cleanedUp || process.env.LODY_PLUGIN_SAFE_MODE === '1')
             throw new Error('Plugin host unavailable');
           const daemon =
-            options.contentMode === 'e2ee' ? await this.encryptedPlugin : options.localPlugin?.();
+            options.contentMode === 'e2ee'
+              ? await this.encryptedPlugin
+              : (options.localPlugin?.() ?? (await this.localPluginHost));
           if (
             !daemon ||
             this.cleanedUp ||
@@ -661,6 +666,44 @@ export class Lody {
       { workspaceId: this.workspaceId },
       async () => await this.runtime.initialize()
     );
+    if (
+      this.options.enableLocalPlugin &&
+      !this.encryptedWorkspace &&
+      !this.options.localPlugin &&
+      process.env.LODY_PLUGIN_SAFE_MODE !== '1'
+    ) {
+      this.localPluginHost ??= (async () => {
+        const [{ makePluginRuntime, Registry }, { getLodyDataDir }] = await Promise.all([
+          import('../plugins/plugin-runtime'),
+          import('@lody/shared/node/installation-profile'),
+        ]);
+        if (this.cleanedUp) return undefined;
+        const host: PluginRuntime = makePluginRuntime(
+          path.join(getLodyDataDir(), 'plugins', encodeURIComponent(this.workspaceId)),
+          this.workspaceId,
+          this.machineId,
+          (m) => this.logger.warn(m),
+          undefined,
+          composeMachineHostDispatch(this.options.resolveStandalonePluginOperation),
+          (frame) => this.admitPluginEvent(frame),
+          projectConfigStore(() => this.documentManager, this.workspaceId, this.machineId)
+        );
+        try {
+          await host.runPromise(Effect.flatMap(Registry, (r) => r.start));
+          if (this.cleanedUp) {
+            await host.dispose();
+            return undefined;
+          }
+          return host;
+        } catch (error) {
+          await host.dispose().catch(() => this.logger.warn('Local plugin cleanup failed'));
+          throw error;
+        }
+      })().catch(() => {
+        this.logger.warn('Local plugin host unavailable');
+        return undefined;
+      });
+    }
     if (this.encryptedWorkspace && process.env.LODY_PLUGIN_SAFE_MODE !== '1') {
       const identity = this.encryptedWorkspace;
       this.encryptedPlugin ??= (async () => {
@@ -978,7 +1021,11 @@ export class Lody {
         try {
           if (!this.startReceipt) await this.documentManager.cleanUp?.();
         } finally {
-          await (await this.encryptedPlugin)?.dispose();
+          try {
+            await (await this.encryptedPlugin)?.dispose();
+          } finally {
+            await (await this.localPluginHost)?.dispose();
+          }
         }
       }
     }

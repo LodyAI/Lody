@@ -3674,7 +3674,10 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
   const requestLocalSorbetPlugins = async (
     machineId: MachineId,
     request:
-      | Pick<Extract<LocalMachineRpcRequest, { method: 'sorbet/plugins-scan' }>, 'method' | 'params'>
+      | Pick<
+          Extract<LocalMachineRpcRequest, { method: 'sorbet/plugins-scan' }>,
+          'method' | 'params'
+        >
       | Pick<
           Extract<LocalMachineRpcRequest, { method: 'sorbet/plugins-config-get' }>,
           'method' | 'params'
@@ -3747,7 +3750,11 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     if (!local && options?.requireLocal) throw Error('Local plugin route unavailable');
     options?.signal?.throwIfAborted();
     const send = local ? getLocalMachineRpcSender() : deps.requestEncryptedFeature;
-    if (!send) throw new Error('Plugin transport unavailable');
+    if (!send) {
+      throw Object.assign(new Error('Plugin transport unavailable'), {
+        code: !deps.protectedContent ? 'local_only' : 'transport_unavailable',
+      });
+    }
     const reply = local
       ? await send(request)
       : await deps.requestEncryptedFeature!(request, { signal: options?.signal });

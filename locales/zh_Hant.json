@@ -204,6 +204,7 @@
   "settings.plugins.declarative": "宣告式擴充功能",
   "settings.plugins.caps": "請求的能力：",
   "settings.plugins.failed": "外掛操作失敗",
+  "settings.plugins.machineLocalOnly": "請在所選機器本機設定此擴充功能。",
   "settings.plugins.machineOffline": "此機器目前離線，連線後才能檢視或修改設定。",
   "settings.plugins.machineUnavailable": "所選機器上無法使用此擴充功能。",
   "settings.plugins.surfaceCrashed": "此擴充功能設定頁面算繪失敗。",

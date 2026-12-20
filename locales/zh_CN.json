@@ -4512,6 +4512,7 @@
   "settings.plugins.declarative": "声明式扩展",
   "settings.plugins.caps": "请求的能力：",
   "settings.plugins.failed": "插件操作失败",
+  "settings.plugins.machineLocalOnly": "请在所选机器本地配置此扩展。",
   "settings.plugins.machineOffline": "该机器当前离线，连接后才能查看或修改设置。",
   "settings.plugins.machineUnavailable": "所选机器上不可用此扩展。",
   "settings.plugins.surfaceCrashed": "此扩展设置页面渲染失败。",
