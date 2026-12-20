@@ -20,6 +20,18 @@ export interface EngineKeyringReport {
   readonly sealEpoch: number | undefined;
   /** Whether this device may write now; when not, its writer's sealing is held. */
   readonly mayWrite: boolean;
+  /**
+   * Milliseconds remaining in the fifteen-minute observation budget when sealing
+   * at a retained (non-current) epoch. Undefined when sealing at the current
+   * epoch or when sealing is held.
+   */
+  readonly graceRemainingMs?: number;
+  /**
+   * True when this device has document-write permission in the verified ledger
+   * but sealing is held because no sealable epoch key is available (for example,
+   * once the fifteen-minute observation budget expires).
+   */
+  readonly sealingHeld?: boolean;
   /** Historically admitted device public keys the engine admits. */
   readonly admittedDevices: number;
 }
@@ -116,19 +128,28 @@ export class EngineKeyringSync extends Context.Service<
         }
 
         let sealEpoch: number | undefined;
+        let graceRemainingMs: number | undefined;
         if (installed.includes(current)) sealEpoch = current;
         else {
           for (const epoch of [...installed].reverse()) {
-            const allowed = ledger.canWriteRetainedEpoch
-              ? yield* ledger.canWriteRetainedEpoch(epoch)
-              : false;
-            if (allowed) {
-              sealEpoch = epoch;
-              break;
+            if (ledger.retainedEpochGraceRemainingMs) {
+              const remaining = yield* ledger.retainedEpochGraceRemainingMs(epoch);
+              if (remaining > 0) {
+                sealEpoch = epoch;
+                graceRemainingMs = remaining;
+                break;
+              }
+            } else if (ledger.canWriteRetainedEpoch) {
+              const allowed = yield* ledger.canWriteRetainedEpoch(epoch);
+              if (allowed) {
+                sealEpoch = epoch;
+                break;
+              }
             }
           }
         }
         const mayWrite = mayWriteDocument && sealEpoch !== undefined;
+        const sealingHeld = mayWriteDocument && sealEpoch === undefined;
         if (sealEpoch !== undefined) yield* sink.setSealEpoch(sealEpoch);
         if (mayWrite) {
           yield* sink.installSigner();
@@ -141,6 +162,8 @@ export class EngineKeyringSync extends Context.Service<
           missingEpochs: Object.freeze(missing),
           sealEpoch: mayWrite ? sealEpoch : undefined,
           mayWrite,
+          ...(mayWrite && graceRemainingMs !== undefined ? { graceRemainingMs } : {}),
+          ...(sealingHeld ? { sealingHeld: true } : {}),
           admittedDevices: devices.length,
         });
       });

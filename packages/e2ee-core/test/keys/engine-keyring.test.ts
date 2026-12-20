@@ -307,16 +307,23 @@ describe('EngineKeyringSync', () => {
       sealEpoch: 0,
       mayWrite: true,
     });
+    expect(within.graceRemainingMs).toBeGreaterThan(0);
+    expect(within.graceRemainingMs).toBeLessThanOrEqual(15 * 60_000);
+    expect(within.sealingHeld).toBeUndefined();
     expect(epochOf(seal(keyring).sealed)).toBe(0);
     advance(16 * 60_000);
     const after = await syncInto(f, keyring, f.owner, [0], { dir, clock });
-    expect(after).toMatchObject({ missingEpochs: [1], mayWrite: false });
+    expect(after).toMatchObject({ missingEpochs: [1], mayWrite: false, sealingHeld: true });
     expect(after.sealEpoch).toBeUndefined();
+    expect(after.graceRemainingMs).toBeUndefined();
     expect(() => seal(keyring)).toThrow(/CONTENT_KEYRING:unauthorized/);
-    expect(await syncInto(f, keyring, f.owner, [0, 1], { dir, clock })).toMatchObject({
+    const recovered = await syncInto(f, keyring, f.owner, [0, 1], { dir, clock });
+    expect(recovered).toMatchObject({
       sealEpoch: 1,
       mayWrite: true,
     });
+    expect(recovered.graceRemainingMs).toBeUndefined();
+    expect(recovered.sealingHeld).toBeUndefined();
     expect(epochOf(seal(keyring).sealed)).toBe(1);
   });
 });

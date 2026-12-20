@@ -78,6 +78,9 @@ export class VerifiedLedger extends Context.Service<
     /** Local, durable <=15 minute budget after observing a newer published epoch. No source/network read
      * and no write permission; missing storage/clock continuity refuses retained-key writes. */
     readonly canWriteRetainedEpoch?: (epoch: number) => Effect.Effect<boolean>;
+    /** Remaining milliseconds in the local durable <=15 minute retained-epoch budget, or `0` when
+     * disallowed or expired. No source/network read and no write permission. */
+    readonly retainedEpochGraceRemainingMs?: (epoch: number) => Effect.Effect<number>;
     /** The durable `upgrade-required` stop position, or `null`; no source read. Hosts show "update Lody" while set. */
     upgradeRequired(): Effect.Effect<number | null, VerifiedLedgerError>;
   }
@@ -179,21 +182,31 @@ export class VerifiedLedger extends Context.Service<
               .pipe(Effect.mapError((error) => reject('storage', error)));
           return reject('upgrade-required', cause);
         });
+      const isRetainedEpoch = (epoch: number) =>
+        Number.isSafeInteger(epoch) &&
+        epoch >= 0 &&
+        Boolean(observed) &&
+        epoch < observed!.inspectState().epoch.number &&
+        !Result.getOrThrow(epochHistoryPacket(observed!, epoch)).abandoned;
+      const retainedEpochGraceRemainingMs = Effect.fn(
+        '@lody/e2ee-core/VerifiedLedger.retainedEpochGraceRemainingMs'
+      )((epoch: number) =>
+        serial.withPermit(
+          Effect.suspend(() =>
+            isRetainedEpoch(epoch) ? grace.remaining(epoch) : Effect.succeed(0)
+          )
+        )
+      );
       return VerifiedLedger.of({
         upgradeRequired: Effect.fn('@lody/e2ee-core/VerifiedLedger.upgradeRequired')(function* () {
           return (yield* haltRead())?.position ?? null;
         }),
+        retainedEpochGraceRemainingMs,
         canWriteRetainedEpoch: Effect.fn('@lody/e2ee-core/VerifiedLedger.canWriteRetainedEpoch')(
           (epoch: number) =>
             serial.withPermit(
               Effect.suspend(() =>
-                !Number.isSafeInteger(epoch) ||
-                epoch < 0 ||
-                !observed ||
-                epoch >= observed.inspectState().epoch.number ||
-                Result.getOrThrow(epochHistoryPacket(observed, epoch)).abandoned
-                  ? Effect.succeed(false)
-                  : grace.allowed(epoch)
+                isRetainedEpoch(epoch) ? grace.allowed(epoch) : Effect.succeed(false)
               )
             )
         ),

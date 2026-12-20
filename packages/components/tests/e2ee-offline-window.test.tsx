@@ -90,5 +90,26 @@ describe('encrypted workspace outage window', () => {
     );
     expect(container.textContent).toContain('"duration":"e2ee.offline.lessThanMinute"');
     expect(container.textContent).not.toContain('e2ee.offline.minutes');
+    act(() =>
+      root.render(withTestI18n(<E2eeMachineWindowPillView window={window} now={HOUR} />, testI18n))
+    );
+    const pill = container.querySelector('[data-e2ee-machine-window]');
+    expect(pill?.getAttribute('data-e2ee-machine-window')).toBe('active');
+    expect(pill?.textContent).toBe('e2ee.offline.machinePillLessThanMinute');
+    expect(pill?.textContent).not.toContain('0:00');
+  });
+
+  it('floors both pill and tooltip so remaining time never disagrees across minute boundaries', () => {
+    const window = { executionUntilMs: HOUR + 2 * HOUR + 59 * 60_000 + 59_000 };
+    act(() =>
+      root.render(withTestI18n(<E2eeMachineWindowPillView window={window} now={HOUR} />, testI18n))
+    );
+    expect(container.textContent).toContain('"time":"2:59"');
+    act(() =>
+      root.render(withTestI18n(<E2eeOfflineSummaryText window={window} now={HOUR} />, testI18n))
+    );
+    expect(container.textContent).toContain(
+      'e2ee.offline.hoursMinutes {\\"hours\\":2,\\"minutes\\":59}'
+    );
   });
 });

@@ -61,7 +61,21 @@ export interface NativeEncryptedWorkspaceOptions {
   readonly genesisHash: string;
   readonly writer: string;
   readonly contentToken: (rejectedToken?: string) => Promise<NativeContentToken>;
-  readonly syncKeyring: () => Promise<{ readonly mayWrite: boolean }>;
+  readonly syncKeyring: () => Promise<{
+    readonly mayWrite: boolean;
+    readonly graceRemainingMs?: number;
+    readonly sealingHeld?: boolean;
+    readonly missingEpochs?: readonly number[];
+    readonly sealEpoch?: number;
+  }>;
+  /**
+   * Called when `syncKeyring()` transitions into or out of sealing held due to
+   * a missing current key (for example, once the fifteen-minute observation budget expires).
+   */
+  readonly onSealingHeldChange?: (
+    held: boolean,
+    report: { readonly missingEpochs?: readonly number[]; readonly sealEpoch?: number }
+  ) => void;
   readonly pendingWipe: NativePendingWipe;
   readonly identities: NativeLocalIdentities;
   /**
@@ -615,6 +629,7 @@ export async function attachNativeEncryptedWorkspace(
     }
   };
   const pauseSync = (preservePending: boolean) => {
+    clearGraceTimer();
     cancelRetry?.();
     cancelRetry = undefined;
     if (slot?.source === options.contentToken) slot.source = undefined;
@@ -697,20 +712,39 @@ export async function attachNativeEncryptedWorkspace(
       await applyHalt(false, true);
       return;
     }
+    clearGraceTimer();
     keyringInstalled = false;
-    let mayWrite: boolean;
+    let report: Awaited<ReturnType<NativeEncryptedWorkspaceOptions['syncKeyring']>>;
     try {
-      ({ mayWrite } = await options.syncKeyring());
+      report = await options.syncKeyring();
     } catch (error) {
       if (closed) return;
       const haltedNow = isEffectivelyHalted();
       await applyHalt(!haltedNow && !everInstalled, haltedNow);
       throw error;
     }
+    const { mayWrite, graceRemainingMs, missingEpochs, sealingHeld } = report;
     if (closed) return;
     if (isEffectivelyHalted() || myEpoch !== syncEpoch) {
       await applyHalt(false, isEffectivelyHalted());
       return;
+    }
+    if (mayWrite && graceRemainingMs !== undefined) {
+      armGraceTimer(graceRemainingMs);
+    }
+    const heldDueToMissingKey =
+      !mayWrite &&
+      (sealingHeld === true || (sealingHeld === undefined && (missingEpochs?.length ?? 0) > 0));
+    if (heldDueToMissingKey !== lastSealingHeld) {
+      lastSealingHeld = heldDueToMissingKey;
+      try {
+        options.onSealingHeldChange?.(heldDueToMissingKey, {
+          ...(missingEpochs ? { missingEpochs } : {}),
+          ...(report.sealEpoch !== undefined ? { sealEpoch: report.sealEpoch } : {}),
+        });
+      } catch {
+        /* Observational only: never abort keyring installation. */
+      }
     }
     everInstalled = true;
     keyringInstalled = true;
@@ -793,6 +827,7 @@ export async function attachNativeEncryptedWorkspace(
     options.signal?.removeEventListener('abort', onAbort);
     syncEpoch += 1;
     roostCapabilityChecked = false;
+    clearGraceTimer();
     cancelRetry?.();
     cancelRetry = undefined;
     offState?.();
@@ -818,6 +853,23 @@ export async function attachNativeEncryptedWorkspace(
   let keyringInstalled = false;
   let retryDelay = REMOTE_RETRY_FIRST_MS;
   let cancelRetry: (() => void) | undefined;
+  let cancelGraceTimer: (() => void) | undefined;
+  let lastSealingHeld = false;
+  const clearGraceTimer = () => {
+    cancelGraceTimer?.();
+    cancelGraceTimer = undefined;
+  };
+  const armGraceTimer = (delayMs: number) => {
+    clearGraceTimer();
+    if (closed || isEffectivelyHalted()) return;
+    if (!Number.isFinite(delayMs) || delayMs <= 0) return;
+    const boundedDelay = Math.max(1, Math.min(Math.ceil(delayMs), 2_147_483_647));
+    cancelGraceTimer = timerRetry(() => {
+      cancelGraceTimer = undefined;
+      if (closed || isEffectivelyHalted()) return;
+      void reinstall().catch((error: unknown) => options.onInstallFailure?.(error));
+    }, boundedDelay);
+  };
   const scheduleRetry = options.scheduleRetry ?? timerRetry;
   const armRetry = (force = false) => {
     if (

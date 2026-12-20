@@ -1012,4 +1012,151 @@ describe('shared portable content lifetime', () => {
       unsubClose();
     }
   });
+
+  it('captures refresh status in receiveKey and updates status when not closed or lost', async () => {
+    const phases: string[] = [];
+    let openAttempts = 0;
+    const access = createDesktopE2eeContent({
+      runtime: {
+        openContent: async () => {
+          openAttempts += 1;
+          if (openAttempts === 1) throw new Error('e2ee_key-pending');
+          return new Uint8Array([42]);
+        },
+        refresh: async () => ({
+          genesisHash: '11'.repeat(32),
+          epoch: 2,
+          length: 10,
+          headHash: '22'.repeat(32),
+          rotationRequired: false,
+          hasCurrentKey: true,
+          memberRole: 'admin',
+        }),
+      } as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'ws-receive-status',
+      genesisHash: '11'.repeat(32),
+      epoch: 1,
+      authToken: () => null,
+      onPhase: (phase) => phases.push(phase),
+    });
+    try {
+      const room =
+        access.content.mode === 'protected'
+          ? access.content.resolve({ kind: 'doc', docId: 'session' })
+          : undefined;
+      if (!room || room.mode !== 'protected') throw new Error('expected protected room');
+      const opened = await room.config.provider.open({
+        context,
+        header: Uint8Array.of(3),
+        sealed: Uint8Array.of(1),
+        additionalData: () => Uint8Array.of(3),
+      });
+      expect(opened).toEqual(new Uint8Array([42]));
+      expect(access.needsUpdate()).toBe(true);
+      expect(access.e2ee.memberRole.get()).toBe('admin');
+      expect(phases).toEqual([]);
+    } finally {
+      await access.close();
+    }
+  });
+
+  it('notifies onKeyUpdateRequired(seal) and refreshes even when local flags are stale', async () => {
+    const sources: Array<'seal' | 'seal-complete' | undefined> = [];
+    const refreshCalls: Array<{ keyMode?: string }> = [];
+    const access = createDesktopE2eeContent({
+      runtime: {
+        seal: async () => {
+          throw new Error('e2ee_key-update-required');
+        },
+        refresh: async (_workspaceId: string, opts?: { keyMode?: string }) => {
+          refreshCalls.push(opts ?? {});
+          return {
+            genesisHash: '11'.repeat(32),
+            epoch: 2,
+            length: 10,
+            headHash: '22'.repeat(32),
+            rotationRequired: false,
+            hasCurrentKey: false,
+          };
+        },
+      } as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'ws-stale-flags',
+      genesisHash: '11'.repeat(32),
+      epoch: 1,
+      authToken: () => null,
+      onKeyUpdateRequired: (source) => sources.push(source),
+    });
+    try {
+      const room =
+        access.content.mode === 'protected'
+          ? access.content.resolve({ kind: 'doc', docId: 'session' })
+          : undefined;
+      if (!room || room.mode !== 'protected') throw new Error('expected protected room');
+      // Local flags claim current key is present and epoch matches.
+      access.updateStatus({ epoch: 1, rotationRequired: false, hasCurrentKey: true });
+      await expect(
+        room.config.provider.seal({
+          context,
+          plaintext: Uint8Array.of(1),
+          additionalData: () => Uint8Array.of(3),
+        })
+      ).rejects.toThrow('e2ee_key-update-required');
+      expect(sources).toContain('seal');
+      await Promise.resolve();
+      expect(refreshCalls).toEqual([{ keyMode: 'receive' }]);
+      expect(access.needsUpdate()).toBe(true);
+    } finally {
+      await access.close();
+    }
+  });
+
+  it('invokes onLateInstallation when a timed-out install settles', async () => {
+    vi.useFakeTimers();
+    let resolveInstall!: (status: {
+      genesisHash: string;
+      epoch: number;
+      length: number;
+      headHash: string;
+      rotationRequired: boolean;
+      hasCurrentKey: boolean;
+    }) => void;
+    const onLateInstallation = vi.fn();
+    const phases: string[] = [];
+    const access = createDesktopE2eeContent({
+      runtime: {} as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'ws-late-install',
+      genesisHash: '11'.repeat(32),
+      epoch: 0,
+      authToken: () => null,
+      onPhase: (phase) => phases.push(phase),
+      onLateInstallation,
+    });
+    try {
+      access.updateStatus({ epoch: 1, rotationRequired: false, hasCurrentKey: false });
+      const pending = access.transition({
+        install: () =>
+          new Promise((resolve) => {
+            resolveInstall = resolve;
+          }),
+      });
+      const expectation = expect(pending).rejects.toThrow('e2ee_key_update_timeout');
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expectation;
+      expect(access.phase()).toBe('failed');
+      resolveInstall({
+        genesisHash: '11'.repeat(32),
+        epoch: 1,
+        length: 2,
+        headHash: '22'.repeat(32),
+        rotationRequired: false,
+        hasCurrentKey: true,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(onLateInstallation).toHaveBeenCalledTimes(1);
+    } finally {
+      await access.close();
+      vi.useRealTimers();
+    }
+  });
 });

@@ -96,6 +96,8 @@ export function createE2eeContent(input: {
   /** Credential-authenticated member removal or revocation of this device. */
   onMemberRemoved?: (reason: E2eeAccessLoss) => void;
   onPhase?: (phase: WorkspaceEpochPhase) => void;
+  /** A timed-out key installation settled; the owner runs a fresh refresh/transition. */
+  onLateInstallation?: () => void;
   /** Optional token prefetched in parallel with native.open; still validated here after open. */
   prefetchedStreamsToken?: Promise<Awaited<
     ReturnType<E2eeWorkspaceRuntime['contentStreamsToken']>
@@ -171,10 +173,13 @@ export function createE2eeContent(input: {
       try {
         // Both hosts receive and install only this device's key; omitted options would
         // skip the key round on a portable host.
-        await untilAborted(input.runtime.refresh(input.workspaceId, { keyMode: 'receive' }), [
-          stopped.signal,
-          deadline.signal,
-        ]);
+        const refreshed = await untilAborted(
+          input.runtime.refresh(input.workspaceId, { keyMode: 'receive' }),
+          [stopped.signal, deadline.signal]
+        );
+        if (refreshed && !closed && !lost) {
+          updateStatus(refreshed);
+        }
       } catch (error) {
         if (observeRemoval(error) || stopped.signal.aborted || deadline.signal.aborted) throw error;
         // A failed round can still have installed the key (e.g. from a staged
@@ -217,6 +222,20 @@ export function createE2eeContent(input: {
       }
       input.onPhase?.(phase);
       if (phase !== 'ready' && phase !== 'closed') input.onKeyUpdateRequired?.();
+    },
+    onLateInstallation: () => {
+      if (closed || lost) return;
+      if (input.onLateInstallation) {
+        input.onLateInstallation();
+        return;
+      }
+      if (transition.needsUpdate() && typeof input.runtime.status === 'function') {
+        void transition
+          .transition({
+            install: () => input.runtime.status(input.workspaceId),
+          })
+          .catch(() => {});
+      }
     },
   });
   // Display gate only. Missing or unverified roles read as `read`; the receiving
@@ -312,14 +331,15 @@ export function createE2eeContent(input: {
                   (typeof error === 'object' &&
                     error !== null &&
                     'code' in error &&
-                    error.code === 'key-update-required')) &&
-                currentKeyMissing &&
-                transition.needsUpdate()
+                    error.code === 'key-update-required'))
               ) {
                 try {
                   input.onKeyUpdateRequired?.('seal');
                 } catch {
                   /* Observation must not replace the failed save or alter its retry. */
+                }
+                if (typeof input.runtime.refresh === 'function') {
+                  void receiveKey().catch(() => {});
                 }
               }
               throw error;

@@ -2554,4 +2554,104 @@ describe("a desktop's legacy backlog on the native engine", () => {
       })
     ).rejects.toThrow(/retire_storage_error/);
   }, 60_000);
+
+  it('arms a single bounded timer for retained-epoch graceRemainingMs, emits sealingHeld transitions, and clears on close', async () => {
+    vi.useFakeTimers();
+    try {
+      const heldEvents: Array<{ held: boolean; missingEpochs?: readonly number[] }> = [];
+      let holdSealingCalls = 0;
+      const syncReports: Array<{
+        mayWrite: boolean;
+        graceRemainingMs?: number;
+        sealingHeld?: boolean;
+        missingEpochs?: readonly number[];
+      }> = [
+        { mayWrite: true, graceRemainingMs: 5_000, missingEpochs: [1] },
+        { mayWrite: false, sealingHeld: true, missingEpochs: [1] },
+        { mayWrite: true, missingEpochs: [] },
+      ];
+      let syncIndex = 0;
+      const fakeClient = {
+        getNamespaceEncryption: async () => ({ mode: 'encrypted' as const, genesisHash }),
+        setNamespaceEncryption: async () => {},
+        getRemoteStatus: async () => [],
+        keyringReleaseReceiving: async () => {},
+        keyringHoldSealing: async () => {
+          holdSealingCalls += 1;
+        },
+        keyringHoldReceiving: async () => {},
+        setSnapshotPolicy: async () => {},
+        setLiveTransport: async () => {},
+        setTokenProvider: async () => {},
+        getCapabilities: async () => ({}),
+        configureRemote: async () => {},
+        createRoom: async () => {},
+        flockBatch: async () => {},
+        beginFlockChangesSubscription: () => ({
+          ready: Promise.resolve(),
+          handle: { release: async () => ({ status: 'ok' }) },
+        }),
+        subscribeRemoteStatus: async () => ({ unsubscribe: async () => {} }),
+        onConnectionStateChange: () => () => {},
+      } as unknown as RepoClient;
+      const handle = await attachNativeEncryptedWorkspace({
+        client: fakeClient,
+        workspaceId: 'ws-grace-timer',
+        genesisHash,
+        writer: 'personal:abc',
+        contentToken: async () => ({
+          token: 'tok',
+          bucketId,
+          gatewayBaseUrl: baseUrl,
+          expiresIn: 300,
+        }),
+        syncKeyring: async () => syncReports[Math.min(syncIndex++, syncReports.length - 1)]!,
+        onSealingHeldChange: (held, report) => {
+          heldEvents.push({ held, missingEpochs: report.missingEpochs });
+        },
+        pendingWipe: memoryWipe(),
+        identities: {
+          record: async () => {},
+          list: async () => [],
+          decideRevocation: async () => true,
+          clear: async () => {},
+        },
+        offline: true,
+      });
+
+      expect(syncIndex).toBe(1);
+      expect(heldEvents).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(syncIndex).toBe(1);
+      expect(heldEvents).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(syncIndex).toBe(2);
+      expect(heldEvents).toEqual([{ held: true, missingEpochs: [1] }]);
+
+      // Receiving the current key clears sealingHeld and emits held: false once.
+      await handle.refresh();
+      expect(syncIndex).toBe(3);
+      expect(heldEvents).toEqual([
+        { held: true, missingEpochs: [1] },
+        { held: false, missingEpochs: [] },
+      ]);
+      // Close cancels any armed timer so no post-close syncKeyring fires.
+      syncIndex = 0;
+      syncReports.splice(0, syncReports.length, {
+        mayWrite: true,
+        graceRemainingMs: 10_000,
+        missingEpochs: [2],
+      });
+      await handle.refresh();
+      expect(syncIndex).toBe(1);
+      handle.close();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(syncIndex).toBe(1);
+      expect(holdSealingCalls).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

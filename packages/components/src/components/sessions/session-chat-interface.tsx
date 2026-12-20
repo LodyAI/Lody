@@ -167,7 +167,11 @@ import {
   type ScheduledQueueItem,
   useHasPendingQueueRecords,
 } from './message-queue';
-import { prepareUserTurnWrite, type HistorySendDelivery } from '@/lib/session-send-delivery';
+import {
+  e2eeSendErrorKey,
+  prepareUserTurnWrite,
+  type HistorySendDelivery,
+} from '@/lib/session-send-delivery';
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
 import type {
@@ -5868,7 +5872,10 @@ export const SessionChatInterface = memo(
               // composer stays locked until DISPATCHING_TIMEOUT_MS expires.
               directDispatchInFlightRef.current = false;
               setInputActionState('ready');
-              toast.error(t('sessions.sendError'), { description: getErrorMessage(err) });
+              const sendErrorKey = e2eeSendErrorKey(err);
+              toast.error(t('sessions.sendError'), {
+                description: sendErrorKey ? t(sendErrorKey) : getErrorMessage(err),
+              });
             });
           } else if (delivery.kind === 'guide') {
             void guideHistoryEntry(userTurnId, delivery.expectedTurnId)
@@ -5880,7 +5887,10 @@ export const SessionChatInterface = memo(
               })
               .catch((error: unknown) => {
                 console.error('Failed to apply guide message', error);
-                toast.error(t('sessions.sendError'), { description: getErrorMessage(error) });
+                const sendErrorKey = e2eeSendErrorKey(error);
+                toast.error(t('sessions.sendError'), {
+                  description: sendErrorKey ? t(sendErrorKey) : getErrorMessage(error),
+                });
               });
           }
 
@@ -5893,7 +5903,10 @@ export const SessionChatInterface = memo(
             error_name: err instanceof Error ? err.name : typeof err,
             error_message: getErrorMessage(err),
           });
-          toast.error(t('sessions.sendError'), { description: getErrorMessage(err) });
+          const sendErrorKey = e2eeSendErrorKey(err);
+          toast.error(t('sessions.sendError'), {
+            description: sendErrorKey ? t(sendErrorKey) : getErrorMessage(err),
+          });
           return false;
         }
       },
