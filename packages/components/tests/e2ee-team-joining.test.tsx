@@ -2589,6 +2589,8 @@ describe('encrypted team joining', () => {
         runtime={runtime}
         accountId="account"
         emailVerified
+        alreadyMember
+        alreadyMemberSlug="team"
         preview={{ status: 'unavailable' }}
         onSignInRequested={() => {}}
         onEmailVerificationRequested={() => {}}
@@ -2598,8 +2600,10 @@ describe('encrypted team joining', () => {
     );
     await settle();
 
-    // Must NOT show expired dead-end; accept button must remain available.
+    // Must NOT show expired dead-end or premature openWorkspace; accept button must remain available.
     expect(container.textContent).not.toContain('e2ee.team.inviteExpired');
+    expect(container.textContent).not.toContain('e2ee.team.alreadyMember');
+    expect(button('e2ee.team.openWorkspace')).toBeUndefined();
     expect(button('e2ee.team.accept')).toBeDefined();
 
     // Clicking accept idempotently resubmits using the persisted genesisRecordHex and completes join.

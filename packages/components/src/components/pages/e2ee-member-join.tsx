@@ -826,7 +826,7 @@ function JoinSession({
     message =
       previewFailure === 'e2ee.team.error.network' ? 'invite.error.network' : previewFailure;
   else if (ready) message = 'e2ee.team.ready';
-  else if (alreadyMember && !request) message = 'e2ee.team.alreadyMember';
+  else if (alreadyMember && !request && !hasSavedUnsubmitted) message = 'e2ee.team.alreadyMember';
   else if (!request && !hasSavedUnsubmitted && !available) message = 'e2ee.team.inviteExpired';
   else if (!request && !hasSavedUnsubmitted && !pinMatches) message = 'e2ee.team.pinMismatch';
   else if (webDesktopOnly && !accountId && offerReadyForDesktop)
@@ -1094,7 +1094,7 @@ function JoinSession({
                 native &&
                 !recovering &&
                 !ready &&
-                !memberAlready &&
+                (!memberAlready || (hasSavedUnsubmitted && error !== 'e2ee.team.alreadyMember')) &&
                 !terminal &&
                 (pinMatches || hasSavedUnsubmitted) &&
                 available?.matchesRecipient !== false &&
@@ -1120,7 +1120,7 @@ function JoinSession({
                   {t('e2ee.team.checkStatus')}
                 </Button>
               )}
-              {!loading && (ready || (memberAlready && !request)) && (
+              {!loading && (ready || (memberAlready && !request && !hasSavedUnsubmitted)) && (
                 <Button
                   onClick={() =>
                     onWorkspaceRequested(
