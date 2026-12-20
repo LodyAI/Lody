@@ -1100,7 +1100,19 @@ export class E2eeIpc extends ProductWindowIpcService {
         ? owner.bootstrap.prepareMemberJoin(offer)
         : Effect.fail(new Error('e2ee_account_mismatch'))
     )
-    const requestMac =
+    const persistedPending = await joining((owner) =>
+      owner.accountId === cloud.accountId
+        ? owner.bootstrap.pendingMemberJoin(offer.workspaceId)
+        : Effect.fail(new Error('e2ee_account_mismatch'))
+    )
+    const persistedRequestMac =
+      persistedPending &&
+      !persistedPending.legacy &&
+      persistedPending.offer.token === offer.token &&
+      persistedPending.keyPackageHex === original.keyPackageHex
+        ? persistedPending.requestMac
+        : undefined
+    const computedRequestMac =
       linkSecret === undefined
         ? undefined
         : computeMemberJoinRequestMac({
@@ -1110,7 +1122,8 @@ export class E2eeIpc extends ProductWindowIpcService {
             token: offer.token,
             keyPackageHex: original.keyPackageHex
           })
-    if (requestMac !== undefined) {
+    const requestMac = persistedRequestMac ?? computedRequestMac
+    if (requestMac !== undefined && persistedRequestMac === undefined) {
       await joining((owner) =>
         owner.accountId === cloud.accountId
           ? owner.bootstrap.recordMemberJoinRequestMac(

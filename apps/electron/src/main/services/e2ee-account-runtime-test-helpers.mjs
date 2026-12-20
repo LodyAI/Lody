@@ -1603,7 +1603,7 @@ async function twoDeviceMemberJoin(
   const memberCloudFor = (accountId, mailboxPort) => ({
     accountId,
     client: {
-      memberSubmit: ({ token, keyPackageHex }) =>
+      memberSubmit: ({ token, keyPackageHex, requestMac }) =>
         relayed('member', 'memberSubmit', () => {
           const proof = memberJoining.decodeMemberKeyPackage(keyPackageHex)
           const requestId = hexOf(proof.request.requestId.toBytes())
@@ -1617,7 +1617,8 @@ async function twoDeviceMemberJoin(
             source: 'email',
             state: 'pending',
             expiresAt: 9_000_000_000_000,
-            offer: offers.get(token)
+            offer: offers.get(token),
+            ...(requestMac === undefined ? {} : { requestMac })
           }
           requests.set(requestId, request)
           return { ...request }

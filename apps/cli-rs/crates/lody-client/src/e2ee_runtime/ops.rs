@@ -210,12 +210,33 @@ impl LoroE2eeRuntimeEngine {
                 self.workspace_security_mode(&ws),
                 WorkspaceSecurityMode::Encrypted { .. }
             )
-            && try_claim_and_unlock_pending_join(self, &ws)
-                .await?
-                .is_some()
         {
-            let ev = sample_state_event(self, &ws).await?;
-            return encode_s5("e2eeRefresh", ev);
+            match try_claim_and_unlock_pending_join(self, &ws).await? {
+                PendingJoinClaimOutcome::Committed(_) => {
+                    let ev = sample_state_event(self, &ws).await?;
+                    return encode_s5("e2eeRefresh", ev);
+                }
+                PendingJoinClaimOutcome::StillPending {
+                    safety_number,
+                    state,
+                    ..
+                } => {
+                    let pending = load_pending_join_for_workspace(self, &ws.0).await?;
+                    let ev = E2eeStateEvent {
+                        workspace_id: ws.0.clone(),
+                        state: E2eeWorkspaceStateKind::AwaitingApproval,
+                        genesis_hash: pending.as_ref().map(|rec| rec.genesis_hash.clone()),
+                        epoch: None,
+                        device_id: pending.as_ref().map(|rec| rec.device_id_hex.clone()),
+                        safety_number: Some(safety_number),
+                        reason: Some(format!("member_join_{state}")),
+                        requires_recovery: None,
+                    };
+                    self.emit_runtime_state_event(ev.clone());
+                    return encode_s5("e2eeRefresh", ev);
+                }
+                PendingJoinClaimOutcome::NoPending => {}
+            }
         }
         if matches!(
             self.workspace_security_mode(&ws),
@@ -749,6 +770,32 @@ async fn load_pending_join_for_workspace(
     Ok(None)
 }
 
+async fn find_pending_join_by_token(
+    engine: &LoroE2eeRuntimeEngine,
+    token: &str,
+) -> PortResult<Option<PersistedPendingJoin>> {
+    if let Some(mem) = engine
+        .pending_member_joins
+        .lock()
+        .await
+        .values()
+        .find(|rec| rec.token == token)
+        .cloned()
+    {
+        return Ok(Some(mem));
+    }
+    let disk = load_pending_joins(engine).await?;
+    if let Some(found) = disk.values().find(|rec| rec.token == token).cloned() {
+        engine
+            .pending_member_joins
+            .lock()
+            .await
+            .insert(found.workspace_id.clone(), found.clone());
+        return Ok(Some(found));
+    }
+    Ok(None)
+}
+
 async fn save_pending_join_for_workspace(
     engine: &LoroE2eeRuntimeEngine,
     record: PersistedPendingJoin,
@@ -780,12 +827,22 @@ async fn remove_pending_join_for_workspace(
     Ok(())
 }
 
+pub(super) enum PendingJoinClaimOutcome {
+    NoPending,
+    StillPending {
+        request_id: String,
+        state: String,
+        safety_number: String,
+    },
+    Committed(E2eeInviteJoinResult),
+}
+
 pub(super) async fn try_claim_and_unlock_pending_join(
     engine: &LoroE2eeRuntimeEngine,
     ws: &WorkspaceId,
-) -> PortResult<Option<E2eeInviteJoinResult>> {
+) -> PortResult<PendingJoinClaimOutcome> {
     let Some(pending) = load_pending_join_for_workspace(engine, &ws.0).await? else {
-        return Ok(None);
+        return Ok(PendingJoinClaimOutcome::NoPending);
     };
     let cloud = engine.require_cloud_rpc()?;
     let claim_req_id = pending
@@ -815,7 +872,15 @@ pub(super) async fn try_claim_and_unlock_pending_join(
         ));
     }
     if claim_state != "committed" {
-        return Ok(None);
+        return Ok(PendingJoinClaimOutcome::StillPending {
+            request_id: claim_req_id.to_string(),
+            state: if claim_state.is_empty() {
+                "pending".to_string()
+            } else {
+                claim_state.to_string()
+            },
+            safety_number: pending.safety_number,
+        });
     }
 
     let gid = decode_hex_32(&pending.genesis_hash, "genesisHash")?;
@@ -902,11 +967,15 @@ pub(super) async fn try_claim_and_unlock_pending_join(
         try_install_custody_from_mailbox(engine, &cloud, ws, &scope, &view, &secrets, &cred_bytes)
             .await?;
     if !installed {
-        return Ok(None);
+        return Ok(PendingJoinClaimOutcome::StillPending {
+            request_id: claim_req_id.to_string(),
+            state: "committed".to_string(),
+            safety_number: pending.safety_number,
+        });
     }
 
     remove_pending_join_for_workspace(engine, &ws.0).await?;
-    Ok(Some(E2eeInviteJoinResult {
+    Ok(PendingJoinClaimOutcome::Committed(E2eeInviteJoinResult {
         request_id: claim_req_id.to_string(),
         workspace_id: ws.0.clone(),
         status: "claimed".to_string(),
@@ -1150,24 +1219,43 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
     let p: E2eeInviteJoinParams = decode_s5("e2eeInviteJoin", params)?;
     let (token_opt, offer_opt, share_secret_opt) = parse_invite_join_input(&p);
 
-    if let Some(ref explicit_ws) = p.workspace_id {
-        let ws = WorkspaceId(explicit_ws.clone());
-        if let Some(saved) = load_pending_join_for_workspace(engine, explicit_ws).await?
-            && saved.server_request_id.is_some()
-            && token_opt.as_deref().is_none_or(|t| t == saved.token)
-        {
-            if let Some(claimed) = Box::pin(try_claim_and_unlock_pending_join(engine, &ws)).await? {
+    let candidate_ws_id = p.workspace_id.as_deref().or_else(|| {
+        offer_opt
+            .as_ref()
+            .and_then(|v| v.get("workspaceId").and_then(Value::as_str))
+    });
+    let existing_pending = if let Some(ws_id) = candidate_ws_id {
+        load_pending_join_for_workspace(engine, ws_id).await?
+    } else if let Some(ref tok) = token_opt {
+        find_pending_join_by_token(engine, tok).await?
+    } else {
+        None
+    };
+    if let Some(saved) = existing_pending
+        && saved.server_request_id.is_some()
+        && token_opt.as_deref().is_none_or(|t| t == saved.token)
+    {
+        let ws = WorkspaceId(saved.workspace_id.clone());
+        match Box::pin(try_claim_and_unlock_pending_join(engine, &ws)).await? {
+            PendingJoinClaimOutcome::Committed(claimed) => {
                 return encode_s5("e2eeInviteJoin", claimed);
             }
-            return encode_s5(
-                "e2eeInviteJoin",
-                E2eeInviteJoinResult {
-                    request_id: saved.server_request_id.unwrap_or(saved.request_id_hex),
-                    workspace_id: explicit_ws.clone(),
-                    status: "pending".to_string(),
-                    safety_number: Some(saved.safety_number),
-                },
-            );
+            PendingJoinClaimOutcome::StillPending {
+                request_id,
+                state,
+                safety_number,
+            } => {
+                return encode_s5(
+                    "e2eeInviteJoin",
+                    E2eeInviteJoinResult {
+                        request_id,
+                        workspace_id: saved.workspace_id,
+                        status: state,
+                        safety_number: Some(safety_number),
+                    },
+                );
+            }
+            PendingJoinClaimOutcome::NoPending => {}
         }
     }
 
@@ -1220,10 +1308,17 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
                         ));
                     }
                 }
-                preview_genesis_rec_hex = preview
+                let rec_hex = preview
                     .get("genesisRecordHex")
                     .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::Forbidden,
+                            "e2ee_invite_preview_missing_genesis",
+                        )
+                    })?;
+                preview_genesis_rec_hex = Some(rec_hex.to_string());
             }
             v
         }
@@ -1240,10 +1335,17 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
                     "e2ee_invite_unavailable",
                 ));
             }
-            preview_genesis_rec_hex = preview
+            let rec_hex = preview
                 .get("genesisRecordHex")
                 .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_invite_preview_missing_genesis",
+                    )
+                })?;
+            preview_genesis_rec_hex = Some(rec_hex.to_string());
             preview["offer"].clone()
         }
     };
@@ -1319,18 +1421,27 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
         && saved.token == token
     {
         if saved.server_request_id.is_some() {
-            if let Some(claimed) = Box::pin(try_claim_and_unlock_pending_join(engine, &ws)).await? {
-                return encode_s5("e2eeInviteJoin", claimed);
+            match Box::pin(try_claim_and_unlock_pending_join(engine, &ws)).await? {
+                PendingJoinClaimOutcome::Committed(claimed) => {
+                    return encode_s5("e2eeInviteJoin", claimed);
+                }
+                PendingJoinClaimOutcome::StillPending {
+                    request_id,
+                    state,
+                    safety_number,
+                } => {
+                    return encode_s5(
+                        "e2eeInviteJoin",
+                        E2eeInviteJoinResult {
+                            request_id,
+                            workspace_id,
+                            status: state,
+                            safety_number: Some(safety_number),
+                        },
+                    );
+                }
+                PendingJoinClaimOutcome::NoPending => {}
             }
-            return encode_s5(
-                "e2eeInviteJoin",
-                E2eeInviteJoinResult {
-                    request_id: saved.server_request_id.unwrap_or(saved.request_id_hex),
-                    workspace_id,
-                    status: "pending".to_string(),
-                    safety_number: Some(saved.safety_number),
-                },
-            );
         }
         if saved.request_mac.is_none()
             && let Some(secret) = share_secret_opt.as_deref()

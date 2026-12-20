@@ -3015,15 +3015,18 @@ void test(
         failSubmit && name === 'memberSubmit' ? Effect.fail(new Error('e2ee_network')) : Effect.void
     })
     await f.approver.open('team')
-    await assert.rejects(f.submit(), /e2ee_network/)
+    const linkSecret = Buffer.alloc(16, 0xaa).toString('base64url')
+    await assert.rejects(f.joiner.prepareMemberJoin(f.offer, { linkSecret }), /e2ee_network/)
     const unsubmitted = await f.joiner.pendingMemberJoin('team')
     assert.ok(unsubmitted?.requestId)
     assert.equal(unsubmitted.submitted, false)
 
-    // Network recovers: retrying prepareMemberJoin idempotently submits the exact saved request.
+    // Network recovers and the link is reopened without #s= (linkSecret omitted):
+    // retrying prepareMemberJoin must reuse the persisted requestMac and exact saved request.
     failSubmit = false
     const submitted = await f.submit()
     assert.equal(submitted.requestId, unsubmitted.requestId)
+    assert.match(submitted.requestMac ?? '', /^[0-9a-f]{64}$/)
     const afterSubmit = await f.joiner.pendingMemberJoin('team')
     assert.equal(afterSubmit?.requestId, unsubmitted.requestId)
     assert.equal(afterSubmit?.submitted, undefined)

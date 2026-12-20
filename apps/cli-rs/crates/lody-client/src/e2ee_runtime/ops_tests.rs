@@ -820,7 +820,72 @@ async fn invite_join_without_genesis_record_uses_preview_and_skips_member_only_l
     assert_eq!(rechecked["status"], "pending");
     assert_eq!(joiner_rpc.claim_calls.load(Ordering::SeqCst), 1);
     assert_eq!(joiner_rpc.history_calls.load(Ordering::SeqCst), 0);
+
+    // P1-3: e2eeRefresh while awaiting approval must return awaiting_approval and never read member-only ledger.
+    let refreshed = joiner_engine
+        .handle_s5_rpc("e2eeRefresh", json!({ "workspaceId": "ws-invite-p12" }))
+        .await
+        .expect(
+            "e2eeRefresh while awaiting approval should not fall through to member-only ledger",
+        );
+    assert_eq!(refreshed["state"], "awaiting_approval");
+    assert_eq!(joiner_rpc.claim_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(joiner_rpc.history_calls.load(Ordering::SeqCst), 0);
+
+    // P1-4: Once an email invite is consumed, preview returns unavailable, but calling
+    // e2eeInviteJoin without workspaceId (offer-only or token-only) must recover via claim.
+    *joiner_rpc.preview_reply.lock() = json!({ "status": "unavailable" });
+    let preview_before = joiner_rpc.preview_calls.load(Ordering::SeqCst);
+    let resumed_offer_only = joiner_engine
+        .handle_s5_rpc(
+            "e2eeInviteJoin",
+            json!({ "memberOffer": standard_offer_str }),
+        )
+        .await
+        .expect("offer-only e2eeInviteJoin should resume saved pending join before preview");
+    assert_eq!(resumed_offer_only["workspaceId"], "ws-invite-p12");
+    assert_eq!(resumed_offer_only["status"], "pending");
+    let resumed_token_only = joiner_engine
+        .handle_s5_rpc("e2eeInviteJoin", json!({ "inviteToken": token }))
+        .await
+        .expect("token-only e2eeInviteJoin should resume saved pending join before preview");
+    assert_eq!(resumed_token_only["workspaceId"], "ws-invite-p12");
+    assert_eq!(resumed_token_only["status"], "pending");
+    assert_eq!(
+        joiner_rpc.preview_calls.load(Ordering::SeqCst),
+        preview_before,
+        "resuming a saved pending join must not call preview"
+    );
+    assert_eq!(joiner_rpc.claim_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(joiner_rpc.history_calls.load(Ordering::SeqCst), 0);
     joiner_wire.abort();
+
+    // P1-4: Fresh preview omitting genesisRecordHex must fail closed instead of skipping verification.
+    let missing_genesis_rpc = Arc::new(InviteTestCloudRpc {
+        preview_calls: AtomicUsize::new(0),
+        submit_calls: AtomicUsize::new(0),
+        claim_calls: AtomicUsize::new(0),
+        history_calls: AtomicUsize::new(0),
+        preview_reply: SyncMutex::new(json!({
+            "status": "available",
+            "offer": standard_offer,
+        })),
+        pending_reply: SyncMutex::new(json!({})),
+        created_genesis_hex: SyncMutex::new(None),
+    });
+    let (missing_genesis_engine, missing_genesis_wire) =
+        build_test_engine(missing_genesis_rpc.clone(), now_ms);
+    let missing_err = missing_genesis_engine
+        .handle_s5_rpc(
+            "e2eeInviteJoin",
+            json!({ "memberOffer": standard_offer_str }),
+        )
+        .await
+        .expect_err("preview without genesisRecordHex must fail closed");
+    assert_eq!(missing_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(missing_genesis_rpc.preview_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(missing_genesis_rpc.submit_calls.load(Ordering::SeqCst), 0);
+    missing_genesis_wire.abort();
 
     // Tampered preview pin must fail closed before submitting.
     let mut bad_offer = standard_offer.clone();
