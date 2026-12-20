@@ -2806,6 +2806,71 @@ describe('authorized device identities', () => {
     }
   });
 
+  it('falls back to workspaceId when workspaceName is empty for irreversible last-personal revocation', async () => {
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const revoked: { key: string; confirmed: boolean }[] = [];
+    try {
+      await act(async () =>
+        root.render(
+          <E2eeDevicesPanel
+            workspaceId="ws-fallback-id"
+            workspaceName="   "
+            state={{
+              epoch: 1,
+              rotationRequired: false,
+              mayRotate: true,
+              updatePending: false,
+              devices: [
+                {
+                  key: 'ab'.repeat(32),
+                  kind: 'personal',
+                  machineId: null,
+                  self: true,
+                  mayRevoke: true,
+                  requiresRecoveryConfirmation: true,
+                  recoveryDeviceAvailable: false,
+                },
+              ],
+            }}
+            onRetry={() => {}}
+            onRevoke={(key, confirmation) => {
+              revoked.push({ key, confirmed: confirmation?.confirmedRecoveryOnly === true });
+            }}
+          />
+        )
+      );
+      await act(async () =>
+        (container.querySelector('[data-testid="e2ee-device-revoke"]') as HTMLButtonElement).click()
+      );
+      await act(async () =>
+        (
+          document.querySelector('[data-testid="e2ee-last-personal-proceed"]') as HTMLButtonElement
+        ).click()
+      );
+      const revokeBtn = document.querySelector(
+        '[data-testid="e2ee-last-personal-revoke"]'
+      ) as HTMLButtonElement;
+      const input = document.querySelector(
+        '[data-testid="e2ee-last-personal-workspace-input"]'
+      ) as HTMLInputElement;
+      expect(revokeBtn.disabled).toBe(true);
+      const setInputValue = (value: string) => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        setter.call(input, value);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      await act(async () => setInputValue('wrong-id'));
+      expect(revokeBtn.disabled).toBe(true);
+      await act(async () => setInputValue('ws-fallback-id'));
+      expect(revokeBtn.disabled).toBe(false);
+      await act(async () => revokeBtn.click());
+      expect(revoked).toEqual([{ key: 'ab'.repeat(32), confirmed: true }]);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
   it('offers revoke-and-rotate only for a native tag 12 target and sends that device key', async () => {
     const container = document.createElement('div');
     const root = createRoot(container);

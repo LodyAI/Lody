@@ -48,3 +48,21 @@ test('skip-build refuses a missing Rust override before launching any desktop', 
   assert.equal(report.buildMs, 0);
   assert.deepEqual(report.specs, []);
 });
+
+test('app-server-cutover is selectable and skip-build refuses a missing app-server override', () => {
+  const listed = run(['--list', '--json', '--spec', 'app-server-cutover']);
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.deepEqual(JSON.parse(listed.stdout), [
+    { name: 'app-server-cutover', file: 'e2ee-app-server-cutover.spec.ts' },
+  ]);
+  const missing = run(['--skip-build', '--spec', 'app-server-cutover', '--json'], {
+    LODY_E2E_RUST_CLI_BIN: process.execPath,
+    LODY_E2E_SCRIPTED_ACP_BIN: process.execPath,
+    LODY_E2E_APP_SERVER_BIN: join(import.meta.filename, 'missing-lody-app-server'),
+  });
+  assert.equal(missing.status, 1);
+  const report = JSON.parse(missing.stdout);
+  assert.match(report.error, /missing-lody-app-server/);
+  assert.equal(report.buildMs, 0);
+  assert.deepEqual(report.specs, []);
+});
