@@ -124,14 +124,14 @@ describe('createVaultWithPasskey', () => {
     const vault = {
       vaultId: 'ab'.repeat(32),
       listPasskeys: () => Effect.succeed([]),
-      addPasskey: () => Effect.fail({ code: 'conflict' }),
+      addPasskey: () => Effect.fail({ code: 'invalid-input' }),
     } as unknown as RecoveryVault;
 
     const enrollOutcome = await Effect.runPromise(
       Effect.result(enrollVaultPasskey({ port, vault, label: 'Phone' }))
     );
     expect(Result.isFailure(enrollOutcome) ? enrollOutcome.failure : null).toEqual({
-      code: 'conflict',
+      code: 'invalid-input',
     });
     expect(signaled).toEqual([{ rpId: 'lody.ai', credentialId: 'AQIDBAUGBwgJCgsMDQ4PEA' }]);
 
@@ -184,6 +184,8 @@ describe('createVaultWithPasskey', () => {
       new Error('HTTP 503 Service Unavailable'),
       new Error('e2ee_recovery_unavailable'),
       new Error('e2ee_recovery_storage'),
+      new Error('e2ee_recovery_conflict'),
+      { code: 'conflict' },
       { code: 'storage' },
       { _tag: 'BackendError', message: 'timeout' },
       { _tag: 'LocalStoreError', message: 'disk busy' },

@@ -49,7 +49,6 @@ const DEFINITIVE_WRITE_REJECTION_CODES = new Set([
   'prf-unavailable',
   'exists',
   'replacing',
-  'conflict',
   'authentication',
   'rollback',
   'disabled',
