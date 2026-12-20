@@ -181,18 +181,25 @@ function resolveAllowedRoots() {
   return resolved;
 }
 
+function lstatIfPresent(targetPath) {
+  try {
+    return lstatSync(targetPath);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
 function resolveTargetRealPath(targetPath) {
   const absTarget = resolve(targetPath);
-  if (existsSync(absTarget)) {
-    const stat = lstatSync(absTarget);
-    if (stat.isSymbolicLink()) {
-      return realpathSync(absTarget);
-    }
+  const targetStat = lstatIfPresent(absTarget);
+  if (targetStat) {
+    // Rejects dangling symlinks automatically because realpathSync throws ENOENT.
     return realpathSync(absTarget);
   }
   const missingSegments = [];
   let cursor = absTarget;
-  while (!existsSync(cursor)) {
+  while (lstatIfPresent(cursor) === null) {
     const parent = dirname(cursor);
     if (parent === cursor) {
       throw new Error(`No existing ancestor for target path: ${targetPath}`);
@@ -200,6 +207,7 @@ function resolveTargetRealPath(targetPath) {
     missingSegments.unshift(relative(parent, cursor));
     cursor = parent;
   }
+  // Rejects dangling symlink ancestors automatically because realpathSync throws ENOENT.
   return resolve(realpathSync(cursor), ...missingSegments);
 }
 
