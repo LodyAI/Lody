@@ -4512,6 +4512,7 @@
   "settings.plugins.declarative": "declarative contributions",
   "settings.plugins.caps": "Requested capabilities:",
   "settings.plugins.failed": "Plugin action failed",
+  "settings.plugins.machineLocalOnly": "Configure this extension directly on the selected machine.",
   "settings.plugins.machineOffline": "This machine is offline. Connect it to view or edit settings.",
   "settings.plugins.machineUnavailable": "This extension is not available on the selected machine.",
   "settings.plugins.surfaceCrashed": "This extension settings view failed to render.",

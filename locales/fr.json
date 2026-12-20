@@ -7973,6 +7973,7 @@
   "settings.plugins.declarative": "contributions déclaratives",
   "settings.plugins.caps": "Capacités demandées :",
   "settings.plugins.failed": "Échec de l’action du plugin",
+  "settings.plugins.machineLocalOnly": "Configurez cette extension directement sur la machine sélectionnée.",
   "settings.plugins.machineOffline": "Cette machine est hors ligne. Connectez-la pour afficher ou modifier les paramètres.",
   "settings.plugins.machineUnavailable": "Cette extension n’est pas disponible sur la machine sélectionnée.",
   "settings.plugins.surfaceCrashed": "Impossible d’afficher la page de paramètres de cette extension.",

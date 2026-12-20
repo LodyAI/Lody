@@ -393,7 +393,8 @@ it('renders inline unavailable state instead of crashing when switching PluginCo
   };
   const { PluginConfigForm } = settingsFields(entry as never, signal.signal, (id) => {
     if (id === 'online') return onlineMachine as never;
-    if (id === 'offline') throw Object.assign(Error('Machine offline'), { code: 'machine_offline' });
+    if (id === 'offline')
+      throw Object.assign(Error('Machine offline'), { code: 'machine_offline' });
     throw Object.assign(Error('Extension unavailable on machine'), { code: 'not_found' });
   });
   const container = document.body.appendChild(document.createElement('div'));
@@ -455,12 +456,20 @@ it('renders inline unavailable state instead of crashing when switching PluginCo
 });
 
 it('shows a visible error fallback instead of going blank when a settings page throws during render', async () => {
-  const { scopedSlots, PluginInstallationSettings } =
-    await import('../src/plugins/shell-surfaces');
+  const { scopedSlots, PluginInstallationSettings } = await import('../src/plugins/shell-surfaces');
   const scope = new AbortController();
   const source = JSON.stringify(['broken', 'workspace', 'v1']);
   const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-  scopedSlots('ws', source, {} as never, scope.signal, 'workspace', undefined, 'broken', '1.0')(
+  scopedSlots(
+    'ws',
+    source,
+    {} as never,
+    scope.signal,
+    'workspace',
+    undefined,
+    'broken',
+    '1.0'
+  )(
     'workspaceSettings',
     'broken-page',
     () => {
@@ -572,7 +581,8 @@ it('keeps the InstaBox settings page usable when switching to an offline, disabl
         machineId: 'm-disabled',
       },
     };
-    owner.setOnlineMachines(['m-online', 'm-disabled', 'm-no-ext']);
+    owner.setOnlineMachines(['m-online', 'm-disabled', 'm-no-ext', 'm-remote-local-only']);
+    owner.setLocalOnlyMachines(['m-remote-local-only']);
     await owner.update([...builtins, onlineMachineHalf as never, disabledMachineHalf as never]);
     reads.publish({
       machines: [
@@ -591,6 +601,12 @@ it('keeps the InstaBox settings page usable when switching to an offline, disabl
         {
           machine: { workspaceId: workspace, machineId: 'm-no-ext' } as never,
           name: 'ONLINE-NO-EXT',
+          presence: 'online',
+          agentConfigs: [],
+        },
+        {
+          machine: { workspaceId: workspace, machineId: 'm-remote-local-only' } as never,
+          name: 'ONLINE-REMOTE',
           presence: 'online',
           agentConfigs: [],
         },
@@ -623,9 +639,9 @@ it('keeps the InstaBox settings page usable when switching to an offline, disabl
       ],
     });
 
-    const entry = owner.installations().find(
-      (item) => item.pluginId === 'instabox' && item.sourceKey === 'workspace'
-    )!;
+    const entry = owner
+      .installations()
+      .find((item) => item.pluginId === 'instabox' && item.sourceKey === 'workspace')!;
     await act(async () =>
       root.render(withTestI18n(<PluginInstallationSettings entry={entry} />, i18n))
     );
@@ -656,6 +672,13 @@ it('keeps the InstaBox settings page usable when switching to an offline, disabl
     await openSelectAndChoose('ONLINE-NO-EXT');
     expect(container.querySelector('button[aria-label="Machine"]')).not.toBeNull();
     expect(container.textContent).toContain('not available on the selected machine');
+
+    // Switch to a remote machine in a non-E2EE workspace: tells the user to configure locally.
+    await openSelectAndChoose('ONLINE-REMOTE');
+    expect(container.querySelector('button[aria-label="Machine"]')).not.toBeNull();
+    expect(container.textContent).toContain(
+      'Configure this extension directly on the selected machine.'
+    );
   } finally {
     await act(async () => root.unmount());
     container.remove();
@@ -1400,9 +1423,8 @@ it('replaces router history when opening or closing a plugin panel on the active
     RouterProvider,
     useRouter,
   } = await import('@tanstack/react-router');
-  const { buildPluginPanelCloseNavigation, usePluginNavigation } = await import(
-    '../src/plugins/routed-navigation'
-  );
+  const { buildPluginPanelCloseNavigation, usePluginNavigation } =
+    await import('../src/plugins/routed-navigation');
 
   let openPlugin: ReturnType<typeof usePluginNavigation> | null = null;
   let closeActivePanel: (() => void) | null = null;
@@ -1451,10 +1473,16 @@ it('replaces router history when opening or closing a plugin panel on the active
 
     // Opening a panel on the SAME session replaces history instead of pushing.
     await act(async () => {
-      openPlugin!('demo', 'inspector', 'panel', { tab: 'logs' }, {
-        machineId: 'm1',
-        sessionId: 'sess-2',
-      });
+      openPlugin!(
+        'demo',
+        'inspector',
+        'panel',
+        { tab: 'logs' },
+        {
+          machineId: 'm1',
+          sessionId: 'sess-2',
+        }
+      );
       await router.load();
     });
     expect(history.length).toBe(2);

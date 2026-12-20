@@ -59,6 +59,43 @@ afterEach(() => {
 });
 
 describe('createWorkspaceMachineRpcFacade', () => {
+  it('marks missing non-E2EE remote plugin transport as local_only', async () => {
+    const plaintextFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: false,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw Error('plaintext cloud plugin RPC must not be called');
+      },
+    });
+    await expect(
+      plaintextFacade.requestPlugin(remoteMachineId, { method: 'plugin/catalog', params: {} })
+    ).rejects.toMatchObject({ message: 'Plugin transport unavailable', code: 'local_only' });
+
+    const encryptedFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw Error('plaintext cloud plugin RPC must not be called');
+      },
+    });
+    await expect(
+      encryptedFacade.requestPlugin(remoteMachineId, { method: 'plugin/catalog', params: {} })
+    ).rejects.toMatchObject({
+      message: 'Plugin transport unavailable',
+      code: 'transport_unavailable',
+    });
+  });
+
   it('routes plugin control through encrypted transport and rejects oversized UTF-8 invocations', async () => {
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,

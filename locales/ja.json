@@ -7972,6 +7972,7 @@
   "settings.plugins.declarative": "宣言的な機能追加",
   "settings.plugins.caps": "要求された機能:",
   "settings.plugins.failed": "プラグインの操作に失敗しました",
+  "settings.plugins.machineLocalOnly": "この拡張機能は選択したマシン上で直接設定してください。",
   "settings.plugins.machineOffline": "このマシンはオフラインです。設定を表示または編集するには接続してください。",
   "settings.plugins.machineUnavailable": "選択したマシンではこの拡張機能を利用できません。",
   "settings.plugins.surfaceCrashed": "この拡張機能の設定画面の表示に失敗しました。",

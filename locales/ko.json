@@ -7972,6 +7972,7 @@
   "settings.plugins.declarative": "선언적 기능 기여",
   "settings.plugins.caps": "요청된 기능:",
   "settings.plugins.failed": "플러그인 작업에 실패했습니다",
+  "settings.plugins.machineLocalOnly": "이 확장은 선택한 머신에서 직접 구성하세요.",
   "settings.plugins.machineOffline": "이 머신은 오프라인입니다. 설정을 보거나 편집하려면 연결하세요.",
   "settings.plugins.machineUnavailable": "선택한 머신에서 이 확장을 사용할 수 없습니다.",
   "settings.plugins.surfaceCrashed": "이 확장 설정 화면을 렌더링하지 못했습니다.",
