@@ -9,11 +9,16 @@ import { RoutedSurface } from '../src/plugins/shell-surfaces';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, useState } from 'react';
 import { SessionRow, type SessionSummary } from '@lody/plugin-sdk/client';
+import { buildStatusViewTiers } from '@lody/shared';
 import { createProductionSurfaces } from '../src/plugins/surface-factory';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 
 import { LoroSidebar, type LoroSidebarProps } from '../src/components/loro-sidebar';
+import {
+  toStatusViewSession,
+  type SidebarUpdatedItem,
+} from '../src/components/sidebar-updated-session-list';
 import { ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { initI18n } from '../src/i18n';
 import { moveRowIntoSection } from '../src/components/pinned-rows-dnd';
@@ -91,6 +96,141 @@ describe('LoroSidebar pinned section', () => {
   const flushFrame = async () => {
     await vi.advanceTimersByTimeAsync(40);
   };
+
+  const menuItems = () => Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+  const openSectionMenu = async (label: string) => {
+    const header = Array.from(container!.querySelectorAll('[data-sidebar-section-header]')).find(
+      (row) => row.textContent?.includes(label)
+    );
+    const trigger = header?.querySelector<HTMLElement>('button[aria-label="Section actions"]');
+    expect(trigger, label).toBeTruthy();
+    flushSync(() => {
+      trigger!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+      trigger!.click();
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    return menuItems();
+  };
+
+  it('marks only unread conversations in the folded section, including rows beyond the preview', async () => {
+    const now = Date.parse('2026-11-20T00:00:00Z');
+    vi.setSystemTime(now);
+    const focus = Array.from({ length: 25 }, (_, index) => ({
+      ...pinnedItem,
+      isPinned: false,
+      id: `focus-${index}`,
+      hasUnreadMessages: index !== 5,
+    }));
+    const later = {
+      ...pinnedItem,
+      isPinned: false,
+      id: 'later',
+      hasUnreadMessages: true,
+      snoozedUntil: now + 60_000,
+    };
+    const unread = new Set(
+      [...focus.filter((row) => row.hasUnreadMessages), later, pinnedItem].map((row) => row.id)
+    );
+    renderSidebar({
+      organizeMode: 'status',
+      pinnedItems: [{ ...pinnedItem, hasUnreadMessages: true }],
+      updatedItems: [...focus, later],
+      updatedBucketsCollapsed: { focus: true },
+      onToggleUpdatedBucket: () => {},
+      onDropFocusItem: () => {},
+      onMarkSectionRead: (ids) => ids.forEach((id) => unread.delete(id)),
+      onArchiveSettled: () => {},
+    });
+    expect(container?.querySelector('[data-sidebar-updated-id="focus-0"]')).toBeNull();
+    const items = await openSectionMenu('Focus');
+    expect(items.map((item) => item.textContent)).toEqual(['Mark all as read']);
+    flushSync(() => items[0]!.click());
+    await flushFrame();
+    expect([...unread]).toEqual(['later', pinnedItem.id]);
+    const pinnedMenu = await openSectionMenu('Pinned');
+    flushSync(() => pinnedMenu.find((entry) => entry.textContent === 'Mark all as read')!.click());
+    await flushFrame();
+    expect([...unread]).toEqual(['later']);
+    const laterMenu = await openSectionMenu('Later');
+    flushSync(() => laterMenu[0]!.click());
+    expect(unread.size).toBe(0);
+  });
+
+  it.each([
+    ['status', 'Archive conversations older than 30 days', ['old']],
+    ['updated', 'Archive conversations older than 7 days', ['old', 'exactly-30', 'week']],
+    [
+      'workspace',
+      'Archive all conversations',
+      ['old', 'exactly-30', 'week', 'exactly-7', 'recent'],
+    ],
+  ] as const)(
+    'archives only eligible Settled conversations in %s mode',
+    async (organizeMode, action, expected) => {
+      const now = Date.parse('2026-11-20T00:00:00Z');
+      vi.setSystemTime(now);
+      const day = 86_400_000;
+      const settled = (id: string, days: number): SidebarUpdatedItem => ({
+        ...pinnedItem,
+        id,
+        isPinned: false,
+        title: id,
+        latestMessageAt: new Date(now - 90 * day),
+        settledAt: now - days * day,
+      });
+      const rows: SidebarUpdatedItem[] = [
+        settled('old', 31),
+        settled('exactly-30', 30),
+        settled('week', 8),
+        settled('exactly-7', 7),
+        settled('recent', 1),
+        { ...settled('resumed', 31), latestMessageAt: new Date(now) },
+        {
+          ...settled('read-only', 31),
+          sharing: {
+            visibility: 'team',
+            access: 'read',
+            canManage: false,
+            machineId: null,
+            localProjectId: null,
+            machineName: null,
+            projectName: null,
+          },
+        },
+      ];
+      const archived = new Set<string>();
+      renderSidebar({
+        organizeMode,
+        updatedItems: rows,
+        statusTiers: buildStatusViewTiers(rows.map(toStatusViewSession), now),
+        updatedBucketsCollapsed: { settled: true },
+        onToggleUpdatedBucket: () => {},
+        onMarkSectionRead: () => {},
+        onArchiveSettled: (targets) => {
+          for (const target of targets) {
+            expect(target.settledAt).toBe(rows.find((row) => row.id === target.id)?.settledAt);
+            archived.add(target.id);
+          }
+        },
+      });
+      const items = await openSectionMenu('Settled');
+      expect(items.map((item) => item.textContent)).toEqual(['Mark all as read', 'Archive']);
+      expect(items[0]?.getAttribute('aria-disabled')).toBe('true');
+      flushSync(() => {
+        items[1]!.focus();
+        items[1]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      });
+      await flushFrame();
+      const archiveOptions = menuItems().filter((item) => item.textContent?.startsWith('Archive '));
+      expect(archiveOptions.map((item) => item.textContent)).toEqual([
+        'Archive conversations older than 30 days',
+        'Archive conversations older than 7 days',
+        'Archive all conversations',
+      ]);
+      flushSync(() => archiveOptions.find((item) => item.textContent === action)!.click());
+      expect(archived).toEqual(new Set(expected));
+    }
+  );
 
   it('keeps plugin navigation alongside a selected view and restores native sessions on disable', () => {
     const controller = new AbortController();

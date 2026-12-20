@@ -168,6 +168,11 @@ import {
 } from '@/components/sessions/parent-conversation-picker-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { sidebarRowPropsEqual, sidebarRowValueEqual } from '@/lib/sidebar-row-identity';
+import {
+  SidebarSectionMenu,
+  type ArchiveSettled,
+  type MarkSectionRead,
+} from './sidebar-section-menu';
 
 export type SidebarUpdatedItemKind = SidebarRowKind;
 
@@ -602,7 +607,9 @@ export type SidebarUpdatedSessionListProps = {
    * instead — it must stay reachable in every state.
    */
   headerAction?: ReactNode;
-  headerMenu?: ReactNode;
+  headerMenuItems?: ReactNode;
+  onMarkSectionRead?: MarkSectionRead;
+  onArchiveSettled?: ArchiveSettled;
   /**
    * Updated organize mode mixes sessions from every project into one recency
    * list, so top-level rows show a second line: folder / GitHub owner mark +
@@ -706,7 +713,9 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
   onShowMore,
   onShowLess,
   headerAction,
-  headerMenu,
+  headerMenuItems,
+  onMarkSectionRead,
+  onArchiveSettled,
   showProjectContext = false,
   grouping = 'recency',
   statusTiers,
@@ -909,7 +918,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
       >
         {buckets.map((bucket, bucketIndex) => {
           const bucketHeaderAction = bucketIndex === 0 ? headerAction : null;
-          const bucketHeaderMenu = bucketIndex === 0 ? headerMenu : null;
+          const extraMenuItems = bucketIndex === 0 ? headerMenuItems : null;
           const collapsed = isSidebarBucketCollapsed(bucket.key, collapsedBuckets);
           const handleToggle = () => {
             if (!canToggleBucket) return;
@@ -955,6 +964,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                       onToggleBucket={toggleFocusBucket}
                       toggleBucketLabel={toggleBucketLabel}
                       headerAction={bucketHeaderAction}
+                      onMarkSectionRead={onMarkSectionRead}
                       onSelectItem={onSelectItem}
                       onArchiveItem={onArchiveItem}
                       onMarkItemUnread={onMarkItemUnread}
@@ -1027,7 +1037,23 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                     label={headerLabel}
                     collapsed={collapsed}
                     activity={collapsedActivity}
-                    menu={bucketHeaderMenu}
+                    menu={
+                      extraMenuItems || (!isMobile && onMarkSectionRead) ? (
+                        <SidebarSectionMenu
+                          isMobile={isMobile}
+                          onMarkSectionRead={isMobile ? undefined : onMarkSectionRead}
+                          getUnreadIds={() =>
+                            bucket.items
+                              .filter((item) => item.hasUnreadMessages)
+                              .map((item) => item.id)
+                          }
+                          settledItems={bucket.key === 'settled' ? bucket.items : undefined}
+                          onArchiveSettled={onArchiveSettled}
+                        >
+                          {extraMenuItems}
+                        </SidebarSectionMenu>
+                      ) : null
+                    }
                     action={bucketHeaderAction}
                     isMobile={isMobile}
                     toggleLabel={toggleBucketLabel}
