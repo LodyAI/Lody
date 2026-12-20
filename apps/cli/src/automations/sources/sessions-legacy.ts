@@ -4,6 +4,7 @@ import type { SessionAutomationObservation } from '@/session/automation-observat
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { openSessionReadPort } from '@/session/session-backend';
 import { AutomationLedger, automationIdentity } from '../storage/ledger';
+import { makeCompactIdleBoundary } from '../compact-idle-boundary';
 import { observeCapacity } from './capacity';
 
 /** Only completed tool receipts establish a boundary for automatic native continuation. */
@@ -43,6 +44,15 @@ export async function observeSessionTurnLegacy(
       state: fact.outcome === 'completed' ? 'settled' : fact.outcome,
       updatedAt: fact.observedAt,
     });
+  const idleBoundary =
+    fact.compactRuntime && fact.inputPointers
+      ? makeCompactIdleBoundary({
+          assistantTurnId: fact.assistantTurnId,
+          inputConfig: fact.inputConfig,
+          runtime: fact.compactRuntime,
+          inputPointers: fact.inputPointers,
+        })
+      : undefined;
   const event: AutomationEvent = {
     id: automationIdentity(fact.sessionId, fact.turnId, fact.assistantTurnId, 'finalized'),
     source: `session/${fact.sessionId}`,
@@ -57,6 +67,7 @@ export async function observeSessionTurnLegacy(
       outcome: fact.outcome,
       released: fact.released,
       finalized: fact.finalized,
+      ...(idleBoundary ? { idleBoundary } : {}),
       ...(fact.context ? { context: fact.context } : {}),
       ...(fact.promptCache ? { promptCache: fact.promptCache } : {}),
     },

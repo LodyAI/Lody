@@ -6584,6 +6584,19 @@ export class SessionExecutionService {
     const { sessionId, sessionDoc, runtime, inbox, inboxInput, inboxBatch, outcome } = options;
     const invocation = runtime.invocation;
     const client = runtime.session?.agentClient;
+    let compactBoundaryMeta:
+      | Pick<
+          SessionMeta,
+          'cliType' | 'agentType' | 'agentConfigId' | 'latestUserMsgId' | 'lastHandledUserMsgId'
+        >
+      | undefined;
+    if (invocation?.requesterUserId && this.automationObservations) {
+      try {
+        compactBoundaryMeta = await sessionDoc.getMetaState();
+      } catch (cause) {
+        this.deps.logger.warn('Automation compact boundary could not be captured', cause);
+      }
+    }
     const observation: SessionAutomationObservation | undefined =
       invocation?.requesterUserId && this.automationObservations
         ? {
@@ -6603,6 +6616,21 @@ export class SessionExecutionService {
                   : 'failed',
             capacityFailure: runtime.capacityFailure,
             inputConfig: invocation.inputConfig,
+            ...(compactBoundaryMeta
+              ? {
+                  compactRuntime: {
+                    cliType: compactBoundaryMeta.cliType,
+                    agentType: compactBoundaryMeta.agentType,
+                    ...(compactBoundaryMeta.agentConfigId
+                      ? { agentConfigId: compactBoundaryMeta.agentConfigId }
+                      : {}),
+                  },
+                  inputPointers: {
+                    latestUserMsgId: compactBoundaryMeta.latestUserMsgId ?? null,
+                    lastHandledUserMsgId: compactBoundaryMeta.lastHandledUserMsgId ?? null,
+                  },
+                }
+              : {}),
             released: false,
             finalized: runtime.finalizeCompleted || runtime.failureFinalized === true,
             observedAt: Date.now(),

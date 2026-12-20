@@ -1,4 +1,5 @@
 import {
+  getPendingUserTurnActivationId,
   getSessionRoomId,
   hasPendingUserTurnActivation,
   isLoroRepoDocDeleted,
@@ -23,6 +24,7 @@ export type AutomationSessionAdmission = {
 export type SessionEditAccess = 'yes' | 'no' | 'unknown';
 export type SessionNativeActivity = 'idle' | 'running' | 'background';
 export type AutomationWorkBoundary = 'settlement' | 'compaction';
+export type LatestAssistantBoundary = 'current' | 'changed' | 'unavailable';
 
 /** Existing Session owner; Automations cannot commit lifecycle changes through metadata alone. */
 export class SessionAutomationAuthority {
@@ -32,6 +34,7 @@ export class SessionAutomationAuthority {
       execution: SessionExecutionService;
       machineId: string;
       hasOtherWork(sessionId: SessionId): boolean;
+      hasOtherWorkExcluding(sessionId: SessionId, turnId: string): boolean;
       hasGoal(sessionId: SessionId): Promise<boolean>;
       nativeActivity(sessionId: SessionId): SessionNativeActivity;
       author(sessionId: SessionId): string | undefined;
@@ -140,7 +143,8 @@ export class SessionAutomationAuthority {
     userId: string,
     ignoreBarrier = false,
     excludingInvocationId?: string,
-    workBoundary: AutomationWorkBoundary = 'settlement'
+    workBoundary: AutomationWorkBoundary = 'settlement',
+    excludingTurnId?: string
   ): Promise<ConditionObservation> {
     if (meta.machineId !== this.deps.machineId)
       return { value: 'unknown', reason: 'owner_unavailable' };
@@ -154,13 +158,22 @@ export class SessionAutomationAuthority {
       execution.hasActiveTurn ||
       execution.hasBlockingPendingCreate ||
       (!ignoreBarrier && execution.hasRewriteBarrier) ||
-      this.deps.hasOtherWork(meta.id)
+      (excludingTurnId
+        ? this.deps.hasOtherWorkExcluding(meta.id, excludingTurnId)
+        : this.deps.hasOtherWork(meta.id))
     )
       return { value: 'no', reason: 'session_work_active' };
-    if (hasPendingUserTurnActivation(meta)) return { value: 'no', reason: 'input_pending' };
+    const pendingActivationId = getPendingUserTurnActivationId(meta);
+    if (pendingActivationId !== undefined && pendingActivationId !== excludingTurnId)
+      return { value: 'no', reason: 'input_pending' };
     const doc = await this.deps.manager.getOrCreateSessionDoc(meta.id);
     const backend = await createSessionBackend(doc, meta);
-    if ((await backend.getMessageQueue()).length) return { value: 'no', reason: 'queue_pending' };
+    if (
+      (await backend.getMessageQueue()).some(
+        (item) => item.userTurnId !== excludingTurnId || item.operationId !== excludingInvocationId
+      )
+    )
+      return { value: 'no', reason: 'queue_pending' };
     if (await this.deps.hasGoal(meta.id)) return { value: 'no', reason: 'goal_active' };
     if (this.pendingAutomationWork?.(meta.id, excludingInvocationId, workBoundary))
       return { value: 'no', reason: 'automation_work_pending' };
@@ -196,6 +209,70 @@ export class SessionAutomationAuthority {
       if (result.value !== 'yes') return result;
     }
     return { value: 'yes', reason: 'group_settled' };
+  }
+  async settledForQueuedCompaction(
+    rootId: SessionId,
+    userId: string,
+    excludingInvocationId: string,
+    excludingTurnId: string
+  ): Promise<ConditionObservation> {
+    const group = await readSessionOperationTargets(this.deps.manager.repo, rootId, 'archive');
+    for (const meta of group) {
+      const rootInput = meta.id === rootId ? excludingTurnId : undefined;
+      const result = await this.inspect(
+        meta,
+        userId,
+        meta.id === rootId,
+        excludingInvocationId,
+        'compaction',
+        rootInput
+      );
+      if (result.value !== 'yes') return result;
+    }
+    return { value: 'yes', reason: 'group_settled' };
+  }
+  /**
+   * Observe the actual newest assistant row without falling back past an
+   * unavailable or unfinished latest row. The bounded scan is retriable when it
+   * cannot establish a boundary.
+   */
+  async latestAssistantBoundary(
+    sessionId: SessionId,
+    assistantTurnId: string
+  ): Promise<LatestAssistantBoundary> {
+    const classify = (
+      rows: readonly import('@lody/shared/session-data').SessionDirectoryRow[]
+    ): LatestAssistantBoundary | undefined => {
+      for (let index = rows.length - 1; index >= 0; index--) {
+        const row = rows[index];
+        if (!row?.scalars) return 'unavailable';
+        if (row.scalars.role !== 'assistant') continue;
+        if (!row.turnId) return 'unavailable';
+        if (row.turnId !== assistantTurnId) return 'changed';
+        return row.scalars.finished === true ? 'current' : 'unavailable';
+      }
+      return undefined;
+    };
+    try {
+      const doc = await this.deps.manager.getOrCreateSessionDoc(sessionId);
+      const backend = await createSessionBackend(doc);
+      const history = backend.history;
+      if (history.readLatestDirectoryPage && history.readOlderDirectoryPage) {
+        let page = await history.readLatestDirectoryPage(40);
+        for (let pages = 0; pages < 4; pages++) {
+          const observed = classify(page.rows);
+          if (observed) return observed;
+          if (pages === 3 || !page.hasMoreOlder || !page.cursor) return 'unavailable';
+          page = await history.readOlderDirectoryPage(page.cursor, 40);
+        }
+        return 'unavailable';
+      }
+      const count = await backend.readHistoryCount();
+      const rows = await backend.readHistoryDirectory(Math.max(0, count - 160), count);
+      return classify(rows) ?? 'unavailable';
+    } catch {
+      return 'unavailable';
+    }
   }
   async archived(rootId: SessionId): Promise<boolean> {
     const targets = await readSessionOperationTargets(this.deps.manager.repo, rootId, 'archive');

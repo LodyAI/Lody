@@ -1,7 +1,7 @@
 import {
   LODY_MAX_CHAIN_DEPTH,
   getMachineRoomId,
-  hasPendingUserTurnActivation,
+  getPendingUserTurnActivationId,
   normalizeSessionTurnInputConfig,
   type ACPSessionId,
   type AgentConfigId,
@@ -50,6 +50,7 @@ import {
   readSessionMeta,
   sessionActionSchema,
 } from './authorization';
+import { compactBoundaryRuntimeMatches } from '../compact-idle-boundary';
 
 export { isDurableSessionDenial } from './authorization';
 export { deliveryRequest } from '../policies/delivery';
@@ -225,19 +226,31 @@ export class AutomationSessionActionsLegacy {
     const meta = await backend.getMetaState();
     if (!meta?.acpSessionId || !meta.agentConfigId)
       return { state: 'blocked', reason: 'native_session_unavailable' };
+    if (compact.idleBoundary && !compactBoundaryRuntimeMatches(compact.idleBoundary, meta))
+      return { state: 'superseded', reason: 'guard:maintenance_config_changed' };
     const capability = await this.manager.getAcpCapabilities(
       this.options.auth.machineId,
       meta.agentConfigId
     );
     if (!supportsNativeCompact(capability?.availableCommands))
       return { state: 'blocked', reason: 'native_compact_unavailable' };
-    const original = await backend.readTurn(compact.idleTurnId);
-    if (original.state !== 'ready')
-      return { state: 'blocked', reason: 'maintenance_input_unavailable' };
+    let frozenInput: SessionTurnInputConfig;
+    if (compact.idleBoundary) {
+      const normalized = normalizeSessionTurnInputConfig(compact.idleBoundary.inputConfig) ?? {};
+      frozenInput = normalized;
+    } else {
+      const original = await backend.readTurn(compact.idleTurnId);
+      if (original.state !== 'ready')
+        return { state: 'blocked', reason: 'maintenance_input_unavailable' };
+      const normalized = normalizeSessionTurnInputConfig(original.turn.inputConfig);
+      if (!normalized) return { state: 'blocked', reason: 'maintenance_input_unavailable' };
+      frozenInput = normalized;
+    }
     const config: SessionTurnInputConfig = {
-      ...normalizeSessionTurnInputConfig(original.turn.inputConfig),
+      ...frozenInput,
       prompt: '/compact',
       inputBlocks: [{ type: 'text', text: '/compact' }],
+      agentConfigId: meta.agentConfigId,
       cliType: meta.cliType,
       agentType: meta.agentType,
       resume: meta.acpSessionId,
@@ -424,9 +437,10 @@ export class AutomationSessionActionsLegacy {
     if (invocation?.ifBusy === 'reject' || receipt.intent.action.kind === 'session.compact') {
       const meta = await backend.getMetaState();
       const queue = await backend.getMessageQueue();
+      const pendingActivationId = meta ? getPendingUserTurnActivationId(meta) : undefined;
       if (
         queue.some((item) => item.operationId !== receipt.id) ||
-        (meta && hasPendingUserTurnActivation(meta) && meta.latestUserMsgId !== receipt.turnId)
+        (pendingActivationId !== undefined && pendingActivationId !== receipt.turnId)
       )
         return {
           state: invocation?.ifBusy === 'reject' ? 'failed' : 'blocked',

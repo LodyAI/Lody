@@ -194,6 +194,11 @@ describe('Automation durability', () => {
     assistantTurnId: `assistant-${index}`,
     userId: 'user',
     inputConfig: {},
+    compactRuntime: { cliType: 'builtin', agentType: 'codex', agentConfigId: 'agent-1' },
+    inputPointers: {
+      latestUserMsgId: `input-${index}`,
+      lastHandledUserMsgId: `input-${index}`,
+    },
     outcome: 'completed',
     released,
     finalized: true,
@@ -202,6 +207,69 @@ describe('Automation durability', () => {
   const manager = {
     repo: { getDocMeta: async () => ({ meta: { machineId: 'machine', userId: 'user' } }) },
   } as unknown as LoroDocumentManager;
+
+  it('freezes only the compact input whitelist and never persists prompt content', async () => {
+    const { ledger } = fixture();
+    const observation = {
+      ...fact(7),
+      inputConfig: {
+        prompt: 'private prompt marker',
+        inputBlocks: [{ type: 'text' as const, text: 'private block marker' }],
+        modelId: 'model-1',
+        modeId: 'mode-1',
+        mcpServerIds: ['server-1' as never],
+        configOptionValues: { reasoning: 'high', fast: true },
+        resume: 'private-native-session' as never,
+        chainDepth: 4,
+        _lodyStandaloneCreate: true as const,
+      },
+    };
+    ledger.stageTurn(observation);
+    await reconcileSessionTurnsLegacy(
+      ledger,
+      manager,
+      () => 'normal',
+      () => {},
+      101
+    );
+    const observed = required(ledger.sessionEvents('session', -1, 200)[0]);
+    expect(observed.data.idleBoundary).toMatchObject({
+      version: 1,
+      assistantTurnId: 'assistant-7',
+      inputConfig: {
+        modelId: 'model-1',
+        modeId: 'mode-1',
+        mcpServerIds: ['server-1'],
+        configOptionValues: { reasoning: 'high', fast: true },
+      },
+    });
+    expect(JSON.stringify(observed)).not.toContain('private prompt marker');
+    expect(JSON.stringify(observed)).not.toContain('private block marker');
+    expect(JSON.stringify(observed)).not.toContain('private-native-session');
+  });
+
+  it('captures an inbox turn boundary from the last handled user pointers', async () => {
+    const { ledger } = fixture();
+    ledger.stageTurn({
+      ...fact(7),
+      turnId: 'inbox:completion:7',
+    });
+    await reconcileSessionTurnsLegacy(
+      ledger,
+      manager,
+      () => 'normal',
+      () => {},
+      101
+    );
+    const observed = required(ledger.sessionEvents('session', -1, 200)[0]);
+    expect(observed.data.idleBoundary).toMatchObject({
+      assistantTurnId: 'assistant-7',
+      inputPointers: {
+        latestUserMsgId: 'input-7',
+        lastHandledUserMsgId: 'input-7',
+      },
+    });
+  });
 
   it('consumes later observations with smaller hashes without restarting or an empty scan', async () => {
     const { ledger } = fixture();

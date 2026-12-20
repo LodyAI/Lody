@@ -299,13 +299,22 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   the agent merges with `gh`. Encrypted workspaces refuse it because no PR poller runs
   there.
 - **Idle compact:** context occupancy must reach the configured threshold. The same
-  idle turn must still be current. The provider preview gates preparation. Before
+  idle turn and its finished assistant boundary must still be current. The finalized
+  observation freezes a versioned whitelist of model, mode, Role, memory, MCP and
+  option selections before Inbox release; prompt content, attachments, provenance and
+  launch overrides never enter the maintenance receipt. New receipts prepare from that
+  snapshot, while receipts written by older builds retain their source-turn read path.
+  The provider preview gates preparation. Before
   sending, the CLI checks the live native Session's commands, waiting up to two
   seconds within the deadline for the first advertisement. An empty list or a
   skill named `compact` prevents automatic submission.
   A passive unmatched condition may keep observing the Session without blocking
   compaction; an active check, matched continuation or managed run still blocks it.
-  New input or the deadline invalidates maintenance. `cacheTtlMs` is an operator
+  Admission rechecks the boundary before queueing and again when execution starts;
+  the latter ignores only this compact input's exact queue/dispatch slot, not later
+  input, active Goals, native work or other Automation work. New input, a newer
+  assistant, runtime drift or the deadline invalidates maintenance. A temporarily
+  unreadable assistant boundary waits within the existing deadline. `cacheTtlMs` is an operator
   estimate, not provider cache evidence or a guaranteed discount. Agents that
   publish cache facts take precedence: Sorbet reports the real expiry deadline in
   its usage metadata, and that deadline replaces the estimate for both the
