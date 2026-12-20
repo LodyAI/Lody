@@ -505,7 +505,7 @@
   "e2ee.accountPair.error.failed": "Error al vincular. Inténtalo de nuevo.",
   "e2ee.accountPair.error.unavailable": "No se pudo conectar con el servicio de Lody en este momento. Tus dispositivos y datos están seguros. Comprueba tu conexión e inténtalo de nuevo.",
   "e2ee.accountPair.request.title": "Agregar este dispositivo a tus espacios de trabajo cifrados",
-  "e2ee.recovery.manage": "Archivo de recuperación y passkeys",
+  "e2ee.recovery.manage": "Recuperación de la cuenta",
   "e2ee.recovery.unavailable": "La recuperación no está disponible en esta plataforma.",
   "e2ee.browserUnlock.help": "Abre con tu Passkey, contraseña de recuperación o archivo de recuperación, o pide a tu teléfono u otro dispositivo aprobado que apruebe este navegador.",
   "e2ee.browserUnlock.personal": "Este es mi propio dispositivo",
@@ -7004,7 +7004,7 @@
   "e2ee.recovery.restorePasskey": "Restaurar con passkey",
   "e2ee.recovery.setupDone": "La recuperación está configurada y probada para este espacio de trabajo.",
   "e2ee.recovery.restore": "Restaurar desde archivo",
-  "e2ee.recovery.restoreNone": "Este archivo no cubre ningún espacio de trabajo que necesite restauración en este dispositivo.",
+  "e2ee.recovery.restoreNone": "Este método de recuperación no cubre ningún espacio de trabajo que necesite restauración en este dispositivo.",
   "e2ee.recovery.restoreProgressTitle": "Progreso de la restauración",
   "e2ee.recovery.restoreStatus.restoring": "Restaurando…",
   "e2ee.recovery.restoreStatus.restored": "Restaurado",
@@ -7013,7 +7013,7 @@
   "e2ee.recovery.restoreStatus.waiting": "Esperando claves",
   "e2ee.recovery.restoreStatus.waitingHelp": "Vuelve a intentarlo en unos momentos.",
   "e2ee.recovery.restoreStatus.notBackedUp": "No está en esta copia",
-  "e2ee.recovery.restoreStatus.notBackedUpHelp": "El archivo de recuperación aún no incluye este espacio.",
+  "e2ee.recovery.restoreStatus.notBackedUpHelp": "La recuperación aún no incluye este espacio.",
   "e2ee.recovery.restoreStatus.failed": "No se pudo restaurar",
   "e2ee.recovery.securityEvents": "Actividad de seguridad reciente en esta cuenta",
   "e2ee.recovery.eventRecovered": "{{time}}: se restauró un nuevo dispositivo con tu archivo de recuperación, passkey o contraseña de recuperación.",
@@ -9035,5 +9035,10 @@
   "e2ee.machineSharing.forkConflict.title": "La ejecución de la máquina se detuvo por un conflicto de bifurcación del registro",
   "e2ee.machineSharing.forkConflict.detail": "Posición {{position}} · local {{local}} · reclamado {{claimed}}",
   "e2ee.machineSharing.forkConflict.resolving": "Resolviendo...",
-  "e2ee.machineSharing.forkConflict.resolve": "Resolver conflicto y reanudar la máquina"
+  "e2ee.machineSharing.forkConflict.resolve": "Resolver conflicto y reanudar la máquina",
+  "e2ee.team.snapshotBudgetExceeded": "El historial de seguridad de este espacio superó el límite de instantáneas de esta invitación. Pide a un administrador un enlace nuevo o pega abajo un ancla de punto de control reciente para continuar.",
+  "e2ee.team.recoveryAnchorLabel": "Ancla de punto de control o nuevo enlace de invitación",
+  "e2ee.team.recoveryAnchorPlaceholder": "Pega un nuevo enlace de invitación o ancla de punto de control",
+  "e2ee.team.recoveryAnchorInvalid": "Esta ancla no es válida o no coincide con este espacio. Pega un nuevo enlace de invitación, el JSON del punto de control o el par de posición y hash.",
+  "e2ee.members.makeMember": "Hacer miembro"
 }

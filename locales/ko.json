@@ -505,7 +505,7 @@
   "e2ee.accountPair.error.failed": "페어링에 실패했습니다. 다시 시도하세요.",
   "e2ee.accountPair.error.unavailable": "지금 Lody 서비스에 연결할 수 없습니다. 기기와 데이터는 안전합니다. 연결을 확인하고 다시 시도하세요.",
   "e2ee.accountPair.request.title": "암호화된 워크스페이스에 이 기기 추가",
-  "e2ee.recovery.manage": "복구 파일 및 Passkey",
+  "e2ee.recovery.manage": "계정 복구",
   "e2ee.recovery.unavailable": "이 플랫폼에서는 복구를 사용할 수 없습니다.",
   "e2ee.browserUnlock.help": "Passkey, 복구 비밀번호 또는 복구 파일로 열거나, 휴대폰 등 승인된 기기에서 이 브라우저를 승인하세요.",
   "e2ee.browserUnlock.personal": "내 개인 기기입니다",
@@ -7003,7 +7003,7 @@
   "e2ee.recovery.restorePasskey": "Passkey로 복원",
   "e2ee.recovery.setupDone": "이 워크스페이스의 복구가 설정되고 테스트되었어요.",
   "e2ee.recovery.restore": "파일에서 복원",
-  "e2ee.recovery.restoreNone": "이 기기에서 복원이 필요한 워크스페이스 중 이 파일로 복구할 수 있는 항목이 없어요.",
+  "e2ee.recovery.restoreNone": "이 기기에서 복원이 필요한 워크스페이스 중 이 복구 방법으로 복구할 수 있는 항목이 없어요.",
   "e2ee.recovery.restoreProgressTitle": "복원 진행 상황",
   "e2ee.recovery.restoreStatus.restoring": "복원 중…",
   "e2ee.recovery.restoreStatus.restored": "복원됨",
@@ -7012,7 +7012,7 @@
   "e2ee.recovery.restoreStatus.waiting": "키 대기 중",
   "e2ee.recovery.restoreStatus.waitingHelp": "잠시 후 다시 시도하세요.",
   "e2ee.recovery.restoreStatus.notBackedUp": "이 백업에 없음",
-  "e2ee.recovery.restoreStatus.notBackedUpHelp": "복구 파일이 아직 이 워크스페이스를 포함하지 않습니다.",
+  "e2ee.recovery.restoreStatus.notBackedUpHelp": "복구 백업이 아직 이 워크스페이스를 포함하지 않습니다.",
   "e2ee.recovery.restoreStatus.failed": "복원할 수 없음",
   "e2ee.recovery.securityEvents": "이 계정의 최근 보안 활동",
   "e2ee.recovery.eventRecovered": "{{time}}: 복구 파일, Passkey 또는 복구 비밀번호로 새 기기가 복원되었어요.",
@@ -9035,5 +9035,10 @@
   "e2ee.machineSharing.forkConflict.title": "원장 포크 충돌로 머신 실행이 중지되었습니다",
   "e2ee.machineSharing.forkConflict.detail": "위치 {{position}} · 로컬 {{local}} · 주장 {{claimed}}",
   "e2ee.machineSharing.forkConflict.resolving": "해결 중...",
-  "e2ee.machineSharing.forkConflict.resolve": "충돌 해결 및 머신 재개"
+  "e2ee.machineSharing.forkConflict.resolve": "충돌 해결 및 머신 재개",
+  "e2ee.team.snapshotBudgetExceeded": "이 워크스페이스의 보안 기록이 현재 초대의 스냅샷 한도를 초과했습니다. 관리자에게 새 초대 링크를 요청하거나 아래에 최신 체크포인트 앵커를 붙여넣어 계속하세요.",
+  "e2ee.team.recoveryAnchorLabel": "체크포인트 앵커 또는 새 초대 링크",
+  "e2ee.team.recoveryAnchorPlaceholder": "새 초대 링크 또는 체크포인트 앵커 붙여넣기",
+  "e2ee.team.recoveryAnchorInvalid": "이 앵커가 유효하지 않거나 이 워크스페이스와 일치하지 않습니다. 새 초대 링크, 체크포인트 JSON 또는 위치와 해시 쌍을 붙여넣으세요.",
+  "e2ee.members.makeMember": "멤버로 변경"
 }

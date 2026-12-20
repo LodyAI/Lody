@@ -505,7 +505,7 @@
   "e2ee.accountPair.error.failed": "ペアリングに失敗しました。もう一度お試しください。",
   "e2ee.accountPair.error.unavailable": "現在 Lody サービスに接続できませんでした。デバイスとデータは安全に保たれています。接続を確認してからもう一度お試しください。",
   "e2ee.accountPair.request.title": "このデバイスを暗号化ワークスペースに追加",
-  "e2ee.recovery.manage": "リカバリーファイルとパスキー",
+  "e2ee.recovery.manage": "アカウントの復元",
   "e2ee.recovery.unavailable": "このプラットフォームではリカバリーを利用できません。",
   "e2ee.browserUnlock.help": "Passkey、復元パスワード、または復元ファイルで開くか、スマホなど承認済みの端末でこのブラウザを承認してください。",
   "e2ee.browserUnlock.personal": "これは自分専用のデバイスです",
@@ -7003,7 +7003,7 @@
   "e2ee.recovery.restorePasskey": "Passkey で復元",
   "e2ee.recovery.setupDone": "このワークスペースのリカバリが設定され、テストが完了しました。",
   "e2ee.recovery.restore": "ファイルから復元",
-  "e2ee.recovery.restoreNone": "このファイルには、このデバイスで復元が必要なワークスペースが含まれていません。",
+  "e2ee.recovery.restoreNone": "この復元方法には、このデバイスで復元が必要なワークスペースが含まれていません。",
   "e2ee.recovery.restoreProgressTitle": "復元の進行状況",
   "e2ee.recovery.restoreStatus.restoring": "復元中…",
   "e2ee.recovery.restoreStatus.restored": "復元済み",
@@ -7012,7 +7012,7 @@
   "e2ee.recovery.restoreStatus.waiting": "鍵を待機中",
   "e2ee.recovery.restoreStatus.waitingHelp": "しばらくしてからもう一度お試しください。",
   "e2ee.recovery.restoreStatus.notBackedUp": "このバックアップに含まれていません",
-  "e2ee.recovery.restoreStatus.notBackedUpHelp": "復元ファイルはまだこのワークスペースを含んでいません。",
+  "e2ee.recovery.restoreStatus.notBackedUpHelp": "復元バックアップはまだこのワークスペースを含んでいません。",
   "e2ee.recovery.restoreStatus.failed": "復元できませんでした",
   "e2ee.recovery.securityEvents": "このアカウントの最近のセキュリティアクティビティ",
   "e2ee.recovery.eventRecovered": "{{time}}: リカバリファイル、Passkey、またはリカバリパスワードを使用して新しいデバイスが復元されました。",
@@ -9035,5 +9035,10 @@
   "e2ee.machineSharing.forkConflict.title": "台帳のフォーク競合によりマシンの実行が停止しました",
   "e2ee.machineSharing.forkConflict.detail": "位置 {{position}} · ローカル {{local}} · 主張 {{claimed}}",
   "e2ee.machineSharing.forkConflict.resolving": "解決中...",
-  "e2ee.machineSharing.forkConflict.resolve": "競合を解決してマシンを再開"
+  "e2ee.machineSharing.forkConflict.resolve": "競合を解決してマシンを再開",
+  "e2ee.team.snapshotBudgetExceeded": "このワークスペースのセキュリティ履歴が、この招待のスナップショット上限を超えました。管理者に新しい招待リンクを依頼するか、下に最近のチェックポイントアンカーを貼り付けて続行してください。",
+  "e2ee.team.recoveryAnchorLabel": "チェックポイントアンカーまたは新しい招待リンク",
+  "e2ee.team.recoveryAnchorPlaceholder": "新しい招待リンクまたはチェックポイントアンカーを貼り付け",
+  "e2ee.team.recoveryAnchorInvalid": "このアンカーは無効か、このワークスペースと一致しません。新しい招待リンク、チェックポイント JSON、または位置とハッシュの組を貼り付けてください。",
+  "e2ee.members.makeMember": "メンバーにする"
 }

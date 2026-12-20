@@ -505,7 +505,7 @@
   "e2ee.accountPair.error.failed": "Не удалось выполнить связывание. Повторите попытку.",
   "e2ee.accountPair.error.unavailable": "Сейчас не удалось подключиться к сервису Lody. Ваши устройства и данные в безопасности. Проверьте подключение и повторите попытку.",
   "e2ee.accountPair.request.title": "Добавить это устройство в ваши зашифрованные рабочие пространства",
-  "e2ee.recovery.manage": "Файл восстановления и Passkey",
+  "e2ee.recovery.manage": "Восстановление аккаунта",
   "e2ee.recovery.unavailable": "Восстановление недоступно на этой платформе.",
   "e2ee.browserUnlock.help": "Откройте с помощью Passkey, пароля восстановления или файла восстановления, либо одобрите этот браузер на телефоне или другом одобренном устройстве.",
   "e2ee.browserUnlock.personal": "Это моё личное устройство",
@@ -7008,7 +7008,7 @@
   "e2ee.recovery.restorePasskey": "Восстановить с помощью Passkey",
   "e2ee.recovery.setupDone": "Восстановление настроено и проверено для этого рабочего пространства.",
   "e2ee.recovery.restore": "Восстановить из файла",
-  "e2ee.recovery.restoreNone": "Этот файл не охватывает ни одного рабочего пространства, требующего восстановления на этом устройстве.",
+  "e2ee.recovery.restoreNone": "Этот способ восстановления не охватывает ни одного рабочего пространства, требующего восстановления на этом устройстве.",
   "e2ee.recovery.restoreProgressTitle": "Ход восстановления",
   "e2ee.recovery.restoreStatus.restoring": "Восстановление…",
   "e2ee.recovery.restoreStatus.restored": "Восстановлено",
@@ -7017,7 +7017,7 @@
   "e2ee.recovery.restoreStatus.waiting": "Ожидание ключей",
   "e2ee.recovery.restoreStatus.waitingHelp": "Повторите попытку чуть позже.",
   "e2ee.recovery.restoreStatus.notBackedUp": "Нет в этой копии",
-  "e2ee.recovery.restoreStatus.notBackedUpHelp": "Файл восстановления пока не включает это пространство.",
+  "e2ee.recovery.restoreStatus.notBackedUpHelp": "Восстановление пока не включает это пространство.",
   "e2ee.recovery.restoreStatus.failed": "Не удалось восстановить",
   "e2ee.recovery.securityEvents": "Недавняя активность безопасности в этом аккаунте",
   "e2ee.recovery.eventRecovered": "{{time}}: новое устройство было восстановлено с помощью файла восстановления, Passkey или пароля восстановления.",
@@ -9175,5 +9175,10 @@
   "e2ee.machineSharing.forkConflict.title": "Выполнение машины остановлено из-за конфликта ветвления реестра",
   "e2ee.machineSharing.forkConflict.detail": "Позиция {{position}} · локально {{local}} · заявлено {{claimed}}",
   "e2ee.machineSharing.forkConflict.resolving": "Устранение...",
-  "e2ee.machineSharing.forkConflict.resolve": "Устранить конфликт и возобновить машину"
+  "e2ee.machineSharing.forkConflict.resolve": "Устранить конфликт и возобновить машину",
+  "e2ee.team.snapshotBudgetExceeded": "История безопасности этого рабочего пространства превысила лимит снимков для этого приглашения. Попросите администратора отправить новую ссылку или вставьте ниже недавний якорь контрольной точки.",
+  "e2ee.team.recoveryAnchorLabel": "Якорь контрольной точки или новая ссылка-приглашение",
+  "e2ee.team.recoveryAnchorPlaceholder": "Вставьте новую ссылку-приглашение или якорь контрольной точки",
+  "e2ee.team.recoveryAnchorInvalid": "Этот якорь недействителен или не соответствует этому рабочему пространству. Вставьте новую ссылку-приглашение, JSON контрольной точки или пару позиции и хеша.",
+  "e2ee.members.makeMember": "Сделать участником"
 }

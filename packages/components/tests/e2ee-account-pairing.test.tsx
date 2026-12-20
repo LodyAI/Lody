@@ -1404,6 +1404,59 @@ describe('automatic pairing product flow', () => {
     }
   });
 
+  it('renders unavailable workspaces below the checklist after verifying the pairing code', async () => {
+    const { E2eeAutomaticPairingInbox } =
+      await import('../src/components/pages/e2ee-automatic-pairing');
+    const review = {
+      id: 'request-unavail',
+      workspaceId: 'w1',
+      workspaceName: 'Synthetic team',
+      deviceName: 'Phone',
+      expiresAt: Date.now() + 600_000,
+      phase: 'waiting' as const,
+    };
+    const verified = {
+      ...review,
+      requestId: 'native-request',
+      workspaces: [
+        { workspaceId: 'w1', name: 'Synthetic team' },
+        { workspaceId: 'w2', name: 'Other team' },
+      ],
+      unavailable: [{ workspaceId: 'w3', name: 'Unavailable team' }],
+    };
+    let done = false;
+    const runtime = {
+      pendingAutomaticPairing: async () => [done ? verified : review],
+      verifyAutomaticPairingCode: async () => {
+        done = true;
+        return verified;
+      },
+      approveAutomaticPairing: async () => {},
+      declineAutomaticPairing: async () => {},
+    } as unknown as E2eeWorkspaceRuntime;
+    await act(async () =>
+      root.render(
+        <E2eeAutomaticPairingInbox runtime={runtime}>
+          <div />
+        </E2eeAutomaticPairingInbox>
+      )
+    );
+    const input = document.querySelector<HTMLInputElement>('[data-testid="e2ee-approval-code"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, CODE);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('[data-testid="e2ee-approval-check"]')!.click()
+    );
+    const list = document.querySelector('[data-testid="e2ee-approval-workspaces"]');
+    const note = document.querySelector('[data-testid="e2ee-approval-unavailable"]');
+    expect(list).not.toBeNull();
+    expect(note).not.toBeNull();
+    expect(note!.textContent).toContain('e2ee.accountPair.approve.unavailable');
+    expect(list!.compareDocumentPosition(note!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it('falls back to execCommand copy and shows manual copy hint when every clipboard path fails', async () => {
     const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
     const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');

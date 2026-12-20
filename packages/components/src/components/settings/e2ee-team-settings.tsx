@@ -307,7 +307,7 @@ function TeamSession({
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [messageNeedsBilling, setMessageNeedsBilling] = useState(false);
-  const [link, setLink] = useState<string | null>(null);
+  const [link, setLink] = useState<{ token: string; url: string; seen: boolean } | null>(null);
   const [approving, setApproving] = useState<string | null>(null);
   const [deliveries, setDeliveries] = useState<E2eeMemberKeyDelivery[]>([]);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -346,17 +346,24 @@ function TeamSession({
         item.applicantName || item.applicantEmail || t('e2ee.team.applicant')
       );
   };
+  const applyRequests = (value: E2eeMemberReplies['pending']) => {
+    remember(value);
+    setData(value);
+    setLink((prev) => {
+      if (!prev) return prev;
+      const present = value.invitations.some((item) => item.token === prev.token);
+      if (present) return prev.seen ? prev : { ...prev, seen: true };
+      return prev.seen ? null : prev;
+    });
+    setMessage((prev) => (prev === t('e2ee.team.loadFailed') ? null : prev));
+  };
   const refresh = async () => {
     const [requestsResult, deliveriesResult] = await Promise.allSettled([
       runtime.memberJoinRequests!(workspaceId),
       runtime.memberKeyDeliveries?.(workspaceId) ?? Promise.resolve(undefined),
     ]);
-    if (requestsResult.status === 'fulfilled') {
-      remember(requestsResult.value);
-      if (current()) {
-        setData(requestsResult.value);
-        setMessage((prev) => (prev === t('e2ee.team.loadFailed') ? null : prev));
-      }
+    if (requestsResult.status === 'fulfilled' && current()) {
+      applyRequests(requestsResult.value);
     }
     if (deliveriesResult.status === 'fulfilled' && deliveriesResult.value && current())
       setDeliveries(deliveriesResult.value.items);
@@ -432,11 +439,10 @@ function TeamSession({
           ]);
           if (disposed) return;
           if (requestsResult.status === 'fulfilled') {
-            remember(requestsResult.value);
-            setData(requestsResult.value);
-            setMessage((prev) => (prev === t('e2ee.team.loadFailed') ? null : prev));
+            applyRequests(requestsResult.value);
           } else {
             setMessage(t('e2ee.team.loadFailed'));
+            setMessageNeedsBilling(false);
           }
           if (deliveriesResult.status === 'fulfilled' && deliveriesResult.value) {
             setDeliveries(deliveriesResult.value.items);
@@ -523,7 +529,7 @@ function TeamSession({
       }
       if (current()) {
         if (mode === 'email') setEmail('');
-        setLink(memberInvitationUrl(offer, linkSecret));
+        setLink({ token: offer.token, url: memberInvitationUrl(offer, linkSecret), seen: false });
         setMessage(t(mode === 'email' ? 'e2ee.team.emailSent' : 'e2ee.team.linkReady'));
       }
       await refresh();
@@ -788,6 +794,17 @@ function TeamSession({
                 {t('workspace.invite.seat.manageBilling')}
               </Button>
             ) : null}
+            {message === t('e2ee.team.loadFailed') ? (
+              <Button
+                type="button"
+                size="small"
+                variant="secondary"
+                data-testid="e2ee-team-load-retry"
+                onClick={() => triggerReadRef.current?.()}
+              >
+                {t('common.retry')}
+              </Button>
+            ) : null}
           </div>
         )}
         <form
@@ -840,7 +857,7 @@ function TeamSession({
                 data-testid="e2ee-invitation-link"
                 aria-label={t('e2ee.team.invitationLink')}
                 readOnly
-                value={link}
+                value={link.url}
                 onFocus={(event) => event.target.select()}
               />
             </div>
@@ -848,7 +865,7 @@ function TeamSession({
               data-testid="e2ee-invitation-link-copy"
               variant="secondary"
               size="small"
-              onClick={() => void copyLink('link', link)}
+              onClick={() => void copyLink('link', link.url)}
             >
               {t(copiedKey === 'link' ? 'e2ee.team.copied' : 'e2ee.team.copyLink')}
             </Button>
@@ -975,7 +992,7 @@ function TeamSession({
                       size="small"
                       disabled={busy || missingLinkSecret}
                       onClick={() => {
-                        if (inviteUrl) setLink(inviteUrl);
+                        if (inviteUrl) setLink({ token: offer.token, url: inviteUrl, seen: true });
                       }}
                     >
                       {t('e2ee.team.showLink')}
@@ -989,6 +1006,8 @@ function TeamSession({
                         void perform(async () => {
                           await runtime.revokeMemberInvitation!(workspaceId, offer.token);
                           deleteMemberInviteLinkSecret(workspaceId, offer.token);
+                          if (current())
+                            setLink((prev) => (prev?.token === offer.token ? null : prev));
                           await refresh();
                         })
                       }
