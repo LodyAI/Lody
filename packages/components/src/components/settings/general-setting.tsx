@@ -1,9 +1,5 @@
-import { useId, useMemo, useState, useEffect, useCallback, type ReactNode } from 'react';
+import { useId, useMemo, useState, useEffect, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import type {
-  GetNotificationPermissionStatusResult,
-  OpenSystemNotificationSettingsResult,
-} from '@lody/shared';
 import { ChevronRight, Trash2 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -13,30 +9,22 @@ import { Switch } from '@lody/ui/switch';
 import { Select } from '@lody/ui/select';
 import { toast } from '@/lib/toast';
 import {
-  electronSessionCompletionNotificationsEnabledAtom,
   electronSuppressMobilePushWhenFocusedAtom,
   mobileKeyboardActionAtom,
   prRemoteImagesEnabledAtom,
   queuedMessageBehaviorAtom,
   sessionSidebarCodeChangesOnlyAtom,
   steerForceInterruptAtom,
-  userAtom,
 } from '@/atoms';
-import { useAtom, useAtomValue } from 'jotai';
+import { useAtom } from 'jotai';
 import { usePlatformCapability } from '@lody/platform/react';
 import { CompactRow, CompactSection } from './compact-layout';
 import { settingContainerClass } from '.';
 import { DesktopAppearanceSettings } from './appearance-setting';
 import { ConversationSearchSettingRow } from './conversation-search-setting-row';
 import { NativeEngineSettingRow } from './native-engine-setting-row';
-import {
-  getPushPermissionState,
-  getPushSubscriptionOptedIn,
-  initPush,
-} from '@/lib/push-notifications';
+import { useNotificationSettings } from '@/components/settings/use-notification-settings';
 import { isNativeAppShell } from '@/lib/native-platform';
-import { usePostHog } from '@/lib/posthog-context';
-import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { ClearCacheConfirmDialog, useClearCache } from './clear-cache';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { isMobileKeyboardAction } from '@/lib/mobile-keyboard-action';
@@ -90,30 +78,6 @@ const styles = stylex.create({
   advancedChevronOpen: { transform: 'rotate(90deg)' },
 });
 
-type ElectronPlatform = 'darwin' | 'win32' | 'linux' | 'unknown';
-
-type ElectronNotificationPermissionStatusResult = GetNotificationPermissionStatusResult;
-
-function normalizeElectronPlatform(platform: string | undefined): ElectronPlatform {
-  if (platform === 'darwin' || platform === 'win32' || platform === 'linux') {
-    return platform;
-  }
-  return 'unknown';
-}
-
-function getDesktopNotificationHintKey(platform: ElectronPlatform): string {
-  switch (platform) {
-    case 'darwin':
-      return 'settings.notifications.desktopHint.darwin';
-    case 'win32':
-      return 'settings.notifications.desktopHint.win32';
-    case 'linux':
-      return 'settings.notifications.desktopHint.linux';
-    default:
-      return 'settings.notifications.desktopHint.unknown';
-  }
-}
-
 /**
  * Fetches a boolean "enabled" Electron setting from the main process on mount and
  * feeds it into local state. No-op outside Electron or before the preload bridge
@@ -154,6 +118,10 @@ function useElectronEnabledSetting(
  * 包含通知、输入和桌面客户端设置，支持移动端响应式布局
  */
 export function GeneralSettingsComponent() {
+  return useIsMobile() ? <MobileGeneralSettings /> : <DesktopGeneralSettings />;
+}
+
+function DesktopGeneralSettings() {
   const { t } = useTranslation();
   const preferenceId = useId();
   const codeChangesLabelId = `${preferenceId}-code-changes-label`;
@@ -164,10 +132,6 @@ export function GeneralSettingsComponent() {
   const prImagesHelperId = `${preferenceId}-pr-images-helper`;
   const notificationLabelId = `${preferenceId}-notification-label`;
   const notificationHelperId = `${preferenceId}-notification-helper`;
-  const postHog = usePostHog();
-  const user = useAtomValue(userAtom);
-  const [electronCompletionNotificationsEnabled, setElectronCompletionNotificationsEnabled] =
-    useAtom(electronSessionCompletionNotificationsEnabledAtom);
   const [suppressMobilePushWhenFocused, setSuppressMobilePushWhenFocused] = useAtom(
     electronSuppressMobilePushWhenFocusedAtom
   );
@@ -184,11 +148,11 @@ export function GeneralSettingsComponent() {
   const [cliAutoStartEnabled, setCliAutoStartEnabled] = useState(true);
   const [cliAutoStartLoading, setCliAutoStartLoading] = useState(false);
   const clearCache = useClearCache();
-  const isMobile = useIsMobile();
   const isElectron = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
-  const autoLaunch = useElectronAutoLaunch(isElectron && !isMobile);
+  const electronPlatform = isElectron ? window.__LODY_PLATFORM__?.os : 'unknown';
+  const autoLaunch = useElectronAutoLaunch(isElectron);
   const isNative = !isElectron && isNativeAppShell();
-  const showMobileInputSettings = isMobile || isNative;
+  const showMobileInputSettings = isNative;
   const selectedMobileKeyboardAction = isMobileKeyboardAction(mobileKeyboardAction)
     ? mobileKeyboardAction
     : 'send';
@@ -201,254 +165,20 @@ export function GeneralSettingsComponent() {
     ],
     [t]
   );
-  const electronPlatform = useMemo(() => {
-    if (!isElectron || typeof window === 'undefined') {
-      return 'unknown';
-    }
-    return normalizeElectronPlatform(window.__LODY_PLATFORM__?.os);
-  }, [isElectron]);
-  const [notificationSupported, setNotificationSupported] = useState(isNative);
-  const [permissionStatus, setPermissionStatus] = useState<NotificationPermission>('default');
-  const [notificationsEnabled, setNotificationsEnabled] = useState(false);
-  const [pushClientReady, setPushReady] = useState(false);
-  const [isProcessing, setIsProcessing] = useState(false);
-  const isSwitchDisabled = isElectron
-    ? !notificationSupported || isProcessing
-    : !notificationSupported || !pushClientReady || isProcessing;
-
-  const readElectronNotificationPermission =
-    useCallback(async (): Promise<ElectronNotificationPermissionStatusResult> => {
-      if (typeof window === 'undefined') {
-        return {
-          supported: false,
-          permission: 'default',
-          source: 'renderer',
-          error: 'Window is not available',
-        };
-      }
-
-      const rendererSupported = 'Notification' in window && typeof Notification === 'function';
-      const rendererPermission: NotificationPermission = rendererSupported
-        ? Notification.permission
-        : 'default';
-
-      const services = getIpcServices();
-      const reader = services
-        ? services.notifications.getPermissionStatus.bind(services.notifications)
-        : undefined;
-      if (reader) {
-        try {
-          const result = await reader();
-          if (
-            result &&
-            typeof result === 'object' &&
-            typeof result.supported === 'boolean' &&
-            (result.permission === 'granted' ||
-              result.permission === 'denied' ||
-              result.permission === 'default')
-          ) {
-            if (
-              result.supported &&
-              result.source === 'renderer' &&
-              result.permission === 'default'
-            ) {
-              return {
-                ...result,
-                supported: rendererSupported,
-                permission: rendererPermission,
-              };
-            }
-            return result;
-          }
-        } catch (error) {
-          return {
-            supported: false,
-            permission: 'default',
-            source: 'renderer',
-            error: error instanceof Error ? error.message : String(error),
-          };
-        }
-      }
-
-      return {
-        supported: rendererSupported,
-        permission: rendererPermission,
-        source: 'renderer',
-      };
-    }, []);
-
-  const readPushSubscriptionEnabled = useCallback(async (): Promise<boolean | undefined> => {
-    if (typeof window === 'undefined' || isElectron) {
-      return undefined;
-    }
-
-    const pushClient = await initPush().catch(() => null);
-    if (!pushClient) {
-      return undefined;
-    }
-    return getPushSubscriptionOptedIn(pushClient);
-  }, [isElectron]);
-
-  const syncNotificationPermission = useCallback(async () => {
-    if (typeof window === 'undefined') {
-      return;
-    }
-
-    if (isElectron) {
-      const result = await readElectronNotificationPermission();
-      setNotificationSupported(result.supported);
-      setPermissionStatus(result.permission);
-      setNotificationsEnabled(
-        result.supported &&
-          result.permission === 'granted' &&
-          electronCompletionNotificationsEnabled
-      );
-      return;
-    }
-
-    if (isNative) {
-      // notificationSupported is seeded from isNative, so it is already true here.
-      try {
-        const pushClient = await initPush();
-        const supported = Boolean(pushClient);
-        setPushReady(supported);
-
-        if (!pushClient) {
-          setPermissionStatus('default');
-          setNotificationsEnabled(false);
-          return;
-        }
-
-        const currentPermission = await getPushPermissionState(pushClient);
-        setPermissionStatus(currentPermission);
-        if (currentPermission !== 'granted') {
-          setNotificationsEnabled(false);
-          return;
-        }
-
-        const pushSubscriptionEnabled = await getPushSubscriptionOptedIn(pushClient);
-        setNotificationsEnabled(pushSubscriptionEnabled ?? false);
-      } catch (error) {
-        console.error('Failed to sync native notification permission', error);
-        setPushReady(false);
-        setPermissionStatus('default');
-        setNotificationsEnabled(false);
-      }
-      return;
-    }
-
-    const supported = 'Notification' in window && typeof Notification === 'function';
-    setNotificationSupported(supported);
-    if (!supported) {
-      setPermissionStatus('default');
-      setNotificationsEnabled(false);
-      return;
-    }
-
-    const currentPermission = Notification.permission;
-    setPermissionStatus(currentPermission);
-    if (currentPermission !== 'granted') {
-      setNotificationsEnabled(false);
-      return;
-    }
-
-    const webPushSubscriptionEnabled = await readPushSubscriptionEnabled();
-    if (typeof webPushSubscriptionEnabled === 'boolean') {
-      setNotificationsEnabled(webPushSubscriptionEnabled);
-      return;
-    }
-
-    if (!pushClientReady) {
-      // Web push status is managed by Push subscription state, not browser permission only.
-      setNotificationsEnabled(false);
-      return;
-    }
-
-    // Keep the previous state if SDK state is temporarily unavailable.
-    setNotificationsEnabled((previous) => previous);
-  }, [
-    electronCompletionNotificationsEnabled,
-    isElectron,
-    isNative,
+  const {
+    notificationSupported,
+    permissionStatus,
+    permissionUnavailable,
+    notificationsEnabled,
     pushClientReady,
-    readElectronNotificationPermission,
-    readPushSubscriptionEnabled,
-  ]);
-
-  useEffect(() => {
-    void syncNotificationPermission();
-
-    if (typeof window === 'undefined') {
-      return undefined;
-    }
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        void syncNotificationPermission();
-      }
-    };
-
-    const handleWindowFocus = () => {
-      void syncNotificationPermission();
-    };
-
-    window.addEventListener('focus', handleWindowFocus);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
-    return () => {
-      window.removeEventListener('focus', handleWindowFocus);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, [syncNotificationPermission]);
-
-  useEffect(() => {
-    if (!isElectron) {
-      return undefined;
-    }
-    void syncNotificationPermission();
-    return undefined;
-  }, [electronCompletionNotificationsEnabled, isElectron, syncNotificationPermission]);
-
-  useEffect(() => {
-    if (isElectron || !pushClientReady) {
-      return undefined;
-    }
-    void syncNotificationPermission();
-    return undefined;
-  }, [isElectron, pushClientReady, syncNotificationPermission]);
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || window.__LODY_ELECTRON__ === true) {
-      return undefined;
-    }
-
-    let active = true;
-    void initPush()
-      .then((pushClient) => {
-        if (!active || !pushClient?.Notifications) {
-          return;
-        }
-        setPushReady(true);
-      })
-      .catch((error: unknown) => {
-        if (!active) {
-          return;
-        }
-        setPushReady(false);
-        console.error('Push init failed', error);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [isElectron]);
+    isProcessing,
+    isSwitchDisabled,
+    desktopHint,
+    handleToggleNotifications,
+  } = useNotificationSettings('settings');
 
   useElectronEnabledSetting(isElectron, 'getPreventSleepEnabled', setPreventSleepEnabled);
   useElectronEnabledSetting(isElectron, 'getCliAutoStartEnabled', setCliAutoStartEnabled);
-
-  const desktopHint = useMemo(() => {
-    return t(getDesktopNotificationHintKey(electronPlatform));
-  }, [electronPlatform, t]);
 
   // The switch already says whether notifications are on. The helper speaks
   // only when something stops them from working, and says what to do about it.
@@ -462,6 +192,7 @@ export function GeneralSettingsComponent() {
         </span>
       );
     }
+    if (permissionUnavailable) return desktopHint;
     if (permissionStatus === 'denied') {
       const status = t(
         isElectron
@@ -490,182 +221,9 @@ export function GeneralSettingsComponent() {
     notificationSupported,
     pushClientReady,
     permissionStatus,
+    permissionUnavailable,
     t,
   ]);
-
-  const openSystemNotificationSettings =
-    useCallback(async (): Promise<OpenSystemNotificationSettingsResult> => {
-      if (typeof window === 'undefined') {
-        return { opened: false, platform: 'unknown', error: 'Window is not available' };
-      }
-
-      const services = getIpcServices();
-      const opener = services
-        ? services.notifications.openSystemSettings.bind(services.notifications)
-        : undefined;
-      if (!opener) {
-        return {
-          opened: false,
-          platform: window.__LODY_PLATFORM__?.os ?? 'unknown',
-          error: 'openSystemNotificationSettings is not available',
-        };
-      }
-
-      try {
-        return await opener();
-      } catch (error) {
-        return {
-          opened: false,
-          platform: window.__LODY_PLATFORM__?.os ?? 'unknown',
-          error: error instanceof Error ? error.message : String(error),
-        };
-      }
-    }, []);
-
-  const handleToggleNotifications = async (checked: boolean) => {
-    if (!notificationSupported) {
-      return;
-    }
-
-    const previousValue = notificationsEnabled;
-    const previousElectronEnabled = electronCompletionNotificationsEnabled;
-    setIsProcessing(true);
-
-    try {
-      if (isElectron) {
-        if (!checked) {
-          setElectronCompletionNotificationsEnabled(false);
-          setNotificationsEnabled(false);
-          return;
-        }
-
-        const initialPermission = await readElectronNotificationPermission();
-        setNotificationSupported(initialPermission.supported);
-        setPermissionStatus(initialPermission.permission);
-        if (!initialPermission.supported) {
-          setElectronCompletionNotificationsEnabled(false);
-          setNotificationsEnabled(false);
-          toast.error(t('settings.notifications.unsupportedDesktop'));
-          return;
-        }
-
-        let currentPermission = initialPermission.permission;
-        if (
-          currentPermission !== 'granted' &&
-          typeof Notification === 'function' &&
-          typeof Notification.requestPermission === 'function'
-        ) {
-          try {
-            currentPermission = await Notification.requestPermission();
-            setPermissionStatus(currentPermission);
-          } catch {
-            currentPermission = initialPermission.permission;
-          }
-        }
-
-        if (currentPermission !== 'granted') {
-          setElectronCompletionNotificationsEnabled(false);
-          setNotificationsEnabled(false);
-          const openResult = await openSystemNotificationSettings();
-          toast.error(t('settings.notifications.permissionDenied'), {
-            description: openResult.opened
-              ? t('settings.notifications.permissionDeniedDescriptionDesktopOpened', {
-                  hint: desktopHint,
-                })
-              : t('settings.notifications.permissionDeniedDescriptionDesktop', {
-                  hint: desktopHint,
-                }),
-          });
-          return;
-        }
-
-        setElectronCompletionNotificationsEnabled(true);
-        setNotificationsEnabled(true);
-        return;
-      }
-
-      if (!pushClientReady) {
-        toast.error(t('settings.notifications.notReady'));
-        return;
-      }
-
-      const pushClient = await initPush();
-      if (!pushClient?.Notifications) {
-        toast.error(t('settings.notifications.notReady'));
-        return;
-      }
-
-      if (checked) {
-        const pushSurface = isNative ? 'native' : 'web';
-        // push/permission_prompt_shown (spec §8f.3, P0, tier A): the Push
-        // OS permission prompt is about to be requested from settings.
-        capturePostHogEvent(postHog, 'push/permission_prompt_shown', {
-          surface: pushSurface,
-          source: 'settings',
-        });
-
-        const result = (await pushClient.Notifications.requestPermission()) ? 'granted' : 'denied';
-        setPermissionStatus(result);
-
-        if (result !== 'granted') {
-          // push/permission_denied (spec §8f.3, P1, tier A).
-          capturePostHogEvent(postHog, 'push/permission_denied', {
-            surface: pushSurface,
-            source: 'settings',
-          });
-          toast.error(t('settings.notifications.permissionDenied'), {
-            description: t('settings.notifications.permissionDeniedDescription'),
-          });
-          setNotificationsEnabled(false);
-          return;
-        }
-
-        // push/permission_granted (spec §8f.3, P1, tier A).
-        capturePostHogEvent(postHog, 'push/permission_granted', {
-          surface: pushSurface,
-          source: 'settings',
-        });
-
-        if (user) {
-          await pushClient.User.PushSubscription.optIn();
-          await pushClient.login(user?.id);
-          const registered = await getPushSubscriptionOptedIn(pushClient);
-          setNotificationsEnabled(registered);
-          if (!registered) throw new Error('Push registration was not confirmed');
-          // push/subscribed + push/token_registered (spec §8f.3, P0/P0): the
-          // backend confirmed this installation for the current login.
-          // Never include the token in analytics.
-          capturePostHogEvent(postHog, 'push/subscribed', {
-            surface: pushSurface,
-            source: 'settings',
-          });
-          capturePostHogEvent(postHog, 'push/token_registered', {
-            surface: pushSurface,
-            source: 'settings',
-          });
-        }
-      } else {
-        await pushClient.User.PushSubscription.optOut();
-        setNotificationsEnabled(false);
-      }
-    } catch (error) {
-      console.error('Failed to toggle notifications', error);
-      toast.error(t('settings.notifications.error'), {
-        description: t('settings.notifications.errorDescription'),
-      });
-      if (isElectron) {
-        setElectronCompletionNotificationsEnabled(previousElectronEnabled);
-        void syncNotificationPermission();
-      } else if (isNative) {
-        void syncNotificationPermission();
-      } else if (typeof window !== 'undefined' && notificationSupported) {
-        setPermissionStatus(Notification.permission);
-      }
-      setNotificationsEnabled(previousValue);
-    } finally {
-      setIsProcessing(false);
-    }
-  };
 
   const handleToggleCliAutoStart = async (checked: boolean) => {
     if (!isElectron || !getIpcServices()) {
@@ -694,8 +252,6 @@ export function GeneralSettingsComponent() {
       setCliAutoStartLoading(false);
     }
   };
-
-  if (isMobile) return <MobileGeneralSettings />;
 
   return (
     <>

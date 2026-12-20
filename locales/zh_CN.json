@@ -4419,7 +4419,7 @@
   "settings.appIcon.default": "默认",
   "settings.appIcon.alternate": "图标 {{number}}",
   "settings.appIcon.error": "无法更新应用图标，请重试。",
-  "settings.notifications.desktopHint.darwin": "macOS：已尝试打开“系统设置 > 通知”，请为 Lody 打开通知权限。",
+  "settings.notifications.desktopHint.darwin": "在「系统设置 → 通知 → {{appName}}」中打开「允许通知」。",
   "settings.notifications.desktopHint.linux": "Linux：请在当前桌面环境的通知设置中为 Lody 开启通知。",
   "settings.notifications.desktopHint.unknown": "请在系统通知设置中为 Lody 开启通知。",
   "settings.notifications.desktopHint.win32": "Windows：已尝试打开“系统 > 通知”，请为 Lody 打开通知权限。",

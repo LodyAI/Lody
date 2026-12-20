@@ -4531,7 +4531,7 @@
   "settings.appIcon.default": "預設",
   "settings.appIcon.alternate": "圖示 {{number}}",
   "settings.appIcon.error": "無法更新應用程式圖示，請再試一次。",
-  "settings.notifications.desktopHint.darwin": "macOS：系統應該會自動開啟「通知」設定頁面，請允許 Lody 傳送通知。",
+  "settings.notifications.desktopHint.darwin": "在「系統設定 → 通知 → {{appName}}」中開啟「允許通知」。",
   "settings.notifications.desktopHint.linux": "Linux：請開啟您桌面環境的通知設定，並允許 Lody 傳送通知。",
   "settings.notifications.desktopHint.unknown": "請開啟系統通知設定，並允許 Lody 傳送通知。",
   "settings.notifications.desktopHint.win32": "Windows：系統應該會自動開啟「通知」設定頁面，請開啟 Lody 的通知權限。",
