@@ -18,6 +18,7 @@ mod at_rest;
 mod custody;
 mod intent;
 mod lifecycle;
+mod member_admission;
 mod ops;
 mod pairing;
 mod pins;

@@ -31,6 +31,9 @@ export interface E2eeMemberManagement {
   /** Replaces the workspace key after a removal, when this device may sign it. Explicit
    * only: the remove dialog offers it as a checked choice the person confirms. */
   rotate?(): Promise<void>;
+  /** True when `remove` already publishes the next epoch in the same record, so the
+   * remove dialog must not offer or invoke a redundant second `rotate()` call. */
+  removalRotatesKey?: boolean;
   /** Owner-only: hands ownership to this member; the current owner becomes an admin. */
   transfer?(membershipId: string): Promise<void>;
 }
@@ -232,7 +235,7 @@ export function E2eeMemberActions(props: {
             <li>{t('e2ee.members.removeEffectFuture', { name: props.name })}</li>
             <li>{t('e2ee.members.removeEffectHistory', { name: props.name })}</li>
           </ul>
-          {management.rotate && (
+          {management.rotate && !management.removalRotatesKey && (
             <label {...stylex.props(styles.rotate)}>
               <Checkbox
                 checked={rotateAfter}
@@ -259,7 +262,8 @@ export function E2eeMemberActions(props: {
               onClick={() => {
                 void run(async () => {
                   await management.remove(member.membershipId);
-                  if (rotateAfter && management.rotate) await props.replaceKey(management.rotate);
+                  if (rotateAfter && management.rotate && !management.removalRotatesKey)
+                    await props.replaceKey(management.rotate);
                 }, true);
               }}
             >

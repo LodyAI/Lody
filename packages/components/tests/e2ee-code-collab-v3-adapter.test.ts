@@ -263,7 +263,7 @@ describe('createE2eeCodeCollabV3ReadAdapter (signed E2EE read client)', () => {
     ]);
   });
 
-  it('filters Browse and Files for admin/member while keeping DiffList and Diff, and disables E2EE v3 for guest and unknown roles', async () => {
+  it('filters Browse and Files for admin/member/guest while keeping DiffList and Diff, and disables E2EE v3 for unknown roles', async () => {
     const sampleBytes = new TextEncoder().encode('diff-body\n');
     const sampleDigest = sha256(sampleBytes);
     const sampleBlock = {
@@ -277,7 +277,7 @@ describe('createE2eeCodeCollabV3ReadAdapter (signed E2EE read client)', () => {
       data: encodeCodeCollabV3Base64(sampleBytes),
     };
 
-    let role: VerifiedE2eeMemberRole = 'guest';
+    let role: VerifiedE2eeMemberRole = null;
     const requestEncryptedFeature = vi.fn<
       (req: LocalMachineRpcRequest) => Promise<LocalMachineRpcResponse>
     >(async (req) => {
@@ -340,16 +340,22 @@ describe('createE2eeCodeCollabV3ReadAdapter (signed E2EE read client)', () => {
         params: { sessionId: SESSION_ID },
       })
     ).toBeNull();
-    role = null;
     expect(
-      await adapter.getVerifiedContext({
+      await adapter.sendRequest({
         plane: 'e2ee',
         machineId: MACHINE_ID,
-        params: { sessionId: SESSION_ID },
+        method: 'code-collab/v3-diff',
+        params: {
+          sessionId: SESSION_ID,
+          rootId: 'main',
+          hostInstance: HOST_A,
+          capabilityGeneration: 1,
+          source: { kind: 'current', scope: 'branch' },
+        },
       })
     ).toBeNull();
 
-    for (const nonOwner of ['member', 'admin'] as const) {
+    for (const nonOwner of ['guest', 'member', 'admin'] as const) {
       role = nonOwner;
       expect(
         await adapter.getVerifiedContext({

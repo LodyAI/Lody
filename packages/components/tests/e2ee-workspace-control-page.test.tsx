@@ -450,6 +450,61 @@ describe('encrypted workspace control page reading', () => {
     expect(notice()).toBeNull();
   });
 
+  it('hides the rotate checkbox and skips a second rotate() call when removalRotatesKey is true', async () => {
+    const before = history(vector.anchor);
+    const target = ledgerOverview(before).members.find((m) => m.role !== 'owner')!;
+    const remove = vi.fn(async () => {});
+    const rotate = vi.fn(async () => {});
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    act(() =>
+      root!.render(
+        withTestI18n(
+          <E2eeWorkspaceControlPage
+            workspaceId="w"
+            presentation="members"
+            history={before}
+            loading={false}
+            failure={null}
+            memberManagement={{
+              actorRole: 'owner',
+              removalRotatesKey: true,
+              remove,
+              setRole: async () => {},
+              rotate,
+            }}
+            diagnostics={() => '{}'}
+            onRepairLocal={vi.fn()}
+            onResetProgress={vi.fn()}
+            onLoadMore={vi.fn()}
+            onRefresh={vi.fn()}
+            onBack={vi.fn()}
+          />,
+          testI18n
+        )
+      )
+    );
+    await act(async () =>
+      (
+        document.querySelector(
+          `[data-testid="e2ee-member-manage"][data-membership-id="${target.membershipId}"]`
+        ) as HTMLButtonElement
+      ).click()
+    );
+    await act(async () =>
+      (document.querySelector('[data-testid="e2ee-member-remove"]') as HTMLElement).click()
+    );
+    expect(document.querySelector('[data-testid="e2ee-member-remove-rotate"]')).toBeNull();
+    await act(async () =>
+      (
+        document.querySelector('[data-testid="e2ee-member-remove-confirm"]') as HTMLButtonElement
+      ).click()
+    );
+    expect(remove).toHaveBeenCalledWith(target.membershipId);
+    expect(rotate).not.toHaveBeenCalled();
+  });
+
   it('shows a key replacement running and failing with a retry, each workspace keeping its own', async () => {
     const store = createStore();
     const attempts: { workspaceId: string; fail: (code: string) => void; done: () => void }[] = [];

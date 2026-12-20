@@ -881,6 +881,7 @@ export function ScheduleListView({
   selectedId,
   insetSafeArea = false,
   hideHeader = false,
+  canCreate = true,
   query: controlledQuery,
   initialFilters,
   now = getServerNow(),
@@ -909,6 +910,8 @@ export function ScheduleListView({
   insetSafeArea?: boolean;
   /** Home tab draws search and the new button in its own header. */
   hideHeader?: boolean;
+  /** False for read-only roles (e.g. E2EE Guest) to hide New schedule buttons. */
+  canCreate?: boolean;
   /** When set, the home search text filters this list. */
   query?: string;
   /** Stories and tests start from a given filter. */
@@ -1133,20 +1136,22 @@ export function ScheduleListView({
               value={localQuery}
               onChange={(event) => setLocalQuery(event.target.value)}
             />
-            <Button
-              variant="primary"
-              size="small"
-              xstyle={styles.shrinkless}
-              className={WINDOW_DRAG_EXEMPT_CLASS}
-              onClick={onNew}
-              // The label is the only text and it is hidden on narrow screens.
-              aria-label={t('schedules.new', 'New schedule')}
-            >
-              <Plus {...stylex.props(styles.icon14)} />
-              <span {...stylex.props(styles.newButtonLabel)}>
-                {t('schedules.new', 'New schedule')}
-              </span>
-            </Button>
+            {canCreate ? (
+              <Button
+                variant="primary"
+                size="small"
+                xstyle={styles.shrinkless}
+                className={WINDOW_DRAG_EXEMPT_CLASS}
+                onClick={onNew}
+                // The label is the only text and it is hidden on narrow screens.
+                aria-label={t('schedules.new', 'New schedule')}
+              >
+                <Plus {...stylex.props(styles.icon14)} />
+                <span {...stylex.props(styles.newButtonLabel)}>
+                  {t('schedules.new', 'New schedule')}
+                </span>
+              </Button>
+            ) : null}
           </header>
         )}
 
@@ -1187,10 +1192,17 @@ export function ScheduleListView({
                   'Choose a prompt and a time. Your machine will start a new chat for each run.'
                 )}
               </p>
-              <Button variant="secondary" size="small" xstyle={styles.emptyAction} onClick={onNew}>
-                <Plus {...stylex.props(styles.icon14)} />
-                {t('schedules.new', 'New schedule')}
-              </Button>
+              {canCreate ? (
+                <Button
+                  variant="secondary"
+                  size="small"
+                  xstyle={styles.emptyAction}
+                  onClick={onNew}
+                >
+                  <Plus {...stylex.props(styles.icon14)} />
+                  {t('schedules.new', 'New schedule')}
+                </Button>
+              ) : null}
             </div>
           ) : (
             <>

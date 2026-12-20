@@ -257,6 +257,9 @@ export interface E2eeWorkspaceRuntime
   revokeDeviceAndRotate?(workspaceId: string, signingPublicKey: string): Promise<void>;
   /** Explicit management intent; the host signs once and retains the exact original. */
   removeMember?(workspaceId: string, membershipId: string): Promise<void>;
+  /** True when an owner's `removeMember` publishes the next epoch in the same record
+   * (tag 8), so callers must not trigger a second key rotation after removal. */
+  readonly ownerRemovalRotatesKey?: boolean;
   /** Owner-only Admin promotion/demotion, checked against the latest verified ledger. */
   setMemberRole?(
     workspaceId: string,
