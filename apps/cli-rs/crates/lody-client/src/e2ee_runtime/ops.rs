@@ -1231,11 +1231,48 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
     } else {
         None
     };
-    if let Some(saved) = existing_pending
-        && saved.server_request_id.is_some()
+    if let Some(mut saved) = existing_pending
         && token_opt.as_deref().is_none_or(|t| t == saved.token)
     {
         let ws = WorkspaceId(saved.workspace_id.clone());
+        if saved.server_request_id.is_none() {
+            let cloud = engine.require_cloud_rpc()?;
+            let genesis_bytes = GenesisHash::parse_lowercase_hex(&saved.genesis_hash)
+                .map_err(|_| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "saved pending join contains invalid genesisHash",
+                    )
+                })?
+                .into_bytes();
+            if saved.request_mac.is_none()
+                && let Some(secret) = share_secret_opt.as_deref()
+            {
+                saved.request_mac = Some(compute_join_request_mac(
+                    secret,
+                    &saved.workspace_id,
+                    &saved.genesis_hash,
+                    &saved.token,
+                    &saved.key_package_json,
+                )?);
+                save_pending_join_for_workspace(engine, saved.clone()).await?;
+            }
+            let submitted_val = Box::pin(submit_and_finalize_pending_join(
+                engine,
+                &cloud,
+                &ws,
+                genesis_bytes,
+                saved,
+            ))
+            .await?;
+            if submitted_val["status"].as_str() == Some("committed")
+                && let PendingJoinClaimOutcome::Committed(claimed) =
+                    Box::pin(try_claim_and_unlock_pending_join(engine, &ws)).await?
+            {
+                return encode_s5("e2eeInviteJoin", claimed);
+            }
+            return Ok(submitted_val);
+        }
         match Box::pin(try_claim_and_unlock_pending_join(engine, &ws)).await? {
             PendingJoinClaimOutcome::Committed(claimed) => {
                 return encode_s5("e2eeInviteJoin", claimed);

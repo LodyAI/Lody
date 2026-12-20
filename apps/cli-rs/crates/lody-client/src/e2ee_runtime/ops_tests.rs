@@ -858,6 +858,42 @@ async fn invite_join_without_genesis_record_uses_preview_and_skips_member_only_l
     );
     assert_eq!(joiner_rpc.claim_calls.load(Ordering::SeqCst), 4);
     assert_eq!(joiner_rpc.history_calls.load(Ordering::SeqCst), 0);
+
+    // Lost-ACK symmetric edge case: server_request_id == None (initial submit ACK lost)
+    // AND preview returns unavailable (email invite already consumed). Must idempotently
+    // resubmit the exact saved join material without calling preview.
+    {
+        let mut saved = load_pending_join_for_workspace(&joiner_engine, "ws-invite-p12")
+            .await
+            .expect("load saved")
+            .expect("saved pending join exists");
+        let original_req_id = saved.request_id_hex.clone();
+        saved.server_request_id = None;
+        save_pending_join_for_workspace(&joiner_engine, saved)
+            .await
+            .expect("persist lost-ack pending join");
+        let submit_before = joiner_rpc.submit_calls.load(Ordering::SeqCst);
+        let recovered = joiner_engine
+            .handle_s5_rpc(
+                "e2eeInviteJoin",
+                json!({ "memberOffer": standard_offer_str }),
+            )
+            .await
+            .expect("lost-ack pending join must recover without calling preview");
+        assert_eq!(recovered["workspaceId"], "ws-invite-p12");
+        assert_eq!(recovered["requestId"], original_req_id);
+        assert_eq!(recovered["status"], "pending");
+        assert_eq!(
+            joiner_rpc.preview_calls.load(Ordering::SeqCst),
+            preview_before,
+            "lost-ack recovery must not call preview"
+        );
+        assert_eq!(
+            joiner_rpc.submit_calls.load(Ordering::SeqCst),
+            submit_before + 1
+        );
+        assert_eq!(joiner_rpc.history_calls.load(Ordering::SeqCst), 0);
+    }
     joiner_wire.abort();
 
     // P1-4: Fresh preview omitting genesisRecordHex must fail closed instead of skipping verification.

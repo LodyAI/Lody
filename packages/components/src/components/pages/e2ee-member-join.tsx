@@ -515,6 +515,11 @@ function JoinSession({
 }: Props) {
   const { t } = useTranslation();
   const [request, setRequest] = useState<{ requestId: string; state: string } | null>(null);
+  // Persisted locally before initial submit ACK: stays resumable even if preview is later unavailable.
+  const [unsubmitted, setUnsubmitted] = useState<{
+    requestId: string;
+    offer: E2eeMemberOffer;
+  } | null>(null);
   const [verifyState, setVerifyState] = useState<'idle' | 'sending' | 'sent' | 'failed'>('idle');
   // This device's un-admitted request from another invitation for the same workspace.
   const [otherPending, setOtherPending] = useState<{ requestId: string } | null>(null);
@@ -567,6 +572,7 @@ function JoinSession({
         }
         if (pending?.requestId && sameMemberOffer(pending.offer, offer)) {
           if (pending.joined || pending.submitted !== false) {
+            setUnsubmitted(null);
             setRequest({
               requestId: pending.requestId,
               state: pending.joined ? 'committed' : 'pending',
@@ -575,6 +581,8 @@ function JoinSession({
               setReady(true);
               setUnconfirmed(true);
             }
+          } else {
+            setUnsubmitted({ requestId: pending.requestId, offer: pending.offer });
           }
         } else if (pending?.requestId && !pending.joined) {
           setOtherPending({ requestId: pending.requestId });
@@ -721,11 +729,15 @@ function JoinSession({
     setError(null);
     try {
       const result = await runtime.prepareMemberJoin(
-        memberOfferWithGenesis(offer, available?.genesisRecordHex),
+        memberOfferWithGenesis(
+          offer,
+          available?.genesisRecordHex ?? unsubmitted?.offer.genesisRecordHex
+        ),
         linkSecret ? { linkSecret } : undefined
       );
       clearPendingJoinLinkSecret(offer.token);
       if (current()) {
+        setUnsubmitted(null);
         setOtherPending(null);
         setRequest({ requestId: result.requestId, state: result.state });
       }
@@ -736,10 +748,13 @@ function JoinSession({
         if (current() && pending?.requestId) {
           if (sameMemberOffer(pending.offer, offer)) {
             if (pending.joined || pending.submitted !== false) {
+              setUnsubmitted(null);
               setRequest({
                 requestId: pending.requestId,
                 state: pending.joined ? 'committed' : 'pending',
               });
+            } else {
+              setUnsubmitted({ requestId: pending.requestId, offer: pending.offer });
             }
           } else if (!pending.joined) setOtherPending({ requestId: pending.requestId });
         }
@@ -780,6 +795,7 @@ function JoinSession({
   const memberAlready = alreadyMember || error === 'e2ee.team.alreadyMember';
   const available = preview?.status === 'available' ? preview : null;
   const pinMatches = Boolean(available && sameMemberOffer(available.offer, offer));
+  const hasSavedUnsubmitted = Boolean(unsubmitted);
   const native = Boolean(
     runtime?.prepareMemberJoin && runtime.pendingMemberJoin && runtime.claimMemberJoin
   );
@@ -811,8 +827,8 @@ function JoinSession({
       previewFailure === 'e2ee.team.error.network' ? 'invite.error.network' : previewFailure;
   else if (ready) message = 'e2ee.team.ready';
   else if (alreadyMember && !request) message = 'e2ee.team.alreadyMember';
-  else if (!request && !available) message = 'e2ee.team.inviteExpired';
-  else if (!request && !pinMatches) message = 'e2ee.team.pinMismatch';
+  else if (!request && !hasSavedUnsubmitted && !available) message = 'e2ee.team.inviteExpired';
+  else if (!request && !hasSavedUnsubmitted && !pinMatches) message = 'e2ee.team.pinMismatch';
   else if (webDesktopOnly && !accountId && offerReadyForDesktop)
     message = 'e2ee.team.desktopRequired';
   else if (!accountId) message = 'e2ee.team.signInHelp';
@@ -1080,7 +1096,7 @@ function JoinSession({
                 !ready &&
                 !memberAlready &&
                 !terminal &&
-                pinMatches &&
+                (pinMatches || hasSavedUnsubmitted) &&
                 available?.matchesRecipient !== false &&
                 !request &&
                 !(otherPending && runtime?.cancelPendingMemberJoin) && (

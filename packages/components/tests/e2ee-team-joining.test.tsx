@@ -2551,4 +2551,63 @@ describe('encrypted team joining', () => {
     expect(claimCalls).toBeGreaterThanOrEqual(1);
     expect(button('e2ee.team.openWorkspace')).toBeDefined();
   });
+
+  it('recovers an unsubmitted persisted join even when a consumed email invite preview returns unavailable', async () => {
+    const emailOffer: E2eeMemberOffer = {
+      ...offer,
+      mode: 'email',
+      genesisHash: ledgerVector.anchor,
+    };
+    const persistedOffer: E2eeMemberOffer = {
+      ...emailOffer,
+      genesisRecordHex: ledgerVector.records[0]!.hex,
+    };
+    const savedRequestId = 'b2'.repeat(16);
+    const preparedOffers: E2eeMemberOffer[] = [];
+    let claimCalls = 0;
+
+    const runtime = {
+      pendingMemberJoin: async () => ({
+        offer: persistedOffer,
+        requestId: savedRequestId,
+        submitted: false,
+      }),
+      prepareMemberJoin: async (target: E2eeMemberOffer) => {
+        preparedOffers.push(target);
+        return { requestId: savedRequestId, state: 'committed' as const };
+      },
+      claimMemberJoin: async (_workspaceId: string, requestId: string) => {
+        claimCalls++;
+        expect(requestId).toBe(savedRequestId);
+        return { state: 'committed' as const, ready: true };
+      },
+    };
+
+    await render(
+      <E2eeMemberJoin
+        offer={emailOffer}
+        runtime={runtime}
+        accountId="account"
+        emailVerified
+        preview={{ status: 'unavailable' }}
+        onSignInRequested={() => {}}
+        onEmailVerificationRequested={() => {}}
+        onWorkspaceRequested={() => {}}
+        onHomeRequested={() => {}}
+      />
+    );
+    await settle();
+
+    // Must NOT show expired dead-end; accept button must remain available.
+    expect(container.textContent).not.toContain('e2ee.team.inviteExpired');
+    expect(button('e2ee.team.accept')).toBeDefined();
+
+    // Clicking accept idempotently resubmits using the persisted genesisRecordHex and completes join.
+    await act(async () => button('e2ee.team.accept').click());
+    await settle();
+    expect(preparedOffers).toHaveLength(1);
+    expect(preparedOffers[0]!.genesisRecordHex).toBe(ledgerVector.records[0]!.hex);
+    expect(claimCalls).toBeGreaterThanOrEqual(1);
+    expect(button('e2ee.team.openWorkspace')).toBeDefined();
+  });
 });
