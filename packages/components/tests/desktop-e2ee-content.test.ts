@@ -1159,4 +1159,84 @@ describe('shared portable content lifetime', () => {
       vi.useRealTimers();
     }
   });
+
+  it('settles waiting-key transition and emits epochReady and seal-complete after receiveKey installs the rotated key', async () => {
+    const phases: string[] = [];
+    const sources: Array<'seal' | 'seal-complete' | undefined> = [];
+    let sealAttempts = 0;
+    let readyCount = 0;
+    const access = createDesktopE2eeContent({
+      runtime: {
+        seal: async () => {
+          sealAttempts += 1;
+          if (sealAttempts === 1) throw new Error('e2ee_key-update-required');
+          return {
+            header: Uint8Array.of(3),
+            sealed: Uint8Array.of(9),
+          };
+        },
+        refresh: async () => ({
+          genesisHash: '11'.repeat(32),
+          epoch: 1,
+          length: 4,
+          headHash: '22'.repeat(32),
+          rotationRequired: false,
+          hasCurrentKey: true,
+        }),
+      } as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'ws-waiting-key-receive',
+      genesisHash: '11'.repeat(32),
+      epoch: 0,
+      authToken: () => null,
+      onPhase: (phase) => phases.push(phase),
+      onKeyUpdateRequired: (source) => sources.push(source),
+    });
+    const unsubReady = access.e2ee.epochReady.subscribe(() => {
+      readyCount += 1;
+    });
+    try {
+      const room =
+        access.content.mode === 'protected'
+          ? access.content.resolve({ kind: 'doc', docId: 'session' })
+          : undefined;
+      if (!room || room.mode !== 'protected') throw new Error('expected protected room');
+      const request = {
+        context,
+        plaintext: Uint8Array.of(1),
+        additionalData: () => Uint8Array.of(3),
+      };
+
+      // 1. Epoch rotates -> enters waiting-key.
+      access.updateStatus({ epoch: 1, rotationRequired: false, hasCurrentKey: false });
+      const installed = await access.transition({
+        install: async () => ({ epoch: 1, rotationRequired: false, hasCurrentKey: false }),
+      });
+      expect(installed).toBe(false);
+      expect(access.phase()).toBe('waiting-key');
+      expect(access.needsUpdate()).toBe(true);
+      expect(readyCount).toBe(0);
+
+      // 2. seal() fails -> triggers receiveKey() -> receives new key -> settles waiting-key to ready.
+      await expect(room.config.provider.seal(request)).rejects.toThrow('e2ee_key-update-required');
+      expect(sources).toContain('seal');
+      await vi.waitFor(() => {
+        expect(access.phase()).toBe('ready');
+        expect(access.needsUpdate()).toBe(false);
+        expect(readyCount).toBe(1);
+      });
+      expect(phases[phases.length - 1]).toBe('ready');
+
+      // 3. Subsequent seal() succeeds and emits seal-complete to clear any save-wait notice.
+      await expect(room.config.provider.seal(request)).resolves.toEqual({
+        header: Uint8Array.of(3),
+        sealed: Uint8Array.of(9),
+      });
+      expect(sources).toContain('seal-complete');
+      expect(access.phase()).toBe('ready');
+      expect(access.needsUpdate()).toBe(false);
+    } finally {
+      unsubReady();
+      await access.close();
+    }
+  });
 });

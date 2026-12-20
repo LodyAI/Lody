@@ -39,7 +39,11 @@ import {
   createNativeRemoteHistoryPort,
   observeNativeDoc,
 } from '../src/node/native-docs';
-import { nativeRoomEncryption, nativeWriteOptions } from '../src/node/native-repo';
+import {
+  nativeRoomEncryption,
+  nativeWriteOptions,
+  nativeWriterState,
+} from '../src/node/native-repo';
 import { Flock } from '@loro-dev/flock-wasm';
 import { nativeFlockDocIds } from '../src/native-workspace-meta-ipc';
 import {
@@ -2628,16 +2632,19 @@ describe("a desktop's legacy backlog on the native engine", () => {
 
       await vi.advanceTimersByTimeAsync(1);
       expect(syncIndex).toBe(2);
+      expect(holdSealingCalls).toBe(1);
+      expect(nativeWriterState(fakeClient, 'ws-grace-timer')).toBe('read-only');
       expect(heldEvents).toEqual([{ held: true, missingEpochs: [1] }]);
 
       // Receiving the current key clears sealingHeld and emits held: false once.
       await handle.refresh();
       expect(syncIndex).toBe(3);
+      expect(nativeWriterState(fakeClient, 'ws-grace-timer')).toBe('bound');
       expect(heldEvents).toEqual([
         { held: true, missingEpochs: [1] },
         { held: false, missingEpochs: [] },
       ]);
-      // Close cancels any armed timer so no post-close syncKeyring fires.
+      // Close cancels any armed timer so no post-close syncKeyring or holdSealing fires.
       syncIndex = 0;
       syncReports.splice(0, syncReports.length, {
         mayWrite: true,
@@ -2649,7 +2656,118 @@ describe("a desktop's legacy backlog on the native engine", () => {
       handle.close();
       await vi.advanceTimersByTimeAsync(20_000);
       expect(syncIndex).toBe(1);
+      expect(holdSealingCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('immediately holds sealing and leaves bound state at the 15-min deadline even while a serial reinstall is stalled', async () => {
+    vi.useFakeTimers();
+    try {
+      const heldEvents: Array<{ held: boolean; missingEpochs?: readonly number[] }> = [];
+      let holdSealingCalls = 0;
+      let holdReceivingCalls = 0;
+      let resolveStalledSync!: (report: {
+        mayWrite: boolean;
+        graceRemainingMs?: number;
+        missingEpochs?: readonly number[];
+      }) => void;
+      let syncCall = 0;
+      const wsId = 'ws-grace-stalled-reinstall';
+      const fakeClient = {
+        getNamespaceEncryption: async () => ({ mode: 'encrypted' as const, genesisHash }),
+        setNamespaceEncryption: async () => {},
+        getRemoteStatus: async () => [],
+        keyringReleaseReceiving: async () => {},
+        keyringHoldSealing: async () => {
+          holdSealingCalls += 1;
+        },
+        keyringHoldReceiving: async () => {
+          holdReceivingCalls += 1;
+        },
+        setSnapshotPolicy: async () => {},
+        setLiveTransport: async () => {},
+        setTokenProvider: async () => {},
+        getCapabilities: async () => ({}),
+        configureRemote: async () => {},
+        createRoom: async () => {},
+        flockBatch: async () => {},
+        beginFlockChangesSubscription: () => ({
+          ready: Promise.resolve(),
+          handle: { release: async () => ({ status: 'ok' }) },
+        }),
+        subscribeRemoteStatus: async () => ({ unsubscribe: async () => {} }),
+        onConnectionStateChange: () => () => {},
+      } as unknown as RepoClient;
+
+      const handle = await attachNativeEncryptedWorkspace({
+        client: fakeClient,
+        workspaceId: wsId,
+        genesisHash,
+        writer: 'personal:stalled',
+        contentToken: async () => ({
+          token: 'tok',
+          bucketId,
+          gatewayBaseUrl: baseUrl,
+          expiresIn: 300,
+        }),
+        syncKeyring: async () => {
+          syncCall += 1;
+          if (syncCall === 1) {
+            return { mayWrite: true, graceRemainingMs: 15 * 60_000, missingEpochs: [1] };
+          }
+          if (syncCall === 2) {
+            return await new Promise((resolve) => {
+              resolveStalledSync = resolve;
+            });
+          }
+          return { mayWrite: false, sealingHeld: true, missingEpochs: [1] };
+        },
+        onSealingHeldChange: (held, report) => {
+          heldEvents.push({ held, missingEpochs: report.missingEpochs });
+        },
+        pendingWipe: memoryWipe(),
+        identities: {
+          record: async () => {},
+          list: async () => [],
+          decideRevocation: async () => true,
+          clear: async () => {},
+        },
+        offline: true,
+      });
+
+      expect(nativeWriterState(fakeClient, wsId)).toBe('bound');
       expect(holdSealingCalls).toBe(0);
+      expect(heldEvents).toEqual([]);
+
+      // Start a refresh whose syncKeyring() stalls past the 15-minute budget.
+      const stalledRefresh = handle.refresh();
+      await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
+      expect(syncCall).toBe(2);
+      expect(nativeWriterState(fakeClient, wsId)).toBe('bound');
+      expect(holdSealingCalls).toBe(0);
+      expect(heldEvents).toEqual([]);
+
+      // Crossing the deadline immediately transitions out of bound and holds sealing
+      // without waiting for the stalled serial reinstall and without halting receiving.
+      await vi.advanceTimersByTimeAsync(1);
+      expect(nativeWriterState(fakeClient, wsId)).toBe('read-only');
+      expect(holdSealingCalls).toBe(1);
+      expect(holdReceivingCalls).toBe(0);
+      expect(isNativeNamespaceReceiveHalted(fakeClient, wsId)).toBe(false);
+      expect(heldEvents).toEqual([{ held: true, missingEpochs: [1] }]);
+
+      // Even if the stalled pre-expiry syncKeyring resolves with a stale mayWrite: true,
+      // the invalidated epoch cannot restore bound state; the queued reinstall settles read-only.
+      resolveStalledSync({ mayWrite: true, graceRemainingMs: 60_000, missingEpochs: [1] });
+      await stalledRefresh;
+      await vi.waitFor(() => expect(syncCall).toBe(3));
+      expect(nativeWriterState(fakeClient, wsId)).toBe('read-only');
+      expect(holdReceivingCalls).toBe(0);
+      expect(heldEvents).toEqual([{ held: true, missingEpochs: [1] }]);
+
+      handle.close();
     } finally {
       vi.useRealTimers();
     }

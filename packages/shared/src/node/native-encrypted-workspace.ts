@@ -712,7 +712,6 @@ export async function attachNativeEncryptedWorkspace(
       await applyHalt(false, true);
       return;
     }
-    clearGraceTimer();
     keyringInstalled = false;
     let report: Awaited<ReturnType<NativeEncryptedWorkspaceOptions['syncKeyring']>>;
     try {
@@ -729,23 +728,34 @@ export async function attachNativeEncryptedWorkspace(
       await applyHalt(false, isEffectivelyHalted());
       return;
     }
-    if (mayWrite && graceRemainingMs !== undefined) {
-      armGraceTimer(graceRemainingMs);
+    const graceExpired =
+      mayWrite &&
+      graceRemainingMs !== undefined &&
+      (!Number.isFinite(graceRemainingMs) || graceRemainingMs <= 0);
+    const effectiveMayWrite = mayWrite && !graceExpired;
+    const sealingReport = {
+      ...(missingEpochs ? { missingEpochs } : {}),
+      ...(report.sealEpoch !== undefined ? { sealEpoch: report.sealEpoch } : {}),
+    };
+    if (effectiveMayWrite && graceRemainingMs !== undefined) {
+      armGraceTimer(graceRemainingMs, sealingReport);
+    } else {
+      clearGraceTimer();
     }
-    const heldDueToMissingKey =
-      !mayWrite &&
-      (sealingHeld === true || (sealingHeld === undefined && (missingEpochs?.length ?? 0) > 0));
-    if (heldDueToMissingKey !== lastSealingHeld) {
-      lastSealingHeld = heldDueToMissingKey;
-      try {
-        options.onSealingHeldChange?.(heldDueToMissingKey, {
-          ...(missingEpochs ? { missingEpochs } : {}),
-          ...(report.sealEpoch !== undefined ? { sealEpoch: report.sealEpoch } : {}),
-        });
-      } catch {
-        /* Observational only: never abort keyring installation. */
+    if (graceExpired) {
+      await holdSealingOnEngine();
+      if (closed) return;
+      if (isEffectivelyHalted() || myEpoch !== syncEpoch) {
+        await applyHalt(false, isEffectivelyHalted());
+        return;
       }
     }
+    const heldDueToMissingKey =
+      !effectiveMayWrite &&
+      (graceExpired ||
+        sealingHeld === true ||
+        (sealingHeld === undefined && (missingEpochs?.length ?? 0) > 0));
+    notifySealingHeld(heldDueToMissingKey, sealingReport);
     everInstalled = true;
     keyringInstalled = true;
     clearNativeColdSynced(client, workspaceId);
@@ -757,10 +767,10 @@ export async function attachNativeEncryptedWorkspace(
     }
     await setNativeNamespaceReceiveHalted(client, workspaceId, false);
     if (closed) return;
-    setNativeWriterState(client, workspaceId, mayWrite ? 'bound' : 'read-only');
+    setNativeWriterState(client, workspaceId, effectiveMayWrite ? 'bound' : 'read-only');
     await client.setSnapshotPolicy(workspaceId, {
       ...NATIVE_ENCRYPTED_SNAPSHOT_POLICY,
-      enabled: mayWrite,
+      enabled: effectiveMayWrite,
     });
     if (closed) return;
     if (options.offline) {
@@ -782,7 +792,7 @@ export async function attachNativeEncryptedWorkspace(
       client,
       workspaceId,
       options.contentToken,
-      mayWrite,
+      effectiveMayWrite,
       () => closed || isEffectivelyHalted() || myEpoch !== syncEpoch,
       (bound) => {
         slot = bound;
@@ -855,20 +865,56 @@ export async function attachNativeEncryptedWorkspace(
   let cancelRetry: (() => void) | undefined;
   let cancelGraceTimer: (() => void) | undefined;
   let lastSealingHeld = false;
+  let lastGraceReport:
+    | { readonly missingEpochs?: readonly number[]; readonly sealEpoch?: number }
+    | undefined;
+  const notifySealingHeld = (
+    held: boolean,
+    report?: { readonly missingEpochs?: readonly number[]; readonly sealEpoch?: number }
+  ) => {
+    if (held === lastSealingHeld) return;
+    lastSealingHeld = held;
+    try {
+      options.onSealingHeldChange?.(held, {
+        ...(report?.missingEpochs ? { missingEpochs: report.missingEpochs } : {}),
+        ...(report?.sealEpoch !== undefined ? { sealEpoch: report.sealEpoch } : {}),
+      });
+    } catch {
+      /* Observational only: never abort keyring installation. */
+    }
+  };
   const clearGraceTimer = () => {
     cancelGraceTimer?.();
     cancelGraceTimer = undefined;
+    lastGraceReport = undefined;
   };
-  const armGraceTimer = (delayMs: number) => {
+  const enforceGraceExpiry = () => {
+    cancelGraceTimer = undefined;
+    if (closed || isEffectivelyHalted()) return;
+    const graceReport = lastGraceReport;
+    lastGraceReport = undefined;
+    // Invalidate any in-flight install that started before the budget expired so
+    // it cannot restore `'bound'` or apply a stale pre-expiry keyring report.
+    syncEpoch += 1;
+    setNativeWriterState(client, workspaceId, 'read-only');
+    void holdSealingOnEngine();
+    notifySealingHeld(true, graceReport);
+    void reinstall().catch((error: unknown) => options.onInstallFailure?.(error));
+  };
+  const armGraceTimer = (
+    delayMs: number,
+    report?: { readonly missingEpochs?: readonly number[]; readonly sealEpoch?: number }
+  ) => {
     clearGraceTimer();
     if (closed || isEffectivelyHalted()) return;
-    if (!Number.isFinite(delayMs) || delayMs <= 0) return;
+    if (!Number.isFinite(delayMs)) return;
+    lastGraceReport = report;
+    if (delayMs <= 0) {
+      enforceGraceExpiry();
+      return;
+    }
     const boundedDelay = Math.max(1, Math.min(Math.ceil(delayMs), 2_147_483_647));
-    cancelGraceTimer = timerRetry(() => {
-      cancelGraceTimer = undefined;
-      if (closed || isEffectivelyHalted()) return;
-      void reinstall().catch((error: unknown) => options.onInstallFailure?.(error));
-    }, boundedDelay);
+    cancelGraceTimer = timerRetry(enforceGraceExpiry, boundedDelay);
   };
   const scheduleRetry = options.scheduleRetry ?? timerRetry;
   const armRetry = (force = false) => {

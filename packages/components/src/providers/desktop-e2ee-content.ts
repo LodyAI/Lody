@@ -107,7 +107,9 @@ export function createE2eeContent(input: {
   let prefetchedToken = input.prefetchedStreamsToken;
   let bucketId: string | null = null;
   let statusEpoch = input.epoch;
+  let statusRotationRequired = Boolean(input.rotationRequired);
   let currentKeyMissing = false;
+  let pendingSealKeyUpdate = false;
   let lost: E2eeAccessLoss | null = null,
     closed = false;
   // Close and access loss abort a pending key wait; the room never outlives its owner.
@@ -259,6 +261,18 @@ export function createE2eeContent(input: {
       }
     }
   };
+  const settleTransition = (status: {
+    epoch: number;
+    rotationRequired: boolean;
+    hasCurrentKey: true;
+  }) => {
+    if (closed || lost || !transition.needsUpdate()) return;
+    void transition
+      .transition({
+        install: async () => status,
+      })
+      .catch(() => {});
+  };
   const updateStatus = (status: {
     epoch: number;
     rotationRequired: boolean;
@@ -270,13 +284,28 @@ export function createE2eeContent(input: {
     const previousStatusEpoch = statusEpoch;
     if (status.epoch >= statusEpoch) {
       statusEpoch = status.epoch;
+      statusRotationRequired = status.rotationRequired;
       currentKeyMissing = status.hasCurrentKey === false;
     }
     setMemberRole(status.memberRole ?? null);
     const epochBeforeObserve = lastReadyEpoch;
     const phaseBeforeObserve = lastPhase;
     transition.observe({ ...status, hasCurrentKey: status.hasCurrentKey ?? false });
-    if (transition.needsUpdate()) input.onKeyUpdateRequired?.();
+    const shouldSettleTransition =
+      !lost &&
+      !currentKeyMissing &&
+      status.hasCurrentKey === true &&
+      transition.needsUpdate() &&
+      (transition.phase() === 'waiting-key' || transition.phase() === 'failed');
+    if (shouldSettleTransition) {
+      settleTransition({
+        epoch: status.epoch,
+        rotationRequired: status.rotationRequired,
+        hasCurrentKey: true,
+      });
+    } else if (transition.needsUpdate()) {
+      input.onKeyUpdateRequired?.();
+    }
     if (
       (wasKeyMissing || sawPendingOpen) &&
       status.hasCurrentKey === true &&
@@ -311,12 +340,25 @@ export function createE2eeContent(input: {
               });
             try {
               const value = await (effects ? effects.track('write', seal) : seal());
-              if (currentKeyMissing) {
+              if (
+                currentKeyMissing ||
+                pendingSealKeyUpdate ||
+                transition.needsUpdate() ||
+                transition.phase() !== 'ready'
+              ) {
+                pendingSealKeyUpdate = false;
                 try {
                   input.onKeyUpdateRequired?.('seal-complete');
                 } catch {
                   /* A notice cannot turn a completed save into a failure. */
                 }
+              }
+              if (!closed && !lost && !currentKeyMissing && transition.needsUpdate()) {
+                settleTransition({
+                  epoch: statusEpoch,
+                  rotationRequired: statusRotationRequired,
+                  hasCurrentKey: true,
+                });
               }
               return value;
             } catch (error) {
@@ -333,6 +375,7 @@ export function createE2eeContent(input: {
                     'code' in error &&
                     error.code === 'key-update-required'))
               ) {
+                pendingSealKeyUpdate = true;
                 try {
                   input.onKeyUpdateRequired?.('seal');
                 } catch {
