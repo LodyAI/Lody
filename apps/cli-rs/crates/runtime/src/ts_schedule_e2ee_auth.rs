@@ -1298,13 +1298,19 @@ mod tests {
         let boot_bytes = serde_json::to_vec_pretty(&signed_boot).unwrap();
         std::fs::write(ws_dir.join("remote-bootstrap.json"), &boot_bytes).unwrap();
 
-        // Without binding.json, resolution through the real schedule auth entry point fails closed.
+        // Without binding.json, resolution and the workspace schedule gate fail closed.
+        assert!(runtime.deps.backend.is_none());
         assert_eq!(
             resolve_connected_e2ee_user_id(&runtime, &ws, &genesis_hex),
             None
         );
+        assert_eq!(
+            crate::ts_schedule_sync_gate::evaluate_ts_workspace_gate(&runtime, &ws),
+            crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::Blocked
+        );
 
-        // With matching binding.json + verified signed remote-bootstrap.json, succeeds without credentials.json!
+        // With matching binding.json + verified signed remote-bootstrap.json, succeeds without
+        // credentials.json or backend, advancing past the headless gate to ConnectedSyncPending!
         std::fs::write(
             ws_dir.join("binding.json"),
             serde_json::to_vec(&json!({
@@ -1318,8 +1324,12 @@ mod tests {
             resolve_connected_e2ee_user_id(&runtime, &ws, &genesis_hex).as_deref(),
             Some(account_id)
         );
+        assert_eq!(
+            crate::ts_schedule_sync_gate::evaluate_ts_workspace_gate(&runtime, &ws),
+            crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::ConnectedSyncPending
+        );
 
-        // Tampered signature in remote-bootstrap.json fails closed!
+        // Tampered signature in remote-bootstrap.json fails closed at both auth and gate!
         let mut tampered: Value = serde_json::from_slice(&boot_bytes).unwrap();
         tampered["signature"] = json!("00".repeat(96));
         std::fs::write(
@@ -1331,13 +1341,21 @@ mod tests {
             resolve_connected_e2ee_user_id(&runtime, &ws, &genesis_hex),
             None
         );
+        assert_eq!(
+            crate::ts_schedule_sync_gate::evaluate_ts_workspace_gate(&runtime, &ws),
+            crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::Blocked
+        );
 
-        // Restore valid signed bootstrap, then verify pending_wipe.json fails closed.
+        // Restore valid signed bootstrap, then verify pending_wipe.json fails closed at both!
         std::fs::write(ws_dir.join("remote-bootstrap.json"), &boot_bytes).unwrap();
         std::fs::write(ws_dir.join("pending_wipe.json"), b"{}").unwrap();
         assert_eq!(
             resolve_connected_e2ee_user_id(&runtime, &ws, &genesis_hex),
             None
+        );
+        assert_eq!(
+            crate::ts_schedule_sync_gate::evaluate_ts_workspace_gate(&runtime, &ws),
+            crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::Blocked
         );
     }
 }

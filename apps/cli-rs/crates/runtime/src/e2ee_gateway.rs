@@ -1714,6 +1714,7 @@ impl E2eeRemoteRpcGateway {
                                 params.remove("e2eeIntent");
                                 params.remove("e2ee_intent");
                                 params.remove("rootTurnId");
+                                params.remove("derivedFrom");
                             }
                             executor
                                 .execute_authorized(

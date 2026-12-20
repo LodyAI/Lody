@@ -316,7 +316,12 @@ pub(crate) fn evaluate_ts_workspace_gate(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
 ) -> TsWorkspaceExecutionGate {
-    if runtime.deps.backend.is_none() {
+    if runtime.deps.backend.is_none()
+        && !matches!(
+            runtime.resolve_workspace_mode(workspace_id),
+            Ok(WorkspaceSecurityMode::Encrypted { .. })
+        )
+    {
         return match verify_pure_local_ts_workspace_owner(runtime, workspace_id) {
             Some(owner_user_id) => TsWorkspaceExecutionGate::PureLocal { owner_user_id },
             None => TsWorkspaceExecutionGate::Blocked,
