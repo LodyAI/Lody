@@ -2677,6 +2677,19 @@ describe('Today mobile surface', () => {
     return { store, controller, host, events, done };
   }
 
+  it('a read-only page has no empty-area tap that appends a node', async () => {
+    const ctx = await renderMobile('first');
+    const zone = () => ctx.host.querySelector<HTMLElement>('[data-today-mobile-append]');
+    expect(zone()).not.toBeNull();
+    await act(async () => {
+      ctx.controller.readOnly = true;
+    });
+    const before = ctx.store.outline.getAllNodes().length;
+    zone()?.click();
+    expect(ctx.store.outline.getAllNodes()).toHaveLength(before);
+    ctx.done();
+  });
+
   it('a node selected for its menu leaves the page as it is; only multi-select puts every row in select mode', async () => {
     const ctx = await renderMobile('first\nsecond\nthird');
     const id = (text: string) => ctx.store.outline.getAllNodes().find((n) => n.text === text)!.id;
@@ -3563,6 +3576,47 @@ describe('Today code blocks and node links in the editor', () => {
     expect(cells()?.rows).toEqual([['1', '2']]);
     act(() => reactRoot.unmount());
     host.remove();
+    ctx.done();
+  });
+
+  it('a read-only controller writes no table, code language, block kind or image change', async () => {
+    const { parseTodayPaste } = await import('@lody/shared');
+    const ctx = await mount('x');
+    ctx.store.outline.paste(
+      { kind: 'page-end' },
+      parseTodayPaste('| a | b |\n| --- | --- |\n| 1 | 2 |')
+    );
+    const tableId = ctx.rows().find((row) => row.block?.kind === 'table')!.id;
+    const textId = ctx.rows()[0]!.id;
+    const imageRef = {
+      assetId: 'ta_01JRDVNYTESTAAAAAAAAAAAAAA',
+      transport: 'cloud' as const,
+      mime: 'image/jpeg' as const,
+      bytes: 1000,
+      width: 800,
+      height: 600,
+    };
+    ctx.store.outline.setImage(textId, imageRef as never);
+    const before = JSON.stringify(ctx.store.outline.getAllNodes());
+
+    ctx.controller.readOnly = true;
+    expect(ctx.controller.editTable(ctx.store, tableId, { type: 'insertColumn', index: 1 })).toBe(
+      false
+    );
+    expect(
+      ctx.controller.commitTableCell(ctx.store, tableId, { row: 1, col: 1 }, 'changed', 'next')
+    ).toBeNull();
+    ctx.controller.setCodeLang(ctx.store, tableId, 'ts');
+    ctx.controller.setNodeBlockKind(ctx.store, textId, 'code');
+    ctx.controller.setNodeImageWidth(ctx.store, textId, 320);
+    ctx.controller.setNodeImageAlt(ctx.store, textId, 'renamed');
+    ctx.controller.removeNodeImage(ctx.store, textId);
+    expect(JSON.stringify(ctx.store.outline.getAllNodes())).toBe(before);
+
+    // Writable again, the same calls change the page.
+    ctx.controller.readOnly = false;
+    ctx.controller.removeNodeImage(ctx.store, textId);
+    expect(ctx.store.outline.getNode(textId)?.image).toBeUndefined();
     ctx.done();
   });
 

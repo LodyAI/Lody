@@ -2106,6 +2106,94 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     ).toBe(false);
   });
 
+  it('keeps a demoted E2EE Guest from pausing, deleting or editing its own schedule in the detail view', async () => {
+    const declarations = scheduleDeclarationSigner();
+    store.set(runtimeAtom, {
+      workspaceId,
+      workspaceSlug: 'ws-slug',
+      contentMode: 'e2ee',
+      protectedCodeCollabRole: { get: () => 'read' as const, subscribe: () => () => undefined },
+      repo,
+      signScheduleDeclaration: declarations.signScheduleDeclaration,
+      withScheduleStore: async (_id: string, fn: () => Promise<unknown>) => await fn(),
+      requestSessionLiveStatus: async (mId: MachineId, sId: SessionId) =>
+        await liveStatusResponder(mId, sId),
+    } as unknown as WorkspaceRuntime);
+    const repository = new ScheduleRepository(repo, workspaceId, {
+      protectedContent: true,
+      signDeclaration: declarations.signScheduleDeclaration,
+    });
+    const saved = await repository.save({
+      scheduleId: 'sched-guest',
+      activationId: 'act-guest',
+      activityId: 'ev-guest',
+      actorId: 'owner',
+      now: NOW,
+      create: true,
+      draft: {
+        title: 'Guest Owned Cron',
+        prompt: 'Secret prompt',
+        trigger: { kind: 'interval', everyMs: 3_600_000, anchorAt: new Date(NOW).toISOString() },
+        machineId,
+        agent: { agentConfigId: 'agent-1' },
+        destination: { kind: 'new_session' },
+        misfirePolicy: { kind: 'run_once' },
+        overlapPolicy: 'queue_one',
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+      },
+    });
+    store.set(scheduleRegistryAtom, {
+      workspaceId,
+      rows: await repository.list(),
+      runtimes: [],
+      ready: true,
+    });
+    workspaceHarness.detailDoc = saved;
+    await mountWorkspace('sched-guest');
+
+    // The Guest still owns the schedule, but ownership alone must not unlock writes.
+    const enabledSwitch = document.body
+      .querySelector('[role="dialog"]')
+      ?.querySelector<HTMLButtonElement>('[role="switch"]');
+    expect(enabledSwitch).toBeTruthy();
+    expect(enabledSwitch!.disabled || enabledSwitch!.getAttribute('aria-disabled') === 'true').toBe(
+      true
+    );
+    await act(async () => {
+      enabledSwitch!.click();
+    });
+    await flushUi();
+    expect((await repository.list()).find((r) => r.scheduleId === 'sched-guest')?.enabled).toBe(
+      true
+    );
+
+    const detail = document.body.querySelector<HTMLElement>('[role="dialog"]');
+    expect(detail).toBeTruthy();
+    const more = detail!.querySelector<HTMLButtonElement>(
+      `button[aria-label="${i18nInstance.t('schedules.more', 'More actions')}"]`
+    );
+    expect(more).toBeTruthy();
+    await act(async () => {
+      more!.click();
+    });
+    await flushUi();
+    const deleteItem = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (el) => el.textContent?.includes(en['schedules.delete'])
+    );
+    expect(deleteItem).toBeTruthy();
+    expect(deleteItem!.getAttribute('aria-disabled')).toBe('true');
+    await act(async () => {
+      deleteItem!.click();
+    });
+    await flushUi();
+    expect(findDialog()).toBeNull();
+
+    const saveButton = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent?.trim() === en['schedules.save']
+    );
+    expect(saveButton?.disabled ?? true).toBe(true);
+  });
+
   it('blocks creating, running, and resuming schedules on a hosted Cloud Machine that lacks managedCloudSchedules even before catalog loads', async () => {
     const legacyCloudId = 'legacy-cloud-machine' as MachineId;
     const { managedCloudSchedules: _omitted, ...legacyProtocolCapabilities } =

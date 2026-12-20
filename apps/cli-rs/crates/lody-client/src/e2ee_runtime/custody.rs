@@ -479,6 +479,10 @@ pub(super) struct PersistedVaultState {
 pub(super) struct PersistedPendingRoleChange {
     pub(super) workspace_id: String,
     pub(super) membership_id_hex: String,
+    /// Admitted user bound to this intent; a resume must present the same user.
+    pub(super) user_id_hex: String,
+    /// Original admission request bound to this intent; a resume must present the same request.
+    pub(super) request_id_hex: String,
     pub(super) role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) admit_record_hash_hex: Option<String>,

@@ -526,15 +526,16 @@ function TodayStaticOutline(props: {
       </div>
     );
   }
+  const writable = !!controller && !controller.readOnly;
   const appendZone =
-    mobile && isTop ? (
+    mobile && isTop && writable ? (
       <button
         type="button"
         aria-label={t('today.empty', 'Write something…')}
         data-today-mobile-append=""
         {...stylex.props(styles.mobileAppendZone)}
         onClick={() => {
-          if (!controller) return;
+          if (!controller || controller.readOnly) return;
           const lastRoot = store.outline.childIds(null).at(-1);
           const lastNode = lastRoot ? store.outline.getNode(lastRoot) : undefined;
           if (lastNode && !lastNode.text && !lastNode.hasChildren && !lastNode.todo) {
@@ -553,7 +554,7 @@ function TodayStaticOutline(props: {
   const last = snapshot.visible.at(-1)!;
   // Desktop: a "+" where the next node would go, once the last node holds something.
   const appendRow =
-    !mobile && controller && (last.text || last.block || last.image || last.todo) ? (
+    !mobile && writable && (last.text || last.block || last.image || last.todo) ? (
       <TodayAddRow
         label={t('today.addNode', 'Add a node')}
         onAdd={() => controller.appendNode(store)}
@@ -837,7 +838,7 @@ const TodayRow = memo(function TodayRow(props: {
   const nodeId = node?.id;
   const tableEditing = useMemo<TodayTableEditing | undefined>(
     () =>
-      controller && nodeId && block?.kind === 'table' && !mobile
+      controller && !controller.readOnly && nodeId && block?.kind === 'table' && !mobile
         ? {
             begin: () => controller.beginTableCell(),
             commit: (cell, value, move) =>
@@ -848,17 +849,18 @@ const TodayRow = memo(function TodayRow(props: {
             takePendingCell: () => controller.takePendingTableCell(store, nodeId),
           }
         : undefined,
-    [controller, nodeId, block?.kind, mobile, store]
+    [controller, controller?.readOnly, nodeId, block?.kind, mobile, store]
   );
   const onLangChange = useMemo(
     () =>
-      controller && nodeId && block?.kind === 'code' && !mobile
+      controller && !controller.readOnly && nodeId && block?.kind === 'code' && !mobile
         ? (lang: string) => controller.setCodeLang(store, nodeId, lang)
         : undefined,
-    [controller, nodeId, block?.kind, mobile, store]
+    [controller, controller?.readOnly, nodeId, block?.kind, mobile, store]
   );
   const image = title ? undefined : node?.image;
   const imageEnv = controller?.imageEnv ?? null;
+  const imageController = controller && !controller.readOnly ? controller : null;
   const imageView =
     node && image ? (
       <TodayImageView
@@ -866,17 +868,23 @@ const TodayRow = memo(function TodayRow(props: {
         env={imageEnv}
         touch={mobile}
         onResize={
-          controller ? (width) => controller.setNodeImageWidth(store, node.id, width) : undefined
-        }
-        onAltChange={
-          controller ? (alt) => controller.setNodeImageAlt(store, node.id, alt) : undefined
-        }
-        onReplace={
-          controller?.imageEnv
-            ? (file) => void controller.replaceNodeImage(store, node.id, file)
+          imageController
+            ? (width) => imageController.setNodeImageWidth(store, node.id, width)
             : undefined
         }
-        onRemove={controller ? () => controller.removeNodeImage(store, node.id) : undefined}
+        onAltChange={
+          imageController
+            ? (alt) => imageController.setNodeImageAlt(store, node.id, alt)
+            : undefined
+        }
+        onReplace={
+          imageController?.imageEnv
+            ? (file) => void imageController.replaceNodeImage(store, node.id, file)
+            : undefined
+        }
+        onRemove={
+          imageController ? () => imageController.removeNodeImage(store, node.id) : undefined
+        }
       />
     ) : null;
   const pendingView = node && !title ? <TodayPendingImages store={store} anchor={node.id} /> : null;

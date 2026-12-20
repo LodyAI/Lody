@@ -2594,6 +2594,7 @@ export class TodayEditorController {
 
   /** A code block's language (`''` = plain text), as one undo step. */
   setCodeLang(store: TodayPageStore, nodeId: TodayNodeId, lang: string) {
+    if (this._readOnly) return;
     store.undo.structural(() =>
       store.outline.setBlock(nodeId, { kind: 'code', lang: normalizeTodayCodeLang(lang) })
     );
@@ -2610,11 +2611,13 @@ export class TodayEditorController {
     nodeId: TodayNodeId | null,
     files: readonly Blob[]
   ): Promise<void> {
+    if (this._readOnly) return Promise.resolve();
     if (!this.imageEnv) return Promise.resolve();
     return this.uploads.start(store, nodeId, files);
   }
 
   private placeImages(store: TodayPageStore, nodeId: TodayNodeId | null, refs: TodayImageRef[]) {
+    if (this._readOnly) return;
     const outline = store.outline;
     const target = nodeId ? outline.getNode(nodeId) : undefined;
     // The page may have closed while uploading; the stored assets stay unreferenced.
@@ -2634,6 +2637,7 @@ export class TodayEditorController {
 
   /** Resize or (with `undefined`) remove a node's image as one undo step. */
   setNodeImageWidth(store: TodayPageStore, nodeId: TodayNodeId, displayWidth: number | undefined) {
+    if (this._readOnly) return;
     const image = store.outline.getNode(nodeId)?.image;
     if (!image) return;
     // Width only, aspect locked: a free height another client wrote goes with it.
@@ -2645,6 +2649,7 @@ export class TodayEditorController {
 
   /** Set (or, when empty, remove) an image's alt text as one undo step; unchanged text writes nothing. */
   setNodeImageAlt(store: TodayPageStore, nodeId: TodayNodeId, alt: string) {
+    if (this._readOnly) return;
     const image = store.outline.getNode(nodeId)?.image;
     if (!image) return;
     const next = alt.trim();
@@ -2661,6 +2666,7 @@ export class TodayEditorController {
    * stays only when the new picture's aspect ratio is within 5 % of the old.
    */
   async replaceNodeImage(store: TodayPageStore, nodeId: TodayNodeId, file: Blob): Promise<void> {
+    if (this._readOnly) return;
     const env = this.imageEnv;
     if (!env) return;
     let next: TodayImageRef;
@@ -2672,8 +2678,8 @@ export class TodayEditorController {
       this.onImageError?.(error);
       return;
     }
-    // The page may have closed, or the image been removed, while uploading.
-    if (this.days.get(store.date) !== store) return;
+    // The page may have closed, turned read-only, or the image been removed, while uploading.
+    if (this._readOnly || this.days.get(store.date) !== store) return;
     const current = store.outline.getNode(nodeId)?.image;
     if (!current) return;
     const ratio = current.width / current.height / (next.width / next.height);
@@ -2688,11 +2694,13 @@ export class TodayEditorController {
   }
 
   removeNodeImage(store: TodayPageStore, nodeId: TodayNodeId) {
+    if (this._readOnly) return;
     store.undo.structural(() => store.outline.setImage(nodeId, undefined));
   }
 
   /** Turn a node into a code block or back into text, keeping its text, as one undo step. */
   setNodeBlockKind(store: TodayPageStore, nodeId: TodayNodeId, kind: 'code' | 'text') {
+    if (this._readOnly) return;
     store.undo.structural(() =>
       store.outline.setBlock(nodeId, kind === 'code' ? { kind: 'code', lang: '' } : undefined)
     );
@@ -2750,11 +2758,13 @@ export class TodayEditorController {
 
   /** One structural table change (`TodayOutline.editTable`), one undo step. */
   editTable(store: TodayPageStore, nodeId: TodayNodeId, edit: TodayTableEdit): boolean {
+    if (this._readOnly) return false;
     return store.undo.structural(() => store.outline.editTable(nodeId, edit));
   }
 
   /** A table cell starts editing: the text editor and any block selection step aside. */
   beginTableCell() {
+    if (this._readOnly) return;
     this.deactivate(false);
     this.clearBlockSelection();
     this.notify();
@@ -2772,6 +2782,7 @@ export class TodayEditorController {
     value: string,
     move: 'next' | 'previous' | 'none'
   ): TodayTableCell | null {
+    if (this._readOnly) return null;
     const node = store.outline.getNode(nodeId);
     const table = node?.block?.kind === 'table' ? parseTodayTable(node.text) : null;
     if (!table) return null;
