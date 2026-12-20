@@ -40,6 +40,7 @@ import {
   removeRecoveryPassword,
   passkeyLabel,
   inspectRecoveryFile,
+  readRecoveryFile,
   recoveryReplacementPlan,
   recoveryRestoreTarget,
   recoveryVaultEnabled,
@@ -262,7 +263,7 @@ void test('creates an account vault, reopens it from the saved file through the 
     )
 
     const oversizedBundleJson = new TextEncoder().encode(
-      JSON.stringify({ v: 2, kind: 'lody-e2ee-recovery-bundle', pad: 'a'.repeat(5000) })
+      JSON.stringify({ cipher: 'a'.repeat(5200), v: 2, kind: 'lody-e2ee-recovery-bundle' })
     )
     const oversizedMobile = await withClient(service, (store) =>
       Effect.runPromise(
@@ -278,6 +279,39 @@ void test('creates an account vault, reopens it from the saved file through the 
       ).message,
       'e2ee_recovery_mobile-bundle'
     )
+
+    const mobileBundlePath = join(dir, 'mobile-bundle.json')
+    writeFileSync(mobileBundlePath, oversizedBundleJson)
+    await assert.rejects(() => readRecoveryFile(mobileBundlePath), {
+      message: 'e2ee_recovery_mobile-bundle'
+    })
+
+    const nestedKindJson = new TextEncoder().encode(
+      JSON.stringify({
+        payload: { kind: 'lody-e2ee-recovery-bundle' },
+        pad: 'b'.repeat(5200)
+      })
+    )
+    const nestedKindInspect = await withClient(service, (store) =>
+      Effect.runPromise(
+        Effect.exit(
+          inspectRecoveryFile({ journalPath, store, locator: SITE, file: nestedKindJson })
+        )
+      )
+    )
+    assert.equal(Exit.isFailure(nestedKindInspect), true)
+    assert.equal(
+      recoveryVaultFailure(
+        Exit.isFailure(nestedKindInspect) ? nestedKindInspect.cause.reasons[0]?.error : null
+      ).message,
+      'e2ee_recovery_invalid-input'
+    )
+
+    const nestedKindPath = join(dir, 'nested-kind.json')
+    writeFileSync(nestedKindPath, nestedKindJson)
+    await assert.rejects(() => readRecoveryFile(nestedKindPath), {
+      message: 'e2ee_recovery_invalid-input'
+    })
 
     const unrelatedJson = new TextEncoder().encode(JSON.stringify({ hello: 'world' }))
     const unrelatedFormat = await withClient(service, (store) =>

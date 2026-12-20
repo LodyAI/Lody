@@ -39,6 +39,37 @@ const isMissingVaultError = (error: unknown): boolean => {
   return error instanceof Error && error.message.includes('e2ee_recovery_missing');
 };
 
+/**
+ * Only signal unknown credential after a remote write attempt when we know the server
+ * definitively did NOT commit the passkey. Never signal on network, timeout, storage,
+ * backend, 5xx, interrupt, or unknown failures where the vault/passkey may have committed.
+ */
+const DEFINITIVE_WRITE_REJECTION_CODES = new Set([
+  'invalid-input',
+  'prf-unavailable',
+  'exists',
+  'replacing',
+  'conflict',
+  'authentication',
+  'rollback',
+  'disabled',
+  'closed',
+  'unauthorized',
+  'random-unavailable',
+]);
+
+const isDefinitiveWriteRejection = (error: unknown): boolean => {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === 'string' && DEFINITIVE_WRITE_REJECTION_CODES.has(code);
+  }
+  if (error instanceof Error) {
+    const match = /^e2ee_recovery_([a-z-]+)$/.exec(error.message);
+    return match !== null && DEFINITIVE_WRITE_REJECTION_CODES.has(match[1]!);
+  }
+  return false;
+};
+
 /** Copy into a fresh ArrayBuffer for core, and wipe the host's copy either way. */
 const verifiedAssertion = (assertion: {
   readonly credentialId: string;
@@ -81,7 +112,7 @@ export const createVaultWithPasskey = Effect.fnUntraced(function* <A, E, R>(inpu
       excludeCredentialIds: [],
     })
   );
-  return yield* Effect.gen(function* () {
+  const prepared = yield* Effect.gen(function* () {
     const registration = yield* verifiedPasskeyRegistration({
       credentialId: created.credentialId,
       extension: { enabled: created.prfEnabled },
@@ -93,12 +124,30 @@ export const createVaultWithPasskey = Effect.fnUntraced(function* <A, E, R>(inpu
         allowCredentialIds: [created.credentialId],
       })
     );
-    return yield* Effect.acquireUseRelease(
-      verifiedAssertion(assertion),
-      (prf) => input.create({ vaultId, registration, assertion: prf, label: input.label }),
-      (prf) => Effect.sync(() => disposePrf(prf))
-    );
+    return { registration, assertion };
   }).pipe(Effect.onError(() => signalUnknownCredential(input.port, created.credentialId)));
+
+  return yield* Effect.acquireUseRelease(
+    verifiedAssertion(prepared.assertion).pipe(
+      Effect.onError(() => signalUnknownCredential(input.port, created.credentialId))
+    ),
+    (prf) =>
+      input
+        .create({
+          vaultId,
+          registration: prepared.registration,
+          assertion: prf,
+          label: input.label,
+        })
+        .pipe(
+          Effect.tapError((error) =>
+            isDefinitiveWriteRejection(error)
+              ? signalUnknownCredential(input.port, created.credentialId)
+              : Effect.void
+          )
+        ),
+    (prf) => Effect.sync(() => disposePrf(prf))
+  );
 });
 
 /**
@@ -122,7 +171,7 @@ export const enrollVaultPasskey = Effect.fnUntraced(function* (input: {
       excludeCredentialIds: known.map((row) => row.credentialId),
     })
   );
-  return yield* Effect.gen(function* () {
+  const prepared = yield* Effect.gen(function* () {
     const registration = yield* verifiedPasskeyRegistration({
       credentialId: created.credentialId,
       extension: { enabled: created.prfEnabled },
@@ -134,12 +183,29 @@ export const enrollVaultPasskey = Effect.fnUntraced(function* (input: {
         allowCredentialIds: [created.credentialId],
       })
     );
-    return yield* Effect.acquireUseRelease(
-      verifiedAssertion(assertion),
-      (prf) => input.vault.addPasskey({ registration, assertion: prf, label: input.label }),
-      (prf) => Effect.sync(() => disposePrf(prf))
-    );
+    return { registration, assertion };
   }).pipe(Effect.onError(() => signalUnknownCredential(input.port, created.credentialId)));
+
+  return yield* Effect.acquireUseRelease(
+    verifiedAssertion(prepared.assertion).pipe(
+      Effect.onError(() => signalUnknownCredential(input.port, created.credentialId))
+    ),
+    (prf) =>
+      input.vault
+        .addPasskey({
+          registration: prepared.registration,
+          assertion: prf,
+          label: input.label,
+        })
+        .pipe(
+          Effect.tapError((error) =>
+            isDefinitiveWriteRejection(error)
+              ? signalUnknownCredential(input.port, created.credentialId)
+              : Effect.void
+          )
+        ),
+    (prf) => Effect.sync(() => disposePrf(prf))
+  );
 });
 
 /**

@@ -254,6 +254,7 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
       available: () => guarded(() => native.available()),
       register: (input) => guarded(() => native.register(input)),
       authenticate: (input) => guarded(() => native.authenticate(input)),
+      ...(native.signalUnknown ? { signalUnknown: (input) => native.signalUnknown!(input) } : {}),
     };
   };
   const ciphertext = (value: unknown) =>

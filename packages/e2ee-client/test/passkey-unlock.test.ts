@@ -169,6 +169,100 @@ describe('createVaultWithPasskey', () => {
     });
     expect(signaled).toHaveLength(2);
   });
+
+  it('does not signal unknown credential on uncertain/network/storage remote commit failures', async () => {
+    const signaled: Array<{ rpId: string; credentialId: string }> = [];
+    const port = fakePasskeyPort({
+      prfEnabled: true,
+      onSignalUnknown: async (req) => {
+        signaled.push(req);
+      },
+    });
+
+    const uncertainErrors: unknown[] = [
+      new Error('Failed to fetch'),
+      new Error('HTTP 503 Service Unavailable'),
+      new Error('e2ee_recovery_unavailable'),
+      new Error('e2ee_recovery_storage'),
+      { code: 'storage' },
+      { _tag: 'BackendError', message: 'timeout' },
+      { _tag: 'LocalStoreError', message: 'disk busy' },
+    ];
+
+    for (const err of uncertainErrors) {
+      const createOutcome = await Effect.runPromise(
+        Effect.result(
+          createVaultWithPasskey({
+            port,
+            label: 'MacBook',
+            create: () => Effect.fail(err),
+          })
+        )
+      );
+      expect(Result.isFailure(createOutcome)).toBe(true);
+
+      const vault = {
+        vaultId: 'ab'.repeat(32),
+        listPasskeys: () => Effect.succeed([]),
+        addPasskey: () => Effect.fail(err),
+      } as unknown as RecoveryVault;
+      const enrollOutcome = await Effect.runPromise(
+        Effect.result(enrollVaultPasskey({ port, vault, label: 'Phone' }))
+      );
+      expect(Result.isFailure(enrollOutcome)).toBe(true);
+    }
+
+    expect(signaled).toEqual([]);
+  });
+
+  it('signals unknown credential on pre-write authenticate failure and definitive create rejection', async () => {
+    const signaled: Array<{ rpId: string; credentialId: string }> = [];
+    const cancellingPort: E2eePasskeyPort = {
+      ...fakePasskeyPort({
+        prfEnabled: true,
+        onSignalUnknown: async (req) => {
+          signaled.push(req);
+        },
+      }),
+      authenticate: async () => {
+        throw new E2eePasskeyCancelled();
+      },
+    };
+    const cancelledOutcome = await Effect.runPromise(
+      Effect.result(
+        createVaultWithPasskey({
+          port: cancellingPort,
+          label: 'MacBook',
+          create: () => Effect.succeed('never-called'),
+        })
+      )
+    );
+    expect(Result.isFailure(cancelledOutcome) ? cancelledOutcome.failure : null).toBeInstanceOf(
+      E2eePasskeyCancelled
+    );
+    expect(signaled).toEqual([{ rpId: 'lody.ai', credentialId: 'AQIDBAUGBwgJCgsMDQ4PEA' }]);
+
+    const port = fakePasskeyPort({
+      prfEnabled: true,
+      onSignalUnknown: async (req) => {
+        signaled.push(req);
+      },
+    });
+    const existsOutcome = await Effect.runPromise(
+      Effect.result(
+        createVaultWithPasskey({
+          port,
+          label: 'MacBook',
+          create: () => Effect.fail({ code: 'exists' }),
+        })
+      )
+    );
+    expect(Result.isFailure(existsOutcome) ? existsOutcome.failure : null).toEqual({
+      code: 'exists',
+    });
+    expect(signaled).toHaveLength(2);
+    expect(signaled[1]).toEqual({ rpId: 'lody.ai', credentialId: 'AQIDBAUGBwgJCgsMDQ4PEA' });
+  });
 });
 
 describe('browserPasskeyPort cancellation handling', () => {

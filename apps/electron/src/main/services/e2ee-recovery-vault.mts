@@ -96,6 +96,9 @@ export const recoveryVaultLocator = (siteUrl: string | undefined): string => {
 /** A canonical vault-v1 file is about 150 bytes; anything larger is not one. */
 export const MAX_RECOVERY_FILE_BYTES = 4096
 
+/** Bounded read cap for detecting an iOS/mobile v2 JSON recovery bundle before CBOR parsing. */
+export const MAX_RECOVERY_BUNDLE_INSPECT_BYTES = 256 * 1024
+
 const publicCodes = new Set([
   'disabled',
   'invalid-input',
@@ -1101,6 +1104,7 @@ const MOBILE_RECOVERY_BUNDLE_KIND = 'lody-e2ee-recovery-bundle'
 
 /** Detect an iOS/mobile v2 JSON recovery bundle before CBOR `parseRecoveryFile`. */
 export function isMobileRecoveryBundleJson(bytes: Uint8Array): boolean {
+  if (bytes.length === 0 || bytes.length > MAX_RECOVERY_BUNDLE_INSPECT_BYTES) return false
   const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes).trimStart()
   if (!text.startsWith('{')) return false
   try {
@@ -1112,11 +1116,38 @@ export function isMobileRecoveryBundleJson(bytes: Uint8Array): boolean {
       (parsed as Record<string, unknown>).kind === MOBILE_RECOVERY_BUNDLE_KIND
     )
   } catch {
-    // A truncated oversized bundle read still carries its top-level `kind` field.
-    return (
-      bytes.length > MAX_RECOVERY_FILE_BYTES &&
-      /"kind"\s*:\s*"lody-e2ee-recovery-bundle"/.test(text)
-    )
+    return false
+  }
+}
+
+/**
+ * Read a user-selected recovery file with bounded inspection for larger mobile JSON
+ * bundles before enforcing the desktop CBOR recovery file size limit.
+ */
+export async function readRecoveryFile(path: string): Promise<Uint8Array> {
+  const handle = await open(path, 'r')
+  try {
+    const buffer = new Uint8Array(MAX_RECOVERY_BUNDLE_INSPECT_BYTES + 1)
+    let offset = 0
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+      if (bytesRead === 0) break
+      offset += bytesRead
+    }
+    const slice = buffer.subarray(0, offset)
+    if (offset <= MAX_RECOVERY_BUNDLE_INSPECT_BYTES && isMobileRecoveryBundleJson(slice)) {
+      buffer.fill(0)
+      throw new Error('e2ee_recovery_mobile-bundle')
+    }
+    if (offset > MAX_RECOVERY_FILE_BYTES) {
+      buffer.fill(0)
+      throw new Error('e2ee_recovery_invalid-input')
+    }
+    const copy = slice.slice()
+    buffer.fill(0)
+    return copy
+  } finally {
+    await handle.close()
   }
 }
 
