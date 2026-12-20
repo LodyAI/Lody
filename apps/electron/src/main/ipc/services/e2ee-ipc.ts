@@ -44,6 +44,7 @@ import {
   withDesktopE2eeAccount,
   peekDesktopE2eeReader,
   cleanupRemovedDesktopWorkspace,
+  countDesktopE2eeReaders,
   publicAccessLoss,
   desktopAccountPairingDatabase,
   desktopE2eeHasWorkspaceIdentity,
@@ -117,7 +118,8 @@ import {
   detachNativeWorkspace,
   emitNativeAccessLost,
   emitNativeSenderWorkspaceClosed,
-  setNativeCatchUp
+  setNativeCatchUp,
+  setNativeSealingHeldListener
 } from '../../services/native-encrypted-workspaces'
 /** Same spacing as the JS content catch-up (RECEIVE_KEY_COOLDOWN_MS). */
 const NATIVE_CATCH_UP_SPACING_MS = 3_000
@@ -661,6 +663,22 @@ export class E2eeIpc extends ProductWindowIpcService {
   protected readonly nativeCatchUpRegistered = setNativeCatchUp((workspaceId) =>
     this.nativeCatchUp(workspaceId)
   )
+  protected readonly nativeSealingHeldRegistered = setNativeSealingHeldListener(
+    (workspaceId, held) => this.notifyNativeSealingHeld(workspaceId, held)
+  )
+  private notifyNativeSealingHeld(workspaceId: string, held: boolean) {
+    const accountId = getIpcServiceDeps().authService.getCachedSessionIdentity().userId
+    if (!accountId) return
+    for (const [senderId, window] of readerWindows) {
+      if (window.isDestroyed()) continue
+      if (countDesktopE2eeReaders(accountId, workspaceId, senderId) <= 0) continue
+      try {
+        window.send(IPC_PUSH_CHANNELS.e2eeSealingHeld, { workspaceId, held })
+      } catch {
+        console.warn('[E2EE] Sealing-held hint failed')
+      }
+    }
+  }
   /**
    * The native engine holds a room it cannot open yet (a rotation or admission the
    * Streams data reached first): main ingests the ledger and receives this device's

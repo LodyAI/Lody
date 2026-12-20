@@ -192,6 +192,20 @@ export function catchUpNativeWorkspace(workspaceId: string) {
   catchUp?.(workspaceId)
 }
 
+let sealingHeldListener: ((workspaceId: string, held: boolean) => void) | undefined
+/** E2EE IPC owns forwarding sealing-held hints to reader windows; it installs this once. */
+export function setNativeSealingHeldListener(
+  listener: (workspaceId: string, held: boolean) => void
+) {
+  sealingHeldListener = listener
+}
+/** Native keyring transitioned into or out of sealing held due to a missing current key. */
+export function emitNativeSealingHeld(workspaceId: string, held: boolean) {
+  try {
+    sealingHeldListener?.(workspaceId, held)
+  } catch {}
+}
+
 export function onNativeAccessLost(listener: (workspaceId: string) => void) {
   accessLost.add(listener)
   return () => accessLost.delete(listener)

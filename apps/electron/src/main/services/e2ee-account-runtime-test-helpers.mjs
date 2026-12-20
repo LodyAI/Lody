@@ -209,12 +209,14 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
                 detachNativeAccountsExcept() {},
                 detachNativeWorkspace() {},
                 emitNativeAccessLost() {},
+                emitNativeSealingHeld() {},
                 emitNativeSenderWorkspaceClosed() {},
                 isNativeWorkspaceWiping: () => false,
                 onNativeSenderWorkspaceClosed: () => () => {},
                 refreshNativeWorkspace() {},
                 setNativeWorkspaceHalted() {},
                 setNativeCatchUp() {},
+                setNativeSealingHeldListener() {},
                 ...dependencies[id]
               }
             : id === '@lody/shared/e2ee-ipc-error'
