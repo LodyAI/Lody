@@ -150,7 +150,13 @@ function syncInto(
   keyring: ContentKeyring,
   device: TestDevice,
   held: readonly number[],
-  options: { dir?: string; clock?: Clock.Clock } = {}
+  options: {
+    dir?: string;
+    clock?: Clock.Clock;
+    onInstallSigner?: () => void;
+    onReleaseSealing?: () => void;
+    onHoldSealing?: () => void;
+  } = {}
 ) {
   const keyringV1 = keyring as ContentKeyringV1;
   const dir = options.dir ?? mkdtempSync(join(tmpdir(), 'engine-keyring-'));
@@ -169,18 +175,25 @@ function syncInto(
       call('installEpoch', () => keyring.installEpochKey(NS, epoch, key)),
     setSealEpoch: (epoch) => call('setSealEpoch', () => keyring.setSealEpoch(NS, epoch)),
     installSigner: () =>
-      call(
-        'installSigner',
-        () =>
-          void keyringV1.configureWriterDeviceSigner(
-            NS,
-            'self',
-            device.deviceId.toBytes(),
-            p384Pkcs8(device)
-          )
-      ),
-    holdSealing: () => call('holdSealing', () => keyring.holdSealing(NS, 'self')),
-    releaseSealing: () => call('releaseSealing', () => keyring.releaseSealing(NS, 'self')),
+      call('installSigner', () => {
+        options.onInstallSigner?.();
+        keyringV1.configureWriterDeviceSigner(
+          NS,
+          'self',
+          device.deviceId.toBytes(),
+          p384Pkcs8(device)
+        );
+      }),
+    holdSealing: () =>
+      call('holdSealing', () => {
+        options.onHoldSealing?.();
+        keyring.holdSealing(NS, 'self');
+      }),
+    releaseSealing: () =>
+      call('releaseSealing', () => {
+        options.onReleaseSealing?.();
+        keyring.releaseSealing(NS, 'self');
+      }),
   });
   const installed = Layer.succeed(InstalledEpochKeys, {
     read: (epoch) =>
@@ -325,6 +338,72 @@ describe('EngineKeyringSync', () => {
     expect(recovered.graceRemainingMs).toBeUndefined();
     expect(recovered.sealingHeld).toBeUndefined();
     expect(epochOf(seal(keyring).sealed)).toBe(1);
+  });
+
+  it('re-checks the 900s grace budget after slow signer install and never calls releaseSealing past the deadline', async () => {
+    const f = workspace();
+    f.rotate();
+    const dir = mkdtempSync(join(tmpdir(), 'engine-keyring-'));
+    dirs.push(dir);
+    const { clock, advance } = testClock();
+    const keyring = new ContentKeyring();
+
+    // First observation at t = 0 starts the 15-minute (900_000 ms) budget.
+    const initial = await syncInto(f, keyring, f.owner, [0], { dir, clock });
+    expect(initial.mayWrite).toBe(true);
+    expect(initial.graceRemainingMs).toBe(900_000);
+
+    // At t = 895s (5s left), a 4s signer install finishes at t = 899s:
+    // graceRemainingMs reflects the post-install remainder (1s), not the pre-install 5s.
+    advance(895_000);
+    let releaseCalls = 0;
+    let holdCalls = 0;
+    const nearBoundary = await syncInto(f, keyring, f.owner, [0], {
+      dir,
+      clock,
+      onInstallSigner: () => advance(4_000),
+      onReleaseSealing: () => {
+        releaseCalls += 1;
+      },
+      onHoldSealing: () => {
+        holdCalls += 1;
+      },
+    });
+    expect(nearBoundary).toMatchObject({
+      mayWrite: true,
+      sealEpoch: 0,
+      graceRemainingMs: 1_000,
+    });
+    expect(nearBoundary.sealingHeld).toBeUndefined();
+    expect(releaseCalls).toBe(1);
+    expect(holdCalls).toBe(0);
+    expect(epochOf(seal(keyring).sealed)).toBe(0);
+
+    // At t = 899s (1s left), a 2s signer install crosses t = 900s (lands at t = 901s):
+    // releaseSealing() is skipped, holdSealing() runs instead, and sealing is blocked.
+    releaseCalls = 0;
+    holdCalls = 0;
+    const crossedBoundary = await syncInto(f, keyring, f.owner, [0], {
+      dir,
+      clock,
+      onInstallSigner: () => advance(2_000),
+      onReleaseSealing: () => {
+        releaseCalls += 1;
+      },
+      onHoldSealing: () => {
+        holdCalls += 1;
+      },
+    });
+    expect(crossedBoundary).toMatchObject({
+      mayWrite: false,
+      sealingHeld: true,
+      missingEpochs: [1],
+    });
+    expect(crossedBoundary.sealEpoch).toBeUndefined();
+    expect(crossedBoundary.graceRemainingMs).toBeUndefined();
+    expect(releaseCalls).toBe(0);
+    expect(holdCalls).toBe(1);
+    expect(() => seal(keyring)).toThrow(/CONTENT_KEYRING:unauthorized/);
   });
 });
 

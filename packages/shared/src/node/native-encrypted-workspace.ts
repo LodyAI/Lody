@@ -64,6 +64,7 @@ export interface NativeEncryptedWorkspaceOptions {
   readonly syncKeyring: () => Promise<{
     readonly mayWrite: boolean;
     readonly graceRemainingMs?: number;
+    readonly graceDeadlineMs?: number;
     readonly sealingHeld?: boolean;
     readonly missingEpochs?: readonly number[];
     readonly sealEpoch?: number;
@@ -722,23 +723,25 @@ export async function attachNativeEncryptedWorkspace(
       await applyHalt(!haltedNow && !everInstalled, haltedNow);
       throw error;
     }
-    const { mayWrite, graceRemainingMs, missingEpochs, sealingHeld } = report;
+    const { mayWrite, graceRemainingMs, graceDeadlineMs, missingEpochs, sealingHeld } = report;
     if (closed) return;
     if (isEffectivelyHalted() || myEpoch !== syncEpoch) {
       await applyHalt(false, isEffectivelyHalted());
       return;
     }
+    const resolvedGraceRemainingMs =
+      graceDeadlineMs !== undefined ? Math.max(0, graceDeadlineMs - Date.now()) : graceRemainingMs;
     const graceExpired =
       mayWrite &&
-      graceRemainingMs !== undefined &&
-      (!Number.isFinite(graceRemainingMs) || graceRemainingMs <= 0);
+      resolvedGraceRemainingMs !== undefined &&
+      (!Number.isFinite(resolvedGraceRemainingMs) || resolvedGraceRemainingMs <= 0);
     const effectiveMayWrite = mayWrite && !graceExpired;
     const sealingReport = {
       ...(missingEpochs ? { missingEpochs } : {}),
       ...(report.sealEpoch !== undefined ? { sealEpoch: report.sealEpoch } : {}),
     };
-    if (effectiveMayWrite && graceRemainingMs !== undefined) {
-      armGraceTimer(graceRemainingMs, sealingReport);
+    if (effectiveMayWrite && resolvedGraceRemainingMs !== undefined) {
+      armGraceTimer(resolvedGraceRemainingMs, sealingReport);
     } else {
       clearGraceTimer();
     }
