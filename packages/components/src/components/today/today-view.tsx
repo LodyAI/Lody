@@ -78,6 +78,7 @@ import { useGlobalShortcuts } from '@/hooks/use-global-shortcuts';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useMobileBackHandler } from '@/hooks/use-mobile-back-handler';
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
+import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { MobileEdgeBackSwipeZone } from '@/components/mobile/mobile-edge-back-swipe';
 import { UserAvatar } from '../user-avatar';
@@ -336,6 +337,7 @@ export function TodayView(props: {
     scope.enabled && activeRuntime && scope.workspaceId === activeRuntime.workspaceId
       ? activeRuntime
       : null;
+  const todayWritable = useStatusViewWritable();
   const self = useAtomValue(userAtom)?.id ?? null;
   const userId = props.target.member ?? self;
   const today = useTodayClock(undefined, props.ownerWindow);
@@ -352,8 +354,20 @@ export function TodayView(props: {
     () => new Map(members.map((member) => [member.userId, member] as const)),
     [members]
   );
-  const latest = useRef({ membersById, target: props.target, onNavigate: props.onNavigate, self });
-  latest.current = { membersById, target: props.target, onNavigate: props.onNavigate, self };
+  const latest = useRef({
+    membersById,
+    target: props.target,
+    onNavigate: props.onNavigate,
+    self,
+    todayWritable,
+  });
+  latest.current = {
+    membersById,
+    target: props.target,
+    onNavigate: props.onNavigate,
+    self,
+    todayWritable,
+  };
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const standalone = props.standalone ?? false;
   const pinnedColumn = !standalone && (props.pinned ?? false);
@@ -394,6 +408,7 @@ export function TodayView(props: {
   useEffect(() => {
     if (!cache) return undefined;
     const created = new TodayEditorController(cache);
+    created.readOnly = !latest.current.todayWritable;
     const workspaceId = runtime?.workspaceId ?? null;
     created.workspaceId = workspaceId;
     created.workspaceSlug = runtime?.workspaceSlug ?? workspaceSlug ?? null;
@@ -456,6 +471,9 @@ export function TodayView(props: {
   useEffect(() => {
     if (controller) controller.mobile = isMobile;
   }, [controller, isMobile]);
+  useEffect(() => {
+    if (controller) controller.readOnly = !todayWritable;
+  }, [controller, todayWritable]);
   // A focused node that moved to another day: open it where it lives now (§2 redirects).
   useEffect(() => {
     if (!controller || !runtime || !userId || !zoomRoot || !focusDate) return undefined;

@@ -879,8 +879,7 @@ const TodayRow = memo(function TodayRow(props: {
         onRemove={controller ? () => controller.removeNodeImage(store, node.id) : undefined}
       />
     ) : null;
-  const pendingView =
-    node && !title ? <TodayPendingImages store={store} anchor={node.id} /> : null;
+  const pendingView = node && !title ? <TodayPendingImages store={store} anchor={node.id} /> : null;
   // Mobile rows put the text beside the gutter; an image needs a column under it.
   const wrapMobileImage = (content: ReactNode) =>
     imageView || pendingView ? (
@@ -1108,6 +1107,7 @@ const TodayRow = memo(function TodayRow(props: {
             data-today-mobile-todo-gutter=""
             onClick={(event) => {
               event.stopPropagation();
+              if (controller?.readOnly) return;
               controller?.toggleDone(store, node.id);
             }}
           >
@@ -1118,7 +1118,7 @@ const TodayRow = memo(function TodayRow(props: {
         ) : null}
 
         {wrapMobileImage(
-          active && controller ? (
+          active && controller && !controller.readOnly ? (
             <>
               {block?.kind === 'code' ? (
                 <div {...stylex.props(styles.text, styles.mobileText)}>
@@ -1199,7 +1199,7 @@ const TodayRow = memo(function TodayRow(props: {
   }
 
   const editorElement =
-    active && controller ? (
+    active && controller && !controller.readOnly ? (
       <div
         key="editor"
         ref={controller.attachRoot}
@@ -1328,7 +1328,9 @@ const TodayRow = memo(function TodayRow(props: {
           aria-checked={done}
           aria-label={t('today.todo.done', 'Done')}
           onPointerDown={(event) => event.preventDefault()}
-          onClick={() => controller?.toggleDone(store, node.id)}
+          onClick={() => {
+            if (!controller?.readOnly) controller?.toggleDone(store, node.id);
+          }}
         >
           <span {...stylex.props(styles.checkBox, done && styles.checkBoxDone)}>
             {done ? <Check size={10} strokeWidth={3.5} /> : null}
@@ -1336,7 +1338,7 @@ const TodayRow = memo(function TodayRow(props: {
         </span>
       ) : null}
       <div {...stylex.props(styles.body)}>
-        {active && controller ? (
+        {active && controller && !controller.readOnly ? (
           <>
             {block?.kind === 'code' ? (
               // The static row's box, so focusing moves nothing.
@@ -1420,7 +1422,10 @@ function TodayPendingImages(props: { store: TodayPageStore; anchor: TodayNodeId 
   const { store, anchor } = props;
   const list = useSyncExternalStore(
     uploads?.subscribe ?? NO_UPLOADS,
-    useCallback(() => (uploads ? uploads.list(store, anchor) : NO_PENDING), [uploads, store, anchor])
+    useCallback(
+      () => (uploads ? uploads.list(store, anchor) : NO_PENDING),
+      [uploads, store, anchor]
+    )
   );
   if (!uploads || list.length === 0) return null;
   return (

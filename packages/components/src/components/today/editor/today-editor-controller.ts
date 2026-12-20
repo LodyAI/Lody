@@ -308,6 +308,19 @@ export class TodayEditorController {
   private touchDragging = false;
   private selectedMention: { kind: string; id: string; start: number } | null = null;
   mobile = false;
+  private _readOnly = false;
+  get readOnly(): boolean {
+    return this._readOnly;
+  }
+  set readOnly(next: boolean) {
+    if (this._readOnly === next) return;
+    this._readOnly = next;
+    this.editor.setEditable(!next);
+    if (next) {
+      this.deactivate(false);
+    }
+    this.notify();
+  }
   onSessionMentionTap:
     | ((sessionId: string, anchor: HTMLElement, mode: 'browse' | 'edit') => void)
     | null = null;
@@ -876,6 +889,7 @@ export class TodayEditorController {
     bullet: HTMLElement,
     start: { clientX: number; clientY: number }
   ) {
+    if (this._readOnly) return;
     const day = bullet.closest('[data-today-date]');
     const view = bullet.ownerDocument.defaultView;
     if (!day || !view) return;
@@ -1173,6 +1187,7 @@ export class TodayEditorController {
 
   /** Image files dropped on a day: into the row under the pointer, else the page's end. */
   dropImages(files: readonly File[], x: number, y: number) {
+    if (this._readOnly) return;
     const located = this.dayAt(x, y);
     if (!located) return;
     const stack = this.surface?.ownerDocument.elementsFromPoint?.(x, y) ?? [];
@@ -1326,6 +1341,7 @@ export class TodayEditorController {
   }
 
   activate(store: TodayPageStore, nodeId: TodayNodeId, caret: CaretTarget) {
+    if (this._readOnly) return;
     const target = store.outline.getNode(nodeId);
     if (!target) return;
     // A table is shown, not edited as text: the caret selects the whole node.
@@ -1652,17 +1668,11 @@ export class TodayEditorController {
     }
     const linkByAsset = new Map(images.map(({ node, image }) => [image.assetId, links.get(node)]));
     const labels = this.copyLabels;
-    const plain = serializeTodayFragments(
-      fragments,
-      this.mentionText,
-      0,
-      undefined,
-      (image) => {
-        const label = labels.image(image.alt).replace(/[[\]\\]/g, '\\$&');
-        const href = linkByAsset.get(image.assetId);
-        return href ? `[${label}](${href})` : label;
-      }
-    );
+    const plain = serializeTodayFragments(fragments, this.mentionText, 0, undefined, (image) => {
+      const label = labels.image(image.alt).replace(/[[\]\\]/g, '\\$&');
+      const href = linkByAsset.get(image.assetId);
+      return href ? `[${label}](${href})` : label;
+    });
     const prepared = withImages ? this.copyImages() : null;
     const render = () => {
       let inlined = 0;
@@ -1784,7 +1794,10 @@ export class TodayEditorController {
       }, TODAY_COPY_PROGRESS_DELAY_MS)
     );
     clipboard.write([new Item(items)]).then(
-      () => settled.then((result) => end({ kind: 'copied', images: result.inlined, linked: result.linked })),
+      () =>
+        settled.then((result) =>
+          end({ kind: 'copied', images: result.inlined, linked: result.linked })
+        ),
       () => {
         // The text payload stays on the clipboard; a cancelled upgrade already reported.
         if (live()) end({ kind: 'aborted' });
@@ -1809,6 +1822,7 @@ export class TodayEditorController {
   }
 
   cycleSelectionTodo() {
+    if (this._readOnly) return;
     const selection = this.selection;
     if (!selection) return;
     const { store, ids } = selection;
@@ -1816,6 +1830,7 @@ export class TodayEditorController {
   }
 
   toggleDone(store: TodayPageStore, nodeId: TodayNodeId) {
+    if (this._readOnly) return;
     const state = store.outline.getNode(nodeId)?.todo;
     if (!state) return;
     store.undo.structural(() =>
@@ -1838,7 +1853,12 @@ export class TodayEditorController {
       if (!event.clipboardData) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      images = this.writeBlockCopy(event.clipboardData, store, roots, options.images !== false).images;
+      images = this.writeBlockCopy(
+        event.clipboardData,
+        store,
+        roots,
+        options.images !== false
+      ).images;
       copied = true;
     };
     let copied = false;
@@ -1860,6 +1880,7 @@ export class TodayEditorController {
   }
 
   deleteSelection() {
+    if (this._readOnly) return;
     const selection = this.selection;
     if (!selection) return;
     const { store } = selection;
@@ -2045,6 +2066,7 @@ export class TodayEditorController {
   }
 
   private onEditorPaste(event: ClipboardEvent | InputEvent | KeyboardEvent | null): boolean {
+    if (this._readOnly) return true;
     const active = this.active;
     if (!active || !event || !('clipboardData' in event) || !event.clipboardData) return false;
     const data = event.clipboardData;
@@ -2255,12 +2277,14 @@ export class TodayEditorController {
 
   /** Empty page placeholder clicked or typed into; with `parentId`, a zoomed node's "+". */
   startPage(store: TodayPageStore, parentId?: TodayNodeId) {
+    if (this._readOnly) return;
     const focus = store.undo.structural(() => store.outline.insertFirst('', parentId));
     this.apply(store, focus);
   }
 
   /** The "+" after a day's last node: a new empty top-level node at the page end, editing. */
   appendNode(store: TodayPageStore) {
+    if (this._readOnly) return;
     const focus = store.undo.structural(() =>
       store.outline.paste({ kind: 'page-end' }, [{ text: '', children: [] }])
     );
@@ -2697,6 +2721,7 @@ export class TodayEditorController {
    * into a to-do (block off, then the to-do state).
    */
   turnInto(store: TodayPageStore, nodeId: TodayNodeId, kind: 'text' | 'todo' | 'code' | 'table') {
+    if (this._readOnly) return;
     const node = store.outline.getNode(nodeId);
     if (!node) return;
     const outline = store.outline;

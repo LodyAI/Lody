@@ -5,6 +5,8 @@ import {
 import { summarizeMcpSelection } from '@/components/settings/mcp-row-state';
 import { useMcpTargetAvailability } from '@/hooks/use-mcp-target-availability';
 import { useGithubWorkspaceQuery } from '@/hooks/use-github-workspace';
+import { useOrganization } from '@/hooks/useOrganization';
+import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { ScheduleMentionForm } from './schedule-mention-form';
 import { resolveLinkedWorkspaceGitHubRepo } from '@/lib/session-repo';
@@ -215,6 +217,7 @@ function SupportedSchedulesWorkspace({
   const scope = useResolvedWorkspaceScope();
   const runtime =
     scope.enabled && scope.workspaceId === activeRuntime?.workspaceId ? activeRuntime : null;
+  const canWriteWorkspace = useStatusViewWritable(useOrganization().role);
   const user = useAtomValue(userAtom);
   const { members } = useWorkspaceMembers();
   const slug = useAtomValue(currentWorkspaceSlugAtom);
@@ -349,7 +352,9 @@ function SupportedSchedulesWorkspace({
     },
     { enabled: Boolean(mobile && activeScheduleId), layer: 'page' }
   );
-  if (createScheduleRef) createScheduleRef.current = () => open('new');
+  if (createScheduleRef) {
+    createScheduleRef.current = canWriteWorkspace ? () => open('new') : null;
+  }
   useEffect(() => {
     if (!createScheduleRef) return undefined;
     return () => {
@@ -890,14 +895,16 @@ function SupportedSchedulesWorkspace({
         ? 'offline'
         : 'unknown',
     canRun:
+      canWriteWorkspace &&
       item.ownerId === user?.id &&
       canMachineRunSchedules({
         machine: machines.get(item.machineId as never),
         workspaceId: runtime?.workspaceId,
         cloudMachinesById,
       }),
-    canDelete: item.ownerId === user?.id,
+    canDelete: canWriteWorkspace && item.ownerId === user?.id,
     canToggle:
+      canWriteWorkspace &&
       item.ownerId === user?.id &&
       (item.enabled ||
         canMachineRunSchedules({
@@ -911,6 +918,7 @@ function SupportedSchedulesWorkspace({
   const isOwner = !!row && row.ownerId === user?.id;
   const rowMachine = row ? machines.get(row.machineId as never) : undefined;
   const canManage =
+    canWriteWorkspace &&
     isOwner &&
     canMachineRunSchedules({
       machine: rowMachine,
@@ -924,7 +932,7 @@ function SupportedSchedulesWorkspace({
     title: t('commands.schedules.pause', 'Pause Schedule'),
     category: 'Workspace',
     keybindings: [],
-    when: () => isOwner && row?.enabled === true && !row.scheduledMessage,
+    when: () => canWriteWorkspace && isOwner && row?.enabled === true && !row.scheduledMessage,
     run: () => {
       if (row) toggle(row);
     },
@@ -942,7 +950,7 @@ function SupportedSchedulesWorkspace({
   const confirmRun = (item: ScheduleRegistryRow) => startManualRun(item, 'detail');
   const detailActions: ScheduleAction[] = [];
   if (row && rowContext) {
-    if (!row.scheduledMessage && row.trigger.kind !== 'manual')
+    if (canWriteWorkspace && !row.scheduledMessage && row.trigger.kind !== 'manual')
       detailActions.push({
         key: 'run',
         label: t('schedules.runNow', 'Run now'),
@@ -996,7 +1004,7 @@ function SupportedSchedulesWorkspace({
             }
       }
       run={
-        row && !row.scheduledMessage && row.trigger.kind === 'manual'
+        canWriteWorkspace && row && !row.scheduledMessage && row.trigger.kind === 'manual'
           ? {
               disabled: !canManage || inFlightRunIds.has(row.scheduleId),
               onRun: () => confirmRun(row),
@@ -1011,12 +1019,21 @@ function SupportedSchedulesWorkspace({
   const showTabs = !!row && !row.scheduledMessage;
   // Saving and closing return to the full list.
   const settings = !activeScheduleId ? null : activeScheduleId === 'new' ? (
-    <ScheduleEditor
-      key={`${runtime?.workspaceId}:new`}
-      onSaved={() => open()}
-      onCancel={() => open()}
-      onOpenSession={openSession}
-    />
+    canWriteWorkspace ? (
+      <ScheduleEditor
+        key={`${runtime?.workspaceId}:new`}
+        onSaved={() => open()}
+        onCancel={() => open()}
+        onOpenSession={openSession}
+      />
+    ) : (
+      <p {...stylex.props(styles.readOnlyMessage)}>
+        {t(
+          'schedules.readOnly',
+          'Only the owner can edit this schedule, using a machine with Schedule support.'
+        )}
+      </p>
+    )
   ) : !detail.ready ? (
     <p {...stylex.props(styles.loadingMessage)}>{t('schedules.loading', 'Loading schedules…')}</p>
   ) : !detail.document || !row ? (
@@ -1117,12 +1134,15 @@ function SupportedSchedulesWorkspace({
       currentUserId={user?.id}
       {...registry}
       selectedId={activeScheduleId}
+      canCreate={canWriteWorkspace}
       onOpen={open}
-      onNew={() => open('new')}
-      onToggle={toggle}
-      onRun={runFromList}
-      onDelete={confirmDelete}
-      onClearEnded={confirmClearEnded}
+      onNew={() => {
+        if (canWriteWorkspace) open('new');
+      }}
+      onToggle={canWriteWorkspace ? toggle : undefined}
+      onRun={canWriteWorkspace ? runFromList : undefined}
+      onDelete={canWriteWorkspace ? confirmDelete : undefined}
+      onClearEnded={canWriteWorkspace ? confirmClearEnded : undefined}
       onOpenSession={openSession}
       insetSafeArea={mobile && insetSafeArea}
       hideHeader={hideHeader}
@@ -1225,6 +1245,7 @@ function ScheduleEditor({
   const scope = useResolvedWorkspaceScope();
   const runtime =
     scope.enabled && scope.workspaceId === activeRuntime?.workspaceId ? activeRuntime : null;
+  const canWriteWorkspace = useStatusViewWritable(useOrganization().role);
   const user = useAtomValue(userAtom);
   const agents = useAtomValue(getAllAgentConfigAtom) as AgentConfigMeta[];
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });

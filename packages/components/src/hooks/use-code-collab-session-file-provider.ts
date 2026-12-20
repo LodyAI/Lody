@@ -571,7 +571,8 @@ export function useCodeCollabSessionFileProvider(
     runtime.protectedRpcAvailable &&
     (protectedMemberRole === 'owner' ||
       protectedMemberRole === 'admin' ||
-      protectedMemberRole === 'member') &&
+      protectedMemberRole === 'member' ||
+      protectedMemberRole === 'guest') &&
     typeof runtime.requestCodeCollabV3Context === 'function' &&
     typeof runtime.requestCodeCollabV3Query === 'function' &&
     typeof runtime.requestCodeCollabV3Diff === 'function'

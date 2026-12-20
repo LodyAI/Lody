@@ -2046,6 +2046,7 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
       workspaceId,
       workspaceSlug: 'ws-slug',
       contentMode: 'e2ee',
+      protectedCodeCollabRole: { get: () => 'write' as const, subscribe: () => () => undefined },
       repo,
       signScheduleDeclaration: declarations.signScheduleDeclaration,
       withScheduleStore: async (_id: string, fn: () => Promise<unknown>) => await fn(),
@@ -2530,8 +2531,9 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     await mountWorkspace();
 
     // Open an existing schedule row on desktop: modal opens locally without calling navigate.
-    const rowButton = [...container.querySelectorAll<HTMLButtonElement>('[data-schedule-row] button')]
-      .find((el) => el.textContent?.includes('History check'));
+    const rowButton = [
+      ...container.querySelectorAll<HTMLButtonElement>('[data-schedule-row] button'),
+    ].find((el) => el.textContent?.includes('History check'));
     expect(rowButton).toBeTruthy();
     await act(async () => {
       rowButton!.click();
@@ -2609,7 +2611,10 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
       cloudApi: {
         ...TEST_CLOUD_PLATFORM.cloudApi!,
         useQuery: () => undefined as never,
-        useMutation: (() => async () => ({ synced: true, nextWakeAt: Date.now() + 60_000 })) as never,
+        useMutation: (() => async () => ({
+          synced: true,
+          nextWakeAt: Date.now() + 60_000,
+        })) as never,
         useAction: (() => async () => ({ status: 'waking', powerState: 'waking' })) as never,
       },
     };
@@ -2951,7 +2956,9 @@ describe('ScheduleProposalNotice Send to destination', () => {
     return sendToTerm!.nextElementSibling as HTMLElement;
   };
 
-  const proposalMeta = (destination: ScheduleProposalMeta['destination']): ScheduleProposalMeta => ({
+  const proposalMeta = (
+    destination: ScheduleProposalMeta['destination']
+  ): ScheduleProposalMeta => ({
     proposalId: 'prop-1',
     title: 'Daily digest',
     prompt: 'Summarise progress.',
