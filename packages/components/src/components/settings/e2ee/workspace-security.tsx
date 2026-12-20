@@ -232,6 +232,7 @@ function EncryptionSettings({
               notes={notes}
               localLabel={localLabel}
               machines={machines}
+              workspaceId={workspaceId}
               workspaceName={workspaceName}
               onOpenRecovery={host.console.openSection('recovery')}
               onAuthorize={host.authorizeDevice}

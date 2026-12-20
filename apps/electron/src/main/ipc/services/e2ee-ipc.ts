@@ -544,6 +544,13 @@ export class E2eeIpc extends ProductWindowIpcService {
     if (page && page.workspaceId === workspaceId && page.recordsHex.length > 0)
       this.pendingInlineHistory.set(workspaceId, page)
   }
+  private readonly keyDeliveryStore = makeSqliteDesktopKeyDeliveryStore((accountId) => {
+    const pairing = desktopAccountPairingDatabase(accountId)
+    const hash = createHash('sha256').update(accountId).digest('hex').slice(0, 16)
+    return pairing.endsWith('account-pairing.sqlite')
+      ? join(dirname(pairing), 'key-delivery.sqlite')
+      : join(dirname(pairing), `key-delivery-${hash}.sqlite`)
+  })
   private readonly keyDelivery = makeDesktopKeyDelivery({
     identity: () => getIpcServiceDeps().authService.getCachedSessionIdentity(),
     now: () => this.keyDeliveryNow(),
@@ -555,13 +562,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     scope: (workspaceId) => this.memberScope(workspaceId),
     cloud: desktopE2eeCloudClient,
     run: runDesktopE2eeOperation,
-    store: makeSqliteDesktopKeyDeliveryStore((accountId) => {
-      const pairing = desktopAccountPairingDatabase(accountId)
-      const hash = createHash('sha256').update(accountId).digest('hex').slice(0, 16)
-      return pairing.endsWith('account-pairing.sqlite')
-        ? join(dirname(pairing), 'key-delivery.sqlite')
-        : join(dirname(pairing), `key-delivery-${hash}.sqlite`)
-    })
+    store: this.keyDeliveryStore
   })
   private readonly openKeyRound = makeDesktopOpenKeyRound({
     identity: () => getIpcServiceDeps().authService.getCachedSessionIdentity(),
@@ -577,13 +578,16 @@ export class E2eeIpc extends ProductWindowIpcService {
   }
   /** Wires E2EE wake recovery to the single power-lifecycle coalescer; caller owns disposal. */
   bindPowerLifecycle(): () => void {
-    return (
+    const unsubscribe =
       subscribePowerLifecycle?.((event) => {
         if (event.kind !== 'wake') return
         this.keyDelivery.wake(event.sleptAt)
         resetDesktopE2eeIrohOnWake?.()
       }) ?? (() => {})
-    )
+    return () => {
+      unsubscribe()
+      this.keyDeliveryStore.close()
+    }
   }
   private readonly agentPairing = makeDesktopAgentPairing({
     withAccount: withDesktopE2eeAccount,
@@ -3062,6 +3066,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     if (!accountId) throw new Error('e2ee_account_unavailable')
     // A reset identity cannot deliver; its pending deliveries end and never reopen it.
     this.dropKeyDeliveryWorkspace(input.workspaceId, accountId)
+    if (input.workspaceId === undefined) this.keyDeliveryStore.close()
     return resetDesktopE2eeIdentity({ workspaceId: input.workspaceId, resetId: input.resetId })
   }
   @IpcMethod()

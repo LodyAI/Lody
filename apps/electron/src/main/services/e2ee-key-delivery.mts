@@ -131,6 +131,7 @@ export interface DesktopKeyDeliveryStore {
   upsert(accountId: string, workspaceId: string, entry: PersistedMemberKeyDelivery): void
   remove(accountId: string, workspaceId: string, requestId: string): void
   removeWorkspace(workspaceId?: string, accountId?: string): void
+  close(): void
 }
 /** SQLite-backed per-account persistence for pending/failed member key deliveries.
  * Holds only public request ids, recipient device ids, state, retry code and backoff metadata. */
@@ -272,6 +273,16 @@ export function makeSqliteDesktopKeyDeliveryStore(
           /* Ignore transient store failures on cleanup. */
         }
       }
+    },
+    close() {
+      for (const entry of handles.values()) {
+        try {
+          entry.db.close()
+        } catch {
+          /* Ignore already-closed or failing handles on teardown. */
+        }
+      }
+      handles.clear()
     }
   }
 }
@@ -294,6 +305,7 @@ export interface DesktopKeyDeliveryPorts {
 
 export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
   const slots = new Map<string, KeyDeliverySlot>()
+  const restartBlocked = new Set<string>()
   const keyOf = (accountId: string, workspaceId: string) => `${accountId}\n${workspaceId}`
   const identity = () => {
     try {
@@ -369,6 +381,7 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
   }
   const ensureHydrated = (accountId: string, workspaceId: string): KeyDeliverySlot | undefined => {
     const key = keyOf(accountId, workspaceId)
+    if (restartBlocked.has(key)) return undefined
     let slot = slots.get(key)
     const signedIn = identity()
     if (slot && slot.generation !== signedIn?.generation) {
@@ -428,13 +441,21 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
   /** Drops every slot of a removed or reset workspace (all accounts when `accountId` is
    * absent, every workspace when `workspaceId` is too): nothing reopens it afterwards. */
   function dropWorkspace(workspaceId?: string, accountId?: string) {
-    for (const key of [...slots.keys()]) {
+    const matches = (key: string) => {
       const [account, workspace] = key.split('\n')
-      if (
+      return (
         (accountId === undefined || account === accountId) &&
         (workspaceId === undefined || workspace === workspaceId)
       )
+    }
+    for (const key of [...slots.keys()]) {
+      if (matches(key)) {
+        const [account, workspace] = key.split('\n')
         drop(account!, workspace!)
+      }
+    }
+    for (const key of [...restartBlocked]) {
+      if (matches(key)) restartBlocked.delete(key)
     }
     try {
       ports.store?.removeWorkspace(workspaceId, accountId)
@@ -490,8 +511,16 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
     while (slot.requests.size > KEY_DELIVERY_RETAINED) {
       const settled = [...slot.requests].find(([, delivery]) => delivery.state === 'delivered')
       const evicted = settled?.[0] ?? slot.requests.keys().next().value!
+      const evictedState = slot.requests.get(evicted)?.state
       slot.requests.delete(evicted)
       settleFirstPass(slot, evicted)
+      if (evictedState !== 'delivered') {
+        try {
+          ports.store?.remove(accountId, workspaceId, evicted)
+        } catch {
+          /* Ignore transient store failures on cleanup. */
+        }
+      }
     }
     void run(accountId, workspaceId)
     return slot.requests.get(requestId)!.state
@@ -541,6 +570,7 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
     const owned = () => slots.get(keyOf(accountId, workspaceId)) === slot
     const retry = (delivery: MemberKeyDelivery, code: string) => {
       const requestId = idOf.get(delivery)!
+      if (slot.requests.get(requestId) !== delivery) return
       delivery.attempts += 1
       delivery.state = 'failed'
       delivery.code = code
@@ -566,7 +596,10 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
             }
           }
         }
-        if (owned()) drop(accountId, workspaceId)
+        if (owned()) {
+          if (!PERMANENT_KEY_DELIVERY.has(code)) restartBlocked.add(keyOf(accountId, workspaceId))
+          drop(accountId, workspaceId)
+        }
         return true
       }
       for (const delivery of covered) retry(delivery, code)
@@ -580,6 +613,7 @@ export function makeDesktopKeyDelivery(ports: DesktopKeyDeliveryPorts) {
     // Delivered only on positive per-device evidence; every other outcome retries.
     for (const delivery of covered) {
       const requestId = idOf.get(delivery)!
+      if (slot.requests.get(requestId) !== delivery) continue
       const result = outcome.evidence.get(delivery.device) ?? KEY_DELIVERY_NOT_INGESTED
       if (result !== 'delivered') {
         retry(delivery, result)

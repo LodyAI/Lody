@@ -22,6 +22,7 @@ const binary =
   process.env.LODY_APP_SERVER_BIN ?? resolve(__dirname, '../../cli-rs/target/debug/lody-app-server')
 test.setTimeout(120000)
 test.beforeAll(async () => {
+  if (process.env.LODY_E2E_DESKTOP_PREBUILT === '1') return
   test.setTimeout(600000)
   ;(await fixture()).buildDesktop()
 })
