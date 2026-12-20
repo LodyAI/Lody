@@ -548,7 +548,7 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
 
 type OpenMainWindowOptions = {
   icon: string
-  initialPath?: '/' | '/onboarding'
+  initialPath?: `/${string}`
   hideWindowOnAutoLaunch?: boolean
 }
 
