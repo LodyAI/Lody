@@ -303,6 +303,8 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   sending, the CLI checks the live native Session's commands, waiting up to two
   seconds within the deadline for the first advertisement. An empty list or a
   skill named `compact` prevents automatic submission.
+  A passive unmatched condition may keep observing the Session without blocking
+  compaction; an active check, matched continuation or managed run still blocks it.
   New input or the deadline invalidates maintenance. `cacheTtlMs` is an operator
   estimate, not provider cache evidence or a guaranteed discount. Agents that
   publish cache facts take precedence: Sorbet reports the real expiry deadline in

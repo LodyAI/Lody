@@ -571,6 +571,8 @@ export async function authorizeAutomationReceipt(
       meta.lastHandledUserMsgId !== compact.idleTurnId
     )
       return { value: 'no', reason: 'guard:maintenance_input_changed' };
+    if (ledger.hasSessionCompactionBlocker(sessionId, receipt.id))
+      return { value: 'no', reason: 'automation_work_pending' };
   }
   if (meta.isArchived) {
     if (action.kind === 'session.archive' && (await authority.archived(sessionId as SessionId)))

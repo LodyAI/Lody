@@ -60,9 +60,10 @@
   because Automation conditions recover without a Session document change, never
   redispatched on every Session check.
 - Session actions use normal admission/queue/Stop/permission owners. Idle maintenance
-  expires on new input. Settled groups include unfinished automation and native work.
-  Stop blocks continuation admission, not authorized condition reads; only explicit
-  user restoration clears it. A stopped target is blocked, never a check error.
+  expires on input; passive waits do not block it, but active checks, continuations and
+  runs do. Full settlement includes automation/native work. Stop blocks continuation
+  admission, not condition reads; explicit restoration clears it. Stopped targets block
+  without failing checks.
 - Capacity recovery handles quota and structured Codex overload under one Session
   setting. Fresh available observations wake the same receipt; reset times trigger a
   recheck, never permission to dispatch. Unknown quota waits for new evidence. Enabling

@@ -22,6 +22,7 @@ export type AutomationSessionAdmission = {
 
 export type SessionEditAccess = 'yes' | 'no' | 'unknown';
 export type SessionNativeActivity = 'idle' | 'running' | 'background';
+export type AutomationWorkBoundary = 'settlement' | 'compaction';
 
 /** Existing Session owner; Automations cannot commit lifecycle changes through metadata alone. */
 export class SessionAutomationAuthority {
@@ -40,7 +41,11 @@ export class SessionAutomationAuthority {
 
   private observations: import('./automation-observations').AutomationObservationSink | undefined;
   private pendingAutomationWork:
-    | ((sessionId: SessionId, excludingInvocationId?: string) => boolean)
+    | ((
+        sessionId: SessionId,
+        excludingInvocationId: string | undefined,
+        boundary: AutomationWorkBoundary
+      ) => boolean)
     | undefined;
   setPendingWork(check: SessionAutomationAuthority['pendingAutomationWork']): void {
     this.pendingAutomationWork = check;
@@ -134,7 +139,8 @@ export class SessionAutomationAuthority {
     meta: SessionMeta,
     userId: string,
     ignoreBarrier = false,
-    excludingInvocationId?: string
+    excludingInvocationId?: string,
+    workBoundary: AutomationWorkBoundary = 'settlement'
   ): Promise<ConditionObservation> {
     if (meta.machineId !== this.deps.machineId)
       return { value: 'unknown', reason: 'owner_unavailable' };
@@ -156,7 +162,7 @@ export class SessionAutomationAuthority {
     const backend = await createSessionBackend(doc, meta);
     if ((await backend.getMessageQueue()).length) return { value: 'no', reason: 'queue_pending' };
     if (await this.deps.hasGoal(meta.id)) return { value: 'no', reason: 'goal_active' };
-    if (this.pendingAutomationWork?.(meta.id, excludingInvocationId))
+    if (this.pendingAutomationWork?.(meta.id, excludingInvocationId, workBoundary))
       return { value: 'no', reason: 'automation_work_pending' };
     const native = this.deps.nativeActivity(meta.id);
     if (native !== 'idle') return { value: 'no', reason: 'native_work_active' };
@@ -174,7 +180,19 @@ export class SessionAutomationAuthority {
       scope === 'contained' ? 'archive' : 'archive-tree'
     );
     for (const meta of group) {
-      const result = await this.inspect(meta, userId, false, excludingInvocationId);
+      const result = await this.inspect(meta, userId, false, excludingInvocationId, 'settlement');
+      if (result.value !== 'yes') return result;
+    }
+    return { value: 'yes', reason: 'group_settled' };
+  }
+  async settledForCompaction(
+    rootId: SessionId,
+    userId: string,
+    excludingInvocationId: string
+  ): Promise<ConditionObservation> {
+    const group = await readSessionOperationTargets(this.deps.manager.repo, rootId, 'archive');
+    for (const meta of group) {
+      const result = await this.inspect(meta, userId, false, excludingInvocationId, 'compaction');
       if (result.value !== 'yes') return result;
     }
     return { value: 'yes', reason: 'group_settled' };

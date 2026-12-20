@@ -30,6 +30,7 @@ import { createSessionBackend } from '@/session/session-backend';
 import { AutomationLedger } from './storage/ledger';
 import { AutomationSessionActionsLegacy } from './actions/session-actions-legacy';
 import { createAutomationWorkspaceLegacy } from './workspace-legacy';
+import { configureSessionPolicies, internalPolicy } from './policies/session';
 
 function required<A>(value: A | undefined): A {
   if (value === undefined) throw new Error('Required value missing');
@@ -1371,14 +1372,106 @@ describe('Automation Session authority', () => {
     expect(await f.authority.archived(f.rootId)).toBe(true);
     expect(f.writes.at(-1)).toBe(f.rootId);
   });
-  it('treats retained recovery work as busy without making a maintenance invocation wait for itself', async () => {
+  it('keeps full settlement strict while idle compaction ignores only passive automation work', async () => {
     const f = groupFixture();
-    f.authority.setPendingWork((id, excluding) => id === f.rootId && excluding !== 'compact');
+    f.authority.setPendingWork(
+      (id, _excluding, boundary) => id === f.rootId && boundary === 'settlement'
+    );
     expect(await f.authority.settled(f.rootId, 'user')).toMatchObject({
       value: 'no',
       reason: 'automation_work_pending',
     });
-    expect(await f.authority.settled(f.rootId, 'user', 'compact')).toMatchObject({ value: 'yes' });
+    expect(await f.authority.settledForCompaction(f.rootId, 'user', 'compact')).toMatchObject({
+      value: 'yes',
+    });
+    f.authority.setPendingWork(
+      (id, _excluding, boundary) => id === f.rootId && boundary === 'compaction'
+    );
+    expect(await f.authority.settledForCompaction(f.rootId, 'user', 'compact')).toMatchObject({
+      value: 'no',
+      reason: 'automation_work_pending',
+    });
+  });
+
+  it('rechecks active automation work when a prepared compaction reaches submission', async () => {
+    const f = groupFixture();
+    const ledger = new AutomationLedger({ kind: 'memory' }, 'workspace', 'machine');
+    const idleTurnId = 'idle-turn';
+    const now = Date.now();
+    f.meta.set(f.rootId, {
+      ...required(f.meta.get(f.rootId)),
+      latestUserMsgId: idleTurnId,
+      lastHandledUserMsgId: idleTurnId,
+    });
+    configureSessionPolicies(
+      ledger,
+      f.rootId,
+      'user',
+      {
+        compactWhenIdle: {
+          contextTokens: 300_000,
+          cacheTtlMs: 600_000,
+          leadTimeMs: 60_000,
+        },
+      },
+      now
+    );
+    ledger.publish({
+      id: 'idle-event',
+      source: `session/${f.rootId}`,
+      type: 'session.turn.finalized',
+      version: 1,
+      subject: idleTurnId,
+      observedAt: now,
+      scope: { workspaceId: 'workspace', sessionId: f.rootId },
+      data: {
+        turnId: idleTurnId,
+        outcome: 'completed',
+        released: true,
+        finalized: true,
+        context: { size: 1_000_000, used: 400_000 },
+      },
+      provenance: 'callback',
+      completeness: 'observed',
+      depth: 0,
+    });
+    const delivery = required(ledger.deliveries()[0]);
+    const receipt = ledger.accept(delivery, required(internalPolicy(delivery)[0]), now);
+    const adapter = new AutomationSessionActionsLegacy({
+      lody: {
+        documentManager: f.manager,
+        getAutomationSessionAuthority: () => f.authority,
+        hasAutomationSessionWork: () => false,
+      } as unknown as Lody,
+      auth: { userId: 'user', machineId: 'machine' } as AuthContext,
+      workspace: { id: 'workspace' } as WorkspaceSummary,
+      ledger,
+      admission: allowed,
+      capacity: allowed,
+    });
+    try {
+      const { wait } = ledger.registerWait(
+        { program: '() => false', intervalMs: 1000 },
+        f.rootId,
+        'user',
+        now
+      );
+      expect(await adapter.authorize(receipt)).toMatchObject({ value: 'yes' });
+      ledger.updateWait(wait.id, 'waiting', { state: 'checking' }, now + 1);
+      expect(await adapter.authorize(receipt)).toMatchObject({
+        value: 'no',
+        reason: 'automation_work_pending',
+      });
+      const submitting = required(
+        ledger.update(receipt.id, receipt.state, { state: 'submitting' }, now + 2)
+      );
+      expect(await adapter.submit(submitting)).toEqual({
+        state: 'blocked',
+        reason: 'automation_work_pending',
+      });
+    } finally {
+      ledger.close();
+    }
   });
 
   it('archives a child Tab alone without the root or its other Tabs', async () => {

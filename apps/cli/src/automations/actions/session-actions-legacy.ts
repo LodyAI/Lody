@@ -214,12 +214,10 @@ export class AutomationSessionActionsLegacy {
   private async prepareCompact(receipt: AutomationReceipt): Promise<ActionResult> {
     const compact = compactActionSchema.parse(receipt.intent.action.parameters);
     const sessionId = compact.sessionId as SessionId;
-    // Only the Session's own contained group invalidates its idle boundary.
-    const settled = await this.authority.settled(
+    const settled = await this.authority.settledForCompaction(
       sessionId,
       receipt.rule.ownerUserId,
-      receipt.id,
-      'contained'
+      receipt.id
     );
     if (settled.value !== 'yes') return { state: 'blocked', reason: settled.reason };
     const doc = await this.manager.getOrCreateSessionDoc(sessionId);

@@ -1296,6 +1296,72 @@ it('cancels a claimed work intent even when input preparation has not finished',
   expect(ledger.claimWork('unfinished', 'other')).toBe(false);
 });
 
+it('lets idle compaction ignore passive conditions without ignoring active automation work', () => {
+  const { ledger } = fixture();
+  const { wait } = ledger.registerWait(
+    { program: '() => false', intervalMs: 1000 },
+    'session',
+    'user',
+    100
+  );
+  expect(ledger.hasSessionWork('session')).toBe(true);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+  const keyed = ledger.registerWait(
+    { program: '() => false', key: 'ci', intervalMs: 1000 },
+    'session',
+    'user',
+    100
+  ).wait;
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+  ledger.cancelWait(keyed.id, 100);
+
+  const checking = required(
+    ledger.updateWait(wait.id, 'waiting', { state: 'checking', checks: 1 }, 101)
+  );
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(true);
+  ledger.finishWait(checking, false, 102);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+
+  const matching = required(
+    ledger.updateWait(wait.id, 'waiting', { state: 'checking', checks: 2 }, 103)
+  );
+  const matched = required(ledger.finishWait(matching, { resumeText: 'Continue' }, 104));
+  const continuationId = required(matched.invocationId);
+  expect(ledger.hasSessionCompactionBlocker('session', continuationId)).toBe(false);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(true);
+  const continuation = required(ledger.receipt(continuationId));
+  ledger.update(continuationId, continuation.state, { state: 'settled' }, 105);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+
+  const run = ledger.registerRun({ command: 'node' }, 'session', 'user', os.tmpdir(), 106);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(true);
+  ledger.cancelWait(run.id, 107);
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+
+  ledger.putWork({
+    id: 'capacity-work',
+    ownerUserId: 'user',
+    updatedAt: 108,
+    sessionId: 'session',
+    turnId: 'turn',
+    nativeSessionId: 'native',
+    bindingId: 'binding',
+    fingerprint: 'config',
+    inputRef: 'turn',
+    confirmedBoundary: 'assistant',
+    unresolvedEffects: false,
+    release: 'released',
+    state: 'blocked_on_capacity',
+    attempts: 0,
+    invocationId: 'compact',
+  });
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+  ledger.putWork({ ...required(ledger.work('capacity-work')), invocationId: 'recovery' });
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(true);
+  ledger.putWork({ ...required(ledger.work('capacity-work')), state: 'settled' });
+  expect(ledger.hasSessionCompactionBlocker('session', 'compact')).toBe(false);
+});
+
 it('cancels an invocation without waiting for an unrelated capacity adapter', async () => {
   const { ledger } = fixture();
   ledger.publish(event);
