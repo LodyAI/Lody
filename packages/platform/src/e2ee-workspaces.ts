@@ -280,11 +280,14 @@ export interface E2eeWorkspaceRuntime
   ): Promise<import('@lody/cloud-api').E2eeMemberRequest>;
   /** The retained team join for this workspace. `joined` says this device's admission was
    * already accepted, so a reopened join page can show it joined at once; the page still
-   * claims to confirm. Hosts that omit it keep the ordinary resume. */
+   * claims to confirm. `submitted === false` says the request was persisted locally before
+   * the initial relay submit succeeded and must be resubmitted idempotently. Hosts that
+   * omit either field keep the ordinary resume. */
   pendingMemberJoin?(workspaceId: string): Promise<{
     offer: import('@lody/cloud-api').E2eeMemberOffer;
     requestId: string | null;
     joined?: boolean;
+    submitted?: boolean;
     upgradeRequired?: boolean;
   } | null>;
   /** Explicitly cancel this device's pre-CAS pending member join request so the user can

@@ -3004,3 +3004,39 @@ void test('makeSqliteDesktopKeyDeliveryStore.close closes handles and track evic
   assert.equal(persisted.includes(evictedId), false)
   store.close()
 })
+
+void test(
+  'a failed initial memberSubmit marks pendingMemberJoin unsubmitted and retries idempotently',
+  { timeout: 30_000 },
+  async (t) => {
+    let failSubmit = true
+    const f = await twoDeviceMemberJoin(t, {
+      latency: (name) =>
+        failSubmit && name === 'memberSubmit' ? Effect.fail(new Error('e2ee_network')) : Effect.void
+    })
+    await f.approver.open('team')
+    const linkSecret = Buffer.alloc(16, 0xaa).toString('base64url')
+    await assert.rejects(f.joiner.prepareMemberJoin(f.offer, { linkSecret }), /e2ee_network/)
+    const unsubmitted = await f.joiner.pendingMemberJoin('team')
+    assert.ok(unsubmitted?.requestId)
+    assert.equal(unsubmitted.submitted, false)
+
+    // Network recovers and the link is reopened without #s= (linkSecret omitted):
+    // retrying prepareMemberJoin must reuse the persisted requestMac and exact saved request.
+    failSubmit = false
+    const submitted = await f.submit()
+    assert.equal(submitted.requestId, unsubmitted.requestId)
+    assert.match(submitted.requestMac ?? '', /^[0-9a-f]{64}$/)
+    const afterSubmit = await f.joiner.pendingMemberJoin('team')
+    assert.equal(afterSubmit?.requestId, unsubmitted.requestId)
+    assert.equal(afterSubmit?.submitted, undefined)
+
+    await f.approver.memberJoinRequests('team')
+    await f.approver.approveMemberJoin('team', submitted.requestId, 'explicit')
+    await f.approver.keyDeliveryIdle('acc1', 'team')
+    let claimed = await f.joiner.claimMemberJoin('team', submitted.requestId)
+    for (let attempt = 0; !claimed.ready && attempt < 3; attempt++)
+      claimed = await f.joiner.claimMemberJoin('team', submitted.requestId)
+    assert.equal(claimed.ready, true)
+  }
+)
