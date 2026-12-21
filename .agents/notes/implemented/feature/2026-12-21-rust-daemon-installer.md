@@ -23,7 +23,11 @@ the Windows installer, autostart, nor any PATH change is part of this stream.
   checks, runs `lody --version` on the staged file, and moves it atomically to
   `${LODY_DATA_DIR:-$HOME/.lody}/rust/bin/lody`. It touches no PATH, shell profile, service or
   Node daemon file, so `--uninstall`, `--replace` and `--no-modify-path` are rejected. A reboot
-  needs `<binary> daemon start`, because nothing autostarts it.
+  needs `<binary> daemon start`, because nothing autostarts it. Rerunning the installer first runs
+  `daemon stop` with the previous binary, once the new one is verified and before it replaces the old:
+  a running daemon would otherwise keep its old code and hold the storage lease, and `daemon start`
+  would find it and do nothing. `daemon stop` succeeds when nothing runs; any other failure aborts
+  with the installed binary untouched. `--no-start` stops nothing.
 - **`pair --start`.** The library path rejects the flag; only the `lody` binary honors it, after
   dropping the one-shot runtime that holds the storage lease the daemon needs. It starts the
   daemon even when the receipt says the key is not installed: the approved machine record

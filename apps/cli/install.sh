@@ -277,6 +277,15 @@ Installs the Lody daemon for this user, signs in and starts it.
       cat "$tmp/lody.err" >&2
       fail 'The downloaded Lody Rust daemon cannot run on this machine (Linux needs glibc 2.28 or newer).'
     fi
+    # A running daemon keeps its old code and holds the storage lease that `daemon start` and
+    # `pair --start` need, so the previous binary stops it first. `daemon stop` succeeds when
+    # nothing runs; any other failure leaves the installed binary untouched. An offer implies start.
+    if [ "$start" = true ] && [ -x "$rust_bin" ]; then
+      echo 'Stopping the installed Lody Rust daemon so the new version takes over...'
+      status=0
+      "$rust_bin" daemon stop || status=$?
+      [ "$status" -eq 0 ] || fail "Could not stop the Lody Rust daemon installed at $rust_bin (exit $status). Stop it, then run this installer again."
+    fi
     mv -f "$stage/lody" "$rust_bin"
     echo "Installed the Lody Rust daemon $version at $rust_bin"
     if [ -n "$e2ee_offer" ]; then

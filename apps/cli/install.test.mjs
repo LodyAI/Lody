@@ -512,6 +512,86 @@ test(
     }
   }
 );
+// A previous nightly: `daemon stop` records whether it ran before the new binary replaced it and
+// before the new one started, then exits with LODY_TEST_STOP_STATUS (default 0).
+const oldLody = Buffer.from(
+  [
+    '#!/bin/sh',
+    '# OLD-DAEMON',
+    '[ "$1" = daemon ] && [ "$2" = stop ] || exit 64',
+    'case "$(cat "$0")" in *OLD-DAEMON*) own=old ;; *) own=new ;; esac',
+    'if [ "$own" = old ] && [ ! -e "$LODY_INSTALL_FIXTURE/invocation" ]; then',
+    '  echo stopped-before-swap > "$LODY_INSTALL_FIXTURE/old-stop"',
+    'else',
+    '  echo stopped-too-late > "$LODY_INSTALL_FIXTURE/old-stop"',
+    'fi',
+    'status=${LODY_TEST_STOP_STATUS:-0}',
+    '[ "$status" -eq 0 ] || { echo "control socket unreachable" >&2; exit "$status"; }',
+    '',
+  ].join('\n')
+);
+test(
+  'rerunning --runtime rust stops the previous daemon before the new binary replaces it',
+  { skip: process.platform === 'win32' },
+  () => {
+    const offer = 'eyJ2ZXJzaW9uIjoyfQ_synthetic-offer';
+    for (const [args, expected] of [
+      [
+        ['--auth', 'synthetic'],
+        ['daemon', 'start', '--auth', 'synthetic'],
+      ],
+      [[], ['daemon', 'start']],
+      [
+        ['--e2ee-offer', offer],
+        ['pair', '--offer', offer, '--start'],
+      ],
+    ]) {
+      const f = rustFixture();
+      try {
+        fs.mkdirSync(path.dirname(f.installed), { recursive: true });
+        fs.writeFileSync(f.installed, oldLody, { mode: 0o755 });
+        const result = f.run(args);
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(
+          fs.readFileSync(path.join(f.root, 'old-stop'), 'utf8').trim(),
+          'stopped-before-swap',
+          args.join(' ')
+        );
+        assert.deepEqual(f.invocation(), expected);
+        assert.deepEqual(fs.readFileSync(f.installed), f.binary);
+        assert.match(result.stdout, /Stopping the installed Lody Rust daemon/);
+      } finally {
+        fs.rmSync(f.root, { recursive: true, force: true });
+      }
+    }
+  }
+);
+test(
+  'a rerun that cannot stop the previous daemon fails clearly and keeps it; --no-start leaves it alone',
+  { skip: process.platform === 'win32' },
+  () => {
+    const f = rustFixture();
+    try {
+      fs.mkdirSync(path.dirname(f.installed), { recursive: true });
+      fs.writeFileSync(f.installed, oldLody, { mode: 0o755 });
+      const refused = f.run(['--auth', 'synthetic'], { LODY_TEST_STOP_STATUS: '3' });
+      assert.notEqual(refused.status, 0);
+      assert.match(refused.stderr, /control socket unreachable/);
+      assert.match(refused.stderr, /Could not stop the Lody Rust daemon installed at .*exit 3/);
+      assert.deepEqual(fs.readFileSync(f.installed), oldLody, 'the running daemon file is kept');
+      assert.equal(fs.existsSync(path.join(f.root, 'invocation')), false);
+      assert.deepEqual(fs.readdirSync(path.join(f.root, 'home', '.lody', 'rust')), ['bin']);
+
+      fs.rmSync(path.join(f.root, 'old-stop'), { force: true });
+      const installOnly = f.run(['--no-start'], { LODY_TEST_STOP_STATUS: '3' });
+      assert.equal(installOnly.status, 0, installOnly.stderr);
+      assert.equal(fs.existsSync(path.join(f.root, 'old-stop')), false, 'nothing is stopped');
+      assert.deepEqual(fs.readFileSync(f.installed), f.binary);
+    } finally {
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+);
 test(
   '--runtime rust rejects Node-only flags and unpublished channels before any request',
   { skip: process.platform === 'win32' },

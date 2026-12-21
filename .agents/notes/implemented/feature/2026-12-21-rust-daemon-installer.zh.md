@@ -20,7 +20,9 @@ Windows 安装器、开机自启和任何 PATH 修改都不在这条发布流里
   用同样的 SHA-256 与大小校验验证压缩包和内容，先对暂存文件运行 `lody --version`，再原子移动到
   `${LODY_DATA_DIR:-$HOME/.lody}/rust/bin/lody`。它不碰 PATH、shell 配置、服务或 Node daemon 的任何文件，
   所以拒绝 `--uninstall`、`--replace` 和 `--no-modify-path`。没有任何自启动，重启后需要运行
-  `<binary> daemon start`。
+  `<binary> daemon start`。重新运行安装器时，新二进制校验通过后、替换旧文件之前，先用旧二进制执行 `daemon stop`：
+  否则运行中的 daemon 仍用旧代码并占着存储租约，`daemon start` 发现它已在运行就什么也不做。没有 daemon
+  在运行时 `daemon stop` 也成功；其他失败会中止并保持已安装的二进制不变。`--no-start` 不会停止任何进程。
 - **`pair --start`。** 库路径会拒绝该参数，只有 `lody` 二进制处理它，并且先释放持有存储租约的一次性运行时，
   因为 daemon 需要这个租约。即使回执显示密钥尚未安装，它也会启动 daemon：已批准的机器记录已经存在，
   密钥由 daemon 周期性的加密工作区同步在桌面端投递时收到，停着的 daemon 永远不会就绪。如果配对成功但
