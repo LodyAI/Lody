@@ -1759,6 +1759,7 @@ void test('Round 3 #2: sign-out racing a seal-write failure revokes the key and 
     safeStorage: {
       isEncryptionAvailable: () => true,
       isAsyncEncryptionAvailable: async () => true,
+      getSelectedStorageBackend: () => 'gnome_libsecret',
       encryptStringAsync: async () => {
         notifySealStarted()
         return await pendingSeal
@@ -2794,6 +2795,7 @@ void test('Round 7 P0: unverified fallback cookie is never paired with cached us
     safeStorage: {
       isEncryptionAvailable: () => true,
       isAsyncEncryptionAvailable: async () => true,
+      getSelectedStorageBackend: () => 'gnome_libsecret',
       encryptString: (s) => Buffer.from(s, 'utf8'),
       decryptString: (b) => b.toString('utf8')
     },
@@ -3256,6 +3258,7 @@ void test('Round 8 P1: same-account cookie with persisted binding reuses existin
       safeStorage: {
         isEncryptionAvailable: () => true,
         isAsyncEncryptionAvailable: async () => true,
+        getSelectedStorageBackend: () => 'gnome_libsecret',
         encryptString: (s) => Buffer.from(s, 'utf8'),
         decryptString: (b) => b.toString('utf8')
       },
