@@ -2189,8 +2189,10 @@ describe('session MCP input schemas', () => {
     const sessionId = 'status-session' as SessionId;
     const data = createLoroSessionData({ sessionId, doc, writer });
     const manager = {
-      getOrCreateSessionDoc: async () => ({ sessionData: data, getMessageQueue: async () => [{}] }),
-      openIdleSessionReader: async () => undefined,
+      openIdleSessionReader: async () => ({
+        history: data.history,
+        getMessageQueue: async () => [{}],
+      }),
     };
     const spy = vi.spyOn(LoroMap.prototype, 'toJSON').mockImplementation(() => {
       throw new Error('Status must not materialize a body');
@@ -2198,8 +2200,10 @@ describe('session MCP input schemas', () => {
     try {
       const result = await __lodyMcpServerInternals.readSessionExecutionSnapshot(
         manager as never,
-        { id: sessionId } as never,
-        { working: false, source: 'none' }
+        { id: sessionId, machineId: 'local' } as never,
+        { working: false, source: 'none' },
+        'local',
+        { includeFailure: true }
       );
       expect(result).toMatchObject({ activeTurnId: 'a-99', queuedTurnCount: 1 });
     } finally {

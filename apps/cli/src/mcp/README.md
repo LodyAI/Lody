@@ -363,8 +363,9 @@ See [session relations](../../../../specs/session-relations.md).
   valid; a typo or inaccessible catalog may remain unresolved. Permanent transport/auth
   failures and explicit validation errors retain their existing non-retryable classification.
 - Daemon-hosted Session and catalog reads, including `lody_session_create_options`,
-  `lody_session_list`, and `lody_session_status_many`, use the daemon replica. They do not
-  call Streams for the request. Background catalog sync stays with the daemon. Create
+  `lody_session_list`, and `lody_session_status_many`, use the daemon replica. Local
+  Session scans and catalog reads skip request-time Streams sync. Background
+  catalog sync stays with the daemon. Create
   options return local machines, agent configs, projects, and the current work context
   when those rows are present. The `current` field includes `agentRoleId` when the
   Session has one. This field does not include the Role name or prompt prefix. While
@@ -375,6 +376,17 @@ See [session relations](../../../../specs/session-relations.md).
   and Operation acceptance keep their existing freshness requirements. Authorization and
   three-state presence are unchanged. Standalone CLI reads keep their own sync and
   `--offline` contracts.
+- Session lists without an execution filter read only the requested page. Busy/idle
+  filters may scan further because queued work can exist without live presence.
+  On this Machine, both list and batch status use the idle native reader or
+  [borrow a replica](../lib/loro/AGENTS.md#opening-a-doc-pulls-its-stream) without
+  growing the execution cache. Only status reads failure details.
+- List and batch status limit concurrent reads to four per request to bound
+  simultaneous document loads. A batch can contain 50 Sessions, so slow reads
+  can delay later rows. A cold remote read may wait for `repo.joinDocRoom` to
+  attach a transport. List and status then let first sync run in the background.
+  History, quotes and queued inputs can wait up to eight seconds for the new
+  room's first sync. This budget excludes attachment time.
 - Without an active Operation handle, an Agent must wait at least 5 seconds between calls
   and make at most **3 total attempts** (initial call plus 2 retries) for the same request.
   Reuse the identical arguments and `operationId`; never mint ids to bypass this budget.
