@@ -630,6 +630,9 @@ jobs:
         env:
           PUSH_ANDROID_GOOGLE_SERVICES_JSON: ${{ secrets.PUSH_ANDROID_GOOGLE_SERVICES_JSON }}
         run: node .github/scripts/android-native-firebase-props.mjs
+      - name: Fetch pinned Rust SDK (arm64-v8a only)
+        if: steps.cached.outputs.id == '0'
+        run: node .github/scripts/android-rust-sdk.mjs stage apps/mobile/android "${RUNNER_TEMP}/android-rust-sdk"
       - name: Build signed Nightly APK
         if: steps.cached.outputs.id == '0'
         shell: bash
@@ -640,7 +643,7 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          for key in CONVEX_URL CONVEX_SITE_URL CF_WORKER_URL LODY_ONESIGNAL_APP_ID ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+          for key in CONVEX_URL CONVEX_SITE_URL CF_WORKER_URL LODY_ONESIGNAL_APP_ID LODY_RELEASE_RUST_SDK ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
             test -n "${!key}" || { echo "Missing ${key}" >&2; exit 1; }
           done
           umask 077
@@ -648,9 +651,10 @@ jobs:
           trap 'rm -f "${ANDROID_KEYSTORE_PATH}"' EXIT
           printf '%s' "${ANDROID_KEYSTORE_BASE64}" | sed -e 's/\\n//g' -e 's/\\r//g' | tr -d '[:space:]' | openssl base64 -A -d > "${ANDROID_KEYSTORE_PATH}"
           unset ANDROID_KEYSTORE_BASE64
-          (cd apps/mobile/android && ./gradlew --no-daemon :app:assembleRelease -Plody.crashlytics=true -PmobileVersionName="${MOBILE_VERSION_NAME}" -PmobileVersionCode="${MOBILE_VERSION_CODE}")
+          (cd apps/mobile/android && ./gradlew --no-daemon :app:assembleRelease -Plody.crashlytics=true -Plody.releaseRustSdk="${LODY_RELEASE_RUST_SDK}" -PmobileVersionName="${MOBILE_VERSION_NAME}" -PmobileVersionCode="${MOBILE_VERSION_CODE}")
           apk_path="apps/mobile/android/app/build/outputs/apk/release/app-release.apk"
           test -f "${apk_path}" || { echo "Missing signed native Android APK: ${apk_path}" >&2; exit 1; }
+          node .github/scripts/android-rust-sdk.mjs verify-apk "${apk_path}"
           APKANALYZER="$(command -v apkanalyzer || find "${ANDROID_HOME}/cmdline-tools" -name apkanalyzer -type f | sort | tail -n 1)"
           test -n "${APKANALYZER}" || { echo "Missing apkanalyzer" >&2; exit 1; }
           export APKANALYZER
@@ -664,6 +668,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The pinned Rust SDK stays outside src/main/jniLibs: its libraries carry no GNU build ID, so
+          # Crashlytics could not match their symbols. Only unstripped libraries in src/main/jniLibs are uploaded.
           if compgen -G 'app/src/main/jniLibs/*/*.so' > /dev/null; then
             ./gradlew --no-daemon :app:uploadCrashlyticsSymbolFileRelease -Plody.crashlytics=true -PmobileVersionName="${MOBILE_VERSION_NAME}" -PmobileVersionCode="${MOBILE_VERSION_CODE}"
           fi

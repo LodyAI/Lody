@@ -162,6 +162,17 @@ Every publisher verifies the APK signature (`apksigner verify`), manifest identi
 (`ai.lody.android`, version name, version code via `apkanalyzer`), and production
 AAB signature (`jarsigner -verify`) before uploading to R2 or Google Play.
 
+Nightly alone also packages the Rust UniFFI SDK pinned by
+`apps/mobile/android/rust-uniffi.lock.json`, for `arm64-v8a` only.
+`.github/scripts/android-rust-sdk.mjs stage` downloads the public release asset,
+checks its size and SHA-256, extracts that one library plus the Kotlin bindings
+outside the checkout and exports `LODY_RELEASE_RUST_SDK` for
+`-Plody.releaseRustSdk`; `verify-apk` then requires exactly
+`lib/arm64-v8a/liblody_mobile_uniffi.so` and the UniFFI classes in the APK before
+staging. Any failure stops the Nightly Android build instead of publishing an APK
+without Rust. Stable/Next and manual recovery do not package the SDK yet. See the
+[decision note](../.agents/notes/implemented/process/2026-12-21-android-nightly-rust-sdk.md).
+
 ## Build duration and memory
 
 Native mobile builds install only each native client's own lockfile (`apps/mobile/ios/pnpm-lock.yaml`
