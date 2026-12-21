@@ -1410,7 +1410,7 @@ describe('Automation Session authority', () => {
     f.meta.set(f.rootId, {
       ...required(f.meta.get(f.rootId)),
       latestUserMsgId: sourceUserTurnId,
-      lastHandledUserMsgId: idleTurnId,
+      lastHandledUserMsgId: sourceUserTurnId,
     });
     const doc = await f.manager.getOrCreateSessionDoc(f.rootId);
     await doc.sessionData.commands.appendTurn({
@@ -1418,13 +1418,6 @@ describe('Automation Session authority', () => {
       role: 'user',
       timestamp: '2026-12-20T00:00:00.000Z',
       items: [{ type: 'text', text: 'source' }],
-      fileDiff: [],
-    } as never);
-    await doc.sessionData.commands.appendTurn({
-      id: idleTurnId,
-      role: 'user',
-      timestamp: '2026-12-20T00:00:00.500Z',
-      items: [{ type: 'text', text: 'inbox continuation' }],
       fileDiff: [],
     } as never);
     await doc.sessionData.commands.appendTurn({
@@ -1470,7 +1463,7 @@ describe('Automation Session authority', () => {
           runtime: { cliType: 'builtin', agentType: 'synthetic' },
           inputPointers: {
             latestUserMsgId: sourceUserTurnId,
-            lastHandledUserMsgId: idleTurnId,
+            lastHandledUserMsgId: sourceUserTurnId,
           },
         },
       },
@@ -1531,6 +1524,12 @@ describe('Automation Session authority', () => {
         acpSessionConfig: { prompt: '/compact', cliType: 'builtin', agentType: 'synthetic' },
       });
       expect(await recheckReceipt(admissionDeps, receipt)).toMatchObject({ value: 'yes' });
+      f.barriers.add(f.rootId);
+      expect(await recheckReceipt(admissionDeps, receipt)).toMatchObject({
+        value: 'no',
+        reason: 'session_work_active',
+      });
+      f.barriers.delete(f.rootId);
       f.meta.set(f.rootId, {
         ...currentMeta,
         latestUserMsgId: receipt.turnId,
@@ -1538,7 +1537,8 @@ describe('Automation Session authority', () => {
       });
       expect(await recheckReceipt(admissionDeps, receipt)).toMatchObject({
         value: 'no',
-        reason: 'input_pending',
+        reason: 'guard:maintenance_input_changed',
+        terminalState: 'superseded',
       });
       f.meta.set(f.rootId, { ...currentMeta, latestUserMsgId: receipt.turnId });
       await doc.pushMessageQueue({
@@ -1553,7 +1553,8 @@ describe('Automation Session authority', () => {
       });
       expect(await recheckReceipt(admissionDeps, receipt)).toMatchObject({
         value: 'no',
-        reason: 'queue_pending',
+        reason: 'guard:maintenance_input_changed',
+        terminalState: 'superseded',
       });
       const backend = await createSessionBackend(doc);
       for (const item of await backend.getMessageQueue()) {
@@ -1760,6 +1761,34 @@ describe('Automation Session authority', () => {
         state: 'resolved',
         prepared: { config: { prompt: '/compact', modelId: 'legacy-model' } },
       });
+      for (const inputConfig of [undefined, {}]) {
+        await doc.sessionData.commands.applyHistoryAction({
+          kind: 'upsert-turn',
+          turn: {
+            id: 'legacy-empty',
+            role: 'user',
+            timestamp: '2026-12-20T00:00:01.000Z',
+            items: [],
+            fileDiff: [],
+            inputConfig,
+          },
+        });
+        expect(
+          await adapter.prepare(
+            receipt(
+              {
+                sessionId: f.rootId,
+                idleTurnId: 'legacy-empty',
+                expiresAt: Date.now() + 60_000,
+              },
+              'compact-legacy-empty'
+            )
+          )
+        ).toMatchObject({
+          state: 'resolved',
+          prepared: { config: { prompt: '/compact' } },
+        });
+      }
     } finally {
       ledger.close();
     }

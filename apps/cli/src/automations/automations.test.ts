@@ -248,6 +248,25 @@ describe('Automation durability', () => {
     expect(JSON.stringify(observed)).not.toContain('private-native-session');
   });
 
+  it('reports invalid maintenance selections without dropping the finalized observation', async () => {
+    const { ledger } = fixture();
+    const failures: unknown[] = [];
+    ledger.stageTurn({ ...fact(8), inputConfig: { mcpServerIds: [123] } as never });
+    await reconcileSessionTurnsLegacy(
+      ledger,
+      manager,
+      () => 'normal',
+      (cause) => failures.push(cause),
+      100
+    );
+    expect(failures).toEqual([new Error('AUTOMATION_COMPACT_BOUNDARY_INVALID')]);
+    expect(ledger.sessionEvents('session', -1, 200)).toMatchObject([
+      { type: 'session.turn.finalized', subject: 'input-8' },
+    ]);
+    expect(ledger.sessionEvents('session', -1, 200)[0]?.data.idleBoundary).toBeUndefined();
+    expect(ledger.stagedTurns(100)).toEqual([]);
+  });
+
   it('captures an inbox turn boundary from the last handled user pointers', async () => {
     const { ledger } = fixture();
     ledger.stageTurn({

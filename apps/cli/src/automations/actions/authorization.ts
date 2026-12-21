@@ -606,8 +606,18 @@ export async function authorizeAutomationReceipt(
     ) {
       return { value: 'no', reason: 'guard:maintenance_input_changed' };
     }
-    if (ledger.hasSessionCompactionBlocker(sessionId, receipt.id))
+    if (ledger.hasSessionCompactionBlocker(sessionId, receipt.id)) {
+      if (
+        compact.idleBoundary &&
+        compactBoundaryPointerState(compact.idleBoundary, meta, receipt.turnId) === 'self-queued'
+      )
+        return {
+          value: 'no',
+          reason: 'guard:maintenance_input_changed',
+          terminalState: 'superseded',
+        };
       return { value: 'no', reason: 'automation_work_pending' };
+    }
   }
   if (meta.isArchived) {
     if (action.kind === 'session.archive' && (await authority.archived(sessionId as SessionId)))
@@ -668,6 +678,12 @@ export async function recheckReceipt(
         target.meta,
         receipt.turnId
       );
+      if (pointerState === 'changed')
+        return {
+          value: 'no',
+          reason: 'guard:maintenance_input_changed',
+          terminalState: 'superseded',
+        };
       const settled =
         pointerState === 'self-queued'
           ? await deps.authority.settledForQueuedCompaction(
@@ -681,7 +697,18 @@ export async function recheckReceipt(
               receipt.rule.ownerUserId,
               receipt.id
             );
-      if (settled.value !== 'yes') return settled;
+      if (settled.value !== 'yes') {
+        if (
+          settled.value === 'no' &&
+          (settled.reason === 'queue_pending' || settled.reason === 'input_pending')
+        )
+          return {
+            value: 'no',
+            reason: 'guard:maintenance_input_changed',
+            terminalState: 'superseded',
+          };
+        return settled;
+      }
     }
   }
   if (receipt.intent.condition && !['queued', 'running', 'unknown'].includes(receipt.state)) {

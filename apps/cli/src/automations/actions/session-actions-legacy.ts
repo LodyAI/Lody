@@ -242,8 +242,7 @@ export class AutomationSessionActionsLegacy {
       const original = await backend.readTurn(compact.idleTurnId);
       if (original.state !== 'ready')
         return { state: 'blocked', reason: 'maintenance_input_unavailable' };
-      const normalized = normalizeSessionTurnInputConfig(original.turn.inputConfig);
-      if (!normalized) return { state: 'blocked', reason: 'maintenance_input_unavailable' };
+      const normalized = normalizeSessionTurnInputConfig(original.turn.inputConfig) ?? {};
       frozenInput = normalized;
     }
     const config: SessionTurnInputConfig = {

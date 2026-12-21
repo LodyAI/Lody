@@ -304,6 +304,9 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   option selections before Inbox release; prompt content, attachments, provenance and
   launch overrides never enter the maintenance receipt. New receipts prepare from that
   snapshot, while receipts written by older builds retain their source-turn read path.
+  Goal and Inbox turns inherit missing selections from their preceding execution
+  context and mounted MCP/memory configuration; explicit empty selections still clear
+  them. Unprovable inheritance omits this maintenance boundary with a diagnostic.
   The provider preview gates preparation. Before
   sending, the CLI checks the live native Session's commands, waiting up to two
   seconds within the deadline for the first advertisement. An empty list or a
@@ -319,6 +322,11 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   publish cache facts take precedence: Sorbet reports the real expiry deadline in
   its usage metadata, and that deadline replaces the estimate for both the
   schedule and the admission guard.
+  If later input arrives after compact has been promoted to history, admission
+  supersedes and cancels that unstarted compact so the later input can advance.
+  New builds read legacy receipts, including empty source configurations. Downgrading
+  while a new receipt is unfinished is unsupported: older builds' strict action
+  schema cannot read its `idleBoundary` field.
 
 Action deadlines remain in the accepted receipt across restart. A persisted action deadline writes
 a deduplicated `timer.due` fact when due; it does not create a second invocation or establish

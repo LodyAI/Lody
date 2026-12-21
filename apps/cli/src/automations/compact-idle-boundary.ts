@@ -2,6 +2,7 @@ import {
   AgentConfigCliTypeSchema,
   AgentRoleSnapshotSchema,
   MemoryBindingSchema,
+  normalizeMcpServerIdSelection,
   type SessionMeta,
   type SessionTurnInputConfig,
 } from '@lody/shared';
@@ -9,14 +10,29 @@ import { z } from 'zod';
 
 const compactIdleInputConfigSchema = z
   .object({
-    modelId: z.string().optional(),
-    modeId: z.string().optional(),
-    agentRoleId: z.string().trim().min(1).nullable().optional(),
+    modelId: z
+      .string()
+      .transform((value) => value.trim() || undefined)
+      .optional(),
+    modeId: z
+      .string()
+      .transform((value) => value.trim() || undefined)
+      .optional(),
+    agentRoleId: z
+      .string()
+      .transform((value) => value.trim() || undefined)
+      .nullable()
+      .optional(),
     agentRoleRevision: z.number().int().nonnegative().optional(),
     agentRoleSnapshot: AgentRoleSnapshotSchema.optional(),
     memory: MemoryBindingSchema.optional(),
-    mcpServerIds: z.array(z.string()).optional(),
-    configOptionValues: z.record(z.string(), z.union([z.string(), z.boolean()])).optional(),
+    mcpServerIds: z.array(z.string()).transform(normalizeMcpServerIdSelection).optional(),
+    configOptionValues: z
+      .record(z.string(), z.union([z.string(), z.boolean()]))
+      .transform((values) =>
+        Object.fromEntries(Object.entries(values).filter(([key]) => key !== '$cid'))
+      )
+      .optional(),
   })
   .strict();
 

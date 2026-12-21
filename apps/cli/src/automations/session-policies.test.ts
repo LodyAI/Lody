@@ -122,6 +122,31 @@ describe('compact-idle policy cache deadline', () => {
     ).toEqual({ agentRoleId: 'role-1', agentRoleRevision: 2 });
   });
 
+  it('normalizes legal selections without accepting malformed allowed fields', () => {
+    expect(
+      projectCompactIdleInputConfig({
+        modelId: ' model ',
+        modeId: ' mode ',
+        agentRoleId: '   ' as never,
+        mcpServerIds: [' server ', 'server', ''] as never,
+        configOptionValues: { $cid: 'container', fast: false },
+      })
+    ).toEqual({
+      modelId: 'model',
+      modeId: 'mode',
+      agentRoleId: undefined,
+      mcpServerIds: ['server'],
+      configOptionValues: { fast: false },
+    });
+    expect(
+      projectCompactIdleInputConfig({ configOptionValues: { fast: 7 } } as never)
+    ).toBeUndefined();
+    expect(projectCompactIdleInputConfig({ agentRoleId: null, mcpServerIds: [] })).toEqual({
+      agentRoleId: null,
+      mcpServerIds: [],
+    });
+  });
+
   it('schedules compaction from the configured TTL estimate without agent cache facts', () => {
     const [continuation] = internalPolicy(compactIdleDelivery({}));
     expect(continuation).toBeDefined();

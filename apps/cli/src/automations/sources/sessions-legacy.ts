@@ -22,7 +22,8 @@ export function hasUnresolvedToolEffects(items: readonly unknown[] | undefined):
 export async function observeSessionTurnLegacy(
   ledger: AutomationLedger,
   manager: LoroDocumentManager,
-  fact: SessionAutomationObservation
+  fact: SessionAutomationObservation,
+  report?: (cause: unknown) => void
 ): Promise<void> {
   const record = await manager.repo.getDocMeta(getSessionRoomId(fact.sessionId));
   if (!record || isLoroRepoDocDeleted(record)) return;
@@ -48,11 +49,13 @@ export async function observeSessionTurnLegacy(
     fact.compactRuntime && fact.inputPointers
       ? makeCompactIdleBoundary({
           assistantTurnId: fact.assistantTurnId,
-          inputConfig: fact.inputConfig,
+          inputConfig: fact.compactInputConfig ?? fact.inputConfig,
           runtime: fact.compactRuntime,
           inputPointers: fact.inputPointers,
         })
       : undefined;
+  if (fact.compactRuntime && fact.inputPointers && !idleBoundary)
+    report?.(new Error('AUTOMATION_COMPACT_BOUNDARY_INVALID'));
   const event: AutomationEvent = {
     id: automationIdentity(fact.sessionId, fact.turnId, fact.assistantTurnId, 'finalized'),
     source: `session/${fact.sessionId}`,
@@ -176,11 +179,16 @@ export async function reconcileSessionTurnsLegacy(
     try {
       const outcome = fact.released ? undefined : release(fact);
       if (!fact.released && (!outcome || outcome === 'unreleased')) continue;
-      await observeSessionTurnLegacy(ledger, manager, {
-        ...fact,
-        released: true,
-        outcome: outcome === 'user_stop' ? 'cancelled' : fact.outcome,
-      });
+      await observeSessionTurnLegacy(
+        ledger,
+        manager,
+        {
+          ...fact,
+          released: true,
+          outcome: outcome === 'user_stop' ? 'cancelled' : fact.outcome,
+        },
+        report
+      );
       ledger.acknowledgeTurn(id);
     } catch (cause) {
       report(cause);

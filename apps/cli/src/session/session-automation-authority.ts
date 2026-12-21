@@ -222,7 +222,7 @@ export class SessionAutomationAuthority {
       const result = await this.inspect(
         meta,
         userId,
-        meta.id === rootId,
+        false,
         excludingInvocationId,
         'compaction',
         rootInput
