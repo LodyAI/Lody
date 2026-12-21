@@ -253,6 +253,28 @@ test('session rows centre their last trailing mark on one column', async ({ page
   for (const centre of centres) expect(Math.abs(centre - centres[0]!)).toBeLessThanOrEqual(0.5);
 });
 
+test('numbered Control pills fit between the truncated session title and the row edge', async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto('/iframe.html?id=sidebar-shortcut-pills--pill-gallery&viewMode=story');
+  const pill = page.locator('[data-sidebar-shortcut-platform="windows"]');
+  const row = page.locator('[data-sidebar-session-id="gal-2"]').filter({ has: pill });
+  await expect(row).toBeVisible({ timeout: 30_000 });
+  const title = row.getByText('Long conversation title', { exact: false });
+  for (const fontSize of [14, 18]) {
+    await page.evaluate(
+      (size) => document.documentElement.style.setProperty('--ui-font-size', `${size}px`),
+      fontSize
+    );
+    const titleBox = await title.boundingBox();
+    const pillBox = await row.locator(pill).boundingBox();
+    const rowBox = await row.boundingBox();
+    expect(pillBox!.x).toBeGreaterThan(titleBox!.x + titleBox!.width);
+    expect(pillBox!.x + pillBox!.width).toBeLessThanOrEqual(rowBox!.x + rowBox!.width);
+  }
+});
+
 /* ⇧'s lucide artwork fills ~55% of its grid where ⌘'s fills 75%; the pill
    grows the artwork (the 11px box and 18px cap are unchanged), not the layout. */
 test('binding pill draws ⇧ at the same ink as ⌘', async ({ page }) => {
