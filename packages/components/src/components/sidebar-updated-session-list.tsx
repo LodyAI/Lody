@@ -87,7 +87,7 @@ import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import {
-  GitHubOwnerIcon,
+  RemoteRepoIcon,
   SessionOpenedByTreeRow,
   SessionPrIcon,
   SessionMergeablePill,
@@ -132,7 +132,6 @@ import {
   type OpenedBySessionTreeNode,
 } from '@/lib/session-opened-by-tree';
 import { isSidebarBucketCollapsed } from '@/lib/sidebar-status-group';
-import { GitLabIcon } from '@/lib/git-host-presentation';
 import {
   buildSnoozePresets,
   buildStatusViewTiers,
@@ -576,9 +575,9 @@ export type SidebarUpdatedSessionListProps = {
   /** Open the share-with-team confirmation for a private session. */
   onShareItemWithTeam?: (id: string) => void;
   /**
-   * Open the GitHub PR for a row. Only invoked for `kind === 'github'` items
-   * with a `prUrl`. Mirrors `SessionList.onOpenPullRequest` so both organize
-   * modes route PR opens through the same internal navigation path.
+   * Open the pull/merge request for a row carrying a `prUrl`. Mirrors
+   * `SessionList.onOpenPullRequest` so both organize modes route PR/MR opens
+   * through the same internal navigation path.
    */
   onOpenPullRequest?: (request: SessionListPullRequestOpen) => void;
   /**
@@ -1236,10 +1235,6 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
 
 SidebarUpdatedSessionList.displayName = 'SidebarUpdatedSessionList';
 
-function UpdatedGitHubOwnerMark({ repoFullName }: { repoFullName: string | null }) {
-  return <GitHubOwnerIcon repoFullName={repoFullName} {...stylex.props(updatedStyles.ownerIcon)} />;
-}
-
 function renderUpdatedItemProjectMark(
   item: SidebarUpdatedItem,
   repoFullName: string | null
@@ -1255,9 +1250,17 @@ function renderUpdatedItemProjectMark(
   }
   switch (item.kind) {
     case 'github':
-      return <UpdatedGitHubOwnerMark repoFullName={repoFullName} />;
     case 'gitlab':
-      return <GitLabIcon {...stylex.props(updatedStyles.glyph12)} aria-hidden="true" />;
+      return (
+        <RemoteRepoIcon
+          repoFullName={repoFullName}
+          provider={item.kind}
+          className={
+            stylex.props(item.kind === 'github' ? updatedStyles.ownerIcon : updatedStyles.glyph12)
+              .className
+          }
+        />
+      );
     case 'local':
       return (
         <Folder {...stylex.props(updatedStyles.glyph12)} strokeWidth={1.75} aria-hidden="true" />
@@ -1894,6 +1897,14 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
     row
   );
 
+  const rowRepoProvider: GitHostKind =
+    item.kind === 'gitlab'
+      ? 'gitlab'
+      : item.kind === 'github'
+        ? 'github'
+        : (item.repoProvider ?? 'github');
+  const rowRepo = repoFullName ? { fullName: repoFullName, provider: rowRepoProvider } : null;
+
   return (
     <SessionInfoHoverCard
       menuOpen={rowMenuOpen}
@@ -1904,8 +1915,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       isWorktree={item.isWorktree}
       latestMessageAt={item.latestMessageAt}
       now={now}
-      repoFullName={repoFullName}
-      repoProvider={item.repoProvider ?? undefined}
+      repo={rowRepo}
       // Local items carry the folder name as their subtitle; surface it in the card
       // so a local session in the Updated list isn't left with only title + time.
       folderName={item.kind === 'local' ? (item.subtitle ?? undefined) : undefined}

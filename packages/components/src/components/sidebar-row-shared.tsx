@@ -57,6 +57,7 @@ import { Badge } from '@lody/ui/badge';
 import { mergeableBadgeTheme } from './sidebar-mergeable-badge.stylex';
 import { Skeleton } from '@lody/ui/skeleton';
 import {
+  GitLabIcon,
   getGitHostPresentation,
   resolveGitHostPresentationFromUrl,
   type GitHostIconComponent,
@@ -1860,21 +1861,27 @@ export function SidebarGroupActivityMark({
 }
 
 /**
- * A GitHub owner (user/org) avatar resolved from just `owner/repo`: the owner's
- * avatar, falling back to the GitHub glyph while it loads, when the handle can't be
- * resolved, or on load error. Shared by the repo group header (`task-list.tsx`) and
- * the session info card. The caller's className threads into BOTH the glyph and the
- * `<img>`, so it can carry size + the header's hover-fade / absolute positioning.
+ * Remote repository identity mark shared by sidebar group headers, Updated rows,
+ * and `SessionInfoCard`. Renders the static GitLab mark for GitLab hosts (never
+ * requesting a GitHub avatar for a GitLab namespace) and the cached GitHub owner
+ * avatar with a `<Github />` fallback for GitHub hosts.
+ *
+ * `provider` is required so callers cannot silently omit host resolution.
  */
-export function GitHubOwnerIcon({
+export function RemoteRepoIcon({
   repoFullName,
+  provider,
   className,
+  avatarClassName,
   style,
   crossOrigin,
   onImageLoad,
 }: {
   repoFullName: string | null;
+  provider: GitHostKind | null | undefined;
   className?: string;
+  /** Optional styling applied only to the avatar `<img>` (not SVG glyphs). */
+  avatarClassName?: string;
   style?: CSSProperties;
   crossOrigin?: 'anonymous' | 'use-credentials' | '';
   onImageLoad?: ReactEventHandler<HTMLImageElement>;
@@ -1882,6 +1889,9 @@ export function GitHubOwnerIcon({
   const ownerHandle = repoFullName ? (repoFullName.split('/')[0] ?? '').trim() : '';
   const [failed, setFailed] = useState(false);
 
+  if (provider === 'gitlab') {
+    return <GitLabIcon className={className} style={style} aria-hidden="true" />;
+  }
   if (!ownerHandle || failed) {
     return <Github className={className} style={style} aria-hidden="true" />;
   }
@@ -1890,7 +1900,7 @@ export function GitHubOwnerIcon({
       src={getGitHubOwnerAvatarUrl(ownerHandle)}
       alt=""
       aria-hidden="true"
-      className={cn(stylex.props(rowParts.ownerAvatar).className, className)}
+      className={cn(stylex.props(rowParts.ownerAvatar).className, avatarClassName ?? className)}
       style={style}
       crossOrigin={crossOrigin}
       onLoad={onImageLoad}

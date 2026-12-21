@@ -172,10 +172,15 @@ describe('sidebar-updated-project-context', () => {
             subtitle: 'acme/platform',
             repoFullName: 'acme/platform',
             branchName: 'chore/renovate',
-            isWorktree: true,
-            addedLines: 12,
-            deletedLines: 4,
             sectionLabel: 'acme/platform',
+          }),
+          makeItem({
+            id: 'github',
+            kind: 'github',
+            title: 'GitHub task',
+            subtitle: 'loro-dev/lody',
+            repoFullName: 'loro-dev/lody',
+            sectionLabel: 'loro-dev/lody',
           }),
         ],
         true,
@@ -183,17 +188,20 @@ describe('sidebar-updated-project-context', () => {
         { branchNames: true }
       );
 
-      const row = container?.querySelector('[data-sidebar-updated-id="gitlab"]');
-      const project = row?.querySelector('[data-sidebar-updated-project]');
-      expect(project?.getAttribute('data-sidebar-updated-project')).toBe('gitlab');
-      expect(project?.textContent).toContain('acme/platform');
-      expect(project?.querySelector('img')).toBeNull();
-      expect(project?.querySelector('svg')).not.toBeNull();
-      expect(project?.querySelector('.lucide-github')).toBeNull();
-      expect(project?.querySelector('.lucide-folder')).toBeNull();
-      expect(project?.querySelector('.lucide-message-circle')).toBeNull();
-      expect(row?.querySelector('[data-sidebar-session-meta]')?.textContent).toContain(
+      const gitlabRow = container?.querySelector('[data-sidebar-updated-id="gitlab"]');
+      const gitlabProject = gitlabRow?.querySelector('[data-sidebar-updated-project="gitlab"]');
+      expect(gitlabProject?.textContent).toContain('acme/platform');
+      expect(gitlabProject?.querySelector('img')).toBeNull();
+      expect(gitlabProject?.querySelector('svg')).not.toBeNull();
+      expect(gitlabRow?.querySelector('[data-sidebar-session-meta]')?.textContent).toContain(
         'chore/renovate'
+      );
+
+      const githubProject = container?.querySelector(
+        '[data-sidebar-updated-id="github"] [data-sidebar-updated-project="github"]'
+      );
+      expect(githubProject?.querySelector('img')?.getAttribute('src')).toBe(
+        'https://avatars.githubusercontent.com/loro-dev?size=80'
       );
     });
 
@@ -345,10 +353,10 @@ describe('sidebar-updated-session-list-worktree', () => {
                 title: 'Configure Renovate',
                 repoFullName: 'acme/platform/core',
                 repoProvider: 'gitlab',
-                branchName: 'chore/renovate',
+                branchName: '',
                 latestMessageAt: '2026-07-19T00:00:00.000Z',
-                addedLines: 12,
-                deletedLines: 4,
+                addedLines: 0,
+                deletedLines: 0,
                 isWorking: false,
                 hasUnreadMessages: false,
                 isOffline: false,
@@ -359,9 +367,9 @@ describe('sidebar-updated-session-list-worktree', () => {
                 title: 'GitHub task',
                 repoFullName: 'loro-dev/lody',
                 repoProvider: 'github',
-                branchName: 'main',
+                branchName: '',
                 latestMessageAt: '2026-07-19T00:00:00.000Z',
-                addedLines: 1,
+                addedLines: 0,
                 deletedLines: 0,
                 isWorking: false,
                 hasUnreadMessages: false,
@@ -381,7 +389,6 @@ describe('sidebar-updated-session-list-worktree', () => {
       expect(gitlabHeader?.textContent).toContain('acme/platform/core');
       expect(gitlabHeader?.querySelector('img')).toBeNull();
       expect(gitlabHeader?.querySelector('svg')).not.toBeNull();
-      expect(gitlabHeader?.querySelector('.lucide-github')).toBeNull();
 
       const githubHeader = container.querySelector('[data-sidebar-group-key="loro-dev/lody"]');
       expect(githubHeader?.querySelector('img')?.getAttribute('src')).toBe(

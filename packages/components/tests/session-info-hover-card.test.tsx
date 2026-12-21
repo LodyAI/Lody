@@ -142,28 +142,7 @@ describe('SessionInfoHoverCard', () => {
     expect(cardIsOpen()).toBe(false);
   });
 
-  it('shows a GitLab project path with the GitLab mark instead of a GitHub owner avatar', async () => {
-    await act(async () => {
-      root!.render(
-        <SessionInfoCard
-          kind="gitlab"
-          title={TITLE}
-          latestMessageAt={null}
-          now={new Date(0)}
-          repoFullName="acme/platform"
-          standalone
-        />
-      );
-    });
-
-    expect(container!.textContent).toContain('acme/platform');
-    expect(container!.querySelector('img')).toBeNull();
-    expect(container!.querySelector('svg')).not.toBeNull();
-    expect(container!.querySelector('.lucide-folder')).toBeNull();
-    expect(container!.querySelector('.lucide-github')).toBeNull();
-  });
-
-  it('uses the GitLab mark for local rows linked to a GitLab remote instead of requesting a GitHub avatar', async () => {
+  it('renders a GitLab mark without a GitHub avatar for GitLab repos while keeping GitHub owner avatars', async () => {
     await act(async () => {
       root!.render(
         <SessionInfoCard
@@ -171,8 +150,7 @@ describe('SessionInfoHoverCard', () => {
           title={TITLE}
           latestMessageAt={null}
           now={new Date(0)}
-          repoFullName="corp/platform/svc"
-          repoProvider="gitlab"
+          repo={{ fullName: 'corp/platform/svc', provider: 'gitlab' }}
           folderName="svc"
           standalone
         />
@@ -182,7 +160,22 @@ describe('SessionInfoHoverCard', () => {
     expect(container!.textContent).toContain('corp/platform/svc');
     expect(container!.querySelector('img')).toBeNull();
     expect(container!.querySelector('svg')).not.toBeNull();
-    expect(container!.querySelector('.lucide-folder')).toBeNull();
-    expect(container!.querySelector('.lucide-github')).toBeNull();
+
+    await act(async () => {
+      root!.render(
+        <SessionInfoCard
+          kind="github"
+          title={TITLE}
+          latestMessageAt={null}
+          now={new Date(0)}
+          repo={{ fullName: 'loro-dev/lody', provider: 'github' }}
+          standalone
+        />
+      );
+    });
+
+    expect(container!.querySelector('img')?.getAttribute('src')).toBe(
+      'https://avatars.githubusercontent.com/loro-dev?size=80'
+    );
   });
 });

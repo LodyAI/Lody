@@ -18,6 +18,7 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
   (`sidebar-machine-card.tsx`); never show "offline" while its status is unknown.
 
 - Sidebar rows represent Sessions, never Tasks.
+- Sidebar and hover-card repository marks resolve `{ fullName, provider }` via `resolveSessionRepoIdentity` and render through `RemoteRepoIcon` so GitLab namespaces never request GitHub avatars.
 - Desktop project grouping applies `selectVisibleLocalProjectSections`; its
   "Hide Empty Projects" switch is documented in the [README](README.md).
 - Desktop Workspace, Local Project, Updated and Pinned rows support mention drag

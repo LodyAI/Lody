@@ -400,7 +400,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import {
-  GitHubOwnerIcon,
+  RemoteRepoIcon,
   SessionPrIcon,
   SessionRowLeadingSlot,
   SessionRowMenuButton,
@@ -892,8 +892,9 @@ const TaskGroupSection = memo(function TaskGroupSection({
                   : undefined
               }
             >
-              <GitHubOwnerIcon
+              <RemoteRepoIcon
                 repoFullName={group.repoFullName}
+                provider="github"
                 className={
                   stylex.props(
                     taskStyles.groupMark,
@@ -1357,7 +1358,9 @@ const TaskGroupSection = memo(function TaskGroupSection({
                   isWorktree={task.isWorktree}
                   latestMessageAt={task.latestMessageAt}
                   now={now}
-                  repoFullName={group.repoFullName}
+                  repo={
+                    group.repoFullName ? { fullName: group.repoFullName, provider: 'github' } : null
+                  }
                   machineName={task.machineName}
                   branchName={task.branchName}
                   prStatus={hasPr ? prStatus : undefined}

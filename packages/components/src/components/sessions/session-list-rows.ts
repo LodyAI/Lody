@@ -13,7 +13,6 @@ import {
   resolveSessionPrimaryPullRequest,
 } from '@lody/shared';
 import type {
-  GitHostKind,
   LocalProjectHistoryProvider,
   MachineId,
   PrDisplayStatus,
@@ -23,12 +22,9 @@ import type {
   SessionMeta,
   SessionStatus,
 } from '@lody/shared';
-import {
-  resolveProjectRemoteRepo,
-  resolveProjectRepoLabel,
-  resolveSessionHistoryBackendKind,
-} from '@lody/shared';
+import { resolveSessionHistoryBackendKind } from '@lody/shared';
 import type { SessionListRow, SessionListRowOwner } from '@/components/session-list';
+import { resolveSessionRepoIdentity } from '@/lib/session-repo';
 import { getLineChangeDeltaForScope, type LineChangeScope } from '@/lib/file-change-category';
 import {
   buildSidebarParentLookup,
@@ -410,10 +406,7 @@ export function mapSessionMetaToSessionListRow(
   // Align with the info bar (`getSessionGitHubState`): the repository identity
   // lives on `session.project` for current writes (GitHub, GitLab, or local
   // linked remote); legacy top-level `repoFullName` is only a fallback.
-  const remoteRepo = resolveProjectRemoteRepo(session.project);
-  const repoFullNameRaw = resolveProjectRepoLabel(session.project, session.repoFullName) ?? '';
-  const repoProvider: GitHostKind | null =
-    remoteRepo?.provider ?? (repoFullNameRaw ? 'github' : null);
+  const repoIdentity = resolveSessionRepoIdentity(session.project, session.repoFullName);
   const branchName = normalizeString(session.branchName);
   const latestMessageAt =
     typeof session.lastMessageAt === 'number'
@@ -447,8 +440,8 @@ export function mapSessionMetaToSessionListRow(
     openedByRowSessionId: resolveSidebarLogicalParentRowId(session, parentLookup),
     machineId: session.machineId,
     historyBackend: resolveSessionHistoryBackendKind(session),
-    repoFullName: repoFullNameRaw ? repoFullNameRaw : null,
-    repoProvider,
+    repoFullName: repoIdentity?.fullName ?? null,
+    repoProvider: repoIdentity?.provider ?? null,
     branchName,
     prUrl: prInfo.url,
     prNumber: prInfo.number,
@@ -640,13 +633,17 @@ export function placeWorkspaceSessionsWithOpeners(
 ): WorkspaceSidebarGroups {
   const groupBySessionId = new Map<string, string>();
   const openerRowBySessionId = new Map<string, string | null>();
-  const taskGroupFields = new Map<string, Pick<SessionListRow, 'repoFullName' | 'projectGroup'>>();
+  const taskGroupFields = new Map<
+    string,
+    Pick<SessionListRow, 'repoFullName' | 'repoProvider' | 'projectGroup'>
+  >();
   const addTask = (task: SessionListRow, groupKey: string) => {
     groupBySessionId.set(task.sessionId, groupKey);
     openerRowBySessionId.set(task.sessionId, resolveSidebarRowParentId(task));
     if (!taskGroupFields.has(groupKey)) {
       taskGroupFields.set(groupKey, {
         repoFullName: task.repoFullName ?? null,
+        repoProvider: task.repoProvider ?? null,
         projectGroup: task.projectGroup ?? null,
       });
     }

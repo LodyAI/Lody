@@ -93,9 +93,8 @@ import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime, type RelativeTimeValue } from '@/lib/format-relative-time';
-import { GitLabIcon } from '@/lib/git-host-presentation';
 import {
-  GitHubOwnerIcon,
+  RemoteRepoIcon,
   SessionPrIcon,
   SessionRowAuthorAvatar,
   SessionRowLeadingSlot,
@@ -1958,7 +1957,13 @@ const SessionGroupRow = memo(function SessionGroupRow({
   // The hover info card (right side) carries the time / repo / branch / PR /
   // diff pulled out of the now single-line row. It is a hoverable card, so the
   // branch is copyable and the PR opens on click.
-  const rowRepoProvider = session.repoProvider ?? groupRepoProvider ?? null;
+  const rowRepoProvider: GitHostKind =
+    groupKind === 'repo'
+      ? (groupRepoProvider ?? session.repoProvider ?? 'github')
+      : (session.repoProvider ?? 'github');
+  const rowRepo = groupRepoFullName
+    ? { fullName: groupRepoFullName, provider: rowRepoProvider }
+    : null;
   const desktopRow = showInfoCard ? (
     <SessionInfoHoverCard
       extraContent={
@@ -1966,13 +1971,12 @@ const SessionGroupRow = memo(function SessionGroupRow({
       }
       key={session.sessionId}
       menuOpen={hasMenuActions && rowMenuOpen}
-      kind={isChatSession ? 'chat' : rowRepoProvider === 'gitlab' ? 'gitlab' : 'github'}
+      kind={isChatSession ? 'chat' : rowRepo?.provider === 'gitlab' ? 'gitlab' : 'github'}
       author={session.owner ?? undefined}
       title={session.title}
       isWorktree={session.isWorktree}
       latestMessageAt={session.latestMessageAt}
-      repoFullName={groupRepoFullName}
-      repoProvider={rowRepoProvider}
+      repo={rowRepo}
       machineName={session.machineName}
       historyBackend={session.historyBackend}
       branchName={session.branchName}
@@ -2493,27 +2497,16 @@ const SessionGroupSection = memo(function SessionGroupSection({
                         : undefined
                     }
                   >
-                    {group.repoProvider === 'gitlab' ? (
-                      <GitLabIcon
-                        aria-hidden="true"
-                        className={
-                          stylex.props(
-                            rowStyles.groupMark,
-                            canToggle && (isMobile ? rowStyles.hidden : rowStyles.groupFade)
-                          ).className
-                        }
-                      />
-                    ) : (
-                      <GitHubOwnerIcon
-                        repoFullName={group.repoFullName}
-                        className={
-                          stylex.props(
-                            rowStyles.groupMark,
-                            canToggle && (isMobile ? rowStyles.hidden : rowStyles.groupFade)
-                          ).className
-                        }
-                      />
-                    )}
+                    <RemoteRepoIcon
+                      repoFullName={group.repoFullName}
+                      provider={group.repoProvider}
+                      className={
+                        stylex.props(
+                          rowStyles.groupMark,
+                          canToggle && (isMobile ? rowStyles.hidden : rowStyles.groupFade)
+                        ).className
+                      }
+                    />
                     {canToggle && (
                       <ChevronDown
                         {...stylex.props(
