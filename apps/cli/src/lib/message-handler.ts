@@ -346,6 +346,7 @@ import type {
 import { Logger } from '@/utils/logger';
 import { ProviderSetupManager } from './provider-setup-manager';
 import { getBoundMachineAgentStore, getMachineAgentStore } from './machine-agent-rows';
+import { acpLaunchIdentityChanged } from './machine-agent-store';
 import { mayRunShared, needsOwnerApproval, stdioApprovalItem } from './execution-approval';
 import { isMachineOwnedSharedFamily } from './machine-agent-store';
 import { MachineFlockCommandWatcher } from './loro/machine-flock-command-watcher';
@@ -2230,12 +2231,23 @@ export class MessageHandler {
         (await this.workspaceDocument.getAcpCapabilities(this.machineId, agentConfigId))
           ?.sourceVersion;
       if (!sourceVersion) return;
-      await this.workspaceDocument.recordObservedAcpModelConfigOptions(
-        this.machineId,
-        agentConfigId,
-        sourceVersion,
-        configOptions
-      );
+      const expectedLaunchConfig = liveSession?.getProviderLaunchConfig?.();
+      if (expectedLaunchConfig) {
+        await this.workspaceDocument.recordObservedAcpModelConfigOptions(
+          this.machineId,
+          agentConfigId,
+          sourceVersion,
+          configOptions,
+          { expectedLaunchConfig }
+        );
+      } else {
+        await this.workspaceDocument.recordObservedAcpModelConfigOptions(
+          this.machineId,
+          agentConfigId,
+          sourceVersion,
+          configOptions
+        );
+      }
     })().catch((error: unknown) => {
       this.logger.debug(
         `[${sessionId}] Failed to record observed model config options: ${formatErrorMessage(error)}`
@@ -9307,8 +9319,23 @@ export class MessageHandler {
   ): Promise<AgentConfigControlResult> {
     const store = getBoundMachineAgentStore(this.workspaceDocument.repo, this.machineId);
     if (!store) throw new Error('This machine does not own its Agents in this workspace');
+    const targetConfigId: AgentConfigId | undefined =
+      operation.action === 'save'
+        ? (operation.config.id as AgentConfigId)
+        : operation.action === 'delete' || operation.action === 'review'
+          ? (operation.id as AgentConfigId)
+          : undefined;
+    const previousConfig = targetConfigId ? store.getConfigForControl(targetConfigId) : undefined;
     const outcome = store.control(operation);
-    if (outcome.ok && operation.action !== 'list') void this.providerSetupManager.kick();
+    if (outcome.ok) {
+      if (targetConfigId) {
+        const currentConfig = store.getConfigForControl(targetConfigId);
+        if (acpLaunchIdentityChanged(previousConfig, currentConfig)) {
+          this.executionService?.noteProviderLaunchConfigChanged?.(targetConfigId);
+        }
+      }
+      if (operation.action !== 'list') void this.providerSetupManager.kick();
+    }
     return outcome;
   }
 

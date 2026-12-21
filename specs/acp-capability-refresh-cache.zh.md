@@ -40,20 +40,24 @@ Translation: current
 机器重启后无法把已有条目归属到当前输入，因此每个 config 会先探测一次，之后才再次信任缓存。
 作为受控的配置变更路径，只有启动身份真正变化的机器自有 Agent 编辑才会在同一私有存储事务中
 清除该 Agent 过期的能力行与每模型行（并在发布时移除共享投影）；无变化保存、改名与重放操作都保留
-它们，因此 daemon 重启前发生的合法极简目录变更不会被锁死。请求顺序在读取缓存前分配；去重键覆盖
-完整启动身份；已被取代的在途探测不会被更新的同输入请求复活；主行、`authMethods` 与启动指纹写入
-按 config 串行，并在最终写入边界同时复核最新代次与当前启动身份。新建会话的能力回写使用在私有
-Agent 启动字段冻结之后、Git 凭据注入之前捕获的启动快照，并在写时再次校验。拒绝写入与缓存命中
-日志都不含带命令行的原始 sourceVersion。
+它们，因此 daemon 重启前发生的合法极简目录变更不会被锁死。这类真实编辑还会撤销旧内存指纹并围栏
+在途探测，使旧指纹之后不能放行空目录覆盖新启动会话写入的健康行。请求顺序在读取缓存前分配；
+去重键覆盖完整启动身份；已被取代的在途探测不会被更新的同输入请求复活；主行、`authMethods` 与
+启动指纹写入按 config 串行，并在最终写入边界同时复核最新代次与当前启动身份。新建会话的能力回写
+与被动每模型写入都校验在私有 Agent 启动字段冻结之后、Git 凭据注入之前捕获的启动快照；每模型路径
+在写入前重新核对持久化配置。拒绝写入与缓存命中日志都不含带命令行的原始 sourceVersion。
 
 仍返回退化目录但 `success: true` 的旧 daemon 会由客户端在 onboarding、配置弹窗、Provider 刷新
 hook 与启动刷新中用完整退化谓词拒绝（启动刷新保持可重试）。UI 快照、overlay 与增量行执行同一
 同源相对空目录保护，同时允许更新的跨来源行替换旧来源；公开投影后的 `custom:` 来源不能证明
 custom 启动，编辑校验要求精确命令匹配或重新测试。Rust 的每模型探测会先在原始结果上校验 model
 选择器、有效 choices 与切换后的 modelId 再剥离选择器；Rust 共享行投影登录方式时去掉登录命令
-参数；拒绝退化探测时独立持久化该投影后的登录方式，保持旧目录、每模型行与 `fetchedAt` 不变。
-Rust 探测按 workspace/config 串行提交并带代次围栏与最终配置复核；配置读取失败或已删除时跳过
-旧会话回写；Rust 也使用同样的私有存储启动身份变更清理。
+参数，并把含 custom 命令或 override 路径的 sourceVersion 投影为非敏感形式；拒绝退化探测时独立
+持久化该投影后的登录方式，保持旧目录、每模型行与 `fetchedAt` 不变。Rust 探测按 workspace/config
+串行提交并带代次围栏、最终配置复核及与配置编辑共享的提交锁；主行、鉴权方式与每模型写入都在真实
+写入事务内验证预期 Provider 修订号并安全覆盖 CAS 重试。启动身份变化的 Rust 编辑会持久化私有存储
+待清理标记，按完整键删除能力/每模型行，并在重放、读取或重启时补偿失败的共享清理。配置读取失败
+或已删除时跳过旧会话回写。
 
 机器无法为之算出键的条目永不复用。若期望版本取决于机器在未被要求时拒绝做的工作——比如某个
 managed runtime 尚未安装——机器会去探测，而不是猜一个它将会安装的版本。超过有限寿命的条目会被
@@ -112,13 +116,15 @@ commands 与能力条目，客户端按同样的方式写入自己的 Machine Fl
 保留旧条目、请求代次与启动身份约束、陈旧探针去重、启动输入或配置变更后的合法极简目录、受约束的
 authMethods 记录与历史行自愈）、`apps/cli/src/lib/machine-agent-store.test.ts`（私有存储配置
 编辑只在启动身份变化时清理能力行，跨重放、重启与发布保持）与
-`apps/cli/src/lib/loro/machine-document-capabilities.test.ts`（拒绝写入日志不泄露原始来源细节）、`packages/components/tests/use-machine-flock-rows.test.tsx`（同源
+`apps/cli/src/lib/loro/machine-document-capabilities.test.ts`（拒绝写入日志不泄露原始来源细节；
+被动每模型写入拒绝已变更启动身份）、`packages/components/tests/use-machine-flock-rows.test.tsx`（同源
 相对空目录与跨来源行；退化快照与增量事件保留健康行，显式删除仍生效）、
 `packages/components/tests/startup-network-behavior.test.ts`（退化 `success: true` 不会被视为
 已结算）、`packages/components/tests/agent-config-dialog.test.tsx`（投影后的 `custom:` 来源
 不能证明验证）、`packages/components/tests/acp-selector-options.test.ts`（provisional 静态回退）
 与 `packages/components/tests/startup-acp-capabilities-refresh.test.ts`（被打断的一遍不会重复
 探测已回答的 config）。Rust 覆盖：`lody-agent` 能力探测测试（原始切换结果退化时不持久化）、
-engine 数据面测试（拒绝写入与每模型过滤）以及 runtime `acp_helpers` 测试。改动前的实测行为记录在
+engine 数据面测试（拒绝写入、每模型过滤、共享来源/鉴权投影、修订号围栏写入与跨重启配置编辑
+清理）以及 runtime `acp_helpers` 测试。改动前的实测行为记录在
 `.agents/notes/implemented/bug-fix/2026-09-16-acp-capability-refresh-cache.md`。
 Draft 待人工评审；测试不构成批准。

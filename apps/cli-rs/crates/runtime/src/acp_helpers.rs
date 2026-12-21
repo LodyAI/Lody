@@ -3,7 +3,7 @@ use lody_kernel::{Generation, KernelEvent};
 use lody_ports::{
     AcpAuthMethodSummary, AcpCapabilityRefreshOutcome, AcpCapabilityWriteContext,
     AcpCapabilityWriteOutcome, AcpFailure, AcpObservedSessionCapabilities, AcpUserAction,
-    AgentConfigRecord, DataPlaneRoom, DataPlaneSyncPort, WorkspaceId,
+    AgentConfigRecord, DataPlaneRoom, DataPlaneSyncPort, ProviderConfigRevision, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
@@ -494,13 +494,23 @@ pub(crate) fn acp_capability_cache_entry_needs_refresh_for_source(
     if let Some(expected) = expected_source_version
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && obj.get("sourceVersion").and_then(Value::as_str) != Some(expected)
+        && obj.get("sourceVersion").and_then(Value::as_str)
+            != Some(project_shared_source_version(expected))
     {
         return true;
     }
     let stored_cli = obj.get("cliType").and_then(Value::as_str).unwrap_or("");
     let stored_agent = obj.get("agentType").and_then(Value::as_str).unwrap_or("");
     stored_cli != cfg.cli_type || stored_agent != cfg.agent_type
+}
+
+fn project_shared_source_version(source_version: &str) -> &str {
+    if source_version.starts_with("custom:") {
+        return "custom:";
+    }
+    source_version
+        .split_once("+override:")
+        .map_or(source_version, |(base, _)| base)
 }
 
 fn preserve_non_empty_array_field(
@@ -546,6 +556,16 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
     if !live_config_current() {
         return false;
     }
+    let expected_provider_revision =
+        match data_plane.read_provider_config_revision(workspace_id, mid, &cfg.id) {
+            Ok(ProviderConfigRevision::Revision(revision)) => Some(revision),
+            Ok(ProviderConfigRevision::Unavailable) => None,
+            Ok(ProviderConfigRevision::Missing) | Err(_) => return false,
+        };
+    let write_context = AcpCapabilityWriteContext {
+        launch_inputs_changed: false,
+        expected_provider_revision,
+    };
     let mf_room = DataPlaneRoom::FlockDoc {
         flock_doc_id: format!("{}:mf:{mid}", workspace_id.0),
     };
@@ -570,7 +590,7 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
         let same_source = existing_obj
             .get("sourceVersion")
             .and_then(Value::as_str)
-            .is_some_and(|v| v == outcome.source_version);
+            .is_some_and(|v| v == project_shared_source_version(&outcome.source_version));
         if same_source {
             // Sessions own actual commands; only probes replace the Provider preview.
             preserve_non_empty_array_field(entry_obj, existing_obj, "availableCommands");
@@ -580,13 +600,7 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
     if !live_config_current() {
         return false;
     }
-    match data_plane.write_acp_capabilities(
-        workspace_id,
-        mid,
-        &cfg.id,
-        &entry,
-        AcpCapabilityWriteContext::default(),
-    ) {
+    match data_plane.write_acp_capabilities(workspace_id, mid, &cfg.id, &entry, write_context) {
         Ok(AcpCapabilityWriteOutcome::Accepted { .. }) => {}
         Ok(AcpCapabilityWriteOutcome::Rejected { reason }) => {
             lody_telemetry::tracing::warn!(
@@ -620,6 +634,7 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
                 &cfg.id,
                 &outcome.source_version,
                 &per_model,
+                write_context,
             )
             .log_warn_if_err("runtime.write_live_acp_model_config_options");
     }

@@ -146,7 +146,9 @@ A second review round found seven edge paths around the first write gate:
   entry's launch identity and reuse eligibility are separate now: degradation revokes only reuse.
   Actual machine-owned Agent launch edits clear that Agent's stale capability/per-model rows inside
   the private-store transaction (and publishing removes the shared projection); no-op saves,
-  renames and replayed operations leave them intact, and the deletion survives restart. This
+  renames and replayed operations leave them intact, and the deletion survives restart. These real
+  edits also revoke the old in-memory fingerprint and fence in-flight probes, so an old fingerprint
+  cannot later admit an empty overwrite over a healthy row written by a new-launch session. This
   covers edits after a daemon restart without persisting env details or derivatives.
 - Old daemons could still return `success: true` with a degraded catalog, and UI row preference
   protected only absolute degradation. UI snapshots/overlays/events now apply the same same-source
@@ -161,9 +163,14 @@ A second review round found seven edge paths around the first write gate:
 - A rejected Rust probe persists projected login methods (without command args) independently
   while leaving the old catalog, per-model rows and `fetchedAt` unchanged, and still reports
   directory degradation separately from `authRequired`. Rust shared-row writes drop auth-method
-  `args` uniformly. Rust probes are serialized per workspace/config with a generation fence and
-  final identity re-read; stale-session writeback skips when config reading fails or the config is
-  gone, and Rust private-store config edits use the same launch-change cleanup as TS.
+  `args` uniformly and project custom or override-bearing `sourceVersion` values (main row and
+  per-model pointers) to their non-sensitive TS forms. Rust probes are serialized per
+  workspace/config with a generation fence, final identity re-read, and a commit lock shared with
+  config edits; main, auth-method and per-model writes validate the expected private-store
+  Provider revision inside the actual transaction, including CAS retries. Launch-changing Rust
+  edits record a durable pending-cleanup marker, delete complete capability/per-model keys, and
+  compensate on replay, reads, or restart if shared cleanup fails. Stale-session writeback skips
+  when config reading fails or the config is gone.
 
 Resolving "the version a probe would stamp" is the non-obvious part. The stored version is the one
 the *launcher* produced, and for managed builtins that includes the installed runtime version

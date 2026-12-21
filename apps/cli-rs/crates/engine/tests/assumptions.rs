@@ -2500,8 +2500,14 @@ fn write_acp_auth_methods_succeeds_for_pending_provider_setup_config() {
         "type": "terminal",
         "args": ["auth", "login", "--claudeai"]
     }]);
-    hub.write_acp_auth_methods(&ws, &mid.0, "cfg-claude-setup", &methods)
-        .expect("write_acp_auth_methods must succeed for pending providerSetup");
+    hub.write_acp_auth_methods(
+        &ws,
+        &mid.0,
+        "cfg-claude-setup",
+        &methods,
+        lody_ports::AcpCapabilityWriteContext::default(),
+    )
+    .expect("write_acp_auth_methods must succeed for pending providerSetup");
 
     let mf_room = DataPlaneRoom::FlockDoc {
         flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),

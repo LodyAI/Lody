@@ -273,7 +273,7 @@ import {
   type TurnRegistry,
 } from './turn-control';
 import { readLodyDataDiskInfo } from '@/lib/machine-disk';
-import type { SessionConfig } from './types';
+import type { SessionConfig, SessionProviderLaunchConfig } from './types';
 import { isAllocatedSessionBranchName } from './worktree/branch-name-allocation';
 import {
   GIT_EXECUTABLE_NOT_FOUND_CODE,
@@ -1025,19 +1025,9 @@ type AcpBinaryProgressOptions = {
   signal?: AbortSignal;
 };
 
-type AcpCapabilityLaunchConfig = Pick<
-  SessionConfig,
-  | 'agentConfigId'
-  | 'agentCliType'
-  | 'agentType'
-  | 'env'
-  | 'customAcp'
-  | 'runtimeOverrides'
-  | 'magpieGatewayUrl'
-  | 'codexAuth'
-  | 'accountProfile'
-  | 'profileSharedAssets'
->;
+type AcpCapabilityLaunchConfig = SessionProviderLaunchConfig & {
+  agentConfigId?: AgentConfigId;
+};
 
 const snapshotAcpCapabilityLaunchConfig = (config: SessionConfig): AcpCapabilityLaunchConfig => ({
   agentConfigId: config.agentConfigId,
@@ -9669,6 +9659,7 @@ export class SessionExecutionService {
               ),
           });
           bindSession(session);
+          session.setProviderLaunchConfig?.(capabilityLaunchConfig);
           self.scheduleCreatedSessionCapabilityUpdate(session, capabilityLaunchConfig);
           yield* abortIfCancelled({ terminateSession: true });
           // Use the live initialize result, including on the first uncached launch.
@@ -10716,6 +10707,19 @@ export class SessionExecutionService {
     } finally {
       options.signal?.removeEventListener('abort', cancelAuthentication);
     }
+  }
+
+  /**
+   * A real Provider launch-identity edit revokes the previous in-memory
+   * fingerprint and fences any in-flight probe. Session identity snapshots are
+   * validated separately at their write boundaries.
+   */
+  noteProviderLaunchConfigChanged(configId: AgentConfigId): void {
+    const nextOrder = (this.acpCapabilityRefreshRequestOrders.get(configId) ?? 0) + 1;
+    this.acpCapabilityRefreshRequestOrders.set(configId, nextOrder);
+    this.acpCapabilityRefreshGenerations.set(configId, nextOrder);
+    this.acpCapabilityLaunchInputFingerprints.delete(configId);
+    this.acpCapabilityReuseInvalidatedFingerprints.delete(configId);
   }
 
   async refreshMachineAcpCapabilities(

@@ -1,6 +1,9 @@
 //! Built-in provider management for ordinary workspace RPC.
 use super::*;
-use lody_ports::{AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress};
+use lody_ports::{
+    AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress,
+    ProviderConfigRevision,
+};
 use std::collections::HashMap;
 
 type AcpProbeCommitLock = Arc<parking_lot::Mutex<()>>;
@@ -124,6 +127,24 @@ impl DaemonRuntime {
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
         let fingerprint_key = (request.workspace_id.clone(), request.config_id.clone());
         let request_generation = self.acp_probe_fence.begin(&fingerprint_key);
+        let expected_provider_revision = if let Some(dp) = &self.data_plane {
+            match dp.read_provider_config_revision(
+                &request.workspace_id,
+                &self.deps.machine_id.0,
+                &request.config_id,
+            )? {
+                ProviderConfigRevision::Revision(revision) => Some(revision),
+                ProviderConfigRevision::Missing => {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "Provider changed during verification",
+                    ));
+                }
+                ProviderConfigRevision::Unavailable => None,
+            }
+        } else {
+            None
+        };
         let mut outcome = self.deps.artifacts.probe_acp_capabilities(
             &cfg,
             request.read_model_options,
@@ -175,14 +196,16 @@ impl DaemonRuntime {
                 .copied();
             let launch_inputs_changed =
                 recorded.is_some_and(|previous| previous != launch_fingerprint);
+            let write_context = lody_ports::AcpCapabilityWriteContext {
+                launch_inputs_changed,
+                expected_provider_revision,
+            };
             let write_result = dp.write_acp_capabilities(
                 &request.workspace_id,
                 &self.deps.machine_id.0,
                 &request.config_id,
                 &entry,
-                lody_ports::AcpCapabilityWriteContext {
-                    launch_inputs_changed,
-                },
+                write_context,
             );
             match write_result {
                 Ok(lody_ports::AcpCapabilityWriteOutcome::Accepted { .. }) => {
@@ -201,6 +224,7 @@ impl DaemonRuntime {
                             &request.config_id,
                             &outcome.source_version,
                             &per_model,
+                            write_context,
                         )
                         .log_warn_if_err("runtime.write_acp_model_config_options");
                     }
@@ -223,6 +247,7 @@ impl DaemonRuntime {
                             &self.deps.machine_id.0,
                             &request.config_id,
                             &methods,
+                            write_context,
                         )
                         .log_warn_if_err("runtime.write_acp_auth_methods");
                     }
@@ -244,6 +269,10 @@ impl DaemonRuntime {
                 &self.deps.machine_id.0,
                 &request.config_id,
                 &methods,
+                lody_ports::AcpCapabilityWriteContext {
+                    launch_inputs_changed: false,
+                    expected_provider_revision,
+                },
             )
             .log_warn_if_err("runtime.write_acp_auth_methods");
         }

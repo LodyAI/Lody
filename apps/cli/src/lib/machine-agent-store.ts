@@ -145,6 +145,11 @@ const sameAcpLaunchIdentity = (
   next: AgentConfigMeta | undefined
 ): boolean => sameJson(acpLaunchIdentity(previous), acpLaunchIdentity(next));
 
+export const acpLaunchIdentityChanged = (
+  previous: AgentConfigMeta | undefined,
+  next: AgentConfigMeta | undefined
+): boolean => !sameAcpLaunchIdentity(previous, next);
+
 const isPlainLocalAgent = (config: AgentConfigMeta, localAgentTypes: readonly string[]) =>
   config.cliType === 'builtin' &&
   localAgentTypes.includes(config.agentType) &&
@@ -234,6 +239,11 @@ export class MachineAgentStore {
     },
     commit: () => this.commit({}),
   };
+
+  /** Private config snapshot for launch-change comparisons before/after a control operation. */
+  getConfigForControl(id: AgentConfigId): AgentConfigMeta | undefined {
+    return this.configs()[id];
+  }
 
   /** Clears capability/model rows in the same private-store transaction as a Provider change. */
   private clearCapabilityRows(id: AgentConfigId, now: number): void {

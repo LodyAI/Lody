@@ -233,7 +233,9 @@ import {
   bindMachineAgentStore,
   getBoundMachineAgentStore,
   openMachineAgentRows,
+  sessionProviderLaunchMatchesConfig,
 } from '@/lib/machine-agent-rows';
+import type { SessionProviderLaunchConfig } from '@/session/types';
 import type { MachineAgentStore } from '@/lib/machine-agent-store';
 import { installCliHttpGlobalDispatcher } from '@/utils/http-transport';
 import { DocumentReadDeadline } from '@/utils/document-read';
@@ -4899,7 +4901,8 @@ export class LoroDocumentManager {
     machineId: MachineId,
     configId: AgentConfigId,
     sourceVersion: string,
-    configOptions: AcpConfigOptionSummary[]
+    configOptions: AcpConfigOptionSummary[],
+    options?: { expectedLaunchConfig?: SessionProviderLaunchConfig }
   ): Promise<boolean> {
     if (!this.machine) {
       this.machine = this.createMachineDocument(machineId);
@@ -4908,7 +4911,8 @@ export class LoroDocumentManager {
     return await this.machine.recordObservedAcpModelConfigOptions(
       configId,
       sourceVersion,
-      configOptions
+      configOptions,
+      options
     );
   }
 
@@ -7669,7 +7673,8 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
   async recordObservedAcpModelConfigOptions(
     configId: AgentConfigId,
     sourceVersion: string,
-    configOptions: AcpConfigOptionSummary[]
+    configOptions: AcpConfigOptionSummary[],
+    options?: { expectedLaunchConfig?: SessionProviderLaunchConfig }
   ): Promise<boolean> {
     const modelId = getAcpConfigOptionsModelId(configOptions);
     if (
@@ -7680,6 +7685,17 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       return false;
     }
     const handle = await this.openAgentRows();
+    if (
+      options?.expectedLaunchConfig &&
+      !sessionProviderLaunchMatchesConfig(
+        options.expectedLaunchConfig,
+        getMachineFlockAgentConfigs(
+          readMachineFlockRowsFromFlock(handle.flock, { families: ['agentConfig'] })
+        )[configId]
+      )
+    ) {
+      return false;
+    }
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
     )[getAcpCapabilityCacheKey(configId)];

@@ -1,6 +1,7 @@
 use lody_engine::LoroEngineHub;
 use lody_ports::{
-    AcpCapabilityWriteContext, AcpCapabilityWriteOutcome, DataPlaneSyncPort, MachineId, WorkspaceId,
+    AcpCapabilityWriteContext, AcpCapabilityWriteOutcome, DataPlaneSyncPort, MachineId,
+    ProviderConfigRevision, WorkspaceId,
 };
 use loro_repo_engine::RoomKey;
 use serde_json::{Value, json};
@@ -21,8 +22,15 @@ fn write_options(hub: &LoroEngineHub, source: &str, observations: &[(&str, &Valu
         .iter()
         .map(|(model, options)| (model.to_string(), (*options).clone()))
         .collect::<BTreeMap<_, _>>();
-    hub.write_acp_model_config_options(&workspace, MACHINE, CONFIG, source, &models)
-        .unwrap();
+    hub.write_acp_model_config_options(
+        &workspace,
+        MACHINE,
+        CONFIG,
+        source,
+        &models,
+        AcpCapabilityWriteContext::default(),
+    )
+    .unwrap();
 }
 
 fn read_options(hub: &LoroEngineHub, model: &str) -> (Value, Value) {
@@ -162,8 +170,14 @@ fn auth_only_first_probe_creates_a_readable_row_and_preserves_probe_states() {
             .unwrap()
     };
     let write_methods = |methods: &Value| {
-        hub.write_acp_auth_methods(&workspace, MACHINE, CONFIG, methods)
-            .unwrap()
+        hub.write_acp_auth_methods(
+            &workspace,
+            MACHINE,
+            CONFIG,
+            methods,
+            AcpCapabilityWriteContext::default(),
+        )
+        .unwrap()
     };
 
     write_methods(&Value::Null);
@@ -345,8 +359,15 @@ fn rejects_degraded_capability_overwrites_and_filters_degraded_per_model_options
             }]),
         ),
     ]);
-    hub.write_acp_model_config_options(&workspace, MACHINE, CONFIG, "runtime-2", &per_model)
-        .unwrap();
+    hub.write_acp_model_config_options(
+        &workspace,
+        MACHINE,
+        CONFIG,
+        "runtime-2",
+        &per_model,
+        AcpCapabilityWriteContext::default(),
+    )
+    .unwrap();
     assert!(
         hub.flock_get_optional(
             &workspace,
@@ -389,6 +410,7 @@ fn shared_rows_drop_auth_method_command_args() {
             "type": "agent", "id": "login", "name": "Login",
             "args": ["--token=secret"]
         }]),
+        AcpCapabilityWriteContext::default(),
     )
     .unwrap();
     let stored = hub
@@ -466,15 +488,27 @@ fn config_launch_edit_clears_shared_capability_rows_idempotently_and_after_resta
     let revision = saved["revision"].clone();
     assert_eq!(revision, 1);
 
-    for family in [
-        "acpCapability",
-        "acpModelCapability",
-        "acpModelConfigOptions",
-        "acpModelConfigOptionsShape",
-    ] {
+    for family in ["acpCapability", "acpModelCapability"] {
         hub.flock_put(&workspace, &room, &[family, CONFIG], &json!({"models": []}))
             .unwrap();
     }
+    let per_model = BTreeMap::from([(
+        "model-1".to_string(),
+        json!([{
+            "id": "effort", "name": "Effort", "category": "thought_level",
+            "type": "select", "currentValue": "high",
+            "options": [{"value": "high", "name": "High"}]
+        }]),
+    )]);
+    hub.write_acp_model_config_options(
+        &workspace,
+        MACHINE,
+        CONFIG,
+        "runtime-1",
+        &per_model,
+        AcpCapabilityWriteContext::default(),
+    )
+    .unwrap();
     let count_capability_rows = |hub: &LoroEngineHub| {
         [
             "acpCapability",
@@ -526,6 +560,212 @@ fn config_launch_edit_clears_shared_capability_rows_idempotently_and_after_resta
 
     let reopened = open();
     assert_eq!(count_capability_rows(&reopened), 0);
+}
+
+#[test]
+fn shared_rows_project_command_and_override_source_versions() {
+    let hub = LoroEngineHub::in_memory(MachineId(MACHINE.into()));
+    let (workspace, room) = machine_flock();
+    let custom_source = "custom:/opt/agent:--token=secret";
+    let entry = json!({
+        "cliType": "custom", "agentType": "custom-agent", "sourceVersion": custom_source,
+        "models": [{"modelId": "alpha", "name": "Alpha"}], "modes": [], "fetchedAt": 42
+    });
+    assert!(matches!(
+        hub.write_acp_capabilities(
+            &workspace,
+            MACHINE,
+            CONFIG,
+            &entry,
+            AcpCapabilityWriteContext::default()
+        )
+        .unwrap(),
+        AcpCapabilityWriteOutcome::Accepted { changed: true }
+    ));
+    let stored = hub
+        .flock_get_optional(&workspace, &room, &["acpCapability", CONFIG])
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored["sourceVersion"], "custom:");
+    assert!(!stored.to_string().contains("secret"));
+
+    let per_model = BTreeMap::from([(
+        "alpha".to_string(),
+        json!([{
+            "id": "effort", "name": "Effort", "category": "thought_level",
+            "type": "select", "currentValue": "high",
+            "options": [{"value": "high", "name": "High"}]
+        }]),
+    )]);
+    hub.write_acp_model_config_options(
+        &workspace,
+        MACHINE,
+        CONFIG,
+        custom_source,
+        &per_model,
+        AcpCapabilityWriteContext::default(),
+    )
+    .unwrap();
+    let pointer = hub
+        .flock_get_optional(
+            &workspace,
+            &room,
+            &["acpModelConfigOptions", CONFIG, "alpha"],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(pointer["sourceVersion"], "custom:");
+    assert!(!pointer.to_string().contains("secret"));
+
+    let override_source = "builtin-claude-acp:1.0+override:/private/path";
+    let override_entry = json!({
+        "cliType": "builtin", "agentType": "claude",
+        "sourceVersion": override_source,
+        "models": [{"modelId": "alpha", "name": "Alpha"}], "modes": [], "fetchedAt": 43
+    });
+    hub.write_acp_capabilities(
+        &workspace,
+        MACHINE,
+        CONFIG,
+        &override_entry,
+        AcpCapabilityWriteContext::default(),
+    )
+    .unwrap();
+    let stored = hub
+        .flock_get_optional(&workspace, &room, &["acpCapability", CONFIG])
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored["sourceVersion"], "builtin-claude-acp:1.0");
+    assert!(!stored.to_string().contains("/private/path"));
+}
+
+#[test]
+fn capability_and_auth_writes_reject_stale_provider_revision() {
+    let temp = tempfile::tempdir().unwrap();
+    let hub = LoroEngineHub::open_dir(temp.path(), MachineId(MACHINE.into())).unwrap();
+    let (workspace, room) = machine_flock();
+    let save = |operation_id: &str, env: Value, expected_revision: Value| {
+        json!({
+            "action": "save",
+            "operationId": operation_id,
+            "expectedRevision": expected_revision,
+            "config": {
+                "id": CONFIG,
+                "machineId": MACHINE,
+                "name": "Provider",
+                "cliType": "registry",
+                "agentType": "test-agent",
+                "env": env,
+            },
+            "_now": 10,
+        })
+    };
+    let saved = hub
+        .control_machine_agents(
+            &workspace,
+            save(
+                "00000000-0000-4000-8000-000000000021",
+                json!({"TOKEN": "first"}),
+                Value::Null,
+            ),
+        )
+        .unwrap();
+    assert_eq!(saved["ok"], true);
+    assert_eq!(
+        hub.read_provider_config_revision(&workspace, MACHINE, CONFIG)
+            .unwrap(),
+        ProviderConfigRevision::Revision(1)
+    );
+    let fresh = AcpCapabilityWriteContext {
+        launch_inputs_changed: false,
+        expected_provider_revision: Some(1),
+    };
+    let entry = json!({
+        "cliType": "registry", "agentType": "test-agent", "sourceVersion": "runtime-1",
+        "models": [{"modelId": "alpha", "name": "Alpha"}], "modes": [], "fetchedAt": 42
+    });
+    hub.write_acp_capabilities(&workspace, MACHINE, CONFIG, &entry, fresh)
+        .unwrap();
+    hub.write_acp_auth_methods(
+        &workspace,
+        MACHINE,
+        CONFIG,
+        &json!([{"type": "agent", "id": "login", "name": "Login"}]),
+        fresh,
+    )
+    .unwrap();
+    let per_model = BTreeMap::from([(
+        "alpha".to_string(),
+        json!([{
+            "id": "effort", "name": "Effort", "category": "thought_level",
+            "type": "select", "currentValue": "high",
+            "options": [{"value": "high", "name": "High"}]
+        }]),
+    )]);
+    hub.write_acp_model_config_options(&workspace, MACHINE, CONFIG, "runtime-1", &per_model, fresh)
+        .unwrap();
+
+    let changed = hub
+        .control_machine_agents(
+            &workspace,
+            save(
+                "00000000-0000-4000-8000-000000000022",
+                json!({"TOKEN": "second"}),
+                saved["revision"].clone(),
+            ),
+        )
+        .unwrap();
+    assert_eq!(changed["ok"], true);
+    assert_eq!(
+        hub.read_provider_config_revision(&workspace, MACHINE, CONFIG)
+            .unwrap(),
+        ProviderConfigRevision::Revision(2)
+    );
+    assert!(
+        hub.flock_scan_prefix(&workspace, &room, &["acpCapability", CONFIG])
+            .unwrap()
+            .is_empty()
+    );
+
+    let stale = AcpCapabilityWriteContext {
+        launch_inputs_changed: false,
+        expected_provider_revision: Some(1),
+    };
+    assert!(
+        hub.write_acp_capabilities(&workspace, MACHINE, CONFIG, &entry, stale)
+            .is_err()
+    );
+    assert!(
+        hub.write_acp_auth_methods(
+            &workspace,
+            MACHINE,
+            CONFIG,
+            &json!([{"type": "agent", "id": "old", "name": "Old"}]),
+            stale,
+        )
+        .is_err()
+    );
+    assert!(
+        hub.write_acp_model_config_options(
+            &workspace,
+            MACHINE,
+            CONFIG,
+            "runtime-1",
+            &per_model,
+            stale,
+        )
+        .is_err()
+    );
+    assert!(
+        hub.flock_scan_prefix(&workspace, &room, &["acpCapability", CONFIG])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        hub.flock_scan_prefix(&workspace, &room, &["acpModelConfigOptions", CONFIG])
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

@@ -9,6 +9,7 @@ import {
   getMachineFlockAgentConfigs,
   getMachineFlockRateLimits,
   readMachineFlockRowsFromFlock,
+  writeMachineFlockRowToFlock,
   type AgentConfigMeta,
   type AgentConfigId,
   type MachineFlockKey,
@@ -829,5 +830,95 @@ describe('MachineDocument quota publication', () => {
       source: 'observed',
       configOptions: [thinkingModelOptions[0]],
     });
+  });
+
+  it('rejects passive per-model observations once the Provider launch identity changed', async () => {
+    const flock = new Flock();
+    const document = new MachineDocument(
+      { openFlockDoc: async () => ({ flock }), flush: async () => {} } as unknown as LoroRepo,
+      'workspace-1' as WorkspaceId,
+      'machine-1' as MachineId
+    );
+    const configId = 'antigravity-provider' as AgentConfigId;
+    const providerConfig = (token: string) => ({
+      id: configId,
+      machineId: 'machine-1',
+      name: 'Antigravity',
+      cliType: 'builtin' as const,
+      agentType: 'antigravity',
+      env: { TOKEN: token },
+    });
+    writeMachineFlockRowToFlock(flock, {
+      key: machineFlockKeys.agentConfig(configId),
+      value: providerConfig('first'),
+    });
+    const options = (model: string, thought: 'low' | 'high' = 'low'): AcpConfigOptionSummary[] => [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: model,
+        options: [
+          { value: 'model-a', name: 'Model A' },
+          { value: 'model-b', name: 'Model B' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: thought,
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    ];
+    await document.updateAcpCapabilities(
+      configId,
+      'builtin',
+      'antigravity',
+      [],
+      [],
+      options('model-a'),
+      undefined,
+      false,
+      'runtime-v1'
+    );
+    const expectedLaunchConfig = {
+      agentCliType: 'builtin' as const,
+      agentType: 'antigravity',
+      env: { TOKEN: 'first' },
+    };
+    expect(
+      await document.recordObservedAcpModelConfigOptions(
+        configId,
+        'runtime-v1',
+        options('model-b'),
+        { expectedLaunchConfig }
+      )
+    ).toBe(true);
+    const observedBefore = JSON.stringify(
+      getMachineFlockAcpCapabilities(readMachineFlockRowsFromFlock(flock))[configId]
+        ?.observedModelConfigOptions
+    );
+
+    writeMachineFlockRowToFlock(flock, {
+      key: machineFlockKeys.agentConfig(configId),
+      value: providerConfig('second'),
+    });
+    expect(
+      await document.recordObservedAcpModelConfigOptions(
+        configId,
+        'runtime-v1',
+        options('model-a', 'high'),
+        { expectedLaunchConfig }
+      )
+    ).toBe(false);
+    const stored = getMachineFlockAcpCapabilities(readMachineFlockRowsFromFlock(flock))[configId];
+    expect(stored?.observedModelConfigOptions?.['model-b']).toBeDefined();
+    expect(JSON.stringify(stored?.observedModelConfigOptions)).toBe(observedBefore);
   });
 });

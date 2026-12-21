@@ -156,6 +156,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
   public acpSessionId: ACPSessionId | null = null;
   private acpCapabilities: AcpCapabilitiesResult | null = null;
   private acpCapabilitySourceVersion: string | null = null;
+  private providerLaunchConfig: import('./types').SessionProviderLaunchConfig | undefined;
   private releaseExternalMcpServers?: () => Promise<void>;
   public terminalManager: TerminalManager;
 
@@ -1032,6 +1033,14 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
 
   getAcpCapabilities(): AcpCapabilitiesResult | null {
     return this.acpCapabilities;
+  }
+
+  getProviderLaunchConfig(): import('./types').SessionProviderLaunchConfig | undefined {
+    return this.providerLaunchConfig;
+  }
+
+  setProviderLaunchConfig(config: import('./types').SessionProviderLaunchConfig): void {
+    this.providerLaunchConfig = config;
   }
 
   getAcpCapabilitySourceVersion(): string | null {

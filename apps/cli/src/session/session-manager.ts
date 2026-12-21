@@ -270,6 +270,8 @@ export interface ISession {
   createAgent(config: CreateAgentConfig): Promise<string>;
   getAcpCapabilities?(): AcpCapabilitiesResult | null;
   getAcpCapabilitySourceVersion?(): string | null;
+  getProviderLaunchConfig?(): import('./types').SessionProviderLaunchConfig | undefined;
+  setProviderLaunchConfig?(config: import('./types').SessionProviderLaunchConfig): void;
   getProviderBinding?(): import('./automation-observations').ProviderBinding | undefined;
   getAgentIdentity?(): {
     agentConfigId?: AgentConfigId;

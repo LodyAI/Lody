@@ -117,6 +117,20 @@ export interface SessionConfig {
   userEmail: string;
 }
 
+/** Frozen Provider launch fields captured before session Git env injection. */
+export type SessionProviderLaunchConfig = Pick<
+  SessionConfig,
+  | 'agentCliType'
+  | 'agentType'
+  | 'env'
+  | 'customAcp'
+  | 'runtimeOverrides'
+  | 'magpieGatewayUrl'
+  | 'codexAuth'
+  | 'accountProfile'
+  | 'profileSharedAssets'
+>;
+
 /**
  * 会话状态
  */

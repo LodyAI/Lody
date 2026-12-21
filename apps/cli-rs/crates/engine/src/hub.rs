@@ -173,6 +173,7 @@ pub(crate) struct WorkspaceE2eeLifecycleRecord {
 }
 
 type SessionDocLockMap = Mutex<BTreeMap<(String, String), Arc<Mutex<()>>>>;
+type AcpCommitLockMap = Mutex<BTreeMap<(WorkspaceId, String), Arc<Mutex<()>>>>;
 type RemoteRoomGenerationKey = (String, RoomKind, String);
 type RemoteRoomGenerationMap = RwLock<BTreeMap<RemoteRoomGenerationKey, (u64, bool)>>;
 
@@ -196,6 +197,7 @@ pub struct LoroEngineHub {
     workspace_e2ee: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeState>>,
     workspace_e2ee_lifecycle: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeLifecycleRecord>>,
     pub(crate) agents: Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentStore>>,
+    pub(crate) acp_commit_locks: AcpCommitLockMap,
     session_doc_locks: SessionDocLockMap,
     push_sink_slot: RwLock<Option<Arc<dyn DataPlanePushSink>>>,
     pub(crate) lifecycle_scans: crate::session_loro::LifecycleScans,
@@ -365,6 +367,7 @@ impl LoroEngineHub {
             workspace_e2ee_lifecycle: RwLock::new(BTreeMap::new()),
             active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
+            acp_commit_locks: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
             lifecycle_scans: Default::default(),
@@ -396,12 +399,26 @@ impl LoroEngineHub {
             workspace_e2ee_lifecycle: RwLock::new(BTreeMap::new()),
             active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
+            acp_commit_locks: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
             lifecycle_scans: Default::default(),
             flock_sync_cache: crate::flock_sync_cache::FlockSyncCache::new(),
             cold_export_lock: Mutex::new(()),
         })
+    }
+
+    pub(crate) fn acp_capability_commit_lock(
+        &self,
+        workspace_id: &WorkspaceId,
+        config_id: &str,
+    ) -> Arc<Mutex<()>> {
+        let mut locks = self.acp_commit_locks.lock();
+        Arc::clone(
+            locks
+                .entry((workspace_id.clone(), config_id.to_string()))
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     pub fn set_push_sink(&self, sink: Arc<dyn DataPlanePushSink>) {

@@ -21,6 +21,15 @@ pub const MAX_SCHEDULE_PROMPT_BYTES: usize = 32 * 1024;
 pub struct AcpCapabilityWriteContext {
     /// Whether the daemon observed different launch inputs than the entry's source.
     pub launch_inputs_changed: bool,
+    /// Private-store config revision observed before the probe; writes reject if changed.
+    pub expected_provider_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderConfigRevision {
+    Unavailable,
+    Missing,
+    Revision(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1641,6 +1650,16 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(None)
     }
 
+    /// Private-store provider revision used to fence capability writes against config edits.
+    fn read_provider_config_revision(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _config_id: &str,
+    ) -> PortResult<ProviderConfigRevision> {
+        Ok(ProviderConfigRevision::Unavailable)
+    }
+
     /// Reads ready private launch configs when the machine's private store is
     /// active (`Ok(None)` when unmigrated, encrypted, or remote).
     fn read_private_machine_agent_configs(
@@ -1680,6 +1699,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _machine_id: &str,
         _config_id: &str,
         _auth_methods: &Value,
+        _context: AcpCapabilityWriteContext,
     ) -> PortResult<()> {
         Ok(())
     }
@@ -1691,6 +1711,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _config_id: &str,
         _source_version: &str,
         _per_model: &std::collections::BTreeMap<String, Value>,
+        _context: AcpCapabilityWriteContext,
     ) -> PortResult<()> {
         Ok(())
     }

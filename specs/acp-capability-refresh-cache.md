@@ -51,14 +51,16 @@ current inputs, so it probes each config once before trusting the cache again. A
 config-change path, a machine-owned Agent edit whose launch identity actually changes clears that
 Agent's stale capability and per-model rows inside the same private-store transaction (and removes
 the shared projection on publish); no-op saves, renames, and replayed operations keep them, so a
-legitimate minimal catalog cannot be locked out by an edit before a daemon restart. Request order
-is allocated before the cache read; deduplication keys the full launch identity; a superseded
-in-flight probe is never revived by a newer matching request; and every main-row, `authMethods`,
-and fingerprint write is serialized per config and re-checks the latest generation and current
-launch identity at the final write boundary. A session-created capability write uses a launch
-snapshot captured after the private Agent launch is frozen and before Git credentials are
-injected, and re-checks it at write time. Rejected-write and cache-hit logs never include raw
-command-bearing source versions.
+legitimate minimal catalog cannot be locked out by an edit before a daemon restart. Such a real
+edit also revokes the old in-memory fingerprint and fences in-flight probes, so an old fingerprint
+cannot later admit an empty overwrite over a healthy row written by a new-launch session. Request
+order is allocated before the cache read; deduplication keys the full launch identity; a
+superseded in-flight probe is never revived by a newer matching request; and every main-row,
+`authMethods`, and fingerprint write is serialized per config and re-checks the latest generation
+and current launch identity at the final write boundary. Session-created capability and passive
+per-model writes validate a launch snapshot captured after the private Agent launch is frozen and
+before Git credentials are injected; the per-model path re-checks the persisted config at write
+time. Rejected-write and cache-hit logs never include raw command-bearing source versions.
 
 Older daemons that still answer `success: true` with a degraded catalog are rejected by the
 client's full degradation predicate in onboarding, the config dialog, provider refresh hooks and
@@ -67,11 +69,16 @@ apply the same same-source relative-empty protection while letting a newer cross
 replace an old source; projected `custom:` source versions never prove a custom launch, so edit
 verification requires an exact command match or a fresh test. Rust per-model probing validates the
 raw model selector, its choices and the switched model id before stripping the selector; shared
-Rust rows project advertised sign-in methods without login command arguments; and a rejected
-degraded probe persists those projected methods independently while leaving the old catalog,
-per-model rows and `fetchedAt` untouched. Rust probes are serialized per workspace/config with a
-generation fence and final config re-read, skip stale-session writeback when config reading fails
-or the config disappeared, and use the same private-store launch-change cleanup as TS.
+Rust rows project advertised sign-in methods without login command arguments and project custom
+or override-bearing source versions to non-sensitive forms; and a rejected degraded probe
+persists those projected methods independently while leaving the old catalog, per-model rows and
+`fetchedAt` untouched. Rust probes are serialized per workspace/config with a generation fence,
+final config re-read, and a commit lock shared with config edits; main, auth-method, and
+per-model writes validate the expected Provider revision inside the actual write transaction,
+retrying CAS attempts safely. Launch-changing Rust edits persist a private-store pending-cleanup
+marker, delete full capability/per-model keys, and compensate on replay, reads, or restart if the
+shared cleanup fails. Stale-session writeback skips when config reading fails or the config
+disappeared.
 
 An entry the machine cannot key on is never reused. If the expected version depends on work the
 machine refuses to do without being asked — a managed runtime that is not installed yet — the
@@ -142,7 +149,7 @@ dedupe, legitimate minimal catalogs after launch-input/config-edit changes, guar
 and historical row healing), `apps/cli/src/lib/machine-agent-store.test.ts` (private-store
 config edits clear stale capability rows only for launch changes, across replay, restart and
 publish) and `apps/cli/src/lib/loro/machine-document-capabilities.test.ts` (rejected writes never
-log raw source details),
+log raw source details; passive per-model writes reject a changed launch),
 `packages/components/tests/use-machine-flock-rows.test.tsx` (same-source relative emptiness and
 cross-source rows, degraded snapshots and incremental events preserve a healthy row while explicit
 deletion still wins), `packages/components/tests/startup-network-behavior.test.ts` (degraded
@@ -151,7 +158,8 @@ deletion still wins), `packages/components/tests/startup-network-behavior.test.t
 `packages/components/tests/acp-selector-options.test.ts` (provisional static fallback) and
 `packages/components/tests/startup-acp-capabilities-refresh.test.ts` (an aborted pass does not
 re-probe what already answered). Rust coverage: `lody-agent` capabilities probe tests (raw
-switched-model degradation is not persisted), engine data-plane tests (rejected writes and
-per-model filtering), and runtime `acp_helpers` tests. Measured behavior before the change is recorded in
+switched-model degradation is not persisted), engine data-plane tests (rejected writes,
+per-model filtering, shared source/auth projection, revision-fenced writes and config-edit
+cleanup across restart), and runtime `acp_helpers` tests. Measured behavior before the change is recorded in
 `.agents/notes/implemented/bug-fix/2026-09-16-acp-capability-refresh-cache.md`. Draft for human
 review; tests do not grant approval.

@@ -84,6 +84,18 @@ pub(crate) fn get_acp_capability_degradation_reason(entry: &Value) -> Option<&'s
     None
 }
 
+/// Shared Machine Flock rows project custom commands and runtime override paths
+/// out of sourceVersion, matching TS `publishedSourceVersion`.
+pub(crate) fn project_acp_source_version_for_shared(source_version: &str) -> String {
+    if source_version.starts_with("custom:") {
+        return "custom:".to_string();
+    }
+    source_version
+        .split_once("+override:")
+        .map_or(source_version, |(base, _)| base)
+        .to_string()
+}
+
 /// Shared Machine Flock rows never carry login command arguments; they stay on
 /// the machine-private side (or the direct RPC response), matching TS projection.
 pub(crate) fn project_auth_methods_for_shared(auth_methods: &Value) -> Value {
