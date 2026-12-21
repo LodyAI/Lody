@@ -15,7 +15,7 @@
     "./e2ee-client": "./src/e2ee-client.ts"
   },
   "scripts": {
-    "typecheck": "tsgo --noEmit",
+    "typecheck": "tsrs --noEmit --fast",
     "test": "vitest run",
     "test:integration": "LODY_LORO_STREAMS_RPC_INTEGRATION=1 vitest run tests/loro-streams-rpc.integration.test.ts",
     "test:watch": "vitest"

@@ -32,7 +32,7 @@
     }
   },
   "scripts": {
-    "typecheck": "tsgo --noEmit",
+    "typecheck": "tsrs --noEmit --fast",
     "format": "oxfmt 'src/**/*.ts'",
     "format:check": "oxfmt --check 'src/**/*.ts'"
   },
