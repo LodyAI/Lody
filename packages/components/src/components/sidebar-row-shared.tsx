@@ -1566,17 +1566,14 @@ export function SidebarRowEndSlot({
     // revealed action lands, so the row's rightmost mark never shifts on hover.
     <div data-session-row-end-slot="" {...endSlotStyle}>
       {hasRest ? (
-        // A status mark centres in one 20px column, the same column the revealed
-        // actions and a folded group's mark centre their 14px icons in, so it
-        // lines up with both instead of sitting 3px right of them. The shortcut
-        // pill is wider than the column; it must still centre on the same axis
-        // (overflowing evenly left into the title gap and right into the row's
-        // padding), not hang off the row's right edge.
+        // Status marks and the compact ⌘ pill share the actions' 20px centre
+        // column. Let the wider Control pill size the slot so the title
+        // truncates before it and the digit stays inside the row.
         <span
           className={cn(
             stylex.props(
               rowParts.rest,
-              (showStatus || shortcut) && rowParts.restStatus,
+              (showStatus || shortcut?.platform === 'mac') && rowParts.restStatus,
               showActions && rowParts.restFade
             ).className,
             showActions && fadeClassName
