@@ -4,6 +4,7 @@
 main() {
   set -eu
   channel=stable
+  runtime=node
   auth=
   e2ee_offer=
   start=true
@@ -13,11 +14,14 @@ main() {
   uninstall_flags=
   base=${LODY_INSTALL_BASE_URL:-}
   [ -n "$base" ] || base='__LODY_INSTALL_ORIGIN__'
-  usage='Usage: install.sh [--channel stable|next|nightly] [--auth <pairing credential> | --e2ee-offer <pairing command>] [--replace] [--no-start] [--no-modify-path]
+  usage='Usage: install.sh [--channel stable|next|nightly] [--runtime node|rust] [--auth <pairing credential> | --e2ee-offer <pairing command>] [--replace] [--no-start] [--no-modify-path]
        install.sh --uninstall [--purge] [--remove-from-account | --keep-account] [--yes]
 
 Installs the Lody daemon for this user, signs in and starts it.
   --channel   Release channel (default: stable)
+  --runtime   Daemon runtime (default: node). rust is an experimental nightly-only single-file
+              daemon for macOS and Linux: it is installed under the Lody data directory, starts
+              no service or autostart, and leaves PATH and the Node daemon alone
   --auth      Connect this machine with a pairing credential from Lody
   --e2ee-offer  Pair this machine with an encrypted workspace using the command from Lody
   --replace   Stop a running Lody (daemon, desktop app or terminal) without asking
@@ -28,6 +32,7 @@ Installs the Lody daemon for this user, signs in and starts it.
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --channel) [ "$#" -ge 2 ] || { echo 'Missing channel' >&2; exit 1; }; channel=$2; shift 2 ;;
+      --runtime) [ "$#" -ge 2 ] || { echo 'Missing runtime' >&2; exit 1; }; runtime=$2; shift 2 ;;
       --auth) [ "$#" -ge 2 ] || { echo 'Missing pairing credential' >&2; exit 1; }; auth=$2; shift 2 ;;
       --e2ee-offer) [ "$#" -ge 2 ] && [ -n "$2" ] || { echo 'Missing encrypted pairing command' >&2; exit 1; }; e2ee_offer=$2; shift 2 ;;
       --replace) replace=true; shift ;;
@@ -50,6 +55,14 @@ Installs the Lody daemon for this user, signs in and starts it.
     [ "${#e2ee_offer}" -le 32768 ] || { echo 'Invalid encrypted pairing command; copy it again from Lody.' >&2; exit 1; }
   fi
   case "$channel" in stable|next|nightly) ;; *) echo 'Unsupported release channel' >&2; exit 1 ;; esac
+  case "$runtime" in node|rust) ;; *) echo 'Unsupported runtime; use node or rust' >&2; exit 1 ;; esac
+  if [ "$runtime" = rust ]; then
+    # The Rust daemon has no service manager, shim or PATH change, so these have nothing to act on.
+    [ "$uninstall" != true ] || { echo '--uninstall does not apply to --runtime rust: it installs no service. Stop it with `lody daemon stop` and delete the rust directory under your Lody data directory.' >&2; exit 1; }
+    [ "$replace" != true ] || { echo '--replace does not apply to --runtime rust: it never replaces the Node daemon or its service.' >&2; exit 1; }
+    [ "$no_modify_path" != true ] || { echo '--no-modify-path does not apply to --runtime rust: it never changes PATH or shell profiles.' >&2; exit 1; }
+    [ "$channel" = nightly ] || { echo '--runtime rust is published on the nightly channel only; add --channel nightly.' >&2; exit 1; }
+  fi
   case "$base" in https://*) protocols='=https' ;; http://127.0.0.1|http://localhost|'http://[::1]') protocols='=http,https' ;; http://127.0.0.1:*|http://localhost:*|'http://[::1]':*) port=${base##*:}; case "$port" in ''|*[!0-9]*) echo 'Invalid loopback installer origin' >&2; exit 1 ;; esac; protocols='=http,https' ;; *) echo 'Installer origin must use HTTPS' >&2; exit 1 ;; esac
   base=${base%/}
   # stdin is this script when piped from curl; questions go to the terminal instead.
@@ -210,7 +223,9 @@ Installs the Lody daemon for this user, signs in and starts it.
       openssl) openssl dgst -sha256 "$1" | awk '{print $NF}' ;;
     esac
   }
-  fetch "$base/api/install/daemon/$channel/$platform" "$tmp/release" 131072
+  metadata_url=$base/api/install/daemon/$channel/$platform
+  [ "$runtime" != rust ] || metadata_url=$metadata_url?runtime=rust
+  fetch "$metadata_url" "$tmp/release" 131072
   {
     IFS= read -r format || fail 'Incomplete release metadata'
     IFS= read -r product || fail 'Incomplete release metadata'
@@ -225,9 +240,12 @@ Installs the Lody daemon for this user, signs in and starts it.
     IFS= read -r content_size || fail 'Incomplete release metadata'
     if IFS= read -r extra; then fail 'Unexpected release metadata'; fi
   } < "$tmp/release"
-  [ "$format" = LODY-DAEMON-INSTALL-1 ] && [ "$product" = lody-cloud ] && [ "$release_channel" = "$channel" ] && [ "$release_platform" = "$platform" ] && [ "$file" = daemon.gz ] || fail 'Release identity mismatch'
+  artifact_file=daemon.gz
+  [ "$runtime" != rust ] || artifact_file=lody.gz
+  [ "$format" = LODY-DAEMON-INSTALL-1 ] && [ "$product" = lody-cloud ] && [ "$release_channel" = "$channel" ] && [ "$release_platform" = "$platform" ] && [ "$file" = "$artifact_file" ] || fail 'Release identity mismatch'
   expected_distribution=lody-cloud-daemon
   [ "$channel" != next ] || expected_distribution=lody-cloud-next-daemon
+  [ "$runtime" != rust ] || expected_distribution=lody-rs-daemon
   [ "$distribution" = "$expected_distribution" ] || fail 'Release distribution mismatch'
   case "$version" in ''|*[!A-Za-z0-9.-]*|[!0-9]*|*..*) fail 'Invalid release version' ;; esac
   for value in "$archive_sha" "$content_sha"; do
@@ -240,8 +258,47 @@ Installs the Lody daemon for this user, signs in and starts it.
   done
   release_base=$base/api/runtimes/$distribution/$version/$platform
   echo "Downloading Lody $version for $platform..."
-  fetch "$release_base/daemon.gz" "$tmp/daemon.gz" "$archive_size"
+  fetch "$release_base/$artifact_file" "$tmp/daemon.gz" "$archive_size"
   [ "$(wc -c < "$tmp/daemon.gz" | tr -d ' ')" = "$archive_size" ] && [ "$(sha "$tmp/daemon.gz")" = "$archive_sha" ] || fail 'Downloaded archive failed SHA-256/size verification'
+  if [ "$runtime" = rust ]; then
+    # Unpack beside the destination so the final rename is atomic and a running or earlier
+    # install is replaced only by a verified executable that starts.
+    rust_root=${LODY_DATA_DIR:-${HOME:?HOME is not set}/.lody}/rust
+    rust_bin=$rust_root/bin/lody
+    mkdir -p "$rust_root/bin"
+    stage=$(mktemp -d "$rust_root/.install.XXXXXXXX")
+    trap 'rm -rf "$tmp" "$stage"' 0
+    gzip -dc "$tmp/daemon.gz" > "$stage/lody"
+    [ "$(wc -c < "$stage/lody" | tr -d ' ')" = "$content_size" ] && [ "$(sha "$stage/lody")" = "$content_sha" ] || fail 'Executable failed SHA-256/size verification'
+    chmod 755 "$stage/lody"
+    status=0
+    "$stage/lody" --version >/dev/null 2>"$tmp/lody.err" || status=$?
+    if [ "$status" -ne 0 ]; then
+      cat "$tmp/lody.err" >&2
+      fail 'The downloaded Lody Rust daemon cannot run on this machine (Linux needs glibc 2.28 or newer).'
+    fi
+    mv -f "$stage/lody" "$rust_bin"
+    echo "Installed the Lody Rust daemon $version at $rust_bin"
+    if [ -n "$e2ee_offer" ]; then
+      set -- pair --offer "$e2ee_offer" --start
+    elif [ "$start" = true ]; then
+      set -- daemon start
+      [ -z "$auth" ] || set -- "$@" --auth "$auth"
+    else
+      set --
+    fi
+    if [ "$#" -gt 0 ]; then
+      status=0
+      run_lody "$rust_bin" "$@" || status=$?
+      if [ "$status" -ne 0 ]; then
+        echo "The Lody Rust daemon is installed at $rust_bin, but connecting it failed; see the message above." >&2
+        exit "$status"
+      fi
+    fi
+    if [ "$start" = true ]; then echo 'It does not start at boot. After a reboot, start it again with:'; else echo 'It does not start at boot. Start it with:'; fi
+    echo "  $rust_bin daemon start"
+    exit 0
+  fi
   gzip -dc "$tmp/daemon.gz" > "$tmp/daemon"
   [ "$(wc -c < "$tmp/daemon" | tr -d ' ')" = "$content_size" ] && [ "$(sha "$tmp/daemon")" = "$content_sha" ] || fail 'Executable failed SHA-256/size verification'
   chmod 700 "$tmp/daemon"
