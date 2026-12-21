@@ -37,8 +37,9 @@ function watchNetwork() {
 // managed gateway lists `tokyo`. A grant without it withdraws the offer.
 // Every provider in the process shares this selector, and the backend switch
 // is global, so the most recently issued grant wins: a stale grant restored
-// from another workspace's cache must not undo a newer decision.
-let applied;
+// from another workspace's cache must not undo a newer decision, even after
+// that newer grant (or a shorter one after it) has expired.
+let newest = -Infinity;
 export function configureLodyStreamsRoutes(grant) {
   let origin;
   try {
@@ -48,8 +49,8 @@ export function configureLodyStreamsRoutes(grant) {
   }
   if (managedGatewayFor(origin) !== origin) return;
   const issued = Number.isFinite(grant.issuedAtMs) ? grant.issuedAtMs : 0;
-  if (applied && issued < applied.issued && Date.now() < applied.expires) return;
-  applied = { issued, expires: grant.expiresAtMs };
+  if (issued < newest) return;
+  newest = issued;
   const candidates = Array.isArray(grant.routeCandidates) ? grant.routeCandidates : undefined;
   if ((candidates?.includes('tokyo') || candidates?.includes('gcp')) && !installed) {
     installed = true;

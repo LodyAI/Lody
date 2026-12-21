@@ -105,7 +105,7 @@ test('a tokyo grant routes physical I/O, never replays an ambiguous write, and r
   selector.reset();
 });
 test('the newest grant decides: a stale cached grant restored later cannot re-enable tokyo', async (t) => {
-  const now = Date.UTC(2027, 0, 1);
+  let now = Date.UTC(2027, 0, 1);
   t.mock.method(Date, 'now', () => now);
   const selector = routes.streamsRoutes;
   selector.measure = async (base) => (base === tokyo ? 40 : 400);
@@ -121,6 +121,17 @@ test('the newest grant decides: a stale cached grant restored later cannot re-en
   // issued earlier, while tokyo was still on.
   await routes.configureLodyStreamsRoutes({ ...grant(undefined), issuedAtMs: now - 1_000 });
   await routes.configureLodyStreamsRoutes({ ...grant(['tokyo']), issuedAtMs: now - 60_000 });
+  await selector.refresh();
+  await client.rawFetch(url, { method: 'GET' });
+  assert.equal(calls.at(-1), url);
+  // A shorter grant issued later expires; the stale cache still cannot win.
+  await routes.configureLodyStreamsRoutes({
+    ...grant(undefined),
+    issuedAtMs: now - 500,
+    expiresAtMs: now + 1,
+  });
+  now += 2;
+  await routes.configureLodyStreamsRoutes({ ...grant(['tokyo']), issuedAtMs: now - 60_002 });
   await selector.refresh();
   await client.rawFetch(url, { method: 'GET' });
   assert.equal(calls.at(-1), url);
