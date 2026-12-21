@@ -2805,7 +2805,8 @@ pub async fn build_assembled_server_state(
     ));
     let host_control = Arc::new(
         DefaultHostControlPort::new(config.data_dir.clone(), Arc::clone(&client_port))
-            .with_profile(resolved_profile),
+            .with_profile(resolved_profile)
+            .with_host_bridge(daemon_config.host_bridge.clone()),
     );
 
     let daemon_factory: Arc<dyn DaemonSubsystemFactory> =

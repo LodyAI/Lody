@@ -12,6 +12,7 @@ import {
   JSONRPC_ERROR_CODES,
   METHOD_DAEMON_START,
   METHOD_DAEMON_STATUS,
+  METHOD_DAEMON_STOP,
   METHOD_PROFILE_SWITCH,
   METHOD_SERVER_SHUTDOWN,
   METHOD_UI_MINT_TOKEN,
@@ -360,6 +361,10 @@ export class AppServerHostControl {
 
   async switchProfile(params: ProfileSwitchParams): Promise<ProfileSwitchResult> {
     return this.request<ProfileSwitchResult>(METHOD_PROFILE_SWITCH, params)
+  }
+
+  async stopDaemon(params: DaemonStopParams = {}): Promise<DaemonStopResult> {
+    return this.request<DaemonStopResult>(METHOD_DAEMON_STOP, params)
   }
 
   async shutdownServer(params: ServerShutdownParams): Promise<ServerShutdownResult> {

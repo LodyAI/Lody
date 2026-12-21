@@ -166,6 +166,52 @@ pub trait ClientHostBridge: Send + Sync {
         Ok(None)
     }
 
+    /// Optional stable identity key for the currently authenticated account on `server_id`,
+    /// used to invalidate client reuse across account switches.
+    ///
+    /// Production desktop hosts override this to inspect only the lightweight session auth token
+    /// so `daemon/start` never mints a CLI API key.
+    async fn current_account_identity(
+        &self,
+        server_id: &ServerId,
+        target_origin: Option<&str>,
+    ) -> PortResult<Option<String>> {
+        use sha2::{Digest, Sha256};
+
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(origin) = target_origin.map(str::trim).filter(|s| !s.is_empty())
+            && let Some((cli_key, user_id)) = self
+                .current_daemon_cli_credential(server_id, origin, false)
+                .await?
+        {
+            if let Some(uid) = user_id
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+            {
+                parts.push(format!("uid:{uid}"));
+            }
+            let trimmed_key = cli_key.trim();
+            if !trimmed_key.is_empty() {
+                let digest = hex::encode(Sha256::digest(trimmed_key.as_bytes()));
+                parts.push(format!("cli:{digest}"));
+            }
+        }
+        if let Some(tok) = self
+            .current_auth_token_for_origin(server_id, target_origin)
+            .await?
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+        {
+            let digest = hex::encode(Sha256::digest(tok.as_bytes()));
+            parts.push(format!("tok:{digest}"));
+        }
+        if parts.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(parts.join("|")))
+        }
+    }
+
     /// Optional native KEK custody storage.
     fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
         None

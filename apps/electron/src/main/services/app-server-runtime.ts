@@ -96,6 +96,7 @@ export interface HostControlLike {
     status(): Promise<DaemonStatusResult>
   }
   connect?(): Promise<InitializeResult>
+  stopDaemon?(params?: DaemonStopParams): Promise<DaemonStopResult>
   shutdownServer?(params: ServerShutdownParams): Promise<ServerShutdownResult>
   mintUiToken(params?: { windowLabel?: string; ttlMs?: number }): Promise<{ uiToken: string }>
   close(reason?: string): void
@@ -548,10 +549,41 @@ export class AppServerRuntime {
       })
     }
     if (this.isHostControlActive) {
-      await this.setAgentSubsystemEnabled(false).catch((error) => {
-        this.logWarn('[app-server-runtime] failed to stop embedded agent on sign-out', error)
+      const opGen = ++this.agentControlGeneration
+      await this.enqueueAgentControl(async () => {
+        if (opGen !== this.agentControlGeneration || !this.isHostControlActive) {
+          return
+        }
+        const owner = this.hostControl
+        try {
+          await this.runAgentSubsystemToggle(false)
+        } catch (error) {
+          this.logWarn('[app-server-runtime] failed to stop embedded agent on sign-out', error)
+        }
+        if (owner && owner === this.hostControl && owner.stopDaemon) {
+          await owner.stopDaemon({}).catch((error) => {
+            this.logWarn(
+              '[app-server-runtime] failed to stop lody-client daemon on sign-out',
+              error
+            )
+          })
+        }
       })
     }
+  }
+
+  private async stopDaemonClientForAccountChange(): Promise<void> {
+    if (!this.isHostControlActive) return
+    await this.enqueueAgentControl(async () => {
+      const owner = this.hostControl
+      if (!this.isHostControlActive || !owner?.stopDaemon) return
+      await owner.stopDaemon({}).catch((error) => {
+        this.logWarn(
+          '[app-server-runtime] failed to stop lody-client daemon on account switch',
+          error
+        )
+      })
+    })
   }
 
   private markAgentSubsystemOffline(reason: string): void {
@@ -1320,9 +1352,13 @@ export class AppServerRuntime {
         if (next.userId === lastIdentity.userId && next.generation === lastIdentity.generation) {
           return
         }
+        const previousUserId = lastIdentity.userId
         const reason = next.userId === null ? 'account_signed_out' : 'account_switched'
         lastIdentity = next
         this.bumpAccessFence('account', reason)
+        if (previousUserId !== null && next.userId !== previousUserId && this.isHostControlActive) {
+          void this.stopDaemonClientForAccountChange()
+        }
       })
       this.unsubscribers.push(unsubAuth)
     }

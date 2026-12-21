@@ -2133,3 +2133,169 @@ void test('Round 4 #4: status poll keeps offline error when client is up but age
   assert.match(st.message ?? '', /agent ipc bind failed/)
   await rt.shutdown('test_done')
 })
+
+void test('P0: prepareSignOut and direct account switch stop lody-client via daemon/stop while same-account agent toggle preserves it', async (t) => {
+  const net = await import('node:net')
+  const { runtime } = await loadRuntimeModules()
+  const { AppServerHostControl } = await import('./app-server-host-control.ts')
+  const {
+    APP_PROTOCOL_VERSION,
+    JSONRPC_VERSION,
+    METHOD_DAEMON_START,
+    METHOD_DAEMON_STOP,
+    METHOD_INITIALIZE,
+    METHOD_INITIALIZED,
+    METHOD_UI_MINT_TOKEN,
+    WireFrameReassembler,
+    WireFrameStreamDecoder,
+    encodeWireFrame,
+    encodeWireText,
+    splitIntoWireChunks
+  } = await import('../../shared/app-server-wire.ts')
+
+  const dir = await mkdtemp(join(tmpdir(), 'lody-r5-signout-stop-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'app-server.sock')
+
+  const rpcMethods = []
+  let nextSeq = 1
+  const sockets = new Set()
+  const server = net.createServer((sock) => {
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
+    const decoder = new WireFrameStreamDecoder()
+    const reassembler = new WireFrameReassembler()
+    const reply = (id, result, error) => {
+      const body = encodeWireText(
+        JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, ...(error ? { error } : { result }) })
+      )
+      for (const frame of splitIntoWireChunks({
+        kind: 'rpc_json',
+        streamId: 0,
+        ackId: 0,
+        payload: body,
+        nextSeq: () => nextSeq++
+      })) {
+        sock.write(encodeWireFrame(frame))
+      }
+    }
+    sock.on('data', (chunk) => {
+      for (const frame of decoder.pushChunk(chunk)) {
+        const msg = reassembler.push(frame)
+        if (!msg || msg.kind !== 'rpc_json') continue
+        const req = JSON.parse(new TextDecoder().decode(msg.payload))
+        rpcMethods.push(req.method)
+        if (req.method === METHOD_INITIALIZE) {
+          reply(req.id, {
+            protocolVersion: APP_PROTOCOL_VERSION,
+            serverName: 'lody-app-server',
+            serverVersion: '0.1.0',
+            role: 'desktop_host',
+            serverInstanceId: 'srv-r5',
+            connectionEpoch: 1,
+            assignedConnectionId: 'conn-r5',
+            capabilities: ['wire_v1']
+          })
+        } else if (req.method === METHOD_INITIALIZED) {
+          // notification
+        } else if (req.method === METHOD_UI_MINT_TOKEN) {
+          reply(req.id, { uiToken: 'ui-r5', role: 'ui_client' })
+        } else if (req.method === METHOD_DAEMON_START) {
+          reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 8888 })
+        } else if (req.method === METHOD_DAEMON_STOP) {
+          reply(req.id, { stopped: true, message: 'stopped' })
+        } else if (req.method === 'agentSubsystem/enable') {
+          reply(req.id, { enabled: true, state: 'running', cloudSyncActive: true })
+        } else if (req.method === 'agentSubsystem/disable') {
+          reply(req.id, { enabled: false, state: 'stopped' })
+        }
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+
+  let currentIdentity = { userId: 'user-a', generation: 1 }
+  const identityListeners = new Set()
+  const authService = {
+    getCachedSessionIdentity: () => currentIdentity,
+    subscribeCachedSessionIdentity: (listener) => {
+      identityListeners.add(listener)
+      return () => identityListeners.delete(listener)
+    },
+    getSessionToken: async () => (currentIdentity.userId ? `tok-${currentIdentity.userId}` : null)
+  }
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: `unix://${sockPath}`,
+      ipcPath: sockPath,
+      dataDir: dir,
+      hostSecret: 'secret-r5',
+      uiToken: 'ui-r5',
+      metadata: { version: '0.1.0', pid: 8888 }
+    }),
+    isLocalPlatform: () => false,
+    authService,
+    createHostControl: (opts) => new AppServerHostControl(opts),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rt.start(), true)
+  await rt.setAgentSubsystemEnabled(true)
+
+  // 1. Same-account toggle OFF -> ON must NOT call daemon/stop (preserves open doc subscriptions).
+  rpcMethods.length = 0
+  await rt.setAgentSubsystemEnabled(false)
+  await rt.setAgentSubsystemEnabled(true)
+  assert.deepEqual(
+    rpcMethods.filter((m) => m === METHOD_DAEMON_STOP),
+    [],
+    `same-account agent toggle must not call daemon/stop, saw: ${JSON.stringify(rpcMethods)}`
+  )
+
+  // 2. prepareSignOut MUST stop both agentSubsystem and lody-client (daemon/stop).
+  rpcMethods.length = 0
+  await rt.prepareSignOut()
+  assert.ok(
+    rpcMethods.includes('agentSubsystem/disable'),
+    `prepareSignOut must disable agentSubsystem, saw: ${JSON.stringify(rpcMethods)}`
+  )
+  assert.ok(
+    rpcMethods.includes(METHOD_DAEMON_STOP),
+    `prepareSignOut must call daemon/stop to clear account-scoped workspace state, saw: ${JSON.stringify(rpcMethods)}`
+  )
+
+  // 3. Direct account switch (user-a -> user-b) without prepareSignOut also calls daemon/stop.
+  await rt.setAgentSubsystemEnabled(true)
+  rpcMethods.length = 0
+  currentIdentity = { userId: 'user-b', generation: 2 }
+  for (const listener of identityListeners) listener()
+  const deadline = Date.now() + 1_000
+  while (Date.now() < deadline && !rpcMethods.includes(METHOD_DAEMON_STOP)) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  assert.ok(
+    rpcMethods.includes(METHOD_DAEMON_STOP),
+    `direct account switch must call daemon/stop, saw: ${JSON.stringify(rpcMethods)}`
+  )
+
+  await rt.shutdown('test_done')
+})

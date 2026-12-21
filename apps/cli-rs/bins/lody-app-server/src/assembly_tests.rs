@@ -2136,6 +2136,461 @@ async fn re_enabling_agent_subsystem_preserves_open_doc_subscriptions() {
     drop(data_dir_lock);
 }
 
+#[cfg(feature = "connected")]
+#[tokio::test]
+async fn account_switch_clears_active_workspace_and_rejects_workspaceless_write_while_same_account_toggle_keeps_subscriptions()
+ {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    for catalog_status_503 in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}", listener.local_addr().unwrap());
+        let server_cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_clone = server_cancel.clone();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_clone.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break };
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 8192];
+                            let n = stream.read(&mut buf).await.unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let is_user_b = req.contains("lody_cli_key_b");
+                            let (uid, email) = if is_user_b {
+                                ("user-account-b", "b@test.local")
+                            } else {
+                                ("user-account-a", "a@test.local")
+                            };
+                            let is_catalog = req.contains("listMyWorkspacesForCliToken")
+                                || req.contains("listWorkspaces")
+                                || req.contains("listForCli");
+                            let (status, body) = if req.contains("validateCliToken") {
+                                (
+                                    "200 OK",
+                                    format!(
+                                        r#"{{"status":"success","value":{{"valid":true,"userId":"{uid}","user":{{"id":"{uid}","email":"{email}","name":"{uid}"}}}}}}"#
+                                    ),
+                                )
+                            } else if is_catalog && catalog_status_503 {
+                                (
+                                    "503 Service Unavailable",
+                                    r#"{"error":"catalog unavailable"}"#.to_string(),
+                                )
+                            } else if is_catalog {
+                                (
+                                    "200 OK",
+                                    format!(
+                                        r#"{{"status":"success","value":{{"valid":true,"userId":"{uid}","workspaces":[]}}}}"#
+                                    ),
+                                )
+                            } else {
+                                (
+                                    "200 OK",
+                                    r#"{"status":"success","value":{"valid":true,"ok":true,"workspaces":[]}}"#
+                                        .to_string(),
+                                )
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            drop(stream.write_all(resp.as_bytes()).await);
+                        });
+                    }
+                }
+            }
+        });
+
+        struct SwitchingHostBridge {
+            session_token: Mutex<Option<String>>,
+            cli_cred: Mutex<Option<(String, Option<String>)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ClientHostBridge for SwitchingHostBridge {
+            async fn current_auth_token(
+                &self,
+                _server_id: &ServerId,
+            ) -> PortResult<Option<String>> {
+                Ok(self.session_token.lock().clone())
+            }
+
+            async fn current_daemon_cli_credential(
+                &self,
+                _server_id: &ServerId,
+                _target_origin: &str,
+                _force_refresh: bool,
+            ) -> PortResult<Option<(String, Option<String>)>> {
+                Ok(self.cli_cred.lock().clone())
+            }
+        }
+
+        let bridge = Arc::new(SwitchingHostBridge {
+            session_token: Mutex::new(Some("sess-account-a".to_string())),
+            cli_cred: Mutex::new(Some((
+                "lody_cli_key_a".to_string(),
+                Some("user-account-a".to_string()),
+            ))),
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let locks_dir = data_dir.join("locks");
+        let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+            &data_dir,
+            &locks_dir,
+            crate::APP_SERVER_VERSION,
+            lody_app_protocol::APP_PROTOCOL_VERSION,
+        )
+        .expect("app-server lock");
+
+        let host_env = lody_env::HostEnv::from_lookup(|key| match key {
+            "LODY_DATA_DIR" => Some(data_dir.to_string_lossy().into_owned()),
+            "HOME" => Some(tmp.path().to_string_lossy().into_owned()),
+            "LODY_PLATFORM" => Some("cloud".to_string()),
+            "LODY_MCP_HTTP_DISABLED" => Some("1".to_string()),
+            "LODY_AUTH_URL" => Some(cloud_url.clone()),
+            "LODY_AUTH_SITE_URL" => Some(cloud_url.clone()),
+            "LODY_SERVER_URL" => Some(cloud_url.clone()),
+            _ => None,
+        })
+        .expect("host env");
+
+        let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+        let mut cfg = AppServerAssemblyConfig::new(
+            data_dir.clone(),
+            "host-acct-switch-test".to_string(),
+            None,
+            Arc::clone(&clock),
+            ids,
+        );
+        cfg.initial_agent_subsystem_enabled = false;
+        cfg.desktop_host_managed = true;
+        cfg.daemon_config.desktop_host_managed = true;
+        cfg.daemon_config.use_storage_lease = true;
+        cfg.daemon_config.storage_lease_mode = StorageLeaseMode::OnlineHost;
+        cfg.daemon_config.host_env = Some(host_env);
+        cfg.daemon_config.host_bridge = Some(Arc::clone(&bridge) as Arc<dyn ClientHostBridge>);
+
+        let state = build_assembled_server_state(cfg)
+            .await
+            .expect("assembled server state");
+
+        // 1. Account A starts with `ws-account-a` active and opens a doc subscription.
+        state
+            .ports
+            .host_control
+            .start_daemon(
+                lody_app_protocol::DaemonStartParams {
+                    workspace_id: Some(WorkspaceId("ws-account-a".to_string())),
+                    read_only_offline: false,
+                },
+                1,
+            )
+            .await
+            .expect("account A start_daemon");
+        state
+            .ports
+            .client_port
+            .execute(lody_client::ClientCommand::Workspace {
+                action: "pin_security_mode".to_string(),
+                workspace_id: Some(WorkspaceId("ws-account-a".to_string())),
+                payload: serde_json::json!({ "mode": "plaintext" }),
+            })
+            .await
+            .expect("pin ws-account-a plaintext");
+        state
+            .agent_subsystem
+            .enable(AgentSubsystemEnableParams::default(), 1)
+            .await
+            .expect("account A enable");
+
+        let doc_id = "today-account-a";
+        let _ = state
+            .ports
+            .client_port
+            .doc_bridge()
+            .open_doc(doc_id)
+            .await
+            .expect("open_doc for account A");
+        let mut rx_a = state
+            .ports
+            .client_port
+            .doc_bridge()
+            .subscribe_updates(doc_id)
+            .await
+            .expect("subscribe_updates for account A");
+
+        // 2. Same-account disable + default start_daemon + enable MUST keep A's doc subscription alive.
+        state
+            .agent_subsystem
+            .disable(AgentSubsystemDisableParams::default(), 2)
+            .await
+            .expect("account A disable");
+        state
+            .ports
+            .host_control
+            .start_daemon(lody_app_protocol::DaemonStartParams::default(), 3)
+            .await
+            .expect("same-account re-enable start_daemon");
+        state
+            .agent_subsystem
+            .enable(AgentSubsystemEnableParams::default(), 3)
+            .await
+            .expect("same-account re-enable agent");
+        assert!(
+            !matches!(
+                rx_a.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+            ),
+            "same-account disable/enable must keep open doc subscription alive (catalog_503={catalog_status_503})"
+        );
+
+        // 3. Disable, switch host bridge to Account B, then default start_daemon + enable.
+        state
+            .agent_subsystem
+            .disable(AgentSubsystemDisableParams::default(), 4)
+            .await
+            .expect("disable before account switch");
+        *bridge.session_token.lock() = Some("sess-account-b".to_string());
+        *bridge.cli_cred.lock() = Some((
+            "lody_cli_key_b".to_string(),
+            Some("user-account-b".to_string()),
+        ));
+
+        let b_status = state
+            .ports
+            .host_control
+            .start_daemon(lody_app_protocol::DaemonStartParams::default(), 5)
+            .await
+            .expect("account B default start_daemon");
+        assert_eq!(
+            b_status.active_workspace_id, None,
+            "account switch must clear active_workspace_id in host control status (catalog_503={catalog_status_503})"
+        );
+        state
+            .agent_subsystem
+            .enable(AgentSubsystemEnableParams::default(), 5)
+            .await
+            .expect("account B enable");
+
+        // Wait briefly for Account B's background cloud attach and verify /state shows user-account-b.
+        let run_file = data_dir.join("run").join("daemon.json");
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&run_file).expect("read daemon.json"))
+                .expect("parse daemon.json");
+        let control_sock = meta["socketPath"].as_str().expect("socketPath");
+        let token = meta["token"].as_str().expect("token");
+        let mut saw_user_b = false;
+        let mut last_state_resp = String::new();
+        for _ in 0..40 {
+            let mut stream = tokio::net::UnixStream::connect(control_sock)
+                .await
+                .expect("connect control");
+            let req = format!(
+                "GET /state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}: 1\r\n{}: {token}\r\n\r\n",
+                lody_entry::ipc::LOCAL_CONTROL_HEADER,
+                lody_entry::ipc::IPC_TOKEN_HEADER
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            stream.read_to_end(&mut resp).await.unwrap();
+            last_state_resp = String::from_utf8_lossy(&resp).into_owned();
+            if last_state_resp.contains("user-account-b") {
+                saw_user_b = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_user_b,
+            "/state must report user-account-b after switch (catalog_503={catalog_status_503}), last_resp={last_state_resp}"
+        );
+
+        // 4. Account B's workspace-less set_pin_section MUST be rejected — NEVER land in ws-account-a!
+        let write_res = state
+            .ports
+            .client_port
+            .execute(lody_client::ClientCommand::Workspace {
+                action: "set_pin_section".to_string(),
+                workspace_id: None,
+                payload: serde_json::json!({
+                    "sectionId": "sec-leaked-from-b",
+                    "value": { "title": "must-not-write-to-a" }
+                }),
+            })
+            .await;
+        let err = write_res.expect_err(&format!(
+            "Account B's workspace-less write MUST NOT succeed against ws-account-a (catalog_503={catalog_status_503})"
+        ));
+        assert_eq!(err.kind, lody_ports::PortErrorKind::InvalidInput);
+        assert!(
+            err.message.contains("workspace_id is required"),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            matches!(
+                rx_a.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+            ),
+            "Account A's doc subscription must be closed on account switch (catalog_503={catalog_status_503})"
+        );
+
+        state.agent_subsystem.shutdown().await;
+        state.shutdown_storage().await;
+        drop(state);
+        drop(data_dir_lock);
+        server_cancel.cancel();
+        drop(server_task.await);
+    }
+}
+
+#[tokio::test]
+async fn read_only_offline_restart_clears_cached_active_workspace_so_later_reselect_is_not_skipped()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let locks_dir = data_dir.join("locks");
+    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+        &data_dir,
+        &locks_dir,
+        crate::APP_SERVER_VERSION,
+        lody_app_protocol::APP_PROTOCOL_VERSION,
+    )
+    .expect("app-server lock");
+
+    let host_env = lody_env::HostEnv::from_lookup(|key| match key {
+        "LODY_DATA_DIR" => Some(data_dir.to_string_lossy().into_owned()),
+        "HOME" => Some(tmp.path().to_string_lossy().into_owned()),
+        "LODY_PLATFORM" => Some("local".to_string()),
+        "LODY_MCP_HTTP_DISABLED" => Some("1".to_string()),
+        _ => None,
+    })
+    .expect("host env");
+
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let mut cfg = AppServerAssemblyConfig::new(
+        data_dir.clone(),
+        "host-p2-ro-restart".to_string(),
+        None,
+        Arc::clone(&clock),
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = false;
+    cfg.desktop_host_managed = true;
+    cfg.daemon_config.desktop_host_managed = true;
+    cfg.daemon_config.use_storage_lease = true;
+    cfg.daemon_config.storage_lease_mode = StorageLeaseMode::OnlineHost;
+    cfg.daemon_config.host_env = Some(host_env);
+
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("assembled server state");
+
+    // 1. Start with workspace `ws-w`, read_only_offline=false.
+    let s1 = state
+        .ports
+        .host_control
+        .start_daemon(
+            lody_app_protocol::DaemonStartParams {
+                workspace_id: Some(WorkspaceId("ws-w".to_string())),
+                read_only_offline: false,
+            },
+            1,
+        )
+        .await
+        .expect("initial start_daemon");
+    assert_eq!(
+        s1.active_workspace_id,
+        Some(WorkspaceId("ws-w".to_string()))
+    );
+    state
+        .ports
+        .client_port
+        .execute(lody_client::ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(WorkspaceId("ws-w".to_string())),
+            payload: serde_json::json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect("pin ws-w plaintext");
+
+    // 2. Toggle read_only_offline=true with workspace_id=None -> REAL restart (client now has None).
+    let s2 = state
+        .ports
+        .host_control
+        .start_daemon(
+            lody_app_protocol::DaemonStartParams {
+                workspace_id: None,
+                read_only_offline: true,
+            },
+            2,
+        )
+        .await
+        .expect("read_only_offline restart");
+    assert_eq!(
+        s2.active_workspace_id, None,
+        "real restart with workspace_id=None must clear cached active_workspace_id"
+    );
+    let st_after_ro = state
+        .ports
+        .host_control
+        .daemon_status(2)
+        .await
+        .expect("status");
+    assert_eq!(st_after_ro.active_workspace_id, None);
+
+    // 3. Explicit request for `ws-w` with read_only_offline=true MUST NOT take the idempotent skip.
+    let s3 = state
+        .ports
+        .host_control
+        .start_daemon(
+            lody_app_protocol::DaemonStartParams {
+                workspace_id: Some(WorkspaceId("ws-w".to_string())),
+                read_only_offline: true,
+            },
+            3,
+        )
+        .await
+        .expect("reselect ws-w after read_only_offline restart");
+    assert_eq!(
+        s3.active_workspace_id,
+        Some(WorkspaceId("ws-w".to_string()))
+    );
+
+    // Verify the REAL lody-client actually has `ws-w` active (workspace-less snapshot succeeds!).
+    let snap = state
+        .ports
+        .client_port
+        .execute(lody_client::ClientCommand::Workspace {
+            action: "snapshot".to_string(),
+            workspace_id: None,
+            payload: serde_json::json!({}),
+        })
+        .await
+        .expect("lody-client must actually have ws-w active after non-skipped restart");
+    match snap {
+        lody_client::ClientReply::Json { data, .. } => {
+            assert_eq!(data["workspaceId"], "ws-w");
+        }
+        other => panic!("unexpected reply: {other:?}"),
+    }
+
+    state.agent_subsystem.shutdown().await;
+    state.shutdown_storage().await;
+    drop(state);
+    drop(data_dir_lock);
+}
+
 #[test]
 fn cli_defer_agent_subsystem_flag_defaults_false_for_standalone_and_parses_for_electron() {
     use clap::Parser;
