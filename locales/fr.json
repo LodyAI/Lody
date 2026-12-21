@@ -7693,6 +7693,8 @@
   "sessions.messageQueue.savingEdit": "Enregistrement…",
   "sessions.messageQueue.editingInComposer": "Modification dans la zone de saisie",
   "sessions.messageQueue.editing": "En cours",
+  "sessions.messageQueue.deleteTitle": "Supprimer le message {{position}} de la file ?",
+  "sessions.messageQueue.deleteDescription": "Le message et vos modifications seront supprimés. Cette action est irréversible.",
   "sessions.messageQueue.editBanner": "Modification du message {{position}} en file",
   "sessions.messageQueue.editBannerHint": "Échap pour annuler",
   "sessions.messageQueue.cancelEdit": "Annuler la modification",

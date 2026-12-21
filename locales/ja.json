@@ -7692,6 +7692,8 @@
   "sessions.messageQueue.savingEdit": "編集を保存中",
   "sessions.messageQueue.editingInComposer": "入力欄で編集中",
   "sessions.messageQueue.editing": "編集中",
+  "sessions.messageQueue.deleteTitle": "キューの {{position}} 件目のメッセージを削除しますか？",
+  "sessions.messageQueue.deleteDescription": "メッセージと未保存の変更が削除されます。この操作は取り消せません。",
   "sessions.messageQueue.editBanner": "キューの {{position}} 件目を編集中",
   "sessions.messageQueue.editBannerHint": "Esc でキャンセル",
   "sessions.messageQueue.cancelEdit": "編集をキャンセル",

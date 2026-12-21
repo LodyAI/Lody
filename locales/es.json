@@ -7693,6 +7693,8 @@
   "sessions.messageQueue.savingEdit": "Guardando edición",
   "sessions.messageQueue.editingInComposer": "Editando en el editor",
   "sessions.messageQueue.editing": "Editando",
+  "sessions.messageQueue.deleteTitle": "¿Eliminar el mensaje {{position}} de la cola?",
+  "sessions.messageQueue.deleteDescription": "Se eliminarán el mensaje y los cambios sin guardar. Esta acción no se puede deshacer.",
   "sessions.messageQueue.editBanner": "Editando el mensaje {{position}} de la cola",
   "sessions.messageQueue.editBannerHint": "Esc para cancelar",
   "sessions.messageQueue.cancelEdit": "Cancelar edición",

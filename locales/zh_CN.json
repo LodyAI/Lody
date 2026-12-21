@@ -7927,6 +7927,8 @@
   "sessions.messageQueue.savingEdit": "正在保存修改",
   "sessions.messageQueue.editingInComposer": "正在输入框中编辑",
   "sessions.messageQueue.editing": "编辑中",
+  "sessions.messageQueue.deleteTitle": "删除第 {{position}} 条排队消息？",
+  "sessions.messageQueue.deleteDescription": "这条消息和未保存的修改将一并删除，无法撤销。",
   "sessions.messageQueue.editBanner": "正在编辑第 {{position}} 条排队消息",
   "sessions.messageQueue.editBannerHint": "按 Esc 取消",
   "sessions.messageQueue.cancelEdit": "取消编辑",
