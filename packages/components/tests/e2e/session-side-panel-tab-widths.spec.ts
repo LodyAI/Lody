@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 
 const frame = '[data-testid="side-panel-story-frame"]';
 
-test('compresses side panel tabs before scrolling and keeps the selected tab closeable', async ({
+test('compresses side panel tabs before scrolling and keeps close buttons visible', async ({
   page,
 }) => {
   await page.goto('/iframe.html?id=sessions-sessionsidepaneltabbar--unified-tabs&viewMode=story');
@@ -12,7 +12,9 @@ test('compresses side panel tabs before scrolling and keeps the selected tab clo
   const layout = () =>
     list.evaluate((element) => {
       const viewport = element.parentElement!.parentElement!;
-      const labels = [...element.querySelectorAll<HTMLElement>('[role="tab"] > span')];
+      const labels = [
+        ...element.querySelectorAll<HTMLElement>('[role="tab"] > span > span:last-child'),
+      ];
       return {
         overflow: viewport.scrollWidth - viewport.clientWidth,
         truncated: labels.some((label) => label.scrollWidth > label.clientWidth),
@@ -35,9 +37,18 @@ test('compresses side panel tabs before scrolling and keeps the selected tab clo
   });
   expect((await layout()).overflow).toBeGreaterThan(0);
   const first = page.getByRole('tab', { name: 'Files', exact: true });
+  const close = first.getByRole('button', { name: 'Close Files' });
+  await expect(first).toHaveAttribute('aria-selected', 'false');
+  await expect(close).toHaveCSS('opacity', '1');
   await first.click();
   await expect(first).toHaveAttribute('aria-selected', 'true');
-  await first.getByRole('button', { name: 'Close Files' }).click();
+  // Leave less than 100px for tabs after the add and panel-toggle buttons.
+  await page.locator(frame).evaluate((element) => {
+    (element as HTMLElement).style.width = '150px';
+  });
+  await expect(first).toBeInViewport({ ratio: 1 });
+  await expect(close).toBeInViewport({ ratio: 1 });
+  await close.click();
   await expect(tabs).toHaveCount(5);
   await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName(
     '(fork) Fix login race'

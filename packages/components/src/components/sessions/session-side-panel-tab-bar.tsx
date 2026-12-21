@@ -236,6 +236,8 @@ const styles = stylex.create({
     paddingInline: '8px',
   },
   viewport: {
+    containerName: 'side-tab-viewport',
+    containerType: 'inline-size',
     minWidth: 0,
     flex: 1,
   },
@@ -253,13 +255,17 @@ const styles = stylex.create({
     display: 'flex',
     height: '28px',
     maxWidth: {
-      default: '180px',
-      '@container side-tabs (width < 420px)': '175px',
+      default: 'min(180px, 100cqi)',
+      '@container side-tabs (width < 420px)': 'min(175px, 100cqi)',
     },
-    minWidth: '64px',
+    minWidth: 'min(64px, 100cqi)',
     flexShrink: 1,
     alignItems: 'center',
     gap: space[1.5],
+    paddingInline: {
+      default: '8px',
+      '@container side-tab-viewport (width < 48px)': '2px',
+    },
     borderRadius: 'var(--radius-md)',
     cursor: 'default',
     fontSize: '0.9em',
@@ -268,14 +274,8 @@ const styles = stylex.create({
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
-  tabPadded: {
-    paddingInline: '8px',
-  },
   tabActive: {
-    minWidth: '100px',
-  },
-  tabCompact: {
-    paddingInline: '8px',
+    minWidth: 'min(100px, 100cqi)',
   },
   tabBusy: {
     cursor: 'wait',
@@ -416,6 +416,13 @@ const styles = stylex.create({
   iconSlot: {
     flexShrink: 0,
   },
+  tabContent: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    minWidth: 0,
+    overflow: 'hidden',
+  },
   tabLabel: {
     minWidth: 0,
     overflow: 'hidden',
@@ -449,7 +456,7 @@ const styles = stylex.create({
     flexShrink: 0,
     borderRadius: 'var(--radius-sm)',
     padding: '2px',
-    transitionProperty: 'opacity, background-color, color',
+    transitionProperty: 'background-color, color',
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
     backgroundColor: {
@@ -466,18 +473,6 @@ const styles = stylex.create({
         '@media (hover: hover)': 'hsl(var(--tab-hover-foreground))',
       },
     },
-  },
-  closeInactive: {
-    opacity: {
-      default: 0,
-      [stylex.when.ancestor(':where([role="tab"]):hover')]: {
-        default: null,
-        '@media (hover: hover)': 1,
-      },
-    },
-  },
-  closeVisible: {
-    opacity: 1,
   },
   closeIcon: {
     width: '12px',
@@ -731,7 +726,6 @@ function SidePanelTab({
         stylex.props(
           stylex.defaultMarker(),
           styles.tab,
-          tab.closeable ? styles.tabPadded : styles.tabCompact,
           active && styles.tabActive,
           pillStyle,
           groupRole !== null && styles.groupMember,
@@ -753,35 +747,37 @@ function SidePanelTab({
         }
       }}
     >
-      <span {...stylex.props(styles.iconSlot)}>
-        <SidePanelTabIcon tab={tab} />
-      </span>
-      {saveStateLabel ? (
+      <span {...stylex.props(styles.tabContent)}>
+        <span {...stylex.props(styles.iconSlot)}>
+          <SidePanelTabIcon tab={tab} />
+        </span>
+        {saveStateLabel ? (
+          <span
+            {...stylex.props(
+              styles.dirtyMark,
+              tab.conflict
+                ? styles.conflictMark
+                : tab.saving
+                  ? styles.savingMark
+                  : styles.dirtyWarningMark
+            )}
+            aria-hidden="true"
+          />
+        ) : null}
         <span
           {...stylex.props(
-            styles.dirtyMark,
-            tab.conflict
-              ? styles.conflictMark
-              : tab.saving
-                ? styles.savingMark
-                : styles.dirtyWarningMark
+            styles.tabLabel,
+            tab.closeable && (tab.kind === 'file' || tab.kind === 'diff') && styles.monoLabel
           )}
-          aria-hidden="true"
-        />
-      ) : null}
-      <span
-        {...stylex.props(
-          styles.tabLabel,
-          tab.closeable && (tab.kind === 'file' || tab.kind === 'diff') && styles.monoLabel
-        )}
-      >
-        {tab.label}
+        >
+          {tab.label}
+        </span>
       </span>
       {tab.closeable ? (
         <button
           type="button"
           disabled={busy}
-          {...stylex.props(styles.closeButton, active ? styles.closeVisible : styles.closeInactive)}
+          {...stylex.props(styles.closeButton)}
           aria-label={closeTabLabel(tab.label)}
           onPointerDown={(event) => {
             event.stopPropagation();
