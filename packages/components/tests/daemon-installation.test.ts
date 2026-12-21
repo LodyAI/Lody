@@ -62,8 +62,13 @@ it('installs the experimental Rust daemon from nightly on macOS and Linux and le
     windowsCommand: buildDaemonInstallCommands({ channel: 'next', e2eeOffer: payload })
       .windowsCommand,
   });
-  expect(buildDaemonInstallCommands({ channel: 'stable', rustDaemon: true }).command).toBe(
-    `${base} --channel 'nightly' --runtime 'rust'`
+  // The Rust daemon never signs in interactively, so a command with no credential for it to
+  // connect with stays on the standard daemon whatever the switch says.
+  expect(buildDaemonInstallCommands({ channel: 'stable', rustDaemon: true })).toEqual(
+    buildDaemonInstallCommands({ channel: 'stable' })
+  );
+  expect(buildDaemonInstallCommands({ channel: 'stable', rustDaemon: true }).command).not.toContain(
+    '--runtime'
   );
 
   // Off, or unspecified, is exactly the standard command.

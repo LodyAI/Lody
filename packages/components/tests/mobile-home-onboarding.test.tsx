@@ -74,19 +74,14 @@ describe('mobile-home-onboarding', () => {
       expect(container?.querySelector('a[href]')).toBeNull();
     });
 
-    it('shows the Rust daemon install command only while Developer mode and its Beta switch are both on', () => {
+    it('keeps the standard install command for first-run onboarding even with the Rust daemon switch on', () => {
+      // This command carries no credential: the installed daemon prints a sign-in link, which the
+      // Rust daemon does not do, so the machine would never come online.
       const store = getDefaultStore();
       try {
         store.set(developerModeEnabledAtom, true);
         store.set(rustDaemonBetaEnabledAtom, true);
         renderOnboarding({ labels: {} });
-        const rust = buildDaemonInstallCommands({ rustDaemon: true }).command;
-        expect(rust).toContain("--channel 'nightly' --runtime 'rust'");
-        expect(container?.textContent).toContain(rust);
-
-        // Turning Developer mode off hides the feature but keeps the opt-in for later.
-        flushSync(() => store.set(developerModeEnabledAtom, false));
-        expect(store.get(rustDaemonBetaEnabledAtom)).toBe(true);
         expect(container?.textContent).toContain(buildDaemonInstallCommands().command);
         expect(container?.textContent).not.toContain('--runtime');
       } finally {
