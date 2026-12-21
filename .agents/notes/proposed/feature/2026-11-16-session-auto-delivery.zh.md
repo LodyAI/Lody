@@ -39,8 +39,9 @@ Translation: current
 - **不是回到 turn 结束后自动提交。**
   [2026-09-12 upkeep 决定](../../implemented/architecture/2026-09-12-pr-branch-upkeep-without-auto-commit.zh.md)
   否决了用户没有选择的、由 turn 结束驱动的提交 turn。自动交付在用户开启前不发任何
-  请求；工作区有未提交或未推送内容时停下并显示原因，不替用户推送；静默等待会一直
-  显示为“等待 CI”。
+  请求、从不替用户推送本地工作，也不会因为本地 `workspaceDirty`/`workspaceUnpushed`
+  标志而停住：本地未提交或未推送改动可能来自 submodule 更新，而且关联的 PR 可能位于
+  本地工作区以外的其他仓库位置（同时这两个标志只在 turn 结束时刷新）。
 - **没有报告检查不等于通过。** 新 head 在检查套件登记前不报告任何检查，把 `null` 当作
   通过会在 CI 运行前就合入。只有在两次轮询之间相隔五分钟的宽限后，才把 head 视为没有 CI。
 - **不沿用之前的 PR。** 只有 `SessionMeta` 和账本观察都显示为打开或草稿的当前 PR 才

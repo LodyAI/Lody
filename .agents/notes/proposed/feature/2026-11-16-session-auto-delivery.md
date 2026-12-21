@@ -48,9 +48,11 @@ instead of retrying.
 - **Not a return to post-turn auto commit.** The
   [2026-09-12 upkeep decision](../../implemented/architecture/2026-09-12-pr-branch-upkeep-without-auto-commit.md)
   rejected finalization-driven commit turns the user had not chosen. Auto delivery
-  sends nothing unless the user turned it on, and stops with a visible reason while
-  the workspace has uncommitted or unpushed work rather than pushing it; a silent
-  wait read as "waiting for CI" forever.
+  sends nothing unless the user turned it on, never pushes local work on its own,
+  and does not stall on local `workspaceDirty`/`workspaceUnpushed` flags: local
+  changes can be submodule updates or unrelated edits, and the linked PR may belong
+  to a repository checkout outside the Session's local workspace (and workspace
+  flags only refresh on turn finalization).
 - **No reported check is not a pass.** A new head reports no check until its suites
   register, so treating `null` as green merged before CI ran. A head counts as having
   no CI only after a five-minute grace measured between polls.

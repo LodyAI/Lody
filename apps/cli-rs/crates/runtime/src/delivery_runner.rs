@@ -18,11 +18,11 @@ use lody_app::{
 };
 use lody_kernel::{
     AutoDeliverOptions, DELIVERY_EVENT_SOURCE, DELIVERY_EVENT_TYPE, DecideDeliveryInput,
-    DeliveryGuardNoReason, DeliveryGuardOutcome, DeliveryGuardUnknownReason, DeliveryLastStep,
-    DeliveryProgress, DeliveryStatus, DeliveryStepDecision, PrCheckStatus, PrMergeability,
-    PrProvider, PrStatus, PullRequestMergeQueueFailure, PullRequestSnapshot, StepOutcome,
-    automation_identity, build_delivery_request_prompt, build_delivery_step_event_id,
-    decide_delivery, delivery_checkpoint_id, delivery_step_current, is_session_busy_block_reason,
+    DeliveryGuardNoReason, DeliveryGuardOutcome, DeliveryLastStep, DeliveryProgress,
+    DeliveryStatus, DeliveryStepDecision, PrCheckStatus, PrMergeability, PrProvider, PrStatus,
+    PullRequestMergeQueueFailure, PullRequestSnapshot, StepOutcome, automation_identity,
+    build_delivery_request_prompt, build_delivery_step_event_id, decide_delivery,
+    delivery_checkpoint_id, delivery_step_current, is_session_busy_block_reason,
     is_transient_delivery_block_reason, pull_request_checkpoint_id, reconcile_selected_pr_urls,
 };
 use lody_ports::{
@@ -185,45 +185,6 @@ fn step_outcome_for_event(
     receipt_outcome(&latest)
 }
 
-fn read_workspace_pending_from_raw(raw: Option<&serde_json::Map<String, Value>>) -> bool {
-    raw.is_some_and(|m| {
-        m.get("workspaceDirty").and_then(Value::as_bool) == Some(true)
-            || m.get("workspaceUnpushed").and_then(Value::as_bool) == Some(true)
-    })
-}
-
-fn read_effective_workspace_pending(
-    runtime: &DaemonRuntime,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-) -> bool {
-    let Some(runner) = runtime.loro_runner.as_ref() else {
-        return false;
-    };
-    let raw = runner
-        .data_plane
-        .read_session_meta_fields_map(workspace_id, session_id)
-        .ok()
-        .flatten();
-    if read_workspace_pending_from_raw(raw.as_ref()) {
-        return true;
-    }
-    if let Some(parent_id) = raw
-        .as_ref()
-        .and_then(|m| m.get("parentSessionId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        let parent_raw = runner
-            .data_plane
-            .read_session_meta_fields_map(workspace_id, parent_id)
-            .ok()
-            .flatten();
-        return read_workspace_pending_from_raw(parent_raw.as_ref());
-    }
-    false
-}
-
 /// Checks whether a `lody/auto-delivery` receipt is still valid at dispatch time.
 pub(crate) fn check_delivery_step_guard(
     runtime: &DaemonRuntime,
@@ -257,18 +218,11 @@ pub(crate) fn check_delivery_step_guard(
         .and_then(|p| p.last_step.as_ref())
         .and_then(|s| s.pr_url.as_deref())
         .and_then(|url| read_pull_request_snapshot(store, scope, &sid.0, url));
-    let workspace_pending = read_effective_workspace_pending(runtime, &scope.workspace_id, &sid.0);
-    let workspace_blocked_at = (receipt.state == AutomationReceiptState::Blocked
-        && receipt.reason.as_deref()
-            == Some(DeliveryGuardUnknownReason::WorkspaceUnpushed.as_guard_wire_str()))
-    .then_some(receipt.updated_at);
     Ok(Some(delivery_step_current(
         progress.as_ref(),
         options.as_ref(),
         event_id,
         pr.as_ref(),
-        workspace_pending,
-        workspace_blocked_at,
     )))
 }
 
@@ -406,8 +360,6 @@ pub(crate) async fn advance_workspace_delivery(
                     .as_ref()
                     .and_then(|m| m.get("projectRun"))
                     .is_some_and(|v| !v.is_null());
-                let workspace_pending =
-                    read_effective_workspace_pending(&rt_clone, &ws_clone, sid_str);
 
                 // Cache PR snapshots as we scan candidates so each checkpoint is read at most once.
                 let mut prs = HashMap::new();
@@ -462,7 +414,6 @@ pub(crate) async fn advance_workspace_delivery(
                     progress: progress.clone(),
                     candidates: &candidates,
                     prs: &prs,
-                    workspace_pending,
                     last_step: last_step_outcome,
                     now_ms,
                 });

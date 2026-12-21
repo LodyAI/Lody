@@ -285,7 +285,6 @@ impl DeliveryGuardNoReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryGuardUnknownReason {
     PrUnobserved,
-    WorkspaceUnpushed,
     CiPending,
 }
 
@@ -293,11 +292,13 @@ impl DeliveryGuardUnknownReason {
     pub const fn as_guard_wire_str(self) -> &'static str {
         match self {
             Self::PrUnobserved => "guard:delivery_pr_unobserved",
-            Self::WorkspaceUnpushed => "guard:delivery_workspace_unpushed",
             Self::CiPending => "guard:delivery_ci_pending",
         }
     }
 }
+
+/// Legacy wire reason persisted by older daemons before local workspace state stopped blocking delivery.
+const LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON: &str = "guard:delivery_workspace_unpushed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryGuardOutcome {
@@ -406,8 +407,6 @@ pub struct DeliveryLastStep {
     pub merge_method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_since: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_pending_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,7 +501,6 @@ impl DeliveryStepDecision {
                 attempt: None,
                 merge_method: None,
                 blocked_since: None,
-                workspace_pending_at: None,
             },
             Self::MarkReady { pr } => DeliveryLastStep {
                 event_id,
@@ -512,7 +510,6 @@ impl DeliveryStepDecision {
                 attempt: None,
                 merge_method: None,
                 blocked_since: None,
-                workspace_pending_at: None,
             },
             Self::FixCi { attempt, pr } => DeliveryLastStep {
                 event_id,
@@ -522,7 +519,6 @@ impl DeliveryStepDecision {
                 attempt: Some(*attempt),
                 merge_method: None,
                 blocked_since: None,
-                workspace_pending_at: None,
             },
             Self::ResolveConflicts { attempt, pr } => DeliveryLastStep {
                 event_id,
@@ -532,7 +528,6 @@ impl DeliveryStepDecision {
                 attempt: Some(*attempt),
                 merge_method: None,
                 blocked_since: None,
-                workspace_pending_at: None,
             },
             Self::Merge { pr } => DeliveryLastStep {
                 event_id,
@@ -547,7 +542,6 @@ impl DeliveryStepDecision {
                         .unwrap_or_else(|| "auto".to_string()),
                 ),
                 blocked_since: None,
-                workspace_pending_at: None,
             },
         }
     }
@@ -795,7 +789,6 @@ pub struct DecideDeliveryInput<'a> {
     pub progress: DeliveryProgress,
     pub candidates: &'a [String],
     pub prs: &'a HashMap<String, PullRequestSnapshot>,
-    pub workspace_pending: bool,
     pub last_step: Option<StepOutcome>,
     pub now_ms: i64,
 }
@@ -814,16 +807,12 @@ pub fn decide_delivery(input: DecideDeliveryInput<'_>) -> DeliveryDecision {
                 .flatten()
         })
         .or_else(|| progress.pr_url.clone());
-    let last_pr = last_url.as_deref().and_then(|u| input.prs.get(u));
 
     if let Some(ref l) = last
         && matches!(input.last_step, Some(StepOutcome::Outstanding))
     {
         let mut next_last = l.clone();
         next_last.blocked_since = None;
-        if l.step != DeliveryStepKind::CreatePr && input.workspace_pending {
-            next_last.workspace_pending_at = Some(now);
-        }
         let (kind, attempt) = (next_last.step, next_last.attempt);
         progress.last_step = Some(next_last);
         return emit_step_status(progress, last_url.as_deref(), kind, attempt, None);
@@ -839,21 +828,8 @@ pub fn decide_delivery(input: DecideDeliveryInput<'_>) -> DeliveryDecision {
     }) = input.last_step
     {
         if let Some(ref l) = last
-            && reason.as_deref()
-                == Some(DeliveryGuardUnknownReason::WorkspaceUnpushed.as_guard_wire_str())
+            && reason.as_deref() == Some(LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON)
         {
-            if input.workspace_pending {
-                let mut next_last = l.clone();
-                next_last.workspace_pending_at = Some(now);
-                progress.last_step = Some(next_last);
-                return emit_stalled(progress, last_url.as_deref(), "workspace_unpushed", None);
-            }
-            if l.step == DeliveryStepKind::Merge
-                && let Some(wp_at) = l.workspace_pending_at
-                && last_pr.is_none_or(|p| p.observed_at <= wp_at)
-            {
-                return emit_simple(progress, last_url.as_deref(), DeliveryState::Ci);
-            }
             return emit_step_status(progress, last_url.as_deref(), l.step, l.attempt, None);
         }
         if last.is_some()
@@ -1007,9 +983,6 @@ pub fn decide_delivery(input: DecideDeliveryInput<'_>) -> DeliveryDecision {
             },
         );
     }
-    if input.workspace_pending {
-        return emit_stalled(progress, Some(&active_u), "workspace_unpushed", None);
-    }
 
     let mut attempts = read_pr_attempts(&progress, &active_u);
     if pr.status == PrStatus::Draft {
@@ -1136,8 +1109,6 @@ pub fn delivery_step_current(
     options: Option<&AutoDeliverOptions>,
     event_id: &str,
     pr: Option<&PullRequestSnapshot>,
-    workspace_pending: bool,
-    workspace_blocked_at: Option<i64>,
 ) -> DeliveryGuardOutcome {
     let Some(progress) = progress else {
         return DeliveryGuardOutcome::Superseded(DeliveryGuardNoReason::StepReplaced);
@@ -1170,17 +1141,11 @@ pub fn delivery_step_current(
             if pr.status != PrStatus::Draft {
                 return DeliveryGuardOutcome::Superseded(DeliveryGuardNoReason::PrChanged);
             }
-            if workspace_pending {
-                return DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::WorkspaceUnpushed);
-            }
             DeliveryGuardOutcome::Current
         }
         DeliveryStepKind::FixCi | DeliveryStepKind::ResolveConflicts => {
             if pr.status != PrStatus::Open || pr.head_sha != step.head_sha {
                 return DeliveryGuardOutcome::Superseded(DeliveryGuardNoReason::PrChanged);
-            }
-            if workspace_pending {
-                return DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::WorkspaceUnpushed);
             }
             DeliveryGuardOutcome::Current
         }
@@ -1197,13 +1162,6 @@ pub fn delivery_step_current(
                 || pr.has_failed_checks()
             {
                 return DeliveryGuardOutcome::Superseded(DeliveryGuardNoReason::PrChanged);
-            }
-            if workspace_pending {
-                return DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::WorkspaceUnpushed);
-            }
-            let blocked_at = step.workspace_pending_at.or(workspace_blocked_at);
-            if blocked_at.is_some_and(|at| pr.observed_at <= at) {
-                return DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::CiPending);
             }
             if pr.mergeability != PrMergeability::Clean || pr.checks == PrCheckStatus::Pending {
                 return DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::CiPending);
@@ -1402,7 +1360,6 @@ mod tests {
             progress: DeliveryProgress::new(1),
             candidates: std::slice::from_ref(&pr_url),
             prs: &prs,
-            workspace_pending: false,
             last_step: None,
             now_ms: 101,
         });
@@ -1419,14 +1376,7 @@ mod tests {
             commit_sha: Some(mq_sha.clone()),
         });
         assert_eq!(
-            delivery_step_current(
-                Some(&prog),
-                Some(&opts),
-                "ev-merge",
-                Some(&failed_in_mq),
-                false,
-                None,
-            ),
+            delivery_step_current(Some(&prog), Some(&opts), "ev-merge", Some(&failed_in_mq)),
             DeliveryGuardOutcome::Superseded(DeliveryGuardNoReason::PrChanged)
         );
 
@@ -1440,7 +1390,6 @@ mod tests {
             progress: prog,
             candidates: std::slice::from_ref(&pr_url),
             prs: &prs,
-            workspace_pending: false,
             last_step: Some(StepOutcome::Settled { at: 105 }),
             now_ms: 111,
         });
@@ -1459,7 +1408,6 @@ mod tests {
                 progress: d2.progress.clone(),
                 candidates: std::slice::from_ref(&pr_url),
                 prs: &prs,
-                workspace_pending: false,
                 last_step: Some(StepOutcome::Settled { at: 105 }),
                 now_ms: 121,
             });
@@ -1485,7 +1433,6 @@ mod tests {
                 progress: prog_after_fix,
                 candidates: std::slice::from_ref(&pr_url),
                 prs: &prs,
-                workspace_pending: false,
                 last_step: Some(StepOutcome::Settled { at: 125 }),
                 now_ms: 131,
             });
@@ -1534,6 +1481,56 @@ mod tests {
                 "attempt": 1,
                 "prUrl": "https://github.com/owner/project/pull/42"
             })
+        );
+    }
+
+    #[test]
+    fn resumes_legacy_workspace_unpushed_blocked_receipt_without_stalling() {
+        let pr_url = "https://github.com/owner/project/pull/42".to_string();
+        let opts = AutoDeliverOptions::default();
+        let head = "a".repeat(40);
+        let mut prs = HashMap::new();
+        prs.insert(
+            pr_url.clone(),
+            sample_pr(&head, PrCheckStatus::Passed, PrMergeability::Clean, 100),
+        );
+        let legacy_progress: DeliveryProgress = serde_json::from_value(json!({
+            "epoch": 1,
+            "prUrl": pr_url,
+            "prUrls": [pr_url],
+            "mergeHeads": [head],
+            "lastStep": {
+                "eventId": "ev-legacy",
+                "step": "merge",
+                "prUrl": pr_url,
+                "headSha": head,
+                "mergeMethod": "auto",
+                "workspacePendingAt": 95
+            }
+        }))
+        .expect("deserialize legacy progress");
+
+        let decision = decide_delivery(DecideDeliveryInput {
+            options: &opts,
+            progress: legacy_progress.clone(),
+            candidates: std::slice::from_ref(&pr_url),
+            prs: &prs,
+            last_step: Some(StepOutcome::Blocked {
+                reason: Some(LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON.to_string()),
+                transient: false,
+            }),
+            now_ms: 110,
+        });
+        assert_eq!(decision.status.state, DeliveryState::Merge);
+        assert_eq!(decision.status.reason, None);
+        assert_eq!(
+            delivery_step_current(
+                Some(&legacy_progress),
+                Some(&opts),
+                "ev-legacy",
+                prs.get(&pr_url)
+            ),
+            DeliveryGuardOutcome::Current
         );
     }
 }

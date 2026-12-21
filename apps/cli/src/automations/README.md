@@ -292,8 +292,9 @@ to `false` to prevent new submissions. Use `cancel` for an already accepted inpu
   `SessionMeta.autoDelivery` at transitions only, under a `Semaphore` that `configure`
   also holds, so a pass never republishes a status the user cleared. Only an open or
   draft current PR binds an enablement; a head with no reported check waits out
-  `DELIVERY_CI_REPORT_GRACE_MS` before it counts as having no CI, and uncommitted or
-  unpushed work stops with `workspace_unpushed`. Turning it off cancels a request that
+  `DELIVERY_CI_REPORT_GRACE_MS` before it counts as having no CI, and local workspace
+  dirty/unpushed flags never block delivery (they may reflect submodule updates or a
+  different checkout than the linked PR). Turning it off cancels a request that
   has not reached the Session queue, since a disabled rule's receipt would stay
   `blocked` and keep the group from settling. The daemon never mutates GitHub;
   the agent merges with `gh`. Encrypted workspaces refuse it because no PR poller runs
