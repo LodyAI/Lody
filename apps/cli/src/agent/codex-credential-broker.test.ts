@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { fetch as undiciFetch } from 'undici';
 import { afterEach, describe, expect, it } from 'vitest';
 import { startCodexCredentialBroker, type CodexCredentialBroker } from './codex-credential-broker';
 
@@ -39,7 +40,7 @@ describe('user-side Codex credential broker', () => {
     });
     brokers.push(broker);
     expect(broker.capability).not.toContain('synthetic-upstream');
-    const response = await fetch(`${broker.baseUrl}/responses/compact`, {
+    const response = await undiciFetch(`${broker.baseUrl}/responses/compact`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${broker.capability}`,
@@ -138,7 +139,7 @@ describe('user-side Codex credential broker', () => {
         apiKey: 'synthetic-upstream-key',
       });
       brokers.push(broker);
-      const modelsResponse = await previousFetch(`${broker.baseUrl}/models`, {
+      const modelsResponse = await undiciFetch(`${broker.baseUrl}/models`, {
         headers: {
           authorization: `Bearer ${broker.capability}`,
           originator: 'codex_cli_rs',
@@ -146,7 +147,7 @@ describe('user-side Codex credential broker', () => {
         },
       });
       expect(modelsResponse.status).toBe(200);
-      const responsesResponse = await previousFetch(`${broker.baseUrl}/responses`, {
+      const responsesResponse = await undiciFetch(`${broker.baseUrl}/responses`, {
         method: 'POST',
         headers: {
           authorization: `Bearer ${broker.capability}`,
