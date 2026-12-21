@@ -30,6 +30,7 @@ import {
   sessionPolicySettings,
 } from './policies/session';
 import {
+  DeliveryCoordinator,
   advanceDelivery,
   deliveryCheckpointId,
   deliveryStepCurrent,
@@ -2912,6 +2913,61 @@ describe('Auto delivery', () => {
       expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
         value: 'yes',
         reason: 'delivery_current',
+      });
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('persists legacy merge freshness when session metadata is unavailable', async () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head = 'a'.repeat(40);
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 100);
+      const first = advanceDelivery({ ledger, meta: linked, options: opts, now: 101 });
+      expect(first.step?.step).toBe('merge');
+      const receipt = required(deliver(ledger, 102)[0]);
+      ledger.update(
+        receipt.id,
+        'accepted',
+        { state: 'blocked', reason: 'guard:delivery_workspace_unpushed', retryAt: 100 },
+        105
+      );
+
+      const coordinator = new DeliveryCoordinator({
+        ledger,
+        manager: {
+          repo: {
+            getDocMeta: async () => {
+              throw new Error('metadata unavailable');
+            },
+          },
+        } as never,
+        machineId: 'machine' as never,
+        logger: { debug: () => {}, warn: () => {} } as never,
+      });
+      await Effect.runPromise(coordinator.advanceAll());
+      expect(readDeliveryProgress(ledger, 'session')?.lastStep).toMatchObject({
+        workspacePendingAt: 105,
+      });
+
+      // Authorization replaces the receipt reason while metadata was unavailable.
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'target_unavailable', retryAt: 0 },
+        106
+      );
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'guard:delivery_ci_pending', retryAt: 0 },
+        107
+      );
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
       });
     } finally {
       ledger.close();

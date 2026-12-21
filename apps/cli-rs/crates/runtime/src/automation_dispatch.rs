@@ -2,7 +2,7 @@
 
 use crate::DaemonRuntime;
 use crate::automation_runner::{
-    DISPATCH_RECONCILE_DELAY_MS, SIGNING_RETRY_DELAY_MS, current_pull_requests_by_repository,
+    DISPATCH_RECONCILE_DELAY_MS, SIGNING_RETRY_DELAY_MS, current_workflow_pull_requests,
     unwrap_source_checkpoint,
 };
 use crate::ignore_unwired;
@@ -707,7 +707,7 @@ fn verify_receipt_evidence(
                 });
             }
         };
-        if !current_pull_requests_by_repository(&links)
+        if !current_workflow_pull_requests(&links)
             .iter()
             .any(|link| link.url == entry.pr_url)
         {

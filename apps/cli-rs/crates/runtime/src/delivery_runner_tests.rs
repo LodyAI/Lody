@@ -587,3 +587,33 @@ async fn legacy_waiting_guard_keeps_stale_merge_blocked_across_retries() {
     assert_eq!(guard(&retried_receipt), DeliveryGuardOutcome::Current);
     runtime.shutdown().await;
 }
+
+#[test]
+fn current_workflow_links_require_an_open_or_draft_current_pr_per_repository() {
+    use crate::automation_runner::current_workflow_pull_requests;
+    use lody_ports::SessionPullRequestLink;
+
+    let link = |url: &str, status: &str| SessionPullRequestLink {
+        url: url.to_string(),
+        status: status.to_string(),
+    };
+    let links = vec![
+        link("https://github.com/org/repo/pull/1", "merged"),
+        link("https://github.com/org/repo/pull/2", "open"),
+        link("https://github.com/org/other/pull/3", "closed"),
+    ];
+    let current: Vec<_> = current_workflow_pull_requests(&links)
+        .into_iter()
+        .map(|link| link.url.as_str())
+        .collect();
+    assert_eq!(current, vec!["https://github.com/org/repo/pull/2"]);
+
+    let terminal_current = vec![
+        link("https://github.com/org/repo/pull/2", "open"),
+        link("https://github.com/org/repo/pull/1", "merged"),
+    ];
+    assert!(
+        current_workflow_pull_requests(&terminal_current).is_empty(),
+        "a terminal replacement for the same repository supersedes old open associations"
+    );
+}

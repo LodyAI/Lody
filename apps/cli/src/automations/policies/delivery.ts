@@ -545,6 +545,59 @@ function writeDeliveryProgress(
   );
 }
 
+function latestLegacyWorkspaceBlockedAt(
+  ledger: AutomationLedger,
+  eventId: string,
+  persisted?: number
+): number | undefined {
+  let latest = persisted;
+  for (const receipt of ledger.eventReceipts(DELIVERY_EVENT_SOURCE, eventId)) {
+    if (
+      (receipt.state === 'blocked' || receipt.state === 'waiting') &&
+      receipt.reason === LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON &&
+      (latest === undefined || receipt.updatedAt > latest)
+    ) {
+      latest = receipt.updatedAt;
+    }
+  }
+  return latest;
+}
+
+function persistLegacyWorkspaceBlockedAt(
+  ledger: AutomationLedger,
+  sessionId: string,
+  progress: DeliveryProgress,
+  step: Extract<DeliveryLastStep, { step: 'merge' }>
+): number | undefined {
+  const workspaceBlockedAt = latestLegacyWorkspaceBlockedAt(
+    ledger,
+    step.eventId,
+    step.workspacePendingAt
+  );
+  if (workspaceBlockedAt === undefined || step.workspacePendingAt === workspaceBlockedAt) {
+    return workspaceBlockedAt;
+  }
+  const checkpoint = ledger.checkpoint(deliveryCheckpointId(sessionId));
+  writeDeliveryProgress(
+    ledger,
+    sessionId,
+    { ...progress, lastStep: { ...step, workspacePendingAt: workspaceBlockedAt } },
+    Math.max(workspaceBlockedAt, checkpoint?.observedAt ?? 0)
+  );
+  return workspaceBlockedAt;
+}
+
+/** Ledger-only timestamp capture, safe before any metadata-dependent delivery skip. */
+export function rememberLegacyWorkspaceBlockedAt(
+  ledger: AutomationLedger,
+  sessionId: string
+): void {
+  const progress = readDeliveryProgress(ledger, sessionId);
+  const step = progress?.lastStep;
+  if (!progress || !step || step.step !== 'merge') return;
+  persistLegacyWorkspaceBlockedAt(ledger, sessionId, progress, step);
+}
+
 /** A new enablement forgets the previous one's attempts and pull request. */
 export function startDeliveryEpoch(ledger: AutomationLedger, sessionId: string, now: number) {
   writeDeliveryProgress(ledger, sessionId, emptyDeliveryProgress(now), now);
@@ -1003,25 +1056,7 @@ export function deliveryStepCurrent(
       ) {
         return { value: 'no', reason: 'delivery_pr_changed' };
       }
-      let workspaceBlockedAt = step.workspacePendingAt;
-      for (const receipt of ledger.eventReceipts(DELIVERY_EVENT_SOURCE, eventId)) {
-        if (
-          (receipt.state === 'blocked' || receipt.state === 'waiting') &&
-          receipt.reason === LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON &&
-          (workspaceBlockedAt === undefined || receipt.updatedAt > workspaceBlockedAt)
-        ) {
-          workspaceBlockedAt = receipt.updatedAt;
-        }
-      }
-      if (workspaceBlockedAt !== undefined && step.workspacePendingAt !== workspaceBlockedAt) {
-        const checkpoint = ledger.checkpoint(deliveryCheckpointId(sessionId));
-        writeDeliveryProgress(
-          ledger,
-          sessionId,
-          { ...progress, lastStep: { ...step, workspacePendingAt: workspaceBlockedAt } },
-          Math.max(workspaceBlockedAt, checkpoint?.observedAt ?? 0)
-        );
-      }
+      const workspaceBlockedAt = persistLegacyWorkspaceBlockedAt(ledger, sessionId, progress, step);
       if (workspaceBlockedAt !== undefined && pr.observedAt <= workspaceBlockedAt) {
         return { value: 'unknown', reason: 'delivery_ci_pending' };
       }
@@ -1227,6 +1262,7 @@ export class DeliveryCoordinator {
       for (const rule of this.enabledRules()) {
         const { sessionId } = rule;
         try {
+          rememberLegacyWorkspaceBlockedAt(ledger, sessionId);
           const options = autoDeliverOptionsSchema.parse(rule.options);
           const roomId = getSessionRoomId(sessionId);
           const record = await manager.repo.getDocMeta(roomId);

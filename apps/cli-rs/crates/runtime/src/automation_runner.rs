@@ -38,7 +38,7 @@ pub(crate) const SIGNING_RETRY_DELAY_MS: i64 = 15_000;
 pub(crate) const DISPATCH_RECONCILE_DELAY_MS: i64 = 5_000;
 
 /// Keep only the last linked PR per repository, matching the TS reader selection.
-pub(crate) fn current_pull_requests_by_repository(
+fn current_pull_requests_by_repository(
     links: &[SessionPullRequestLink],
 ) -> Vec<&SessionPullRequestLink> {
     let mut last_idx_by_repo: HashMap<String, usize> = HashMap::new();
@@ -56,6 +56,16 @@ pub(crate) fn current_pull_requests_by_repository(
                 .is_none_or(|last| last == *idx)
         })
         .map(|(_, link)| link)
+        .collect()
+}
+
+/// Current per-repository PR links that can still supply workflow evidence.
+pub(crate) fn current_workflow_pull_requests(
+    links: &[SessionPullRequestLink],
+) -> Vec<&SessionPullRequestLink> {
+    current_pull_requests_by_repository(links)
+        .into_iter()
+        .filter(|link| matches!(link.status.as_str(), "open" | "draft"))
         .collect()
 }
 
@@ -698,10 +708,7 @@ impl RuntimeAutomationHostOps {
             .as_ref()
             .map(|m| m.linked_pull_requests.as_slice())
             .unwrap_or(&[]);
-        let open_links: Vec<_> = current_pull_requests_by_repository(links)
-            .into_iter()
-            .filter(|link| matches!(link.status.as_str(), "open" | "draft"))
-            .collect();
+        let open_links = current_workflow_pull_requests(links);
         if open_links.is_empty() {
             return Ok(AutomationReadObservation {
                 value: json!({
