@@ -840,7 +840,7 @@ it('applies sidebar section actions to the placed conversations, keeping other g
     const readIds = new Set<SessionId>();
     for (const [section, group] of [
       [machine.name!, [project, tab]],
-      ['GitHub Worktrees', [worktree]],
+      ['Repositories', [worktree]],
       ['Chats', [chat]],
     ] as const) {
       await openMenu(section);

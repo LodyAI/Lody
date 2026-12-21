@@ -601,7 +601,7 @@ function TourWindow({
               repos: sidebarRepos,
               selectedSessionId: sentPrompt ? TOUR_SESSION_ID : selectedTaskId,
               sectionHeader: (
-                <SidebarSectionHeader label={t('sidebar.githubWorktrees', 'GitHub Worktrees')} />
+                <SidebarSectionHeader label={t('sidebar.repositories', 'Repositories')} />
               ),
             }}
           />

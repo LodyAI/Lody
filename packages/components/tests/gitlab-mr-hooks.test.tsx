@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
-import { act, createElement } from 'react';
+import { act, createElement, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore } from 'jotai';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -36,6 +36,14 @@ import {
 } from '../src/components/settings/machine-git-hosts';
 import { useGitLabMrDiff } from '../src/hooks/use-gitlab-mr-diff';
 import type { UseGitHubPrDiffResult } from '../src/hooks/use-github-pr-diff';
+import type { CloudMachineSummary } from '@lody/cloud-api';
+import type { CloudApi, PlatformProvider } from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
+import { getLodyMachinePresenceKey, getServerNow, type LodyPresenceInstanceId } from '@lody/shared';
+import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
+import { setLodyPresenceStatesAtom } from '../src/atoms/presence';
+import { toast } from '../src/lib/toast';
+import { TEST_CLOUD_PLATFORM } from './test-platform';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -55,6 +63,21 @@ vi.mock('../src/hooks/use-visible-machine-metas', () => ({
 
 const activeMounts: Array<{ root: Root; container: HTMLDivElement }> = [];
 
+/** The cloud wake action; a test replaces it to observe or refuse a wake. */
+let wakeCloudMachine: (args: unknown) => Promise<unknown> = async () => ({ status: 'awake' });
+const GIT_HOST_TEST_PLATFORM: PlatformProvider = {
+  ...TEST_CLOUD_PLATFORM,
+  cloudApi: {
+    ...TEST_CLOUD_PLATFORM.cloudApi!,
+    useAction: (() => (args: unknown) => wakeCloudMachine(args)) as CloudApi['useAction'],
+  },
+};
+function GitHostTestPlatform({ children }: { children?: ReactNode }) {
+  return (
+    <PlatformContext.Provider value={GIT_HOST_TEST_PLATFORM}>{children}</PlatformContext.Provider>
+  );
+}
+
 afterEach(() => {
   while (activeMounts.length > 0) {
     const mount = activeMounts.pop()!;
@@ -63,6 +86,7 @@ afterEach(() => {
   }
   clearGitLabMrDetailsCacheForTest();
   clearGitLabMachineReposCacheForTest();
+  wakeCloudMachine = async () => ({ status: 'awake' });
 });
 
 function createDeferred<T>() {
@@ -145,7 +169,13 @@ async function mountHook<P, R>(
   activeMounts.push({ root, container });
   const render = async (props: P) => {
     await act(async () => {
-      root.render(createElement(Provider, { store }, createElement(Harness, { props })));
+      root.render(
+        createElement(
+          GitHostTestPlatform,
+          null,
+          createElement(Provider, { store }, createElement(Harness, { props }))
+        )
+      );
     });
   };
   await render(initialProps);
@@ -533,11 +563,13 @@ describe('GitLab M3 hooks and settings behavioral contracts', () => {
     await i18n.init({ lng: 'en', resources: { en: { translation: {} } } });
     await act(async () =>
       root.render(
-        <Provider store={store}>
-          <I18nextProvider i18n={i18n}>
-            <GitLabIntegrationPanel />
-          </I18nextProvider>
-        </Provider>
+        <GitHostTestPlatform>
+          <Provider store={store}>
+            <I18nextProvider i18n={i18n}>
+              <GitLabIntegrationPanel />
+            </I18nextProvider>
+          </Provider>
+        </GitHostTestPlatform>
       )
     );
     const rows = () => Array.from(container.querySelectorAll<HTMLElement>('[role="group"]'));
@@ -621,11 +653,13 @@ describe('GitLab M3 hooks and settings behavioral contracts', () => {
     await i18n.init({ lng: 'en', resources: { en: { translation: {} } } });
     await act(async () =>
       root.render(
-        <Provider store={store}>
-          <I18nextProvider i18n={i18n}>
-            <GitLabIntegrationPanel />
-          </I18nextProvider>
-        </Provider>
+        <GitHostTestPlatform>
+          <Provider store={store}>
+            <I18nextProvider i18n={i18n}>
+              <GitLabIntegrationPanel />
+            </I18nextProvider>
+          </Provider>
+        </GitHostTestPlatform>
       )
     );
     const click = async (selector: string) =>
@@ -720,5 +754,211 @@ describe('GitLab M3 hooks and settings behavioral contracts', () => {
     });
     expect(hook.current.loading).toBe(false);
     expect(hook.current.hosts).toHaveLength(1);
+  });
+
+  it('useMachineGitHosts wakes a sleeping cloud machine before asking it anything', async () => {
+    const machineId = 'm-1' as MachineId;
+    const reached: string[] = [];
+    const store = makeStore('ws-1' as WorkspaceId, async (_machineId, op) => {
+      reached.push(op.action);
+      return { type: 'machine/git-host-control', ok: true, hosts: [], discovered: [] };
+    });
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId: 'ws-1',
+      machines: [
+        {
+          id: 'cm-1',
+          workspaceId: 'ws-1',
+          lodyMachineId: machineId,
+          displayName: 'Lody Cloud Machine',
+          shape: 'b-16',
+          appliedShape: 'b-16',
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+          region: 'sin',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        } as CloudMachineSummary,
+      ],
+    });
+    store.set(setLodyPresenceStatesAtom, {});
+    const woken = createDeferred<void>();
+    wakeCloudMachine = async (args) => {
+      expect(args).toEqual({ workspaceId: 'ws-1', lodyMachineId: machineId });
+      woken.resolve();
+      return { status: 'waking' };
+    };
+    const fakeT = ((_key: string, fallback?: string) => fallback ?? '') as unknown as Parameters<
+      typeof useMachineGitHosts
+    >[2];
+    const hook = await mountHook(
+      store,
+      (p: { machineId: MachineId }) => useMachineGitHosts(p.machineId, true, fakeT),
+      { machineId }
+    );
+    await act(async () => {
+      await woken.promise;
+    });
+    // Woken but not yet serving: nothing may be sent to its expired request stream.
+    expect(reached).toEqual([]);
+    expect(hook.current.loading).toBe(true);
+
+    await act(async () => {
+      store.set(setLodyPresenceStatesAtom, {
+        [getLodyMachinePresenceKey(machineId, 'inst-1' as LodyPresenceInstanceId)]: {
+          kind: 'machine',
+          machineId,
+          instanceId: 'inst-1' as LodyPresenceInstanceId,
+          updatedAt: getServerNow(),
+        },
+      });
+    });
+    await vi.waitFor(() => expect(hook.current.loading).toBe(false));
+    expect(reached.sort()).toEqual(['discover', 'list']);
+    expect(hook.current.loadError).toBeNull();
+  });
+
+  it('useMachineGitHosts says the cloud machine could not be woken instead of sending', async () => {
+    const machineId = 'm-1' as MachineId;
+    const reached: string[] = [];
+    const store = makeStore('ws-1' as WorkspaceId, async (_machineId, op) => {
+      reached.push(op.action);
+      return { type: 'machine/git-host-control', ok: true, hosts: [] };
+    });
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId: 'ws-1',
+      machines: [
+        {
+          id: 'cm-1',
+          workspaceId: 'ws-1',
+          lodyMachineId: machineId,
+          displayName: 'Lody Cloud Machine',
+          shape: 'b-16',
+          appliedShape: 'b-16',
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+          region: 'sin',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        } as CloudMachineSummary,
+      ],
+    });
+    store.set(setLodyPresenceStatesAtom, {});
+    wakeCloudMachine = async () => {
+      throw new Error('wake refused');
+    };
+    const fakeT = ((_key: string, fallback?: string) => fallback ?? '') as unknown as Parameters<
+      typeof useMachineGitHosts
+    >[2];
+    const hook = await mountHook(
+      store,
+      (p: { machineId: MachineId }) => useMachineGitHosts(p.machineId, true, fakeT),
+      { machineId }
+    );
+    await vi.waitFor(() => expect(hook.current.loading).toBe(false));
+    expect(hook.current.loadError).toBe('Could not wake this cloud machine. Try again.');
+    expect(reached).toEqual([]);
+  });
+
+  it('lets the user leave a save that waits for a sleeping cloud machine and reports it later', async () => {
+    const machineId = 'm-1' as MachineId;
+    const saved: string[] = [];
+    const store = makeStore('ws-1' as WorkspaceId, async (_machineId, op) => {
+      if (op.action === 'upsert') {
+        saved.push(op.input.baseUrl);
+        return { type: 'machine/git-host-control', ok: true, hosts: [] };
+      }
+      return { type: 'machine/git-host-control', ok: true, hosts: [], discovered: [] };
+    });
+    store.set(setWorkspaceCloudMachinesAtom, {
+      workspaceId: 'ws-1',
+      machines: [
+        {
+          id: 'cm-1',
+          workspaceId: 'ws-1',
+          lodyMachineId: machineId,
+          displayName: 'Lody Cloud Machine',
+          shape: 'b-16',
+          appliedShape: 'b-16',
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+          region: 'sin',
+          lastWokenAt: null,
+          lastError: null,
+          createdAt: 1,
+          updatedAt: 1,
+        } as CloudMachineSummary,
+      ],
+    });
+    store.set(setLodyPresenceStatesAtom, {});
+    wakeCloudMachine = async () => ({ status: 'waking' });
+    const success = vi.spyOn(toast, 'success');
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    activeMounts.push({ root, container });
+    const i18n = createInstance();
+    // As the app configures it: React escapes, so i18next must not.
+    await i18n.init({
+      lng: 'en',
+      resources: { en: { translation: {} } },
+      interpolation: { escapeValue: false },
+    });
+    await act(async () =>
+      root.render(
+        <GitHostTestPlatform>
+          <Provider store={store}>
+            <I18nextProvider i18n={i18n}>
+              <GitLabIntegrationPanel />
+            </I18nextProvider>
+          </Provider>
+        </GitHostTestPlatform>
+      )
+    );
+    const buttonNamed = (label: string) =>
+      Array.from(document.body.querySelectorAll('button')).find(
+        (candidate) =>
+          candidate.getAttribute('aria-label') === label || candidate.textContent?.trim() === label
+      );
+    await act(async () => buttonNamed('Add instance')!.click());
+    const url = document.body.querySelector<HTMLInputElement>(
+      'input[placeholder="https://git.corp.internal"]'
+    )!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        url,
+        'https://gitlab.example.test'
+      );
+      url.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => buttonNamed('Save')!.click());
+
+    // The dialog says why it is waiting and lets the user go.
+    await vi.waitFor(() => expect(document.body.textContent).toContain('Waking the cloud machine'));
+    await act(async () => buttonNamed('Continue in background')!.click());
+    expect(document.body.textContent).not.toContain('Add GitLab instance');
+    expect(saved).toEqual([]);
+
+    await act(async () => {
+      store.set(setLodyPresenceStatesAtom, {
+        [getLodyMachinePresenceKey(machineId, 'inst-1' as LodyPresenceInstanceId)]: {
+          kind: 'machine',
+          machineId,
+          instanceId: 'inst-1' as LodyPresenceInstanceId,
+          updatedAt: getServerNow(),
+        },
+      });
+    });
+    await vi.waitFor(() => expect(saved).toEqual(['https://gitlab.example.test']));
+    await vi.waitFor(() =>
+      expect(success).toHaveBeenCalledWith('Saved on Laptop.', {
+        description: 'https://gitlab.example.test',
+      })
+    );
   });
 });

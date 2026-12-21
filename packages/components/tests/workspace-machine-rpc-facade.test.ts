@@ -1497,6 +1497,53 @@ describe('rpc-secret peer requirements in the facade', () => {
     }
   });
 
+  it.each([
+    {
+      name: 'a machine whose request stream is gone',
+      reply: {
+        type: 'machine/git-host-control_response',
+        machineId: remoteMachineId,
+        success: false,
+        error: 'machine_rpc_unavailable',
+        message: 'Machine RPC request stream is missing; the CLI is not accepting RPC requests.',
+      },
+      error: /machine is not accepting requests.*cloud machine.*asleep/i,
+    },
+    {
+      name: 'a machine that refuses the request',
+      reply: {
+        type: 'machine/git-host-control_response',
+        machineId: remoteMachineId,
+        success: false,
+        error: 'internal_error',
+        message: 'Git host remote control unavailable.',
+      },
+      error: /Git host remote control unavailable\./,
+    },
+    { name: 'a machine that never answers', reply: null, error: /did not respond in time/ },
+  ] as const)('says why a Git host request failed: $name', async ({ reply, error }) => {
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> => ({
+        gitHostControl: 2,
+        rpcSecretV2: 1,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () =>
+        ({ requestMachineGitHostControl: async () => reply }) as never,
+    });
+    const result = await facade.requestMachineGitHostControl(remoteMachineId, {
+      action: 'test',
+      input: { kind: 'gitlab', baseUrl: 'https://gitlab.example.test', authMode: 'auto' },
+    });
+    expect(result).toMatchObject({ type: 'machine/git-host-control', ok: false });
+    expect(result.ok ? '' : result.error).toMatch(error);
+    expect(result.ok ? '' : result.error).not.toMatch(/could not be prepared/);
+  });
+
   it('decrypts large remote Sorbet model catalogs (>30 KB)', async () => {
     const configId = 'sorbet-config' as import('@lody/shared').AgentConfigId;
     const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
