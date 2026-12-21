@@ -33,7 +33,10 @@ import {
   type LocalMachineRpcRequest,
 } from '@lody/shared/local-machine-rpc';
 import { isE2eeFeatureMethod } from '@lody/shared/e2ee-rpc';
-import { encryptedRemoteEditAndResendAvailable } from '../src/lib/encrypted-machine-controls';
+import {
+  encryptedRemoteEditAndResendAvailable,
+  encryptedRemoteSteerAvailable,
+} from '../src/lib/encrypted-machine-controls';
 import {
   createWorkspaceMachineRpcFacade,
   type WorkspaceMachineRpcFacadeDeps,
@@ -2590,6 +2593,39 @@ describe('encrypted file and preview routing', () => {
       ).requestSessionSteer(remoteMachineId, steer)
     ).toMatchObject({ applied: true });
     expect(sent).toHaveLength(1);
+  });
+
+  it('offers remote encrypted steer whenever encrypted RPC and machine e2eeRemoteControl are available', () => {
+    const machine = {
+      protocolCapabilities: {
+        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        e2eeRemoteControl: 1,
+      },
+    };
+    const available = (overrides: Partial<Parameters<typeof encryptedRemoteSteerAvailable>[0]>) =>
+      encryptedRemoteSteerAvailable({
+        contentMode: 'e2ee',
+        protectedRpcAvailable: true,
+        machine,
+        ...overrides,
+      });
+    expect(available({})).toBe(true);
+    // Requires encrypted feature RPC on this client runtime.
+    expect(available({ protectedRpcAvailable: false })).toBe(false);
+    expect(available({ protectedRpcAvailable: undefined })).toBe(false);
+    // An older machine without e2eeRemoteControl refuses encrypted steer before signing.
+    const { e2eeRemoteControl: _omitRemoteControl, ...withoutRemoteControl } =
+      CURRENT_MACHINE_PROTOCOL_CAPABILITIES;
+    expect(
+      available({
+        machine: {
+          protocolCapabilities: withoutRemoteControl,
+        },
+      })
+    ).toBe(false);
+    expect(available({ machine: undefined })).toBe(false);
+    // Ordinary workspaces keep their existing RPC gate.
+    expect(available({ contentMode: 'plaintext' })).toBe(false);
   });
 
   it('offers remote encrypted edit and resend only to an updated machine owner', () => {
