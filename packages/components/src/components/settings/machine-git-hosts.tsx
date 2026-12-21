@@ -21,6 +21,8 @@ import {
   type GitHostAuthMode,
   type GitHostConnectionTestResult,
   type GitHostUpsertInput,
+  type MachineGitHostControlOperation,
+  type MachineGitHostControlResult,
   type MachineGitHostSummary,
   type MachineId,
   type MachineViewMeta,
@@ -45,6 +47,7 @@ import {
   useSelectedGitLabProjects,
 } from '@/hooks/use-gitlab-machine-repos';
 import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import { usePrepareCloudMachineForRequest } from '@/hooks/use-ensure-cloud-machine-awake';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { GitLabIcon } from '@/lib/git-host-presentation';
 import { toast } from '@/lib/toast';
@@ -210,6 +213,11 @@ const styles = stylex.create({
     backgroundColor: `color-mix(in oklab, transparent, ${colors.destructive} 10%)`,
     color: colors.destructive,
   },
+  waking: {
+    alignItems: 'center',
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.secondaryLabel} 10%)`,
+    color: colors.secondaryLabel,
+  },
   dialogFooterActions: {
     flexWrap: 'wrap',
     display: 'flex',
@@ -227,6 +235,9 @@ const styles = stylex.create({
 });
 
 type Translate = ReturnType<typeof useTranslation>['t'];
+
+/** `onWaking` fires when the machine must be woken before the request can be sent. */
+type GitHostRequestOptions = { onWaking?: () => void };
 
 function statusBadgeLabel(status: MachineGitHostSummary['status'], t: Translate): string {
   switch (status) {
@@ -420,6 +431,40 @@ export function useMachineGitHosts(
     };
   }, [machineId]);
 
+  const prepareMachine = usePrepareCloudMachineForRequest();
+  /**
+   * Every Git host request runs on the machine's daemon. A ready cloud machine shows
+   * online while asleep, so wake it and wait for its heartbeat before sending.
+   */
+  const requestGitHost = useCallback(
+    async (
+      operation: MachineGitHostControlOperation,
+      options?: GitHostRequestOptions
+    ): Promise<MachineGitHostControlResult> => {
+      if (!runtime)
+        return { type: 'machine/git-host-control', ok: false, error: 'Runtime unavailable.' };
+      const ready = await prepareMachine(machineId, options);
+      if (!ready.ok) {
+        return {
+          type: 'machine/git-host-control',
+          ok: false,
+          error:
+            ready.reason === 'wake_failed'
+              ? tRef.current(
+                  'settings.gitHosts.wakeFailed',
+                  'Could not wake this cloud machine. Try again.'
+                )
+              : tRef.current(
+                  'settings.gitHosts.wakeTimeout',
+                  'This cloud machine is still starting. Try again in a moment.'
+                ),
+        };
+      }
+      return await runtime.requestMachineGitHostControl(machineId, operation);
+    },
+    [machineId, prepareMachine, runtime]
+  );
+
   const applyHosts = useCallback((nextHosts: MachineGitHostSummary[]) => {
     hostsVersionRef.current += 1;
     setHosts(nextHosts);
@@ -448,7 +493,7 @@ export function useMachineGitHosts(
       setLoading(true);
       setLoadError(null);
       try {
-        const result = await runtime.requestMachineGitHostControl(machineId, {
+        const result = await requestGitHost({
           action: 'list',
           ...(options?.probe ? { probe: true } : {}),
           ...(options?.forceRefresh ? { forceRefresh: true } : {}),
@@ -469,7 +514,7 @@ export function useMachineGitHosts(
         if (activeRef.current && reqId === loadReqIdRef.current) setLoading(false);
       }
     },
-    [applyHosts, enabled, machineId, runtime]
+    [applyHosts, enabled, machineId, requestGitHost, runtime]
   );
 
   const scanDiscovered = useCallback(
@@ -479,7 +524,7 @@ export function useMachineGitHosts(
       const versionAtStart = hostsVersionRef.current;
       setDiscovering(true);
       try {
-        const result = await runtime.requestMachineGitHostControl(machineId, {
+        const result = await requestGitHost({
           action: 'discover',
           probe: true,
         });
@@ -493,7 +538,7 @@ export function useMachineGitHosts(
         if (activeRef.current && discoverReqId === discoverReqIdRef.current) setDiscovering(false);
       }
     },
-    [enabled, machineId, runtime]
+    [enabled, machineId, requestGitHost, runtime]
   );
 
   useEffect(() => {
@@ -502,29 +547,26 @@ export function useMachineGitHosts(
   }, [loadHosts, scanDiscovered]);
 
   const upsertHost = useCallback(
-    async (input: GitHostUpsertInput) => {
+    async (input: GitHostUpsertInput, options?: GitHostRequestOptions) => {
       if (!runtime) return { ok: false as const, error: 'Runtime unavailable.' };
-      const result = await runtime.requestMachineGitHostControl(machineId, {
-        action: 'upsert',
-        input,
-      });
-      if (!activeRef.current) return { ok: false as const, aborted: true as const };
+      const result = await requestGitHost({ action: 'upsert', input }, options);
+      // A save the user left running in the background still reports its outcome;
+      // only this panel's state is skipped once it has gone.
       if (!result.ok) return { ok: false as const, error: result.error };
       invalidateGitLabMachineCache(machineId);
-      if (result.hosts) applyHosts(result.hosts);
-      if (result.host?.status === 'connected') onConnected?.(result.host.id);
+      if (activeRef.current) {
+        if (result.hosts) applyHosts(result.hosts);
+        if (result.host?.status === 'connected') onConnected?.(result.host.id);
+      }
       return { ok: true as const };
     },
-    [applyHosts, machineId, runtime, onConnected]
+    [applyHosts, machineId, requestGitHost, runtime, onConnected]
   );
 
   const testDraft = useCallback(
-    async (input: GitHostUpsertInput) => {
+    async (input: GitHostUpsertInput, options?: GitHostRequestOptions) => {
       if (!runtime) return { ok: false as const, error: 'Runtime unavailable.' };
-      const result = await runtime.requestMachineGitHostControl(machineId, {
-        action: 'test',
-        input,
-      });
+      const result = await requestGitHost({ action: 'test', input }, options);
       if (!activeRef.current) return { ok: false as const, aborted: true as const };
       if (!result.ok || !result.testResult) {
         return {
@@ -536,7 +578,7 @@ export function useMachineGitHosts(
       }
       return { ok: true as const, testResult: result.testResult };
     },
-    [machineId, runtime]
+    [machineId, requestGitHost, runtime]
   );
 
   const quickAddCandidate = useCallback(
@@ -549,7 +591,6 @@ export function useMachineGitHosts(
           ...(candidate.sshHosts.length > 0 ? { sshHosts: candidate.sshHosts } : {}),
           authMode: 'auto',
         });
-        if ('aborted' in res && res.aborted) return;
         if (!res.ok) {
           toast.error(
             res.error || tRef.current('settings.gitHosts.saveFailed', 'Failed to save Git host.')
@@ -566,7 +607,7 @@ export function useMachineGitHosts(
     async (host: MachineGitHostSummary) => {
       if (!runtime) return;
       await withBusy(host.id, async () => {
-        const result = await runtime.requestMachineGitHostControl(machineId, {
+        const result = await requestGitHost({
           action: 'test',
           instanceId: host.id,
         });
@@ -592,7 +633,7 @@ export function useMachineGitHosts(
         }
       });
     },
-    [applyHosts, machineId, runtime, withBusy]
+    [applyHosts, machineId, requestGitHost, runtime, withBusy]
   );
 
   const { update: updateProjects } = useGitLabProjects();
@@ -600,7 +641,7 @@ export function useMachineGitHosts(
     async (host: MachineGitHostSummary) => {
       if (!runtime) return;
       await withBusy(host.id, async () => {
-        const result = await runtime.requestMachineGitHostControl(machineId, {
+        const result = await requestGitHost({
           action: 'remove',
           instanceId: host.id,
         });
@@ -625,7 +666,7 @@ export function useMachineGitHosts(
         );
       });
     },
-    [applyHosts, machineId, runtime, scanDiscovered, updateProjects, withBusy]
+    [applyHosts, machineId, requestGitHost, runtime, scanDiscovered, updateProjects, withBusy]
   );
 
   const instances = useMemo(() => {
@@ -667,14 +708,16 @@ function GitHostEditorDialog({
   initialDraft: EditorDraft;
   onClose: () => void;
   onTest: (
-    input: GitHostUpsertInput
+    input: GitHostUpsertInput,
+    options?: GitHostRequestOptions
   ) => Promise<
     | { ok: true; testResult: GitHostConnectionTestResult }
     | { ok: false; error?: string; aborted?: true }
   >;
   onSave: (
-    input: GitHostUpsertInput
-  ) => Promise<{ ok: true } | { ok: false; error?: string; aborted?: true }>;
+    input: GitHostUpsertInput,
+    options?: GitHostRequestOptions
+  ) => Promise<{ ok: true } | { ok: false; error?: string }>;
 }) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState<EditorDraft>(initialDraft);
@@ -682,8 +725,12 @@ function GitHostEditorDialog({
   const [testResult, setTestResult] = useState<GitHostConnectionTestResult | null>(null);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
+  /** The machine is being woken for the request in flight. */
+  const [waking, setWaking] = useState(false);
 
   const mountedRef = useRef(true);
+  /** Set when the user closes the dialog while a save is still running. */
+  const backgroundedRef = useRef(false);
   const testReqIdRef = useRef(0);
   useEffect(() => {
     mountedRef.current = true;
@@ -736,7 +783,11 @@ function GitHostEditorDialog({
     }
     setTesting(true);
     try {
-      const res = await onTest(built.input);
+      const res = await onTest(built.input, {
+        onWaking: () => {
+          if (mountedRef.current && reqId === testReqIdRef.current) setWaking(true);
+        },
+      });
       if (!mountedRef.current || reqId !== testReqIdRef.current) return;
       if ('aborted' in res && res.aborted) return;
       if (!res.ok) {
@@ -745,7 +796,10 @@ function GitHostEditorDialog({
       }
       setTestResult(res.testResult);
     } finally {
-      if (mountedRef.current && reqId === testReqIdRef.current) setTesting(false);
+      if (mountedRef.current && reqId === testReqIdRef.current) {
+        setTesting(false);
+        setWaking(false);
+      }
     }
   };
 
@@ -757,10 +811,26 @@ function GitHostEditorDialog({
       return;
     }
     setSaving(true);
+    const host = built.input.baseUrl;
     try {
-      const res = await onSave(built.input);
-      if (!mountedRef.current) return;
-      if ('aborted' in res && res.aborted) return;
+      const res = await onSave(built.input, {
+        onWaking: () => {
+          if (mountedRef.current) setWaking(true);
+        },
+      });
+      if (!mountedRef.current || backgroundedRef.current) {
+        // The user left while the machine was waking; tell them how it ended.
+        if (res.ok) {
+          toast.success(
+            t('settings.gitHosts.savedHost', 'Saved {{host}} on this machine.', { host })
+          );
+        } else {
+          toast.error(t('settings.gitHosts.saveHostFailed', 'Could not save {{host}}.', { host }), {
+            description: res.error,
+          });
+        }
+        return;
+      }
       if (!res.ok) {
         setFormError(res.error || t('settings.gitHosts.saveFailed', 'Failed to save Git host.'));
         return;
@@ -768,8 +838,18 @@ function GitHostEditorDialog({
       onClose();
       toast.success(t('settings.gitHosts.saved', 'Git host saved on this machine.'));
     } finally {
-      if (mountedRef.current) setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+        setWaking(false);
+      }
     }
+  };
+
+  /** Closing never blocks: a running save continues and reports by toast; a test is dropped. */
+  const dismiss = () => {
+    if (saving) backgroundedRef.current = true;
+    testReqIdRef.current += 1;
+    onClose();
   };
 
   const normalizedDraftBaseUrl = normalizeUserGitHostUrl(draft.baseUrl);
@@ -781,7 +861,7 @@ function GitHostEditorDialog({
     <Dialog.Root
       open
       onOpenChange={(open) => {
-        if (!open && !busy) onClose();
+        if (!open) dismiss();
       }}
     >
       <Dialog.Content style={{ width: 'min(540px, 94dvw)', maxWidth: 'none' }}>
@@ -810,6 +890,22 @@ function GitHostEditorDialog({
               <FormMessage tone="warning">{draft.calloutHint}</FormMessage>
             ) : null}
             {formError ? <FormMessage tone="error">{formError}</FormMessage> : null}
+            {waking && busy ? (
+              <div role="status" {...stylex.props(styles.testBanner, styles.waking)}>
+                <Spinner size="small" />
+                <span>
+                  {saving
+                    ? t(
+                        'settings.gitHosts.wakingSave',
+                        'Waking the cloud machine. Saving finishes once it is online. You can close this window; you will be notified.'
+                      )
+                    : t(
+                        'settings.gitHosts.wakingTest',
+                        'Waking the cloud machine. The test runs once it is online.'
+                      )}
+                </span>
+              </div>
+            ) : null}
 
             {testResult ? (
               <div
@@ -1064,14 +1160,10 @@ function GitHostEditorDialog({
                 {t('settings.gitHosts.test', 'Test connection')}
               </Button>
               <div {...stylex.props(styles.dialogFooterRight)}>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="small"
-                  disabled={busy}
-                  onClick={onClose}
-                >
-                  {t('common.cancel', 'Cancel')}
+                <Button type="button" variant="ghost" size="small" onClick={dismiss}>
+                  {saving
+                    ? t('settings.gitHosts.continueInBackground', 'Continue in background')
+                    : t('common.cancel', 'Cancel')}
                 </Button>
                 <Button type="submit" variant="primary" size="small" disabled={busy}>
                   {saving ? <Spinner size="small" /> : null}

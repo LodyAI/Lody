@@ -536,6 +536,7 @@ import {
   getLatestPullRequestInfo,
   placeWorkspaceSessionsWithOpeners,
   planSidebarMarkAllRead,
+  resolveRepoSectionKind,
   resolveSidebarLogicalParentRowId,
   resolveSidebarOpenerProvenanceRootId,
   type EffectiveSessionActivitySummary,
@@ -4883,7 +4884,17 @@ export function LoroAppSidebar({
     updateBanner,
   ]);
 
-  const githubWorktreesLabel = useMemo(() => t('sidebar.githubWorktrees', 'GitHub Worktrees'), [t]);
+  const repoSectionKind = useMemo(
+    () => resolveRepoSectionKind(workspaceRepoSessions),
+    [workspaceRepoSessions]
+  );
+  const githubWorktreesLabel = useMemo(() => {
+    if (repoSectionKind === 'gitlab') return t('sidebar.gitlabWorktrees', 'GitLab Worktrees');
+    if (repoSectionKind === 'mixed') {
+      return t('sidebar.repositoryWorktrees', 'Repository Worktrees');
+    }
+    return t('sidebar.githubWorktrees', 'GitHub Worktrees');
+  }, [repoSectionKind, t]);
   const githubWorktreesSessions = useMemo(
     () => [...workspaceRepoSessions, ...projectGroupPlacement.anywhere.sessions],
     [workspaceRepoSessions, projectGroupPlacement.anywhere.sessions]

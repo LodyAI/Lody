@@ -364,6 +364,23 @@ export type LatestPullRequestInfo = {
 // unchanged, and this is a pure function of one, so memoize per object.
 const latestPullRequestInfoBySession = new WeakMap<SessionMeta, LatestPullRequestInfo>();
 
+/**
+ * Which hosts the workspace repository section holds, for its label. A row without a
+ * resolved provider is a GitHub repository, as everywhere else in the sidebar.
+ */
+export function resolveRepoSectionKind(
+  rows: ReadonlyArray<{ repoProvider?: string | null }>
+): 'github' | 'gitlab' | 'mixed' {
+  let github = false;
+  let gitlab = false;
+  for (const row of rows) {
+    if (row.repoProvider === 'gitlab') gitlab = true;
+    else github = true;
+  }
+  if (gitlab) return github ? 'mixed' : 'gitlab';
+  return 'github';
+}
+
 export function getLatestPullRequestInfo(session: SessionMeta): LatestPullRequestInfo {
   let info = latestPullRequestInfoBySession.get(session);
   if (!info) {
