@@ -141,6 +141,24 @@ local proxy and Quick Tunnels. Remote process termination and encrypted workspac
 preview control are outside this integration. Without the worker bundle, the
 standalone binary retains the legacy local candidate interface.
 
+## Pairing and starting an encrypted-workspace machine
+
+`lody pair --offer <token> --start` pairs this machine to an encrypted workspace and then
+starts the daemon detached for the paired workspace, the same as
+`lody daemon start --paired-workspace <reference>`. The daemon starts even when the receipt
+reports that the workspace key is not installed yet: the daemon's periodic sync is what
+receives the key once a desktop delivers it. If pairing succeeds but the daemon does not
+start, the receipt is still printed (`daemonStarted: false` with `--json`), the error goes to
+stderr, and the exit code is non-zero. Only the `lody` binary honors `--start`. After a reboot
+run `lody daemon start`; nothing starts the daemon at boot.
+
+Internal testers install the nightly single-file binary on macOS or Linux with
+`curl -fsSL <installer url> | sh -s -- --channel nightly --runtime rust [--e2ee-offer <token>]`
+(see [SEA.md](../cli/SEA.md#experimental-rust-daemon)). A standalone install has no deployment
+environment, so release builds set `LODY_BUILD_PLATFORM`, `LODY_BUILD_AUTH_URL`,
+`LODY_BUILD_AUTH_SITE_URL` and `LODY_BUILD_SERVER_URL` at compile time. `lody-env` applies them
+only to variables the environment leaves unset; an ordinary build sets none of them.
+
 ## GitHub session worktrees
 
 The connected daemon checks the workspace repository catalog before preparing a

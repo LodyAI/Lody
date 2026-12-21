@@ -2913,18 +2913,9 @@ export async function updateSessionActivityTimestamps(
   const parentExisting = await manager.repo.getDocMeta(parentRoomId);
   if (isLoroRepoDocDeleted(parentExisting)) return;
   const parentMeta = parentExisting?.meta as SessionMeta | undefined;
-  const parentPatch = computeActivityWatermarkPatch(parentMeta, nowMs, {
-    alertUser: options?.alertUser,
-  });
-  if (!options?.skipReadReceipt) {
-    const parentLastReadAt =
-      typeof parentMeta?.lastReadAt === 'number' && Number.isFinite(parentMeta.lastReadAt)
-        ? parentMeta.lastReadAt
-        : null;
-    if (parentLastReadAt === null || nowMs > parentLastReadAt) {
-      parentPatch.lastReadAt = nowMs;
-    }
-  }
+  // Activity only: unread and read receipts stay per tab, so a child's turn
+  // neither lights nor clears the main tab's own output.
+  const parentPatch = computeActivityWatermarkPatch(parentMeta, nowMs, { alertUser: false });
   if (Object.keys(parentPatch).length > 0) {
     await manager.repo.upsertDocMeta(parentRoomId, parentPatch);
   }

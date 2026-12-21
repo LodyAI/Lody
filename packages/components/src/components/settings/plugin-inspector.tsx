@@ -68,7 +68,11 @@ import { CompactRow, CompactSection } from './compact-layout';
 import { Field, FormMessage } from './form-primitives';
 import { MachineSettingsLink } from './machine-settings-link';
 import { SettingsPageLead, useSettingsPane } from './settings-page-header';
-import { settingsEditorDialogStyles, settingsSurface } from './surface';
+import {
+  SETTINGS_EDITOR_DIALOG_WIDTH,
+  settingsEditorDialogStyles,
+  settingsSurface,
+} from './surface';
 import { settingsType as type } from './type.stylex';
 import { WorkflowSharingSetting } from './workflow-sharing-setting';
 
@@ -173,8 +177,11 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: space[2],
-    padding: space[3],
-    borderRadius: radius.medium,
+    padding: space[4],
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+    borderRadius: radius.large,
     cornerShape: corner.shape,
     backgroundColor: colors.raisedBackground,
     boxShadow: shadow.card,
@@ -226,6 +233,9 @@ const styles = stylex.create({
     alignItems: 'center',
     paddingBlock: '2px',
     paddingInline: space[1.5],
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
     borderRadius: radius.mini,
     cornerShape: corner.shape,
     backgroundColor: colors.wellBackground,
@@ -254,28 +264,56 @@ const styles = stylex.create({
   detailsGroup: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[1.5],
+    gap: space[1],
   },
   summaryLine: {
     cursor: 'pointer',
+    paddingBlock: space[1.5],
+    paddingInline: space[2],
+    marginInline: `calc(-1 * ${space[2]})`,
+    borderRadius: radius.small,
+    cornerShape: corner.shape,
+    backgroundColor: {
+      default: 'transparent',
+      '@media (hover: hover)': {
+        ':hover': `color-mix(in oklab, transparent, ${colors.label} 4%)`,
+      },
+    },
+    outline: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`,
+    },
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     fontWeight: type.headingWeight,
+    fontVariantNumeric: 'tabular-nums',
     color: colors.secondaryLabel,
+    transitionProperty: 'background-color, color, box-shadow',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
   },
   logWell: {
     margin: 0,
-    marginTop: space[1],
-    padding: space[2],
+    marginTop: space[1.5],
+    padding: space[3],
     maxHeight: '220px',
     overflow: 'auto',
-    borderRadius: radius.small,
+    overscrollBehavior: 'contain',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+    borderRadius: radius.medium,
     cornerShape: corner.shape,
     backgroundColor: colors.wellBackground,
-    boxShadow: shadow.inset,
+    outline: 'none',
+    boxShadow: {
+      default: shadow.inset,
+      ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}, ${shadow.inset}`,
+    },
     fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
     fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
+    lineHeight: 1.5,
     color: colors.label,
     whiteSpace: 'pre-wrap',
     wordBreak: 'break-word',
@@ -327,18 +365,22 @@ const styles = stylex.create({
   },
   filterPill: {
     margin: 0,
-    borderWidth: 0,
-    borderStyle: 'none',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
     display: 'inline-flex',
     alignItems: 'center',
     gap: space[1.5],
-    paddingBlock: '5px',
+    paddingBlock: '4px',
     paddingInline: '10px',
-    borderRadius: radius.small,
+    // Concentric with filterPills: 10px (radius.medium) - 3px padding = 7px.
+    borderRadius: '7px',
     cornerShape: corner.shape,
     backgroundColor: {
       default: 'transparent',
-      ':hover': `color-mix(in oklab, transparent, ${colors.label} 4%)`,
+      '@media (hover: hover)': {
+        ':hover': `color-mix(in oklab, transparent, ${colors.label} 4%)`,
+      },
     },
     color: colors.secondaryLabel,
     fontFamily: 'inherit',
@@ -346,6 +388,7 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
     fontWeight: 500,
     cursor: 'pointer',
+    WebkitTapHighlightColor: 'transparent',
     outline: 'none',
     boxShadow: {
       default: 'none',
@@ -358,7 +401,9 @@ const styles = stylex.create({
   filterPillActive: {
     backgroundColor: {
       default: colors.raisedBackground,
-      ':hover': colors.raisedBackground,
+      '@media (hover: hover)': {
+        ':hover': colors.raisedBackground,
+      },
     },
     color: colors.label,
     boxShadow: shadow.card,
@@ -421,12 +466,20 @@ const styles = stylex.create({
     backgroundColor: 'transparent',
     color: {
       default: colors.tertiaryLabel,
-      ':hover': colors.label,
+      '@media (hover: hover)': {
+        ':hover': colors.label,
+      },
+    },
+    outline: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}`,
     },
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
     cursor: 'pointer',
+    WebkitTapHighlightColor: 'transparent',
   },
   sectionBlock: {
     display: 'flex',
@@ -460,11 +513,16 @@ const styles = stylex.create({
     justifyContent: 'space-between',
     gap: space[3],
     padding: space[4],
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
     borderRadius: radius.large,
     cornerShape: corner.shape,
     backgroundColor: {
       default: colors.raisedBackground,
-      ':hover': `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 2.2%)`,
+      '@media (hover: hover)': {
+        ':hover': `color-mix(in oklab, ${colors.raisedBackground}, ${colors.label} 2.2%)`,
+      },
     },
     boxShadow: shadow.card,
     transitionProperty: 'background-color, opacity',
@@ -481,6 +539,7 @@ const styles = stylex.create({
     fontFamily: 'inherit',
     textAlign: 'start',
     cursor: 'pointer',
+    WebkitTapHighlightColor: 'transparent',
     display: 'flex',
     alignItems: 'flex-start',
     gap: space[3],
@@ -608,18 +667,27 @@ const styles = stylex.create({
     margin: 0,
     padding: 0,
     borderWidth: 0,
+    borderRadius: radius.mini,
     backgroundColor: 'transparent',
     fontFamily: 'inherit',
     fontSize: 'inherit',
     fontWeight: 500,
     color: {
       default: colors.secondaryLabel,
-      ':hover': colors.label,
+      '@media (hover: hover)': {
+        ':hover': colors.label,
+      },
+    },
+    outline: 'none',
+    boxShadow: {
+      default: 'none',
+      ':focus-visible': `0 0 0 ${focus.ringWidth} ${colors.accent}`,
     },
     display: 'inline-flex',
     alignItems: 'center',
     gap: '3px',
     cursor: 'pointer',
+    WebkitTapHighlightColor: 'transparent',
   },
   metaDot: {
     color: colors.tertiaryLabel,
@@ -650,13 +718,27 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
   },
+  detailDialogShell: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[4],
+    minHeight: 0,
+    minWidth: 0,
+    flexGrow: 1,
+  },
   detailDialogBody: {
     display: 'flex',
     flexDirection: 'column',
     gap: space[4],
+    minHeight: 0,
     minWidth: 0,
+    flexGrow: 1,
     overflowY: 'auto',
-    paddingBlock: '2px',
+    overscrollBehavior: 'contain',
+    marginInline: `calc(-1 * ${space[1]})`,
+    marginBlock: `calc(-1 * ${space[1]})`,
+    paddingInline: space[1],
+    paddingBlock: space[1],
   },
   detailHero: {
     display: 'flex',
@@ -1076,6 +1158,7 @@ function Inspection({
         {canControl ? (
           <>
             <Button
+              size="small"
               variant="secondary"
               disabled={startOrReloadBlocked || phase === 'running' || phase === 'starting'}
               onClick={() =>
@@ -1087,10 +1170,11 @@ function Inspection({
             >
               {t('settings.plugins.enable')}
             </Button>
-            <Button variant="secondary" onClick={() => setForm('configure')}>
+            <Button size="small" variant="secondary" onClick={() => setForm('configure')}>
               {t('settings.plugins.configure')}
             </Button>
             <Button
+              size="small"
               variant="secondary"
               disabled={startOrReloadBlocked}
               onClick={() => void run('reload')}
@@ -1100,6 +1184,7 @@ function Inspection({
                 : t('settings.plugins.reload')}
             </Button>
             <Button
+              size="small"
               variant="secondary"
               disabled={disableBlocked || phase === 'disabled'}
               onClick={() => void run('disable')}
@@ -1109,7 +1194,7 @@ function Inspection({
                 : t('settings.plugins.disable')}
             </Button>
             {showRefreshStatus && (
-              <Button variant="secondary" onClick={() => void run('inspect')}>
+              <Button size="small" variant="secondary" onClick={() => void run('inspect')}>
                 {t('settings.plugins.refresh')}
               </Button>
             )}
@@ -1206,7 +1291,13 @@ function Inspection({
             <summary {...stylex.props(styles.summaryLine)}>
               {lines.length > 0 ? `${title} (${lines.length})` : title}
             </summary>
-            <pre data-text-selectable="" {...stylex.props(styles.logWell)}>
+            <pre
+              tabIndex={0}
+              role="region"
+              aria-label={title}
+              data-text-selectable=""
+              {...stylex.props(styles.logWell)}
+            >
               {lines.length > 0 ? lines.join('\n') : t('settings.plugins.emptySection')}
             </pre>
           </details>
@@ -1610,34 +1701,60 @@ function PluginAppTile({
   large?: boolean;
 }) {
   const iconSize = large ? 20 : 18;
+  const iconStroke = large ? 2 : 1.75;
   const archetype = (() => {
     if (manifest.id === 'inline-attachments') {
       return {
         tone: styles.appTileAccent,
-        icon: <Paperclip size={iconSize} strokeWidth={1.85} aria-hidden="true" />,
+        icon: (
+          <Paperclip
+            size={iconSize}
+            strokeWidth={iconStroke}
+            absoluteStrokeWidth
+            aria-hidden="true"
+          />
+        ),
       };
     }
     if (manifest.id === 'worktrees') {
       return {
         tone: styles.appTileEmerald,
-        icon: <GitBranch size={iconSize} strokeWidth={1.85} aria-hidden="true" />,
+        icon: (
+          <GitBranch
+            size={iconSize}
+            strokeWidth={iconStroke}
+            absoluteStrokeWidth
+            aria-hidden="true"
+          />
+        ),
       };
     }
     if (manifest.themes?.length) {
       return {
         tone: styles.appTileAccent,
-        icon: <Palette size={iconSize} strokeWidth={1.85} aria-hidden="true" />,
+        icon: (
+          <Palette
+            size={iconSize}
+            strokeWidth={iconStroke}
+            absoluteStrokeWidth
+            aria-hidden="true"
+          />
+        ),
       };
     }
     if (manifest.machine) {
       return {
         tone: styles.appTileAmber,
-        icon: <Cpu size={iconSize} strokeWidth={1.85} aria-hidden="true" />,
+        icon: (
+          <Cpu size={iconSize} strokeWidth={iconStroke} absoluteStrokeWidth aria-hidden="true" />
+        ),
       };
     }
     return {
       tone: styles.appTileAccent,
-      icon: <Blocks size={iconSize} strokeWidth={1.85} aria-hidden="true" />,
+      icon: (
+        <Blocks size={iconSize} strokeWidth={iconStroke} absoluteStrokeWidth aria-hidden="true" />
+      ),
     };
   })();
 
@@ -1691,7 +1808,8 @@ function PluginAuthorMeta({
     <span {...stylex.props(styles.authorInline)}>
       <BadgeCheck
         size={12}
-        strokeWidth={2.1}
+        strokeWidth={1.75}
+        absoluteStrokeWidth
         aria-hidden="true"
         {...stylex.props(styles.officialCheck)}
       />
@@ -1711,7 +1829,7 @@ function PluginAuthorMeta({
         onClick={() => openExternalUrl(author.url!)}
       >
         {content}
-        <ArrowUpRight size={11} strokeWidth={2} aria-hidden="true" />
+        <ArrowUpRight size={12} strokeWidth={1.75} absoluteStrokeWidth aria-hidden="true" />
       </button>
     );
   }
@@ -1739,6 +1857,12 @@ function useLocalizedPluginDescription(manifest: PluginManifest): string | undef
       'extensions.aqua.cardDescription',
       manifest.description ??
         'Classic macOS Aqua light appearance preview adapted for the current window.'
+    );
+  }
+  if (manifest.id === 'instabox') {
+    return t(
+      'extensions.instabox.cardDescription',
+      'Create, wake, and manage InstaBox cloud sandboxes for running Lody Sessions.'
     );
   }
   if (manifest.id === 'pulse') {
@@ -1913,7 +2037,12 @@ function PluginCatalogCard({
             })}
             onClick={() => onOpenDetail()}
           >
-            <SlidersHorizontal aria-hidden="true" {...stylex.props(styles.configureIcon)} />
+            <SlidersHorizontal
+              strokeWidth={1.75}
+              absoluteStrokeWidth
+              aria-hidden="true"
+              {...stylex.props(styles.configureIcon)}
+            />
           </Button>
         ) : null}
         <Switch
@@ -2041,10 +2170,8 @@ function PluginDetailBody({
     </div>
   );
 
-  return (
-    <div {...stylex.props(styles.detailDialogBody)}>
-      {inDialog ? <Dialog.Header>{heroContent}</Dialog.Header> : heroContent}
-
+  const bodyContent = (
+    <>
       {description ? <p {...stylex.props(styles.detailDescription)}>{description}</p> : null}
 
       <div {...stylex.props(styles.hostToggleBar)}>
@@ -2094,7 +2221,9 @@ function PluginDetailBody({
         </CompactSection>
       ) : null}
 
-      {entry.enabled ? <PluginInstallationSettings entry={entry} page={page} /> : null}
+      {entry.enabled ? (
+        <PluginInstallationSettings entry={entry} page={page} hideSingleTitle={inDialog} />
+      ) : null}
 
       {entry.workflowApproval ? (
         <WorkflowApproval entry={entry} machineName={row.machineName} />
@@ -2111,6 +2240,22 @@ function PluginDetailBody({
           performMachine={performMachine}
         />
       ) : null}
+    </>
+  );
+
+  if (inDialog) {
+    return (
+      <div {...stylex.props(styles.detailDialogShell)}>
+        <Dialog.Header>{heroContent}</Dialog.Header>
+        <div {...stylex.props(styles.detailDialogBody)}>{bodyContent}</div>
+      </div>
+    );
+  }
+
+  return (
+    <div {...stylex.props(styles.detailDialogShell)}>
+      {heroContent}
+      {bodyContent}
     </div>
   );
 }
@@ -2309,14 +2454,13 @@ function WorkspacePluginsSettings({
       {rows.length > 1 ? (
         <div {...stylex.props(styles.toolbar)}>
           <div
-            role="tablist"
+            role="group"
             aria-label={t('settings.plugins.filterLabel', 'Filter extensions')}
             {...stylex.props(styles.filterPills)}
           >
             <button
               type="button"
-              role="tab"
-              aria-selected={filterMode === 'all'}
+              aria-pressed={filterMode === 'all'}
               onClick={() => setFilterMode('all')}
               {...stylex.props(styles.filterPill, filterMode === 'all' && styles.filterPillActive)}
             >
@@ -2325,8 +2469,7 @@ function WorkspacePluginsSettings({
             </button>
             <button
               type="button"
-              role="tab"
-              aria-selected={filterMode === 'enabled'}
+              aria-pressed={filterMode === 'enabled'}
               onClick={() => setFilterMode('enabled')}
               {...stylex.props(
                 styles.filterPill,
@@ -2339,7 +2482,12 @@ function WorkspacePluginsSettings({
           </div>
 
           <div {...stylex.props(styles.searchBox)}>
-            <Search aria-hidden="true" {...stylex.props(styles.searchIcon)} />
+            <Search
+              strokeWidth={1.75}
+              absoluteStrokeWidth
+              aria-hidden="true"
+              {...stylex.props(styles.searchIcon)}
+            />
             <input
               type="search"
               value={searchQuery}
@@ -2355,7 +2503,7 @@ function WorkspacePluginsSettings({
                 onClick={() => setSearchQuery('')}
                 {...stylex.props(styles.searchClear)}
               >
-                <X size={13} strokeWidth={2} aria-hidden="true" />
+                <X size={13} strokeWidth={1.75} absoluteStrokeWidth aria-hidden="true" />
               </button>
             ) : null}
           </div>
@@ -2429,7 +2577,7 @@ function WorkspacePluginsSettings({
         }}
       >
         <Dialog.Content
-          width="560px"
+          width={SETTINGS_EDITOR_DIALOG_WIDTH}
           centerOn={settingsPane ?? undefined}
           xstyle={settingsEditorDialogStyles.panel}
         >

@@ -1,3 +1,4 @@
+import { assistantItemIndex, assistantSource } from '@/lib/assistant-item-index';
 import { cn } from '@lody/views/lib/cn';
 import { SessionFileImagePreview } from '../sessions/session-file-image-preview';
 import { collectFileDownload } from '@/lib/file-download';
@@ -5,6 +6,7 @@ import { saveBytesAsFile } from '@/lib/download-file';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
+  displayRevision,
   isAgentSwitchedEntry,
   isHumanOrLegacyMessageAuthor,
   normalizePermissionModeId,
@@ -38,7 +40,8 @@ import {
   themeRadius,
   themeSpace,
 } from '../../style/theme-scale.stylex';
-import { useWindowClipboard } from '@/lib/popup-window-context';
+import { writePreparedTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard, usePopupWindow } from '@/lib/popup-window-context';
 import {
   type ComponentPropsWithoutRef,
   type ComponentType,
@@ -85,6 +88,8 @@ import {
   extractTurnAttachmentMentionItems,
   getCopyTextFromMessageItems,
   getTextContentFromMessageItems,
+  hasCopyableProse,
+  collectReplyText,
   getMessageQuoteEditDraft,
   getUserTextRenderSlice,
   hasTextContentFromMessageItems,
@@ -227,6 +232,7 @@ import {
 import {
   buildAssistantTurnRenderLayout,
   isCommandToolCall,
+  isVisibleActivity,
   type AssistantActivityRenderItem,
   type AssistantActivitySummary,
   type AssistantToolCallRenderItem,
@@ -419,7 +425,11 @@ import {
 } from '@/lib/session-chat-search';
 
 import { PluginSessionActions } from '../../plugins/shell-surfaces';
-import { fences, TranscriptMarkdown, TranscriptTool } from '../../plugins/transcript-surfaces';
+import {
+  fenceOrdinal,
+  TranscriptMarkdown,
+  TranscriptTool,
+} from '../../plugins/transcript-surfaces';
 import { eventRefs, toolFact } from '../../plugins/session-events';
 import type { ObservedToolCall } from '@lody/plugin-sdk';
 function useTranscriptTarget(sessionId: SessionId) {
@@ -439,7 +449,7 @@ function PluginMarkdown({
 }: React.ComponentProps<typeof MarkdownBlock> & {
   sessionId: SessionId;
   turnId: string;
-  ordinal: number;
+  ordinal: number | (() => number);
 }) {
   const target = useTranscriptTarget(sessionId);
   return (
@@ -1811,7 +1821,7 @@ type AssistantVirtualContent =
       showThoughtLabel: boolean;
       isThinking: boolean;
     }
-  | { kind: 'subagent_tasks' }
+  | { kind: 'subagent_tasks'; tasks: ReturnType<typeof collectSubagentTasks> }
   | {
       kind: 'footer';
       showDuration: boolean;
@@ -1825,7 +1835,10 @@ type AssistantChatVirtualRow = {
   key: string;
   messageIndex: number;
   itemIndex?: number;
-  item: SessionMessageItem;
+  // Shared rows must not pin a historical 20k-item message per append.
+  item: Omit<SessionMessageItem, 'message'> & {
+    message: Pick<SessionHistoryParsed, 'id' | 'finished' | 'acpTurnId'>;
+  };
   content: AssistantVirtualContent;
   isWorkedDetail?: boolean;
   isLastRowForMessage: boolean;
@@ -2603,7 +2616,7 @@ const shouldRenderAssistantFooter = ({
   if (message.finished !== true) return false;
   const visibleContentItems = renderEntries.map((entry) => entry.content);
   return (
-    getTextContentFromMessageItems(visibleContentItems).trim().length > 0 ||
+    hasCopyableProse(visibleContentItems) ||
     fileDiffs.length > 0 ||
     hasAssistantTurnConfigInfo(message) ||
     (typeof message.endedAt === 'number' && Number.isFinite(message.endedAt)) ||
@@ -2628,9 +2641,16 @@ const assistantTurnLayoutCache = new WeakMap<SessionHistoryParsed, AssistantTurn
 const getAssistantTurnLayout = (message: SessionHistoryParsed): AssistantTurnLayout => {
   const cached = assistantTurnLayoutCache.get(message);
   if (cached) return cached;
+  const tasks = assistantItemIndex(message.items)?.taskIndices;
   const layout: AssistantTurnLayout = {
     ...buildAssistantTurnRenderLayout(message.id, message.items, message.finished === true),
-    subagentTasks: collectSubagentTasks(message.items),
+    subagentTasks:
+      tasks?.length === 0
+        ? EMPTY_SUBAGENT_TASKS
+        : collectSubagentTasks(
+            message.items,
+            tasks?.map((i) => message.items[i]!)
+          ),
   };
   assistantTurnLayoutCache.set(message, layout);
   return layout;
@@ -2656,6 +2676,26 @@ type AssistantTurnRowsCacheEntry = {
   nextIsUser: boolean;
 };
 const assistantTurnRowsCache = new WeakMap<SessionMessageItem, AssistantTurnRowsCacheEntry>();
+
+// A tail splice can only resume at ordinary text. It cannot change the preceding
+// activity group or the position of the worked header. Rebuild that last
+// block too, since it may lose its last-row spacing on append.
+type LiveRows = {
+  rows: AssistantChatVirtualRow[];
+  tailRow: number;
+  tailBlock: number;
+  preceding?: AssistantTurnRenderBlock;
+  // Group keys and positions are stable for ordinary prose growth and
+  // same-kind tool updates. Folded groups have no mounted row to replace.
+  groupRows: Map<string, number>;
+  bodyEnd: number;
+  expansion?: BubbleExpandState;
+};
+const liveRows = new WeakMap<readonly unknown[], LiveRows>();
+const ordinaryProse = (block: AssistantTurnRenderBlock | undefined) =>
+  block?.kind === 'content' &&
+  block.entry.content.type === 'text' &&
+  block.entry.content.messagePhase !== 'commentary';
 
 // Exported for tests only (chat-virtual-rows-identity.test.ts).
 export const buildChatVirtualRows = ({
@@ -2774,7 +2814,8 @@ export const buildChatVirtualRows = ({
       continue;
     }
 
-    const { blocks, segments, entries, subagentTasks } = getAssistantTurnLayout(message);
+    const { blocks, segments, entries, subagentTasks, changedGroups } =
+      getAssistantTurnLayout(message);
     const cachedState = selectionLayout?.expandState ?? getExpandState(message.id);
     const cachedExpansion = cachedState.expandedGroups;
     // Collapse into a "Worked for …" summary ONLY when the turn both finished and
@@ -2793,14 +2834,60 @@ export const buildChatVirtualRows = ({
     const isTurnFinished = selectionLayout?.finished ?? message.finished === true;
     // Subagent tasks are message-scoped, so they ride the LAST segment.
     const lastSegmentIndex = segments.length - 1;
-    const assistantRows: AssistantChatVirtualRow[] = [];
+    const source = assistantSource(message.items);
+    const revision =
+      isLastAssistantMessage &&
+      !isTurnFinished &&
+      !selectionLayout &&
+      !selectionSearchBlockId &&
+      !message.plan?.length &&
+      segments.length === 1 &&
+      !assistantItemIndex(message.items)?.hasPlanSurface
+        ? displayRevision(source)
+        : undefined;
+    const previous = revision?.previous?.deref();
+    const prior = previous && liveRows.get(previous);
+    const expansion = expandStateCache.get(message.id);
+    let resume: LiveRows | undefined;
+    if (
+      prior &&
+      previous &&
+      revision &&
+      prior.expansion === expansion &&
+      prior.rows[0]?.messageIndex === messageIndex &&
+      prior.rows[0].item.sessionId === item.sessionId &&
+      prior.rows[0].item.message.id === message.id &&
+      prior.rows[0].item.message.acpTurnId === message.acpTurnId &&
+      prior.rows[0].item.message.finished === message.finished
+    ) {
+      if (
+        changedGroups ||
+        (revision.unchanged >= previous.length - 1 &&
+          prior.tailBlock > 0 &&
+          blocks[prior.tailBlock - 1] === prior.preceding &&
+          blocks.length > prior.tailBlock &&
+          blocks.slice(prior.tailBlock).every(ordinaryProse))
+      )
+        resume = prior;
+    }
+    const groupRows = resume?.groupRows ?? new Map<string, number>();
+    const rowItem = cachedRows?.rows[0]?.item ??
+      resume?.rows[0]?.item ?? {
+        type: item.type,
+        sessionId: item.sessionId,
+        turnIndex: item.turnIndex,
+        message: { id: message.id, finished: message.finished, acpTurnId: message.acpTurnId },
+      };
+    const assistantRows: AssistantChatVirtualRow[] = resume
+      ? resume.rows.slice(0, changedGroups ? resume.bodyEnd : resume.tailRow)
+      : [];
 
     if ((message.plan?.length ?? 0) > 0) {
       assistantRows.push({
         type: 'assistant',
         key: `assistant:${message.id}:plan`,
         messageIndex,
-        item,
+        item: rowItem,
         content: { kind: 'plan' },
         isLastRowForMessage: false,
       });
@@ -2819,7 +2906,7 @@ export const buildChatVirtualRows = ({
           key: `assistant:${message.id}:${block.key}`,
           messageIndex,
           itemIndex: block.entry.itemIndex,
-          item,
+          item: rowItem,
           content: { kind: 'content', block },
           isWorkedDetail,
           isLastRowForMessage: false,
@@ -2842,22 +2929,21 @@ export const buildChatVirtualRows = ({
         (lastEntry.content.type === 'thought' || lastEntry.content.kind === 'think')
       );
 
-      const visibleEntries = block.entries.filter(
-        (entry) => entry.content.type === 'thought' || entry.content.kind !== 'think'
-      );
-      if (visibleEntries.length === 0) return;
+      if (!block.hasVisibleEntries) return;
+      if (revision && !resume) groupRows.set(block.key, target.length);
 
       target.push({
         type: 'assistant',
         key: `assistant:${message.id}:${block.key}:header`,
         messageIndex,
-        item,
+        item: rowItem,
         content: { kind: 'activity_group_header', block, segmentKey, expanded, isThinking },
         isWorkedDetail,
         isLastRowForMessage: false,
       });
       if (expanded) {
-        for (const entry of visibleEntries) {
+        for (const entry of block.entries) {
+          if (!isVisibleActivity(entry)) continue;
           const entrySuffix =
             entry.content.type === 'tool_call' ? entry.content.toolCallId : 'thought';
           target.push({
@@ -2865,7 +2951,7 @@ export const buildChatVirtualRows = ({
             key: `assistant:${message.id}:${block.key}:item:${entry.itemIndex}:${entrySuffix}`,
             messageIndex,
             itemIndex: entry.itemIndex,
-            item,
+            item: rowItem,
             content: {
               kind: 'activity_detail',
               entry,
@@ -2885,15 +2971,40 @@ export const buildChatVirtualRows = ({
         type: 'assistant',
         key: `assistant:${message.id}:subagent-tasks`,
         messageIndex,
-        item,
-        content: { kind: 'subagent_tasks' },
+        item: rowItem,
+        content: { kind: 'subagent_tasks', tasks: subagentTasks },
         isWorkedDetail,
         isLastRowForMessage: false,
       });
     };
 
     let anySegmentUsesWorkedGroup = false;
-    for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex += 1) {
+    if (resume) {
+      if (changedGroups) {
+        for (const i of changedGroups) {
+          const block = blocks[i]!;
+          const start = groupRows.get(block.key);
+          if (start === undefined) continue;
+          const updated: AssistantChatVirtualRow[] = [];
+          appendBlockRows(updated, block, i, true, segments[0]!.key);
+          for (const [offset, row] of updated.entries()) assistantRows[start + offset] = row;
+        }
+        // The footer and task panel may appear or disappear. Never mutate
+        // the previous render's last row when assigning bottom spacing.
+        const last = assistantRows.at(-1);
+        if (last)
+          assistantRows[assistantRows.length - 1] = {
+            ...last,
+            isLastRowForMessage: false,
+            endsRound: undefined,
+          };
+      } else {
+        for (let i = resume.tailBlock; i < blocks.length; i++)
+          appendBlockRows(assistantRows, blocks[i]!, i, false, segments[0]!.key);
+      }
+      if (subagentTasks.length) appendSubagentTasksRow(assistantRows, false);
+    }
+    for (let segmentIndex = 0; !resume && segmentIndex < segments.length; segmentIndex += 1) {
       const segment = segments[segmentIndex];
       if (!segment) continue;
       const [segmentStart, segmentEnd] = segment.blockRange;
@@ -2902,7 +3013,11 @@ export const buildChatVirtualRows = ({
       const hasRunningSubagentTasks = segmentSubagentTasks.some(isSubagentTaskRunning);
 
       let hasVisibleFinalContent = false;
-      for (let blockIndex = segmentStart; blockIndex < segmentEnd; blockIndex += 1) {
+      for (
+        let blockIndex = segmentStart;
+        isTurnFinished && blockIndex < segmentEnd;
+        blockIndex += 1
+      ) {
         const block = blocks[blockIndex];
         if (block && !segment.workBlockKeys.has(block.key)) {
           hasVisibleFinalContent = true;
@@ -2913,28 +3028,31 @@ export const buildChatVirtualRows = ({
         (segment.workBlockKeys.size > 0 || (isTurnFinished && segmentSubagentTasks.length > 0)) &&
         (!isTurnFinished || hasVisibleFinalContent);
 
-      const workedSearchEntries: { itemIndex: number }[] = [];
-      for (let blockIndex = segmentStart; blockIndex < segmentEnd; blockIndex += 1) {
-        const block = blocks[blockIndex];
-        if (!block || !segment.workBlockKeys.has(block.key)) continue;
-        if (block.kind === 'content') {
-          workedSearchEntries.push(block.entry);
-        } else {
-          workedSearchEntries.push(...block.entries);
-        }
-      }
-      if (isLastSegment) {
-        for (let itemIndex = 0; itemIndex < message.items.length; itemIndex += 1) {
-          if (message.items[itemIndex]?.type === 'subagent_task') {
-            workedSearchEntries.push({ itemIndex });
+      let isWorkedSearchExpanded = false;
+      if (selectionSearchBlockId) {
+        const workedSearchEntries: { itemIndex: number }[] = [];
+        for (let blockIndex = segmentStart; blockIndex < segmentEnd; blockIndex += 1) {
+          const block = blocks[blockIndex];
+          if (!block || !segment.workBlockKeys.has(block.key)) continue;
+          if (block.kind === 'content') {
+            workedSearchEntries.push(block.entry);
+          } else {
+            workedSearchEntries.push(...block.entries);
           }
         }
+        if (isLastSegment) {
+          for (let itemIndex = 0; itemIndex < message.items.length; itemIndex += 1) {
+            if (message.items[itemIndex]?.type === 'subagent_task') {
+              workedSearchEntries.push({ itemIndex });
+            }
+          }
+        }
+        isWorkedSearchExpanded = assistantGroupHasActiveSearch(
+          message.id,
+          workedSearchEntries,
+          selectionSearchBlockId
+        );
       }
-      const isWorkedSearchExpanded = assistantGroupHasActiveSearch(
-        message.id,
-        workedSearchEntries,
-        selectionSearchBlockId
-      );
       const isWorkedGroupExpanded =
         shouldUseWorkedGroup &&
         (isWorkedSearchExpanded ||
@@ -2959,7 +3077,7 @@ export const buildChatVirtualRows = ({
           type: 'assistant',
           key: `assistant:${message.id}:${segment.key}:worked-header`,
           messageIndex,
-          item,
+          item: rowItem,
           content: {
             kind: 'worked_group_header',
             segmentKey: segment.key,
@@ -3006,6 +3124,18 @@ export const buildChatVirtualRows = ({
       }
     }
 
+    if (revision) {
+      const bodyEnd = assistantRows.length - (subagentTasks.length ? 1 : 0);
+      liveRows.set(source, {
+        rows: assistantRows,
+        bodyEnd,
+        groupRows,
+        tailRow: bodyEnd - 1,
+        tailBlock: ordinaryProse(blocks.at(-1)) ? blocks.length - 1 : -1,
+        preceding: blocks.at(-2),
+        expansion,
+      });
+    }
     const showDurationInFooter = !anySegmentUsesWorkedGroup;
     if (
       copyContextAvailable ||
@@ -3021,7 +3151,7 @@ export const buildChatVirtualRows = ({
         type: 'assistant',
         key: `assistant:${message.id}:footer`,
         messageIndex,
-        item,
+        item: rowItem,
         content: {
           kind: 'footer',
           showDuration: showDurationInFooter,
@@ -3032,7 +3162,8 @@ export const buildChatVirtualRows = ({
     }
 
     const lastRow = assistantRows[assistantRows.length - 1];
-    if (assistantRows[0]) assistantRows[0].isFirstRowForMessage = true;
+    if (assistantRows[0] && !assistantRows[0].isFirstRowForMessage)
+      assistantRows[0].isFirstRowForMessage = true;
     if (lastRow) {
       lastRow.isLastRowForMessage = true;
       lastRow.endsRound = nextIsUser;
@@ -3151,6 +3282,44 @@ const engineRowOf = (row: ChatVirtualRow): EngineRow => {
   }
   return { ...base, turnId, estimate: ENGINE_ROW_ESTIMATE_PX.content };
 };
+
+// Row identity covers the turn, item position, key and size estimate.
+// Share both projections up to the first changed row without mutating
+// snapshots still used by an in-progress scroll or text selection.
+function useRowMetadata(rows: readonly ChatVirtualRow[]) {
+  const cache = useRef<{
+    rows: readonly ChatVirtualRow[];
+    engineRows: EngineRow[];
+    selectableRows: SelectableConversationRow[];
+  } | null>(null);
+  return useMemo(() => {
+    const prior = cache.current;
+    let i = 0;
+    if (prior) while (i < rows.length && rows[i] === prior.rows[i]) i++;
+    const engineRows = prior?.engineRows.slice(0, i) ?? [];
+    const selectableRows = prior?.selectableRows.slice(0, i) ?? [];
+    for (; i < rows.length; i++) {
+      const row = rows[i]!;
+      if (prior && prior.rows[i] === row) {
+        engineRows.push(prior.engineRows[i]!);
+        selectableRows.push(prior.selectableRows[i]!);
+        continue;
+      }
+      const meta = engineRowOf(row);
+      engineRows.push(meta);
+      selectableRows.push({
+        key: row.key,
+        turnId: meta.turnId ?? row.key,
+        turnIndex: row.messageIndex,
+        ready: row.type !== 'placeholder',
+        local: row.type === 'local-user',
+      });
+    }
+    const result = { rows, engineRows, selectableRows };
+    cache.current = result;
+    return result;
+  }, [rows]);
+}
 
 const LEADING_ENGINE_ROW: EngineRow = {
   key: LEADING_ROW_KEY,
@@ -3405,6 +3574,13 @@ export const SessionChatStreamView = forwardRef<
 
     const copyContextAvailable = onCopyContext !== undefined;
     const selectionLayouts = selectionLayoutsRef.current;
+    const assistantMessages = useMemo(() => {
+      const messages = new Map<string, SessionHistoryParsed>();
+      for (const item of items)
+        if (item.type === 'message' && item.message.role === 'assistant')
+          messages.set(item.message.id, item.message);
+      return messages;
+    }, [items]);
     const virtualRows = useMemo(() => {
       // Expansion lives in the module cache so virtualized child rows retain
       // their state after unmounting; this counter is its React invalidation
@@ -3638,8 +3814,15 @@ export const SessionChatStreamView = forwardRef<
       (index: number) => listRef.current?.retargetAnchor(index),
       []
     );
+    const { engineRows, selectableRows } = useRowMetadata(virtualRows);
     const engineRowMeta = useMemo(() => {
-      const meta = virtualRows.map(engineRowOf);
+      if (
+        leadingContent == null &&
+        !(shouldShowAgentActivityRow && agentActivityLabel) &&
+        trailingContent == null
+      )
+        return engineRows;
+      const meta = engineRows.slice();
       if (leadingContent != null) meta.unshift(LEADING_ENGINE_ROW);
       if (shouldShowAgentActivityRow && agentActivityLabel) meta.push(AGENT_ACTIVITY_ENGINE_ROW);
       if (trailingContent != null) meta.push(TRAILING_ENGINE_ROW);
@@ -3649,7 +3832,7 @@ export const SessionChatStreamView = forwardRef<
       leadingContent,
       shouldShowAgentActivityRow,
       trailingContent,
-      virtualRows,
+      engineRows,
     ]);
 
     /**
@@ -3705,24 +3888,6 @@ export const SessionChatStreamView = forwardRef<
       anchoredMessageIdRef.current = null;
       scrollStreamToBottom();
     }, [scrollStreamToBottom]);
-    const selectableRows = useMemo(
-      () =>
-        virtualRows.map((row) => ({
-          key: row.key,
-          turnId:
-            row.type === 'local-user'
-              ? row.key
-              : row.type === 'placeholder'
-                ? row.item.row.id
-                : row.item.type === 'message'
-                  ? row.item.message.id
-                  : row.key,
-          turnIndex: row.messageIndex,
-          ready: row.type !== 'placeholder',
-          local: row.type === 'local-user',
-        })),
-      [virtualRows]
-    );
     const nativeTextSelection = useConversationTextSelection({
       sessionId,
       view: conversationView,
@@ -4601,15 +4766,17 @@ export const SessionChatStreamView = forwardRef<
       );
     }
 
-    // Keyed rows in list order: the leading row, the conversation, the activity
-    // row, and attachment preparation/action errors.
-    const listRows = [
-      leadingContent == null ? null : (
-        <div key={LEADING_ROW_KEY} data-conversation-leading-content="">
-          {leadingContent}
-        </div>
-      ),
-      ...virtualRows.map((row, rowIndex) => {
+    // The engine requests only its viewport, overscan and selected rows.
+    const renderRow = (index: number): ReactElement | null => {
+      if (leadingContent != null && index === 0)
+        return (
+          <div key={LEADING_ROW_KEY} data-conversation-leading-content="">
+            {leadingContent}
+          </div>
+        );
+      const rowIndex = index - leadingRowCount;
+      const row = virtualRows[rowIndex];
+      if (row) {
         if (row.type === 'local-user') {
           return <div key={row.key}>{row.content}</div>;
         }
@@ -4667,6 +4834,7 @@ export const SessionChatStreamView = forwardRef<
             first={virtualRows[rowIndex - 1]?.messageIndex !== row.messageIndex}
           >
             <AssistantChatItem
+              message={assistantMessages.get(row.item.message.id)!}
               row={row}
               fileDiffOverride={fileDiffOverride}
               assistantActions={resolveAssistantMessageActions(
@@ -4699,28 +4867,29 @@ export const SessionChatStreamView = forwardRef<
             />
           </MessageSelectionRow>
         );
-      }),
-      shouldShowAgentActivityRow && agentActivityLabel ? (
-        <div
-          key={AGENT_ACTIVITY_ROW_KEY}
-          {...stylex.props(viewStyles.shrink0Pt1)}
-          data-agent-activity-row-spacer=""
-        >
-          <AgentActivityRow
-            label={agentActivityLabel}
-            tone={agentActivityTone}
-            shimmer={agentActivityShimmer}
-            message={liveAgentActivityMessage}
-            conversationFontSize={conversationFontSize}
-          />
-        </div>
-      ) : null,
-      trailingContent == null ? null : (
+      }
+      if (rowIndex === virtualRows.length && shouldShowAgentActivityRow && agentActivityLabel)
+        return (
+          <div
+            key={AGENT_ACTIVITY_ROW_KEY}
+            {...stylex.props(viewStyles.shrink0Pt1)}
+            data-agent-activity-row-spacer=""
+          >
+            <AgentActivityRow
+              label={agentActivityLabel}
+              tone={agentActivityTone}
+              shimmer={agentActivityShimmer}
+              message={liveAgentActivityMessage}
+              conversationFontSize={conversationFontSize}
+            />
+          </div>
+        );
+      return trailingContent == null ? null : (
         <div key={TRAILING_ROW_KEY} data-conversation-trailing-content="">
           {trailingContent}
         </div>
-      ),
-    ].filter((row): row is ReactElement => row != null);
+      );
+    };
 
     return (
       <GenuiSurfaceScopeContext.Provider value={genuiSurfaceScope}>
@@ -4739,7 +4908,7 @@ export const SessionChatStreamView = forwardRef<
                     <NativeSelectionRowsContext.Provider value={nativeSelectionRows}>
                       <EngineConversationScroller
                         sessionId={sessionId}
-                        rows={listRows}
+                        renderRow={renderRow}
                         rowMeta={engineRowMeta}
                         item={ConversationVirtualRow}
                         keepMounted={nativeTextSelection.keepMounted}
@@ -8106,17 +8275,18 @@ export const SubagentRunHistory = ({
 };
 
 const AssistantSubagentTasksRow = ({
+  tasks,
   message,
   sessionId,
   fontSize,
   onFilePathClick,
 }: {
+  tasks: ReturnType<typeof collectSubagentTasks>;
   message: SessionHistoryParsed;
   sessionId: SessionId;
   fontSize: ConversationFontSize;
   onFilePathClick?: (filePath: string) => void;
 }) => {
-  const tasks = useMemo(() => collectSubagentTasks(message.items), [message.items]);
   const renderHistory = useCallback(
     (task: SubagentTask) => (
       <SubagentRunHistory task={task} fontSize={fontSize} onFilePathClick={onFilePathClick} />
@@ -8436,14 +8606,8 @@ export const AssistantTurnFooter = ({
   const isMobile = useIsMobile();
   const mobileActionsRevealed = useMobileMessageActionsRevealed(message.id);
   const [didCopy, setDidCopy] = useState(false);
-  const textContent = useMemo(
-    () =>
-      getTextContentFromMessageItems(
-        buildAssistantMessageRenderItems(message.items).map((entry) => entry.content)
-      ),
-    [message.items]
-  );
-  const hasCopyableText = textContent.trim().length > 0;
+  const ownerWindow = usePopupWindow()?.ownerWindow;
+  const hasCopyableText = useMemo(() => hasCopyableProse(message.items), [message.items]);
   const copyWorkspaceId = useSessionCopyWorkspaceId();
   const fileDiffs = fileDiffOverride ?? message.fileDiff ?? EMPTY_EDITED_FILE_ENTRIES;
   const durationUnitLabels = getDurationUnitLabels(t);
@@ -8484,13 +8648,29 @@ export const AssistantTurnFooter = ({
 
   const handleCopy = useCallback(async () => {
     if (!hasCopyableText) return;
-    const ok = await writeTextToClipboard(
-      normalizeSessionLinksForExport(textContent, copyWorkspaceId)
-    );
-    if (!ok) return;
+    const items = buildAssistantMessageRenderItems(message.items).map((entry) => entry.content);
+    const normalize = (value: string) => normalizeSessionLinksForExport(value, copyWorkspaceId);
+    const immediate = () => normalize(getTextContentFromMessageItems(items));
+    const ok =
+      message.items.length > 128 || displayRevision(message.items)
+        ? await writePreparedTextToClipboard(
+            () => collectReplyText(items).then(normalize),
+            immediate,
+            ownerWindow
+          )
+        : await writeTextToClipboard(immediate());
+    if (!ok) {
+      toast.error(
+        t(
+          'sessions.selectionCopyUnavailable',
+          'The selected text is still loading or could not be loaded. Wait and try copying again.'
+        )
+      );
+      return;
+    }
     setDidCopy(true);
     window.setTimeout(() => setDidCopy(false), 1200);
-  }, [writeTextToClipboard, hasCopyableText, textContent, copyWorkspaceId]);
+  }, [writeTextToClipboard, hasCopyableText, message.items, copyWorkspaceId, ownerWindow, t]);
 
   return (
     <div {...stylex.props(viewStyles.columnGap1)}>
@@ -8707,6 +8887,7 @@ const AssistantPlanVirtualRow = ({
 };
 
 interface AssistantChatItemProps {
+  message: SessionHistoryParsed;
   row: AssistantChatVirtualRow;
   fileDiffOverride?: readonly AssistantEditedFileEntry[];
   assistantActions?: AssistantMessageAction[];
@@ -8812,6 +8993,9 @@ const areAssistantChatItemPropsEqual = (
   next: AssistantChatItemProps
 ): boolean =>
   areAssistantChatVirtualRowsEqual(prev.row, next.row) &&
+  // Only a proven unchanged prefix can share row identity across messages.
+  (prev.message === next.message ||
+    (prev.row === next.row && !next.liveStatus && !next.shimmerGroupHeader)) &&
   prev.fileDiffOverride === next.fileDiffOverride &&
   prev.assistantActions === next.assistantActions &&
   prev.onFileDiffClick === next.onFileDiffClick &&
@@ -8833,6 +9017,7 @@ const areAssistantChatItemPropsEqual = (
   prev.liveStatus?.shimmer === next.liveStatus?.shimmer;
 
 const AssistantChatItem = memo(function AssistantChatItem({
+  message,
   row,
   fileDiffOverride,
   assistantActions,
@@ -8852,7 +9037,6 @@ const AssistantChatItem = memo(function AssistantChatItem({
   liveStatus = null,
   liveStatusFollowsSurface = false,
 }: AssistantChatItemProps) {
-  const message = row.item.message;
   const { content } = row;
   const isMobile = useIsMobile();
   const handleMouseLeave = (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -8890,17 +9074,16 @@ const AssistantChatItem = memo(function AssistantChatItem({
         );
       case 'content': {
         const { entry } = content.block;
+        const checkPlan = assistantItemIndex(message.items)?.hasPlanSurface !== false;
         return renderAssistantContent(entry.content, row.item.sessionId, {
           messageId: message.id,
-          ordinal: (message.items ?? [])
-            .slice(0, entry.itemIndex)
-            .reduce((n, i) => n + (i.type === 'text' ? fences(i.text).length : 0), 0),
+          ordinal: () => fenceOrdinal(message.items, entry.itemIndex),
           itemIndex: entry.itemIndex,
           isStreaming: message.finished !== true,
           onFilePathClick,
           conversationFontSize,
-          planAwaitingDecision: hasUnansweredPlanApproval(message.items),
-          planRenderedSeparately: hasSeparatePlanItem(message.items),
+          planAwaitingDecision: checkPlan && hasUnansweredPlanApproval(message.items),
+          planRenderedSeparately: checkPlan && hasSeparatePlanItem(message.items),
         });
       }
       case 'activity_group_header':
@@ -8951,6 +9134,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
               </div>
             ) : null}
             <AssistantSubagentTasksRow
+              tasks={content.tasks}
               message={message}
               sessionId={row.item.sessionId}
               fontSize={conversationFontSize}
@@ -9525,7 +9709,7 @@ const renderAssistantContent = (
   options?: {
     messageId: string;
     itemIndex: number;
-    ordinal?: number;
+    ordinal?: number | (() => number);
     isStreaming?: boolean;
     onFilePathClick?: (filePath: string) => void;
     conversationFontSize?: ConversationFontSize;

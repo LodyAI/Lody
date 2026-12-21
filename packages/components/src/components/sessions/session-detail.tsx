@@ -2463,10 +2463,13 @@ const SessionDetail = ({
   ]);
 
   // Reflect the active session's status in the favicon (web) or dock badge (electron).
-  // Priority: waiting > working > unread > idle.
+  // Priority: waiting > working > unread > idle. Unread is per tab, so any tab counts.
   const tabStatus = useMemo<TabStatus>(() => {
     if (!activeSession) return null;
-    const hasUnread = sessionHasUnreadMessages(activeSession);
+    const hasUnread =
+      sessionHasUnreadMessages(activeSession) ||
+      visibleChildSessions.some((child) => sessionHasUnreadMessages(child)) ||
+      visibleSideSessions.some((child) => sessionHasUnreadMessages(child));
     const isWaiting = activeSessionLiveStatus?.type === 'requestPermission';
     // CLI-reported presence is the fact source for "working"; persistent goal
     // state and meta dispatch pointers do not imply a prompt is running.
@@ -2475,7 +2478,7 @@ const SessionDetail = ({
     if (isWorking) return 'working';
     if (hasUnread) return 'unread';
     return 'idle';
-  }, [activeSession, activeSessionLiveStatus]);
+  }, [activeSession, activeSessionLiveStatus, visibleChildSessions, visibleSideSessions]);
   useTabStatus(tabStatus);
   // The Repositories panel in the conversation selects a Member; the PR tab,
   // URL target and header must describe that same repository.

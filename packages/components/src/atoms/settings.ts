@@ -475,6 +475,20 @@ export const cloudMachinesDeveloperGateAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(cloudMachinesBetaEnabledAtom)
 );
 
+export const RUST_DAEMON_BETA_STORAGE_KEY = 'lody-rust-daemon-beta-enabled';
+
+/** Install commands for new machines use the experimental Rust daemon while this is on. */
+export const rustDaemonBetaEnabledAtom = atomWithStorage<boolean>(
+  RUST_DAEMON_BETA_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const rustDaemonDeveloperGateAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(rustDaemonBetaEnabledAtom)
+);
+
 export type MachinePairingDialogRequest =
   | boolean
   | {

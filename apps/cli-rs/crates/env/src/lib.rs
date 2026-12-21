@@ -349,6 +349,24 @@ impl std::fmt::Debug for HostEnv {
     }
 }
 
+/// Cloud composition a release build may embed so a standalone install, which has no deployer
+/// environment, still connects to the cloud it was published for. Every value is `None` unless
+/// the packaging step exports the `LODY_BUILD_*` variables, so ordinary builds stay local-only.
+fn build_defaults() -> Vec<(&'static str, &'static str)> {
+    [
+        (keys::LODY_PLATFORM, option_env!("LODY_BUILD_PLATFORM")),
+        (keys::LODY_AUTH_URL, option_env!("LODY_BUILD_AUTH_URL")),
+        (
+            keys::LODY_AUTH_SITE_URL,
+            option_env!("LODY_BUILD_AUTH_SITE_URL"),
+        ),
+        (keys::LODY_SERVER_URL, option_env!("LODY_BUILD_SERVER_URL")),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|value| (key, value)))
+    .collect()
+}
+
 impl HostEnv {
     pub fn from_process() -> Result<Self, String> {
         let mut inherited: BTreeMap<String, String> = std::env::vars().collect();
@@ -362,6 +380,26 @@ impl HostEnv {
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::from_lookup_with_build_defaults(lookup, &build_defaults())
+    }
+
+    /// Resolves the host environment where `defaults` supply only the variables `lookup` leaves
+    /// unset, so a deployer's environment always overrides what the binary was built with.
+    pub fn from_lookup_with_build_defaults<F>(
+        lookup: F,
+        defaults: &[(&str, &str)],
+    ) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let lookup = |key: &str| {
+            lookup(key).or_else(|| {
+                defaults
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).to_owned())
+            })
+        };
         let trimmed = |key: &str| {
             lookup(key)
                 .map(|v| v.trim().to_string())
@@ -1216,6 +1254,44 @@ mod tests {
         let unset = HostEnv::from_lookup(|_| None).unwrap();
         assert!(!unset.e2ee_dev_custody);
         assert_eq!(unset.e2ee_offer_env, None);
+    }
+
+    /// A standalone install has no deployer environment: its build-time cloud composition
+    /// applies, and anything the caller does set (even a different platform) wins.
+    #[test]
+    fn build_defaults_fill_only_what_the_environment_leaves_unset() {
+        let defaults = [
+            (keys::LODY_PLATFORM, "cloud"),
+            (keys::LODY_AUTH_URL, "https://auth.example.test"),
+            (keys::LODY_AUTH_SITE_URL, "https://site.example.test"),
+            (keys::LODY_SERVER_URL, "https://server.example.test"),
+        ];
+        let bare = HostEnv::from_lookup_with_build_defaults(|_| None, &defaults).unwrap();
+        assert_eq!(bare.platform, InstallationPlatform::Cloud);
+        assert_eq!(bare.auth_url.as_deref(), Some("https://auth.example.test"));
+        assert_eq!(
+            bare.server_url.as_deref(),
+            Some("https://server.example.test")
+        );
+
+        let overridden = BTreeMap::from([
+            (keys::LODY_PLATFORM.to_string(), "local".to_string()),
+            (
+                keys::LODY_SERVER_URL.to_string(),
+                "https://other.test".to_string(),
+            ),
+        ]);
+        let local =
+            HostEnv::from_lookup_with_build_defaults(|k| overridden.get(k).cloned(), &defaults)
+                .unwrap();
+        assert_eq!(local.platform, InstallationPlatform::Local);
+        assert_eq!(local.server_url, None);
+        let mut cloud = overridden;
+        cloud.insert(keys::LODY_PLATFORM.to_string(), "cloud".to_string());
+        let cloud =
+            HostEnv::from_lookup_with_build_defaults(|k| cloud.get(k).cloned(), &defaults).unwrap();
+        assert_eq!(cloud.server_url.as_deref(), Some("https://other.test"));
+        assert_eq!(cloud.auth_url.as_deref(), Some("https://auth.example.test"));
     }
 
     #[test]

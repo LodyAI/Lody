@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { getDefaultStore } from 'jotai';
 import { createElement, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import { flushSync } from 'react-dom';
@@ -9,6 +10,7 @@ import {
   MobileHomeScreen,
 } from '../src/components/mobile/mobile-home-screen';
 import { MobileWorkspaceSwitcherSheet } from '../src/components/mobile/mobile-workspace-switcher-sheet';
+import { developerModeEnabledAtom, rustDaemonBetaEnabledAtom } from '../src/atoms/settings';
 import { initI18n } from '../src/i18n';
 import { buildDaemonInstallCommands } from '../src/lib/daemon-installation';
 
@@ -70,6 +72,22 @@ describe('mobile-home-onboarding', () => {
       // The phone never links out to the download page — the desktop path
       // only ever copies or shares the link for the computer.
       expect(container?.querySelector('a[href]')).toBeNull();
+    });
+
+    it('keeps the standard install command for first-run onboarding even with the Rust daemon switch on', () => {
+      // This command carries no credential: the installed daemon prints a sign-in link, which the
+      // Rust daemon does not do, so the machine would never come online.
+      const store = getDefaultStore();
+      try {
+        store.set(developerModeEnabledAtom, true);
+        store.set(rustDaemonBetaEnabledAtom, true);
+        renderOnboarding({ labels: {} });
+        expect(container?.textContent).toContain(buildDaemonInstallCommands().command);
+        expect(container?.textContent).not.toContain('--runtime');
+      } finally {
+        store.set(developerModeEnabledAtom, false);
+        store.set(rustDaemonBetaEnabledAtom, false);
+      }
     });
 
     it('copies the install command to the clipboard from the command pill', async () => {

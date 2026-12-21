@@ -1,3 +1,5 @@
+import { assistantSource, activityEdits } from '../lib/assistant-item-index';
+import { displayRevision, type MessageContent } from '@lody/shared';
 import type { SessionRef, ObservedToolCall } from '@lody/plugin-sdk';
 import { clientDiagnostics } from './client-diagnostics';
 import { Fragment, useEffect, useSyncExternalStore, useState, type ReactNode } from 'react';
@@ -161,6 +163,27 @@ export function fences(text: string) {
   }
   return parts;
 }
+// Reuse only counts proven unchanged by the exact predecessor,
+// and only scan as far as a block renderer actually needs.
+const fencePrefixes = new WeakMap<readonly unknown[], number[]>();
+export function fenceOrdinal(items: readonly MessageContent[], index: number): number {
+  const source = assistantSource(items);
+  let prefix = fencePrefixes.get(source);
+  if (!prefix) {
+    const revision = displayRevision(source);
+    const previous = revision?.previous?.deref();
+    const prior = previous && fencePrefixes.get(previous);
+    const unchanged = activityEdits(source) ? source.length : (revision?.unchanged ?? 0);
+    prefix = prior ? prior.slice(0, unchanged + 1) : [0];
+    fencePrefixes.set(source, prefix);
+  }
+  for (let i = prefix.length - 1; i < index; i++) {
+    const item = items[i];
+    prefix.push(prefix[i]! + (item?.type === 'text' ? fences(item.text).length : 0));
+  }
+  return prefix[index]!;
+}
+
 type Target = { session: SessionRef; project?: MessageBlockRenderProps['project'] };
 function BlockContent({
   slot,
@@ -184,7 +207,7 @@ export function TranscriptMarkdown({
   target?: Target;
   text: string;
   turnId: string;
-  ordinal: number;
+  ordinal: number | (() => number);
   streaming: boolean;
   render: (text: string, prose: boolean) => ReactNode;
 }) {
@@ -194,10 +217,10 @@ export function TranscriptMarkdown({
   if (!target || !available.length) return render(text, true);
   let last = 0;
   const nodes: ReactNode[] = [];
-  for (const f of fences(text)) {
-    const blockId = `${turnId}:block:${ordinal++}`;
+  for (const [offset, f] of fences(text).entries()) {
     const slot = available.find((s) => s.kind === 'block' && s.spec.languages.includes(f.language));
     if (slot?.kind !== 'block') continue;
+    const blockId = `${turnId}:block:${(typeof ordinal === 'function' ? ordinal() : ordinal) + offset}`;
     if (f.start > last)
       nodes.push(
         <Fragment key={'before:' + blockId}>{render(text.slice(last, f.start), true)}</Fragment>

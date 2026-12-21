@@ -111,6 +111,8 @@ import {
   LEGACY_SESSION_HISTORY_BACKEND,
   getMachineFlockAcpCapabilities,
   getAcpConfigOptionsModelId,
+  hasEmptyModelSelectOption,
+  isEmptyAcpCapabilityCatalog,
   getAcpConfigOptionStructureKey,
   writeAcpModelConfigOptionsToFlock,
   getMachineFlockProviderSetupCancellations,
@@ -6688,7 +6690,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       return meta?.parentSessionId;
     });
     if (parentSessionId && parentSessionId !== this.sessionId) {
-      await this.setParentLastMessageAt(parentSessionId, next, { alertUser });
+      await this.setParentLastMessageAt(parentSessionId, next);
     }
   }
 
@@ -6712,18 +6714,19 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     await this.repo.upsertDocMeta(this.roomId, { awaitingUserSince: undefined });
   }
 
-  private async setParentLastMessageAt(
-    parentSessionId: SessionId,
-    timestamp: number,
-    options?: { alertUser?: boolean }
-  ) {
-    const alertUser = options?.alertUser !== false;
+  /**
+   * Rolls a child tab's activity onto its workspace's main session so the
+   * workspace sorts, stays unsettled and keeps its shared worktree while any tab
+   * works. Unread stays per tab: the child carries its own `unreadMessageAt`, and
+   * every surface showing a whole workspace aggregates its tabs.
+   */
+  private async setParentLastMessageAt(parentSessionId: SessionId, timestamp: number) {
     const parentRoomId = getSessionRoomId(parentSessionId);
     return this.activityWrites.enqueue(parentRoomId, async () => {
       const parent = await this.repo.getDocMeta(parentRoomId);
       if (isLoroRepoDocDeleted(parent)) return;
       const parentMeta = parent?.meta as SessionMeta | undefined;
-      const patch = computeActivityWatermarkPatch(parentMeta, timestamp, { alertUser });
+      const patch = computeActivityWatermarkPatch(parentMeta, timestamp, { alertUser: false });
       if (Object.keys(patch).length > 0) {
         await this.repo.upsertDocMeta(parentRoomId, patch);
       }
@@ -7487,6 +7490,15 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
     )[capabilityKey];
+    // An empty catalog from the same launch is a failed read (network blip, auth lag),
+    // not the agent's real catalog. Keep the usable entry and write nothing.
+    if (
+      existing?.sourceVersion === sourceVersion &&
+      isEmptyAcpCapabilityCatalog(entry) &&
+      !isEmptyAcpCapabilityCatalog(existing)
+    ) {
+      return existing;
+    }
     // A caller that did not ask the agent — session-created capability updates —
     // must not erase methods an earlier probe recorded for the same launch.
     if (
@@ -7602,7 +7614,7 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
     configOptions: AcpConfigOptionSummary[]
   ): Promise<boolean> {
     const modelId = getAcpConfigOptionsModelId(configOptions);
-    if (!modelId || !sourceVersion || configOptions.length === 0) return false;
+    if (!modelId || !sourceVersion || hasEmptyModelSelectOption(configOptions)) return false;
     const handle = await this.openAgentRows();
     const existing = getMachineFlockAcpCapabilities(
       readMachineFlockRowsFromFlock(handle.flock, { families: ['acpCapability'] })
