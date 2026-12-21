@@ -74,6 +74,7 @@ import {
   getAcpModelEffortChoices,
   getAcpModelFastSupport,
   getAcpModelSpeedTiers,
+  isAcpPermissionConfigOption,
   withAcpConfigOptionsForModel,
   machineSupportsPreparedSessionInputProtocol,
   machineSupportsMemoryProviders,
@@ -2250,7 +2251,7 @@ export function validateTurnConfigOptionValues(
       );
       throw new SessionRunConfigValidationError(
         `Unknown ACP config option for the selected agent: ${id}.`,
-        'agent_config'
+        isAcpPermissionConfigOption({ id }) || id === 'mode' ? 'permission' : 'agent_config'
       );
     }
     const error = validateConfigOptionValue(option, value);
