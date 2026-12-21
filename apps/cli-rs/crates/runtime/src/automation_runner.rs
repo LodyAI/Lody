@@ -11,7 +11,8 @@ use lody_kernel::{
 use lody_ports::{
     AutomationEvidenceEntry, AutomationHostOps, AutomationMatchResult, AutomationProgramContext,
     AutomationReadObservation, AutomationRunExit, AutomationRunOutcome, AutomationWaitCompletion,
-    AutomationWaitRecord, AutomationWorkspaceScope, SessionMetaSnapshot, SessionRunStatus,
+    AutomationWaitRecord, AutomationWorkspaceScope, SessionMetaSnapshot, SessionPullRequestLink,
+    SessionRunStatus,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -35,6 +36,38 @@ const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const WORKFLOW_OBSERVATION_FRESHNESS_MS: i64 = 120_000;
 pub(crate) const SIGNING_RETRY_DELAY_MS: i64 = 15_000;
 pub(crate) const DISPATCH_RECONCILE_DELAY_MS: i64 = 5_000;
+
+/// Keep only the last linked PR per repository, matching the TS reader selection.
+fn current_pull_requests_by_repository(
+    links: &[SessionPullRequestLink],
+) -> Vec<&SessionPullRequestLink> {
+    let mut last_idx_by_repo: HashMap<String, usize> = HashMap::new();
+    for (idx, link) in links.iter().enumerate() {
+        if let Some((repo, _)) = parse_github_pr_url(&link.url) {
+            last_idx_by_repo.insert(repo.to_ascii_lowercase(), idx);
+        }
+    }
+    links
+        .iter()
+        .enumerate()
+        .filter(|(idx, link)| {
+            parse_github_pr_url(&link.url)
+                .and_then(|(repo, _)| last_idx_by_repo.get(&repo.to_ascii_lowercase()).copied())
+                .is_none_or(|last| last == *idx)
+        })
+        .map(|(_, link)| link)
+        .collect()
+}
+
+/// Current per-repository PR links that can still supply workflow evidence.
+pub(crate) fn current_workflow_pull_requests(
+    links: &[SessionPullRequestLink],
+) -> Vec<&SessionPullRequestLink> {
+    current_pull_requests_by_repository(links)
+        .into_iter()
+        .filter(|link| matches!(link.status.as_str(), "open" | "draft"))
+        .collect()
+}
 
 struct ManagedRunEntry {
     gen_id: u64,
@@ -675,24 +708,7 @@ impl RuntimeAutomationHostOps {
             .as_ref()
             .map(|m| m.linked_pull_requests.as_slice())
             .unwrap_or(&[]);
-        // Follow TS `getCurrentPullRequestsByRepository`: keep only the last linked PR per repo.
-        let mut last_idx_by_repo: HashMap<String, usize> = HashMap::new();
-        for (idx, link) in links.iter().enumerate() {
-            if let Some((repo, _)) = parse_github_pr_url(&link.url) {
-                last_idx_by_repo.insert(repo.to_ascii_lowercase(), idx);
-            }
-        }
-        let open_links: Vec<_> = links
-            .iter()
-            .enumerate()
-            .filter(|(idx, l)| {
-                let is_current = parse_github_pr_url(&l.url)
-                    .and_then(|(repo, _)| last_idx_by_repo.get(&repo.to_ascii_lowercase()).copied())
-                    .is_none_or(|last| last == *idx);
-                is_current && matches!(l.status.as_str(), "open" | "draft")
-            })
-            .map(|(_, l)| l)
-            .collect();
+        let open_links = current_workflow_pull_requests(links);
         if open_links.is_empty() {
             return Ok(AutomationReadObservation {
                 value: json!({
@@ -1081,12 +1097,20 @@ async fn build_session_read_views(
     session_id: &SessionId,
     now_ms: i64,
 ) -> (Option<SessionMetaSnapshot>, Value, Value) {
-    let meta_opt = runtime
+    let mut meta_opt = runtime
         .deps
         .engine
         .read_session_meta(workspace_id, session_id)
         .ok()
         .flatten();
+    if let Some(meta) = meta_opt.as_mut()
+        && let Ok(Some(links)) = runtime
+            .deps
+            .engine
+            .read_effective_linked_pull_requests(workspace_id, session_id)
+    {
+        meta.linked_pull_requests = links;
+    }
     let status_json = runtime
         .build_automation_session_snapshot(workspace_id, session_id, now_ms)
         .await;

@@ -2863,6 +2863,7 @@ dependencies = [
  "lody-env",
  "lody-kernel",
  "lody-ports",
+ "lody-sqlite",
  "lody-telemetry",
  "lody-worktree",
  "loro",
