@@ -19,7 +19,7 @@ Nightly 的 Android APK 之前只执行普通的 `:app:assembleRelease`，从未
 
 - 主 ABI 不是 `arm64-v8a` 的设备和模拟器（x86_64、armeabi-v7a）仍能安装 APK，因为第三方库有它们的版本，但 Rust 库在那里无法加载。
 - Stable/Next（`release-clients.yml`）和手动恢复（`publish-android.yml`）仍然不带 SDK 构建，要不要迁移是另一个决定。
-- 下载使用公开的 release 资源地址，不带凭据，也不重试；偶发失败会让任务失败，由现有的重跑路径重试。
+- 下载使用公开的 release 资源地址，不带凭据。网络错误、超时、响应体中断和 HTTP 429/5xx 最多尝试三次并带短退避；其他 HTTP 错误、超大响应体以及任何大小或 SHA-256 不符都立即失败，因为重试不能放松锁定。
 
 ## 验证
 

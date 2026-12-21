@@ -7,7 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { crc32, deflateRawSync } from 'node:zlib';
-import { stageAndroidRustSdk, verifyAndroidRustApk } from './android-rust-sdk.mjs';
+import { downloadArchive, stageAndroidRustSdk, verifyAndroidRustApk } from './android-rust-sdk.mjs';
 
 const script = fileURLToPath(new URL('./android-rust-sdk.mjs', import.meta.url));
 const ABIS = ['arm64-v8a', 'armeabi-v7a', 'x86_64'];
@@ -253,4 +253,115 @@ test('rejects an APK that also ships another ABI copy of the Rust library', asyn
     verifyAndroidRustApk(await apk(root, { abis: ['x86_64'], name: 'x86.apk' })),
     /no other ABI's copy/u
   );
+});
+
+// downloadArchive retries only transient failures. Fakes replace fetch and the clock, so no test waits.
+function downloader(...responses) {
+  const calls = [];
+  const sleeps = [];
+  return {
+    calls,
+    sleeps,
+    options: {
+      fetchImpl: async (url) => {
+        calls.push(url);
+        const next = responses.shift();
+        if (next instanceof Error) throw next;
+        return next();
+      },
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      log: () => {},
+    },
+  };
+}
+
+const ok = (content) => () => new Response(content);
+const status = (code) => () => new Response('nope', { status: code });
+
+test('retries a transient network failure and then downloads the archive', async (t) => {
+  const root = await scratch(t);
+  const destination = path.join(root, 'sdk.tar.gz');
+  const fake = downloader(new TypeError('fetch failed'), ok('archive bytes'));
+  await downloadArchive('https://example.test/sdk', destination, 1024, fake.options);
+  assert.equal(fake.calls.length, 2);
+  assert.equal(fake.sleeps.length, 1);
+  assert.equal(await readFile(destination, 'utf8'), 'archive bytes');
+});
+
+test('retries a body that fails mid-stream and keeps none of the partial bytes', async (t) => {
+  const root = await scratch(t);
+  const destination = path.join(root, 'sdk.tar.gz');
+  const broken = () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('partial'));
+          controller.error(new Error('connection reset'));
+        },
+      })
+    );
+  const fake = downloader(broken, ok('complete archive'));
+  await downloadArchive('https://example.test/sdk', destination, 1024, fake.options);
+  assert.equal(await readFile(destination, 'utf8'), 'complete archive');
+});
+
+test('retries HTTP 429 and 5xx, with at most three attempts', async (t) => {
+  const root = await scratch(t);
+  const destination = path.join(root, 'sdk.tar.gz');
+  const recovering = downloader(status(503), status(429), ok('archive'));
+  await downloadArchive('https://example.test/sdk', destination, 1024, recovering.options);
+  assert.equal(recovering.calls.length, 3);
+  assert.equal(recovering.sleeps.length, 2);
+  assert.ok(recovering.sleeps.every((ms) => ms > 0));
+
+  const failing = downloader(status(502), status(503), status(500), ok('never requested'));
+  await assert.rejects(
+    downloadArchive('https://example.test/sdk', destination, 1024, failing.options),
+    /HTTP 500/u
+  );
+  assert.equal(failing.calls.length, 3);
+});
+
+test('does not retry a permanent HTTP error or a download larger than the pinned size', async (t) => {
+  const root = await scratch(t);
+  const destination = path.join(root, 'sdk.tar.gz');
+  const missing = downloader(status(404), ok('never requested'));
+  await assert.rejects(
+    downloadArchive('https://example.test/sdk', destination, 1024, missing.options),
+    /HTTP 404/u
+  );
+  assert.equal(missing.calls.length, 1);
+  const oversized = downloader(ok('x'.repeat(2048)), ok('never requested'));
+  await assert.rejects(
+    downloadArchive('https://example.test/sdk', destination, 1024, oversized.options),
+    /exceeds the pinned size/u
+  );
+  assert.equal(oversized.calls.length, 1);
+});
+
+test('assumes Nightly must ship Rust: a digest or size mismatch is fatal at once and never retried', async (t) => {
+  const root = await scratch(t);
+  const sdk = await pinnedSdk(root);
+  const tampered = Buffer.from(sdk.bytes);
+  tampered[tampered.length - 1] ^= 0xff;
+  for (const [index, [bytes, expected]] of [
+    [tampered, /SHA-256 mismatch/u],
+    [sdk.bytes.subarray(0, sdk.bytes.length - 1), /size mismatch/u],
+  ].entries()) {
+    let downloads = 0;
+    await assert.rejects(
+      stageAndroidRustSdk({
+        androidRoot: sdk.android,
+        directory: path.join(root, `staged-${index}`),
+        download: async (_url, destination) => {
+          downloads += 1;
+          await writeFile(destination, bytes);
+        },
+      }),
+      expected
+    );
+    assert.equal(downloads, 1);
+  }
 });

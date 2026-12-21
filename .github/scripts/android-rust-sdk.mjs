@@ -29,7 +29,10 @@ const DEX_BINDINGS = [
   'Luniffi/lody_mobile_uniffi/MobileLodyClient;',
   'Luniffi/lody_mobile_uniffi/Lody_mobile_uniffiKt;',
 ];
-const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
+const DOWNLOAD_TIMEOUT_MS = 5 * 60 * 1000;
+const DOWNLOAD_ATTEMPTS = 3;
+const RETRY_BACKOFF_MS = [2000, 6000];
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function readLock(androidRoot) {
   return readFile(path.join(androidRoot, 'rust-uniffi.lock.json'), 'utf8').then((text) => {
@@ -49,20 +52,53 @@ function readLock(androidRoot) {
   });
 }
 
-async function downloadArchive(url, destination, maxBytes) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
-  assert.ok(response.ok && response.body, `Rust SDK download failed: HTTP ${response.status}`);
+class PermanentDownloadError extends Error {}
+
+async function downloadOnce(url, destination, maxBytes, fetchImpl) {
+  const response = await fetchImpl(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+  if (!response.ok) {
+    const failure = `Rust SDK download failed: HTTP ${response.status}`;
+    throw response.status === 429 || response.status >= 500
+      ? new Error(failure)
+      : new PermanentDownloadError(failure);
+  }
+  assert.ok(response.body, 'Rust SDK download has no body');
   let received = 0;
   const limit = new Transform({
     transform(chunk, _encoding, done) {
       received += chunk.length;
       done(
-        received > maxBytes ? new Error('Rust SDK download exceeds the pinned size') : null,
+        received > maxBytes
+          ? new PermanentDownloadError('Rust SDK download exceeds the pinned size')
+          : null,
         chunk
       );
     },
   });
   await pipeline(Readable.fromWeb(response.body), limit, createWriteStream(destination));
+}
+
+/**
+ * Download with up to three attempts. Only transport failures (network errors, timeouts, broken
+ * bodies, HTTP 429 and 5xx) are retried; other HTTP errors and an oversized body fail at once.
+ * Integrity (size and SHA-256) is checked by the caller after the download and is never retried.
+ */
+export async function downloadArchive(
+  url,
+  destination,
+  maxBytes,
+  { fetchImpl = fetch, sleep = defaultSleep, log = console.warn } = {}
+) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await downloadOnce(url, destination, maxBytes, fetchImpl);
+    } catch (error) {
+      await rm(destination, { force: true });
+      if (error instanceof PermanentDownloadError || attempt === DOWNLOAD_ATTEMPTS) throw error;
+      log(`Rust SDK download attempt ${attempt} of ${DOWNLOAD_ATTEMPTS} failed: ${error.message}`);
+      await sleep(RETRY_BACKOFF_MS[attempt - 1]);
+    }
+  }
 }
 
 async function sha256(file) {
