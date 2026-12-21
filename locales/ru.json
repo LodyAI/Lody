@@ -7833,6 +7833,8 @@
   "sessions.messageQueue.savingEdit": "Сохранение",
   "sessions.messageQueue.editingInComposer": "Редактируется в поле ввода",
   "sessions.messageQueue.editing": "Правка",
+  "sessions.messageQueue.deleteTitle": "Удалить сообщение № {{position}} из очереди?",
+  "sessions.messageQueue.deleteDescription": "Сообщение и несохранённые изменения будут удалены. Это действие нельзя отменить.",
   "sessions.messageQueue.editBanner": "Редактирование сообщения {{position}} в очереди",
   "sessions.messageQueue.editBannerHint": "Esc — отмена",
   "sessions.messageQueue.cancelEdit": "Отменить правку",

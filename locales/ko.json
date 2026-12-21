@@ -7692,6 +7692,8 @@
   "sessions.messageQueue.savingEdit": "편집 저장 중",
   "sessions.messageQueue.editingInComposer": "입력창에서 편집 중",
   "sessions.messageQueue.editing": "편집 중",
+  "sessions.messageQueue.deleteTitle": "대기 중인 {{position}}번째 메시지를 삭제할까요?",
+  "sessions.messageQueue.deleteDescription": "메시지와 저장하지 않은 변경 사항이 삭제됩니다. 이 작업은 취소할 수 없습니다.",
   "sessions.messageQueue.editBanner": "대기 중인 {{position}}번째 메시지 편집 중",
   "sessions.messageQueue.editBannerHint": "Esc로 취소",
   "sessions.messageQueue.cancelEdit": "편집 취소",

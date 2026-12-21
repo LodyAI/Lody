@@ -7928,6 +7928,8 @@
   "sessions.messageQueue.savingEdit": "Saving edit",
   "sessions.messageQueue.editingInComposer": "Editing in the composer",
   "sessions.messageQueue.editing": "Editing",
+  "sessions.messageQueue.deleteTitle": "Delete queued message {{position}}?",
+  "sessions.messageQueue.deleteDescription": "This will remove the message from the queue and discard your edits. You cannot undo this.",
   "sessions.messageQueue.editBanner": "Editing queued message {{position}}",
   "sessions.messageQueue.editBannerHint": "Esc to cancel",
   "sessions.messageQueue.cancelEdit": "Cancel editing",

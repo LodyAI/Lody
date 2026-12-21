@@ -7931,6 +7931,8 @@
   "sessions.messageQueue.savingEdit": "正在儲存修改",
   "sessions.messageQueue.editingInComposer": "正在輸入框中編輯",
   "sessions.messageQueue.editing": "編輯中",
+  "sessions.messageQueue.deleteTitle": "刪除第 {{position}} 則排隊訊息？",
+  "sessions.messageQueue.deleteDescription": "這則訊息和未儲存的修改將一併刪除，無法復原。",
   "sessions.messageQueue.editBanner": "正在編輯第 {{position}} 則排隊訊息",
   "sessions.messageQueue.editBannerHint": "按 Esc 取消",
   "sessions.messageQueue.cancelEdit": "取消編輯",
