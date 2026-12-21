@@ -4,6 +4,7 @@ import {
   toRequesterVisibleCollabStatus,
   type BotCollabRequestAction,
   type BotCollabRequestDoc,
+  type SessionMeta,
   type WorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
@@ -37,6 +38,62 @@ const LazyCollabIncomingDetailView = lazy(() =>
 const LazyCollabOutcomeDetailView = lazy(() =>
   import('./collab-inbox-detail-view').then((m) => ({ default: m.CollabOutcomeDetailView }))
 );
+
+/**
+ * Returns the timestamp through which settled outgoing cross-member Bot
+ * collaboration outcomes are considered read on the user's Primary Bot.
+ *
+ * Uses `max(lastReadAt, createdAt)` so starting a fresh empty Primary Bot
+ * conversation (whose `lastReadAt` may be unset until a message arrives) never
+ * re-surfaces older settled collaboration messages as unread, and returns `null`
+ * while the active Primary Bot session metadata is absent so hydrated requests
+ * do not flash as unread during transitions.
+ */
+export function resolvePrimaryBotCollabReadWatermark(
+  primaryBotSession: Pick<SessionMeta, 'lastReadAt' | 'createdAt'> | null | undefined
+): number | null {
+  if (!primaryBotSession) return null;
+  const lastReadAt =
+    typeof primaryBotSession.lastReadAt === 'number' &&
+    Number.isFinite(primaryBotSession.lastReadAt)
+      ? primaryBotSession.lastReadAt
+      : 0;
+  const parsedCreatedAt = primaryBotSession.createdAt ? Date.parse(primaryBotSession.createdAt) : 0;
+  const createdAt = Number.isFinite(parsedCreatedAt) ? parsedCreatedAt : 0;
+  return Math.max(lastReadAt, createdAt);
+}
+
+export interface SettledCollabOutcomeInput {
+  readonly id: string;
+  readonly kind?: BotCollabRequestDoc['kind'];
+  readonly status: 'completed' | 'rejected' | 'failed';
+  readonly replyText?: string;
+  readonly completedAt?: number;
+  readonly updatedAt: number;
+  readonly createdAt: number;
+}
+
+/**
+ * Decides whether a settled outgoing cross-member Bot collaboration request
+ * should surface as an unread Inbox action item for the requester.
+ */
+export function isSettledCollabOutcomeUnread(input: {
+  readonly req: SettledCollabOutcomeInput;
+  readonly readWatermark: number | null;
+  readonly dismissedCollabIds: ReadonlySet<string>;
+}): boolean {
+  const { req, readWatermark, dismissedCollabIds } = input;
+  if (
+    resolveBotCollabRequestKind(req) === 'notify' &&
+    req.status === 'completed' &&
+    !req.replyText
+  ) {
+    return false;
+  }
+  if (dismissedCollabIds.has(req.id)) return false;
+  const settledAt = req.completedAt ?? req.updatedAt ?? req.createdAt;
+  return readWatermark !== null && settledAt > readWatermark;
+}
 
 /**
  * Workspace-level Inbox source for cross-member Bot `@` collaboration requests:
@@ -105,8 +162,7 @@ export function BotCollabInboxSource() {
     const primaryBotSession = primaryBot
       ? (allActiveSessions.find((session) => session.id === primaryBot.activeSessionId) ?? null)
       : null;
-    const primaryBotLastReadAt =
-      typeof primaryBotSession?.lastReadAt === 'number' ? primaryBotSession.lastReadAt : 0;
+    const primaryBotReadWatermark = resolvePrimaryBotCollabReadWatermark(primaryBotSession);
     const isViewingPrimaryBot = Boolean(
       primaryBot &&
       (currentRouteTarget === primaryBot.id || currentRouteTarget === primaryBot.activeSessionId)
@@ -329,19 +385,16 @@ export function BotCollabInboxSource() {
           continue;
         }
 
-        // Plain acknowledgements on notifications do not need an urgent Dynamic Island alert.
         if (
-          resolveBotCollabRequestKind(req) === 'notify' &&
-          req.status === 'completed' &&
-          !req.replyText
+          !isSettledCollabOutcomeUnread({
+            req,
+            readWatermark: primaryBotReadWatermark,
+            dismissedCollabIds,
+          })
         ) {
           continue;
         }
-
-        // Unread settled outcomes (completed / rejected / failed) alert the user
-        // until they read their Primary Bot conversation.
         const settledAt = req.completedAt ?? req.updatedAt ?? req.createdAt;
-        if (settledAt <= primaryBotLastReadAt) continue;
 
         const statusLabel =
           req.status === 'completed'

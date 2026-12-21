@@ -1,20 +1,23 @@
 import {
   createSessionBotMarker,
   getServerNow,
+  getSessionRoomId,
   isSupportedBotAgentConfig,
   type AgentConfigMeta,
   type BotId,
   type MachineId,
   type SessionId,
+  type SessionMeta,
   type SessionToCreate,
   type WorkspaceBot,
 } from '@lody/shared';
 import { useNavigate } from '@tanstack/react-router';
-import { useAtomValue } from 'jotai';
+import { useAtomValue, useStore } from 'jotai';
 import { useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { v4 as uuid } from 'uuid';
 import { getAllAgentConfigAtom } from '@/atoms';
+import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useSchedules } from '@/hooks/use-schedules';
 import { useSessionActions, type SessionActions } from '@/hooks/use-session-actions';
@@ -100,11 +103,12 @@ export async function saveBotProfileAndTitle({
 export function useResetBotConversation() {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const store = useStore();
   const userId = useWorkspaceLocalAccountId();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
   const schedules = useSchedules();
-  const { createSession, archiveSession } = useSessionActions();
+  const { createSession, archiveSession, markSessionRead } = useSessionActions();
   const { upsert: upsertBot } = useWorkspaceBotActions();
   const [creating, setCreating] = useState(false);
 
@@ -117,6 +121,14 @@ export function useResetBotConversation() {
       setCreating(true);
       try {
         const previousSessionId = bot.activeSessionId;
+        const previousSession = store.get(sessionMetaCacheAtom)[
+          getSessionRoomId(previousSessionId)
+        ] as SessionMeta | undefined;
+        const previousLastReadAt =
+          typeof previousSession?.lastReadAt === 'number' &&
+          Number.isFinite(previousSession.lastReadAt)
+            ? previousSession.lastReadAt
+            : 0;
         const matchedConfig =
           (bot.agentConfigId
             ? allExecutorConfigs.find((cfg) => cfg.id === bot.agentConfigId)
@@ -132,6 +144,14 @@ export function useResetBotConversation() {
           agentConfig: matchedConfig,
           fallbackAgentConfigId: bot.agentConfigId,
         });
+
+        // Seed `lastReadAt` before switching `activeSessionId` so historical settled
+        // cross-member Bot collaboration messages do not resurface as unread on the
+        // brand-new empty session.
+        await markSessionRead(
+          created.sessionId,
+          Math.max(previousLastReadAt, getServerNow())
+        ).catch(() => {});
 
         await upsertBot({
           ...bot,
@@ -220,9 +240,11 @@ export function useResetBotConversation() {
       archiveSession,
       createSession,
       creating,
+      markSessionRead,
       navigate,
       runtime,
       schedules.rows,
+      store,
       t,
       upsertBot,
       userId,

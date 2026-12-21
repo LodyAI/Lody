@@ -357,6 +357,7 @@ export const BotChatSurface = memo(
       documentReady: sessionDocReady,
       runtime,
       updateSessionMetadata,
+      allowEmptyAgentSelection: true,
     });
     const { committedAgentConfig } = agentSwitch;
     const isArchivedSession = session.isArchived === true;

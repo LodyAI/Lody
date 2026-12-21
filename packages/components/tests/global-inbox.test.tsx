@@ -4,6 +4,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { InboxProvider, useInbox, useRegisterInboxSource } from '../src/inbox/inbox-context';
 import {
+  isSettledCollabOutcomeUnread,
+  resolvePrimaryBotCollabReadWatermark,
+} from '../src/inbox/sources/bot-collab-inbox-source';
+import {
   INBOX_PEEK_DURATION_MS,
   filterInboxItems,
   resolveInboxItems,
@@ -203,5 +207,90 @@ describe('Inbox model and provider state', () => {
     expect(latest.isOpen).toBe(false);
     expect(latest.activeFilter).toBe('all');
     expect(latest.peekItem).toBeNull();
+  });
+
+  it('keeps historical settled Bot collab messages read after resetting to a fresh empty Bot conversation', () => {
+    const resetAt = Date.parse('2026-12-21T03:00:00.000Z');
+    const oldSettledAt = resetAt - 60_000;
+    const newSettledAt = resetAt + 60_000;
+
+    // Missing/unhydrated active Primary Bot session must never fall back to 0.
+    expect(resolvePrimaryBotCollabReadWatermark(null)).toBeNull();
+    expect(
+      isSettledCollabOutcomeUnread({
+        req: {
+          id: 'req-old',
+          kind: 'request',
+          status: 'completed',
+          replyText: 'Done earlier',
+          createdAt: oldSettledAt - 5_000,
+          updatedAt: oldSettledAt,
+          completedAt: oldSettledAt,
+        },
+        readWatermark: resolvePrimaryBotCollabReadWatermark(null),
+        dismissedCollabIds: new Set(),
+      })
+    ).toBe(false);
+
+    // Freshly created empty Bot session without lastReadAt uses createdAt as the read watermark.
+    const freshEmptyWatermark = resolvePrimaryBotCollabReadWatermark({
+      createdAt: '2026-12-21T03:00:00.000Z',
+      lastReadAt: undefined,
+    });
+    expect(freshEmptyWatermark).toBe(resetAt);
+
+    expect(
+      isSettledCollabOutcomeUnread({
+        req: {
+          id: 'req-old',
+          kind: 'request',
+          status: 'completed',
+          replyText: 'Done earlier',
+          createdAt: oldSettledAt - 5_000,
+          updatedAt: oldSettledAt,
+          completedAt: oldSettledAt,
+        },
+        readWatermark: freshEmptyWatermark,
+        dismissedCollabIds: new Set(),
+      })
+    ).toBe(false);
+
+    // A collaboration reply arriving after the reset still alerts until read or dismissed.
+    const postResetReq = {
+      id: 'req-new',
+      kind: 'request' as const,
+      status: 'completed' as const,
+      replyText: 'Fresh answer',
+      createdAt: resetAt + 10_000,
+      updatedAt: newSettledAt,
+      completedAt: newSettledAt,
+    };
+    expect(
+      isSettledCollabOutcomeUnread({
+        req: postResetReq,
+        readWatermark: freshEmptyWatermark,
+        dismissedCollabIds: new Set(),
+      })
+    ).toBe(true);
+    expect(
+      isSettledCollabOutcomeUnread({
+        req: postResetReq,
+        readWatermark: freshEmptyWatermark,
+        dismissedCollabIds: new Set(['req-new']),
+      })
+    ).toBe(false);
+
+    // Advancing lastReadAt past the reply clears the unread alert.
+    const readWatermark = resolvePrimaryBotCollabReadWatermark({
+      createdAt: '2026-12-21T03:00:00.000Z',
+      lastReadAt: newSettledAt,
+    });
+    expect(
+      isSettledCollabOutcomeUnread({
+        req: postResetReq,
+        readWatermark,
+        dismissedCollabIds: new Set(),
+      })
+    ).toBe(false);
   });
 });

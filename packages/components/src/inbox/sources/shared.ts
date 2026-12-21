@@ -2,6 +2,7 @@ import {
   canManageWorkspaceBot,
   canReadWorkspaceBot,
   findBotMemberChatSession,
+  isBotSession,
   isSessionOwnedByBotWorkItems,
   type SessionMeta,
   type WorkspaceBot,
@@ -138,6 +139,7 @@ export function useWorkspaceBotSessionIndex() {
     };
 
     const isBotOwnedSession = (session: SessionMeta): boolean => {
+      if (isBotSession(session)) return true;
       if (allBotOwnedSessionIds.has(session.id)) return true;
       if (session.openedByBotId && knownBotIds.has(session.openedByBotId)) return true;
       const directOwnerId = session.openedBySessionId ?? session.parentSessionId;

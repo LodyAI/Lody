@@ -46,6 +46,8 @@ export interface UseSessionRunConfigOptions {
   runtime: Pick<WorkspaceRuntime, 'accountId' | 'workspaceId' | 'pendingSends'> | null | undefined;
   updateSessionMetadata: SessionActions['updateSessionMetadata'];
   isChildSession?: boolean;
+  /** Allows changing the session's agent metadata while the conversation is still empty (e.g. child tabs and freshly reset Bot conversations). */
+  allowEmptyAgentSelection?: boolean;
   selectionEnabled?: boolean;
   allowNativeSteer?: boolean;
 }
@@ -65,6 +67,7 @@ export function useSessionRunConfig({
   runtime,
   updateSessionMetadata,
   isChildSession = false,
+  allowEmptyAgentSelection = isChildSession,
   selectionEnabled = true,
   allowNativeSteer = true,
 }: UseSessionRunConfigOptions) {
@@ -125,9 +128,9 @@ export function useSessionRunConfig({
     sessionRuntimeConfig,
     sessionRuntimeAvailableCommands: sessionDoc?.acpRuntimeConfig?.availableCommands,
     isEmptyConversation,
-    isChildSession,
+    allowEmptyAgentSelection,
     hasRuntime: Boolean(runtime),
-    onUpdateEmptyChildAgent: (config) => {
+    onUpdateEmptyAgent: (config) => {
       void updateSessionMetadata(session.id, {
         agentConfigId: config.id,
         cliType: config.cliType,
