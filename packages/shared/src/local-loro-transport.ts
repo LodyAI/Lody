@@ -888,11 +888,18 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
       if (state.terminalError) {
         return;
       }
-      this.setRoomStatus(state, message.status);
       if (message.status === 'joined') {
+        // Only the client's own join catch-up and local reconcile may promote
+        // the room to `joined`; a server-pushed `room-status: joined` must not
+        // bypass pending catch-up or overwrite a local import `error`.
+        if (!state.joined || state.pendingJoinRequestId !== null) {
+          return;
+        }
+        this.setRoomStatus(state, 'joined');
         this.resolveSyncedWaiters(state);
         return;
       }
+      this.setRoomStatus(state, message.status);
       // A server-pushed TERMINAL status means this one room is gone and must be
       // re-established (today the only publisher is the CLI's
       // `invalidateDocRoom`, after the repo evicted the room's doc). Repair it
@@ -948,6 +955,22 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
     if (!state || state.closed || !sameRoom(state.room, message.room)) {
       return;
     }
+    if (!state.isDoc && message.requestId) {
+      // Catch-up chunks tagged with `requestId` belong strictly to that join
+      // attempt. If the join failed, timed out, or was superseded, drop stale
+      // trailing chunks so they cannot advance the local Flock clock past an
+      // unimported earlier chunk.
+      if (state.pendingJoinCatchUp?.requestId === message.requestId) {
+        if (message.serverVersion) {
+          state.serverFlockVersion = mergeFlockVersions(
+            state.serverFlockVersion ?? {},
+            decodeFlockVersion(message.serverVersion)
+          );
+        }
+        this.handleFlockJoinCatchUpChunk(state, message.payload);
+      }
+      return;
+    }
     if (state.isDoc && message.serverVersion) {
       state.serverVersion = mergeVersionVectors(
         state.serverVersion,
@@ -960,15 +983,6 @@ export class LocalLoroTransportAdapter implements TransportAdapter {
         state.serverFlockVersion ?? {},
         decodeFlockVersion(message.serverVersion)
       );
-    }
-    if (
-      !state.isDoc &&
-      message.requestId &&
-      state.pendingJoinCatchUp &&
-      state.pendingJoinCatchUp.requestId === message.requestId
-    ) {
-      this.handleFlockJoinCatchUpChunk(state, message.payload);
-      return;
     }
     this.applyPayload(state, message.payload);
   }

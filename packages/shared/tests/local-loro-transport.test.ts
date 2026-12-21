@@ -1284,6 +1284,121 @@ describe('LocalLoroTransportAdapter workspace subscribe retry', () => {
       await server.disposeLegacy();
     }
   });
+
+  it('drops stale catch-up chunks and server joined status after a chunk import fails so reconnect recovers all entries', async () => {
+    const serverFlock = new MemoryFlock('same-peer');
+    serverFlock.set('["m","s1","machineId"]', 'first-chunk-'.repeat(12));
+    serverFlock.set('["m","s2","machineId"]', 'second-chunk-'.repeat(12));
+
+    const server = new LocalLoroDataPlaneServerLegacy({
+      writerLegacy,
+      workspaceId: 'ws-stale-chunk',
+      resolveDoc: async () => new LoroDoc(),
+      resolveMetaFlock: async () => serverFlock,
+      resolveFlockDoc: async () => {
+        throw new Error('unused');
+      },
+      maxPayloadBytes: 300,
+    });
+
+    const serverOutbox: LocalLoroDataPlaneServerMessage[] = [];
+    const clientListeners = new Set<(message: LocalLoroDataPlaneServerMessage) => void>();
+    const serverConn: LocalLoroDataPlaneServerConnection = {
+      id: 'dp:stale-chunk',
+      send: (message) => {
+        serverOutbox.push(message);
+      },
+    };
+
+    const innerClientFlock = new MemoryFlock('client-cold');
+    let failNextImport = true;
+    const clientFlock: typeof innerClientFlock = Object.create(innerClientFlock);
+    clientFlock.importJson = (bundle: unknown) => {
+      if (failNextImport) {
+        failNextImport = false;
+        throw new Error('transient_import_failure');
+      }
+      innerClientFlock.importJson(bundle);
+    };
+
+    const adapter = new LocalLoroTransportAdapter({
+      workspaceId: 'ws-stale-chunk',
+      peerId: 'renderer:stale-chunk',
+      connection: {
+        send: (message) => {
+          if (message.type !== 'ping') {
+            void server.handleMessage(serverConn, message);
+          }
+        },
+        onMessage: (listener) => {
+          clientListeners.add(listener);
+          return () => clientListeners.delete(listener);
+        },
+        onStatusChange: () => () => {},
+        isConnected: () => true,
+      },
+    });
+
+    const flush = async () => {
+      for (let i = 0; i < 10; i += 1) {
+        await vi.advanceTimersByTimeAsync(1);
+        await Promise.resolve();
+      }
+    };
+
+    try {
+      const sub = adapter.joinMetaRoom(clientFlock);
+      await flush();
+
+      const joinedMsg = serverOutbox.shift()!;
+      expect(joinedMsg.type).toBe('joined');
+      expect(joinedMsg.type === 'joined' ? joinedMsg.catchUpChunks : 0).toBe(2);
+      const chunk0 = serverOutbox.shift()!;
+      const chunk1 = serverOutbox.shift()!;
+      expect(serverOutbox).toHaveLength(0);
+
+      // Deliver joined + chunk 0 (chunk 0 throws a transient import failure).
+      for (const listener of clientListeners) listener(joinedMsg);
+      for (const listener of clientListeners) listener(chunk0);
+      await flush();
+      expect(sub.status).toBe('error');
+
+      // Deliver stale chunk 1 and a server-pushed `room-status: joined`:
+      // neither may advance the local Flock version or clear the `error` status.
+      for (const listener of clientListeners) listener(chunk1);
+      for (const listener of clientListeners) {
+        listener({
+          type: 'room-status',
+          protocolVersion: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+          workspaceId: 'ws-stale-chunk',
+          peerId: 'renderer:stale-chunk',
+          room: { scope: 'meta' },
+          status: 'joined',
+        });
+      }
+      await flush();
+      expect(sub.status).toBe('error');
+      expect(innerClientFlock.version()).toEqual({});
+      expect(innerClientFlock.get('["m","s2","machineId"]')).toBeUndefined();
+
+      // Reconnect must now re-fetch BOTH chunks and converge completely.
+      await adapter.reconnect();
+      await flush();
+      while (serverOutbox.length > 0) {
+        const msg = serverOutbox.shift()!;
+        for (const listener of clientListeners) listener(msg);
+      }
+      await flush();
+      await sub.firstSyncedWithRemote;
+
+      expect(sub.status).toBe('joined');
+      expect(innerClientFlock.get('["m","s1","machineId"]')).toBe('first-chunk-'.repeat(12));
+      expect(innerClientFlock.get('["m","s2","machineId"]')).toBe('second-chunk-'.repeat(12));
+    } finally {
+      await adapter.close();
+      await server.disposeLegacy();
+    }
+  });
 });
 
 let writerLegacy: LocalLoroWriterLegacy;
