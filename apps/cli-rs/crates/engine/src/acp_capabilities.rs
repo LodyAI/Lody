@@ -131,14 +131,33 @@ pub(crate) fn project_auth_methods_for_shared(auth_methods: &Value) -> Value {
 
 /// Mirrors the shared TypeScript overwrite assessment at the engine's actual
 /// read-modify-write transaction boundary.
+#[cfg(test)]
 pub(crate) fn assess_acp_capability_overwrite(
     existing: Option<&Value>,
     incoming: &Value,
     launch_inputs_changed: bool,
     runtime_overridden: Option<bool>,
 ) -> Result<(), &'static str> {
+    assess_acp_capability_overwrite_projected(
+        existing,
+        incoming,
+        incoming,
+        launch_inputs_changed,
+        runtime_overridden,
+    )
+}
+
+/// Absolute degradation uses the raw observation and trusted override context;
+/// relative same-source protection compares the projected shared-row form.
+pub(crate) fn assess_acp_capability_overwrite_projected(
+    existing: Option<&Value>,
+    raw_incoming: &Value,
+    projected_incoming: &Value,
+    launch_inputs_changed: bool,
+    runtime_overridden: Option<bool>,
+) -> Result<(), &'static str> {
     if let Some(reason) =
-        get_acp_capability_degradation_reason_with_context(incoming, runtime_overridden)
+        get_acp_capability_degradation_reason_with_context(raw_incoming, runtime_overridden)
     {
         return Err(reason);
     }
@@ -149,17 +168,19 @@ pub(crate) fn assess_acp_capability_overwrite(
         return Ok(());
     }
     let same_source = existing.get("cliType").and_then(Value::as_str)
-        == incoming.get("cliType").and_then(Value::as_str)
+        == projected_incoming.get("cliType").and_then(Value::as_str)
         && existing.get("agentType").and_then(Value::as_str)
-            == incoming.get("agentType").and_then(Value::as_str)
+            == projected_incoming.get("agentType").and_then(Value::as_str)
         && existing.get("sourceVersion").and_then(Value::as_str)
-            == incoming.get("sourceVersion").and_then(Value::as_str);
+            == projected_incoming
+                .get("sourceVersion")
+                .and_then(Value::as_str);
     if !same_source {
         return Ok(());
     }
     if get_acp_capability_degradation_reason_with_context(existing, runtime_overridden).is_some()
         || !has_catalog(existing)
-        || has_catalog(incoming)
+        || has_catalog(projected_incoming)
     {
         return Ok(());
     }

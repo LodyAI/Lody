@@ -1,5 +1,5 @@
 use crate::acp_capabilities::{
-    assess_acp_capability_overwrite, is_usable_observed_model_config_options_summary,
+    assess_acp_capability_overwrite_projected, is_usable_observed_model_config_options_summary,
     project_acp_source_version_for_shared, project_auth_methods_for_shared,
 };
 use crate::acp_option_plan::{
@@ -1837,26 +1837,8 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 context.expected_provider_revision,
             )?;
             let (tx, previous) = self.read_acp_capability_row(workspace_id, &room, config_id)?;
+            let raw_next = entry.clone();
             let mut next = entry.clone();
-            if let Err(reason) = assess_acp_capability_overwrite(
-                previous.as_ref(),
-                &next,
-                context.launch_inputs_changed,
-                context.runtime_overridden,
-            ) {
-                lody_telemetry::tracing::warn!(
-                    config_id = config_id,
-                    reason = reason,
-                    "rejected degraded ACP capability write; keeping the previous entry"
-                );
-                return Ok((
-                    tx,
-                    Vec::new(),
-                    AcpCapabilityWriteOutcome::Rejected {
-                        reason: reason.to_string(),
-                    },
-                ));
-            }
             if let Some(source) = next
                 .get("sourceVersion")
                 .and_then(Value::as_str)
@@ -1877,6 +1859,26 @@ impl DataPlaneSyncPort for LoroEngineHub {
             }
             if let Some(methods) = next.get("authMethods").cloned() {
                 next["authMethods"] = project_auth_methods_for_shared(&methods);
+            }
+            if let Err(reason) = assess_acp_capability_overwrite_projected(
+                previous.as_ref(),
+                &raw_next,
+                &next,
+                context.launch_inputs_changed,
+                context.runtime_overridden,
+            ) {
+                lody_telemetry::tracing::warn!(
+                    config_id = config_id,
+                    reason = reason,
+                    "rejected degraded ACP capability write; keeping the previous entry"
+                );
+                return Ok((
+                    tx,
+                    Vec::new(),
+                    AcpCapabilityWriteOutcome::Rejected {
+                        reason: reason.to_string(),
+                    },
+                ));
             }
             if previous.as_ref() == Some(&next) {
                 return Ok((

@@ -677,6 +677,59 @@ fn shared_rows_project_command_and_override_source_versions() {
         .unwrap();
     assert_eq!(pointer["sourceVersion"], "custom:");
     assert!(!pointer.to_string().contains("handshake-secret"));
+
+    let empty_handshake = json!({
+        "cliType": "custom", "agentType": "custom-agent",
+        "sourceVersion": handshake_source,
+        "models": [], "modes": [], "fetchedAt": 45
+    });
+    assert_eq!(
+        hub.write_acp_capabilities(
+            &workspace,
+            MACHINE,
+            CONFIG,
+            &empty_handshake,
+            AcpCapabilityWriteContext::default(),
+        )
+        .unwrap(),
+        AcpCapabilityWriteOutcome::Rejected {
+            reason: "empty-catalog-overwrite".to_string()
+        }
+    );
+    let override_healthy = json!({
+        "cliType": "builtin", "agentType": "claude",
+        "sourceVersion": override_source,
+        "models": [{"modelId": "alpha", "name": "Alpha"}], "modes": [], "fetchedAt": 46
+    });
+    assert!(matches!(
+        hub.write_acp_capabilities(
+            &workspace,
+            MACHINE,
+            CONFIG,
+            &override_healthy,
+            AcpCapabilityWriteContext::default(),
+        )
+        .unwrap(),
+        AcpCapabilityWriteOutcome::Accepted { changed: true }
+    ));
+    let empty_override = json!({
+        "cliType": "builtin", "agentType": "claude",
+        "sourceVersion": override_source,
+        "models": [], "modes": [], "fetchedAt": 47
+    });
+    assert_eq!(
+        hub.write_acp_capabilities(
+            &workspace,
+            MACHINE,
+            CONFIG,
+            &empty_override,
+            AcpCapabilityWriteContext::default(),
+        )
+        .unwrap(),
+        AcpCapabilityWriteOutcome::Rejected {
+            reason: "empty-catalog-overwrite".to_string()
+        }
+    );
 }
 
 #[test]

@@ -2207,12 +2207,20 @@ describe('SessionExecutionService', () => {
               ...sessionConfig.env,
               FROZEN_PROVIDER_LAUNCH_TOKEN: 'synthetic-provider-token',
             };
+            const frozenLaunchConfig = {
+              agentCliType: 'builtin',
+              agentType: titleAgentType,
+              env: { ...sessionConfig.env },
+            };
             sessionConfig.onProviderLaunchFrozen?.();
             sessionConfig.env = {
               ...sessionConfig.env,
               GIT_CONFIG_COUNT: '1',
               LODY_GIT_CRED_BROKER_STATE_FILE: 'synthetic-session-git-env',
             };
+            Object.assign(createdSession, {
+              getProviderLaunchConfig: () => frozenLaunchConfig,
+            });
             sessionStarted = true;
             return createdSession as unknown;
           }

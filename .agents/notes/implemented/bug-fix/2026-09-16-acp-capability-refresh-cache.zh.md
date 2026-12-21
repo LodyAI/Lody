@@ -168,7 +168,12 @@ builtin 目录）以及同 source 的空覆盖，因此只有历史行会进入�
   已删除时跳过旧会话回写。
 - `SessionManager` 在私有 Agent 启动字段冻结之后、Git 凭据 env 注入之前统一捕获并绑定冻结的
   Provider 启动快照，覆盖 create、resume、fork、fallback、replacement 与 restore 路径；被动每模型
-  写入在最终写边界校验该快照，机器私有 Provider 缺少可验证快照时跳过回写。
+  写入在最终写边界校验该快照，机器私有 Provider 缺少可验证快照时跳过回写。执行服务以成功返回的
+  会话自身快照为准，不用失败尝试的早期快照覆盖它，并让启动能力回写使用同一身份。探测的异步能力
+  写入/flush 返回后，刷新流程重新校验最新代次与启动身份，最后一次代次检查紧邻指纹更新，防止 flush
+  期间的配置编辑被撤销的旧指纹恢复。
+- Rust 相对覆盖保护两侧统一比较投影后的共享行来源，绝对退化判定仍用原始观测与可信 runtime
+  override 上下文；新增 custom 与 override 连续两次写入且第二次为空目录的回归测试。
 
 不显然的一点是如何算出"一次探测会打上的版本"。存下的版本是*启动器*产生的，对 managed builtin
 还包含已安装的 runtime 版本（`builtin-kimi:0.36.0`），单靠

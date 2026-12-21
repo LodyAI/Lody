@@ -182,7 +182,15 @@ A second review round found seven edge paths around the first write gate:
 - `SessionManager` owns the unified frozen Provider launch snapshot after private Agent launch
   freezing and before Git credential env injection, covering create, resume, fork, fallback,
   replacement and restore paths; passive per-model writes validate it at the final write boundary
-  and skip when a machine-private Provider has no verifiable snapshot.
+  and skip when a machine-private Provider has no verifiable snapshot. The execution service keeps
+  the successful returned session's snapshot authoritative instead of overwriting it from a
+  failed attempt's earlier capture, and uses that same identity for startup capability writeback.
+  After a probe's async capability write/flush returns, refresh re-validates the latest generation
+  and launch identity with the final generation check immediately adjacent to the fingerprint
+  update, preventing a config edit during flush from having its revoked fingerprint restored.
+- Rust relative overwrite protection compares the projected shared-row source on both sides,
+  while absolute degradation still assesses the raw observation with trusted runtime-override
+  context; tests cover consecutive custom and override writes where the second catalog is empty.
 
 Resolving "the version a probe would stamp" is the non-obvious part. The stored version is the one
 the *launcher* produced, and for managed builtins that includes the installed runtime version

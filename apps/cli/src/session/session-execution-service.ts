@@ -273,7 +273,6 @@ import {
   type TurnRegistry,
 } from './turn-control';
 import { readLodyDataDiskInfo } from '@/lib/machine-disk';
-import { snapshotSessionProviderLaunchConfig } from '@/lib/machine-agent-rows';
 import type { SessionConfig, SessionProviderLaunchConfig } from './types';
 import { isAllocatedSessionBranchName } from './worktree/branch-name-allocation';
 import {
@@ -1029,11 +1028,6 @@ type AcpBinaryProgressOptions = {
 type AcpCapabilityLaunchConfig = SessionProviderLaunchConfig & {
   agentConfigId?: AgentConfigId;
 };
-
-const snapshotAcpCapabilityLaunchConfig = (config: SessionConfig): AcpCapabilityLaunchConfig => ({
-  agentConfigId: config.agentConfigId,
-  ...snapshotSessionProviderLaunchConfig(config),
-});
 
 type AcpRefreshGeneration = { value: number };
 
@@ -9298,17 +9292,6 @@ export class SessionExecutionService {
       userName: message.userName,
       userEmail: message.userEmail,
     };
-    // Session creation later injects Git credential env into `sessionConfig`;
-    // freeze the Provider launch identity before that mutation, then refresh
-    // the snapshot once SessionManager has applied the private Agent launch.
-    let capabilityLaunchConfig = snapshotAcpCapabilityLaunchConfig(sessionConfig);
-    let capabilityLaunchFrozen = false;
-    sessionConfig.onProviderLaunchFrozen = () => {
-      if (capabilityLaunchFrozen) return;
-      capabilityLaunchFrozen = true;
-      capabilityLaunchConfig = snapshotAcpCapabilityLaunchConfig(sessionConfig);
-    };
-
     // Fold the dispatch-start meta fields into the status transition so the
     // latency-critical create path performs one doc-meta upsert instead of five
     // sequential ones.
@@ -9647,8 +9630,14 @@ export class SessionExecutionService {
               ),
           });
           bindSession(session);
-          session.setProviderLaunchConfig?.(capabilityLaunchConfig);
-          self.scheduleCreatedSessionCapabilityUpdate(session, capabilityLaunchConfig);
+          const providerLaunchConfig = session.getProviderLaunchConfig?.();
+          if (providerLaunchConfig) {
+            self.scheduleCreatedSessionCapabilityUpdate(session, {
+              ...providerLaunchConfig,
+              agentConfigId:
+                session.getAgentIdentity?.().agentConfigId ?? sessionConfig.agentConfigId,
+            });
+          }
           yield* abortIfCancelled({ terminateSession: true });
           // Use the live initialize result, including on the first uncached launch.
           if (
@@ -11239,6 +11228,11 @@ export class SessionExecutionService {
           }
         );
         if (write.kind === 'rejected') {
+          if (
+            this.acpCapabilityRefreshGenerations.get(message.configId) !== options.generation.value
+          ) {
+            return { kind: 'superseded' as const };
+          }
           // Keep the last valid launch identity for source comparison, but
           // revoke its cache-reuse eligibility so the next unforced request
           // probes again instead of serving the retained row.
@@ -11253,6 +11247,22 @@ export class SessionExecutionService {
             );
           }
           return { kind: 'rejected' as const, reason: write.reason };
+        }
+        if (
+          this.acpCapabilityRefreshGenerations.get(message.configId) !== options.generation.value
+        ) {
+          return { kind: 'superseded' as const };
+        }
+        if (!(await this.isAcpRefreshLaunchCurrent(message))) {
+          return { kind: 'superseded' as const };
+        }
+        // Re-check generation after the async identity read; no await may sit
+        // between this check and the fingerprint update, or an edit during the
+        // write's flush could let the old probe restore its revoked fingerprint.
+        if (
+          this.acpCapabilityRefreshGenerations.get(message.configId) !== options.generation.value
+        ) {
+          return { kind: 'superseded' as const };
         }
         this.acpCapabilityLaunchInputFingerprints.set(message.configId, launchFingerprint);
         this.acpCapabilityReuseInvalidatedFingerprints.delete(message.configId);

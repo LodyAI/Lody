@@ -1513,13 +1513,14 @@ describe('SessionExecutionService', () => {
         probeAuthMethods?: () => Array<{ type: 'agent'; id: string; name: string }> | undefined;
         waitForProbe?: () => Promise<void>;
         onProbeStart?: () => void;
+        flush?: () => Promise<void>;
       } = {}
     ) => {
       const flock = new InMemoryMachineFlock();
       const machine = new MachineDocument(
         {
           openFlockDoc: vi.fn(async () => ({ flock, syncOnce: vi.fn(async () => undefined) })),
-          flush: vi.fn(async () => undefined),
+          flush: vi.fn(async () => await options.flush?.()),
         } as unknown as LoroRepo,
         'workspace-1' as WorkspaceId,
         'machine-1' as MachineId,
@@ -2040,6 +2041,73 @@ describe('SessionExecutionService', () => {
             configOptions: undefined,
           })
         );
+      }));
+
+    it('does not restore a revoked fingerprint when a config edit races the write flush', () =>
+      withClock(async () => {
+        let interceptFlush = true;
+        let markFlushStarted!: () => void;
+        let releaseFlush!: () => void;
+        const flushStarted = new Promise<void>((resolve) => {
+          markFlushStarted = resolve;
+        });
+        const flushGate = new Promise<void>((resolve) => {
+          releaseFlush = resolve;
+        });
+        let emptyProbe = false;
+        const harness = createHarness({
+          flush: async () => {
+            if (!interceptFlush) return;
+            interceptFlush = false;
+            markFlushStarted();
+            await flushGate;
+          },
+          probeModels: () => (emptyProbe ? [] : [{ modelId: 'model-a', name: 'Model A' }]),
+          probeModes: () => (emptyProbe ? [] : [{ id: 'default', name: 'Default' }]),
+        });
+        const probeA = harness.service.refreshMachineAcpCapabilities(request);
+        await flushStarted;
+
+        harness.editEnv({ OPENCODE_API_KEY: `${secretToken}-second-launch` });
+        harness.service.noteProviderLaunchConfigChanged(capabilityConfigId);
+        harness.flock.rows.delete(
+          JSON.stringify(machineFlockKeys.acpCapability(capabilityConfigId))
+        );
+        await harness.deps.workspaceDocument.updateAcpCapabilities(
+          'machine-1',
+          capabilityConfigId,
+          'registry',
+          'opencode',
+          [{ id: 'default', name: 'Default' }],
+          [{ modelId: 'model-b', name: 'Model B' }],
+          undefined,
+          undefined,
+          false,
+          sourceVersion,
+          undefined,
+          true,
+          undefined
+        );
+        releaseFlush();
+        const resultA = await probeA;
+        expect(resultA.success).toBe(false);
+        expect(resultA.error).toContain('Provider changed during verification');
+
+        // B's first probe returns an empty catalog while B's session-written
+        // healthy directory is already persisted; A must not have restored its
+        // revoked fingerprint during the delayed write.
+        emptyProbe = true;
+        const failedB = await harness.service.refreshMachineAcpCapabilities({
+          ...request,
+          force: true,
+        });
+        expect(failedB).toEqual(
+          expect.objectContaining({
+            success: false,
+            error: expect.stringContaining('empty-catalog-overwrite'),
+          })
+        );
+        expect(harness.storedEntry()?.models).toEqual([{ modelId: 'model-b', name: 'Model B' }]);
       }));
 
     it('keeps a healthy directory written by the new launch session when its first probe is empty', () =>

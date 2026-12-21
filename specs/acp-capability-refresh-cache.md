@@ -58,11 +58,15 @@ order is allocated before the cache read; deduplication keys the full launch ide
 superseded in-flight probe is never revived by a newer matching request; and every main-row,
 `authMethods`, and fingerprint write is serialized per config and re-checks the latest generation
 and current launch identity at the final write boundary. Session-created capability and passive
-per-model writes validate a launch snapshot captured by `SessionManager` after the private Agent
-launch is frozen and before Git credentials are injected, covering create, resume, fork, fallback,
-replacement, and restore paths uniformly; the per-model path re-checks the persisted config at
-write time and skips when the session has no verifiable launch snapshot. Rejected-write and
-cache-hit logs never include raw command-bearing source versions.
+per-model writes validate the launch snapshot owned by the returned `SessionManager` session,
+captured after the private Agent launch is frozen and before Git credentials are injected,
+covering create, resume, fork, fallback, replacement, and restore paths uniformly; the execution
+service never overwrites that snapshot with a failed attempt's earlier capture, and the per-model
+path re-checks the persisted config at write time and skips when the session has no verifiable
+launch snapshot. After a probe's asynchronous capability write completes, refresh re-validates
+the latest generation and launch identity, with the final generation check immediately adjacent
+to the in-memory fingerprint update, so an edit during that write cannot be undone by the stale
+probe. Rejected-write and cache-hit logs never include raw command-bearing source versions.
 
 Older daemons that still answer `success: true` with a degraded catalog are rejected by the
 client's full degradation predicate in onboarding, the config dialog, provider refresh hooks and
@@ -76,8 +80,9 @@ or override-bearing source versions to non-sensitive forms based on the trusted 
 `cliType` (including raw handshake observations), while real sessions carry the canonical launcher
 `source_version` separately from the protocol-negotiation `ver_hint`. A rejected degraded probe
 persists those projected methods independently while leaving the old catalog, per-model rows and
-`fetchedAt` untouched; degradation assessment uses the trusted runtime-override context before
-shared source projection. Rust probes are serialized per workspace/config with a generation fence,
+`fetchedAt` untouched; absolute degradation assessment uses the raw observation with the trusted
+runtime-override context, while relative same-source overwrite protection compares the projected
+shared-row form on both sides. Rust probes are serialized per workspace/config with a generation fence,
 final config re-read, and a commit lock shared with config edits; main, auth-method, and
 per-model writes validate the expected Provider or pending-setup revision inside the actual write
 transaction, retrying CAS attempts safely. Runtime probe fingerprints are bound to the Provider
@@ -173,7 +178,8 @@ the canonical launcher source version, not the protocol `ver_hint`), engine data
 assessment, pending-setup revision bump, revision-fenced writes and config-edit cleanup across
 restart), runtime `cloud_provider` four-step regression (old-revision fingerprint cannot authorize
 a new session's healthy row overwrite) and `acp_helpers` tests; TS `SessionManager` tests bind the
-frozen launch snapshot before Git env injection and passive per-model writes reject a changed
-launch or missing snapshot. Measured behavior before the change is recorded in
+frozen launch snapshot before Git env injection, passive per-model writes reject a changed launch
+or missing snapshot, and delayed-flush config-edit race coverage verifies a revoked fingerprint
+is not restored. Measured behavior before the change is recorded in
 `.agents/notes/implemented/bug-fix/2026-09-16-acp-capability-refresh-cache.md`. Draft for human
 review; tests do not grant approval.
