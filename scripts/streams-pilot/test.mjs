@@ -170,7 +170,7 @@ test('the capability probe and the first socket share one 900 ms startup budget'
   selector.reset();
 });
 test('a grant listing gcp races the GCP endpoint too and can route to it', async (t) => {
-  let now = Date.UTC(2027, 2, 1);
+  const now = Date.UTC(2027, 2, 1);
   t.mock.method(Date, 'now', () => now);
   const gcp = 'https://streams-api.loro.dev';
   const selector = routes.streamsRoutes;
@@ -191,11 +191,8 @@ test('a grant listing gcp races the GCP endpoint too and can route to it', async
   const offer = { ...grant(['gcp']), expiresAtMs: now + 3_600_000, issuedAtMs: now };
   await routes.configureLodyStreamsRoutes(offer);
   assert.deepEqual([...measured].sort(), [direct, gcp].sort());
-  // GCP needs a second consecutive win at the next routine race.
-  now += 10 * 60_000 + 1;
+  // The faster GCP wins the first race.
   await client.rawFetch(url, { method: 'GET' });
-  await selector.refresh();
-  await client.rawFetch(url, { method: 'GET' });
-  assert.deepEqual(calls, [url, url.replace(direct, gcp)]);
+  assert.deepEqual(calls, [url.replace(direct, gcp)]);
   selector.reset();
 });
