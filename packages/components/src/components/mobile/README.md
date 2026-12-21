@@ -65,6 +65,7 @@ headings show the conversation count. Activity indicators appear on the rows.
   Status view's Settled menu and swipe. Rows quiet for 7 days stay put and
   show the idle mark (`statusViewIdle`; in Status grouping, the layout's
   `idle`), which changes nothing.
+- Named sections offer Move to Focus and Later. Only default pins show a pin icon and Unpin.
 - The row menu offers Settle on any pinned row (settling unpins; Undo re-pins),
   and Set or Change parent conversation and Detach as standalone. A folded
   opener shows its hidden children's highest status (Waiting > Working >

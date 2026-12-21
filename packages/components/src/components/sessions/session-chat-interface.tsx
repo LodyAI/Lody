@@ -127,7 +127,11 @@ import {
   resolveSessionPresenceLastOutputAtMs,
   resolveSessionPullRequests,
 } from '@lody/shared';
-import { buildLocalizedSnoozePresets, resolveSessionStatusGroup } from '@/lib/sidebar-status-group';
+import {
+  buildLocalizedSnoozePresets,
+  isDefaultSessionPin,
+  resolveSessionStatusGroup,
+} from '@/lib/sidebar-status-group';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import { useOrganization } from '@/hooks/useOrganization';
 import { CustomSnoozeDialog, type CustomSnoozeDialogTarget } from '../sidebar-status-snooze-dialog';
@@ -9098,9 +9102,9 @@ export const SessionChatInterface = memo(
         },
         pin: sessionStatusHandlers
           ? {
-              enabled: session.isPinned === true,
+              enabled: isDefaultSessionPin(session),
               onToggle: () =>
-                setSessionPinned(session.id, !(session.isPinned === true)).catch(
+                setSessionPinned(session.id, !isDefaultSessionPin(session)).catch(
                   reportStatusActionError
                 ),
             }

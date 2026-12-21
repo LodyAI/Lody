@@ -29,6 +29,7 @@ import {
   resolveSidebarLogicalParentRowId,
 } from './session-list-rows';
 import { MobileLaterSheet } from '../mobile/mobile-later-sheet';
+import { isDefaultSessionPin } from '@/lib/sidebar-status-group';
 import {
   useCanManageSessionStatus,
   useMobileStatusActions,
@@ -5836,10 +5837,12 @@ const SessionDetail = ({
     if (!targetSession || targetSession.isArchived) {
       return;
     }
-    void setSessionPinned(targetSession.id, !targetSession.isPinned).catch((error: unknown) => {
-      console.error('Failed to update session pin state', error);
-      toast.error(t('sessions.pin.updateFailed', 'Failed to update pinned state'));
-    });
+    void setSessionPinned(targetSession.id, !isDefaultSessionPin(targetSession)).catch(
+      (error: unknown) => {
+        console.error('Failed to update session pin state', error);
+        toast.error(t('sessions.pin.updateFailed', 'Failed to update pinned state'));
+      }
+    );
   }, [activeDraftTab, activeTabSession, setSessionPinned, t]);
 
   const handleSwitchSessionTab = useCallback(
@@ -6511,7 +6514,7 @@ const SessionDetail = ({
   const conversationLiveStatusMap = useAtomValue(conversationLiveStatusAtom);
   /** The conversation's tier, from the same Tab roll-up the home list classifies with. */
   const activeStatusTier = useMemo(() => {
-    if (!activeSession || activeSession.isArchived || activeSession.isPinned) return null;
+    if (!activeSession || activeSession.isArchived) return null;
     const live = new Map<string, SessionStatus>();
     for (const [id, status] of Object.entries(conversationLiveStatusMap))
       if (status) live.set(id, status);
@@ -7340,7 +7343,10 @@ const SessionDetail = ({
             onClick: () => mobileStatusActions.settle(statusSessionId),
           });
         }
-        if (activeStatusTier !== 'focus') {
+        if (
+          activeStatusTier !== 'focus' ||
+          (activeSession.isPinned && activeSession.pinSectionId)
+        ) {
           mobileMenuActions.push({
             id: 'move-to-focus',
             icon: <Focus {...stylex.props(detailStyles.icon14)} />,

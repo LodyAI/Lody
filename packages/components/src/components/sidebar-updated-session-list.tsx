@@ -1133,7 +1133,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                               bucketStatusActions ? beginCustomSnooze : undefined
                             }
                             showSnoozeCountdown={bucketStatusActions && !isPinSection}
-                            showStatusActions={bucketStatusActions}
+                            inNamedSection={isPinSection && pinSectionId != null}
                             onCopyUrl={onCopyItemUrl}
                             onShareWithTeam={onShareItemWithTeam}
                             onOpenPullRequest={onOpenPullRequest}
@@ -1349,11 +1349,7 @@ type UpdatedItemRowProps = {
   onMoveToFocus?: (id: string) => void;
   onBeginCustomSnooze?: (id: string, title: string) => void;
   showSnoozeCountdown?: boolean;
-  /**
-   * Status view: Focus and Later rows replace the hover Archive button with a
-   * one-click Settle ("mark as completed") action; Settled rows keep Archive.
-   */
-  showStatusActions?: boolean;
+  inNamedSection: boolean;
   onCopyUrl?: (id: string) => void;
   onShareWithTeam?: (id: string) => void;
   onOpenPullRequest?: (request: SessionListPullRequestOpen) => void;
@@ -1421,6 +1417,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   onMoveToFocus,
   onBeginCustomSnooze,
   showSnoozeCountdown = false,
+  inNamedSection,
   onCopyUrl,
   onShareWithTeam,
   onOpenPullRequest,
@@ -1502,7 +1499,8 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
     showSnoozeCountdown && typeof item.snoozedUntil === 'number'
       ? formatSnoozeCountdown(item.snoozedUntil, nowMs)
       : null;
-  const canSnooze = !readOnly && typeof onSnooze === 'function';
+  const canSnooze =
+    !readOnly && typeof onSnooze === 'function' && (!item.isPinned || inNamedSection);
   const canSettle =
     !readOnly &&
     typeof onSettle === 'function' &&
@@ -1510,7 +1508,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   const showInlineSettle = canSettle && !isMobile;
   const showInlineArchive = canArchive && !isMobile && !showInlineSettle;
   const canMoveToFocus =
-    !readOnly && typeof onMoveToFocus === 'function' && statusGroup !== 'focus';
+    !readOnly && typeof onMoveToFocus === 'function' && (inNamedSection || statusGroup !== 'focus');
   const canCopyUrl = typeof onCopyUrl === 'function';
   // Copy URL stays available for private sessions (the link still works for
   // the owner); sharing is a separate menu item shown only while the
@@ -1876,6 +1874,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
           now={now}
           openedByOpener={openedByOpener}
           canTogglePin={canTogglePin}
+          isDefaultPin={Boolean(item.isPinned) && !inNamedSection}
           pinSectionMenu={pinSectionMenu}
           canSnooze={canSnooze}
           canSettle={canSettle}
@@ -1964,6 +1963,7 @@ function UpdatedItemRowMenuItems({
   now,
   openedByOpener,
   canTogglePin,
+  isDefaultPin,
   pinSectionMenu,
   canSnooze,
   canSettle,
@@ -1999,6 +1999,7 @@ function UpdatedItemRowMenuItems({
   now: Date;
   openedByOpener: Extract<SessionRowOpenedByTreeSlot, { kind: 'opener' }> | null;
   canTogglePin: boolean;
+  isDefaultPin: boolean;
   pinSectionMenu?: SidebarPinSectionMenu;
   canSnooze: boolean;
   canSettle: boolean;
@@ -2041,14 +2042,12 @@ function UpdatedItemRowMenuItems({
       />
       {canTogglePin ? (
         <ContextMenu.Item
-          icon={item.isPinned && !pinSectionMenu?.currentSectionId ? PinOff : Pin}
+          icon={isDefaultPin ? PinOff : Pin}
           onClick={() => {
-            onTogglePin?.(item.id, !item.isPinned || Boolean(pinSectionMenu?.currentSectionId));
+            onTogglePin?.(item.id, !isDefaultPin);
           }}
         >
-          {item.isPinned && !pinSectionMenu?.currentSectionId
-            ? contextMenuLabels.unpin
-            : contextMenuLabels.pin}
+          {isDefaultPin ? contextMenuLabels.unpin : contextMenuLabels.pin}
         </ContextMenu.Item>
       ) : null}
       {pinSectionMenu ? (

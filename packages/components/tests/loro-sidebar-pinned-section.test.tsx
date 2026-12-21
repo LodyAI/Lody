@@ -1716,6 +1716,24 @@ describe('LoroSidebar pinned section', () => {
       expect(carriedMenuItems.map((entry) => entry.textContent)).toContain('Archive Session');
     });
 
+    it('lets a named section return a row to Focus in workspace mode without pinning it', async () => {
+      const row = makeRow('named', { isPinned: true });
+      renderSidebar({
+        organizeMode: 'workspace',
+        pinnedItems: [row],
+        pinnedSections: [{ id: 'work', name: 'Work', items: [row] }],
+        onToggleUpdatedItemPinned: vi.fn(),
+        onMoveUpdatedItemToFocus: vi.fn(),
+        onSnoozeUpdatedItem: vi.fn(),
+        onSettleUpdatedItem: vi.fn(),
+      });
+      const labels = (await openRowContextMenu('named')).map((entry) => entry.textContent);
+      expect(labels).toEqual(
+        expect.arrayContaining(['Move to Focus', 'Later', 'Settle', 'Pin Session'])
+      );
+      expect(labels).not.toContain('Unpin Session');
+    });
+
     it('uses Settle across views and hides hover actions on mobile', async () => {
       const customRow = makeRow('custom-row', { isPinned: true });
       const sharedProps: Partial<LoroSidebarProps> = {

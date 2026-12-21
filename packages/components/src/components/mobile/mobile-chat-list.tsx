@@ -1190,15 +1190,16 @@ export function groupChats(
   splitSettled = true
 ): MobileChatBucket[] {
   const byId = new Map(chats.map((chat) => [chat.id, chat]));
-  const itemsOf = (rows: readonly StatusViewRow[]) =>
+  const itemsOf = (rows: readonly StatusViewRow[], defaultPin = false) =>
     flattenStatusViewRows(rows).flatMap((row) => {
       const item = byId.get(row.id);
       if (!item) return [];
       const unread = row.unread && !item.hasUnreadMessages;
-      if (!unread && !row.idle) return [item];
+      if (!unread && !row.idle && Boolean(item.isPinned) === defaultPin) return [item];
       return [
         {
           ...item,
+          isPinned: defaultPin,
           ...(unread ? { hasUnreadMessages: true } : {}),
           ...(row.idle ? { isIdle: true } : {}),
         },
@@ -1208,7 +1209,7 @@ export function groupChats(
   const ordered: MobileChatBucket[] = [];
   const pinnedIds = new Set<string>();
   for (const section of layout.pinned) {
-    const items = itemsOf(section.rows);
+    const items = itemsOf(section.rows, section.sectionId === null);
     for (const item of items) pinnedIds.add(item.id);
     if (items.length === 0 && section.sectionId === null && section.hiddenCount === 0) continue;
     ordered.push({
@@ -1258,7 +1259,7 @@ export function groupChats(
         !settledIds.has(chat.id) &&
         (sectionsLoaded || !chat.isPinned || !chat.pinSectionId)
     )
-    .map(withIdle);
+    .map((chat) => withIdle(chat.isPinned ? { ...chat, isPinned: false } : chat));
   /* One Settled section ends every non-status grouping. It mixes projects, so
      its rows name their own (except in the flat list, which is one project's). */
   const pushSettled = () => {

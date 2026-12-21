@@ -138,7 +138,7 @@ export type SlashHubSessionActions =
   | {
       isArchived: false;
       /** Must evaluate live status on each call so snooze expiry is never stale. */
-      getStatusGroup: () => StatusViewTier;
+      getStatusGroup: () => StatusViewTier | 'named';
       onSettle?: () => void | Promise<void>;
       onMoveToFocus?: () => void | Promise<void>;
       snooze?: {

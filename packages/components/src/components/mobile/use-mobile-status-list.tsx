@@ -242,7 +242,8 @@ export function useMobileStatusList({
     const { place, row, nested } = entry;
     const actions: MobileSessionMenuAction[] = [];
     const area = place.area.area;
-    if (row.canManage && area !== 'pinned') {
+    const defaultPin = place.area.area === 'pinned' && place.area.sectionId === null;
+    if (row.canManage && !defaultPin) {
       if (area !== 'focus')
         actions.push({
           id: 'move-to-focus',
@@ -256,15 +257,8 @@ export function useMobileStatusList({
         label: t('sessions.contextMenu.snooze', 'Later'),
         onClick: () => setLaterFor(sessionId),
       });
-      if (area !== 'settled')
-        actions.push({
-          id: 'settle',
-          icon: icon(CircleCheck),
-          label: t('sessions.contextMenu.settle', 'Settle'),
-          onClick: () => commands?.settle(sessionId),
-        });
-    } else if (row.canManage && chat.isPinned === true) {
-      // Settling a pinned conversation unpins it into Settled (the planner's rule).
+    }
+    if (row.canManage && area !== 'settled') {
       actions.push({
         id: 'settle',
         icon: icon(CircleCheck),
@@ -273,7 +267,7 @@ export function useMobileStatusList({
       });
     }
     if (row.canPrefer && rowActions?.onTogglePin) {
-      const pinned = place.area.area === 'pinned' && place.area.sectionId === null;
+      const pinned = defaultPin;
       actions.push({
         id: 'pin',
         icon: icon(pinned ? PinOff : Pin),

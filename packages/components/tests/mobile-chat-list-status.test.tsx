@@ -719,6 +719,27 @@ describe('pinned rows, parents and nested drags', () => {
     ).not.toBeNull();
   });
 
+  it('lets a child leave a named section without pinning it or moving its parent', () => {
+    render({
+      chats: [
+        item({ id: 'parent', isPinned: true, pinSectionId: 'work' }),
+        item({ id: 'child', isPinned: true, pinSectionId: 'work', openedByRowSessionId: 'parent' }),
+      ],
+      sections: [{ id: 'work', name: 'Work', orderKey: '80' }],
+    });
+    expect(rowElement('child').querySelector('[aria-label="pinned"]')).toBeNull();
+    longPress('child');
+    expect(sheetButtons()).toEqual(
+      expect.arrayContaining(['Later', 'Move to Focus', 'Pin Session'])
+    );
+    clickSheet('Move to Focus');
+    expect(currentHost.chats.find((chat) => chat.id === 'child')?.isPinned).toBe(false);
+    expect(
+      container.querySelector('[data-status-area="focus"][data-status-row-id="child"]')
+    ).not.toBeNull();
+    expect(rowElement('parent').getAttribute('data-status-section')).toBe('work');
+  });
+
   it('swipes Settle in both named and default sections', () => {
     render({
       chats: [
