@@ -694,14 +694,11 @@ fn verify_receipt_evidence(
 
     for entry in entries {
         let entry_sid = SessionId(entry.session_id.clone());
-        if let Ok(Some(meta)) = runtime
+        if let Ok(Some(links)) = runtime
             .deps
             .engine
-            .read_session_meta(&scope.workspace_id, &entry_sid)
-            && !meta
-                .linked_pull_requests
-                .iter()
-                .any(|link| link.url == entry.pr_url)
+            .read_effective_linked_pull_requests(&scope.workspace_id, &entry_sid)
+            && !links.iter().any(|link| link.url == entry.pr_url)
         {
             return Ok(EvidenceCheckResult::Superseded {
                 reason: "workflow_superseded",

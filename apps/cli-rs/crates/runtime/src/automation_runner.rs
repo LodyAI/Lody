@@ -1081,12 +1081,20 @@ async fn build_session_read_views(
     session_id: &SessionId,
     now_ms: i64,
 ) -> (Option<SessionMetaSnapshot>, Value, Value) {
-    let meta_opt = runtime
+    let mut meta_opt = runtime
         .deps
         .engine
         .read_session_meta(workspace_id, session_id)
         .ok()
         .flatten();
+    if let Some(meta) = meta_opt.as_mut()
+        && let Ok(Some(links)) = runtime
+            .deps
+            .engine
+            .read_effective_linked_pull_requests(workspace_id, session_id)
+    {
+        meta.linked_pull_requests = links;
+    }
     let status_json = runtime
         .build_automation_session_snapshot(workspace_id, session_id, now_ms)
         .await;

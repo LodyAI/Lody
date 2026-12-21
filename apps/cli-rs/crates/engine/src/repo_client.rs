@@ -235,18 +235,37 @@ impl EnginePort for RepoEngineClient {
         let Some(fields) = read_session_meta_fields(&self.hub, workspace_id, &session_id.0)? else {
             return Ok(None);
         };
-        let mut snapshot = meta_fields_to_snapshot(workspace_id, &session_id.0, &fields);
-        if snapshot.linked_pull_requests.is_empty()
-            && let Some(parent) = fields
-                .get("parentSessionId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|parent| !parent.is_empty())
-            && let Some(parent_fields) = read_session_meta_fields(&self.hub, workspace_id, parent)?
-        {
-            snapshot.linked_pull_requests = resolve_session_pull_request_links(&parent_fields);
+        Ok(Some(meta_fields_to_snapshot(
+            workspace_id,
+            &session_id.0,
+            &fields,
+        )))
+    }
+
+    fn read_effective_linked_pull_requests(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<Option<Vec<lody_ports::SessionPullRequestLink>>> {
+        let Some(fields) = read_session_meta_fields(&self.hub, workspace_id, &session_id.0)? else {
+            return Ok(None);
+        };
+        let own = resolve_session_pull_request_links(&fields);
+        if !own.is_empty() {
+            return Ok(Some(own));
         }
-        Ok(Some(snapshot))
+        let Some(parent) = fields
+            .get("parentSessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|parent| !parent.is_empty())
+        else {
+            return Ok(Some(Vec::new()));
+        };
+        let Some(parent_fields) = read_session_meta_fields(&self.hub, workspace_id, parent)? else {
+            return Ok(Some(Vec::new()));
+        };
+        Ok(Some(resolve_session_pull_request_links(&parent_fields)))
     }
 
     fn list_session_metas(

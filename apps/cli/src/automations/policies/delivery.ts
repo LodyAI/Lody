@@ -98,10 +98,12 @@ export type DeliveryStepDecision =
 
 export type DeliveryStep = DeliveryStepDecision['step'];
 
+const LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON = 'guard:delivery_workspace_unpushed';
+
 type DeliveryLastStepBase = {
   eventId: string;
   blockedSince?: number;
-  /** Legacy timestamp of a workspace-pending deferral before workspace state stopped blocking delivery. */
+  /** Latest legacy workspace-pending block timestamp, retained across guard retries. */
   workspacePendingAt?: number;
 };
 
@@ -340,7 +342,7 @@ export function decideDelivery(input: {
   if (input.lastStep?.state === 'stopped')
     return emit(lastUrl, { state: 'stalled', reason: 'stopped' });
   if (input.lastStep?.state === 'blocked') {
-    if (last && input.lastStep.reason === 'guard:delivery_workspace_unpushed') {
+    if (last && input.lastStep.reason === LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON) {
       if (
         last.step === 'merge' &&
         last.workspacePendingAt !== undefined &&
@@ -718,7 +720,7 @@ function isUnsentStep(ledger: AutomationLedger, eventId: string): boolean {
   const resumableBlock =
     outcome.state === 'blocked' &&
     (outcome.transient === true ||
-      outcome.reason === 'guard:delivery_workspace_unpushed' ||
+      outcome.reason === LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON ||
       outcome.reason === 'guard:delivery_ci_pending');
   if (outcome.state !== 'outstanding' && !resumableBlock) {
     return false;
@@ -840,7 +842,7 @@ export function advanceDelivery(input: {
     for (const receipt of ledger.eventReceipts(DELIVERY_EVENT_SOURCE, stepEventId)) {
       if (
         receipt.state === 'blocked' &&
-        (receipt.reason === 'guard:delivery_workspace_unpushed' ||
+        (receipt.reason === LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON ||
           receipt.reason === 'guard:delivery_ci_pending') &&
         (receipt.retryAt ?? 0) > now &&
         deliveryStepCurrent(ledger, meta.id, stepEventId).value !== 'unknown'
@@ -996,14 +998,25 @@ export function deliveryStepCurrent(
       ) {
         return { value: 'no', reason: 'delivery_pr_changed' };
       }
-      const workspaceBlockedAt =
-        step.workspacePendingAt ??
-        ledger
-          .eventReceipts(DELIVERY_EVENT_SOURCE, eventId)
-          .find(
-            (receipt) =>
-              receipt.state === 'blocked' && receipt.reason === 'guard:delivery_workspace_unpushed'
-          )?.updatedAt;
+      let workspaceBlockedAt = step.workspacePendingAt;
+      for (const receipt of ledger.eventReceipts(DELIVERY_EVENT_SOURCE, eventId)) {
+        if (
+          (receipt.state === 'blocked' || receipt.state === 'waiting') &&
+          receipt.reason === LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON &&
+          (workspaceBlockedAt === undefined || receipt.updatedAt > workspaceBlockedAt)
+        ) {
+          workspaceBlockedAt = receipt.updatedAt;
+        }
+      }
+      if (workspaceBlockedAt !== undefined && step.workspacePendingAt !== workspaceBlockedAt) {
+        const checkpoint = ledger.checkpoint(deliveryCheckpointId(sessionId));
+        writeDeliveryProgress(
+          ledger,
+          sessionId,
+          { ...progress, lastStep: { ...step, workspacePendingAt: workspaceBlockedAt } },
+          Math.max(workspaceBlockedAt, checkpoint?.observedAt ?? 0)
+        );
+      }
       if (workspaceBlockedAt !== undefined && pr.observedAt <= workspaceBlockedAt) {
         return { value: 'unknown', reason: 'delivery_ci_pending' };
       }

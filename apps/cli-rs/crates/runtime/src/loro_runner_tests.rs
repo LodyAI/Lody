@@ -2651,6 +2651,248 @@ async fn delivery_on_child_tab_uses_owner_pr_instead_of_creating_one() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_waiting_guard_keeps_stale_merge_blocked_across_retries() {
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_kernel::{
+        DeliveryGuardOutcome, DeliveryGuardUnknownReason, delivery_checkpoint_id,
+        pull_request_checkpoint_id,
+    };
+    use lody_ports::{AutomationReceiptPatch, AutomationReceiptState, AutomationStorePort};
+    use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("m_legacy_retry".to_string());
+    let ws = WorkspaceId("ws_legacy_retry".to_string());
+    let sid = SessionId("legacy-retry".to_string());
+    let uid = lody_ports::UserId("u_legacy_retry".to_string());
+    let pr_url = "https://github.com/org/repo/pull/9".to_string();
+    let head = "b".repeat(40);
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: lody_ports::SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: vec![lody_ports::SessionPullRequestLink {
+                url: pr_url.clone(),
+                status: "open".to_string(),
+            }],
+        })
+        .unwrap();
+    let store = Arc::new(SqliteAutomationStore::new(
+        SqliteDataLayout::with_machine_id(temp.path(), mid.0.clone()),
+    ));
+    let scope = lody_ports::AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+    store
+        .configure_session_settings(
+            &scope,
+            &sid,
+            &uid,
+            &json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true } }),
+            1_000,
+        )
+        .unwrap();
+    let rule = store
+        .list_enabled_policy_rules(&scope, "auto-deliver")
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("auto-deliver rule");
+    let pr_cp_id = pull_request_checkpoint_id(&sid.0, &pr_url);
+    let write_pr_snapshot = |observed_at: i64| {
+        store
+            .write_source_checkpoint(
+                &scope,
+                &pr_cp_id,
+                &json!({
+                    "v": 1,
+                    "revision": "rev_passed",
+                    "observedAt": observed_at,
+                    "data": {
+                        "provider": "github",
+                        "prUrl": pr_url,
+                        "repoFullName": "org/repo",
+                        "prNumber": 9,
+                        "status": "open",
+                        "headSha": head,
+                        "checks": "passed",
+                        "mergeability": "clean"
+                    }
+                }),
+            )
+            .unwrap();
+    };
+    write_pr_snapshot(100);
+    store
+        .write_source_checkpoint(
+            &scope,
+            &delivery_checkpoint_id(&sid.0),
+            &json!({
+                "v": 1,
+                "revision": "legacy_merge",
+                "observedAt": 101,
+                "data": {
+                    "epoch": 1,
+                    "prUrl": pr_url,
+                    "prUrls": [pr_url],
+                    "mergeHeads": [head],
+                    "lastStep": {
+                        "eventId": "ev-legacy",
+                        "step": "merge",
+                        "prUrl": pr_url,
+                        "headSha": head,
+                        "mergeMethod": "auto"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+    let event = json!({
+        "id": "ev-legacy",
+        "source": lody_kernel::DELIVERY_EVENT_SOURCE,
+        "type": lody_kernel::DELIVERY_EVENT_TYPE,
+        "version": 1,
+        "subject": format!("session/{}", sid.0),
+        "observedAt": 102,
+        "scope": { "workspaceId": ws.0, "sessionId": sid.0 },
+        "data": { "step": "merge" },
+        "provenance": "command",
+        "completeness": "observed",
+        "correlationId": format!("auto-delivery/{}/1", sid.0),
+        "depth": 0
+    });
+    let receipt = store
+        .publish_delivery_step_receipt(&scope, &rule, &event, "merge", 102)
+        .unwrap()
+        .expect("delivery receipt");
+    let update_receipt = |state: AutomationReceiptState, reason: &str, updated_at: i64| {
+        store
+            .update_receipt(
+                &scope,
+                &receipt.id,
+                &AutomationReceiptPatch {
+                    state,
+                    reason: Some(reason.to_string()),
+                    turn_id: receipt.turn_id.clone(),
+                    attempts: receipt.attempts,
+                    retry_at: Some(20_000),
+                    now_ms: updated_at,
+                },
+            )
+            .unwrap();
+        store
+            .get_receipt(&scope, &receipt.id)
+            .unwrap()
+            .expect("updated receipt")
+    };
+
+    let runtime = crate::DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid)),
+            default_cwd: temp.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::new(NoopHistory),
+            inbox: Arc::new(NoopInbox),
+            projects: Arc::new(NoopProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::clone(&store) as Arc<dyn AutomationStorePort>,
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(NoopDiff),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(NoopAcp),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(NoopWorktree),
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    );
+    let guard = |receipt: &lody_ports::AutomationReceiptRecord| {
+        crate::delivery_runner::check_delivery_step_guard(&runtime, &scope, receipt)
+            .unwrap()
+            .unwrap()
+    };
+    let persisted_timestamp = || {
+        store
+            .read_source_checkpoint(&scope, &delivery_checkpoint_id(&sid.0))
+            .unwrap()
+            .expect("progress")
+            .pointer("/data/lastStep/workspacePendingAt")
+            .and_then(Value::as_i64)
+    };
+
+    let legacy_receipt = update_receipt(
+        AutomationReceiptState::Waiting,
+        lody_kernel::DELIVERY_LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON,
+        105,
+    );
+    assert_eq!(
+        guard(&legacy_receipt),
+        DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::CiPending)
+    );
+    assert_eq!(persisted_timestamp(), Some(105));
+
+    // A newer legacy Waiting receipt timestamp wins over the older persisted progress timestamp.
+    let newer_legacy_receipt = update_receipt(
+        AutomationReceiptState::Waiting,
+        lody_kernel::DELIVERY_LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON,
+        110,
+    );
+    assert_eq!(
+        guard(&newer_legacy_receipt),
+        DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::CiPending)
+    );
+    assert_eq!(persisted_timestamp(), Some(110));
+
+    // Once dispatch replaces the receipt reason, the persisted timestamp still blocks a stale observation.
+    let retried_receipt = update_receipt(
+        AutomationReceiptState::Waiting,
+        "guard:delivery_ci_pending",
+        111,
+    );
+    write_pr_snapshot(106);
+    assert_eq!(
+        guard(&retried_receipt),
+        DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::CiPending)
+    );
+    write_pr_snapshot(110);
+    assert_eq!(
+        guard(&retried_receipt),
+        DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::CiPending)
+    );
+    write_pr_snapshot(111);
+    assert_eq!(guard(&retried_receipt), DeliveryGuardOutcome::Current);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn meta_scan_unavailable_preserves_live_session_slot_and_skips_tombstone_worktree_cleanup() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

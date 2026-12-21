@@ -240,6 +240,17 @@ pub trait EnginePort: Send + Sync {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<SessionMetaSnapshot>>;
+    /// Read-only PR linkage for a Session, including owner linkage for child Tabs.
+    /// Writable `SessionMetaSnapshot` keeps only the Session's own links.
+    fn read_effective_linked_pull_requests(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<Option<Vec<SessionPullRequestLink>>> {
+        Ok(self
+            .read_session_meta(workspace_id, session_id)?
+            .map(|meta| meta.linked_pull_requests))
+    }
     fn list_session_metas(
         &self,
         _workspace_id: &WorkspaceId,

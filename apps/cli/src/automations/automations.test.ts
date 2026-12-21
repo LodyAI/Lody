@@ -2790,7 +2790,7 @@ describe('Auto delivery', () => {
     }
   });
 
-  it('keeps a legacy workspace-blocked merge waiting for a fresh observation', () => {
+  it('keeps a legacy workspace-blocked merge waiting for a fresh observation across guard retries', () => {
     const opts = { fixCi: true, resolveConflicts: true, merge: true };
     const ledger = enabled(opts);
     try {
@@ -2805,49 +2805,65 @@ describe('Auto delivery', () => {
         { state: 'blocked', reason: 'guard:delivery_workspace_unpushed', retryAt: 20_000 },
         105
       );
-      const progress = required(readDeliveryProgress(ledger, 'session'));
-      ledger.observe(
-        deliveryCheckpointId('session'),
-        {
-          revision: 'legacy-workspace-pending',
-          observedAt: 105,
-          data: {
-            ...progress,
-            lastStep: { ...progress.lastStep, workspacePendingAt: 105 },
-          },
-        },
-        []
-      );
 
-      const stale = advanceDelivery({ ledger, meta: linked, options: opts, now: 106 });
-      expect(stale.status).toEqual({ state: 'ci', prUrl });
+      // The guard persists the legacy block timestamp before the engine can replace the receipt reason.
       expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
         value: 'unknown',
         reason: 'delivery_ci_pending',
       });
+      expect(readDeliveryProgress(ledger, 'session')?.lastStep).toMatchObject({
+        workspacePendingAt: 105,
+      });
+
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'guard:delivery_ci_pending', retryAt: 20_000 },
+        106
+      );
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
+
+      // A later legacy receipt timestamp wins over the older persisted progress timestamp.
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'guard:delivery_workspace_unpushed', retryAt: 20_000 },
+        110
+      );
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
+      expect(readDeliveryProgress(ledger, 'session')?.lastStep).toMatchObject({
+        workspacePendingAt: 110,
+      });
+
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'guard:delivery_ci_pending', retryAt: 20_000 },
+        111
+      );
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 106);
+      const stale = advanceDelivery({ ledger, meta: linked, options: opts, now: 112 });
+      expect(stale.status).toEqual({ state: 'ci', prUrl });
       expect(ledger.receipt(receipt.id)?.retryAt).toBe(20_000);
 
-      // The blocked receipt timestamp alone still requires a fresh observation after upgrade.
-      ledger.observe(
-        deliveryCheckpointId('session'),
-        { revision: 'legacy-without-progress-timestamp', observedAt: 106, data: progress },
-        []
-      );
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 110);
       expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
         value: 'unknown',
         reason: 'delivery_ci_pending',
       });
-
-      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 110);
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 111);
       expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
         value: 'yes',
         reason: 'delivery_current',
       });
-      expect(advanceDelivery({ ledger, meta: linked, options: opts, now: 111 }).status).toEqual({
-        state: 'merge',
-        prUrl,
-      });
-      expect(ledger.receipt(receipt.id)?.retryAt).toBe(111);
+      advanceDelivery({ ledger, meta: linked, options: opts, now: 114 });
+      expect(ledger.receipt(receipt.id)?.retryAt).toBe(114);
     } finally {
       ledger.close();
     }

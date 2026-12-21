@@ -348,11 +348,18 @@ pub async fn collect_workspace_pr_poll_targets(
                 }
             }
         }
+        let linked_pull_requests = runtime
+            .deps
+            .engine
+            .read_effective_linked_pull_requests(workspace_id, &sid)
+            .ok()
+            .flatten()
+            .unwrap_or(m.linked_pull_requests);
         sessions.push(MachinePrPollSessionMeta {
             session_id: sid,
             owner_user_id: m.owner_user_id,
             parent_session_id,
-            linked_pull_requests: m.linked_pull_requests,
+            linked_pull_requests,
             unlinked_pr_keys,
             pr_link_raw_keys,
         });

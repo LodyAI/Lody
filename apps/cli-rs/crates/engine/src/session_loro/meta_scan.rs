@@ -76,7 +76,6 @@ fn is_snapshot_meta_field(field: &str) -> bool {
             | "latestUserMsgId"
             | "lastHandledUserMsgId"
             | "project"
-            | "parentSessionId"
             | "pullRequests"
             | "linkedPullRequests"
     ) || field.starts_with("prLink:")
@@ -573,32 +572,16 @@ pub(crate) fn list_session_meta_snapshots_paged(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
 ) -> PortResult<Vec<SessionMetaSnapshot>> {
-    let mut parent_by_session = BTreeMap::new();
-    let mut links_by_session = BTreeMap::new();
-    let mut snapshots: Vec<SessionMetaSnapshot> = stream_session_meta_rooms_paged(
+    stream_session_meta_rooms_paged(
         hub,
         workspace_id,
         false,
         None,
         is_snapshot_meta_field,
         |sid, _is_active, fields, out: &mut Vec<SessionMetaSnapshot>| {
-            let snapshot = meta_fields_to_snapshot(workspace_id, sid, fields);
-            if let Some(parent) = non_empty_trimmed_str(fields.get("parentSessionId")) {
-                parent_by_session.insert(sid.to_owned(), parent);
-            }
-            links_by_session.insert(sid.to_owned(), snapshot.linked_pull_requests.clone());
-            out.push(snapshot);
+            out.push(meta_fields_to_snapshot(workspace_id, sid, fields));
         },
-    )?;
-    for snapshot in &mut snapshots {
-        if snapshot.linked_pull_requests.is_empty()
-            && let Some(parent) = parent_by_session.get(&snapshot.session_id.0)
-            && let Some(links) = links_by_session.get(parent)
-        {
-            snapshot.linked_pull_requests = links.clone();
-        }
-    }
-    Ok(snapshots)
+    )
 }
 
 /// Streams slim PR-polling projections for active, non-archived sessions owned by `machine_id`.

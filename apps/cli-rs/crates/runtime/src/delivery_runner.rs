@@ -185,6 +185,36 @@ fn step_outcome_for_event(
     receipt_outcome(&latest)
 }
 
+fn legacy_workspace_blocked_at(
+    store: &dyn AutomationStorePort,
+    scope: &AutomationWorkspaceScope,
+    event_id: &str,
+    receipt: &AutomationReceiptRecord,
+    progress: Option<&DeliveryProgress>,
+) -> Option<i64> {
+    let mut latest = progress
+        .and_then(|p| p.last_step.as_ref())
+        .and_then(|step| step.workspace_pending_at);
+    let mut consider = |candidate: &AutomationReceiptRecord| {
+        if matches!(
+            candidate.state,
+            AutomationReceiptState::Blocked | AutomationReceiptState::Waiting
+        ) && candidate.reason.as_deref()
+            == Some(lody_kernel::DELIVERY_LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON)
+        {
+            latest = Some(latest.map_or(candidate.updated_at, |at| at.max(candidate.updated_at)));
+        }
+    };
+    for candidate in store
+        .find_event_receipts(scope, DELIVERY_EVENT_SOURCE, event_id)
+        .unwrap_or_default()
+    {
+        consider(&candidate);
+    }
+    consider(receipt);
+    latest
+}
+
 /// Checks whether a `lody/auto-delivery` receipt is still valid at dispatch time.
 pub(crate) fn check_delivery_step_guard(
     runtime: &DaemonRuntime,
@@ -205,7 +235,7 @@ pub(crate) fn check_delivery_step_guard(
         )));
     };
     let store = runtime.deps.automation_store.as_ref();
-    let progress = read_delivery_progress(store, scope, &sid.0);
+    let mut progress = read_delivery_progress(store, scope, &sid.0);
     let settings = store
         .read_session_settings(scope, sid)
         .unwrap_or(Value::Null);
@@ -213,15 +243,30 @@ pub(crate) fn check_delivery_step_guard(
         .get("autoDeliver")
         .filter(|v| v.is_object())
         .and_then(|v| serde_json::from_value::<AutoDeliverOptions>(v.clone()).ok());
+    let legacy_blocked_at =
+        legacy_workspace_blocked_at(store, scope, event_id, receipt, progress.as_ref());
+    if let Some(blocked_at) = legacy_blocked_at
+        && let Some(ref mut current) = progress
+        && let Some(step) = current
+            .last_step
+            .as_mut()
+            .filter(|step| step.event_id == event_id)
+        && step.workspace_pending_at != Some(blocked_at)
+    {
+        step.workspace_pending_at = Some(blocked_at);
+        write_delivery_progress(
+            store,
+            scope,
+            &sid.0,
+            current,
+            runtime.deps.clock.now_epoch_ms().as_i64(),
+        )?;
+    }
     let pr = progress
         .as_ref()
         .and_then(|p| p.last_step.as_ref())
         .and_then(|s| s.pr_url.as_deref())
         .and_then(|url| read_pull_request_snapshot(store, scope, &sid.0, url));
-    let legacy_blocked_at = (receipt.state == AutomationReceiptState::Blocked
-        && receipt.reason.as_deref()
-            == Some(lody_kernel::DELIVERY_LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON))
-    .then_some(receipt.updated_at);
     Ok(Some(delivery_step_current(
         progress.as_ref(),
         options.as_ref(),
@@ -370,7 +415,13 @@ pub(crate) async fn advance_workspace_delivery(
                 let mut prs = HashMap::new();
                 let mut seen = HashSet::new();
                 let mut all_unfinished = Vec::new();
-                for linked in &meta.linked_pull_requests {
+                let linked_pull_requests = rt_clone
+                    .deps
+                    .engine
+                    .read_effective_linked_pull_requests(&ws_clone, &sid)
+                    .unwrap_or_else(|_| Some(meta.linked_pull_requests.clone()))
+                    .unwrap_or_default();
+                for linked in &linked_pull_requests {
                     let key = linked.url.trim().to_ascii_lowercase();
                     if key.is_empty() || !seen.insert(key) {
                         continue;
