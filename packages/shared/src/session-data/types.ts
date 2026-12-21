@@ -197,7 +197,8 @@ export interface SessionHistoryReader {
   ): readonly SessionTurnRead[] | Promise<readonly SessionTurnRead[]>;
   /** Display-only turn: run.items contains at most the latest step's small
    * summary, not a transcript. Never use this for export, copy, hashes or writes.
-   * Command output may resolve on first access while the reader is alive.
+   * Long assistant turns can resolve nested fields on demand while the reader
+   * is alive. Only recent bodies are retained. Use authoritative reads for snapshots.
    * Returned values may be structurally shared; treat them as read-only.
    * Advertise only together with readSubagentRun. */
   readTurnForDisplay?(turnId: string): SessionTurnRead | Promise<SessionTurnRead>;

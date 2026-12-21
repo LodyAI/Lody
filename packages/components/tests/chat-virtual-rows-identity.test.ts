@@ -1,6 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { LoroDoc, LoroText, type LoroList, type LoroMap } from 'loro-crdt';
+import { createLoroSessionData } from '@lody/shared/session-data';
+import { createHistoryWriter } from '@lody/shared/history-writer';
+import { summarizeTurn } from '../src/lib/conversation-view/turn-summary';
+import { fenceOrdinal } from '../src/plugins/transcript-surfaces';
+import { describe, expect, it, vi } from 'vitest';
 import type { MessageContent, SessionHistoryParsed, SessionId } from '@lody/shared';
-import { getTextContentFromMessageItems } from '../src/components/ai-gui/message-copy';
+import {
+  collectReplyText,
+  getTextContentFromMessageItems,
+} from '../src/components/ai-gui/message-copy';
 import {
   extractSearchBlocksForMessage,
   getMessageItemPrefix,
@@ -122,6 +130,82 @@ describe('Thought visibility', () => {
         },
       ],
     ]);
+
+  it('loads offscreen prose only on demand and keeps search, copy and fence ids aligned after scrolling and edits', async () => {
+    const doc = new LoroDoc();
+    const writer = createHistoryWriter(doc);
+    const id = 'virtual-prose';
+    const prose = Array.from({ length: 260 }, (_, i) => ({
+      type: 'text' as const,
+      text: i === 76 ? '~~~js\nfirst\n~~~\n```ts\nsecond\n```' : `step ${i} 🙂`,
+    }));
+    const command = {
+      type: 'tool_call' as const,
+      toolCallId: 'cmd',
+      kind: 'execute' as const,
+      status: 'completed' as const,
+      content: [{ type: 'terminal_output' as const, output: 'private tool output' }],
+    };
+    const items = [...prose, command, { type: 'text' as const, text: '```report\nlast\n```' }];
+    writer.append({ id, role: 'assistant', timestamp: 'synthetic', finished: true, items });
+    doc.commit();
+    const data = createLoroSessionData({ doc, sessionId, writer });
+    const stored = (doc.getList('history').get(0) as LoroMap).get('items') as LoroList;
+    const hidden = (stored.get(76) as LoroMap).get('text') as LoroText;
+    const original = LoroText.prototype.toJSON;
+    let allowHidden = false;
+    const guard = vi
+      .spyOn(LoroText.prototype, 'toJSON')
+      .mockImplementation(function (this: LoroText) {
+        if (!allowHidden && this.id === hidden.id)
+          throw new Error('Loaded offscreen text before demand');
+        return original.call(this);
+      });
+    const read = async () => {
+      const result = await data.history.readTurnForDisplay(id);
+      if (result.state !== 'ready' || !result.turn.items) throw new Error('missing long reply');
+      return result.turn.items as MessageContent[];
+    };
+    try {
+      const projected = await read();
+      expect(summarizeTurn({ items: projected })).toEqual(summarizeTurn({ items }));
+      const args = fixture(id, projected, true);
+      expect(visibleContents(buildChatVirtualRows(args))).toEqual(items.slice(-1));
+      const expanded = buildChatVirtualRows({
+        ...args,
+        selectionLayouts: expansion(id, {}, { [`segment:${id}:0`]: true }),
+      });
+      expect(visibleContents(expanded).at(-1)).toEqual(items.at(-1));
+      allowHidden = true;
+      expect(projected[76]).toEqual(items[76]);
+      const asTurn = (values: MessageContent[]) => ({
+        id,
+        role: 'assistant' as const,
+        timestamp: 'synthetic',
+        items: values,
+      });
+      expect(extractSearchBlocksForMessage(asTurn(projected), 3)).toEqual(
+        extractSearchBlocksForMessage(asTurn(items), 3)
+      );
+      expect(await collectReplyText(projected)).toBe(getTextContentFromMessageItems(items));
+      expect(fenceOrdinal(projected, 261)).toBe(2);
+      expect(fenceOrdinal(projected, 76)).toBe(0);
+      expect(projected[76]).toEqual(items[76]);
+      hidden.update('replaced');
+      doc.commit();
+      const changed = await read();
+      expect(fenceOrdinal(changed, 261)).toBe(0);
+      expect(extractSearchBlocksForMessage(asTurn(changed), 3)[76]).toMatchObject({
+        text: 'replaced',
+        itemIndex: 76,
+      });
+      expect(getTextContentFromMessageItems(changed)).toContain('replaced');
+    } finally {
+      guard.mockRestore();
+      data.dispose();
+      doc.free();
+    }
+  });
 
   it('keeps folded prose searchable and copyable without opening command output', () => {
     const id = 'deferred';

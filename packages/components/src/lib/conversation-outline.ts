@@ -1,3 +1,4 @@
+import { displayItemHints } from '@lody/shared';
 import type { MessageContent, SessionHistoryParsed } from '@lody/shared';
 import type { TurnIndexRow } from './conversation-view/types';
 import { getSearchableMarkdownText } from './session-chat-search';
@@ -77,6 +78,14 @@ export type ConversationOutlineWeight = 0 | 1 | 2 | 3;
  */
 const WEIGHT_THRESHOLDS = { light: 700, medium: 1_500, heavy: 3_000 } as const;
 
+export const PLACEHOLDER_CHARS_PER_LINE = 88;
+export const MAX_ASSISTANT_LINES = 60;
+// Further prose cannot change either the outline weight or placeholder height.
+export const SUMMARY_PROSE_LIMIT = Math.max(
+  WEIGHT_THRESHOLDS.heavy,
+  PLACEHOLDER_CHARS_PER_LINE * MAX_ASSISTANT_LINES
+);
+
 export interface ConversationOutlineEntry {
   /** Stable across rebuilds: the id of the message the round starts at. */
   readonly key: string;
@@ -146,10 +155,15 @@ export const proseLengthOf = (message: Pick<SessionHistoryParsed, 'items'>): num
   let total = 0;
   for (const item of message.items) {
     if (item.type === 'text' || item.type === 'thought') {
-      total += typeof item.text === 'string' ? item.text.length : 0;
+      total +=
+        displayItemHints(item)?.proseLength?.() ??
+        (typeof item.text === 'string' ? item.text.length : 0);
     } else if (item.type === 'proposed_plan') {
-      total += typeof item.markdown === 'string' ? item.markdown.length : 0;
+      total +=
+        displayItemHints(item)?.proseLength?.() ??
+        (typeof item.markdown === 'string' ? item.markdown.length : 0);
     }
+    if (total >= SUMMARY_PROSE_LIMIT) return SUMMARY_PROSE_LIMIT;
   }
   return total;
 };

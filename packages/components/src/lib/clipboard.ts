@@ -86,6 +86,34 @@ export const writeTextToClipboard = async (
   }
 };
 
+/**
+ * Start a browser write in the click handler even when collecting a long
+ * reply takes several frames. Hosts without promised clipboard data need the
+ * synchronous path so they do not lose user activation.
+ */
+export async function writePreparedTextToClipboard(
+  prepare: () => Promise<string>,
+  immediate: () => string,
+  ownerWindow?: Window
+): Promise<boolean> {
+  const scope = ownerWindow ?? globalThis.window;
+  const ctor = (scope as Window & { ClipboardItem?: typeof ClipboardItem })?.ClipboardItem;
+  if (nativeClipboard(ownerWindow)) return writeTextToClipboard(await prepare(), ownerWindow);
+  if (!ctor || !scope?.navigator?.clipboard?.write)
+    return writeTextToClipboard(immediate(), ownerWindow);
+  const text = prepare();
+  try {
+    await scope.navigator.clipboard.write([
+      new ctor({
+        'text/plain': text.then((value) => new Blob([value], { type: 'text/plain' })),
+      }),
+    ]);
+    return true;
+  } catch {
+    return writeTextToClipboard(await text, ownerWindow);
+  }
+}
+
 /** Read plain text from the clipboard; `null` when empty or access is denied. */
 export const readTextFromClipboard = async (ownerWindow?: Window): Promise<string | null> => {
   try {

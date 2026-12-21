@@ -1,3 +1,4 @@
+import type { MessageContent } from '@lody/shared';
 import type { SessionRef, ObservedToolCall } from '@lody/plugin-sdk';
 import { clientDiagnostics } from './client-diagnostics';
 import { Fragment, useEffect, useSyncExternalStore, useState, type ReactNode } from 'react';
@@ -161,6 +162,22 @@ export function fences(text: string) {
   }
   return parts;
 }
+// Item arrays are immutable display snapshots. Keep just prefix counts,
+// and only scan as far as a block renderer actually needs.
+const fencePrefixes = new WeakMap<readonly MessageContent[], number[]>();
+export function fenceOrdinal(items: readonly MessageContent[], index: number): number {
+  let prefix = fencePrefixes.get(items);
+  if (!prefix) {
+    prefix = [0];
+    fencePrefixes.set(items, prefix);
+  }
+  for (let i = prefix.length - 1; i < index; i++) {
+    const item = items[i];
+    prefix.push(prefix[i]! + (item?.type === 'text' ? fences(item.text).length : 0));
+  }
+  return prefix[index]!;
+}
+
 type Target = { session: SessionRef; project?: MessageBlockRenderProps['project'] };
 function BlockContent({
   slot,
@@ -184,7 +201,7 @@ export function TranscriptMarkdown({
   target?: Target;
   text: string;
   turnId: string;
-  ordinal: number;
+  ordinal: number | (() => number);
   streaming: boolean;
   render: (text: string, prose: boolean) => ReactNode;
 }) {
@@ -194,10 +211,10 @@ export function TranscriptMarkdown({
   if (!target || !available.length) return render(text, true);
   let last = 0;
   const nodes: ReactNode[] = [];
-  for (const f of fences(text)) {
-    const blockId = `${turnId}:block:${ordinal++}`;
+  for (const [offset, f] of fences(text).entries()) {
     const slot = available.find((s) => s.kind === 'block' && s.spec.languages.includes(f.language));
     if (slot?.kind !== 'block') continue;
+    const blockId = `${turnId}:block:${(typeof ordinal === 'function' ? ordinal() : ordinal) + offset}`;
     if (f.start > last)
       nodes.push(
         <Fragment key={'before:' + blockId}>{render(text.slice(last, f.start), true)}</Fragment>

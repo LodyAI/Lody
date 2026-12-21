@@ -38,7 +38,8 @@ import {
   themeRadius,
   themeSpace,
 } from '../../style/theme-scale.stylex';
-import { useWindowClipboard } from '@/lib/popup-window-context';
+import { writePreparedTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard, usePopupWindow } from '@/lib/popup-window-context';
 import {
   type ComponentPropsWithoutRef,
   type ComponentType,
@@ -85,6 +86,8 @@ import {
   extractTurnAttachmentMentionItems,
   getCopyTextFromMessageItems,
   getTextContentFromMessageItems,
+  hasCopyableProse,
+  collectReplyText,
   getMessageQuoteEditDraft,
   getUserTextRenderSlice,
   hasTextContentFromMessageItems,
@@ -419,7 +422,11 @@ import {
 } from '@/lib/session-chat-search';
 
 import { PluginSessionActions } from '../../plugins/shell-surfaces';
-import { fences, TranscriptMarkdown, TranscriptTool } from '../../plugins/transcript-surfaces';
+import {
+  fenceOrdinal,
+  TranscriptMarkdown,
+  TranscriptTool,
+} from '../../plugins/transcript-surfaces';
 import { eventRefs, toolFact } from '../../plugins/session-events';
 import type { ObservedToolCall } from '@lody/plugin-sdk';
 function useTranscriptTarget(sessionId: SessionId) {
@@ -439,7 +446,7 @@ function PluginMarkdown({
 }: React.ComponentProps<typeof MarkdownBlock> & {
   sessionId: SessionId;
   turnId: string;
-  ordinal: number;
+  ordinal: number | (() => number);
 }) {
   const target = useTranscriptTarget(sessionId);
   return (
@@ -2555,7 +2562,7 @@ const shouldRenderAssistantFooter = ({
   if (message.finished !== true) return false;
   const visibleContentItems = renderEntries.map((entry) => entry.content);
   return (
-    getTextContentFromMessageItems(visibleContentItems).trim().length > 0 ||
+    hasCopyableProse(visibleContentItems) ||
     fileDiffs.length > 0 ||
     hasAssistantTurnConfigInfo(message) ||
     (typeof message.endedAt === 'number' && Number.isFinite(message.endedAt)) ||
@@ -8391,14 +8398,8 @@ export const AssistantTurnFooter = ({
   const isMobile = useIsMobile();
   const mobileActionsRevealed = useMobileMessageActionsRevealed(message.id);
   const [didCopy, setDidCopy] = useState(false);
-  const textContent = useMemo(
-    () =>
-      getTextContentFromMessageItems(
-        buildAssistantMessageRenderItems(message.items).map((entry) => entry.content)
-      ),
-    [message.items]
-  );
-  const hasCopyableText = textContent.trim().length > 0;
+  const ownerWindow = usePopupWindow()?.ownerWindow;
+  const hasCopyableText = useMemo(() => hasCopyableProse(message.items), [message.items]);
   const copyWorkspaceId = useSessionCopyWorkspaceId();
   const fileDiffs = fileDiffOverride ?? message.fileDiff ?? EMPTY_EDITED_FILE_ENTRIES;
   const durationUnitLabels = getDurationUnitLabels(t);
@@ -8439,13 +8440,21 @@ export const AssistantTurnFooter = ({
 
   const handleCopy = useCallback(async () => {
     if (!hasCopyableText) return;
-    const ok = await writeTextToClipboard(
-      normalizeSessionLinksForExport(textContent, copyWorkspaceId)
-    );
+    const items = buildAssistantMessageRenderItems(message.items).map((entry) => entry.content);
+    const normalize = (value: string) => normalizeSessionLinksForExport(value, copyWorkspaceId);
+    const immediate = () => normalize(getTextContentFromMessageItems(items));
+    const ok =
+      items.length > 128
+        ? await writePreparedTextToClipboard(
+            () => collectReplyText(items).then(normalize),
+            immediate,
+            ownerWindow
+          )
+        : await writeTextToClipboard(immediate());
     if (!ok) return;
     setDidCopy(true);
     window.setTimeout(() => setDidCopy(false), 1200);
-  }, [writeTextToClipboard, hasCopyableText, textContent, copyWorkspaceId]);
+  }, [writeTextToClipboard, hasCopyableText, message.items, copyWorkspaceId, ownerWindow]);
 
   return (
     <div {...stylex.props(viewStyles.columnGap1)}>
@@ -8847,9 +8856,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
         const { entry } = content.block;
         return renderAssistantContent(entry.content, row.item.sessionId, {
           messageId: message.id,
-          ordinal: (message.items ?? [])
-            .slice(0, entry.itemIndex)
-            .reduce((n, i) => n + (i.type === 'text' ? fences(i.text).length : 0), 0),
+          ordinal: () => fenceOrdinal(message.items, entry.itemIndex),
           itemIndex: entry.itemIndex,
           isStreaming: message.finished !== true,
           onFilePathClick,
@@ -9480,7 +9487,7 @@ const renderAssistantContent = (
   options?: {
     messageId: string;
     itemIndex: number;
-    ordinal?: number;
+    ordinal?: number | (() => number);
     isStreaming?: boolean;
     onFilePathClick?: (filePath: string) => void;
     conversationFontSize?: ConversationFontSize;

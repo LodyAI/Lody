@@ -1,3 +1,4 @@
+import { displayItemHints } from '@lody/shared';
 import type { MessageContent } from '@lody/shared';
 import {
   buildAssistantMessageRenderItems,
@@ -72,8 +73,9 @@ const getToolFilePaths = (toolCall: ToolCallMessage): string[] => {
   for (const location of toolCall.locations ?? []) {
     if (location.path) paths.add(location.path);
   }
-  for (const block of toolCall.content ?? []) {
-    if (block.type === 'diff' && block.path) paths.add(block.path);
+  for (const block of displayItemHints(toolCall)?.toolBlocks?.() ?? toolCall.content ?? []) {
+    if (block.type === 'diff' && typeof block.path === 'string' && block.path)
+      paths.add(block.path);
   }
   return [...paths];
 };
@@ -106,7 +108,11 @@ export const isCommandToolCall = (toolCall: ToolCallMessage): boolean => {
     default:
       break;
   }
-  return Boolean(toolCall.content?.some((block) => block.type === 'terminal_command'));
+  return Boolean(
+    (displayItemHints(toolCall)?.toolBlocks?.() ?? toolCall.content)?.some(
+      (block) => block.type === 'terminal_command'
+    )
+  );
 };
 
 export const summarizeAssistantActivity = (

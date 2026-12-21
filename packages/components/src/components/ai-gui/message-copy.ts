@@ -1,3 +1,4 @@
+import { yieldConversationWork } from '@/lib/yield-conversation-work';
 import {
   applyTextRewrites,
   sanitizeMessageTextSpans,
@@ -25,11 +26,30 @@ export const USER_TEXT_RENDER_CHAR_LIMIT = 900;
 const getCopyableItemText = (content: MessageContent): string =>
   content.type === 'text' ? content.text : content.type === 'proposed_plan' ? content.markdown : '';
 
+// The footer only needs to know whether the action is available. Assemble
+// the complete, ordered text on the copy gesture, including folded prose.
+export const hasCopyableProse = (items: readonly MessageContent[]) =>
+  items.some((item) => getCopyableItemText(item).trim().length > 0);
+
 export const getTextContentFromMessageItems = (items: MessageContent[]): string =>
   items
     .map(getCopyableItemText)
     .filter((text) => text.trim().length > 0)
     .join('\n\n');
+
+export async function collectReplyText(items: MessageContent[]): Promise<string> {
+  const parts: string[] = [];
+  let started = performance.now();
+  for (const item of items) {
+    const text = getCopyableItemText(item);
+    if (text.trim()) parts.push(text);
+    if (performance.now() - started >= 4) {
+      await yieldConversationWork();
+      started = performance.now();
+    }
+  }
+  return parts.join('\n\n');
+}
 
 export function extractTurnAttachmentMentionItems(
   items: readonly MessageContent[]
