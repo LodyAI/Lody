@@ -210,9 +210,8 @@ struct FilesV3State {
     expired_upload_order: VecDeque<String>,
     /// Deterministic fault-injection mode for testing crash/sync/receipt boundaries.
     fault_mode: CodeCollabV3SaveFaultMode,
-    /// Lifecycle-initialized durable save ledger path and readiness flag (never mutated by pure reads).
+    /// Set only after ledger initialization succeeds. Readiness probes never create the ledger.
     save_ledger_path: Option<PathBuf>,
-    save_ledger_initialized: bool,
 }
 
 impl FilesV3State {
@@ -409,17 +408,7 @@ impl FilesV3Registry {
     ) {
         let ledger_path = data_dir.join("code-collab-v3-save-ledger.sqlite");
         let initialized = files.is_some_and(|f| f.v3_save_ledger_init(&ledger_path));
-        let mut state = self.state.lock();
-        state.save_ledger_path = Some(ledger_path);
-        state.save_ledger_initialized = initialized;
-    }
-
-    pub(crate) fn save_ledger_info(&self) -> (Option<PathBuf>, bool) {
-        let state = self.state.lock();
-        (
-            state.save_ledger_path.clone(),
-            state.save_ledger_initialized,
-        )
+        self.state.lock().save_ledger_path = initialized.then_some(ledger_path);
     }
 
     pub(crate) fn purge_session(&self, workspace_id: &str, session_id: &str) {
@@ -545,26 +534,24 @@ fn negotiate_put_block_bytes(
     Ok((block_bytes, total_blocks))
 }
 
+impl super::DaemonRuntime {
+    /// Capability discovery and writes both probe the initialized ledger without creating it.
+    pub(super) fn ready_save_ledger(&self) -> Option<(&dyn CodeCollabFilesPort, PathBuf)> {
+        let files = self.deps.worktree.code_collab_files()?;
+        let path = self
+            .code_collab_v3_files
+            .state
+            .lock()
+            .save_ledger_path
+            .clone()?;
+        files.v3_save_ledger_probe(&path).then_some((files, path))
+    }
+}
+
 impl RuntimeCodeCollabRpc {
-    pub(crate) fn v3_save_ledger_path(&self) -> Option<PathBuf> {
-        let (path, initialized) = self.runtime.code_collab_v3_files.save_ledger_info();
-        initialized.then_some(path).flatten()
-    }
-
-    /// Pure-read capability probe: NEVER creates directories or SQLite databases.
-    pub(crate) fn is_v3_local_save_ready(&self) -> bool {
-        let Ok(files) = self.files() else {
-            return false;
-        };
-        let Some(ledger_path) = self.v3_save_ledger_path() else {
-            return false;
-        };
-        files.v3_save_ledger_probe(&ledger_path)
-    }
-
     pub(crate) fn v3_local_capabilities(&self) -> CodeCollabV3Capabilities {
         let files_ready = self.files().is_ok();
-        let save_ready = files_ready && self.is_v3_local_save_ready();
+        let save_ready = self.runtime.ready_save_ledger().is_some();
         CodeCollabV3Capabilities {
             code_collab_v3_local_browse: files_ready.then_some(1),
             code_collab_v3_local_diff_list: files_ready.then_some(1),
@@ -1393,21 +1380,11 @@ impl RuntimeCodeCollabRpc {
     ) -> PortResult<CodeCollabV3SaveResponse> {
         let (_, _, host_instance, capability_generation, _) = req.routing();
         // The lifecycle-initialized durable ledger MUST be readable on either plane.
-        let Ok(files) = self.files() else {
+        let Some((files, ledger_path)) = self.runtime.ready_save_ledger() else {
             return Ok(CodeCollabV3SaveResponse::Error(
                 self.make_v3_error(CodeCollabV3ErrorCode::Unavailable),
             ));
         };
-        let Some(ledger_path) = self.v3_save_ledger_path() else {
-            return Ok(CodeCollabV3SaveResponse::Error(
-                self.make_v3_error(CodeCollabV3ErrorCode::Unavailable),
-            ));
-        };
-        if !files.v3_save_ledger_probe(&ledger_path) {
-            return Ok(CodeCollabV3SaveResponse::Error(
-                self.make_v3_error(CodeCollabV3ErrorCode::Unavailable),
-            ));
-        }
 
         let now_ms = self.runtime.deps.clock.now_epoch_ms().as_i64();
         self.runtime

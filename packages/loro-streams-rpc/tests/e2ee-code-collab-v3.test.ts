@@ -5,7 +5,6 @@ import { Bytes } from '@lody/e2ee-core/protocol';
 import { makeRealtimeContentBinding } from '@lody/e2ee-core/adapters/loro-streams';
 import { copyEpochKeyBytes } from '../../e2ee-core/src/internal/foundation/epoch-key';
 import {
-  CODE_COLLAB_V3_E2EE_CAPABILITIES,
   E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES,
   E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES,
   e2eeCodeCollabV3RequestEnvelopeBytes,
@@ -429,9 +428,15 @@ describe('E2EE Feature RPC Code Collab v3', () => {
       },
     };
     expect(
-      await client.resolveTrustedContext('m-1', CODE_COLLAB_V3_E2EE_CAPABILITIES.save)
-    ).toEqual({ ok: false, reason: 'save_not_ready' });
-
+      await client.save('m-1', {
+        sessionId: 's-1',
+        rootId: 'main',
+        hostInstance: HOST_INSTANCE,
+        capabilityGeneration: 1,
+        op: 'status',
+        saveId: 'a'.repeat(32),
+      })
+    ).toBeNull();
     const okRes = await client.query('m-1', {
       sessionId: 's-1',
       rootId: 'main',
@@ -593,6 +598,7 @@ describe('E2EE Feature RPC Code Collab v3', () => {
     const digest = `sha256:${'a'.repeat(64)}`;
     const client = createE2eeCodeCollabV3Client({
       workspaceId: 'ws-body',
+      isSaveReady: async () => true,
       getTrustedContext: async () => ({
         hostInstance: HOST_INSTANCE,
         capabilityGeneration: 1,
@@ -762,17 +768,16 @@ describe('E2EE Feature RPC Code Collab v3', () => {
       retryable: false,
     });
 
-    const saveRes = await client.callMethod(
-      'm-1',
-      {
-        method: 'code-collab/v3-save',
-        requiredCapability: CODE_COLLAB_V3_E2EE_CAPABILITIES.save,
-        parseParams: (raw) => raw as { hostInstance: string; capabilityGeneration: number },
-        parseResponse: (raw) => raw,
-      },
-      { hostInstance: HOST_INSTANCE, capabilityGeneration: 1 }
-    );
-    expect(saveRes).toBeNull();
+    expect(
+      await client.save('m-1', {
+        sessionId: 's-1',
+        rootId: 'main',
+        hostInstance: HOST_INSTANCE,
+        capabilityGeneration: 1,
+        op: 'status',
+        saveId: 'a'.repeat(32),
+      })
+    ).toBeNull();
     expect(sent).toHaveLength(4);
   });
 

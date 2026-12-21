@@ -32,8 +32,7 @@ impl DaemonRuntime {
         lody_ports::E2eeCodeCollabV3ContextSnapshot {
             host_instance: self.code_collab_v3_host_instance.clone(),
             capability_generation: CODE_COLLAB_V3_CAPABILITY_GENERATION,
-            capabilities: if self.realtime_journal().is_some()
-                && RuntimeCodeCollabRpc::new(self.clone()).is_v3_local_save_ready()
+            capabilities: if self.realtime_journal().is_some() && self.ready_save_ledger().is_some()
             {
                 lody_ports::CodeCollabV3Capabilities::e2ee_save_plane()
             } else {
@@ -1451,7 +1450,7 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
     }
 
     fn v3_streams_save_ready(&self) -> bool {
-        self.is_v3_local_save_ready()
+        self.runtime.ready_save_ledger().is_some()
     }
 
     fn v3_streams_save(

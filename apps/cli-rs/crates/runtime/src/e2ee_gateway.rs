@@ -422,6 +422,7 @@ impl From<RemoteE2eeRpcEnvelope> for JournaledRpc {
 enum RpcAdmission {
     Direct,
     JournaledDirect,
+    FeatureRead,
     JournaledFeature,
 }
 
@@ -1167,13 +1168,7 @@ impl E2eeRemoteRpcGateway {
         &self,
         request: &RemoteE2eeRpcEnvelope,
     ) -> PortResult<AuthorizedRemoteE2eeRequest> {
-        if request.method == "code-collab/v3-save" {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "encrypted save requires a journal claim",
-            ));
-        }
-        self.authorize_request_with_replay_async(request, RpcAdmission::JournaledFeature)
+        self.authorize_request_with_replay_async(request, RpcAdmission::FeatureRead)
             .await
     }
 
@@ -1201,12 +1196,6 @@ impl E2eeRemoteRpcGateway {
             ));
         }
 
-        if request.method == "code-collab/v3-save" && admission != RpcAdmission::JournaledFeature {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "encrypted save requires Feature RPC",
-            ));
-        }
         let is_journaled_dispatch =
             request.method == "session/dispatch-turn" && admission == RpcAdmission::JournaledDirect;
 
@@ -1285,6 +1274,17 @@ impl E2eeRemoteRpcGateway {
             authorize_remote_e2ee_rpc(&request.method, caller_is_owner, remote_control)?
         };
 
+        if policy.lane == E2eeRpcLane::Write
+            && (admission == RpcAdmission::FeatureRead
+                || (is_code_collab_v3_e2ee_method(&request.method)
+                    && admission != RpcAdmission::JournaledFeature))
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "encrypted feature write requires a journal claim",
+            ));
+        }
+
         // Decision 1A Step 1 for `sorbet/*`: validate config_id & machine ownership in Machine Flock.
         let sorbet_config_id = if request.method.starts_with("sorbet/") {
             let dp = self
@@ -1343,7 +1343,10 @@ impl E2eeRemoteRpcGateway {
 
         // Feature writes still claim the realtime journal. Sorbet administration and
         // direct writes retain the additional signed execution-intent requirement.
-        let feature = admission == RpcAdmission::JournaledFeature;
+        let feature = matches!(
+            admission,
+            RpcAdmission::FeatureRead | RpcAdmission::JournaledFeature
+        );
         if feature && policy.scope == E2eeRpcScope::Session {
             // Bind authorization and dispatch to the same session even if a
             // deserializer would otherwise ignore a second target field.
@@ -1613,8 +1616,11 @@ impl E2eeRemoteRpcGateway {
             ));
         }
         // A cached reply skips business dispatch. Recheck the signer before publishing it too.
-        let save = (request.method == "code-collab/v3-save")
-            .then(|| (request.clone(), authorized.code_collab_v3.clone()));
+        let recheck = authorized
+            .code_collab_v3
+            .as_deref()
+            .filter(|_| authorized.policy.lane == E2eeRpcLane::Write)
+            .map(|original| (request.clone(), original.clone()));
         let reply = journal
             .execute_async(
                 journal_request,
@@ -1623,18 +1629,28 @@ impl E2eeRemoteRpcGateway {
                 move || execute(authorized, request),
             )
             .await?;
-        if let Some((request, original)) = save {
-            let current = self
-                .authorize_request_with_replay_async(&request, RpcAdmission::JournaledFeature)
+        if let Some((request, original)) = recheck {
+            self.recheck_code_collab_admission(&request, &original)
                 .await?;
-            if current.code_collab_v3 != original {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "encrypted save admission changed before delivery",
-                ));
-            }
         }
         Ok(reply)
+    }
+
+    async fn recheck_code_collab_admission(
+        &self,
+        request: &RemoteE2eeRpcEnvelope,
+        original: &CodeCollabV3Admission,
+    ) -> PortResult<()> {
+        let current = self
+            .authorize_request_with_replay_async(request, RpcAdmission::JournaledFeature)
+            .await?;
+        if current.code_collab_v3.as_deref() != Some(original) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "encrypted workspace or requester identity changed before delivery",
+            ));
+        }
+        Ok(())
     }
 
     /// Authorizes `request` and executes `sorbet/*` or supported remote E2EE RPCs.
@@ -1768,15 +1784,10 @@ impl E2eeRemoteRpcGateway {
 
         if result.is_ok()
             && authorized.policy.lane == E2eeRpcLane::Read
-            && is_code_collab_v3_e2ee_method(&request.method)
+            && let Some(original) = authorized.code_collab_v3.as_deref()
         {
-            let current = self.authorize_feature_request_async(&request).await?;
-            if current.code_collab_v3 != authorized.code_collab_v3 {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "encrypted workspace or requester identity changed before delivery",
-                ));
-            }
+            self.recheck_code_collab_admission(&request, original)
+                .await?;
         }
         result
     }

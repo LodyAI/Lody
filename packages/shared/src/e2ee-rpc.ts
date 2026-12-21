@@ -71,7 +71,17 @@ const machineWrite = { lane: 'write', scope: 'machine' } as const;
 const sessionRead = { lane: 'read', scope: 'session-read' } as const;
 const projectRead = { lane: 'read', scope: 'project' } as const;
 const sessionControl = { lane: 'write', scope: 'session', remoteControl: true } as const;
+/** E2EE authorization table for all 5 Code Collab v3 remote methods (spec §3). */
+export const CODE_COLLAB_V3_E2EE_METHOD_POLICIES = {
+  'code-collab/v3-query': machineRead,
+  'code-collab/v3-read': machineRead,
+  'code-collab/v3-diff': sessionRead,
+  'code-collab/v3-diff-read': sessionRead,
+  'code-collab/v3-save': machineWrite,
+} as const satisfies Record<CodeCollabV3E2eeMethod, E2eeRpcPolicy>;
+
 export const E2EE_RPC_POLICIES = {
+  ...CODE_COLLAB_V3_E2EE_METHOD_POLICIES,
   'plugin/control': machineWrite,
   'plugin/catalog': machineWrite,
   'plugin/session-create': machineWrite,
@@ -82,8 +92,6 @@ export const E2EE_RPC_POLICIES = {
   'session/live-status': sessionRead,
   'code-collab/open-diff-manifest': sessionRead,
   'code-collab/read-blob': sessionRead,
-  'code-collab/v3-diff': sessionRead,
-  'code-collab/v3-diff-read': sessionRead,
   'machine/status': machineRead,
   'machine/ping': machineRead,
   'machine/resolve-fork-claim': machineRead,
@@ -97,8 +105,6 @@ export const E2EE_RPC_POLICIES = {
   'code-collab/search-files': machineRead,
   'code-collab/list-dir': machineRead,
   'code-collab/check-paths': machineRead,
-  'code-collab/v3-query': machineRead,
-  'code-collab/v3-read': machineRead,
   'code-collab/lsp-definition': machineRead,
   'code-collab/lsp-references': machineRead,
   'local-project/list-branches': projectRead,
@@ -135,7 +141,6 @@ export const E2EE_RPC_POLICIES = {
   'sorbet/plugins-entry-configure': { ...machineWrite, ownerOnly: true },
   'code-collab/get-file-index': machineWrite,
   'code-collab/save-text': machineWrite,
-  'code-collab/v3-save': machineWrite,
   'code-collab/open-current-diff': machineWrite,
   'code-collab/open-all-changes-diff': machineWrite,
   'code-collab/open-turn-diff': machineWrite,
@@ -263,17 +268,6 @@ export type CodeCollabV3E2eeMethod = (typeof CODE_COLLAB_V3_E2EE_METHODS)[number
 export function isCodeCollabV3E2eeMethod(method: string): method is CodeCollabV3E2eeMethod {
   return (CODE_COLLAB_V3_E2EE_METHODS as readonly string[]).includes(method);
 }
-
-/** E2EE authorization table for all 5 Code Collab v3 remote methods (spec §3). */
-export const CODE_COLLAB_V3_E2EE_METHOD_POLICIES: Readonly<
-  Record<CodeCollabV3E2eeMethod, E2eeRpcPolicy>
-> = {
-  'code-collab/v3-query': machineRead,
-  'code-collab/v3-read': machineRead,
-  'code-collab/v3-diff': sessionRead,
-  'code-collab/v3-diff-read': sessionRead,
-  'code-collab/v3-save': machineWrite,
-};
 
 /** E2EE plane capability keys (spec §6). Exact version `1` required; never inferred from CLI version. */
 export const CODE_COLLAB_V3_E2EE_CAPABILITIES = {

@@ -4,11 +4,9 @@ import {
   E2eeCodeCollabV3ContextSnapshotSchema,
   e2eeCodeCollabV3RequestEnvelopeBytes,
   e2eeCodeCollabV3ResponseEnvelopeBytes,
-  isCodeCollabV3E2eeMethod,
-  isE2eeFeatureMethod,
   isE2eeV3ListQuery,
   isE2eeV3ListDiff,
-  supportsCodeCollabV3E2eeCapability,
+  resolveSupportedCodeCollabV3E2eeCapabilities,
   type CodeCollabV3E2eeCapabilityKey,
   type CodeCollabV3E2eeMethod,
   type E2eeCodeCollabV3ContextSnapshot,
@@ -54,13 +52,6 @@ export type E2eeCodeCollabV3CallOptions = {
   readonly signal?: AbortSignal;
 };
 
-export type E2eeCodeCollabV3ContextResolution =
-  | { readonly ok: true; readonly context: E2eeCodeCollabV3ContextSnapshot }
-  | {
-      readonly ok: false;
-      readonly reason: 'missing_context' | 'unsupported_capability' | 'save_not_ready';
-    };
-
 export type E2eeCodeCollabV3ClientDeps = {
   readonly workspaceId: string;
   readonly requestEncryptedFeature: (
@@ -79,16 +70,7 @@ export type E2eeCodeCollabV3ClientDeps = {
   readonly generateRequestId?: () => string;
 };
 
-export type E2eeCodeCollabV3MethodSpec<
-  TParams extends { hostInstance: string; capabilityGeneration: number },
-  TResponse,
-> = {
-  readonly method: CodeCollabV3E2eeMethod;
-  readonly requiredCapability: CodeCollabV3E2eeCapabilityKey;
-  readonly parseParams: (raw: unknown) => TParams | null;
-  readonly parseResponse: (raw: unknown, params: TParams) => TResponse | null;
-  readonly defaultTimeoutMs?: number;
-};
+type Parsed<T> = { success: true; data: T } | { success: false };
 
 function defaultRequestId(): string {
   return globalThis.crypto.randomUUID().replaceAll('-', '');
@@ -155,272 +137,146 @@ function extractContextMismatchSnapshot(raw: unknown): E2eeCodeCollabV3ContextSn
 }
 
 export function createE2eeCodeCollabV3Client(deps: E2eeCodeCollabV3ClientDeps) {
-  const resolveTrustedContext = async (
-    machineId: string,
-    capability: CodeCollabV3E2eeCapabilityKey
-  ): Promise<E2eeCodeCollabV3ContextResolution> => {
-    const raw = await deps.getTrustedContext(machineId);
-    const parsed = E2eeCodeCollabV3ContextSnapshotSchema.safeParse(raw);
-    if (!parsed.success) {
-      return { ok: false, reason: 'missing_context' };
-    }
-    const saveExecutionReady =
-      capability === CODE_COLLAB_V3_E2EE_CAPABILITIES.save
-        ? (await deps.isSaveReady?.(machineId)) === true
-        : false;
-    if (capability === CODE_COLLAB_V3_E2EE_CAPABILITIES.save && !saveExecutionReady) {
-      return { ok: false, reason: 'save_not_ready' };
-    }
-    if (
-      !supportsCodeCollabV3E2eeCapability(parsed.data, capability, {
-        saveExecutionReady,
-      })
-    ) {
-      return { ok: false, reason: 'unsupported_capability' };
-    }
-    return { ok: true, context: parsed.data };
-  };
-
-  /** Only absent capability evidence returns null. A failed delivery never permits fallback. */
-  const callMethod = async <
-    TParams extends { hostInstance: string; capabilityGeneration: number },
-    TResponse,
-  >(
-    machineId: string,
-    spec: E2eeCodeCollabV3MethodSpec<TParams, TResponse>,
-    params: TParams,
-    options?: E2eeCodeCollabV3CallOptions
-  ): Promise<TResponse | CodeCollabV3ErrorResponse | null> => {
-    if (!isCodeCollabV3E2eeMethod(spec.method) || !isE2eeFeatureMethod(spec.method)) {
-      return { status: 'error', code: 'invalid_request', retryable: false };
-    }
-    const resolved = await resolveTrustedContext(
-      machineId,
-      spec.method === 'code-collab/v3-save'
-        ? CODE_COLLAB_V3_E2EE_CAPABILITIES.save
-        : spec.requiredCapability
-    );
-    if (!resolved.ok) {
-      return null;
-    }
-
-    const parsedParams = spec.parseParams(params);
-    if (!parsedParams) {
-      return { status: 'error', code: 'invalid_request', retryable: false };
-    }
-
-    if (
-      parsedParams.hostInstance !== resolved.context.hostInstance ||
-      parsedParams.capabilityGeneration !== resolved.context.capabilityGeneration
-    ) {
-      return {
-        status: 'error',
-        code: 'context_mismatch',
-        hostInstance: resolved.context.hostInstance,
-        capabilityGeneration: resolved.context.capabilityGeneration,
-        capabilities: resolved.context.capabilities,
-      };
-    }
-
-    const requestId = options?.requestId ?? (deps.generateRequestId ?? defaultRequestId)();
-    if (!REQUEST_ID_RE.test(requestId)) {
-      return { status: 'error', code: 'invalid_request', retryable: false };
-    }
-
-    const parsedRequest = LocalMachineRpcRequestSchema.safeParse({
-      workspaceId: deps.workspaceId,
-      machineId,
-      method: spec.method,
-      params: parsedParams,
-      ...(options?.ownerSessionId ? { ownerSessionId: options.ownerSessionId } : {}),
-      timeoutMs: options?.timeoutMs ?? spec.defaultTimeoutMs ?? DEFAULT_E2EE_V3_LIST_TIMEOUT_MS,
-    });
-    if (!parsedRequest.success) {
-      return { status: 'error', code: 'invalid_request', retryable: false };
-    }
-
-    const featureInputJson = JSON.stringify({ requestId, request: parsedRequest.data });
-    const requestEnvelopeBytes = e2eeCodeCollabV3RequestEnvelopeBytes(
-      spec.method,
-      codeCollabV3Utf8ByteLength(featureInputJson)
-    );
-    if (requestEnvelopeBytes > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES) {
-      return { status: 'error', code: 'invalid_request', retryable: false };
-    }
-
-    try {
-      const rawResponse = await deps.requestEncryptedFeature(parsedRequest.data, {
-        requestId,
-        ...(options?.signal ? { signal: options.signal } : {}),
-      });
-      const parsedEnvelope = LocalMachineRpcResponseSchema.safeParse(rawResponse);
-      if (!parsedEnvelope.success) {
-        return { status: 'error', code: 'unavailable', retryable: true };
-      }
-
-      const outcomeJson = JSON.stringify(parsedEnvelope.data);
-      const responseEnvelopeBytes = e2eeCodeCollabV3ResponseEnvelopeBytes(
-        codeCollabV3Utf8ByteLength(outcomeJson)
+  // Bind each method to its capability and codecs here. Callers cannot select a weaker grant.
+  const bind =
+    <P extends { hostInstance: string; capabilityGeneration: number }, R>(
+      method: CodeCollabV3E2eeMethod,
+      schema: { safeParse(raw: unknown): Parsed<P> },
+      capabilityFor: (params: P) => CodeCollabV3E2eeCapabilityKey | null,
+      parseResponse: (params: P, raw: unknown) => Parsed<R>
+    ) =>
+    async (
+      machineId: string,
+      params: P,
+      options?: E2eeCodeCollabV3CallOptions
+    ): Promise<R | CodeCollabV3ErrorResponse | null> => {
+      const parsed = schema.safeParse(params);
+      const capability = parsed.success && capabilityFor(parsed.data);
+      if (!parsed.success || !capability)
+        return { status: 'error', code: 'invalid_request', retryable: false };
+      const parsedParams = parsed.data;
+      const snapshot = E2eeCodeCollabV3ContextSnapshotSchema.safeParse(
+        await deps.getTrustedContext(machineId)
       );
-      if (responseEnvelopeBytes > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES) {
-        return { status: 'error', code: 'unavailable', retryable: false };
+      if (!snapshot.success) return null;
+      const context = snapshot.data;
+      const saveExecutionReady =
+        capability === CODE_COLLAB_V3_E2EE_CAPABILITIES.save &&
+        (await deps.isSaveReady?.(machineId)) === true;
+      const supported = resolveSupportedCodeCollabV3E2eeCapabilities(context.capabilities, {
+        saveExecutionReady,
+      });
+      if (!supported[capability]) return null;
+
+      if (
+        parsedParams.hostInstance !== context.hostInstance ||
+        parsedParams.capabilityGeneration !== context.capabilityGeneration
+      ) {
+        return {
+          status: 'error',
+          code: 'context_mismatch',
+          hostInstance: context.hostInstance,
+          capabilityGeneration: context.capabilityGeneration,
+          capabilities: context.capabilities,
+        };
       }
 
-      if (!parsedEnvelope.data.ok) {
-        return mapTransportFailureToV3Error(parsedEnvelope.data);
+      const requestId = options?.requestId ?? (deps.generateRequestId ?? defaultRequestId)();
+      if (!REQUEST_ID_RE.test(requestId)) {
+        return { status: 'error', code: 'invalid_request', retryable: false };
       }
 
-      const parsedResponse = spec.parseResponse(parsedEnvelope.data.result, parsedParams);
-      if (parsedResponse === null) {
-        return { status: 'error', code: 'unavailable', retryable: false };
+      const parsedRequest = LocalMachineRpcRequestSchema.safeParse({
+        workspaceId: deps.workspaceId,
+        machineId,
+        method,
+        params: parsedParams,
+        ...(options?.ownerSessionId ? { ownerSessionId: options.ownerSessionId } : {}),
+        timeoutMs: options?.timeoutMs ?? DEFAULT_E2EE_V3_LIST_TIMEOUT_MS,
+      });
+      if (!parsedRequest.success) {
+        return { status: 'error', code: 'invalid_request', retryable: false };
       }
 
-      const refreshedContext = extractContextMismatchSnapshot(parsedResponse);
-      if (refreshedContext) {
-        deps.onContextMismatch?.(machineId, refreshedContext);
+      const featureInputJson = JSON.stringify({ requestId, request: parsedRequest.data });
+      const requestEnvelopeBytes = e2eeCodeCollabV3RequestEnvelopeBytes(
+        method,
+        codeCollabV3Utf8ByteLength(featureInputJson)
+      );
+      if (requestEnvelopeBytes > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES) {
+        return { status: 'error', code: 'invalid_request', retryable: false };
       }
 
-      return parsedResponse;
-    } catch (error) {
-      return mapThrownErrorToV3Error(error);
-    }
-  };
+      try {
+        const rawResponse = await deps.requestEncryptedFeature(parsedRequest.data, {
+          requestId,
+          ...(options?.signal ? { signal: options.signal } : {}),
+        });
+        const parsedEnvelope = LocalMachineRpcResponseSchema.safeParse(rawResponse);
+        if (!parsedEnvelope.success) {
+          return { status: 'error', code: 'unavailable', retryable: true };
+        }
 
-  const query = (
-    machineId: string,
-    params: CodeCollabV3QueryRequest,
-    options?: E2eeCodeCollabV3CallOptions
-  ): Promise<CodeCollabV3QueryResponse | null> => {
-    const isFileQuery =
-      typeof params === 'object' &&
-      params !== null &&
-      (params as { kind?: unknown }).kind === 'file';
-    return callMethod(
-      machineId,
-      {
-        method: 'code-collab/v3-query',
-        requiredCapability: isFileQuery
-          ? CODE_COLLAB_V3_E2EE_CAPABILITIES.files
-          : CODE_COLLAB_V3_E2EE_CAPABILITIES.browse,
-        parseParams: (raw) => {
-          if (!isFileQuery && !isE2eeV3ListQuery(raw)) return null;
-          const parsed = CodeCollabV3QueryRequestSchema.safeParse(raw);
-          return parsed.success ? parsed.data : null;
-        },
-        parseResponse: (raw, parsedParams) => {
-          const parsed = safeParseCodeCollabV3QueryResponseForRequest(parsedParams, raw);
-          return parsed.success ? parsed.data : null;
-        },
-      },
-      params,
-      options
-    );
-  };
+        const outcomeJson = JSON.stringify(parsedEnvelope.data);
+        const responseEnvelopeBytes = e2eeCodeCollabV3ResponseEnvelopeBytes(
+          codeCollabV3Utf8ByteLength(outcomeJson)
+        );
+        if (responseEnvelopeBytes > E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES) {
+          return { status: 'error', code: 'unavailable', retryable: false };
+        }
 
-  const read = (
-    machineId: string,
-    params: CodeCollabV3ReadRequest,
-    options?: E2eeCodeCollabV3CallOptions
-  ): Promise<CodeCollabV3ReadResponse | null> =>
-    callMethod(
-      machineId,
-      {
-        method: 'code-collab/v3-read',
-        requiredCapability: CODE_COLLAB_V3_E2EE_CAPABILITIES.files,
-        parseParams: (raw) => {
-          const parsed = CodeCollabV3ReadRequestSchema.safeParse(raw);
-          return parsed.success ? parsed.data : null;
-        },
-        parseResponse: (raw, parsedParams) => {
-          const parsed = safeParseCodeCollabV3ReadResponseForRequest(parsedParams, raw);
-          return parsed.success ? parsed.data : null;
-        },
-      },
-      params,
-      options
-    );
+        if (!parsedEnvelope.data.ok) {
+          return mapTransportFailureToV3Error(parsedEnvelope.data);
+        }
 
-  const save = (
-    machineId: string,
-    params: CodeCollabV3SaveRequest,
-    options?: E2eeCodeCollabV3CallOptions
-  ): Promise<CodeCollabV3SaveResponse | null> =>
-    callMethod(
-      machineId,
-      {
-        method: 'code-collab/v3-save',
-        requiredCapability: CODE_COLLAB_V3_E2EE_CAPABILITIES.save,
-        parseParams: (raw) => {
-          const parsed = CodeCollabV3SaveRequestSchema.safeParse(raw);
-          return parsed.success ? parsed.data : null;
-        },
-        parseResponse: (raw, parsedParams) => {
-          const parsed = safeParseCodeCollabV3SaveResponseForRequest(parsedParams, raw);
-          return parsed.success ? parsed.data : null;
-        },
-      },
-      params,
-      options
-    );
+        const parsedResponse = parseResponse(parsedParams, parsedEnvelope.data.result);
+        if (!parsedResponse.success) {
+          return { status: 'error', code: 'unavailable', retryable: false };
+        }
 
-  const diff = (
-    machineId: string,
-    params: CodeCollabV3DiffRequest,
-    options?: E2eeCodeCollabV3CallOptions
-  ): Promise<CodeCollabV3DiffResponse | null> => {
-    const isListOnly = isE2eeV3ListDiff(params);
-    return callMethod(
-      machineId,
-      {
-        method: 'code-collab/v3-diff',
-        requiredCapability: isListOnly
-          ? CODE_COLLAB_V3_E2EE_CAPABILITIES.diffList
-          : CODE_COLLAB_V3_E2EE_CAPABILITIES.diff,
-        parseParams: (raw) => {
-          const parsed = CodeCollabV3DiffRequestSchema.safeParse(raw);
-          return parsed.success ? parsed.data : null;
-        },
-        parseResponse: (raw, parsedParams) => {
-          const parsed = safeParseCodeCollabV3DiffResponseForRequest(parsedParams, raw);
-          return parsed.success ? parsed.data : null;
-        },
-      },
-      params,
-      options
-    );
-  };
+        const refreshedContext = extractContextMismatchSnapshot(parsedResponse.data);
+        if (refreshedContext) {
+          deps.onContextMismatch?.(machineId, refreshedContext);
+        }
 
-  const diffRead = (
-    machineId: string,
-    params: CodeCollabV3DiffReadRequest,
-    options?: E2eeCodeCollabV3CallOptions
-  ): Promise<CodeCollabV3DiffReadResponse | null> =>
-    callMethod(
-      machineId,
-      {
-        method: 'code-collab/v3-diff-read',
-        requiredCapability: CODE_COLLAB_V3_E2EE_CAPABILITIES.diff,
-        parseParams: (raw) => {
-          const parsed = CodeCollabV3DiffReadRequestSchema.safeParse(raw);
-          return parsed.success ? parsed.data : null;
-        },
-        parseResponse: (raw, parsedParams) => {
-          const parsed = safeParseCodeCollabV3DiffReadResponseForRequest(parsedParams, raw);
-          return parsed.success ? parsed.data : null;
-        },
-      },
-      params,
-      options
-    );
+        return parsedResponse.data;
+      } catch (error) {
+        return mapThrownErrorToV3Error(error);
+      }
+    };
 
+  const caps = CODE_COLLAB_V3_E2EE_CAPABILITIES;
   return {
-    resolveTrustedContext,
-    callMethod,
-    query,
-    read,
-    save,
-    diff,
-    diffRead,
+    query: bind<CodeCollabV3QueryRequest, CodeCollabV3QueryResponse>(
+      'code-collab/v3-query',
+      CodeCollabV3QueryRequestSchema,
+      (p) => (p.kind === 'file' ? caps.files : isE2eeV3ListQuery(p) ? caps.browse : null),
+      safeParseCodeCollabV3QueryResponseForRequest
+    ),
+    read: bind<CodeCollabV3ReadRequest, CodeCollabV3ReadResponse>(
+      'code-collab/v3-read',
+      CodeCollabV3ReadRequestSchema,
+      () => caps.files,
+      safeParseCodeCollabV3ReadResponseForRequest
+    ),
+    save: bind<CodeCollabV3SaveRequest, CodeCollabV3SaveResponse>(
+      'code-collab/v3-save',
+      CodeCollabV3SaveRequestSchema,
+      () => caps.save,
+      safeParseCodeCollabV3SaveResponseForRequest
+    ),
+    diff: bind<CodeCollabV3DiffRequest, CodeCollabV3DiffResponse>(
+      'code-collab/v3-diff',
+      CodeCollabV3DiffRequestSchema,
+      (p) => (isE2eeV3ListDiff(p) ? caps.diffList : caps.diff),
+      safeParseCodeCollabV3DiffResponseForRequest
+    ),
+    diffRead: bind<CodeCollabV3DiffReadRequest, CodeCollabV3DiffReadResponse>(
+      'code-collab/v3-diff-read',
+      CodeCollabV3DiffReadRequestSchema,
+      () => caps.diff,
+      safeParseCodeCollabV3DiffReadResponseForRequest
+    ),
   };
 }
 

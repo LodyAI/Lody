@@ -861,22 +861,16 @@ export function useCodeCollabSessionFileProvider(
                   })) ?? null,
                 save: v3SaveReady
                   ? async (params) => {
-                      if (v3Plane === 'e2ee') {
-                        return (
-                          (await runtime.requestCodeCollabV3Save?.('e2ee', machineId, params, {
-                            ownerSessionId,
-                          })) ?? null
-                        );
-                      }
-                      if (streamsAccess?.getEpoch(machineId) !== streamsEpoch)
-                        return { status: 'error', code: 'permission_denied' };
+                      const accessCurrent = () =>
+                        !ordinaryStreams || streamsAccess?.getEpoch(machineId) === streamsEpoch;
+                      if (!accessCurrent()) return { status: 'error', code: 'permission_denied' };
                       const result = await runtime.requestCodeCollabV3Save?.(
-                        'streams',
+                        v3Plane,
                         machineId,
                         params,
                         { ownerSessionId }
                       );
-                      return streamsAccess?.getEpoch(machineId) === streamsEpoch
+                      return accessCurrent()
                         ? (result ?? null)
                         : { status: 'error', code: 'permission_denied' };
                     }

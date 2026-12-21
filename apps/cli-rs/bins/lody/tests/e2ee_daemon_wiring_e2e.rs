@@ -76,6 +76,21 @@ struct MockCloudState {
     request_poll: Option<(String, Arc<tokio::sync::Notify>)>,
 }
 
+impl MockCloudState {
+    fn frame(&self, stream: &str, id: &str) -> Option<Vec<u8>> {
+        let slot = self
+            .streams
+            .get(&("lody-ec".to_string(), stream.to_string()))?;
+        slot.items.iter().find_map(|(_, _, payload)| {
+            let envelope: Value = serde_json::from_slice(payload).ok()?;
+            if envelope.get("id")?.as_str()? != id {
+                return None;
+            }
+            hex::decode(envelope.get("frame")?.as_str()?).ok()
+        })
+    }
+}
+
 impl Default for MockCloudState {
     fn default() -> Self {
         let (notify, _rx) = watch::channel(0_u64);
@@ -976,20 +991,7 @@ async fn encrypted_rpc_call(
     }
 
     let response_frame = loop {
-        let frame = {
-            let state = context.cloud.lock();
-            state
-                .streams
-                .get(&("lody-ec".to_string(), res_stream.clone()))
-                .and_then(|slot| {
-                    slot.items.iter().find_map(|(_, _, payload)| {
-                        let envelope: Value = serde_json::from_slice(payload).ok()?;
-                        (envelope.get("id")?.as_str()? == req_id_hex)
-                            .then(|| hex::decode(envelope.get("frame")?.as_str()?).ok())
-                            .flatten()
-                    })
-                })
-        };
+        let frame = context.cloud.lock().frame(&res_stream, &req_id_hex);
         if let Some(frame) = frame {
             break frame;
         }
@@ -2319,17 +2321,22 @@ async fn e2ee_code_collab_v3_production_streams_and_trusted_snapshot_e2e() {
         .load(&save_key)
         .unwrap()
         .expect("durable write claim");
-    assert!(record.sealed_response_bytes.is_some());
-    assert!(
-        !record
-            .sealed_request_bytes
-            .windows(8)
-            .any(|b| b == b"c2F2ZWQK")
-    );
+    let req_stream = e2ee_rpc_req_stream_id(ws_id, &machine_id).expect("req stream");
+    {
+        let state = cloud.lock();
+        let id = hex::encode([0x5B_u8; 16]);
+        assert_eq!(
+            record.sealed_request_bytes,
+            state.frame(&req_stream, &id).unwrap()
+        );
+        assert_eq!(
+            record.sealed_response_bytes.unwrap(),
+            state.frame(&res_stream, &id).unwrap()
+        );
+    }
 
     // 4. Raw inbound envelope padded with whitespace > 262,144 bytes (compact < 1 KiB) AND
     // multi-chunk (`part_count = 2`) v3 request are both intercepted before execution.
-    let req_stream = e2ee_rpc_req_stream_id(ws_id, &machine_id).expect("req stream");
     let resource = rpc_resource_id(&machine_id);
     let owner_p384 = derive_device_p384_key(
         &owner.owner_secrets.signature_seed,

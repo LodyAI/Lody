@@ -612,9 +612,8 @@ impl TestHarness {
                 expires_at_ms: 900_001,
                 encrypted_frame: seq.to_be_bytes().to_vec(),
             };
-            // The daemon wiring test exercises the actual ciphertext. Keep this journal opaque.
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            gateway
+            // The in-memory fixture round-trips synthetic replies. Daemon E2E checks wire ciphertext.
+            let reply = gateway
                 .authorize_and_execute_idempotent_async(
                     JournaledRpc::Feature(env),
                     &journal,
@@ -627,12 +626,11 @@ impl TestHarness {
                             .e2ee_gateway()
                             .execute_authorized_async(&auth, req)
                             .await?;
-                        tx.send(result).unwrap();
-                        Ok(vec![1])
+                        Ok(serde_json::to_vec(&result).unwrap())
                     },
                 )
                 .await?;
-            return Ok(rx.await.unwrap());
+            return Ok(serde_json::from_slice(&reply).unwrap());
         }
         let authorized = self
             .runtime

@@ -18,7 +18,7 @@ Root `AGENTS.md` and [`specs/rust-cli-daemon-architecture.md`](../../specs/rust-
 - Cross-machine MCP writes the follow-up to the shared queue first. Only the initial submission may publish a matching cancelRequest and lastCanceledTurn after successful sync, and only on machines supporting sessionCancelPolicy. Recovery never targets a later turn. An interrupt_requested receipt confirms publication, not completion.
 - `SessionId` values are globally unique across workspaces; do not add extra path nesting, disambiguation queries, or tests assuming two workspaces share the same `SessionId`.
 
-Ordinary remote Code Collab saves require encrypted parameters and explicit machine-owner write grants. Keep file contents outside public Session envelopes. E2EE saves require journaled owner-signed Feature RPCs.
+Ordinary remote Code Collab saves require encrypted parameters and explicit machine-owner write grants. Exclude file contents from public Session envelopes. E2EE saves require journaled owner-signed Feature RPCs. Reauthorize replays.
 
 ## Engineering, code style, and testing rules
 
