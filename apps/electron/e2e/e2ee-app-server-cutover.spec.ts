@@ -391,11 +391,37 @@ test('Step 3 creates, syncs and reopens an encrypted Today page through the rend
         expect(await status()).toMatchObject({ hostControlActive: true, daemonPid: pid })
       } finally {
         const daemon = await readDaemonInfo(dataDir).catch(() => null)
+        const enginePath = join(dataDir, 'native-repo', 'v1', 'engine.json')
+        const readEngine = () =>
+          readFile(enginePath, 'utf8')
+            .then((raw) => JSON.parse(raw) as { pid: number; run_id: string })
+            .catch(() => null)
+        const host = await readEngine()
         try {
           await closeDesktopApp(app)
         } finally {
           for (const id of new Set([electronPid, pid, daemon?.pid]))
             if (id) await expect(async () => assertProcessGone(id)).toPass({ timeout: 15000 })
+          // With workspaceMeta falling back to Electron Main IPC, the native
+          // host may start during cold-restart UI mount and intentionally
+          // outlive the last Electron connection for a minute. Drain this
+          // sandbox's host before checkLocks() inspects dataDir.
+          if (host) {
+            const current = await readEngine()
+            if (
+              current &&
+              host.run_id &&
+              current.run_id === host.run_id &&
+              current.pid === host.pid
+            ) {
+              try {
+                process.kill(host.pid, 'SIGTERM')
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+              }
+            }
+            await expect(async () => assertProcessGone(host.pid)).toPass({ timeout: 15000 })
+          }
         }
       }
       const events = (await readFile(log, 'utf8'))
