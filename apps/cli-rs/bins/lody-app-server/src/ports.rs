@@ -655,6 +655,7 @@ pub struct DefaultHostControlPort {
 struct HostControlState {
     profile: Option<ServerProfile>,
     running: bool,
+    read_only_offline: bool,
     active_server_id: String,
     active_workspace_id: Option<WorkspaceId>,
 }
@@ -668,6 +669,7 @@ impl DefaultHostControlPort {
             state: Mutex::new(HostControlState {
                 profile: None,
                 running: false,
+                read_only_offline: false,
                 active_server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
                 active_workspace_id: None,
             }),
@@ -744,6 +746,7 @@ impl HostControlPort for DefaultHostControlPort {
         {
             let mut guard = self.state.lock();
             guard.running = true;
+            guard.read_only_offline = params.read_only_offline;
             guard.active_server_id = server_id_str.clone();
             guard.profile = Some(profile);
             guard.active_workspace_id = initial_ws.clone();
@@ -762,32 +765,53 @@ impl HostControlPort for DefaultHostControlPort {
         epoch: u64,
     ) -> PortResult<DaemonStatusResult> {
         let _guard = self.transition_lock.lock().await;
-        let profile = match self.state.lock().profile.clone() {
-            Some(profile) => profile,
-            None => self.build_profile(&ProfileSwitchParams {
-                server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
-                server_origin: None,
-                discovery_json: None,
-                initial_workspace_id: params.workspace_id.clone(),
-                read_only_offline: params.read_only_offline,
-            })?,
+        let (profile, already_running_same_config, existing_workspace) = {
+            let guard = self.state.lock();
+            let profile = match guard.profile.clone() {
+                Some(profile) => profile,
+                None => self.build_profile(&ProfileSwitchParams {
+                    server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
+                    server_origin: None,
+                    discovery_json: None,
+                    initial_workspace_id: params.workspace_id.clone(),
+                    read_only_offline: params.read_only_offline,
+                })?,
+            };
+            let same_config = guard.running
+                && guard.profile.as_ref() == Some(&profile)
+                && guard.read_only_offline == params.read_only_offline
+                && (params.workspace_id.is_none()
+                    || guard.active_workspace_id == params.workspace_id);
+            (profile, same_config, guard.active_workspace_id.clone())
         };
-        self.client_port
-            .start(ClientStartConfig {
-                server_profile: profile,
-                base_data_dir: self.base_data_dir.clone(),
-                initial_workspace_id: params.workspace_id.clone(),
-                read_only_offline: params.read_only_offline,
-            })
-            .await?;
+        // Keep `daemon/start` idempotent when `lody-client` is already running with the same
+        // profile/mode so re-enabling the embedded agent subsystem never tears down open doc
+        // subscriptions via `doc_bridge.close_all()`.
+        if !already_running_same_config {
+            self.client_port
+                .start(ClientStartConfig {
+                    server_profile: profile.clone(),
+                    base_data_dir: self.base_data_dir.clone(),
+                    initial_workspace_id: params.workspace_id.clone(),
+                    read_only_offline: params.read_only_offline,
+                })
+                .await?;
+        }
 
-        let active_server_id = {
+        let (active_server_id, active_workspace_id) = {
             let mut guard = self.state.lock();
             guard.running = true;
+            guard.read_only_offline = params.read_only_offline;
+            if guard.profile.is_none() {
+                guard.profile = Some(profile);
+            }
             if params.workspace_id.is_some() {
                 guard.active_workspace_id = params.workspace_id.clone();
             }
-            guard.active_server_id.clone()
+            (
+                guard.active_server_id.clone(),
+                guard.active_workspace_id.clone().or(existing_workspace),
+            )
         };
 
         Ok(DaemonStatusResult {
@@ -795,7 +819,7 @@ impl HostControlPort for DefaultHostControlPort {
             state: "running".to_string(),
             connection_epoch: epoch,
             active_server_id: Some(active_server_id),
-            active_workspace_id: params.workspace_id,
+            active_workspace_id,
             pid: Some(std::process::id()),
             active_agent_turns: 0,
             server_version: crate::APP_SERVER_VERSION.to_string(),

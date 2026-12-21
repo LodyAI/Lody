@@ -1890,10 +1890,85 @@ async fn hanging_cloud_keeps_local_daemon_running_and_attaches_cloud_sync_in_bac
     assert!(enabled.enabled);
     assert_eq!(enabled.state, "running");
     assert!(!enabled.cloud_sync_active);
-    assert!(data_dir.join("run").join("daemon.json").exists());
+    let run_file = data_dir.join("run").join("daemon.json");
+    assert!(run_file.exists());
+
+    // 1b. Join a workspace (`ws-slow-join`) over the local data plane WHILE cloud auth is still
+    //     blocked! It registers initially under temporary `local:...` identity.
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&run_file).expect("read daemon.json"))
+            .expect("parse daemon.json");
+    let token = meta["token"].as_str().expect("token");
+    let dp_sock = meta["dataPlaneSocketPath"]
+        .as_str()
+        .expect("dataPlaneSocketPath");
+    let dp_stream = tokio::net::UnixStream::connect(dp_sock)
+        .await
+        .expect("connect data plane");
+    let (dp_read, mut dp_write) = tokio::io::split(dp_stream);
+    let mut dp_lines = tokio::io::BufReader::new(dp_read);
+    use tokio::io::AsyncBufReadExt;
+    dp_write
+        .write_all(
+            format!(
+                "{}\n",
+                serde_json::json!({ "type": "authenticate", "token": token })
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut auth_ack = String::new();
+    dp_lines.read_line(&mut auth_ack).await.unwrap();
+    assert!(
+        auth_ack.contains("\"authenticated\""),
+        "dp auth: {auth_ack}"
+    );
+
+    dp_write
+        .write_all(
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "join",
+                    "protocolVersion": lody_entry::data_plane::LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                    "workspaceId": "ws-slow-join",
+                    "peerId": "slow-peer-1",
+                    "requestId": "req-slow-1",
+                    "room": { "scope": "meta" }
+                })
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut initial_frames = String::new();
+    for _ in 0..10 {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(3), dp_lines.read_line(&mut line))
+            .await
+            .expect("initial join timeout")
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        initial_frames.push_str(&line);
+        let frame: serde_json::Value = serde_json::from_str(&line).expect("dp json");
+        if frame["type"] == "room-status"
+            && frame["workspaceId"] == "ws-slow-join"
+            && frame["status"] == "joined"
+        {
+            break;
+        }
+    }
+    assert!(
+        initial_frames.contains("local:"),
+        "expected temporary local: owner before cloud auth unblocks, got: {initial_frames}"
+    );
 
     // 2. Unblock cloud token validation (catalog still returns 503) -> background cloud attach
-    //    finishes and status() transitions cloud_sync_active -> true!
+    //    finishes, status() transitions cloud_sync_active -> true, AND `ws-slow-join`'s Meta
+    //    machine record MUST be actively re-registered under `user-slow-cloud`!
     unblock_cloud.notify_waiters();
     let mut recovered = false;
     for _ in 0..40 {
@@ -1909,12 +1984,156 @@ async fn hanging_cloud_keeps_local_daemon_running_and_attaches_cloud_sync_in_bac
         "cloud_sync_active must transition to true in background after hanging cloud unblocks"
     );
 
+    // Without sending any new join, the ALREADY-OPEN `slow-peer-1` subscription MUST receive
+    // the actively re-registered Meta update carrying `user-slow-cloud`!
+    let mut pushed_update = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let mut line = String::new();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, dp_lines.read_line(&mut line)).await {
+            Ok(Ok(n)) if n > 0 => {
+                pushed_update.push_str(&line);
+                if pushed_update.contains("user-slow-cloud") {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        pushed_update.contains("user-slow-cloud"),
+        "ws-slow-join joined during slow start MUST be actively re-registered under real user-slow-cloud without a second join, got: {pushed_update}"
+    );
+
     state.agent_subsystem.shutdown().await;
     state.shutdown_storage().await;
     drop(state);
     drop(data_dir_lock);
     server_cancel.cancel();
     let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn re_enabling_agent_subsystem_preserves_open_doc_subscriptions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let locks_dir = data_dir.join("locks");
+    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+        &data_dir,
+        &locks_dir,
+        crate::APP_SERVER_VERSION,
+        lody_app_protocol::APP_PROTOCOL_VERSION,
+    )
+    .expect("app-server lock");
+
+    let host_env = lody_env::HostEnv::from_lookup(|key| match key {
+        "LODY_DATA_DIR" => Some(data_dir.to_string_lossy().into_owned()),
+        "HOME" => Some(tmp.path().to_string_lossy().into_owned()),
+        "LODY_PLATFORM" => Some("local".to_string()),
+        "LODY_MCP_HTTP_DISABLED" => Some("1".to_string()),
+        _ => None,
+    })
+    .expect("host env");
+
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let mut cfg = AppServerAssemblyConfig::new(
+        data_dir.clone(),
+        "host-doc-sub-persist".to_string(),
+        None,
+        Arc::clone(&clock),
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = false;
+    cfg.desktop_host_managed = true;
+    cfg.daemon_config.desktop_host_managed = true;
+    cfg.daemon_config.use_storage_lease = true;
+    cfg.daemon_config.storage_lease_mode = StorageLeaseMode::OnlineHost;
+    cfg.daemon_config.host_env = Some(host_env);
+
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("assembled server state");
+
+    // 1. Initial start_daemon + agentSubsystem/enable (with active plaintext workspace pinned).
+    state
+        .ports
+        .host_control
+        .start_daemon(
+            lody_app_protocol::DaemonStartParams {
+                workspace_id: Some(WorkspaceId("ws-doc-sub".to_string())),
+                read_only_offline: false,
+            },
+            1,
+        )
+        .await
+        .expect("initial start_daemon");
+    state
+        .ports
+        .client_port
+        .execute(lody_client::ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(WorkspaceId("ws-doc-sub".to_string())),
+            payload: serde_json::json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect("pin plaintext security mode");
+    state
+        .agent_subsystem
+        .enable(AgentSubsystemEnableParams::default(), 1)
+        .await
+        .expect("initial agent enable");
+
+    // 2. Open a doc and subscribe to live updates.
+    let doc_id = "today-2026-12-22";
+    let _snapshot = state
+        .ports
+        .client_port
+        .doc_bridge()
+        .open_doc(doc_id)
+        .await
+        .expect("open_doc");
+    let mut rx = state
+        .ports
+        .client_port
+        .doc_bridge()
+        .subscribe_updates(doc_id)
+        .await
+        .expect("subscribe_updates");
+
+    // 3. Disable embedded agent, then re-enable (sending start_daemon + agentSubsystem/enable).
+    state
+        .agent_subsystem
+        .disable(AgentSubsystemDisableParams::default(), 2)
+        .await
+        .expect("agent disable");
+    state
+        .ports
+        .host_control
+        .start_daemon(lody_app_protocol::DaemonStartParams::default(), 3)
+        .await
+        .expect("re-enable start_daemon");
+    state
+        .agent_subsystem
+        .enable(AgentSubsystemEnableParams::default(), 3)
+        .await
+        .expect("re-enable agent");
+
+    // 4. Existing doc subscription MUST still be alive (NOT closed by doc_bridge.close_all())!
+    assert!(
+        !matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+        ),
+        "re-enabling agent must NOT tear down existing open doc subscriptions"
+    );
+
+    state.agent_subsystem.shutdown().await;
+    state.shutdown_storage().await;
+    drop(state);
+    drop(data_dir_lock);
 }
 
 #[test]

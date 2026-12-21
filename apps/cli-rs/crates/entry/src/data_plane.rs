@@ -458,6 +458,9 @@ struct DataPlaneHub {
     clock: Arc<dyn ClockPort>,
     presence_instance_id: Option<String>,
     registered_workspaces: Mutex<BTreeSet<String>>,
+    known_workspaces: Mutex<BTreeSet<String>>,
+    identity_generation: AtomicU64,
+    registration_lock: tokio::sync::Mutex<()>,
     presence_receivers: Mutex<BTreeMap<(u64, String), ConnectionSender>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
     on_room_changed: Mutex<Option<RoomChangedCallback>>,
@@ -498,6 +501,9 @@ impl DataPlaneHub {
             clock: Arc::clone(&clock),
             presence_instance_id,
             registered_workspaces: Mutex::new(BTreeSet::new()),
+            known_workspaces: Mutex::new(BTreeSet::new()),
+            identity_generation: AtomicU64::new(0),
+            registration_lock: tokio::sync::Mutex::new(()),
             presence_receivers: Mutex::new(BTreeMap::new()),
             active_session_presence: Mutex::new(BTreeMap::new()),
             on_room_changed: Mutex::new(None),
@@ -621,10 +627,14 @@ impl DataPlaneHub {
     }
 
     async fn ensure_workspace_registered(&self, workspace_id: &str) {
-        let already = self.registered_workspaces.lock().contains(workspace_id);
-        if already {
+        self.known_workspaces
+            .lock()
+            .insert(workspace_id.to_string());
+        let _reg_guard = self.registration_lock.lock().await;
+        if self.registered_workspaces.lock().contains(workspace_id) {
             return;
         }
+        let identity_gen = self.identity_generation.load(Ordering::SeqCst);
         let Some(reg) = self.registration_for_workspace(workspace_id) else {
             return;
         };
@@ -636,7 +646,7 @@ impl DataPlaneHub {
             .await
             .map(|r| r.is_ok())
             .unwrap_or(false);
-        if ok {
+        if ok && self.identity_generation.load(Ordering::SeqCst) == identity_gen {
             self.registered_workspaces
                 .lock()
                 .insert(workspace_id.to_string());
@@ -995,18 +1005,65 @@ impl DataPlaneBroadcaster {
         *self.hub.on_observer_changed.lock() = None;
     }
 
-    pub fn update_local_machine_identity(
+    pub async fn update_local_machine_identity(
         &self,
         owner_user_id: String,
         machine_name: String,
         workspace_owners: BTreeMap<String, String>,
     ) {
-        if let Some(cfg) = self.hub.local_machine.lock().as_mut() {
-            cfg.registration.owner_user_id = owner_user_id;
-            cfg.registration.machine_name = machine_name;
-            cfg.workspace_owners = workspace_owners;
+        let reregistered_workspaces = {
+            let _reg_guard = self.hub.registration_lock.lock().await;
+            let identity_gen = self.hub.identity_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(cfg) = self.hub.local_machine.lock().as_mut() {
+                cfg.registration.owner_user_id = owner_user_id;
+                cfg.registration.machine_name = machine_name;
+                cfg.workspace_owners = workspace_owners;
+            }
+            let mut targets: BTreeSet<String> = self.hub.registered_workspaces.lock().clone();
+            targets.extend(self.hub.known_workspaces.lock().iter().cloned());
+            targets.extend(self.hub.rooms.lock().keys().map(|(ws, _)| ws.clone()));
+            targets.extend(
+                self.hub
+                    .presence_receivers
+                    .lock()
+                    .keys()
+                    .map(|(_, ws)| ws.clone()),
+            );
+            self.hub.registered_workspaces.lock().clear();
+
+            let mut updated = Vec::new();
+            for ws_id in targets {
+                let Some(reg) = self.hub.registration_for_workspace(&ws_id) else {
+                    continue;
+                };
+                let reg_mid = reg.machine_id.clone();
+                let reg_name = reg.machine_name.clone();
+                let sync_port = Arc::clone(&self.hub.sync_port);
+                let ws = WorkspaceId(ws_id.clone());
+                let ok = tokio::task::spawn_blocking(move || {
+                    sync_port.register_local_machine(&ws, &reg)
+                })
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+                if ok && self.hub.identity_generation.load(Ordering::SeqCst) == identity_gen {
+                    self.hub.registered_workspaces.lock().insert(ws_id.clone());
+                    data_plane_span("register_local_machine", &ws_id, "meta").in_scope(|| {
+                        emit_parity_event(&ParityTraceEvent::MachineRegistered {
+                            workspace_id: ws_id.clone(),
+                            machine_id: reg_mid,
+                            machine_name: reg_name,
+                        });
+                    });
+                    updated.push(ws_id);
+                }
+            }
+            updated
+        };
+        for ws_id in reregistered_workspaces {
+            self.hub.fire_room_changed(&ws_id, &DataPlaneRoom::Meta);
+            self.notify_room_updated(&ws_id, DataPlaneRoom::Meta).await;
         }
-        self.hub.registered_workspaces.lock().clear();
     }
 
     #[cfg(test)]

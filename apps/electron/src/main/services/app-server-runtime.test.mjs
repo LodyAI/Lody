@@ -1990,3 +1990,146 @@ void test('Round 3 #3: hanging cloud keeps local daemon running and recovers fro
   assert.ok(statusCallsB >= 1)
   await rtB.shutdown('test_done')
 })
+
+void test('Round 4 #4: status poll keeps offline error when client is up but agentSubsystem is disabled or status fails', async (t) => {
+  const net = await import('node:net')
+  const { runtime } = await loadRuntimeModules()
+  const { AppServerHostControl } = await import('./app-server-host-control.ts')
+  const {
+    APP_PROTOCOL_VERSION,
+    JSONRPC_VERSION,
+    METHOD_DAEMON_START,
+    METHOD_DAEMON_STATUS,
+    METHOD_INITIALIZE,
+    METHOD_INITIALIZED,
+    METHOD_UI_MINT_TOKEN,
+    WireFrameReassembler,
+    WireFrameStreamDecoder,
+    encodeWireFrame,
+    encodeWireText,
+    splitIntoWireChunks
+  } = await import('../../shared/app-server-wire.ts')
+
+  const dir = await mkdtemp(join(tmpdir(), 'lody-r4-status-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const sockPath = join(dir, 'app-server.sock')
+  let agentStatusCalls = 0
+  let nextSeq = 1
+  const sockets = new Set()
+
+  const server = net.createServer((sock) => {
+    sockets.add(sock)
+    sock.on('close', () => sockets.delete(sock))
+    const decoder = new WireFrameStreamDecoder()
+    const reassembler = new WireFrameReassembler()
+    const reply = (id, result, error) => {
+      const body = encodeWireText(
+        JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, ...(error ? { error } : { result }) })
+      )
+      for (const frame of splitIntoWireChunks({
+        kind: 'rpc_json',
+        streamId: 0,
+        ackId: 0,
+        payload: body,
+        nextSeq: () => nextSeq++
+      })) {
+        sock.write(encodeWireFrame(frame))
+      }
+    }
+    sock.on('data', (chunk) => {
+      for (const frame of decoder.pushChunk(chunk)) {
+        const msg = reassembler.push(frame)
+        if (!msg || msg.kind !== 'rpc_json') continue
+        const req = JSON.parse(new TextDecoder().decode(msg.payload))
+        if (req.method === METHOD_INITIALIZE) {
+          reply(req.id, {
+            protocolVersion: APP_PROTOCOL_VERSION,
+            serverName: 'mock-r4',
+            serverVersion: '0.1.0',
+            role: 'desktop_host',
+            connectionEpoch: 1,
+            assignedConnectionId: 'conn-r4',
+            capabilities: ['wire_v1']
+          })
+        } else if (req.method === METHOD_INITIALIZED) {
+          // notification
+        } else if (req.method === METHOD_UI_MINT_TOKEN) {
+          reply(req.id, { uiToken: 'ui-r4', role: 'ui_client' })
+        } else if (req.method === METHOD_DAEMON_START) {
+          // lody-client starts fine
+          reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 7777 })
+        } else if (req.method === METHOD_DAEMON_STATUS) {
+          // lody-client reports running=true even though agentSubsystem failed!
+          reply(req.id, { running: true, state: 'running', connectionEpoch: 1, pid: 7777 })
+        } else if (req.method === 'agentSubsystem/enable') {
+          reply(req.id, undefined, { code: -32005, message: 'agent ipc bind failed' })
+        } else if (req.method === 'agentSubsystem/status') {
+          agentStatusCalls += 1
+          if (agentStatusCalls <= 2) {
+            reply(req.id, {
+              enabled: false,
+              state: 'stopped',
+              connectionEpoch: 1,
+              cloudSyncActive: false
+            })
+          } else {
+            reply(req.id, undefined, { code: -32603, message: 'status probe failed' })
+          }
+        }
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(() => {
+    for (const s of sockets) s.destroy()
+    server.close()
+  })
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: `unix://${sockPath}`,
+      ipcPath: sockPath,
+      dataDir: dir,
+      hostSecret: 'secret-r4',
+      uiToken: 'ui-r4',
+      metadata: { version: '0.1.0', pid: 7777 }
+    }),
+    isLocalPlatform: () => false,
+    agentSubsystemStatusPollMs: 15,
+    createHostControl: (opts) => new AppServerHostControl(opts),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rt.start(), true)
+  await assert.rejects(() => rt.setAgentSubsystemEnabled(true), /agent ipc bind failed/)
+
+  // Let at least 3 background status polls run (2 stopped + 1 RPC error)
+  const deadline = Date.now() + 1_000
+  while (Date.now() < deadline && agentStatusCalls < 3) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  await new Promise((r) => setTimeout(r, 40))
+
+  assert.ok(agentStatusCalls >= 3, `expected >= 3 status polls, got ${agentStatusCalls}`)
+  const st = rt.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: true
+  })
+  assert.equal(st.phase, 'offline', `expected offline, got ${JSON.stringify(st)}`)
+  assert.match(st.message ?? '', /agent ipc bind failed/)
+  await rt.shutdown('test_done')
+})

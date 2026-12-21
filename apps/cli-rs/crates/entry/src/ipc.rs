@@ -2727,11 +2727,13 @@ async fn serve_local_daemon_inner(
             let effective_mname = verified_cfg.registration.machine_name.clone();
             let resolved_uid = remote_boot.user_id.clone();
             *local_user_id_bg.write() = resolved_uid.clone();
-            broadcaster.update_local_machine_identity(
-                verified_cfg.registration.owner_user_id,
-                effective_mname.clone(),
-                verified_cfg.workspace_owners,
-            );
+            broadcaster
+                .update_local_machine_identity(
+                    verified_cfg.registration.owner_user_id,
+                    effective_mname.clone(),
+                    verified_cfg.workspace_owners,
+                )
+                .await;
 
             let local_sink: Arc<dyn DataPlanePushSink> = Arc::new(broadcaster.clone());
             let svc_for_remote = Arc::downgrade(&svc);
@@ -2824,16 +2826,18 @@ async fn serve_local_daemon_inner(
             let bridge_for_start = Arc::clone(&bridge);
             // Drop strong `svc` before blocking start so cancellation never holds DaemonRuntime.
             drop(svc);
-            let start_res = tokio::select! {
-                _ = cancel_bg.cancelled() => {
-                    settle(&cloud_settled_bg);
-                    return;
-                }
-                res = tokio::task::spawn_blocking(move || {
-                    let _guard = rt_handle.enter();
-                    bridge_for_start.start(ctx)
-                }) => res,
-            };
+            if cancel_bg.is_cancelled() {
+                settle(&cloud_settled_bg);
+                return;
+            }
+            // Never abandon `bridge.start(ctx)` via `select!`: always receive its returned
+            // handle and shut it down before shutdown completes so spawned bridge tasks and
+            // `sync_port` (EngineHub) / `online-host.lock` cannot leak.
+            let start_res = tokio::task::spawn_blocking(move || {
+                let _guard = rt_handle.enter();
+                bridge_for_start.start(ctx)
+            })
+            .await;
             let Ok(Ok(handle)) = start_res else {
                 settle(&cloud_settled_bg);
                 return;

@@ -186,23 +186,26 @@ export class AppServerHostControl {
     },
     status: async (): Promise<DaemonStatusResult> => {
       const daemon = await this.request<DaemonStatusResult>(METHOD_DAEMON_STATUS, {})
-      try {
-        const agent = await this.request<{
-          enabled: boolean
-          machineId?: string
-          cloudSyncActive?: boolean
-        }>('agentSubsystem/status', {})
-        return {
-          ...daemon,
-          ...(typeof agent.machineId === 'string' && agent.machineId.length > 0
-            ? { machineId: agent.machineId }
-            : {}),
-          ...(typeof agent.cloudSyncActive === 'boolean'
-            ? { cloudSyncActive: agent.cloudSyncActive }
-            : {})
-        }
-      } catch {
-        return daemon
+      const agent = await this.request<{
+        enabled: boolean
+        state?: string
+        machineId?: string
+        cloudSyncActive?: boolean
+      }>('agentSubsystem/status', {})
+      const agentRunning = agent.enabled === true
+      return {
+        ...daemon,
+        running: agentRunning,
+        state:
+          typeof agent.state === 'string' && agent.state.length > 0
+            ? agent.state
+            : agentRunning
+              ? 'running'
+              : 'stopped',
+        ...(typeof agent.machineId === 'string' && agent.machineId.length > 0
+          ? { machineId: agent.machineId }
+          : {}),
+        cloudSyncActive: agent.cloudSyncActive === true
       }
     },
     setEnabled: (
