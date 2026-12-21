@@ -1350,6 +1350,7 @@ describe('host-only E2EE realtime journal', () => {
       requesterDevice: string;
       requesterCryptoUserId: string;
       expiresAt: number;
+      humanMemberInput?: boolean;
       machineAuthored?: true;
       derivedFrom?: { sessionId: string; userTurnId: string };
     };
@@ -1372,7 +1373,11 @@ describe('host-only E2EE realtime journal', () => {
             if (device === self || device === owner)
               return { _tag: 'Authorized' as const, principal: 'owner' as const };
             if (device === member && (project === undefined || project === 'shared-project'))
-              return { _tag: 'Authorized' as const, principal: 'member' as const };
+              return {
+                _tag: 'Authorized' as const,
+                principal: 'member' as const,
+                isCurrent: () => true,
+              };
             return { _tag: 'Denied' as const, reason: 'e2ee_machine_not_shared' };
           }),
       });
@@ -1388,6 +1393,19 @@ describe('host-only E2EE realtime journal', () => {
       originals.set('origin-session/origin-turn', signed(member));
     });
 
+    it('requires a direct verified member input and every project for a tool call', async () => {
+      const lease = (projects: string[]) =>
+        Effect.runPromise(gate().authorizePluginToolRoot(origin, projects));
+      expect(await lease(['shared-project'])).toBeUndefined();
+      originals.set('origin-session/origin-turn', signed(member, { humanMemberInput: true }));
+      expect((await lease(['shared-project']))?.device).toBe(member);
+      expect(await lease(['shared-project', 'private-project'])).toBeUndefined();
+      originals.set(
+        'origin-session/origin-turn',
+        signed(self, { machineAuthored: true, derivedFrom: origin })
+      );
+      expect(await lease(['shared-project'])).toBeUndefined();
+    });
     it("runs a derived input with the member's own rights, never the machine owner's", async () => {
       originals.set('child-session/child-turn', signed(self, { derivedFrom: origin }));
       const execution = gate();
@@ -1601,6 +1619,104 @@ describe('host-only E2EE realtime journal', () => {
       expect(
         await Effect.runPromise(execution.authorizeAgentControl(member, ['private-project']))
       ).toBe(false);
+    });
+  });
+
+  describe('fork-claim conflict persistence (formats-v1 §15.1)', () => {
+    const genesis = '11'.repeat(32);
+    const signerA = '22'.repeat(32);
+    const signerB = '33'.repeat(32);
+    const localHead = '44'.repeat(32);
+    const claimedA = '55'.repeat(32);
+    const claimedB = '66'.repeat(32);
+    const scope = { workspaceId: 'ws-fork', genesis };
+
+    it('halts only on owner-membership conflicts, resolves per-tuple idempotently, and survives journal reset', () => {
+      const nonOwner = journal.recordForkConflict({
+        ...scope,
+        conflictSignerDeviceId: signerB,
+        conflictPosition: 3,
+        localHead,
+        claimedHead: claimedB,
+        ownerMembership: false,
+        evidence: Uint8Array.of(1, 2, 3),
+      });
+      expect(nonOwner.status).toBe('pending');
+      expect(nonOwner.ownerMembership).toBe(false);
+      expect(journal.hasPendingOwnerForkConflict(scope)).toBe(false);
+
+      const conflictA = journal.recordForkConflict({
+        ...scope,
+        conflictSignerDeviceId: signerA,
+        conflictPosition: 3,
+        localHead,
+        claimedHead: claimedA,
+        ownerMembership: true,
+        evidence: Uint8Array.of(10, 20),
+      });
+      const conflictB = journal.recordForkConflict({
+        ...scope,
+        conflictSignerDeviceId: signerA,
+        conflictPosition: 4,
+        localHead,
+        claimedHead: claimedB,
+        ownerMembership: true,
+        evidence: Uint8Array.of(30, 40),
+      });
+      expect(conflictA.status).toBe('pending');
+      expect(conflictB.status).toBe('pending');
+      expect(journal.hasPendingOwnerForkConflict(scope)).toBe(true);
+
+      journal.reset();
+      const reopened = new RealtimeJournal(filename, () => now);
+      expect(reopened.hasPendingOwnerForkConflict(scope)).toBe(true);
+      expect(
+        reopened.listForkConflicts(scope, { status: 'pending', ownerOnly: true })
+      ).toHaveLength(2);
+
+      const resA = reopened.resolveForkConflict({
+        ...scope,
+        conflictSignerDeviceId: signerA,
+        conflictPosition: 3,
+        localHead,
+        claimedHead: claimedA,
+        resolution: Uint8Array.of(99, 1),
+      });
+      expect(resA).toEqual({ outcome: 'resolved', pendingOwnerConflicts: 1 });
+      expect(reopened.hasPendingOwnerForkConflict(scope)).toBe(true);
+
+      const redeliverA = reopened.resolveForkConflict({
+        ...scope,
+        conflictSignerDeviceId: signerA,
+        conflictPosition: 3,
+        localHead,
+        claimedHead: claimedA,
+        resolution: Uint8Array.of(99, 1),
+      });
+      expect(redeliverA).toEqual({ outcome: 'already-resolved', pendingOwnerConflicts: 1 });
+      expect(reopened.hasPendingOwnerForkConflict(scope)).toBe(true);
+
+      const reobservedA = reopened.recordForkConflict({
+        ...scope,
+        conflictSignerDeviceId: signerA,
+        conflictPosition: 3,
+        localHead,
+        claimedHead: claimedA,
+        ownerMembership: true,
+        evidence: Uint8Array.of(10, 20),
+      });
+      expect(reobservedA.status).toBe('resolved');
+
+      const resB = reopened.resolveForkConflict({
+        ...scope,
+        conflictSignerDeviceId: signerA,
+        conflictPosition: 4,
+        localHead,
+        claimedHead: claimedB,
+        resolution: Uint8Array.of(99, 2),
+      });
+      expect(resB).toEqual({ outcome: 'resolved', pendingOwnerConflicts: 0 });
+      expect(reopened.hasPendingOwnerForkConflict(scope)).toBe(false);
     });
   });
 });

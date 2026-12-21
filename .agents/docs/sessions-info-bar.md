@@ -26,7 +26,11 @@ The execution-machine control sits before the canonical cluster and never
 takes the stage. `session-machine-info.tsx` shows a monitor icon and machine name
 on desktop, or a compact icon-only button on mobile (`compactMachineInfo`).
 Its tap/click popover (also hover on desktop) exposes ownership from machine
-metadata, device identity when known, and connection status. Unknown presence
+metadata, device identity when known, connection status, and—when the target is
+online (or awake for a Cloud Machine) and fresh presence resource telemetry
+exists—live CPU, memory, and available disk usage via `MachineResourceSummary`,
+subscribed lazily only while the popover is open (or supplied via
+`machine.resources`). Unknown presence
 stays neutral, while confirmed offline presence tints the control. Unknown local
 identity omits the device row.
 Below a 360px bar the desktop control also drops its name (icon only), and the
@@ -36,7 +40,8 @@ repository action label, and the ±diff chip clips last inside itself.
 Mobile controls remain in the same 32px row. With only machine information the bar
 is a transparent row; existing items and actions retain the raised bar surface. The
 [draft Spec](../../specs/composer-machine-owner.md) owns the presentation intent.
-The parent passes already-resolved metadata and presence without new subscriptions.
+The parent passes already-resolved metadata and presence without new subscriptions;
+live resource meters subscribe per machine inside the open popover only.
 The workspace diff entry uses the complete changed-path count (`diffStats.allChange.files`)
 when supplied, including binary, empty-file and permission changes. Positive text
 additions/deletions remain the visible summary for text-only and mixed comparisons;
@@ -247,14 +252,16 @@ plain action, never staged: one click toggles `PopoverActionChip`'s popover,
 which anchors to the pill (the `@lody/ui` Popover `anchor` resolving the enclosing
 `[data-info-bar-surface]`) and takes its width.
 
-The popover shows the complete tree: every ancestor from the topmost live
-opener down, and every descendant. Edges connect rows (root Sessions); a Tab
-opener resolves to its root like the sidebar tree, without the sidebar's depth
-cap. A row is its root Session plus its top Tabs as equal pills; closed Tabs
-are hidden unless current. Each pill is agent icon, live title, and the sidebar's
-`SessionRowStatusIndicator` (waiting > working > unread); the current Session is
-highlighted. Tab pills navigate with root + exact tab ids. The page reads only
-a boolean (`useHasSessionRelations`); the chip builds the tree in the leaf.
+The popover shows the complete logical tree (following `parentConversationId`, falling back
+to `openedBySessionId` when `undefined`): every ancestor from the topmost live parent down,
+and every descendant. Edges connect rows (root Sessions); a Tab opener resolves to its root
+like the sidebar tree, without the sidebar's depth cap. A row is its root Session plus its
+top Tabs as equal pills; closed Tabs are hidden unless current. Each pill is agent icon,
+live title, and the sidebar's `SessionRowStatusIndicator` (`waiting > working > failed > unread`);
+the current Session is highlighted. Tab pills navigate with root + exact tab ids. In writable
+views (`!readOnly` on active root sessions), the tree header also exposes **Parent…** to open
+the workspace-singleton `ParentConversationPickerHost`. The page reads only a boolean
+(`useHasSessionRelations`); the chip builds the tree in the leaf.
 Decision: [relations note](../notes/implemented/feature/2026-09-24-session-relations-chip.md).
 
 The tree header provides **Stop all conversation collaboration**, with a nested
@@ -267,6 +274,29 @@ the requester. **Restore collaboration** explicitly removes the barrier. Offline
 machines act after metadata sync; this is not an instantaneous cross-machine stop.
 The scope follows creation/containment edges, not every unrelated session that
 has exchanged a message. See the [decision](../notes/implemented/feature/2026-10-11-stop-conversation-tree.md).
+
+## Auto delivery in the context More menu
+
+Auto delivery no longer renders a standing switch in the cluster. Instead,
+`resolveSessionInfoBarAutoDeliveryAction` (`session-info-action-state.ts`) threads
+an `autoDeliveryAction` into the context stage's right-side More menu
+(`ContextChipActions` in `session-info-chips.tsx` and `PrMergeButton` in
+`pr-merge-button.tsx`). It appears for every GitHub or GitLab repository — even
+before a PR/MR or local changes exist and while the agent works — and is omitted
+for non-GitHub/GitLab or purely local repositories. `autoDeliveryAction` participates
+in `hasContext` (so the bar mounts when it is the only context) but stays out of
+`contextSignature` so toggling Auto delivery never steals stage focus from a staged
+Goal or Schedule. When a primary repository action leads, Auto delivery sits below
+a separator inside its chevron dropdown (including Merge and Merge Queue buttons,
+through the shared `ContextOverflowMenu`); when no primary action is shown, a
+compact standalone `⋯` trigger keeps it reachable. An encrypted workspace or an
+unreachable automation owner leaves the menu item visible and disabled with its
+reason (`encrypted-workspace` takes precedence over `machine-unreachable`, and
+offline non-merged `SessionMeta.autoDelivery` remains fallback evidence that it is
+on). Selecting Auto delivery opens `AutoDeliveryDialog`, which detects whether
+an open or draft PR/MR is linked and shows neutral guidance to create one (or make
+changes first) when none is linked, or lets the user retune or turn off an active
+delivery. Intent: [Spec](../../specs/session-auto-delivery.md).
 
 ## Repositories panel and the active repository
 

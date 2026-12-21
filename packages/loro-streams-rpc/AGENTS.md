@@ -7,6 +7,8 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
 
 ## Invariants
 
+- [Streams v3 saves](README.md#ordinary-streams-v3-saves) require Files and Save capabilities, verified machine write authority and separately encrypted requests.
+
 - `./e2ee-client` is the shared Node-free implementation. Its effectful immutable
   original store retains/readbacks before success; whole response batches are
   atomic. `./e2ee-native` only supplies the SQLite adapter. Keep finite local
@@ -17,7 +19,8 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
 - Encrypted machine RPC uses one feature DTO/chunk codec and shared complete-response assembler.
   The closed pure-read list uses fresh read authority, never execution journals; other admitted
   Code Collab/preview actions require write authority and execution claims. Only
-  `E2EE_RPC_POLICIES` Session, project and session-read work targets other members' machines;
+  `E2EE_RPC_POLICIES` Session, project and session-read work, plus plugin catalog/bundles
+  and non-machine-scoped plugin calls, target other members' machines;
   retain exact originals and explicit size errors without ordinary RPC fallback.
 - Encrypted dispatch fails with `e2ee_machine_not_shared` only when `authorizeTarget`
   returns a verified `false`. An unknown policy signs, because senders withhold input
@@ -27,13 +30,12 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   `e2ee_member_removed`; never as generic `e2ee_rpc_denied`.
 - Encrypted dispatch retains exact frames across retry/fallback. Receipt ACK never
   completes the shared execution claim. [Ownership/close](README.md#encrypted-dispatch).
-- Request stream ids are workspace/machine scoped:
-  `getLoroMachineRpcRequestStreamId(workspaceId, machineId)` returns
+- Encrypted Streams replies use the verified request signer’s ledger device ID.
+- Ordinary `getLoroMachineRpcRequestStreamId(workspaceId, machineId)` returns
   `<workspaceId>:rpc:req:<machineId>`.
-- New Web runtime clients share one workspace-level response stream per runtime:
-  `getLoroWorkspaceRpcResponseStreamId(workspaceId)` returns `<workspaceId>:rpc:res`,
-  and the runtime appends `:<uuid>` before sending that exact stream id in each
-  request `replyTo`.
+- Web runtimes share one response stream per workspace. Append `:<uuid>` to
+  `getLoroWorkspaceRpcResponseStreamId(workspaceId)` (`<workspaceId>:rpc:res`)
+  and send that exact ID in each request’s `replyTo`.
 - `getLoroMachineRpcResponseStreamId(workspaceId, machineId)` remains the legacy
   response stream base for direct `LoroStreamsMachineRpcClient` construction and
   old clients. Servers must continue to append to the request's `replyTo` and accept
@@ -42,19 +44,20 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   methods are on `LoroStreamsMachineRpcClient`.
 - `createLoroStreamsJsonStreamClient` append must select its shard **stably** per stream
   id (`selectStableShardUrl`), never randomly.
-- JSON append timeout: `uploadTimeoutMs ?? connectTimeoutMs ?? 10000`; keep
+- JSON connect/append timeout: `uploadTimeoutMs ?? connectTimeoutMs ?? 30000`; keep
   RPC deadlines independent of bulk uploads.
 - `readJsonLive` keeps `liveIdleTimeoutMs` (default 120s; `0` disables) and aborts
   with plain `AbortError`, so `runResponseLoop` / `runLoop` resume saved offsets.
-- Web Machine RPC responses are **SSE-first with a bounded long-poll fallback**, owned by
-  `LoroStreamsLiveModePolicy` (`src/live-mode-policy.ts`) and passed to
-  `LoroStreamsRpcResponseDispatcher` as `liveModePolicy`; it picks the mode per read, so do
-  **not** re-pin a static `liveMode` on the web json stream client. It falls back on
-  unsupported SSE, failed reads and response starvation. Appended Roost input writes
-  renew the shared response read once after 2s; retain offsets, pending calls and
-  deadlines, never replay the write or infer acceptance. Stop/cancel removes that
-  recovery; explicit pins disable it. Read the linked Machine RPC map before changes.
+- Pass `LoroStreamsLiveModePolicy` to the web response dispatcher for SSE-first reads
+  with bounded long-poll fallback. Keep selection per read and preserve the
+  [foreground renewal contract](../../.agents/docs/rpc-loro-streams-rpc.md#foreground-input-and-control-receipt-recovery).
   CLI request reads keep static `'sse'` plus the watchdog.
+- Only the response dispatcher owns [response retries](README.md#request-deadlines).
+  Retain backoff across transport changes. Bound early reads on wake or while
+  awaiting receipts after append. Share deadline probes across pending calls
+  and preserve the regular retry schedule when a probe fails.
+  Exclude idle subscriptions and honor server retry hints. Advance only after
+  handling replies and suppress replayed notifications within a partial page.
 - The CLI owns/listens to the request stream via `src/machine-rpc-server.ts`
   `LoroStreamsMachineRpcServer`.
 - Handler permits wait inside tracked tasks, never behind ordinary intake. Bound
@@ -69,9 +72,9 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   Stop fences queued handlers; retain started work until its raw completion.
 - Ordinary history proofs require both proxy principals; encrypted reads retain exact-session fences through sending. Writes require intent-bound editing proofs and durable claims until proof expiry; uncertain outcomes never replay. Recheck cancellation and deadlines after authorization and persistence.
 - Keep precondition refusals until expiry. Conflicting IDs and unavailable request state fail closed. Details: [history readiness](../../.agents/docs/rpc-loro-streams-rpc.md#history-readiness-and-error-provenance).
-- Session orchestration authorization is checked source-side with the source CLI
+- Session orchestration authorization uses the source CLI
   token because workspace RPC cannot authenticate a claimed requester identity.
-  Automation controls require target-verified operation-bound proof.
+  [Session](../../.agents/docs/rpc-loro-streams-rpc.md#ordinary-session-control) and automation controls require target-verified operation-bound proof.
   `session/live-status` reads the target
   daemon's active-presence controller and must not infer liveness from durable
   `SessionMeta.status` or message pointers.
@@ -96,8 +99,8 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   `machine/acp-authentication-progress` envelopes before its final response. Progress
   output must not resolve or remove the pending authentication request. Browser-returned
   codes, method/form replies, and other authentication input must never appear in retained
-  request JSON: the target server advertises an ephemeral ECDH public key in progress, the
-  client persists only an AES-GCM envelope bound to the authentication request and interaction,
+  request JSON: the target server advertises an ephemeral `rpc-secret` public key in progress, the
+  client persists only an `rpc-secret` envelope bound to the authentication request and interaction,
   and the server decrypts only in target-process memory. Redact plaintext and encrypted input fields
   from invalid-request logging. Generic interaction keys appear only on the versioned method/form/
   URL-consent progress shapes; built-in code submission keeps its old progress shape so strict older
@@ -118,13 +121,12 @@ Machine RPC contracts: [transport map](../../.agents/docs/rpc-loro-streams-rpc.m
   business error `data` in a v2 owner-session content-key envelope. The business
   schemas stay unchanged; `ownerSessionId` is transport metadata and child sessions
   use the parent owner key.
-- The CLI server validates the envelope owner against the business `sessionId`'s
-  resolved owner session before dispatching Code Collab handlers; mismatches return
-  `permission_denied` and must not call the file operation.
-- Session-scoped Code Collab RPC methods are not part of this transport. Add v2 work
-  under the ordinary `code-collab/*` machine methods.
-- `file/preview` (File Preview v3) is a Machine RPC method OUTSIDE the `code-collab/`
-  namespace, on purpose: previewing a file must not activate Code Collab on the
-  machine. It reuses the same owner-session content envelope and the same owner
-  verification. Every encrypt/decrypt/error-decode site must go through
-  `isOwnerScopedEncryptedRpcMethod`.
+- Before dispatch, compare the envelope owner with the resolved owner of
+  `sessionId`. Reject mismatches with `permission_denied`.
+- Streams v3 reads require verified targets and device signatures covering
+  requests and reply streams. Owner keys cannot prove identity. Only trusted
+  sources can refresh capabilities. Keep v3-context local.
+  [Read identities](README.md#code-collab-v3-reads) stay workspace-scoped. Sign each request separately.
+- Keep `file/preview` outside `code-collab/` to avoid activating Code Collab.
+  Reuse its envelope and owner checks. Route encryption, decryption and error
+  decoding through `isOwnerScopedEncryptedRpcMethod`.

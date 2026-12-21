@@ -15,6 +15,8 @@ import {
 } from 'react';
 import {
   ClipboardPaste,
+  Image as ImageIcon,
+  Quote,
   RefreshCw,
   X,
   Pencil,
@@ -24,7 +26,18 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
+import { currentWorkspaceIdAtom } from '@/atoms';
 import { conversationFontSizeAtom } from '@/atoms/settings';
+import { useComposerInlineAttachmentsPolicy } from '../../plugins/composer-contributions';
+import {
+  buildAttachmentMentionChip,
+  buildComposerAttachmentMentionItems,
+  hasComposerAttachmentDragData,
+  readComposerAttachmentDragData,
+  writeComposerAttachmentDragData,
+  type ComposerAttachmentAddSource,
+  type ComposerAttachmentMentionItem,
+} from '@/components/mentions/mention-attachment-source';
 
 import type { AcpCommandSummary } from '@lody/shared';
 import { AttachmentAddMenu, type AttachmentAddMenuMcp } from './attachment-add-menu';
@@ -40,6 +53,7 @@ import {
   CombinedMentionTextarea,
   type CombinedMentionTextareaHandle,
 } from '@/components/mentions/combined-mention-textarea';
+import type { SlashHubController } from '@/components/mentions/slash-hub-types';
 import {
   getComposerMentionChip,
   wrapPastedTextChipLabel,
@@ -95,6 +109,7 @@ import { themeFontWeight, themeRadius, themeSpace } from '../../style/theme-scal
 import {
   type ComposerInputElement,
   getComposerCaretRect,
+  getComposerOffsetFromPoint,
   getComposerSelection,
   getComposerText,
   setComposerSelection,
@@ -110,6 +125,30 @@ const typography = stylex.create({
 });
 
 const styles = stylex.create({
+  attachmentPreviewBody: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: space[3],
+    padding: space[4],
+  },
+  attachmentPreviewImage: {
+    display: 'block',
+    maxWidth: '100%',
+    maxHeight: '60vh',
+    borderRadius: radius.medium,
+    objectFit: 'contain',
+  },
+  attachmentPreviewFileRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    width: '100%',
+  },
+  draggableAttachment: {
+    cursor: 'grab',
+  },
   rootSheet: { minHeight: 0, flex: '1 1 0%', gap: 0 },
   columnSheet: { height: '100%', minHeight: 0, gap: 0 },
   boxSheet: { display: 'flex', height: '100%', minHeight: 0, flexDirection: 'column', padding: 0 },
@@ -669,6 +708,8 @@ export interface ChatComposerImageItem {
   id: string;
   name: string;
   previewUrl: string;
+  sizeLabel?: string;
+  source?: ComposerAttachmentAddSource;
   status: 'draft' | 'uploading' | 'uploaded' | 'failed';
   progress: number;
   error?: string;
@@ -679,6 +720,7 @@ export interface ChatComposerFileItem {
   name: string;
   /** Human-readable size (e.g. "2.4 MB"); rendered as the chip subtitle. */
   sizeLabel: string;
+  source?: ComposerAttachmentAddSource;
   status: 'draft' | 'preparing' | 'uploading' | 'verifying' | 'uploaded' | 'failed';
   progress: number;
   error?: string;
@@ -757,8 +799,12 @@ export interface ChatComposerProps {
   fileItems?: ChatComposerFileItem[];
   onFileRemove?: (id: string) => void;
   onFileRetry?: (id: string) => void;
+  /** Preceding attachment items already carried by the edited message (e.g. queue-edit kept blocks). */
+  extraAttachmentMentionItems?: readonly ComposerAttachmentMentionItem[];
   /** Per-turn MCP selection, rendered as a second level of the "+" menu. */
   mcp?: AttachmentAddMenuMcp;
+  /** Desktop Composer Slash Command Hub controller. */
+  slashHub?: SlashHubController;
   /** Comment reference items attached to this message */
   commentReferenceItems?: CommentReferenceChipItem[];
   /** Remove a comment reference by localId */
@@ -773,6 +819,12 @@ export interface ChatComposerProps {
   onVisualAnnotationReferenceRemove?: (localId: string) => void;
   /** Selector node displayed above the textarea (e.g., repo, agent) */
   topSelector?: ReactNode;
+  /**
+   * A strip inside the input card, above everything it holds: the composer's
+   * own mode (editing a queued message), never a separate card that would
+   * break the stack glued above the composer.
+   */
+  headerStrip?: ReactNode;
   /** Selector node displayed inside the input footer (e.g., model, mode) */
   footerSelector?: ReactNode;
   /** Node displayed below the input box (e.g., machine, agent) */
@@ -872,7 +924,9 @@ export function ChatComposer({
   fileItems = [],
   onFileRemove,
   onFileRetry,
+  extraAttachmentMentionItems,
   mcp,
+  slashHub,
   commentReferenceItems = [],
   onCommentReferenceRemove,
   onCommentReferenceClick,
@@ -880,6 +934,7 @@ export function ChatComposer({
   visualAnnotationReferenceItems = [],
   onVisualAnnotationReferenceRemove,
   topSelector,
+  headerStrip,
   footerSelector,
   bottomBar,
   statusMessage,
@@ -893,6 +948,8 @@ export function ChatComposer({
   focusOnContainerClick = false,
 }: ChatComposerProps) {
   const { t, i18n } = useTranslation();
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const inlineAttachmentsPolicy = useComposerInlineAttachmentsPolicy(workspaceId);
   const shortcutsAllowed = useWorkspaceFeature('shortcuts');
   const shortcutsEnabled = variant !== 'dialog' && shortcutsAllowed;
   const intlLocale = useMemo(
@@ -918,6 +975,43 @@ export function ChatComposer({
   );
   const [previewPastedTextDraftId, setPreviewPastedTextDraftId] = useState<string | null>(null);
   const [previewPastedTextEditorValue, setPreviewPastedTextEditorValue] = useState('');
+  const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(null);
+  const internalMentionActionsRef = useRef<CombinedMentionTextareaHandle | null>(null);
+  const composedMentionActionsRef = useCallback(
+    (handle: CombinedMentionTextareaHandle | null) => {
+      internalMentionActionsRef.current = handle;
+      if (!mentionActionsRef) return;
+      if (typeof mentionActionsRef === 'function') {
+        mentionActionsRef(handle);
+      } else {
+        (mentionActionsRef as { current: CombinedMentionTextareaHandle | null }).current = handle;
+      }
+    },
+    [mentionActionsRef]
+  );
+  const attachmentMentionItems = useMemo<ComposerAttachmentMentionItem[] | undefined>(() => {
+    if (!inlineAttachmentsPolicy) return undefined;
+    const draftItems = buildComposerAttachmentMentionItems(imageItems, fileItems);
+    if (!extraAttachmentMentionItems || extraAttachmentMentionItems.length === 0) {
+      return draftItems;
+    }
+    const merged: ComposerAttachmentMentionItem[] = [];
+    for (const item of [...extraAttachmentMentionItems, ...draftItems]) {
+      const attachmentIndex = merged.length;
+      merged.push({
+        ...item,
+        attachmentIndex,
+        ordinal: attachmentIndex + 1,
+      });
+    }
+    return merged;
+  }, [extraAttachmentMentionItems, fileItems, imageItems, inlineAttachmentsPolicy]);
+  const attachmentMentionById = useMemo(
+    () => new Map((attachmentMentionItems ?? []).map((item) => [item.id, item])),
+    [attachmentMentionItems]
+  );
+  const previewAttachmentItem =
+    (previewAttachmentId ? attachmentMentionById.get(previewAttachmentId) : undefined) ?? null;
   const imageDragDepthRef = useRef(0);
   const [isImageDropActive, setIsImageDropActive] = useState(false);
   const retryUploadLabel = t('sessions.retryUpload', 'Retry upload');
@@ -1033,13 +1127,24 @@ export function ChatComposer({
   }, []);
   const resolveDraftChip = useCallback<
     NonNullable<Parameters<typeof CombinedMentionTextarea>[0]['getMentionChip']>
-  >((mention, text) => {
-    const draft = pastedTextArchive.current.drafts.get(mention.value);
-    return getComposerMentionChip(
-      draft?.kind === 'message_quote' ? { ...mention, kind: 'message_quote' } : mention,
-      text
-    );
-  }, []);
+  >(
+    (mention, text) => {
+      if (mention.kind === 'attachment' && inlineAttachmentsPolicy && attachmentMentionItems) {
+        return buildAttachmentMentionChip(
+          attachmentMentionById.get(mention.value),
+          attachmentMentionItems,
+          text,
+          inlineAttachmentsPolicy.chipDetail
+        );
+      }
+      const draft = pastedTextArchive.current.drafts.get(mention.value);
+      return getComposerMentionChip(
+        draft?.kind === 'message_quote' ? { ...mention, kind: 'message_quote' } : mention,
+        text
+      );
+    },
+    [attachmentMentionById, attachmentMentionItems, inlineAttachmentsPolicy]
+  );
   // Live ranges for copy expansion. Send still owns its copy via the parent
   // callback; we mirror here so Cmd/Ctrl+C can expand without waiting on send.
   const [mentionRanges, setMentionRanges] = useState<MentionRange[]>([]);
@@ -1090,12 +1195,18 @@ export function ChatComposer({
   );
   const handleMentionClick = useCallback(
     (mention: MentionRange) => {
+      if (mention.kind === 'attachment') {
+        if (attachmentMentionById.has(mention.value)) {
+          setPreviewAttachmentId(mention.value);
+        }
+        return;
+      }
       if (mention.kind !== 'pasted_text') return;
       const draft = pastedTextDrafts.find((item) => item.id === mention.value);
       setPreviewPastedTextEditorValue(draft?.text ?? '');
       setPreviewPastedTextDraftId(mention.value);
     },
-    [pastedTextDrafts]
+    [attachmentMentionById, pastedTextDrafts]
   );
   const handlePastedTextDraftTextChange = useCallback(
     (event: ChangeEvent<HTMLTextAreaElement>) => {
@@ -1146,6 +1257,7 @@ export function ChatComposer({
           text: promptValue,
           mentions: mentionRanges,
           pastedTextDrafts,
+          attachmentItems: attachmentMentionItems,
         }),
       });
 
@@ -1156,7 +1268,71 @@ export function ChatComposer({
       event.preventDefault();
       event.clipboardData.setData('text/plain', clipboardText);
     },
-    [getMentionPromptRewrites, mentionRanges, pastedTextDrafts, promptValue]
+    [attachmentMentionItems, getMentionPromptRewrites, mentionRanges, pastedTextDrafts, promptValue]
+  );
+
+  const pendingExternalDropOffsetRef = useRef<number | null>(null);
+  const seenAttachmentsRef = useRef<{ key: typeof draftKey; ids: Set<string> } | null>(null);
+  if (!seenAttachmentsRef.current || seenAttachmentsRef.current.key !== draftKey) {
+    seenAttachmentsRef.current = {
+      key: draftKey,
+      ids: new Set([...imageItems.map((i) => i.id), ...fileItems.map((f) => f.id)]),
+    };
+  }
+  useLayoutEffect(() => {
+    const tracker = seenAttachmentsRef.current;
+    if (!tracker) return;
+    const currentItems = buildComposerAttachmentMentionItems(imageItems, fileItems);
+    const currentIds = new Set(currentItems.map((item) => item.id));
+    for (const id of [...tracker.ids]) {
+      if (!currentIds.has(id)) tracker.ids.delete(id);
+    }
+    const newlyAdded: ComposerAttachmentMentionItem[] = [];
+    for (const item of currentItems) {
+      if (!tracker.ids.has(item.id)) {
+        tracker.ids.add(item.id);
+        if (item.source !== 'restored') {
+          newlyAdded.push(item);
+        }
+      }
+    }
+    const dropOffset = pendingExternalDropOffsetRef.current;
+    pendingExternalDropOffsetRef.current = null;
+    if (!inlineAttachmentsPolicy || newlyAdded.length === 0 || promptDisabled) return;
+    const mode = inlineAttachmentsPolicy.autoInsert;
+    if (mode === 'manual') return;
+    if (mode === 'non-empty-only' && promptValue.trim().length === 0) return;
+    const eligible =
+      mode === 'paste-and-drop'
+        ? newlyAdded.filter((item) => item.source === 'paste' || item.source === 'drop')
+        : newlyAdded;
+    if (eligible.length === 0) return;
+    internalMentionActionsRef.current?.insertAttachmentMentions(
+      eligible,
+      dropOffset !== null ? { at: dropOffset } : undefined
+    );
+  }, [fileItems, imageItems, inlineAttachmentsPolicy, promptDisabled, promptValue]);
+
+  const handleImageRemoveWithInlineCleanup = useCallback(
+    (id: string) => {
+      if (inlineAttachmentsPolicy) {
+        internalMentionActionsRef.current?.removeAttachmentMentions(id);
+      }
+      if (previewAttachmentId === id) setPreviewAttachmentId(null);
+      onImageRemove?.(id);
+    },
+    [inlineAttachmentsPolicy, onImageRemove, previewAttachmentId]
+  );
+
+  const handleFileRemoveWithInlineCleanup = useCallback(
+    (id: string) => {
+      if (inlineAttachmentsPolicy) {
+        internalMentionActionsRef.current?.removeAttachmentMentions(id);
+      }
+      if (previewAttachmentId === id) setPreviewAttachmentId(null);
+      onFileRemove?.(id);
+    },
+    [inlineAttachmentsPolicy, onFileRemove, previewAttachmentId]
   );
 
   // The mention input keeps IME preedit text local and commits it only at
@@ -1263,19 +1439,24 @@ export function ChatComposer({
     onBlur: () => setPromptComposing(false),
   };
 
+  const canHandleInternalAttachmentDrop = Boolean(inlineAttachmentsPolicy) && !promptDisabled;
   const canHandleImageDrop = Boolean(onImageDrop) && !imageDropDisabled && !promptDisabled;
+  const canHandleAnyDrop = canHandleImageDrop || canHandleInternalAttachmentDrop;
   const resetImageDragState = useCallback(() => {
     imageDragDepthRef.current = 0;
     setIsImageDropActive(false);
   }, []);
   useEffect(() => {
-    if (!canHandleImageDrop) {
+    if (!canHandleAnyDrop) {
       resetImageDragState();
     }
-  }, [canHandleImageDrop, resetImageDragState]);
+  }, [canHandleAnyDrop, resetImageDragState]);
   const handleImageDragEnter = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
-      if (!canHandleImageDrop || !hasFileTransfer(event.dataTransfer)) {
+      const isInternalAttachment =
+        canHandleInternalAttachmentDrop && hasComposerAttachmentDragData(event.dataTransfer);
+      const isExternalFile = canHandleImageDrop && hasFileTransfer(event.dataTransfer);
+      if (!isInternalAttachment && !isExternalFile) {
         return;
       }
       event.preventDefault();
@@ -1284,22 +1465,28 @@ export function ChatComposer({
       imageDragDepthRef.current += 1;
       setIsImageDropActive(true);
     },
-    [canHandleImageDrop]
+    [canHandleImageDrop, canHandleInternalAttachmentDrop]
   );
   const handleImageDragOver = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
-      if (!canHandleImageDrop || !hasFileTransfer(event.dataTransfer)) {
+      const isInternalAttachment =
+        canHandleInternalAttachmentDrop && hasComposerAttachmentDragData(event.dataTransfer);
+      const isExternalFile = canHandleImageDrop && hasFileTransfer(event.dataTransfer);
+      if (!isInternalAttachment && !isExternalFile) {
         return;
       }
       event.preventDefault();
       event.stopPropagation();
       event.dataTransfer.dropEffect = 'copy';
     },
-    [canHandleImageDrop]
+    [canHandleImageDrop, canHandleInternalAttachmentDrop]
   );
   const handleImageDragLeave = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
-      if (!canHandleImageDrop || !hasFileTransfer(event.dataTransfer)) {
+      const isInternalAttachment =
+        canHandleInternalAttachmentDrop && hasComposerAttachmentDragData(event.dataTransfer);
+      const isExternalFile = canHandleImageDrop && hasFileTransfer(event.dataTransfer);
+      if (!isInternalAttachment && !isExternalFile) {
         return;
       }
       event.preventDefault();
@@ -1309,16 +1496,45 @@ export function ChatComposer({
         setIsImageDropActive(false);
       }
     },
-    [canHandleImageDrop]
+    [canHandleImageDrop, canHandleInternalAttachmentDrop]
   );
   const handleImageDrop = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
+      if (canHandleInternalAttachmentDrop && hasComposerAttachmentDragData(event.dataTransfer)) {
+        event.preventDefault();
+        event.stopPropagation();
+        resetImageDragState();
+        const droppedId = readComposerAttachmentDragData(event.dataTransfer);
+        const item = droppedId ? attachmentMentionById.get(droppedId) : undefined;
+        if (!item) return;
+        const input = composerBoxRef.current?.querySelector<HTMLElement>(
+          '[data-lody-composer-input]'
+        );
+        const dropOffset = getComposerOffsetFromPoint(input, event.clientX, event.clientY);
+        internalMentionActionsRef.current?.insertAttachmentMentions(
+          [item],
+          dropOffset !== null ? { at: dropOffset } : undefined
+        );
+        return;
+      }
       if (!canHandleImageDrop || !hasFileTransfer(event.dataTransfer)) {
         return;
       }
       event.preventDefault();
       event.stopPropagation();
       resetImageDragState();
+      if (inlineAttachmentsPolicy) {
+        const input = composerBoxRef.current?.querySelector<HTMLElement>(
+          '[data-lody-composer-input]'
+        );
+        pendingExternalDropOffsetRef.current = getComposerOffsetFromPoint(
+          input,
+          event.clientX,
+          event.clientY
+        );
+      } else {
+        pendingExternalDropOffsetRef.current = null;
+      }
       const { files, directories } = readDroppedTransfer(event.dataTransfer);
       if (files.length > 0) {
         onImageDrop?.(files);
@@ -1327,7 +1543,15 @@ export function ChatComposer({
         onDirectoryDrop?.(directories);
       }
     },
-    [canHandleImageDrop, onDirectoryDrop, onImageDrop, resetImageDragState]
+    [
+      attachmentMentionById,
+      canHandleImageDrop,
+      canHandleInternalAttachmentDrop,
+      inlineAttachmentsPolicy,
+      onDirectoryDrop,
+      onImageDrop,
+      resetImageDragState,
+    ]
   );
 
   // Auto-resize effect: adjust textarea height based on content
@@ -1525,11 +1749,11 @@ export function ChatComposer({
               data-lody-composer-box=""
               className={boxClassName}
               style={resolvedBoxStyle.style}
-              onDragEnter={canHandleImageDrop ? handleImageDragEnter : undefined}
-              onDragOver={canHandleImageDrop ? handleImageDragOver : undefined}
-              onDragLeave={canHandleImageDrop ? handleImageDragLeave : undefined}
-              onDrop={canHandleImageDrop ? handleImageDrop : undefined}
-              onDragEnd={canHandleImageDrop ? resetImageDragState : undefined}
+              onDragEnter={canHandleAnyDrop ? handleImageDragEnter : undefined}
+              onDragOver={canHandleAnyDrop ? handleImageDragOver : undefined}
+              onDragLeave={canHandleAnyDrop ? handleImageDragLeave : undefined}
+              onDrop={canHandleAnyDrop ? handleImageDrop : undefined}
+              onDragEnd={canHandleAnyDrop ? resetImageDragState : undefined}
               onClick={
                 focusOnContainerClick && !promptDisabled
                   ? (event) => {
@@ -1552,6 +1776,9 @@ export function ChatComposer({
                   : undefined
               }
             >
+              {headerStrip ? (
+                <div {...stylex.props(isSheet && styles.sheetStripInset)}>{headerStrip}</div>
+              ) : null}
               {commentReferenceItems.length > 0 ? (
                 <div {...stylex.props(styles.referenceStrip, isSheet && styles.sheetStripInset)}>
                   {commentReferenceItems.map((item) => (
@@ -1592,13 +1819,22 @@ export function ChatComposer({
                   {imageItems.map((image) => (
                     <div
                       key={image.id}
+                      draggable={inlineAttachmentsPolicy && !promptDisabled ? true : undefined}
+                      onDragStart={
+                        inlineAttachmentsPolicy && !promptDisabled
+                          ? (event) => writeComposerAttachmentDragData(event.dataTransfer, image.id)
+                          : undefined
+                      }
                       title={
                         image.status === 'failed' ? image.error || uploadFailedLabel : undefined
                       }
                       {...stylex.props(
                         styles.imageCard,
                         isMobile ? styles.imageCardMobile : styles.imageCardDesktop,
-                        image.status === 'failed' && styles.imageCardFailed
+                        image.status === 'failed' && styles.imageCardFailed,
+                        Boolean(inlineAttachmentsPolicy) &&
+                          !promptDisabled &&
+                          styles.draggableAttachment
                       )}
                     >
                       <ComposerImagePeek
@@ -1611,11 +1847,18 @@ export function ChatComposer({
                             {...stylex.props(styles.imageButton)}
                             aria-label={image.name}
                           >
-                            <img
-                              src={image.previewUrl}
-                              alt={image.name}
-                              {...stylex.props(styles.imagePreview)}
-                            />
+                            {image.previewUrl ? (
+                              <img
+                                src={image.previewUrl}
+                                alt={image.name}
+                                {...stylex.props(styles.imagePreview)}
+                              />
+                            ) : (
+                              <ImageIcon
+                                className={stylex.props(styles.glyph12).className}
+                                aria-hidden="true"
+                              />
+                            )}
                             {image.status === 'uploading' ? (
                               <div
                                 {...stylex.props(styles.imageProgress)}
@@ -1636,7 +1879,7 @@ export function ChatComposer({
                           variant="secondary"
                           size="mini"
                           icon
-                          onClick={() => onImageRemove?.(image.id)}
+                          onClick={() => handleImageRemoveWithInlineCleanup(image.id)}
                           aria-label={removeImageLabel}
                         >
                           <X className={stylex.props(styles.glyph12).className} />
@@ -1705,13 +1948,23 @@ export function ChatComposer({
                     return (
                       <div
                         key={file.id}
+                        draggable={inlineAttachmentsPolicy && !promptDisabled ? true : undefined}
+                        onDragStart={
+                          inlineAttachmentsPolicy && !promptDisabled
+                            ? (event) =>
+                                writeComposerAttachmentDragData(event.dataTransfer, file.id)
+                            : undefined
+                        }
                         title={
                           file.status === 'failed' ? file.error || uploadFailedLabel : file.name
                         }
                         {...stylex.props(
                           styles.fileCard,
                           isMobile ? styles.fileCardMobile : styles.fileCardDesktop,
-                          file.status === 'failed' && styles.fileCardFailed
+                          file.status === 'failed' && styles.fileCardFailed,
+                          Boolean(inlineAttachmentsPolicy) &&
+                            !promptDisabled &&
+                            styles.draggableAttachment
                         )}
                       >
                         <FileSheet kind={getSessionFileKind(file.name)} muted={isTransferring} />
@@ -1745,7 +1998,7 @@ export function ChatComposer({
                             variant="ghost"
                             size="mini"
                             icon
-                            onClick={() => onFileRemove?.(file.id)}
+                            onClick={() => handleFileRemoveWithInlineCleanup(file.id)}
                             aria-label={removeAttachmentLabel}
                           >
                             <X className={stylex.props(styles.glyph12).className} />
@@ -1794,7 +2047,10 @@ export function ChatComposer({
                   onMentionRangesChange={handleMentionRangesChange}
                   persistedMentions={persistedMentions}
                   draftKey={draftKey}
-                  mentionActionsRef={mentionActionsRef}
+                  mentionActionsRef={composedMentionActionsRef}
+                  attachmentMentionItems={attachmentMentionItems}
+                  pinAttachmentsOnRoot={inlineAttachmentsPolicy?.atMenuMode !== 'category-only'}
+                  slashHub={!isMobile && !isSheet ? slashHub : undefined}
                   onCopy={handlePromptCopy}
                   rows={effectivePromptRows}
                   enterKeyHint={promptEnterKeyHint}
@@ -1988,7 +2244,9 @@ export function ChatComposer({
               onMentionRangesChange={handleMentionRangesChange}
               persistedMentions={persistedMentions}
               draftKey={draftKey}
-              mentionActionsRef={mentionActionsRef}
+              mentionActionsRef={composedMentionActionsRef}
+              attachmentMentionItems={attachmentMentionItems}
+              pinAttachmentsOnRoot={inlineAttachmentsPolicy?.atMenuMode !== 'category-only'}
               onCopy={handlePromptCopy}
               rows={effectivePromptRows}
               enterKeyHint={promptEnterKeyHint}
@@ -2133,7 +2391,11 @@ export function ChatComposer({
                             stylex.props(styles.pastedTitle, styles.pastedDrawerTitle).className
                           }
                         >
-                          <ClipboardPaste {...stylex.props(styles.glyph14, styles.glyphMuted)} />
+                          {previewIsQuote ? (
+                            <Quote {...stylex.props(styles.glyph14, styles.glyphMuted)} />
+                          ) : (
+                            <ClipboardPaste {...stylex.props(styles.glyph14, styles.glyphMuted)} />
+                          )}
                           {pastedTextDialogTitle}
                         </Drawer.Title>
                         {removeQuoteButton}
@@ -2183,7 +2445,11 @@ export function ChatComposer({
                 <>
                   <div {...stylex.props(styles.pastedDialogHeader)}>
                     <Dialog.Title className={stylex.props(styles.pastedTitle).className}>
-                      <ClipboardPaste {...stylex.props(styles.glyph14, styles.glyphMuted)} />
+                      {previewIsQuote ? (
+                        <Quote {...stylex.props(styles.glyph14, styles.glyphMuted)} />
+                      ) : (
+                        <ClipboardPaste {...stylex.props(styles.glyph14, styles.glyphMuted)} />
+                      )}
                       {pastedTextDialogTitle}
                     </Dialog.Title>
                     <div {...stylex.props(styles.pastedDialogTitleRow)}>
@@ -2205,6 +2471,46 @@ export function ChatComposer({
           </Dialog.Root>
         );
       })()}
+      {previewAttachmentItem ? (
+        <Dialog.Root
+          open={previewAttachmentItem !== null}
+          onOpenChange={(open) => {
+            if (!open) setPreviewAttachmentId(null);
+          }}
+        >
+          <Dialog.Content closeButton={false} width="32rem">
+            <div {...stylex.props(styles.pastedDialogHeader)}>
+              <Dialog.Title className={stylex.props(styles.pastedTitle).className}>
+                {previewAttachmentItem.name}
+              </Dialog.Title>
+              <div {...stylex.props(styles.pastedDialogTitleRow)}>
+                {previewAttachmentItem.sizeLabel ? (
+                  <Dialog.Description className={stylex.props(styles.pastedSummary).className}>
+                    {previewAttachmentItem.sizeLabel}
+                  </Dialog.Description>
+                ) : null}
+                <Dialog.Close aria-label={t('common.close', 'Close')}>
+                  <X className={stylex.props(styles.glyph16).className} />
+                </Dialog.Close>
+              </div>
+            </div>
+            <div {...stylex.props(styles.attachmentPreviewBody)}>
+              {previewAttachmentItem.kind === 'image' && previewAttachmentItem.previewUrl ? (
+                <img
+                  src={previewAttachmentItem.previewUrl}
+                  alt={previewAttachmentItem.name}
+                  {...stylex.props(styles.attachmentPreviewImage)}
+                />
+              ) : (
+                <div {...stylex.props(styles.attachmentPreviewFileRow)}>
+                  <FileSheet kind={getSessionFileKind(previewAttachmentItem.name)} />
+                  <span {...stylex.props(typography.prompt)}>{previewAttachmentItem.name}</span>
+                </div>
+              )}
+            </div>
+          </Dialog.Content>
+        </Dialog.Root>
+      ) : null}
     </>
   );
 }

@@ -11,6 +11,9 @@ export const ANDROID_APK = 'https://updates.lody.ai/mobile/production/lody-andro
 export const APP_STORE_URL =
   'https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528';
 
+export const APP_STORE_CN_URL = 'https://apps.apple.com/cn/app/lody/id6761373528';
+export const GOOGLE_PLAY_URL = 'https://play.google.com/store/apps/details?id=ai.lody.android';
+
 export type PlatformDownloadLabels = {
   macArm: string;
   macIntel: string;
@@ -18,7 +21,6 @@ export type PlatformDownloadLabels = {
   linux: string;
   ios: string;
   android: string;
-  browser: string;
 };
 
 export type PrimaryDownloadAction = {

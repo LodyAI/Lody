@@ -1,6 +1,9 @@
 import { normalizeWorktreePath } from './worktree-path';
 
 const normalizePathSeparators = (value: string): string => value.replace(/\\/g, '/');
+const FILE_URI_PREFIX_PATTERN = /^file:\/\//i;
+const FILE_URI_LOCALHOST_PREFIX_PATTERN = /^localhost\//i;
+const FILE_URI_WINDOWS_DRIVE_PATTERN = /^\/([a-z])(?::|%3a)\//i;
 const HIERARCHICAL_URI_PATTERN = /^[a-z][a-z\d+.-]*:\/\//i;
 const SPECIAL_URI_SCHEME_PATTERN = /^(?:mailto|tel|data|blob|file):/i;
 const WINDOWS_ABSOLUTE_PATH_PATTERN = /^[a-z]:[\\/]/i;
@@ -10,6 +13,33 @@ const FILE_LIKE_PATH_PATTERN = /(?:^|[\\/])(?:\.[^/\\]+|[^/\\]+\.[^/\\]+)$/;
 const GITHUB_LINE_SUFFIX_PATTERN = /#L(\d+)(?:C(\d+))?(?:-L?(\d+)(?:C(\d+))?)?$/i;
 const VSCODE_LINE_SUFFIX_PATTERN = /:L(\d+)(?:C(\d+))?$/i;
 const COLON_LINE_SUFFIX_PATTERN = /:(\d+)(?::(\d+))?$/;
+
+const extractLocalFileUriPath = (value: string): string | null => {
+  if (!FILE_URI_PREFIX_PATTERN.test(value)) {
+    return null;
+  }
+
+  const rest = value.slice('file://'.length);
+  let rawPath: string;
+  if (rest.startsWith('/')) {
+    rawPath = rest;
+  } else if (FILE_URI_LOCALHOST_PREFIX_PATTERN.test(rest)) {
+    rawPath = rest.slice('localhost'.length);
+  } else {
+    return null;
+  }
+
+  if (rawPath.length <= 1 || rawPath.startsWith('//') || /^\/+$/.test(rawPath)) {
+    return null;
+  }
+
+  const windowsDriveMatch = rawPath.match(FILE_URI_WINDOWS_DRIVE_PATTERN);
+  if (windowsDriveMatch) {
+    return `${windowsDriveMatch[1]}:/${rawPath.slice(windowsDriveMatch[0].length)}`;
+  }
+
+  return rawPath;
+};
 
 const trimTrailingPathSlash = (value: string): string => {
   if (value === '/') {
@@ -109,7 +139,10 @@ export function parseMarkdownAgentFileHref(
     return null;
   }
 
-  if (!isFileLikeMarkdownHref(basePath, isWindowsUncPath)) {
+  const fileUriPath = extractLocalFileUriPath(basePath);
+  const resolvedBasePath = fileUriPath ?? basePath;
+
+  if (fileUriPath == null && !isFileLikeMarkdownHref(basePath, isWindowsUncPath)) {
     return null;
   }
 
@@ -128,7 +161,7 @@ export function parseMarkdownAgentFileHref(
   }
 
   return {
-    filePath: basePath,
+    filePath: resolvedBasePath,
     startLine,
     ...(startColumn === undefined ? {} : { startColumn }),
     endLine,
@@ -173,8 +206,19 @@ export function isMarkdownAgentFileHref(href: string | undefined): href is strin
 
 /** Remove only the navigation anchor, preserving the authored path spelling. */
 export function getMarkdownAgentFileCopyPath(href: string): string {
-  const target = parseMarkdownAgentFileHref(href);
-  return target ? href.trim().slice(0, target.filePath.length) : href;
+  const trimmedHref = href.trim();
+  const target = parseMarkdownAgentFileHref(trimmedHref);
+  if (!target) {
+    return href;
+  }
+  if (FILE_URI_PREFIX_PATTERN.test(trimmedHref)) {
+    const decoded = decodeMarkdownFilePath(target.filePath);
+    const hasControlChar = Array.from(decoded).some(
+      (char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127
+    );
+    return hasControlChar ? target.filePath : decoded;
+  }
+  return trimmedHref.slice(0, target.filePath.length);
 }
 
 export function normalizeMarkdownAgentFilePath(

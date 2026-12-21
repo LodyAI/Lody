@@ -13,34 +13,54 @@ import {
 } from 'fumadocs-ui/components/dialog/search';
 import { useI18n } from 'fumadocs-ui/contexts/i18n';
 import { useEffect, useMemo, useState } from 'react';
+import { SITE_LOCALE_META, type SiteLocale } from '@site/src/site-pages/shared';
 
 type SearchEntry = {
   id: string;
-  locale: 'en' | 'zh';
+  locale: SiteLocale;
   url: string;
   title: string;
   description: string;
   content: string;
 };
 
-let indexRequest: Promise<SearchEntry[]> | undefined;
+type IndexedEntry = Omit<SearchEntry, 'content'> & {
+  normalized: Pick<SearchEntry, 'title' | 'description' | 'content'>;
+};
 
-function loadIndex() {
-  indexRequest ??= fetch('/docs-search.json').then(async (response) => {
-    if (!response.ok) throw new Error(`Unable to load docs search index (${response.status})`);
-    return (await response.json()) as SearchEntry[];
-  });
-  return indexRequest;
+// Keep only the most recent locale. Normalize its text once rather than on
+// every keypress, especially for long documents and slower phones.
+let indexRequest: { locale: SiteLocale; data: Promise<IndexedEntry[]> } | undefined;
+function loadIndex(locale: SiteLocale) {
+  if (indexRequest?.locale === locale) return indexRequest.data;
+  const data = fetch('/docs-search-' + locale + '.json')
+    .then(async (response) => {
+      if (!response.ok)
+        throw new Error('Unable to load docs search index (' + response.status + ')');
+      const entries = (await response.json()) as SearchEntry[];
+      return entries.map(({ content, ...entry }) => ({
+        ...entry,
+        normalized: {
+          title: normalize(entry.title),
+          description: normalize(entry.description),
+          content: normalize(content),
+        },
+      }));
+    })
+    .catch((error: unknown) => {
+      if (indexRequest?.data === data) indexRequest = undefined;
+      throw error;
+    });
+  indexRequest = { locale, data };
+  return data;
 }
 
 function normalize(value: string) {
   return value.normalize('NFKC').toLocaleLowerCase();
 }
 
-function rankEntry(entry: SearchEntry, terms: string[]) {
-  const title = normalize(entry.title);
-  const description = normalize(entry.description);
-  const content = normalize(entry.content);
+function rankEntry(entry: IndexedEntry, terms: string[]) {
+  const { title, description, content } = entry.normalized;
   if (
     !terms.every(
       (term) => title.includes(term) || description.includes(term) || content.includes(term)
@@ -60,8 +80,10 @@ function rankEntry(entry: SearchEntry, terms: string[]) {
 
 export function DocsSearchDialog(props: SharedProps) {
   const { locale } = useI18n();
+  const activeLocale: SiteLocale =
+    locale && locale in SITE_LOCALE_META ? (locale as SiteLocale) : 'en';
   const [search, setSearch] = useState('');
-  const [entries, setEntries] = useState<SearchEntry[]>([]);
+  const [entries, setEntries] = useState<IndexedEntry[]>([]);
   const [isLoading, setIsLoading] = useState(false);
 
   useEffect(() => {
@@ -69,7 +91,7 @@ export function DocsSearchDialog(props: SharedProps) {
 
     let active = true;
     setIsLoading(true);
-    void loadIndex()
+    void loadIndex(activeLocale)
       .then((index) => {
         if (active) setEntries(index);
       })
@@ -84,7 +106,7 @@ export function DocsSearchDialog(props: SharedProps) {
     return () => {
       active = false;
     };
-  }, [props.open]);
+  }, [props.open, activeLocale]);
 
   const results = useMemo<SearchItemType[] | null>(() => {
     const query = normalize(search.trim());
@@ -93,11 +115,15 @@ export function DocsSearchDialog(props: SharedProps) {
     const terms = query.split(/\s+/u).filter(Boolean);
     const highlighter = createContentHighlighter(terms.join(' '));
 
+    const collatorLocale = SITE_LOCALE_META[activeLocale].bcp47;
+
     return entries
-      .filter((entry) => entry.locale === locale)
+      .filter((entry) => entry.locale === activeLocale)
       .map((entry) => ({ entry, score: rankEntry(entry, terms) }))
-      .filter((result): result is { entry: SearchEntry; score: number } => result.score !== null)
-      .sort((a, b) => b.score - a.score || a.entry.title.localeCompare(b.entry.title, locale))
+      .filter((result): result is { entry: IndexedEntry; score: number } => result.score !== null)
+      .sort(
+        (a, b) => b.score - a.score || a.entry.title.localeCompare(b.entry.title, collatorLocale)
+      )
       .slice(0, 12)
       .map(({ entry }) => ({
         id: entry.id,
@@ -106,7 +132,7 @@ export function DocsSearchDialog(props: SharedProps) {
         content: highlighter.highlightMarkdown(entry.title),
         breadcrumbs: [entry.description],
       }));
-  }, [entries, locale, search]);
+  }, [entries, activeLocale, search]);
 
   return (
     <SearchDialog {...props} search={search} onSearchChange={setSearch} isLoading={isLoading}>

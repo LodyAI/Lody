@@ -39,6 +39,7 @@ import { getRegisteredAuthClient } from './auth-client-singleton';
 import { getIpcServices } from './electron-ipc-client';
 import { isWarmWindow } from './desktop-window';
 import { ROOST_HISTORY_CACHE_DB } from './roost-history-cache';
+import { ROOST_HISTORY_REPLICA_DB_PREFIX } from './roost-replica/db-names';
 import { SESSION_INPUT_DATABASE } from './session-input-storage';
 import {
   CLIENT_LOG_DATABASE,
@@ -67,6 +68,8 @@ const KNOWN_INDEXEDDB_NAMES = [
   SESSION_INPUT_DATABASE,
   CLIENT_LOG_DATABASE,
   ROOST_HISTORY_CACHE_DB,
+  // Prior position-keyed Roost history cache replaced by v4 message-ID keyed cache.
+  'lody:roost-history-v3',
   // Durable session-send journal of earlier builds; no longer written, but an
   // upgraded install may still hold it, and a cache clear should remove it.
   'lody-session-send-v1',
@@ -89,6 +92,9 @@ const REBUILDABLE_DATABASE_PREFIXES = [
   'lody-loro-repo-db-',
   'lody-loro-stream-cursors-',
   `${ROOST_HISTORY_CACHE_DB}:`,
+  'lody:roost-history-v3:',
+  ROOST_HISTORY_REPLICA_DB_PREFIX,
+  'lody-roost-replica-',
 ];
 function isRecoverableDatabase(name: string): boolean {
   return (
@@ -159,12 +165,18 @@ const LOCAL_STORAGE_CACHE_KEYS = [
   AVATAR_CACHE_INDEX_KEY,
 ];
 
-const LOCAL_STORAGE_CACHE_KEY_PREFIXES = [
-  'lody:scheduledMessageDraft:',
-  // Per-workspace Streams JWT + gateway URL (`@lody/shared` loro-streams-auth).
-  `${LORO_STREAMS_TOKEN_STORAGE_KEY_PREFIX}:`,
-  `${META_REMOTE_CURSOR_BYPASS_STORAGE_KEY_PREFIX}:`,
-];
+let localStorageCacheKeyPrefixes: readonly string[] | undefined;
+const getLocalStorageCacheKeyPrefixes = (): readonly string[] => {
+  localStorageCacheKeyPrefixes ??= [
+    'lody:scheduledMessageDraft:',
+    // Per-session `genui` render-failure fingerprints (`genui-diagnostics.ts`).
+    'lody:genui-diagnostics:v1:',
+    // Per-workspace Streams JWT + gateway URL (`@lody/shared` loro-streams-auth).
+    `${LORO_STREAMS_TOKEN_STORAGE_KEY_PREFIX}:`,
+    `${META_REMOTE_CURSOR_BYPASS_STORAGE_KEY_PREFIX}:`,
+  ];
+  return localStorageCacheKeyPrefixes;
+};
 
 /** Remove the connection-state caches above. Never throws. */
 function clearLodyLocalStorageCaches(): void {
@@ -174,10 +186,11 @@ function clearLodyLocalStorageCaches(): void {
   } catch {
     return;
   }
+  const prefixes = getLocalStorageCacheKeyPrefixes();
   for (const key of keys) {
     if (
       LOCAL_STORAGE_CACHE_KEYS.includes(key) ||
-      LOCAL_STORAGE_CACHE_KEY_PREFIXES.some((prefix) => key.startsWith(prefix))
+      prefixes.some((prefix) => key.startsWith(prefix))
     ) {
       try {
         localStorage.removeItem(key);

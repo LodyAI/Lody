@@ -1,6 +1,24 @@
 export type { E2eeAccountPairingMailboxPreview } from './e2ee-account-pairing';
 import type { E2eeWorkspaceBatchReply } from './e2ee-workspaces';
 export type { E2eeWorkspaceBatchReply } from './e2ee-workspaces';
+export type UserFeedbackSource = 'app' | 'mcp' | 'cli';
+
+export type UserFeedbackStatus = 'open' | 'in_progress' | 'fixed' | 'wontfix';
+
+export interface UserFeedbackItem {
+  id: string;
+  source: UserFeedbackSource;
+  description: string;
+  status: UserFeedbackStatus;
+  publicPrUrl: string | null;
+  publicPrNumber: number | null;
+  fixedInVersion: string | null;
+  note: string | null;
+  hasDiagnostics: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export type WorkspaceDirectoryMember = {
   userId: string;
   name: string | null;
@@ -50,6 +68,13 @@ import type { E2eeAccountPairingRequests, E2eeAccountPairingReplies } from './e2
 import type { E2eeMemberRequests, E2eeMemberReplies } from './e2ee-members';
 import type { E2eeMachineSharingRequests, E2eeMachineSharingReplies } from './e2ee-machine-sharing';
 export type * from './e2ee-machine-sharing';
+export type * from './cloud-machines';
+import type {
+  CloudMachinePowerState,
+  CloudMachineShape,
+  CloudMachineSummary,
+  CloudMachineWorkspaceAccess,
+} from './cloud-machines';
 export type * from './e2ee-members';
 export type * from './e2ee-join';
 export type * from './e2ee-account-pairing';
@@ -69,12 +94,22 @@ import type {
   E2eeWorkspaceMemberProfilesRequest,
   E2eeWorkspaceMemberProfiles,
 } from './e2ee-workspaces';
+export {
+  E2EE_HISTORY_LEGACY_PAGE_RECORDS,
+  E2EE_HISTORY_MAX_PAGE_RECORDS,
+  E2EE_HISTORY_MAX_PAGE_BYTES,
+  E2EE_SNAPSHOT_CHUNK_MAX_BYTES,
+  E2EE_SNAPSHOT_CREDENTIAL_HEADER,
+  E2EE_SNAPSHOT_CLI_TOKEN_HEADER,
+  e2eeSnapshotManifestPath,
+  e2eeSnapshotChunkPath,
+} from './e2ee-workspaces';
 export type {
   WorkspaceAdmissionDescriptor,
   WorkspaceModeDescriptor,
   E2eeWorkspaceCreateRequest,
   E2eeWorkspaceCreateResult,
-  E2eeLedgerCheckpoint,
+  E2eeLedgerTip,
   E2eeWorkspaceLedgerHead,
   E2eeDeviceProfile,
   E2eeDeviceProfileUpdate,
@@ -140,6 +175,7 @@ export type {
 import type { ModelUsage } from 'acp-extension-core';
 import type {
   MachinePairingView,
+  ScheduleTrigger,
   WorktreeCleanupScriptConfig,
   WorktreeSetupScriptConfig,
 } from '@lody/shared';
@@ -265,7 +301,12 @@ export type UsageTimeline = {
   startMs: number;
   endMs: number;
   bucketSizeMs: number;
-  totals: { tokens: number; costUSD: number; breakdown?: UsageTokenBreakdown };
+  totals: {
+    tokens: number;
+    costUSD: number;
+    unpricedModels?: string[];
+    breakdown?: UsageTokenBreakdown;
+  };
   users: Record<string, { name?: string; email?: string; image?: string | null }>;
   buckets: UsageTimelineBucket[];
 };
@@ -291,6 +332,7 @@ export type UsageDay = {
   totals: {
     tokens: number;
     costUSD: number;
+    unpricedModels?: string[];
     inputTokens: number;
     outputTokens: number;
     cacheReadInputTokens: number;
@@ -309,12 +351,46 @@ type CheckoutUrls = {
   returnTarget?: 'desktop' | 'web';
 };
 
+export type PromoCampaignName = string | Record<string, string>;
+
+export interface PromoPolicy {
+  campaignId: string;
+  name?: PromoCampaignName | null;
+  startsAt: number;
+  endsAt: number;
+  monthly?: { discountPercent: number } | null;
+  yearly?: { discountPercent: number } | null;
+  upgradeToYearly: boolean;
+  seatExpansion: boolean;
+  nextChangeAt?: number;
+}
+
+export interface PromoRetainedCheckout {
+  campaignId: string;
+  name?: PromoCampaignName | null;
+  interval: BillingInterval;
+  discountPercent: number;
+  startsAt: number;
+  endsAt: number;
+  expiresAt: number;
+}
+
+export interface PromoCheckoutOffer {
+  policy?: PromoPolicy | null;
+  nextChangeAt?: number;
+  monthlyDiscountPercent?: number;
+  yearlyDiscountPercent?: number;
+  upgradeToYearlyDiscountPercent?: number;
+  retained?: PromoRetainedCheckout | null;
+}
+
 type Pricing = {
   monthlyAmountCents: number;
   yearlyAmountCents: number;
   monthlyOfferKey: null;
   yearlyOfferKey: string | null;
   yearlyOfferEndsAt: number | null;
+  promo?: PromoCheckoutOffer | null;
 };
 
 type WorkspaceAccess =
@@ -350,7 +426,15 @@ type GitHubProfile = {
   htmlUrl?: string;
 };
 
+export type MonthlyDiscount = {
+  startsAt: number;
+  pending: boolean;
+  standardMonthly: number;
+  exchangeOffer?: { id: string; monthly?: number; yearly?: number; endsAt: number };
+};
+
 type BillingOverview = {
+  monthlyDiscount?: MonthlyDiscount;
   billingAccountId: string | null;
   planTier: PlanTier;
   giftStackingSupported: boolean;
@@ -386,6 +470,7 @@ type BillingOverview = {
   seatCount: number;
   subscriptionQuantity: number | null;
   canManageBilling: boolean;
+  billingDetailsPortalSupported?: boolean;
   referralRewardsSupported?: boolean;
   pricing: Pricing;
 };
@@ -670,7 +755,7 @@ export type CloudApi = {
         shareRequestId: string;
         sourceSessionId: string;
         requesterUserId: string;
-        deliveryPublicKey: string;
+        deliveryXWingPublicKey: string;
       },
       SessionShareRequestResult
     >;
@@ -747,11 +832,21 @@ export type CloudApi = {
   };
   billing: {
     createBillingPortalSession: Action<
-      { workspaceId: string; returnUrl?: string; returnTarget?: 'web' | 'desktop' },
+      {
+        workspaceId: string;
+        returnUrl?: string;
+        returnTarget?: 'web' | 'desktop';
+        flow?: 'payment_method_update' | 'billing_details';
+      },
       { url: string }
     >;
     createCheckoutSession: Action<
-      CheckoutUrls & { workspaceId: string; interval: BillingInterval; referralCode?: string },
+      CheckoutUrls & {
+        workspaceId: string;
+        interval: BillingInterval;
+        referralCode?: string;
+        exchangeCampaign?: string;
+      },
       { url: string; checkoutKind?: 'subscription' | 'gift_setup' }
     >;
     createPaidWorkspaceCheckout: Action<
@@ -763,8 +858,11 @@ export type CloudApi = {
       },
       { workspaceId: string; workspaceSlug: string; url: string | null; existing: boolean }
     >;
-    getBillingOverview: Query<{ workspaceId: string }, BillingOverview | null>;
-    getMyNewWorkspacePricing: Query<Record<string, never>, Pricing | null>;
+    getBillingOverview: Query<
+      { workspaceId: string; policyRefreshKey?: number },
+      BillingOverview | null
+    >;
+    getMyNewWorkspacePricing: Query<{ policyRefreshKey?: number }, Pricing | null>;
     getMyPaidWorkspacePlanTiers: Query<
       Record<string, never>,
       Array<{ workspaceId: string; planTier: Exclude<PlanTier, 'free'> }>
@@ -799,7 +897,7 @@ export type CloudApi = {
       } | null
     >;
     getWorkspaceSeatInvitePreview: Query<
-      { workspaceId: string; requestedSeats?: number },
+      { workspaceId: string; requestedSeats?: number; policyRefreshKey?: number },
       SeatInvitePreview | null
     >;
     listDeletedWorkspaceBillingAccounts: Query<
@@ -837,6 +935,9 @@ export type CloudApi = {
         remainingCredit: number;
         nextRenewalAt: number | null;
         promoApplied: boolean;
+        promoKind?: 'early_bird_forever' | 'campaign_once' | 'monthly_70';
+        promoDiscountPercent?: number;
+        promoName?: PromoCampaignName | null;
       } | null
     >;
     reconcileWorkspaceCheckout: Action<
@@ -844,7 +945,15 @@ export type CloudApi = {
       { status: 'pending' | 'expired' | 'paid' | 'none' }
     >;
     redeemStripePromotionCode: Action<
-      CheckoutUrls & { workspaceId: string; code: string },
+      CheckoutUrls & { workspaceId: string; code: string; confirmExchange?: string },
+      | { status: 'monthly_redeemed'; startsAt: number }
+      | {
+          status: 'confirm_exchange';
+          confirmation: string;
+          interval: BillingInterval;
+          amount: number;
+          durationMonths?: number;
+        }
       | { status: 'gift_redeemed'; endsAt: number; durationMonths: number }
       | { status: 'checkout_required'; url: string }
       | {
@@ -1019,13 +1128,69 @@ export type CloudApi = {
     >;
     getRequest: Query<{ requestId: string }, MachinePairingView | null>;
   };
+  cloudMachines: {
+    getWorkspaceAccess: Query<{ workspaceId: string }, CloudMachineWorkspaceAccess>;
+    listReadyForWorkspace: Query<{ workspaceId: string }, CloudMachineSummary[]>;
+    redeemAccessSignature: Mutation<
+      { workspaceId: string; signature: string },
+      { ok: true; access: CloudMachineWorkspaceAccess }
+    >;
+    provision: Action<
+      { workspaceId: string; displayName?: string; shape?: CloudMachineShape },
+      { machine: CloudMachineSummary }
+    >;
+    startProvision: Action<
+      { workspaceId: string; displayName?: string; shape?: CloudMachineShape },
+      { machine: CloudMachineSummary }
+    >;
+    ensureAwake: Action<
+      { workspaceId: string; lodyMachineId: string },
+      {
+        status: 'awake' | 'waking';
+        powerState: CloudMachinePowerState;
+        machine: CloudMachineSummary;
+        wakeOperationId?: string;
+        wakeTelemetryReceipt?: string;
+      }
+    >;
+    reportWakeClientMilestone: Mutation<CloudWakeMilestoneInput, null>;
+    updateSpec: Action<
+      {
+        workspaceId: string;
+        lodyMachineId: string;
+        shape: CloudMachineShape;
+        restartNow?: boolean;
+      },
+      { machine: CloudMachineSummary }
+    >;
+    sleep: Action<{ workspaceId: string; lodyMachineId: string }, { machine: CloudMachineSummary }>;
+    remove: Action<{ workspaceId: string; lodyMachineId: string }, { removed: true }>;
+    upsertScheduleAlarm: Mutation<
+      {
+        workspaceId: string;
+        lodyMachineId: string;
+        scheduleId: string;
+        enabled: boolean;
+        trigger: ScheduleTrigger;
+        activeFrom: number;
+      },
+      { synced: false } | { synced: true; nextWakeAt: number | null }
+    >;
+    deleteScheduleAlarm: Mutation<
+      { workspaceId: string; lodyMachineId: string; scheduleId: string },
+      { deleted: boolean }
+    >;
+  };
   machines: {
-    /** Account-member directory of grants only; this never grants machine execution. */
+    /** Session grants and optional registered read capabilities. Never grants execution. */
     listSessionAccess: Query<
       { workspaceId: string },
       Array<{
         machineId: string;
         readSharedSessionIds: string[];
+        readonly codeCollabV3StreamsContext?:
+          | import('@lody/shared/code-collab-v3').CodeCollabV3TrustedRemoteContext
+          | null;
         memberReadSharedSessions?: Array<{ sessionId: string; userId: string }>;
         canManage: boolean;
       }>
@@ -1054,8 +1219,23 @@ export type CloudApi = {
       { workspaceId: string; machineId: string; sharedWithTeam: boolean },
       { success: true; sharedWithTeam: boolean }
     >;
+    /**
+     * `lody uninstall --remove-from-account`: the machine's own credential removes the
+     * machine from its owner's account (credential bindings revoked, registrations removed).
+     * The token authenticates the call and is itself revoked by it.
+     */
+    deregisterMachineFromCliToken: Mutation<
+      { machineId: string; cliToken: string },
+      { revokedCredentialCount: number; removedWorkspaceCount: number }
+    >;
     upsertMachineRegistrationFromCliToken: Mutation<
-      { machineName?: string; workspaceId: string; machineId: string; cliToken: string },
+      {
+        codeCollabV3StreamsContext?: import('@lody/shared/code-collab-v3').CodeCollabV3TrustedRemoteContext;
+        machineName?: string;
+        workspaceId: string;
+        machineId: string;
+        cliToken: string;
+      },
       { success: true; existing: boolean; sharedWithTeam: boolean }
     >;
     canUseMachineFromCliToken: Query<
@@ -1198,6 +1378,13 @@ export type CloudApi = {
         systemInfo: { cliVersion: string; platform: string; arch: string };
         cliToken: string;
       },
+      { ok: true; feedbackId: string }
+    >;
+  };
+  feedback: {
+    listMine: Query<{ limit?: number }, UserFeedbackItem[]>;
+    submit: Mutation<
+      { description: string; appVersion?: string; platform?: string },
       { ok: true; feedbackId: string }
     >;
   };
@@ -1654,3 +1841,13 @@ export type ShortcutTokenGrant = {
 export type ShortcutTokenReply =
   | { ok: true; grant: ShortcutTokenGrant }
   | { ok: false; failure: ShortcutTokenFailure };
+
+export type CloudWakeMilestoneInput = {
+  receipt: string;
+  milestone:
+    | 'ensure_awake_returned'
+    | 'daemon_online'
+    | 'turn_processing'
+    | 'first_assistant_content';
+  elapsedMs: number;
+};

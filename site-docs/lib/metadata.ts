@@ -1,7 +1,19 @@
 import { absolutePageUrl, SITE_URL } from './site-url.mjs';
-const OG_IMAGE_PATH = '/og-image.png';
+import type { SiteBcp47Locale } from '../src/site-pages/shared';
+
 const DEFAULT_DESCRIPTION =
   'Lody is a team workspace for running AI coding agents in parallel with isolated Git worktrees, live diff review, GitHub integration, and mobile access.';
+
+const OG_LOCALE_BY_BCP47: Record<SiteBcp47Locale, string> = {
+  'en-US': 'en_US',
+  'zh-CN': 'zh_CN',
+  'zh-Hant': 'zh_TW',
+  ja: 'ja_JP',
+  ko: 'ko_KR',
+  es: 'es_ES',
+  fr: 'fr_FR',
+  ru: 'ru_RU',
+};
 
 /** Append `| Lody` to a document head title unless it is already branded. */
 export function brandTitle(title: string, brand = 'Lody'): string {
@@ -12,7 +24,7 @@ export function brandTitle(title: string, brand = 'Lody'): string {
 }
 
 type Alternate = {
-  lang: 'en-US' | 'zh-CN';
+  lang: SiteBcp47Locale;
   path: string;
 };
 
@@ -29,7 +41,7 @@ export type SiteHead = {
 };
 
 function robotsContent(robots: Robots | undefined): string | undefined {
-  if (!robots) return undefined;
+  if (!robots) return 'max-image-preview:large';
   const directives = [];
   directives.push(robots.index === false ? 'noindex' : 'index');
   directives.push(robots.follow === false ? 'nofollow' : 'follow');
@@ -40,11 +52,13 @@ export function pageHead(args: {
   title: string;
   description?: string;
   path: string;
-  locale: 'en-US' | 'zh-CN';
+  locale: SiteBcp47Locale;
   type?: 'website' | 'article';
   publishedTime?: string;
   image?: string;
+  imageAlt?: string;
   alternates?: Alternate[];
+  canonical?: boolean;
   robots?: Robots;
   /** Extra <link> tags appended after canonical/alternates (e.g. RSS feeds). */
   links?: Array<Record<string, string>>;
@@ -52,8 +66,10 @@ export function pageHead(args: {
   jsonLd?: Record<string, unknown> | readonly Record<string, unknown>[];
 }): SiteHead {
   const description = args.description ?? DEFAULT_DESCRIPTION;
-  const canonical = absolutePageUrl(args.path);
-  const image = new URL(args.image ?? OG_IMAGE_PATH, SITE_URL).toString();
+  const includeCanonical = args.canonical !== false;
+  const canonical = includeCanonical ? absolutePageUrl(args.path) : undefined;
+  const locale = args.locale === 'zh-Hant' ? 'zh-hant' : args.locale.split('-')[0];
+  const image = new URL(args.image ?? `/landing/og-${locale}.jpg`, SITE_URL).toString();
   const robots = robotsContent(args.robots);
   const jsonLdNodes = args.jsonLd ? (Array.isArray(args.jsonLd) ? args.jsonLd : [args.jsonLd]) : [];
 
@@ -64,11 +80,12 @@ export function pageHead(args: {
       ...(robots ? [{ name: 'robots', content: robots }] : []),
       { property: 'og:title', content: args.title },
       { property: 'og:description', content: description },
-      { property: 'og:url', content: canonical },
+      ...(canonical ? [{ property: 'og:url', content: canonical }] : []),
       { property: 'og:site_name', content: 'Lody' },
-      { property: 'og:locale', content: args.locale.replace('-', '_') },
+      { property: 'og:locale', content: OG_LOCALE_BY_BCP47[args.locale] },
       { property: 'og:type', content: args.type ?? 'website' },
       { property: 'og:image', content: image },
+      ...(args.imageAlt ? [{ property: 'og:image:alt', content: args.imageAlt }] : []),
       ...(args.publishedTime
         ? [{ property: 'article:published_time', content: args.publishedTime }]
         : []),
@@ -76,9 +93,10 @@ export function pageHead(args: {
       { name: 'twitter:title', content: args.title },
       { name: 'twitter:description', content: description },
       { name: 'twitter:image', content: image },
+      ...(args.imageAlt ? [{ name: 'twitter:image:alt', content: args.imageAlt }] : []),
     ],
     links: [
-      { rel: 'canonical', href: canonical },
+      ...(canonical ? [{ rel: 'canonical', href: canonical }] : []),
       ...(args.alternates ?? []).map((alternate) => ({
         rel: 'alternate',
         hrefLang: alternate.lang,
@@ -95,9 +113,16 @@ export function pageHead(args: {
         : []),
       ...(args.links ?? []),
     ],
-    scripts: jsonLdNodes.map((node) => ({
-      type: 'application/ld+json',
-      children: JSON.stringify(node),
-    })),
+    // Keep a single script across hydration, even when a page has both FAQ and breadcrumbs.
+    scripts: jsonLdNodes.length
+      ? [
+          {
+            type: 'application/ld+json',
+            children: JSON.stringify(
+              jsonLdNodes.length === 1 ? jsonLdNodes[0] : jsonLdNodes
+            ).replaceAll('<', '\\u003c'),
+          },
+        ]
+      : [],
   };
 }

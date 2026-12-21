@@ -93,9 +93,9 @@ it('executes all finite kinds on real OS/HPKE/SQLite/SDK actors; bad cipher/stor
     expect(artifact.run.observations[27]!.durability).toBe('pass');
     expect(artifact.run.observations[35]!.reply.value).toEqual({
       outcome: 'Committed',
-      recordHex: artifact.originals[2]!.hex,
+      recordHex: artifact.originals[3]!.hex,
     });
-    expect(artifact.originals).toHaveLength(3); // resume did not append/re-sign another record
+    expect(artifact.originals).toHaveLength(4); // resume did not append/re-sign another record
     expect(
       artifact.ciphertext.every((stream) => stream.status === 200 && stream.bodyHex.length > 0)
     ).toBe(true);

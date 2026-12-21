@@ -7,14 +7,14 @@ description: Lody 为 Claude Code 和 Codex 展示的能力，包括运行中引
 
 Lody 会根据当前选中的 Agent Config 识别运行时能力，并把 Claude Code 与 Codex 已支持的能力直接展示在对话界面中。
 
-如果调整 Agent 配置后没有看到对应能力，可以在 **设置**-**Agent 配置** 中刷新该配置的能力，或在对应机器上运行 `lody agent-config refresh-capabilities <idOrName>`。
+如果调整 Agent 配置后没有看到对应能力，可以在 **设置**-**AI Providers** 中刷新该配置的能力，或在对应机器上运行 `lody agent-config refresh-capabilities <idOrName>`。
 
 ## Claude Code
 
 ### Steer 运行中的任务
 
 Claude Code 工作期间，你可以使用 **Steer** 调整方向，而不必停止当前任务并重新开始。在 **设置** ->
-**通用** -> **排队消息行为** 中选择 **Guide**，忙碌期间发送的新消息就会用于 Steer；使用 Queue 时，也可以对
+**偏好设置** -> **排队消息行为** 中选择 **Guide**，忙碌期间发送的新消息就会用于 Steer；使用 Queue 时，也可以对
 第一条排队消息选择 **Steer**。Lody 会让消息保持等待状态，直到 Claude Code 确认已经应用这条新指令，再把
 后续响应持续写入 Steer 后的对话轮次。
 
@@ -68,6 +68,12 @@ Claude Code 还可以安排后续运行，并让会话保持存活以处理它�
 一次性唤醒在触发后不久会从列表中消失；周期性计划会保留并滚动到下一次触发时间。该面板为只读。
 
 ## Codex
+
+### 追问建议
+
+在计划模式之外，Codex 成功回复后，空白输入框中可能会出现下一条消息的建议。桌面端按 **Tab**，移动端点**应用**，即可将建议填入草稿，编辑后再发送。
+
+默认开启预测。每次预测会额外调用一次当前会话的模型，可能消耗额度。如需关闭，请在启动 Codex 适配器前为其设置环境变量 `CODEX_ACP_PROMPT_SUGGESTIONS=false`。
 
 ### Steer 运行中的任务
 

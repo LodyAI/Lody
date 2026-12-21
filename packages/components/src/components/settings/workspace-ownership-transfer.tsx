@@ -134,6 +134,9 @@ export function WorkspaceOwnershipTransfer({
               <Input
                 id={`${id}-confirm`}
                 value={confirmation}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 disabled={busy}
                 autoComplete="off"
                 onChange={(event) => setConfirmation(event.target.value)}

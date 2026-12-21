@@ -6,7 +6,7 @@ export type LabMailboxHost = Effect.Success<ReturnType<typeof makeSqliteKeyMailb
 type Remote = import('effect').Result.Result.Success<ReturnType<LabMailboxHost['bind']>>;
 class LabMailboxRequestError extends Data.TaggedError('LabMailboxRequestError')<{}> {}
 const invalid = () => new LabMailboxRequestError();
-const byteString = (value: unknown, maxBytes = 512) => {
+const byteString = (value: unknown, maxBytes = 2048) => {
   if (typeof value !== 'string' || !/^(?:[0-9a-f]{2})+$/.test(value) || value.length > maxBytes * 2)
     throw invalid();
   return new Uint8Array(Buffer.from(value, 'hex'));

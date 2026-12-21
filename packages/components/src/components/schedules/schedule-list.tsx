@@ -39,15 +39,14 @@ import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/lay
 import { useIsMobile } from '@/hooks/use-mobile';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { isNativeAppShell } from '@/lib/native-platform';
-import { withClassName } from '@/lib/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
-  useMacTrafficLightRowPadClass,
-  useWindowDragRegionClass,
-  useWindowsCaptionPadClass,
-  useWindowsCaptionRowPadClass,
+  useMacTrafficLightRowPadStyle,
+  useWindowDragRegionStyle,
+  useWindowsCaptionPadStyle,
+  useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
 import {
   describeScheduleState,
@@ -55,40 +54,17 @@ import {
   scheduleRowTimeZone,
   type ScheduleStatus,
 } from './schedule-format';
+import { indexScheduleRuntimes } from './schedule-runtime';
 
-export function matchingScheduleRuntime(row: ScheduleRegistryRow, runtimes: ScheduleRuntimeRow[]) {
-  return runtimes.find(
-    (runtime) =>
-      runtime.scheduleId === row.scheduleId &&
-      runtime.machineId === row.machineId &&
-      runtime.activationId === row.activationId &&
-      runtime.observedDefinitionFingerprint === row.definitionFingerprint
-  );
-}
-
-/** `matchingScheduleRuntime` for many rows: one pass over the runtimes. */
-export function indexScheduleRuntimes(runtimes: ScheduleRuntimeRow[]) {
-  const key = (id: string, machine: string, activation: string, fingerprint: string) =>
-    `${id}\u0000${machine}\u0000${activation}\u0000${fingerprint}`;
-  const byKey = new Map<string, ScheduleRuntimeRow>();
-  for (const runtime of runtimes) {
-    const k = key(
-      runtime.scheduleId,
-      runtime.machineId,
-      runtime.activationId,
-      runtime.observedDefinitionFingerprint
-    );
-    if (!byKey.has(k)) byKey.set(k, runtime);
-  }
-  return (row: ScheduleRegistryRow) =>
-    byKey.get(key(row.scheduleId, row.machineId, row.activationId, row.definitionFingerprint));
-}
+export { indexScheduleRuntimes, matchingScheduleRuntime } from './schedule-runtime';
 
 export type ScheduleRowContext = {
   /** Display only; ownership checks always use the Registry ownerId. */
   owner?: string;
   machine: string;
   timeZone?: string;
+  /** Live or snapshot Role label (`emoji name`), when the schedule uses an Agent Role. */
+  role?: string;
   agent: string;
   /** `null` for a chat-only schedule that is not bound to any project. */
   project: string | null;
@@ -713,6 +689,12 @@ function ScheduleListRow({
           >
             {entry.owner}
           </span>
+          {context?.role ? (
+            <>
+              <span {...stylex.props(styles.separator)}>·</span>
+              <span {...stylex.props(styles.summaryPart)}>{context.role}</span>
+            </>
+          ) : null}
           {context?.chat ? (
             <span {...stylex.props(styles.narrowOnly)}>
               <span {...stylex.props(styles.separator)}>·</span>
@@ -899,6 +881,7 @@ export function ScheduleListView({
   selectedId,
   insetSafeArea = false,
   hideHeader = false,
+  canCreate = true,
   query: controlledQuery,
   initialFilters,
   now = getServerNow(),
@@ -927,6 +910,8 @@ export function ScheduleListView({
   insetSafeArea?: boolean;
   /** Home tab draws search and the new button in its own header. */
   hideHeader?: boolean;
+  /** False for read-only roles (e.g. E2EE Guest) to hide New schedule buttons. */
+  canCreate?: boolean;
   /** When set, the home search text filters this list. */
   query?: string;
   /** Stories and tests start from a given filter. */
@@ -949,25 +934,17 @@ export function ScheduleListView({
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
   const isElectronFullscreen = useElectronFullscreen();
-  const windowDrag = useWindowDragRegionClass();
-  const windowsCaptionPadClass = useWindowsCaptionPadClass();
-  const macTrafficLightRowPadClass = useMacTrafficLightRowPadClass({
+  const windowDragStyle = useWindowDragRegionStyle();
+  const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
+  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
     insideWorkspaceFrame: true,
     includeDesktopWeb: !isMobile,
   });
-  const windowsCaptionRowPadClass = useWindowsCaptionRowPadClass();
+  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   const hasMacOSTitlebarInset =
     !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
   const showSidebarToggle = !isMobile && isLeftSidebarHidden;
   const besideTrafficLights = showSidebarToggle && hasMacOSTitlebarInset;
-  const headerChromeClassName = [
-    windowDrag,
-    windowsCaptionPadClass,
-    windowsCaptionRowPadClass,
-    macTrafficLightRowPadClass,
-  ]
-    .filter(Boolean)
-    .join(' ');
   const [localQuery, setLocalQuery] = useState('');
   const query = (controlledQuery ?? localQuery).trim().toLowerCase();
   const [project, setProject] = useState<ScheduleListProjectFilter>(
@@ -1043,7 +1020,9 @@ export function ScheduleListView({
   const visible = entries
     .filter(
       (entry) =>
-        nameOf(entry.row).toLowerCase().includes(query) &&
+        (!query ||
+          nameOf(entry.row).toLowerCase().includes(query) ||
+          (entry.context?.role?.toLowerCase().includes(query) ?? false)) &&
         matchesOwner(entry, currentUserId ? ownerFilter : 'all') &&
         matchesProject(entry, project) &&
         matchesStatus(entry, statusFilter)
@@ -1125,13 +1104,14 @@ export function ScheduleListView({
           // Joins the Electron window's drag strip, which would otherwise
           // swallow clicks on the search and New button under it.
           <header
-            {...withClassName(
-              stylex.props(
-                styles.header,
-                insetSafeArea && styles.headerSafeArea,
-                besideTrafficLights && styles.headerBesideTrafficLights
-              ),
-              headerChromeClassName
+            {...stylex.props(
+              styles.header,
+              insetSafeArea && styles.headerSafeArea,
+              besideTrafficLights && styles.headerBesideTrafficLights,
+              windowDragStyle,
+              windowsCaptionPadStyle,
+              windowsCaptionRowPadStyle,
+              macTrafficLightRowPadStyle
             )}
             data-safe-area-inset={insetSafeArea ? '' : undefined}
             data-beside-traffic-lights={besideTrafficLights ? '' : undefined}
@@ -1156,20 +1136,22 @@ export function ScheduleListView({
               value={localQuery}
               onChange={(event) => setLocalQuery(event.target.value)}
             />
-            <Button
-              variant="primary"
-              size="small"
-              xstyle={styles.shrinkless}
-              className={WINDOW_DRAG_EXEMPT_CLASS}
-              onClick={onNew}
-              // The label is the only text and it is hidden on narrow screens.
-              aria-label={t('schedules.new', 'New schedule')}
-            >
-              <Plus {...stylex.props(styles.icon14)} />
-              <span {...stylex.props(styles.newButtonLabel)}>
-                {t('schedules.new', 'New schedule')}
-              </span>
-            </Button>
+            {canCreate ? (
+              <Button
+                variant="primary"
+                size="small"
+                xstyle={styles.shrinkless}
+                className={WINDOW_DRAG_EXEMPT_CLASS}
+                onClick={onNew}
+                // The label is the only text and it is hidden on narrow screens.
+                aria-label={t('schedules.new', 'New schedule')}
+              >
+                <Plus {...stylex.props(styles.icon14)} />
+                <span {...stylex.props(styles.newButtonLabel)}>
+                  {t('schedules.new', 'New schedule')}
+                </span>
+              </Button>
+            ) : null}
           </header>
         )}
 
@@ -1210,10 +1192,17 @@ export function ScheduleListView({
                   'Choose a prompt and a time. Your machine will start a new chat for each run.'
                 )}
               </p>
-              <Button variant="secondary" size="small" xstyle={styles.emptyAction} onClick={onNew}>
-                <Plus {...stylex.props(styles.icon14)} />
-                {t('schedules.new', 'New schedule')}
-              </Button>
+              {canCreate ? (
+                <Button
+                  variant="secondary"
+                  size="small"
+                  xstyle={styles.emptyAction}
+                  onClick={onNew}
+                >
+                  <Plus {...stylex.props(styles.icon14)} />
+                  {t('schedules.new', 'New schedule')}
+                </Button>
+              ) : null}
             </div>
           ) : (
             <>

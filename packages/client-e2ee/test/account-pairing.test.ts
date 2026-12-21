@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto';
 import { expect, it } from 'vitest';
 import { Cause, Effect, Exit, ManagedRuntime } from 'effect';
 import { TestClock } from 'effect/testing';
+import { ConvexError } from 'convex/values';
 import { getFunctionName } from 'convex/server';
 import { accountPairingErrorCode } from '@lody/platform';
 import {
@@ -55,6 +56,17 @@ it.each([
     expect(String(error)).not.toContain('synthetic-private-cause');
   }
 );
+
+it('a code the approver shows is used up once the service holds it for anyone', async () => {
+  const relay = relayOver(async () => {
+    throw Object.assign(new Error('synthetic'), {
+      data: { code: 'e2ee_account_pairing_conflict' },
+    });
+  });
+  const shown = await failure(relay.submit({ ...submission, direction: 'approver-shows' }));
+  expect(accountPairingErrorCode(shown)).toBe('pairing-used');
+  expect(accountPairingErrorCode(await failure(relay.submit(submission)))).toBeNull();
+});
 
 it('an unknown service failure stays the generic retryable relay failure', async () => {
   const relay = relayOver(async () => {
@@ -144,6 +156,63 @@ it.each(['workspaces', 'history'] as const)(
   }
 );
 
+it.each(['transient', 'account switch', '403', 'ConvexError', '560'] as const)(
+  'pairing ledger append handles %s with the original account and request',
+  async (scenario) => {
+    const clock = ManagedRuntime.make(TestClock.layer({ warningDelay: '1 hour' }));
+    try {
+      await clock.context();
+      let account = 'account-A';
+      const original = {
+        workspaceId: 'workspace-A',
+        requestId: 'request-A',
+        recordHex: 'aa',
+        credentialHash: genesisHash,
+      };
+      const request = { ...original };
+      const sent: unknown[] = [];
+      const started = Promise.withResolvers<void>();
+      const error =
+        scenario === 'ConvexError'
+          ? new ConvexError('HTTP 503 business refusal')
+          : Object.assign(new Error('gateway'), {
+              status: scenario === '403' ? 403 : scenario === '560' ? 560 : 503,
+            });
+      const ports = portsOver(
+        async (_name, args) => {
+          sent.push(structuredClone(args));
+          started.resolve();
+          if (sent.length < 3) throw error;
+          return { status: 'committed', recordHash: genesisHash };
+        },
+        () => account,
+        (effect) => clock.runPromiseExit(effect)
+      );
+      const pending = ports.appendRecord(request).then(
+        (result) => ({ result }),
+        (error: unknown) => ({ error })
+      );
+      await started.promise;
+      if (scenario === 'account switch') account = 'account-B';
+      request.recordHex = 'bb';
+      await clock.runPromise(TestClock.adjust(1200));
+      if (scenario === 'transient') {
+        expect(await pending).toEqual({
+          result: { status: 'committed', recordHash: genesisHash },
+        });
+        expect(sent).toEqual([original, original, original]);
+      } else {
+        expect(await pending).toEqual({
+          error: scenario === 'account switch' ? new Error('e2ee_pairing_relay_failed') : error,
+        });
+        expect(sent).toEqual([original]);
+      }
+    } finally {
+      await clock.dispose();
+    }
+  }
+);
+
 // Exercise the private cloud adapter and the real portable requester/workflow together.
 // The old relay-only fixtures never returned the backend's ledgerCapacity field.
 async function historyPairingFixture() {
@@ -202,10 +271,13 @@ async function historyPairingFixture() {
     },
     () => 'acc1'
   );
+  const { deviceEvidence } = await import('../../../packages/e2ee-core/test/ledger-devices');
   const identity = {
-    signingPublicKey: new Uint8Array(32).fill(1),
-    encryptionPublicKey: new Uint8Array(32).fill(2),
-    possessionProof: new Uint8Array(64).fill(3),
+    possessionEvidence: deviceEvidence(signed.phone, {
+      genesis: signed.context.genesis.toBytes(),
+      membershipId: new Uint8Array(16).fill(10),
+      kind: 'personal',
+    }).evidence as Uint8Array,
     credentialHash: new Uint8Array(32).fill(4),
   };
   let prepared: unknown;
@@ -243,10 +315,6 @@ async function historyPairingFixture() {
               accepted = structuredClone(input);
             })
           ),
-        acceptAccountInvitation: (input) =>
-          Effect.sync(() => {
-            accepted = structuredClone(input);
-          }),
       }),
   });
   const store = makePersonalAccountPairingStore('synthetic-' + crypto.randomUUID());
@@ -300,18 +368,15 @@ it('a backend history page with capacity metadata prepares and submits the phone
   }
 });
 
-it('capacity metadata lets the verified requester route history and invitation approvals', async () => {
+it('capacity metadata lets the verified requester install an approval from history', async () => {
   const f = await historyPairingFixture();
   try {
     const [workspace] = await Effect.runPromise(f.requester());
     await Effect.runPromise(workspace!.identity());
-    await Effect.runPromise(workspace!.acceptHistory!(f.admission));
-    const original = structuredClone(f.accepted());
-    expect(original).toMatchObject({ pages: [{ recordsHex: f.page.recordsHex }] });
-    await Effect.runPromise(workspace!.accept(new Uint8Array([9]), f.admission));
+    await Effect.runPromise(workspace!.acceptHistory(f.admission, f.identity));
     expect(f.accepted()).toMatchObject({
-      invitationHex: '09',
       genesisRecordHex: f.page.recordsHex[0],
+      pages: [{ recordsHex: f.page.recordsHex }],
     });
     expect(await Effect.runPromise(workspace!.identity())).toEqual(f.identity);
   } finally {
@@ -381,7 +446,9 @@ it('capacity normalization never authorizes mismatched scope, incomplete history
       f.reply(invalid);
       expect(Exit.isFailure(await Effect.runPromiseExit(workspace!.identity()))).toBe(true);
       expect(
-        Exit.isFailure(await Effect.runPromiseExit(workspace!.acceptHistory!(f.admission)))
+        Exit.isFailure(
+          await Effect.runPromiseExit(workspace!.acceptHistory(f.admission, f.identity))
+        )
       ).toBe(true);
       expect(f.prepared()).toBeUndefined();
       expect(f.accepted()).toBeUndefined();

@@ -44,8 +44,17 @@ export function getWorkspaceShortcutBodyStreamId(workspaceId: string, bodyDocId:
   return `${encodeWorkspaceSegment(workspaceId)}:shortcut:${encodeWorkspaceSegment(bodyDocId)}`;
 }
 
+/** Device-local rooms: the outbox ledger and working copies never reach a remote. */
+export const LOCAL_SHORTCUT_LEDGER_PREFIX = 'shortcut-local:';
+export const LOCAL_SHORTCUT_WORKING_DOC_PREFIX = 'shortcut-working:';
+
 export function getLocalShortcutWorkingDocId(shortcutId: string): string {
-  return `shortcut-working:${encode(shortcutId)}`;
+  return `${LOCAL_SHORTCUT_WORKING_DOC_PREFIX}${encode(shortcutId)}`;
+}
+
+/** One member's outbox ledger in one workspace. */
+export function getLocalShortcutLedgerId(workspaceId: string, userId: string): string {
+  return `${LOCAL_SHORTCUT_LEDGER_PREFIX}${encodeURIComponent(workspaceId)}:${encodeURIComponent(userId)}`;
 }
 
 /** @deprecated Legacy global-prefix index stream (`space_id = 'shortcut-index'`). Read-only fallback during Phase 1 migration. */

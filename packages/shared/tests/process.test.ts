@@ -1,14 +1,31 @@
 import { describe, expect, it } from '@effect/vitest';
-import { Cause, Effect, Exit, Option } from 'effect';
+import { Cause, Deferred, Effect, Exit, Fiber, Option, Stream } from 'effect';
+import { TestClock } from 'effect/testing';
 
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
-import { runCommand } from '../src/node/process';
+import { runCommand, spawnIpcChild } from '../src/node/process';
 import { signalChildTreeNowLegacy } from '../src/node/process';
 import { spawnProcess as acquireProcess, type SpawnSpec } from '../src/node/process';
-import { processLayer, isPidAliveSyncLegacy, terminatePidLegacy } from '../src/node/process';
-import { resolveWindowsCommand } from '../src/node/process';
+import {
+  processLayer,
+  isPidAliveSyncLegacy,
+  terminatePidLegacy,
+  parseLinuxProcStatStarttime,
+  readProcessStartIdentity,
+  readProcessStartIdentityLegacy,
+} from '../src/node/process';
+import {
+  posixGroupTree,
+  terminateTree,
+  windowsTree,
+  type NodeProcessApi,
+} from '../src/node/process';
+import { resolveCommandFromPath, resolveWindowsCommand } from '../src/node/process';
 import { FakeProcessTable } from '../src/node/process-testing';
 
 const spawnProcess = (spec: SpawnSpec) => acquireProcess(spec, { graceMs: 0, killWaitMs: 0 });
@@ -58,6 +75,48 @@ describe('process tree termination (Windows)', () => {
 
     expect(table.spawned.filter((call) => call.command === 'taskkill')).toEqual([]);
   });
+
+  it('never force-kills a bare pid after taskkill exits 128', async () => {
+    const table = new FakeProcessTable('win32');
+    table.queueSpawn({ ignores: ['SIGTERM'] });
+    const host = table.api.spawn('host', [], {}).pid ?? -1;
+    table.addDescendant(host, { ignores: ['SIGTERM'] });
+
+    await terminatePidLegacy(host, GRACEFUL, { nodeProcess: table.api });
+
+    expect(table.delivered).toEqual([{ target: host, signal: 'SIGTERM' }]);
+  });
+
+  it.effect('waits for the exit record instead of forcing a root that taskkill did not find', () =>
+    Effect.gen(function* () {
+      const table = new FakeProcessTable('win32');
+      const answered = Deferred.makeUnsafe<void>();
+      const nodeProcess: NodeProcessApi = {
+        ...table.api,
+        spawn: (command, args, options) => {
+          const spawned = table.api.spawn(command, args, options);
+          spawned.once('close', () => Deferred.doneUnsafe(answered, Effect.void));
+          return spawned;
+        },
+      };
+      const child = table.api.spawn('agent', [], {});
+      const root = child.pid ?? -1;
+      table.exitUnreaped(root);
+
+      const terminating = yield* Effect.forkChild(
+        terminateTree(windowsTree(nodeProcess, Object.assign(child, { pid: root })), GRACEFUL)
+      );
+      yield* Deferred.await(answered);
+      yield* TestClock.adjust('20 millis');
+      table.reap(root);
+      yield* TestClock.adjust('20 millis');
+      yield* Fiber.join(terminating);
+
+      expect(
+        table.spawned.filter((call) => call.command === 'taskkill').map((call) => call.args)
+      ).toEqual([['/PID', String(root), '/T']]);
+    })
+  );
 });
 
 const readPidLine = (stream: Readable | null) =>
@@ -155,7 +214,6 @@ describe('resolveWindowsCommand', () => {
     'C:\\Program Files\\Git\\cmd\\git.exe',
     'C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd',
   ]);
-  // Windows file names are case-insensitive; PATHEXT entries are upper case.
   const isFile = (filePath: string) =>
     Array.from(files).some((file) => file.toLowerCase() === filePath.toLowerCase());
   const env = {
@@ -172,4 +230,269 @@ describe('resolveWindowsCommand', () => {
       'C:\\Users\\me\\AppData\\Roaming\\npm\\claude.CMD'
     );
   });
+});
+
+describe('resolveCommandFromPath', () => {
+  it('resolves bare commands across absolute PATH entries, skips non-executables, and rejects paths with separators', async () => {
+    expect(
+      resolveCommandFromPath('./bin/nmem', { platform: 'linux', env: { PATH: '/usr/bin' } })
+    ).toBeNull();
+    expect(
+      resolveCommandFromPath('nmem\0', { platform: 'linux', env: { PATH: '/usr/bin' } })
+    ).toBeNull();
+    expect(
+      resolveCommandFromPath('nmem', {
+        platform: 'win32',
+        env: { Path: 'relative;C:\\Tools', PATHEXT: '.EXE;.CMD' },
+        isExecutable: (candidate) => candidate === 'C:\\Tools\\nmem.EXE',
+      })
+    ).toBe('C:\\Tools\\nmem.EXE');
+
+    if (process.platform === 'win32') return;
+    const root = await mkdtemp(path.join(os.tmpdir(), 'lody-resolve-cmd-'));
+    try {
+      const nonExecDir = path.join(root, 'non-exec');
+      const execDir = path.join(root, 'exec');
+      await mkdir(nonExecDir, { recursive: true });
+      await mkdir(execDir, { recursive: true });
+      await writeFile(path.join(nonExecDir, 'nmem'), '#!/bin/sh\n', 'utf8');
+      await chmod(path.join(nonExecDir, 'nmem'), 0o644);
+      const realBin = path.join(execDir, 'nmem');
+      await writeFile(realBin, '#!/bin/sh\n', 'utf8');
+      await chmod(realBin, 0o755);
+
+      expect(
+        resolveCommandFromPath('nmem', {
+          platform: 'linux',
+          env: { PATH: `relative:${nonExecDir}:${execDir}` },
+        })
+      ).toBe(realBin);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+it('exchanges IPC frames, drains final log fragments and reports real child exit', async () => {
+  const result = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const child = yield* spawnIpcChild({
+          command: process.execPath,
+          args: [
+            '-e',
+            `process.once('message', m => { console.error('received'); process.stdout.write('done'); process.send(m, () => process.disconnect()); });`,
+          ],
+        });
+        yield* child.send({ value: 42 });
+        const messages = yield* Stream.runCollect(child.messages);
+        return { messages, exit: yield* child.exit, logs: yield* child.ringBuffer };
+      })
+    ).pipe(Effect.provide(processLayer({})))
+  );
+  expect(result.messages).toEqual([{ value: 42 }]);
+  expect(result.exit.code).toBe(0);
+  expect([...result.logs].sort()).toEqual(['done', 'received']);
+});
+
+it('retains bounded output and releases the IPC tree when the consumer scope closes', async () => {
+  const table = new FakeProcessTable();
+  const pid = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const handle = yield* table.api.spawnIpcChild({ command: 'worker', args: [] });
+        const child = table.childOf(handle.pid)!;
+        child.stdout.write('discard\n');
+        child.stderr.write(('x'.repeat(17000) + '\n').repeat(18));
+        const logs = yield* handle.ringBuffer;
+        expect(logs.length).toBe(16);
+        expect(logs.every((line) => line.length === 16384)).toBe(true);
+        yield* handle.send({ request: 1 });
+        expect(child.sent).toEqual([{ request: 1 }]);
+        child.disconnect();
+        expect(failureOf(yield* Effect.exit(handle.send({ request: 2 })))?._tag).toBe(
+          'ProcessIpcError'
+        );
+        return handle.pid;
+      })
+    ).pipe(Effect.provide(processLayer({ nodeProcess: table.api })))
+  );
+  expect(table.isAlive(pid)).toBe(false);
+});
+
+describe('readProcessStartIdentity', () => {
+  const makeLinuxStat = (pid: number, comm: string, starttime: string) =>
+    `${pid} (${comm}) S 1 ${pid} ${pid} 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 1 0 ${starttime} 12345 42`;
+
+  it('parses /proc/<pid>/stat starttime past the last ) even when comm contains ") ("', () => {
+    expect(parseLinuxProcStatStarttime(makeLinuxStat(42, 'worker ) (main', '987654321'))).toBe(
+      '987654321'
+    );
+    expect(parseLinuxProcStatStarttime('42 (no-rparen')).toBeNull();
+    expect(parseLinuxProcStatStarttime('42 (short) S 1 2')).toBeNull();
+    expect(parseLinuxProcStatStarttime(makeLinuxStat(42, 'bad', 'not-a-number'))).toBeNull();
+  });
+
+  it('returns the same identity across repeated Linux reads and null when /proc entries are missing', async () => {
+    const table = new FakeProcessTable('linux');
+    const files = new Map<string, string>([
+      ['/proc/42/stat', makeLinuxStat(42, 'node ) (worker', '987654321')],
+      ['/proc/sys/kernel/random/boot_id', '11111111-2222-3333-4444-555555555555\n'],
+    ]);
+    const nodeProcess: NodeProcessApi = {
+      ...table.api,
+      readProcFile: (filePath) => files.get(filePath) ?? null,
+    };
+
+    const first = await readProcessStartIdentityLegacy(42, { nodeProcess });
+    const second = await readProcessStartIdentityLegacy(42, { nodeProcess });
+
+    expect(first).toBe('11111111-2222-3333-4444-555555555555:987654321');
+    expect(second).toBe(first);
+    expect(await readProcessStartIdentityLegacy(999_999, { nodeProcess })).toBeNull();
+
+    files.delete('/proc/sys/kernel/random/boot_id');
+    expect(await readProcessStartIdentityLegacy(42, { nodeProcess })).toBeNull();
+  });
+
+  it('reads trimmed ps lstart output on macOS and returns null on non-zero exit', async () => {
+    const table = new FakeProcessTable('darwin');
+    const nodeProcess: NodeProcessApi = {
+      ...table.api,
+      spawn: (command, args, options) => {
+        const child = table.api.spawn(command, args, options);
+        if (command === 'ps' && child.pid !== undefined) {
+          const targetPid = args[args.indexOf('-p') + 1];
+          if (targetPid === '42') {
+            child.stdout?.write('Sat Dec  5 04:58:30 2026    \n');
+            table.exitOnItsOwn(child.pid, 0);
+          } else {
+            table.exitOnItsOwn(child.pid, 1);
+          }
+        }
+        return child;
+      },
+    };
+
+    expect(await readProcessStartIdentityLegacy(42, { nodeProcess })).toBe(
+      'Sat Dec  5 04:58:30 2026'
+    );
+    expect(await readProcessStartIdentityLegacy(999_999, { nodeProcess })).toBeNull();
+    expect(await readProcessStartIdentityLegacy(0, { nodeProcess })).toBeNull();
+    expect(await readProcessStartIdentityLegacy(-1, { nodeProcess })).toBeNull();
+  });
+
+  it.effect('bounds hanging ps probes on macOS with a timeout and cleans up the child', () =>
+    Effect.gen(function* () {
+      const table = new FakeProcessTable('darwin');
+      let psPid = -1;
+      const nodeProcess: NodeProcessApi = {
+        ...table.api,
+        spawn: (command, args, options) => {
+          const child = table.api.spawn(command, args, options);
+          if (command === 'ps' && child.pid !== undefined) {
+            psPid = child.pid;
+          }
+          return child;
+        },
+      };
+
+      const fiber = yield* Effect.forkChild(
+        readProcessStartIdentity(42).pipe(Effect.provide(processLayer({ nodeProcess })))
+      );
+      yield* TestClock.adjust('2 seconds');
+      const identity = yield* Fiber.join(fiber);
+
+      expect(identity).toBeNull();
+      expect(psPid).toBeGreaterThan(0);
+      expect(table.isAlive(psPid)).toBe(false);
+    })
+  );
+
+  it('returns null on unsupported platforms', async () => {
+    const table = new FakeProcessTable('win32');
+    expect(await readProcessStartIdentityLegacy(42, { nodeProcess: table.api })).toBeNull();
+  });
+
+  it.live.skipIf(process.platform === 'win32')(
+    'reads a stable identity for the current OS process and null after a child exits',
+    () =>
+      Effect.gen(function* () {
+        const first = yield* readProcessStartIdentity(process.pid);
+        const second = yield* readProcessStartIdentity(process.pid);
+        expect(typeof first).toBe('string');
+        expect(first!.length).toBeGreaterThan(0);
+        expect(second).toBe(first);
+
+        const managed = yield* spawnProcess({
+          command: process.execPath,
+          args: ['-e', ''],
+          options: { stdio: 'ignore' },
+          processGroup: false,
+        });
+        const exitedPid = yield* managed.started;
+        yield* managed.exited;
+
+        expect(yield* readProcessStartIdentity(exitedPid)).toBeNull();
+      }).pipe(Effect.scoped, Effect.provide(processLayer({})))
+  );
+
+  it.effect('supports async listProcessGroup results and treats null as still alive', () =>
+    Effect.gen(function* () {
+      const table = new FakeProcessTable('darwin');
+      const zombieOnlyTree = posixGroupTree(
+        {
+          ...table.api,
+          listProcessGroup: async () => [{ pid: 4242, zombie: true }],
+        },
+        4242
+      );
+      expect(yield* zombieOnlyTree.hasRunningMembers!).toBe(false);
+
+      const unknownTree = posixGroupTree(
+        {
+          ...table.api,
+          listProcessGroup: async () => null,
+        },
+        4242
+      );
+      expect(yield* unknownTree.hasRunningMembers!).toBe(true);
+    })
+  );
+
+  it.effect(
+    'completes runCommand immediately when completeWhenStdout matches and terminates lingering descendants',
+    () =>
+      Effect.gen(function* () {
+        const table = new FakeProcessTable();
+        table.queueSpawn({ ignores: ['SIGTERM'] });
+        let rootPid = -1;
+        let descendantPid = -1;
+        const layer = processLayer({
+          nodeProcess: {
+            ...table.api,
+            spawn: (command, args, options) => {
+              const child = table.api.spawn(command, args, options);
+              rootPid = child.pid!;
+              descendantPid = table.addDescendant(rootPid, { ignores: ['SIGTERM'] });
+              table.childOf(rootPid)!.stdout.write('prefix__DONE__');
+              return child;
+            },
+          },
+        });
+
+        const output = yield* runCommand({
+          command: '/bin/sh',
+          args: ['-c', 'noop'],
+          timeout: 5_000,
+          abandonPolicy: { graceMs: 0, killWaitMs: 1_000 },
+          completeWhenStdout: (stdout) => stdout.includes('__DONE__'),
+        }).pipe(Effect.provide(layer));
+
+        expect(output.code).toBe(0);
+        expect(output.stdout.toString('utf8')).toBe('prefix__DONE__');
+        expect(table.isAlive(rootPid)).toBe(false);
+        expect(table.isAlive(descendantPid)).toBe(false);
+      })
+  );
 });

@@ -1,11 +1,9 @@
 import {
   corner as uiCorner,
-  duration as uiMotion,
   radius as uiRadius,
   text as uiText,
 } from '@lody/ui/tokens/scales.stylex';
 import { colors as uiColors, shadow as uiShadow } from '@lody/ui/tokens/colors.stylex';
-import { sidebarSectionHeaderMarker } from './sidebar-section-markers.stylex';
 import { themeSpace as appSpace } from '../style/theme-scale.stylex';
 import * as stylex from '@stylexjs/stylex';
 import {
@@ -43,7 +41,7 @@ import { dndPointerPoint } from '@/lib/dnd-pointer';
 import { useLatestRef } from '@/hooks/use-latest-ref';
 import { CSS as DndCss } from '@dnd-kit/utilities';
 import { useTranslation } from 'react-i18next';
-import { Eye, EyeOff, FolderPlus, MoreHorizontal, Pencil, SquarePen, Trash2 } from 'lucide-react';
+import { Eye, EyeOff, FolderPlus, Pencil, SquarePen, Trash2 } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { PIN_SECTION_NAME_MAX_LENGTH } from '@lody/shared';
@@ -79,6 +77,7 @@ import { Menu } from '@/ui/menu';
 import { Tooltip } from '@lody/ui/tooltip';
 import { toast } from '@/lib/toast';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
+import { resolveSidebarRowParentId } from '@/lib/session-opened-by-tree';
 import {
   pinnedDropIndexAt,
   SidebarUpdatedSessionList,
@@ -114,7 +113,9 @@ type SharedListProps = Omit<
   | 'onToggleBucket'
   | 'toggleBucketLabel'
   | 'headerAction'
-  | 'headerMenu'
+  | 'headerMenuItems'
+  | 'onSettleItem'
+  | 'showStatusActions'
   | 'pinSectionMenu'
   | 'pinSectionId'
   | 'onDropPinnedSession'
@@ -149,6 +150,12 @@ export type SidebarPinnedSectionsProps = {
   actions?: SidebarPinSectionActions;
   /** Status view: a pinned row released over Focus is unpinned into Focus at `toIndex`. */
   onDropIntoFocus?: (sessionId: string, toIndex: number) => void;
+  /**
+   * Status view: custom pin sections (`section.id !== null`) replace the desktop
+   * hover Archive button with one-click Settle and include Settle in the row menu.
+   * This includes the default section.
+   */
+  onSettleSectionItem?: (sessionId: string) => void;
   listProps: SharedListProps;
   emptyTitle: string;
   emptyDescription: string;
@@ -176,6 +183,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   headerAction,
   actions,
   onDropIntoFocus,
+  onSettleSectionItem,
   listProps,
   emptyTitle,
   emptyDescription,
@@ -248,6 +256,36 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
     return handlers;
   }, [listProps.isMobile, onDropItem, sectionHeads]);
 
+  const labelsBySection = useMemo(() => {
+    const map = new Map<
+      string | null,
+      { heading: string; emptyTitle: string; emptyDescription: string }
+    >();
+    for (const section of sectionHeads) {
+      map.set(section.id, {
+        heading: section.id === null ? defaultLabel : section.name,
+        emptyTitle,
+        emptyDescription,
+      });
+    }
+    return map;
+  }, [defaultLabel, emptyDescription, emptyTitle, sectionHeads]);
+
+  const toggleBySection = useMemo(() => {
+    const handlers = new Map<string | null, (() => void) | undefined>();
+    for (const section of sectionHeads) {
+      handlers.set(
+        section.id,
+        section.id === null
+          ? onToggleDefault
+          : onToggleSection
+            ? () => onToggleSection(section.id!)
+            : undefined
+      );
+    }
+    return handlers;
+  }, [onToggleDefault, onToggleSection, sectionHeads]);
+
   // ---- Drag and drop (dnd-kit): rows within and across sections, and sections.
   const canDragRows = Boolean(onDropItem) && !listProps.isMobile;
   const onMoveSection = actions?.onMoveSection;
@@ -272,7 +310,8 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
       let cursor: SidebarUpdatedItem | undefined = item;
       while (cursor && !cursor.isPinned && !seen.has(cursor.id)) {
         seen.add(cursor.id);
-        cursor = cursor.openedByRowSessionId ? items.get(cursor.openedByRowSessionId) : undefined;
+        const parentId = resolveSidebarRowParentId(cursor);
+        cursor = parentId ? items.get(parentId) : undefined;
       }
       return cursor?.isPinned ? cursor.id : null;
     };
@@ -289,12 +328,17 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   const rowOrder = pendingOrder ?? propsOrder;
   const itemsBySection = useMemo(() => {
     const bySection = new Map<string, SidebarUpdatedItem[]>();
+    const pinnedIds = new Set(Object.values(rowOrder).flat());
     for (const [key, ids] of Object.entries(rowOrder)) {
       bySection.set(
         key,
         ids.flatMap((id) => {
           const item = rowsById.items.get(id);
-          return item ? [item, ...(rowsById.carried.get(id) ?? [])] : [];
+          if (!item) return [];
+          const carried = (rowsById.carried.get(id) ?? []).filter(
+            (child) => !pinnedIds.has(child.id)
+          );
+          return [item, ...carried];
         })
       );
     }
@@ -343,11 +387,13 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
     window.addEventListener('pointermove', track, true);
     stopPointerTracking.current = () => window.removeEventListener('pointermove', track, true);
     const target = parsePinnedDndId(active.id);
-    if (target?.kind !== 'row') return;
+    if (target?.kind !== 'row' && target?.kind !== 'child-row') return;
     setActiveRow(target.id);
-    // The overlay is a copy of the slot as it looked when it was picked up.
-    const slot = Array.from(document.querySelectorAll('[data-pin-node]')).find(
-      (node) => node.getAttribute('data-pin-node') === target.id
+    // Parent drags clone the whole slot (parent + children); child drags clone
+    // only that child row so it separates from its parent.
+    const slotAttr = target.kind === 'child-row' ? 'data-pin-child-node' : 'data-pin-node';
+    const slot = Array.from(document.querySelectorAll(`[${slotAttr}]`)).find(
+      (node) => node.getAttribute(slotAttr) === target.id
     );
     const ghost = slot ? (slot.cloneNode(true) as HTMLElement) : null;
     if (ghost) {
@@ -371,7 +417,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
   const handleDragMove = useCallback(
     (event: DragMoveEvent) => {
       const dragged = parsePinnedDndId(event.active.id);
-      if (dragged?.kind !== 'row') return;
+      if (dragged?.kind !== 'row' && dragged?.kind !== 'child-row') return;
       const point = pointerOf(event);
       setPinnedPointerTarget(
         point ? pinnedPointerTargetAt(point, dragged.id, allowFocusTarget) : null
@@ -394,7 +440,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
         onMoveSection(dragged.id, to);
         return;
       }
-      if (dragged?.kind !== 'row') {
+      if (dragged?.kind !== 'row' && dragged?.kind !== 'child-row') {
         endPointerDrag();
         return;
       }
@@ -496,9 +542,7 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
     if (!actions && !onSetSectionHidden) return null;
     const sectionId = section.id;
     return (
-      <PinSectionHeaderMenu
-        label={t('sidebar.pinSections.sectionActions', 'Section actions')}
-        revealOnHover={!listProps.isMobile}
+      <PinSectionMenuItems
         onNewChat={onNewChat && sectionId !== null ? () => onNewChat(sectionId) : undefined}
         onNewSection={actions ? () => setNameDialog({ kind: 'create' }) : undefined}
         onHide={
@@ -553,9 +597,15 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
             const menu = sectionMenuFor(section);
             const action = index === 0 ? headerAction : undefined;
             const hiddenCount = collapsed ? 0 : (hiddenCounts?.[sectionKey] ?? 0);
+            const settleSectionItem = onSettleSectionItem;
+            const sectionSelectedItemId =
+              listProps.selectedItemId && items.some((item) => item.id === listProps.selectedItemId)
+                ? listProps.selectedItemId
+                : null;
             const list = (renderHeader?: (header: ReactElement) => ReactNode) => (
               <SidebarUpdatedSessionList
                 {...listProps}
+                selectedItemId={sectionSelectedItemId}
                 renderHeader={renderHeader}
                 onDropPinnedSession={headerOnly ? undefined : dropBySection.get(sectionId)}
                 // Same gap between sections as between the sidebar's other groups.
@@ -571,20 +621,14 @@ export const SidebarPinnedSections = memo(function SidebarPinnedSections({
                 grouping="manual"
                 pinSectionId={headerOnly ? undefined : sectionId}
                 pinSectionMenu={menuBySection.get(sectionId)}
+                onSettleItem={settleSectionItem}
+                showStatusActions={Boolean(settleSectionItem)}
                 showPinnedIcon={false}
-                labels={{ heading: label, emptyTitle, emptyDescription }}
+                labels={labelsBySection.get(sectionId)}
                 collapsedBuckets={collapsed ? COLLAPSED : undefined}
-                onToggleBucket={
-                  headerOnly
-                    ? undefined
-                    : isDefault
-                      ? onToggleDefault
-                      : sectionId && onToggleSection
-                        ? () => onToggleSection(sectionId)
-                        : undefined
-                }
+                onToggleBucket={headerOnly ? undefined : toggleBySection.get(sectionId)}
                 toggleBucketLabel={label}
-                headerMenu={menu}
+                headerMenuItems={menu}
                 headerAction={action}
                 footer={
                   hiddenCount > 0 ? (
@@ -853,9 +897,7 @@ function SortablePinSection({
   );
 }
 
-function PinSectionHeaderMenu({
-  label,
-  revealOnHover,
+function PinSectionMenuItems({
   onNewChat,
   onNewSection,
   onHide,
@@ -864,9 +906,6 @@ function PinSectionHeaderMenu({
   visibility,
   onSetVisible,
 }: {
-  label: string;
-  /** Pointer surfaces show the ⋯ only while its header row is hovered, focused or open. */
-  revealOnHover: boolean;
   onNewChat?: () => void;
   /** Absent for viewers who cannot manage sections. */
   onNewSection?: () => void;
@@ -882,84 +921,73 @@ function PinSectionHeaderMenu({
   const entries = visibility ?? [];
   const hasHiddenSections = entries.some((entry) => !entry.visible);
   return (
-    <Menu.Root>
-      <span {...stylex.props(pinStyles.menuHost, revealOnHover && pinStyles.menuReveal)}>
-        <Menu.Trigger
-          render={
-            <Button type="button" variant="ghost" size="mini" icon aria-label={label}>
-              <MoreHorizontal {...stylex.props(sectionStyles.menuGlyph)} strokeWidth={1.5} />
-            </Button>
-          }
-        />
-      </span>
-      <Menu.Content align="end" xstyle={sectionStyles.sectionMenu}>
-        {onNewChat ? (
-          <>
-            <Menu.Item icon={SquarePen} onClick={onNewChat}>
-              {t('sidebar.pinSections.newChat', 'New Chat in This Section')}
-            </Menu.Item>
-            <Menu.Separator />
-          </>
-        ) : null}
-        {onNewSection ? (
-          <Menu.Item icon={FolderPlus} onClick={onNewSection}>
-            {t('sidebar.pinSections.newSection', 'New Section…')}
+    <>
+      {onNewChat ? (
+        <>
+          <Menu.Item icon={SquarePen} onClick={onNewChat}>
+            {t('sidebar.pinSections.newChat', 'New Chat in This Section')}
           </Menu.Item>
-        ) : null}
-        {onHide ? (
-          <Menu.Item icon={EyeOff} onClick={onHide}>
-            {t('sidebar.pinSections.hide', 'Hide Section')}
-          </Menu.Item>
-        ) : null}
-        {onRename ? (
-          <Menu.Item icon={Pencil} onClick={onRename}>
-            {t('sidebar.pinSections.rename', 'Rename Section')}
-          </Menu.Item>
-        ) : null}
-        {onDelete ? (
-          <Menu.Item icon={Trash2} onClick={onDelete}>
-            {t('sidebar.pinSections.delete', 'Delete Section')}
-          </Menu.Item>
-        ) : null}
-        {entries.length > 0 ? (
-          <>
-            {onNewSection || onHide || onRename || onDelete ? <Menu.Separator /> : null}
-            <Menu.Submenu>
-              <Menu.SubmenuTrigger icon={Eye}>
-                {t('sidebar.pinSections.visibleSections', 'Visible Sections')}
-              </Menu.SubmenuTrigger>
-              <Menu.Content xstyle={sectionStyles.visibilityMenu}>
-                {entries.map((entry) => (
-                  <Menu.CheckboxItem
-                    key={entry.key}
-                    checked={entry.visible}
-                    closeOnClick={false}
-                    indicator="checkbox"
-                    onCheckedChange={(checked) => onSetVisible(entry.key, checked)}
+          <Menu.Separator />
+        </>
+      ) : null}
+      {onNewSection ? (
+        <Menu.Item icon={FolderPlus} onClick={onNewSection}>
+          {t('sidebar.pinSections.newSection', 'New Section…')}
+        </Menu.Item>
+      ) : null}
+      {onHide ? (
+        <Menu.Item icon={EyeOff} onClick={onHide}>
+          {t('sidebar.pinSections.hide', 'Hide Section')}
+        </Menu.Item>
+      ) : null}
+      {onRename ? (
+        <Menu.Item icon={Pencil} onClick={onRename}>
+          {t('sidebar.pinSections.rename', 'Rename Section')}
+        </Menu.Item>
+      ) : null}
+      {onDelete ? (
+        <Menu.Item icon={Trash2} onClick={onDelete}>
+          {t('sidebar.pinSections.delete', 'Delete Section')}
+        </Menu.Item>
+      ) : null}
+      {entries.length > 0 ? (
+        <>
+          {onNewSection || onHide || onRename || onDelete ? <Menu.Separator /> : null}
+          <Menu.Submenu>
+            <Menu.SubmenuTrigger icon={Eye}>
+              {t('sidebar.pinSections.visibleSections', 'Visible Sections')}
+            </Menu.SubmenuTrigger>
+            <Menu.Content xstyle={sectionStyles.visibilityMenu}>
+              {entries.map((entry) => (
+                <Menu.CheckboxItem
+                  key={entry.key}
+                  checked={entry.visible}
+                  closeOnClick={false}
+                  indicator="checkbox"
+                  onCheckedChange={(checked) => onSetVisible(entry.key, checked)}
+                >
+                  {entry.name}
+                </Menu.CheckboxItem>
+              ))}
+              {hasHiddenSections && entries.length > 1 ? (
+                <>
+                  <Menu.Separator />
+                  <Menu.Item
+                    onClick={() => {
+                      for (const entry of entries) {
+                        if (!entry.visible) onSetVisible(entry.key, true);
+                      }
+                    }}
                   >
-                    {entry.name}
-                  </Menu.CheckboxItem>
-                ))}
-                {hasHiddenSections && entries.length > 1 ? (
-                  <>
-                    <Menu.Separator />
-                    <Menu.Item
-                      onClick={() => {
-                        for (const entry of entries) {
-                          if (!entry.visible) onSetVisible(entry.key, true);
-                        }
-                      }}
-                    >
-                      {t('sidebar.pinSections.showAll', 'Show All')}
-                    </Menu.Item>
-                  </>
-                ) : null}
-              </Menu.Content>
-            </Menu.Submenu>
-          </>
-        ) : null}
-      </Menu.Content>
-    </Menu.Root>
+                    {t('sidebar.pinSections.showAll', 'Show All')}
+                  </Menu.Item>
+                </>
+              ) : null}
+            </Menu.Content>
+          </Menu.Submenu>
+        </>
+      ) : null}
+    </>
   );
 }
 
@@ -1069,8 +1097,6 @@ const sectionStyles = stylex.create({
     boxShadow: uiShadow.card,
     backgroundColor: uiColors.elevatedBackground,
   },
-  menuGlyph: { height: appSpace[3.5], width: appSpace[3.5] },
-  sectionMenu: { minWidth: '160px' },
   visibilityMenu: { minWidth: '200px' },
   nameDialog: {
     maxWidth: '24rem',
@@ -1097,21 +1123,6 @@ const sectionStyles = stylex.create({
 });
 
 const pinStyles = stylex.create({
-  menuHost: { display: 'inline-flex' },
-  menuReveal: {
-    opacity: {
-      default: 0,
-      [stylex.when.ancestor(':hover', sidebarSectionHeaderMarker)]: 1,
-      ':has(:focus-visible, [data-popup-open])': 1,
-    },
-    pointerEvents: {
-      default: 'none',
-      [stylex.when.ancestor(':hover', sidebarSectionHeaderMarker)]: 'auto',
-      ':has(:focus-visible, [data-popup-open])': 'auto',
-    },
-    transitionProperty: 'opacity',
-    transitionDuration: uiMotion.fast,
-  },
   foldedGap: { paddingBottom: appSpace[1] },
   sectionGap: { paddingBottom: appSpace[4] },
 });

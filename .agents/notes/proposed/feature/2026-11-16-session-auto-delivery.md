@@ -33,10 +33,11 @@ instead of retrying.
   is read-only observation and the local summary path enables no mutations. Moving
   merge into the daemon would change that boundary; the agent's `gh` merge also
   follows repository rules. Cost: one short turn per merge.
-- **Bounded and honest.** Three requests per repair kind per enablement and one
-  merge per head. A request that pushed no new commit, a review requirement, a
-  behind branch, a closed or draft PR, or a merge that did not land stop delivery
-  and mark the conversation's sidebar row. This prevents the
+- **Bounded and honest.** Marking a draft PR ready once per enablement, three
+  requests per repair kind per enablement, and one merge per head. A request that
+  pushed no new commit, a review requirement, a behind branch, a closed PR, a draft
+  PR that remains draft after being asked to mark ready, or a merge that did not
+  land stop delivery and mark the conversation's sidebar row. This prevents the
   unattended chains that motivated the 2026-11-11 decision.
 - **Same automation machinery.** Auto delivery is a fourth Session policy beside
   archive-after-merge. A pass reads PR checkpoints (now including CI and merge
@@ -47,9 +48,16 @@ instead of retrying.
 - **Not a return to post-turn auto commit.** The
   [2026-09-12 upkeep decision](../../implemented/architecture/2026-09-12-pr-branch-upkeep-without-auto-commit.md)
   rejected finalization-driven commit turns the user had not chosen. Auto delivery
-  sends nothing unless the user turned it on, and stops with a visible reason while
-  the workspace has uncommitted or unpushed work rather than pushing it; a silent
-  wait read as "waiting for CI" forever.
+  sends nothing unless the user turned it on, never pushes local work on its own,
+  and does not stall on local `workspaceDirty`/`workspaceUnpushed` flags: local
+  changes can be submodule updates or unrelated edits, and the linked PR may belong
+  to a repository checkout outside the Session's local workspace (and workspace
+  flags only refresh on turn finalization). Legacy workspace-blocked merge receipts
+  resume, but retain their latest block timestamp across guard retries and wait for
+  a newer PR observation before dispatch so a stale green snapshot cannot merge an
+  old head. A child Tab reads owner PR linkage through a read-only effective view;
+  inherited polling publishes per-member checkpoints but reconciles lifecycle
+  metadata only on the owner.
 - **No reported check is not a pass.** A new head reports no check until its suites
   register, so treating `null` as green merged before CI ran. A head counts as having
   no CI only after a five-minute grace measured between polls.
@@ -82,7 +90,7 @@ instead of retrying.
 ## Limits
 
 - Encrypted workspaces reject the setting because their PR poller is not
-  registered; the menu explains why.
+  registered; the Info Bar switch stays visible but disabled and says why.
 - Sessions with PRs in several repositories stop with `multiple_prs`.
 - Only the row's own mark shows stalled delivery. The sidebar's Focus / Later /
   Settled grouping ([sidebar status view](../../../../specs/sidebar-status-view.md))

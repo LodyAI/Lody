@@ -5,6 +5,13 @@ Translation: current
 
 [中文](2026-11-16-native-owner-git-identity.zh.md)
 
+> **Partially superseded (precedence & "Act as you"):** Commit identity is now decoupled from
+> GitHub "Act as you" and configured per workspace member in WorkspaceFlock (`auto`,
+> `github_noreply`, `account`, `custom`, plus `overrideMyMachine`); see
+> [specs/git-commit-identity.md](../../../../specs/git-commit-identity.md). Native Git probing
+> (`--show-scope`), selective env export, and distrusting shared `bare.git` clones remain in
+> effect.
+
 ## Abstract
 
 Lody exported its chosen identity as `GIT_AUTHOR_*`/`GIT_COMMITTER_*` for every turn. Those

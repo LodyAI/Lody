@@ -2,10 +2,10 @@ import * as stylex from '@stylexjs/stylex';
 import { hx } from './harness.tokens.stylex';
 
 /**
- * The page frame the harness lives in: its tab row, the bar saying which device
- * an edit lands on, a section's heading, and the cards a device is drawn as.
- * Ported from the design source; the pane's own overrides — one column, no side
- * padding, a tab row instead of a sidebar — are stated here as the only layout.
+ * The page frame the harness lives in: its tab row, a section's heading, and
+ * the cards a device is drawn as. Ported from the design source; the pane's
+ * own overrides — one column, no side padding, a tab row instead of a sidebar
+ * — are stated here as the only layout.
  */
 export const settingsStyles = stylex.create({
   page: {
@@ -64,37 +64,25 @@ export const settingsStyles = stylex.create({
     color: hx.faint,
   },
 
-  main: { minWidth: 0 },
-  scope: { overflow: 'hidden' },
-  scopeInner: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '12px',
-    flexWrap: 'wrap',
-    marginBlockEnd: '24px',
-    padding: '8px 12px 8px 14px',
-    borderRadius: '12px',
-    backgroundColor: hx.panel,
-    boxShadow: `${hx.highlight}, ${hx.raise}`,
-  },
-  scopeLabel: { fontSize: '12px', fontWeight: 560, color: hx.faint },
-  scopeHint: { flex: 1, minWidth: '200px', fontSize: '12px', color: hx.muted },
+  main: { display: 'grid', gap: '16px', minWidth: 0 },
 
-  section: { display: 'grid', gap: '20px' },
+  section: { display: 'grid', gap: '14px' },
   sectionHead: {
     display: 'flex',
-    alignItems: 'flex-end',
+    alignItems: 'center',
     justifyContent: 'space-between',
     gap: '16px',
+    flexWrap: 'wrap',
+    paddingInline: '2px',
   },
   sectionTitle: {
     margin: 0,
-    fontSize: '22px',
-    fontWeight: 620,
-    letterSpacing: '-0.02em',
+    fontSize: '15.5px',
+    fontWeight: 610,
+    letterSpacing: '-0.015em',
     color: hx.ink,
   },
-  sectionHint: { marginTop: '4px', fontSize: '13px', color: hx.muted },
+  sectionHint: { marginTop: '2px', fontSize: '12.5px', lineHeight: 1.45, color: hx.muted },
   sectionHintEmphasis: { fontWeight: 560, color: hx.ink },
 
   devices: {
@@ -109,10 +97,20 @@ export const settingsStyles = stylex.create({
     padding: '16px',
     borderRadius: hx.rLg,
     backgroundColor: hx.panel,
-    boxShadow: `${hx.highlight}, ${hx.card}`,
+    boxShadow: `${hx.card}, 0 0 0 1px ${hx.lineSoft}`,
+    transitionProperty: 'box-shadow, background-color',
+    transitionDuration: '0.16s',
+    transitionTimingFunction: hx.ease,
+  },
+  deviceInteractive: {
+    cursor: 'pointer',
+    ':hover': {
+      boxShadow: `${hx.card}, 0 0 0 1px color-mix(in oklab, ${hx.ink} 20%, transparent)`,
+    },
   },
   deviceActive: {
-    boxShadow: `${hx.highlight}, 0 0 0 1.5px ${hx.ink}, 0 12px 28px -14px rgb(0 0 0 / 0.25)`,
+    backgroundImage: `linear-gradient(180deg, color-mix(in oklab, ${hx.accent} 6%, ${hx.panel}), ${hx.panel})`,
+    boxShadow: `${hx.selected}, 0 12px 28px -14px rgb(0 0 0 / 0.25)`,
   },
   deviceTop: {
     display: 'flex',
@@ -151,8 +149,16 @@ export const settingsStyles = stylex.create({
   },
   /** The name drawn as a button that enters rename mode. */
   deviceNameButton: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '6px',
     textAlign: 'start',
     cursor: 'text',
+  },
+  deviceRenameIcon: {
+    color: hx.faint,
+    opacity: 0.65,
+    flexShrink: 0,
   },
 
   deviceMeta: {
@@ -163,7 +169,11 @@ export const settingsStyles = stylex.create({
     fontSize: '11.5px',
     color: hx.muted,
   },
-  deviceMetaDot: { width: '6px', height: '6px', boxShadow: 'none' },
+  deviceMetaDot: {
+    display: 'inline-grid',
+    placeItems: 'center',
+    lineHeight: 0,
+  },
   deviceFacts: {
     display: 'grid',
     gap: '5px',
@@ -187,29 +197,5 @@ export const settingsStyles = stylex.create({
     color: hx.muted,
   },
   deviceFootText: { marginInlineEnd: 'auto' },
-  deviceAdd: {
-    minHeight: '250px',
-    placeContent: 'center',
-    justifyItems: 'center',
-    gap: '6px',
-    color: hx.muted,
-    backgroundColor: 'transparent',
-    boxShadow: 'none',
-    outline: `1.5px dashed ${hx.guide}`,
-    outlineOffset: '-1.5px',
-    transitionProperty: 'background, color',
-    transitionDuration: '0.2s',
-    ':hover': { color: hx.ink, backgroundColor: hx.hover },
-  },
-  deviceAddName: { fontWeight: 560 },
   deviceAddHint: { fontSize: '12px', color: hx.faint },
-  devicePlus: {
-    width: '36px',
-    height: '36px',
-    marginBlockEnd: '6px',
-    display: 'grid',
-    placeItems: 'center',
-    borderRadius: '10px',
-    boxShadow: `inset 0 0 0 1px ${hx.line}`,
-  },
 });

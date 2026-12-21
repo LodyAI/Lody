@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { Check, ChevronDown, Filter } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { withClassName } from '@/lib/stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeRadius, themeSpace } from '../../style/theme-scale.stylex';
@@ -92,7 +92,24 @@ export type AggregateFilterPill = {
   drawerTitle?: string;
 };
 
-export type FilterPill = SingleSelectPill | MultiSelectPill | AggregateFilterPill;
+/**
+ * One-tap boolean chip in the filter bar (e.g. "Archived"). Unlike single /
+ * multi pills it toggles directly without opening a panel or drawer.
+ */
+export type ToggleFilterPill = {
+  kind: 'toggle';
+  id: string;
+  label: string;
+  icon?: ReactNode;
+  active: boolean;
+  onToggle: () => void;
+};
+
+export type FilterPill =
+  | SingleSelectPill
+  | MultiSelectPill
+  | AggregateFilterPill
+  | ToggleFilterPill;
 
 export type MobileFilterPillBarProps = {
   pills: ReadonlyArray<FilterPill>;
@@ -289,11 +306,12 @@ export function MobileFilterPillBar({ pills, className }: MobileFilterPillBarPro
   const activePill = openPillId ? (pills.find((pill) => pill.id === openPillId) ?? null) : null;
 
   /* Inline accordion only renders for single / multi pills. Aggregate
-     pills open their own drawer (rendered below). Splitting the
-     branches here keeps the AnimatePresence height animation
-     focused on the in-flow accordion case where it actually
+     pills open their own drawer (rendered below), and toggle pills flip
+     directly on tap. Splitting the branches here keeps the AnimatePresence
+     height animation focused on the in-flow accordion case where it actually
      applies. */
-  const inlineActivePill = activePill && activePill.kind !== 'aggregate' ? activePill : null;
+  const inlineActivePill =
+    activePill && (activePill.kind === 'single' || activePill.kind === 'multi') ? activePill : null;
   const aggregatePills = pills.filter(
     (pill): pill is AggregateFilterPill => pill.kind === 'aggregate'
   );
@@ -310,7 +328,14 @@ export function MobileFilterPillBar({ pills, className }: MobileFilterPillBarPro
             key={pill.id}
             pill={pill}
             isOpen={openPillId === pill.id}
-            onToggle={() => setOpenPillId((current) => (current === pill.id ? null : pill.id))}
+            onToggle={() => {
+              if (pill.kind === 'toggle') {
+                setOpenPillId(null);
+                pill.onToggle();
+                return;
+              }
+              setOpenPillId((current) => (current === pill.id ? null : pill.id));
+            }}
           />
         ))}
       </div>
@@ -359,6 +384,24 @@ function FilterPillButton({
   isOpen: boolean;
   onToggle: () => void;
 }) {
+  if (pill.kind === 'toggle') {
+    return (
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-pressed={pill.active}
+        {...stylex.props(
+          styles.pill,
+          styles.pillSingle,
+          pill.active ? styles.pillActive : styles.pillIdle
+        )}
+      >
+        {pill.icon}
+        <span {...stylex.props(styles.pillLabel)}>{pill.label}</span>
+      </button>
+    );
+  }
+
   /* Aggregate pill has a distinct two-part chip shape: text + thin
      divider + filter icon (modeled on the standard mobile "Sort &
      filter" affordance in iOS Mail, Linear, Pinterest, etc.). Keep

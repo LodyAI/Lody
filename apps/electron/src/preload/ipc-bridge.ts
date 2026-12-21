@@ -1,6 +1,14 @@
 import { ipcRenderer } from 'electron'
-import { IPC_PUSH_CHANNELS, isIpcPushChannel, isIpcSendChannel } from '@lody/shared/electron-ipc'
+import {
+  IPC_PUSH_CHANNELS,
+  NATIVE_WORKSPACE_META_IPC_ARGUMENT,
+  isIpcPushChannel,
+  isIpcSendChannel
+} from '@lody/shared/electron-ipc'
 import { isClientLossProbeChannel, isIpcInvokeChannel } from './ipc-invoke-policy'
+import { acquireBridgePortWithIpc, subscribeBridgePortReissue } from './app-server-bridge'
+
+const nativeWorkspaceMeta = process.argv.includes(NATIVE_WORKSPACE_META_IPC_ARGUMENT)
 
 const pendingDeepLinks: unknown[] = []
 const deepLinkHandlers = new Set<(payload: unknown) => void>()
@@ -16,8 +24,12 @@ ipcRenderer.on(IPC_PUSH_CHANNELS.appDeepLink, (_event, url: unknown) => {
 })
 
 export const ipcBridge = {
+  nativeWorkspaceMeta,
   invoke: async (channel: string, ...args: unknown[]) => {
-    if (!isIpcInvokeChannel(channel) && !isClientLossProbeChannel(channel)) {
+    if (
+      (channel.startsWith('nativeWorkspaceMeta.') && !nativeWorkspaceMeta) ||
+      (!isIpcInvokeChannel(channel) && !isClientLossProbeChannel(channel))
+    ) {
       throw new Error(`Blocked IPC invoke: ${channel}`)
     }
     return await ipcRenderer.invoke(channel, ...args)
@@ -45,5 +57,11 @@ export const ipcBridge = {
       throw new Error(`Blocked IPC send: ${channel}`)
     }
     ipcRenderer.send(channel, payload)
+  },
+  acquireBridgePort: (nonce: string) => {
+    acquireBridgePortWithIpc(ipcRenderer, window, nonce)
+  },
+  subscribeBridgePortReissue: () => {
+    return subscribeBridgePortReissue(ipcRenderer, window)
   }
 }

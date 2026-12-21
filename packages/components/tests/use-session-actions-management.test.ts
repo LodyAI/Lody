@@ -24,7 +24,9 @@ import type { HistoryAction, SessionEntry } from '@lody/shared/session-data';
 
 import { act, createElement, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { Provider, createStore } from 'jotai';
+import { createStore, Provider } from 'jotai';
+import { Toast } from '@lody/ui';
+import { toastManager } from '../src/lib/toast';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LoroRepo } from 'loro-repo';
 import { createDirectWorkspaceWriter } from '../src/providers/workspace-writer-impl';
@@ -41,6 +43,7 @@ import {
   isLoroRepoDocDeleted,
   machineFlockKeys,
   type LocalProjectId,
+  openSessionArchiveTargetIndex,
   readSessionOperationTargets,
   isSessionCollaborationStopped,
   type MachineId,
@@ -142,6 +145,7 @@ vi.mock('../src/hooks/use-authenticated-convex', () => ({
 
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '../src/atoms/presence';
+import { registerActiveStatusViewStateSource } from '../src/atoms/status-view-state';
 import {
   SessionSubConversationConfirmationDialog,
   useArchiveSessionWithConfirmation,
@@ -151,7 +155,11 @@ import {
   type SubConversationAction,
 } from '../src/components/sessions/session-sub-conversation-confirmation';
 import { initI18n } from '../src/i18n';
-import { docMetaCacheReadyAtom, sessionMetaCacheAtom } from '../src/atoms/doc-meta';
+import {
+  docMetaCacheReadyAtom,
+  docMetaCacheScopeAtom,
+  sessionMetaCacheAtom,
+} from '../src/atoms/doc-meta';
 import {
   editSessionRunConfigDraftAtom,
   registerSessionRunConfigDraftLeaseAtom,
@@ -165,6 +173,7 @@ import {
   roostHistoryExperimentEnabledAtom,
 } from '../src/atoms/settings';
 import {
+  ArchivedInputCleanupPendingError,
   SessionCreateBillingError,
   useSessionActions,
   type SessionActions,
@@ -352,6 +361,12 @@ const createRuntime = (
     readSessionOperationTargets:
       overrides.readSessionOperationTargets ??
       ((sessionId, operation) => readSessionOperationTargets(repo, sessionId, operation)),
+    ...(!overrides.readSessionOperationTargets
+      ? {
+          openSessionArchiveTargetIndex: (options?: { yieldSlice?: () => Promise<void> }) =>
+            openSessionArchiveTargetIndex(repo, options),
+        }
+      : {}),
     ensureDocStream: overrides.ensureDocStream ?? vi.fn(async () => undefined),
     releaseSessionStore: vi.fn(async () => undefined),
     // Best-effort fast paths default to a timeout; tests replace them.
@@ -510,8 +525,15 @@ describe('useSessionActions', () => {
             : row;
         };
     }
+    const ready = options.docMetaCacheReady ?? true;
     jotaiStore.set(runtimeAtom, runtime);
-    jotaiStore.set(docMetaCacheReadyAtom, options.docMetaCacheReady ?? true);
+    jotaiStore.set(docMetaCacheScopeAtom, {
+      runtime,
+      workspaceId: options.workspaceId ?? runtime.workspaceId,
+      workspaceSlug: options.workspaceSlug ?? runtime.workspaceSlug,
+      ready,
+    });
+    jotaiStore.set(docMetaCacheReadyAtom, ready);
     jotaiStore.set(sessionMetaCacheAtom, options.sessionMetaCache ?? {});
     jotaiStore.set(currentWorkspaceIdAtom, options.workspaceId ?? ('workspace-1' as WorkspaceId));
     jotaiStore.set(currentWorkspaceSlugAtom, options.workspaceSlug ?? 'workspace-slug');
@@ -643,25 +665,32 @@ describe('useSessionActions', () => {
   });
 
   it.each([undefined, 0, 1, 2])(
-    'negotiates encrypted Roost creation with owner capability %s',
-    async (version) => {
+    'gates encrypted Roost creation on e2eeRoostStreams capability %s (falling back to loro for pre-Streams daemons)',
+    async (e2eeRoostStreamsVersion) => {
       const store = createStore();
       store.set(developerModeEnabledAtom, true);
       store.set(roostHistoryExperimentEnabledAtom, true);
       const metaRepo = createSessionMetaRepo([]);
       const payload = createSessionPayload('encrypted-roost' as SessionId);
       metaRepo.setMeta(getMachineRoomId(payload.machineId), {
-        protocolCapabilities: version === undefined ? {} : { e2eeRoostHistory: version },
+        protocolCapabilities: {
+          sessionHistory: 5,
+          ...(e2eeRoostStreamsVersion === undefined
+            ? {}
+            : { e2eeRoostStreams: e2eeRoostStreamsVersion }),
+        },
       });
       const runtime = Object.assign(createRuntime({ repo: metaRepo.repo }), {
         contentMode: 'e2ee' as const,
       });
       const actions = await renderActions(runtime, { store });
-      const creating = actions.createSession(payload);
-      if (version) expect((await creating).sessionMeta.historyBackend).toBe('roost');
-      else {
-        await expect(creating).rejects.toThrow(/Update Lody/);
-        expect(metaRepo.getSession('encrypted-roost' as SessionId)).toBeUndefined();
+      const created = await actions.createSession(payload);
+      const supported = e2eeRoostStreamsVersion !== undefined && e2eeRoostStreamsVersion >= 1;
+      expect(created.sessionMeta.historyBackend).toBe(supported ? 'roost' : 'loro');
+      if (!supported) {
+        await expect(
+          actions.createSession({ ...payload, historyBackend: 'roost' })
+        ).rejects.toThrow();
       }
     }
   );
@@ -1182,6 +1211,41 @@ describe('useSessionActions', () => {
     expect(metaRepo.getSession(tree.openedSession.id)).toEqual(tree.openedSession);
   });
 
+  it('rechecks settlement and tab activity before archiving each conversation in a section', async () => {
+    const tree = createContainmentSessions('settled', false);
+    const settledAt = Date.parse('2026-09-01T00:00:00Z');
+    const root = { ...tree.rootSession, settledAt };
+    const metaRepo = createSessionMetaRepo([root, ...tree.sessions.slice(1)]);
+    const actions = await renderActions(createRuntime({ repo: metaRepo.repo }));
+    const archive = () => actions.archiveSettledSession(root.id, settledAt);
+
+    for (const change of [
+      { isPinned: true },
+      { settledAt: null },
+      { settledAt: settledAt + 1 },
+      { lastMessageAt: settledAt + 1 },
+    ]) {
+      metaRepo.setMeta(getSessionRoomId(root.id), { ...root, ...change });
+      expect(await archive()).toBe(false);
+      expect(metaRepo.getSession(root.id)).toEqual({ ...root, ...change });
+      expect(metaRepo.getSession(tree.tabSession.id)).toEqual(tree.tabSession);
+    }
+
+    metaRepo.setMeta(getSessionRoomId(root.id), root);
+    const activeTab = { ...tree.tabSession, lastMessageAt: settledAt + 1 };
+    metaRepo.setMeta(getSessionRoomId(activeTab.id), activeTab);
+    expect(await archive()).toBe(false);
+    expect(metaRepo.getSession(root.id)).toEqual(root);
+    expect(metaRepo.getSession(activeTab.id)).toEqual(activeTab);
+
+    metaRepo.setMeta(getSessionRoomId(activeTab.id), tree.tabSession);
+    expect(await archive()).toBe(true);
+    expect(metaRepo.getSession(root.id)?.isArchived).toBe(true);
+    expect(metaRepo.getSession(activeTab.id)?.isArchived).toBe(true);
+    expect(metaRepo.getSession(tree.openedSession.id)).toEqual(tree.openedSession);
+    expect(metaRepo.getSession(tree.openedFromTabSession.id)).toEqual(tree.openedFromTabSession);
+  });
+
   it.each([false, true])('uses one Repo snapshot even when UI readiness is %s', async (ready) => {
     const tree = createContainmentSessions('snapshot', false);
     const unrelated = { ...tree.rootSession, id: 'unrelated' as SessionId };
@@ -1387,12 +1451,26 @@ describe('useSessionActions', () => {
   const renderConfirmedAction = async (
     action: SubConversationAction,
     runtime: WorkspaceRuntime,
-    workingIds: SessionId[]
+    workingIds: SessionId[],
+    options?: {
+      docMetaCacheReady?: boolean;
+      sessionMetaCache?: Record<string, SessionMeta>;
+      store?: ReturnType<typeof createStore>;
+      renderToast?: boolean;
+    }
   ) => {
     await initI18n('en');
-    const jotaiStore = createStore();
+    const jotaiStore = options?.store ?? createStore();
+    const ready = options?.docMetaCacheReady ?? true;
     jotaiStore.set(runtimeAtom, runtime);
-    jotaiStore.set(docMetaCacheReadyAtom, true);
+    jotaiStore.set(docMetaCacheScopeAtom, {
+      runtime,
+      workspaceId: runtime.workspaceId,
+      workspaceSlug: runtime.workspaceSlug,
+      ready,
+    });
+    jotaiStore.set(docMetaCacheReadyAtom, ready);
+    jotaiStore.set(sessionMetaCacheAtom, options?.sessionMetaCache ?? {});
     jotaiStore.set(currentWorkspaceIdAtom, 'workspace-1' as WorkspaceId);
     jotaiStore.set(currentWorkspaceSlugAtom, 'workspace-slug');
     const nowMs = 1_000_000;
@@ -1425,6 +1503,7 @@ describe('useSessionActions', () => {
           createElement(
             Provider,
             { store: jotaiStore },
+            options?.renderToast ? createElement(Toast.Provider, { manager: toastManager }) : null,
             createElement(ConfirmedActionProbe, {
               action,
               onReady: (next) => {
@@ -1568,16 +1647,123 @@ describe('useSessionActions', () => {
       await expect(treeArchive).resolves.toBe(true);
       expect(tree.metaRepo.getSession(tree.openedSession.id)?.isArchived).toBe(true);
     });
+
+    it('reuses confirmed archive targets on the no-dialog path without blocking on flush', async () => {
+      const tree = createContainmentSessions('confirmed-fast', false);
+      const sessions = tree.sessions.map((session) =>
+        session.id === tree.openedSession.id || session.id === tree.openedFromTabSession.id
+          ? { ...session, isArchived: true }
+          : session
+      );
+      const sessionMetaCache = Object.fromEntries(
+        sessions.map((session) => [getSessionRoomId(session.id), session])
+      );
+      const metaRepo = createSessionMetaRepo(sessions);
+      const neverFlush = createDeferred<void>();
+      metaRepo.repo.flush = vi.fn(() => neverFlush.promise);
+      const upsertSpy = vi.spyOn(metaRepo.repo, 'upsertDocMeta');
+      const readTargetsSpy = vi.fn((sessionId: SessionId, operation: 'archive' | 'archive-tree') =>
+        readSessionOperationTargets(metaRepo.repo, sessionId, operation)
+      );
+      const runtime = createRuntime({
+        repo: metaRepo.repo,
+        readSessionOperationTargets: readTargetsSpy,
+      });
+      const archive = await renderConfirmedAction('archive', runtime, [], {
+        sessionMetaCache,
+      });
+
+      await act(async () => {
+        await expect(archive(tree.rootSession.id)).resolves.toBe(true);
+      });
+      expect(readTargetsSpy).toHaveBeenCalledTimes(1);
+      expect(readTargetsSpy).toHaveBeenCalledWith(tree.rootSession.id, 'archive-tree');
+      expect(metaRepo.getSession(tree.rootSession.id)?.isArchived).toBe(true);
+      expect(metaRepo.getSession(tree.tabSession.id)?.isArchived).toBe(true);
+      expect(upsertSpy.mock.calls.map(([id]) => id)).toEqual([
+        getSessionRoomId(tree.rootSession.id),
+        getSessionRoomId(tree.tabSession.id),
+      ]);
+      expect(metaRepo.repo.flush).toHaveBeenCalledTimes(1);
+    });
+
+    it('shows a retryable toast when background archive flush fails and dismisses it on retry', async () => {
+      const tree = createContainmentSessions('flush-retry', false);
+      const sessions = tree.sessions.filter((session) => session.id === tree.rootSession.id);
+      const metaRepo = createSessionMetaRepo(sessions);
+      const firstFlush = createDeferred<void>();
+      const secondFlush = createDeferred<void>();
+      const flushMock = vi
+        .fn<() => Promise<void>>()
+        .mockImplementationOnce(() => firstFlush.promise)
+        .mockImplementationOnce(() => secondFlush.promise);
+      metaRepo.repo.flush = flushMock;
+      const runtime = createRuntime({ repo: metaRepo.repo });
+      const archive = await renderConfirmedAction('archive', runtime, [], { renderToast: true });
+
+      await act(async () => {
+        await expect(archive(tree.rootSession.id)).resolves.toBe(true);
+      });
+      expect(flushMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        firstFlush.reject();
+        await Promise.resolve();
+      });
+      expect(document.body.textContent).toContain('Could not save archive to disk');
+      expect(document.body.textContent).toContain('stream failed');
+
+      const retryButton = [...document.body.querySelectorAll('button')].find(
+        (button) => button.textContent?.trim() === 'Retry'
+      );
+      expect(retryButton).toBeDefined();
+
+      await act(async () => {
+        retryButton?.click();
+        await Promise.resolve();
+      });
+      expect(flushMock).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        secondFlush.resolve(undefined);
+        await Promise.resolve();
+      });
+      expect(document.body.textContent).not.toContain('Could not save archive to disk');
+    });
+
+    it('suppresses archive flush failure toast after switching workspace runtime', async () => {
+      const tree = createContainmentSessions('flush-stale-runtime', false);
+      const sessions = tree.sessions.filter((session) => session.id === tree.rootSession.id);
+      const metaRepo = createSessionMetaRepo(sessions);
+      const flushDeferred = createDeferred<void>();
+      metaRepo.repo.flush = vi.fn(() => flushDeferred.promise);
+      const runtime = createRuntime({ repo: metaRepo.repo });
+      const otherRuntime = createRuntime({
+        workspaceId: 'workspace-2' as WorkspaceId,
+        workspaceSlug: 'workspace-2',
+      });
+      const jotaiStore = createStore();
+      const archive = await renderConfirmedAction('archive', runtime, [], {
+        store: jotaiStore,
+        renderToast: true,
+      });
+
+      await act(async () => {
+        await expect(archive(tree.rootSession.id)).resolves.toBe(true);
+      });
+
+      await act(async () => {
+        jotaiStore.set(runtimeAtom, otherRuntime);
+        flushDeferred.reject();
+        await Promise.resolve();
+      });
+      expect(document.body.textContent).not.toContain('Could not save archive to disk');
+    });
   });
 
   describe('settle confirmation for opened sub-conversations', () => {
-    it('asks, then settles every opened sub-conversation on "all"', async () => {
+    it('asks, then settles only visible same-tier sub-conversations on "all"', async () => {
       const tree = createOpenedSubTree('settle-all');
-      // A snoozed sub-conversation wakes by settling, not by keeping its timer.
-      tree.metaRepo.setMeta(getSessionRoomId(tree.openedSession.id), {
-        ...tree.openedSession,
-        snoozedUntil: Date.now() + 60_000,
-      });
       const runtime = createRuntime({ repo: tree.metaRepo.repo });
       // Work in an opened Session's own Tab makes that sub-conversation working.
       const settle = await renderConfirmedAction('settle', runtime, [tree.openedTab.id]);
@@ -1592,7 +1778,7 @@ describe('useSessionActions', () => {
 
       await answerConfirmation('Mark all as completed');
       await expect(result).resolves.toBe(true);
-      // Opened Sessions settle; contained Tabs keep no status fields of their own.
+      // Opened Sessions in Focus settle; contained Tabs keep no status fields of their own.
       for (const session of [tree.rootSession, tree.openedSession, tree.openedFromTabSession]) {
         expect(tree.metaRepo.getSession(session.id)?.settledAt).toBeGreaterThan(0);
         expect(tree.metaRepo.getSession(session.id)?.snoozedUntil).toBeUndefined();
@@ -1601,6 +1787,116 @@ describe('useSessionActions', () => {
         expect(tree.metaRepo.getSession(session.id)?.settledAt).toBeUndefined();
       }
       expect(confirmationDialog()).toBeNull();
+    });
+
+    it('skips sub-conversations in other tiers when settling or snoozing, and skips the modal when none are in the same tier', async () => {
+      const tree = createOpenedSubTree('settle-same-tier');
+      const futureSnooze = Date.now() + 60_000;
+      const settledBefore = Date.now() - 10_000;
+      // Put one child in Later and the other in Settled: neither is visible under Focus root.
+      tree.metaRepo.setMeta(getSessionRoomId(tree.openedSession.id), {
+        ...tree.openedSession,
+        snoozedUntil: futureSnooze,
+      });
+      tree.metaRepo.setMeta(getSessionRoomId(tree.openedFromTabSession.id), {
+        ...tree.openedFromTabSession,
+        settledAt: settledBefore,
+        lastMessageAt: settledBefore - 1_000,
+      });
+      const runtime = createRuntime({ repo: tree.metaRepo.repo });
+      const settle = await renderConfirmedAction('settle', runtime, [tree.openedTab.id]);
+
+      // No children in Focus -> settles directly with no modal and leaves other-tier children untouched.
+      await act(async () => {
+        await expect(settle(tree.rootSession.id)).resolves.toBe(true);
+      });
+      expect(confirmationDialog()).toBeNull();
+      expect(tree.metaRepo.getSession(tree.rootSession.id)?.settledAt).toBeGreaterThan(0);
+      expect(tree.metaRepo.getSession(tree.openedSession.id)?.snoozedUntil).toBe(futureSnooze);
+      expect(tree.metaRepo.getSession(tree.openedSession.id)?.settledAt).toBeUndefined();
+      expect(tree.metaRepo.getSession(tree.openedFromTabSession.id)?.settledAt).toBe(settledBefore);
+    });
+
+    it('counts and settles only the Focus child when another child is snoozed in Later', async () => {
+      const tree = createOpenedSubTree('settle-partial-tier');
+      const futureSnooze = Date.now() + 60_000;
+      tree.metaRepo.setMeta(getSessionRoomId(tree.openedSession.id), {
+        ...tree.openedSession,
+        snoozedUntil: futureSnooze,
+      });
+      const runtime = createRuntime({ repo: tree.metaRepo.repo });
+      const settle = await renderConfirmedAction('settle', runtime, [tree.openedTab.id]);
+
+      const { result } = await startConfirmation(settle, tree.rootSession.id);
+      expect(confirmationDialog()?.textContent).toContain(
+        'This conversation opened 1 active sub-conversation.'
+      );
+      expect(confirmationDialog()?.textContent).toContain('None of them is working right now.');
+
+      await answerConfirmation('Mark all as completed');
+      await expect(result).resolves.toBe(true);
+      expect(tree.metaRepo.getSession(tree.rootSession.id)?.settledAt).toBeGreaterThan(0);
+      expect(tree.metaRepo.getSession(tree.openedFromTabSession.id)?.settledAt).toBeGreaterThan(0);
+      // Snoozed child in Later stays untouched.
+      expect(tree.metaRepo.getSession(tree.openedSession.id)?.snoozedUntil).toBe(futureSnooze);
+      expect(tree.metaRepo.getSession(tree.openedSession.id)?.settledAt).toBeUndefined();
+    });
+
+    it('snoozes directly without a modal when all sub-conversations are settled or hidden by the active status view scope', async () => {
+      const tree = createOpenedSubTree('snooze-visible-scope');
+      const runtime = createRuntime({ repo: tree.metaRepo.repo });
+      const jotaiStore = createStore();
+      // Active status view lists only the root (both children hidden by scope filter).
+      const unregister = registerActiveStatusViewStateSource(jotaiStore, {
+        workspaceId: runtime.workspaceId,
+        getState: () => ({
+          sessions: [statusViewSessionFromMeta(tree.rootSession, null)],
+          sections: [],
+          sectionsLoaded: true,
+          canManageSections: true,
+          nowMs: Date.now(),
+        }),
+      });
+      try {
+        const snooze = await renderConfirmedAction('snooze', runtime, [], { store: jotaiStore });
+        await act(async () => {
+          await expect(snooze(tree.rootSession.id)).resolves.toBe(true);
+        });
+        expect(confirmationDialog()).toBeNull();
+        expect(tree.metaRepo.getSession(tree.rootSession.id)?.snoozedUntil).toBe(SNOOZE_UNTIL);
+        expect(tree.metaRepo.getSession(tree.openedSession.id)?.snoozedUntil).toBeUndefined();
+        expect(
+          tree.metaRepo.getSession(tree.openedFromTabSession.id)?.snoozedUntil
+        ).toBeUndefined();
+      } finally {
+        unregister();
+      }
+    });
+
+    it('snoozes only Later children when snoozing a Later parent', async () => {
+      const tree = createOpenedSubTree('snooze-later-parent');
+      const existingSnooze = Date.now() + 30_000;
+      tree.metaRepo.setMeta(getSessionRoomId(tree.rootSession.id), {
+        ...tree.rootSession,
+        snoozedUntil: existingSnooze,
+      });
+      tree.metaRepo.setMeta(getSessionRoomId(tree.openedSession.id), {
+        ...tree.openedSession,
+        snoozedUntil: existingSnooze,
+      });
+      // openedFromTabSession remains in Focus and must not be counted or snoozed.
+      const runtime = createRuntime({ repo: tree.metaRepo.repo });
+      const snooze = await renderConfirmedAction('snooze', runtime, []);
+
+      const { result } = await startConfirmation(snooze, tree.rootSession.id);
+      expect(confirmationDialog()?.textContent).toContain(
+        'This conversation opened 1 active sub-conversation.'
+      );
+      await answerConfirmation('Snooze all');
+      await expect(result).resolves.toBe(true);
+      expect(tree.metaRepo.getSession(tree.rootSession.id)?.snoozedUntil).toBe(SNOOZE_UNTIL);
+      expect(tree.metaRepo.getSession(tree.openedSession.id)?.snoozedUntil).toBe(SNOOZE_UNTIL);
+      expect(tree.metaRepo.getSession(tree.openedFromTabSession.id)?.snoozedUntil).toBeUndefined();
     });
 
     it('settles only the conversation, or nothing on cancel', async () => {
@@ -1635,6 +1931,48 @@ describe('useSessionActions', () => {
       });
       expect(confirmationDialog()).toBeNull();
       expect(tree.metaRepo.getSession(tree.archivedOpened.id)?.settledAt).toBeGreaterThan(0);
+    });
+
+    it('resolves opened status-view targets from the warm UI cache without scanning Repo', async () => {
+      const tree = createContainmentSessions('warm-status', false);
+      const leafSession = {
+        ...tree.openedFromTabSession,
+        id: 'warm-status-leaf' as SessionId,
+        openedBySessionId: undefined,
+        parentSessionId: undefined,
+      };
+      const sessions = [...tree.sessions, leafSession];
+      const sessionMetaCache = {
+        ...tree.sessionMetaCache,
+        [getSessionRoomId(leafSession.id)]: leafSession,
+      };
+      const metaRepo = createSessionMetaRepo(sessions);
+      const readTargetsSpy = vi.fn(async () => {
+        throw new Error('should not scan Repo when UI cache is warm');
+      });
+      const runtime = createRuntime({
+        repo: metaRepo.repo,
+        readSessionOperationTargets: readTargetsSpy,
+      });
+      const settle = await renderConfirmedAction('settle', runtime, [], {
+        docMetaCacheReady: true,
+        sessionMetaCache,
+      });
+
+      const { result } = await startConfirmation(settle, tree.rootSession.id);
+      await answerConfirmation('Mark all as completed');
+      await expect(result).resolves.toBe(true);
+      expect(readTargetsSpy).not.toHaveBeenCalled();
+      for (const session of [tree.rootSession, tree.openedSession, tree.openedFromTabSession]) {
+        expect(metaRepo.getSession(session.id)?.settledAt).toBeGreaterThan(0);
+      }
+      expect(metaRepo.getSession(tree.tabSession.id)?.settledAt).toBeUndefined();
+
+      await act(async () => {
+        await expect(settle(leafSession.id)).resolves.toBe(true);
+      });
+      expect(readTargetsSpy).not.toHaveBeenCalled();
+      expect(metaRepo.getSession(leafSession.id)?.settledAt).toBeGreaterThan(0);
     });
   });
 
@@ -1748,6 +2086,191 @@ describe('useSessionActions', () => {
     expect(tree.metaRepo.getSession(root.id)?.lastReadAt).toBeGreaterThanOrEqual(wokeAt);
   });
 
+  it('plugin create signs and activates exactly the reserved initial turn and fails closed without its device signer', async () => {
+    const { bindClientSessionCreate } = await import('../src/plugins/client-session-create');
+    const { encryptedDispatchSigner } = await import('./helpers/encrypted-dispatch-signer');
+    const id = crypto.randomUUID() as SessionId;
+    const meta = existingSession(id);
+    const metadata = createSessionMetaRepo([meta]);
+    const runtime = createRuntime({ repo: metadata.repo });
+    const signer = encryptedDispatchSigner();
+    Object.assign(runtime, { contentMode: 'e2ee' });
+    const create = bindClientSessionCreate(
+      runtime,
+      meta.userId,
+      runtime.workspaceId,
+      meta.machineId,
+      new AbortController().signal,
+      async () => ({
+        type: 'plugin/session-create',
+        sessionId: id,
+        userId: meta.userId,
+        cliType: 'builtin',
+        agentType: 'codex',
+        createdAt: meta.createdAt,
+        archived: false,
+        role: {
+          snapshot: { id: 'reviewer', revision: 2, name: 'Reviewer', emoji: 'R' },
+          prefix: 'Review carefully',
+          modeId: 'plan',
+        },
+      })
+    );
+    const target = {
+      workspaceId: runtime.workspaceId,
+      machineId: meta.machineId,
+    } as import('@lody/plugin-sdk').MachineRef;
+    const request = { requestId: 'request', prompt: 'hello', skillIds: ['review'] };
+    await expect(create(target, request)).rejects.toThrow();
+    expect(await readHistory(runtime, id)).toEqual([]);
+    Object.assign(runtime, { prepareEncryptedDispatch: signer.prepareEncryptedDispatch });
+    expect(await Promise.all([create(target, request), create(target, request)])).toEqual([
+      expect.objectContaining({ sessionId: id }),
+      expect.objectContaining({ sessionId: id }),
+    ]);
+    await create(target, request);
+    expect(await readHistory(runtime, id)).toEqual([
+      expect.objectContaining({ id: signer.signed[0]?.userTurnId, e2eeIntent: expect.any(String) }),
+    ]);
+    expect(signer.signed[0]?.inputConfig).toMatchObject({
+      prompt: 'Review carefully\n\nhello $review',
+      agentRoleId: 'reviewer',
+      modeId: 'plan',
+    });
+    expect(metadata.getSession(id)?.latestUserMsgId).toBe(signer.signed[0]?.userTurnId);
+  });
+
+  it('plugin queued input stores the signed member input, and refuses an unsigned retry', async () => {
+    const tree = createOpenedSubTree('plugin-send');
+    const meta = { ...tree.rootSession, cliType: 'builtin', agentType: 'codex' } as SessionMeta;
+    tree.metaRepo.setMeta(getSessionRoomId(meta.id), meta);
+    const runtime = createRuntime({ repo: tree.metaRepo.repo });
+    const { encryptedDispatchSigner } = await import('./helpers/encrypted-dispatch-signer');
+    const signer = encryptedDispatchSigner();
+    Object.assign(runtime, {
+      contentMode: 'e2ee',
+      prepareEncryptedDispatch: signer.prepareEncryptedDispatch,
+    });
+    const { executeSessionLifecycle } = await import('../src/commands/session-lifecycle');
+    const actions = await renderActions(runtime);
+    const rows: Record<string, unknown>[] = [];
+    runtime.writer.enqueueSessionMessage = async (_id, row) => {
+      rows.push(row);
+    };
+    const send = () =>
+      executeSessionLifecycle(
+        'sessionSend',
+        { prompt: 'hello' },
+        meta,
+        runtime,
+        'synthetic-member',
+        actions,
+        new AbortController().signal
+      );
+    const { registerComposerTransform } = await import('../src/plugins/composer-before-send');
+    const owner = new AbortController();
+    registerComposerTransform(runtime.workspaceId, owner.signal, ({ text }) => `${text}: signed`);
+    const approval = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    try {
+      await expect(send()).rejects.toThrow('cancelled');
+      expect(rows).toEqual([]);
+      expect(signer.signed).toEqual([]);
+      approval.mockReturnValue(true);
+      const receipt = await send();
+      expect(approval).toHaveBeenLastCalledWith(
+        'Send this plugin-modified message?\n\nhello: signed'
+      );
+      expect(signer.signed[0]?.inputConfig).toMatchObject({ prompt: 'hello: signed' });
+      expect(rows[0]?.acpSessionConfig).toMatchObject({ prompt: 'hello: signed' });
+      expect(receipt).toMatchObject({ disposition: 'queued' });
+      expect(rows).toEqual([
+        expect.objectContaining({
+          userId: 'synthetic-member',
+          userTurnId: signer.signed[0]?.userTurnId,
+          e2eeIntent: expect.any(String),
+        }),
+      ]);
+      Object.assign(runtime, { prepareEncryptedDispatch: undefined });
+      await expect(send()).rejects.toThrow();
+      expect(rows).toHaveLength(1);
+    } finally {
+      approval.mockRestore();
+      owner.abort();
+    }
+  });
+
+  it('protected plugin interaction refuses the unsigned permission writer', async () => {
+    const tree = createOpenedSubTree('plugin-approval');
+    const runtime = createRuntime({ repo: tree.metaRepo.repo });
+    Object.assign(runtime, { contentMode: 'e2ee' });
+    const actions = await renderActions(runtime);
+    const { executeSessionLifecycle } = await import('../src/commands/session-lifecycle');
+    await expect(
+      executeSessionLifecycle(
+        'sessionRespondInteraction',
+        {
+          requestId: 'test-request',
+          outcome: { outcome: 'cancelled' },
+        },
+        tree.rootSession,
+        runtime,
+        'synthetic-member',
+        actions,
+        new AbortController().signal
+      )
+    ).rejects.toMatchObject({ code: 'forbidden' });
+  });
+
+  it('persists a 4 KiB annotation under the invoking plugin id for offline readers', async () => {
+    const tree = createOpenedSubTree('plugin-annotation');
+    const meta = {
+      ...tree.rootSession,
+      userId: 'user-1',
+      annotations: { other: { untouched: true } },
+    };
+    tree.metaRepo.setMeta(getSessionRoomId(meta.id), meta);
+    const runtime = createRuntime({ repo: tree.metaRepo.repo });
+    const actions = await renderActions(runtime);
+    const set = (value: string) =>
+      actions.executePluginSessionCommand(
+        runtime.workspaceId,
+        meta.machineId,
+        meta.id,
+        'sessionSetAnnotation',
+        { value },
+        new AbortController().signal,
+        'reviewer'
+      );
+    const exact = 'é'.repeat(2047);
+    await set(exact);
+    await expect(set(exact + 'x')).rejects.toThrow('4 KiB');
+    const { sessionSummaryFacts } = await import('@lody/shared/plugins/history');
+    const persisted = tree.metaRepo.getSession(meta.id)!;
+    expect(sessionSummaryFacts(persisted, 'user-1', false, undefined).annotations).toEqual({
+      other: { untouched: true },
+      reviewer: exact,
+    });
+  });
+
+  it('plugin pinning uses the session writer only for the installed machine', async () => {
+    const tree = createOpenedSubTree('plugin-pin');
+    const runtime = createRuntime({ repo: tree.metaRepo.repo });
+    const actions = await renderActions(runtime);
+    const pin = (machine: string) =>
+      actions.executePluginSessionCommand(
+        runtime.workspaceId,
+        machine,
+        tree.rootSession.id,
+        'sessionSetPinned',
+        { pinned: true },
+        new AbortController().signal
+      );
+    await expect(pin('wrong-machine')).rejects.toMatchObject({ code: 'forbidden' });
+    expect(tree.metaRepo.getSession(tree.rootSession.id)?.isPinned).not.toBe(true);
+    await pin(tree.rootSession.machineId!);
+    expect(tree.metaRepo.getSession(tree.rootSession.id)?.isPinned).toBe(true);
+  });
+
   it('status actions on an opened tree leave archived sub-conversations alone', async () => {
     const tree = createOpenedSubTree('tree-archived');
     const until = Date.now() + 60 * 60_000;
@@ -1760,7 +2283,7 @@ describe('useSessionActions', () => {
     expect(tree.metaRepo.getSession(tree.archivedOpened.id)?.snoozedUntil).toBeUndefined();
   });
 
-  it('restores opened sub-conversations when the parent row is dragged into Focus', async () => {
+  it('preserves child state when only the parent is dragged into Focus', async () => {
     const tree = createOpenedSubTree('drag-focus');
     tree.metaRepo.setMeta(getSessionRoomId(tree.openedSession.id), {
       ...tree.openedSession,
@@ -1789,11 +2312,10 @@ describe('useSessionActions', () => {
     expect(isPinOrderKey(root?.orderKey)).toBe(true);
     expect(root?.settledAt).toBeUndefined();
     expect(root?.focusRestoredAt).toBeGreaterThan(0);
-    // The dropped parent's opened sub-conversations restore without order keys.
+    expect(tree.metaRepo.getSession(tree.openedSession.id)?.snoozedUntil).toBeGreaterThan(0);
     for (const session of [tree.openedSession, tree.openedFromTabSession]) {
       const meta = tree.metaRepo.getSession(session.id);
-      expect(meta?.focusRestoredAt).toBeGreaterThan(0);
-      expect(meta?.snoozedUntil).toBeUndefined();
+      expect(meta?.focusRestoredAt).toBeUndefined();
       expect(meta?.orderKey).toBeUndefined();
     }
     // Contained Tabs are never status targets.
@@ -1838,6 +2360,11 @@ describe('useSessionActions', () => {
 
       const running = actions[action](tree.rootSession.id);
       await whenAborted(rootPreparation.signal);
+      if (action === 'archiveSession') {
+        // The archive is the local commit; joining the stalled upload is its tail.
+        await expect(running).resolves.toBeUndefined();
+        expect(metaRepo.getSession(tree.rootSession.id)).toMatchObject({ isArchived: true });
+      }
       rootPreparation[settle]();
       await expect(running).resolves.toBeUndefined();
 
@@ -1892,6 +2419,182 @@ describe('useSessionActions', () => {
     expect(metaRepo.getSession(tree.rootSession.id)).toMatchObject({ isArchived: true });
     for (const preparation of heldPreparations) preparation.finish();
     expect(await readHistory(runtime, childId)).toEqual([]);
+  });
+
+  it('archives a Tab whose in-flight creation commits after the archive scanned', async () => {
+    const tree = createContainmentSessions('late-tab', false);
+    const metaRepo = createSessionMetaRepo(tree.sessions);
+    const runtime = createRuntime({ repo: metaRepo.repo });
+    const actions = await renderActions(runtime);
+    const lateTabId = 'late-tab-created' as SessionId;
+    const creationStarted = createDeferred();
+    const releaseCreation = createDeferred();
+    const lateTabArchived = createDeferred();
+    let creationHeld = false;
+    const writer = runtime.writer as { upsertDocMeta: WorkspaceRuntime['writer']['upsertDocMeta'] };
+    const upsert = writer.upsertDocMeta.bind(writer);
+    writer.upsertDocMeta = async (roomId, patch) => {
+      if (roomId === getSessionRoomId(lateTabId) && !creationHeld) {
+        creationHeld = true;
+        creationStarted.resolve();
+        await releaseCreation.promise;
+      }
+      await upsert(roomId, patch);
+      if (roomId === getSessionRoomId(lateTabId) && patch.isArchived === true)
+        lateTabArchived.resolve();
+    };
+
+    await actions.startSession(
+      { ...createSessionPayload(lateTabId), parentSessionId: tree.rootSession.id },
+      userInput('late'),
+      [imageDraft('att-late')]
+    );
+    heldPreparations.at(-1)!.finish();
+    await creationStarted.promise;
+
+    await actions.archiveSession(tree.rootSession.id);
+    expect(metaRepo.getSession(tree.rootSession.id)).toMatchObject({ isArchived: true });
+    expect(metaRepo.getSession(lateTabId)).toBeUndefined();
+
+    releaseCreation.resolve();
+    await lateTabArchived.promise;
+    expect(metaRepo.getSession(lateTabId)).toMatchObject({
+      parentSessionId: tree.rootSession.id,
+      isArchived: true,
+    });
+    expect(await readHistory(runtime, lateTabId)).toEqual([]);
+  });
+
+  it('does not archive a late Tab under a root restored before the creation commits', async () => {
+    const tree = createContainmentSessions('late-tab-restore', false);
+    const metaRepo = createSessionMetaRepo(tree.sessions);
+    const runtime = createRuntime({ repo: metaRepo.repo });
+    const actions = await renderActions(runtime);
+    const lateTabId = 'late-tab-restore-created' as SessionId;
+    const creationStarted = createDeferred();
+    const releaseCreation = createDeferred();
+    let creationHeld = false;
+    const writer = runtime.writer as { upsertDocMeta: WorkspaceRuntime['writer']['upsertDocMeta'] };
+    const upsert = writer.upsertDocMeta.bind(writer);
+    writer.upsertDocMeta = async (roomId, patch) => {
+      if (roomId === getSessionRoomId(lateTabId) && !creationHeld) {
+        creationHeld = true;
+        creationStarted.resolve();
+        await releaseCreation.promise;
+      }
+      await upsert(roomId, patch);
+    };
+    await actions.startSession(
+      { ...createSessionPayload(lateTabId), parentSessionId: tree.rootSession.id },
+      userInput('late'),
+      [imageDraft('att-late')]
+    );
+    heldPreparations.at(-1)!.finish();
+    await creationStarted.promise;
+
+    await actions.archiveSession(tree.rootSession.id);
+    // Restore reads its targets before the late Tab exists, then waits for the
+    // archive's still-running cleanup, which joins the creation.
+    const restoring = actions.restoreSession(tree.rootSession.id);
+    releaseCreation.resolve();
+    await restoring;
+
+    expect(metaRepo.getSession(tree.rootSession.id)).toMatchObject({ isArchived: false });
+    expect(metaRepo.getSession(lateTabId)).toMatchObject({ parentSessionId: tree.rootSession.id });
+    expect(metaRepo.getSession(lateTabId)?.isArchived).not.toBe(true);
+  });
+
+  it('archives a new conversation whose metadata exists without joining its in-flight write', async () => {
+    const tree = createContainmentSessions('creation-in-flight', false);
+    const metaRepo = createSessionMetaRepo(tree.sessions);
+    const runtime = createRuntime({ repo: metaRepo.repo });
+    // The archive's cancellation joins the in-flight write; keep its promise.
+    const pendingSends = runtime.pendingSends!;
+    const cancelSessions = pendingSends.cancelSessions;
+    const cancellations: Promise<void>[] = [];
+    pendingSends.cancelSessions = (ids) => {
+      const cancellation = cancelSessions(ids);
+      cancellations.push(cancellation);
+      return cancellation;
+    };
+    const actions = await renderActions(runtime);
+    const sessionId = 'creation-in-flight-new' as SessionId;
+    const writing = createDeferred();
+    const releaseWrite = createDeferred();
+    const writer = runtime.writer as {
+      appendSessionTurn: WorkspaceRuntime['writer']['appendSessionTurn'];
+    };
+    const append = writer.appendSessionTurn.bind(writer);
+    writer.appendSessionTurn = async (id, entry) => {
+      if (id === sessionId) {
+        writing.resolve();
+        await releaseWrite.promise;
+      }
+      return append(id, entry);
+    };
+
+    await actions.startSession(createSessionPayload(sessionId), userInput('new'), [
+      imageDraft('att-new'),
+    ]);
+    heldPreparations.at(-1)!.finish();
+    await writing.promise;
+    expect(runtime.pendingSends?.hasPendingCreation(sessionId)).toBe(true);
+
+    await actions.archiveSession(sessionId);
+    expect(metaRepo.getSession(sessionId)).toMatchObject({ isArchived: true });
+
+    releaseWrite.resolve();
+    await Promise.all(cancellations);
+    // The turn already past its abort check lands, but an archived session never starts.
+    expect(metaRepo.getSession(sessionId)?.latestUserMsgId).toBeUndefined();
+  });
+
+  it('keeps the archive when cleanup fails, and restore finishes the cancellation first', async () => {
+    const tree = createContainmentSessions('cleanup-failure', false);
+    const metaRepo = createSessionMetaRepo(tree.sessions);
+    metaRepo.repo.flush = () => new Promise<void>(() => {});
+    const runtime = createRuntime({ repo: metaRepo.repo });
+    const pendingSends = runtime.pendingSends!;
+    const cancelSessions = pendingSends.cancelSessions;
+    const actions = await renderActions(runtime);
+    const leftover = await actions.addSessionHistory(tree.rootSession.id, userInput('left'), {
+      dispatch: true,
+      attachments: [imageDraft('att-left')],
+    });
+    const preparation = heldPreparations.at(-1)!;
+    pendingSends.cancelSessions = () => Promise.reject(new Error('Input storage is closed'));
+
+    await actions.archiveSession(tree.rootSession.id);
+    for (const session of [tree.rootSession, tree.tabSession])
+      expect(metaRepo.getSession(session.id)).toMatchObject({ isArchived: true });
+
+    // Un-archiving would make the surviving input deliverable again.
+    const refused = await actions.restoreSession(tree.rootSession.id).then(
+      () => undefined,
+      (error: unknown) => error
+    );
+    expect(refused).toBeInstanceOf(ArchivedInputCleanupPendingError);
+    expect((refused as Error).cause).toEqual(new Error('Input storage is closed'));
+    expect(metaRepo.getSession(tree.rootSession.id)).toMatchObject({ isArchived: true });
+    expect(pendingSends.has(leftover.id)).toBe(true);
+
+    // The next restore after the fault clears cancels it, then restores.
+    pendingSends.cancelSessions = cancelSessions;
+    await actions.restoreSession(tree.rootSession.id);
+    expect(metaRepo.getSession(tree.rootSession.id)).toMatchObject({ isArchived: false });
+    expect(preparation.signal.aborted).toBe(true);
+    expect(pendingSends.has(leftover.id)).toBe(false);
+    expect((await readHistory(runtime, tree.rootSession.id)).map((turn) => turn.id)).not.toContain(
+      leftover.id
+    );
+    await actions.archiveSession(tree.rootSession.id);
+    for (const session of [tree.rootSession, tree.tabSession])
+      expect(metaRepo.getSession(session.id)).toMatchObject({ isArchived: true });
+
+    // That cleanup succeeded, so a later storage fault does not block restore.
+    pendingSends.cancelSessions = () => Promise.reject(new Error('Input storage is closed'));
+    await actions.restoreSession(tree.rootSession.id);
+    expect(metaRepo.getSession(tree.rootSession.id)).toMatchObject({ isArchived: false });
   });
 
   it('deletes a conversation together with its held send', async () => {
@@ -2126,5 +2829,328 @@ describe('useSessionActions', () => {
         [openedFromTabSession.id]: true,
       },
     });
+  });
+
+  it('setSessionParentConversation enforces management guard, catches stale-cache cycles from fresh Repo reads, and persists attach/reparent/detach', async () => {
+    const parentA = existingSession('parent-a' as SessionId);
+    const parentB = existingSession('parent-b' as SessionId);
+    const standalone = existingSession('standalone-1' as SessionId);
+    const unauthorizedSession: SessionMeta = {
+      ...existingSession('foreign-session' as SessionId),
+      machineId: 'machine-foreign' as MachineId,
+      userId: 'other-user',
+    };
+    const all = [parentA, parentB, standalone, unauthorizedSession];
+    const metaRepo = createSessionMetaRepo(all);
+    const runtime = createRuntime({ repo: metaRepo.repo });
+    visibilityIndexOverride.current = {
+      machines: new Map(),
+      accessByMachineId: new Map([
+        [
+          'machine-1' as MachineId,
+          {
+            machineId: 'machine-1' as MachineId,
+            ownerUserId: 'synthetic-session-account',
+            sharedWithTeam: false,
+            updatedAt: 1,
+          },
+        ],
+      ]),
+      isLoading: false,
+    };
+    const actions = await renderActions(runtime, {
+      docMetaCacheReady: true,
+      sessionMetaCache: Object.fromEntries(
+        [parentA, parentB, standalone].map((s) => [getSessionRoomId(s.id), s])
+      ),
+    });
+
+    // Unauthorized machine/session is rejected before any Repo write (both as target and as parent).
+    await expect(
+      actions.setSessionParentConversation(unauthorizedSession.id, parentA.id)
+    ).rejects.toThrow();
+    expect(metaRepo.getSession(unauthorizedSession.id)?.parentConversationId).toBeUndefined();
+    await expect(
+      actions.setSessionParentConversation(standalone.id, unauthorizedSession.id)
+    ).rejects.toThrow();
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBeUndefined();
+
+    // Attach standalone under parentA.
+    await actions.setSessionParentConversation(standalone.id, parentA.id);
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBe(parentA.id);
+
+    // Even though sessionMetaCacheAtom still has the stale pre-attach snapshot
+    // (where standalone had no parent), fresh Repo ancestor loading catches the cycle.
+    await expect(actions.setSessionParentConversation(parentA.id, standalone.id)).rejects.toThrow(
+      /sub-conversations/i
+    );
+    expect(metaRepo.getSession(parentA.id)?.parentConversationId).toBeUndefined();
+
+    // Reparent to parentB, then detach as standalone (explicit null).
+    await actions.setSessionParentConversation(standalone.id, parentB.id);
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBe(parentB.id);
+
+    await actions.setSessionParentConversation(standalone.id, null);
+    expect(metaRepo.getSession(standalone.id)?.parentConversationId).toBeNull();
+  });
+
+  it('markSessionUnread lifts unreadMessageAt on quiet Agent-consumed sessions without moving lastMessageAt', async () => {
+    const quietSubtask: SessionMeta = {
+      ...existingSession('quiet-subtask' as SessionId),
+      lastMessageAt: 5_000,
+      unreadMessageAt: null,
+      lastReadAt: 5_000,
+    };
+    const metaRepo = createSessionMetaRepo([quietSubtask]);
+    const runtime = createRuntime({ repo: metaRepo.repo });
+    const actions = await renderActions(runtime, {
+      docMetaCacheReady: true,
+      sessionMetaCache: { [getSessionRoomId(quietSubtask.id)]: quietSubtask },
+    });
+
+    await actions.markSessionUnread(quietSubtask.id);
+    expect(metaRepo.getSession(quietSubtask.id)).toMatchObject({
+      lastMessageAt: 5_000,
+      unreadMessageAt: 5_000,
+      lastReadAt: 4_999,
+    });
+  });
+
+  it('archiveSettledSessions archives in small yielding chunks, rechecks live settlement between chunks, and batches flush/cleanup per chunk', async () => {
+    const settledAt = Date.parse('2026-09-01T00:00:00Z');
+    const repo = await LoroRepo.create({});
+    try {
+      const roots: SessionMeta[] = [];
+      for (let i = 0; i < 7; i++) {
+        const root: SessionMeta = {
+          ...existingSession(`settled-root-${i}` as SessionId),
+          settledAt,
+          lastMessageAt: settledAt - 10_000,
+          isArchived: false,
+        };
+        roots.push(root);
+        await repo.upsertDocMeta(getSessionRoomId(root.id), root);
+      }
+      // Give root 4 a contained child Tab and an unrelated opened child.
+      const tab4: SessionMeta = {
+        ...existingSession('settled-tab-4' as SessionId),
+        parentSessionId: roots[4]!.id,
+        lastMessageAt: settledAt - 10_000,
+        isArchived: false,
+      };
+      const opened4: SessionMeta = {
+        ...existingSession('settled-opened-4' as SessionId),
+        openedBySessionId: roots[4]!.id,
+        lastMessageAt: settledAt - 10_000,
+        isArchived: false,
+      };
+      await repo.upsertDocMeta(getSessionRoomId(tab4.id), tab4);
+      await repo.upsertDocMeta(getSessionRoomId(opened4.id), opened4);
+
+      const flushSpy = vi.spyOn(repo, 'flush');
+      const runtime = createRuntime({ repo });
+      const cancelSessionsSpy = vi.spyOn(runtime.pendingSends!, 'cancelSessions');
+      const actions = await renderActions(runtime, { docMetaCacheReady: true });
+
+      const batchCallbacks: SessionId[][] = [];
+      let yieldCount = 0;
+      const result = await actions.archiveSettledSessions(
+        roots.map((r) => ({ id: r.id, settledAt })),
+        {
+          chunkSize: 3,
+          canArchive: (id) => id !== roots[5]!.id,
+          onBatchArchived: (ids) => {
+            batchCallbacks.push([...ids]);
+          },
+          yieldBatch: async () => {
+            yieldCount += 1;
+            if (yieldCount === 1) {
+              // Between chunk 1 and chunk 2, root 3 receives new activity and must be skipped.
+              await repo.upsertDocMeta(getSessionRoomId(roots[3]!.id), {
+                lastMessageAt: settledAt + 1_000,
+              });
+            }
+          },
+        }
+      );
+
+      // 7 items with chunkSize 3 => 3 chunks => 2 yields, 3 batched flushes, 3 batched cancelSessions.
+      expect(yieldCount).toBe(2);
+      expect(flushSpy).toHaveBeenCalledTimes(3);
+      expect(cancelSessionsSpy).toHaveBeenCalledTimes(3);
+      expect(batchCallbacks).toEqual([
+        [roots[0]!.id, roots[1]!.id, roots[2]!.id],
+        [roots[4]!.id],
+        [roots[6]!.id],
+      ]);
+      expect(result.firstError).toBeUndefined();
+      expect(result.archived).toEqual(
+        new Set([roots[0]!.id, roots[1]!.id, roots[2]!.id, roots[4]!.id, roots[6]!.id])
+      );
+
+      // Root 4's contained Tab was archived, while its opened session stayed active.
+      expect((await repo.getDocMeta(getSessionRoomId(tab4.id)))?.meta.isArchived).toBe(true);
+      expect((await repo.getDocMeta(getSessionRoomId(opened4.id)))?.meta.isArchived).toBe(false);
+      // Root 3 (resumed mid-batch) and root 5 (filtered by canArchive) stayed active.
+      expect((await repo.getDocMeta(getSessionRoomId(roots[3]!.id)))?.meta.isArchived).toBe(false);
+      expect((await repo.getDocMeta(getSessionRoomId(roots[5]!.id)))?.meta.isArchived).toBe(false);
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('archiveSettledSessions isolates an unauthorized session within a chunk and stops on workspace switch', async () => {
+    const settledAt = Date.parse('2026-09-01T00:00:00Z');
+    const repo = await LoroRepo.create({});
+    try {
+      const owned1: SessionMeta = {
+        ...existingSession('owned-1' as SessionId),
+        settledAt,
+        lastMessageAt: settledAt - 10_000,
+        isArchived: false,
+      };
+      const foreign: SessionMeta = {
+        ...existingSession('foreign-1' as SessionId),
+        machineId: 'machine-foreign' as MachineId,
+        userId: 'other-user',
+        settledAt,
+        lastMessageAt: settledAt - 10_000,
+        isArchived: false,
+      };
+      const owned2: SessionMeta = {
+        ...existingSession('owned-2' as SessionId),
+        settledAt,
+        lastMessageAt: settledAt - 10_000,
+        isArchived: false,
+      };
+      const laterChunk: SessionMeta = {
+        ...existingSession('later-chunk' as SessionId),
+        settledAt,
+        lastMessageAt: settledAt - 10_000,
+        isArchived: false,
+      };
+      for (const s of [owned1, foreign, owned2, laterChunk]) {
+        await repo.upsertDocMeta(getSessionRoomId(s.id), s);
+      }
+
+      visibilityIndexOverride.current = {
+        machines: new Map(),
+        accessByMachineId: new Map([
+          [
+            'machine-1' as MachineId,
+            {
+              machineId: 'machine-1' as MachineId,
+              ownerUserId: 'synthetic-session-account',
+              sharedWithTeam: false,
+              updatedAt: 1,
+            },
+          ],
+        ]),
+        isLoading: false,
+      };
+      const runtime = createRuntime({ repo });
+      const store = createStore();
+      const actions = await renderActions(runtime, { store, docMetaCacheReady: true });
+
+      const result = await actions.archiveSettledSessions(
+        [owned1, foreign, owned2, laterChunk].map((s) => ({ id: s.id, settledAt })),
+        {
+          chunkSize: 3,
+          yieldBatch: async () => {
+            // Switch workspace before chunk 2 runs.
+            store.set(runtimeAtom, null);
+          },
+        }
+      );
+
+      expect(result.firstError).toBeDefined();
+      expect(result.archived).toEqual(new Set([owned1.id, owned2.id]));
+      expect((await repo.getDocMeta(getSessionRoomId(owned1.id)))?.meta.isArchived).toBe(true);
+      expect((await repo.getDocMeta(getSessionRoomId(owned2.id)))?.meta.isArchived).toBe(true);
+      expect((await repo.getDocMeta(getSessionRoomId(foreign.id)))?.meta.isArchived).toBe(false);
+      expect((await repo.getDocMeta(getSessionRoomId(laterChunk.id)))?.meta.isArchived).toBe(false);
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('archiveSessions isolates an active slow send cleanup from restoring an idle sibling and archives late tabs after async root writes', async () => {
+    const repo = await LoroRepo.create({});
+    try {
+      const slowRoot = existingSession('slow-send-root' as SessionId);
+      const idleRoot = existingSession('idle-sibling-root' as SessionId);
+      const lateParentRoot = existingSession('late-tab-parent' as SessionId);
+      const lateTab: SessionMeta = {
+        ...existingSession('late-tab-child' as SessionId),
+        parentSessionId: lateParentRoot.id,
+        isArchived: false,
+      };
+      for (const s of [slowRoot, idleRoot, lateParentRoot]) {
+        await repo.upsertDocMeta(getSessionRoomId(s.id), s);
+      }
+
+      const slowCleanupGate = createDeferred();
+      const lateParentWriteGate = createDeferred();
+      const baseWriter = createDirectWorkspaceWriter({
+        repo,
+        acquireSessionStore: vi.fn(),
+        releaseSessionStoreRef: vi.fn(),
+        acquirePreviewVisualCommentStore: vi.fn(),
+        releasePreviewVisualCommentStoreRef: vi.fn(),
+      });
+      const writer = {
+        ...baseWriter,
+        upsertDocMeta: vi.fn(async (roomId: string, patch: Record<string, unknown>) => {
+          if (roomId === getSessionRoomId(lateParentRoot.id) && patch.isArchived === true) {
+            await lateParentWriteGate.promise;
+          }
+          await baseWriter.upsertDocMeta(roomId, patch);
+        }),
+      } as unknown as WorkspaceRuntime['writer'];
+
+      const runtime = createRuntime({ repo, writer });
+      vi.spyOn(runtime.pendingSends!, 'getSnapshot').mockReturnValue([
+        { id: 'pending-slow', sessionId: slowRoot.id } as never,
+        {
+          id: 'pending-late-tab',
+          sessionId: lateTab.id,
+          creation: { parentSessionId: lateParentRoot.id },
+        } as never,
+      ]);
+      vi.spyOn(runtime.pendingSends!, 'cancelSessions').mockImplementation(async (ids) => {
+        const list = [...ids];
+        if (list.includes(slowRoot.id)) {
+          await slowCleanupGate.promise;
+        }
+        if (list.includes(lateParentRoot.id)) {
+          // Simulate a Tab committing right as cancellation joins, before the
+          // root's async archive write has completed.
+          await repo.upsertDocMeta(getSessionRoomId(lateTab.id), lateTab);
+        }
+      });
+
+      const actions = await renderActions(runtime, { docMetaCacheReady: true });
+      const batchPromise = actions.archiveSessions([slowRoot.id, idleRoot.id, lateParentRoot.id], {
+        chunkSize: 10,
+      });
+
+      // Let cancelSessions for lateParentRoot finish while its root write is still pending.
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      lateParentWriteGate.resolve();
+      await batchPromise;
+
+      // Restoring idleRoot must complete immediately even while slowRoot's cleanup is still pending.
+      await actions.restoreSession(idleRoot.id);
+      expect((await repo.getDocMeta(getSessionRoomId(idleRoot.id)))?.meta.isArchived).toBe(false);
+
+      // Late Tab committed while root write was in flight must still be archived once both settle.
+      await vi.waitFor(async () => {
+        expect((await repo.getDocMeta(getSessionRoomId(lateTab.id)))?.meta.isArchived).toBe(true);
+      });
+
+      slowCleanupGate.resolve();
+    } finally {
+      await repo.destroy();
+    }
   });
 });

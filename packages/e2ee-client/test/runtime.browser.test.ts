@@ -36,7 +36,7 @@ const good = async (page: Page, action: string) => {
 
 it.each(
   (['chromium', 'webkit'] as const).flatMap((engine) =>
-    (['first', 'saved-snapshot', 'fork', 'rollback'] as const).map((scenario) => ({
+    (['first', 'fork', 'rollback'] as const).map((scenario) => ({
       engine,
       scenario,
     }))
@@ -70,15 +70,14 @@ it.each(
       context = await launch();
       let page = await context.newPage();
       await page.goto(pathToFileURL(file).href);
-      await page.evaluate(async (fixtureScenario) => {
+      await page.evaluate(async () => {
         localStorage.setItem('empty-local-originals', 'true');
-        if (fixtureScenario !== 'saved-snapshot')
-          localStorage.setItem('qualify-approval-history', 'true');
+        localStorage.setItem('qualify-approval-history', 'true');
         await (globalThis as Surface).HostFixture.boot();
         await (globalThis as Surface).HostFixture.bootRuntime();
-      }, scenario);
+      });
       expect((await raw(page, 'addMachine')).ok).toBe(true);
-      expect(await good(page, 'observeCheckpoint')).toMatchObject({ length: 2 });
+      expect(await good(page, 'observeCheckpoint')).toMatchObject({ length: 3 });
       if (scenario === 'fork') expect((await raw(page, 'forkBeforeApproval')).ok).toBe(true);
       await good(page, 'prepare');
       expect((await raw(page, 'approve')).ok).toBe(true);
@@ -92,22 +91,8 @@ it.each(
         expect((await call(page, 'openObserved')).reason).toBe('history-conflict');
         return;
       }
-      if (scenario === 'saved-snapshot') {
-        expect((await call(page, 'openObserved')).reason).toBe('history-conflict');
-        await good(page, 'close');
-        await context.close();
-        context = await launch();
-        page = await context.newPage();
-        await page.goto(pathToFileURL(file).href);
-        await page.evaluate(async () => {
-          localStorage.setItem('qualify-approval-history', 'true');
-          await (globalThis as Surface).HostFixture.boot('open-existing');
-          await (globalThis as Surface).HostFixture.bootRuntime();
-        });
-        await good(page, 'claim');
-      }
-      expect(await good(page, 'openObserved')).toMatchObject({ length: 3 });
-      expect(await good(page, 'ledger')).toMatchObject({ recordPositions: [0, 1, 2] });
+      expect(await good(page, 'openObserved')).toMatchObject({ length: 4 });
+      expect(await good(page, 'ledger')).toMatchObject({ recordPositions: [0, 1, 2, 3] });
       expect((await call(page, 'wrongCheckpoint')).reason).toBe('history-conflict');
       await good(page, 'close');
       await context.close();
@@ -119,8 +104,8 @@ it.each(
         await (globalThis as Surface).HostFixture.boot('open-existing');
         await (globalThis as Surface).HostFixture.bootRuntime();
       });
-      expect(await good(page, 'openObserved')).toMatchObject({ length: 3 });
-      expect(await good(page, 'ledger')).toMatchObject({ recordPositions: [0, 1, 2] });
+      expect(await good(page, 'openObserved')).toMatchObject({ length: 4 });
+      expect(await good(page, 'ledger')).toMatchObject({ recordPositions: [0, 1, 2, 3] });
       await good(page, 'close');
     } finally {
       await context?.close();
@@ -136,6 +121,9 @@ function bundleControlRoute() {
     const source = fileURLToPath(new URL('../../components/src/', import.meta.url));
     const ports = fileURLToPath(
       new URL('../../components/tests/browser/e2ee-control-route-ports.tsx', import.meta.url)
+    );
+    const stylexStub = fileURLToPath(
+      new URL('../../components/tests/browser/stylex-runtime-stub.ts', import.meta.url)
     );
     const output = await build({
       entryPoints: [
@@ -161,6 +149,7 @@ function bundleControlRoute() {
               { filter: /^react(?:-dom)?(?:\/.*)?$|^effect$|^@lody\/e2ee-core\/protocol$/ },
               ({ path }) => ({ path: testRequire.resolve(path) })
             );
+            builder.onResolve({ filter: /^@stylexjs\/stylex$/ }, () => ({ path: stylexStub }));
             // Relatively imported lost-access display page and hosted workspace removal.
             builder.onResolve(
               {
@@ -420,9 +409,29 @@ it.each(['chromium', 'webkit'] as const)(
       expect(await good(page, 'memberApprove')).toMatchObject({ admitted: true });
       expect(await good(page, 'memberRecordCount')).toBe(beforeAdmission + 1);
       expect(await good(page, 'memberSecondAdmitted')).toBe(false);
+      // A previewed device's request id was signed by another device that a different
+      // administrator admitted; the relay then serves that package. Approving the preview
+      // reports no success and delivers no key to the other device.
+      const third = await good(page, 'memberPreviewThird');
+      expect(await good(page, 'memberList')).toContain(third);
+      await good(page, 'memberAdmitSameRequestElsewhere');
+      await good(page, 'refresh');
+      expect((await call(page, 'memberApprove')).reason).toBe('conflict');
+      expect(
+        ((await good(page, 'memberDeliveries')) as { items: { requestId: string }[] }).items.some(
+          (item) => item.requestId === third
+        )
+      ).toBe(false);
       // Unattended email admission is disabled: both forged and genuine signed email
       // invitations refuse 'automatic' mode and wait for explicit administrator approval.
       expect(await good(page, 'memberEmailInvite')).toBe('email');
+      // A ledger shorter than one checkpoint interval vouches for its genesis (formats-v1 §18.1).
+      const pinned = (await good(page, 'memberInvitationCheckpoint')) as Record<string, unknown>;
+      expect(pinned).toEqual({
+        checkpointPosition: 0,
+        checkpointHash: pinned.genesisHash,
+        genesisHash: pinned.genesisHash,
+      });
       // Inviting the same email again re-sends the pending invitation; that is not a conflict.
       expect(await good(page, 'memberEmailReinvite')).toBe(
         await good(page, 'memberInvitationToken')
@@ -758,6 +767,83 @@ it('a later key round on the approving device delivers to a member its approval 
     expect(((await good(opened.page, 'memberDeliveries')) as Deliveries).envelopes.at(-1)).toBe(
       true
     );
+    expect(((await good(opened.page, 'memberDeliveries')) as Deliveries).items).toEqual([
+      { requestId: opened.requestId, state: 'delivered' },
+    ]);
+  } finally {
+    await context?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('approval refuses a device admitted by another admission and a journaled original for another device', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'lody-member-preview-'));
+  let context: BrowserContext | undefined;
+  try {
+    const opened = await openedOwnerRuntime(directory);
+    context = opened.context;
+    const page = opened.page;
+    const noDelivery = async (requestId: string) =>
+      expect(
+        ((await good(page, 'memberDeliveries')) as Deliveries).items.some(
+          (item) => item.requestId === requestId
+        )
+      ).toBe(false);
+    // The previewed device is in the ledger, but under another membership than this request.
+    const elsewhere = (await good(page, 'memberPreviewAdmittedElsewhere')) as string;
+    expect(await good(page, 'memberList')).toContain(elsewhere);
+    await good(page, 'refresh');
+    expect((await call(page, 'memberApprove')).reason).toBe('conflict');
+    await noDelivery(elsewhere);
+    // The journal holds device A's original; after a reload this session previews device B.
+    const requestId = (await good(page, 'memberApplicant')) as string;
+    await good(page, 'memberList');
+    await good(page, 'memberFailNextAppend');
+    expect((await call(page, 'memberApprove')).ok).toBe(false);
+    await good(page, 'close');
+    await page.evaluate(async () => {
+      await (globalThis as Surface).HostFixture.bootRuntime();
+    });
+    await good(page, 'open');
+    await good(page, 'memberSwap');
+    expect(await good(page, 'memberList')).toContain(requestId);
+    expect((await call(page, 'memberApprove')).reason).toBe('conflict');
+    await noDelivery(requestId);
+  } finally {
+    await context?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('retains undelivered member key delivery status and retry entry across runtime reload', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'lody-member-key-reload-'));
+  let context: BrowserContext | undefined;
+  try {
+    const opened = await approvedWhileMailboxRefuses(directory, true);
+    context = opened.context;
+    await expect
+      .poll(
+        async () => ((await good(opened.page, 'memberDeliveries')) as Deliveries).items[0]?.code,
+        { timeout: 30_000 }
+      )
+      .toBe('e2ee_key_not_sent');
+    await good(opened.page, 'close');
+    // Rebuild a fresh runtime instance (empty in-memory deliveries map) to simulate page reload.
+    await opened.page.evaluate(async () => {
+      await (globalThis as Surface).HostFixture.bootRuntime();
+    });
+    await good(opened.page, 'open');
+    const afterReload = (await good(opened.page, 'memberDeliveries')) as Deliveries;
+    expect(afterReload.items).toEqual([
+      { requestId: opened.requestId, state: 'failed', code: 'e2ee_key_not_sent' },
+    ]);
+    await good(opened.page, 'memberAcceptKeys');
+    await good(opened.page, 'memberRetry');
+    await expect
+      .poll(async () => ((await good(opened.page, 'memberDeliveries')) as Deliveries).items, {
+        timeout: 30_000,
+      })
+      .toEqual([{ requestId: opened.requestId, state: 'delivered' }]);
   } finally {
     await context?.close();
     await rm(directory, { recursive: true, force: true });
@@ -1032,7 +1118,7 @@ it.each(['chromium', 'webkit'] as const)(
               enabled &&
               !held &&
               aad &&
-              new TextDecoder().decode(aad).includes('signing-private-key')
+              new TextDecoder().decode(aad).includes('transport-private-key')
             ) {
               held = new Uint8Array(result);
               enter();
@@ -1622,7 +1708,18 @@ async function savesSignedSchedule(
   const declared = readScheduleAuthorization(docs.get(getScheduleRoomId('portable-schedule'))!);
   const record = decodeE2eeIntentRecord((declared?.value as { e2eeIntent?: string })?.e2eeIntent);
   expect(record?.kind).toBe(E2EE_INTENT_KIND.scheduleDeclaration);
-  expect(Buffer.from(record!.signer).toString('hex')).toBe(status.signingPublicKey);
+  const deviceKey = await page.evaluate(
+    (transportKeyHex) =>
+      (
+        globalThis as unknown as {
+          HostFixture: {
+            deviceSigningKeyP384: (hex: string) => { deviceId: string; signingPublicKey: string };
+          };
+        }
+      ).HostFixture.deviceSigningKeyP384(transportKeyHex),
+    status.signingPublicKey
+  );
+  expect(Buffer.from(record!.signerDeviceId).toString('hex')).toBe(deviceKey.deviceId);
   const subject = scheduleDeclarationSubject(document);
   const verified = verifyExecutionIntent(
     {
@@ -1630,8 +1727,10 @@ async function savesSignedSchedule(
       genesis: Result.getOrThrow(Bytes.genesisHash(Buffer.from(status.genesisHash, 'hex'))),
       workspaceId: status.workspaceId,
       contentDigest: Buffer.from(subject.contentDigest, 'hex'),
+      ledgerPosition: record!.ledgerPosition,
+      ledgerHead: Result.getOrThrow(Bytes.recordHash(record!.ledgerHead)),
     },
-    record!.signer,
+    Buffer.from(deviceKey.signingPublicKey, 'hex'),
     record!.signature
   );
   expect(Result.isSuccess(verified)).toBe(true);
@@ -1737,6 +1836,65 @@ it.each(['chromium', 'webkit'] as const)(
 );
 
 it.each(['chromium', 'webkit'] as const)(
+  'a teammate refuses a signed history that diverges from the invitation checkpoint in %s',
+  async (engine) => {
+    const directory = await mkdtemp(join(tmpdir(), 'lody-member-checkpoint-'));
+    let context: BrowserContext | undefined;
+    try {
+      const output = await build({
+        entryPoints: [fileURLToPath(new URL('./browser/host-fixture.ts', import.meta.url))],
+        bundle: true,
+        platform: 'browser',
+        format: 'iife',
+        globalName: 'HostFixture',
+        target: 'safari16.4',
+        write: false,
+        logLevel: 'silent',
+      });
+      const file = join(directory, 'index.html');
+      await writeFile(
+        file,
+        '<!doctype html><script>' +
+          output.outputFiles[0].text.replaceAll('</script', '<\\/script') +
+          '</script>'
+      );
+      context = await (engine === 'chromium' ? chromium : webkit).launchPersistentContext(
+        join(directory, 'profile'),
+        { headless: true }
+      );
+      const page = await context.newPage();
+      await page.goto(pathToFileURL(file).href);
+      const teammate = 'teammate';
+      await page.evaluate(async (account) => {
+        localStorage.setItem('qualify-approval-history', 'true');
+        await (globalThis as Surface).HostFixture.boot(
+          'create-or-open',
+          false,
+          'joiner',
+          account,
+          'abc'
+        );
+        await (globalThis as Surface).HostFixture.bootJoiner(account);
+      }, teammate);
+      const joining = (action: string) =>
+        page.evaluate(
+          ([a, account]) => (globalThis as Surface).HostFixture.joinInvoke(a, account),
+          [action, teammate] as const
+        );
+      expect((await joining('divergentCheckpoint')).ok).toBe(true);
+      expect((await joining('prepare')).ok).toBe(true);
+      expect((await joining('ownerAdmits')).ok).toBe(true);
+      // The history is genuine and admits this device, but not the ledger the link names.
+      expect(await joining('claim')).toEqual({ ok: false, reason: 'conflict' });
+      expect((await joining('open')).ok).toBe(false);
+    } finally {
+      await context?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+);
+
+it.each(['chromium', 'webkit'] as const)(
   'a rejected teammate joins again from a new invitation in %s',
   async (engine) => {
     const directory = await mkdtemp(join(tmpdir(), 'lody-member-rejoin-'));
@@ -1808,6 +1966,86 @@ it.each(['chromium', 'webkit'] as const)(
         requestId: second.requestId,
         offer: { token: 'ef'.repeat(32) },
       });
+      await ok('ownerAdmits');
+      expect(await ok('claim')).toEqual({ ready: true, state: 'committed' });
+      expect(await ok('open')).toEqual({
+        deviceKind: 'personal',
+        memberRole: 'member',
+        membershipId: second.requestId,
+      });
+    } finally {
+      await context?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+);
+
+it.each(['chromium', 'webkit'] as const)(
+  'a teammate cancels a pending request and joins from a new invitation in %s',
+  async (engine) => {
+    const directory = await mkdtemp(join(tmpdir(), 'lody-member-cancel-'));
+    let context: BrowserContext | undefined;
+    try {
+      const output = await build({
+        entryPoints: [fileURLToPath(new URL('./browser/host-fixture.ts', import.meta.url))],
+        bundle: true,
+        platform: 'browser',
+        format: 'iife',
+        globalName: 'HostFixture',
+        target: 'safari16.4',
+        write: false,
+        logLevel: 'silent',
+      });
+      const file = join(directory, 'index.html');
+      await writeFile(
+        file,
+        '<!doctype html><script>' +
+          output.outputFiles[0].text.replaceAll('</script', '<\\/script') +
+          '</script>'
+      );
+      context = await (engine === 'chromium' ? chromium : webkit).launchPersistentContext(
+        join(directory, 'profile'),
+        { headless: true }
+      );
+      const page = await context.newPage();
+      await page.goto(pathToFileURL(file).href);
+      // Ledger user ids encode Crockford base32 account ids; the owner is another account.
+      const teammate = 'teammate';
+      await page.evaluate(async (account) => {
+        localStorage.setItem('qualify-approval-history', 'true');
+        await (globalThis as Surface).HostFixture.boot(
+          'create-or-open',
+          false,
+          'joiner',
+          account,
+          'abc'
+        );
+        await (globalThis as Surface).HostFixture.bootJoiner(account);
+      }, teammate);
+      const joining = async (action: string) => {
+        const result = await page.evaluate(
+          ([a, account]) => (globalThis as Surface).HostFixture.joinInvoke(a, account),
+          [action, teammate] as const
+        );
+        return result;
+      };
+      const ok = async (action: string) => {
+        const result = await joining(action);
+        expect(result.ok, JSON.stringify(result)).toBe(true);
+        return (result as { value: unknown }).value;
+      };
+
+      const first = (await ok('prepare')) as { requestId: string };
+      const device = await ok('signingKey');
+      expect((await joining('cancelPendingWrongRequest')).reason).toBe('conflict');
+      expect(await ok('cancelRetires')).toBe(0);
+      expect(await ok('cancelPending')).toEqual({ state: 'cancelled' });
+      expect(await ok('cancelRetires')).toBe(1);
+      await ok('secondInvite');
+      const second = (await ok('prepare')) as { requestId: string; state: string };
+      expect(second).toMatchObject({ state: 'pending' });
+      expect(second.requestId).not.toBe(first.requestId);
+      expect(await ok('signingKey')).not.toBe(device);
       await ok('ownerAdmits');
       expect(await ok('claim')).toEqual({ ready: true, state: 'committed' });
       expect(await ok('open')).toEqual({

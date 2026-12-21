@@ -29,7 +29,17 @@ import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
 import type { ComponentProps, CSSProperties, ReactNode } from 'react';
 import { Provider, createStore } from 'jotai';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import { fn, userEvent, within } from 'storybook/test';
 import {
@@ -51,6 +61,8 @@ import {
   type MessageQueueItem,
   type SessionDoc,
   type SessionHistoryParsed,
+  type MessageTextSpan,
+  type SessionHistory,
   type SessionId,
   type SessionMeta,
   type SessionPullRequestMeta,
@@ -71,7 +83,9 @@ import {
 } from '@/atoms/doc-meta';
 import { lodyPresenceStatesAtom } from '@/atoms/presence';
 import { authTokenAtom, runtimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
+import type { PendingSessionSend } from '@/lib/session-pending-sends';
 import { MessageRowView, SessionChatStreamView } from '@/components/ai-gui/view';
+import { createTourRepo } from '@/components/onboarding/tour/tour-repo';
 import {
   MessageSelectionContext,
   MessageSelectionToolbar,
@@ -90,7 +104,11 @@ import {
   SessionConversationPage,
   SessionConversationPageBody,
 } from '@/components/sessions/session-conversation-page';
-import { SessionChatInputArea } from '@/components/sessions/session-chat-input-area';
+import {
+  SessionChatInputArea,
+  type SessionChatInputAreaHandle,
+} from '@/components/sessions/session-chat-input-area';
+import { UserAvatar } from '@/components/user-avatar';
 import {
   Archive,
   Copy,
@@ -247,8 +265,6 @@ const previewFrameStyles = stylex.create({
   },
 });
 
-const storyOverrides = stylex.create({ stream: { height: '100%' } });
-
 const storyLayoutStyles = stylex.create({
   frame: {
     height: 'calc(var(--spacing) * 3.5)',
@@ -370,6 +386,8 @@ type StableSessionValue = NonNullable<
 const storyRuntime = {
   workspaceId: STORY_WORKSPACE_ID,
   workspaceSlug: STORY_WORKSPACE_SLUG,
+  // The real composer reads the catalog even in a frozen session.
+  repo: createTourRepo(),
   // Frozen preview runtimes have no live prediction source.
   subscribePromptSuggestion: ((_machineId, _sessionId, listener) => {
     listener(null);
@@ -1535,12 +1553,13 @@ const renderMessageRow = (
     message: SessionHistoryParsed;
     sessionId: SessionId;
   },
-  showSenderIdentity = false
+  showSenderIdentity = false,
+  authors = usersById
 ) => (
   <MessageRowView
     message={message}
     sessionId={sessionId}
-    user={message.userId ? usersById[message.userId] : undefined}
+    user={message.userId ? authors[message.userId] : undefined}
     showSenderIdentity={showSenderIdentity}
     capacityRetry={
       message.id === 'capacity-failure'
@@ -1620,12 +1639,61 @@ function createReadingRuntime(sessionId: SessionId): WorkspaceRuntime {
   } as unknown as WorkspaceRuntime;
 }
 
-function createStoryStore(session: SessionMeta, state: PageState) {
+/** A saved edit of the second queued row, still preparing its new image. */
+function storyHeldEdit(sessionId: SessionId, failed: boolean): PendingSessionSend {
+  const image = new Blob(
+    [
+      '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="100%" height="100%" fill="#cbd5e1"/></svg>',
+    ],
+    { type: 'image/svg+xml' }
+  );
+  return {
+    id: 'story-edit-turn-1',
+    sessionId,
+    workspaceId: STORY_WORKSPACE_ID,
+    sequence: 1,
+    entry: { id: 'story-edit-turn-1', role: 'user', items: [] } as unknown as SessionHistory,
+    delivery: { kind: 'queue' },
+    queue: { task: 'Refactor the message queue (with the new mock)' },
+    queueReplace: { cid: 'story-edit-queue-1' },
+    ...(failed ? { error: "The image couldn't be uploaded (network_error). Try again." } : {}),
+    attachments: [
+      {
+        id: 'mock',
+        kind: 'image',
+        source: image,
+        name: 'mock.svg',
+        mimeType: 'image/svg+xml',
+        lastModified: 0,
+        progress: failed ? 0 : 64,
+      },
+    ],
+  };
+}
+
+function createStoryStore(session: SessionMeta, state: PageState, heldEdit?: 'saving' | 'failed') {
   const store = createStore();
   store.set(currentWorkspaceIdAtom, STORY_WORKSPACE_ID);
   store.set(currentWorkspaceSlugAtom, STORY_WORKSPACE_SLUG);
   store.set(authTokenAtom, STORY_AUTH_TOKEN);
-  store.set(runtimeAtom, isReadingState(state) ? createReadingRuntime(session.id) : storyRuntime);
+  const held = heldEdit ? [storyHeldEdit(session.id, heldEdit === 'failed')] : [];
+  store.set(
+    runtimeAtom,
+    isReadingState(state)
+      ? createReadingRuntime(session.id)
+      : heldEdit
+        ? ({
+            ...storyRuntime,
+            pendingSends: {
+              subscribe: () => () => {},
+              getSnapshot: () => held,
+              hasSession: () => true,
+              retry: () => {},
+              cancel: async () => {},
+            },
+          } as unknown as WorkspaceRuntime)
+        : storyRuntime
+  );
   store.set(userAtom, {
     id: STORY_USER_ID,
     name: 'Zixuan',
@@ -1677,8 +1745,202 @@ const storyQueueItems = (): MessageQueueItem[] =>
     acpSessionConfig: { prompt: task, cliType: 'claude-code', agentType: 'claude-code' },
   })) as unknown as MessageQueueItem[];
 
+/* --- Queue editing on the real page -------------------------------------
+   The page's info-bar queue and its real composer share one state here, wired
+   the way `session-chat-interface.tsx` wires them: Edit begins a composer edit
+   through the composer handle, Save/Cancel end it, and the composer shows the
+   row's own run config while editing. */
+
+const STORY_TEAMMATE_ID = 'user-storybook-teammate';
+const storyTeam: Record<string, string> = {
+  [STORY_USER_ID]: 'Storybook user',
+  [STORY_TEAMMATE_ID]: 'Leo Park',
+};
+
+const STORY_LONG_QUEUED_MESSAGE = [
+  'Refactor the message queue to support priority ordering and cancellation tokens.',
+  'Keep the existing drag order as the tie-breaker when two rows share a priority, and make sure a cancelled head item never blocks the rows behind it while the agent is still running. Cover both cases with deterministic tests that use an injected clock instead of real timers.',
+  'Do not change the stored queue format: older daemons still read these rows, and the encrypted signature covers the input configuration. Leave packages/components/src/components/sessions/message-queue/queued-message-edit.ts as the single owner of the save rules.',
+].join('\n\n');
+
+/** A message that mentions a file, a folder, a Session, an Agent Role and pasted text. */
+function storyMentionMessage() {
+  const parts: Array<[string, Omit<MessageTextSpan, 'start' | 'end'>?]> = [
+    ['Compare '],
+    ['@src/lib/session-send-delivery.ts', { kind: 'file', label: 'session-send-delivery.ts' }],
+    [' with everything under '],
+    ['@src/components/sessions/message-queue', { kind: 'dir', label: 'message-queue' }],
+    [', reuse what we decided in '],
+    [
+      '[@Review mobile layout](lody://session/story-session-review?workspace=story)',
+      { kind: 'session', label: 'Review mobile layout', target: 'story-session-review' },
+    ],
+    [', then hand the result to '],
+    ['@reviewer', { kind: 'agent_role', label: 'Reviewer', mark: '🧐' }],
+    [' together with this log: '],
+    [
+      'Error: queue replace failed (row missing)\n    at writeUserTurn (session-send-delivery.ts:143)',
+      { kind: 'pasted_text', label: 'Pasted 2 lines' },
+    ],
+    ['.'],
+  ];
+  let text = '';
+  const spans: MessageTextSpan[] = [];
+  for (const [chunk, span] of parts) {
+    if (span) spans.push({ ...span, start: text.length, end: text.length + chunk.length });
+    text += chunk;
+  }
+  return { text, spans };
+}
+
+const storyEditQueueItems = (): MessageQueueItem[] => {
+  const altModel = selectorOptions.modelOptions[1]?.value ?? selectorOptions.modelOptions[0]?.value;
+  const mention = storyMentionMessage();
+  const rows: Array<{
+    task: string;
+    userId: string;
+    modelId?: string;
+    spans?: MessageTextSpan[];
+  }> = [
+    {
+      task: 'After the permission flow lands, tighten the mobile composer spacing.',
+      userId: STORY_USER_ID,
+    },
+    { task: STORY_LONG_QUEUED_MESSAGE, userId: STORY_TEAMMATE_ID, modelId: altModel },
+    { task: mention.text, userId: STORY_USER_ID, spans: mention.spans },
+    { task: 'Then run the Storybook render budgets again.', userId: STORY_USER_ID },
+  ];
+  return rows.map((row, i) => ({
+    $cid: `story-edit-queue-${i}`,
+    task: row.task,
+    userId: row.userId,
+    userName: storyTeam[row.userId],
+    userTurnId: `story-edit-turn-${i}`,
+    timestamp: new Date(getServerNow() - (4 - i) * 60_000).toISOString(),
+    acpSessionConfig: {
+      prompt: row.task,
+      cliType: 'builtin',
+      agentType: 'codex',
+      inputBlocks: [{ type: 'text', text: row.task, ...(row.spans ? { spans: row.spans } : {}) }],
+      ...(row.modelId ? { modelId: row.modelId } : {}),
+    },
+  })) as unknown as MessageQueueItem[];
+};
+
+type StoryQueueEdit = {
+  items: MessageQueueItem[];
+  setItems: (update: (rows: MessageQueueItem[]) => MessageQueueItem[]) => void;
+  editingCid: string | null;
+  begin: (item: MessageQueueItem) => void;
+  end: () => void;
+  composerRef: RefObject<SessionChatInputAreaHandle | null>;
+  /** The edit's own model selection; the Session's returns when the edit ends. */
+  editModel: string | null;
+  setEditModel: (value: string) => void;
+};
+const StoryQueueEditContext = createContext<StoryQueueEdit | null>(null);
+
+function StoryQueueEditProvider({
+  autoEditIndex,
+  children,
+}: {
+  autoEditIndex?: number;
+  children: ReactNode;
+}) {
+  const [items, setItems] = useState(storyEditQueueItems);
+  const [editingCid, setEditingCid] = useState<string | null>(null);
+  const [editModel, setEditModel] = useState<string | null>(null);
+  const composerRef = useRef<SessionChatInputAreaHandle | null>(null);
+  const value = useMemo<StoryQueueEdit>(
+    () => ({
+      items,
+      setItems,
+      editingCid,
+      composerRef,
+      editModel,
+      setEditModel,
+      begin: (item) => {
+        setEditingCid(item.$cid);
+        setEditModel(
+          item.acpSessionConfig?.modelId ?? selectorOptions.modelOptions[0]?.value ?? null
+        );
+        composerRef.current?.beginQueueEdit(item.acpSessionConfig?.prompt ?? item.task);
+      },
+      end: () => setEditingCid(null),
+    }),
+    [editModel, editingCid, items]
+  );
+  const started = useRef(false);
+  useEffect(() => {
+    if (autoEditIndex === undefined || started.current || !composerRef.current) return;
+    started.current = true;
+    value.begin(items[autoEditIndex]!);
+  });
+  return <StoryQueueEditContext.Provider value={value}>{children}</StoryQueueEditContext.Provider>;
+}
+
+function StoryEditableQueue({ session, mobile }: { session: SessionMeta; mobile: boolean }) {
+  const edit = useContext(StoryQueueEditContext)!;
+  const firstModel = selectorOptions.modelOptions[0]?.value;
+  return (
+    <MessageQueueDisplay
+      sessionId={session.id}
+      items={edit.items}
+      editingCid={edit.editingCid}
+      onEditStart={edit.begin}
+      onFocusEdit={() => edit.composerRef.current?.focusInput()}
+      onRemove={(cid) => edit.setItems((rows) => rows.filter((row) => row.$cid !== cid))}
+      onReorder={fn()}
+      onSteer={fn()}
+      showSteerAction
+      roomy={mobile}
+      footerPosition={mobile ? 'inline' : 'below'}
+      renderSenderAvatar={(item) => (
+        <UserAvatar size="small" user={{ id: item.userId, name: item.userName ?? '' }} />
+      )}
+      describeRunConfig={(item) => {
+        const modelId = item.acpSessionConfig?.modelId ?? firstModel;
+        const modelLabel =
+          selectorOptions.modelOptions.find((option) => option.value === modelId)?.label ?? null;
+        return {
+          agentLabel: 'Codex',
+          modelLabel,
+          modeLabel: selectorOptions.modeOptions[0]?.label ?? null,
+          differenceTag: modelId !== firstModel ? modelLabel : null,
+        };
+      }}
+    />
+  );
+}
+
+function MaybeQueueEdit({
+  mode,
+  children,
+}: {
+  mode?: 'idle' | 'editing' | 'saving' | 'failed';
+  children: ReactNode;
+}) {
+  if (!mode) return <>{children}</>;
+  return (
+    <StoryQueueEditProvider autoEditIndex={mode === 'editing' ? 1 : undefined}>
+      {children}
+    </StoryQueueEditProvider>
+  );
+}
+
+type SharedProjectExample = {
+  history: SessionHistoryParsed[];
+  authors: typeof usersById;
+  tabTitle?: string;
+  deliveryNote?: ReactNode;
+  machine: string;
+  changes: { add: number; del: number };
+  pr: SessionPullRequestMeta;
+};
+
 function StoryInfoBar({
   session,
+  sharedExample,
   queued,
   reading = false,
   machine,
@@ -1687,6 +1949,7 @@ function StoryInfoBar({
   onOpenAllChanges = action,
 }: {
   session: SessionMeta;
+  sharedExample?: SharedProjectExample;
   machine?: SessionMachineInfo | null;
   machineOnly?: boolean;
   mobile?: boolean;
@@ -1696,6 +1959,7 @@ function StoryInfoBar({
   /** The reading review: a merged PR with passing CI and the line totals. */
   reading?: boolean;
 }) {
+  const queueEdit = useContext(StoryQueueEditContext);
   if (machineOnly)
     return (
       <SessionInfoBar
@@ -1705,7 +1969,7 @@ function StoryInfoBar({
         protectFromEdgeBackZone={mobile}
       />
     );
-  if (reading) {
+  if (reading || sharedExample) {
     return (
       <SessionInfoBar
         status={null}
@@ -1714,29 +1978,35 @@ function StoryInfoBar({
         protectFromEdgeBackZone={mobile}
         projectName={session.repoFullName}
         branch={mobile ? null : session.branchName}
-        pr={{ url: 'https://github.com/LodyAI/Lody/pull/3656', status: 'merged' }}
+        pr={
+          sharedExample?.pr ?? { url: 'https://github.com/LodyAI/Lody/pull/3656', status: 'merged' }
+        }
         onOpenPr={action}
-        prCiRuns={[
-          { name: 'Static checks', status: 'success', durationMs: 184_000 },
-          { name: 'Tests', status: 'success', durationMs: 412_000 },
-          { name: 'Desktop E2E (smoke)', status: 'success', durationMs: 655_000 },
-        ]}
+        prCiRuns={
+          sharedExample
+            ? undefined
+            : [
+                { name: 'Static checks', status: 'success', durationMs: 184_000 },
+                { name: 'Tests', status: 'success', durationMs: 412_000 },
+                { name: 'Desktop E2E (smoke)', status: 'success', durationMs: 655_000 },
+              ]
+        }
         onOpenPrCiRun={action}
-        diffStat={{ add: 365, del: 102 }}
+        diffStat={sharedExample?.changes ?? { add: 365, del: 102 }}
         onOpenAllChanges={onOpenAllChanges}
       />
     );
   }
   const withoutBar = queued === 'without-info-bar';
-  const queue = queued ? (
+  const queue = queueEdit ? (
+    <StoryEditableQueue session={session} mobile={mobile} />
+  ) : queued ? (
     <MessageQueueDisplay
       sessionId={session.id}
       items={storyQueueItems()}
       onRemove={fn()}
       onReorder={fn()}
       onEditStart={fn()}
-      onEditCancel={fn()}
-      onEditSave={fn()}
       onSteer={fn()}
       showSteerAction
       roomy={mobile}
@@ -1788,6 +2058,7 @@ function StoryComposer({
   onSendMessage,
   initialInputText = 'Tighten the mobile spacing after the permission flow is stable.',
   modelLabel,
+  modeId,
   claimNavigationFocus,
 }: {
   session: SessionMeta;
@@ -1795,6 +2066,7 @@ function StoryComposer({
   onSendMessage?: ComponentProps<typeof SessionChatInputArea>['onSendMessage'];
   initialInputText?: string;
   modelLabel?: string;
+  modeId?: string;
   claimNavigationFocus?: () => boolean;
 }) {
   const baseOptions = session.agentType === 'deepseek' ? readingSelectorOptions : selectorOptions;
@@ -1802,7 +2074,9 @@ function StoryComposer({
     ? {
         ...baseOptions,
         modelOptions: [{ value: modelLabel, label: modelLabel }],
-        modeOptions: [{ value: 'auto', label: 'Auto' }],
+        modeOptions: modeId
+          ? baseOptions.modeOptions.filter((option) => option.value === modeId)
+          : [{ value: 'auto', label: 'Auto' }],
         configOptionSelectors: [],
       }
     : baseOptions;
@@ -1813,9 +2087,31 @@ function StoryComposer({
       options.configOptionSelectors.map((selector) => [selector.configId, selector.currentValue])
     )
   );
+  const queueEdit = useContext(StoryQueueEditContext);
+  const editing = queueEdit?.editingCid
+    ? queueEdit.items.find((item) => item.$cid === queueEdit.editingCid)
+    : undefined;
 
   return (
     <SessionChatInputArea
+      ref={queueEdit?.composerRef}
+      queueEdit={
+        editing && queueEdit
+          ? {
+              cid: editing.$cid,
+              position: queueEdit.items.indexOf(editing) + 1,
+              keptBlocks: [],
+              onRemoveKeptBlock: () => undefined,
+            }
+          : null
+      }
+      onQueueEditDelete={async () => {
+        if (!editing || !queueEdit) return;
+        queueEdit.setItems((rows) => rows.filter((row) => row.$cid !== editing.$cid));
+        queueEdit.end();
+        queueEdit.composerRef.current?.finishQueueEdit('restore');
+      }}
+      onQueueEditCancel={queueEdit?.end}
       claimNavigationFocus={claimNavigationFocus}
       // The info bar above owns this gap, as on the session page.
       hideTopSpacer
@@ -1826,7 +2122,7 @@ function StoryComposer({
       isDark
       isEmptyConversation={false}
       selectedModeId={mode}
-      selectedModelId={model}
+      selectedModelId={editing ? (queueEdit?.editModel ?? model) : model}
       modeOptions={options.modeOptions}
       modelOptions={options.modelOptions}
       configOptionSelectors={options.configOptionSelectors}
@@ -1834,11 +2130,38 @@ function StoryComposer({
       isRepoPublic
       availableCommands={[]}
       onModeChange={setMode}
-      onModelChange={setModel}
+      onModelChange={editing && queueEdit ? queueEdit.setEditModel : setModel}
       onConfigOptionChange={(configId, value) =>
         setConfigValues((prev) => ({ ...prev, [configId]: value }))
       }
-      onSendMessage={onSendMessage ?? (async () => true)}
+      onSendMessage={
+        editing && queueEdit
+          ? async (blocks) => {
+              const text = blocks
+                .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+                .join('\n');
+              queueEdit.setItems((rows) =>
+                rows.map((row) =>
+                  row.$cid === editing.$cid
+                    ? {
+                        ...row,
+                        task: text,
+                        userId: STORY_USER_ID,
+                        userName: storyTeam[STORY_USER_ID],
+                        acpSessionConfig: {
+                          ...row.acpSessionConfig!,
+                          prompt: text,
+                          modelId: queueEdit.editModel ?? undefined,
+                        },
+                      }
+                    : row
+                )
+              );
+              queueEdit.end();
+              return true;
+            }
+          : (onSendMessage ?? (async () => true))
+      }
       onStop={action}
       onRemoveQueueItem={async () => undefined}
       initialInputText={initialInputText}
@@ -2006,6 +2329,7 @@ function ReadingReviewDiffLayout({
 export function SessionConversationStoryHarness({
   state,
   frame,
+  sharedExample,
   embedded = false,
   sessionTitle,
   repoFullName,
@@ -2023,10 +2347,19 @@ export function SessionConversationStoryHarness({
   firstUserMessage,
   onPresented,
   composerModelLabel,
+  composerModeId,
   claimNavigationFocus,
+  queueEdit,
 }: {
+  /**
+   * Interactive queue editing on this page; `editing` starts on the second row,
+   * `saving`/`failed` show that row's saved edit still preparing a new image.
+   */
+  queueEdit?: 'idle' | 'editing' | 'saving' | 'failed';
   state: PageState;
   frame: DeviceFrame;
+  /** An optional team conversation with its own participants, tabs and PR. */
+  sharedExample?: SharedProjectExample;
   embedded?: boolean;
   sessionTitle?: string;
   repoFullName?: string;
@@ -2043,6 +2376,7 @@ export function SessionConversationStoryHarness({
   firstUserMessage?: string;
   onPresented?: () => void;
   composerModelLabel?: string;
+  composerModeId?: string;
   claimNavigationFocus?: () => boolean;
   /** Mirrors the Settings > Appearance "Full width" switch. */
   wide?: boolean;
@@ -2084,7 +2418,15 @@ export function SessionConversationStoryHarness({
   const selection = useMessageSelection(session.id);
   const [preview, setPreview] = useState<ConversationMessage[] | null>(null);
   const [sentMessages, setSentMessages] = useState<SessionHistoryParsed[]>([]);
-  const store = useMemo(() => createStoryStore(session, state), [session, state]);
+  const store = useMemo(
+    () =>
+      createStoryStore(
+        session,
+        state,
+        queueEdit === 'saving' || queueEdit === 'failed' ? queueEdit : undefined
+      ),
+    [queueEdit, session, state]
+  );
   /* Wide mode is a persisted atom; seed it per story instead of leaking the
      previous story's localStorage pick into this one. */
   useEffect(() => {
@@ -2110,7 +2452,7 @@ export function SessionConversationStoryHarness({
     );
     return () => window.clearInterval(interval);
   }, [state]);
-  const history = useMemo(
+  const defaultHistory = useMemo(
     () =>
       firstUserMessage !== undefined
         ? [
@@ -2138,6 +2480,10 @@ export function SessionConversationStoryHarness({
       readingLiveTimestamp,
     ]
   );
+  const history = sharedExample?.history ?? defaultHistory;
+  const sharing: SessionSharingState = sharedExample
+    ? { ...storySharing, visibility: 'team', access: 'edit', privateReason: undefined }
+    : storySharing;
   const permissionHistory = history as unknown as SessionDoc['history'];
   const lastReadingAssistant = isReadingState(state)
     ? history.findLast((message) => message.role === 'assistant')?.id
@@ -2163,7 +2509,7 @@ export function SessionConversationStoryHarness({
   const childSession = {
     ...session,
     id: `${session.id}-child` as SessionId,
-    title: 'Review mobile layout',
+    title: sharedExample?.tabTitle ?? 'Review mobile layout',
     parentSessionId: session.id,
     status: { type: 'idle' as const },
   };
@@ -2300,7 +2646,7 @@ export function SessionConversationStoryHarness({
       machineName={machineInfo?.name ?? machineMeta.name}
       onCopyConversationHistory={action}
       onCopyUrl={action}
-      sharing={storySharing}
+      sharing={sharing}
       onShareWithTeam={action}
       onShareAsImage={
         shareImage
@@ -2388,7 +2734,11 @@ export function SessionConversationStoryHarness({
                         <SessionTabBar
                           variant="session"
                           parentSession={session}
-                          childSessions={shareImage ? [] : [childSession]}
+                          childSessions={
+                            shareImage || (sharedExample && !sharedExample.tabTitle)
+                              ? []
+                              : [childSession]
+                          }
                           draftTabs={[]}
                           archivedChildSessions={[]}
                           activeTabSessionId={session.id}
@@ -2399,7 +2749,7 @@ export function SessionConversationStoryHarness({
                           tabOrder={[childSession.id]}
                           rightSlot={
                             <div {...stylex.props(mergedStoryLayout.part5)}>
-                              <SessionAccessControl state={storySharing} onShareWithTeam={action} />
+                              <SessionAccessControl state={sharing} onShareWithTeam={action} />
                               {headerMenuNode}
                             </div>
                           }
@@ -2413,7 +2763,13 @@ export function SessionConversationStoryHarness({
                             <SessionChatStreamView
                               sessionId={session.id}
                               items={toStreamItems(session.id, history)}
-                              renderMessageRow={(row) => renderMessageRow(row, showCollaborators)}
+                              renderMessageRow={(row) =>
+                                renderMessageRow(
+                                  row,
+                                  showCollaborators || !!sharedExample,
+                                  sharedExample?.authors
+                                )
+                              }
                               onFileDiffClick={isReadingState(state) ? openReadingDiff : undefined}
                               lastAssistantMessageId={lastReadingAssistant}
                               lastCompletedAssistantMessageId={lastCompletedReadingAssistant}
@@ -2422,7 +2778,10 @@ export function SessionConversationStoryHarness({
                                 isWorking
                                   ? translate('sessions.statusIndicator.thinking', 'Thinking')
                                   : shouldShowPermissionSurface
-                                    ? 'Waiting for your response'
+                                    ? translate(
+                                        'sessions.statusIndicator.requestPermission',
+                                        'Waiting for your permission'
+                                      )
                                     : null
                               }
                               agentActivityTone={
@@ -2440,12 +2799,14 @@ export function SessionConversationStoryHarness({
                         }
                         composerSlot={
                           shouldShowPermissionSurface ? null : (
-                            <>
+                            <MaybeQueueEdit mode={queueEdit}>
                               <div hidden={selection.active}>
                                 {/* Mirrors the production info bar (cluster + stage)
                               glued above the composer — desktop AND mobile. */}
+                                {sharedExample?.deliveryNote}
                                 <StoryInfoBar
                                   session={session}
+                                  sharedExample={sharedExample}
                                   queued={queued}
                                   reading={isReadingState(state)}
                                   onOpenAllChanges={
@@ -2456,7 +2817,7 @@ export function SessionConversationStoryHarness({
                                   machine={
                                     machineInfo ?? {
                                       machineId: STORY_MACHINE_ID,
-                                      name: machineMeta.name,
+                                      name: sharedExample?.machine ?? machineMeta.name,
                                       isOwn: true,
                                       isCurrent: frame === 'desktop' ? true : undefined,
                                       onlineStatus: 'online',
@@ -2468,6 +2829,7 @@ export function SessionConversationStoryHarness({
                                   session={session}
                                   isAgentBusy={isWorking}
                                   modelLabel={composerModelLabel}
+                                  modeId={composerModeId}
                                   initialInputText={
                                     shareImage
                                       ? 'Can we compare the profiler results next?'
@@ -2497,7 +2859,7 @@ export function SessionConversationStoryHarness({
                                 />
                               </div>
                               <MessageSelectionToolbar selection={selection} />
-                            </>
+                            </MaybeQueueEdit>
                           )
                         }
                       />
@@ -2681,6 +3043,7 @@ export const DesktopMachineDetails: Story = {
       isOwn: false,
       isCurrent: false,
       onlineStatus: 'online',
+      resources: { cp: 340, cc: 14, mu: 184, mt: 360, df: 4120, dt: 10240 },
     },
   },
   play: async ({ canvasElement }) => {
@@ -2832,6 +3195,71 @@ export const DesktopQueuedMessages: Story = {
 
 export const MobileQueuedMessages: Story = {
   args: { frame: 'mobile', state: 'working', queued: 'with-info-bar' },
+  globals: { theme: 'light' },
+  decorators: [withMobileViewport],
+};
+
+/**
+ * Queue editing on the real page: several senders, a row that runs on another
+ * model (tagged), and Edit moving a row into the composer (try Esc / Cancel /
+ * Save). The `Editing` variants start with the second row in the composer.
+ */
+export const DesktopQueueEdit: Story = {
+  args: { state: 'working', queued: 'with-info-bar', queueEdit: 'idle' },
+  globals: { theme: 'light' },
+  decorators: [withDesktopViewport],
+};
+
+export const DesktopQueueEditDark: Story = {
+  args: { state: 'working', queued: 'with-info-bar', queueEdit: 'idle' },
+  globals: { theme: 'dark' },
+  decorators: [withDesktopViewport],
+};
+
+export const DesktopQueueEditing: Story = {
+  args: { state: 'working', queued: 'with-info-bar', queueEdit: 'editing' },
+  globals: { theme: 'light' },
+  decorators: [withDesktopViewport],
+};
+
+export const DesktopQueueEditingDark: Story = {
+  args: { state: 'working', queued: 'with-info-bar', queueEdit: 'editing' },
+  globals: { theme: 'dark' },
+  decorators: [withDesktopViewport],
+};
+
+export const DesktopQueueEditSaving: Story = {
+  args: { state: 'working', queued: 'with-info-bar', queueEdit: 'saving' },
+  globals: { theme: 'light' },
+  decorators: [withDesktopViewport],
+};
+
+export const DesktopQueueEditSaveFailed: Story = {
+  args: { state: 'working', queued: 'with-info-bar', queueEdit: 'failed' },
+  globals: { theme: 'light' },
+  decorators: [withDesktopViewport],
+};
+
+export const MobileQueueEdit: Story = {
+  args: { frame: 'mobile', state: 'working', queued: 'with-info-bar', queueEdit: 'idle' },
+  globals: { theme: 'light' },
+  decorators: [withMobileViewport],
+};
+
+export const MobileQueueEditing: Story = {
+  args: { frame: 'mobile', state: 'working', queued: 'with-info-bar', queueEdit: 'editing' },
+  globals: { theme: 'light' },
+  decorators: [withMobileViewport],
+};
+
+export const MobileQueueEditSaving: Story = {
+  args: { frame: 'mobile', state: 'working', queued: 'with-info-bar', queueEdit: 'saving' },
+  globals: { theme: 'light' },
+  decorators: [withMobileViewport],
+};
+
+export const MobileQueueEditSaveFailed: Story = {
+  args: { frame: 'mobile', state: 'working', queued: 'with-info-bar', queueEdit: 'failed' },
   globals: { theme: 'light' },
   decorators: [withMobileViewport],
 };

@@ -21,7 +21,7 @@ export class SessionReadStatePage {
       has: this.page.getByRole('navigation', { name: /^(Settings|设置)$/u }),
     });
     await expect(settings).toBeVisible();
-    await settings.getByRole('button', { name: 'Agents', exact: true }).click();
+    await settings.locator('[data-settings-tab-id="agents"]').click();
     const addProvider = settings.getByRole('button', {
       name: /^(Add provider|添加 Provider)$/u,
     });
@@ -137,6 +137,9 @@ export class SessionReadStatePage {
     this.fixture.captureSessionId(this.page.url(), position);
     await expect(this.page.getByText(SESSION_RESPONSE_TEXT, { exact: true })).toBeVisible({
       timeout: 60_000,
+    });
+    await expect(this.page.getByRole('button', { name: /^(Stop|停止)$/u })).toBeHidden({
+      timeout: 30_000,
     });
   }
 

@@ -232,6 +232,160 @@ export const CreatedSessionsWithAgents: Story = {
   render: () => <CreatedSessionsWithAgentsStory />,
 };
 
+const chatTargets = [
+  {
+    id: 'storybook-chat-target-1',
+    title: 'Audit the sidebar navigation state',
+    agentType: 'claude',
+  },
+  { id: 'storybook-chat-target-2', title: 'Verify lockfile consistency', agentType: 'codex' },
+  { id: 'storybook-chat-target-3', title: 'Waiting for metadata', agentType: null },
+] as const;
+
+function SentMessagesProgressStory() {
+  const [store] = useState(() => {
+    const next = createStore();
+    for (const target of chatTargets) {
+      if (!target.agentType) continue;
+      next.set(setDocMetaByRoomIdAtom, getSessionRoomId(target.id as SessionId), {
+        id: target.id,
+        machineId: 'storybook-machine',
+        userId: 'storybook-user',
+        createdAt: '2026-08-14T12:00:00.000Z',
+        cliType: 'builtin',
+        agentType: target.agentType,
+        title: target.title,
+      });
+    }
+    return next;
+  });
+  return (
+    <JotaiProvider store={store}>
+      <div {...stylex.props(batchFrame.frame)}>
+        {renderOperation({
+          id: 'storybook-chat-progress-single',
+          role: 'system',
+          read: true,
+          timestamp: '2026-08-14T12:00:00.000Z',
+          items: [
+            {
+              type: 'operation_progress',
+              operationId: 'storybook-chat-single',
+              operationKind: 'session_chat',
+              items: [
+                {
+                  status: 'running',
+                  label: chatTargets[0].title,
+                  target: {
+                    sessionId: chatTargets[0].id as SessionId,
+                    userTurnId: 'turn-single',
+                  },
+                },
+              ],
+            },
+          ],
+        })}
+        {renderOperation({
+          id: 'storybook-chat-progress-batch',
+          role: 'system',
+          read: true,
+          timestamp: '2026-08-14T12:01:00.000Z',
+          items: [
+            {
+              type: 'operation_progress',
+              operationId: 'storybook-chat-batch',
+              operationKind: 'session_chat_many',
+              items: chatTargets.map((target, index) => ({
+                status:
+                  index === 0
+                    ? ('succeeded' as const)
+                    : index === 1
+                      ? ('running' as const)
+                      : ('created' as const),
+                label: target.title,
+                target: { sessionId: target.id as SessionId, userTurnId: `turn-${target.id}` },
+              })),
+            },
+          ],
+        })}
+      </div>
+    </JotaiProvider>
+  );
+}
+
+export const SentMessagesProgress: Story = {
+  args: operationStoryArgs,
+  render: () => <SentMessagesProgressStory />,
+};
+
+function SentAndSettledActivityStory() {
+  const [store] = useState(() => {
+    const next = createStore();
+    for (const target of chatTargets) {
+      if (!target.agentType) continue;
+      next.set(setDocMetaByRoomIdAtom, getSessionRoomId(target.id as SessionId), {
+        id: target.id,
+        machineId: 'storybook-machine',
+        userId: 'storybook-user',
+        createdAt: '2026-08-14T12:00:00.000Z',
+        cliType: 'builtin',
+        agentType: target.agentType,
+        title: target.title,
+      });
+    }
+    return next;
+  });
+  const [first, second] = chatTargets;
+  return (
+    <JotaiProvider store={store}>
+      {renderOperation({
+        id: 'storybook-sent-and-settled',
+        role: 'system',
+        read: true,
+        timestamp: '2026-08-14T12:00:00.000Z',
+        items: [first, second, second, second].flatMap((target, index) => [
+          {
+            type: 'operation_progress' as const,
+            operationId: `storybook-sent-${index}`,
+            operationKind: 'session_chat' as const,
+            items: [
+              {
+                status: 'succeeded' as const,
+                label: target.title,
+                target: { sessionId: target.id as SessionId, userTurnId: `turn-sent-${index}` },
+              },
+            ],
+          },
+          {
+            type: 'system_notice' as const,
+            name: 'session_settled',
+            meta: {
+              targets: [
+                {
+                  sessionId: target.id as SessionId,
+                  title: target.title,
+                  settledAt: 1797480200000,
+                },
+              ],
+              sourceTurnId: `turn-settle-${index}`,
+            },
+          },
+        ]),
+      })}
+    </JotaiProvider>
+  );
+}
+
+/**
+ * Alternating send-then-settle calls (merged across adjacent system turns in the
+ * stream) share one card with one row per Session; a settled Session leads with
+ * the settled check, and repeat sends to it collapse into its one row.
+ */
+export const SentAndSettledActivity: Story = {
+  args: operationStoryArgs,
+  render: () => <SentAndSettledActivityStory />,
+};
+
 /** A message Operation names the Session it reached and previews the reply. */
 export const MessageOperationCompleted: Story = {
   args: operationStoryArgs,
@@ -682,4 +836,140 @@ export const OperationReplyInStream: Story = {
       </div>
     );
   },
+};
+
+function SettledSessionsStory() {
+  const settledChildren = [
+    { id: 'storybook-settled-1', title: '审核 PR 2799 的代码安全与故障', agentType: 'claude' },
+    { id: 'storybook-settled-2', title: 'Fix the flaky portal selection test', agentType: 'codex' },
+    { id: 'storybook-settled-3', title: 'Verify lockfile consistency', agentType: 'codex' },
+    { id: 'storybook-settled-4', title: 'Audit E2EE Roost sync edge cases', agentType: 'claude' },
+    { id: 'storybook-settled-5', title: 'Check Storybook dark contrast', agentType: 'claude' },
+    { id: 'storybook-settled-6', title: 'Update MCP session_manage docs', agentType: 'codex' },
+    { id: 'storybook-settled-7', title: 'Verify sidebar folded opener badge', agentType: 'claude' },
+  ] as const;
+  const [store] = useState(() => {
+    const next = createStore();
+    for (const child of settledChildren) {
+      next.set(setDocMetaByRoomIdAtom, getSessionRoomId(child.id as SessionId), {
+        id: child.id,
+        machineId: 'storybook-machine',
+        userId: 'storybook-user',
+        createdAt: '2026-12-17T04:00:00.000Z',
+        cliType: 'builtin',
+        agentType: child.agentType,
+        title: child.title,
+      });
+    }
+    return next;
+  });
+
+  return (
+    <JotaiProvider store={store}>
+      <div {...stylex.props(batchFrame.frame)}>
+        {renderOperation({
+          id: 'storybook-settled-pair',
+          role: 'system',
+          read: true,
+          timestamp: '2026-12-17T04:05:00.000Z',
+          items: [
+            {
+              type: 'system_notice',
+              name: 'session_settled',
+              meta: {
+                targets: [
+                  {
+                    sessionId: settledChildren[0].id as SessionId,
+                    title: settledChildren[0].title,
+                    settledAt: 1797480200000,
+                  },
+                  {
+                    sessionId: settledChildren[1].id as SessionId,
+                    title: settledChildren[1].title,
+                    settledAt: 1797480200000,
+                    deferred: true,
+                  },
+                ],
+                sourceTurnId: 'turn-1',
+              },
+            },
+          ],
+        })}
+        {renderOperation({
+          id: 'storybook-settled-overflow',
+          role: 'system',
+          read: true,
+          timestamp: '2026-12-17T04:06:00.000Z',
+          items: [
+            {
+              type: 'system_notice',
+              name: 'session_settled',
+              meta: {
+                targets: settledChildren.map((child) => ({
+                  sessionId: child.id as SessionId,
+                  title: child.title,
+                  settledAt: 1797480300000,
+                })),
+                sourceTurnId: 'turn-2',
+              },
+            },
+          ],
+        })}
+        {renderOperation({
+          id: 'storybook-settled-by-parent',
+          role: 'system',
+          read: true,
+          timestamp: '2026-12-17T04:07:00.000Z',
+          items: [
+            {
+              type: 'system_notice',
+              name: 'session_settled',
+              meta: {
+                targets: [
+                  {
+                    sessionId: 'storybook-opener' as SessionId,
+                    title: 'Child session',
+                    settledAt: 1797480400000,
+                  },
+                ],
+                sourceSession: {
+                  sessionId: 'storybook-parent-origin' as SessionId,
+                  title: 'Refactor message stream and investigate flaky tests',
+                },
+                sourceTurnId: 'turn-3',
+              },
+            },
+          ],
+        })}
+        {renderOperation({
+          id: 'storybook-settled-self',
+          role: 'system',
+          read: true,
+          timestamp: '2026-12-17T04:08:00.000Z',
+          items: [
+            {
+              type: 'system_notice',
+              name: 'session_settled',
+              meta: {
+                targets: [
+                  {
+                    sessionId: 'storybook-opener' as SessionId,
+                    title: 'Self session',
+                    settledAt: 1797480500000,
+                  },
+                ],
+                sourceTurnId: 'turn-4',
+              },
+            },
+          ],
+        })}
+      </div>
+    </JotaiProvider>
+  );
+}
+
+/** Parent settled-session panels (including >5 bottom Show more disclosure), child-side and self-settled inline notices. */
+export const SettledSessions: Story = {
+  args: operationStoryArgs,
+  render: () => <SettledSessionsStory />,
 };

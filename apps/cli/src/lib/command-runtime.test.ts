@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { LocalSessionControlRequest } from '@lody/shared';
 import { writeLocalDaemonRunFile } from '@lody/shared/node/local-ipc';
 import {
+  sendDesktopSessionControl,
   ensureDaemonReachable,
   listAliveRoomIds,
   listAliveSessionMetas,
@@ -456,6 +457,94 @@ describe('encrypted one-shot commands', () => {
     expect(other.asked).toEqual([]);
   });
 
+  it('binds desktop controls to the daemon account and remote owner before minting', async () => {
+    const rpc = await import('@lody/loro-streams-rpc');
+    const cloud = await import('./cloud-cli-port');
+    const proofs: unknown[] = [];
+    const dispatcher = vi
+      .spyOn(rpc.LoroStreamsRpcResponseDispatcher.prototype, 'start')
+      .mockResolvedValue(undefined);
+    const mint = vi
+      .spyOn(cloud, 'mintCliSessionHistoryReadProof')
+      .mockImplementation(async (proof) => {
+        proofs.push(proof);
+        throw new Error('synthetic proof refusal');
+      });
+    onTestFinished(() => {
+      dispatcher.mockRestore();
+      mint.mockRestore();
+    });
+    const auth = {
+      userId: 'owner',
+      machineId: 'here' as MachineId,
+      token: 'synthetic',
+      userName: '',
+      userEmail: '',
+      machineName: '',
+    };
+    const machine = { ownerUserId: 'owner', protocolCapabilities: { verifiedSessionControl: 1 } };
+    const session = { userId: 'owner', machineId: 'there' };
+    const manager = {
+      isEncryptedWorkspace: () => false,
+      repo: {
+        getDocMeta: async (id: string) => ({
+          meta: id === getMachineRoomId('there') ? machine : session,
+        }),
+      },
+    } as never;
+    const target = { workspaceId: 'ws', machineId: 'there' };
+    const cancel = {
+      ...target,
+      method: 'session/cancel' as const,
+      params: { sessionId: 's', turnId: 't' },
+    };
+    const steer = {
+      ...target,
+      method: 'session/steer' as const,
+      params: {
+        sessionId: 's',
+        expectedTurnId: 't',
+        userTurnId: 'u',
+        userId: 'other',
+        timestamp: '2026-12-01T00:00:00Z',
+        inputConfig: { prompt: 'hello' },
+      },
+    };
+    const send = (request: typeof cancel | typeof steer) =>
+      sendDesktopSessionControl(auth, manager, request);
+    expect(await send(steer)).toMatchObject({ ok: false });
+    session.userId = 'other';
+    expect(await send(cancel)).toMatchObject({ ok: false });
+    session.userId = 'owner';
+    machine.ownerUserId = 'other';
+    await expect(send(cancel)).rejects.toThrow('session_control_denied');
+    machine.ownerUserId = 'owner';
+    machine.protocolCapabilities.verifiedSessionControl = 0;
+    await expect(send(cancel)).rejects.toThrow('session_control_denied');
+    expect(proofs).toEqual([]);
+    machine.protocolCapabilities.verifiedSessionControl = 1;
+    steer.params.userId = 'owner';
+    for (const request of [cancel, steer]) {
+      expect(await send(request)).toMatchObject({
+        ok: true,
+        result:
+          request.method === 'session/cancel'
+            ? { success: false }
+            : { applied: false, disposition: 'error' },
+      });
+      expect(proofs.pop()).toMatchObject({
+        ...target,
+        sourceMachineId: 'here',
+        sessionOwnerUserId: 'owner',
+        sessionId: 's',
+        rootSessionId: 's',
+        edit: true,
+        requestId: expect.any(String),
+        intentDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      });
+    }
+  });
+
   it('sends Machine RPC of an encrypted daemon workspace only as signed features its target reads', async () => {
     const sent: unknown[] = [];
     const capabilities: Record<string, Record<string, number>> = {
@@ -541,5 +630,180 @@ describe('encrypted one-shot commands', () => {
     expect(failure.message).toContain('Pair this machine');
     const other = new Error('e2ee_binding_conflict');
     expect(describeEncryptedCommandFailure('workspace', other)).toBe(other);
+  });
+
+  it('reuses the local daemon /machine-rpc-proxy for withMachineRpcClient and falls back when identity mismatches', async () => {
+    const http = await import('node:http');
+    const { createLocalSessionControlRequestHandler } = await import('./local-session-control');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-rpc-proxy-'));
+    tempDirs.push(dir);
+    const socketPath = path.join(dir, 'control.sock');
+    const received: unknown[] = [];
+
+    const server = http.createServer(
+      createLocalSessionControlRequestHandler({
+        machineId: 'machine-self' as MachineId,
+        logger: {
+          trace: () => {},
+          debug: () => {},
+          info: () => {},
+          warn: () => {},
+          error: () => {},
+        } as never,
+        dispatchSession: async () => [],
+        dispatchProject: async () => ({ ok: false, type: 'local-project/add', error: 'unused' }),
+        dispatchMachineRpcProxy: async (message) => {
+          received.push(message);
+          if (message.requesterUserId !== 'user-1') {
+            return {
+              ok: false,
+              code: 'daemon_identity_mismatch',
+              error: 'Daemon identity mismatch',
+            };
+          }
+          return {
+            ok: true,
+            result: {
+              type: 'session/cancel_response',
+              sessionId: 'session-1',
+              success: true,
+            },
+          };
+        },
+      })
+    );
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      const response = await withMachineRpcClient(
+        {
+          auth: {
+            token: 'synthetic-token',
+            userId: 'user-1',
+            userName: 'User',
+            userEmail: 'user@example.test',
+            machineId: 'machine-self' as MachineId,
+            machineName: 'host',
+          },
+          workspaceId: 'workspace-1' as WorkspaceId,
+          machineId: 'machine-remote' as MachineId,
+          localIpcOptions: { socketPath },
+        },
+        (client) =>
+          client.requestSessionCancel({
+            sessionId: 'session-1',
+            turnId: 'turn-1',
+            timeoutMs: 5_000,
+          })
+      );
+      expect(response).toMatchObject({ sessionId: 'session-1', success: true });
+      expect(received).toHaveLength(1);
+      expect(received[0]).toMatchObject({
+        requesterUserId: 'user-1',
+        requesterMachineId: 'machine-self',
+        deadlineAtMs: expect.any(Number),
+        request: {
+          workspaceId: 'workspace-1',
+          machineId: 'machine-remote',
+          method: 'session/cancel',
+        },
+      });
+
+      const mismatched = await withMachineRpcClient(
+        {
+          auth: {
+            token: 'synthetic-token',
+            userId: 'user-other',
+            userName: 'Other',
+            userEmail: 'other@example.test',
+            machineId: 'machine-self' as MachineId,
+            machineName: 'host',
+          },
+          workspaceId: 'workspace-1' as WorkspaceId,
+          machineId: 'machine-remote' as MachineId,
+          localIpcOptions: { socketPath },
+        },
+        (client) =>
+          client.requestSessionCancel({
+            sessionId: 'session-1',
+            turnId: 'turn-1',
+            timeoutMs: 5_000,
+          })
+      );
+      expect(mismatched).toMatchObject({
+        sessionId: 'session-1',
+        success: false,
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    const oldDaemonSocket = path.join(dir, 'old-daemon.sock');
+    const oldDaemon = http.createServer((_req, res) => {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+    });
+    await new Promise<void>((resolve) => oldDaemon.listen(oldDaemonSocket, resolve));
+    try {
+      const fallbackResult = await withMachineRpcClient(
+        {
+          auth: {
+            token: 'synthetic-token',
+            userId: 'user-1',
+            userName: 'User',
+            userEmail: 'user@example.test',
+            machineId: 'machine-self' as MachineId,
+            machineName: 'host',
+          },
+          workspaceId: 'workspace-1' as WorkspaceId,
+          machineId: 'machine-remote' as MachineId,
+          localIpcOptions: { socketPath: oldDaemonSocket },
+        },
+        (client) =>
+          client.requestSessionCancel({
+            sessionId: 'session-1',
+            turnId: 'turn-1',
+            timeoutMs: 5_000,
+          })
+      );
+      expect(fallbackResult).toMatchObject({
+        sessionId: 'session-1',
+        success: false,
+      });
+      expect(fallbackResult?.error).not.toBe('not_found');
+    } finally {
+      await new Promise<void>((resolve) => oldDaemon.close(() => resolve()));
+    }
+
+    const crashSocket = path.join(dir, 'crash-daemon.sock');
+    const crashDaemon = http.createServer((req) => {
+      req.socket.destroy();
+    });
+    await new Promise<void>((resolve) => crashDaemon.listen(crashSocket, resolve));
+    try {
+      const crashedResult = await withMachineRpcClient(
+        {
+          auth: {
+            token: 'synthetic-token',
+            userId: 'user-1',
+            userName: 'User',
+            userEmail: 'user@example.test',
+            machineId: 'machine-self' as MachineId,
+            machineName: 'host',
+          },
+          workspaceId: 'workspace-1' as WorkspaceId,
+          machineId: 'machine-remote' as MachineId,
+          localIpcOptions: { socketPath: crashSocket },
+        },
+        (client) =>
+          client.requestSessionCancel({
+            sessionId: 'session-1',
+            turnId: 'turn-1',
+            timeoutMs: 5_000,
+          })
+      );
+      expect(crashedResult).toBeNull();
+    } finally {
+      await new Promise<void>((resolve) => crashDaemon.close(() => resolve()));
+    }
   });
 });

@@ -228,6 +228,28 @@ describe('useMachineFlockRows', () => {
     ).rejects.toThrow(`Failed to sync Machine Flock rows for ${machineId}`);
   });
 
+  it('confirms an engine-owned Machine Flock once the write reaches the native engine', async () => {
+    const machineId = 'machine-flock-engine-owned-test' as MachineId;
+    const runtimeFor = (engineOwnsMachineFlocks: boolean) =>
+      ({
+        workspaceId: `workspace-flock-engine-owned-${engineOwnsMachineFlocks}` as WorkspaceId,
+        engineOwnsMachineFlocks,
+        repo: {
+          openFlockDoc: vi.fn(async () => ({
+            flock: { scan: vi.fn(() => []) },
+            syncOnce: vi.fn(async () => ({ ok: true, outcome: 'no-route', transports: [] })),
+          })),
+        },
+      }) as unknown as WorkspaceRuntime;
+
+    await expect(
+      resyncMachineFlockRows(runtimeFor(true), machineId, { requireRemoteSync: true })
+    ).resolves.toBeUndefined();
+    await expect(
+      resyncMachineFlockRows(runtimeFor(false), machineId, { requireRemoteSync: true })
+    ).rejects.toThrow(`Failed to sync Machine Flock rows for ${machineId}`);
+  });
+
   it('keeps a freshly returned ACP capability when remote resync reads the previous snapshot', async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -311,6 +333,81 @@ describe('useMachineFlockRows', () => {
 
     const capabilityRowId = serializeMachineFlockKey(machineFlockKeys.acpCapability(configId));
     expect(updates.at(-1)?.[capabilityRowId]?.value).toEqual(capability);
+  });
+
+  it('surfaces refreshedCapability immediately before a slow remote syncOnce settles', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+    const store = createStore();
+    const workspaceId = 'workspace-flock-immediate-overlay-test' as WorkspaceId;
+    const workspaceSlug = 'workspace-flock-immediate-overlay-test';
+    const machineId = 'machine-flock-immediate-overlay-test' as MachineId;
+    const configId = 'config-flock-immediate-overlay-test' as AgentConfigId;
+    const capability = {
+      cliType: 'builtin' as const,
+      agentType: 'sorbet',
+      cacheVersion: ACP_CAPABILITY_CACHE_VERSION,
+      provenance: 'runtime' as const,
+      sourceVersion: 'builtin-sorbet:test',
+      modes: [],
+      models: [{ modelId: 'deepseek/deepseek-chat', name: 'DeepSeek Chat' }],
+      sessionFork: false,
+      fetchedAt: 10,
+    };
+    const syncGate = deferred();
+    const handle = {
+      flock: {
+        scan: vi.fn(() => []),
+        subscribe: vi.fn(() => vi.fn()),
+      },
+      syncOnce: vi.fn(async () => {
+        await syncGate.promise;
+        return {
+          ok: true,
+          transports: [{ transportId: 'cloud', ok: true, failures: [] }],
+        };
+      }),
+      joinRoom: vi.fn(),
+    };
+    const runtime = {
+      workspaceId,
+      workspaceSlug,
+      repo: { openFlockDoc: vi.fn(async () => handle) },
+    } as unknown as WorkspaceRuntime;
+    store.set(runtimeAtom, runtime);
+    store.set(currentWorkspaceIdAtom, workspaceId);
+    store.set(currentWorkspaceSlugAtom, workspaceSlug);
+
+    const updates: MachineFlockRowMap[] = [];
+    render(
+      createElement(
+        Provider,
+        { store },
+        createElement(RowsProbe, {
+          machineId,
+          remoteMachineIds: [],
+          families: ['acpCapability'],
+          onRows: (rows) => updates.push(rows),
+        })
+      )
+    );
+    await flushMicrotasks();
+
+    let resyncPromise!: Promise<void>;
+    await act(async () => {
+      resyncPromise = resyncMachineFlockRows(runtime, machineId, {
+        refreshedCapability: { configId, value: capability },
+      });
+      await Promise.resolve();
+    });
+
+    const capabilityRowId = serializeMachineFlockKey(machineFlockKeys.acpCapability(configId));
+    expect(updates.at(-1)?.[capabilityRowId]?.value).toEqual(capability);
+
+    await act(async () => {
+      syncGate.resolve();
+      await resyncPromise;
+    });
   });
 
   it('resolves ACP capabilities from Machine Flock over legacy machine meta', async () => {
@@ -1026,7 +1123,7 @@ describe('session ACP catalogs from Machine Flock', () => {
           { key: machineFlockKeys.acpCapability(configId), value: capability },
         ].map((row) => [serializeMachineFlockKey(row.key), row])
       );
-    store.set(runtimeAtom, {
+    const runtime = {
       workspaceId,
       workspaceSlug: workspaceId,
       repo: {
@@ -1041,7 +1138,8 @@ describe('session ACP catalogs from Machine Flock', () => {
           joinRoom: liveRoom().joinRoom,
         }),
       },
-    } as unknown as WorkspaceRuntime);
+    } as unknown as WorkspaceRuntime;
+    store.set(runtimeAtom, runtime);
     store.set(currentWorkspaceIdAtom, workspaceId);
     store.set(currentWorkspaceSlugAtom, workspaceId);
     store.set(machineMetaCacheAtom, {
@@ -1111,6 +1209,14 @@ describe('session ACP catalogs from Machine Flock', () => {
     config = { ...config, runtimeOverrides: undefined };
     await publish();
     expectCatalog(false);
+    act(() => {
+      applyRefreshedCapability(runtime, machineId, {
+        configId,
+        value: capability,
+      });
+    });
+    await flushMicrotasks();
+    expectCatalog(true);
     capability = { ...capability, sourceVersion: 'builtin-pi:test' };
     await publish();
     expectCatalog(true);

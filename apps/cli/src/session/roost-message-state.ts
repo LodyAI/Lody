@@ -9,37 +9,9 @@ import {
 import type { ContentOp } from '@loro-dev/roost-node';
 import { applicationJsonText } from '@loro-dev/roost/lody-history';
 import type { AgentHistoryMutationPath } from '@lody/shared';
+import { applyRoostMessageState, RoostMessageStateDeltaSchema } from '@lody/shared/session-data';
 
-const index = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
-const path = z.array(
-  z.union([z.object({ key: z.string() }).strict(), z.object({ index }).strict()])
-);
-const deltaSchema = z
-  .object({
-    format: z.literal('lody-message-state'),
-    version: z.literal(1),
-    primaryTurnId: z.string().regex(/^[0-9a-f]{32}$/),
-    patches: z.array(
-      z.discriminatedUnion('kind', [
-        z.object({ kind: z.literal('set'), path, contentJson: z.string() }).strict(),
-        z.object({ kind: z.literal('remove'), path }).strict(),
-        z.object({ kind: z.literal('appendText'), path, text: z.string() }).strict(),
-        z
-          .object({ kind: z.literal('spliceText'), path, index, delete: index, text: z.string() })
-          .strict(),
-        z
-          .object({
-            kind: z.literal('spliceArray'),
-            path,
-            index,
-            delete: index,
-            valuesJson: z.string(),
-          })
-          .strict(),
-      ])
-    ),
-  })
-  .strict();
+const deltaSchema = RoostMessageStateDeltaSchema;
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 /** The immutable primary is the baseline, so unchanged body bytes never enter state. */
@@ -262,22 +234,5 @@ export function projectRoostMessageState(
   primaryTurnId: string,
   stored: unknown
 ): unknown {
-  // Previous adapters stored a complete entry, always including its business ID.
-  if (object(stored) && typeof stored.id === 'string') return structuredClone(stored);
-  const delta = deltaSchema.parse(stored);
-  if (delta.primaryTurnId !== primaryTurnId) throw new Error('Roost state primary mismatch');
-  const ops: ContentOp[] = delta.patches.map(
-    (op) =>
-      ({
-        ...op,
-        path: [
-          { key: 'content' },
-          ...op.path.map((part) => ('key' in part ? part : { index: BigInt(part.index) })),
-        ],
-        ...('index' in op ? { index: BigInt(op.index), delete: BigInt(op.delete) } : {}),
-      }) as ContentOp
-  );
-  const result = stageRoostContent(primary, ops);
-  if (result === undefined) throw new Error('Roost state content operation is invalid');
-  return result;
+  return applyRoostMessageState(primary, primaryTurnId, stored);
 }

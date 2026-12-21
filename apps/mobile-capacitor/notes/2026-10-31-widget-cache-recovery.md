@@ -15,10 +15,12 @@ native writes automatically.
 ## Decisions
 
 - Conversation and quota reads require metadata from the exact ready runtime.
-  During loading, `pendingScope` retains a decoded snapshot with matching user and
-  workspace IDs, preserving its timestamp; invalid or differently owned data is
-  cleared. Token queries use authenticated runtime identity and keep the existing
-  auth-session/result checks.
+  During loading, `pendingScope` decodes the snapshot version and its user and
+  workspace IDs. A match retains the original bytes, including the timestamp.
+  A missing or mismatched owner clears the data. Timeline reads validate the
+  full snapshot and compare epoch seconds to avoid the iOS Date comparison that
+  branched to address zero during a bridge call. Token queries use authenticated
+  runtime identity and keep the existing auth-session/result checks.
 - Missing runtime identity clears caches, including early cold startup. Confirmed
   logout remains latched for the page lifetime. Snapshot expiry stays at 15 minutes
   (Token usage measures freshness from the source window's end).

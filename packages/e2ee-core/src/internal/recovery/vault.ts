@@ -15,7 +15,7 @@ import {
   vaultError,
   encryptVault,
   decryptVault,
-  encryptPasswordWrap,
+  encryptPasswordWrapAndVerify,
   decryptPasswordWrap,
   normalizeRecoveryPassword,
   ownCiphertext,
@@ -42,21 +42,24 @@ const TrustSchema = Schema.Struct({
   length: Schema.Number,
 });
 const PackageSchema = Schema.Struct({
-  formatVersion: Schema.Literal(1),
+  formatVersion: Schema.Literal(2),
   genesis: Schema.String,
   membershipId: Schema.String,
-  signingPublic: Schema.Uint8Array,
+  deviceId: Schema.String,
+  signatureSeed: Schema.Uint8Array,
+  transportPublic: Schema.Uint8Array,
   encryptionPublic: Schema.Uint8Array,
-  signingPrivate: Schema.Uint8Array,
+  transportPrivate: Schema.Uint8Array,
   encryptionPrivate: Schema.Uint8Array,
+  credentialSecret: Schema.Uint8Array,
   generation: Schema.Number,
   trust: TrustSchema,
 });
 /** The private recovery package (recovery device keys and vault unlock material) the user keeps offline. Wipe it with `wipeRecoveryPackage` after use. */
 export type RecoveryPrivatePackage = typeof PackageSchema.Type;
 // RFC 8410 OneAsymmetricKey v1 without attributes or public key: the exact
-// 48-byte PKCS#8 that WebCrypto exports for Ed25519 (OID 1.3.101.112) and
-// X25519 (OID 1.3.101.110). Any other DER, version or algorithm is rejected.
+// 48-byte PKCS#8 that WebCrypto exports for Ed25519 (OID 1.3.101.112).
+// Any other DER, version or algorithm is rejected.
 const pkcs8Prefix = (oid: number) =>
   Uint8Array.of(
     0x30,
@@ -79,9 +82,12 @@ const pkcs8Prefix = (oid: number) =>
 const isRfc8410Pkcs8 = (bytes: Uint8Array, oid: number) =>
   bytes.length === 48 && bytesEqual(bytes.subarray(0, 16), pkcs8Prefix(oid));
 export function ownRecoveryPackage(input: RecoveryPrivatePackage): RecoveryPrivatePackage {
-  const value = Result.getOrThrow(Schema.decodeUnknownResult(PackageSchema)(input));
+  const decoded = Schema.decodeUnknownResult(PackageSchema)(input, { onExcessProperty: 'error' });
+  if (Result.isFailure(decoded)) throw vaultError('invalid-input');
+  const value = decoded.success;
   fromHex(value.genesis);
   fromHex(value.membershipId, 16);
+  fromHex(value.deviceId);
   fromHex(value.trust.head);
   if (
     !Number.isSafeInteger(value.generation) ||
@@ -91,25 +97,31 @@ export function ownRecoveryPackage(input: RecoveryPrivatePackage): RecoveryPriva
     !value.trust.source ||
     value.trust.source.length > 2048 ||
     value.trust.genesisRecord.length > 8192 ||
-    value.signingPublic.length !== 32 ||
-    value.encryptionPublic.length !== 32 ||
-    !isRfc8410Pkcs8(value.signingPrivate, 0x70) ||
-    !isRfc8410Pkcs8(value.encryptionPrivate, 0x6e)
+    value.signatureSeed.length !== 32 ||
+    value.transportPublic.length !== 32 ||
+    value.encryptionPublic.length !== 1216 ||
+    !isRfc8410Pkcs8(value.transportPrivate, 0x70) ||
+    value.encryptionPrivate.length !== 32 ||
+    value.credentialSecret.length !== 32
   )
     throw vaultError('invalid-input');
   return {
     ...value,
-    signingPublic: new Uint8Array(value.signingPublic),
+    signatureSeed: new Uint8Array(value.signatureSeed),
+    transportPublic: new Uint8Array(value.transportPublic),
     encryptionPublic: new Uint8Array(value.encryptionPublic),
-    signingPrivate: new Uint8Array(value.signingPrivate),
+    transportPrivate: new Uint8Array(value.transportPrivate),
     encryptionPrivate: new Uint8Array(value.encryptionPrivate),
+    credentialSecret: new Uint8Array(value.credentialSecret),
     trust: { ...value.trust, genesisRecord: new Uint8Array(value.trust.genesisRecord) },
   };
 }
 /** Overwrite a private recovery package's secret bytes. */
 export function wipeRecoveryPackage(value: RecoveryPrivatePackage) {
-  value.signingPrivate.fill(0);
+  value.signatureSeed.fill(0);
+  value.transportPrivate.fill(0);
   value.encryptionPrivate.fill(0);
+  value.credentialSecret.fill(0);
 }
 /** Reference from a vault index to one workspace entry (workspace, membership, entry id, digest, generation). */
 export interface RecoveryEntryReference {
@@ -289,12 +301,15 @@ const makeSession = Effect.fnUntraced(function* (input: {
   const mutex = yield* Semaphore.make(1);
   let readers = 0;
   const readsDrained = Deferred.makeUnsafe<void>();
+  const verifiedEntries = new Map<string, string>();
+  const ownedIndexes = new WeakSet<object>();
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
       yield* mutex.withPermit(
         Effect.sync(() => {
           closed = true;
           master.fill(0);
+          verifiedEntries.clear();
         })
       );
       // Entry readers own independent key copies. Close stops admission, then
@@ -319,8 +334,6 @@ const makeSession = Effect.fnUntraced(function* (input: {
   ) {
     if ((yield* local.compareAndSwap(key, expected, next)) !== 'Committed')
       return yield* vaultError('conflict');
-    const read = yield* local.read(key);
-    if (!read || !bytesEqual(next, read)) return yield* vaultError('storage');
     return yield* Effect.void;
   });
   const index = Effect.fnUntraced(function* () {
@@ -335,7 +348,9 @@ const makeSession = Effect.fnUntraced(function* (input: {
           );
     if (!remote) {
       if (pin) return yield* vaultError('rollback');
-      return { header: null, value: { entries: [] } as RecoveryVaultIndex };
+      const empty = { header: null, value: { entries: [] } as RecoveryVaultIndex };
+      ownedIndexes.add(empty);
+      return empty;
     }
     const header = yield* attempt(() => ownCiphertext(remote));
     if (header.entryId !== indexId(vaultId)) return yield* vaultError('authentication');
@@ -368,12 +383,15 @@ const makeSession = Effect.fnUntraced(function* (input: {
       }
     }
     yield* attempt(guard);
-    return { header, value };
+    const result = { header, value };
+    ownedIndexes.add(result);
+    return result;
   });
-  const readEntry = Effect.fnUntraced(function* (ref: RecoveryEntryReference, readMaster = master) {
-    yield* attempt(guard);
-    const remote = yield* store.readEntry(vaultId, ref.entryId);
-    if (!remote) return yield* vaultError('missing');
+  const decryptEntry = Effect.fnUntraced(function* (
+    ref: RecoveryEntryReference,
+    remote: VaultCiphertext,
+    readMaster = master
+  ) {
     const header = yield* attempt(() => ownCiphertext(remote));
     if (ciphertextDigest(header) !== ref.digest) return yield* vaultError('authentication');
     return yield* Effect.acquireUseRelease(
@@ -396,6 +414,14 @@ const makeSession = Effect.fnUntraced(function* (input: {
         }),
       (plain) => Effect.sync(() => plain.fill(0))
     );
+  });
+  const readEntry = Effect.fnUntraced(function* (ref: RecoveryEntryReference, readMaster = master) {
+    yield* attempt(guard);
+    const remote = yield* store.readEntry(vaultId, ref.entryId);
+    if (!remote) return yield* vaultError('missing');
+    const value = yield* decryptEntry(ref, remote, readMaster);
+    verifiedEntries.set(ref.entryId, ref.digest);
+    return value;
   });
   const upload = Effect.fnUntraced(function* (source: RecoveryPrivatePackage, entryId: string) {
     yield* attempt(guard);
@@ -430,17 +456,19 @@ const makeSession = Effect.fnUntraced(function* (input: {
             retired: false,
           };
           yield* Effect.acquireUseRelease(
-            readEntry(reference),
+            decryptEntry(reference, reread),
             (decoded) =>
               attempt(() => {
                 if (
-                  !bytesEqual(decoded.signingPrivate, owned.signingPrivate) ||
+                  !bytesEqual(decoded.signatureSeed, owned.signatureSeed) ||
+                  !bytesEqual(decoded.transportPrivate, owned.transportPrivate) ||
                   !bytesEqual(decoded.encryptionPrivate, owned.encryptionPrivate)
                 )
                   throw vaultError('authentication');
               }),
             (decoded) => Effect.sync(() => wipeRecoveryPackage(decoded))
           );
+          verifiedEntries.set(reference.entryId, reference.digest);
           return reference;
         }),
       (owned) => Effect.sync(() => wipeRecoveryPackage(owned))
@@ -478,11 +506,18 @@ const makeSession = Effect.fnUntraced(function* (input: {
     );
     if (outcome !== 'Committed') return yield* vaultError('conflict');
   });
+  /** Whether V still opens without the method being removed. Checked on the index that the
+   * removal replaces, so of two concurrent removals the second loses its index write. */
+  const opensWith = (remaining: Pick<IndexFields, 'passkeys' | 'password'>) =>
+    (remaining.passkeys?.length ?? 0) > 0 || remaining.password !== undefined
+      ? Effect.succeed(true)
+      : Effect.map(store.readEntry(vaultId, vaultId), (file) => file !== null);
   const reserve = Effect.fnUntraced(function* (
     candidate: RecoveryEntryReference,
-    replace: boolean = false
+    replace: boolean = false,
+    priorIndex?: Effect.Success<ReturnType<typeof index>>
   ) {
-    const before = yield* index(),
+    const before = priorIndex && ownedIndexes.has(priorIndex) ? priorIndex : yield* index(),
       existing = before.value.entries.find(
         (ref) =>
           !ref.retired &&
@@ -492,12 +527,14 @@ const makeSession = Effect.fnUntraced(function* (input: {
     if (existing && !replace) return { outcome: 'Existing' as const, reference: existing };
     if (replace && (!existing || candidate.generation <= existing.generation))
       return yield* vaultError('conflict');
-    // Decrypt candidate again before selecting it; uploading alone proves nothing.
-    yield* Effect.acquireUseRelease(
-      readEntry(candidate),
-      () => Effect.void,
-      (owned) => Effect.sync(() => wipeRecoveryPackage(owned))
-    );
+    // Decrypt candidate unless this session already read-back and decrypted this immutable digest.
+    if (verifiedEntries.get(candidate.entryId) !== candidate.digest) {
+      yield* Effect.acquireUseRelease(
+        readEntry(candidate),
+        () => Effect.void,
+        (owned) => Effect.sync(() => wipeRecoveryPackage(owned))
+      );
+    }
     const entries = before.value.entries.map((ref) =>
       existing && ref.entryId === existing.entryId ? { ...ref, retired: true } : ref
     );
@@ -620,6 +657,16 @@ const makeSession = Effect.fnUntraced(function* (input: {
     vaultId,
     locator,
     readIndex: () => ownedOperation(index()),
+    /** Commit an empty revision-0 index when none exists yet. */
+    ensureIndex: () =>
+      ownedOperation(
+        Effect.gen(function* () {
+          yield* attempt(guard);
+          const before = yield* index();
+          if (before.header !== null) return;
+          yield* commitFields(before, { entries: [], passkeys: [] });
+        })
+      ),
     /** Each immutable package read owns a short-lived key copy, not the index lock. */
     readEntry: (ref: RecoveryEntryReference) => {
       const reference = { ...ref };
@@ -642,7 +689,10 @@ const makeSession = Effect.fnUntraced(function* (input: {
     },
     upload: (value: RecoveryPrivatePackage, entryId = hex(random(32))) =>
       ownedOperation(upload(value, entryId)),
-    reserve: (candidate: RecoveryEntryReference) => ownedOperation(reserve(candidate)),
+    reserve: (
+      candidate: RecoveryEntryReference,
+      before?: Effect.Success<ReturnType<typeof index>>
+    ) => ownedOperation(reserve(candidate, false, before)),
     replace: (candidate: RecoveryEntryReference) => ownedOperation(reserve(candidate, true)),
     /** Whether an offline recovery file wrap (`entryId === vaultId`) exists on the service. */
     hasRecoveryFile: () =>
@@ -726,23 +776,17 @@ const makeSession = Effect.fnUntraced(function* (input: {
                 }
                 if (generation < 0) return yield* vaultError('conflict');
                 const id = yield* attempt(() => passwordWrapEntryId(vaultId, generation));
-                const entry = yield* encryptPasswordWrap(
+                yield* encryptPasswordWrapAndVerify(
                   pw,
                   vaultId,
                   id,
                   master,
-                  request.kdf ?? DEFAULT_PASSWORD_KDF
-                );
-                yield* store.putImmutable(vaultId, entry);
-                const stored = yield* store.readEntry(vaultId, id);
-                if (!stored || !sameCiphertext(entry, stored)) return yield* vaultError('storage');
-                yield* Effect.acquireUseRelease(
-                  decryptPasswordWrap(pw, vaultId, stored),
-                  (opened) =>
-                    bytesEqual(opened, master)
-                      ? Effect.void
-                      : Effect.fail(vaultError('authentication')),
-                  (opened) => Effect.sync(() => opened.fill(0))
+                  request.kdf ?? DEFAULT_PASSWORD_KDF,
+                  (entry) =>
+                    Effect.gen(function* () {
+                      yield* store.putImmutable(vaultId, entry);
+                      return yield* store.readEntry(vaultId, id);
+                    })
                 );
                 const previous = before.value.password;
                 if (previous) {
@@ -770,7 +814,8 @@ const makeSession = Effect.fnUntraced(function* (input: {
           );
         })
       ),
-    /** Remove the vault's password wrap: journal intent, commit index without it, then delete the wrap. */
+    /** Remove the vault's password wrap: journal intent, commit index without it, then delete
+     * the wrap. The last way to open V is refused as `last-method`. */
     removePassword: () =>
       ownedOperation(
         Effect.gen(function* () {
@@ -781,6 +826,10 @@ const makeSession = Effect.fnUntraced(function* (input: {
             const key = passwordRemovalKey(listed.entryId);
             const raw = yield* local.read(key);
             const existing = raw ? yield* attempt(() => decodePasswordRemoval(raw)) : null;
+            if (!(yield* opensWith({ passkeys: passkeysOf(before.value) }))) {
+              if (existing && !existing.done) yield* persist(key, raw, canonical({ done: true }));
+              return yield* vaultError('last-method');
+            }
             if (!existing || existing.done) {
               yield* persist(key, raw, canonical({ done: false }));
             }
@@ -894,7 +943,9 @@ const makeSession = Effect.fnUntraced(function* (input: {
       ),
     /** Remove a passkey: journal the intent, commit the index, then delete the wrap.
      * Removal stops future use only. If the delete fails, the journal keeps it
-     * unfinished, and a retry on this device completes it. An unlisted entry with no
+     * unfinished, and a retry on this device completes it. The last way to open V is
+     * refused as `last-method`, closing any intent left by an attempt that lost its index
+     * write. An unlisted entry with no
      * journaled intent is never deleted: it may be another device's candidate. */
     removePasskey: (entryId: string) =>
       ownedOperation(
@@ -907,6 +958,12 @@ const makeSession = Effect.fnUntraced(function* (input: {
             passkeys = passkeysOf(before.value),
             listed = passkeys.find((ref) => ref.entryId === entryId);
           if (listed) {
+            const remaining = passkeys.filter((ref) => ref.entryId !== entryId);
+            if (!(yield* opensWith({ passkeys: remaining, password: before.value.password }))) {
+              if (intent && !intent.done)
+                yield* persist(key, raw, canonical({ label: intent.label, done: true }));
+              return yield* vaultError('last-method');
+            }
             if (!intent || intent.done) {
               const next = canonical({ label: listed.label, done: false });
               yield* persist(key, raw, next);
@@ -915,7 +972,7 @@ const makeSession = Effect.fnUntraced(function* (input: {
             }
             yield* commitFields(before, {
               entries: before.value.entries,
-              passkeys: passkeys.filter((ref) => ref.entryId !== entryId),
+              passkeys: remaining,
               password: before.value.password,
               passwordGeneration: before.value.passwordGeneration,
             });
@@ -1024,6 +1081,7 @@ const makeSession = Effect.fnUntraced(function* (input: {
             revision: after.header.revision,
             digest: ciphertextDigest(after.header),
           });
+          verifiedEntries.delete(entryId);
           if (yield* store.readEntry(vaultId, entryId)) return yield* vaultError('storage');
           return yield* Effect.void;
         })
@@ -1042,17 +1100,16 @@ const makeSession = Effect.fnUntraced(function* (input: {
                 const value = useCanonicalSecret(plain, (decoded) =>
                   ownRecoveryPackage(decoded as RecoveryPrivatePackage)
                 );
-                return {
-                  reference: {
-                    genesis: value.genesis,
-                    membershipId: value.membershipId,
-                    generation: value.generation,
-                    entryId,
-                    digest: ciphertextDigest(header),
-                    retired: false,
-                  },
-                  value,
+                const reference: RecoveryEntryReference = {
+                  genesis: value.genesis,
+                  membershipId: value.membershipId,
+                  generation: value.generation,
+                  entryId,
+                  digest: ciphertextDigest(header),
+                  retired: false,
                 };
+                verifiedEntries.set(reference.entryId, reference.digest);
+                return { reference, value };
               }),
             (plain) => Effect.sync(() => plain.fill(0))
           );
@@ -1070,6 +1127,7 @@ export const createRecoveryVault = Effect.fnUntraced(function* (input: {
   local: RecoveryVaultLocalStore;
   /** Runs before anything reaches the service, so a failed save leaves no vault behind. */
   persistFile?: (file: Uint8Array) => Effect.Effect<unknown, unknown>;
+  beforeUpload?: (vaultId: string) => Effect.Effect<void, unknown>;
 }) {
   if (!input.locator || input.locator.length > 2048) return yield* vaultError('invalid-input');
   const vaultId = yield* attempt(() => hex(random(32))),
@@ -1082,29 +1140,40 @@ export const createRecoveryVault = Effect.fnUntraced(function* (input: {
         const recoveryFile = yield* attempt(() =>
           canonical(['vault-v1', 1, vaultId, input.locator, secret.unlock])
         );
-        const wrapped = yield* attempt(() =>
-          encryptVault(
-            secret.unlock,
+        return yield* Effect.gen(function* () {
+          const wrapped = yield* attempt(() =>
+            encryptVault(
+              secret.unlock,
+              vaultId,
+              { entryId: vaultId, revision: 0, previous: null, purpose: 'file-wrap' },
+              secret.master
+            )
+          );
+          if (input.persistFile) {
+            const persistFile = input.persistFile;
+            yield* Effect.acquireUseRelease(
+              Effect.sync(() => new Uint8Array(recoveryFile)),
+              (copy) => persistFile(copy).pipe(Effect.mapError(() => vaultError('storage'))),
+              (copy) => Effect.sync(() => copy.fill(0))
+            );
+          }
+          if (input.beforeUpload) yield* input.beforeUpload(vaultId);
+          yield* input.store.putImmutable(vaultId, wrapped);
+          const read = yield* input.store.readEntry(vaultId, vaultId);
+          if (!read || !sameCiphertext(wrapped, read)) return yield* vaultError('storage');
+          const vault = yield* makeSession({
+            locator: input.locator,
+            store: input.store,
+            local: input.local,
             vaultId,
-            { entryId: vaultId, revision: 0, previous: null, purpose: 'file-wrap' },
-            secret.master
+            master: new Uint8Array(secret.master),
+          });
+          return { recoveryFile, vault };
+        }).pipe(
+          Effect.onExit((exit) =>
+            Exit.isFailure(exit) ? Effect.sync(() => recoveryFile.fill(0)) : Effect.void
           )
         );
-        if (input.persistFile)
-          yield* input
-            .persistFile(new Uint8Array(recoveryFile))
-            .pipe(Effect.mapError(() => vaultError('storage')));
-        yield* input.store.putImmutable(vaultId, wrapped);
-        const read = yield* input.store.readEntry(vaultId, vaultId);
-        if (!read || !sameCiphertext(wrapped, read)) return yield* vaultError('storage');
-        const vault = yield* makeSession({
-          locator: input.locator,
-          store: input.store,
-          local: input.local,
-          vaultId,
-          master: new Uint8Array(secret.master),
-        });
-        return { recoveryFile, vault };
       }),
     (secret) =>
       Effect.sync(() => {
@@ -1122,6 +1191,7 @@ export const createRecoveryVaultWithPasskey = Effect.fnUntraced(function* (input
   label: string;
   store: RecoveryVaultStore;
   local: RecoveryVaultLocalStore;
+  beforeUpload?: (vaultId: string) => Effect.Effect<void, unknown>;
 }) {
   yield* attempt(() => fromHex(input.vaultId));
   if (!input.locator || input.locator.length > 2048) return yield* vaultError('invalid-input');
@@ -1132,6 +1202,7 @@ export const createRecoveryVaultWithPasskey = Effect.fnUntraced(function* (input
   )
     return yield* vaultError('prf-unavailable');
   if (!input.label || input.label.length > 128) return yield* vaultError('invalid-input');
+  if (input.beforeUpload) yield* input.beforeUpload(input.vaultId);
   const master = yield* attempt(() => random(32));
   return yield* Effect.acquireUseRelease(
     Effect.succeed(master),
@@ -1161,12 +1232,14 @@ export const createRecoveryVaultWithPassword = Effect.fnUntraced(function* (inpu
   kdf?: PasswordKdfParams;
   store: RecoveryVaultStore;
   local: RecoveryVaultLocalStore;
+  beforeUpload?: (vaultId: string) => Effect.Effect<void, unknown>;
 }) {
   if (!input.locator || input.locator.length > 2048) return yield* vaultError('invalid-input');
   const passwordBytes = yield* attempt(() => normalizeRecoveryPassword(input.password));
   passwordBytes.fill(0);
-  const vaultId = yield* attempt(() => hex(random(32))),
-    master = yield* attempt(() => random(32));
+  const vaultId = yield* attempt(() => hex(random(32)));
+  if (input.beforeUpload) yield* input.beforeUpload(vaultId);
+  const master = yield* attempt(() => random(32));
   return yield* Effect.acquireUseRelease(
     Effect.succeed(master),
     (secret) =>
@@ -1355,7 +1428,37 @@ export const openRecoveryVaultWithPassword = Effect.fnUntraced(function* (input:
             store: input.store,
             local: input.local,
           });
-          yield* session.readIndex();
+          if (!pin || pin.revision !== indexHeader.revision) {
+            if (
+              (yield* input.local.compareAndSwap(
+                pinKey,
+                pinRaw,
+                canonical({ revision: indexHeader.revision, digest: indexHash })
+              )) !== 'Committed'
+            )
+              return yield* vaultError('conflict');
+          }
+          const intents = yield* input.local.list(`vault-v1/${input.vaultId}/index-intent/`);
+          for (const row of intents) {
+            const parsedIntent = yield* attempt(() => parseCanonical(row.value));
+            const pending = Schema.decodeUnknownResult(PendingIndexIntent)(parsedIntent);
+            if (
+              Result.isSuccess(pending) &&
+              indexHeader.revision > (pending.success.expected?.revision ?? -1)
+            ) {
+              if (
+                (yield* input.local.compareAndSwap(
+                  row.key,
+                  row.value,
+                  canonical({
+                    completed: true,
+                    entryId: row.key.slice(row.key.lastIndexOf('/') + 1),
+                  })
+                )) !== 'Committed'
+              )
+                return yield* vaultError('conflict');
+            }
+          }
           return session;
         }
         return yield* vaultError('authentication');

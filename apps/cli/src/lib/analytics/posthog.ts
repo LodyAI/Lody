@@ -1,10 +1,7 @@
 import { usageSharingRevision } from '@lody/shared/node/usage-sharing';
 import {
   getServerNow,
-  isAgentProviderTelemetryEvent,
-  isPostHogProductEvent,
-  isTelemetryCliType,
-  normalizeTelemetryAgentType,
+  POSTHOG_PROPERTY_DENYLIST,
   shouldSampleEvent,
   type AnalyticsSamplingTier,
 } from '@lody/shared';
@@ -16,6 +13,8 @@ const DEFAULT_HOST = 'https://us.i.posthog.com';
 const FLUSH_INTERVAL_MS = 30_000;
 const MAX_BUFFER = 100;
 const DEFAULT_FLUSH_TIMEOUT_MS = 2000;
+const VALID_ACCOUNT_ID = /^[a-zA-Z0-9_-]{1,128}$/;
+const DENIED_PROPERTIES = new Set(POSTHOG_PROPERTY_DENYLIST);
 
 interface CliAnalyticsEvent {
   event: string;
@@ -28,12 +27,25 @@ interface CliAnalyticsState {
   apiKey: string;
   host: string;
   defaultDistinctId: string;
+  accountUserId: string | null;
   revision: string | null;
   buffer: CliAnalyticsEvent[];
   timer: ReturnType<typeof setInterval> | null;
 }
 
 let state: CliAnalyticsState | null = null;
+let configuredAccountUserId: string | null = null;
+
+function normalizeAccountUserId(userId: string | null | undefined): string | null {
+  return typeof userId === 'string' && VALID_ACCOUNT_ID.test(userId) ? userId : null;
+}
+
+function coarseOsName(platform: NodeJS.Platform): string | undefined {
+  if (platform === 'darwin') return 'macOS';
+  if (platform === 'win32') return 'Windows';
+  if (platform === 'linux') return 'Linux';
+  return undefined;
+}
 
 function resolveApiKey(): string | undefined {
   if (resolvePlatformKind(process.env.LODY_PLATFORM) === 'local') return undefined;
@@ -45,8 +57,35 @@ function resolveApiKey(): string | undefined {
 }
 
 function resolveHost(): string {
-  const host = process.env.POSTHOG_HOST;
+  const host = process.env.POSTHOG_HOST || process.env.VITE_PUBLIC_POSTHOG_HOST;
   return host && host.trim() ? host.trim().replace(/\/+$/, '') : DEFAULT_HOST;
+}
+
+/**
+ * Bind an authenticated opaque account ID so CLI product events deduplicate
+ * with Web, Desktop and Mobile in PostHog. Passing null clears identity on logout.
+ */
+export function setCliAnalyticsUserId(userId: string | null | undefined): void {
+  const next = normalizeAccountUserId(userId);
+  const changed = configuredAccountUserId !== next;
+  configuredAccountUserId = next;
+  if (!state) return;
+  if (changed || state.accountUserId !== next) {
+    state.buffer = [];
+    state.accountUserId = next;
+    state.defaultDistinctId = randomUUID();
+  }
+}
+
+/**
+ * Drop any buffered CLI analytics events immediately (e.g. when account-level
+ * usage sharing flips to disabled).
+ */
+export function clearCliAnalyticsBuffer(): void {
+  if (!state) return;
+  state.buffer = [];
+  state.revision = usageSharingRevision();
+  state.defaultDistinctId = randomUUID();
 }
 
 /**
@@ -70,6 +109,7 @@ export function initCliAnalytics(): void {
       apiKey,
       host: resolveHost(),
       defaultDistinctId: randomUUID(),
+      accountUserId: configuredAccountUserId,
       revision: usageSharingRevision(),
       buffer: [],
       timer,
@@ -85,7 +125,9 @@ export function isCliAnalyticsEnabled(): boolean {
 }
 
 /**
- * Sample before buffering. Only registered event names and SDK attribution leave the process.
+ * Sample before buffering. Events upload with their own properties except the
+ * shared property denylist; SDK attribution fields are set here and cannot be
+ * overridden by callers.
  */
 export function captureCli(
   eventName: string,
@@ -93,7 +135,7 @@ export function captureCli(
   opts?: { tier?: AnalyticsSamplingTier; sampleRate?: number; distinctId?: string }
 ): void {
   try {
-    if (!state || !isPostHogProductEvent(eventName)) return;
+    if (!state) return;
     const revision = usageSharingRevision();
     if (state.revision !== revision) {
       state.buffer = [];
@@ -105,25 +147,25 @@ export function captureCli(
     if (!shouldSampleEvent(tier, opts?.sampleRate)) return;
 
     const serverNow = getServerNow();
-    const props: Record<string, unknown> = {
-      $lib: 'lody-cli',
-      $lib_version: pkg.version,
-      $process_person_profile: false,
-      platform: 'cli',
-    };
-    if (isAgentProviderTelemetryEvent(eventName) && properties) {
-      if (isTelemetryCliType(properties.cli_type)) {
-        props.cli_type = properties.cli_type;
-      }
-      const agentType = normalizeTelemetryAgentType(properties.agent_type);
-      if (agentType !== undefined) {
-        props.agent_type = agentType;
+    const osName = coarseOsName(process.platform);
+    const props: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(properties ?? {})) {
+      if (value !== undefined && !key.startsWith('$') && !DENIED_PROPERTIES.has(key)) {
+        props[key] = value;
       }
     }
+    Object.assign(props, {
+      $lib: 'lody-cli',
+      $lib_version: pkg.version,
+      ...(osName ? { $os: osName } : {}),
+      $process_person_profile: false,
+      platform: 'cli',
+      ...(state.accountUserId ? { user_id: state.accountUserId } : {}),
+    });
 
     state.buffer.push({
       event: eventName,
-      distinctId: state.defaultDistinctId,
+      distinctId: state.accountUserId ?? state.defaultDistinctId,
       properties: props,
       timestamp: new Date(serverNow).toISOString(),
     });

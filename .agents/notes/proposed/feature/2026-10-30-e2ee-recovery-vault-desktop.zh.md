@@ -25,6 +25,8 @@ passkey 解锁，任何返回真实 PRF 结果的 passkey 都能用，并以通�
 2026-11-06，owner 还批准了针对丢失或泄露恢复文件的[整库换新](../../implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#恢复保险库整库换新)。
 它保留一个当前保险库和一个恢复文件，允许一个临时的 `replacing` 保险库，并把已退役保险库上限设为 16 份。
 它是对上面六项决定的补充，不是取代。以上均未在真机上测试。
+[2026-12-03 提案](../architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)拟以保存新签名种子的恢复包格式版本 2
+取代决定 5 的 PKCS#8 包内私钥，并让 R 从 genesis 分页、可续地重放。
 
 ## 问题
 

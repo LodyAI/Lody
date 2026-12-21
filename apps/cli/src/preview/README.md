@@ -47,8 +47,8 @@ CLI / QuickTunnelSession
 
 `cloudflared-process.ts` launches the lightweight owner and interprets its typed
 origin/diagnostic/error messages. `cloudflared-worker.ts` releases resources on
-an IPC stop request, parent disconnect or termination signal; `cloudflared-native.ts`
-owns native startup/log parsing and bounded TERM → KILL escalation. There is no
+an IPC stop request, parent disconnect or termination signal, and owns native startup/log
+parsing and bounded TERM → KILL escalation. There is no
 polling, process discovery, persistent PID state, automatic restart or dev-server
 ownership. Session readiness, idle timeout and endpoint credentials stay in the CLI.
 The trade-off is one additional Node process per live tunnel, rather than a shared
@@ -73,7 +73,7 @@ cannot replace the original failure.
 
 ## First public request
 
-`preview-tunnel-dns.ts` queries the configured DNS servers with a private Node
+`preview-tunnel-readiness.ts` queries the configured DNS servers with a private Node
 Resolver, bypassing OS hostname lookup caches. A newly allocated Quick Tunnel
 hostname can initially return NXDOMAIN. Sending it to an HTTP proxy or TUN at
 that point can cache failure long after the tunnel is usable. The startup
@@ -177,12 +177,9 @@ Behavioral tests check deterministic collection, platform conflicts, source
 license mismatch, installed text, cache reuse and explicit rejection of missing
 or modified cached notices.
 
-## Agent-reported startup
+## On-demand remote access
 
-The local message handler derives the active execution user and passes it separately
-from the candidate payload. An available loopback candidate from the Session owner
-starts background preparation when the platform supports remote preview. Reports
-return promptly; Browser clicks join preparation and then retain the usual control
-authorization checks. Same-origin reports coalesce; newer origins, revoke and
-Session cleanup cancel obsolete queued work. Resource limits and the one-hour idle
-policy still apply, including to a prepared preview that nobody opens.
+A report probes the loopback target and records a candidate. Same-machine desktop
+viewing acquires its own local proxy. Only remote navigation or explicit sharing
+requests a Quick Tunnel with fresh approval for the target origin. A failed
+request releases its remote slot and leaves the local listener and viewer intact.

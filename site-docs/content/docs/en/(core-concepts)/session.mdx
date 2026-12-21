@@ -17,6 +17,11 @@ Before starting, you can configure the session through menus around the composer
 
 Lody launches the session based on these selections.
 
+A new session starts with the model and permission you last sent with for that agent, including
+changes you made inside another conversation. To always start with the same permission instead,
+open the permission menu and choose **Use for new conversations**, or set **Default permission**
+in the agent's settings. That default syncs across your devices.
+
 A session can also contain multiple tabs: the main chat, child chats, file previews, and diff views can all stay inside the same session. If you want to keep chatting while reading code, or split one task into several review threads, see [Session Tabs](/docs/session-tabs).
 
 To invite a teammate into an existing session so they continue the same conversation, diffs, and worktree, see [Share a Coding Agent Session](/docs/session-handoff). Forking, below, starts a new session for you — it does not add someone to the original one.
@@ -40,6 +45,27 @@ shared-directory path.
 
 Fork is available only when the active Agent reports native support for it.
 
+On an earlier plain-text prompt of yours, open the fork menu and choose **Edit in a new tab** when available. The new tab starts after the preceding completed reply, with your prompt ready to edit. Send it when ready. The original conversation keeps all later messages. Both tabs share the current files, so this leaves file changes in place.
+
+## Switch Agent in a Session
+
+On supported machines, you can switch to a different Agent directly from the composer's run-config menu inside an existing session—for example, when one provider's quota runs out—without creating a new session.
+
+Selecting another Agent stages the switch in the composer and takes effect at handover when you send the next message. Changing back to the active Agent or clicking **Revert** in the composer banner before sending leaves the running session untouched.
+
+On iOS and Android, tap the Agent icon in the composer, then choose another Agent on the same computer. Tap the yellow exclamation mark to review what may change or undo the switch before sending.
+
+<Callout type="warn">
+Switching Agents inside a session starts a fresh native session on the target Agent and introduces important trade-offs:
+
+- **Prompt cache reset**: The new Agent cannot reuse the previous provider's prompt cache, so the first turn after switching may be slower or cost more tokens.
+- **Bounded history replay**: Lody replays prior conversation context up to a bounded budget (long threads may omit earlier turns, and extended thinking blocks are omitted).
+- **Fresh runtime state**: Model selection, session slash commands, and runtime permissions reset to the new Agent's defaults.
+
+To keep history coherent across a switch, editing/resending or native forking from turns prior to an agent switch is disabled.
+
+</Callout>
+
 ## Right Sidebar: Browser and Side Chat
 
 The right sidebar can keep tools beside the main conversation. Open **Browser** from the session
@@ -55,9 +81,15 @@ See [Lody Preview](/docs/preview) for URL and remote-port access details.
 
 ## Session List
 
-In the left sidebar, Lody shows conversations from chats, GitHub worktrees, and local projects.
-You can use the default project-oriented organization, or switch to **Updated** mode to group
-everything by recency: Today, This week, and Older.
+The left sidebar lists conversations from chats, GitHub worktrees, and local projects.
+Use the sidebar filter to organize them by **Project**, **Status**, or **Updated**.
+
+Every conversation list ends with **Settled**. Hover over an active conversation on desktop or swipe left on mobile to mark it as settled. In Settled, the same shortcut archives it. Parent and child conversations nest only within the same section. Moving one leaves the others in place.
+
+On desktop, hover over a section heading and click **…** → **Mark all as read**.
+This includes collapsed conversations in that section and respects your current filters.
+In **Settled**, open **…** → **Archive** to archive conversations marked as settled
+more than 30 days ago, more than 7 days ago, or all conversations in the section.
 
 Each session includes an AI-generated semantic title and its current status. Hover a session to
 see its repository, branch, pull-request status, and line changes against the base branch in the
@@ -80,21 +112,23 @@ current task, including project, branch, preview, pull request, and code-change 
 are available. This keeps common GitHub and project actions beside the conversation instead of
 requiring a separate view.
 
+When sharing messages as an image, choose **Chat** or **Post** for the layout. Set **PNG width** in whole pixels to scale the copy or download without changing line breaks. Leave it blank for automatic sizing.
+
 ## Quick Session on Desktop
 
 Press `Cmd/Ctrl+Shift+N` to open the standalone Quick Session window. This is a system-wide desktop
 shortcut, so it works even when Lody is not focused. Use the compact composer to choose a project,
 agent, and model, then start the session without opening the main window first.
 
-The shortcut can be changed under **Settings** -> **Keyboard**. See
+The shortcut can be changed under **Settings** -> **Preferences** -> **Keyboard shortcuts**. See
 [Command Palette and Keyboard Shortcuts](/docs/keyboard-shortcuts).
 
 ## Open the Workspace in an Editor
 
 In the desktop session header, use **Open in** to launch the current worktree or project directory.
-Built-in launchers include supported editors such as VS Code, Xcode, and Sublime Text.
+Built-in launchers include supported editors such as VS Code, Xcode, Sublime Text, and See.
 
-Under **Settings** -> **General** -> **Path launchers**, you can choose the default launcher or add
+Under **Settings** -> **Preferences** -> **This computer** -> **Open with**, you can choose the default launcher or add
 a custom shell command. Custom templates must use `{path}` as an argument for the session folder
 and are stored only on the current desktop.
 

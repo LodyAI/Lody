@@ -1,12 +1,14 @@
-import { RemoteMachineStatusSchema } from '@lody/shared/e2ee-remote-pairing';
+import { RemoteMachineStatusV2Schema } from '@lody/shared/e2ee-remote-pairing';
 import type { RemoteMachineRelay } from '@lody/e2ee-client/remote-machine';
 import { SeatInvitePreviewSchema } from '@lody/cloud-api/seat-invite-preview';
 import {
   isTransientGatewayStatus,
   TRANSIENT_GATEWAY_RETRY_DELAYS_MS,
+  transientGatewayRetryDelayMs,
 } from '@lody/shared/transient-gateway';
 import { Cause, Effect, Exit, Result } from 'effect';
 import { z } from 'zod';
+import { ConvexError } from 'convex/values';
 import type { FunctionArgs, FunctionReference, FunctionReturnType } from 'convex/server';
 import {
   api,
@@ -15,9 +17,9 @@ import {
   makeInlineMailboxPut,
   makeInlineStageGroup,
   makeMailboxStatusCache,
+  E2EE_HISTORY_MAX_PAGE_RECORDS,
   type E2eeContentTokenRequest,
   type E2eeMemberOffer,
-  type E2eeWorkspaceHistoryRequest,
 } from '@lody/cloud-api';
 import { decodeMemberKeyPackage, MemberOfferSchema } from '@lody/e2ee-client/member';
 import { Bytes, decodeRecord, hashRecordBytes } from '@lody/e2ee-core/protocol';
@@ -29,6 +31,7 @@ import {
   type KeyMailbox,
   type EpochStagingStore,
   type LedgerFeedSource,
+  type LedgerJoinSource,
   type LedgerLog,
 } from '@lody/e2ee-core/services';
 import {
@@ -48,6 +51,11 @@ import {
   type PersonalExchangeResponse,
   type PersonalHostRemote,
 } from '@lody/e2ee-client';
+import {
+  SnapshotReadError,
+  createSnapshotDownloader,
+  type SnapshotRouteAccess,
+} from './snapshot-reader';
 
 export const hex = (bytes: Uint8Array): string =>
   Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -60,18 +68,22 @@ const bytes = (max: number) =>
     .string()
     .regex(/^(?:[0-9a-f]{2})+$/)
     .max(max * 2);
-const checkpoint = z.object({ headHash: hash, length: integer.max(16384) });
-/** Public signed-history DTO projection. Backend advisory fields (for example
- * ledgerCapacity) stop at this network boundary; core still verifies every record. */
+const checkpoint = z.object({ headHash: hash, length: integer.min(1) });
+/** Public signed-history DTO projection of a position-paged page. Backend advisory fields
+ * (for example ledgerCapacity) stop at this network boundary; core still verifies every record. */
 export const historyPage = z.object({
   workspaceId: z.string(),
   genesisHash: hash,
   checkpoint,
   startIndex: integer,
-  recordsHex: z.array(bytes(16384)).max(64),
+  recordsHex: z.array(bytes(16384)).max(E2EE_HISTORY_MAX_PAGE_RECORDS),
   position: z.string().min(1).max(1024),
   nextCursor: z.string().min(1).max(4096).nullable(),
 });
+/** Bytes of whole history one in-memory replay buffers; resumable paging is LedgerFeed's. */
+const MAX_BUFFERED_HISTORY_BYTES = 32 * 1024 * 1024;
+/** Pairing request bytes the relay accepts: 131,072 hex characters. */
+export const PAIRING_REQUEST_MAX_BYTES = 65536;
 const join = z.object({
   workspaceId: z.string(),
   accountId: z.string(),
@@ -79,7 +91,7 @@ const join = z.object({
   pairingSessionId: z.string().regex(/^[0-9a-f]{32}$/),
   signingPublicKey: hash,
   credentialHash: hash,
-  requestHex: bytes(8192),
+  requestHex: bytes(PAIRING_REQUEST_MAX_BYTES),
   status: z.enum(['pending', 'cancelled', 'admitting', 'admitted', 'conflict', 'published']),
 });
 const grant = z.object({
@@ -113,7 +125,7 @@ const memberRequest = z.object({
   id: z.string().min(1),
   workspaceId: z.string().min(1),
   accountId: z.string().min(1),
-  keyPackageHex: bytes(4096),
+  keyPackageHex: z.string().min(1).max(40960),
   signingPublicKey: hash,
   requestId: z.string().regex(/^[0-9a-f]{32}$/),
   source: z.enum(['email', 'link']),
@@ -122,6 +134,7 @@ const memberRequest = z.object({
   // Passed through unparsed: the public session verifies the endorsement itself, and a
   // malformed relay copy must only cost automatic admission, never explicit approval.
   offer: z.custom<E2eeMemberOffer>(() => true),
+  requestMac: hash.optional(),
 });
 const failure = (reason: BackendError['reason'] = 'invalid-response') =>
   new BackendError({ service: 'PersonalCloudHost', reason });
@@ -169,6 +182,7 @@ export const refusalCode = (cause: unknown) => {
   const code = (cause as { data?: { code?: unknown } } | null)?.data?.code;
   return typeof code === 'string' &&
     (/^e2ee_[a-z0-9_-]{1,64}$/.test(code) ||
+      code === 'already_member' ||
       code === 'workspace_transfer_active_subscription' ||
       code === 'workspace_transfer_payment_required')
     ? code
@@ -205,6 +219,11 @@ export const accessRefusal = (error: unknown): E2eeAccessRefusal | null =>
   error.cause instanceof E2eeAccessRefusal
     ? error.cause
     : null;
+export type SnapshotRoutesConfig = {
+  readonly origin: string;
+  readonly sessionToken: () => Effect.Effect<string | null, unknown>;
+  readonly fetch?: typeof fetch;
+};
 export type PersonalCloudConnection = {
   /** Already authenticated product client. The session owner retains and retires it. */
   readonly client: {
@@ -222,19 +241,27 @@ export type PersonalCloudConnection = {
     ): Promise<FunctionReturnType<A>>;
   };
   readonly remoteMachineEndpoints?: { deploymentUrl: string; ingressUrl: string };
+  readonly snapshotRoutes?: SnapshotRoutesConfig;
   readonly currentAccount: () => Effect.Effect<string | null, unknown>;
 };
 
 /** Retry only explicit gateway failures, before mapping away transport details. */
-const isTransientGatewayError = (cause: unknown): boolean => {
+export const isTransientGatewayError = (cause: unknown): boolean => {
   if (
     refusalCode(cause) !== null ||
     cause instanceof BackendError ||
-    cause instanceof BackendRefusal
+    cause instanceof BackendRefusal ||
+    cause instanceof ConvexError
   )
     return false;
   if (typeof cause !== 'object' || cause === null) return false;
-  const error = cause as { status?: unknown; statusCode?: unknown; message?: unknown };
+  const error = cause as {
+    status?: unknown;
+    statusCode?: unknown;
+    message?: unknown;
+    name?: unknown;
+  };
+  if (error.name === 'AbortError') return false;
   if (typeof error.message === 'string' && /e2ee_[a-z0-9_-]+/.test(error.message)) return false;
   const status = error.status ?? error.statusCode;
   if (status !== undefined) return isTransientGatewayStatus(status);
@@ -246,11 +273,11 @@ const isTransientGatewayError = (cause: unknown): boolean => {
   return reported !== null && isTransientGatewayStatus(Number(reported[1]));
 };
 
-export const gatewayRequest = (
-  work: () => Promise<unknown>,
+export const gatewayRequest = <A>(
+  work: () => Promise<A>,
   guard: Effect.Effect<unknown, unknown>,
   backoff: readonly number[] = TRANSIENT_GATEWAY_RETRY_DELAYS_MS
-): Effect.Effect<unknown, unknown> =>
+): Effect.Effect<A, unknown> =>
   Effect.gen(function* () {
     const delays = backoff.slice(0, TRANSIENT_GATEWAY_RETRY_DELAYS_MS.length);
     for (let attempt = 0; ; attempt++) {
@@ -258,11 +285,14 @@ export const gatewayRequest = (
       const result = yield* Effect.result(
         Effect.tryPromise({ try: work, catch: (cause) => cause })
       );
+      yield* guard;
       if (Result.isSuccess(result)) return result.success;
       if (!isTransientGatewayError(result.failure) || attempt >= delays.length)
         return yield* Effect.fail(result.failure);
       const delay = delays[attempt];
-      yield* Effect.sleep(Number.isFinite(delay) && delay >= 0 ? delay : 0);
+      yield* Effect.sleep(
+        Number.isFinite(delay) && delay >= 0 ? transientGatewayRetryDelayMs(delay) : 0
+      );
     }
   });
 
@@ -275,6 +305,14 @@ export function makePersonalCloudNetwork(
     readonly requestTimeoutMs?: number;
     readonly retryBackoffMs?: readonly number[];
     readonly genesisRecordHex?: string;
+    /** Checkpoint snapshot HTTP routes for {@link LedgerJoinSource}; without them `readSnapshot` fails. */
+    readonly snapshotRoutes?: {
+      /** The deployment's HTTP origin. */
+      readonly origin: string;
+      /** Current account session token, sent with this device's credential. */
+      readonly sessionToken: () => Effect.Effect<string | null, unknown>;
+      readonly fetch?: typeof fetch;
+    };
   }
 ) {
   const { client, currentAccount } = input;
@@ -297,8 +335,8 @@ export function makePersonalCloudNetwork(
   const inlineMailboxPut = makeInlineMailboxPut();
   const inlineMailboxFetch = makeInlineMailboxFetch();
   const batchMailboxStatus = makeBatchMailboxStatus();
-  const selfStatusCache = makeMailboxStatusCache({ ttlMs: 1000 });
-  const withinRoundCache = makeMailboxStatusCache({ ttlMs: 200 });
+  const selfStatusCache = makeMailboxStatusCache({ ttlMs: 5_000 });
+  const withinRoundCache = makeMailboxStatusCache({ ttlMs: 5_000 });
   const selfRecipients = new Map<string, string>();
   const inlineStageGroup = makeInlineStageGroup();
   const inlineMailboxReads = new Map<string, string>();
@@ -309,7 +347,13 @@ export function makePersonalCloudNetwork(
     return /Could not find public function|ArgumentValidationError/.test(message);
   };
   const guard = Effect.fnUntraced(function* () {
-    if ((yield* currentAccount()) !== scope.accountId) return yield* failure('unauthorized');
+    const account = yield* currentAccount().pipe(
+      Effect.timeoutOrElse({
+        duration: requestTimeout,
+        orElse: () => Effect.fail(failure('unavailable')),
+      })
+    );
+    if (account !== scope.accountId) return yield* failure('unauthorized');
     return undefined;
   });
   const guarded = <A>(effect: Effect.Effect<A, BackendError>): Effect.Effect<A, BackendError> =>
@@ -354,9 +398,26 @@ export function makePersonalCloudNetwork(
   const boundRequest = <A>(work: () => Promise<unknown>, schema: z.ZodType<A>) =>
     request(work, schema, true);
   const access = (credential: string) => ({ workspaceId: scope.workspaceId, credential });
-  const history = (args: Omit<E2eeWorkspaceHistoryRequest, 'workspaceId' | 'cliToken'> = {}) =>
+  /** One position-paged history page: a first page sends `fromIndex` or `after`, a
+   * continuation only the previous page's `cursor`. */
+  const history = (
+    args: { credential?: string; limit?: number } & (
+      | { fromIndex: number }
+      | { after: string }
+      | { cursor: string }
+    )
+  ) =>
     request(
-      () => client.action(api.e2eeWorkspaces.history, { ...args, workspaceId: scope.workspaceId }),
+      () =>
+        client.action(api.e2eeWorkspaces.history, {
+          ...args,
+          ...('cursor' in args
+            ? args.limit !== undefined
+              ? { limit: args.limit }
+              : {}
+            : { limit: args.limit ?? E2EE_HISTORY_MAX_PAGE_RECORDS }),
+          workspaceId: scope.workspaceId,
+        }),
       historyPage,
       args.credential !== undefined
     ).pipe(
@@ -372,10 +433,10 @@ export function makePersonalCloudNetwork(
     let fixed: z.infer<typeof checkpoint> | undefined;
     let count = 0,
       size = 0;
-    for (let i = 0; i < 256; i++) {
+    while (true) {
       const page = yield* history({
         ...(credential ? { credential } : {}),
-        ...(cursor ? { cursor, checkpoint: fixed! } : {}),
+        ...(cursor ? { cursor } : { fromIndex: 0 }),
       });
       fixed ??= page.checkpoint;
       if (
@@ -386,7 +447,7 @@ export function makePersonalCloudNetwork(
         return yield* failure();
       count += page.recordsHex.length;
       size += page.recordsHex.reduce((n, r) => n + r.length / 2, 0);
-      if (count > fixed.length || size > 32 * 1024 * 1024) return yield* failure();
+      if (count > fixed.length || size > MAX_BUFFERED_HISTORY_BYTES) return yield* failure();
       pages.push(page);
       if (page.nextCursor === null) {
         if (count !== fixed.length) return yield* failure();
@@ -395,7 +456,6 @@ export function makePersonalCloudNetwork(
       if (!page.recordsHex.length || page.nextCursor === cursor) return yield* failure();
       cursor = page.nextCursor;
     }
-    return yield* failure();
   });
   const remote: PersonalHostRemote['Service'] = {
     accountId: scope.accountId,
@@ -465,23 +525,19 @@ export function makePersonalCloudNetwork(
           genesisHash,
           requestHex: original.requestHex,
         };
-        if (reply.status === 'published') {
-          if (!reply.invitationHex) return yield* failure();
-          const replacement = input.replacement ? yield* input.replacement(original) : false;
+        if (reply.status === 'admitted' || reply.status === 'published') {
           return {
             ...response,
             status: 'approved' as const,
-            invitationHex: reply.invitationHex,
-            ...(replacement ? { history: yield* allHistory() } : {}),
           };
         }
-        // An admission reservation/ledger projection without endorsed original is not approval.
         return {
           ...response,
-          status: reply.status === 'admitted' ? 'admitting' : reply.status,
+          status: reply.status,
         } as PersonalExchangeResponse;
       });
     },
+    joinSource: (credential) => ledger(hex(credential)).join,
   };
   function checkJoin(reply: z.infer<typeof join>, original: PersonalExchange) {
     return reply.accountId === scope.accountId &&
@@ -502,39 +558,42 @@ export function makePersonalCloudNetwork(
     try {
       const { request, credentialHash } = decodeMemberKeyPackage(keyPackageHex);
       memberCredentials.set(
-        `${hex(request.requestId.toBytes())}:${hex(request.signingPublicKey.toBytes())}`,
+        `${hex(request.requestId.toBytes())}:${hex(request.keyBundle.transportPublicKey)}`,
         credentialHash
       );
     } catch {
       // A malformed package is refused by the session itself; it never gains a hash.
     }
   };
-  /** A revoked device's credential no longer reads history, but the signed record that
-   * revoked it must still reach this device: only after `e2ee_device_revoked` from the
-   * credential-bound read, read the same history under the account session. Every record is
-   * still verified against the pinned genesis by the ledger owner; the relay chooses nothing.
-   * If that read fails too, the credential's refusal remains the failure. */
-  const fallback = <A>(
-    read: (bound: { credential?: string }) => Effect.Effect<A, BackendError>,
-    credential: string
-  ) =>
-    read({ credential }).pipe(
-      Effect.catchIf(
-        (error) => accessRefusal(error)?.code === 'e2ee_device_revoked',
-        (refused) => read({}).pipe(Effect.mapError(() => refused))
-      )
-    );
+  const snapshotRoutes = input.snapshotRoutes && { ...input.snapshotRoutes };
+  const snapshotDownloader = createSnapshotDownloader();
   const ledger = (
     credential: string
-  ): { source: LedgerFeedSource['Service']; log: LedgerLog['Service'] } => {
+  ): {
+    source: LedgerFeedSource['Service'];
+    log: LedgerLog['Service'];
+    join: LedgerJoinSource['Service'];
+  } => {
     let inline: z.infer<typeof historyPage> | undefined;
     let lastRead: z.infer<typeof historyPage> | undefined;
+    let pendingCursor:
+      | {
+          readonly position: string;
+          readonly cursor: string;
+          readonly checkpoint: { readonly headHash: string; readonly length: number };
+          readonly expectedStart: number;
+        }
+      | undefined;
     return {
       source: {
-        readAfter: (offset) =>
+        readAfter: (offset, options) =>
           Effect.suspend(() => {
+            if (options?.maxRecords !== undefined) {
+              if (!Number.isSafeInteger(options.maxRecords) || options.maxRecords < 1)
+                return Effect.fail(new LedgerFeedError({ code: 'read-too-large' }));
+            }
             // Only the next read may borrow this hint. LedgerFeed still verifies and
-            // persists every original; a miss keeps the ordinary credential fallback.
+            // persists every original; a miss reads under the credential.
             const page = inline;
             inline = undefined;
             const bootstrap =
@@ -545,28 +604,89 @@ export function makePersonalCloudNetwork(
             const matched =
               page &&
               (bootstrap || offset.startsWith(`p1:${scope.workspaceId}:${page.startIndex}:`));
+            const activeContinuation =
+              !matched && pendingCursor && pendingCursor.position === offset
+                ? pendingCursor
+                : undefined;
+            const continuation = activeContinuation?.cursor;
+            const requestLimit =
+              options?.maxRecords !== undefined
+                ? Math.min(E2EE_HISTORY_MAX_PAGE_RECORDS, options.maxRecords)
+                : undefined;
             return (
               matched
                 ? guard().pipe(Effect.as(page))
-                : fallback(
-                    (bound) => history({ ...bound, ...(offset === '-1' ? {} : { after: offset }) }),
-                    credential
-                  )
+                : history({
+                    credential,
+                    ...(continuation !== undefined
+                      ? {
+                          cursor: continuation,
+                          ...(requestLimit !== undefined ? { limit: requestLimit } : {}),
+                        }
+                      : offset === '-1'
+                        ? {
+                            fromIndex: 0,
+                            ...(requestLimit !== undefined ? { limit: requestLimit } : {}),
+                          }
+                        : {
+                            after: offset,
+                            ...(requestLimit !== undefined ? { limit: requestLimit } : {}),
+                          }),
+                  })
             ).pipe(
-              Effect.map((value) => {
+              Effect.flatMap((value) => {
+                if (requestLimit !== undefined && value.recordsHex.length > requestLimit) {
+                  return Effect.fail(new LedgerFeedError({ code: 'read-too-large' }));
+                }
+                const checkpointHead = Bytes.recordHash(raw(value.checkpoint.headHash));
+                const endIndex = value.startIndex + value.recordsHex.length;
+                if (
+                  Result.isFailure(checkpointHead) ||
+                  !Number.isSafeInteger(value.startIndex) ||
+                  value.startIndex < 0 ||
+                  !Number.isSafeInteger(value.checkpoint.length) ||
+                  value.checkpoint.length < endIndex
+                ) {
+                  pendingCursor = undefined;
+                  return Effect.fail(new LedgerFeedError({ code: 'invalid-frame' }));
+                }
+                if (activeContinuation && value.startIndex !== activeContinuation.expectedStart) {
+                  pendingCursor = undefined;
+                  return Effect.fail(new LedgerFeedError({ code: 'conflict' }));
+                }
+                if (value.nextCursor === null && endIndex !== value.checkpoint.length) {
+                  pendingCursor = undefined;
+                  return Effect.fail(new LedgerFeedError({ code: 'conflict' }));
+                }
+                const decoded = bootstrap
+                  ? [verifiedGenesisRecord!.slice(), ...value.recordsHex.map(raw)]
+                  : value.recordsHex.map(raw);
                 lastRead = value;
-                return {
+                pendingCursor =
+                  value.nextCursor !== null
+                    ? {
+                        position: value.position,
+                        cursor: value.nextCursor,
+                        checkpoint: value.checkpoint,
+                        expectedStart: endIndex,
+                      }
+                    : undefined;
+                return Effect.succeed({
                   requestOffset: offset,
                   nextOffset: value.position,
-                  records: bootstrap
-                    ? [verifiedGenesisRecord!.slice(), ...value.recordsHex.map(raw)]
-                    : value.recordsHex.map(raw),
+                  records: decoded,
                   upToDate: value.nextCursor === null,
-                };
+                  startIndex: bootstrap ? 0 : value.startIndex,
+                  checkpoint: {
+                    head: checkpointHead.success,
+                    length: value.checkpoint.length,
+                  },
+                });
               })
             );
           }).pipe(
             Effect.mapError((error) => {
+              if (error instanceof LedgerFeedError) return error;
               const refused = accessRefusal(error);
               return new LedgerFeedError({
                 code: 'native-unavailable',
@@ -580,62 +700,62 @@ export function makePersonalCloudNetwork(
           Effect.gen(function* () {
             yield* guard();
             if (!anchor.equals(scope.genesis)) return yield* failure();
+            const isMatchingSuffixPage = (
+              page: z.infer<typeof historyPage>,
+              expectedStartIndex: number,
+              expectedCheckpoint?: z.infer<typeof checkpoint>
+            ) =>
+              page.workspaceId === scope.workspaceId &&
+              page.genesisHash === genesisHash &&
+              page.startIndex === expectedStartIndex &&
+              (!expectedCheckpoint ||
+                (page.checkpoint.length === expectedCheckpoint.length &&
+                  page.checkpoint.headHash === expectedCheckpoint.headHash));
             const previous = lastRead;
-            if (
-              !previous ||
-              previous.startIndex + previous.recordsHex.length !== base.length ||
-              previous.checkpoint.length !== base.length ||
-              previous.checkpoint.headHash !== hex(base.head.toBytes())
-            ) {
-              const pages = yield* fallback((bound) => allHistory(bound.credential), credential);
-              const records = pages.flatMap((page) => page.recordsHex.map(raw));
-              if (
-                !records[base.length - 1] ||
-                !hashRecordBytes(records[base.length - 1]!).equals(base.head)
-              )
-                return yield* failure();
-              return {
-                records: records.slice(base.length),
-                checkpoint: {
-                  length: pages[0]!.checkpoint.length,
-                  head: Result.getOrThrow(Bytes.recordHash(raw(pages[0]!.checkpoint.headHash))),
-                },
-              };
-            }
+            const after =
+              previous &&
+              previous.startIndex + previous.recordsHex.length === base.length &&
+              previous.checkpoint.length === base.length &&
+              previous.checkpoint.headHash === hex(base.head.toBytes())
+                ? previous.position
+                : undefined;
             const records: Uint8Array[] = [];
             let cursor: string | undefined;
             let fixed: z.infer<typeof checkpoint> | undefined;
             let size = 0;
-            for (let i = 0; i < 256; i++) {
-              const hint = i === 0 && inline?.startIndex === base.length ? inline : undefined;
+            let pageIndex = 0;
+            while (true) {
+              const hint =
+                pageIndex === 0 &&
+                inline &&
+                isMatchingSuffixPage(inline, base.length) &&
+                (after !== undefined ||
+                  (inline.nextCursor === null &&
+                    inline.startIndex + inline.recordsHex.length === inline.checkpoint.length))
+                  ? inline
+                  : undefined;
               const page =
                 hint ??
-                (yield* fallback(
-                  (bound) =>
-                    history({
-                      ...bound,
-                      ...(cursor ? { cursor, checkpoint: fixed! } : { after: previous.position }),
-                    }),
-                  credential
-                ));
+                (yield* history({
+                  credential,
+                  ...(cursor
+                    ? { cursor }
+                    : after !== undefined
+                      ? { after }
+                      : { fromIndex: base.length }),
+                }));
               fixed ??= page.checkpoint;
-              if (
-                page.workspaceId !== scope.workspaceId ||
-                page.genesisHash !== genesisHash ||
-                page.startIndex !== base.length + records.length ||
-                page.checkpoint.length !== fixed.length ||
-                page.checkpoint.headHash !== fixed.headHash
-              )
+              if (!isMatchingSuffixPage(page, base.length + records.length, fixed))
                 return yield* failure();
               for (const record of page.recordsHex) {
                 size += record.length / 2;
-                if (size > 32 * 1024 * 1024) return yield* failure();
+                if (size > MAX_BUFFERED_HISTORY_BYTES) return yield* failure();
                 records.push(raw(record));
               }
               if (base.length + records.length > fixed.length) return yield* failure();
               if (page.nextCursor === null) {
                 // The session's normal feed refresh consumes and verifies this page too.
-                if (i === 0) inline = page;
+                if (pageIndex === 0) inline = page;
                 return {
                   records,
                   checkpoint: {
@@ -644,13 +764,14 @@ export function makePersonalCloudNetwork(
                   },
                 };
               }
+              if (!page.recordsHex.length || page.nextCursor === cursor) return yield* failure();
               cursor = page.nextCursor;
+              pageIndex++;
             }
-            return yield* failure();
           }).pipe(Effect.mapError(() => new LedgerLogError({}))),
         read: (anchor) => {
           if (!anchor.equals(scope.genesis)) return Effect.fail(new LedgerLogError({}));
-          return fallback((bound) => allHistory(bound.credential), credential).pipe(
+          return allHistory(credential).pipe(
             Effect.map((pages) => ({
               records: pages.flatMap((p) => p.recordsHex.map(raw)),
               checkpoint: {
@@ -661,7 +782,7 @@ export function makePersonalCloudNetwork(
             Effect.mapError(() => new LedgerLogError({}))
           );
         },
-        appendCas: (anchor, expected, body) => {
+        appendCas: (anchor, expected, body, evidence) => {
           const original = hex(body);
           return Effect.gen(function* () {
             inline = undefined;
@@ -677,7 +798,7 @@ export function makePersonalCloudNetwork(
             const credentialHash =
               operation.type === 'admitMember'
                 ? memberCredentials.get(
-                    `${hex(operation.request.requestId.toBytes())}:${hex(operation.request.signingPublicKey.toBytes())}`
+                    `${hex(operation.request.requestId.toBytes())}:${hex(operation.request.keyBundle.transportPublicKey)}`
                   )
                 : undefined;
             if (operation.type === 'admitMember' && !credentialHash) return yield* failure();
@@ -687,6 +808,7 @@ export function makePersonalCloudNetwork(
                   workspaceId: scope.workspaceId,
                   requestId: id,
                   recordHex: original,
+                  ...(evidence ? { evidenceHex: hex(evidence) } : {}),
                   ...(credentialHash ? { credentialHash } : {}),
                 }),
               z.object({
@@ -727,6 +849,60 @@ export function makePersonalCloudNetwork(
           );
         },
       },
+      join: {
+        readRecords: (fromIndex, limit) =>
+          history({ ...(credential ? { credential } : {}), fromIndex, limit }).pipe(
+            Effect.flatMap((page) =>
+              page.startIndex === fromIndex &&
+              page.recordsHex.length <= limit &&
+              fromIndex + page.recordsHex.length <= page.checkpoint.length
+                ? Effect.succeed({
+                    records: page.recordsHex.map(raw),
+                    tip: {
+                      length: page.checkpoint.length,
+                      head: Result.getOrThrow(Bytes.recordHash(raw(page.checkpoint.headHash))),
+                    },
+                    nextOffset: page.position,
+                  })
+                : Effect.fail(failure())
+            ),
+            Effect.mapError((error) => {
+              const refused = accessRefusal(error);
+              return new LedgerLogError(refused ? { cause: refused } : {});
+            })
+          ),
+        readSnapshot: (stateDigest, budget) => {
+          const digest = stateDigest.toBytes();
+          return Effect.gen(function* () {
+            if (!snapshotRoutes) return yield* new LedgerLogError({});
+            yield* guard().pipe(Effect.mapError(() => new LedgerLogError({})));
+            const sessionToken = yield* snapshotRoutes
+              .sessionToken()
+              .pipe(Effect.mapError(() => new LedgerLogError({})));
+            const digestHex = hex(digest);
+            const access: SnapshotRouteAccess = {
+              origin: snapshotRoutes.origin,
+              workspaceId: scope.workspaceId,
+              stateDigest: digestHex,
+              ...(credential ? { credential } : {}),
+              ...(sessionToken ? { sessionToken } : {}),
+              ...(snapshotRoutes.fetch ? { fetch: snapshotRoutes.fetch } : {}),
+            };
+            return yield* snapshotDownloader
+              .download({
+                key: `${credential}\0${digestHex}`,
+                access,
+                expectedStateDigest: digest,
+                budget,
+                guard: () =>
+                  guard().pipe(
+                    Effect.mapError(() => new SnapshotReadError({ code: 'unavailable' }))
+                  ),
+              })
+              .pipe(Effect.mapError((cause) => new LedgerLogError({ cause })));
+          });
+        },
+      },
     };
   };
   const mailbox = (credential: string): KeyMailbox['Service'] => {
@@ -746,17 +922,21 @@ export function makePersonalCloudNetwork(
     return {
       put: (id, frame) => {
         const frameHex = hex(frame);
-        return Effect.suspend(() => {
-          selfStatusCache.invalidateAccess(device);
-          withinRoundCache.invalidateAccess(device);
-          return boundRequest(
+        return Effect.suspend(() =>
+          boundRequest(
             () =>
               inlineMailboxPut({ ...device, id, frameHex }, (args) =>
                 client.mutation(api.e2eeMailbox.put, args)
               ),
-            z.union([z.null(), z.object({ frameHex: bytes(512), slot: mailboxStatus })])
-          );
-        }).pipe(
+            z.union([z.null(), z.object({ frameHex: bytes(2048), slot: mailboxStatus })])
+          )
+        ).pipe(
+          Effect.tapError(() =>
+            Effect.sync(() => {
+              selfStatusCache.invalidateAccess(device);
+              withinRoundCache.invalidateAccess(device);
+            })
+          ),
           Effect.tap((receipt) =>
             Effect.sync(() => {
               if (receipt !== null) {
@@ -783,7 +963,7 @@ export function makePersonalCloudNetwork(
           }
           return boundRequest(
             () => client.query(api.e2eeMailbox.read, { ...device, id }),
-            bytes(512).nullable()
+            bytes(2048).nullable()
           ).pipe(Effect.map((value) => (value === null ? null : raw(value))));
         }),
       fetch: (epoch, cursor, limit) =>
@@ -793,7 +973,7 @@ export function makePersonalCloudNetwork(
               client.query(api.e2eeMailbox.fetch, args)
             ),
           z.object({
-            items: z.array(z.object({ sender: hash, frameHex: bytes(512) })).max(100),
+            items: z.array(z.object({ sender: hash, frameHex: bytes(2048) })).max(100),
             next: z
               .string()
               .regex(/^[0-9a-f]{64}:[0-9a-f]{64}$/)
@@ -826,7 +1006,19 @@ export function makePersonalCloudNetwork(
           if (inlineMailboxStatuses.has(key)) {
             const cached = inlineMailboxStatuses.get(key)!;
             inlineMailboxStatuses.delete(key);
-            return guarded(verifyStatus(captured, cached));
+            return guarded(
+              verifyStatus(captured, cached).pipe(
+                Effect.tap((verified) =>
+                  Effect.sync(() => {
+                    if (captured.recipient === selfRecipients.get(credential)) {
+                      selfStatusCache.set(device, verified);
+                    } else {
+                      withinRoundCache.set(device, verified);
+                    }
+                  })
+                )
+              )
+            );
           }
           const cachedStatus =
             selfStatusCache.get(device, captured) ?? withinRoundCache.get(device, captured);
@@ -834,12 +1026,10 @@ export function makePersonalCloudNetwork(
           return Effect.tryPromise({
             try: (signal) => {
               if (signal.aborted) return Promise.reject(failure('unavailable'));
-              let usedSingle = false;
               const promise = batchMailboxStatus(
                 { ...device, slot: captured },
                 {
                   single: async (args) => {
-                    usedSingle = true;
                     const exit = await Effect.runPromiseExit(
                       boundRequest(() => client.query(api.e2eeMailbox.status, args), mailboxStatus)
                     );
@@ -867,12 +1057,10 @@ export function makePersonalCloudNetwork(
                   },
                 }
               ).then((value) => {
-                if (usedSingle) {
-                  if (captured.recipient === selfRecipients.get(credential)) {
-                    selfStatusCache.set(device, value);
-                  } else {
-                    withinRoundCache.set(device, value);
-                  }
+                if (captured.recipient === selfRecipients.get(credential)) {
+                  selfStatusCache.set(device, value);
+                } else {
+                  withinRoundCache.set(device, value);
                 }
                 return value;
               });
@@ -1188,12 +1376,13 @@ export function makePersonalCloudNetwork(
       ),
     /** Joining side, under the account login: this device has no admitted credential yet.
      * Replies are untrusted until the host compares them with its retained original. */
-    submit: (input: { token: string; keyPackageHex: string }) =>
+    submit: (input: { token: string; keyPackageHex: string; requestMac?: string }) =>
       request(
         () =>
           client.mutation(api.e2eeMembers.submit, {
             token: input.token,
             keyPackageHex: input.keyPackageHex,
+            ...(input.requestMac === undefined ? {} : { requestMac: input.requestMac }),
           }),
         memberRequest
       ).pipe(Effect.flatMap(sameWorkspace)),
@@ -1210,12 +1399,13 @@ export function makePersonalCloudNetwork(
         : Effect.fail(failure('unauthorized')),
     /** Joining side, under the account login: retire this account's ended request before
      * joining from another invitation. Only `cancelled` lets the host settle the old one. */
-    retire: (input: { token: string; keyPackageHex: string }) =>
+    retire: (input: { token: string; keyPackageHex: string; cancelPending?: boolean }) =>
       request(
         () =>
           client.mutation(api.e2eeMembers.retire, {
             token: input.token,
             keyPackageHex: input.keyPackageHex,
+            ...(input.cancelPending ? { cancelPending: true } : {}),
           }),
         z.object({
           state: z.enum(['pending', 'admitting', 'committed', 'rejected', 'cancelled']),
@@ -1278,25 +1468,25 @@ export function makePersonalCloudNetwork(
       pairingRequest(
         input,
         (original) => client.mutation(api.e2eeMachinePairing.begin, original),
-        RemoteMachineStatusSchema
+        RemoteMachineStatusV2Schema
       ),
     inspect: (input) =>
       pairingRequest(
         input,
         (original) => client.query(api.e2eeMachinePairing.inspect, original),
-        RemoteMachineStatusSchema
+        RemoteMachineStatusV2Schema
       ),
     authorizeExisting: (input) =>
       pairingRequest(
         input,
         (original) => client.mutation(api.e2eeMachinePairing.authorizeExisting, original),
-        RemoteMachineStatusSchema
+        RemoteMachineStatusV2Schema
       ),
     cancel: (input) =>
       pairingRequest(
         input,
         (original) => client.mutation(api.e2eeMachinePairing.cancel, original),
-        RemoteMachineStatusSchema
+        RemoteMachineStatusV2Schema
       ),
     append: (input) =>
       input.workspaceId === scope.workspaceId

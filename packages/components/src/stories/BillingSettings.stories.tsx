@@ -134,6 +134,7 @@ const paidOverview: BillingOverviewData = {
   currentPeriodEnd: Date.now() + 21 * DAY,
   seatCount: 5,
   canManageBilling: true,
+  billingDetailsPortalSupported: true,
   pricing: {
     monthlyAmountCents: 1000,
     yearlyAmountCents: 9600,
@@ -197,6 +198,7 @@ function Harness({
       onSwitchInterval={() => {}}
       switchIntervalPending={switchIntervalPending}
       onPaymentMethod={() => {}}
+      onBillingDetails={() => {}}
       onCancelSubscription={() => {}}
       onResumeSubscription={() => {}}
       onRedeemCode={() => {}}
@@ -220,6 +222,16 @@ type Story = StoryObj<typeof Harness>;
 
 export const Unavailable: Story = { args: { overview: null } };
 export const Free: Story = { args: { overview: freeOverview } };
+
+export const MonthlyDiscount: Story = {
+  args: {
+    overview: {
+      ...freeOverview,
+      monthlyDiscount: { startsAt: Date.UTC(2026, 11, 1), pending: false, standardMonthly: 1000 },
+      pricing: { ...freeOverview.pricing, monthlyAmountCents: 700 },
+    },
+  },
+};
 
 export const FreeNearLimit: Story = {
   // Above the 0.8 "near limit" threshold whatever the free cap is set to.
@@ -430,6 +442,34 @@ export const PaidYearly: Story = {
   args: {
     overview: { ...paidOverview, billingInterval: 'year' },
     invoices: mockInvoices,
+  },
+};
+
+export const PaidYearlyWithStackedGift: Story = {
+  args: {
+    overview: {
+      ...paidOverview,
+      billingInterval: 'year',
+      currentPeriodEnd: Date.now() + 300 * DAY,
+      promotionalEntitlementEndsAt: Date.now() + 330 * DAY,
+      giftStartsAt: Date.now() + 300 * DAY,
+      giftEndsAt: Date.now() + 330 * DAY,
+      nextBillingAt: Date.now() + 330 * DAY,
+      autoRenewAfterGift: true,
+      scheduledBillingInterval: 'year',
+      scheduleManaged: true,
+      seatCount: 1,
+    },
+    invoices: mockInvoices,
+    upcomingInvoice: {
+      amountDue: 0,
+      currency: 'USD',
+      expectedAt: Date.now() + 300 * DAY,
+      renewal: { amount: 1000, quantity: 1 },
+      discount: { amount: -1000 },
+      adjustment: null,
+      creditApplied: null,
+    },
   },
 };
 

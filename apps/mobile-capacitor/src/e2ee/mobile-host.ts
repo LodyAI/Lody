@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import { Context, Effect, Layer } from 'effect';
 import {
   personalCloudHostPorts,
@@ -13,6 +14,7 @@ import {
 import { ClientCustodyError, LedgerFeedStore, WorkspaceScope } from '@lody/e2ee-core/services';
 import { indexedDbClientStores } from '@lody/e2ee-core/adapters/indexeddb';
 import { verifyPersonalOffer } from '@lody/e2ee-client';
+import { normalizeHttpsOrigin } from '@lody/shared/e2ee-remote-pairing';
 import type {
   E2eeRuntimeFactory,
   E2eeWorkspacePrepareInput,
@@ -23,6 +25,12 @@ import { nativeCustody, type NativeKekBridge } from './native-custody';
 import { nativeKekBridge } from './native-bridge';
 import { nativeIrohPort } from './iroh-bridge';
 
+/** Shown by an approving device until the native shell has reported its model. */
+const mobileDeviceName = () => {
+  const platform = Capacitor.getPlatform();
+  return platform === 'ios' ? 'Lody iOS' : platform === 'android' ? 'Lody Android' : 'Lody mobile';
+};
+
 const fail = (reason: ClientCustodyError['reason']) => new ClientCustodyError({ reason });
 
 /** Native app composition; never activates WebCrypto custody or node:sqlite. */
@@ -30,9 +38,12 @@ export function mobilePersonalHost(
   client: PersonalCloudConnection['client'],
   run: PersonalEntryOptions['run'],
   plugin: NativeKekBridge | undefined = nativeKekBridge(),
-  /** Owning tests only: inject the account-pairing key-delivery retry clock. */
-  testing: {
+  options: {
+    /** This phone's model and OS, once the native shell has reported them. */
+    deviceLabel?: () => string | undefined;
+    /** Owning tests only: inject the account-pairing key-delivery retry clock. */
     keyDeliveryRetry?: NonNullable<PersonalEntryOptions['accountPairing']>['keyDeliveryRetry'];
+    snapshotRoutes?: PersonalCloudConnection['snapshotRoutes'];
   } = {},
   iroh: ReturnType<typeof nativeIrohPort> = nativeIrohPort()
 ) {
@@ -48,7 +59,10 @@ export function mobilePersonalHost(
       }),
   };
   const stores = new Map<string, ReturnType<typeof makePersonalAccountPairingStore>>();
-  const pairingPorts = makePersonalCloudAccountPairingPorts(connection);
+  const pairingPorts = makePersonalCloudAccountPairingPorts({
+    ...connection,
+    ...(options.snapshotRoutes ? { snapshotRoutes: options.snapshotRoutes } : {}),
+  });
   const creations = new Map<string, ReturnType<typeof portableCreation>>();
   const pendingNames = new Map<string, string>();
   const workspaceNames = new Map<string, string>();
@@ -60,6 +74,7 @@ export function mobilePersonalHost(
         namespace: 'mobile',
         protection: 'os-keystore',
         client,
+        ...(options.snapshotRoutes ? { snapshotRoutes: options.snapshotRoutes } : {}),
         custody: (binding, databaseName) => {
           const bridge = plugin;
           if (!bridge) return Layer.effectContext(Effect.fail(fail('unavailable')));
@@ -70,19 +85,25 @@ export function mobilePersonalHost(
     }
     return creation;
   };
+  const deploymentUrl = normalizeHttpsOrigin(import.meta.env.VITE_CONVEX_DEPLOY_URL);
+  const ingressUrl = normalizeHttpsOrigin(import.meta.env.VITE_SERVER_URL);
+  const remoteMachineEndpoints =
+    deploymentUrl && ingressUrl ? { deploymentUrl, ingressUrl } : undefined;
   const entry = personalEntry({
     run,
-    remoteMachineEndpoints: {
-      deploymentUrl: import.meta.env.VITE_CONVEX_DEPLOY_URL ?? '',
-      ingressUrl: import.meta.env.VITE_SERVER_URL ?? '',
-    },
+    ...(remoteMachineEndpoints ? { remoteMachineEndpoints } : {}),
     ...(iroh ? { iroh: true } : {}),
     pins: personalEntryPins('lody-e2ee:mobile:v1:entry-pins'),
     ports: (input) => {
       const bridge = plugin;
       if (!bridge) return Layer.effectContext(Effect.fail(fail('unavailable')));
       return personalCloudHostPorts(
-        { ...input, platformNamespace: 'mobile', client },
+        {
+          ...input,
+          platformNamespace: 'mobile',
+          client,
+          ...(options.snapshotRoutes ? { snapshotRoutes: options.snapshotRoutes } : {}),
+        },
         {
           protection: 'os-keystore',
           ...(iroh ? { iroh } : {}),
@@ -111,7 +132,8 @@ export function mobilePersonalHost(
         return store;
       },
       relay: pairingPorts.relay,
-      deviceName: 'Lody mobile',
+      deviceName: mobileDeviceName(),
+      deviceLabel: options.deviceLabel ?? (() => undefined),
       appendRecord: pairingPorts.appendRecord,
       historyBatch: pairingPorts.historyBatch,
       appendRecordsBatch: pairingPorts.appendRecordsBatch,
@@ -125,8 +147,11 @@ export function mobilePersonalHost(
         },
         history: pairingPorts.requester.history,
         historyBatch: pairingPorts.requester.historyBatch,
+        ...(pairingPorts.requester.joinSource
+          ? { joinSource: pairingPorts.requester.joinSource }
+          : {}),
       },
-      ...(testing.keyDeliveryRetry ? { keyDeliveryRetry: testing.keyDeliveryRetry } : {}),
+      ...(options.keyDeliveryRetry ? { keyDeliveryRetry: options.keyDeliveryRetry } : {}),
     },
     ledgerRecords: (accountId, offer) => (view) =>
       Effect.scoped(

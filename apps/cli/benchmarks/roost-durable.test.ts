@@ -301,9 +301,9 @@ it('measures durable long-conversation writes and windowed reads', async () => {
         });
         samples.push(measured.ms);
         cursor = measured.value.cursor;
-        end = measured.value.startPosition;
+        end = measured.value.startPosition ?? (cursor !== null ? 1 : 0);
         memory();
-      } while (end > 0);
+      } while (cursor !== null || end > 0);
       expect(ids.length).toBe(rounds * 2);
       expect(new Set(ids).size).toBe(ids.length);
       expect([...ids].sort()).toEqual(

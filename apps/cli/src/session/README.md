@@ -103,6 +103,20 @@ A notification failure cannot replay Agent execution.
 - `session-dispatch-logic.ts` — pure decision functions for the watcher (testable).
 - `roost-node-session.ts` — owns Roost history reads/writes and its bounded active-branch
   page cache; `roost-session-backend.ts` joins it to the existing Loro control plane.
+- `roost-streams-sync.ts` — workspace-scoped Native Effect `@loro-dev/streams-crdt/effect`
+  (`makeDurableStream`, explicit mode) bidirectional sync over `roost-node` (`explicit-sync-v1`,
+  `any-owner-v1`, `purge-stream-v1`) on `{workspaceId}:sh:{sessionId}` sharing the workspace
+  Streams token and WebSocket multiplexer (`NO_ECHO`, `ACK.prev_offset`), with SQLite cursor
+  persistence, idle room eviction, and bounded full-replica hole repair.
+- `roost-remote-read-sync.ts` — workspace-scoped Native Effect read-only partial replica sync
+  for remote-owned plaintext Roost sessions over `makeDurableStream` (`tail-join`,
+  `allowMissingStream: true`, on-demand backward paging, same-turn sequence-gap backfill, LRU
+  room cap, idle sweep, terminal 401/403/410 cache purge) in an isolated disposable SQLite cache
+  (`roost-remote-cache.sqlite3`, canonical stream ID `{workspaceId}:sh:{sessionId}`) so
+  remote partial cursors never collide with owned full replicas while matching peer Ed25519 seals.
+- `roost-remote-session.ts` — hybrid Stage 1 daemon backend for remote-owned plaintext Roost
+  sessions: routes all reads and live `observe()` through `RoostRemoteReadSync` (working even
+  when the executing machine is offline) while lazily delegating writes to owner Machine RPC.
 - `roost-content-patches.ts` preserves an existing text node through a verified
   tail-item split; `roost-message-state.ts` preserves an unchanged large patch
   when its array position changes. Both stage and compare the exact final JSON
@@ -120,9 +134,9 @@ A notification failure cannot replay Agent execution.
 - `session-history-owner.ts` — native Effect readiness barrier for history RPC; waits
   for this session's owner/backend metadata and releases its observer on every exit.
 - `roost-rpc-session.ts` — Cloud CLI history services backed by owner RPC;
-  `lib/command-runtime.ts` supplies the same composition for standalone commands and,
-  through `routeRemoteOwnedSessionHistory`, for Sessions the cloud daemon touches on
-  other machines.
+  `lib/command-runtime.ts` supplies this composition for standalone commands, Stage 1
+  encrypted daemon remote sessions, and the lazy write fallback inside
+  `roost-remote-session.ts` for plaintext daemon remote sessions.
 - `turn-history-gate.ts` — ordering barrier for RPC fast-path turns. Created in
   message-handler's `beginConversationTurn`, stored/disposed via `SessionTransientStore` turn
   state; it creates the assistant entry when it opens.
@@ -352,18 +366,26 @@ Renderer side: [packages/components/src/components/ai-gui/AGENTS.md](../../../..
 
 ### Dead turns
 
-Whether the last assistant entry is finished is what clients use to choose Stop and
-queue-versus-send, so an entry that no execution will ever finish keeps a session busy
-forever. Only the owning daemon executes a session; with no live runtime there
-(`SessionExecutionService.closeDeadAssistantTurn` checks the active, current and runtime
-turn under the rewrite lease), the entry is dead:
+The latest unfinished assistant keeps Stop and queue controls available even after
+live presence expires. The owning daemon checks for an execution under the rewrite
+lease in `SessionExecutionService.closeDeadAssistantTurn` before closing that entry.
 
 - Stop on that turn closes it: it cancels a still-unsettled user input, then force-finishes
   the entry. Stop still does not run the queue.
 - A dispatch that settles its input before the prompt (interrupted Inbox input already ended)
   closes the entry a crashed run left open, at that failure point. A `processing` input is
   never closed this way: it still owes its crash-recovery run on the same entry. Dispatch
-  checks do not sweep for dead turns; that would read history on every trigger.
+  checks skip idle scans. A promoted queue row triggers one bounded tail check for an
+  orphaned assistant whose input has already settled.
+- Interrupt & Send targets the observed assistant with `pauseInbox: false`. An
+  ownerless interrupt rechecks the queue immediately. A live owner rechecks on
+  release even if the queue signal arrived while busy. The ACP cancellation and
+  termination waits each use their own five-second budget. Termination success
+  unwinds the owner even if the original prompt never returns. On failure the
+  [availability rule](../../../../.agents/notes/implemented/bug-fix/2026-10-29-inbox-no-durable-block.md)
+  detaches the failed instance before the next run. Cleanup uses only the old handles.
+  CLI callers can use `lody session chat <id> <prompt> --delivery-mode interrupt`.
+  The `interrupt_requested` receipt acknowledges the request only.
 - A process end (crash, kill, or shutdown during a running prompt) leaves the input's
   `processingUserMsgId` claim in Session metadata; shutdown keeps it only when the prompt
   was still in flight and the user had not stopped it. When restart dispatch finds that
@@ -393,6 +415,9 @@ agent's own session file — so `handleTurnError` never sees it. The no-output g
 backstop. It awaits the existing image upload owner before reading the current
 turn's content observation, while that epoch still owns finalization:
 metadata and checklist/status updates cannot make a silent turn successful.
+The ACP v1 driver delivers the already-received update prefix before returning a
+successful prompt response, so an answer queued behind an in-flight notification
+is attributed to the turn before the guard runs.
 Any ACP event still prevents replay. Unobservable state refuses replay and lets
 content settlement fail open; the [ACP contract](../lib/acp/AGENTS.md) owns the
 classification.
@@ -422,29 +447,50 @@ space is still spawned directly. The shell is non-interactive and non-login (`sh
 change its environment. A spawn that still fails answers with a JSON-RPC code instead of a bare
 errno, and its error is recorded as an exit status so no waiter is left pending.
 
-### Imported ACP identity
+### Imported and deferred-fork ACP identity
 
-Continuation and fork use the shared `resolveSessionAcpTargetId` projection: a
-Lody-owned runtime supersedes the immutable imported source; an unresolved source
-history conflict cannot authorize native fork. Import does not fabricate a live
-runtime id. Fork copies an ACP runtime configuration baseline only when it belongs
-to the copied last user turn and source ACP identity, rebasing it to the new native
-session id. Ordinary and worktree forks use the same projection and fence.
+`resolveSessionAcpIdentity` establishes strict precedence: `owned` > `pending-fork` >
+`imported` (unless `sync_conflict`) > `none`. Resume, dispatch `resume`, and native
+archive use `resolveSessionAcpTargetId`, which returns ONLY `owned` or `imported`
+identities and NEVER a `pendingAcpFork.sourceAcpSessionId` — otherwise the child
+session's first turn or archive would mutate the parent's native provider thread.
+Dispatch mode (`create` vs `continue`) checks `resolveSessionAcpIdentity(meta).kind !== 'none'`,
+so a deferred fork still routes into `SessionExecutionService.restoreMissingSession`,
+where `resolveRestoreAcpPlan` materializes `pendingAcpFork` via `forkSessionId` +
+`forkSessionTurnId`. Once ACP returns the child's own id, `setACPSessionId` writes
+`{ acpSessionId, pendingAcpFork: undefined }` atomically. Auth failures preserve
+`pendingAcpFork` without fallback, and empty local history refuses context-free
+replay fallback.
+
+Native fork uses `resolveForkableAcpOrigin`, which accepts `owned`, `imported`, and
+unmaterialized `pending-fork` sources (clamping `forkSessionTurnId` to `floorTurnId`
+so re-forking an unmaterialized child cannot cross past the original fork boundary).
+When an exact `acpTurnId` boundary exists and any live source runtime confirms
+`supportsActiveTurnFork()`, `SessionForkService` defers cold ACP spawn via
+`pendingAcpFork` (both shared and worktree forks, using `prepareForkWorktree` for
+worktrees). When eager ACP fork is required on a shared workspace, `createSession`
+overlaps with `importForkHistory` and cancels ACP creation immediately via
+`requestSessionTerminate` if local history import fails first. Fork copies an ACP
+runtime configuration baseline only when it belongs to the copied last user turn and
+source ACP identity.
 
 ### Fork saga recovery
 
 Because a preparing target publishes no Session meta until its final commit, the repo meta
-index cannot name interrupted operations; recovery discovers them from the machine-local
-marker store (`session-fork-operation-store.ts`), recorded fail-closed at accept and cleared
-only after the final commit or rollback persists. The marker carries the worktree-cleanup
-payload, so recovery never opens the source doc. A marker surviving startup is by construction
-an anomaly, so recovery opens the named target doc and judges from it with the client's own
-terminal criteria — never the meta record, whose write is not flush-atomic with the doc's. The
-saga commits doc writes first (history BEFORE the flag clear) and publishes meta last, so a
-durable `acpSessionId` implies the doc writes landed. A stale preparing flag with landed
-history must be cleared, or the client's fork observer can reach neither terminal branch and
-waits forever. Doc-landed-but-meta-missing is repaired by republishing meta from the marker
-payload with `acpSessionId` absent.
+index cannot name interrupted operations; `prepareSessionWorkdir` also suppresses
+`setRepoFullName` while `deferWorktreeMetaPersistence` is set so failed worktrees leave no
+partial meta. Recovery discovers interrupted operations from the machine-local marker store
+(`session-fork-operation-store.ts`), recorded fail-closed at accept and cleared only after
+the final commit or rollback persists. The marker carries the worktree-cleanup payload (and
+`pendingAcpFork` when deferred), so recovery never opens the source doc. A marker surviving
+startup is by construction an anomaly, so recovery opens the named target doc and judges
+from it with the client's own terminal criteria — never the meta record, whose write is not
+flush-atomic with the doc's. The saga commits doc writes first (history BEFORE the flag
+clear) and publishes meta last, so a durable `acpSessionId` or `pendingAcpFork` implies
+the doc writes landed. A stale preparing flag with landed history must be cleared, or the
+client's fork observer can reach neither terminal branch and waits forever.
+Doc-landed-but-meta-missing is repaired by republishing meta from the marker payload
+(republishing `pendingAcpFork` when present, otherwise leaving `acpSessionId` absent).
 
 Recovery must never enumerate session rooms or open docs to find candidates: each open joins
 the room and pulls its stream, so a full scan is O(all historical sessions) of Streams
@@ -474,33 +520,33 @@ See [the contract](../../../../specs/github-identity-fallback.md) and
 
 ### Commit identity
 
-`git-identity-policy.ts` bounds the complete policy lookup to 3 seconds per attempt,
-retries once, and returns personal identity disabled after two failures. Startup publishes
-`Resolving Git identity`; cancellation interrupts the waiter and fences identity updates
-and agent launch. Late policy results have no side effects. This deadline also covers
-per-turn identity refresh. The workspace token manager reuses its last confirmed disabled
-commit preference for the same requester and machine for up to 30 seconds from lookup
-start. Enabling personal attribution can take that long to appear. Approvals and failures
-are checked again on the next turn. Global invalidation and shutdown discard the entry.
-Network credential selection remains independent.
+Git commit identity is decoupled from GitHub's "Act as you" credential policy and driven by
+each member's per-workspace preference stored in WorkspaceFlock (`['gitId', userId]`, read
+synchronously via `workspace-git-identity-store.ts`).
 
-Precedence: for owner turns, the workdir repository's own configured identity; then an approved
-("Act as you") requester; then the owner's other native Git identity; then neutral LodyAI (`session.ts` `updateGitIdentity`, re-applied per turn via the execution
-service's `bindReadySession`). Only a decided identity is exported as
-`GIT_AUTHOR_*`/`GIT_COMMITTER_*`; the owner's identity is otherwise left to Git, so repository
-config and conditional includes apply. Repository identity of a Lody-managed shared GitHub clone
-is replaced by the owner's user-level identity or LodyAI
-([decision](../../../../.agents/notes/implemented/bug-fix/2026-11-16-native-owner-git-identity.md)).
-Owner turns skip the profile query unless approved, which adds one 3-second account lookup.
-Non-owner profile queries have a 60-second deadline; failed or timed-out entries are evicted so
-later turns can retry. A non-owner never inherits the machine owner's Git config and commits as
-LodyAI without approval. The cloud composition root owns hosted
-user resolution because the daemon does not own an end-user browser session; the local access
-port resolves only its synthetic owner and never performs network I/O. PR and push identity
-itself comes from the conversation-owner GitHub credential, not from git config. Identity
-changes update the host Session environment without restarting ACP or its sandbox.
-Existing ACP children retain their launch environment; live
-identity propagation into adapter-owned Git commands remains unresolved.
+- On the requester's own machine (`requesterUserId === machineOwnerUserId`):
+  - `overrideMyMachine: false` (default): prefers native repository/worktree and host Git
+    config (replacing untrusted Lody shared-clone `bare.git` repo config with the owner's
+    user-level config), then falls back to the member's configured Lody identity (default
+    `auto`: GitHub noreply → Lody account; or explicit `github_noreply`, `account`, `custom`),
+    then neutral `LodyAI <agent@lody.ai>`.
+  - `overrideMyMachine: true`: always exports the member's configured Lody identity over both
+    host and repository Git config, falling back to native machine config then LodyAI only if
+    the chosen identity is unavailable.
+- On another member's or shared machine (`requesterUserId !== machineOwnerUserId`): never
+  reads or inherits machine Git config; always exports the requester's configured Lody
+  identity (default `auto`: GitHub noreply → Lody account) or LodyAI.
+
+Only an explicit decision is exported as `GIT_AUTHOR_*`/`GIT_COMMITTER_*`; otherwise the
+owner's native Git setup is left to Git (`session.ts` `updateGitIdentity`, re-applied per
+turn via `session-execution-service.ts`, reusing a single `inspectMachineGitIdentity` probe).
+`git-identity-policy.ts` bounds both the WorkspaceFlock preference read and on-demand cloud
+account profile lookups to 3 seconds each (cloud lookup skipped on `custom` mode or when an
+owner machine with `overrideMyMachine: false` already has usable Git config), backed by a
+5-minute TTL cache with stale-while-error fallback. Startup publishes `Resolving Git identity`;
+cancellation interrupts waiting lookups without side effects. Identity changes update the host
+Session environment without restarting ACP or its sandbox; existing ACP children retain their
+launch environment.
 
 ### Start failures
 
@@ -558,16 +604,27 @@ resident ACP process when the next turn changes identity. See the
 
 ## Encrypted Roost history
 
-The owner keeps SQLite history, its sidecars, and its writer identity in the retained
-device's content directory under `roost/`. Member removal and device revocation drain
-the owner and erase this directory. A durable identity receipt retries cleanup before
-reopen. Other devices and workspaces keep their own files. Roost streams stay local.
+The owner keeps SQLite history (`history.sqlite3`), its remote-read replica
+(`remote-read.sqlite3`), sidecars, and writer identity in the retained device's content
+directory under `roost/`. Owned and remote-read Roost streams sync over bucket `lody-ec`
+using `LSCE v2` (`roost-update`, purpose code `10`, update batches only — never snapshots),
+with independent Roost author signing keys. Member removal and device revocation drain the
+owner and erase `roost/`. A durable identity receipt retries cleanup before reopen. Other
+devices and workspaces keep their own files.
 
-Remote clients require `e2eeRoostHistory: 1` and use encrypted feature RPC.
-A read uses exact-session read authority. Input acceptance requires session execution
-authority and a signed user entry. The owner verifies the intent and the sender before
-writing, and verifies the stored input again at execution. Fork and edit-and-resend run
-on the owner. Attachment manifests retain their original storage session.
+Encrypted daemons advertise `e2eeRoostStreams: 1`. Remote browsers and desktops
+sync directly over `lody-ec` via `RoostHistoryReplica` and write signed user turns
+carrying `entry.e2eeIntent`. Daemon-hosted cross-machine writes sync over `lody-ec`
+from isolated ephemeral `remote-write-*.sqlite3` stores under `roost/`. Standalone
+CLI commands use local `history.sqlite3` for sessions owned by the current
+machine, including offline exports. Trusted same-machine IPC supports
+`session/history-read` for those sessions. The owner verifies stored input and
+`e2eeIntent` against the workspace ledger at execution. Fork, steer, and
+edit-and-resend remain on encrypted feature RPC. Attachment manifests retain
+their original storage session.
+
+A failed native close releases ownership once the Roost Worker has exited.
+Failures with unconfirmed release continue to fence reuse and erasure.
 
 ## Roost history paging
 
@@ -1016,12 +1073,18 @@ activation; execution restores the matching receipt through ordinary history dis
 RPC is redundant, including for large inputs. Generic history imports and Agent chat
 do not stamp this map, and canceled/terminal input IDs cannot clear a later pause.
 
-Stop details occupy one replaceable `cancelRequest` slot in the Session control doc.
-The existing `lastCanceledTurn` metadata field carries only `cancel-request:<id>`;
-legacy values still directly name a turn. Publish that marker after persisting the
-payload. The watcher waits for matching control data and checks control arrivals on
-its separate cancellation chain. RPC uses the same ID, so a late fallback cannot
-pause fresh input again; a second click gets a new ID even for the same target turn.
+Cancellation details (Stop and `pauseInbox: false` interrupt-and-send) occupy one
+replaceable `cancelRequest` slot in the Session control doc. The existing
+`lastCanceledTurn` metadata field carries only `cancel-request:<id>`; legacy values
+still directly name a turn. Persist `cancelRequest` before publishing the marker, and
+never await whole-Repo `flush()`. Stop writes `pauseInbox: undefined` (which
+`loro-mirror` treats as absent, preserving legacy Stop semantics for older peers),
+while interrupt writes `pauseInbox: false` only when the target machine advertises
+`sessionCancelPolicy`; daemons lacking `sessionCancelPolicy` receive only the immediate interrupt RPC and never a raw `lastCanceledTurn` marker
+that could pause queued input. The watcher waits for matching control data and checks
+control arrivals on its separate cancellation chain. RPC uses the same ID, so a late
+fallback cannot pause fresh input again; a second click gets a new ID even for the
+same target turn.
 
 Execution retains a terminate handle for every attached Session owner, including
 replacements within one turn, so bounded background cleanup can reach the old process
@@ -1066,27 +1129,74 @@ groups; PR polling keeps native and managed targets in separate batches. Missing
 copies fail with `project_repository_not_on_machine` when managed cloning is absent.
 
 Project preparation reports the existing `git-clone` presence stage during repository
-resolution, member checkout, submodule initialization and setup. These are actual
+resolution, member checkout (including configured submodule Members), and setup
+(without a trailing unselected-submodule pass; `{ step: 'submodules' }` remains in
+`ProjectPreparationProgress` for compatibility with older daemons). These are actual
 milestones, not periodic keepalives. Up to four independent checkouts run together;
 selected submodules wait for their parent, and siblings sharing parent Git config
 are serialized. Branch receipts publish serially, and failures drain started work
-before releasing the Project owner. Selected members initialize non-recursively
-with their own credentials. Remaining submodules borrow objects from the corresponding
-checkout inside a local parent's original tree when its remote identity matches and
-its object store is complete. References are per repository and use `--dissociate`;
-parent and child clones never share one reference argument. Unsupported or absent
-sources use ordinary recursive initialization with four Git fetch jobs per command.
-Partial clones, shallow copies and linked worktrees cannot lend objects; unselected
-sources with alternates or symlinked paths are also skipped. Preparation never
-hydrates or changes the source. Existing checkouts keep their HEAD and local edits;
-missing descendants are revisited after an interrupted preparation. Selected Members
-are excluded from their parent's traversal and initialize under their own owner.
-Remaining initialization follows current index gitlinks, ignoring residual
-`.gitmodules` entries. Archive skips unmaterialized empty selected
-submodules and verifies that populated members are independent checkouts before backup;
-unknown local content is retained. Setup retains the prior serial traversal order,
-including parents before children.
-The [submodule preparation decision](../../../../.agents/notes/implemented/bug-fix/2026-10-26-project-submodule-preparation.md)
-records the source-layout and incomplete-startup recovery boundaries.
+before releasing the Project owner. Configured submodule Members initialize
+non-recursively under their own credentials against actual index gitlinks, borrowing
+objects (`--reference` + `--dissociate`) only from complete, standalone, non-shallow
+local copies without promisor config or worktree links. Preparation never hydrates or
+changes the source, and existing checkouts keep their HEAD and local edits.
+Unselected submodules remain uninitialized during preparation so agents can fetch them
+on demand. Archive skips unmaterialized empty selected submodules, verifies that
+populated members are independent checkouts before backup, refuses to discard unsaved
+commits in any agent-initialized unselected submodule, deinitializes materialized
+members deepest-first, and retains unknown local content. Setup retains the prior
+serial traversal order, including parents before children.
+The [lazy unselected-submodule decision](../../../../.agents/notes/implemented/simplification/2026-12-17-lazy-project-unselected-submodules.md)
+and [submodule preparation decision](../../../../.agents/notes/implemented/bug-fix/2026-10-26-project-submodule-preparation.md)
+record the on-demand boundary, source-layout checks, and incomplete-startup recovery guarantees.
 
 Failed release detaches the old Agent and returns its slot; see the [Inbox availability decision](../../../../.agents/notes/implemented/bug-fix/2026-10-29-inbox-no-durable-block.md).
+
+## Mid-session agent switch handover
+
+In-place mid-session agent switching runs through the Effect v4 handover workflow in
+`session-agent-switch.ts` (`prepareTurnHandover`, `runPromptWithHandover`,
+`makeHandoverWriteFence`), invoked uniformly by both `startSession` and `continueSession`:
+
+- **Pre-retire validation & automation native-session lock**: `continueSession` validates the
+  target config, verifies prior history sync, and checks
+  `canRestorePreserveRequiredNativeSession` (rejecting any active `switch`/`recover` plan when
+  `requiredNativeSessionId` is bound) **before** calling `retireSessionForReconfiguration`, so
+  validation or lock failures never tear down a live mounted agent runtime. Missing target
+  configs, missing/foreign `machineId`, missing/mismatched `cliType`/`agentType`, or missing
+  turn IDs reject with `AgentSwitchValidationError`.
+- **Sync guard & recovery (`prepareTurnHandover`, `classifyPendingHandoverRecovery`)**: Before
+  switching or recovering when prior history is expected (`expectedPriorHistory`), execution
+  waits for pre-boundary history and rejects context-free switches with
+  `AgentSwitchHistorySyncError` (`CONTEXT_FREE_RESTORE_MESSAGE`). On recovery of
+  `pendingAgentSwitchHandover`, `readTurn` loads the full notice turn (including when directory
+  index rows omit `items`), checks `notSubmittedAcpSessionIds` for crash proof when
+  `stage === 'prompt_submitted'` and no positive delivery evidence exists, and classifies
+  consumed or `delivery_unknown` turns into `{ kind: 'clear_stale_marker' }`.
+- **Unified fenced prompt execution (`runPromptWithHandover`, `makeHandoverWriteFence`)**: Acquires
+  a per-session `AbortController` lease (`HandoverWriteFence`) composed with each step's timeout
+  and Stop signal via `AbortSignal.any([leaseSignal, stepSignal])`:
+  1. **Commit**: `commitSwitchedAgentMeta` and scoped `persistPendingChanges` (both interruptible
+     inside `restore(...)` with 10-second timeouts) run **first** before best-effort 5-second
+     `clearAcpRuntimeConfig` (guarded by `AbortSignal` inside `acpRuntimeConfigPatchSerial`),
+     10-second `upsertNoticeTurn`, and the post-notice `persistPendingChanges` flush, so an orphan
+     `agent_switched` notice is never written without committed switched metadata. `persistPendingChanges`
+     delegates to `SessionDocument.persistScopedWrites` (`persistMetaNow` / `persistDocNow`) rather
+     than workspace-wide `repo.flush()` so unrelated document write failures never block an agent
+     switch. During any window where committed `pendingAgentSwitchHandover` is persisted before the
+     notice lands, Fork and Edit & Resend treat that pending switch boundary as switching too.
+  2. **Prompt fence & durable non-submission revert**: Marks `stage = 'prompt_submitted'` and
+     flushes (both interruptible, 10-second bounded) before `runPrompt`, disabling stale-ACP
+     auto-retry on active handovers and `transport_ambiguous` outcomes. On pre-start failure or
+     first-attempt `rejected_before_insert`, `onExit` runs three independent 2-second bounded
+     best-effort steps (without skipping Loro durability after a forward flush failure/timeout):
+     revert `stage = 'committed'`, append `acpSessionId` to `notSubmittedAcpSessionIds` on
+     `agent-switched:<turnId>`, and flush scoped `persistPendingChanges` (`meta` or `all`).
+  3. **Completion**: Strictly after `runPrompt` succeeds, clears `pendingAgentSwitchHandover` in a
+     bounded 5-second `Effect<void, never>` step.
+- **Runtime retirement (`shouldRetireMountedSessionForAgentIdentity`)**: Retires any mounted ACP
+  session whenever a pending handover's committed `acpSessionId` diverges from `mounted.acpSessionId`,
+  mounted identity differs symmetrically from committed `SessionMeta`, or incoming turn identity
+  differs. When identity and ACP session ID match and a stale `pendingAgentSwitchHandover`
+  classifies as `clear_stale_marker`, the live process is reused and the marker clears after the
+  completed prompt rather than retiring unnecessarily.

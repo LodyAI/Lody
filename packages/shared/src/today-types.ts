@@ -1,5 +1,6 @@
 import type { WorkspaceId } from './ids';
 import { LODY_PROTOCOLS } from './session-link-schemes.mjs';
+import type { TodayNodeId } from './today-outline';
 
 /**
  * Today outline page identity: one Loro document per member per day.
@@ -13,6 +14,8 @@ export const TODAY_DOC_PREFIX = 'today-';
 export const LORO_TODAY_STREAM_SEGMENT = 'td';
 
 export type TodayDate = string & { readonly __todayDate: unique symbol };
+export type TodayDocId = string & { readonly __todayDocId: unique symbol };
+export type TodayFocus = 'day' | TodayNodeId;
 
 const TODAY_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const TODAY_DATE_LENGTH = 10;
@@ -39,9 +42,9 @@ export function getTodayDocIdPrefix(userId: string): string {
   return `${TODAY_DOC_PREFIX}${encodeTodayUserId(userId)}-`;
 }
 
-export function getTodayDocId(userId: string, date: TodayDate): string {
+export function getTodayDocId(userId: string, date: TodayDate): TodayDocId {
   if (!userId) throw new Error('Today page id requires a user id');
-  return `${getTodayDocIdPrefix(userId)}${date}`;
+  return `${getTodayDocIdPrefix(userId)}${date}` as TodayDocId;
 }
 
 export function parseTodayDocId(docId: string): { userId: string; date: TodayDate } | null {
@@ -75,7 +78,24 @@ export function getLoroTodayStreamId(
   return `${workspaceId}:${LORO_TODAY_STREAM_SEGMENT}:${encodeTodayUserId(userId)}:${date}`;
 }
 
-/** `lody://today/<userId>/<date>?workspace=<id>`: a member's page for one day. */
-export function buildTodayLink(workspaceId: string, userId: string, date: TodayDate): string {
-  return `${LODY_PROTOCOLS.resource}://today/${encodeTodayUserId(userId)}/${date}?workspace=${encodeURIComponent(workspaceId)}`;
+/** Valid Today focus target: the day itself or a Loro TreeID (`<counter>@<peer>`). */
+export const TODAY_FOCUS_PATTERN = /^(day|\d+@\d+)$/;
+
+export function parseTodayFocus(value: string): TodayFocus | null {
+  return TODAY_FOCUS_PATTERN.test(value) ? (value as TodayFocus) : null;
+}
+
+/** `lody://today/<userId>/<date>?workspace=<id>[&focus=<focus>]`: a member's page or focused node. */
+export function buildTodayLink(
+  workspaceId: string,
+  userId: string,
+  date: TodayDate,
+  focus?: TodayFocus
+): string {
+  const base = `${LODY_PROTOCOLS.resource}://today/${encodeTodayUserId(userId)}/${date}?workspace=${encodeURIComponent(workspaceId)}`;
+  if (focus === undefined) return base;
+  if (!parseTodayFocus(focus)) {
+    throw new Error(`Invalid Today focus target: ${focus}`);
+  }
+  return `${base}&focus=${encodeURIComponent(focus)}`;
 }

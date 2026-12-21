@@ -1,3 +1,4 @@
+import { remoteRepoKey } from './git-host';
 import type { McpServerId } from './ids';
 import type { ProjectRef } from './project';
 
@@ -61,6 +62,17 @@ export type ResolvedHttpMcpServer = {
 
 export type ResolvedMcpServer = ResolvedStdioMcpServer | ResolvedHttpMcpServer;
 
+/**
+ * Whether `candidate` is a NUL-free, fully qualified executable path accepted by
+ * ACP v2 `stdio` MCP servers (POSIX `/...`, Windows `C:\...`/`C:/...`, or UNC
+ * `\\host\share\...`; excludes relative and Windows drive-relative `\foo` paths).
+ */
+export const isAbsoluteMcpCommandPath = (candidate: string): boolean =>
+  !candidate.includes('\0') &&
+  (candidate.startsWith('/') ||
+    /^[A-Za-z]:[\\/]/.test(candidate) ||
+    /^\\\\[^\\/]+[\\/][^\\/]+/.test(candidate));
+
 export type McpResolutionProblem =
   | { kind: 'catalog_unavailable'; reason: string }
   | { kind: 'unknown_server'; mcpServerId: McpServerId }
@@ -83,6 +95,12 @@ export type McpResolutionProblem =
       mcpServerId: McpServerId;
       name: string;
       reason: string;
+    }
+  | {
+      kind: 'unresolvable_stdio_command';
+      name: string;
+      command: string;
+      reason: 'not_found_in_path' | 'not_absolute_path';
     };
 
 export type ResolveSessionMcpServersInput = {
@@ -371,6 +389,10 @@ export const formatMcpResolutionProblem = (problem: McpResolutionProblem): strin
       return `MCP server “${problem.name}” was not started because ${problem.field} needs \${${problem.variable}}. Set ${problem.variable} in the target machine daemon environment, or update the server in Settings → MCP.`;
     case 'invalid_connection':
       return `MCP server “${problem.name}” has an invalid connection (${problem.reason}). Fix it in Settings → MCP, or run \`lody mcp set ${problem.mcpServerId}\`.`;
+    case 'unresolvable_stdio_command':
+      return problem.reason === 'not_found_in_path'
+        ? `MCP server “${problem.name}” was not started because “${problem.command}” could not be found in PATH. Install it or set an absolute executable path in Settings → MCP.`
+        : `MCP server “${problem.name}” was not started because “${problem.command}” is not an absolute executable path. Install it or set an absolute executable path in Settings → MCP.`;
   }
   const exhaustive: never = problem;
   return exhaustive;
@@ -399,8 +421,11 @@ export const describeMcpConnection = (
   return parts.join(' ') || undefined;
 };
 
-/** A project replaces the workspace defaults as one selection; [] means none. */
-export type ProjectMcpDefault = { ids: McpServerId[] };
+/** A scoped default list replacing lower-precedence defaults; `[]` disables all. */
+export type McpDefaultSelection = { readonly ids: readonly McpServerId[] };
+
+/** @deprecated Alias of `McpDefaultSelection` kept for existing project-default callers. */
+export type ProjectMcpDefault = McpDefaultSelection;
 
 /** Identity is workspace-scoped and independent of branch/worktree location. */
 export const getProjectMcpKey = (
@@ -411,6 +436,11 @@ export const getProjectMcpKey = (
   if (project.kind === 'github') {
     const repo = project.repoFullName.trim().toLowerCase();
     return repo ? JSON.stringify(['v1', 'github', repo]) : undefined;
+  }
+  if (project.kind === 'gitlab') {
+    const machine = machineId?.trim();
+    const key = remoteRepoKey(project.remoteRepo);
+    return machine && key ? JSON.stringify(['v1', 'gitlab', machine, key]) : undefined;
   }
   const machine = machineId?.trim();
   const id = project.localProjectId.trim();
@@ -424,7 +454,7 @@ export const isProjectMcpKey = (value: string): boolean => {
       Array.isArray(parts) &&
       parts[0] === 'v1' &&
       ((parts[1] === 'github' && parts.length === 3) ||
-        (parts[1] === 'local' && parts.length === 4)) &&
+        ((parts[1] === 'local' || parts[1] === 'gitlab') && parts.length === 4)) &&
       parts.slice(2).every((part) => typeof part === 'string' && part.trim().length > 0) &&
       JSON.stringify(parts) === value
     );
@@ -433,7 +463,7 @@ export const isProjectMcpKey = (value: string): boolean => {
   }
 };
 
-export const normalizeProjectMcpDefault = (value: unknown): ProjectMcpDefault | undefined => {
+export const normalizeMcpDefaultSelection = (value: unknown): McpDefaultSelection | undefined => {
   if (
     !isRecord(value) ||
     !Array.isArray(value.ids) ||
@@ -443,12 +473,30 @@ export const normalizeProjectMcpDefault = (value: unknown): ProjectMcpDefault | 
   return { ids: normalizeMcpServerIdSelection(value.ids) ?? [] };
 };
 
+export const normalizeProjectMcpDefault = normalizeMcpDefaultSelection;
+
+export const toggleMcpDefaultId = (
+  ids: readonly McpServerId[],
+  id: McpServerId,
+  enabled: boolean
+): McpServerId[] => {
+  const without = ids.filter((existing) => existing !== id);
+  return enabled ? [...without, id] : without;
+};
+
+/**
+ * Resolves effective default MCP server ids in precedence order:
+ * `project > machine > workspace enabledByDefault`, filtering deleted ids.
+ */
 export const getEffectiveDefaultMcpIds = (
   servers: readonly WorkspaceMcpServerMeta[],
-  preference?: ProjectMcpDefault
+  overrides?: {
+    project?: McpDefaultSelection;
+    machine?: McpDefaultSelection;
+  }
 ): McpServerId[] => {
   const available = new Set(servers.map((server) => server.id));
-  return [...new Set(preference?.ids ?? getDefaultSelectedMcpServerIds(servers))].filter((id) =>
-    available.has(id)
-  );
+  const selected =
+    overrides?.project?.ids ?? overrides?.machine?.ids ?? getDefaultSelectedMcpServerIds(servers);
+  return [...new Set(selected)].filter((id) => available.has(id));
 };

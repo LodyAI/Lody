@@ -1,343 +1,709 @@
+import {
+  ArrowRight,
+  Check,
+  CircleCheck,
+  CornerDownLeft,
+  Download,
+  GitBranch,
+  GitPullRequest,
+  MessagesSquare,
+  MousePointer2,
+  Plus,
+  RotateCcw,
+  SkipForward,
+  TriangleAlert,
+} from 'lucide-react';
+import {
+  useEffect,
+  useCallback,
+  useState,
+  useRef,
+  type CSSProperties,
+  type ReactNode,
+  type RefObject,
+  type PointerEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
 import { SiteAnchor } from '@site/components/site-anchor';
-import type { CliSectionCopy } from './landing-cli-section';
-import type { LandingCtaCopy } from './landing-cta-section';
-import type { MobileDeepSectionCopy } from './landing-mobile-deep-section';
-import type { OrchestrationSectionCopy } from './landing-orchestration-section';
-import type { PowerSectionCopy } from './landing-power-section';
-import type { SubscriptionsSectionCopy } from './landing-subscriptions-section';
-import { founderCallUrl } from '@site/lib/founder-call';
-import { GITHUB_REPO_URL } from '@site/lib/github';
+import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
+import { LANDING_AGENTS, type LandingAgent } from './landing-agents.generated';
+import { LANDING_COPY, type FeatureCopy, type LandingCopy } from './landing-copy';
+import { PlatformIcon } from './platform-icon';
+import {
+  APP_STORE_URL,
+  APP_STORE_CN_URL,
+  ANDROID_APK,
+  GOOGLE_PLAY_URL,
+} from './landing-platform-download';
+import { LandingDownloads } from './landing-hero-download';
+import { CopyCommand, FeatureExplorer, ThemedCapture } from './landing-interactions';
+import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
+import { canUseRichEffects, jellyfishQuality } from '@site/lib/site-effects';
+import { WaterControls } from './landing-water';
+import { useLandingEgg } from './landing-icon';
+import type { MemphisTheme } from './landing-memphis';
+import { LightRibbon } from './landing-ribbon';
+import { OptionalEnhancement } from './optional-enhancement';
+import { LandingPromoBanner } from './promo-banner';
 import { SiteFooter } from './site-footer';
 import { SiteNav } from './site-nav';
-import { UnderwaterExperience } from './underwater-experience';
 
-export type LandingLocale = 'en' | 'zh';
+type ScreenshotLanguage = 'en' | 'zh' | 'zh-hant';
 
-type LandingCopy = {
-  skipToContent: string;
-  subscriptions: SubscriptionsSectionCopy;
-  /** One agent runs other agents — short claim only. */
-  orchestration: OrchestrationSectionCopy;
-  /** Terminal / scripts / external systems — separate section. */
-  cli: CliSectionCopy;
-  power: PowerSectionCopy;
-  mobileDeep: MobileDeepSectionCopy;
-  cta: LandingCtaCopy;
-  hero: {
-    eyebrow: string;
-    prefix: string;
-    words: string[];
-    suffix: string;
-    lead: string;
-    /** Ghost secondary (source repository). */
-    secondary: string;
-    secondaryHref: string;
-    secondaryExternal?: boolean;
-    webAppHref: string;
-    /** Shared with closing CTA for platform-aware primary download. */
-    labels: LandingCtaCopy['labels'];
-    /** Text link → full multi-platform download page. */
-    otherDownloads: string;
-    otherDownloadsHref: string;
-  };
-};
+function ClosingJellyfish({
+  onSwitch,
+  memphis,
+  footerMark,
+}: {
+  onSwitch: () => void;
+  memphis: MemphisTheme;
+  footerMark: RefObject<HTMLSpanElement | null>;
+}) {
+  const { icon, tap } = useLandingEgg(onSwitch);
+  // Keep a single tap counter and glitch overlay as the mark moves on resize.
+  const [markTarget, setMarkTarget] = useState<HTMLSpanElement | null>(null);
+  useEffect(() => {
+    const narrow = matchMedia('(max-width: 768px)');
+    const placeMark = () => setMarkTarget(narrow.matches ? footerMark.current : null);
+    placeMark();
+    narrow.addEventListener('change', placeMark);
+    return () => narrow.removeEventListener('change', placeMark);
+  }, [footerMark]);
 
-const copy: Record<LandingLocale, LandingCopy> = {
-  en: {
-    skipToContent: 'Skip to content',
-    subscriptions: {
-      title: 'Use subscriptions you already have',
-      body: 'Run on your machines with the plan you already pay for',
-      note: 'API keys work too',
-      providers: [
-        { id: 'claude-code', label: 'Claude Code', hint: 'Your subscription' },
-        { id: 'codex', label: 'Codex', hint: 'Your login' },
-        { id: 'grok', label: 'Grok', hint: 'Grok Build' },
-        { id: 'kimi', label: 'Kimi', hint: 'Kimi Code' },
-      ],
-      wall: {
-        title: '…and any coding agent that speaks ACP',
-        body: 'Cursor, Gemini CLI, Cline, Goose, OpenCode, Qwen and more. If it adapts the Agent Client Protocol, it plugs into Lody',
-        label: 'Coding agents supported through the Agent Client Protocol',
+  const waterRef = useRef<HTMLCanvasElement>(null);
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const canvas = ref.current;
+    const water = waterRef.current;
+    if (!canvas || !water || !window.IntersectionObserver || !jellyfishQuality()) return;
+    let cancelled = false;
+    let dispose: (() => void) | undefined;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry.isIntersecting) return;
+        observer.disconnect();
+        void import('./landing-jellyfish')
+          .then(({ mountJellyfish }) => {
+            const quality = jellyfishQuality();
+            if (!cancelled && quality)
+              dispose = mountJellyfish(canvas, quality === 'compact', water, () =>
+                tap('jellyfish')
+              );
+          })
+          .catch(() => {
+            // The closing glow is also the static fallback.
+          });
       },
-    },
-    orchestration: {
-      title: 'One agent can run the others',
-      body: 'Manage many sessions from a single chat — across machines, agents, and repos.',
-      docsLink: {
-        href: '/docs/session-orchestration',
-        label: 'How one agent runs the others',
-      },
-      hubLabel: 'Your agent',
-      useCases: [
-        {
-          title: 'Multi-platform sub-agents',
-          body: 'Spin sub-agents to test macOS, Linux, and Windows in parallel.',
-        },
-        {
-          title: 'Review → fix loop',
-          body: 'One agent reviews; another fixes; iterate without leaving the chat.',
-        },
-        {
-          title: 'Cross-repo fixes',
-          body: 'A dependency is broken? Fix it in a sub-session, watch it land, pull it back — stay in this chat.',
-        },
-      ],
-      sessions: [
-        { task: 'Test on macOS', agentId: 'codex' },
-        { task: 'Fix the dependency', agentId: 'claude-code' },
-        { task: 'Land upstream', agentId: 'gemini' },
-      ],
-    },
-    cli: {
-      title: 'Connect any machine from the terminal',
-      body: 'Run npx lody daemon start on a server, cloud VM, or the desktop at home. It opens a sign-in link in your browser, then keeps that machine connected — so you can hand it work from your phone, the web app, a script, or CI.',
-      prompt: '$',
-      lines: [
-        {
-          caption: 'On the remote machine — sign in once, stays connected',
-          cmd: 'npx lody daemon start',
-        },
-        {
-          caption: 'From your laptop, a script, or CI',
-          cmd: 'lody session create --agent codex "Fix the auth 500s"',
-        },
-        { cmd: 'lody session chat <id> "Also check rate limits"' },
-        { cmd: 'lody session list' },
-        { cmd: 'lody session status <id>' },
-      ],
-    },
-    power: {
-      title: 'Ship together in one workspace',
-      body: 'Sessions are shared, so decisions stay in the team workspace — hand off and steer from the same context',
-      docsLink: {
-        href: '/docs/session-handoff',
-        label: 'How to hand off a session',
-      },
-      points: [
-        'Open any teammate’s session and keep chatting',
-        'Machines stay private until you share',
-      ],
-      features: [
-        {
-          id: 'usage',
-          title: 'Usage by member',
-          body: 'Token and cost breakdown by model and teammate for the workspace.',
-        },
-        {
-          id: 'pr',
-          title: 'PR, CI, merge',
-          body: 'Pull request status, checks, conversation, and merge actions in-session.',
-        },
-      ],
-    },
-    mobileDeep: {
-      title: 'Live on Dynamic Island',
-      body: 'Agent progress and permission prompts without reopening the app',
-      mediaImage: '/landing/dynamic-island.png',
-      mediaAlt: 'Lody on iPhone Dynamic Island: agent permission prompt with Deny and Allow',
-    },
-    cta: {
-      slogan: 'Your agents. Everywhere',
-      lead: 'Desktop, phone, browser. Same workspace',
-      allPlatforms: 'All platforms',
-      allPlatformsHref: '/download',
-      github: 'GitHub',
-      githubHref: GITHUB_REPO_URL,
-      webAppHref: '/login',
-      bookCall: 'Book a founder call',
-      bookCallHref: founderCallUrl('landing'),
-      labels: {
-        macArm: 'Download for macOS',
-        macIntel: 'Intel Mac',
-        win: 'Download for Windows',
-        linux: 'Download for Linux',
-        ios: 'Get on the App Store',
-        android: 'Download Android APK',
-        browser: 'Open Web App',
-      },
-    },
-    hero: {
-      eyebrow: 'Team agent workspace',
-      // Static headline (no rotating words) — shared claim for phone + desktop + team.
-      prefix: 'Share coding agents with your team on phone and desktop',
-      words: [],
-      suffix: '',
-      lead: 'Shared sessions, live diffs, and one control plane — so your team and agents stay in sync',
-      secondary: 'GitHub',
-      secondaryHref: GITHUB_REPO_URL,
-      secondaryExternal: true,
-      webAppHref: '/login',
-      otherDownloads: 'Other download options',
-      otherDownloadsHref: '/download',
-      labels: {
-        macArm: 'Download for macOS',
-        macIntel: 'Intel Mac',
-        win: 'Download for Windows',
-        linux: 'Download for Linux',
-        ios: 'Get on the App Store',
-        android: 'Download Android APK',
-        browser: 'Open Web App',
-      },
-    },
-  },
-  zh: {
-    skipToContent: '跳到正文',
-    subscriptions: {
-      title: '用已有的订阅就行',
-      body: '用你已经在付的套餐，跑在你自己的机器上',
-      note: '也支持 API key',
-      providers: [
-        { id: 'claude-code', label: 'Claude Code', hint: '你的订阅' },
-        { id: 'codex', label: 'Codex', hint: '你的登录' },
-        { id: 'grok', label: 'Grok', hint: 'Grok Build' },
-        { id: 'kimi', label: 'Kimi', hint: 'Kimi Code' },
-      ],
-      wall: {
-        title: '……以及任何支持 ACP 的编程 Agent',
-        body: 'Cursor、Gemini CLI、Cline、Goose、OpenCode、Qwen 等等。只要适配了 Agent Client Protocol（ACP），就能接入 Lody',
-        label: '通过 Agent Client Protocol 支持的编程 Agent',
-      },
-    },
-    orchestration: {
-      title: '一个 Agent 调度其他 Agent',
-      body: '在一个对话里管理多个 session——跨机器、跨 Agent、跨仓库。',
-      docsLink: {
-        href: '/zh/docs/session-orchestration',
-        label: '一个 Agent 如何调度其他会话',
-      },
-      hubLabel: '你的 Agent',
-      useCases: [
-        {
-          title: '多平台 sub-agent',
-          body: '让 sub-agent 并行在 macOS / Linux / Windows 上跑测试。',
-        },
-        {
-          title: 'Review → fix 循环',
-          body: '一个 agent review，另一个改；不用离开当前对话。',
-        },
-        {
-          title: '跨仓库修复',
-          body: '依赖的包出问题？在当前对话开 sub-session 去修、盯完，再合回来。',
-        },
-      ],
-      sessions: [
-        { task: '在 macOS 上测', agentId: 'codex' },
-        { task: '修依赖包', agentId: 'claude-code' },
-        { task: '合回上游', agentId: 'gemini' },
-      ],
-    },
-    cli: {
-      title: '一行命令接入任意机器',
-      body: '在服务器、云主机或家里的台式机上跑 npx lody daemon start：它会在浏览器里打开登录链接，登录完这台机器就一直在线——之后用手机、Web、脚本或 CI 都能给它派活。',
-      prompt: '$',
-      lines: [
-        { caption: '在远端机器上——登录一次，之后保持在线', cmd: 'npx lody daemon start' },
-        {
-          caption: '在你自己的电脑、脚本或 CI 里',
-          cmd: 'lody session create --agent codex "修 auth 500"',
-        },
-        { cmd: 'lody session chat <id> "顺便检查限流"' },
-        { cmd: 'lody session list' },
-        { cmd: 'lody session status <id>' },
-      ],
-    },
-    power: {
-      title: '在同一工作区一起交付',
-      body: '会话可共享，AI 对话里的决策留在团队 workspace 里，方便 hand off 和接着 steer',
-      docsLink: {
-        href: '/zh/docs/session-handoff',
-        label: '如何交接会话',
-      },
-      points: ['打开同事的会话，接着聊下去', '机器默认私有，你打开才共享'],
-      features: [
-        {
-          id: 'usage',
-          title: '按成员用量',
-          body: '按模型与成员查看 workspace 的 token 与费用。',
-        },
-        {
-          id: 'pr',
-          title: 'PR · CI · 合入',
-          body: '在会话里查看 PR 状态、检查项、讨论与 merge。',
-        },
-      ],
-    },
-    mobileDeep: {
-      title: '灵动岛上看进度',
-      body: '不打开 App 也能看状态、处理权限',
-      mediaImage: '/landing/dynamic-island.png',
-      mediaAlt: 'iPhone 灵动岛上的 Lody：Agent 权限请求，可 Deny / Allow',
-    },
-    cta: {
-      slogan: '你的 Agents，处处可用',
-      lead: '桌面、手机、浏览器。同一工作区',
-      allPlatforms: '全部平台',
-      allPlatformsHref: '/zh/download',
-      github: 'GitHub',
-      githubHref: GITHUB_REPO_URL,
-      webAppHref: '/login',
-      bookCall: '和创始人聊聊',
-      bookCallHref: founderCallUrl('landing'),
-      labels: {
-        macArm: '下载 macOS 版',
-        macIntel: 'Intel Mac',
-        win: '下载 Windows 版',
-        linux: '下载 Linux 版',
-        ios: '前往 App Store',
-        android: '下载 Android APK',
-        browser: '打开 Web App',
-      },
-    },
-    hero: {
-      eyebrow: '团队 Agent 工作区',
-      // Two-line headline: hard break after the device phrase (see underwater-experience).
-      prefix: '在手机或电脑上',
-      words: [],
-      suffix: '和团队共用 Coding Agents',
-      lead: '共享会话、实时差异、统一控制面 — 团队与 Agents 始终同步',
-      secondary: 'GitHub',
-      secondaryHref: GITHUB_REPO_URL,
-      secondaryExternal: true,
-      webAppHref: '/login',
-      otherDownloads: '其他下载方式',
-      otherDownloadsHref: '/zh/download',
-      labels: {
-        macArm: '下载 macOS 版',
-        macIntel: 'Intel Mac',
-        win: '下载 Windows 版',
-        linux: '下载 Linux 版',
-        ios: '前往 App Store',
-        android: '下载 Android APK',
-        browser: '打开 Web App',
-      },
-    },
-  },
-};
+      { rootMargin: '240px' }
+    );
+    observer.observe(canvas);
+    return () => {
+      cancelled = true;
+      observer.disconnect();
+      dispose?.();
+    };
+  }, [tap, memphis]);
+  if (memphis)
+    return (
+      <>
+        <memphis.MemphisJelly onHit={() => tap('jellyfish')} />
+        {icon}
+      </>
+    );
+  return (
+    <>
+      <canvas className="landing-plankton" aria-hidden="true" ref={waterRef} />
+      <canvas className="landing-jellyfish" aria-hidden="true" ref={ref} />
+      {markTarget ? createPortal(icon, markTarget) : icon}
+    </>
+  );
+}
 
-export function LandingPage({ locale }: { locale: LandingLocale }) {
-  const t = copy[locale];
+function Workspace({ language, copy }: { language: ScreenshotLanguage; copy: LandingCopy }) {
+  // Only the saved theme gets priority before hydration.
+  const sizes =
+    '(min-width: 1340px) 1116px, (min-width: 1024px) calc(85vw - 18px), calc(92vw - 18px)';
+  return (
+    <div className="landing-workspace">
+      <div className="landing-window">
+        <div className="landing-screen">
+          {['dark', 'light'].map((theme) => {
+            const key = theme === 'light' ? `${language}-light` : language;
+            const desktop = `/landing/workspace-${key}`;
+            return (
+              <picture key={theme} data-theme={theme}>
+                {theme === 'light' && (
+                  <source
+                    media="(scripting: none)"
+                    srcSet="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'/%3E"
+                  />
+                )}
+                <source
+                  media="(max-width: 620px)"
+                  type="image/avif"
+                  srcSet={`/landing/phone-sm-${key}.avif 688w, /landing/phone-${key}.avif 804w`}
+                  sizes="(max-width: 444px) calc(85vw - 10px), 368px"
+                  width={402}
+                  height={874}
+                />
+                <source
+                  media="(max-width: 620px)"
+                  srcSet={`/landing/phone-${key}.webp`}
+                  width={402}
+                  height={874}
+                />
+                <img
+                  src={`${desktop}.webp`}
+                  srcSet={`${desktop}.webp 1260w, ${desktop}@2x.webp 2520w`}
+                  sizes={sizes}
+                  width={1260}
+                  height={926}
+                  loading="lazy"
+                  fetchPriority="high"
+                  alt={copy.workspace}
+                />
+              </picture>
+            );
+          })}
+          <WaterControls language={language} />
+        </div>
+      </div>
+      <span
+        className="landing-handset"
+        aria-hidden="true"
+        style={
+          {
+            '--handset-screen': `url("/landing/handset-${language}.webp")`,
+            '--handset-light': `url("/landing/handset-${language}-light.webp")`,
+          } as CSSProperties
+        }
+      />
+    </div>
+  );
+}
+
+function AgentMark({ agent }: { agent: LandingAgent }) {
+  // Only the bundled registry artwork from generate-landing-agents.mjs.
+  return (
+    <span
+      className="landing-agent-mark"
+      aria-hidden="true"
+      dangerouslySetInnerHTML={{ __html: agent.svg }}
+    />
+  );
+}
+
+// Illustrative launch times in seconds, from the previous release to this one.
+const dispatchTargets = [
+  { system: 'macOS', agent: LANDING_AGENTS[1], before: 0.9, after: 0.9 },
+  { system: 'Linux', agent: LANDING_AGENTS[3], before: 1.1, after: 1.1 },
+  { system: 'Windows', agent: LANDING_AGENTS[0], before: 1.2, after: 4.8 },
+];
+
+function Dispatch({ locale }: { locale: SiteLocale }) {
+  const copy = LANDING_COPY[locale].delegation;
+  // Node and WebKit disagree on narrow unit labels and spacing during hydration.
+  const number = new Intl.NumberFormat(locale);
+  const formatSeconds = (value: number) => number.format(value) + copy.secondsSuffix;
+  return (
+    <>
+      <div className="dispatch-sessions">
+        <div className="dispatch-parent">
+          <div className="dispatch-heading">
+            <span>
+              <MessagesSquare />
+              {copy.related}
+            </span>
+            <span className="dispatch-regression">
+              <TriangleAlert aria-hidden="true" />
+              {copy.regression}
+            </span>
+          </div>
+          <div className="dispatch-title">
+            <AgentMark agent={LANDING_AGENTS[0]} />
+            <strong>{copy.task}</strong>
+            <span className="dispatch-working" aria-hidden="true" />
+          </div>
+          <p className="dispatch-plan" aria-hidden="true">
+            {copy.plan}
+          </p>
+          <div className="dispatch-summary">
+            <strong>{copy.summary}</strong>
+            <span>{copy.settled}</span>
+          </div>
+        </div>
+        <ul aria-label={copy.task}>
+          {dispatchTargets.map(({ system, agent, before, after }) => {
+            const regression = after > before;
+            const timing = (
+              <>
+                {formatSeconds(before)}
+                <span>→</span>
+                <b>{formatSeconds(after)}</b>
+              </>
+            );
+            return (
+              <li key={system} className="dispatch-child" data-regression={regression || undefined}>
+                <div className="dispatch-line">
+                  <AgentMark agent={agent} />
+                  <strong>{agent.id === 'deepseek' ? 'DeepSeek' : agent.name}</strong>
+                  <span className="dispatch-system">{system}</span>
+                  <span className="dispatch-time">{timing}</span>
+                  <span className="dispatch-status" aria-hidden="true">
+                    <span className="dispatch-working" />
+                    {regression ? <TriangleAlert /> : <CircleCheck />}
+                  </span>
+                </div>
+                {regression && (
+                  <div className="dispatch-output" aria-hidden="true">
+                    <span>{copy.testing}</span>
+                    <span>
+                      {timing} <small>({after / before}×)</small>
+                    </span>
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+      <button type="button" className="dispatch-replay">
+        <span className="dispatch-skip" title={copy.skip}>
+          <SkipForward aria-hidden="true" />
+          <span className="sr-only">{copy.skip}</span>
+        </span>
+        <span className="dispatch-repeat" title={copy.replay}>
+          <RotateCcw aria-hidden="true" />
+          <span className="sr-only">{copy.replay}</span>
+        </span>
+      </button>
+    </>
+  );
+}
+
+// Measure the stationary hit area, so the tilt never feeds back into the pointer position.
+function liftPanel(event: PointerEvent<HTMLDivElement>) {
+  if (event.pointerType !== 'mouse') return;
+  const panel = event.currentTarget;
+  if (!panel.hasAttribute('data-lifted')) {
+    if (!canUseRichEffects()) return;
+    panel.dataset.lifted = '';
+  }
+  const rect = panel.getBoundingClientRect();
+  panel.style.setProperty('--pointer-x', String((event.clientX - rect.left) / rect.width));
+  panel.style.setProperty('--pointer-y', String((event.clientY - rect.top) / rect.height));
+}
+
+function lowerPanel(event: PointerEvent<HTMLDivElement>) {
+  delete event.currentTarget.dataset.lifted;
+}
+
+function GlassPanel({ machine, children }: { machine: boolean; children: ReactNode }) {
+  const stage = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const host = stage.current;
+    if (!host || !window.IntersectionObserver || !canUseRichEffects()) return;
+
+    const motion = matchMedia('(prefers-reduced-motion: reduce)');
+    let dispose: (() => void) | undefined;
+    let cancelled = false;
+    const update = () => {
+      dispose?.();
+      dispose = undefined;
+      if (motion.matches) return;
+      void import('./landing-dispatch')
+        .then(({ mountDispatch, mountMachine }) => {
+          if (!cancelled && !motion.matches && !dispose)
+            dispose = machine ? mountMachine(host) : mountDispatch(host);
+        })
+        .catch(() => {
+          // Both panels have a static CSS surface.
+        });
+    };
+    const view = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      view.disconnect();
+      motion.addEventListener('change', update);
+      update();
+    });
+    view.observe(host);
+    return () => {
+      cancelled = true;
+      view.disconnect();
+      motion.removeEventListener('change', update);
+      dispose?.();
+    };
+  }, [machine]);
 
   return (
-    <div className="underwater-landing">
-      <SiteAnchor className="uw-skip-link" href="#main-content">
+    <div
+      className="landing-panel"
+      onPointerMove={liftPanel}
+      onPointerLeave={lowerPanel}
+      onPointerCancel={lowerPanel}
+    >
+      <div className={machine ? 'landing-machine' : 'landing-dispatch'} ref={stage}>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function Feature({
+  memphis,
+  copy,
+  children,
+  command,
+}: {
+  copy: FeatureCopy;
+  children: ReactNode;
+  command?: ReactNode;
+  memphis?: MemphisTheme;
+}) {
+  return (
+    <section id={command ? 'connect' : 'dispatch'} className="landing-feature">
+      <div className="landing-feature__copy">
+        <h2>{copy.title}</h2>
+        <p>{copy.body}</p>
+        {copy.example && <blockquote>{copy.example}</blockquote>}
+        {command}
+      </div>
+      <div className="landing-feature__visual">
+        {memphis ? (
+          <memphis.MemphisScene cell={15} />
+        ) : (
+          <GlassPanel machine={!!command}>{children}</GlassPanel>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function MobileApp({
+  language,
+  copy,
+  memphis,
+}: {
+  language: ScreenshotLanguage;
+  copy: LandingCopy;
+  memphis: MemphisTheme;
+}) {
+  const t = copy.mobileApp;
+  return (
+    <section className="landing-feature" id="mobile">
+      <div className="landing-feature__copy">
+        <h2>{t.title}</h2>
+        <p>{t.body}</p>
+        <div className="landing-stores">
+          <a
+            className="landing-text-link"
+            href={language === 'zh' ? APP_STORE_CN_URL : APP_STORE_URL}
+          >
+            <img
+              src={language === 'zh' ? '/landing/app-store-cn.svg' : '/landing/app-store.svg'}
+              alt=""
+              width={135}
+              height={135}
+              loading="lazy"
+            />
+            <span>
+              <PlatformIcon platform="ios" />
+              App Store
+            </span>
+          </a>
+          <a className="landing-text-link" href={GOOGLE_PLAY_URL}>
+            <img src="/landing/google-play.svg" alt="" width={135} height={135} loading="lazy" />
+            <span>
+              <PlatformIcon platform="android" />
+              Google Play
+            </span>
+          </a>
+          <a className="landing-text-link landing-apk" href={ANDROID_APK}>
+            <Download size={15} aria-hidden="true" />
+            {copy.labels.android}
+          </a>
+        </div>
+      </div>
+      {memphis ? (
+        <memphis.MemphisChat language={language} phone />
+      ) : (
+        <div className="landing-mobile-screen">
+          <ThemedCapture
+            className="landing-capture"
+            base={'/landing/continuation-' + language}
+            width={680}
+            height={1479}
+            alt={t.alt}
+          />
+        </div>
+      )}
+    </section>
+  );
+}
+
+function BranchDiagram() {
+  return (
+    <>
+      <svg className="flow-branches" viewBox="0 0 300 160" fill="none" strokeWidth="1.6">
+        <path d="M0 80H300" stroke="currentColor" opacity=".36" />
+        <path d="M74 80C120 80 96 30 142 30H300" stroke="var(--flow-blue)" />
+        <path d="M96 80C142 80 118 130 164 130H300" stroke="var(--flow-teal)" />
+        <g fill="hsl(var(--landing-surface-1))">
+          <circle cx="108" cy="55" r="4" stroke="var(--flow-blue)" />
+          <circle cx="130" cy="105" r="4" stroke="var(--flow-teal)" />
+          <circle cx="178" cy="80" r="4" stroke="currentColor" />
+          <circle cx="239" cy="80" r="4" stroke="currentColor" />
+        </g>
+      </svg>
+      <span className="flow-label flow-main">
+        <GitBranch />
+        main
+      </span>
+      <span className="flow-label flow-fix">
+        <GitBranch />
+        fix/autosave
+      </span>
+      <span className="flow-label flow-test">
+        <GitBranch />
+        test/offline
+      </span>
+    </>
+  );
+}
+
+function RoleDiagram() {
+  return (
+    <div className="flow-roles">
+      <div>
+        <AgentMark agent={LANDING_AGENTS[0]} />
+        @reviewer
+        <CornerDownLeft />
+      </div>
+      <div>
+        <AgentMark agent={LANDING_AGENTS[1]} />
+        @writer
+      </div>
+      <span>
+        @<i />
+      </span>
+      <MousePointer2 fill="currentColor" />
+    </div>
+  );
+}
+
+function ChecksDiagram() {
+  return (
+    <div className="flow-checks">
+      <div>
+        <GitPullRequest />
+        #128 <span>+74</span>
+        <span>−4</span>
+      </div>
+      <div>
+        <Check />
+        pnpm lint
+      </div>
+      <div>
+        <Check />
+        pnpm test
+      </div>
+    </div>
+  );
+}
+
+// Publish only attributed quotes with a link to the original post.
+const communityQuotes: { locale: SiteLocale; author: string; quote: string; url: string }[] = [];
+function Community({ locale }: { locale: SiteLocale }) {
+  const quotes = communityQuotes.filter((item) => item.locale === locale);
+  if (!quotes.length) return null;
+  return (
+    <section id="community" className="landing-community">
+      <header>
+        <h2>{LANDING_COPY[locale].community}</h2>
+      </header>
+      {quotes.map(({ author, quote, url }) => (
+        <figure key={url}>
+          <blockquote>{quote}</blockquote>
+          <figcaption>
+            <a className="landing-text-link" href={url}>
+              {author}
+              <ArrowRight size={16} />
+            </a>
+          </figcaption>
+        </figure>
+      ))}
+    </section>
+  );
+}
+
+export function LandingPage({ locale }: { locale: SiteLocale }) {
+  const t = LANDING_COPY[locale];
+  const language = locale === 'zh' || locale === 'zh-hant' ? locale : 'en';
+  const home = useRef<HTMLDivElement>(null);
+  const footerMark = useRef<HTMLSpanElement>(null);
+  const [memphis, setMemphis] = useState<MemphisTheme>(null);
+  const toggleMemphis = useCallback(() => {
+    void import('./landing-memphis')
+      .then((theme) => setMemphis((active) => (active ? null : theme)))
+      .catch(() => {}); // A missing optional chunk leaves the standard homepage usable.
+  }, []);
+  useEffect(() => {
+    const root = home.current;
+    const { connection } = navigator as Navigator & {
+      connection?: { saveData?: boolean; effectiveType?: string };
+    };
+    if (!root || connection?.saveData || connection?.effectiveType?.includes('2g')) return;
+
+    // Warm hidden tabs well before the gallery, without competing with the hero on phones.
+    const gallery = root.querySelector('#workflow');
+    const warmGallery = () => {
+      const light = document.documentElement.classList.contains('light');
+      for (const theme of light ? ['light', 'dark'] : ['dark', 'light']) {
+        for (const image of gallery?.querySelectorAll<HTMLImageElement>(
+          `img[data-theme="${theme}"]`
+        ) ?? []) {
+          image.loading = 'eager';
+        }
+      }
+    };
+    const deferGallery =
+      gallery && matchMedia('(max-width: 768px)').matches && window.IntersectionObserver;
+    const observer = deferGallery
+      ? new IntersectionObserver(
+          ([entry], view) => {
+            if (!entry.isIntersecting) return;
+            view.disconnect();
+            warmGallery();
+          },
+          { rootMargin: '2200px 0px' }
+        )
+      : null;
+    if (gallery && observer) observer.observe(gallery);
+
+    // Keep native picture selection so phones only warm the matching phone image.
+    const cancel = scheduleAfterLoadIdle(() => {
+      if (!observer) warmGallery();
+      const light = document.documentElement.classList.contains('light');
+      const other = light ? 'dark' : 'light';
+      for (const image of root.querySelectorAll<HTMLImageElement>(
+        `picture[data-theme="${other}"] > img, img[data-theme="${other}"]`
+      )) {
+        if (gallery?.contains(image)) continue;
+        image.fetchPriority = 'low';
+        image.loading = 'eager';
+      }
+      if (matchMedia('(min-width: 1024px)').matches) {
+        const handset = new Image();
+        handset.fetchPriority = 'low';
+        handset.src = `/landing/handset-${language}${light ? '' : '-light'}.webp`;
+      }
+    });
+    return () => {
+      observer?.disconnect();
+      cancel();
+    };
+  }, [language]);
+
+  return (
+    <div
+      ref={home}
+      className="site-frame landing-home"
+      data-locale={locale}
+      data-memphis={memphis ? true : undefined}
+    >
+      {memphis && <style>{memphis.styles}</style>}
+      <SiteAnchor className="landing-skip" href="#main-content">
         {t.skipToContent}
       </SiteAnchor>
-
-      <SiteNav locale={locale} languageHref={locale === 'zh' ? '/home' : '/zh/home'} />
-
-      <UnderwaterExperience
-        subscriptions={t.subscriptions}
-        orchestration={t.orchestration}
-        cli={t.cli}
-        power={t.power}
-        mobileDeep={t.mobileDeep}
-        cta={t.cta}
-        hero={t.hero}
-        locale={locale}
-      />
-
-      <SiteFooter locale={locale} />
+      <SiteNav locale={locale} />
+      <OptionalEnhancement>
+        <LandingPromoBanner locale={locale} />
+      </OptionalEnhancement>
+      <main id="main-content">
+        <section className="landing-hero">
+          <div className="landing-hero__backdrop" aria-hidden="true">
+            <div className="landing-hero__water">{!memphis && <LightRibbon hero />}</div>
+          </div>
+          <div className="landing-hero__intro">
+            <h1 className="landing-hero__title">
+              {t.title[0]} <br />
+              {t.title[1]}
+            </h1>
+            <p className="landing-hero__lead">
+              {Array.isArray(t.lead)
+                ? t.lead.map((phrase) => <span key={phrase}>{phrase}</span>)
+                : t.lead}
+            </p>
+            <LandingDownloads locale={locale} hero />
+          </div>
+          {memphis ? (
+            <memphis.MemphisChat language={language} />
+          ) : (
+            <Workspace language={language} copy={t} />
+          )}
+        </section>
+        <div className="landing-story">
+          <section className="landing-agents">
+            <h2>{t.agents}</h2>
+            <ul>
+              {LANDING_AGENTS.map((agent) => (
+                <li key={agent.id}>
+                  <AgentMark agent={agent} />
+                  {agent.name}
+                </li>
+              ))}
+              <li>
+                <SiteAnchor href={localizeSitePath('/docs/cli-runtimes', locale)}>
+                  <Plus aria-hidden="true" className="landing-agent-mark" />
+                  {t.acp}
+                </SiteAnchor>
+              </li>
+            </ul>
+          </section>
+          <Feature
+            memphis={memphis}
+            copy={t.devices}
+            command={
+              <div className="landing-terminal">
+                <CopyCommand
+                  label={t.copyCommand}
+                  confirmation={t.copied}
+                  command={`curl -fsSL ${import.meta.env.LODY_INSTALL_URL} | sh`}
+                />
+              </div>
+            }
+          >
+            <ThemedCapture
+              className="landing-capture"
+              base={`/landing/workflow/machines-${language}`}
+              width={309}
+              height={273}
+              alt={t.devices.alt}
+            />
+          </Feature>
+          <Feature copy={t.delegation}>
+            <Dispatch locale={locale} />
+          </Feature>
+          <MobileApp memphis={memphis} copy={t} language={language} />
+          <FeatureExplorer
+            memphis={memphis}
+            copy={t.workflow}
+            language={language}
+            diagrams={{
+              worktrees: <BranchDiagram />,
+              roles: <RoleDiagram />,
+              checks: <ChecksDiagram />,
+            }}
+          />
+          <Community locale={locale} />
+        </div>
+        <section className="landing-close" id="get-started">
+          <ClosingJellyfish memphis={memphis} onSwitch={toggleMemphis} footerMark={footerMark} />
+          <h2>{t.close}</h2>
+          <LandingDownloads locale={locale} />
+        </section>
+      </main>
+      <SiteFooter locale={locale} markRef={footerMark} />
     </div>
   );
 }

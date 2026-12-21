@@ -2,17 +2,34 @@ import { createStore, createStaticStore, type MutableStore } from '@lody/platfor
 import { useStoreValue } from '@lody/platform/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
+import { useTranslation } from 'react-i18next';
 import {
   getEffectiveDefaultMcpIds,
   getProjectMcpKey,
+  type AgentConfigMeta,
+  type MachineId,
   type McpServerId,
   type ProjectRef,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
 import type { AttachmentAddMenuMcp } from '@/components/chat/attachment-add-menu';
 import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
+import { useMachineMcpDefault } from './use-scoped-mcp-defaults';
 import { useWorkspaceCatalog } from './use-workspace-catalog';
 import { retryWorkspaceCatalog } from '@/lib/workspace-catalog-room';
+import { useOpenSettings } from './use-open-settings';
+import { useMcpTargetAvailability } from './use-mcp-target-availability';
+import { summarizeMcpSelection, type McpSelectionIssue } from '@/components/settings/mcp-row-state';
+
+/** What to tell the user before a send whose selection will not mount on its machine. */
+export type McpSendAttention = {
+  machineName: string;
+  /** Sign-in has to happen on that machine; signing in here does not help it. */
+  remote: boolean;
+  /** Selected entries the execution machine cannot use, with evidence; empty when none. */
+  issuesFor: (ids: readonly McpServerId[]) => McpSelectionIssue[];
+  openSettings: (serverId?: McpServerId) => void;
+};
 
 export type SessionMcpSelection = {
   servers: WorkspaceMcpServerMeta[];
@@ -32,6 +49,8 @@ export type SessionMcpSelection = {
   /** Renderer-local recovery, recorded only after a send is accepted. */
   acceptSend: (sessionId: string, skipMcpOnce?: boolean) => void;
   recoveryGeneration: { readonly current: number };
+  /** Undefined until the execution machine is known. */
+  attention: McpSendAttention | undefined;
   send: (
     sessionId: string,
     options: { mcpServerIds?: readonly McpServerId[]; skipMcpOnce?: boolean } | undefined,
@@ -40,10 +59,10 @@ export type SessionMcpSelection = {
   ) => Promise<boolean>;
 };
 
-/** The project a NEW conversation is created in; its defaults preselect servers. */
+/** The project and machine a NEW conversation is created on; their defaults preselect servers. */
 export type SessionMcpDefaultsTarget = {
   project: ProjectRef | null | undefined;
-  /** The project's machine; identifies a local project only. */
+  /** The target execution machine: identifies a local project and selects per-machine defaults. */
   machineId?: string | null;
 };
 
@@ -80,6 +99,7 @@ function recoveryStore(runtime: WorkspaceRuntime) {
 export function useSessionMcpSelection(
   persistedIds: readonly McpServerId[] | undefined,
   options: {
+    agent?: Pick<AgentConfigMeta, 'cliType' | 'agentType'>;
     existingSession?: boolean;
     disabled?: boolean;
     /** The draft/session the composer edits; a different one starts clean. */
@@ -87,8 +107,11 @@ export function useSessionMcpSelection(
     defaultsTarget?: SessionMcpDefaultsTarget;
   } = {}
 ): SessionMcpSelection {
-  const { existingSession, disabled, scopeKey, defaultsTarget } = options;
+  const { agent, existingSession, disabled, scopeKey, defaultsTarget } = options;
+  const { t } = useTranslation();
+  const isAntigravity = agent?.cliType === 'builtin' && agent.agentType === 'antigravity';
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const { openSettings } = useOpenSettings();
   const recoveryGeneration = useRef(0);
   useEffect(
     () => () => {
@@ -104,10 +127,22 @@ export function useSessionMcpSelection(
     ? getProjectMcpKey(defaultsTarget?.project, defaultsTarget?.machineId)
     : undefined;
   const preference = projectKey ? projectMcpDefaults[projectKey] : undefined;
+  const targetMachineId = inheritDefaults ? defaultsTarget?.machineId?.trim() || null : null;
+  const menuMachineId = defaultsTarget?.machineId?.trim() || null;
+  const target = useMcpTargetAvailability(servers, menuMachineId);
+  // Wait for workspace catalog readiness before querying Machine Flock so an
+  // existing project override never opens an unneeded Machine Flock doc.
+  const machineDefault = useMachineMcpDefault(loaded && !preference ? targetMachineId : null);
+  const machinePreference =
+    machineDefault.status === 'ready' ? machineDefault.preference : undefined;
   const persistedKey = persistedIds ? `ids:${persistedIds.join('\0')}` : 'none';
-  const scope = [runtime?.workspaceId ?? '', scopeKey ?? '', projectKey ?? '', persistedKey].join(
-    '\u0001'
-  );
+  const scope = [
+    runtime?.workspaceId ?? '',
+    scopeKey ?? '',
+    projectKey ?? '',
+    targetMachineId ?? '',
+    persistedKey,
+  ].join('\u0001');
   const [override, setOverride] = useState<{ scope: string; ids: McpServerId[] }>();
   const scopedOverride = override?.scope === scope ? override.ids : undefined;
   // Forget an edit once its scope is left, so returning to that project later
@@ -118,8 +153,11 @@ export function useSessionMcpSelection(
   // gets an identity-stable selection; a fresh array here would invalidate
   // every send-payload/menu memo built on `selectedIds` each render.
   const defaultSelectedIds = useMemo(
-    () => (inheritDefaults ? getEffectiveDefaultMcpIds(servers, preference) : NO_IDS),
-    [inheritDefaults, preference, servers]
+    () =>
+      inheritDefaults
+        ? getEffectiveDefaultMcpIds(servers, { project: preference, machine: machinePreference })
+        : NO_IDS,
+    [inheritDefaults, machinePreference, preference, servers]
   );
   const baseline = resumeDefaults ? undefined : persistedIds;
   const baseSelection = scopedOverride ?? baseline ?? defaultSelectedIds;
@@ -134,10 +172,12 @@ export function useSessionMcpSelection(
 
   const dependsOnDefaults =
     inheritDefaults && scopedOverride === undefined && baseline === undefined;
-  // Defaults come from the locally read snapshot. Remote catch-up never gates a
-  // send: a slow or offline room would otherwise block every new conversation,
-  // and the selection stays visible and editable in the composer meanwhile.
-  const ready = !dependsOnDefaults || (runtime != null && loaded);
+  const machineReady = machineDefault.status === 'idle' || machineDefault.status === 'ready';
+  // Defaults come from the locally read snapshots (workspace + target machine).
+  // Remote catch-up never gates a send: a slow or offline room would otherwise
+  // block every new conversation, while the selection stays visible and editable.
+  const ready = !dependsOnDefaults || (runtime != null && loaded && machineReady);
+  const defaultsFailed = dependsOnDefaults && (failed || machineDefault.status === 'failed');
 
   // Stable per scope so menu props built from this selection do not churn every render.
   const setSelectedIds = useCallback(
@@ -145,25 +185,73 @@ export function useSessionMcpSelection(
     [scope]
   );
 
-  /* MCP lives in the composer's "+" menu (second level), not the footer row: it
-     is a per-turn attachment-shaped choice, not a run knob. */
-  const menu = useMemo<AttachmentAddMenuMcp | undefined>(
-    () =>
-      servers.length > 0
-        ? {
-            servers,
-            selectedIds,
-            onSelectedIdsChange: setSelectedIds,
-            existingSession: existingSession ?? false,
-            disabled: disabled ?? false,
-          }
-        : undefined,
-    [disabled, existingSession, selectedIds, servers, setSelectedIds]
+  const openMcpSettings = useCallback(
+    (serverId?: McpServerId) => {
+      const machineId = menuMachineId ? (menuMachineId as MachineId) : undefined;
+      openSettings('mcp', {
+        machineId,
+        ...(serverId && servers.some((server) => server.id === serverId)
+          ? { action: { kind: 'settings' as const, tab: 'mcp' as const, serverId } }
+          : {}),
+      });
+    },
+    [menuMachineId, openSettings, servers]
   );
 
+  /* MCP lives in the composer's "+" menu (second level), not the footer row: it
+     is a per-turn attachment-shaped choice, not a run knob. */
+  const menu = useMemo<AttachmentAddMenuMcp | undefined>(() => {
+    if (!servers.length) return;
+    // A large combined catalog can hide Lody tools in Antigravity. Only an explicit
+    // choice clears the workspace list. The CLI mounts built-in Lody independently.
+    const disableAll = isAntigravity
+      ? {
+          active: selectedIds.length === 0,
+          label: t('session.mcp.noWorkspace', 'No workspace MCP servers'),
+          hint: selectedIds.length
+            ? t(
+                'session.mcp.antigravityHint',
+                'Missing Lody tools in Antigravity? Try this option to keep Lody enabled without workspace servers.'
+              )
+            : undefined,
+          onSelect: () => setSelectedIds([]),
+        }
+      : undefined;
+    return {
+      servers,
+      selectedIds,
+      onSelectedIdsChange: setSelectedIds,
+      existingSession: existingSession ?? false,
+      disabled: disabled ?? false,
+      onManageMcp: () => openMcpSettings(),
+      onOpenServer: openMcpSettings,
+      disableAll,
+      menuLabel: disableAll?.active ? disableAll.label : undefined,
+      ...(target
+        ? {
+            target: {
+              machineName: target.machineName,
+              availability: target.availability,
+            },
+          }
+        : {}),
+    };
+  }, [
+    target,
+    disabled,
+    existingSession,
+    isAntigravity,
+    openMcpSettings,
+    selectedIds,
+    servers,
+    setSelectedIds,
+    t,
+  ]);
+
   const retryDefaults = useCallback(() => {
-    if (runtime) retryWorkspaceCatalog(runtime);
-  }, [runtime]);
+    if (runtime && failed) retryWorkspaceCatalog(runtime);
+    if (machineDefault.status === 'failed') machineDefault.retry();
+  }, [failed, machineDefault, runtime]);
 
   const acceptSend = useCallback(
     (sessionId: string, skipMcpOnce = false) => {
@@ -182,14 +270,27 @@ export function useSessionMcpSelection(
   const send: SessionMcpSelection['send'] = useCallback(
     async (sessionId, sendOptions, dispatch, onBlocked) => {
       if (sendOptions?.mcpServerIds === undefined && !ready) {
-        onBlocked(dependsOnDefaults && failed);
+        onBlocked(defaultsFailed);
         return false;
       }
       const accepted = await dispatch(sendOptions?.mcpServerIds ?? selectedIds);
       if (accepted) acceptSend(sessionId, sendOptions?.skipMcpOnce);
       return accepted;
     },
-    [acceptSend, dependsOnDefaults, failed, ready, selectedIds]
+    [acceptSend, defaultsFailed, ready, selectedIds]
+  );
+
+  const attention = useMemo<McpSendAttention | undefined>(
+    () =>
+      target
+        ? {
+            machineName: target.machineName,
+            remote: target.remote,
+            issuesFor: (ids) => summarizeMcpSelection(servers, ids, target.availability).issues,
+            openSettings: openMcpSettings,
+          }
+        : undefined,
+    [openMcpSettings, servers, target]
   );
 
   return {
@@ -197,8 +298,9 @@ export function useSessionMcpSelection(
     selectedIds,
     setSelectedIds,
     menu,
+    attention,
     ready,
-    defaultsFailed: dependsOnDefaults && failed,
+    defaultsFailed,
     retryDefaults,
     acceptSend,
     recoveryGeneration,

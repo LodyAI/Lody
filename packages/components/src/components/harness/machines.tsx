@@ -1,20 +1,21 @@
 /*
  * The bridge between real machine data and the drawn harness. The store keeps
- * only what the surface owns — which machine is active and its config
- * overrides — so these hooks project the live machine index into the `Device`
- * rows every panel renders. `Device.id` is the machine's own `MachineId`:
- * pairing surfaces a real machine, it never mints a fake row.
+ * only what the surface owns — which machine is active and its setup progress
+ * — so these hooks project the live machine index into the `Device` rows every
+ * panel renders. `Device.id` is the machine's own `MachineId`: pairing surfaces
+ * a real machine, it never mints a fake row.
  *
  * Liveness is presence-derived and three-state: a machine whose status is
  * 'unknown' draws the neutral 'idle' dot, never 'offline' — the same rule the
  * sidebar machine pill follows.
  */
 import { useAtomValue } from 'jotai';
-import { useMemo } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import { getMachineHostType, type MachineId, type MachineViewMeta } from '@lody/shared';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
+import { settingsSelectedMachineIdAtom } from '@/atoms/settings';
 import {
   lodyPresenceSyncStateAtom,
   machineOnlineStatusAtomFamily,
@@ -87,7 +88,7 @@ export type HarnessDevices = {
   devices: Device[];
   /** The metas behind `devices`, keyed by the same `MachineId`. */
   machines: ReadonlyMap<MachineId, MachineViewMeta>;
-  /** MachineIds the store's per-device overrides are keyed by. */
+  /** The active machine's `MachineId`. */
   activeDevice: string | null;
   select: (machineId: MachineId) => void;
   /** 'unknown' until the machine index has answered — not 'no devices'. */
@@ -95,8 +96,8 @@ export type HarnessDevices = {
 };
 
 /**
- * The device list every harness panel reads. Selection and overrides stay in
- * the harness store keyed by `MachineId`; the rows themselves are a live view
+ * The device list every harness panel reads. Selection and setup progress stay
+ * in the harness store keyed by `MachineId`; the rows themselves are a live view
  * of the machine index, so a machine that joins mid-session simply appears.
  */
 export function useHarnessDevices(): HarnessDevices {
@@ -117,13 +118,34 @@ export function useHarnessDevices(): HarnessDevices {
     [machines, onlineIds, presenceSynced]
   );
   const localMachineId = useAtomValue(localMachineIdAtom);
-  // The selection while it is still listed, else this device, else the first.
+  const requestedMachineId = useAtomValue(settingsSelectedMachineIdAtom);
+  const appliedRequestedRef = useRef<MachineId | null>(null);
+  const pendingRequested =
+    requestedMachineId &&
+    requestedMachineId !== appliedRequestedRef.current &&
+    machines.has(requestedMachineId)
+      ? requestedMachineId
+      : null;
+
+  useLayoutEffect(() => {
+    if (!requestedMachineId) {
+      appliedRequestedRef.current = null;
+      return;
+    }
+    if (requestedMachineId !== appliedRequestedRef.current && machines.has(requestedMachineId)) {
+      appliedRequestedRef.current = requestedMachineId;
+      harness.select(requestedMachineId);
+    }
+  }, [machines, requestedMachineId]);
+
+  // A requested settings target wins once; otherwise keep the selection while listed, else this device, else the first.
   const activeDevice =
-    state.activeDevice && machines.has(state.activeDevice as MachineId)
+    pendingRequested ??
+    (state.activeDevice && machines.has(state.activeDevice as MachineId)
       ? state.activeDevice
       : localMachineId && machines.has(localMachineId)
         ? localMachineId
-        : (devices[0]?.id ?? null);
+        : (devices[0]?.id ?? null));
   return { devices, machines, activeDevice, select: harness.select, isLoading };
 }
 

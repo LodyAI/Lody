@@ -333,11 +333,10 @@ export function MessageSelectionRow({
   const selected = !!id && selection?.ids.has(id);
   return (
     <div
-      className={stylex.props(
-        styles.row,
-        selectable && styles.rowSelectable,
-        selected && styles.rowSelected
-      ).className}
+      className={
+        stylex.props(styles.row, selectable && styles.rowSelectable, selected && styles.rowSelected)
+          .className
+      }
       data-message-selection-id={selectable ? id : undefined}
       onPointerDownCapture={
         selectable
@@ -346,7 +345,7 @@ export function MessageSelectionRow({
               if (event.button !== 0 || event.pointerType === 'touch') return;
               const target = event.target as HTMLElement;
               if (
-                !target.closest('[data-message-selection-checkbox]') &&
+                !target.closest('[data-message-selection-checkbox], [data-message-selection-pass]') &&
                 target.closest('button, a, input, textarea, select, summary, [role="button"]')
               )
                 return;
@@ -372,9 +371,10 @@ export function MessageSelectionRow({
                 return;
               }
               if (
-                (event.target as HTMLElement).closest(
-                  'button, a, input, textarea, select, summary, [role="button"], [role="checkbox"]'
-                ) ||
+                (!(event.target as HTMLElement).closest('[data-message-selection-pass]') &&
+                  (event.target as HTMLElement).closest(
+                    'button, a, input, textarea, select, summary, [role="button"], [role="checkbox"]'
+                  )) ||
                 window.getSelection()?.toString()
               )
                 return;
@@ -396,9 +396,9 @@ export function MessageSelectionRow({
               rows use. */}
           <Checkbox
             data-message-selection-checkbox=""
-            className={stylex.props(
-              isMobile ? styles.checkboxMobile : styles.checkboxDesktop
-            ).className}
+            className={
+              stylex.props(isMobile ? styles.checkboxMobile : styles.checkboxDesktop).className
+            }
             checked={selected}
             onCheckedChange={isMobile ? undefined : () => selection?.toggle(id)}
             tabIndex={isMobile ? -1 : undefined}

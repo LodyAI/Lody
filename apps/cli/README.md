@@ -2,17 +2,29 @@
 
 [lody.ai](https://lody.ai)
 
-Orchestrate your coding agents, together:
+Orchestrate your coding agents, together. Install Lody on a machine with the official
+installer, which bundles Node.js, verifies its downloads with SHA-256, signs the machine in,
+starts the daemon with login/boot autostart, and (on macOS and Linux) lets Lody update it
+remotely:
 
-```
-npx lody start
+```sh
+# macOS / Linux
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
 ```
 
-Install the CLI package:
+```powershell
+# Windows (PowerShell)
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
 
-```
-npm install -g lody@next
-```
+**Add machine** in the app gives the same command with a one-time pairing token, so the
+machine needs no interactive sign-in. The commands come from
+`packages/components/src/lib/daemon-installation.ts`; the scripts are
+[`install.sh`](install.sh) and [`install.ps1`](install.ps1).
+
+The npm package remains an alternative (`npm install -g lody`, or `npx lody` for a one-off
+run). npm installs are upgraded only locally with `lody upgrade`, and npx runs cannot be
+upgraded by Lody.
 
 ## Agent session identity
 
@@ -47,6 +59,14 @@ shuts down or restarts. Shell exit still ends its terminal normally.
 the same Session, and configures native quota recovery, merge archive and idle
 compaction. See the [module guide](src/automations/README.md) for the API, execution
 authority and examples. Existing recurring Schedules retain their execution owner.
+
+## Internal extensions
+
+Extension definitions are statically registered and bundled with the CLI. External source directories, archives and npm releases cannot install executable extensions. Built-in workflows start disabled and use the same business authorization as other callers.
+
+Use `lody plugin logs <id>`, `reload <id>` or `disable <id>` for the implicit local workspace. Pass `--encrypted-workspace <id>` to select a running encrypted workspace identity; an unavailable identity is an error, never a fallback to the local workspace. Reload does not grant background execution authority.
+
+For contribution ownership, MCP/ACP isolation and workflow authorization, see [Workflow contributions](src/plugins/workflow/README.md) ([中文](src/plugins/workflow/README.zh.md)).
 
 ## Encrypted remote execution authorization
 
@@ -149,6 +169,21 @@ retain the production-only check. `tsconfig.tests.json` remains the explicit
 test-inclusive check; existing test typing errors are not part of the production
 check.
 
+## Roost history replication
+
+In ordinary cloud workspaces the daemon uploads signed active Roost histories
+to Streams. It backfills from the local store and schedules later batches from
+committed turn changes. After initial upload confirmation, it publishes the
+generation for exact-session read grants. The uploader resumes from Roost's
+durable upload state after restart.
+An authorized latest-page read promotes an already queued session between
+upload batches while background sessions continue to make progress.
+Detaching the remote bridge stops issuing new appends. The publisher retains its
+Roost lease until the dispatched append settles. Local workspace cleanup can
+continue while that request drains and joins a dispatched metadata write before
+closing the repo. Reattaching resumes the workspace queue after the previous
+publisher finishes, with outstanding frames retained in Roost's durable state.
+
 ## Roost cache recovery tests
 
 Regular `pnpm test` runs the Native recovery contract with 1 and 120 retained turns
@@ -193,6 +228,13 @@ still run. Existing/modified service definitions are preserved. Linux user servi
 may require lingering to stay available after logout; Windows uses a current-user
 login task without the scheduler's default execution-time or battery stop limits.
 
+`lody uninstall` stops the daemon, removes the autostart definition it registered, the
+managed program, the `lody` shim, the installer's PATH lines and this machine's sign-in,
+and keeps data; it asks separately whether to remove the machine from the account, and
+`--purge` deletes data only after terminal confirmations. When the command is broken, the
+installer's `--uninstall` (`-Uninstall`) runs the same logic. See the
+[uninstall contract](../../specs/daemon-upgrade-installation.md#uninstallation).
+
 Existing npm daemons require one explicit local migration:
 
 1. Stop the identified old service and disable its autostart registration.
@@ -215,6 +257,24 @@ confirmation. `daemon update-status [--request-id ID]` reads durable outcomes.
 A failed download leaves the old daemon running. Unconfirmed termination blocks
 replacement; a clean candidate failure restores the compatible retained release
 once. Remote disconnection does not roll back a locally healthy daemon.
+
+`lody upgrade` is the local one-step upgrade (`src/commands/upgrade.ts`). It classifies
+the running entry (`lib/cli-self-upgrade.ts`). A global npm/pnpm/Yarn/Bun/Volta install
+resolves the channel's dist-tag to an exact version (an explicit `--target-version` is
+compared locally, so downgrade confirmation never depends on the registry), installs that
+version, then runs `daemon restart` with the running daemon's recorded start arguments
+through the upgraded `lody` on PATH. Windows stops the daemon first because open files
+cannot be replaced. The runner records credential-free start arguments in `daemon.pid`
+(`startArgs`), and a bare `daemon restart` reuses them; a daemon from an older runner has
+no record and is never restarted automatically. A PATH that still resolves an old `lody`
+leaves the daemon running. A managed installation, or an npm CLI whose launcher forwards
+to a published managed service, sends a running POSIX daemon the `daemon upgrade` request
+above and polls its durable outcome, reporting `blocked` as possibly stopped; without a
+Host it downloads the verified release and runs that release's own `daemon install`.
+Managed channel switches and Windows managed upgrades go through the official installer,
+because each channel is a separate distribution and the Windows `lody` command runs the
+fixed entry it would replace. Desktop builds, npx caches and project-local dependencies are
+refused with instructions, and foreground or desktop Hosts are never stopped.
 
 Windows automatic updates and encrypted remote lifecycle control are unavailable
 until their ownership/authorization contracts are implemented. Containers and
@@ -320,24 +380,24 @@ IDs for the same gateway/runtime, and requeue failed setups with their existing
 configuration. Managed runtimes and Bub enter the normal daemon setup queue;
 DSH is saved directly. Bub still needs a user-installed `bub acp` and ACP plugin.
 JSON lists each target, `agentConfigId`, and status (`existing`, `created`, or a
-setup status). `queued` is not ready: follow progress in Providers. `synced: false`
-means saved locally but publication is unconfirmed; rerun after connectivity recovers.
+setup status). `queued` is not ready: follow progress in Providers. The daemon stores the
+configurations itself, so it must be running, and `synced` is always `true`.
 Import does not verify upstream inference. Startup generates native configuration
 from the gateway's live catalog as described in the [Magpie contract](../../specs/magpie-provider-import.md).
 
 ## Agent configuration output
 
 `agent-config show [id] [--json]` returns sorted `envKeys`, not environment values.
-Text output marks every key `[configured]`, including empty values. For deliberate
-inspection, `show --show-secrets` includes the original values (`env` in JSON).
-That output may contain credentials: use it only where the output is trusted.
-The flag is only available on `show`; list/get remain safe discovery summaries.
+Text output marks every key `[configured]`, including empty values. Values are stored only
+on the Agent's machine and cannot be read back; `--show-secrets` now fails with that
+explanation. Create, update and delete need the machine to be online and are for its owner
+([Spec](../../specs/machine-owned-agent-config.md)).
 
 JSON create/update responses contain `ok`, `workspaceId`, `agentConfigId` and
 `changedFields` (initialized/requested field names, not values), rather than `agentConfig`.
 Scripts should read `agentConfigId` for the saved id and use a separate `show`
-when inspection is needed. Scripts reading `show.agentConfig.env` must explicitly
-opt in to secret output, or migrate to `envKeys`. The output is a presentation
+when inspection is needed. Scripts reading `show.agentConfig.env` must migrate to
+`envKeys`. The output is a presentation
 contract, not a full configuration backup; runtime/auth/custom-launch fields are
 not exported. No masked placeholder is stored or returned as an environment value.
 Assignment errors report entry/line numbers without echoing their contents.
@@ -355,7 +415,7 @@ Encrypted targets require an approved paired CLI machine with the current epoch 
 all uploaded content and attachments use its encrypted transports.
 Roost and unsupported formats fail before record uploads. Source data is retained;
 rerunning resumes the frozen snapshot. It does not copy code directories or native
-agent credentials. See [migration and recovery](src/lib/oss-migration/README.md).
+agent credentials. Agents are added to this computer through its running daemon. See [migration and recovery](src/lib/oss-migration/README.md).
 
 ## Local export
 

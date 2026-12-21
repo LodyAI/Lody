@@ -219,7 +219,12 @@ export function ErrorBoundaryFallback({
 
   if (variant === 'inline') {
     return (
-      <div role="alert" {...stylex.props(styles.inline)}>
+      <div
+        role="alert"
+        data-testid="error-boundary"
+        data-error-summary={headline}
+        {...stylex.props(styles.inline)}
+      >
         <span {...stylex.props(styles.inlineText)} title={showErrorDetails ? headline : undefined}>
           <span {...stylex.props(styles.inlineTitle)}>
             {t('errorBoundary.inlineTitle', "This part couldn't be shown.")}
@@ -242,6 +247,8 @@ export function ErrorBoundaryFallback({
     <StatusPage
       layout={isRegion ? 'region' : 'window'}
       role="alert"
+      data-testid="error-boundary"
+      data-error-summary={headline}
       illustration="broken"
       title={
         isRegion
@@ -346,11 +353,13 @@ export function HardResetConfirmDialog({
   onOpenChange,
   isResetting,
   onConfirm,
+  additionalWarning,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   isResetting: boolean;
   onConfirm: () => void;
+  additionalWarning?: string;
 }) {
   const { t } = useTranslation();
   return (
@@ -364,6 +373,13 @@ export function HardResetConfirmDialog({
             {t(
               'errorBoundary.hardResetConfirmDescription',
               'This signs you out and deletes everything Lody stored on this device — local caches, offline copies, and preferences — then restarts the app. Work already synced to your account stays safe and downloads again after you sign in. Unsynced local drafts on this device are lost.'
+            )}
+            {additionalWarning && (
+              <>
+                <br />
+                <br />
+                {additionalWarning}
+              </>
             )}
           </AlertDialog.Description>
         </AlertDialog.Header>

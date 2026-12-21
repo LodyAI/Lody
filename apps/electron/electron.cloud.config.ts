@@ -67,6 +67,8 @@ function loadBuildEnv(buildMode: string): Record<string, string> {
     if (!env[key]?.trim()) throw new Error(`Cloud Electron requires ${key}`)
   }
   env.VITE_LODY_PLATFORM = 'cloud'
+  env.VITE_LODY_STREAMS_PILOT =
+    buildMode === 'production' && process.env.LODY_STREAMS_PILOT === '1' ? '1' : '0'
   const streamsWebSocket =
     process.env.LODY_LORO_STREAMS_WS_ENABLED ?? env.VITE_LORO_STREAMS_WS_ENABLED
   env.VITE_LORO_STREAMS_WS_ENABLED = isLoroStreamsWebSocketEnabled(undefined, streamsWebSocket)
@@ -143,24 +145,49 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
     applyEnvToProcess(buildEnv)
   }
 
+  // Vite also uses these expressions when materializing the whole import.meta.env
+  // object (including components that read the server URL indirectly).
+  const endpoints = {
+    VITE_CONVEX_DEPLOY_URL: buildEnv.VITE_CONVEX_DEPLOY_URL,
+    VITE_CONVEX_SITE_URL: buildEnv.VITE_CONVEX_SITE_URL,
+    VITE_SERVER_URL: buildEnv.VITE_SERVER_URL,
+    VITE_SITE_URL: buildEnv.VITE_SITE_URL,
+    VITE_LORO_STREAMS_BASE_URL: buildEnv.VITE_LORO_STREAMS_BASE_URL,
+    VITE_SESSION_SHARE_ORIGIN: resolveSessionShareOrigin(buildEnv)
+  }
+  const runtimeDefines = Object.fromEntries(
+    Object.keys(endpoints).map((key) => [
+      `import.meta.env.${key}`,
+      `globalThis.__LODY_CLOUD_ENDPOINTS__.${key}`
+    ])
+  )
+
   return {
     main: {
       root: electronDir,
       resolve: {
         alias:
           releaseProfile.channel === 'nightly'
-            ? ['../../resources/icon.png?asset', '../../build/icon-mac.padded.png?asset'].map(
-                (find) => ({
-                  find,
-                  replacement: `${resolve(electronDir, 'resources/icon-nightly.png')}?asset`
-                })
-              )
+            ? [
+                ...['../../resources/icon.png?asset', '../../build/icon-mac.padded.png?asset'].map(
+                  (find) => ({
+                    find,
+                    replacement: `${resolve(electronDir, 'resources/icon-nightly.png')}?asset`
+                  })
+                ),
+                {
+                  find: '../../build/icon-win-transparent.png?asset',
+                  replacement: `${resolve(electronDir, 'resources/icon-nightly-tray.png')}?asset`
+                }
+              ]
             : []
       },
       envDir,
       envPrefix,
       define: {
         ...viteEnvDefine,
+        ...runtimeDefines,
+        __LODY_BUILD_ENDPOINTS__: JSON.stringify(endpoints),
         __LODY_DESKTOP_BUILD_JSON__: JSON.stringify(JSON.stringify(releaseProfile))
       },
       plugins: electronUpdateConfig
@@ -183,9 +210,13 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
           entry: fs.existsSync(resolve(electronDir, 'src/main/native-storage-smoke.mts'))
             ? {
                 index: resolve(electronDir, 'src/main/index.ts'),
-                'native-storage-smoke': resolve(electronDir, 'src/main/native-storage-smoke.mts')
+                'native-storage-smoke': resolve(electronDir, 'src/main/native-storage-smoke.mts'),
+                'app-server-bridge': resolve(electronDir, 'src/main/app-server-bridge.ts')
               }
-            : resolve(electronDir, 'src/main/index.ts'),
+            : {
+                index: resolve(electronDir, 'src/main/index.ts'),
+                'app-server-bridge': resolve(electronDir, 'src/main/app-server-bridge.ts')
+              },
           formats: ['cjs']
         },
         externalizeDeps: {
@@ -234,6 +265,7 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
       envPrefix,
       define: {
         ...viteEnvDefine,
+        ...runtimeDefines,
         __LODY_ELECTRON_RENDERER__: 'true',
         __BUILD_DATE__: JSON.stringify(buildDate),
         __GIT_COMMIT__: JSON.stringify(gitCommit),
@@ -290,6 +322,9 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
           output: {
             onlyExplicitManualChunks: true,
             manualChunks(id) {
+              if (id.replaceAll('\\', '/').includes('/node_modules/decimal.js-light/')) {
+                return 'decimal'
+              }
               if (isMermaidRuntimeDependency(id)) {
                 return 'mermaid-deps'
               }
@@ -302,7 +337,10 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
         cloudRendererCspHtmlPlugin({
           env: runtimeEnv
         }),
-        stylex.vite(componentsStylexOptions),
+        stylex.vite({
+          ...componentsStylexOptions,
+          cssInjectionTarget: (fileName: string) => /(^|\/)main(?:-[^/]+)?\.css$/.test(fileName)
+        }),
         loroCrdtWasmUrlWorkaround(),
         react(),
         wasm(),

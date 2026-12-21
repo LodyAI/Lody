@@ -12,21 +12,31 @@ import { useCloudAction, usePlatform, usePlatformSession } from '@lody/platform/
 import { useAtomValue } from 'jotai';
 import { e2eeWorkspaceCreationFeatureEnabledAtom } from '@/atoms/settings';
 import { E2eeWorkspaceCreationOption } from '@/components/pages/e2ee-workspace-creation-option';
+import { E2eeSavedCreationRequests } from '@/components/e2ee/e2ee-saved-creation-requests';
+import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { isWasmUnavailableError } from '@/lib/e2ee-control-failure';
 import {
   createPreparedE2eeWorkspace,
   deleteSavedE2eeCreation,
   E2eeCreationDeleteError,
-  e2eeCreationChoice,
+  e2eeCreateRefusalReasonKey,
+  e2eeCreationAvailability,
   e2eeCreationErrorCode,
   isE2eeCreationNotEnabled,
+  keepSameRequestLists,
+  reconcilePendingE2eeWorkspaces,
+  type PendingE2eeRequestLists,
 } from '@/lib/create-e2ee-workspace';
 import {
+  clearPendingE2eeWorkspace,
   isPendingE2eeCreationStorageKey,
   listPendingE2eeWorkspacesByArchive,
   savePendingE2eeWorkspace,
   setPendingE2eeWorkspaceArchived,
   type PendingE2eeWorkspace,
 } from '@/lib/e2ee-workspace-storage';
+import { isE2eeActionTimeoutError } from '../../providers/cloud-e2ee-workspaces';
+import { isLocalStorageFailure, localStorageFailureKey } from '../../lib/e2ee-actionable-failure';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { useCloudMutation, useCloudQuery } from '@lody/platform/react';
 import { useTranslation } from 'react-i18next';
@@ -41,6 +51,7 @@ import {
 } from '@/lib/workspace';
 import { RouteMessage } from '@/components/route-message';
 import { useAuthSignOut } from '../../providers/convex-provider';
+import { useAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
 import { useStableSession } from '@/hooks/useStableSession';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { isNativeAppShell } from '@/lib/native-platform';
@@ -95,26 +106,20 @@ function CreateWorkspace() {
   const { t } = useTranslation();
   const { data: session, isPending: sessionLoading, isRetrying, error } = useStableSession();
   const { redirect, allowExisting } = Route.useSearch();
-  const [sessionSettled, setSessionSettled] = useState(!sessionLoading);
+  const sessionReady = !sessionLoading && !isRetrying && !error && Boolean(session?.user);
+  /** Stays true: a later session check must not discard what the user entered. */
+  const [sessionSettled, setSessionSettled] = useState(sessionReady);
 
   useEffect(() => {
-    if (!sessionLoading) setSessionSettled(true);
-  }, [sessionLoading]);
+    if (sessionReady) setSessionSettled(true);
+  }, [sessionReady]);
 
   if (!sessionLoading && !session?.user) {
     const currentPath = getAppCurrentPathWithSearch();
     return <Navigate to="/login" search={{ redirect: currentPath }} replace />;
   }
 
-  if (!sessionSettled) {
-    return null;
-  }
-
-  if (sessionLoading || isRetrying) {
-    return null;
-  }
-
-  if (error) {
+  if (!sessionSettled && error) {
     return (
       <RouteMessage
         gate="session_load_error"
@@ -124,32 +129,59 @@ function CreateWorkspace() {
     );
   }
 
-  return <CreateWorkspaceAuthed redirect={redirect} allowExisting={allowExisting} />;
+  if (!sessionSettled) {
+    return null;
+  }
+
+  return (
+    <CreateWorkspaceAuthed
+      redirect={redirect}
+      allowExisting={allowExisting}
+      sessionCheckFailed={Boolean(error)}
+    />
+  );
+}
+
+function readPendingRequestLists(accountId: string | null): PendingE2eeRequestLists {
+  if (!accountId) return { active: [], archived: [] };
+  try {
+    return listPendingE2eeWorkspacesByArchive(localStorage, accountId);
+  } catch {
+    return { active: [], archived: [] };
+  }
 }
 
 function CreateWorkspaceAuthed({
   redirect,
   allowExisting,
+  sessionCheckFailed,
 }: {
   redirect?: string;
   allowExisting?: boolean;
+  sessionCheckFailed: boolean;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const isMobile = useIsMobile();
   const platform = usePlatform();
   const platformSession = usePlatformSession();
-  const accountId = platformSession.status === 'authenticated' ? platformSession.user.id : null;
-  const accountRef = useRef(accountId);
-  accountRef.current = accountId;
+  const { isAuthenticated: isConvexAuthenticated } = useAuthenticatedConvex();
+  const accountConfirmed = platformSession.status === 'authenticated';
+  /** A session being checked again is still this account, so the encrypted choice stays. */
+  const accountRef = useRef<string | null>(null);
+  if (platformSession.status !== 'loading')
+    accountRef.current = accountConfirmed ? platformSession.user.id : null;
+  const accountId = accountRef.current;
   const creationEnabled = useAtomValue(e2eeWorkspaceCreationFeatureEnabledAtom);
   const [encrypted, setEncrypted] = useState(false);
-  const [pendingCreation, setPendingCreation] = useState<PendingE2eeWorkspace | null>(null);
-  // Default list only; archived requests stay saved and are listed separately.
-  const [pendingRequests, setPendingRequests] = useState<PendingE2eeWorkspace[]>([]);
-  const [archivedRequests, setArchivedRequests] = useState<PendingE2eeWorkspace[]>([]);
-  const [intentAccount, setIntentAccount] = useState<string | null>(null);
-  const [intentReadFailed, setIntentReadFailed] = useState(false);
   const submitInFlight = useRef(false);
+  const userEditedFormRef = useRef(false);
+  const lastSubmittedIntentRef = useRef<PendingE2eeWorkspace | null>(null);
+  const [pendingLists, setPendingLists] = useState<PendingE2eeRequestLists>(() =>
+    readPendingRequestLists(accountId)
+  );
+  const [resumingRequestId, setResumingRequestId] = useState<string | null>(null);
+  const [deletingRequestId, setDeletingRequestId] = useState<string | null>(null);
+  const [savedRequestError, setSavedRequestError] = useState<string | null>(null);
   const hidesBillingUi = isMobile || isNativeAppShell();
   const postHog = usePostHog();
   const {
@@ -159,19 +191,24 @@ function CreateWorkspaceAuthed({
     loading: organizationsLoading,
     activeOrganization,
   } = useOrganization();
-  const [orgSettled, setOrgSettled] = useState(!organizationsLoading);
+  const hasExistingWorkspaces = Boolean(organizations && organizations.length > 0);
+  const willRenderCreateForm = allowExisting === true || !hasExistingWorkspaces;
+  /** Stays true: `loading` returns whenever the active workspace changes. */
+  const [formReady, setFormReady] = useState(!organizationsLoading && willRenderCreateForm);
 
   useEffect(() => {
-    if (!organizationsLoading) setOrgSettled(true);
-  }, [organizationsLoading]);
+    if (!organizationsLoading && willRenderCreateForm) setFormReady(true);
+  }, [organizationsLoading, willRenderCreateForm]);
   const navigate = useNavigate();
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   const signOut = useAuthSignOut();
   const followRedirect = useCallback(
-    (target: string) => {
+    async (target: string) => {
       const appOrigin = getAppOriginForUrlParsing();
       const url = new URL(target, appOrigin);
       if (url.origin === appOrigin) {
-        void navigate({ href: `${url.pathname}${url.search}${url.hash}`, replace: true });
+        await navigate({ href: `${url.pathname}${url.search}${url.hash}`, replace: true });
       } else {
         window.location.assign(target);
       }
@@ -180,13 +217,16 @@ function CreateWorkspaceAuthed({
   );
   const [workspaceName, setWorkspaceName] = useState('');
   const [creating, setCreating] = useState(false);
-  const [deletingRequestId, setDeletingRequestId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [billingInterval, setBillingInterval] = useState<'month' | 'year'>('year');
   const creationAvailability = useCloudQuery(
     cloudOperations.billing.getWorkspaceCreationAvailability
   );
-  const newWorkspacePricing = useCloudQuery(cloudOperations.billing.getMyNewWorkspacePricing, {});
+  const [promoRefreshKey, refreshPromoPolicy] = useState(0);
+  const newWorkspacePricing = useCloudQuery(
+    cloudOperations.billing.getMyNewWorkspacePricing,
+    promoRefreshKey > 0 ? { policyRefreshKey: promoRefreshKey } : {}
+  );
   const [referralCode, setReferralCode] = useState(() => readReferral());
   const createPaidWorkspaceCheckout = useCloudAction(
     cloudOperations.billing.createPaidWorkspaceCheckout
@@ -200,83 +240,111 @@ function CreateWorkspaceAuthed({
     isAvailable: slugAvailable,
     error: slugErrorType,
   } = useWorkspaceSlugField(workspaceName);
-  const currentPending = pendingCreation?.accountId === accountId ? pendingCreation : null;
-  const creationChoice = e2eeCreationChoice({
-    featureEnabled: creationEnabled,
-    selected: encrypted,
-    resumable: Boolean(currentPending),
-    savedRequests: pendingRequests.length + archivedRequests.length,
-  });
-  const useEncryption = creationChoice.encrypt;
-  const pendingCreationRef = useRef(pendingCreation);
-  pendingCreationRef.current = pendingCreation;
-  // Leave the selected saved request without touching it: the form starts a new,
-  // independent intent. Never used for a request this page is still submitting.
-  const detachFromRequest = useCallback(() => {
-    setPendingCreation(null);
-    setWorkspaceName('');
-    resetWorkspaceSlug();
-    setEncrypted(creationEnabled);
-  }, [creationEnabled, resetWorkspaceSlug]);
-  const applyRequestLists = useCallback(
-    (lists: { active: PendingE2eeWorkspace[]; archived: PendingE2eeWorkspace[] }) => {
-      setPendingRequests(lists.active);
-      setArchivedRequests(lists.archived);
-      const selected = pendingCreationRef.current;
-      if (
-        selected &&
-        !submitInFlight.current &&
-        lists.archived.some((request) => request.requestId === selected.requestId)
-      )
-        detachFromRequest();
-    },
-    [detachFromRequest]
-  );
-  useEffect(() => {
-    setPendingCreation(null);
-    setPendingRequests([]);
-    setArchivedRequests([]);
-    setCreating(false);
-    setDeletingRequestId(null);
-    setEncrypted(false);
-    setIntentReadFailed(false);
-    if (!accountId) return;
-    try {
-      const lists = listPendingE2eeWorkspacesByArchive(localStorage, accountId);
-      setPendingRequests(lists.active);
-      setArchivedRequests(lists.archived);
-      const pending = lists.active[0] ?? null;
-      setPendingCreation(pending);
-      setWorkspaceName(pending?.name ?? '');
-      if (pending) setWorkspaceSlug(pending.slug);
-      else resetWorkspaceSlug();
-      setEncrypted(Boolean(pending));
-    } catch {
-      setIntentReadFailed(true);
-    }
-    setIntentAccount(accountId);
-  }, [accountId, setWorkspaceSlug, resetWorkspaceSlug]);
-  useEffect(() => {
-    if (!accountId) return undefined;
-    const refresh = (event: StorageEvent) => {
-      if (!isPendingE2eeCreationStorageKey(event.key)) return;
-      try {
-        applyRequestLists(listPendingE2eeWorkspacesByArchive(localStorage, accountId));
-        setIntentReadFailed(false);
-      } catch {
-        setIntentReadFailed(true);
-      }
-    };
-    window.addEventListener('storage', refresh);
-    return () => window.removeEventListener('storage', refresh);
-  }, [accountId, applyRequestLists]);
-  // Individual unreadable intents stay isolated in storage. A failure to read
-  // storage itself still blocks encrypted creation because intent durability
-  // cannot be established.
-  const intentBlocked = intentReadFailed && creationEnabled;
+  const useEncryption = creationEnabled && encrypted;
 
-  const hasExistingWorkspaces = Boolean(organizations && organizations.length > 0);
+  const refreshPendingLists = useCallback(() => {
+    setPendingLists((previous) =>
+      keepSameRequestLists(previous, readPendingRequestLists(accountId))
+    );
+  }, [accountId]);
+
+  useEffect(() => {
+    setCreating(false);
+    setEncrypted(false);
+    setResumingRequestId(null);
+    setDeletingRequestId(null);
+    setSavedRequestError(null);
+    userEditedFormRef.current = false;
+    lastSubmittedIntentRef.current = null;
+    setPendingLists(readPendingRequestLists(accountId));
+  }, [accountId, platform.e2eeWorkspaces]);
+
+  useEffect(() => {
+    refreshPendingLists();
+    if (!accountId || typeof window === 'undefined') return undefined;
+    const onStorage = (event: StorageEvent) => {
+      if (isPendingE2eeCreationStorageKey(event.key)) refreshPendingLists();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [accountId, refreshPendingLists]);
+
+  // Only recover a submission interrupted by a session check, or auto-resume an active
+  // leftover request on a clean E2EE-enabled first-workspace page. Never hijack standard
+  // workspace creation, "create another" flows, or requests the user archived/moved past.
+  useEffect(() => {
+    const port = platform.e2eeWorkspaces;
+    if (!accountId || !accountConfirmed || !isConvexAuthenticated || !port?.prepareCreation)
+      return undefined;
+    const submitted = lastSubmittedIntentRef.current;
+    const activeRequests = readPendingRequestLists(accountId).active;
+    const matchedSubmitted =
+      submitted && submitted.accountId === accountId
+        ? activeRequests.find((item) => item.requestId === submitted.requestId)
+        : undefined;
+    const shouldAutoReconcile =
+      !userEditedFormRef.current &&
+      (Boolean(matchedSubmitted) ||
+        (creationEnabled && !allowExisting && activeRequests.length > 0));
+    if (!shouldAutoReconcile) return undefined;
+    let active = true;
+    const isStillCurrent = () =>
+      active &&
+      accountRef.current === accountId &&
+      !submitInFlight.current &&
+      !userEditedFormRef.current &&
+      (Boolean(matchedSubmitted) || creationEnabled);
+    const task = matchedSubmitted
+      ? createPreparedE2eeWorkspace(port, localStorage, matchedSubmitted).catch((err: unknown) => {
+          if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return null;
+          return null;
+        })
+      : reconcilePendingE2eeWorkspaces(port, localStorage, accountId, isStillCurrent);
+    void task.then((result) => {
+      refreshPendingLists();
+      if (!result || !isStillCurrent()) return;
+      lastSubmittedIntentRef.current = null;
+      setError(null);
+      setSavedRequestError(null);
+      void navigateRef.current({
+        to: '/$workspaceName/chat',
+        params: { workspaceName: result.slug },
+        replace: true,
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [
+    accountId,
+    accountConfirmed,
+    allowExisting,
+    creationEnabled,
+    sessionCheckFailed,
+    isConvexAuthenticated,
+    platform.e2eeWorkspaces,
+    refreshPendingLists,
+  ]);
+
+  const trimmedWorkspaceName = workspaceName.trim();
+  const hasSavedRequests = pendingLists.active.length > 0 || pendingLists.archived.length > 0;
+  const matchingPending =
+    [...pendingLists.active, ...pendingLists.archived].find(
+      (item) => item.name === trimmedWorkspaceName && item.slug === workspaceSlug
+    ) ?? null;
+  const resumableMatchingPending = useEncryption ? matchingPending : null;
   const paidRequired = creationAvailability?.canCreateFree === false;
+  const e2eeAvailability = e2eeCreationAvailability(resumableMatchingPending, creationAvailability);
+  const effectivePaidRequired = paidRequired && !resumableMatchingPending;
+  const effectiveSlugChecking = e2eeAvailability.slugCheckApplies ? slugChecking : false;
+  const effectiveSlugAvailable = e2eeAvailability.slugCheckApplies
+    ? slugAvailable
+    : Boolean(workspaceSlug);
+  const effectiveSlugErrorType = e2eeAvailability.slugCheckApplies
+    ? slugErrorType
+    : slugErrorType === 'unavailable'
+      ? null
+      : slugErrorType;
   const dismissLead = useCloudMutation(cloudOperations.referrals.dismissLead);
   const attachLead = useCloudMutation(cloudOperations.referrals.attachLead);
   // Preview account leads from other devices even without a browser referral code.
@@ -286,19 +354,19 @@ function CreateWorkspaceAuthed({
     paidRequired ? { policyRefreshKey, ...(referralCode ? { code: referralCode } : {}) } : 'skip'
   );
   useReferralPolicyRefresh(referralOffer?.policy?.nextChangeAt, refreshPolicy);
-  // Mirrors the early-return below: the form is only really shown when creating
-  // is allowed for an existing-workspace user, or the user has none.
-  const willRenderCreateForm =
-    allowExisting === true ||
-    Boolean(currentPending) ||
-    pendingRequests.length > 0 ||
-    !hasExistingWorkspaces;
+  useReferralPolicyRefresh(
+    Math.min(
+      newWorkspacePricing?.promo?.nextChangeAt ?? Infinity,
+      newWorkspacePricing?.promo?.policy?.nextChangeAt ?? Infinity
+    ),
+    refreshPromoPolicy
+  );
   const pageViewedRef = useRef(false);
   // create_page_viewed: fire once the create form is actually rendered (org
   // list settled, not about to auto-redirect). is_first_workspace distinguishes
   // the activation-gate case from the allowExisting "create another" surface.
   useEffect(() => {
-    if (pageViewedRef.current || !orgSettled || organizationsLoading || !willRenderCreateForm) {
+    if (pageViewedRef.current || !formReady || !willRenderCreateForm) {
       return;
     }
     pageViewedRef.current = true;
@@ -310,8 +378,7 @@ function CreateWorkspaceAuthed({
   }, [
     allowExisting,
     hasExistingWorkspaces,
-    organizationsLoading,
-    orgSettled,
+    formReady,
     postHog,
     redirect,
     followRedirect,
@@ -354,18 +421,9 @@ function CreateWorkspaceAuthed({
 
   // 检查用户是否已有组织，如果有则重定向
   useEffect(() => {
-    if (
-      !allowExisting &&
-      !currentPending &&
-      pendingRequests.length === 0 &&
-      intentAccount === accountId &&
-      !intentBlocked &&
-      !organizationsLoading &&
-      organizations &&
-      organizations.length > 0
-    ) {
+    if (!allowExisting && !organizationsLoading && organizations && organizations.length > 0) {
       if (redirect) {
-        followRedirect(redirect);
+        void followRedirect(redirect);
       } else {
         const targetSlug = getPreferredWorkspaceSlug(activeOrganization, organizations);
         if (targetSlug) {
@@ -378,23 +436,13 @@ function CreateWorkspaceAuthed({
           setError(missingSlugMessage);
         }
       }
-    } else if (
-      !intentBlocked &&
-      !currentPending &&
-      !organizationsLoading &&
-      (!organizations || organizations.length === 0)
-    ) {
+    } else if (!organizationsLoading && (!organizations || organizations.length === 0)) {
       // Only the stale "no workspace to open" message; a creation failure stays visible.
       setError((current) => (current === missingSlugMessage ? null : current));
     }
   }, [
     activeOrganization,
     allowExisting,
-    currentPending,
-    pendingRequests.length,
-    intentAccount,
-    accountId,
-    intentBlocked,
     organizations,
     organizationsLoading,
     redirect,
@@ -403,25 +451,145 @@ function CreateWorkspaceAuthed({
     missingSlugMessage,
   ]);
 
-  if (!orgSettled) {
+  if (!formReady || !willRenderCreateForm) {
     return null;
   }
 
-  if (organizationsLoading) return null;
+  // Once saved, the new workspace makes its own slug "taken" until navigation.
+  if (creating && organizationsLoading) return null;
 
-  if (
-    !allowExisting &&
-    !currentPending &&
-    pendingRequests.length === 0 &&
-    intentAccount === accountId &&
-    !intentBlocked &&
-    organizations &&
-    organizations.length > 0
-  ) {
-    return null;
-  }
+  const formatE2eeCreateError = (err: unknown) => {
+    const refusalReasonKey = e2eeCreateRefusalReasonKey(e2eeCreationErrorCode(err), i18n);
+    const refusalReason = refusalReasonKey ? t(refusalReasonKey) : undefined;
+    return isWasmUnavailableError(err)
+      ? t('e2ee.failure.wasmUnavailable.body')
+      : isE2eeCreationNotEnabled(err)
+        ? t('e2ee.create.notEnabled')
+        : isE2eeActionTimeoutError(err)
+          ? t('e2ee.create.timeout')
+          : isLocalStorageFailure(err)
+            ? t(localStorageFailureKey('create'))
+            : refusalReason
+              ? t('e2ee.create.requestRemoved', { code: refusalReason })
+              : t('e2ee.create.failed');
+  };
 
-  if (hidesBillingUi && paidRequired && !currentPending) {
+  const handleResumePending = async (pending: PendingE2eeWorkspace) => {
+    const port = platform.e2eeWorkspaces;
+    if (
+      !accountId ||
+      !accountConfirmed ||
+      !port?.prepareCreation ||
+      submitInFlight.current ||
+      creating
+    )
+      return;
+    submitInFlight.current = true;
+    setCreating(true);
+    setResumingRequestId(pending.requestId);
+    setSavedRequestError(null);
+    setError(null);
+    userEditedFormRef.current = false;
+    lastSubmittedIntentRef.current = pending;
+    try {
+      const result = await createPreparedE2eeWorkspace(port, localStorage, pending);
+      if (accountRef.current !== accountId) return;
+      lastSubmittedIntentRef.current = null;
+      refreshPendingLists();
+      await navigate({
+        to: '/$workspaceName/chat',
+        params: { workspaceName: result.slug },
+        replace: true,
+      });
+    } catch (err) {
+      refreshPendingLists();
+      if (accountRef.current !== accountId) return;
+      if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return;
+      setSavedRequestError(formatE2eeCreateError(err));
+    } finally {
+      submitInFlight.current = false;
+      if (accountRef.current === accountId) {
+        setResumingRequestId(null);
+        setCreating(false);
+      }
+    }
+  };
+
+  const handleArchivePending = (pending: PendingE2eeWorkspace, archived: boolean) => {
+    setSavedRequestError(null);
+    try {
+      setPendingE2eeWorkspaceArchived(localStorage, pending, archived);
+      refreshPendingLists();
+    } catch {
+      setSavedRequestError(t('e2ee.create.archiveFailed'));
+    }
+  };
+
+  const handleDeletePending = async (pending: PendingE2eeWorkspace) => {
+    const port = platform.e2eeWorkspaces;
+    if (
+      !accountId ||
+      !accountConfirmed ||
+      !port?.prepareCreation ||
+      submitInFlight.current ||
+      creating
+    )
+      return;
+    submitInFlight.current = true;
+    setCreating(true);
+    setDeletingRequestId(pending.requestId);
+    setSavedRequestError(null);
+    setError(null);
+    try {
+      await deleteSavedE2eeCreation({
+        port,
+        storage: localStorage,
+        pending,
+        deleteWorkspace: (workspaceId) => deleteOrganization(workspaceId, { isEncrypted: true }),
+        isCurrent: () => accountRef.current === accountId,
+      });
+      if (lastSubmittedIntentRef.current?.requestId === pending.requestId) {
+        lastSubmittedIntentRef.current = null;
+      }
+      refreshPendingLists();
+    } catch (err) {
+      refreshPendingLists();
+      if (accountRef.current !== accountId) return;
+      if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return;
+      setSavedRequestError(
+        err instanceof E2eeCreationDeleteError && err.stage === 'delete'
+          ? t('e2ee.create.deleteWorkspaceFailed')
+          : t('e2ee.create.deleteFailed')
+      );
+    } finally {
+      submitInFlight.current = false;
+      if (accountRef.current === accountId) {
+        setDeletingRequestId(null);
+        setCreating(false);
+      }
+    }
+  };
+
+  const savedRequestsNode = hasSavedRequests ? (
+    <E2eeSavedCreationRequests
+      lists={pendingLists}
+      busy={creating}
+      resumingRequestId={resumingRequestId}
+      deletingRequestId={deletingRequestId}
+      error={savedRequestError}
+      canResume={accountConfirmed && Boolean(platform.e2eeWorkspaces?.prepareCreation)}
+      canDelete={accountConfirmed && Boolean(platform.e2eeWorkspaces?.prepareCreation)}
+      onResume={(pending) => {
+        void handleResumePending(pending);
+      }}
+      onArchive={handleArchivePending}
+      onDelete={(pending) => {
+        void handleDeletePending(pending);
+      }}
+    />
+  ) : undefined;
+
+  if (hidesBillingUi && paidRequired) {
     // This replaces the whole form, including its way back, so it carries both
     // exits itself: the previous workspace when there is one, and the account.
     return (
@@ -447,7 +615,9 @@ function CreateWorkspaceAuthed({
             void signOut();
           },
         }}
-      />
+      >
+        {savedRequestsNode}
+      </RouteMessage>
     );
   }
 
@@ -460,23 +630,25 @@ function CreateWorkspaceAuthed({
   };
 
   const handleCreateWorkspace = async () => {
-    if (
-      !accountId ||
-      submitInFlight.current ||
-      creating ||
-      intentBlocked ||
-      intentAccount !== accountId
-    )
-      return;
+    if (!accountId || !accountConfirmed || submitInFlight.current || creating) return;
     const startMs = getPerformanceNowMs();
-    if (!workspaceName.trim()) {
+    if (!trimmedWorkspaceName) {
       setError(t('organization.workspaceNameRequired'));
       captureCreateFailed('missing_name', startMs);
       return;
     }
-    if (!currentPending && (slugErrorType || slugChecking || !slugAvailable || !workspaceSlug)) {
+    if (
+      effectiveSlugErrorType ||
+      effectiveSlugChecking ||
+      !effectiveSlugAvailable ||
+      !workspaceSlug
+    ) {
       captureCreateFailed(
-        slugChecking ? 'slug_checking' : slugErrorType ? 'slug_invalid' : 'slug_unavailable',
+        effectiveSlugChecking
+          ? 'slug_checking'
+          : effectiveSlugErrorType
+            ? 'slug_invalid'
+            : 'slug_unavailable',
         startMs
       );
       return;
@@ -484,6 +656,7 @@ function CreateWorkspaceAuthed({
     setCreating(true);
     submitInFlight.current = true;
     setError(null);
+    setSavedRequestError(null);
 
     // create_requested -> create_succeeded/create_failed kept as a triplet
     // because workspace creation is an authoritative multi-step async (spec §2.6,
@@ -494,30 +667,35 @@ function CreateWorkspaceAuthed({
       has_redirect: Boolean(redirect),
     });
 
+    let submittedIntent: PendingE2eeWorkspace | null = null;
+    let isFreshIntent = false;
     try {
       if (useEncryption) {
         const port = platform.e2eeWorkspaces;
-        if (!port?.prepareCreation || !accountId || (paidRequired && !currentPending)) {
+        if (!port?.prepareCreation || !accountId || effectivePaidRequired) {
           throw new Error('Encrypted workspace creation unavailable');
         }
-        const intent = currentPending ?? {
+        const intent: PendingE2eeWorkspace = resumableMatchingPending ?? {
           accountId,
           requestId: crypto.randomUUID(),
-          name: workspaceName.trim(),
+          name: trimmedWorkspaceName,
           slug: workspaceSlug,
         };
-        // Persist before generating an identity or sending a request. A lost
-        // response reuses these exact fields after reload, including its slug.
-        savePendingE2eeWorkspace(localStorage, intent);
-        applyRequestLists(listPendingE2eeWorkspacesByArchive(localStorage, accountId));
-        setIntentReadFailed(false);
-        setPendingCreation(intent);
+        submittedIntent = intent;
+        isFreshIntent = !resumableMatchingPending;
+        userEditedFormRef.current = false;
+        lastSubmittedIntentRef.current = intent;
+        if (isFreshIntent) {
+          savePendingE2eeWorkspace(localStorage, intent);
+          refreshPendingLists();
+        }
         const result = await createPreparedE2eeWorkspace(port, localStorage, intent);
         if (accountRef.current !== accountId) return;
-        setPendingCreation(null);
+        lastSubmittedIntentRef.current = null;
+        refreshPendingLists();
         await navigate({
-          to: '/workspace/e2ee/$workspaceId',
-          params: { workspaceId: result.workspaceId },
+          to: '/$workspaceName/chat',
+          params: { workspaceName: result.slug },
           replace: true,
         });
         return;
@@ -574,13 +752,14 @@ function CreateWorkspaceAuthed({
         is_first_workspace: !hasExistingWorkspaces,
         duration_ms: getDurationSinceMs(startMs),
       });
+      // `creating` keeps the page blank until the new page opens.
       if (redirect) {
-        followRedirect(redirect);
+        await followRedirect(redirect);
       } else {
         const existingSlug = getPreferredWorkspaceSlug(activeOrganization, organizations);
         const targetSlug = createdWorkspace?.slug || workspaceSlug || existingSlug;
         if (targetSlug) {
-          void navigate({
+          await navigate({
             to: '/$workspaceName/chat',
             params: { workspaceName: targetSlug },
             replace: true,
@@ -591,27 +770,24 @@ function CreateWorkspaceAuthed({
         }
       }
     } catch (err) {
-      if (accountRef.current !== accountId) return;
-      console.error('Failed to create workspace:', err);
-      // A refusal that proves nothing was reserved removed the saved request:
-      // unlock the fields (keeping what was typed) instead of retrying it forever.
-      let removed = false;
-      if (useEncryption && currentPending) {
+      if (
+        useEncryption &&
+        submittedIntent &&
+        isFreshIntent &&
+        err instanceof Error &&
+        err.message === 'e2ee_creation_cancelled'
+      ) {
+        lastSubmittedIntentRef.current = null;
         try {
-          const lists = listPendingE2eeWorkspacesByArchive(localStorage, accountId);
-          setPendingRequests(lists.active);
-          setArchivedRequests(lists.archived);
-          const same = (request: PendingE2eeWorkspace) =>
-            request.requestId === currentPending.requestId;
-          removed = !lists.active.some(same) && !lists.archived.some(same);
-          if (removed) setPendingCreation(null);
-          // Another window archived it while this submit ran: the late result stays
-          // in the archive instead of reviving the row or holding this form.
-          else if (lists.archived.some(same)) detachFromRequest();
+          clearPendingE2eeWorkspace(localStorage, submittedIntent);
         } catch {
-          // Storage stays authoritative; the next page load reads it again.
+          // Best-effort cleanup on failure.
         }
       }
+      refreshPendingLists();
+      if (accountRef.current !== accountId) return;
+      if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return;
+      console.error('Failed to create workspace:', err);
       const code =
         err instanceof ConvexError && err.data && typeof err.data === 'object'
           ? (err.data as { code?: unknown }).code
@@ -621,90 +797,12 @@ function CreateWorkspaceAuthed({
           ? typeof code === 'string' && code in REFERRAL_ERROR_KEYS
             ? t(REFERRAL_ERROR_KEYS[code])
             : t('organization.createFailed')
-          : isE2eeCreationNotEnabled(err)
-            ? t('e2ee.create.notEnabled')
-            : removed
-              ? t('e2ee.create.requestRemoved', { code: e2eeCreationErrorCode(err) })
-              : t('e2ee.create.failed')
+          : formatE2eeCreateError(err)
       );
       captureCreateFailed('create_rejected', startMs);
     } finally {
       submitInFlight.current = false;
       if (accountRef.current === accountId) setCreating(false);
-    }
-  };
-
-  const handleDeleteRequest = async (requestId: string) => {
-    if (!accountId || submitInFlight.current || creating || intentAccount !== accountId) return;
-    const request = [...pendingRequests, ...archivedRequests].find(
-      (item) => item.requestId === requestId && item.accountId === accountId
-    );
-    const port = platform.e2eeWorkspaces;
-    if (!request) return;
-    if (!port?.prepareCreation) {
-      setError(t('e2ee.create.deleteFailed'));
-      return;
-    }
-    submitInFlight.current = true;
-    setDeletingRequestId(requestId);
-    setError(null);
-    try {
-      await deleteSavedE2eeCreation({
-        port,
-        storage: localStorage,
-        pending: request,
-        deleteWorkspace: (id) => deleteOrganization(id, { isEncrypted: true }),
-        isCurrent: () => accountRef.current === accountId,
-      });
-      if (accountRef.current !== accountId) return;
-      if (pendingCreationRef.current?.requestId === requestId) detachFromRequest();
-    } catch (err) {
-      if (accountRef.current !== accountId) return;
-      console.error('Failed to delete saved creation request:', err);
-      setError(
-        err instanceof E2eeCreationDeleteError && err.stage === 'delete'
-          ? t('e2ee.create.deleteWorkspaceFailed')
-          : t('e2ee.create.deleteFailed')
-      );
-    } finally {
-      submitInFlight.current = false;
-      if (accountRef.current === accountId) {
-        setDeletingRequestId(null);
-        try {
-          applyRequestLists(listPendingE2eeWorkspacesByArchive(localStorage, accountId));
-          setIntentReadFailed(false);
-        } catch {
-          setIntentReadFailed(true);
-        }
-      }
-    }
-  };
-
-  const handleArchiveRequest = (requestId: string, archived: boolean) => {
-    if (
-      !accountId ||
-      submitInFlight.current ||
-      creating ||
-      deletingRequestId ||
-      intentAccount !== accountId
-    )
-      return;
-    const request = (archived ? pendingRequests : archivedRequests).find(
-      (item) => item.requestId === requestId && item.accountId === accountId
-    );
-    if (!request) return;
-    try {
-      setPendingE2eeWorkspaceArchived(localStorage, request, archived);
-      setError(null);
-    } catch (err) {
-      console.error('Failed to change saved creation request archive:', err);
-      setError(t('e2ee.create.archiveFailed'));
-    }
-    try {
-      applyRequestLists(listPendingE2eeWorkspacesByArchive(localStorage, accountId));
-      setIntentReadFailed(false);
-    } catch {
-      setIntentReadFailed(true);
     }
   };
 
@@ -722,68 +820,34 @@ function CreateWorkspaceAuthed({
     <CreateWorkspacePage
       workspaceName={workspaceName}
       workspaceSlug={workspaceSlug}
-      error={error ?? (intentBlocked ? t('e2ee.create.storageFailed') : null)}
+      error={error}
       creating={creating}
-      fieldsDisabled={Boolean(currentPending)}
+      creatingLabel={useEncryption ? t('e2ee.create.creating') : undefined}
       submitDisabled={
-        !accountId ||
-        deletingRequestId !== null ||
-        intentBlocked ||
-        intentAccount !== accountId ||
+        !accountConfirmed ||
         (useEncryption &&
-          (!platform.e2eeWorkspaces?.prepareCreation || (paidRequired && !currentPending)))
+          (!platform.e2eeWorkspaces?.prepareCreation ||
+            effectivePaidRequired ||
+            (!isElectronRenderer() && !isWebAssemblyCryptoAvailable())))
       }
-      retryPendingCreation={Boolean(currentPending)}
+      hasExistingWorkspaces={hasExistingWorkspaces}
       paidRequired={paidRequired && !useEncryption}
+      savedRequests={savedRequestsNode}
       creationOptions={
-        creationChoice.showOption ? (
+        creationEnabled ? (
           <E2eeWorkspaceCreationOption
             selected={useEncryption}
             supported={Boolean(platform.e2eeWorkspaces?.prepareCreation)}
-            pending={Boolean(currentPending)}
             disabled={creating}
-            paidRequired={paidRequired}
-            onChange={setEncrypted}
-            requests={pendingRequests.filter((request) => request.accountId === accountId)}
-            archivedRequests={archivedRequests.filter((request) => request.accountId === accountId)}
-            onArchiveRequest={(requestId) => handleArchiveRequest(requestId, true)}
-            onRestoreRequest={(requestId) => handleArchiveRequest(requestId, false)}
-            onDeleteRequest={(requestId) => {
-              void handleDeleteRequest(requestId);
-            }}
-            deletingRequestId={deletingRequestId}
-            selectedRequestId={currentPending?.requestId ?? null}
-            onSelectRequest={(requestId) => {
-              const pending = pendingRequests.find(
-                (request) => request.requestId === requestId && request.accountId === accountId
-              );
-              if (!pending || creating || deletingRequestId) return;
-              setPendingCreation(pending);
-              setWorkspaceName(pending.name);
-              setWorkspaceSlug(pending.slug);
-              setEncrypted(true);
+            paidRequired={effectivePaidRequired}
+            onChange={(next) => {
+              if (!next) {
+                userEditedFormRef.current = true;
+                lastSubmittedIntentRef.current = null;
+              }
+              setEncrypted(next);
               setError(null);
             }}
-            onSetAside={
-              !creationEnabled && currentPending
-                ? () => {
-                    setPendingCreation(null);
-                    setEncrypted(false);
-                    setError(null);
-                  }
-                : undefined
-            }
-            onNewRequest={
-              creationEnabled && currentPending
-                ? () => {
-                    setPendingCreation(null);
-                    setWorkspaceName('');
-                    resetWorkspaceSlug();
-                    setEncrypted(true);
-                    setError(null);
-                  }
-                : undefined
-            }
           />
         ) : undefined
       }
@@ -802,15 +866,22 @@ function CreateWorkspaceAuthed({
             }
           : null
       }
-      slugChecking={slugChecking}
-      slugAvailable={slugAvailable}
-      slugErrorType={currentPending ? null : slugErrorType}
-      canResetSlug={!currentPending && canResetSlug}
+      slugChecking={effectiveSlugChecking}
+      slugAvailable={effectiveSlugAvailable}
+      slugErrorType={effectiveSlugErrorType}
+      canResetSlug={canResetSlug}
       onWorkspaceNameChange={(value) => {
+        userEditedFormRef.current = true;
+        lastSubmittedIntentRef.current = null;
         setWorkspaceName(value);
         setError(null);
       }}
-      onWorkspaceSlugChange={setWorkspaceSlug}
+      onWorkspaceSlugChange={(value) => {
+        userEditedFormRef.current = true;
+        lastSubmittedIntentRef.current = null;
+        setWorkspaceSlug(value);
+        setError(null);
+      }}
       onResetWorkspaceSlug={resetWorkspaceSlug}
       onBackToWorkspace={workspaceReturnSlug ? handleBackToWorkspace : undefined}
       onBillingIntervalChange={setBillingInterval}

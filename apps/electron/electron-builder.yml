@@ -15,6 +15,7 @@ files:
   - '!**/.vscode/*'
   - '!src/*'
   - '!scripts/*'
+  - '!native/notifications/**'
   - '!electron.vite.config.{js,ts,mjs,cjs}'
   - '!{.eslintcache,eslint.config.mjs,dev-app-update.yml,CHANGELOG.md,README.md}'
   - '!{.env,.env.*,.npmrc,pnpm-lock.yaml}'
@@ -22,6 +23,12 @@ files:
   - '!**/node_modules/electron-sparkle-updater/native/vendor/**'
   - '!**/node_modules/electron-sparkle-updater/native/sparkle-chain.tar.xz'
   - '!**/*.map'
+  # Build inputs only. Nightly reads the Windows icon directly from the source tree.
+  - '!resources/icon-nightly-win.png'
+  - '!node_modules/**/*.d.{ts,cts,mts}'
+  - '!node_modules/convex/{bin,src}/**'
+  - '!node_modules/convex/dist/cli.bundle.cjs'
+  - '!node_modules/better-sqlite3/{deps,src}/**'
   - '!**/*.{md,markdown,mkd}'
   - '!**/{test,tests,__tests__,testing,__mocks__,mocks,spec,examples,example,stories,storybook}/**'
   # better-auth client usage in Electron does not require Prisma runtime.
@@ -47,6 +54,9 @@ files:
   - '!node_modules/mysql2/**'
   - '!node_modules/postgres/**'
   - '!node_modules/typescript/**'
+  # Main and preload inline @lody/shared; keep its bundled WASM runtime out of app.asar/node_modules.
+  - '!node_modules/@loro-dev/streams-crdt/**'
+  - '!node_modules/@bokuweb/zstd-wasm/**'
   # Keep runtime-required better-auth adapter entrypoints; trim only non-runtime test utilities.
   - '!node_modules/better-auth/dist/test-utils/**'
 asarUnpack:
@@ -93,6 +103,7 @@ mac:
     NSDocumentsFolderUsageDescription: Application requests access to the user's Documents folder.
     NSDownloadsFolderUsageDescription: Application requests access to the user's Downloads folder.
     NSCameraUsageDescription: Lody uses the camera only when you scan another member's ledger verification QR code.
+    NSLocalNetworkUsageDescription: Lody and the agents it runs connect to devices and services on your local network.
     NSUserNotificationAlertStyle: banner
     SUFeedURL: https://github.com/LodyAI/Lody/releases/latest/download/appcast.xml
     SUPublicEDKey: SPARKLE_ED_PUBLIC_KEY_PLACEHOLDER
@@ -101,6 +112,13 @@ mac:
     CFBundleLocalizations:
       - en
       - zh_CN
+      - zh_TW
+      - zh-Hant
+      - ja
+      - ko
+      - es
+      - fr
+      - ru
   # Sparkle verifies updates with EdDSA, not Squirrel.Mac's copy of the Developer
   # ID signature. First-install Gatekeeper still needs a signed + notarized DMG.
   # Local builds without Apple credentials are still fine: electron-builder skips
@@ -108,6 +126,7 @@ mac:
   notarize: true
   artifactName: LodyOSS-${version}-${arch}.${ext}
 dmg:
+  format: ULFO
   artifactName: LodyOSS-${version}-${arch}.${ext}
   writeUpdateInfo: false
 linux:

@@ -6,30 +6,36 @@ import { X } from 'lucide-react';
 import { useAtomValue } from 'jotai';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import * as stylex from '@stylexjs/stylex';
-import { useCloudQuery, usePlatform } from '@lody/platform/react';
+import { useCloudQuery, usePlatform, usePlatformSession } from '@lody/platform/react';
 import { e2eeWorkspaceCreationFeatureEnabledAtom } from '@/atoms/settings';
 import { useE2eeAccountId } from '@/lib/e2ee-account';
 import {
-  canResumePendingCreation,
   createPreparedE2eeWorkspace,
   deleteSavedE2eeCreation,
   E2eeCreationDeleteError,
+  e2eeCreateRefusalReasonKey,
   e2eeCreationAvailability,
-  e2eeCreationIntent,
+  e2eeCreationErrorCode,
   isE2eeCreationNotEnabled,
   keepSameRequestLists,
-  pendingCreationRemoved,
+  reconcilePendingE2eeWorkspaces,
   type PendingE2eeRequestLists,
-} from '@/lib/create-e2ee-workspace';
+} from '../../lib/create-e2ee-workspace';
+import { isLocalStorageFailure, localStorageFailureKey } from '../../lib/e2ee-actionable-failure';
 import {
+  clearPendingE2eeWorkspace,
   isPendingE2eeCreationStorageKey,
   listPendingE2eeWorkspacesByArchive,
   savePendingE2eeWorkspace,
   setPendingE2eeWorkspaceArchived,
   type PendingE2eeWorkspace,
 } from '@/lib/e2ee-workspace-storage';
-import { E2eeCreationRequestList } from '@/components/pages/e2ee-creation-request-list';
+import { isE2eeActionTimeoutError } from '../../providers/cloud-e2ee-workspaces';
 import { E2eeWorkspaceCreationOption } from '@/components/pages/e2ee-workspace-creation-option';
+import { E2eeSavedCreationRequests } from '@/components/e2ee/e2ee-saved-creation-requests';
+import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { isElectronRenderer } from '@/lib/electron';
+import { isWasmUnavailableError } from '@/lib/e2ee-control-failure';
 
 import { Drawer, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import { Button } from '@lody/ui/button';
@@ -39,11 +45,11 @@ import { field } from '@lody/ui/field/field.tokens.stylex';
 import { Alert } from '@lody/ui/alert';
 import { useOrganization } from '../../hooks/useOrganization';
 import { useWorkspaceSlugField } from '../../hooks/useWorkspaceSlugField';
+import { useAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
+import { useStableSession } from '@/hooks/useStableSession';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeSpace, themeRadius } from '../../style/theme-scale.stylex';
 import { sheetSurface } from './sheet-surface';
-
-const NO_REQUESTS: PendingE2eeRequestLists = { active: [], archived: [] };
 
 export type MobileCreateWorkspaceSheetProps = {
   open: boolean;
@@ -52,7 +58,7 @@ export type MobileCreateWorkspaceSheetProps = {
      Caller is expected to navigate the user into the new workspace.
      `workspaceId` is present for an encrypted create so the caller can open
      its device/ledger control page instead of an ordinary chat route. */
-  onCreated?: (slug: string, workspaceId?: string) => void;
+  onCreated?: (slug: string) => void;
 };
 
 /** Tailwind's `transition-colors`: colour properties only, 150ms, standard ease. */
@@ -101,6 +107,7 @@ const styles = stylex.create({
   /** The sheet's description, under the header. */
   description: {
     whiteSpace: 'pre-line',
+    textAlign: 'center',
     paddingInline: themeSpace[4],
     paddingBottom: themeSpace[3],
     color: themeColors.mutedForeground,
@@ -164,205 +171,170 @@ const styles = stylex.create({
  *   - Single shared validation hook (`useWorkspaceSlugField`) so
  *     the slug rules / availability check match the desktop dialog
  */
+function readPendingRequestLists(accountId: string | null): PendingE2eeRequestLists {
+  if (!accountId) return { active: [], archived: [] };
+  try {
+    return listPendingE2eeWorkspacesByArchive(localStorage, accountId);
+  } catch {
+    return { active: [], archived: [] };
+  }
+}
+
 export function MobileCreateWorkspaceSheet({
   open,
   onOpenChange,
   onCreated,
 }: MobileCreateWorkspaceSheetProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const keyboard = useKeyboardAwareSheet({ chromeHeight: '9rem' });
   const maxHeight = useFoldAwareSheetHeight(92, true);
   const { createOrganization, deleteOrganization } = useOrganization();
   const platform = usePlatform();
+  const accountConfirmed = usePlatformSession().status === 'authenticated';
+  const sessionCheckFailed = Boolean(useStableSession().error);
+  const { isAuthenticated: isConvexAuthenticated } = useAuthenticatedConvex();
   const creationEnabled = useAtomValue(e2eeWorkspaceCreationFeatureEnabledAtom);
-  const accountId = useE2eeAccountId(creationEnabled);
+  const accountId = useE2eeAccountId(open);
   const [name, setName] = useState('');
   const [creating, setCreating] = useState(false);
   const [encrypted, setEncrypted] = useState(false);
-  const [pendingCreation, setPendingCreation] = useState<PendingE2eeWorkspace | null>(null);
-  const [requestLists, setRequestLists] = useState<PendingE2eeRequestLists>(NO_REQUESTS);
   const submitInFlight = useRef(false);
-  const [createError, setCreateError] = useState<string | null>(null);
-  const [intentReadFailed, setIntentReadFailed] = useState(false);
+  const userEditedFormRef = useRef(false);
+  const lastSubmittedIntentRef = useRef<PendingE2eeWorkspace | null>(null);
+  const [pendingLists, setPendingLists] = useState<PendingE2eeRequestLists>(() =>
+    readPendingRequestLists(accountId)
+  );
+  const [resumingRequestId, setResumingRequestId] = useState<string | null>(null);
   const [deletingRequestId, setDeletingRequestId] = useState<string | null>(null);
+  const [savedRequestError, setSavedRequestError] = useState<string | null>(null);
+  const [createError, setCreateError] = useState<string | null>(null);
   const accountRef = useRef(accountId);
   accountRef.current = accountId;
-  // Presentation only: keeps the "continuing a saved request" notice steady
-  // through a retry instead of flashing it in for a first-time submit.
-  const [resumeNoticeShown, setResumeNoticeShown] = useState(false);
+  const refreshPendingLists = useCallback(() => {
+    setPendingLists((previous) =>
+      keepSameRequestLists(previous, readPendingRequestLists(accountId))
+    );
+  }, [accountId]);
   const creationAvailability = useCloudQuery(
     cloudOperations.billing.getWorkspaceCreationAvailability
   );
-  // A submitted request may already have consumed the free slot and taken the
-  // slug. Resume must not be blocked by checks that only apply to a new workspace.
-  const pendingOwned = canResumePendingCreation(pendingCreation, accountId);
-  const creationState = e2eeCreationAvailability(
-    pendingOwned ? pendingCreation : null,
-    creationAvailability
-  );
-  const resumable = creationState.resumable;
-  const creationAvailable = creationState.canCreate;
-  const creationBlocked = creationState.blocked;
+  const creationAvailable = creationAvailability?.canCreateFree === true;
+  const creationBlocked = creationAvailability?.canCreateFree === false;
   const encryptionSupported = Boolean(platform.e2eeWorkspaces?.prepareCreation);
   const { slug, setSlug, resetSlug, canReset, isChecking, isAvailable, error } =
     useWorkspaceSlugField(name);
-  const fieldsDisabled = pendingOwned || creating;
-  const showResumeNotice = pendingOwned && resumeNoticeShown;
-  const formAlert = intentReadFailed ? t('e2ee.create.storageFailed') : createError;
-
-  // Recover the exact saved intent on every open. A lost create response must
-  // retry this requestId, name and handle, never mint a second device identity.
-  useEffect(() => {
-    if (!open || !accountId) {
-      setRequestLists(NO_REQUESTS);
-      return;
-    }
-    try {
-      const lists = listPendingE2eeWorkspacesByArchive(localStorage, accountId);
-      setRequestLists((previous) => keepSameRequestLists(previous, lists));
-      // Archived requests stay saved but are never resumed automatically.
-      const pending = lists.active[0] ?? null;
-      setPendingCreation(pending);
-      setResumeNoticeShown(Boolean(pending));
-      setIntentReadFailed(false);
+  const onCreatedRef = useRef(onCreated);
+  onCreatedRef.current = onCreated;
+  const handleClose = (next: boolean) => {
+    onOpenChange(next);
+    if (!next) {
+      /* Reset on close so reopening starts fresh — otherwise the
+         previously-typed name would still be there. The slug field's
+         own reset is wired separately so it follows the name. */
+      setName('');
+      setEncrypted(false);
       setCreateError(null);
-      if (pending) {
-        setName(pending.name);
-        setSlug(pending.slug);
-        setEncrypted(true);
-      }
-    } catch {
-      setIntentReadFailed(true);
-    }
-  }, [accountId, open, setSlug]);
-
-  const pendingCreationRef = useRef(pendingCreation);
-  pendingCreationRef.current = pendingCreation;
-  // Leave the selected saved request untouched and start an independent new intent.
-  // Never used for a request this sheet is still submitting.
-  const detachFromRequest = useCallback(() => {
-    setPendingCreation(null);
-    setResumeNoticeShown(false);
-    setName('');
-    setEncrypted(false);
-    resetSlug();
-  }, [resetSlug]);
-  const refreshRequestLists = useCallback(
-    (owner: string) => {
-      try {
-        const lists = listPendingE2eeWorkspacesByArchive(localStorage, owner);
-        setRequestLists((previous) => keepSameRequestLists(previous, lists));
-        setIntentReadFailed(false);
-        const selected = pendingCreationRef.current;
-        if (
-          selected &&
-          !submitInFlight.current &&
-          lists.archived.some((request) => request.requestId === selected.requestId)
-        )
-          detachFromRequest();
-        return lists;
-      } catch {
-        setIntentReadFailed(true);
-        return null;
-      }
-    },
-    [detachFromRequest]
-  );
-  useEffect(() => {
-    if (!open || !accountId) return undefined;
-    const refresh = (event: StorageEvent) => {
-      if (isPendingE2eeCreationStorageKey(event.key)) refreshRequestLists(accountId);
-    };
-    window.addEventListener('storage', refresh);
-    return () => window.removeEventListener('storage', refresh);
-  }, [accountId, open, refreshRequestLists]);
-
-  const handleDeleteRequest = async (requestId: string) => {
-    if (!accountId || creating || submitInFlight.current) return;
-    const request = [...requestLists.active, ...requestLists.archived].find(
-      (item) => item.requestId === requestId && item.accountId === accountId
-    );
-    const port = platform.e2eeWorkspaces;
-    if (!request) return;
-    if (!port?.prepareCreation) {
-      setCreateError(t('e2ee.create.deleteFailed'));
-      return;
-    }
-    submitInFlight.current = true;
-    setDeletingRequestId(requestId);
-    setCreateError(null);
-    try {
-      await deleteSavedE2eeCreation({
-        port,
-        storage: localStorage,
-        pending: request,
-        deleteWorkspace: (id) => deleteOrganization(id, { isEncrypted: true }),
-        isCurrent: () => accountRef.current === accountId,
-      });
-      if (accountRef.current !== accountId) return;
-      if (pendingCreationRef.current?.requestId === requestId) detachFromRequest();
-    } catch (err) {
-      if (accountRef.current !== accountId) return;
-      console.error('Failed to delete saved creation request:', err);
-      setCreateError(
-        err instanceof E2eeCreationDeleteError && err.stage === 'delete'
-          ? t('e2ee.create.deleteWorkspaceFailed')
-          : t('e2ee.create.deleteFailed')
-      );
-    } finally {
-      submitInFlight.current = false;
+      setSavedRequestError(null);
+      setResumingRequestId(null);
       setDeletingRequestId(null);
-      if (accountRef.current === accountId) refreshRequestLists(accountId);
+      userEditedFormRef.current = false;
+      lastSubmittedIntentRef.current = null;
+      resetSlug();
     }
   };
+  const handleCloseRef = useRef(handleClose);
+  handleCloseRef.current = handleClose;
 
-  const handleArchiveRequest = (requestId: string, archived: boolean) => {
-    if (!accountId || creating || deletingRequestId || submitInFlight.current) return;
-    const request = (archived ? requestLists.active : requestLists.archived).find(
-      (item) => item.requestId === requestId && item.accountId === accountId
-    );
-    if (!request) return;
-    try {
-      setPendingE2eeWorkspaceArchived(localStorage, request, archived);
-      setCreateError(null);
-    } catch (err) {
-      console.error('Failed to change saved creation request archive:', err);
-      setCreateError(t('e2ee.create.archiveFailed'));
-    }
-    refreshRequestLists(accountId);
-  };
-
-  const handleSelectRequest = (requestId: string) => {
-    if (creating || deletingRequestId || submitInFlight.current || !accountId) return;
-    const request = requestLists.active.find(
-      (item) => item.requestId === requestId && item.accountId === accountId
-    );
-    if (!request) return;
-    setPendingCreation(request);
-    setResumeNoticeShown(true);
-    setName(request.name);
-    setSlug(request.slug);
-    setEncrypted(true);
-    setCreateError(null);
-  };
-
-  // Account changes drop only this component's recovered intent. The saved
-  // request stays on disk for that same account's next open.
   useEffect(() => {
-    if (pendingCreation && (!accountId || pendingCreation.accountId !== accountId))
-      setPendingCreation(null);
-  }, [accountId, pendingCreation]);
+    refreshPendingLists();
+    if (!open || !accountId || typeof window === 'undefined') return undefined;
+    const onStorage = (event: StorageEvent) => {
+      if (isPendingE2eeCreationStorageKey(event.key)) refreshPendingLists();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [open, accountId, refreshPendingLists]);
 
-  const slugReady = resumable || (!!slug && !error && !isChecking && isAvailable);
+  useEffect(() => {
+    const port = platform.e2eeWorkspaces;
+    if (
+      !open ||
+      !accountId ||
+      !accountConfirmed ||
+      !isConvexAuthenticated ||
+      !port?.prepareCreation
+    )
+      return undefined;
+    const submitted = lastSubmittedIntentRef.current;
+    const activeRequests = readPendingRequestLists(accountId).active;
+    const matchedSubmitted =
+      submitted && submitted.accountId === accountId
+        ? activeRequests.find((item) => item.requestId === submitted.requestId)
+        : undefined;
+    const shouldAutoReconcile =
+      !userEditedFormRef.current &&
+      (Boolean(matchedSubmitted) || (creationEnabled && activeRequests.length > 0));
+    if (!shouldAutoReconcile) return undefined;
+    let active = true;
+    const isStillCurrent = () =>
+      active &&
+      accountRef.current === accountId &&
+      !submitInFlight.current &&
+      !userEditedFormRef.current &&
+      (Boolean(matchedSubmitted) || creationEnabled);
+    const task = matchedSubmitted
+      ? createPreparedE2eeWorkspace(port, localStorage, matchedSubmitted).catch((err: unknown) => {
+          if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return null;
+          return null;
+        })
+      : reconcilePendingE2eeWorkspaces(port, localStorage, accountId, isStillCurrent);
+    void task.then((created) => {
+      refreshPendingLists();
+      if (!created || !isStillCurrent()) return;
+      lastSubmittedIntentRef.current = null;
+      handleCloseRef.current(false);
+      onCreatedRef.current?.(created.slug);
+    });
+    return () => {
+      active = false;
+    };
+  }, [
+    accountId,
+    accountConfirmed,
+    creationEnabled,
+    sessionCheckFailed,
+    isConvexAuthenticated,
+    open,
+    platform.e2eeWorkspaces,
+    refreshPendingLists,
+  ]);
+
+  const trimmedName = name.trim();
+  const hasSavedRequests = pendingLists.active.length > 0 || pendingLists.archived.length > 0;
+  const matchingPending =
+    [...pendingLists.active, ...pendingLists.archived].find(
+      (item) => item.name === trimmedName && item.slug === slug
+    ) ?? null;
+  const resumableMatchingPending = encrypted ? matchingPending : null;
+  const e2eeAvailability = e2eeCreationAvailability(resumableMatchingPending, creationAvailability);
+  const effectiveCreationAvailable = creationAvailable || Boolean(resumableMatchingPending);
+  const effectiveCreationBlocked =
+    creationBlocked && !resumableMatchingPending && !hasSavedRequests;
+  const wasmUnavailable = !isElectronRenderer() && !isWebAssemblyCryptoAvailable();
+  const effectiveSlugError = e2eeAvailability.slugCheckApplies
+    ? error
+    : error === 'unavailable'
+      ? null
+      : error;
+  const slugReady = !e2eeAvailability.slugCheckApplies
+    ? !!slug && !effectiveSlugError
+    : !!slug && !error && !isChecking && isAvailable;
   const canSubmit =
-    creationAvailable &&
-    !!name.trim() &&
+    effectiveCreationAvailable &&
+    !!trimmedName &&
     slugReady &&
     !creating &&
-    !deletingRequestId &&
-    !intentReadFailed &&
-    (!pendingCreation || pendingOwned) &&
-    (!encrypted || encryptionSupported);
+    (!encrypted || (encryptionSupported && !wasmUnavailable));
 
   /* While the create mutation is in flight (and during the close
      animation right after success), suppress the slug field's error
@@ -381,23 +353,112 @@ export function MobileCreateWorkspaceSheet({
   // An untouched form has nothing to correct yet: "required" only appears once
   // a typed name produced no usable slug (or the slug was cleared).
   const showError =
-    !creating && !resumable && error && (error !== 'required' || name.trim().length > 0);
-  const showCheckingHint = !creating && !resumable && slug && isChecking;
-  const showAvailableHint = !creating && !resumable && slug && isAvailable && !error;
+    !creating &&
+    effectiveSlugError &&
+    (effectiveSlugError !== 'required' || trimmedName.length > 0);
+  const showCheckingHint = !creating && e2eeAvailability.slugCheckApplies && slug && isChecking;
+  const showAvailableHint =
+    !creating && e2eeAvailability.slugCheckApplies && slug && isAvailable && !error;
 
-  const handleClose = (next: boolean) => {
-    onOpenChange(next);
-    if (!next) {
-      /* Reset on close so reopening starts fresh — otherwise the
-         previously-typed name would still be there. The slug field's
-         own reset is wired separately so it follows the name. */
-      setName('');
-      setEncrypted(false);
-      setPendingCreation(null);
-      setRequestLists(NO_REQUESTS);
-      setResumeNoticeShown(false);
-      setCreateError(null);
-      resetSlug();
+  const formatE2eeCreateError = (err: unknown) => {
+    const refusalReasonKey = e2eeCreateRefusalReasonKey(e2eeCreationErrorCode(err), i18n);
+    const refusalReason = refusalReasonKey ? t(refusalReasonKey) : undefined;
+    return isWasmUnavailableError(err)
+      ? t('e2ee.failure.wasmUnavailable.body')
+      : isE2eeCreationNotEnabled(err)
+        ? t('e2ee.create.notEnabled')
+        : isE2eeActionTimeoutError(err)
+          ? t('e2ee.create.timeout')
+          : isLocalStorageFailure(err)
+            ? t(localStorageFailureKey('create'))
+            : refusalReason
+              ? t('e2ee.create.requestRemoved', { code: refusalReason })
+              : t('e2ee.create.failed');
+  };
+
+  const handleResumePending = async (pending: PendingE2eeWorkspace) => {
+    const port = platform.e2eeWorkspaces;
+    if (
+      !accountId ||
+      !accountConfirmed ||
+      !port?.prepareCreation ||
+      submitInFlight.current ||
+      creating
+    )
+      return;
+    submitInFlight.current = true;
+    setCreating(true);
+    setResumingRequestId(pending.requestId);
+    setSavedRequestError(null);
+    setCreateError(null);
+    userEditedFormRef.current = false;
+    lastSubmittedIntentRef.current = pending;
+    try {
+      const created = await createPreparedE2eeWorkspace(port, localStorage, pending);
+      lastSubmittedIntentRef.current = null;
+      refreshPendingLists();
+      handleClose(false);
+      onCreated?.(created.slug);
+    } catch (err) {
+      refreshPendingLists();
+      if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return;
+      setSavedRequestError(formatE2eeCreateError(err));
+    } finally {
+      submitInFlight.current = false;
+      setResumingRequestId(null);
+      setCreating(false);
+    }
+  };
+
+  const handleArchivePending = (pending: PendingE2eeWorkspace, archived: boolean) => {
+    setSavedRequestError(null);
+    try {
+      setPendingE2eeWorkspaceArchived(localStorage, pending, archived);
+      refreshPendingLists();
+    } catch {
+      setSavedRequestError(t('e2ee.create.archiveFailed'));
+    }
+  };
+
+  const handleDeletePending = async (pending: PendingE2eeWorkspace) => {
+    const port = platform.e2eeWorkspaces;
+    if (
+      !accountId ||
+      !accountConfirmed ||
+      !port?.prepareCreation ||
+      submitInFlight.current ||
+      creating
+    )
+      return;
+    submitInFlight.current = true;
+    setCreating(true);
+    setDeletingRequestId(pending.requestId);
+    setSavedRequestError(null);
+    setCreateError(null);
+    try {
+      await deleteSavedE2eeCreation({
+        port,
+        storage: localStorage,
+        pending,
+        deleteWorkspace: (workspaceId) => deleteOrganization(workspaceId, { isEncrypted: true }),
+        isCurrent: () => accountRef.current === accountId,
+      });
+      if (lastSubmittedIntentRef.current?.requestId === pending.requestId) {
+        lastSubmittedIntentRef.current = null;
+      }
+      refreshPendingLists();
+    } catch (err) {
+      refreshPendingLists();
+      if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return;
+      setSavedRequestError(
+        err instanceof E2eeCreationDeleteError && err.stage === 'delete'
+          ? t('e2ee.create.deleteWorkspaceFailed')
+          : t('e2ee.create.deleteFailed')
+      );
+    } finally {
+      submitInFlight.current = false;
+      setDeletingRequestId(null);
+      setCreating(false);
     }
   };
 
@@ -406,54 +467,57 @@ export function MobileCreateWorkspaceSheet({
     submitInFlight.current = true;
     setCreating(true);
     setCreateError(null);
+    setSavedRequestError(null);
     let submitted: PendingE2eeWorkspace | null = null;
+    let isFreshIntent = false;
     try {
       if (encrypted) {
         const port = platform.e2eeWorkspaces;
         if (!port?.prepareCreation || !accountId) throw new Error('e2ee_creation_unavailable');
-        const intent = e2eeCreationIntent(
+        const intent: PendingE2eeWorkspace = resumableMatchingPending ?? {
           accountId,
-          pendingOwned ? pendingCreation : null,
-          name,
-          slug
-        );
-        // Persist before producing a device identity or sending a request. A lost
-        // response retries these exact fields on this device.
-        savePendingE2eeWorkspace(localStorage, intent);
+          requestId: crypto.randomUUID(),
+          name: trimmedName,
+          slug,
+        };
         submitted = intent;
-        setPendingCreation(intent);
-        refreshRequestLists(accountId);
+        isFreshIntent = !resumableMatchingPending;
+        userEditedFormRef.current = false;
+        lastSubmittedIntentRef.current = intent;
+        if (isFreshIntent) {
+          savePendingE2eeWorkspace(localStorage, intent);
+          refreshPendingLists();
+        }
         const created = await createPreparedE2eeWorkspace(port, localStorage, intent);
+        lastSubmittedIntentRef.current = null;
+        refreshPendingLists();
         handleClose(false);
-        onCreated?.(created.slug, created.workspaceId);
+        onCreated?.(created.slug);
         return;
       }
-      const created = await createOrganization(name.trim(), slug);
+      const created = await createOrganization(trimmedName, slug);
       const targetSlug = created?.slug ?? slug;
       handleClose(false);
       onCreated?.(targetSlug);
     } catch (err) {
-      if (encrypted) {
-        const removed = Boolean(
-          submitted && pendingCreationRemoved(localStorage, accountId, submitted.requestId)
-        );
-        const lists = accountId ? refreshRequestLists(accountId) : null;
-        if (removed) {
-          setPendingCreation(null);
-          setResumeNoticeShown(false);
-        } else if (
-          submitted &&
-          lists?.archived.some((request) => request.requestId === submitted?.requestId)
-        ) {
-          // Archived in another window during this submit: keep it archived and
-          // free this form instead of reviving the request here.
-          detachFromRequest();
-        } else if (!isE2eeCreationNotEnabled(err)) {
-          setResumeNoticeShown(true);
+      if (
+        encrypted &&
+        submitted &&
+        isFreshIntent &&
+        err instanceof Error &&
+        err.message === 'e2ee_creation_cancelled'
+      ) {
+        lastSubmittedIntentRef.current = null;
+        try {
+          clearPendingE2eeWorkspace(localStorage, submitted);
+        } catch {
+          // Best-effort cleanup on failure.
         }
-        setCreateError(
-          isE2eeCreationNotEnabled(err) ? t('e2ee.create.notEnabled') : t('e2ee.create.failed')
-        );
+      }
+      refreshPendingLists();
+      if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return;
+      if (encrypted) {
+        setCreateError(formatE2eeCreateError(err));
       } else {
         setCreateError(t('organization.createFailed'));
       }
@@ -476,7 +540,7 @@ export function MobileCreateWorkspaceSheet({
         <div {...stylex.props(sheetSurface.columnAuto)}>
           <header {...stylex.props(sheetSurface.header)}>
             <DrawerTitle {...stylex.props(sheetSurface.title, sheetSurface.titleCentered)}>
-              {creationBlocked
+              {effectiveCreationBlocked
                 ? t('organization.mobileWorkspaceLimitReachedTitle')
                 : t('organization.createNewWorkspace', 'Create New Workspace')}
             </DrawerTitle>
@@ -491,131 +555,148 @@ export function MobileCreateWorkspaceSheet({
             </DrawerClose>
           </header>
           <DrawerDescription {...stylex.props(styles.description)} fontSize="0.78rem">
-            {creationBlocked
+            {effectiveCreationBlocked
               ? t('organization.mobileWorkspaceLimitReachedDescription')
               : t('organization.createNewWorkspaceDescription')}
           </DrawerDescription>
 
-          {creationAvailable ? (
+          {effectiveCreationAvailable || hasSavedRequests ? (
             <div
               ref={keyboard.scrollRef}
               style={{ ...keyboard.scrollStyle, paddingBottom: '0.5rem' }}
               {...stylex.props(styles.body)}
             >
               <div {...stylex.props(styles.fields)}>
-                {showResumeNotice && pendingCreation ? (
-                  <Alert.Root tone="neutral" data-testid="mobile-create-workspace-resume">
-                    <Alert.Title>{t('e2ee.create.savedRequest')}</Alert.Title>
-                    <Alert.Description>{t('e2ee.create.pending')}</Alert.Description>
-                  </Alert.Root>
-                ) : null}
-
-                <E2eeCreationRequestList
-                  requests={requestLists.active}
-                  archivedRequests={requestLists.archived}
-                  selectedRequestId={pendingOwned ? (pendingCreation?.requestId ?? null) : null}
-                  disabled={creating}
-                  onSelectRequest={handleSelectRequest}
-                  onArchiveRequest={(requestId) => handleArchiveRequest(requestId, true)}
-                  onRestoreRequest={(requestId) => handleArchiveRequest(requestId, false)}
-                  onDeleteRequest={(requestId) => {
-                    void handleDeleteRequest(requestId);
-                  }}
-                  deletingRequestId={deletingRequestId}
-                />
-
-                <div {...stylex.props(styles.fieldSpacing)}>
-                  <UiField.Label
-                    htmlFor="mobile-create-workspace-name"
-                    className={stylex.props(styles.fieldLabel).className}
-                  >
-                    {t('organization.workspaceName', 'Workspace name')}
-                  </UiField.Label>
-                  <Input
-                    id="mobile-create-workspace-name"
-                    value={name}
-                    onChange={(event) => setName(event.target.value)}
-                    placeholder={t('organization.workspaceNamePlaceholder', 'Enter workspace name')}
-                    disabled={fieldsDisabled}
-                    autoFocus
-                    enterKeyHint="next"
-                  />
-                </div>
-
-                <div {...stylex.props(styles.fieldSpacing)}>
-                  <div {...stylex.props(styles.slugHead)}>
-                    <UiField.Label
-                      htmlFor="mobile-create-workspace-slug"
-                      className={stylex.props(styles.fieldLabel).className}
-                    >
-                      {t('organization.workspaceSlug', 'Workspace slug')}
-                    </UiField.Label>
-                    {canReset && !fieldsDisabled ? (
-                      <button
-                        type="button"
-                        onClick={resetSlug}
-                        disabled={creating}
-                        {...stylex.props(styles.slugReset)}
-                      >
-                        {t('organization.workspaceSlugReset', 'Use suggestion')}
-                      </button>
-                    ) : null}
-                  </div>
-                  <Input
-                    id="mobile-create-workspace-slug"
-                    value={slug}
-                    onChange={(event) => setSlug(event.target.value)}
-                    placeholder={t('organization.workspaceSlugPlaceholder', 'my-workspace')}
-                    disabled={fieldsDisabled}
-                    {...stylex.props(showError && styles.slugBorderError)}
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    enterKeyHint="done"
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' && canSubmit) {
-                        event.preventDefault();
-                        void handleSubmit();
-                      }
+                {hasSavedRequests ? (
+                  <E2eeSavedCreationRequests
+                    lists={pendingLists}
+                    busy={creating}
+                    resumingRequestId={resumingRequestId}
+                    deletingRequestId={deletingRequestId}
+                    error={savedRequestError}
+                    canResume={accountConfirmed && encryptionSupported}
+                    canDelete={accountConfirmed && encryptionSupported}
+                    onResume={(pending) => {
+                      void handleResumePending(pending);
+                    }}
+                    onArchive={handleArchivePending}
+                    onDelete={(pending) => {
+                      void handleDeletePending(pending);
                     }}
                   />
-                  {showError ? (
-                    <p {...stylex.props(styles.slugHint, styles.slugHintError)}>
-                      {t(`organization.workspaceSlugError.${error}`)}
-                    </p>
-                  ) : showCheckingHint ? (
-                    <p {...stylex.props(styles.slugHint, styles.slugHintChecking)}>
-                      {t('organization.workspaceSlugChecking', 'Checking availability...')}
-                    </p>
-                  ) : showAvailableHint ? (
-                    <p {...stylex.props(styles.slugHint, styles.slugHintAvailable)}>
-                      {t('organization.workspaceSlugAvailable', 'Slug available')}
-                    </p>
-                  ) : null}
-                </div>
+                ) : null}
+                {effectiveCreationAvailable ? (
+                  <>
+                    <div {...stylex.props(styles.fieldSpacing)}>
+                      <UiField.Label
+                        htmlFor="mobile-create-workspace-name"
+                        className={stylex.props(styles.fieldLabel).className}
+                      >
+                        {t('organization.workspaceName', 'Workspace name')}
+                      </UiField.Label>
+                      <Input
+                        id="mobile-create-workspace-name"
+                        value={name}
+                        onChange={(event) => {
+                          userEditedFormRef.current = true;
+                          lastSubmittedIntentRef.current = null;
+                          setName(event.target.value);
+                          setCreateError(null);
+                        }}
+                        placeholder={t(
+                          'organization.workspaceNamePlaceholder',
+                          'Enter workspace name'
+                        )}
+                        disabled={creating}
+                        autoFocus
+                        enterKeyHint="next"
+                      />
+                    </div>
 
-                {creationEnabled ? (
-                  /* Same choice and cost disclosure as the desktop create page.
-                     Saved requests and the resume notice are rendered above, so
-                     the option shows neither; a resumed request locks the choice. */
-                  <E2eeWorkspaceCreationOption
-                    selected={encrypted}
-                    supported={encryptionSupported}
-                    pending={false}
-                    disabled={fieldsDisabled || !accountId}
-                    paidRequired={false}
-                    onChange={setEncrypted}
-                    encryptedChoiceTestId="mobile-create-workspace-encrypted"
-                  />
+                    <div {...stylex.props(styles.fieldSpacing)}>
+                      <div {...stylex.props(styles.slugHead)}>
+                        <UiField.Label
+                          htmlFor="mobile-create-workspace-slug"
+                          className={stylex.props(styles.fieldLabel).className}
+                        >
+                          {t('organization.workspaceSlug', 'Workspace slug')}
+                        </UiField.Label>
+                        {canReset && !creating ? (
+                          <button
+                            type="button"
+                            onClick={resetSlug}
+                            disabled={creating}
+                            {...stylex.props(styles.slugReset)}
+                          >
+                            {t('organization.workspaceSlugReset', 'Use suggestion')}
+                          </button>
+                        ) : null}
+                      </div>
+                      <Input
+                        id="mobile-create-workspace-slug"
+                        value={slug}
+                        onChange={(event) => {
+                          userEditedFormRef.current = true;
+                          lastSubmittedIntentRef.current = null;
+                          setSlug(event.target.value);
+                          setCreateError(null);
+                        }}
+                        placeholder={t('organization.workspaceSlugPlaceholder', 'my-workspace')}
+                        disabled={creating}
+                        {...stylex.props(showError && styles.slugBorderError)}
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        enterKeyHint="done"
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter' && canSubmit) {
+                            event.preventDefault();
+                            void handleSubmit();
+                          }
+                        }}
+                      />
+                      {showError ? (
+                        <p {...stylex.props(styles.slugHint, styles.slugHintError)}>
+                          {t(`organization.workspaceSlugError.${effectiveSlugError}`)}
+                        </p>
+                      ) : showCheckingHint ? (
+                        <p {...stylex.props(styles.slugHint, styles.slugHintChecking)}>
+                          {t('organization.workspaceSlugChecking', 'Checking availability...')}
+                        </p>
+                      ) : showAvailableHint ? (
+                        <p {...stylex.props(styles.slugHint, styles.slugHintAvailable)}>
+                          {t('organization.workspaceSlugAvailable', 'Slug available')}
+                        </p>
+                      ) : null}
+                    </div>
+
+                    {creationEnabled ? (
+                      <E2eeWorkspaceCreationOption
+                        selected={encrypted}
+                        supported={encryptionSupported}
+                        disabled={creating || !accountId}
+                        paidRequired={false}
+                        onChange={(next) => {
+                          if (!next) {
+                            userEditedFormRef.current = true;
+                            lastSubmittedIntentRef.current = null;
+                          }
+                          setEncrypted(next);
+                          setCreateError(null);
+                        }}
+                        encryptedChoiceTestId="mobile-create-workspace-encrypted"
+                      />
+                    ) : null}
+                  </>
                 ) : null}
               </div>
             </div>
           ) : null}
 
-          {formAlert != null ? (
+          {createError != null ? (
             <div {...stylex.props(styles.formAlert)}>
               <Alert.Root tone="danger">
-                <Alert.Description>{formAlert}</Alert.Description>
+                <Alert.Description>{createError}</Alert.Description>
               </Alert.Root>
             </div>
           ) : null}
@@ -623,14 +704,14 @@ export function MobileCreateWorkspaceSheet({
           <div {...stylex.props(sheetSurface.footer, sheetSurface.footerPadKeyboard)}>
             <Button
               type="button"
-              variant={creationBlocked ? 'primary' : 'secondary'}
+              variant={effectiveCreationBlocked ? 'primary' : 'secondary'}
               {...stylex.props(styles.action)}
               onClick={() => handleClose(false)}
               disabled={creating}
             >
-              {creationBlocked ? t('common.close', 'Close') : t('common.cancel', 'Cancel')}
+              {effectiveCreationBlocked ? t('common.close', 'Close') : t('common.cancel', 'Cancel')}
             </Button>
-            {creationAvailable ? (
+            {effectiveCreationAvailable ? (
               <Button
                 type="button"
                 {...stylex.props(styles.action)}
@@ -638,10 +719,10 @@ export function MobileCreateWorkspaceSheet({
                 disabled={!canSubmit}
               >
                 {creating
-                  ? t('common.creating', 'Creating...')
-                  : resumable
-                    ? t('e2ee.create.resume', 'Continue saved creation')
-                    : t('common.create', 'Create')}
+                  ? encrypted
+                    ? t('e2ee.create.creating')
+                    : t('common.creating', 'Creating...')
+                  : t('common.create', 'Create')}
               </Button>
             ) : null}
           </div>

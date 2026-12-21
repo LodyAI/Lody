@@ -1,5 +1,7 @@
 import { createLocalCloudPort, type CloudPort } from '@lody/platform';
 import {
+  githubRemoteRepoRef,
+  getSessionRoomId,
   machineFlockKeys,
   type AgentConfigId,
   type LocalSessionControlRequest,
@@ -319,6 +321,63 @@ describe('LodyFleet encrypted access loss', () => {
       restore();
     }
   });
+
+  it('completes Fleet cleanup phases when encrypted removal races a deferred Roost stopWorkspace failure', async () => {
+    const deferredError = new AggregateError(
+      [new Error('Roost cloud history drain timed out')],
+      'Workspace cleanup failed: Roost cloud history drain timed out'
+    );
+    const drainGate = Promise.withResolvers<void>();
+    let drained = false;
+    let prDisposed = 0;
+    let cleanupCalls = 0;
+    const owner = {
+      ...runtimeStub(),
+      cleanup: async () => {
+        cleanupCalls += 1;
+        if (!drained) throw deferredError;
+      },
+      documentManager: {
+        canDrainDeferredEncryptedCleanup: (cause: unknown) => cause === deferredError,
+        waitForDeferredEncryptedCleanup: async (cause: unknown) => {
+          if (cause !== deferredError) throw cause;
+          await drainGate.promise;
+          drained = true;
+        },
+      },
+    };
+    const { fleet, accessLost, restore } = await revocableFleet(async () => owner);
+    const fleetInternal = fleet as unknown as {
+      cleanupOwners: Map<string, unknown>;
+      stopWorkspace(workspaceId: string): Promise<void>;
+      runtimes: Map<string, { prPollerWorkspace?: { dispose: () => Promise<void> } }>;
+    };
+    try {
+      await fleet.startWorkspace(encrypted as never);
+      const state = fleetInternal.runtimes.get(encrypted.id)!;
+      state.prPollerWorkspace = {
+        dispose: async () => {
+          prDisposed += 1;
+        },
+      };
+
+      await expect(fleetInternal.stopWorkspace(encrypted.id)).rejects.toBe(deferredError);
+      expect(fleet.runtimes.has(encrypted.id)).toBe(true);
+      expect(fleetInternal.cleanupOwners.has(encrypted.id)).toBe(true);
+      expect(prDisposed).toBe(0);
+
+      const removal = accessLost()(owner, 'member-removed');
+      drainGate.resolve();
+      await removal;
+
+      expect(cleanupCalls).toBe(2);
+      expect(prDisposed).toBe(1);
+      expect(fleet.runtimes.has(encrypted.id)).toBe(false);
+      expect(fleetInternal.cleanupOwners.has(encrypted.id)).toBe(false);
+    } finally {
+      restore();
+    }
+  });
 });
 
 describe('LodyFleet shutdown ordering', () => {
@@ -432,6 +491,59 @@ describe('LodyFleet local session control streaming', () => {
   const createControlFleet = (): FleetControlInternals =>
     createFleetHarness(createCatalogStub(() => Effect.succeed(catalogSnapshot({}))))
       .fleet as unknown as FleetControlInternals;
+
+  it('admits desktop control only for the active ordinary workspace and matching daemon identity', async () => {
+    const fleet = createControlFleet() as unknown as {
+      desiredWorkspaces: Map<string, unknown>;
+      runtimes: Map<string, unknown>;
+      dispatchLocalMachineRpcProxy(request: unknown): Promise<unknown>;
+    };
+    const workspace = { id: 'ws', contentMode: 'plaintext' };
+    const send = (
+      requesterUserId = 'user-1',
+      requesterMachineId = 'machine-1',
+      machineId = 'remote'
+    ) =>
+      fleet.dispatchLocalMachineRpcProxy({
+        verifiedSessionControl: true,
+        requesterMachineId,
+        requesterUserId,
+        request: {
+          method: 'session/cancel',
+          workspaceId: 'ws',
+          machineId,
+          params: { sessionId: 's', turnId: 't' },
+        },
+      });
+    const inspected: string[] = [];
+    fleet.runtimes.set('ws', {
+      workspace,
+      lody: {
+        documentManager: {
+          isEncryptedWorkspace: () => false,
+          repo: {
+            getDocMeta: async (id: string) => {
+              inspected.push(id);
+              return undefined;
+            },
+          },
+        },
+      },
+    });
+    expect(await send('other')).toMatchObject({ code: 'daemon_identity_mismatch' });
+    expect(await send('user-1', 'other')).toMatchObject({ code: 'daemon_identity_mismatch' });
+    expect(await send()).toMatchObject({ error: 'session_control_denied' });
+    fleet.desiredWorkspaces.set('ws', workspace);
+    workspace.contentMode = 'e2ee';
+    expect(await send()).toMatchObject({ error: 'session_control_denied' });
+    workspace.contentMode = 'plaintext';
+    expect(await send('user-1', 'machine-1', 'machine-1')).toMatchObject({
+      error: 'session_control_denied',
+    });
+    expect(inspected).toEqual([]);
+    expect(await send()).toMatchObject({ error: 'session_control_denied' });
+    expect(inspected).toEqual([getSessionRoomId('s')]);
+  });
 
   it('streams the response when an upload session cannot be found', async () => {
     const fleet = createControlFleet();
@@ -636,85 +748,159 @@ it.each(['e2ee_pairing_required', 'e2ee_storage_failed'])(
   }
 );
 
-it('waits silently for pairing when an activated machine has lost its custody', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'fleet-e2ee-custody-loss-'));
-  vi.stubEnv('LODY_DATA_DIR', directory);
-  const { openCliE2eeWorkspaceLegacy } = await import('../src/lib/e2ee/workspace-legacy');
-  const workspace = {
-    id: 'lost-custody',
-    name: 'Lost custody',
-    slug: null,
-    role: 'owner',
-    contentMode: 'e2ee',
-    genesisHash: 'ab'.repeat(32),
-  };
-  const root = join(
-    getLodyDataDir(),
-    'e2ee',
-    createHash('sha256').update('user-1').digest('hex'),
-    workspace.id
-  );
-  await mkdir(root, { recursive: true });
-  await writeFile(
-    join(root, 'binding.json'),
-    JSON.stringify({
-      workspaceId: workspace.id,
-      genesisHash: workspace.genesisHash,
-      genesisRecordHex: 'aa',
-    })
-  );
-  await writeFile(
-    join(root, 'activation.json'),
-    JSON.stringify({ genesisHash: workspace.genesisHash, signingPublicKey: 'cd'.repeat(32) })
-  );
-  const create = vi.spyOn(Lody, 'create').mockImplementation(async () => {
-    await openCliE2eeWorkspaceLegacy({
-      accountId: 'user-1',
-      workspaceId: workspace.id,
-      genesisHash: workspace.genesisHash,
-      cloud: {} as never,
-      onUnavailable: () => {},
-      keyring: async () => {
-        throw new Error('missing custody must not probe the keyring');
-      },
+it.each(['e2ee_pairing_required', 'e2ee_device_revoked'] as const)(
+  'waits silently for pairing without a 10s retry loop on %s',
+  async (reason) => {
+    const directory = await mkdtemp(join(tmpdir(), `fleet-e2ee-${reason}-`));
+    vi.stubEnv('LODY_DATA_DIR', directory);
+    const { openCliE2eeWorkspaceLegacy } = await import('../src/lib/e2ee/workspace-legacy');
+    const workspace = {
+      id: `parked-${reason}`,
+      name: 'Parked workspace',
+      slug: null,
+      role: 'owner',
+      contentMode: 'e2ee',
+      genesisHash: 'ab'.repeat(32),
+    };
+    const root = join(
+      getLodyDataDir(),
+      'e2ee',
+      createHash('sha256').update('user-1').digest('hex'),
+      workspace.id
+    );
+    await mkdir(root, { recursive: true });
+    await writeFile(
+      join(root, 'binding.json'),
+      JSON.stringify({
+        workspaceId: workspace.id,
+        genesisHash: workspace.genesisHash,
+        genesisRecordHex: 'aa',
+      })
+    );
+    await writeFile(
+      join(root, 'activation.json'),
+      JSON.stringify({ genesisHash: workspace.genesisHash, signingPublicKey: 'cd'.repeat(32) })
+    );
+    const create = vi.spyOn(Lody, 'create').mockImplementation(async () => {
+      if (reason === 'e2ee_device_revoked') throw new Error('e2ee_device_revoked');
+      await openCliE2eeWorkspaceLegacy({
+        accountId: 'user-1',
+        workspaceId: workspace.id,
+        genesisHash: workspace.genesisHash,
+        cloud: {} as never,
+        onUnavailable: () => {},
+      });
+      throw new Error('missing original must not open a runtime');
     });
-    throw new Error('missing original must not open a runtime');
-  });
-  const harness = createFleetHarness(createCatalogStub(() => Effect.succeed(catalogSnapshot({}))));
-  const issues = new Set<string>();
-  harness.runtimeStateReporter.upsertIssue.mockImplementation((issue) => {
-    issues.add(issue.code);
-  });
-  harness.runtimeStateReporter.clearIssue.mockImplementation((code) => {
-    issues.delete(code);
-  });
-  const fleet = harness.fleet as unknown as {
-    desiredWorkspaces: Map<string, unknown>;
-    retryTimers: Map<string, ReturnType<typeof setTimeout>>;
-    waitingForPairing: Set<string>;
-    startWorkspace(workspace: never): Promise<void>;
-    stopped: boolean;
-  };
-  delete (fleet as unknown as { startWorkspace?: unknown }).startWorkspace;
-  fleet.desiredWorkspaces.set(workspace.id, workspace);
-  vi.useFakeTimers();
-  try {
-    await fleet.startWorkspace(workspace as never);
-    expect(fleet.waitingForPairing.has(workspace.id)).toBe(true);
-    expect(fleet.retryTimers.size).toBe(0);
-    expect(issues.has(`workspace_start_failed:${workspace.id}`)).toBe(false);
-    expect(issues.has('workspace_runtime_retrying')).toBe(false);
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(fleet.retryTimers.size).toBe(0);
-    await expect(stat(join(root, 'custody'))).rejects.toHaveProperty('code', 'ENOENT');
-  } finally {
-    fleet.stopped = true;
-    create.mockRestore();
-    vi.useRealTimers();
-    vi.unstubAllEnvs();
-    await rm(directory, { recursive: true, force: true });
+    const harness = createFleetHarness(
+      createCatalogStub(() => Effect.succeed(catalogSnapshot({})))
+    );
+    const issues = new Set<string>([`workspace_start_failed:${workspace.id}`]);
+    harness.runtimeStateReporter.upsertIssue.mockImplementation((issue) => {
+      issues.add(issue.code);
+    });
+    harness.runtimeStateReporter.clearIssue.mockImplementation((code) => {
+      issues.delete(code);
+    });
+    const fleet = harness.fleet as unknown as {
+      desiredWorkspaces: Map<string, unknown>;
+      retryTimers: Map<string, ReturnType<typeof setTimeout>>;
+      waitingForPairing: Set<string>;
+      startWorkspace(workspace: never): Promise<void>;
+      stopped: boolean;
+    };
+    delete (fleet as unknown as { startWorkspace?: unknown }).startWorkspace;
+    fleet.desiredWorkspaces.set(workspace.id, workspace);
+    vi.useFakeTimers();
+    try {
+      await fleet.startWorkspace(workspace as never);
+      expect(fleet.waitingForPairing.has(workspace.id)).toBe(true);
+      expect(fleet.retryTimers.size).toBe(0);
+      expect(issues.has(`workspace_start_failed:${workspace.id}`)).toBe(false);
+      expect(issues.has('workspace_runtime_retrying')).toBe(false);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(fleet.retryTimers.size).toBe(0);
+      expect(create).toHaveBeenCalledTimes(1);
+      await expect(stat(join(root, 'custody'))).rejects.toHaveProperty('code', 'ENOENT');
+    } finally {
+      fleet.stopped = true;
+      create.mockRestore();
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      await rm(directory, { recursive: true, force: true });
+    }
   }
-});
+);
+
+it.each(['installed', 'stopped'] as const)(
+  'keeps an approved paired workspace parked until its key wait ends: %s',
+  async (result) => {
+    const remote = await import('../src/lib/e2ee/remote-pairing');
+    const outcome = Promise.withResolvers<
+      { status: 'installed' } | { status: 'stopped'; code: string }
+    >();
+    let signal: AbortSignal | undefined;
+    const finish = vi
+      .spyOn(remote, 'finishRemoteMachineActivation')
+      .mockImplementation(async (options) => {
+        signal = options.signal;
+        return outcome.promise;
+      });
+    const harness = createFleetHarness(
+      createCatalogStub(() => Effect.succeed(catalogSnapshot({}))),
+      { ...createTestCloudPort(), e2ee: {} as never }
+    );
+    const fleet = harness.fleet as unknown as {
+      desiredWorkspaces: Map<string, unknown>;
+      waitingForPairing: Set<string>;
+      finishRemoteActivation(activation: never): void;
+      remoteActivationCompletion: Promise<void> | undefined;
+      remoteActivationAbort: AbortController | undefined;
+    };
+    const workspace = {
+      id: 'paired',
+      name: 'Paired',
+      slug: null,
+      role: 'owner',
+      contentMode: 'e2ee',
+      genesisHash: 'ab'.repeat(32),
+    };
+    fleet.desiredWorkspaces.set(workspace.id, workspace);
+    try {
+      fleet.finishRemoteActivation({
+        accountId: 'user-1',
+        workspaceId: workspace.id,
+        genesisHash: workspace.genesisHash,
+      } as never);
+      expect(fleet.waitingForPairing.has(workspace.id)).toBe(true);
+
+      outcome.resolve(
+        result === 'installed'
+          ? { status: 'installed' }
+          : { status: 'stopped', code: 'e2ee_binding_conflict' }
+      );
+      await fleet.remoteActivationCompletion;
+      expect(finish).toHaveBeenCalledTimes(1);
+      expect(signal?.aborted).toBe(false);
+      const issueCodes = harness.runtimeStateReporter.upsertIssue.mock.calls
+        .map(([issue]) => issue.code)
+        .filter((code) => code.endsWith(`:${workspace.id}`));
+      if (result === 'installed') {
+        expect(fleet.waitingForPairing.has(workspace.id)).toBe(false);
+        expect(harness.started).toEqual([workspace.id]);
+        expect(issueCodes).toEqual([]);
+      } else {
+        expect(fleet.waitingForPairing.has(workspace.id)).toBe(true);
+        expect(harness.started).toEqual([]);
+        expect(issueCodes).toEqual([`e2ee_pairing_failed:${workspace.id}`]);
+      }
+      fleet.remoteActivationAbort?.abort();
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      finish.mockRestore();
+    }
+  }
+);
 
 it.each(['EMFILE', 'EACCES'])(
   'retries an encrypted workspace after %s clears without requiring activation',
@@ -913,7 +1099,7 @@ describe('Fleet PR observation composition', () => {
         } else {
           expect(
             await runtime?.prPollerWorkspace?.associatePullRequest?.({
-              repoFullName: 'synthetic/repo',
+              repo: githubRemoteRepoRef('synthetic/repo'),
               branch: 'synthetic-branch',
               prNumber: 1,
               prUrl: 'https://github.com/synthetic/repo/pull/1',
@@ -1259,4 +1445,178 @@ it('keeps manual terminals through agent termination and workspace cleanup until
     reconcile.mockRestore();
     schedules.mockRestore();
   }
+});
+
+it('uses per-workspace exponential backoff for transient start failures and keeps healthy sibling workspaces online', async () => {
+  vi.useFakeTimers();
+  const create = vi.spyOn(Lody, 'create').mockRejectedValue({
+    _tag: 'LocalStoreError',
+    store: 'LedgerFeedStore',
+    reason: 'storage',
+  });
+  const harness = createFleetHarness(createCatalogStub(() => Effect.succeed(catalogSnapshot({}))));
+  const fleet = harness.fleet as unknown as {
+    desiredWorkspaces: Map<string, unknown>;
+    runtimes: Map<string, unknown>;
+    retryTimers: Map<string, ReturnType<typeof setTimeout>>;
+    startWorkspace(workspace: never): Promise<void>;
+    stopped: boolean;
+  };
+  delete (fleet as unknown as { startWorkspace?: unknown }).startWorkspace;
+  const healthy = {
+    id: 'ws-healthy',
+    name: 'Healthy',
+    slug: 'healthy',
+    role: 'owner',
+    contentMode: 'plaintext',
+  };
+  const flaky = {
+    id: 'ws-flaky',
+    name: 'Flaky',
+    slug: 'flaky',
+    role: 'owner',
+    contentMode: 'e2ee',
+  };
+  fleet.desiredWorkspaces.set(healthy.id, healthy);
+  fleet.desiredWorkspaces.set(flaky.id, flaky);
+  fleet.runtimes.set(healthy.id, {
+    workspace: healthy,
+    lody: {
+      isControlPlaneReady: () => true,
+      isControlPlaneRecovering: () => false,
+      getActiveSessionCount: () => 0,
+      getConnectedRoomCount: () => 1,
+      isRemoteBridgeAttached: () => true,
+    },
+  });
+  try {
+    await fleet.startWorkspace(flaky as never);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(fleet.retryTimers.has(flaky.id)).toBe(true);
+    expect(harness.runtimeStateReporter.setConnectivity).toHaveBeenLastCalledWith('online');
+    expect(
+      harness.runtimeStateReporter.upsertIssue.mock.calls.some(
+        ([issue]) => issue.code === `workspace_start_failed:${flaky.id}`
+      )
+    ).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(create).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(create).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(create).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(create).toHaveBeenCalledTimes(3);
+
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(create).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(create).toHaveBeenCalledTimes(4);
+  } finally {
+    fleet.stopped = true;
+    for (const timer of fleet.retryTimers.values()) clearTimeout(timer);
+    create.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it.each(['corrupt', 'incompatible'] as const)(
+  'quarantines permanent LocalStoreError(%s) without periodic retries while keeping E2EE closed',
+  async (reason) => {
+    vi.useFakeTimers();
+    const create = vi.spyOn(Lody, 'create').mockRejectedValue({
+      _tag: 'LocalStoreError',
+      store: 'E2eeLocalStore',
+      reason,
+    });
+    const harness = createFleetHarness(
+      createCatalogStub(() => Effect.succeed(catalogSnapshot({})))
+    );
+    const fleet = harness.fleet as unknown as {
+      desiredWorkspaces: Map<string, unknown>;
+      runtimes: Map<string, unknown>;
+      retryTimers: Map<string, ReturnType<typeof setTimeout>>;
+      quarantinedWorkspaceIds: Set<string>;
+      startWorkspace(workspace: never): Promise<void>;
+      applyWorkspaceList(next: unknown[]): Promise<void>;
+      stopped: boolean;
+    };
+    delete (fleet as unknown as { startWorkspace?: unknown }).startWorkspace;
+    const broken = {
+      id: `ws-${reason}`,
+      name: 'Broken E2EE',
+      slug: null,
+      role: 'owner',
+      contentMode: 'e2ee',
+    };
+    fleet.desiredWorkspaces.set(broken.id, broken);
+    try {
+      await fleet.startWorkspace(broken as never);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(fleet.quarantinedWorkspaceIds.has(broken.id)).toBe(true);
+      expect(fleet.retryTimers.has(broken.id)).toBe(false);
+      expect(fleet.runtimes.has(broken.id)).toBe(false);
+      expect(harness.runtimeStateReporter.setConnectivity).toHaveBeenLastCalledWith('online');
+      expect(
+        harness.runtimeStateReporter.upsertIssue.mock.calls.some(
+          ([issue]) => issue.code === `workspace_start_failed:${broken.id}`
+        )
+      ).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(create).toHaveBeenCalledTimes(1);
+
+      await fleet.applyWorkspaceList([]);
+      expect(fleet.quarantinedWorkspaceIds.has(broken.id)).toBe(false);
+      expect(harness.runtimeStateReporter.clearIssue).toHaveBeenCalledWith(
+        `workspace_start_failed:${broken.id}`
+      );
+    } finally {
+      fleet.stopped = true;
+      for (const timer of fleet.retryTimers.values()) clearTimeout(timer);
+      create.mockRestore();
+      vi.useRealTimers();
+    }
+  }
+);
+
+it('starts queued workspaces beyond the concurrency cap while an earlier workspace is still pending', async () => {
+  const harness = createFleetHarness(createCatalogStub(() => Effect.succeed(catalogSnapshot({}))));
+  const fleet = harness.fleet as unknown as {
+    applyWorkspaceList(next: unknown[]): Promise<void>;
+    startWorkspace(workspace: { id: string }): Promise<void>;
+    stopped: boolean;
+  };
+  let releaseFirst!: () => void;
+  const firstBlocked = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let notifyFifthStarted!: () => void;
+  const fifthStarted = new Promise<void>((resolve) => {
+    notifyFifthStarted = resolve;
+  });
+  const started: string[] = [];
+  fleet.startWorkspace = async (workspace) => {
+    started.push(workspace.id);
+    if (workspace.id === 'ws-1') {
+      await firstBlocked;
+    }
+    if (workspace.id === 'ws-5') {
+      notifyFifthStarted();
+    }
+  };
+  const workspaces = ['ws-1', 'ws-2', 'ws-3', 'ws-4', 'ws-5'].map((id) => ({
+    id,
+    name: id,
+    slug: id,
+    role: 'owner',
+  }));
+  const apply = fleet.applyWorkspaceList(workspaces);
+  await fifthStarted;
+  expect(started).toEqual(['ws-1', 'ws-2', 'ws-3', 'ws-4', 'ws-5']);
+  releaseFirst();
+  await apply;
+  fleet.stopped = true;
 });

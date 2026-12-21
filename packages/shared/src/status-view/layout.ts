@@ -1,11 +1,7 @@
 import { buildPinnedSectionLayout, type PinSection, sortByManualOrder } from '../pinned-sections';
+import { buildOpenedBySessionTree, type OpenedBySessionTreeNode } from './opened-by-tree';
 import {
-  buildOpenedBySessionTree,
-  getPinnedSessionTreeIds,
-  pinnedFirstRootRank,
-  type OpenedBySessionTreeNode,
-} from './opened-by-tree';
-import {
+  statusViewIdle,
   statusViewWokenAt,
   statusViewActivityAt,
   statusViewTier,
@@ -26,8 +22,10 @@ export type StatusViewSession = {
   id: string;
   /** Last tie-break in Settled, after activity. */
   title?: string;
-  /** The conversation's own `SessionMeta.lastMessageAt`; drives unread. */
+  /** The conversation's own `SessionMeta.lastMessageAt`; drives activity and legacy unread. */
   lastMessageAt: number | null;
+  /** Optional `SessionMeta.unreadMessageAt`; `null` suppresses unread, `undefined` falls back to `lastMessageAt`. */
+  unreadMessageAt?: number | null;
   /**
    * Latest activity for tiering and ordering. The host may roll contained Tabs
    * up into it and fall back to the creation time. Defaults to `lastMessageAt`.
@@ -40,7 +38,7 @@ export type StatusViewSession = {
   snoozedUntil: number | null;
   settledAt: number | null;
   focusRestoredAt: number | null;
-  /** The row this one nests under: the opener, or the opener Tab's owner. */
+  /** The logical parent row this one nests under (retains JSON field name `openedById` for native parity). */
   openedById: string | null;
   isWorking: boolean;
   isWaitingPermission: boolean;
@@ -58,7 +56,7 @@ export type StatusViewLayoutInput = {
   /** May create, rename, reorder and delete pin sections. */
   canManageSections: boolean;
   /**
-   * Pinned rows the scope hid, by the `pinSectionId` of their pinned root
+   * Pinned rows the scope hid, by their own `pinSectionId`
    * (`""` for the default section). Unknown sections count under the default.
    */
   scopeHiddenCounts?: Record<string, number>;
@@ -71,7 +69,7 @@ export type StatusViewRowTier = 'pinned' | StatusViewTier;
 export type StatusViewRow = {
   id: string;
   tier: StatusViewRowTier;
-  /** Opened-by children rendered under this row. */
+  /** Logical child rows rendered under this row. */
   children: StatusViewRow[];
   /** `max(activityAt, expired snoozedUntil)`. */
   activityAt: number;
@@ -80,6 +78,8 @@ export type StatusViewRow = {
   snoozedUntil: number | null;
   /** An expired snooze floating at the top of Focus. */
   woken: boolean;
+  /** Quiet for seven days in Focus or the Pinned area; a display mark only. */
+  idle: boolean;
   canManage: boolean;
   canPrefer: boolean;
 };
@@ -122,41 +122,23 @@ const TREE_ACCESSORS = {
   getOpenedBySessionId: (session: StatusViewSession) => session.openedById,
 } as const;
 
-/** Ids in the Pinned area: pinned rows plus the visible rows they opened. */
-export function statusViewPinnedIds(sessions: readonly StatusViewSession[]): Set<string> {
-  return getPinnedSessionTreeIds(sessions, {
-    ...TREE_ACCESSORS,
-    isPinned: (session) => session.isPinned,
-  });
-}
-
-/** The pinned row an opened row is carried by, however many openers up. */
-function pinnedOwner(
-  session: StatusViewSession,
-  byId: ReadonlyMap<string, StatusViewSession>
-): StatusViewSession | undefined {
-  const seen = new Set<string>();
-  let cursor: StatusViewSession | undefined = session;
-  while (cursor && !cursor.isPinned && !seen.has(cursor.id)) {
-    seen.add(cursor.id);
-    cursor = cursor.openedById ? byId.get(cursor.openedById) : undefined;
-  }
-  return cursor?.isPinned ? cursor : undefined;
-}
-
-/** Where a row in the Pinned area sits: an opened row follows its pinned opener. */
-export function statusViewPinPlacement(
-  session: StatusViewSession,
-  byId: ReadonlyMap<string, StatusViewSession>,
-  nowMs: number
-) {
-  const owner = pinnedOwner(session, byId);
-  return {
-    id: session.id,
-    pinSectionId: owner?.isPinned ? owner.pinSectionId : null,
-    orderKey: owner?.isPinned ? owner.orderKey : null,
-    recency: rowActivity(session, nowMs),
-  };
+// A named section shares the legacy wire format with Pin. Only an explicit
+// placement belongs here. A deleted section releases its rows into Focus.
+export function statusViewPinnedIds(
+  sessions: readonly StatusViewSession[],
+  catalog?: Pick<StatusViewLayoutInput, 'sections' | 'sectionsLoaded' | 'nowMs'>
+): Set<string> {
+  const known = catalog?.sectionsLoaded ? new Set(catalog.sections.map((s) => s.id)) : null;
+  return new Set(
+    sessions
+      .filter(
+        (session) =>
+          session.isPinned &&
+          (!known || !session.pinSectionId || known.has(session.pinSectionId)) &&
+          (!catalog || statusViewTier(tierInput(session, catalog.nowMs), catalog.nowMs) === 'focus')
+      )
+      .map((session) => session.id)
+  );
 }
 
 /** Focus: expired snoozes first (latest wake-up first), then manual order. */
@@ -184,9 +166,11 @@ function orderLater(members: StatusViewSession[]): StatusViewSession[] {
   });
 }
 
+/** Settled: newest settle first, then latest activity. */
 function orderSettled(members: StatusViewSession[], nowMs: number): StatusViewSession[] {
   return [...members].sort(
     (a, b) =>
+      (b.settledAt ?? 0) - (a.settledAt ?? 0) ||
       rowActivity(b, nowMs) - rowActivity(a, nowMs) ||
       (a.title ?? '').localeCompare(b.title ?? '') ||
       a.id.localeCompare(b.id)
@@ -211,6 +195,8 @@ function toRows(
       woken:
         tier === 'focus' &&
         statusViewWokenAt(session.snoozedUntil, session.focusRestoredAt, nowMs) !== null,
+      idle:
+        (tier === 'focus' || tier === 'pinned') && statusViewIdle(tierInput(session, nowMs), nowMs),
       canManage: session.canManage,
       canPrefer: session.canPrefer,
     };
@@ -223,18 +209,9 @@ function toRows(
 function treeRows(
   ordered: StatusViewSession[],
   tier: StatusViewRowTier,
-  nowMs: number,
-  rankByActivity: boolean
+  nowMs: number
 ): StatusViewRow[] {
-  const nodes = buildOpenedBySessionTree(ordered, {
-    ...TREE_ACCESSORS,
-    ...(rankByActivity
-      ? {
-          rootRank: (session: StatusViewSession) =>
-            pinnedFirstRootRank(rowActivity(session, nowMs), session.isPinned),
-        }
-      : {}),
-  });
+  const nodes = buildOpenedBySessionTree(ordered, TREE_ACCESSORS);
   return toRows(nodes, tier, nowMs);
 }
 
@@ -251,22 +228,26 @@ export function buildStatusViewTiers(
   for (const session of sessions)
     byTier[statusViewTier(tierInput(session, nowMs), nowMs)].push(session);
   return {
-    focus: treeRows(orderFocus(byTier.focus, nowMs), 'focus', nowMs, false),
-    later: treeRows(orderLater(byTier.later), 'later', nowMs, false),
-    settled: treeRows(orderSettled(byTier.settled, nowMs), 'settled', nowMs, true),
+    focus: treeRows(orderFocus(byTier.focus, nowMs), 'focus', nowMs),
+    later: treeRows(orderLater(byTier.later), 'later', nowMs),
+    settled: treeRows(orderSettled(byTier.settled, nowMs), 'settled', nowMs),
   };
 }
 
 export function buildStatusViewLayout(input: StatusViewLayoutInput): StatusViewLayout {
   const { nowMs } = input;
-  const byId = new Map(input.sessions.map((session) => [session.id, session]));
-  const pinnedIds = statusViewPinnedIds(input.sessions);
+  const pinnedIds = statusViewPinnedIds(input.sessions, input);
   const pinnedSessions = input.sessions.filter((session) => pinnedIds.has(session.id));
 
   const sectionLayout = buildPinnedSectionLayout(
     pinnedSessions,
     input.sections,
-    (session) => statusViewPinPlacement(session, byId, nowMs),
+    (session) => ({
+      id: session.id,
+      pinSectionId: session.pinSectionId,
+      orderKey: session.orderKey,
+      recency: rowActivity(session, nowMs),
+    }),
     { sectionsLoaded: input.sectionsLoaded }
   );
 
@@ -275,8 +256,8 @@ export function buildStatusViewLayout(input: StatusViewLayoutInput): StatusViewL
   if (input.sectionsLoaded) {
     for (const [key, count] of Object.entries(input.scopeHiddenCounts ?? {})) {
       if (!Number.isFinite(count) || count <= 0) continue;
-      const sectionId =
-        key !== STATUS_VIEW_DEFAULT_SECTION_COUNT_KEY && knownSectionIds.has(key) ? key : null;
+      if (key !== STATUS_VIEW_DEFAULT_SECTION_COUNT_KEY && !knownSectionIds.has(key)) continue;
+      const sectionId = key || null;
       hidden.set(sectionId, (hidden.get(sectionId) ?? 0) + count);
     }
   }
@@ -284,7 +265,7 @@ export function buildStatusViewLayout(input: StatusViewLayoutInput): StatusViewL
   const pinned = sectionLayout.map<StatusViewPinnedSection>((entry) => ({
     sectionId: entry.sectionId,
     name: entry.section?.name ?? null,
-    rows: treeRows(entry.items, 'pinned', nowMs, false),
+    rows: treeRows(entry.items, 'pinned', nowMs),
     hiddenCount: hidden.get(entry.sectionId) ?? 0,
   }));
 
@@ -316,4 +297,28 @@ export function buildStatusViewLayout(input: StatusViewLayoutInput): StatusViewL
 /** Rows of a tier list with their children, in render order. */
 export function flattenStatusViewRows(rows: readonly StatusViewRow[]): StatusViewRow[] {
   return rows.flatMap((row) => [row, ...row.children]);
+}
+
+/**
+ * Visible sub-conversation row ids rendered under `sessionId` in the same
+ * Status view partition (the same Focus / Later / Settled tier, or the same
+ * Pinned section). A nested row has none of its own.
+ */
+export function statusViewVisibleChildIds(
+  layout: Pick<StatusViewLayout, 'pinned' | 'focus' | 'later' | 'settled'>,
+  sessionId: string
+): string[] {
+  const lists: readonly (readonly StatusViewRow[])[] = [
+    ...layout.pinned.map((section) => section.rows),
+    layout.focus,
+    layout.later,
+    layout.settled,
+  ];
+  for (const rows of lists) {
+    for (const row of rows) {
+      if (row.id === sessionId) return row.children.map((child) => child.id);
+      if (row.children.some((child) => child.id === sessionId)) return [];
+    }
+  }
+  return [];
 }

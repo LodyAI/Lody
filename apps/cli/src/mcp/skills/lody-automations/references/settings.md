@@ -25,15 +25,16 @@ Exact defaults and limits are in `skill://lody-automations/references/commands.s
 | Setting                   | Behavior                                                                                                                                                                                                                             |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `recoverCapacity: true`   | Preserve interrupted native work after a structured quota failure or Codex model overload and attempt recovery when eligible. A reset time triggers a recheck, not assumed capacity. Model overload permits up to three attempts with increasing delays. Original conversation, release and permission boundaries still apply.   |
-| `compactWhenIdle: {...}`  | After a completed turn reaches `contextTokens`, schedule native compaction before the configured cache estimate expires, provided the same turn remains idle and the adapter supports `/compact`. New input invalidates maintenance. |
-| `archiveAfterMerge: true` | After observing merge, wait for the Session group to settle and archive under existing admission rules.                                                                                                                              |
+| `compactWhenIdle: {...}`  | After a completed turn reaches `contextTokens`, schedule native compaction before the prompt cache expires, provided the same turn remains idle and the adapter supports `/compact`. Agents that report cache facts (Sorbet) supply the real deadline; otherwise the `cacheTtlMs` estimate applies. New input invalidates maintenance. |
+| `archiveAfterMerge: true` | Checks the currently linked PR on enablement, even if it already merged. Does not replay past events. Once the group settles, rechecks that the same PR is still linked and merged before archiving.                                 |
 | `autoDeliver: {...}`      | Auto delivery for this Session's current PR, explained below.                                                                                                                                                                        |
 
 ## Auto delivery
 
 `autoDeliver: {"fixCi": true, "resolveConflicts": true, "merge": true}` hands this
 Session's current pull request to Lody. Defaults: `fixCi` and `resolveConflicts`
-true, `merge` false; set `merge: true` only when the user asked for the merge.
+true, and `merge` true as well; pass `merge: false` when the user did not ask
+for the merge.
 Without a PR, Lody first sends the Create PR request. It then waits for PR
 observations and, while the Session group is idle, sends the same Fix CI, Resolve
 Conflicts or merge request as the Info Bar buttons. Lody requests each repair at most
@@ -44,9 +45,9 @@ conversation and sidebar; Session Stop pauses it. Encrypted workspaces reject it
 because they do not observe pull requests.
 
 Times are milliseconds. `cacheTtlMs` is an operator estimate, not a detected Provider
-cache expiry or a guaranteed discount. `leadTimeMs` must be shorter than
-`cacheTtlMs`, including when using its default. Enable settings before the expected
-event: configuration applies to future observations, not a scan of past failures.
+cache expiry or a guaranteed discount; agents that publish cache facts (Sorbet reports the
+real deadline in its usage metadata) take precedence over the estimate. `leadTimeMs` must
+be shorter than `cacheTtlMs`, including when using its default.
 
 Disable a feature by setting it to `false`, including `compactWhenIdle: false`.
 Disabling prevents new submissions; inspect `activities` and cancel the returned

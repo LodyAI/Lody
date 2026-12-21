@@ -15,7 +15,8 @@ export type SessionShareRequestInput = {
   sourceTurnId: string;
   sessionIds: string[];
   purpose: string;
-  deliveryPublicKey: string;
+  /** X-Wing key the approver seals the reader secret to (share delivery version 2). */
+  deliveryXWingPublicKey: string;
 };
 export type SessionShareRequestStatus =
   | 'pending'

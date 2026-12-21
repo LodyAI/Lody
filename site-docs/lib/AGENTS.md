@@ -5,6 +5,8 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
 
 - `docs.server.ts` is the server-only docs lookup layer for Fumadocs page
   metadata/tree/toc. Route files reach it through `src/docs-loader.ts`.
+  Localized search titles in `docs-search-titles.server.ts` override only the
+  page head. Keep the article H1 and sidebar label from MDX.
 - `blog.server.ts` and `changelog.server.ts` are the server-only Fumadocs lookup
   layers for those collections. `blog.ts` and `changelog.ts` must stay browser-safe:
   types, formatting, and pure normalization helpers only.
@@ -15,9 +17,10 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   for a URL already identified as a page.
 - `metadata.ts` creates canonical, alternate/hreflang, Open Graph, Twitter, robots, and
   article metadata records for TanStack `head()`.
-- `docs-faq.ts` emits FAQPage JSON-LD through `pageHead`.
-- `after-first-paint.ts` schedules post-`load` idle work so the landing hero H1
-  can become LCP without WebGL, rotating copy, or below-fold preview chunks.
+- `docs.server.ts` reads `docs-faq.ts` at build time. Pass only the current
+  article’s FAQPage JSON-LD to `pageHead`.
+- `after-first-paint.ts` schedules post-`load` idle work including the optional
+  homepage promotion. Keep the hero screenshot in the initial HTML.
 - `module-preload.ts` is the HTML-only `modulepreload` allowlist. JS hosts keep
   extracted route CSS so client nav to `/price` or legal is not unstyled.
 - `nightly-downloads.ts` validates the complete Nightly installer manifest. The
@@ -32,5 +35,13 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   for published download mappings.
   The Nightly display sequence is non-negative: accept `.0` at the start of a
   release cycle, while rejecting leading-zero counters. It is not a CI build number.
+- `public-promo.ts` validates the optional read-only `/api/billing/public-promo`
+  campaign snapshot, resolves credential-free HTTPS (or local dev) origins from
+  `VITE_PUBLIC_PROMO_URL` / `VITE_CONVEX_SITE_URL`, and enforces server-clock-adjusted
+  `[startsAt, endsAt)` boundaries before displaying promotional copy.
+- `site-analytics.ts` owns EEA/UK/CH Consent Mode region rules, memory-only initial
+  landing attribution, and `gtag` beacon conversion events (`download_installer`,
+  `copy_install_command`, `open_web_app`, `book_founder_call`); never write cookies,
+  localStorage, or raw query/clipboard strings from it.
 - `blog-reading-time.generated.ts` and `docs-faq.generated.ts` are generated and
   ignored. Do not edit or format them.

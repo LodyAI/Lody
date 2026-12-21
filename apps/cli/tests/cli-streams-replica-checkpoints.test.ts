@@ -8,6 +8,12 @@
  * Drives the real CLI composition (`createCliSqliteRepoStore` +
  * `createCliStreamsTransport` + `LoroRepo`) against a scripted Streams server.
  */
+import { once } from 'node:events';
+import { WebSocketServer } from 'ws';
+import { getCliHttpFetch } from '../src/utils/http-transport';
+import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import { runCommandTextLegacy } from '@lody/shared/node/process';
+import { writeUsageSharing } from '@lody/shared/node/usage-sharing';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -27,7 +33,7 @@ import { LoroRepo } from 'loro-repo';
 import {
   createCliSqliteRepoStore,
   createCliIncompleteRecoveryStore,
-  hasPersistedFlockRemoteState,
+  hasPersistedCatalogRemoteState,
   createDocumentRemoteCursorStore,
   ProcessDocumentRemoteCursorStore,
   type CliSqliteRepoStore,
@@ -167,9 +173,13 @@ async function closeCliProcess(cliProcess: CliProcess): Promise<void> {
 async function withTransport<T>(
   cliProcess: CliProcess,
   run: (adapter: Awaited<ReturnType<typeof createCliStreamsTransport>>['adapter']) => Promise<T>,
-  baseUrl = gatewayBaseUrl
+  baseUrl = gatewayBaseUrl,
+  webSocketEnabled = false,
+  userId = 'synthetic-user'
 ): Promise<T> {
   const { adapter } = await createCliStreamsTransport({
+    webSocketEnabled,
+    userId,
     content: { mode: 'plaintext' },
     incompleteRecoveryStore: createCliIncompleteRecoveryStore(
       cliProcess.store,
@@ -204,12 +214,323 @@ beforeEach(async () => {
 afterEach(async () => {
   for (const cliProcess of [...openProcesses]) await closeCliProcess(cliProcess);
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   if (originalDataDir === undefined) delete process.env.LODY_DATA_DIR;
   else process.env.LODY_DATA_DIR = originalDataDir;
   await fs.rm(dataDir, { recursive: true, force: true });
 });
 
+function enableTestStreamsAttribution() {
+  vi.stubEnv('LODY_PLATFORM', 'cloud');
+  vi.stubEnv('DO_NOT_TRACK', '0');
+  vi.stubEnv('LODY_DISABLE_USAGE_SHARING', 'false');
+  expect(getLodyDataDir('cloud')).toBe(path.resolve(dataDir));
+  writeUsageSharing(true);
+}
+
+const launchReader = (docId: string, mode: string) =>
+  runCommandTextLegacy({
+    command: process.execPath,
+    args: [
+      '--import',
+      'tsx',
+      'tests/fixtures/cold-doc-reader.ts',
+      dataDir,
+      mode,
+      workspaceId,
+      docId,
+      String(Date.now()),
+    ],
+    cwd: path.resolve(import.meta.dirname, '..'),
+    env: { ...process.env, HOME: dataDir, LODY_DATA_DIR: dataDir },
+    check: 'none',
+    timeout: '45 seconds',
+  });
+
 describe('CLI Streams checkpoints are bound to the replica that loaded them', () => {
+  it('shares one bootstrap across five cold Node processes and reopens at the saved offset', async () => {
+    const docId = 'session-parallel';
+    const count = 5;
+    await fs.mkdir(path.join(dataDir, 'ready'));
+    const crashed = await launchReader(docId, 'crash');
+    expect(crashed.code, crashed.stderr).toBe(27);
+    const outputs = await Promise.all(
+      Array.from({ length: count }, async () => {
+        const result = await launchReader(docId, String(count));
+        expect(result.code, result.stderr).toBe(0);
+        return JSON.parse(result.stdout.trim()) as {
+          pid: number;
+          bootstraps: number;
+          resumed: boolean;
+          text: string;
+        };
+      })
+    );
+    expect(new Set(outputs.map((r) => r.pid)).size).toBe(count);
+    expect(outputs.map((r) => r.text)).toEqual(Array(count).fill('covered'));
+    expect(outputs.reduce((sum, r) => sum + r.bootstraps, 0)).toBe(1);
+    expect(outputs.filter((r) => r.bootstraps === 0 && r.resumed)).toHaveLength(4);
+    const next = await openCliProcess('process');
+    const server = createStreamsServer(new Uint8Array());
+    const doc = (await next.repo.openPersistedDoc(docId)).doc;
+    expect(doc.getText('t').toString()).toBe('covered');
+    expect((await syncDoc(next, docId, doc)).ok).toBe(true);
+    expect(server.bootstraps()).toBe(0);
+    expect(next.store.sqliteStore.db.prepare('SELECT * FROM remote_cursors').all()).toEqual([]);
+  }, 60_000);
+
+  it('still synchronizes independently when the lock directory is unavailable', async () => {
+    const id = 'session-no-lock';
+    const cli = await openCliProcess('process');
+    await fs.writeFile(path.join(cli.store.baseDir, 'command-reads'), 'not a directory');
+    const remote = new LoroDoc();
+    remote.getText('t').insert(0, 'complete');
+    createStreamsServer(remote.export({ mode: 'snapshot' }));
+    remote.free();
+    const doc = (await cli.repo.openPersistedDoc(id)).doc;
+    expect((await syncDoc(cli, id, doc)).ok).toBe(true);
+    expect(doc.getText('t').toString()).toBe('complete');
+  });
+
+  it('does not adopt another account’s cold result into a pre-opened empty replica', async () => {
+    const id = 'session-separate';
+    const first = await openCliProcess('process');
+    const other = await openCliProcess('process');
+    const empty = (await other.repo.openPersistedDoc(id)).doc;
+    const remote = new LoroDoc();
+    remote.getText('t').insert(0, 'first');
+    const server = createStreamsServer(remote.export({ mode: 'snapshot' }));
+    remote.free();
+    expect((await syncDoc(first, id, (await first.repo.openPersistedDoc(id)).doc)).ok).toBe(true);
+    expect(server.bootstraps()).toBe(1);
+    const denied = createStreamsServer(new Uint8Array(), () => new Response(null, { status: 403 }));
+    const result = await withTransport(
+      other,
+      (adapter) => adapter.syncDoc(id, empty),
+      gatewayBaseUrl,
+      false,
+      'other-user'
+    );
+    expect(result.ok).toBe(false);
+    expect(denied.bootstraps()).toBe(1);
+    expect(empty.getText('t').toString()).toBe('');
+  });
+
+  it.each(['slow', 'stalled', 'trickle', 'fixed'])(
+    'bounds a %s command bootstrap and reopens safely',
+    async (mode) => {
+      enableTestStreamsAttribution();
+      const docId = 'session-read';
+      const remote = new LoroDoc();
+      remote.getText('t').insert(0, 'complete');
+      const snapshot = remote.export({ mode: 'snapshot' });
+      remote.free();
+      const payload = Buffer.concat([
+        Buffer.from('--cp\r\nContent-Type: application/octet-stream\r\n\r\n'),
+        snapshot,
+        Buffer.from('\r\n--cp--\r\n'),
+      ]);
+      const start = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+      const cancelled = Promise.withResolvers<void>();
+      let signal: AbortSignal | null | undefined;
+      let headers = new Headers();
+      const server = createStreamsServer(snapshot, (url, _, init) => {
+        if (!url.pathname.endsWith('/bootstrap') || signal) return;
+        signal = init?.signal;
+        headers = new Headers(init?.headers);
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start: (c) => start.resolve(c),
+            cancel: () => cancelled.resolve(),
+          }),
+          {
+            headers: {
+              'Content-Type': 'multipart/mixed; boundary=cp',
+              'Stream-Snapshot-Offset': tail100,
+              'Stream-Next-Offset': tail100,
+              'Stream-Up-To-Date': 'true',
+            },
+          }
+        );
+      });
+      vi.stubGlobal(
+        'fetch',
+        getCliHttpFetch({ env: { LODY_HTTP_TRANSPORT: 'node' }, logger: silentLogger })
+      );
+      const cli = await openCliProcess('process');
+      const manager = new LoroDocumentManager({
+        workspaceId,
+        userId: 'synthetic-user',
+        logger: silentLogger,
+        metaSub: null,
+        repo: cli.repo,
+        sqliteRepoStore: cli.store,
+        documentRemoteCursorStore: cli.documentRemoteCursorStore,
+      });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        await withTransport(cli, async (adapter) => {
+          await cli.repo.addTransport('streams', adapter, { ephemeral: false });
+          const sync = manager.syncDocOrThrow(docId, mode === 'fixed' ? { timeoutMs: 45_000 } : {});
+          const outcome =
+            mode === 'slow'
+              ? expect(sync).resolves.toBeUndefined()
+              : expect(sync).rejects.toThrow('Timeout waiting for document sync');
+          const controller = await start.promise;
+          expect(headers.get('user-agent')).toContain('(oneshot)');
+          expect(headers.get('X-Loro-Client')).toContain('runtime=oneshot');
+          expect(headers.get('X-Loro-Context')).toContain('phase=bootstrap');
+          expect(headers.get('X-Loro-Context')).toContain('cursor=empty_store');
+          const chunks = mode === 'trickle' ? 12 : 2;
+          for (let i = 0; i < chunks; i++) {
+            await vi.advanceTimersByTimeAsync(19_000);
+            controller.enqueue(payload.subarray(i, i + 1));
+          }
+          if (mode === 'slow') {
+            controller.enqueue(payload.subarray(chunks));
+            controller.close();
+          } else {
+            await vi.advanceTimersByTimeAsync(
+              mode === 'trickle' ? 12_000 : mode === 'fixed' ? 7_000 : 30_000
+            );
+            expect(signal?.aborted).toBe(true);
+            await cancelled.promise;
+          }
+          await outcome;
+          await cli.repo.removeTransport('streams');
+        });
+      } finally {
+        vi.useRealTimers();
+        openProcesses.delete(cli);
+        await manager.cleanUp({ fast: true, preserveSessionStatus: true });
+      }
+      const reopened = await openCliProcess('process');
+      const doc = (await reopened.repo.openPersistedDoc(docId)).doc;
+      expect(doc.getText('t').toString()).toBe(mode === 'slow' ? 'complete' : '');
+      expect((await syncDoc(reopened, docId, doc)).ok).toBe(true);
+      expect(doc.getText('t').toString()).toBe('complete');
+      expect(server.bootstraps()).toBe(mode === 'slow' ? 1 : 2);
+      expect(await fs.readdir(path.join(cli.store.baseDir, 'command-reads'))).toEqual([]);
+    }
+  );
+
+  it('repairs only an unchanged uncovered process row at the same offset', async () => {
+    const id = 'session-repair';
+    const remote = new LoroDoc();
+    remote.setPeerId('1');
+    remote.getText('t').insert(0, 'a');
+    const server = createStreamsServer(remote.export({ mode: 'snapshot' }));
+    remote.free();
+    const first = await openCliProcess('process');
+    expect((await syncDoc(first, id, (await first.repo.openPersistedDoc(id)).doc)).ok).toBe(true);
+    const db = first.store.sqliteStore.db;
+    db.exec('ALTER TABLE cli_process_doc_cursors DROP COLUMN cold_reader');
+    db.prepare('UPDATE cli_process_doc_cursors SET server_lower_bound_version = ?').run('{"99":1}');
+    const stale = await openCliProcess('process');
+    const staleDoc = (await stale.repo.openPersistedDoc(id)).doc;
+    db.prepare('UPDATE cli_process_doc_cursors SET server_lower_bound_version = ?').run('{"98":1}');
+    expect((await syncDoc(stale, id, staleDoc)).ok).toBe(true);
+    const row = () =>
+      db.prepare('SELECT server_lower_bound_version AS vv FROM cli_process_doc_cursors').get();
+    expect(row()).toEqual({ vv: '{"98":1}' });
+    const repair = await openCliProcess('process');
+    expect((await syncDoc(repair, id, (await repair.repo.openPersistedDoc(id)).doc)).ok).toBe(true);
+    expect(row()).toEqual({ vv: '{"1":1}' });
+    await closeCliProcess(repair);
+    const next = await openCliProcess('process');
+    expect((await syncDoc(next, id, (await next.repo.openPersistedDoc(id)).doc)).ok).toBe(true);
+    expect(server.bootstraps()).toBe(3);
+  });
+
+  it('backs off unchanged pending updates across command restarts and recovers the missing prefix', async () => {
+    enableTestStreamsAttribution();
+    const id = 'session-missing';
+    const base = new LoroDoc();
+    base.getText('t').insert(0, 'base');
+    const contexts: (string | null)[] = [];
+    const server = createStreamsServer(base.export({ mode: 'snapshot' }), (url, _, init) => {
+      if (url.pathname.endsWith('/bootstrap'))
+        contexts.push(new Headers(init?.headers).get('X-Loro-Context'));
+      return undefined;
+    });
+    const seed = await openCliProcess('process');
+    const doc = (await seed.repo.openPersistedDoc(id)).doc;
+    expect((await syncDoc(seed, id, doc)).ok).toBe(true);
+    const author = new LoroDoc();
+    author.getText('more').insert(0, 'a');
+    author.commit();
+    const from = author.version();
+    author.getText('more').push('b');
+    author.commit();
+    doc.import(author.export({ mode: 'update', from }));
+    await seed.repo.flush();
+    await closeCliProcess(seed);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      for (let i = 0; i < 3; i++) {
+        const cli = await openCliProcess('process');
+        const loaded = (await cli.repo.openPersistedDoc(id)).doc;
+        expect(loaded.exportPendingUpdates()?.length).toBeGreaterThan(0);
+        const result = await syncDoc(cli, id, loaded);
+        expect(result.error?.streamsCode).toBe('apply_incomplete');
+        expect(loaded.getText('more').toString()).toBe('');
+        await closeCliProcess(cli);
+      }
+      expect(server.bootstraps()).toBe(2);
+      expect(contexts[1]).toContain('cursor=pending');
+      const retry = await launchReader(id, 'pending');
+      expect(retry.code, retry.stderr).toBe(0);
+      expect(JSON.parse(retry.stdout)).toEqual({
+        bootstraps: 0,
+        code: 'apply_incomplete',
+        pending: true,
+      });
+      vi.setSystemTime(Date.now() + 30_001);
+      base.import(author.export({ mode: 'snapshot' }));
+      const fixed = createStreamsServer(base.export({ mode: 'snapshot' }));
+      const cli = await openCliProcess('process');
+      const restored = (await cli.repo.openPersistedDoc(id)).doc;
+      expect((await syncDoc(cli, id, restored)).ok).toBe(true);
+      expect(fixed.bootstraps()).toBe(1);
+      expect(restored.exportPendingUpdates()).toBeUndefined();
+      expect(restored.getText('more').toString()).toBe('ab');
+    } finally {
+      vi.useRealTimers();
+      author.free();
+      base.free();
+    }
+  });
+  it.each([false, true])(
+    'live rooms try the shared WS gateway only when enabled (%s) and still sync over HTTP',
+    async (webSocketEnabled) => {
+      const liveRead = Promise.withResolvers<void>();
+      const server = createStreamsServer(metaSnapshotWithA(), (url) => {
+        if (url.searchParams.has('live')) liveRead.resolve();
+        return undefined;
+      });
+      const daemon = await openCliProcess();
+      await withTransport(
+        daemon,
+        async (adapter) => {
+          const room = adapter.joinMetaRoom(daemon.repo.getMeta());
+          try {
+            await room.firstSyncedWithRemote;
+            await liveRead.promise;
+          } finally {
+            room.unsubscribe();
+          }
+        },
+        gatewayBaseUrl,
+        webSocketEnabled
+      );
+      expect(daemon.repo.getMeta().get(keyA)).toBe('A');
+      const probes = server.requests.filter((url) => url.pathname === '/ds/ws');
+      expect(probes.map((url) => url.origin)).toEqual(
+        webSocketEnabled ? [new URL(gatewayBaseUrl).origin] : []
+      );
+    }
+  );
+
   it.each([false, true])(
     'attaches cloud ephemeral rooms only when enabled (%s)',
     async (attachCloudEphemeralSinks) => {
@@ -368,7 +689,8 @@ describe('CLI Streams checkpoints are bound to the replica that loaded them', ()
     const local = await daemon.repo.openFlockDoc(docId);
     local.flock.set(['project', 'locally-authored'], 'local');
     await daemon.repo.flush();
-    expect(hasPersistedFlockRemoteState(daemon.store.dbPath, docId)).toBe(false);
+    expect(hasPersistedCatalogRemoteState(daemon.store.dbPath, docId)).toBe(false);
+    expect(hasPersistedCatalogRemoteState(daemon.store.dbPath, undefined)).toBe(false);
     const remote = new Flock('remote');
     remote.set(['project', 'remote-project'], 'remote');
     createStreamsServer(remote.exportFile());
@@ -376,12 +698,16 @@ describe('CLI Streams checkpoints are bound to the replica that loaded them', ()
       (await withTransport(daemon, (adapter) => adapter.syncFlockDoc(docId, local.flock))).ok
     ).toBe(true);
     expect(local.flock.get(['project', 'remote-project'])).toBe('remote');
-    expect(hasPersistedFlockRemoteState(daemon.store.dbPath, docId)).toBe(true);
+    expect(hasPersistedCatalogRemoteState(daemon.store.dbPath, docId)).toBe(true);
+    createStreamsServer(metaSnapshotWithA());
+    expect((await syncMeta(daemon)).ok).toBe(true);
+    expect(hasPersistedCatalogRemoteState(daemon.store.dbPath, undefined)).toBe(true);
     await closeCliProcess(daemon);
     const restarted = await openCliProcess();
-    expect(hasPersistedFlockRemoteState(restarted.store.dbPath, docId)).toBe(true);
+    expect(hasPersistedCatalogRemoteState(restarted.store.dbPath, docId)).toBe(true);
+    expect(hasPersistedCatalogRemoteState(restarted.store.dbPath, undefined)).toBe(true);
     await restarted.store.storageAdapter.deleteFlockDoc?.(docId);
-    expect(hasPersistedFlockRemoteState(restarted.store.dbPath, docId)).toBe(false);
+    expect(hasPersistedCatalogRemoteState(restarted.store.dbPath, docId)).toBe(false);
   });
 
   it('bootstraps a process that hydrated before another process advanced the shared file', async () => {
@@ -833,6 +1159,464 @@ describe('CLI Streams checkpoints are bound to the replica that loaded them', ()
     expect((await syncMeta(restarted)).ok).toBe(true);
     expect(server.bootstraps()).toBe(1);
   });
+
+  it('persists covered one-shot doc cursors without a daemon so consecutive one-shot reads resume incrementally', async () => {
+    const docId = 'session-oneshot-resume';
+    const tail200 = '00000000000000000200';
+    const remote = new LoroDoc();
+    remote.setPeerId('1');
+    const body = 'synthetic session transcript|'.repeat(10_000);
+    remote.getText('t').insert(0, body);
+    remote.commit();
+    const v1 = remote.oplogVersion();
+    const snap1 = remote.export({ mode: 'snapshot' });
+
+    const server1 = createStreamsServer(snap1);
+    const first = await openCliProcess('process');
+    const firstDoc = (await first.repo.openPersistedDoc(docId)).doc;
+    expect(
+      (
+        await withTransport(
+          first,
+          (adapter) => adapter.syncDoc(docId, firstDoc),
+          LEGACY_LORO_STREAMS_BASE_URL
+        )
+      ).ok
+    ).toBe(true);
+    expect(firstDoc.getText('t').toString()).toBe(body);
+    expect(server1.bootstraps()).toBe(1);
+    expect(first.store.sqliteStore.db.prepare('SELECT * FROM remote_cursors').all()).toEqual([]);
+    await closeCliProcess(first);
+
+    remote.getText('t').push('|delta');
+    remote.commit();
+    const delta = remote.export({ mode: 'update', from: v1 });
+    const frame = new Uint8Array(4 + delta.byteLength);
+    new DataView(frame.buffer).setUint32(0, delta.byteLength, false);
+    frame.set(delta, 4);
+
+    const server2 = createStreamsServer(remote.export({ mode: 'snapshot' }), (url, method) => {
+      if (method === 'GET' && !url.pathname.endsWith('/bootstrap')) {
+        const offset = url.searchParams.get('offset');
+        if (offset === tail100) {
+          return new Response(toArrayBuffer(frame), {
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'Stream-Next-Offset': tail200,
+              'Stream-Up-To-Date': 'true',
+            },
+          });
+        }
+        if (offset === tail200) {
+          return new Response(null, {
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'Stream-Next-Offset': tail200,
+              'Stream-Up-To-Date': 'true',
+            },
+          });
+        }
+      }
+      return undefined;
+    });
+
+    const second = await openCliProcess('process');
+    const secondDoc = (await second.repo.openPersistedDoc(docId)).doc;
+    expect(secondDoc.getText('t').toString()).toBe(body);
+    expect(
+      (
+        await withTransport(
+          second,
+          (adapter) => adapter.syncDoc(docId, secondDoc),
+          DEFAULT_LORO_STREAMS_BASE_URL
+        )
+      ).ok
+    ).toBe(true);
+    expect(server2.bootstraps()).toBe(0);
+    expect(server2.requests.some((url) => url.searchParams.get('offset') === tail100)).toBe(true);
+    expect(secondDoc.getText('t').toString()).toBe(`${body}|delta`);
+    expect(second.store.sqliteStore.db.prepare('SELECT * FROM remote_cursors').all()).toEqual([]);
+    await closeCliProcess(second);
+
+    server2.requests.length = 0;
+    const third = await openCliProcess('process');
+    const thirdDoc = (await third.repo.openPersistedDoc(docId)).doc;
+    expect(
+      (
+        await withTransport(
+          third,
+          (adapter) => adapter.syncDoc(docId, thirdDoc),
+          DEFAULT_LORO_STREAMS_BASE_URL
+        )
+      ).ok
+    ).toBe(true);
+    expect(server2.bootstraps()).toBe(0);
+    expect(server2.requests.some((url) => url.searchParams.get('offset') === tail200)).toBe(true);
+    expect(thirdDoc.getText('t').toString()).toBe(`${body}|delta`);
+  });
+
+  it('does not persist a one-shot doc cursor when SQLite persistence fails before a crash', async () => {
+    const docId = 'session-oneshot-persist-fail';
+    const remote = new LoroDoc();
+    remote.setPeerId('1');
+    remote.getText('t').insert(0, 'must-not-skip');
+    remote.commit();
+    const server = createStreamsServer(remote.export({ mode: 'snapshot' }));
+
+    const failedOneShot = await openCliProcess('process');
+    const doc = (await failedOneShot.repo.openPersistedDoc(docId)).doc;
+    const storage = failedOneShot.store.storageAdapter;
+    const diskFull = () => new Error('SQLITE_FULL: database or disk is full');
+    const originalSave = storage.save.bind(storage);
+    storage.save = async (payload) => {
+      if (payload.type === 'doc-snapshot' || payload.type === 'doc-update') throw diskFull();
+      await originalSave(payload);
+    };
+    const originalSaveMany = storage.saveMany?.bind(storage);
+    storage.saveMany = async (payloads) => {
+      if (payloads.some((p) => p.type === 'doc-snapshot' || p.type === 'doc-update')) {
+        throw diskFull();
+      }
+      await originalSaveMany?.(payloads);
+    };
+
+    const result = await syncDoc(failedOneShot, docId, doc).catch((error: unknown) => ({
+      ok: false,
+      error,
+    }));
+    expect(result.ok).toBe(false);
+
+    openProcesses.delete(failedOneShot);
+    failedOneShot.store.sqliteStore.close();
+
+    const recovered = await openCliProcess('process');
+    const restored = (await recovered.repo.openPersistedDoc(docId)).doc;
+    expect(restored.getText('t').toString()).toBe('');
+    expect((await syncDoc(recovered, docId, restored)).ok).toBe(true);
+    expect(server.bootstraps()).toBe(2);
+    expect(restored.getText('t').toString()).toBe('must-not-skip');
+  });
+
+  it('keeps concurrent daemon replicas isolated from one-shot cursor writes', async () => {
+    const docId = 'session-daemon-isolated-from-oneshot';
+    const remote = new LoroDoc();
+    remote.setPeerId('1');
+    remote.getText('t').insert(0, 'remote-content');
+    remote.commit();
+    const server = createStreamsServer(remote.export({ mode: 'snapshot' }));
+
+    const daemon = await openCliProcess('shared-durable');
+    const daemonDoc = (await daemon.repo.openPersistedDoc(docId)).doc;
+    expect(daemonDoc.getText('t').toString()).toBe('');
+
+    const oneShot = await openCliProcess('process');
+    const oneShotDoc = (await oneShot.repo.openPersistedDoc(docId)).doc;
+    expect((await syncDoc(oneShot, docId, oneShotDoc)).ok).toBe(true);
+    expect(oneShotDoc.getText('t').toString()).toBe('remote-content');
+    expect(server.bootstraps()).toBe(1);
+    expect(daemon.store.sqliteStore.db.prepare('SELECT * FROM remote_cursors').all()).toEqual([]);
+
+    expect((await syncDoc(daemon, docId, daemonDoc)).ok).toBe(true);
+    expect(server.bootstraps()).toBe(2);
+    expect(daemonDoc.getText('t').toString()).toBe('remote-content');
+  });
+
+  it('prevents a stale concurrent one-shot from skipping data or regressing a newer process cursor', async () => {
+    const docId = 'session-oneshot-concurrent';
+    const tail200 = '00000000000000000200';
+    const tail300 = '00000000000000000300';
+    const encodeFrame = (bytes: Uint8Array) => {
+      const frame = new Uint8Array(4 + bytes.byteLength);
+      new DataView(frame.buffer).setUint32(0, bytes.byteLength, false);
+      frame.set(bytes, 4);
+      return frame;
+    };
+
+    const remote = new LoroDoc();
+    remote.setPeerId('1');
+    remote.getText('t').insert(0, 'A');
+    remote.commit();
+    const v1 = remote.oplogVersion();
+    const snap1 = remote.export({ mode: 'snapshot' });
+
+    remote.getText('t').push('B');
+    remote.commit();
+    const v2 = remote.oplogVersion();
+    const deltaB = encodeFrame(remote.export({ mode: 'update', from: v1 }));
+
+    remote.getText('t').push('C');
+    remote.commit();
+    const deltaBC = encodeFrame(remote.export({ mode: 'update', from: v1 }));
+
+    createStreamsServer(snap1);
+    const seed = await openCliProcess('process');
+    expect((await syncDoc(seed, docId, (await seed.repo.openPersistedDoc(docId)).doc)).ok).toBe(
+      true
+    );
+    await closeCliProcess(seed);
+
+    const staleOneShot = await openCliProcess('process');
+    const staleDoc = (await staleOneShot.repo.openPersistedDoc(docId)).doc;
+    expect(staleDoc.getText('t').toString()).toBe('A');
+
+    const fastServer = createStreamsServer(remote.export({ mode: 'snapshot' }), (url, method) => {
+      if (method === 'GET' && url.searchParams.get('offset') === tail100) {
+        return new Response(toArrayBuffer(deltaBC), {
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Stream-Next-Offset': tail300,
+            'Stream-Up-To-Date': 'true',
+          },
+        });
+      }
+      return undefined;
+    });
+    const fastOneShot = await openCliProcess('process');
+    const fastDoc = (await fastOneShot.repo.openPersistedDoc(docId)).doc;
+    expect((await syncDoc(fastOneShot, docId, fastDoc)).ok).toBe(true);
+    expect(fastServer.bootstraps()).toBe(0);
+    expect(fastDoc.getText('t').toString()).toBe('ABC');
+    await closeCliProcess(fastOneShot);
+
+    const staleServer = createStreamsServer(remote.export({ mode: 'snapshot' }), (url, method) => {
+      if (method === 'GET' && url.searchParams.get('offset') === tail100) {
+        return new Response(toArrayBuffer(deltaB), {
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Stream-Next-Offset': tail200,
+            'Stream-Up-To-Date': 'true',
+          },
+        });
+      }
+      return undefined;
+    });
+    expect((await syncDoc(staleOneShot, docId, staleDoc)).ok).toBe(true);
+    expect(staleServer.bootstraps()).toBe(0);
+    expect(staleServer.requests.some((url) => url.searchParams.get('offset') === tail100)).toBe(
+      true
+    );
+    expect(staleDoc.getText('t').toString()).toBe('AB');
+    await closeCliProcess(staleOneShot);
+
+    const nextServer = createStreamsServer(remote.export({ mode: 'snapshot' }));
+    const nextOneShot = await openCliProcess('process');
+    const nextDoc = (await nextOneShot.repo.openPersistedDoc(docId)).doc;
+    expect(nextDoc.getText('t').toString()).toBe('ABC');
+    expect((await syncDoc(nextOneShot, docId, nextDoc)).ok).toBe(true);
+    expect(nextServer.bootstraps()).toBe(0);
+    expect(nextServer.requests.some((url) => url.searchParams.get('offset') === tail300)).toBe(
+      true
+    );
+    expect(v2.toJSON().size).toBeGreaterThan(0);
+  });
+
+  it('prefers the more advanced covered process cursor when the daemon cursor is older', async () => {
+    const docId = 'session-oneshot-ahead-of-daemon';
+    const tail200 = '00000000000000000200';
+    const remote = new LoroDoc();
+    remote.setPeerId('1');
+    remote.getText('t').insert(0, 'A');
+    remote.commit();
+    const v1 = remote.oplogVersion();
+    const snap1 = remote.export({ mode: 'snapshot' });
+
+    createStreamsServer(snap1);
+    const daemon = await openCliProcess('shared-durable');
+    expect((await syncDoc(daemon, docId, (await daemon.repo.openPersistedDoc(docId)).doc)).ok).toBe(
+      true
+    );
+    const daemonCursorRowsBefore = daemon.store.sqliteStore.db
+      .prepare('SELECT * FROM remote_cursors')
+      .all();
+
+    remote.getText('t').push('B');
+    remote.commit();
+    const delta = remote.export({ mode: 'update', from: v1 });
+    const frame = new Uint8Array(4 + delta.byteLength);
+    new DataView(frame.buffer).setUint32(0, delta.byteLength, false);
+    frame.set(delta, 4);
+
+    const deltaServer = createStreamsServer(remote.export({ mode: 'snapshot' }), (url, method) => {
+      if (method === 'GET' && url.searchParams.get('offset') === tail100) {
+        return new Response(toArrayBuffer(frame), {
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Stream-Next-Offset': tail200,
+            'Stream-Up-To-Date': 'true',
+          },
+        });
+      }
+      return undefined;
+    });
+
+    const first = await openCliProcess('process');
+    const firstDoc = (await first.repo.openPersistedDoc(docId)).doc;
+    expect((await syncDoc(first, docId, firstDoc)).ok).toBe(true);
+    expect(deltaServer.bootstraps()).toBe(0);
+    expect(firstDoc.getText('t').toString()).toBe('AB');
+    await closeCliProcess(first);
+
+    expect(daemon.store.sqliteStore.db.prepare('SELECT * FROM remote_cursors').all()).toEqual(
+      daemonCursorRowsBefore
+    );
+
+    deltaServer.requests.length = 0;
+    const second = await openCliProcess('process');
+    const secondDoc = (await second.repo.openPersistedDoc(docId)).doc;
+    expect((await syncDoc(second, docId, secondDoc)).ok).toBe(true);
+    expect(deltaServer.bootstraps()).toBe(0);
+    expect(deltaServer.requests.some((url) => url.searchParams.get('offset') === tail200)).toBe(
+      true
+    );
+    expect(deltaServer.requests.some((url) => url.searchParams.get('offset') === tail100)).toBe(
+      false
+    );
+  });
+
+  it('ignores unbarriered process cursor saves and recovers via bootstrap from an uncovered process cursor row', async () => {
+    vi.stubEnv('LODY_PLATFORM', 'cloud');
+    vi.stubEnv('DO_NOT_TRACK', undefined);
+    vi.stubEnv('LODY_DISABLE_USAGE_SHARING', undefined);
+    const docId = 'session-oneshot-uncovered-process-cursor';
+    const remote = new LoroDoc();
+    remote.setPeerId('1');
+    remote.getText('t').insert(0, 'A');
+    remote.commit();
+    const snapA = remote.export({ mode: 'snapshot' });
+
+    createStreamsServer(snapA);
+    const first = await openCliProcess('process');
+    const firstDoc = (await first.repo.openPersistedDoc(docId)).doc;
+    expect((await syncDoc(first, docId, firstDoc)).ok).toBe(true);
+
+    const streamUrl = `${gatewayBaseUrl}/ds/lody/${encodeURIComponent(getLoroStreamIdForDocId(workspaceId, docId))}`;
+    const persistedBefore = first.store.sqliteStore.db
+      .prepare(
+        'SELECT next_offset, server_lower_bound_version FROM cli_process_doc_cursors WHERE doc_id = ?'
+      )
+      .all(docId);
+    expect(persistedBefore).toHaveLength(1);
+
+    await first.documentRemoteCursorStore.save({
+      streamUrl,
+      nextOffset: '00000000000000000999',
+      serverLowerBoundVersion: { '1': 1 },
+      updatedAtMs: Date.now(),
+    });
+    expect(
+      first.store.sqliteStore.db
+        .prepare(
+          'SELECT next_offset, server_lower_bound_version FROM cli_process_doc_cursors WHERE doc_id = ?'
+        )
+        .all(docId)
+    ).toEqual(persistedBefore);
+
+    remote.setPeerId('2');
+    remote.getText('t').push('B');
+    remote.commit();
+    first.store.sqliteStore.db
+      .prepare(
+        'UPDATE cli_process_doc_cursors SET next_offset = ?, server_lower_bound_version = ? WHERE doc_id = ?'
+      )
+      .run(
+        '00000000000000000200',
+        JSON.stringify(Object.fromEntries(remote.version().toJSON())),
+        docId
+      );
+    await closeCliProcess(first);
+
+    let context: string | null = null;
+    const recovery = createStreamsServer(
+      remote.export({ mode: 'snapshot' }),
+      (url, _method, init) => {
+        if (url.pathname.endsWith('/bootstrap'))
+          context = new Headers(init?.headers).get('X-Loro-Context');
+        return undefined;
+      }
+    );
+    const second = await openCliProcess('process');
+    const secondDoc = (await second.repo.openPersistedDoc(docId)).doc;
+    expect(secondDoc.getText('t').toString()).toBe('A');
+    expect((await syncDoc(second, docId, secondDoc)).ok).toBe(true);
+    expect(recovery.bootstraps()).toBe(1);
+    expect(context).toContain('cursor=coverage_failed');
+    expect(secondDoc.getText('t').toString()).toBe('AB');
+  });
+
+  it('ignores a malformed cli_process_doc_cursors schema during loadDoc and falls back to bootstrap', async () => {
+    const docId = 'session-oneshot-malformed-table';
+    const remote = new LoroDoc();
+    remote.setPeerId('1');
+    remote.getText('t').insert(0, 'survived');
+    remote.commit();
+
+    const server = createStreamsServer(remote.export({ mode: 'snapshot' }));
+    const seed = await openCliProcess('process');
+    const seedDoc = (await seed.repo.openPersistedDoc(docId)).doc;
+    seedDoc.import(remote.export({ mode: 'snapshot' }));
+    await seed.repo.flush();
+    seed.store.sqliteStore.db.exec(
+      'DROP TABLE IF EXISTS cli_process_doc_cursors; CREATE TABLE cli_process_doc_cursors (broken TEXT);'
+    );
+    await closeCliProcess(seed);
+
+    const next = await openCliProcess('process');
+    const loaded = (await next.repo.openPersistedDoc(docId)).doc;
+    expect(loaded.getText('t').toString()).toBe('survived');
+    expect((await syncDoc(next, docId, loaded)).ok).toBe(true);
+    expect(server.bootstraps()).toBe(1);
+    expect(loaded.getText('t').toString()).toBe('survived');
+  });
+
+  it('deletes persisted process cursor rows on delete() without touching shared daemon cursors', async () => {
+    const docId = 'session-oneshot-delete-disk';
+    const remote = new LoroDoc();
+    remote.setPeerId('1');
+    remote.getText('t').insert(0, 'payload');
+    remote.commit();
+
+    const server = createStreamsServer(remote.export({ mode: 'snapshot' }));
+    const first = await openCliProcess('process');
+    const firstDoc = (await first.repo.openPersistedDoc(docId)).doc;
+    expect(
+      (
+        await withTransport(
+          first,
+          (adapter) => adapter.syncDoc(docId, firstDoc),
+          LEGACY_LORO_STREAMS_BASE_URL
+        )
+      ).ok
+    ).toBe(true);
+    expect(server.bootstraps()).toBe(1);
+    expect(
+      first.store.sqliteStore.db
+        .prepare('SELECT stream_url FROM cli_process_doc_cursors WHERE doc_id = ?')
+        .all(docId)
+    ).toHaveLength(1);
+
+    const aliasUrl = `${DEFAULT_LORO_STREAMS_BASE_URL}/ds/lody/${encodeURIComponent(getLoroStreamIdForDocId(workspaceId, docId))}`;
+    await first.documentRemoteCursorStore.delete?.(aliasUrl);
+    expect(
+      first.store.sqliteStore.db
+        .prepare('SELECT stream_url FROM cli_process_doc_cursors WHERE doc_id = ?')
+        .all(docId)
+    ).toEqual([]);
+    expect(first.store.sqliteStore.db.prepare('SELECT * FROM remote_cursors').all()).toEqual([]);
+    await closeCliProcess(first);
+
+    const second = await openCliProcess('process');
+    const secondDoc = (await second.repo.openPersistedDoc(docId)).doc;
+    expect(
+      (
+        await withTransport(
+          second,
+          (adapter) => adapter.syncDoc(docId, secondDoc),
+          DEFAULT_LORO_STREAMS_BASE_URL
+        )
+      ).ok
+    ).toBe(true);
+    expect(server.bootstraps()).toBe(2);
+  });
 });
 
 // These cases intentionally exercise the published SDK through the real daemon composition.
@@ -998,4 +1782,30 @@ describe('CLI Flock snapshot catch-up cost', () => {
       .load(streamUrl);
     expect(checkpoint?.nextOffset).toBe(tail);
   });
+});
+
+it('adds only stable client metadata to a Streams WS upgrade and preserves the negotiated protocol', async () => {
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  try {
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('missing local address');
+    for (const path of ['/ds/ws', '/other']) {
+      const accepted = once(server, 'connection');
+      const socket = new WebSocket('ws://127.0.0.1:' + address.port + path, [
+        'loro-ds-v1.1',
+        'loro-ds-v1',
+      ]);
+      const [[peer, request]] = await Promise.all([accepted, once(socket, 'open')]);
+      peer.terminate();
+      expect(request.url).toBe(path);
+      expect(socket.protocol).toBe('loro-ds-v1.1');
+      expect(request.headers['x-loro-context']).toBeUndefined();
+      if (path === '/ds/ws') expect(request.headers['x-loro-client']).toContain('v=1;app=lody;');
+      else expect(request.headers['x-loro-client']).toBeUndefined();
+    }
+  } finally {
+    for (const peer of server.clients) peer.terminate();
+    server.close();
+  }
 });

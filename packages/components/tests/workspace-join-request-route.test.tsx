@@ -20,7 +20,11 @@ const mocks = vi.hoisted(() => ({
     isRetrying: false,
     isOptimistic: false,
   },
-  authClient: { id: 'auth-client' },
+  authClient: {
+    id: 'auth-client',
+    getSession: vi.fn().mockResolvedValue({ data: { user: { email: 'member@example.com' } } }),
+    sendVerificationEmail: vi.fn().mockResolvedValue({ data: null, error: null }),
+  },
   signOutWithoutRedirect: vi.fn().mockResolvedValue({ ok: true }),
 }));
 
@@ -77,14 +81,15 @@ describe('WorkspaceJoinRequestRoute', () => {
     async (first) => {
       await initI18n('en');
       const offer = {
-        version: 1,
+        version: 2,
         workspaceId: 'team-a',
         genesisHash: '11'.repeat(32),
-        genesisRecordHex: 'abcd',
         endorser: '22'.repeat(32),
         token: '33'.repeat(32),
         mode: 'link',
         expiresAt: 9000000000000,
+        checkpointPosition: 0,
+        checkpointHash: '11'.repeat(32),
       };
       const next = { ...offer, workspaceId: 'team-b', token: '44'.repeat(32) };
       const props = (value: typeof offer) => ({
@@ -229,14 +234,15 @@ describe('WorkspaceJoinRequestRoute', () => {
   it('does not offer email-verification sign-out for an encrypted invitation while the session is optimistic or retrying', async () => {
     await initI18n('en');
     const offer = {
-      version: 1,
+      version: 2,
       workspaceId: 'team-a',
       genesisHash: '11'.repeat(32),
-      genesisRecordHex: 'abcd',
       endorser: '22'.repeat(32),
       token: '33'.repeat(32),
       mode: 'email',
       expiresAt: 9_000_000_000_000,
+      checkpointPosition: 0,
+      checkpointHash: '11'.repeat(32),
     };
     mocks.token = offer.token;
     window.location.hash = 'e2ee=' + encodeURIComponent(JSON.stringify(offer));
@@ -271,6 +277,129 @@ describe('WorkspaceJoinRequestRoute', () => {
         [...container.querySelectorAll('button')].find((b) => b.textContent === 'Open Lody Desktop')
       ).toBeDefined();
     } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it('starts email verification without signing out on an encrypted join route and never leaks #s= into callbackURL', async () => {
+    await initI18n('en');
+    const offer = {
+      version: 2,
+      workspaceId: 'team-a',
+      genesisHash: '11'.repeat(32),
+      endorser: '22'.repeat(32),
+      token: '33'.repeat(32),
+      mode: 'link',
+      expiresAt: 9_000_000_000_000,
+      checkpointPosition: 0,
+      checkpointHash: '11'.repeat(32),
+    };
+    const secret = 'AbCdEfGhIjKlMnOpQrStUv';
+    mocks.token = offer.token;
+    window.location.hash = `e2ee=${encodeURIComponent(JSON.stringify(offer))}&s=${secret}`;
+    mocks.session = { user: { id: 'user-1', email: 'member@example.com', emailVerified: false } };
+    mocks.sessionFlags = { isPending: false, isRetrying: false, isOptimistic: false };
+    mocks.query.mockReturnValue({
+      status: 'available',
+      offer,
+      workspaceName: 'Encrypted Team',
+      workspaceSlug: 'encrypted-team',
+      recipientEmailMasked: null,
+      matchesRecipient: true,
+    });
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<WorkspaceJoinRequestRoute />));
+      const verifyButton = [...container.querySelectorAll('button')].find(
+        (b) => b.textContent === 'Verify email'
+      )!;
+      expect(verifyButton).toBeDefined();
+      await act(async () => verifyButton.click());
+      expect(mocks.signOutWithoutRedirect).not.toHaveBeenCalled();
+      expect(mocks.authClient.sendVerificationEmail).toHaveBeenCalledOnce();
+      const call = mocks.authClient.sendVerificationEmail.mock.calls[0]![0] as {
+        email: string;
+        callbackURL: string;
+      };
+      expect(call.email).toBe('member@example.com');
+      expect(call.callbackURL).toContain('/email-verified');
+      expect(call.callbackURL).not.toContain(secret);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it('invokes sendVerificationEmail directly on a Better Auth-style Proxy without accessing .call', async () => {
+    await initI18n('en');
+    const offer = {
+      version: 2,
+      workspaceId: 'team-a',
+      genesisHash: '11'.repeat(32),
+      endorser: '22'.repeat(32),
+      token: '33'.repeat(32),
+      mode: 'email',
+      expiresAt: 9_000_000_000_000,
+      checkpointPosition: 0,
+      checkpointHash: '11'.repeat(32),
+    };
+    const proxyCalls: Array<{ path: string; args: unknown[] }> = [];
+    const makeProxy = (path: string): unknown =>
+      new Proxy(() => {}, {
+        get(_target, prop) {
+          if (prop === 'then') return undefined;
+          if (prop === 'call' || prop === 'apply' || prop === 'bind') {
+            throw new Error(
+              `Must not access Function.prototype.${String(prop)} on Better Auth proxy`
+            );
+          }
+          return makeProxy(`${path}/${String(prop)}`);
+        },
+        apply(_target, _thisArg, args) {
+          proxyCalls.push({ path, args });
+          if (path === '/getSession') {
+            return Promise.resolve({ data: { user: { email: 'proxy@example.com' } } });
+          }
+          return Promise.resolve({ data: null, error: null });
+        },
+      });
+    const originalAuthClient = mocks.authClient;
+    mocks.authClient = makeProxy('') as typeof mocks.authClient;
+    mocks.token = offer.token;
+    window.location.hash = `e2ee=${encodeURIComponent(JSON.stringify(offer))}`;
+    mocks.session = { user: { id: 'user-1', email: 'proxy@example.com', emailVerified: false } };
+    mocks.sessionFlags = { isPending: false, isRetrying: false, isOptimistic: false };
+    mocks.query.mockReturnValue({
+      status: 'available',
+      offer,
+      workspaceName: 'Encrypted Team',
+      workspaceSlug: 'encrypted-team',
+      recipientEmailMasked: 'p***@example.com',
+      matchesRecipient: true,
+    });
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<WorkspaceJoinRequestRoute />));
+      const verifyButton = [...container.querySelectorAll('button')].find(
+        (b) => b.textContent === 'Verify email'
+      )!;
+      expect(verifyButton).toBeDefined();
+      await act(async () => verifyButton.click());
+      expect(mocks.signOutWithoutRedirect).not.toHaveBeenCalled();
+      expect(proxyCalls.map((entry) => entry.path)).toEqual([
+        '/getSession',
+        '/sendVerificationEmail',
+      ]);
+      const payload = proxyCalls[1]!.args[0] as { email: string; callbackURL: string };
+      expect(payload.email).toBe('proxy@example.com');
+      expect(payload.callbackURL).toContain('/email-verified');
+    } finally {
+      mocks.authClient = originalAuthClient;
       await act(async () => root.unmount());
       container.remove();
     }

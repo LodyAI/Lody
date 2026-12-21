@@ -344,6 +344,7 @@ export async function createAutomationWorkspaceLegacy(options: {
               { state: 'cancelling', reason: verdict.reason, retryAt: now },
               now
             );
+            await authority.cancelInput(sessionId, turnId).catch(() => false);
           }
           return false;
         }),
@@ -395,9 +396,9 @@ export async function createAutomationWorkspaceLegacy(options: {
           observeWorkflows(ledger, meta, repository, headSha, runs, gap, observedAt);
           await runtime.runPromise(service.wake);
         })) satisfies NonNullable<PrPollerWorkspaceHandle['recordWorkflowObservations']>,
-      recordObservations: ((meta, repoFullName, observations, observedAt) =>
+      recordObservations: ((meta, repoFullName, observations, observedAt, members) =>
         guardedCall(undefined, async () => {
-          observePullRequests(ledger, meta, repoFullName, observations, observedAt);
+          observePullRequests(ledger, meta, repoFullName, observations, observedAt, members);
           await runtime.runPromise(service.wake);
         })) satisfies NonNullable<PrPollerWorkspaceHandle['recordObservations']>,
       publish: (event: AutomationEvent) =>
@@ -406,14 +407,18 @@ export async function createAutomationWorkspaceLegacy(options: {
           await runtime.runPromise(service.wake);
         }),
       wake,
-      command: (input: AutomationCommand, requesterSessionId?: string): Promise<unknown> =>
+      command: (
+        input: AutomationCommand,
+        requesterSessionId?: string,
+        source?: { sessionId: string; turnId: string; depth: number }
+      ): Promise<unknown> =>
         ownedCall(async () => {
           const command = automationCommandSchema.parse(input);
           const principal = requesterSessionId
             ? authority.author(requesterSessionId as SessionId)
             : auth.userId;
           if (!principal) throw new Error('AUTOMATION_ACTIVE_AUTHOR_REQUIRED');
-          return controller.execute(command, principal, requesterSessionId);
+          return controller.execute(command, principal, requesterSessionId, source);
         }),
       dispose: () =>
         (close ??= (async () => {

@@ -3,7 +3,14 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createLodyAuthClient, signOutWithoutRedirect } from '../src/lib/auth';
+import {
+  DEFAULT_GET_SESSION_TIMEOUT_MS,
+  createLodyAuthClient,
+  createSessionTimeoutFetch,
+  signOutWithoutRedirect,
+} from '../src/lib/auth';
+import { describeBootRequestError } from '../src/lib/boot-request-failures';
+import { createStableSessionSupervisor } from '../src/lib/stable-session-supervisor';
 
 // Workspace navigation storage is unrelated to the auth transport boundary.
 vi.mock('../src/lib/workspace', () => ({ clearPreferredWorkspaceSlug: () => {} }));
@@ -503,5 +510,169 @@ describe('real Better Auth organization hook admission', () => {
     expect(organizationRequests()).toEqual([]);
     expect(list.data).toBeNull();
     expect(active.data).toBeNull();
+  });
+});
+
+describe('session request timeout recovery', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    localStorage.clear();
+  });
+
+  afterEach(async () => {
+    await vi.advanceTimersByTimeAsync(1000);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('aborts a stalled cold-start get-session request and recovers on supervisor retry', async () => {
+    const valid = session('alice');
+    let attempts = 0;
+    const abortedSignals: boolean[] = [];
+
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const path = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        'https://auth.example.test'
+      ).pathname;
+      if (!path.endsWith('/get-session')) {
+        throw new Error(`Unexpected request: ${path}`);
+      }
+      attempts += 1;
+      if (attempts === 1) {
+        const stalled = deferred<Response>();
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            abortedSignals.push(true);
+          },
+          { once: true }
+        );
+        return abortableResponse(stalled.promise, init?.signal);
+      }
+      return json(valid);
+    });
+
+    const client = createLodyAuthClient({
+      disableDefaultFetchPlugins: true,
+      disableCrossDomain: true,
+    });
+    const supervisor = createStableSessionSupervisor(client);
+    supervisor.start();
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(attempts).toBe(1);
+    expect(supervisor.getSnapshot().isPending).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(DEFAULT_GET_SESSION_TIMEOUT_MS);
+    expect(abortedSignals).toEqual([true]);
+    expect(supervisor.getSnapshot().isRetrying).toBe(true);
+    expect(supervisor.getSnapshot().confirmedUnauthenticated).toBe(false);
+    expect(describeBootRequestError(client.$store.atoms.session.get().error).kind).toBe('network');
+
+    await vi.advanceTimersByTimeAsync(300);
+    expect(attempts).toBe(2);
+    expect(supervisor.getSnapshot().isPending).toBe(false);
+    expect(supervisor.getSnapshot().isRetrying).toBe(false);
+    expect(supervisor.getSnapshot().error).toBeNull();
+    expect(supervisor.getSnapshot().data?.user.id).toBe('alice');
+
+    supervisor.stop();
+  });
+
+  it('keeps an authenticated session alive when a later get-session refresh times out', async () => {
+    const valid = session('alice');
+    let stallNext = false;
+    let attempts = 0;
+
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const path = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        'https://auth.example.test'
+      ).pathname;
+      if (!path.endsWith('/get-session')) {
+        throw new Error(`Unexpected request: ${path}`);
+      }
+      attempts += 1;
+      if (stallNext) {
+        stallNext = false;
+        return abortableResponse(deferred<Response>().promise, init?.signal);
+      }
+      return json(valid);
+    });
+
+    const client = createLodyAuthClient({
+      disableDefaultFetchPlugins: true,
+      disableCrossDomain: true,
+    });
+    const supervisor = createStableSessionSupervisor(client);
+    supervisor.start();
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(supervisor.getSnapshot().data?.user.id).toBe('alice');
+
+    stallNext = true;
+    const refresh = client.$store.atoms.session.get().refetch();
+    await vi.advanceTimersByTimeAsync(DEFAULT_GET_SESSION_TIMEOUT_MS);
+    await refresh;
+
+    expect(supervisor.getSnapshot().data?.user.id).toBe('alice');
+    expect(supervisor.getSnapshot().confirmedUnauthenticated).toBe(false);
+    expect(supervisor.getSnapshot().isRetrying).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(300);
+    expect(attempts).toBe(3);
+    expect(supervisor.getSnapshot().data?.user.id).toBe('alice');
+    expect(supervisor.getSnapshot().isRetrying).toBe(false);
+    expect(supervisor.getSnapshot().error).toBeNull();
+
+    supervisor.stop();
+  });
+
+  it('leaves non-session requests unbounded and propagates explicit caller aborts', async () => {
+    const slowOrg = deferred<Response>();
+    const wrappedFetch = createSessionTimeoutFetch({
+      timeoutMs: 1_000,
+      fetchImpl: async (input, init) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith('/organization/list')) {
+          return abortableResponse(slowOrg.promise, init?.signal);
+        }
+        return abortableResponse(deferred<Response>().promise, init?.signal);
+      },
+    });
+
+    const orgPromise = wrappedFetch('https://auth.example.test/api/auth/organization/list');
+    await vi.advanceTimersByTimeAsync(5_000);
+    slowOrg.resolve(json([organization('alice')]));
+    const orgResponse = await orgPromise;
+    expect(orgResponse.ok).toBe(true);
+
+    const caller = new AbortController();
+    const abortedSession = wrappedFetch('https://auth.example.test/api/auth/get-session', {
+      signal: caller.signal,
+    });
+    caller.abort();
+    await expect(abortedSession).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('invokes globalThis.fetch with globalThis as receiver for WebKit Window.fetch compatibility', async () => {
+    const receivers: unknown[] = [];
+    vi.stubGlobal('fetch', function (this: unknown) {
+      receivers.push(this);
+      if (this !== globalThis) {
+        throw new TypeError('Can only call Window.fetch on instances of Window');
+      }
+      return Promise.resolve(json(session('alice')));
+    });
+
+    const wrappedFetch = createSessionTimeoutFetch({ timeoutMs: 1_000 });
+    const sessionRes = await wrappedFetch('https://auth.example.test/api/auth/get-session');
+    const orgRes = await wrappedFetch('https://auth.example.test/api/auth/organization/list');
+
+    expect(sessionRes.ok).toBe(true);
+    expect(orgRes.ok).toBe(true);
+    expect(receivers).toEqual([globalThis, globalThis]);
   });
 });

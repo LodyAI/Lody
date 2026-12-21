@@ -1,6 +1,10 @@
 # React hooks
 
-Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: [README.md](README.md).
+Edit `AGENTS.md` only. [Background](README.md).
+
+## Cloud Machine wake
+
+- [Wake observations](README.md#cloud-machine-wake-observations) expire with their host and never delay sends.
 
 ## Conversation scrolling
 
@@ -9,13 +13,15 @@ Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: 
 - Key readiness/window by the view; a new view resets both. Before the
   first viewport report the window is the tail plus the restored anchor's turn;
   ignore reports until the initial window is ready.
-- A cached session renders in the frame after its click: no promise tick,
-  effect-only state or deferred setState before its first cycle.
+- Render cached sessions next frame after click, without awaiting promises,
+  effects or deferred state.
 
 ## GitHub PR access
 
 - Public PR reads grant no hosted write access and never reuse authenticated
   caches. Known repository IDs must match.
+- `enableAutoMerge` always resolves an allowed `mergeMethod` and falls back to
+  immediate merge/enqueue on clean-status errors through the shared cache commit path.
 
 ## Sharing errors
 
@@ -64,6 +70,14 @@ Parent AGENTS apply. Edit `AGENTS.md`, not its `CLAUDE.md` symlink. Background: 
   session/restart owner for the per-session budget, deadlines, availability pause and
   automatic-command fence. `AuthenticatedConvexProvider` only bridges SDK auth state,
   borrows/releases that room, projects its snapshot and renders the nonmodal notice.
+- `setSessionParentConversation` enforces `assertCanManageSessions`, reloads the target
+  and candidate ancestor chain fresh from `runtime.repo.getDocMeta` via
+  `resolveSessionTreeParentId` before running `validateSetParentConversation`, and persists
+  explicit `null` for detach; `markSessionUnread` lifts `unreadMessageAt` on quiet sessions
+  without advancing `lastMessageAt`.
+- `archiveSession` guards every target write via `updateSessionMetadata` (including after
+  `cancelSessions`) and flushes `runtime.repo.flush()` in the background after local
+  acceptance.
 - `use-session-doc.ts` publishes the initial mirror snapshot immediately, then coalesces
   history-only mirror bursts to the latest snapshot once per animation frame through
   `lib/latest-frame-subscription.ts`. Control state (`session`, message queue, fork,

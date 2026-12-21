@@ -108,7 +108,7 @@ async function main(): Promise<void> {
   };
 
   try {
-    await seedHarness.launch({ forceOnboarding: true });
+    await seedHarness.launch({ forceOnboarding: true, telemetry: true });
     if (!seedHarness.page) throw new Error('Seed Electron did not open a main window');
     const onboarding = new OnboardingPage(seedHarness.page);
     await onboarding.waitForLocalBootstrap();
@@ -138,6 +138,7 @@ async function main(): Promise<void> {
     await warmHarness.launch({
       reuseRoot: isolatedRoot,
       forceOnboarding: false,
+      telemetry: true,
       remoteDebuggingPort: options.cdpPort,
     });
     if (!warmHarness.page) throw new Error('Warm Electron did not open a main window');

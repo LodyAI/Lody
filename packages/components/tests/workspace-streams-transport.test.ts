@@ -1,4 +1,10 @@
 import {
+  leaseMetaPeer,
+  rendererMetaPeers,
+  destroyWorkspaceRepo,
+} from '@lody/shared/meta-peer-lease';
+import { enableStreamsSharing } from '../src/lib/streams-host';
+import {
   createWorkspaceRepoStorage,
   createWorkspaceIncompleteRecoveryStore,
 } from '../src/providers/workspace-repo-storage';
@@ -15,8 +21,7 @@ import { streamsSnapshotCodec } from '@lody/shared/streams-snapshot-codec';
  * against a scripted Streams server.
  */
 import 'fake-indexeddb/auto';
-import { createPrivateKey, sign } from 'node:crypto';
-import { Result } from 'effect';
+import { Effect, Result, Scope } from 'effect';
 import {
   Bytes,
   contentSigningBytes,
@@ -28,9 +33,20 @@ import {
   verifyContentSignature,
   type ContentScope,
 } from '@lody/e2ee-core/protocol';
-import { hashRecordBytes, recordSigningBytes, verifyLedger } from '@lody/e2ee-core/protocol';
-import { encodeCbor } from '@lody/e2ee-core/protocol';
+import {
+  hashRecordBytes,
+  makeDeviceKeySigner,
+  signGenesisRecord,
+  verifyLedger,
+} from '@lody/e2ee-core/protocol';
+import { deriveXWingPublicKey } from '@lody/e2ee-core/internal';
 import { encodeStreamsRoomAdditionalData } from 'loro-repo/transport/streams';
+import {
+  DS_WS_SUBPROTOCOL_V1_1,
+  decodeClientFrame,
+  encodeServerFrame,
+  type WsServerFrame,
+} from '@loro-dev/streams-client';
 import { InMemoryRemoteCursorStore, PayloadProtectionError } from '@loro-dev/streams-crdt';
 import {
   getStreamsHttpFallbackCounts,
@@ -93,11 +109,13 @@ function createMetaServer() {
   server.put(keyA, 'A');
   const snapshot = server.exportFile();
   const requests: URL[] = [];
+  const diagnosticHeaders: Headers[] = [];
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : input);
       requests.push(url);
+      diagnosticHeaders.push(new Headers(init?.headers));
       if (init?.method === 'POST') {
         const headers = new Headers(init.headers);
         return new Response(null, {
@@ -136,7 +154,7 @@ function createMetaServer() {
     })
   );
   const bootstraps = () => requests.filter((url) => url.pathname.endsWith('/bootstrap')).length;
-  return { bootstraps };
+  return { bootstraps, diagnosticHeaders };
 }
 
 type Tab = { repo: LoroRepo; workspaceId: WorkspaceId; cursorDbName: string };
@@ -159,6 +177,104 @@ async function openTab(
   openTabs.add(tab);
   return tab;
 }
+
+describe('Workspace Meta peer leases', () => {
+  it('hands off after close, fences retained references and refuses a second checkout', async () => {
+    const id = ('lease-' + sequence++) as WorkspaceId;
+    const open = async () => {
+      const { repo } = await openTab(id);
+      await leaseMetaPeer(repo, rendererMetaPeers(id));
+      return repo;
+    };
+    const first = await open();
+    const stale = first.getMeta();
+    const peer = stale.peerId();
+    stale.set(keyA, 'A', 100);
+    await Promise.all([destroyWorkspaceRepo(first), destroyWorkspaceRepo(first)]);
+    const second = await open();
+    expect(second.getMeta().peerId()).toBe(peer);
+    stale.set(['m', 'late'], 'after close', 100);
+    expect(stale.getEntry(['m', 'late'])?.clock.peerId).not.toBe(peer);
+    await destroyWorkspaceRepo(first);
+    const third = await open();
+    expect(third.getMeta().peerId()).not.toBe(peer);
+    second.getMeta().set(keyA, 'B', 1);
+    expect(second.getMeta().getEntry(keyA)?.clock).toEqual({
+      peerId: peer,
+      physicalTime: 100,
+      logicalCounter: 1,
+    });
+    await destroyWorkspaceRepo(second);
+    await destroyWorkspaceRepo(third);
+  });
+
+  it('uploads both offline generations to an empty stream on the next sync', async () => {
+    createByteServer();
+    const id = ('offline-lease-' + sequence++) as WorkspaceId;
+    const pool = rendererMetaPeers(id);
+    const first = await openTab(id);
+    await leaseMetaPeer(first.repo, pool);
+    const peer = first.repo.getMeta().peerId();
+    first.repo.getMeta().set(keyA, 'offline', 100);
+    await destroyWorkspaceRepo(first.repo);
+    const next = await openTab(id);
+    await leaseMetaPeer(next.repo, pool);
+    const keyB = ['m', 'doc-b', 'title'];
+    next.repo.getMeta().set(keyB, 'after reopen', 99);
+    expect(next.repo.getMeta().peerId()).toBe(peer);
+    expect((await transportFor(next).syncMeta(next.repo.getMeta())).ok).toBe(true);
+    const reader = await openTab(('independent-' + sequence++) as WorkspaceId);
+    reader.workspaceId = id;
+    const received = reader.repo.getMeta();
+    expect((await transportFor(reader).syncMeta(received)).ok).toBe(true);
+    expect(received.get(keyA)).toBe('offline');
+    expect(received.get(keyB)).toBe('after reopen');
+    expect(Object.keys(received.version())).toEqual([peer]);
+  });
+
+  it('never recycles a peer after failed persistence, even on duplicate close', async () => {
+    const id = ('failed-lease-' + sequence++) as WorkspaceId;
+    const storage = new FailingStorage({
+      dbName: resolveWorkspaceRuntimeCacheIdentity(id, '').repoDbName,
+    });
+    const pool = rendererMetaPeers(id);
+    const { repo } = await openTab(id, storage);
+    await leaseMetaPeer(repo, pool);
+    const old = repo.getMeta();
+    const peer = old.peerId();
+    old.set(keyA, 'unconfirmed', 100);
+    storage.fail = true;
+    await expect(destroyWorkspaceRepo(repo)).rejects.toThrow();
+    await destroyWorkspaceRepo(repo);
+    const retry = await LoroRepo.create({ metaDebounceCommitMs: 0 });
+    retry.getMeta().importJson(old.exportJson());
+    await leaseMetaPeer(retry, pool);
+    expect(retry.getMeta().peerId()).not.toBe(peer);
+    await destroyWorkspaceRepo(retry);
+  });
+
+  it('rejects a partial replica even with a matching maximum clock', async () => {
+    const id = ('partial-' + sequence++) as WorkspaceId;
+    const pool = rendererMetaPeers(id);
+    const { repo } = await openTab(id);
+    await leaseMetaPeer(repo, pool);
+    const meta = repo.getMeta();
+    const peer = meta.peerId();
+    meta.set(keyA, 'old', 100);
+    meta.delete(keyA, 101);
+    const keyB = ['m', 'doc-b', 'title'];
+    meta.set(keyB, 'new', 102);
+    const full = meta.exportJson();
+    await destroyWorkspaceRepo(repo);
+    delete full.entries[JSON.stringify(keyA)];
+    const partial = await LoroRepo.create({ metaDebounceCommitMs: 0 });
+    partial.getMeta().importJson(full);
+    expect(partial.getMeta().version()[peer]).toEqual(meta.version()[peer]);
+    await leaseMetaPeer(partial, pool);
+    expect(partial.getMeta().peerId()).not.toBe(peer);
+    await destroyWorkspaceRepo(partial);
+  });
+});
 
 async function syncMeta(tab: Tab) {
   const transport = createWorkspaceStreamsTransport({
@@ -200,6 +316,11 @@ afterEach(async () => {
 
 describe('renderer Streams checkpoints are bound to the replica that loaded them', () => {
   it.each(['meta', 'flock'] as const)('resumes %s after a gateway alias switch', async (kind) => {
+    vi.stubGlobal(
+      'window',
+      Object.assign(new EventTarget(), { localStorage: { getItem: () => null } })
+    );
+    const stop = enableStreamsSharing();
     const server = createMetaServer();
     const workspace = `alias-${++sequence}` as WorkspaceId;
     const sync = async (tab: Tab, baseUrl: string) => {
@@ -226,7 +347,18 @@ describe('renderer Streams checkpoints are bound to the replica that loaded them
       await tab.repo.flush();
     };
     const first = await openTab(workspace);
-    await sync(first, LEGACY_LORO_STREAMS_BASE_URL);
+    try {
+      await sync(first, LEGACY_LORO_STREAMS_BASE_URL);
+    } finally {
+      stop();
+    }
+    expect(
+      server.diagnosticHeaders.some(
+        (headers) =>
+          headers.get('X-Loro-Client')?.includes('runtime=renderer') &&
+          headers.get('X-Loro-Context')?.includes('cursor=empty_store')
+      )
+    ).toBe(true);
     await first.repo.destroy();
     openTabs.delete(first);
     await sync(await openTab(workspace), DEFAULT_LORO_STREAMS_BASE_URL);
@@ -1891,43 +2023,38 @@ describe('workspace Streams content boundary', () => {
 
 // P10 preparation only. The native signer and pinned key are synthetic test
 // custody, not a production signer or a substitute for ledger author authority.
-const syntheticPrivateKey = createPrivateKey({
-  key: Buffer.from(
-    '302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
-    'hex'
-  ),
-  format: 'der',
-  type: 'pkcs8',
-});
 const syntheticSignerBytes = Uint8Array.from(
   Buffer.from('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a', 'hex')
 );
-const syntheticSigner = Result.getOrThrow(Bytes.signingPublicKey(syntheticSignerBytes));
-const syntheticDevice = Buffer.from(syntheticSignerBytes).toString('hex');
+const syntheticLedgerSigner = await Effect.runPromise(
+  Scope.provide(
+    makeDeviceKeySigner({
+      signatureSeed: new Uint8Array(32).fill(6),
+      encryptionPublicKey: deriveXWingPublicKey(new Uint8Array(32).fill(3))!,
+      transportPublicKey: syntheticSignerBytes,
+    }),
+    Effect.runSync(Scope.make())
+  )
+);
+const syntheticDevice = Buffer.from(syntheticLedgerSigner.deviceId).toString('hex');
+const syntheticSigner = {
+  deviceId: syntheticDevice,
+  signingPublicKey: syntheticLedgerSigner.keyBundle.signingPublicKey,
+};
 const syntheticEpochKey = Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(0x55)));
 // P08's public full replay establishes this synthetic *current* author only.
 // It does not expose retired-author mappings; no historical authorization is
 // implemented here and a pinned key alone is never advertised as that check.
-const syntheticGenesisBody = [
-  1,
-  syntheticSignerBytes,
-  new Uint8Array(32).fill(1),
-  new Uint8Array(16).fill(2),
-  new Uint8Array(32).fill(3),
-  new Uint8Array(32).fill(4),
-] as const;
-const syntheticGenesis = Result.getOrThrow(
-  encodeCbor([
-    syntheticGenesisBody,
-    new Uint8Array(
-      sign(
-        null,
-        recordSigningBytes(Result.getOrThrow(encodeCbor(syntheticGenesisBody))),
-        syntheticPrivateKey
-      )
-    ),
-  ])
-);
+const syntheticGenesis = (
+  await Effect.runPromise(
+    signGenesisRecord({
+      userId: Result.getOrThrow(Bytes.userId(new Uint8Array(32).fill(1))),
+      membershipId: Result.getOrThrow(Bytes.membershipId(new Uint8Array(16).fill(2))),
+      initialKey: Result.getOrThrow(Bytes.epochKey(new Uint8Array(32).fill(4))),
+      signer: syntheticLedgerSigner,
+    })
+  )
+).record;
 const syntheticHead = hashRecordBytes(syntheticGenesis);
 const syntheticAuthority = Result.getOrThrow(
   verifyLedger({
@@ -1946,7 +2073,7 @@ const syntheticScope = {
 type CryptoFault = 'signature' | 'tag' | 'missing-key';
 
 /** Independently compose public P07 primitives; never accept a verifier callback.
- * Header 3/4, whole-batch v0 and authenticated content-frame snapshot offset follow the current
+ * Header 3/4, whole-batch v1 and authenticated content-frame snapshot offset follow the current
  * content contract. Missing production signing/history ports remain blockers.
  */
 function cryptoTestProtection(
@@ -1978,14 +2105,14 @@ function cryptoTestProtection(
     return value.success;
   };
   return {
-    maxSealOverheadBytes: 1 + 143 + 2 + 1024,
-    seal(input) {
+    maxSealOverheadBytes: 1 + 175 + 2 + 1024,
+    async seal(input) {
       const snapshot = input.context.kind === 'snapshot';
       const scope = scopeFor(snapshot);
       const trustedHeader = {
         ...scope,
         docEpoch: 0 as const,
-        device: syntheticDevice,
+        signerDeviceId: syntheticDevice,
         ...(snapshot ? { continuationOffset: input.context.continuationOffset } : {}),
       };
       const header = Uint8Array.of(snapshot ? 4 : 3);
@@ -2002,24 +2129,29 @@ function cryptoTestProtection(
       unsigned.set(prefix);
       unsigned.set(encrypted.nonce, prefix.length);
       unsigned.set(encrypted.ciphertext, prefix.length + 24);
-      const signature = sign(
-        null,
-        unwrap(contentSigningBytes(scope, unsigned, binding), 'encrypt_failed'),
-        syntheticPrivateKey
+      const signature = await Effect.runPromise(
+        syntheticLedgerSigner.signDevice(
+          new Uint8Array(),
+          unwrap(contentSigningBytes(scope, unsigned, binding), 'encrypt_failed')
+        )
       );
       if (options.fault === 'signature' && (!options.snapshotOnly || snapshot)) signature[0] ^= 1;
       return { header, sealed: Uint8Array.from(Buffer.concat([unsigned, signature])) };
     },
-    open(input) {
+    async open(input) {
       const snapshot = input.context.kind === 'snapshot';
       if (input.header.length !== 1 || input.header[0] !== (snapshot ? 4 : 3))
         throw new PayloadProtectionError('invalid_envelope');
       const scope = scopeFor(snapshot);
-      expect(syntheticAuthority.inspectState().devices.has(syntheticDevice)).toBe(true);
+      expect([...syntheticAuthority.inspectState().devices.keys()]).toContain(syntheticDevice);
       // Scope and signer are supplied independently; frame metadata never
       // selects a trusted Org, purpose, document, epoch or public key.
       const metadata = unwrap(
-        verifyContentSignature(input.sealed, scope, syntheticSigner, input.additionalData),
+        await Effect.runPromise(
+          Effect.result(
+            verifyContentSignature(input.sealed, scope, syntheticSigner, input.additionalData)
+          )
+        ),
         'decrypt_failed'
       );
       if (options.fault === 'missing-key' && (!options.snapshotOnly || snapshot))
@@ -2027,7 +2159,7 @@ function cryptoTestProtection(
       const trustedHeader = {
         ...scope,
         docEpoch: 0 as const,
-        device: syntheticDevice,
+        signerDeviceId: syntheticDevice,
         ...(snapshot ? { continuationOffset: metadata.continuationOffset } : {}),
       };
       const prefix = unwrap(encodeContentHeader(trustedHeader), 'decrypt_failed');
@@ -2037,7 +2169,7 @@ function cryptoTestProtection(
           key,
           trustedHeader,
           input.sealed.slice(prefix.length, prefix.length + 24),
-          input.sealed.slice(prefix.length + 24, -64),
+          input.sealed.slice(prefix.length + 24, -96),
           input.additionalData
         ),
         'decrypt_failed'
@@ -2224,7 +2356,7 @@ describe('P10 public crypto and published SDK preparation', () => {
   );
 
   it.each(['valid', 'signature', 'tag', 'position', 'missing-key', 'empty'] as const)(
-    'verifies the signed v0 snapshot before decompress/import/save (%s)',
+    'verifies the signed v1 snapshot before decompress/import/save (%s)',
     async (fault) => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const server = createByteServer();
@@ -2266,17 +2398,21 @@ describe('P10 public crypto and published SDK preparation', () => {
       );
       expect(
         Result.isSuccess(
-          verifyContentSignature(
-            snapshot!.body.slice(11),
-            { ...syntheticScope, purpose: 'doc-snapshot' },
-            syntheticSigner,
-            hostBinding
+          await Effect.runPromise(
+            Effect.result(
+              verifyContentSignature(
+                snapshot!.body.slice(11),
+                { ...syntheticScope, purpose: 'doc-snapshot' },
+                syntheticSigner,
+                hostBinding
+              )
+            )
           )
         )
       ).toBe(fault !== 'signature');
       // Provider field stays [4]; the continuation follows the signer inside
       // the signed/AEAD-bound content frame, not the encrypted plaintext.
-      expect([snapshot!.body[10], snapshot!.body[11]]).toEqual([4, 0]);
+      expect([snapshot!.body[10], snapshot!.body[11]]).toEqual([4, 1]);
       expect(
         Result.getOrThrow(inspectContentFrame(snapshot!.body.slice(11), 'doc-snapshot'))
           .continuationOffset
@@ -2881,5 +3017,219 @@ describe('workspace Flock snapshot probe deduplication', () => {
     await expect(store.load(targetUrl)).resolves.toEqual(baseCursor);
     expect(headCalls).toBe(2);
     expect(getStreamsHttpFallbackCounts()['snapshot-probe']).toBe(2);
+  });
+
+  it('probes an open Streams WebSocket with PING on verifyLive reconnect and drops dead sockets', async () => {
+    createMetaServer();
+    const metaFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.pathname === '/ds/ws') {
+        return new Response(null, {
+          status: 426,
+          headers: { 'Sec-WebSocket-Protocol': DS_WS_SUBPROTOCOL_V1_1 },
+        });
+      }
+      return metaFetch(input, init);
+    });
+    let dropPongs = false;
+    const sockets: FakeWs[] = [];
+    const pings: Array<{ socketIndex: number; seq: bigint }> = [];
+    const joins: number[] = [];
+
+    class FakeWs {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSING = 2;
+      static readonly CLOSED = 3;
+      readonly CONNECTING = 0;
+      readonly OPEN = 1;
+      readonly CLOSING = 2;
+      readonly CLOSED = 3;
+      readyState = FakeWs.CONNECTING;
+      binaryType = 'arraybuffer';
+      protocol: string;
+      onopen: ((event: Event) => void) | null = null;
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onclose: ((event: CloseEvent) => void) | null = null;
+      onerror: ((event: Event) => void) | null = null;
+      private readonly listeners = new Map<string, Set<(event: unknown) => void>>();
+      private readonly index: number;
+      private readonly v11: boolean;
+
+      constructor(
+        public readonly url: string,
+        protocols?: string | string[] | { protocols?: string[] }
+      ) {
+        this.index = sockets.length;
+        const requested = Array.isArray(protocols)
+          ? protocols[0]
+          : typeof protocols === 'string'
+            ? protocols
+            : protocols?.protocols?.[0];
+        this.protocol = requested ?? DS_WS_SUBPROTOCOL_V1_1;
+        this.v11 = this.protocol === DS_WS_SUBPROTOCOL_V1_1;
+        sockets.push(this);
+        queueMicrotask(() => {
+          if (this.readyState !== FakeWs.CONNECTING) return;
+          this.readyState = FakeWs.OPEN;
+          this.emit('open', new Event('open'));
+        });
+      }
+
+      addEventListener(type: string, listener: (event: unknown) => void) {
+        const set = this.listeners.get(type) ?? new Set();
+        set.add(listener);
+        this.listeners.set(type, set);
+      }
+
+      removeEventListener(type: string, listener: (event: unknown) => void) {
+        this.listeners.get(type)?.delete(listener);
+      }
+
+      private emit(type: string, event: unknown) {
+        if (type === 'open') this.onopen?.(event as Event);
+        if (type === 'message') this.onmessage?.(event as MessageEvent);
+        if (type === 'close') this.onclose?.(event as CloseEvent);
+        if (type === 'error') this.onerror?.(event as Event);
+        for (const listener of this.listeners.get(type) ?? []) listener(event);
+      }
+
+      private sendServer(frame: WsServerFrame) {
+        if (this.readyState !== FakeWs.OPEN) return;
+        const bytes = encodeServerFrame(frame, this.v11);
+        this.emit('message', {
+          data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        });
+      }
+
+      send(data: ArrayBuffer | Uint8Array) {
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        const frame = decodeClientFrame(bytes, this.v11);
+        if (frame.type === 'auth') {
+          queueMicrotask(() =>
+            this.sendServer({
+              type: 'auth_ok',
+              reqId: frame.reqId,
+              expiresAtUnixSec: BigInt(Math.floor(Date.now() / 1000) + 3600),
+            })
+          );
+          return;
+        }
+        if (frame.type === 'join') {
+          const offset =
+            frame.offsetMode === 'numeric' && frame.offset !== undefined ? frame.offset : 100n;
+          if (!frame.headOnly) joins.push(this.index);
+          queueMicrotask(() => {
+            this.sendServer({
+              type: 'join_ok',
+              alias: frame.alias,
+              startOffset: offset,
+              streamClosed: false,
+              contentType: 'application/octet-stream',
+              ...(this.v11 ? { tailOffset: offset } : {}),
+            });
+            if (frame.headOnly) {
+              this.sendServer({
+                type: 'left',
+                alias: frame.alias,
+                serverInitiated: false,
+              });
+              return;
+            }
+            this.sendServer({
+              type: 'ctrl',
+              alias: frame.alias,
+              nextOffset: offset,
+              upToDate: true,
+              streamClosed: false,
+            });
+          });
+          return;
+        }
+        if (frame.type === 'leave') {
+          queueMicrotask(() =>
+            this.sendServer({
+              type: 'left',
+              alias: frame.alias,
+              serverInitiated: false,
+            })
+          );
+          return;
+        }
+        if (frame.type === 'append') {
+          queueMicrotask(() =>
+            this.sendServer({
+              type: 'ack',
+              reqId: frame.reqId,
+              nextOffset: 100n,
+              created: false,
+              duplicate: false,
+            })
+          );
+          return;
+        }
+        if (frame.type === 'ping') {
+          pings.push({ socketIndex: this.index, seq: frame.seq });
+          if (!dropPongs) {
+            queueMicrotask(() => this.sendServer({ type: 'pong', seq: frame.seq }));
+          }
+        }
+      }
+
+      close(code = 1000, reason = '') {
+        if (this.readyState === FakeWs.CLOSED) return;
+        this.readyState = FakeWs.CLOSED;
+        queueMicrotask(() => this.emit('close', { code, reason, wasClean: code === 1000 }));
+      }
+    }
+
+    vi.useFakeTimers({
+      toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
+    vi.stubGlobal('WebSocket', FakeWs as unknown as typeof WebSocket);
+    const workspaceId = `ws-verify-live-${++sequence}` as WorkspaceId;
+    const tab = await openTab(workspaceId, undefined, true);
+    const transport = createWorkspaceStreamsTransport({
+      content: { mode: 'plaintext' },
+      repo: tab.repo,
+      workspaceId,
+      authPoolKey: `${workspaceId}:account-a`,
+      documentRemoteCursorStore: createResilientRemoteCursorStore({ dbName: tab.cursorDbName }),
+      auth: async () => 'streams-jwt',
+      streamsBaseUrl,
+      shardHostSuffix: undefined,
+      webSocketEnabled: true,
+    });
+    openTransports.add(transport);
+    await settle(tab.repo.addTransport('cloud', transport, { ephemeral: true }));
+    const metaSub = await settle(tab.repo.joinMetaRoom());
+    await settle(metaSub.firstSyncedWithRemote);
+    expect(metaSub.status).toBe('joined');
+    expect(sockets).toHaveLength(1);
+    const joinsBeforeReconnect = joins.length;
+    expect(joinsBeforeReconnect).toBeGreaterThanOrEqual(1);
+
+    await settle(
+      tab.repo.reconnect({ resetBackoff: true, verifyLive: true, livenessTimeoutMs: 50 })
+    );
+    await vi.waitFor(() => expect(pings).toHaveLength(1), { interval: 0 });
+    expect(pings[0]?.socketIndex).toBe(0);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(metaSub.status).toBe('joined');
+    expect(sockets).toHaveLength(1);
+    expect(joins).toHaveLength(joinsBeforeReconnect);
+
+    dropPongs = true;
+    await settle(
+      tab.repo.reconnect({ resetBackoff: true, verifyLive: true, livenessTimeoutMs: 50 })
+    );
+    await vi.waitFor(() => expect(pings).toHaveLength(2), { interval: 0 });
+    await vi.advanceTimersByTimeAsync(60);
+    await vi.waitFor(() => expect(sockets[0]?.readyState).toBe(FakeWs.CLOSED), { interval: 0 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThanOrEqual(2), { interval: 0 });
+    await vi.waitFor(() => expect(metaSub.status).toBe('joined'), { interval: 0 });
+    metaSub.unsubscribe();
   });
 });

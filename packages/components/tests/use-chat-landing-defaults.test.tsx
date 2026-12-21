@@ -17,9 +17,14 @@ import {
 } from '../src/lib/chat-landing-defaults';
 import {
   agentDefaultsCache,
+  learnAgentStartDefaults,
   persistAgentSessionDefaults,
   readAgentStartDefaults,
 } from '../src/lib/local-storage-cache';
+import {
+  readAgentPermissionDefault,
+  writeAgentPermissionDefault,
+} from '../src/lib/agent-permission-default';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -368,5 +373,119 @@ describe('selected machine survives presence changes', () => {
 
     render({ online: [], presenceSynced: true, machineIds: [local] });
     expect(selected).toEqual(localSelection);
+  });
+
+  it('keeps an explicitly selected reachable cloud machine with no agent configs yet', () => {
+    const cloud = 'machine-cloud' as MachineId;
+    const allMachines = machinesFor([local, cloud]);
+    const selectableOnly = machinesFor([local]);
+    const configs = configsFor([local]);
+    let agentState: AgentSelection | null = null;
+    let switchToCloud!: () => void;
+    function CloudProbe() {
+      const [selectedAgent, setSelectedAgent] = useState<AgentSelection | null>(localSelection);
+      const [machineId, setMachineId] = useState<MachineId | null>(local);
+      agentState = selectedAgent;
+      switchToCloud = () => {
+        setMachineId(cloud);
+        setSelectedAgent(null);
+      };
+      useChatLandingDefaults({
+        workspaceId,
+        shouldRestoreContextType: false,
+        contextType: 'chat',
+        setContextType: noop,
+        executorConfigs: configs,
+        machines: allMachines,
+        reachableMachines: allMachines,
+        selectableMachines: selectableOnly,
+        presenceSynced: true,
+        visibleMachinesLoading: false,
+        docMetaCacheReady: true,
+        repositories: [],
+        selectedAgent,
+        setSelectedAgent,
+        selectedMachineId: machineId,
+        selectedRepo: undefined,
+        setSelectedRepo: noop,
+        selectedBranch: null,
+        setSelectedBranch: noop,
+        selectedLocalProject: null,
+        setSelectedLocalProject: noop,
+        selectedLocalBranch: null,
+        setSelectedLocalBranch: noop,
+      });
+      return null;
+    }
+    act(() => root.render(<CloudProbe />));
+    expect(agentState).toEqual(localSelection);
+
+    act(() => switchToCloud());
+    expect(agentState).toBeNull();
+  });
+});
+
+describe('learning start defaults from a manually sent turn', () => {
+  beforeEach(() => localStorage.clear());
+
+  it('remembers the permission chosen inside an existing conversation', () => {
+    learnAgentStartDefaults(agentId, { modeId: 'default', modelId: 'claude-opus-5' });
+    learnAgentStartDefaults(agentId, {
+      modeId: 'bypassPermissions',
+      modelId: 'claude-opus-5',
+    });
+
+    expect(readAgentStartDefaults({ id: agentId })).toMatchObject({
+      modeId: 'bypassPermissions',
+      modelId: 'claude-opus-5',
+    });
+  });
+
+  it('never turns a one-turn Plan choice into the next conversation default', () => {
+    learnAgentStartDefaults(agentId, {
+      modeId: 'acceptEdits',
+      modelId: 'gpt-6',
+      configOptionValues: { _permission: 'full-access', plan_mode: false },
+    });
+    learnAgentStartDefaults(agentId, {
+      modeId: 'plan',
+      modelId: 'gpt-6',
+      configOptionValues: {
+        _permission: 'plan',
+        plan_mode: true,
+        collaboration_mode: 'plan',
+      },
+    });
+
+    const defaults = readAgentStartDefaults({ id: agentId });
+    expect(defaults?.modeId).toBe('acceptEdits');
+    expect(defaults?.configOptionValues).toEqual({ _permission: 'full-access' });
+  });
+});
+
+describe('default permission for new conversations', () => {
+  beforeEach(() => localStorage.clear());
+
+  it('starts from the Provider default instead of the permission used last', () => {
+    learnAgentStartDefaults(agentId, {
+      modeId: 'bypassPermissions',
+      configOptionValues: { _permission: 'full-access' },
+    });
+    const modeDefault = writeAgentPermissionDefault(undefined, { kind: 'modeId' }, 'default');
+    const defaults = writeAgentPermissionDefault(
+      modeDefault,
+      { kind: 'configOption', configId: '_permission' },
+      'ask'
+    );
+
+    const start = readAgentStartDefaults({ id: agentId, sessionDefaults: defaults });
+    expect(start?.modeId).toBe('default');
+    expect(start?.configOptionValues?._permission).toBe('ask');
+    expect(readAgentPermissionDefault(defaults, { kind: 'modeId' })).toBe('default');
+
+    const cleared = writeAgentPermissionDefault(defaults, { kind: 'modeId' }, null);
+    expect(readAgentStartDefaults({ id: agentId, sessionDefaults: cleared })?.modeId).toBe(
+      'bypassPermissions'
+    );
   });
 });

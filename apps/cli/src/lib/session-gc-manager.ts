@@ -1,5 +1,5 @@
 import { SessionId } from '@lody/shared';
-import { LORO_WASM_HARD_LIMIT_BYTES } from '@lody/shared/loro-wasm-budget';
+import { getActiveLoroWasmBudget } from '@lody/shared/loro-wasm-budget';
 import { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import {
@@ -11,6 +11,15 @@ import {
   type MemoryPressureSnapshot,
 } from '@/utils/memory';
 import type { MemoryPressureSnapshotSource } from '@/monitor/memory-pressure-sampler';
+import type { LoroWasmMemoryStats } from '@/lib/loro/wasm-runtime-health';
+import type {
+  LoroMemoryRecoveryOutcome,
+  LoroMemoryRecoveryTrigger,
+} from '@/lib/loro/wasm-memory-recovery';
+import type {
+  ChildProcessActivityState,
+  ChildProcessProbeTarget,
+} from './session-child-process-activity';
 
 /**
  * Session Garbage Collection Manager
@@ -47,10 +56,11 @@ import type { MemoryPressureSnapshotSource } from '@/monitor/memory-pressure-sam
  *   and they consequently report pressure on perfectly healthy machines.
  * - **Linux** keeps the byte thresholds. There the limits are real and hard — a cgroup
  *   `memory.max` overrun is an OOM kill — so refusing early is correct.
- * - **Windows** refuses only on COMMIT, and only once the commit limit can no longer move.
- *   Low available physical memory is not fatal on Windows (the Memory Manager trims working
- *   sets and pages out), and the commit limit itself grows with a system-managed page file, so
- *   neither raw number is grounds for failing a user's turn on its own.
+ * - **Windows** refuses only on COMMIT, only once the commit limit can no longer move, and only
+ *   below a fixed 200 MB floor. Low available physical memory is not fatal on Windows (the
+ *   Memory Manager trims working sets and pages out), and the commit limit itself grows with a
+ *   system-managed page file, so neither raw number is grounds for failing a user's turn on its
+ *   own. The percentage threshold above the floor only reclaims idle sessions.
  */
 
 export interface SessionGCConfig {
@@ -63,6 +73,12 @@ export interface SessionGCConfig {
    * (default: 24 hours). Bounded so a forgotten background dev server cannot pin a session forever.
    */
   nativeBackgroundMaxIdleMs: number;
+  /**
+   * How long the idle sweep (and Loro WASM pressure recovery) spares a session whose descendant
+   * OS processes are actively consuming CPU (default: 2 hours). Covers agents that do not report
+   * Core `sessionActivity` while bounding forgotten background processes.
+   */
+  activeChildProcessMaxIdleMs: number;
   /** Enable GC (default: true) */
   enabled: boolean;
   /** Memory threshold in bytes; below this, memory pressure eviction kicks in (default: 1 GB) */
@@ -85,13 +101,18 @@ export interface SessionGCConfig {
   /** Delay between those re-samples (default: 500ms). */
   pressureRecheckDelayMs: number;
   /**
-   * Loro WebAssembly heap size at which the idle sweep shortens its timeout to
-   * `wasmPressureIdleTimeoutMs` (default: 75% of the Loro hard budget). Host memory
-   * says nothing about this heap: it fills on a 128 GiB machine while host
-   * pressure never fires.
+   * Loro live WebAssembly heap at which a sweep becomes a recovery pass
+   * (default: 75% of `LORO_WASM_MAX_HEAP_BYTES`). Host memory says nothing about
+   * this heap: it fills on a 128 GiB machine while host pressure never fires.
    */
   wasmPressureHeapBytes: number;
-  /** Idle timeout once the WebAssembly heap is past `wasmPressureHeapBytes` (default: 2 minutes). */
+  /**
+   * Loro WebAssembly linear memory at which a sweep becomes a recovery pass
+   * (default: 75% of `LORO_WASM_MAX_LINEAR_BYTES`). Linear memory never shrinks,
+   * so past this the pass repeats every sweep until restart.
+   */
+  wasmPressureLinearBytes: number;
+  /** Idle timeout of a recovery pass (default: 2 minutes). */
   wasmPressureIdleTimeoutMs: number;
 }
 
@@ -120,6 +141,13 @@ type CleanupPurpose = 'idle' | 'memory_pressure';
 export interface SessionGCDeps {
   getSessionLastActivity: (sessionId: SessionId) => number | undefined;
   getNativeWork: (sessionId: SessionId) => SessionNativeWork;
+  /**
+   * Optional on-demand probe for active descendant OS processes (used for idle/WASM sweep
+   * protection up to `activeChildProcessMaxIdleMs` and memory-pressure eviction ordering).
+   */
+  probeActiveChildProcesses?: (
+    targets: readonly ChildProcessProbeTarget[]
+  ) => Promise<ReadonlyMap<SessionId, ChildProcessActivityState>>;
   /** Whether the session has an active turn (prompting or finalizing) */
   hasActiveTurn: (sessionId: SessionId) => boolean;
   /** Whether the session has an active background goal that still needs its ACP runtime */
@@ -130,12 +158,14 @@ export interface SessionGCDeps {
   cleanSession: (sessionId: SessionId) => Promise<void>;
   getSessionIds: () => SessionId[];
   memoryPressure: MemoryPressureSnapshotSource;
+  /** Loro's live heap and linear memory, or `null` when unknown. */
+  readWasmMemory?: () => LoroWasmMemoryStats | null;
   /**
-   * Current Loro WebAssembly heap size, or `null` when unknown. WebAssembly memory
-   * never shrinks, so once past the threshold the sweep stays aggressive until
-   * the process restarts; freed space is reused for later documents.
+   * Process-wide recovery (`lib/loro/wasm-memory-recovery.ts`). Under WebAssembly
+   * pressure a sweep hands over to it; it runs `evictIdleForWasmPressure` on every
+   * hosted workspace, then reclaims and decides whether a restart is required.
    */
-  readWasmHeapBytes?: () => number | null;
+  requestWasmRecovery?: (trigger: LoroMemoryRecoveryTrigger) => Promise<LoroMemoryRecoveryOutcome>;
   logger: Logger;
   /** Injectable so the pressure re-check backoff never needs a real sleep in tests. */
   sleep?: (ms: number) => Promise<void>;
@@ -156,7 +186,10 @@ export interface MemoryPressureEvictionResult {
   cgroup?: CgroupMemoryState;
   hostAvailableBytes?: number;
   availableCommitBytes?: number;
+  /** Windows only; commit headroom below which idle sessions are reclaimed. */
   commitThresholdBytes?: number;
+  /** Windows only; commit headroom below which the turn is refused. */
+  commitRefusalFloorBytes?: number;
   commitLimitBytes?: number;
   committedBytes?: number;
   /** Windows only; what the page file can still add to the commit limit. */
@@ -175,6 +208,13 @@ function readEnvNumber(key: string, fallback: number): number {
 const GIB = 1024 * 1024 * 1024;
 const WINDOWS_COMMIT_THRESHOLD_FLOOR_BYTES = 512 * 1024 * 1024;
 const WINDOWS_COMMIT_THRESHOLD_CEILING_BYTES = 2 * GIB;
+/**
+ * Effective commit headroom below which a Windows turn is refused. Firefox's
+ * `browser.low_commit_space_threshold_mb` default (bug 1711610): its crash telemetry put most
+ * commit-exhaustion OOMs below 100-300 MB free. A percentage of RAM refused healthy 16 GB
+ * machines that had a fixed page file and most of a gigabyte of commit left.
+ */
+const WINDOWS_COMMIT_REFUSAL_FLOOR_BYTES = 200 * 1024 * 1024;
 const DEFAULT_MAX_EVICTIONS_PER_CALL = 3;
 const DEFAULT_PRESSURE_RECHECK_ATTEMPTS = 2;
 const DEFAULT_PRESSURE_RECHECK_DELAY_MS = 500;
@@ -193,12 +233,17 @@ function defaultMemoryThresholdBytes(): number {
 }
 
 export function loadGCConfig(): SessionGCConfig {
+  const wasmBudget = getActiveLoroWasmBudget();
   return {
     idleTimeoutMs: readEnvNumber('LODY_SESSION_GC_IDLE_TIMEOUT_MS', 20 * 60 * 1000), // 20 minutes
     sweepIntervalMs: readEnvNumber('LODY_SESSION_GC_SWEEP_INTERVAL_MS', 60 * 1000),
     nativeBackgroundMaxIdleMs: readEnvNumber(
       'LODY_SESSION_GC_NATIVE_BACKGROUND_MAX_IDLE_MS',
       24 * 60 * 60 * 1000
+    ),
+    activeChildProcessMaxIdleMs: readEnvNumber(
+      'LODY_SESSION_GC_ACTIVE_CHILD_MAX_IDLE_MS',
+      2 * 60 * 60 * 1000
     ),
     enabled: process.env.LODY_SESSION_GC_ENABLED !== 'false',
     memoryThresholdBytes: readEnvNumber(
@@ -219,7 +264,11 @@ export function loadGCConfig(): SessionGCConfig {
     ),
     wasmPressureHeapBytes: readEnvNumber(
       'LODY_SESSION_GC_WASM_HEAP_BYTES',
-      LORO_WASM_HARD_LIMIT_BYTES * 0.75
+      Math.floor(wasmBudget.maxHeapBytes * 0.75)
+    ),
+    wasmPressureLinearBytes: readEnvNumber(
+      'LODY_SESSION_GC_WASM_LINEAR_BYTES',
+      Math.floor(wasmBudget.maxWasmLinearBytes * 0.75)
     ),
     wasmPressureIdleTimeoutMs: readEnvNumber(
       'LODY_SESSION_GC_WASM_PRESSURE_IDLE_TIMEOUT_MS',
@@ -238,7 +287,10 @@ function getWindowsCommitThresholdBytes(memoryThresholdBytes: number): number {
 export interface MemoryPressureThresholds {
   platform: NodeJS.Platform;
   thresholdBytes: number;
+  /** Windows: commit headroom below which idle sessions are reclaimed. */
   commitThresholdBytes: number;
+  /** Windows: effective commit headroom below which a turn is refused. */
+  commitRefusalFloorBytes: number;
   /**
    * `memory.pressure` "some avg10" at or above which the cgroup counts as genuinely stalled.
    * 10 means ~10% of the last ten seconds was spent waiting on reclaim.
@@ -253,7 +305,9 @@ export interface MemoryPressureThresholds {
 
 /**
  * Windows: reclaim on either byte term, but refuse ONLY when commit is exhausted and the commit
- * limit itself has nowhere left to go.
+ * limit itself has nowhere left to go. "Exhausted" is the fixed `commitRefusalFloorBytes`, not the
+ * reclaim threshold: like Firefox and Chromium, pressure above the floor sheds idle work and never
+ * blocks the user's action.
  *
  * `CommitLimit - CommitCharge` is not headroom on this platform. With the default system-managed
  * page file the limit grows on demand, so a healthy machine sits permanently a few hundred MB
@@ -272,7 +326,7 @@ function evaluateWindowsMemoryPressure(
     snapshot.availableCommitBytes < thresholds.commitThresholdBytes;
   const commitExhausted =
     snapshot.effectiveAvailableCommitBytes !== undefined &&
-    snapshot.effectiveAvailableCommitBytes < thresholds.commitThresholdBytes;
+    snapshot.effectiveAvailableCommitBytes < thresholds.commitRefusalFloorBytes;
 
   if (commitExhausted) {
     return { evict: true, block: true, reason: physicalLow ? 'physical_and_commit' : 'commit' };
@@ -425,14 +479,43 @@ export class SessionGCManager {
 
   /**
    * Periodic sweep: clean all sessions that have been idle longer than `idleTimeoutMs`.
+   * Under Loro WebAssembly pressure the sweep becomes a process-wide recovery pass instead.
    */
   async sweep(): Promise<void> {
+    if (this.isUnderWasmPressure()) {
+      if (this.deps.requestWasmRecovery) await this.deps.requestWasmRecovery('pressure');
+      else await this.evictIdleForWasmPressure();
+      return;
+    }
+    await this.cleanIdleSessions(this.config.idleTimeoutMs);
+  }
+
+  /**
+   * Clean eligible idle sessions under Loro WebAssembly pressure, now. Routine pressure
+   * sweeps use `wasmPressureIdleTimeoutMs` with idle eligibility; an actual `memory_limit`
+   * rejection drops the idle delay to 0s and uses `memory_pressure` eligibility so
+   * recently-read cached docs and background-spared sessions do not force a daemon restart.
+   */
+  async evictIdleForWasmPressure(trigger: LoroMemoryRecoveryTrigger = 'pressure'): Promise<number> {
+    if (!this.config.enabled) return 0;
+    if (trigger === 'memory_limit') {
+      return await this.cleanIdleSessions(0, 'memory_pressure');
+    }
+    return await this.cleanIdleSessions(
+      Math.min(this.config.idleTimeoutMs, this.config.wasmPressureIdleTimeoutMs),
+      'idle'
+    );
+  }
+
+  private async cleanIdleSessions(
+    idleTimeoutMs: number,
+    purpose: CleanupPurpose = 'idle'
+  ): Promise<number> {
     const sweepStart = Date.now();
-    const idleTimeoutMs = this.currentIdleTimeoutMs();
-    const candidates = await this.getIdleCandidates(idleTimeoutMs);
+    const candidates = await this.getIdleCandidates(idleTimeoutMs, purpose);
 
     if (candidates.length === 0) {
-      return;
+      return 0;
     }
 
     // Clean longest-idle first
@@ -441,7 +524,7 @@ export class SessionGCManager {
     let cleaned = 0;
     let skipped = 0;
     for (const { sessionId } of candidates) {
-      if (!(await this.isStillEligibleForGC(sessionId, idleTimeoutMs))) {
+      if (!(await this.isStillEligibleForGC(sessionId, idleTimeoutMs, purpose))) {
         skipped++;
         continue;
       }
@@ -464,6 +547,7 @@ export class SessionGCManager {
     this.deps.logger.debug(
       `[GC] Sweep completed: cleaned ${cleaned}/${candidates.length} sessions in ${sweepDuration}ms`
     );
+    return cleaned;
   }
 
   /**
@@ -513,6 +597,7 @@ export class SessionGCManager {
       platform: this.platform,
       thresholdBytes,
       commitThresholdBytes,
+      commitRefusalFloorBytes: WINDOWS_COMMIT_REFUSAL_FLOOR_BYTES,
       psiStallAvg10: DEFAULT_PSI_STALL_AVG10,
       cgroupHardFloorBytes: DEFAULT_CGROUP_HARD_FLOOR_BYTES,
     };
@@ -546,6 +631,7 @@ export class SessionGCManager {
       platform: this.platform,
       thresholdBytes,
       commitThresholdBytes,
+      commitRefusalFloorBytes: WINDOWS_COMMIT_REFUSAL_FLOOR_BYTES,
       psiStallAvg10: DEFAULT_PSI_STALL_AVG10,
       cgroupHardFloorBytes: DEFAULT_CGROUP_HARD_FLOOR_BYTES,
     };
@@ -580,9 +666,19 @@ export class SessionGCManager {
       )}`
     );
 
-    // Get all sessions sorted by idle time (longest idle first)
+    // Evict purely idle sessions before sessions with background work or active child processes,
+    // longest idle first within each tier.
     const sessions = this.getSessionsWithIdleTime();
-    sessions.sort((a, b) => b.idleMs - a.idleMs);
+    const deprioritized = await this.collectMemoryPressureDeprioritizedSessions(
+      sessions,
+      excludeSessionId
+    );
+    sessions.sort((a, b) => {
+      const tierDiff =
+        (deprioritized.has(a.sessionId) ? 1 : 0) - (deprioritized.has(b.sessionId) ? 1 : 0);
+      if (tierDiff !== 0) return tierDiff;
+      return b.idleMs - a.idleMs;
+    });
 
     const evictedSessionIds: SessionId[] = [];
     for (const { sessionId, idleMs } of sessions) {
@@ -594,7 +690,6 @@ export class SessionGCManager {
         continue;
       }
 
-      // Skip sessions with no idle time (just created)
       if (idleMs === 0) {
         continue;
       }
@@ -692,6 +787,7 @@ export class SessionGCManager {
         ? {
             availableCommitBytes: snapshot.availableCommitBytes,
             commitThresholdBytes,
+            commitRefusalFloorBytes: WINDOWS_COMMIT_REFUSAL_FLOOR_BYTES,
             commitLimitBytes: snapshot.commitLimitBytes,
             committedBytes: snapshot.committedBytes,
             // Both stay absent when page file growth could not be determined.
@@ -745,7 +841,8 @@ export class SessionGCManager {
     const commitText =
       snapshot.availableCommitBytes !== undefined
         ? `, commit headroom ${mb(snapshot.availableCommitBytes)}MB + ${growthText} ` +
-          `(threshold: ${mb(commitThresholdBytes)}MB)`
+          `(reclaim threshold: ${mb(commitThresholdBytes)}MB, refusal floor: ` +
+          `${mb(WINDOWS_COMMIT_REFUSAL_FLOOR_BYTES)}MB)`
         : '';
     return (
       `${Math.round(snapshot.availableMemoryBytes / 1024 / 1024)}MB available ` +
@@ -753,39 +850,53 @@ export class SessionGCManager {
     );
   }
 
-  /** The idle timeout for this sweep: shortened while the WebAssembly heap is near its limit. */
-  private currentIdleTimeoutMs(): number {
-    const heapBytes = this.deps.readWasmHeapBytes?.() ?? null;
-    if (heapBytes === null || heapBytes < this.config.wasmPressureHeapBytes) {
-      return this.config.idleTimeoutMs;
-    }
+  /** Live heap or linear memory past its pressure threshold. Each is compared with its own ceiling. */
+  private isUnderWasmPressure(): boolean {
+    const stats = this.deps.readWasmMemory?.() ?? null;
+    if (stats === null) return false;
+    const heapHigh = stats.liveHeapBytes >= this.config.wasmPressureHeapBytes;
+    const linearHigh =
+      stats.linearExceeded || stats.linearBytes >= this.config.wasmPressureLinearBytes;
+    if (!heapHigh && !linearHigh) return false;
     if (!this.wasmPressureLogged) {
       this.wasmPressureLogged = true;
+      const mib = (bytes: number) => Math.round(bytes / 1024 / 1024);
       this.deps.logger.warn(
-        `[GC] Loro WebAssembly heap is ${Math.round(heapBytes / 1024 / 1024)}MB; ` +
+        `[GC] Loro WebAssembly live heap ${mib(stats.liveHeapBytes)}MiB ` +
+          `(pressure at ${mib(this.config.wasmPressureHeapBytes)}MiB), linear ` +
+          `${mib(stats.linearBytes)}MiB (pressure at ${mib(this.config.wasmPressureLinearBytes)}MiB); ` +
           `collecting sessions idle for ${Math.round(this.config.wasmPressureIdleTimeoutMs / 1000)}s ` +
-          'until restart'
+          'and reclaiming Loro memory'
       );
     }
-    return Math.min(this.config.idleTimeoutMs, this.config.wasmPressureIdleTimeoutMs);
+    return true;
   }
 
   /**
    * Get idle sessions eligible for cleanup, sorted by idle time (longest idle first).
    */
   private async getIdleCandidates(
-    idleTimeoutMs: number
+    idleTimeoutMs: number,
+    purpose: CleanupPurpose = 'idle'
   ): Promise<Array<{ sessionId: SessionId; idleMs: number }>> {
     const sessions = this.getSessionsWithIdleTime();
     const candidates: Array<{ sessionId: SessionId; idleMs: number }> = [];
 
     for (const session of sessions) {
+      if (this.deps.getSessionLastActivity(session.sessionId) === undefined) {
+        continue;
+      }
       if (session.idleMs < idleTimeoutMs) {
         continue;
       }
 
       if (
-        !(await this.isEligibleForCleanup(session.sessionId, 'idle', session.idleMs, idleTimeoutMs))
+        !(await this.isEligibleForCleanup(
+          session.sessionId,
+          purpose,
+          session.idleMs,
+          idleTimeoutMs
+        ))
       ) {
         continue;
       }
@@ -793,7 +904,82 @@ export class SessionGCManager {
       candidates.push(session);
     }
 
-    return candidates;
+    if (purpose !== 'idle' || candidates.length === 0 || !this.deps.probeActiveChildProcesses) {
+      return candidates;
+    }
+
+    const probeTargets: ChildProcessProbeTarget[] = candidates
+      .filter((candidate) => candidate.idleMs < this.config.activeChildProcessMaxIdleMs)
+      .map((candidate) => ({
+        sessionId: candidate.sessionId,
+        lastActivityMs: this.deps.getSessionLastActivity(candidate.sessionId),
+      }));
+    if (probeTargets.length === 0) {
+      return candidates;
+    }
+
+    const childStates = await this.safeProbeActiveChildProcesses(probeTargets);
+    return candidates.filter((candidate) => {
+      const state = childStates.get(candidate.sessionId);
+      if (state === 'active' || state === 'pending' || state === 'unknown') {
+        this.deps.logger.debug(
+          `[GC] Sparing idle session ${candidate.sessionId} (idle ${Math.round(candidate.idleMs / 1000)}s): descendant processes ${state}`
+        );
+        return false;
+      }
+      return true;
+    });
+  }
+
+  private async collectMemoryPressureDeprioritizedSessions(
+    sessions: ReadonlyArray<{ sessionId: SessionId; idleMs: number }>,
+    excludeSessionId?: SessionId
+  ): Promise<Set<SessionId>> {
+    const deprioritized = new Set<SessionId>();
+    const probeTargets: ChildProcessProbeTarget[] = [];
+    for (const { sessionId, idleMs } of sessions) {
+      if (
+        idleMs === 0 ||
+        (excludeSessionId && sessionId === excludeSessionId) ||
+        this.deps.hasActiveTurn(sessionId) ||
+        this.deps.hasPendingUpdates(sessionId) ||
+        this.deps.isArchiveInFlight(sessionId)
+      ) {
+        continue;
+      }
+      const nativeWork = this.deps.getNativeWork(sessionId);
+      if (nativeWork === 'background') {
+        deprioritized.add(sessionId);
+      } else if (nativeWork === null && this.deps.probeActiveChildProcesses) {
+        probeTargets.push({
+          sessionId,
+          lastActivityMs: this.deps.getSessionLastActivity(sessionId),
+        });
+      }
+    }
+
+    if (probeTargets.length > 0 && this.deps.probeActiveChildProcesses) {
+      const childStates = await this.safeProbeActiveChildProcesses(probeTargets);
+      for (const { sessionId } of probeTargets) {
+        const state = childStates.get(sessionId);
+        if (state === 'active' || state === 'pending') {
+          deprioritized.add(sessionId);
+        }
+      }
+    }
+    return deprioritized;
+  }
+
+  private async safeProbeActiveChildProcesses(
+    targets: readonly ChildProcessProbeTarget[]
+  ): Promise<ReadonlyMap<SessionId, ChildProcessActivityState>> {
+    if (!this.deps.probeActiveChildProcesses) return new Map();
+    try {
+      return await this.deps.probeActiveChildProcesses(targets);
+    } catch (error) {
+      this.deps.logger.warn(`[GC] Active child process probe failed: ${formatErrorMessage(error)}`);
+      return new Map(targets.map(({ sessionId }) => [sessionId, 'unknown' as const]));
+    }
   }
 
   private getSessionsWithIdleTime(): Array<{ sessionId: SessionId; idleMs: number }> {
@@ -894,15 +1080,18 @@ export class SessionGCManager {
    */
   private async isStillEligibleForGC(
     sessionId: SessionId,
-    idleTimeoutMs: number
+    idleTimeoutMs: number,
+    purpose: CleanupPurpose = 'idle'
   ): Promise<boolean> {
     const lastActivity = this.deps.getSessionLastActivity(sessionId);
-    // No activity record: treat it as just created (idle 0), as candidate selection does.
-    const idleMs = lastActivity === undefined ? 0 : Date.now() - lastActivity;
-    if (lastActivity !== undefined && idleMs < idleTimeoutMs) {
+    if (lastActivity === undefined) {
+      return false;
+    }
+    const idleMs = Date.now() - lastActivity;
+    if (idleMs < idleTimeoutMs) {
       return false;
     }
 
-    return await this.isEligibleForCleanup(sessionId, 'idle', idleMs, idleTimeoutMs);
+    return await this.isEligibleForCleanup(sessionId, purpose, idleMs, idleTimeoutMs);
   }
 }

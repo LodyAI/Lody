@@ -5,14 +5,16 @@ import { usePlatformCapability } from '@lody/platform/react';
 import { API_BASE_URL } from '../lib';
 import { registerBuiltInCommands } from '../lib/commands';
 import { CommandShortcutHost } from '../lib/commands/shortcut-host';
-import { TodayCommandPlaceholder } from './today/today-command';
 import { rehydrateAvatarMemoryCacheFromPersistent } from '../lib/avatar-cache';
 import { languageAtom } from '../atoms/settings';
+import { currentWorkspaceSlugAtom } from '../atoms/workspace-context';
 import { maybeClearLodyCacheOnBoot, readPendingLocalClearMode } from '../lib/clear-local-cache';
 import { installAppActivityTracking } from '../lib/app-activity-gap';
 import { installClientLog } from '../lib/client-log';
+import { isAuxiliaryWindow } from '../lib/desktop-window';
+import { isElectronRenderer } from '../lib/electron';
 import { getIpcServices } from '../lib/electron-ipc-client';
-import { useSetAtom } from 'jotai';
+import { useAtomValue, useSetAtom } from 'jotai';
 import { installFocusModality } from '@lody/ui/focus-modality';
 import { installScrollbarPresence } from '@lody/ui/scrollbar-presence';
 import {
@@ -114,10 +116,20 @@ const AppInitializer = ({ children }: { children: React.ReactNode }) => {
   return (
     <>
       <CommandShortcutHost />
-      <TodayCommandPlaceholder />
+      <TodayWorkspaceSync />
       {children}
     </>
   );
 };
+
+/** Syncs the active workspace slug to Electron main for the global Today toggle shortcut. */
+function TodayWorkspaceSync() {
+  const workspace = useAtomValue(currentWorkspaceSlugAtom);
+  useEffect(() => {
+    if (!isElectronRenderer() || isAuxiliaryWindow()) return;
+    void getIpcServices()?.app.setActiveTodayWorkspace(workspace).catch(console.error);
+  }, [workspace]);
+  return null;
+}
 
 export default AppInitializer;

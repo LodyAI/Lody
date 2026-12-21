@@ -1,5 +1,5 @@
 import { E2eeMemberJoinSurface } from './e2ee-member-join';
-import { readMemberOffer } from '@/lib/e2ee-member-offer';
+import { readMemberOfferWithSecret } from '@/lib/e2ee-member-offer';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useCloudMutation, useCloudQueryState, usePlatformCapability } from '@lody/platform/react';
@@ -14,6 +14,8 @@ export interface WorkspaceJoinRequestSurfaceProps {
   token: string;
   onSignInRequested: () => void;
   onEmailVerificationRequested: () => void;
+  onSendEmailVerification?: () => Promise<void> | void;
+  onSwitchAccountRequested?: () => void;
   onWorkspaceRequested: (workspaceSlug: string | null, workspaceId?: string) => void;
   onHomeRequested: () => void;
 }
@@ -105,7 +107,8 @@ export function WorkspaceJoinRequestSurface(props: WorkspaceJoinRequestSurfacePr
   return <JoinInvitationSession key={props.token} {...props} />;
 }
 function JoinInvitationSession(props: WorkspaceJoinRequestSurfaceProps) {
-  const [offer] = useState(() => readMemberOffer(props.token));
-  if (offer) return <E2eeMemberJoinSurface {...props} offer={offer} />;
+  const [parsed] = useState(() => readMemberOfferWithSecret(props.token));
+  if (parsed)
+    return <E2eeMemberJoinSurface {...props} offer={parsed.offer} linkSecret={parsed.linkSecret} />;
   return <OrdinaryWorkspaceJoinRequestSurface {...props} />;
 }

@@ -16,6 +16,7 @@ import {
   MonitorSmartphone,
   Pencil,
   RefreshCw,
+  Search,
   type LucideIcon,
 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
@@ -44,16 +45,20 @@ import { Skeleton } from '@lody/ui/skeleton';
 import { Dialog } from '@/ui/dialog';
 import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import {
+  canAddProjectsToPickerMachine,
   describeBrowseError,
   getTailPriorityBreadcrumbs,
   splitBreadcrumbs,
   splitPathForTailPriority,
   useRemoteDirectoryPicker,
+  type RemoteDirectoryBrowseErrorView,
   type RemoteDirectoryBrowseStatus,
   type RemoteDirectoryOps,
   type RemoteDirectoryPickerArgs,
   type RemoteDirectoryPickerMachine,
 } from './use-remote-directory-picker';
+import { formatLocalProjectMachineSubtitle } from './local-project-machine-options';
+import { LocalAgentDisabledActions } from './local-agent-disabled-actions';
 import { MobileAddLocalProjectFlow } from './mobile-add-local-project-flow';
 import {
   RemoteDirectoryNewFolderAction,
@@ -64,6 +69,7 @@ export type {
   RemoteDirectoryOpResult,
   RemoteDirectoryOps,
   RemoteDirectoryPickerMachine,
+  RemoteDirectoryPickerMachineOwnership,
 } from './use-remote-directory-picker';
 
 /** Inside the panel a block is the region rung: a fill with no edge. */
@@ -196,6 +202,7 @@ const styles = stylex.create({
   machineOnline: { fontSize: text.footnoteSize, color: colors.success },
   machineOffline: { fontSize: text.footnoteSize, color: colors.secondaryLabel },
   ownerOnly: { fontSize: text.captionSize, color: colors.secondaryLabel },
+  machineAgentActions: { paddingInline: space[3], paddingBlock: space[1.5] },
 
   /** A message is a tint and a mark, never a bordered box. */
   message: {
@@ -223,6 +230,7 @@ const styles = stylex.create({
 
   pathBar: { display: 'flex', alignItems: 'center', gap: space[1], minHeight: '28px' },
   pathInput: { flexGrow: 1, minWidth: 0 },
+  searchIcon: { width: '14px', height: '14px', color: colors.tertiaryLabel },
   crumbs: {
     display: 'flex',
     flexGrow: 1,
@@ -446,12 +454,16 @@ export function RemoteDirectoryPicker(props: RemoteDirectoryPickerArgs) {
           machinesLoading={c.machinesLoading}
           blockedMachine={c.blockedMachine}
           onSelect={c.selectMachine}
+          onSelectWhenOnline={c.selectMachineWhenOnline}
         />
       ) : (
         <BrowseStep
           selectionOnly={props.selectionOnly}
           roots={c.roots}
           current={c.current}
+          entryQuery={c.entryQuery}
+          visibleEntries={c.visibleEntries}
+          onEntryQueryChange={c.setEntryQuery}
           status={c.status}
           errorView={errorView}
           loadingMore={c.loadingMore}
@@ -459,6 +471,7 @@ export function RemoteDirectoryPicker(props: RemoteDirectoryPickerArgs) {
           pathDraft={c.pathDraft}
           adding={c.adding}
           addError={c.addError}
+          homeFolderConfirmPending={c.homeFolderConfirmPending}
           creating={c.creating}
           newFolderAction={<RemoteDirectoryNewFolderAction controller={c} />}
           newFolderControl={<RemoteDirectoryNewFolderControl controller={c} />}
@@ -486,11 +499,13 @@ function MachineStep({
   machinesLoading,
   blockedMachine,
   onSelect,
+  onSelectWhenOnline,
 }: {
   machines: RemoteDirectoryPickerMachine[];
   machinesLoading: boolean;
   blockedMachine: RemoteDirectoryPickerMachine | null;
   onSelect: (machineId: RemoteDirectoryPickerMachine['id']) => void;
+  onSelectWhenOnline: (machineId: RemoteDirectoryPickerMachine['id']) => void;
 }) {
   const { t } = useTranslation();
   if (machinesLoading) {
@@ -523,7 +538,8 @@ function MachineStep({
       {blockedMachine ? <MachineOwnerNotice machine={blockedMachine} /> : null}
       <ul {...stylex.props(styles.list, styles.machineList)}>
         {machines.map((machine) => {
-          const unavailable = machine.canAddProjects && !machine.online;
+          const canAddProjects = canAddProjectsToPickerMachine(machine);
+          const unavailable = canAddProjects && !machine.online;
           return (
             <li key={machine.id}>
               <button
@@ -537,16 +553,7 @@ function MachineStep({
                 <span {...stylex.props(styles.machineText)}>
                   <span {...stylex.props(styles.machineName, styles.truncate)}>{machine.name}</span>
                   <span {...stylex.props(styles.machineMeta, styles.truncate)}>
-                    {machine.canAddProjects
-                      ? t('localProjects.add.yourMachine', 'Your machine')
-                      : machine.ownerName
-                        ? t('localProjects.add.ownedBy', 'Owned by {{owner}}', {
-                            owner: machine.ownerName,
-                          })
-                        : t(
-                            'localProjects.add.ownedByWorkspaceMember',
-                            'Owned by another workspace member'
-                          )}
+                    {formatLocalProjectMachineSubtitle(machine, t)}
                   </span>
                 </span>
                 <span {...stylex.props(styles.machineStatus)}>
@@ -555,15 +562,17 @@ function MachineStep({
                   >
                     {machine.online
                       ? t('localProjects.add.online', 'Online')
-                      : t('localProjects.add.offline', 'Offline')}
+                      : machine.localAgentOff
+                        ? t('localAgent.disabled.title', 'Local agent is off')
+                        : t('localProjects.add.offline', 'Offline')}
                   </span>
-                  {!machine.canAddProjects ? (
+                  {!canAddProjects ? (
                     <span {...stylex.props(styles.ownerOnly)}>
                       {t('localProjects.add.ownerOnly', 'Owner only')}
                     </span>
                   ) : null}
                 </span>
-                {machine.canAddProjects ? (
+                {canAddProjects ? (
                   <ChevronRight
                     {...stylex.props(
                       styles.icon16,
@@ -576,6 +585,11 @@ function MachineStep({
                   <Lock {...stylex.props(styles.icon16, styles.hint)} aria-hidden />
                 )}
               </button>
+              {machine.localAgentOff ? (
+                <div {...stylex.props(styles.machineAgentActions)}>
+                  <LocalAgentDisabledActions onReady={() => onSelectWhenOnline(machine.id)} />
+                </div>
+              ) : null}
             </li>
           );
         })}
@@ -586,15 +600,16 @@ function MachineStep({
 
 function MachineOwnerNotice({ machine }: { machine: RemoteDirectoryPickerMachine }) {
   const { t } = useTranslation();
+  const ownerName = machine.ownership.kind === 'teammate' ? machine.ownership.ownerName : null;
   return (
     <div role="alert" {...stylex.props(styles.message, styles.messageWarning)}>
       <Lock {...stylex.props(styles.icon14, styles.messageMark, styles.markWarning)} aria-hidden />
       <span>
-        {machine.ownerName
+        {ownerName
           ? t(
               'localProjects.add.ownerRequired',
               'This machine belongs to {{owner}}. Only {{owner}} can add a project from it.',
-              { owner: machine.ownerName }
+              { owner: ownerName }
             )
           : t(
               'localProjects.add.ownerRequiredUnknown',
@@ -609,6 +624,9 @@ function BrowseStep({
   selectionOnly,
   roots,
   current,
+  entryQuery,
+  visibleEntries,
+  onEntryQueryChange,
   status,
   errorView,
   loadingMore,
@@ -616,6 +634,7 @@ function BrowseStep({
   pathDraft,
   adding,
   addError,
+  homeFolderConfirmPending,
   creating,
   newFolderAction,
   newFolderControl,
@@ -636,13 +655,17 @@ function BrowseStep({
   selectionOnly?: boolean;
   roots: LocalProjectBrowseRootsResult | null;
   current: LocalProjectBrowseDirectoryResult | null;
+  entryQuery: string;
+  visibleEntries: readonly LocalProjectBrowseDirectoryEntry[];
+  onEntryQueryChange: (query: string) => void;
   status: RemoteDirectoryBrowseStatus;
-  errorView: { icon: LucideIcon; title: string; description: string } | null;
+  errorView: RemoteDirectoryBrowseErrorView | null;
   loadingMore: boolean;
   editingPath: boolean;
   pathDraft: string;
   adding: boolean;
   addError: string | null;
+  homeFolderConfirmPending: boolean;
   creating: boolean;
   newFolderAction: ReactNode;
   newFolderControl: ReactNode;
@@ -768,6 +791,35 @@ function BrowseStep({
         </div>
       ) : null}
 
+      {/* Filter: narrows the current folder's subfolders by name. */}
+      <Input
+        size="small"
+        enterKeyHint="go"
+        autoComplete="off"
+        spellCheck={false}
+        leading={<Search {...stylex.props(styles.searchIcon)} aria-hidden="true" />}
+        aria-label={t('localProjects.add.searchFolders', 'Search folders')}
+        placeholder={t('localProjects.add.searchFolders', 'Search folders')}
+        value={entryQuery}
+        disabled={!current}
+        onChange={(e) => onEntryQueryChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            // Opens the best match, the same as clicking its row.
+            const first = visibleEntries.find((entry) => entry.error !== 'unreadable');
+            if (entryQuery.trim() && first) {
+              e.preventDefault();
+              onEntryClick(first);
+            }
+          } else if (e.key === 'Escape' && entryQuery) {
+            // Clears the query first; a second Escape closes the dialog.
+            e.preventDefault();
+            e.stopPropagation();
+            onEntryQueryChange('');
+          }
+        }}
+      />
+
       {/* List */}
       <div {...withClassName(stylex.props(styles.directory, styles.scroll), 'scrollbar-pro')}>
         {initialLoading ? (
@@ -779,10 +831,14 @@ function BrowseStep({
             title={errorView.title}
             description={errorView.description}
             action={
-              <Button type="button" variant="secondary" size="small" onClick={onRetry}>
-                <RefreshCw {...stylex.props(styles.icon14)} />
-                {t('common.retry', 'Retry')}
-              </Button>
+              errorView.localAgentDisabled ? (
+                <LocalAgentDisabledActions onReady={onRetry} />
+              ) : (
+                <Button type="button" variant="secondary" size="small" onClick={onRetry}>
+                  <RefreshCw {...stylex.props(styles.icon14)} />
+                  {t('common.retry', 'Retry')}
+                </Button>
+              )
             }
           />
         ) : current ? (
@@ -808,8 +864,20 @@ function BrowseStep({
               <li {...stylex.props(styles.emptyFolder)}>
                 {t('localProjects.add.emptyFolder', 'This folder has no subfolders.')}
               </li>
+            ) : visibleEntries.length === 0 ? (
+              <li {...stylex.props(styles.emptyFolder)} role="status">
+                {current.truncated
+                  ? t(
+                      'localProjects.add.noMatchingFoldersLoaded',
+                      'No loaded folders match “{{query}}”. Load more to search the rest.',
+                      { query: entryQuery.trim() }
+                    )
+                  : t('localProjects.add.noMatchingFolders', 'No folders match “{{query}}”.', {
+                      query: entryQuery.trim(),
+                    })}
+              </li>
             ) : (
-              current.entries.map((entry) => (
+              visibleEntries.map((entry) => (
                 <li key={entry.absolutePath}>
                   <EntryRow entry={entry} onClick={() => onEntryClick(entry)} />
                 </li>
@@ -842,6 +910,17 @@ function BrowseStep({
       {/* Footer */}
       <div {...stylex.props(styles.footer)}>
         {newFolderControl}
+        {homeFolderConfirmPending ? (
+          <p role="alert" {...stylex.props(styles.message, styles.messageWarning)}>
+            <AlertTriangle
+              {...stylex.props(styles.icon14, styles.messageMark, styles.markWarning)}
+            />
+            {t(
+              'localProjects.add.homeFolderWarning',
+              'This is your home folder. An agent working here can reach all of your files. Open the folder you want to work in, or press again to use the home folder anyway.'
+            )}
+          </p>
+        ) : null}
         {addError ? (
           <p {...stylex.props(styles.message, styles.messageError)}>
             <AlertTriangle {...stylex.props(styles.icon14, styles.messageMark)} />
@@ -891,9 +970,13 @@ function BrowseStep({
               ) : (
                 <FolderPlus {...stylex.props(styles.icon16)} />
               )}
-              {selectionOnly
-                ? t('settings.projectGroups.selectFolder')
-                : t('localProjects.add.useThisFolder', 'Add')}
+              {homeFolderConfirmPending
+                ? selectionOnly
+                  ? t('settings.projectGroups.selectHomeFolderAnyway')
+                  : t('localProjects.add.addHomeFolderAnyway', 'Add home folder anyway')
+                : selectionOnly
+                  ? t('settings.projectGroups.selectFolder')
+                  : t('localProjects.add.useThisFolder', 'Add')}
             </Button>
           </div>
         </div>
@@ -992,6 +1075,7 @@ export interface AddLocalProjectDialogProps {
   machines: RemoteDirectoryPickerMachine[];
   machinesLoading?: boolean;
   initialMachineId?: RemoteDirectoryPickerArgs['initialMachineId'];
+  initialPath?: RemoteDirectoryPickerArgs['initialPath'];
   ops: RemoteDirectoryOps;
   onAdded: RemoteDirectoryPickerArgs['onAdded'];
   onLocateRegistered?: RemoteDirectoryPickerArgs['onLocateRegistered'];
@@ -1009,6 +1093,7 @@ export function AddLocalProjectDialog({
   machines,
   machinesLoading,
   initialMachineId,
+  initialPath,
   ops,
   onAdded,
   onLocateRegistered,
@@ -1040,6 +1125,7 @@ export function AddLocalProjectDialog({
             machines={machines}
             machinesLoading={machinesLoading}
             initialMachineId={initialMachineId}
+            initialPath={initialPath}
             ops={ops}
             onAdded={onAdded}
             onLocateRegistered={onLocateRegistered}
@@ -1060,6 +1146,7 @@ export function AddLocalProjectDialog({
           machines={machines}
           machinesLoading={machinesLoading}
           initialMachineId={initialMachineId}
+          initialPath={initialPath}
           ops={ops}
           onAdded={onAdded}
           onLocateRegistered={onLocateRegistered}

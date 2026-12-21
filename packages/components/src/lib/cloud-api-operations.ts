@@ -1,3 +1,12 @@
+import { z } from 'zod';
+import { CodeCollabV3TrustedRemoteContextSchema } from '@lody/shared/code-collab-v3';
+import {
+  decodeExternalList,
+  decodeExternalObject,
+  formatBoundaryDecodeDiagnostic,
+  type BoundaryDecodeDiagnostic,
+} from '@lody/shared/boundary-decode';
+import { recordClientLog } from './client-log';
 import type { PushRegistration } from './push-notifications';
 import {
   defineCloudAction,
@@ -6,9 +15,20 @@ import {
   definePublicCloudQuery,
   type CloudAction,
   type CloudMutation,
+  type CloudOperationDecoder,
   type CloudQuery,
   type PlatformCapability,
 } from '@lody/platform';
+import {
+  CompleteSyncLogUploadReplySchema,
+  RequestSyncLogUploadUrlReplySchema,
+  SyncLogUploadRequestSchema,
+  type CompleteSyncLogUploadInput,
+  type CompleteSyncLogUploadReply,
+  type RequestSyncLogUploadUrlInput,
+  type RequestSyncLogUploadUrlReply,
+  type SyncLogUploadRequest,
+} from '@lody/shared/sync-diagnostics';
 import type { FunctionArgs, FunctionReference, FunctionReturnType } from 'convex/server';
 import type { MachinePairingView } from '@lody/shared';
 
@@ -105,12 +125,14 @@ function capabilityForOperation(name: string): PlatformCapability {
   if (name.startsWith('workspaceMembers:')) return 'teamSharing';
   if (name.startsWith('e2eeMachineSharing:')) return 'teamSharing';
   if (name.startsWith('promptShortcuts:')) return 'cloudAccount';
+  if (name.startsWith('feedback:')) return 'bugReport';
   if (name.startsWith('billing:') || name.startsWith('referrals:')) return 'billing';
   if (name.startsWith('usage:')) return 'usageAnalytics';
   if (name.startsWith('github:') || name.startsWith('githubPersonalAuthorization:'))
     return 'githubIntegration';
-  if (name.startsWith('activity:')) return 'telemetry';
+  if (name.startsWith('activity:') || name.startsWith('syncDiagnostics:')) return 'telemetry';
   if (name.startsWith('deviceAuth:') || name === 'auth:getUserById') return 'cloudAccount';
+  if (name.startsWith('cloudMachines:')) return 'cloudAccount';
   if (name.startsWith('auth:')) return 'multiWorkspace';
   if (name.startsWith('machineCredentials:') || name.startsWith('machinePairing:')) {
     return 'remoteMachines';
@@ -123,28 +145,288 @@ function capabilityForOperation(name: string): PlatformCapability {
   throw new Error(`Cloud operation ${JSON.stringify(name)} has no capability assignment`);
 }
 
+function reportCloudBoundaryDiagnostic(diagnostic: BoundaryDecodeDiagnostic): void {
+  const summary = formatBoundaryDecodeDiagnostic(diagnostic);
+  console.warn(`[CloudBoundary] ${summary}`);
+  recordClientLog('warn', 'boundary.decode', summary, {
+    boundary: diagnostic.boundary,
+    kind: diagnostic.kind,
+    droppedCount: diagnostic.droppedCount,
+    totalCount: diagnostic.totalCount,
+    issueCount: diagnostic.issueCount,
+  });
+}
+
+function listDecoder<T>(boundary: string, itemSchema: z.ZodType<T>): CloudOperationDecoder<T[]> {
+  return (raw) => {
+    const decoded = decodeExternalList(boundary, itemSchema, raw, {
+      onDiagnostic: reportCloudBoundaryDiagnostic,
+    });
+    return decoded.ok ? { ok: true, data: decoded.data } : decoded;
+  };
+}
+
+function objectDecoder<T>(boundary: string, schema: z.ZodType<T>): CloudOperationDecoder<T> {
+  return (raw) =>
+    decodeExternalObject(boundary, schema, raw, {
+      onDiagnostic: reportCloudBoundaryDiagnostic,
+    });
+}
+
+const UserFeedbackItemSchema = z.object({
+  id: z.string().min(1),
+  source: z.enum(['app', 'mcp', 'cli']),
+  description: z.string(),
+  status: z.enum(['open', 'in_progress', 'fixed', 'wontfix']),
+  publicPrUrl: z.string().nullable(),
+  publicPrNumber: z.number().nullable(),
+  fixedInVersion: z.string().nullable(),
+  note: z.string().nullable(),
+  hasDiagnostics: z.boolean(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+
+const E2eeMemberWorkspaceSchema = z
+  .object({
+    id: z.string().min(1),
+    name: z.string(),
+    slug: z.string(),
+    contentMode: z.literal('e2ee'),
+    contentModeVersion: z.number(),
+    cryptoOrgId: z.string(),
+    genesisHash: z.string(),
+    role: z.enum(['owner', 'admin', 'member', 'guest']),
+    members: z.array(
+      z
+        .object({
+          id: z.string().min(1),
+          userId: z.string().min(1),
+          role: z.string(),
+          user: z
+            .object({
+              id: z.string().min(1),
+              name: z.string(),
+              email: z.string(),
+              image: z.string().optional(),
+            })
+            .passthrough(),
+        })
+        .passthrough()
+    ),
+  })
+  .passthrough();
+
+const WorkspaceDirectoryMemberSchema = z
+  .object({
+    userId: z.string().min(1),
+    name: z.string().nullable(),
+    image: z.string().nullable(),
+  })
+  .passthrough();
+
+const VisibleLocalProjectSchema = z
+  .object({
+    machineId: z.string().min(1),
+    localProjectId: z.string().min(1),
+    ownerUserId: z.string().min(1),
+    sharedWithTeam: z.boolean(),
+    updatedAt: z.number(),
+  })
+  .passthrough();
+
+const VisibleMachineSchema = z
+  .object({
+    machineId: z.string().min(1),
+    ownerUserId: z.string().min(1),
+    sharedWithTeam: z.boolean(),
+    updatedAt: z.number(),
+  })
+  .passthrough();
+
+const CloudMachineShapeSchema = z.enum(['m-4', 'm-8', 'b-16']);
+
+const CloudMachineProvisionStageSchema = z.enum([
+  'creating_volume',
+  'creating_machine',
+  'booting_daemon',
+  'waiting_for_online',
+]);
+
+const CloudMachineWorkspaceAccessSchema = z.object({
+  workspaceId: z.string(),
+  supported: z.boolean(),
+  unsupportedReason: z.literal('e2ee_workspace').optional(),
+  status: z.enum(['none', 'invited', 'active', 'revoked']),
+  maxMachines: z.number(),
+  activeMachineCount: z.number(),
+  readyMachineCount: z.number().optional(),
+  provisioningMachineCount: z.number().optional(),
+  defaultShape: CloudMachineShapeSchema,
+  allowedShapes: z.array(CloudMachineShapeSchema),
+  region: z.string().optional().default(''),
+  activatedAt: z.number().nullable(),
+});
+
+const CloudMachineSummarySchema = z.object({
+  id: z.string().min(1),
+  workspaceId: z.string(),
+  lodyMachineId: z.string().min(1),
+  displayName: z.string(),
+  shape: CloudMachineShapeSchema,
+  appliedShape: CloudMachineShapeSchema.nullable(),
+  lifecycleState: z.enum([
+    'provisioning',
+    'ready',
+    'updating_spec',
+    'error',
+    'removing',
+    'removed',
+  ]),
+  powerState: z.enum(['asleep', 'waking', 'awake', 'stopping', 'unknown']),
+  provisionStage: CloudMachineProvisionStageSchema.optional().nullable().default(null),
+  provisionStartedAt: z.number().optional().nullable().default(null),
+  region: z.string().optional().default(''),
+  lastWokenAt: z.number().nullable(),
+  lastError: z.string().nullable(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+
+const CloudMachineRedeemReplySchema = z
+  .object({
+    ok: z.literal(true),
+    access: CloudMachineWorkspaceAccessSchema,
+  })
+  .passthrough();
+
+const CloudMachineMutationReplySchema = z
+  .object({
+    machine: CloudMachineSummarySchema,
+  })
+  .passthrough();
+
+const CloudMachineEnsureAwakeReplySchema = z
+  .object({
+    status: z.enum(['awake', 'waking']),
+    powerState: z.enum(['asleep', 'waking', 'awake', 'stopping', 'unknown']),
+    machine: CloudMachineSummarySchema,
+    wakeOperationId: z.string().optional(),
+    wakeTelemetryReceipt: z.string().optional(),
+  })
+  .passthrough();
+
+const MachineSessionAccessSchema = z
+  .object({
+    machineId: z.string().min(1),
+    readSharedSessionIds: z.array(z.string()),
+    // Keep malformed advertisements distinct from an older Host that omitted the field.
+    codeCollabV3StreamsContext: CodeCollabV3TrustedRemoteContextSchema.nullable()
+      .optional()
+      .catch(null),
+    canManage: z.boolean(),
+  })
+  .passthrough();
+
+const CloudInboxItemSchema = z
+  .object({
+    _id: z.string().min(1),
+    kind: z.enum(['session_completed', 'permission_requested', 'sharing_review']),
+    title: z.string().optional(),
+    route: z.string().optional(),
+    requestKind: z.enum(['permission', 'ask_user_question']).optional(),
+    toolLabel: z.string().optional(),
+    updatedAt: z.number(),
+    readAt: z.number().optional(),
+  })
+  .passthrough();
+
+const WorkspaceAccessSchema = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('unauthenticated') }).passthrough(),
+  z.object({ status: z.literal('not_found') }).passthrough(),
+  z
+    .object({
+      status: z.literal('not_member'),
+      organizationId: z.string().min(1),
+    })
+    .passthrough(),
+  z
+    .object({
+      status: z.literal('member'),
+      organizationId: z.string().min(1),
+    })
+    .passthrough(),
+]);
+
+const InvitationPreviewSchema = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('unavailable') }).passthrough(),
+  z
+    .object({
+      status: z.literal('available'),
+      organizationName: z.string(),
+      inviterName: z.string().nullable(),
+      recipientEmailMasked: z.string(),
+      recipientMatchesSession: z.boolean().nullable(),
+      role: z.string(),
+    })
+    .passthrough(),
+]);
+
+const WorkspaceJoinLinkPreviewSchema = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('unavailable') }).passthrough(),
+  z
+    .object({
+      status: z.literal('available'),
+      workspaceName: z.string(),
+      workspaceSlug: z.string().nullable(),
+      expiresAt: z.number(),
+      viewer: z
+        .object({
+          email: z.string(),
+          emailVerified: z.boolean(),
+          alreadyMember: z.boolean(),
+          request: z
+            .object({
+              status: z.enum(['pending', 'approved', 'rejected']),
+              reason: z.string(),
+            })
+            .passthrough()
+            .nullable(),
+        })
+        .passthrough()
+        .nullable(),
+    })
+    .passthrough(),
+]);
+
 const query = <Reference extends FunctionReference<'query'>>(
-  name: string
+  name: string,
+  decode?: CloudOperationDecoder<FunctionReturnType<Reference>>
 ): QueryDescriptor<Reference> =>
   defineCloudQuery<FunctionArgs<Reference>, FunctionReturnType<Reference>>(
     capabilityForOperation(name),
-    name
+    name,
+    decode
   );
 
 const mutation = <Reference extends FunctionReference<'mutation'>>(
-  name: string
+  name: string,
+  decode?: CloudOperationDecoder<FunctionReturnType<Reference>>
 ): MutationDescriptor<Reference> =>
   defineCloudMutation<FunctionArgs<Reference>, FunctionReturnType<Reference>>(
     capabilityForOperation(name),
-    name
+    name,
+    decode
   );
 
 const action = <Reference extends FunctionReference<'action'>>(
-  name: string
+  name: string,
+  decode?: CloudOperationDecoder<FunctionReturnType<Reference>>
 ): ActionDescriptor<Reference> =>
   defineCloudAction<FunctionArgs<Reference>, FunctionReturnType<Reference>>(
     capabilityForOperation(name),
-    name
+    name,
+    decode
   );
 
 /**
@@ -154,13 +436,30 @@ const action = <Reference extends FunctionReference<'action'>>(
  */
 export const cloudOperations = {
   analytics: {
-    getUsageSharing: defineCloudQuery<{ accountId: string }, boolean>(
+    getUsageSharing: defineCloudQuery<Record<string, never>, boolean>(
       'telemetry',
       'analytics:getUsageSharing'
     ),
-    setUsageSharing: defineCloudMutation<{ enabled: boolean; accountId: string }, null>(
+    setUsageSharing: defineCloudMutation<{ enabled: boolean }, null>(
       'telemetry',
       'analytics:setUsageSharing'
+    ),
+  },
+  syncDiagnostics: {
+    listPendingRequests: defineCloudQuery<{ workspaceId: string }, SyncLogUploadRequest[]>(
+      'telemetry',
+      'syncDiagnostics:listPendingRequests',
+      listDecoder('convex.syncDiagnostics.listPendingRequests', SyncLogUploadRequestSchema)
+    ),
+    requestUploadUrl: defineCloudAction<RequestSyncLogUploadUrlInput, RequestSyncLogUploadUrlReply>(
+      'telemetry',
+      'syncDiagnostics:requestUploadUrl',
+      objectDecoder('convex.syncDiagnostics.requestUploadUrl', RequestSyncLogUploadUrlReplySchema)
+    ),
+    completeRequest: defineCloudMutation<CompleteSyncLogUploadInput, CompleteSyncLogUploadReply>(
+      'telemetry',
+      'syncDiagnostics:completeRequest',
+      objectDecoder('convex.syncDiagnostics.completeRequest', CompleteSyncLogUploadReplySchema)
     ),
   },
   e2eeMachineSharing: {
@@ -187,7 +486,12 @@ export const cloudOperations = {
     claim: query<ConvexApi['e2eeJoinMailbox']['claim']>('e2eeJoinMailbox:claim'),
   },
   e2eeMembers: {
-    workspaces: query<ConvexApi['e2eeMembers']['workspaces']>('e2eeMembers:workspaces'),
+    claim: query<ConvexApi['e2eeMembers']['claim']>('e2eeMembers:claim'),
+    pending: query<ConvexApi['e2eeMembers']['pending']>('e2eeMembers:pending'),
+    workspaces: query<ConvexApi['e2eeMembers']['workspaces']>(
+      'e2eeMembers:workspaces',
+      listDecoder('convex.e2eeMembers.workspaces', E2eeMemberWorkspaceSchema)
+    ),
     preview: definePublicCloudQuery<
       import('@lody/cloud-api').E2eeMemberRequests['preview'],
       import('@lody/cloud-api').E2eeMemberReplies['preview']
@@ -263,21 +567,28 @@ export const cloudOperations = {
       ConvexApi['activity']['recordMyWorkspaceDailyActiveUser']
     >('activity:recordMyWorkspaceDailyActiveUser'),
   },
-  workspaceMembers: { list: query<ConvexApi['workspaceMembers']['list']>('workspaceMembers:list') },
+  workspaceMembers: {
+    list: query<ConvexApi['workspaceMembers']['list']>(
+      'workspaceMembers:list',
+      listDecoder('convex.workspaceMembers.list', WorkspaceDirectoryMemberSchema)
+    ),
+  },
   auth: {
     transferWorkspaceOwnership: mutation<ConvexApi['auth']['transferWorkspaceOwnership']>(
       'auth:transferWorkspaceOwnership'
     ),
     getInvitationPreview: definePublicCloudQuery<{ invitationId: string }, InvitationPreview>(
       'multiWorkspace',
-      'auth:getInvitationPreview'
+      'auth:getInvitationPreview',
+      objectDecoder('convex.auth.getInvitationPreview', InvitationPreviewSchema)
     ),
     getMyWorkspaceMembershipFingerprint: query<
       ConvexApi['auth']['getMyWorkspaceMembershipFingerprint']
     >('auth:getMyWorkspaceMembershipFingerprint'),
     getUserById: query<ConvexApi['auth']['getUserById']>('auth:getUserById'),
     getWorkspaceAccessBySlug: query<ConvexApi['auth']['getWorkspaceAccessBySlug']>(
-      'auth:getWorkspaceAccessBySlug'
+      'auth:getWorkspaceAccessBySlug',
+      objectDecoder('convex.auth.getWorkspaceAccessBySlug', WorkspaceAccessSchema)
     ),
     isWorkspaceSlugAvailable: query<ConvexApi['auth']['isWorkspaceSlugAvailable']>(
       'auth:isWorkspaceSlugAvailable'
@@ -304,7 +615,8 @@ export const cloudOperations = {
   inbox: {
     listMine: defineCloudQuery<{ workspaceId: string; limit?: number }, CloudInboxItem[]>(
       'teamSharing',
-      'inbox:listMine'
+      'inbox:listMine',
+      listDecoder('convex.inbox.listMine', CloudInboxItemSchema)
     ),
     getSharingReviewState: defineCloudQuery<{ workspaceId: string }, SharingReviewState | null>(
       'teamSharing',
@@ -453,7 +765,8 @@ export const cloudOperations = {
   },
   localProjects: {
     listVisibleLocalProjects: query<ConvexApi['localProjects']['listVisibleLocalProjects']>(
-      'localProjects:listVisibleLocalProjects'
+      'localProjects:listVisibleLocalProjects',
+      listDecoder('convex.localProjects.listVisibleLocalProjects', VisibleLocalProjectSchema)
     ),
     setLocalProjectSharedWithTeam: mutation<
       ConvexApi['localProjects']['setLocalProjectSharedWithTeam']
@@ -482,17 +795,70 @@ export const cloudOperations = {
   },
   machines: {
     listSessionAccess: query<ConvexApi['machines']['listSessionAccess']>(
-      'machines:listSessionAccess'
+      'machines:listSessionAccess',
+      listDecoder('convex.machines.listSessionAccess', MachineSessionAccessSchema)
     ),
     setSessionReadSharedWithTeam: mutation<ConvexApi['machines']['setSessionReadSharedWithTeam']>(
       'machines:setSessionReadSharedWithTeam'
     ),
     listVisibleMachines: query<ConvexApi['machines']['listVisibleMachines']>(
-      'machines:listVisibleMachines'
+      'machines:listVisibleMachines',
+      listDecoder('convex.machines.listVisibleMachines', VisibleMachineSchema)
     ),
     setMachineSharedWithTeam: mutation<ConvexApi['machines']['setMachineSharedWithTeam']>(
       'machines:setMachineSharedWithTeam'
     ),
+  },
+  cloudMachines: {
+    getWorkspaceAccess: query<ConvexApi['cloudMachines']['getWorkspaceAccess']>(
+      'cloudMachines:getWorkspaceAccess',
+      objectDecoder('convex.cloudMachines.getWorkspaceAccess', CloudMachineWorkspaceAccessSchema)
+    ),
+    listReadyForWorkspace: query<ConvexApi['cloudMachines']['listReadyForWorkspace']>(
+      'cloudMachines:listReadyForWorkspace',
+      listDecoder('convex.cloudMachines.listReadyForWorkspace', CloudMachineSummarySchema)
+    ),
+    redeemAccessSignature: mutation<ConvexApi['cloudMachines']['redeemAccessSignature']>(
+      'cloudMachines:redeemAccessSignature',
+      objectDecoder('convex.cloudMachines.redeemAccessSignature', CloudMachineRedeemReplySchema)
+    ),
+    provision: action<ConvexApi['cloudMachines']['provision']>(
+      'cloudMachines:provision',
+      objectDecoder('convex.cloudMachines.provision', CloudMachineMutationReplySchema)
+    ),
+    startProvision: action<ConvexApi['cloudMachines']['startProvision']>(
+      'cloudMachines:startProvision',
+      objectDecoder('convex.cloudMachines.startProvision', CloudMachineMutationReplySchema)
+    ),
+    ensureAwake: action<ConvexApi['cloudMachines']['ensureAwake']>(
+      'cloudMachines:ensureAwake',
+      objectDecoder('convex.cloudMachines.ensureAwake', CloudMachineEnsureAwakeReplySchema)
+    ),
+    reportWakeClientMilestone: mutation<ConvexApi['cloudMachines']['reportWakeClientMilestone']>(
+      'cloudMachines:reportWakeClientMilestone'
+    ),
+    updateSpec: action<ConvexApi['cloudMachines']['updateSpec']>(
+      'cloudMachines:updateSpec',
+      objectDecoder('convex.cloudMachines.updateSpec', CloudMachineMutationReplySchema)
+    ),
+    sleep: action<ConvexApi['cloudMachines']['sleep']>(
+      'cloudMachines:sleep',
+      objectDecoder('convex.cloudMachines.sleep', CloudMachineMutationReplySchema)
+    ),
+    remove: action<ConvexApi['cloudMachines']['remove']>('cloudMachines:remove'),
+    upsertScheduleAlarm: mutation<ConvexApi['cloudMachines']['upsertScheduleAlarm']>(
+      'cloudMachines:upsertScheduleAlarm'
+    ),
+    deleteScheduleAlarm: mutation<ConvexApi['cloudMachines']['deleteScheduleAlarm']>(
+      'cloudMachines:deleteScheduleAlarm'
+    ),
+  },
+  feedback: {
+    listMine: query<ConvexApi['feedback']['listMine']>(
+      'feedback:listMine',
+      listDecoder('convex.feedback.listMine', UserFeedbackItemSchema)
+    ),
+    submit: mutation<ConvexApi['feedback']['submit']>('feedback:submit'),
   },
   usage: {
     getWorkspaceUsageCalendar: query<ConvexApi['usage']['getWorkspaceUsageCalendar']>(
@@ -511,7 +877,8 @@ export const cloudOperations = {
   workspaceJoinRequests: {
     getLinkPreview: definePublicCloudQuery<{ token: string }, WorkspaceJoinLinkPreview>(
       'teamSharing',
-      'workspaceJoinRequests:getLinkPreview'
+      'workspaceJoinRequests:getLinkPreview',
+      objectDecoder('convex.workspaceJoinRequests.getLinkPreview', WorkspaceJoinLinkPreviewSchema)
     ),
     getOwnerState: defineCloudQuery<{ workspaceId: string }, WorkspaceJoinOwnerState>(
       'teamSharing',

@@ -30,15 +30,21 @@ vi.mock('@tanstack/react-router', () => ({
 }));
 vi.mock('jotai', async (original) => ({
   ...(await original<typeof import('jotai')>()),
+  useAtomValue: (key: string) => state.atoms.get(key) ?? false,
   useSetAtom: (key: string) => (value: unknown) => {
     state.atoms.set(key, value);
   },
 }));
 vi.mock('../src/atoms', () => ({
+  lodyAgentFeatureEnabledAtom: 'lody-agent-enabled',
+  settingsPluginTargetAtom: 'plugin',
   settingsActiveTabAtom: 'tab',
   settingsDialogOpenAtom: 'open',
   settingsSelectedMachineIdAtom: 'machine',
   settingsSelectedProjectKeyAtom: 'project',
+  settingsMachineOwnerFilterAtom: 'owner',
+  settingsContextAtom: 'context',
+  parseEncryptionSettingsSection: () => undefined,
 }));
 // The route fixture represents an admitted ordinary workspace; admission behavior
 // is exercised by workspace-legacy-queries.test.tsx, not the OAuth handoff assertions.

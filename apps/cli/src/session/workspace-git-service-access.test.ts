@@ -61,11 +61,7 @@ describe('WorkspaceGitService', () => {
     const timings: Record<string, number[]> = {};
     const spans: Array<{ phase: string; start: number; end: number }> = [];
     const started = performance.now();
-    for (const method of [
-      'createWorktree',
-      'materializeProjectSubmodule',
-      'initializeMissingProjectSubmodules',
-    ] as const) {
+    for (const method of ['createWorktree', 'materializeProjectSubmodule'] as const) {
       const original = WorktreeManager.prototype[method];
       // Instrument the real boundary; no simulated Git or elapsed-time assertions.
       vi.spyOn(WorktreeManager.prototype, method).mockImplementation(async function (
@@ -79,7 +75,7 @@ describe('WorkspaceGitService', () => {
           const end = performance.now();
           (timings[method] ??= []).push(end - start);
           spans.push({
-            phase: method === 'initializeMissingProjectSubmodules' ? 'submodules' : 'checkouts',
+            phase: 'checkouts',
             start,
             end,
           });
@@ -183,7 +179,7 @@ describe('WorkspaceGitService', () => {
       });
       const materializeMs = performance.now() - start;
       expect(setup).toEqual(['web', 'web/deps/api', 'web/deps/api/deps/core', 'docs', 'tools']);
-      // Lifecycle steps only: start, one per finished member, submodules, one per setup.
+      // Lifecycle steps only: start, one per finished member, one per setup.
       const steps = progress.map(decodeProjectPreparationProgress);
       expect(steps[0]).toEqual({ step: 'resolve' });
       expect(steps.filter((step) => step?.step === 'member')).toHaveLength(5);
@@ -193,13 +189,13 @@ describe('WorkspaceGitService', () => {
         total: 5,
         path: expect.any(String),
       });
-      expect(steps.filter((step) => step?.step === 'submodules')).toHaveLength(1);
+      expect(steps.filter((step) => step?.step === 'submodules')).toHaveLength(0);
       expect(
         steps
           .filter((step) => step?.step === 'setup')
           .map((step) => step && 'path' in step && step.path)
       ).toEqual(setup);
-      expect(progress.length).toBe(1 + 5 + 1 + setup.length);
+      expect(progress.length).toBe(1 + 5 + setup.length);
       // --dissociate must leave no dependency on a source repository's object retention.
       const objects = (
         await exec('git', [
@@ -211,10 +207,15 @@ describe('WorkspaceGitService', () => {
         ])
       ).stdout.trim();
       expect(existsSync(resolvePath(prepared.workdir, 'web/deps/api', objects))).toBe(false);
-      expect(
-        await readFile(join(prepared.workdir, 'web/deps/api/deps/core/deps/leaf/readme'), 'utf8')
-      ).toBe('leaf');
-      expect(await readFile(join(prepared.workdir, 'web/deps/extra/readme'), 'utf8')).toBe('extra');
+      // Unselected submodules stay uninitialized until an agent requests them on demand.
+      expect(existsSync(join(prepared.workdir, 'web/deps/extra/.git'))).toBe(false);
+      expect(existsSync(join(prepared.workdir, 'web/deps/extra/readme'))).toBe(false);
+      expect(existsSync(join(prepared.workdir, 'web/deps/api/deps/core/deps/leaf/.git'))).toBe(
+        false
+      );
+      expect(existsSync(join(prepared.workdir, 'web/deps/api/deps/core/deps/leaf/readme'))).toBe(
+        false
+      );
       for (const member of Object.values(prepared.run.members)) {
         expect(
           (
@@ -233,7 +234,7 @@ describe('WorkspaceGitService', () => {
           JSON.stringify({
             materializeMs,
             phaseWallMs: Object.fromEntries(
-              ['checkouts', 'submodules', 'setup'].map((phase) => {
+              ['checkouts', 'setup'].map((phase) => {
                 const entries = spans.filter((span) => span.phase === phase);
                 return [
                   phase,
@@ -353,11 +354,27 @@ describe('WorkspaceGitService', () => {
       await service.syncLocalWorkspace(owner, cwd);
       expect(meta.get(owner)).toEqual({
         branchName: 'feature/local',
-        project: { ...project, githubRepoFullName: 'owner/repo' },
+        project: {
+          ...project,
+          githubRepoFullName: 'owner/repo',
+          remoteRepo: {
+            provider: 'github',
+            baseUrl: 'https://github.com',
+            repoPath: 'owner/repo',
+          },
+        },
       });
       await git(['remote', 'set-url', 'origin', 'git@github.com:another/repo.git']);
       await service.syncLocalWorkspace(owner, cwd);
-      expect(meta.get(owner)?.project).toEqual({ ...project, githubRepoFullName: 'owner/repo' });
+      expect(meta.get(owner)?.project).toEqual({
+        ...project,
+        githubRepoFullName: 'owner/repo',
+        remoteRepo: {
+          provider: 'github',
+          baseUrl: 'https://github.com',
+          repoPath: 'owner/repo',
+        },
+      });
     });
   });
 

@@ -9,7 +9,7 @@ import {
   hashRecordBytes,
 } from '@lody/e2ee-core/protocol';
 import type { E2eeRuntimeLedgerView, PlatformE2eeWorkspaces } from '@lody/platform';
-import vector from '../../../e2ee-core/test/ledger-v1-vector.json';
+import ledgerVector from '../../../e2ee-core/test/ledger-v2-vector.json';
 import { Route } from '../../src/routes/workspace/e2ee/$workspaceId';
 import { fixture } from './e2ee-control-route-ports';
 
@@ -18,26 +18,26 @@ const bytes = (hex: string) =>
   Uint8Array.from(hex.match(/../g)!, (byte) => Number.parseInt(byte, 16));
 const hex = (value: Uint8Array) =>
   Array.from(value, (byte) => byte.toString(16).padStart(2, '0')).join('');
-const anchor = Result.getOrThrow(Bytes.genesisHash(bytes(vector.anchor)));
+const anchor = Result.getOrThrow(Bytes.genesisHash(bytes(ledgerVector.genesis.recordHash)));
 const state = Result.getOrThrow(
   exportVerifiedState(
     Result.getOrThrow(
       verifyLedger({
         anchor,
-        records: [bytes(vector.records[0].hex)],
-        checkpoint: { head: hashRecordBytes(bytes(vector.records[0].hex)), length: 1 },
+        records: [bytes(ledgerVector.records[0])],
+        checkpoint: { head: hashRecordBytes(bytes(ledgerVector.records[0])), length: 1 },
       })
     )
   )
 );
-fixture.genesisHash = vector.anchor;
+fixture.genesisHash = ledgerVector.genesis.recordHash;
 const local: E2eeRuntimeLedgerView = {
   stateHex: hex(state.bytes),
-  recordsHex: [vector.records[0].hex],
+  recordsHex: [ledgerVector.records[0]],
   status: {
     workspaceId: fixture.workspaceId,
-    genesisHash: vector.anchor,
-    headHash: vector.anchor,
+    genesisHash: ledgerVector.genesis.recordHash,
+    headHash: ledgerVector.genesis.recordHash,
     length: 1,
     stateDigest: hex(state.stateDigest.toBytes()),
     epoch: 0,
@@ -54,16 +54,16 @@ export async function reopen(paused: 'describe' | 'history') {
     workspaceId: fixture.workspaceId,
     contentMode: 'e2ee' as const,
     contentModeVersion: 1 as const,
-    genesisHash: vector.anchor,
-    cryptoOrgId: vector.anchor,
+    genesisHash: ledgerVector.genesis.recordHash,
+    cryptoOrgId: ledgerVector.genesis.recordHash,
     activation: 'control-only' as const,
   };
   const page = {
     workspaceId: fixture.workspaceId,
-    genesisHash: vector.anchor,
-    checkpoint: { headHash: vector.anchor, length: 1 },
+    genesisHash: ledgerVector.genesis.recordHash,
+    checkpoint: { headHash: ledgerVector.genesis.recordHash, length: 1 },
     startIndex: 0,
-    recordsHex: [vector.records[0].hex],
+    recordsHex: [ledgerVector.records[0]],
     position: 'synthetic-public-position',
     nextCursor: null,
   };

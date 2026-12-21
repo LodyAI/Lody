@@ -45,10 +45,12 @@ before touching gestures.
 - Inbox requires `showInboxTab`. Keep chat/projects mounted for pull-to-refresh
   and scroll position across tabs. `../chat/chat-landing.tsx` owns the default;
   the workspace stack keeps `/chat` base context mounted under drawers.
-- The sticky home header is ONE chrome row (workspace | search |
-  archive/settings): search fades out over `HEADER_SEARCH_EXIT_MS` before the
-  connection/pull pill may mount, and the two never overlap. The filter chip
-  sits on the first group heading's trailing edge (`firstGroupTrailing`).
+- The sticky home header is ONE row (workspace | search/status | today/settings):
+  search fades over `HEADER_SEARCH_EXIT_MS` before the status/pull pill mounts
+  inside that middle slot, never overlapping controls. Scan-to-join lives in the
+  workspace switcher, Archive in the Chat filter bar (`firstGroupTrailing`), Add
+  project on the Projects sub-tab row, and Schedules creation on the compose
+  button.
 - `capGroupPreviews` caps each bucket at `MOBILE_CHAT_PREVIEW_MAX_ROOTS` with a
   Show more/Show less stepper; workspace home passes it, the in-project list
   does
@@ -59,9 +61,10 @@ before touching gestures.
   collapsing scrolls the toggle in from a LAYOUT effect, and its leading 16px
   slot stays EMPTY.
 - The home screen owns list scrolling; never virtualize it with `VList`.
-- `MobileChatListCard` renders the sidebar's opened-by tree
-  (`lib/session-opened-by-tree.ts`, the same two unmerged fields and the shared
-  `sidebarCollapsedOpenedBySessionsAtom`; `../AGENTS.md`) over EACH bucket.
+- `MobileChatListCard` renders the sidebar's logical parent tree
+  (`lib/session-opened-by-tree.ts`, reading `resolveSidebarRowParentId` to preserve
+  tri-state `null` detach and `normalizeUnreadMessageAt` for `unreadMessageAt`, plus
+  shared `sidebarCollapsedOpenedBySessionsAtom`; `../AGENTS.md`) over EACH bucket.
   `groupChats` first moves an opened Session into its topmost unpinned
   ancestor's bucket: the ancestor's project, or the date of the tree's freshest
   member. A bucket's project heading comes only from its own rows. Its
@@ -84,7 +87,8 @@ before touching gestures.
 
 - The session header sheets stay pure; `../sessions/session-detail.tsx` resolves
   live status via ONE derived atom over `sessionLiveStatusAtomFamily` (never a
-  loop of `useAtomValue`) and unread via `lastMessageAt > lastReadAt`.
+  loop of `useAtomValue`) and unread via `sessionHasUnreadMessages` (respecting
+  tri-state `unreadMessageAt`).
 - Conversation rows follow the shared tab order (main first, NOT time) with no
   check affordance; close buttons use the shared tab-close action. `requestPermission` is the warning-tone hand
   outranking the spinner; the header tab badge stays two-state; `Files` leads
@@ -138,9 +142,9 @@ before touching gestures.
   `description` full-width below. `workspaceJoinRequestsSlot` owns its own card
   frame: wrap it in `MobileSettingsSection noCard` plus the standard `mx-3`
   inset.
-- Opening mobile Settings from workspace home carries the complete in-app path
-  in `from`. Nested Back returns to the settings list; top-level Back restores
-  that validated source path (including the Projects Local/GitHub query),
-  falling back to context-free Chat only on direct entry.
+- Settings opened from mobile home carries its full in-app path in
+  `from`. Nested Back returns to the list, a sub-page's to its parent page;
+  top-level Back restores that validated source (with the Projects
+  Local/GitHub query), else context-free Chat on direct entry.
 - Keyboard shortcuts is desktop-only: the mobile catalog hides `desktopOnly`
   tabs, and its route redirects back to the settings list.

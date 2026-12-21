@@ -1,5 +1,39 @@
 {
   "webcredentials": {
     "apps": ["YTRMX32C99.ai.lody.desktop", "YTRMX32C99.ai.lody.mobile"]
+  },
+  "applinks": {
+    "details": [
+      {
+        "appIDs": ["YTRMX32C99.ai.lody.mobile"],
+        "components": [
+          { "/": "/docs/*", "exclude": true },
+          { "/": "/blog/*", "exclude": true },
+          { "/": "/changelog/*", "exclude": true },
+          { "/": "/zh/*", "exclude": true },
+          { "/": "/zh-hant/*", "exclude": true },
+          { "/": "/ja/*", "exclude": true },
+          { "/": "/ko/*", "exclude": true },
+          { "/": "/es/*", "exclude": true },
+          { "/": "/fr/*", "exclude": true },
+          { "/": "/ru/*", "exclude": true },
+          { "/": "/api/*", "exclude": true },
+          { "/": "/desktop/*", "exclude": true },
+          { "/": "/invite/*", "exclude": true },
+          { "/": "/join/*", "exclude": true },
+          { "/": "/recovery/*", "exclude": true },
+          { "/": "/workspace/*", "exclude": true },
+          { "/": "/settings/*", "exclude": true },
+          { "/": "/sessions/*", "exclude": true },
+          { "/": "/.well-known/*", "exclude": true },
+          { "/": "/*/sessions/", "exclude": true },
+          { "/": "/*/sessions/*/?*", "exclude": true },
+          {
+            "/": "/?*/sessions/?*",
+            "comment": "Native mobile conversation URLs: /<workspaceSlug>/sessions/<sessionId>"
+          }
+        ]
+      }
+    ]
   }
 }

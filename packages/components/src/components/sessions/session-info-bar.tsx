@@ -1,19 +1,20 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { LockKeyhole, MonitorPlay, Smartphone } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import type {
   PendingScheduledTask,
   LineChange,
+  MachineId,
   SessionGoalCommand,
   SessionGoalMessage,
   SessionPullRequestCiState,
-  SessionPullRequestMeta,
   SessionPullRequestView,
 } from '@lody/shared';
+import type { PullRequestBadgeMeta } from './pull-request-badge';
 import { hasWorkspaceChanges, sanitizeGoalObjective } from '@lody/shared';
 import { composerSurfaceStyles } from '@/components/chat/composer-surface';
 import { ConversationColumn } from '@/components/shared/conversation-column';
@@ -28,14 +29,18 @@ import {
   useScheduledTaskSignature,
   type GoalChipCommandHandler,
   type ContextChipAction,
+  type ContextChipAutoDeliveryAction,
   type PrCiRun,
   type WorkspaceLocationKind,
 } from './session-info-chips';
 import type { SessionStatusStripState } from './session-status-strip';
 import {
+  hasRoostHistorySyncNotice,
+  RoostHistorySyncIndicator,
   SessionSyncingIndicator,
   type SessionSyncIndicatorVariant,
 } from './session-syncing-indicator';
+import type { RoostHistorySyncState } from '@lody/shared';
 import { SessionMachineInfo } from './session-machine-info';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
@@ -46,6 +51,7 @@ import {
   themeSpace,
 } from '../../style/theme-scale.stylex';
 import type { SessionPullRequestLinksProps } from './session-pr-links';
+import type { SessionAssociatedSchedule } from './session-associated-schedules';
 
 export type InfoBarItemKey = 'status' | 'goal' | 'schedule' | 'scheduleSource' | 'context';
 
@@ -55,6 +61,8 @@ export type SessionInfoBarProps = {
   machine?: SessionMachineInfo | null;
   /** Mobile keeps the target as an icon; its full name remains in the card. */
   compactMachineInfo?: boolean;
+  /** Manual wake handler for a sleeping cloud machine target. */
+  onWakeCloudMachine?: (machineId: MachineId) => Promise<void> | void;
   /** The schedule that started this session; the chip is the way back to it. */
   scheduleSource?: { title: string; onOpen: () => void } | null;
   /**
@@ -70,6 +78,8 @@ export type SessionInfoBarProps = {
   onGoalDismiss?: (goal: SessionGoalMessage) => void;
   /** Pending cron/wakeup tasks (derived from history); countdown chip. */
   scheduledTasks?: readonly PendingScheduledTask[];
+  /** Workspace scheduled tasks that will send future messages into this session. */
+  associatedSchedules?: readonly SessionAssociatedSchedule[];
   /** CI check runs for the session's PR; cluster-only verdict chip (click = popover). */
   prCiRuns?: readonly PrCiRun[];
   onOpenPrCiRun?: (run: PrCiRun) => void;
@@ -81,7 +91,7 @@ export type SessionInfoBarProps = {
    *  path; drives the context chip's leading glyph and its click-to-copy. Omit
    *  for remote/repo-only sessions with no local path. */
   workspaceLocation?: { kind: WorkspaceLocationKind; path?: string | null } | null;
-  pr?: SessionPullRequestMeta | null;
+  pr?: PullRequestBadgeMeta | null;
   onOpenPr?: () => void;
   /** Every PR of the described context, `pr` first; more than one turns the
    *  PR marker into a history list. */
@@ -91,6 +101,8 @@ export type SessionInfoBarProps = {
   prLinks?: SessionPullRequestLinksProps;
   /** Agent-driven PR/worktree actions shown inside the context stage. */
   contextActions?: readonly ContextChipAction[];
+  /** Auto delivery entry inside the context stage's right-side More menu. */
+  autoDeliveryAction?: ContextChipAutoDeliveryAction | null;
   /** Open the complete working-tree diff from the context diffstat. */
   onOpenAllChanges?: () => void;
   /** Related-Sessions chip (opener + Sessions/Tabs created here). A plain
@@ -114,6 +126,7 @@ export type SessionInfoBarProps = {
   syncing?: boolean;
   /** Overrides `syncing` with a specific conversation content-sync state. */
   syncStatus?: SessionSyncIndicatorVariant | null;
+  historySync?: RoostHistorySyncState;
   /** Mobile native shell only: lift the bar above the session drawer's
    *  transparent z-30 left-edge swipe-back strip, which otherwise covers the
    *  leftmost ~48px of the row and swallows taps on the first chip. Same
@@ -279,6 +292,7 @@ export function SessionInfoBar({
   status,
   machine,
   compactMachineInfo = false,
+  onWakeCloudMachine,
   goal,
   goalCommands,
   goalPendingCommand,
@@ -286,6 +300,7 @@ export function SessionInfoBar({
   onGoalDismiss,
   scheduleSource,
   scheduledTasks,
+  associatedSchedules,
   prCiRuns,
   onOpenPrCiRun,
   prCiState,
@@ -298,6 +313,7 @@ export function SessionInfoBar({
   onOpenHistoryPr,
   prLinks,
   contextActions,
+  autoDeliveryAction,
   onOpenAllChanges,
   relations,
   projectMembers,
@@ -308,16 +324,25 @@ export function SessionInfoBar({
   diffStat,
   syncing = false,
   syncStatus,
+  historySync,
   protectFromEdgeBackZone = false,
   initialStage,
   queue,
 }: SessionInfoBarProps) {
   const { t } = useTranslation();
   const hasDiff = hasWorkspaceChanges(diffStat);
-  const hasContext = !!pr || !!projectName || !!branch || hasDiff || !!contextActions?.length;
+  const hasPrLinks = Boolean(prLinks && prLinks.items.length > 0);
+  const hasContext =
+    !!pr ||
+    hasPrLinks ||
+    !!projectName ||
+    !!branch ||
+    hasDiff ||
+    !!contextActions?.length ||
+    !!autoDeliveryAction;
   const goalObjective = goal ? sanitizeGoalObjective(goal.objective) : '';
   const hasGoal = !!goal && !!goalObjective;
-  const scheduleSignature = useScheduledTaskSignature(scheduledTasks);
+  const scheduleSignature = useScheduledTaskSignature(scheduledTasks, associatedSchedules);
   const hasSchedule = scheduleSignature !== null;
   const hasStatus = !!status;
 
@@ -341,9 +366,13 @@ export function SessionInfoBar({
     ? `${status.kind}:${'machineName' in status ? (status.machineName ?? '') : ''}`
     : null;
   const goalSignature = hasGoal && goal ? `${goal.status}:${goalObjective}` : null;
+  // Deliberately omits `autoDeliveryAction`: Auto delivery participates in
+  // `hasContext` so the bar mounts when it is the only context, but toggling
+  // Auto delivery must never steal stage focus from a staged Goal or Schedule.
   const contextSignature = hasContext
     ? [
         pr?.url ?? '',
+        prLinks?.items.map((item) => item.url).join(',') ?? '',
         projectName ?? '',
         branch ?? '',
         diffStat ? `${diffStat.add}:${diffStat.del}:${diffStat.files ?? ''}` : '',
@@ -401,10 +430,11 @@ export function SessionInfoBar({
     privateAccessStatus
   );
   if (!hasSurfaceContent && !hasMachine) {
-    return queue ? (
+    return queue || hasRoostHistorySyncNotice(historySync) ? (
       <div {...stylex.props(styles.bar)}>
         <ConversationColumn>
-          <div {...stylex.props(styles.queueSheet)}>{queue}</div>
+          {historySync && <RoostHistorySyncIndicator state={historySync} />}
+          {queue ? <div {...stylex.props(styles.queueSheet)}>{queue}</div> : null}
         </ConversationColumn>
       </div>
     ) : (
@@ -424,7 +454,14 @@ export function SessionInfoBar({
         : ({ mode: 'stage' } as const);
     switch (key) {
       case 'status':
-        return status ? <StatusChip key={key} state={status} {...itemMode} /> : null;
+        return status ? (
+          <StatusChip
+            key={key}
+            state={status}
+            onWakeCloudMachine={onWakeCloudMachine}
+            {...itemMode}
+          />
+        ) : null;
       case 'goal':
         return hasGoal && goal ? (
           <GoalChip
@@ -438,8 +475,13 @@ export function SessionInfoBar({
           />
         ) : null;
       case 'schedule':
-        return hasSchedule && scheduledTasks ? (
-          <ScheduleChip key={key} tasks={scheduledTasks} {...itemMode} />
+        return hasSchedule ? (
+          <ScheduleChip
+            key={key}
+            tasks={scheduledTasks}
+            associatedSchedules={associatedSchedules}
+            {...itemMode}
+          />
         ) : null;
       case 'scheduleSource':
         return scheduleSource ? (
@@ -463,6 +505,7 @@ export function SessionInfoBar({
             onOpenHistoryPr={onOpenHistoryPr}
             prLinks={prLinks}
             actions={contextActions}
+            autoDelivery={autoDeliveryAction}
             onOpenAllChanges={onOpenAllChanges}
             diffStat={diffStat}
             prCiRuns={prCiRuns}
@@ -509,6 +552,7 @@ export function SessionInfoBar({
       {/* Same centered width as the composer content, so the bar and the
           input box share edges. */}
       <ConversationColumn>
+        {historySync && <RoostHistorySyncIndicator state={historySync} />}
         {queue ? <div {...stylex.props(styles.queueSheet)}>{queue}</div> : null}
         <div data-info-bar-surface="" {...surfaceProps}>
           {hasMachine && machine ? (
@@ -516,6 +560,7 @@ export function SessionInfoBar({
               key={machine.machineId}
               machine={machine}
               compact={compactMachineInfo}
+              onWake={onWakeCloudMachine}
             />
           ) : null}
           {privateAccessStatus ? (

@@ -32,13 +32,18 @@ const testFiles = ['tests', 'src'].flatMap((directory) =>
 // Module mocks also need a fresh registry; all other files can reuse their graph.
 const isolatedFiles = new Set([
   'tests/avatar-cache.test.ts',
+  // Pre-React telemetry starts with fresh in-memory usage-sharing state.
+  'tests/boot-failure.test.ts',
   'tests/client-log.test.tsx',
   'tests/boot-shell.test.tsx',
   'tests/cached-avatar-img.test.ts',
   'tests/session-side-panel-tab-bar.test.tsx',
   'tests/session-tab-bar.test.tsx',
   'tests/dropdown-menu.test.tsx',
+  'tests/sidebar-filter-menu.test.tsx',
   'tests/prompt-shortcut-form.test.tsx',
+  'tests/session-access-control.test.tsx',
+  'tests/session-file-binary-preview.test.tsx',
 ]);
 const reusable = { node: [] as string[], jsdom: [] as string[] };
 for (const file of testFiles) {
@@ -54,6 +59,14 @@ for (const file of testFiles) {
 
 export default defineConfig({
   define: {},
+  server: {
+    fs: {
+      allow: [
+        fileURLToPath(new URL('../..', import.meta.url)),
+        fileURLToPath(new URL('../../../node_modules', import.meta.url)),
+      ],
+    },
+  },
   plugins: [
     stylex.rollup({ ...stylexOptions, dev: false }),
     loroCrdtWasmUrlWorkaround(),
@@ -61,6 +74,11 @@ export default defineConfig({
   ],
   resolve: {
     alias: [
+      // Repository dogfood plugins import the public SDK outside this package's pnpm scope.
+      {
+        find: '@lody/plugin-sdk/client',
+        replacement: fileURLToPath(new URL('../plugin-sdk/dist/client.js', import.meta.url)),
+      },
       // Must precede the general `@/` rule: Vite matches aliases in order
       // against the raw specifier. 324 icon SVGs no test asserts on; see the
       // stub's own comment for why they are worth aliasing away.

@@ -150,7 +150,7 @@ describe('durable exact-byte epoch delivery', () => {
         deliverEpochEnvelope({
           context: f.context,
           ledger: f.ledger,
-          prepare: { key: f.secret, signer: f.owner.signer },
+          prepare: { key: f.secret, signer: f.owner.ledgerSigner },
         }),
         file,
         'create',
@@ -232,7 +232,7 @@ describe('durable exact-byte epoch delivery', () => {
         deliverEpochEnvelope({
           context: f.context,
           ledger: f.ledger,
-          prepare: { key: f.secret, signer: f.owner.signer },
+          prepare: { key: f.secret, signer: f.owner.ledgerSigner },
         }),
         file,
         'open',
@@ -263,13 +263,13 @@ describe('durable exact-byte epoch delivery', () => {
         deliverEpochEnvelope({
           context: f.context,
           ledger: f.ledger,
-          prepare: { key: f.secret, signer: f.owner.signer },
+          prepare: { key: f.secret, signer: f.owner.ledgerSigner },
         }),
         file,
         'create',
         remote.service
       );
-      f.append([5, f.phone.raw]);
+      f.append([5, f.phone.deviceId.toBytes()]);
       remote.restore();
       const failed = await run(
         Effect.result(deliverEpochEnvelope({ context: f.context, ledger: f.ledger })),
@@ -311,7 +311,7 @@ describe('durable exact-byte epoch delivery', () => {
         'create',
         remote.service
       );
-      f.append([5, f.owner.raw]);
+      f.append([5, f.owner.deviceId.toBytes()]);
       const revoked = f.view();
       let first = true;
       const ledger = () =>
@@ -381,7 +381,7 @@ describe('durable exact-byte epoch delivery', () => {
             deliverEpochEnvelope({
               context: f.context,
               ledger: f.ledger,
-              prepare: { key: f.secret, signer: f.owner.signer },
+              prepare: { key: f.secret, signer: f.owner.ledgerSigner },
             }).pipe(
               Effect.provideService(KeyMailbox, deliveryMailbox(remote)),
               Effect.provide(sqliteDeliveryOutbox({ path: file, mode: 'create' }))
@@ -456,7 +456,10 @@ describe('durable exact-byte epoch delivery', () => {
       const db = new Database(file);
       try {
         db.pragma('ignore_check_constraints=ON');
-        db.prepare('UPDATE epoch_delivery SET frame=? WHERE slot=?').run(new Uint8Array(600), slot);
+        db.prepare('UPDATE epoch_delivery SET frame=? WHERE slot=?').run(
+          new Uint8Array(2100),
+          slot
+        );
       } finally {
         db.close();
       }
@@ -468,7 +471,7 @@ describe('durable exact-byte epoch delivery', () => {
       try {
         expect(
           preserved.prepare('SELECT length(frame) AS n FROM epoch_delivery WHERE slot=?').get(slot)
-        ).toEqual({ n: 600 });
+        ).toEqual({ n: 2100 });
       } finally {
         preserved.close();
       }

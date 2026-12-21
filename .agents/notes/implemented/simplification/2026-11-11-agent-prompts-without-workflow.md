@@ -56,8 +56,13 @@ finalization does not commit and the user asked for a PR that tracks the work
 
 ## Consequences
 
-The one later owner-approved exception, a sentence recommending Lody-managed runs for long
-commands, is recorded in [managed long runs](../feature/2026-11-16-managed-long-runs.md).
+Later owner-approved exceptions — one sentence recommending Lody-managed runs for long
+commands in [managed long runs](../feature/2026-11-16-managed-long-runs.md), and one-sentence
+MCP help guidance on preferring native subagents for quick read-only research in
+[orchestration hierarchy and unread](../feature/2026-12-06-orchestration-hierarchy-and-unread.md), and one
+sentence on fetching Today images in task prompts in
+[Today images by link](../feature/2026-12-18-today-convert-images-by-link.md) —
+are recorded in their owning notes.
 `lody_session_create` guidance states facts about delegated prompts (history is not
 copied) instead of prescribing their content. Native iOS and Android clients keep
 their own longer copies of the quick-action strings; they are out of scope here.

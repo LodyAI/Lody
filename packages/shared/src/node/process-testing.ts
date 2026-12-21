@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 
-import type { NodeProcessApi } from './process';
+import { spawnIpcChild, type NodeProcessApi } from './process';
 
 type FakeProcess = {
   pid: number;
@@ -40,6 +40,21 @@ export class FakeChildProcess extends EventEmitter {
     super();
     this.pid = pid;
     this.table = table;
+  }
+
+  connected = false;
+  disconnect() {
+    if (!this.connected) return;
+    this.connected = false;
+    this.emit('disconnect');
+  }
+
+  readonly sent: unknown[] = [];
+  send(message: unknown, done: (error: Error | null) => void) {
+    if (!this.connected || this.exitCode !== null || this.signalCode !== null)
+      return done(new Error('IPC closed'));
+    this.sent.push(message);
+    done(null);
   }
 
   kill(signal: NodeJS.Signals = 'SIGTERM'): boolean {
@@ -86,6 +101,7 @@ export class FakeProcessTable {
     this.platform = platform;
     this.api = {
       platform,
+      spawnIpcChild,
       spawn: (command, args, options) => this.spawn(command, args, options),
       spawnSync: () => {
         throw new Error('FakeProcessTable does not model synchronous spawns');
@@ -117,6 +133,7 @@ export class FakeProcessTable {
     }
     const pid = this.nextPid++;
     const child = new FakeChildProcess(pid, this);
+    child.connected = Array.isArray(options.stdio) && options.stdio.includes('ipc');
     this.processes.set(pid, {
       pid,
       // A Windows tree is rooted at its first process whether or not it is detached.
@@ -133,8 +150,12 @@ export class FakeProcessTable {
 
   /**
    * `taskkill /PID <root> /T [/F]` over the tree rooted at `<root>`. Without
-   * `/F` a member that ignores SIGTERM makes it fail (a console process that
-   * can only be terminated forcefully); an unknown root exits with 128.
+   * `/F` a member that ignores SIGTERM survives (a windowless process that can
+   * only be terminated forcefully). Two graceful statuses were measured on
+   * Windows 11: 255 for a refusing root with no live descendant, and 128, the
+   * same as for an unknown root, when a descendant refuses, which also leaves
+   * the root running ("one or more child processes of this process were still
+   * running"). A refusing root whose descendants complied is modelled as 255.
    */
   private runTaskkill(args: readonly string[]): ChildProcess {
     const child = new FakeChildProcess(this.nextPid++, this);
@@ -148,8 +169,10 @@ export class FakeProcessTable {
     } else {
       const signal: NodeJS.Signals = force ? 'SIGKILL' : 'SIGTERM';
       this.delivered.push({ target: root, signal });
+      const descendantSurvives = members.some((m) => m.pid !== root && m.ignores.has(signal));
       for (const member of members) {
-        if (member.ignores.has(signal)) code = 1;
+        if (member.ignores.has(signal)) code = descendantSurvives ? 128 : 255;
+        else if (member.pid === root && descendantSurvives) code = 128;
         else this.terminate(member, signal, null);
       }
     }
@@ -243,6 +266,7 @@ export class FakeProcessTable {
     child.exitCode = code;
     child.signalCode = signal;
     queueMicrotask(() => {
+      child.disconnect();
       child.stdout.end();
       child.stderr.end();
       child.emit('exit', code, signal);

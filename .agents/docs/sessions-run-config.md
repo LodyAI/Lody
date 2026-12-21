@@ -118,11 +118,33 @@ this page is the full text of the rules summarised there.
   draft, its current revision re-seeds the composer after an edit, and its
   instruction is frozen into the first Turn before draft promotion.
 
-  **An existing session** (`useSessionAgentRole`) can NOT: its agent, machine,
-  and runtime are fixed. So it offers only Roles bound to that exact machine +
-  Agent Config (the model provider shown by the composer) and applies only their
-  RUN CONFIG, which is exactly what transfers: model / reasoning / permission
-  are the values a session can still change every turn. Keep the Role's real
+  **An existing session** (`useSessionAgentRole`) keeps its machine fixed, so it
+  offers only Roles bound to that exact machine + active Agent Config (either
+  the committed `SessionMeta` config or a staged same-machine handover target)
+  and applies only their RUN CONFIG, which is what moves across turns: model /
+  reasoning / permission. When the target machine advertises `sessionAgentSwitch`,
+  non-empty conversations allow selecting another Agent Config on the same
+  machine at next handover through `useSessionAgentSwitch` and `AgentLockMode`
+  (`'unlocked' | 'switch-only' | 'locked'`; keep `agent_preset` locked in
+  `'switch-only'` mode and lock switching during `queuedEdit` while hiding the
+  switch banner): staging a switch captures a revision-fenced draft state in
+  `useSessionAgentSwitch`, resolves the baseline across active queue items
+  (skipping paused rows) and any in-flight promoted switch turn via
+  `resolveInFlightTurnAgentConfigId` before falling back to committed
+  `SessionMeta`, keeps `committedAgentConfig` isolated for non-composer
+  consumers (skills, queued-item config summaries, share images, and capacity
+  auto-retry, which pins its `agentConfigOverride` and durable run config to
+  the committed agent without consuming staged switch drafts),
+  resets run-config preferences and permissions to target saved defaults
+  (`readAgentStartDefaults` via `resolveSessionAgentSwitchPreferences`, avoiding
+  premature fallback before document hydration) so higher
+  source permissions never carry over, omits `agentConfigId` from turn inputs
+  when targeting daemons without `sessionAgentSwitch`, surfaces an explicit
+  warning banner about prompt cache reset and bounded text replay with quick
+  revert, retires any live ACP process on execution, starts a fresh native session
+  without passing the old `acpSessionId`, atomically commits `SessionMeta`, and
+  records an `agent_switched` notice divider that bounds `Edit & Resend` and
+  `Fork` to subsequent turns. Keep the Role's real
   availability so a stale binding stays visible but cannot be selected. The
   Role's INSTRUCTION is not applied, because a prompt prefix belongs to the
   first turn of a session the Role creates. The row is NOT gated on
@@ -139,7 +161,10 @@ this page is the full text of the rules summarised there.
   document is ready. Keep the known logical Turn lineage as its supersession
   fence: queue promotion, deletion, reordering, and older history backfill are
   not newer Turns; consume a draft only when the authoritative current Turn
-  moves to a previously unseen key. Role
+  moves to a previously unseen key. A composer edit of a queued Turn selects in
+  its own scope keyed by the row (run-config draft target and Role choice),
+  seeded from the row's frozen values, so the Session's unsent choices survive
+  the edit ([queue edit](../../specs/message-queue.md#editing-in-the-composer)). Role
   selection and Turn submission stay disabled until the Session document is
   ready because its transient provider defaults are not a valid run config.
   Programmatic Turns inherit the current
@@ -222,7 +247,34 @@ this page is the full text of the rules summarised there.
   generations; remote Turns and navigation preserve unsent edits. Returning to the
   same target restores its draft. Confirmed deletion and account teardown invalidate
   stale callbacks. See [private run-config drafts](../../specs/session-run-config-drafts.md).
-  Landing and new-session drafts retain their component-local selection lifetime.
+  `useAcpSessionConfigSelectionState` chooses edit storage through a
+  discriminated `storage` union (`'local' | 'landing-draft' | 'session-draft'`),
+  and every storage mode shares one pure edit reducer (`applyAcpSessionConfigEditTable`
+  in `lib/acp-session-config-selection.ts`) for per-model option migration.
+  Chat Landing's unsent run-config edits and discriminated Role draft live in
+  `chatLandingRunConfigDraftsAtom` (mutated solely via
+  `updateChatLandingRunConfigDraftAtom`) keyed by `chatLandingDraftKey` and per
+  `${machineId}:${agentId}` target so desktop route unmounts preserve explicit
+  model, reasoning effort, mode, and option selections through first send;
+  reads fence purely without mutating the store so transient remount frames
+  (`targetKey === null` or unhydrated Role catalogs) never wipe stored edits.
+  Accepted sends, embedded-landing unmounts, and account teardown clear them;
+  keep this store separate from `sessionRunConfigDraftsAtom`, whose entries
+  `doc-meta.ts` probes as persisted session docs. Child-tab drafts persist
+  resolved selections on `DraftSessionTab` and merge flat overrides over
+  per-model agent defaults through `overlayFlatAcpSessionConfigPreferences`.
+  Every accepted manual send (landing, child-tab draft or existing Session)
+  records its run config through `learnAgentStartDefaults` as that Provider's
+  device-local start values and as a Recently used entry, because a person who
+  fixes a permission inside a conversation wants the next one to start that way.
+  Scheduled saves and Role-applied Turns are not learned (a Role's values are
+  the Role's), and planning never becomes a start value: `plan_mode` and
+  `collaboration_mode` are dropped and a `plan` permission keeps the one learned
+  before it. The Provider's synced `sessionDefaults` win over learned values for
+  whatever they name; the permission menu's "Use for new conversations" row and
+  the Agent settings "Default permission" field write `sessionDefaults.modeId`
+  or the `_permission` option through `lib/agent-permission-default.ts`, and
+  never offer Plan.
   Never reintroduce a
   reducer that stores the resolved selection or an effect that reconciles it —
   two dispatches disagreeing about a runtime-omitted key plus options rebuilt

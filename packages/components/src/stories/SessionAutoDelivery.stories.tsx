@@ -1,5 +1,9 @@
 import { colors as uiColors } from '@lody/ui/tokens/colors.stylex';
-import { corner as uiCorner, radius as uiRadius, text as uiText } from '@lody/ui/tokens/scales.stylex';
+import {
+  corner as uiCorner,
+  radius as uiRadius,
+  text as uiText,
+} from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
 import { useState, type ReactNode } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
@@ -19,7 +23,7 @@ import { SessionRowStatusIndicator } from '@/components/sidebar-row-shared';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 
 /**
- * Auto delivery across its three surfaces: the Info Bar dialog, the fourth switch
+ * Auto delivery across its surfaces: the Info Bar switch and its dialog, the fourth switch
  * under More > Automation, and the in-conversation status line. The sidebar mark
  * shows only when delivery stalled and needs the person.
  */
@@ -53,10 +57,14 @@ export const StartDialog: Story = {
   render: () => (
     <AutoDeliveryDialog
       open
-      openPullRequests={[
-        { url: 'https://github.com/lodyai/lody/pull/3210', label: 'lodyai/lody#3210' },
-        { url: 'https://gitlab.com/lodyai/docs/-/merge_requests/18', label: 'lodyai/docs!18' },
-      ]}
+      mode="start"
+      prState={{
+        kind: 'linked',
+        openPullRequests: [
+          { url: 'https://github.com/lodyai/lody/pull/3210', label: 'lodyai/lody#3210' },
+          { url: 'https://gitlab.com/lodyai/docs/-/merge_requests/18', label: 'lodyai/docs!18' },
+        ],
+      }}
       onOpenChange={fn()}
       onStart={fn()}
     />
@@ -96,7 +104,13 @@ const STATES: SessionAutoDelivery[] = (
   [
     { state: 'pr' },
     { state: 'ci' },
-    { state: 'fix', attempt: 2, prUrl: 'https://github.com/lodyai/lody/pull/3210', prIndex: 1, prTotal: 2 },
+    {
+      state: 'fix',
+      attempt: 2,
+      prUrl: 'https://github.com/lodyai/lody/pull/3210',
+      prIndex: 1,
+      prTotal: 2,
+    },
     { state: 'conflict', attempt: 1 },
     { state: 'merge' },
     { state: 'ready' },
@@ -157,8 +171,28 @@ export const SidebarMarks: Story = {
 };
 
 const themeStyles = stylex.create({
-  glyph: { width: '720px', maxWidth: '100vw', backgroundColor: uiColors.background, paddingBlock: 'calc(var(--spacing) * 4)' },
+  glyph: {
+    width: '720px',
+    maxWidth: '100vw',
+    backgroundColor: uiColors.background,
+    paddingBlock: 'calc(var(--spacing) * 4)',
+  },
   notesStack: { display: 'flex', flexDirection: 'column', gap: 'calc(var(--spacing) * 2)' },
-  column: { display: 'flex', flexDirection: 'column', gap: 'calc(var(--spacing) * 2)', fontSize: uiText.subheadlineSize, lineHeight: uiText.subheadlineLeading },
-  row: { display: 'flex', width: 'calc(var(--spacing) * 64)', alignItems: 'center', justifyContent: 'space-between', borderRadius: uiRadius.small, cornerShape: uiCorner.shape, paddingInline: 'calc(var(--spacing) * 2)', paddingBlock: 'calc(var(--spacing) * 1)' },
+  column: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 'calc(var(--spacing) * 2)',
+    fontSize: uiText.subheadlineSize,
+    lineHeight: uiText.subheadlineLeading,
+  },
+  row: {
+    display: 'flex',
+    width: 'calc(var(--spacing) * 64)',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderRadius: uiRadius.small,
+    cornerShape: uiCorner.shape,
+    paddingInline: 'calc(var(--spacing) * 2)',
+    paddingBlock: 'calc(var(--spacing) * 1)',
+  },
 });

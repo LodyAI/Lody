@@ -1,45 +1,79 @@
 'use client';
 
 import { createContext, useContext, useMemo } from 'react';
+import { parsePullRequestUrl } from '@lody/shared';
+import type { PrTarget } from '@/components/sessions/pr-tab-target';
+
+export type PrLinkTarget = PrTarget;
 
 export interface PrLinkContextValue {
-  /** Canonical PR URL to match against outgoing hyperlinks. */
-  prUrl: string;
-  /** Callback to invoke when the user clicks a link that matches `prUrl`. */
-  onOpenPrTab: () => void;
+  /** Callback to invoke when the user clicks a supported PR/MR link. */
+  onOpenPrTab: (target: PrLinkTarget) => void;
+  /** Optional predicate to skip intercepting links whose provider isn't available in-app. */
+  canOpenPrTab?: (target: PrLinkTarget) => boolean;
 }
 
 const PrLinkContext = createContext<PrLinkContextValue | null>(null);
 
-function normalizePrUrl(url: string): string {
-  return url.trim().replace(/\/+$/, '').toLowerCase();
+/**
+ * Parse a GitHub pull request or GitLab merge request URL (including
+ * `http:`, `www.github.com`, self-hosted GitLab instances, and nested subgroups)
+ * into a discriminated `PrLinkTarget`.
+ */
+export function parsePrLinkTarget(href: string | undefined): PrLinkTarget | null {
+  if (!href) return null;
+  const parsed = parsePullRequestUrl(href.trim(), [], { allowLooseGitHub: true });
+  if (!parsed) return null;
+  if (parsed.provider === 'gitlab') {
+    return {
+      provider: 'gitlab',
+      baseUrl: parsed.baseUrl,
+      repoFullName: parsed.repoFullName,
+      prNumber: parsed.number,
+    };
+  }
+  return {
+    provider: 'github',
+    repoFullName: parsed.repoFullName,
+    prNumber: parsed.number,
+  };
 }
 
 export function PrLinkProvider({
-  prUrl,
   onOpenPrTab,
+  canOpenPrTab,
   children,
 }: {
-  prUrl?: string | null;
-  onOpenPrTab?: () => void;
+  onOpenPrTab?: (target: PrLinkTarget) => void;
+  canOpenPrTab?: (target: PrLinkTarget) => boolean;
   children: React.ReactNode;
 }) {
   const value = useMemo<PrLinkContextValue | null>(() => {
-    if (!prUrl || !onOpenPrTab) return null;
-    return { prUrl: normalizePrUrl(prUrl), onOpenPrTab };
-  }, [onOpenPrTab, prUrl]);
+    if (!onOpenPrTab) return null;
+    return { onOpenPrTab, canOpenPrTab };
+  }, [canOpenPrTab, onOpenPrTab]);
   return <PrLinkContext.Provider value={value}>{children}</PrLinkContext.Provider>;
 }
 
 /**
- * Returns a handler for the supplied href if it points at the active session's
- * Pull Request URL, otherwise returns `null`. Consumers typically call the
- * handler from a link `onClick`, preventing the default external navigation.
+ * Returns a handler for the supplied href when it points at a supported GitHub
+ * PR or GitLab MR URL and an enclosing `PrLinkProvider` can open the in-app
+ * panel; otherwise returns `null`.
  */
 export function usePrLinkInterceptor(href: string | undefined): (() => void) | null {
   const ctx = useContext(PrLinkContext);
-  if (!ctx || !href) return null;
-  const normalized = normalizePrUrl(href);
-  if (normalized === ctx.prUrl) return ctx.onOpenPrTab;
-  return null;
+  const target = parsePrLinkTarget(href);
+  const provider = target?.provider;
+  const baseUrl = target?.provider === 'gitlab' ? target.baseUrl : undefined;
+  const repoFullName = target?.repoFullName;
+  const prNumber = target?.prNumber;
+  return useMemo(() => {
+    if (!ctx || !provider || !repoFullName || prNumber == null) return null;
+    const resolvedTarget: PrLinkTarget =
+      provider === 'gitlab'
+        ? { provider: 'gitlab', baseUrl: baseUrl!, repoFullName, prNumber }
+        : { provider: 'github', repoFullName, prNumber };
+    if (ctx.canOpenPrTab && !ctx.canOpenPrTab(resolvedTarget)) return null;
+    return () => ctx.onOpenPrTab(resolvedTarget);
+  }, [baseUrl, ctx, prNumber, provider, repoFullName]);
 }

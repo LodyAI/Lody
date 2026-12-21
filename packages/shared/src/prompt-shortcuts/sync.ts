@@ -1,3 +1,4 @@
+import { createStreamsAttribution, type StreamsHost } from '../streams-attribution';
 import { HANDLED_SHORTCUT_TOKEN_ERROR, isConvexUnauthenticatedError } from '../auth';
 import type { WorkspaceStreamsContent } from '../workspace-streams-content';
 import {
@@ -23,7 +24,7 @@ import {
   type LoroStreamsWebSocketOptions,
 } from '../loro-streams-websocket';
 import { createStreamsCrdt } from '../streams-crdt-factory';
-import { getShortcutResourceStreamId, type ShortcutResource } from './access';
+import { getShortcutResourceStreamId, type WorkspaceShortcutResource } from './access';
 import { PromptShortcutError } from './model';
 import { ShortcutLifetime } from './lifetime';
 
@@ -90,29 +91,28 @@ export class PromptShortcutSync {
 
   constructor(
     private readonly options: {
+      host?: StreamsHost;
       content: WorkspaceStreamsContent;
       canWrite?: () => boolean;
       repo: LoroRepo;
       grant: (
-        resource: ShortcutResource,
+        resource: WorkspaceShortcutResource,
         write: boolean,
         force?: boolean
       ) => Promise<ShortcutStreamGrant>;
       now: () => number;
       workspaceId?: string;
+      authPoolKey?: string;
       webSocketEnabled?: boolean;
       webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
       shardHostSuffix?: string;
     }
   ) {}
 
-  async acquire(resource: ShortcutResource, write: boolean): Promise<ShortcutSyncLease> {
+  async acquire(resource: WorkspaceShortcutResource, write: boolean): Promise<ShortcutSyncLease> {
+    if (resource.kind !== 'workspace-index' && resource.kind !== 'workspace-body')
+      throw new PromptShortcutError('forbidden', 'Shortcuts require workspace resources');
     if (this.options.content.mode === 'protected') {
-      if (resource.kind === 'index' || resource.kind === 'body')
-        throw new PromptShortcutError(
-          'forbidden',
-          'Encrypted shortcuts require workspace resources'
-        );
       if (write && this.options.canWrite?.() !== true)
         throw new PromptShortcutError('forbidden', 'Workspace prompts are read-only');
     }
@@ -161,7 +161,10 @@ export class PromptShortcutSync {
     };
   }
 
-  private async open(resource: ShortcutResource, write: boolean): Promise<ShortcutSyncRoom> {
+  private async open(
+    resource: WorkspaceShortcutResource,
+    write: boolean
+  ): Promise<ShortcutSyncRoom> {
     const streamId = getShortcutResourceStreamId(resource);
     let grant = await this.lifetime.wait(this.options.grant(resource, write, false));
     if (grant.streamId !== streamId)
@@ -224,7 +227,7 @@ export class PromptShortcutSync {
       }
       return grant.token;
     };
-    const isBody = resource.kind === 'body' || resource.kind === 'workspace-body';
+    const isBody = resource.kind === 'workspace-body';
     const lease = isBody
       ? await this.options.repo.acquireDoc(streamId)
       : await this.options.repo.acquireFlockDoc(streamId);
@@ -235,26 +238,45 @@ export class PromptShortcutSync {
         'doc' in lease
           ? this.options.repo.persistDocNow(streamId, lease.doc)
           : this.options.repo.persistFlockDocNow(streamId, lease.flock);
-      const isWorkspaceRoom =
-        resource.kind === 'workspace-index' || resource.kind === 'workspace-body';
       const authPoolBase =
-        this.options.workspaceId ??
-        (resource.kind === 'workspace-index' ? resource.workspaceId : '');
+        this.options.authPoolKey ?? this.options.workspaceId ?? resource.workspaceId;
+      const accessScope = write ? 'w' : 'r';
+      const workspaceSuffix =
+        authPoolBase &&
+        authPoolBase !== resource.workspaceId &&
+        !authPoolBase.startsWith(`${resource.workspaceId}:`)
+          ? `:${resource.workspaceId}`
+          : '';
       const authPoolKey = this.options.webSocketAuth
         ? authPoolBase
         : authPoolBase
-          ? `${authPoolBase}:shortcut:${this.instancePoolId}`
-          : `shortcut:${this.instancePoolId}`;
+          ? `${authPoolBase}:shortcut:${this.instancePoolId}${workspaceSuffix}:${accessScope}`
+          : `shortcut:${this.instancePoolId}:${resource.workspaceId}:${accessScope}`;
       const { webSocket } = loroStreamsWebSocketOptions(
         this.options.webSocketEnabled === true && resource.kind === 'workspace-index',
         gatewayBaseUrl,
         authPoolKey,
         this.options.webSocketAuth
       );
-      const shardUrls = isWorkspaceRoom
-        ? (getLoroStreamsShardUrls(gatewayBaseUrl, shardHostSuffix) ?? 'disabled')
-        : 'disabled';
+      const shardUrls = getLoroStreamsShardUrls(gatewayBaseUrl, shardHostSuffix) ?? 'disabled';
+      const remoteCursorStore =
+        resource.kind === 'workspace-index' &&
+        'flock' in lease &&
+        typeof this.options.repo.supportsReplicaCheckpoints === 'function' &&
+        this.options.repo.supportsReplicaCheckpoints()
+          ? this.options.repo.getReplicaCheckpointStore({
+              kind: 'flock',
+              flockDocId: streamId,
+              flock: lease.flock,
+            })
+          : undefined;
       const transport = createStreamsCrdt({
+        fetch: this.options.host
+          ? createStreamsAttribution(this.options.host, {
+              target: gatewayBaseUrl,
+              shardUrls: shardUrls === 'disabled' ? undefined : shardUrls,
+            }).fetch
+          : undefined,
         streamUrl: createLoroStreamUrl({
           baseUrl: gatewayBaseUrl,
           bucketId,
@@ -277,8 +299,7 @@ export class PromptShortcutSync {
         adapter: write ? adapter : readonlyShortcutAdapter(adapter),
         auth: (context) => auth(context?.reason === 'unauthorized'),
         createStreamIfMissing: write,
-        // In-memory cursors deliberately replay on restart. The document is durable,
-        // but a cursor must never outlive the matching local state.
+        ...(remoteCursorStore ? { remoteCursorStore } : {}),
         beforeRemoteCursorSave: persist,
       });
       let subscription: TransportSubscription | undefined;

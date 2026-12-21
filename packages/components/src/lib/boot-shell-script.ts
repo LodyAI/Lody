@@ -1,10 +1,15 @@
 /** Import-free startup decisions, also consumed by the document's inline script. */
 export const BOOT_SHELL_SIDEBAR_WIDTH = {
   default: 280,
+  mobileDefault: 240,
   min: 240,
   mobileMin: 180,
   max: 420,
 } as const;
+
+/** Must stay in sync with `MOBILE_LAYOUT_BREAKPOINT` / `MOBILE_LAYOUT_MIN_HEIGHT` in `@lody/shared/layout`. */
+const BOOT_SHELL_MOBILE_BREAKPOINT = 600;
+const BOOT_SHELL_MOBILE_MIN_HEIGHT = 480;
 
 const MOBILE_USER_AGENT = /mobi|iphone|ipod|android|ipad|tablet|playbook|silk/i;
 
@@ -26,6 +31,12 @@ export function getNavigationSidebarMinWidth(): number {
   return isMobileSidebarDevice()
     ? BOOT_SHELL_SIDEBAR_WIDTH.mobileMin
     : BOOT_SHELL_SIDEBAR_WIDTH.min;
+}
+
+export function getNavigationSidebarDefaultWidth(
+  desktopDefault: number = BOOT_SHELL_SIDEBAR_WIDTH.default
+): number {
+  return isMobileSidebarDevice() ? BOOT_SHELL_SIDEBAR_WIDTH.mobileDefault : desktopDefault;
 }
 
 export const BOOT_SHELL_STORAGE_KEYS = {
@@ -66,7 +77,7 @@ export function resolveBootShellLayout(path: string): BootShellLayout {
 export function createBootShellScript(): string {
   const keys = JSON.stringify(BOOT_SHELL_STORAGE_KEYS);
   const nonWorkspace = JSON.stringify(BOOT_SHELL_NON_WORKSPACE_SEGMENTS);
-  const { default: defaultWidth, min, mobileMin, max } = BOOT_SHELL_SIDEBAR_WIDTH;
+  const { default: defaultWidth, mobileDefault, min, mobileMin, max } = BOOT_SHELL_SIDEBAR_WIDTH;
   return (
     '(function(){var d=document.documentElement;' +
     "d.style.setProperty('--lody-boot-elapsed',Math.round(performance.now())+'ms');" +
@@ -80,12 +91,12 @@ export function createBootShellScript(): string {
     "var p=location.hash.charAt(1)==='/'?location.hash.slice(1):location.pathname;" +
     "var g=p.split(/[?#]/)[0].split('/'),s=g[1]||'',v=!!s&&N.indexOf(s)<0&&g[2]!=='settings';" +
     "d.setAttribute('data-lody-boot-layout',v?'workspace':'plain');" +
-    'var u=window.navigator.userAgent.toLowerCase(),m=!window.__LODY_ELECTRON__&&(/mobi|iphone|ipod|android|ipad|tablet|playbook|silk/.test(u)||window.navigator.userAgentData&&window.navigator.userAgentData.mobile===true)&&window.innerWidth<768;' +
+    `var u=window.navigator.userAgent.toLowerCase(),m=!window.__LODY_ELECTRON__&&(/mobi|iphone|ipod|android|ipad|tablet|playbook|silk/.test(u)||window.navigator.userAgentData&&window.navigator.userAgentData.mobile===true)&&(window.innerWidth<${BOOT_SHELL_MOBILE_BREAKPOINT}||window.innerHeight<${BOOT_SHELL_MOBILE_MIN_HEIGHT});` +
     "d.setAttribute('data-lody-boot-mobile',m?'true':'false');" +
-    `var n=window.navigator,r=!window.__LODY_ELECTRON__&&(${MOBILE_USER_AGENT}.test(u)||n.userAgentData&&n.userAgentData.mobile===true||n.platform==='MacIntel'&&n.maxTouchPoints>1),b=r?${mobileMin}:${min};` +
-    `var x=j(L,K.sidebarWidth);x=typeof x==='number'&&x>0?Math.min(${max},Math.max(b,x)):${defaultWidth};` +
+    `var n=window.navigator,r=!window.__LODY_ELECTRON__&&(${MOBILE_USER_AGENT}.test(u)||n.userAgentData&&n.userAgentData.mobile===true||n.platform==='MacIntel'&&n.maxTouchPoints>1),b=r?${mobileMin}:${min},dw=r?${mobileDefault}:${defaultWidth};` +
+    `var x=j(L,K.sidebarWidth);x=typeof x==='number'&&x>0?Math.min(${max},Math.max(b,x)):dw;` +
     "d.style.setProperty('--lody-boot-sidebar-width',x+'px');" +
-    "if(v&&!c&&window.innerWidth>=768)d.setAttribute('data-lody-boot-sidebar','');" +
+    `if(v&&!c&&window.innerWidth>=${BOOT_SHELL_MOBILE_BREAKPOINT}&&!m)d.setAttribute('data-lody-boot-sidebar','');` +
     '}catch(e){}})()'
   );
 }

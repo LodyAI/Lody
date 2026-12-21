@@ -1,8 +1,18 @@
+import { cliStreamsHost } from '@/utils/streams-attribution';
+import { PluginTurnEvents } from '../plugins/session-turn-events';
+import { bindDaemonCommands } from '../plugins/workflow/daemon-command-runtime';
+import {
+  isPluginMachineRequest,
+  type PluginMachineRequest,
+  type PluginMachineResult,
+} from '@lody/shared/plugins/machine-rpc';
 import type { MachineStatusResponse } from '@lody/shared';
+import { noopTonboHoldHandle, type TonboHoldHandle } from './tonbo-hold';
 import { readManagedOperation } from './managed-daemon-release';
 import type { ManagedDaemonUpgradeOptions } from '@lody/shared';
 import type { SessionDirectoryListRequest } from '@lody/shared';
 import {
+  createLoroStreamsWebSocketAuth,
   sessionHistoryWriteIntentDigest,
   SessionHistoryReadResponseSchema,
   SessionHistoryWriteResponseSchema,
@@ -11,8 +21,22 @@ import {
   type SessionHistorySubscription,
   type SessionHistorySubscriptionRequest,
   isContainedSession,
+  resolveProjectFromSessionMeta,
   withAgentSessionDefaults,
 } from '@lody/shared';
+import { getDefaultGitHostService, handleMachineGitHostControl } from '@/lib/git-hosts';
+
+export function resolveEffectiveAcpAgentConfigId(args: {
+  override: AgentConfigId | null | undefined;
+  liveAgentConfigId?: AgentConfigId;
+  hasLiveIdentity?: boolean;
+  metaAgentConfigId?: AgentConfigId;
+}): AgentConfigId | undefined {
+  if (args.override !== undefined) {
+    return args.override ?? undefined;
+  }
+  return args.hasLiveIdentity ? args.liveAgentConfigId : args.metaAgentConfigId;
+}
 import { setTimeout as backfillWait } from 'node:timers/promises';
 import { publishRoostHistorySubscription } from '@/session/roost-history-subscription';
 import {
@@ -22,20 +46,30 @@ import {
   writeLocalSessionImageReceipt,
   listLocalSessionImages,
 } from './session-file-blob-store';
+import { resolveTodayAsset, storeTodayAsset } from './today/today-asset-store';
 import {
   prepareLocalAttachment,
   resolveLocalAttachment,
   downloadLocalAttachment,
 } from './session-local-attachments';
-import type {
-  SorbetCustomProvider,
-  SorbetCustomProviderEdit,
-  SorbetCustomProviderInput,
-  SorbetHostSettings,
-  SorbetHostSettingsUpdate,
+import {
+  isCodeCollabV3Method,
+  type SorbetConfigurePluginEntryInput,
+  type SorbetCustomProvider,
+  type SorbetCustomProviderEdit,
+  type SorbetCustomProviderInput,
+  type SorbetHostSettings,
+  type SorbetHostSettingsUpdate,
+  type SorbetPluginScanOptions,
+  type SorbetPluginScanResult,
+  type SorbetPluginsConfig,
 } from '@lody/shared/local-machine-rpc';
 import { AndroidEmulatorService } from '@/android-emulator/service';
-import { readLatestUserId, summarizeHistoryQuery } from '@lody/shared/session-data';
+import {
+  readLatestUserId,
+  summarizeHistoryQuery,
+  type PermissionRequestTarget,
+} from '@lody/shared/session-data';
 import {
   readEncryptedAttachment,
   encryptedAttachmentPath,
@@ -66,7 +100,11 @@ import {
 import type { SessionActivePresencePhase } from './loro/session-active-presence';
 import { projectTurnAttention, type TerminalOutcome } from '@lody/shared/notifications';
 import { reportIfWasmFault } from './loro/wasm-runtime-health';
-import { turnNotificationAudience } from './notifications/turn-notification-audience';
+import { reportIfLoroMemoryLimit } from './loro/wasm-memory-recovery';
+import {
+  isStandaloneCreateInputConfig,
+  turnNotificationAudience,
+} from './notifications/turn-notification-audience';
 import { fileLocksLegacy } from '@/utils/file-lock';
 import { Effect } from 'effect';
 import { awaitSessionHistoryOwner } from '@/session/session-history-owner';
@@ -85,8 +123,11 @@ import {
 import {
   handleMemoryProviderRequest,
   handleRelayedMemoryProviderRequest,
+  type MemoryProviderHost,
 } from './memory-providers';
-import { formatAgentSenderHeader, readMessageAuthor } from '@lody/shared';
+import { readPiExtensionSelections, unselectPiExtensions } from './agent-config-machine-flock';
+import { formatAgentSenderHeader, formatHumanSenderHeader, readMessageAuthor } from '@lody/shared';
+import { HumanSpeakerTracker } from '@/session/human-speaker-tracker';
 import { resolveSessionMessageAuthor } from '@/session/message-author';
 import { IosSimulatorService } from '@/ios-simulator/service';
 import { TurnTokenUsageLedger, turnTokenUsageFromUpdate } from './usage/turn-token-usage';
@@ -100,18 +141,31 @@ import { v4 as uuidV4 } from 'uuid';
 import { describeRoostHistoryFailure } from '@/session/roost-history-diagnostics';
 import {
   createLoroStreamsJsonStreamClient,
+  DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS,
+  getLoroWorkspaceRpcResponseStreamId,
+  LoroStreamsMachineRpcClient,
   LoroStreamsMachineRpcServer,
   LoroStreamsRpcHandlerError,
+  LoroStreamsRpcResponseDispatcher,
   LORO_STREAMS_RPC_RETENTION_SECONDS,
   LORO_STREAMS_RPC_VERSION,
+  type LoroStreamsJsonStreamClient,
   type LocalProjectGitStateRpcResponse,
   type LocalProjectListBranchesRpcResponse,
 } from '@lody/loro-streams-rpc';
+import { resolveCliLoroStreamsWebSocketEnabled } from '@/platform/presence';
 import {
   HistoryWriteError,
   HistoryEntryWriteSchema,
   parseHistoryWrite,
   PermissionOutcomeSchema,
+  applyPermissionRequestToToolCall,
+  extractPermissionResponsePrompt,
+  extractPermissionResponsePromptFromRequest,
+  permissionResponsePromptKey,
+  planAgentHistoryMutation,
+  stripPermissionOutcomeE2eeIntent,
+  type PermissionResponsePromptBinding,
   MachineId,
   WorkspaceId,
   SessionId,
@@ -137,6 +191,7 @@ import {
   SessionCreateResponse,
   SessionChatResponse,
   SessionStatusFactory,
+  type MachineHostType,
   type MachineLegacyMetaFields,
   type MachineMeta,
   type MachineResourceInfo,
@@ -151,7 +206,6 @@ import {
   formatCommentReferenceForPrompt,
   formatVisualAnnotationReferenceForPrompt,
   ACPSessionId,
-  getCodeCollabFileIndexSignalFlockDocId,
   type SessionContextWindowUsage,
   type SessionHistoryInput,
   type SessionHistoryReadResponse,
@@ -184,14 +238,20 @@ import {
   E2EE_ACP_INTERACTION_PROTOCOL_VERSION,
   E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
   E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
-  E2EE_ROOST_HISTORY_PROTOCOL_VERSION,
+  MACHINE_AGENT_CONFIG_PROTOCOL_VERSION,
+  type AgentConfigControlOperation,
+  type AgentConfigControlResult,
+  E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
   E2EE_SESSION_FORK_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
-  SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
+  SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+  SORBET_PLUGINS_PROTOCOL_VERSION,
+  SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
   SORBET_PROVIDERS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
+  SORBET_REMOTE_RPC_PROTOCOL_VERSION,
+  MACHINE_PROTOCOL_CAPABILITIES,
   type LocalMachineRpcRequestValidated,
   type LocalMachineRpcResponse,
   type LocalMachineRpcResult,
@@ -199,6 +259,9 @@ import {
   type SessionForkResponse,
   type SessionForkSpec,
   sessionForkFailure,
+  type SessionGenerateTitleResponse,
+  type SessionGenerateTitleSpec,
+  sessionGenerateTitleFailure,
   type SessionEditAndResendResponse,
   sessionEditAndResendFailure,
   type MachineLifecycleCapability,
@@ -244,9 +307,10 @@ import {
   countLiveActivityConversationStatuses,
   buildLodyConversationsLiveActivityId,
   LODY_CONVERSATIONS_LIVE_ACTIVITY_SCHEMA_VERSION,
+  isFreshLodyPresenceState,
+  isSessionActiveWithHeartbeat,
   type LiveActivityConversationItem,
   type LiveActivityStatusCounts,
-  getCodeCollabFileIndexFlockDocId,
   shouldBypassSessionQuota,
   normalizeSessionTurnInputConfig,
   hasAgentRunConfigSelection,
@@ -267,15 +331,11 @@ import {
   readHistoryEntry,
   type SessionBackend,
 } from '@/session/session-backend';
-import {
-  type ContentBlock,
+import type {
+  ContentBlock,
   RequestPermissionRequest,
   RequestPermissionResponse,
-} from '@agentclientprotocol/sdk';
-import {
-  publishCodeCollabFileIndexFlock,
-  publishCodeCollabFileIndexSignalFlock,
-} from './code-collab/code-collab-flock-publish';
+} from '@/agent/drivers/protocol-driver';
 import type { ModelInfo, SessionActiveInvocationContextResult } from '@lody/shared';
 import type {
   CloudNotificationsPort,
@@ -285,6 +345,9 @@ import type {
 } from '@lody/platform';
 import { Logger } from '@/utils/logger';
 import { ProviderSetupManager } from './provider-setup-manager';
+import { getBoundMachineAgentStore, getMachineAgentStore } from './machine-agent-rows';
+import { mayRunShared, needsOwnerApproval, stdioApprovalItem } from './execution-approval';
+import { isMachineOwnedSharedFamily } from './machine-agent-store';
 import { MachineFlockCommandWatcher } from './loro/machine-flock-command-watcher';
 import {
   EXIT_CODE_REMOTE_RESTART,
@@ -324,9 +387,15 @@ import {
 } from '@/lib/session-file-attachments';
 import { deriveRepoIdFromGitHubRepo } from '@/utils/github';
 import { localProjectsLegacy } from '@lody/shared/node/local-project';
-import { deriveRepoIdFromLocalProjectPath } from '@lody/shared/node/worktree-paths';
+import {
+  deriveRepoIdFromLocalProjectPath,
+  deriveWorktreeRepoId,
+  getWorktreeHostPathFromDotlodyPath,
+} from '@lody/shared/node/worktree-paths';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
+  LiveActivitySyncCoordinator,
+  type LiveActivitySyncRequestOptions,
   type LiveActivitySummarySyncResult,
   type PermissionRequestNotificationInput,
 } from '@/lib/notifications';
@@ -340,12 +409,19 @@ import {
 } from '@/lib/acp/history';
 import type { AcpAgentEditEvidence, AcpStandardDiffBlockEvidence } from '@/lib/acp/history';
 import { getAcpRuntimeConfigPatch, mergeAcpRuntimeConfigUpdates } from '@/lib/acp/runtime-config';
-import { generateTitleIsolated, sanitizeTitle } from '@/agent/title-generator';
+import {
+  buildRecentTitleHistoryDigest,
+  generateTitleFromHistoryIsolated,
+  generateTitleIsolated,
+  type IsolatedTitleLaunchOptions,
+  sanitizeTitle,
+  selectRecentTitleHistoryPositions,
+} from '@/agent/title-generator';
 import type { AgentSessionWarning, NativeAgentWork } from '@/agent/agent-client';
 import { SessionActivePresenceControllerLegacy } from './loro/session-active-presence-legacy';
 import {
   resolveImageGenerationPresencePhase,
-  shouldRestoreRunningAfterPermission,
+  resolveStatusAfterPermission,
 } from './session-activity-status';
 import type { RepoWatchHandle } from 'loro-repo';
 import {
@@ -356,11 +432,16 @@ import {
 } from 'src/agent/agent-client';
 import type { SessionUsageUpdate } from 'acp-extension-core';
 import { getWorktreeManager, WorktreeManager } from '@/session/worktree/worktree-manager';
-import { WorktreeGarbageCollector, type WorktreeOwnerState } from '@/session/worktree/worktree-gc';
+import {
+  resolveSettledSinceMs,
+  WorktreeGarbageCollector,
+  type WorktreeOwnerState,
+} from '@/session/worktree/worktree-gc';
 import { createWorktreeScriptHistoryRecorder } from '@/session/worktree/worktree-script-history';
 import { runWorktreeCleanup } from '@/session/worktree/worktree-setup-runner';
 import {
   SessionTransientStore,
+  sameACPUpdateTarget,
   type ACPUpdateTarget,
   type BufferedACPUpdate,
 } from '@/lib/session-transient-store';
@@ -412,8 +493,11 @@ import { TurnPostProcessingService } from '@/session/turn-post-processing-servic
 import {
   applyAcpSessionRunConfig,
   type AcpSessionRunConfig,
+  type AcpSessionRunConfigApplyResult,
 } from '@/session/acp-session-config-applier';
 import type { MachineAccessVerification } from '@/session/session-access-retry';
+import { CodeCollabV3Reader } from './code-collab/v3-reader';
+import { createStreamsReadHost } from './code-collab/streams-v3-read';
 import {
   CodeCollabV2Service,
   CodeCollabV2ServiceError,
@@ -432,11 +516,10 @@ import {
 } from '@/lib/code-collab/code-collab-v2-diff-store';
 import {
   mergePendingDiffStoreEvents,
-  pendingEventFromAgentEditEvidence,
+  pendingEventsFromAgentEditEvidenceBatch,
   pendingEventFromStandardDiffEvidence,
   pendingEventFromWriteTextFileEvidence,
   resolveCodeCollabV2EvidencePath,
-  type AgentEditLatestText,
   type CodeCollabV2PendingDiffStoreEvent,
   type CodeCollabV2WriteTextFileEvidence,
 } from '@/lib/code-collab/code-collab-v2-diff-evidence';
@@ -462,6 +545,7 @@ import {
 import {
   LocalProjectControlService,
   LocalProjectCreateDirectoryError,
+  skillGroupForClient,
 } from '@/lib/local-project-control-service';
 import {
   makeLocalWorkspaceCatalog,
@@ -470,7 +554,11 @@ import {
 } from '@/lib/local-workspace-catalog';
 import { resolveSessionLiveStatus } from './session-live-status';
 import type { SessionLiveActivity } from '@lody/shared/local-machine-rpc';
-import { truncateToolTitleForHistory } from '@lody/shared';
+import {
+  parseInlineAttachmentSpanIndex,
+  sanitizeMessageTextSpans,
+  truncateToolTitleForHistory,
+} from '@lody/shared';
 import type { SessionWithdrawInputResponse } from '@lody/shared/local-machine-rpc';
 import {
   combineGCSessionSources,
@@ -615,11 +703,14 @@ function getMachineCommandEventImpact(events: readonly MachineFlockEvent[]): {
   deleteLocalProject: boolean;
   providerSetup: boolean;
   localProject: boolean;
+  machineAgents: boolean;
 } {
   let deleteLocalProject = false;
   let providerSetup = false;
   let localProject = false;
+  let machineAgents = false;
   for (const event of events) {
+    if (isMachineOwnedSharedFamily(event.key[0])) machineAgents = true;
     const parsed = parseMachineFlockKey(event.key);
     if (parsed?.kind === 'deleteLocalProjectCommand') {
       deleteLocalProject = true;
@@ -635,7 +726,7 @@ function getMachineCommandEventImpact(events: readonly MachineFlockEvent[]): {
       providerSetup = true;
     }
   }
-  return { deleteLocalProject, providerSetup, localProject };
+  return { deleteLocalProject, providerSetup, localProject, machineAgents };
 }
 
 function buildMachineCommandSnapshot(
@@ -681,7 +772,24 @@ function formatLiveActivityUpdatedAt(value: number, nowMs: number): string {
 }
 
 export interface MessageHandlerConfig {
+  pluginRpc?: (
+    request: PluginMachineRequest,
+    actor: import('../plugins/workflow/plugin-registry').VerifiedPluginGrant,
+    signal?: AbortSignal
+  ) => Promise<PluginMachineResult>;
+
   sorbetCredentials?: {
+    catalog: (signal?: AbortSignal) => Promise<{
+      credentials: Array<{ providerId: string; type: string }>;
+      authenticationMethods: import('@lody/shared/local-machine-rpc').SorbetAuthenticationMethod[];
+    }>;
+    listWithCatalog?: (
+      configId: AgentConfigId,
+      signal?: AbortSignal
+    ) => Promise<{
+      credentials: Array<{ providerId: string; type: string }>;
+      authenticationMethods: import('@lody/shared/local-machine-rpc').SorbetAuthenticationMethod[];
+    }>;
     list: (
       configId: AgentConfigId,
       signal?: AbortSignal
@@ -720,12 +828,34 @@ export interface MessageHandlerConfig {
       Array<{ selector: string; providerId: string; modelId: string; displayName: string }>
     >;
     /** Machine-wide Sorbet Host settings; not bound to a config. */
-    getHostSettings: (signal?: AbortSignal) => Promise<SorbetHostSettings>;
-    updateHostSettings: (
-      patch: SorbetHostSettingsUpdate,
+    getHostSettings: (
+      options:
+        | boolean
+        | { includeHarnessFeedback: boolean; includeLocale?: boolean; includeTools?: boolean },
       signal?: AbortSignal
     ) => Promise<SorbetHostSettings>;
+    updateHostSettings: (
+      patch: SorbetHostSettingsUpdate,
+      signal?: AbortSignal,
+      options?: { includeLocale?: boolean; includeTools?: boolean }
+    ) => Promise<SorbetHostSettings>;
+    /** Machine-wide Sorbet/Pi plugin scan and `plugins.json` configuration. */
+    scanPlugins: (
+      options?: SorbetPluginScanOptions,
+      signal?: AbortSignal
+    ) => Promise<SorbetPluginScanResult>;
+    getPluginsConfig: (signal?: AbortSignal) => Promise<SorbetPluginsConfig>;
+    updatePluginsConfig: (
+      patch: SorbetPluginsConfig,
+      signal?: AbortSignal
+    ) => Promise<SorbetPluginsConfig>;
+    configurePluginEntry: (
+      input: SorbetConfigurePluginEntryInput,
+      signal?: AbortSignal
+    ) => Promise<SorbetPluginsConfig>;
   };
+  /** Mirrors the machine's Sorbet store into its Flock; runs after every store write. */
+  refreshSorbetStoreMirror?: () => Promise<unknown>;
   remoteAutomation?: {
     handshake: () => Promise<import('@lody/shared/automations').RemoteAutomationHandshake>;
     control: (input: {
@@ -733,7 +863,7 @@ export interface MessageHandlerConfig {
       requesterUserId: string;
       operation: import('@lody/shared/automations').RemoteAutomationOperation;
       proof: import('@lody/shared/automations').RemoteAutomationProof;
-      responseKey: import('@lody/shared').RpcSecretPublicKey;
+      responseKey: import('@lody/shared').RpcSecretPublicKeyV2;
     }) => Promise<import('@lody/shared/automations').RemoteAutomationRpcResult>;
   };
   encryptedWorkspace?: boolean;
@@ -755,6 +885,7 @@ export interface MessageHandlerConfig {
   ) => Promise<string>;
   supportRegistryAgentTypes?: string[];
   closeSessionTerminals?: (sessionId: SessionId) => void;
+  hasSessionTerminals?: (sessionId: SessionId, workdir?: string) => boolean;
   /**
    * Presence snapshots of every workspace this daemon hosts, so a desktop focused
    * on another hosted workspace also suppresses this workspace's mobile push.
@@ -783,6 +914,7 @@ export interface MessageHandlerConfig {
   workspaceWatchCoordinator?: WorkspaceWatchCoordinatorApi;
   /** The fleet's access verdict for this workspace; cloud daemon commands resolve from it. */
   readWorkspaceAccess?: () => DaemonWorkspaceAccess;
+  tonboHold?: TonboHoldHandle;
   cloudPort: CloudPort;
 }
 
@@ -849,6 +981,45 @@ function isImageGenerationTerminalStatus(status: string): boolean {
  *   We persist permission metadata into history so the UI can render it deterministically.
  */
 
+export function resolveMachineHostType(env: NodeJS.ProcessEnv = process.env): MachineHostType {
+  return env.LODY_MACHINE_HOST_TYPE?.trim() === 'cloud' ? 'cloud' : 'user';
+}
+
+type MachineRpcServerConfig = ConstructorParameters<typeof LoroStreamsMachineRpcServer>[0];
+type WrappedMachineRpcHandlers = Omit<
+  MachineRpcServerConfig,
+  | 'logger'
+  | 'workspaceId'
+  | 'machineId'
+  | 'streamClient'
+  | 'rpcVersion'
+  | 'retentionSeconds'
+  | 'now'
+  | 'historyRequestRejections'
+  | 'onMachineLifecycleResponseSettled'
+  | 'onFatalAuthFailure'
+  | 'subscribeSessionHistory'
+>;
+
+function wrapMachineRpcHandlers(
+  tonboHold: TonboHoldHandle,
+  handlers: WrappedMachineRpcHandlers
+): WrappedMachineRpcHandlers {
+  if (!tonboHold.isEnabled) return handlers;
+  let nextCallId = 0;
+  const wrapped: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(handlers)) {
+    if (typeof value === 'function') {
+      const fn = value as (...args: unknown[]) => Promise<unknown>;
+      wrapped[key] = (...args: unknown[]) =>
+        tonboHold.withWork(`rpc:${key}:${++nextCallId}`, () => fn(...args));
+    } else {
+      wrapped[key] = value;
+    }
+  }
+  return wrapped as WrappedMachineRpcHandlers;
+}
+
 export class MessageHandler {
   private sessionManager: SessionManager;
   private logger: Logger;
@@ -856,7 +1027,9 @@ export class MessageHandler {
     ReturnType<typeof import('./e2ee/acp-interaction-owner').createAcpInteractionOwner>
   >;
   private acpInteractionStopping = false;
+  private agentConfigExchanges?: import('@lody/loro-streams-rpc').AgentConfigExchanges;
 
+  private readonly pluginTurnEvents: PluginTurnEvents;
   private machineId: MachineId;
   private token: string;
   private userId: string;
@@ -866,6 +1039,7 @@ export class MessageHandler {
   private cliVersion: string;
   private supportRegistryAgentTypes: string[];
   private closeSessionTerminals?: (sessionId: SessionId) => void;
+  private hasSessionTerminals?: (sessionId: SessionId, workdir?: string) => boolean;
   private readHostedPresenceStates?: () => LodyPresenceStateMap[];
   private cleanupLocalProjectWorktreeSetupIfUnreferenced?: (
     localProjectId: LocalProjectId
@@ -909,9 +1083,12 @@ export class MessageHandler {
     SessionId,
     { lastOutputAt: number; actionToolCallId?: string; actionTitle?: string }
   >();
+  private readonly liveActivitySyncCoordinator: LiveActivitySyncCoordinator;
   private readonly worktreeGc: WorktreeGarbageCollector;
   private worktreeGcTimer: NodeJS.Timeout | null = null;
   private detachWorktreeGcSyncListener: (() => void) | null = null;
+  private detachUsageOnlineFlushListener: (() => void) | null = null;
+  private localProjectWorktreeRemovalInFlight = 0;
   private readonly deleteLocalProjectInFlight = new Set<LocalProjectId>();
   private machineFlockCommandWatcher: MachineFlockCommandWatcher;
   // Desktop local-transport backfill: in-flight task keys (`${sessionId}:${fileId}`)
@@ -932,6 +1109,10 @@ export class MessageHandler {
   }
   private hasShownHappyCodingMessage = false;
   private readonly cloudPort: CloudPort;
+  private readonly tonboHold?: TonboHoldHandle;
+  private getTonboHold(): TonboHoldHandle {
+    return this.tonboHold ?? noopTonboHoldHandle;
+  }
   private readonly encryptedAttachments: boolean;
   private notificationService: CloudNotificationsPort | null;
   private usageTrackingService: CloudUsagePort | null;
@@ -943,6 +1124,7 @@ export class MessageHandler {
   // presence scope, so an unbounded Convex call keeps the UI "thinking" after
   // the agent finished (specs/local-first-two-plane.md).
   private static readonly TURN_CLOUD_SIDE_EFFECT_WAIT_MS = 10_000;
+  private static readonly CLEANUP_USAGE_FLUSH_WAIT_MS = 2_000;
 
   private static readonly ACP_INITIAL_UPDATE_BATCH_WINDOW_MS = 10;
   private static readonly ACP_SUBSEQUENT_UPDATE_BATCH_WINDOW_MS = 100;
@@ -953,12 +1135,24 @@ export class MessageHandler {
   private static readonly CODE_COLLAB_EVIDENCE_RETRY_BASE_DELAY_MS = 100;
   private static readonly CODE_COLLAB_EVIDENCE_RETRY_MAX_DELAY_MS = 1_600;
   private static readonly CONTEXT_WINDOW_USAGE_THROTTLE_MS = 10_000;
-  // Track permission wait time: requestId -> timestamp when permission was requested
   private readonly permissionRequestStartTimes = new Map<string, number>();
   private readonly pendingPermissionRequests = new Map<SessionId, Set<string>>();
+  private readonly authenticToolCallsBySession = new Map<
+    SessionId,
+    Map<string, SessionHistoryInput>
+  >();
+  private authenticToolCallListenersBySession?: Map<
+    SessionId,
+    Map<string, Set<(toolCall: Extract<MessageContent, { type: 'tool_call' }>) => void>>
+  >;
   private static readonly MACHINE_ACCESS_REGISTRATION_CACHE_TTL_MS = 20 * 60_000;
+  private static readonly MACHINE_ACCESS_REGISTRATION_RETRY_INITIAL_DELAY_MS = 2_000;
+  private static readonly MACHINE_ACCESS_REGISTRATION_RETRY_MAX_DELAY_MS = 60_000;
   private machineAccessRegistrationInFlight: Promise<void> | null = null;
   private machineAccessRegistrationExpiresAtMs = 0;
+  private machineAccessRegistrationRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private machineAccessRegistrationRetryAttempt = 0;
+  private machineAccessRegistrationEnabled = false;
   /** Late-bound memory pressure eviction, set by MachineRuntime after GC init */
   private evictForMemoryPressureFn: (
     excludeSessionId?: SessionId
@@ -973,13 +1167,21 @@ export class MessageHandler {
   private executionService: SessionExecutionService;
   /** Encrypted workspaces only: claims, derivation origins and agent-control grants. */
   private readonly encryptedExecution?: EncryptedAgentExecution;
+  private readonly pluginRpc?: MessageHandlerConfig['pluginRpc'];
   private readonly sorbetCredentials?: MessageHandlerConfig['sorbetCredentials'];
+  /**
+   * Re-reads this machine's Sorbet store into its Machine Flock after a store
+   * write, so a client that cannot ask the machine sees the result without
+   * waiting for the periodic probe.
+   */
+  private readonly refreshSorbetStoreMirror?: () => Promise<unknown>;
   private providerSetupManager: ProviderSetupManager;
   private previewService: PreviewService;
   private iosSimulatorService: IosSimulatorService;
   private androidEmulatorService: AndroidEmulatorService;
   private sessionDispatchWatcher: SessionDispatchWatcher;
   private sessionUserResolver: SessionUserResolver;
+  private readonly humanSpeakers = new HumanSpeakerTracker();
   private sessionForkService: SessionForkService;
   private sessionEditAndResendService: SessionEditAndResendService;
   private operationCoordinator: LodyOperationCoordinator;
@@ -1002,6 +1204,8 @@ export class MessageHandler {
   };
   private localWorkspaceCatalog: LocalWorkspaceCatalogService;
   private machineRpcServer: LoroStreamsMachineRpcServer | null = null;
+  private machineRpcJsonStreamClient: LoroStreamsJsonStreamClient | null = null;
+  private machineRpcResponseDispatcher: LoroStreamsRpcResponseDispatcher | null = null;
   private encryptedQueryServer: LoroStreamsMachineRpcServer | null = null;
 
   async readEncryptedMachineRequest(
@@ -1014,13 +1218,18 @@ export class MessageHandler {
     }
   ) {
     if (!this.encryptedQueryServer) throw new Error('e2ee_rpc_unavailable');
-    return this.encryptedQueryServer.readFeatureQuery(request, context);
+    const server = this.encryptedQueryServer;
+    return await this.getTonboHold().withWork(
+      `e2ee-rpc:${request.method}:${context.requestId}`,
+      async () => await server.readFeatureQuery(request, context)
+    );
   }
   private machineRpcTokenProvider: LoroStreamsTokenProviderLegacy | null = null;
   private machineRpcGatewayBaseUrl: string | null = null;
   private machineRpcServerStartPromise: Promise<void> | null = null;
   private machineRpcServerRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private machineRpcServerStartAttempt = 0;
+  private machineRpcServerStarted = false;
   private cleanedUp = false;
   private readonly codeCollabV2DiffStore: CodeCollabV2DiffStore;
   private readonly codeCollabV2TurnDiffs = new Map<string, CodeCollabV2PendingDiffStoreEvent[]>();
@@ -1032,9 +1241,18 @@ export class MessageHandler {
   private readonly codeCollabV2TurnPersistChains = new Map<string, Promise<void>>();
   private readonly codeCollabV2TurnRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly codeCollabV2TurnRetryFailures = new Map<string, number>();
+  private readonly collabReads?: CodeCollabV3Reader;
   private codeCollabV2Service: CodeCollabV2Service;
   // File Preview v3. Separate from Code Collab on purpose: previewing a file must
   // not start a workspace watcher or publish a file index.
+  private readonly canDownloadLargeFiles = async () => {
+    const entitlement = await this.cloudPort.billing?.getWorkspaceEntitlement(this.workspaceId);
+    return Boolean(
+      entitlement?.effectivePlanTier &&
+      !entitlement.checkoutPending &&
+      entitlement.effectivePlanTier !== 'free'
+    );
+  };
   private filePreviewService: FilePreviewService;
   private encryptedFileReader?: FilePreviewService;
   private encryptedCodeCollabReader?: CodeCollabV2Service;
@@ -1090,64 +1308,7 @@ export class MessageHandler {
     meta: SessionMeta | undefined,
     preferredBranch?: string | null
   ): ProjectRef | undefined {
-    const rawProject = meta?.project as
-      | (
-          | { kind: 'github'; repoFullName?: unknown; branch?: unknown }
-          | {
-              kind: 'local';
-              localProjectId?: unknown;
-              branch?: unknown;
-              githubRepoFullName?: unknown;
-              useWorktree?: unknown;
-            }
-        )
-      | undefined;
-
-    if (rawProject?.kind === 'github') {
-      const repoFullName =
-        typeof rawProject.repoFullName === 'string' ? rawProject.repoFullName.trim() : '';
-      if (!repoFullName) {
-        return undefined;
-      }
-      const branch = this.resolveGitHubProjectBranch(meta, preferredBranch);
-      const projectBranch =
-        typeof rawProject.branch === 'string' && rawProject.branch.trim()
-          ? rawProject.branch.trim()
-          : branch;
-      return { kind: 'github', repoFullName, branch: projectBranch };
-    }
-
-    if (rawProject?.kind === 'local') {
-      if (typeof rawProject.localProjectId !== 'string' || !rawProject.localProjectId.trim()) {
-        return undefined;
-      }
-      const projectBranch =
-        typeof rawProject.branch === 'string' && rawProject.branch.trim()
-          ? rawProject.branch.trim()
-          : typeof preferredBranch === 'string' && preferredBranch.trim()
-            ? preferredBranch.trim()
-            : undefined;
-      const githubRepoFullName =
-        typeof rawProject.githubRepoFullName === 'string' && rawProject.githubRepoFullName.trim()
-          ? rawProject.githubRepoFullName.trim()
-          : (meta?.repoFullName?.trim() ?? undefined);
-      return {
-        kind: 'local',
-        localProjectId: rawProject.localProjectId as LocalProjectId,
-        ...(githubRepoFullName ? { githubRepoFullName } : {}),
-        ...(projectBranch ? { branch: projectBranch } : {}),
-        ...(typeof rawProject.useWorktree === 'boolean'
-          ? { useWorktree: rawProject.useWorktree }
-          : {}),
-      };
-    }
-
-    const repoFullName = meta?.repoFullName?.trim();
-    if (!repoFullName) {
-      return undefined;
-    }
-    const branch = this.resolveGitHubProjectBranch(meta, preferredBranch);
-    return { kind: 'github', repoFullName, branch };
+    return resolveProjectFromSessionMeta(meta, preferredBranch, this.preferredBaseBranch);
   }
 
   /**
@@ -1217,7 +1378,10 @@ export class MessageHandler {
           this.executionService.setTurnNotificationAudience(
             sessionId,
             userTurnId,
-            turnNotificationAudience(input.turn.author)
+            turnNotificationAudience(input.turn.author),
+            isStandaloneCreateInputConfig(input.turn.inputConfig)
+              ? { standaloneCreate: true }
+              : undefined
           );
         }
         const meta = await sessionDoc.getMetaState();
@@ -1245,6 +1409,14 @@ export class MessageHandler {
         timestamp: new Date(getServerNow()).toISOString(),
       });
       span.end();
+      this.pluginTurnEvents.publish(
+        sessionId,
+        () => sessionDoc.getMetaState(),
+        async () => {
+          await backend.flushLocalWrites();
+          return { type: 'session.turn.started', turnId, userTurnId };
+        }
+      );
       this.logger.debug(`[${sessionId}] Assistant entry created`);
     } catch (error) {
       span.fail(error);
@@ -1306,11 +1478,62 @@ export class MessageHandler {
     }
 
     // Skipped/failed flushes keep the usage staged in the tracking service;
-    // the next flush (later turn or shutdown, once online) sends the merged
-    // totals.
+    // the next flush (later turn, Streams reconnect, or shutdown) sends the
+    // merged totals.
     await this.runTurnCloudSideEffect(sessionId, 'session usage flush', async () => {
       await usageTrackingService.flushSessionUsage(sessionId);
     });
+  }
+
+  private startUsageOnlineFlush(): void {
+    if (!this.usageTrackingService) return;
+    this.detachUsageOnlineFlushListener = this.workspaceDocument.onStreamsOnline(() => {
+      void this.flushWorkspaceUsageOnOnline();
+    });
+  }
+
+  private async flushWorkspaceUsageOnOnline(): Promise<void> {
+    if (this.cleanedUp || !this.usageTrackingService) return;
+    if (!this.workspaceDocument.isTransportConnected()) return;
+    try {
+      await this.usageTrackingService.flushWorkspaceUsage(this.workspaceId);
+    } catch (error) {
+      this.logger.debug(
+        `[${this.workspaceId}] Workspace usage flush on online did not complete: ${formatErrorMessage(error)}`
+      );
+    }
+  }
+
+  private async drainPendingUsageHandlers(): Promise<void> {
+    for (;;) {
+      const pending = this.store
+        .sessionIds()
+        .flatMap((sessionId) => [...this.store.get(sessionId).pendingUsageHandlers]);
+      if (pending.length === 0) break;
+      await Promise.allSettled(pending);
+    }
+  }
+
+  private async flushWorkspaceUsageForCleanup(): Promise<void> {
+    if (!this.usageTrackingService) return;
+    if (!this.workspaceDocument.isTransportConnected()) return;
+    const usageTrackingService = this.usageTrackingService;
+    const flushPromise = (async () => {
+      await this.drainPendingUsageHandlers();
+      await usageTrackingService.flushWorkspaceUsage(this.workspaceId);
+    })();
+    void flushPromise.catch(() => {});
+    try {
+      await withTimeout(
+        flushPromise,
+        MessageHandler.CLEANUP_USAGE_FLUSH_WAIT_MS,
+        `Timed out waiting for workspace usage flush during cleanup (workspace=${this.workspaceId})`
+      );
+    } catch (error) {
+      this.logger.debug(
+        `[${this.workspaceId}] Workspace usage flush during cleanup did not complete: ${formatErrorMessage(error)}`
+      );
+    }
   }
 
   /**
@@ -1670,7 +1893,9 @@ export class MessageHandler {
       throw new Error(`Session is ${initialTarget.statusType}; image upload is unavailable`);
     }
 
-    await sessionDoc.setLastMessageAt(Date.now());
+    await sessionDoc.setLastMessageAt(Date.now(), {
+      alertUser: this.executionService.shouldAlertUserForActiveTurn(args.sessionId),
+    });
     this.logger.debug(
       `[${args.sessionId}] Codex inline image uploaded (callId=${args.callId} historyEntryId=${historyEntryId})`
     );
@@ -1910,7 +2135,8 @@ export class MessageHandler {
     sessionDoc: SessionDocument,
     reason: ChatFailedReason,
     message?: string,
-    code?: ChatFailedCode
+    code?: ChatFailedCode,
+    meta?: { resetAt?: string; resetAtEpochSeconds?: number }
   ): Promise<void> {
     // Failure notices append to the history list; order them after the user
     // turn entry for RPC fast-path turns (no-op when no gate is pending).
@@ -1924,10 +2150,14 @@ export class MessageHandler {
         reason,
         ...(code ? { code } : {}),
         message,
+        ...(meta?.resetAt ? { resetAt: meta.resetAt } : {}),
+        ...(meta?.resetAtEpochSeconds !== undefined
+          ? { resetAtEpochSeconds: meta.resetAtEpochSeconds }
+          : {}),
       },
     };
     const systemNotice: SessionHistoryInput = {
-      id: `system-notice-${Date.now()}`,
+      id: `system-notice-${uuidV4()}`,
       role: 'system',
       timestamp: new Date().toISOString(),
       read: undefined,
@@ -1946,11 +2176,18 @@ export class MessageHandler {
    */
   private async withProviderSessionDefaults(
     config: AcpSessionRunConfig,
-    sessionDoc: SessionDocument
+    sessionDoc: SessionDocument,
+    agentConfigIdOverride?: AgentConfigId | null
   ): Promise<AcpSessionRunConfig> {
     if (config.agentType !== 'sorbet') return config;
     try {
-      const agentConfigId = (await sessionDoc.getMetaState())?.agentConfigId;
+      const agentConfigId = resolveEffectiveAcpAgentConfigId({
+        override: agentConfigIdOverride,
+        metaAgentConfigId:
+          agentConfigIdOverride === undefined
+            ? (await sessionDoc.getMetaState())?.agentConfigId
+            : undefined,
+      });
       if (!agentConfigId) return config;
       const provider = await this.workspaceDocument.getAgentConfigById(
         agentConfigId,
@@ -1969,16 +2206,29 @@ export class MessageHandler {
   private recordSessionObservedModelConfigOptions(
     sessionId: SessionId,
     configOptions: AcpConfigOptionSummary[] | undefined,
-    sessionDocHint?: SessionDocument
+    sessionDocHint?: SessionDocument,
+    agentConfigIdOverride?: AgentConfigId | null
   ): void {
     if (!configOptions || configOptions.length === 0) return;
     void (async () => {
       const sessionDoc =
         sessionDocHint ?? (await this.workspaceDocument.getOrCreateSessionDoc(sessionId));
-      const agentConfigId = (await sessionDoc.getMetaState())?.agentConfigId;
+      const liveSession = this.sessionManager.getSession(sessionId);
+      const hasLiveIdentity = typeof liveSession?.getAgentIdentity === 'function';
+      const agentConfigId = resolveEffectiveAcpAgentConfigId({
+        override: agentConfigIdOverride,
+        hasLiveIdentity,
+        liveAgentConfigId: hasLiveIdentity
+          ? liveSession.getAgentIdentity!().agentConfigId
+          : undefined,
+        metaAgentConfigId:
+          agentConfigIdOverride === undefined && !hasLiveIdentity
+            ? (await sessionDoc.getMetaState())?.agentConfigId
+            : undefined,
+      });
       if (!agentConfigId) return;
       const sourceVersion =
-        this.sessionManager.getSession(sessionId)?.getAcpCapabilitySourceVersion?.() ??
+        liveSession?.getAcpCapabilitySourceVersion?.() ??
         (await this.workspaceDocument.getAcpCapabilities(this.machineId, agentConfigId))
           ?.sourceVersion;
       if (!sourceVersion) return;
@@ -2000,28 +2250,51 @@ export class MessageHandler {
       sessionId: SessionId;
       acpSessionId: ACPSessionId | null;
       agentClient: AgentClient | null;
+      getAgentIdentity?: () => { agentConfigId?: AgentConfigId };
     },
     config: AcpSessionRunConfig,
     context: {
       sessionDoc: SessionDocument;
       basedOnUserTurnId?: string;
+      agentConfigId?: AgentConfigId | null;
       signal?: AbortSignal;
     }
   ): Promise<void> {
-    const { runtimeConfigPatch, warningSelections } = await applyAcpSessionRunConfig({
-      session,
-      config: await this.withProviderSessionDefaults(config, context.sessionDoc),
-      logger: this.logger,
-      signal: context.signal,
-    });
+    const targetAgentConfigId =
+      context.agentConfigId !== undefined
+        ? context.agentConfigId
+        : typeof session.getAgentIdentity === 'function'
+          ? (session.getAgentIdentity().agentConfigId ?? null)
+          : undefined;
+    const resolvedConfig = await this.withProviderSessionDefaults(
+      config,
+      context.sessionDoc,
+      targetAgentConfigId
+    );
+    const state = this.store.get(session.sessionId);
+    state.applyingConfigDepth += 1;
+    let result: AcpSessionRunConfigApplyResult;
+    try {
+      result = await applyAcpSessionRunConfig({
+        session,
+        config: resolvedConfig,
+        logger: this.logger,
+        signal: context.signal,
+      });
+    } finally {
+      state.applyingConfigDepth -= 1;
+    }
+    const { runtimeConfigPatch, warningSelections } = result;
     this.recordSessionObservedModelConfigOptions(
       session.sessionId,
       normalizeConfigOptions(session.agentClient?.getConfigOptions?.()),
-      context.sessionDoc
+      context.sessionDoc,
+      targetAgentConfigId
     );
 
     if (runtimeConfigPatch && context.basedOnUserTurnId) {
       const basedOnUserTurnId = context.basedOnUserTurnId;
+      state.configGeneration += 1;
       const persistRuntimeConfig = async (): Promise<void> => {
         await this.awaitTurnHistoryGate(session.sessionId);
         if (context.signal?.aborted) return;
@@ -2073,6 +2346,20 @@ export class MessageHandler {
         ? { token: () => this.workspaceDocument.getEncryptedAttachmentToken() }
         : undefined
     );
+  }
+
+  /** This workspace's settings for this machine, as a memory provider's job sees them. */
+  private memoryProviderHost(): MemoryProviderHost {
+    const { repo } = this.workspaceDocument;
+    return {
+      piExtensionSelections: () =>
+        readPiExtensionSelections(repo, this.workspaceId, this.machineId),
+      unselectPiExtensions: (paths) =>
+        unselectPiExtensions(repo, this.workspaceId, this.machineId, paths, {
+          sync: this.workspaceDocument,
+          reason: 'memory-provider-disconnect',
+        }),
+    };
   }
 
   private validateSessionImageUploadPath(filePath: string) {
@@ -2758,10 +3045,13 @@ export class MessageHandler {
   }
 
   /**
-   * Provenance header for an agent-authored input. Best effort: any read failure
-   * omits the header and the turn proceeds with its unchanged text.
+   * Sender header for an input. An agent-authored input always names its source
+   * Session. A human input is labelled only when its sender differs from the
+   * previous human sender in this Session, so a single-user Session stays
+   * unchanged. Best effort: any read failure omits the header and the turn
+   * proceeds with its unchanged text.
    */
-  private async readAgentSenderHeader(
+  private async readSenderHeader(
     sessionId: SessionId,
     userTurnId: string | undefined
   ): Promise<string | undefined> {
@@ -2772,12 +3062,24 @@ export class MessageHandler {
       const input = await backend.history.readTurn(userTurnId);
       if (input.state !== 'ready' || input.turn.role !== 'user') return undefined;
       const author = readMessageAuthor(input.turn.author);
-      if (author?.kind !== 'agent') return undefined;
-      const source = await this.workspaceDocument.repo
-        .getDocMeta(getSessionRoomId(author.sessionId as SessionId))
-        .catch(() => undefined);
-      const title = (source?.meta as SessionMeta | undefined)?.title;
-      return formatAgentSenderHeader(author, title);
+      if (author?.kind === 'agent') {
+        const source = await this.workspaceDocument.repo
+          .getDocMeta(getSessionRoomId(author.sessionId as SessionId))
+          .catch(() => undefined);
+        const sourceMeta = source?.meta as SessionMeta | undefined;
+        const title = sourceMeta?.title;
+        const crossMachine = Boolean(
+          sourceMeta?.machineId && sourceMeta.machineId !== this.machineId
+        );
+        return formatAgentSenderHeader(author, title, { crossMachine });
+      }
+      /** External host inputs carry origin metadata and reach the agent unchanged without a human-speaker prefix. */
+      if (author?.kind === 'system' || author?.kind === 'external') return undefined;
+      const speakerId = (author?.userId ?? input.turn.userId)?.trim();
+      if (!speakerId) return undefined;
+      return this.humanSpeakers.changed(sessionId, userTurnId, speakerId, this.userId)
+        ? formatHumanSenderHeader(author?.name)
+        : undefined;
     } catch (error) {
       this.logger.warn(
         `[${sessionId}] Omitting sender provenance for ${userTurnId}: ${formatErrorMessage(error)}`
@@ -2792,6 +3094,7 @@ export class MessageHandler {
     sessionId: SessionId;
     userTurnId?: string;
     inputBlocks: SessionInputBlock[];
+    authoredInputBlocks?: readonly SessionInputBlock[];
     issuePRMentions?: IssuePRMention[];
     replayPromptText?: string;
   }): Promise<ContentBlock[]> {
@@ -2801,27 +3104,42 @@ export class MessageHandler {
     const fileInputBlocks: Extract<SessionInputBlock, { type: 'file' }>[] = [];
     const commentRefTexts: string[] = [];
     const visualAnnotationRefTexts: string[] = [];
+    const attachmentSlots: Array<
+      | { kind: 'local'; primaryBlocks: ContentBlock[]; repeatBlocks: ContentBlock[] }
+      | { kind: 'image'; orderIndex: number }
+      | { kind: 'file'; orderIndex: number }
+    > = [];
 
     for (const block of args.inputBlocks) {
       if (block.type === 'local_attachment') {
         if (this.encryptedAttachments || args.requesterUserId !== this.userId)
           throw new Error('Local attachment paths require the machine owner');
         const resolved = await resolveLocalAttachment(block, this.machineId);
+        const primary: ContentBlock[] = [];
         if (block.kind === 'image') {
           if (resolved.sizeBytes > 20 * 1024 * 1024)
             throw new Error('Local image exceeds image input limit');
-          localAttachmentBlocks.push({
+          const imageBlock: ContentBlock = {
             type: 'image',
             mimeType: block.mimeType,
             data: (await fs.promises.readFile(resolved.path)).toString('base64'),
-          });
+          };
+          localAttachmentBlocks.push(imageBlock);
+          primary.push(imageBlock);
         }
-        localAttachmentBlocks.push({
+        const linkBlock: ContentBlock = {
           type: 'resource_link',
           uri: pathToFileURL(resolved.path).href,
           name: block.fileName,
           mimeType: block.mimeType,
           size: resolved.sizeBytes,
+        };
+        localAttachmentBlocks.push(linkBlock);
+        primary.push(linkBlock);
+        attachmentSlots.push({
+          kind: 'local',
+          primaryBlocks: primary,
+          repeatBlocks: [linkBlock],
         });
         continue;
       }
@@ -2844,14 +3162,17 @@ export class MessageHandler {
       }
 
       if (block.type === 'file') {
+        const orderIndex = fileInputBlocks.length;
         fileInputBlocks.push(block);
+        attachmentSlots.push({ kind: 'file', orderIndex });
         continue;
       }
 
+      const orderIndex = imageInputBlocks.length;
       imageInputBlocks.push(block);
+      attachmentSlots.push({ kind: 'image', orderIndex });
     }
 
-    // Download prompt images in parallel so multi-image turns do not pay per-image RTT serially.
     const imagePromptAttachments = await Promise.all(
       imageInputBlocks.map(async (block) => {
         if (block.localImageId && block.machineId === this.machineId) {
@@ -2899,9 +3220,10 @@ export class MessageHandler {
     // through a baseline ACP resource_link so agents can read/re-upload the file
     // by path when they need to echo or transform it.
     const imageAttachmentBlocks: ContentBlock[] = [];
+    const imageResourceLinksPerSlot: ContentBlock[][] = [];
     for (const attachment of imagePromptAttachments) {
       if (attachment.localPath) {
-        imageAttachmentBlocks.push({
+        const linkBlock: ContentBlock = {
           type: 'resource_link',
           uri: pathToFileURL(attachment.localPath).href,
           name: this.resolveSessionImageAttachmentFileName(
@@ -2910,14 +3232,16 @@ export class MessageHandler {
           ),
           mimeType: attachment.downloaded.mimeType,
           size: attachment.downloaded.sizeBytes,
-        });
+        };
+        imageAttachmentBlocks.push(linkBlock);
+        imageResourceLinksPerSlot.push([linkBlock]);
       } else {
-        imageAttachmentBlocks.push(
-          ...(await this.materializeSessionImageAttachments({
-            sessionId: args.sessionId,
-            imageBlocks: [attachment],
-          }))
-        );
+        const links = await this.materializeSessionImageAttachments({
+          sessionId: args.sessionId,
+          imageBlocks: [attachment],
+        });
+        imageAttachmentBlocks.push(...links);
+        imageResourceLinksPerSlot.push(links);
       }
     }
 
@@ -2929,18 +3253,18 @@ export class MessageHandler {
       fileBlocks: fileInputBlocks,
     });
 
-    // Build the full text prompt: comment references first, then user text
-    const senderHeader = await this.readAgentSenderHeader(args.sessionId, args.userTurnId);
-    const allTextParts = [
+    const senderHeader = await this.readSenderHeader(args.sessionId, args.userTurnId);
+    const prefixParts = [
       ...(senderHeader ? [senderHeader] : []),
       ...commentRefTexts,
       ...visualAnnotationRefTexts,
-      ...textParts,
     ];
-    const textPrompt = appendIssuePrMentionsToPrompt(
+    const allTextParts = [...prefixParts, ...textParts];
+    const untrimmedTextPrompt = appendIssuePrMentionsToPrompt(
       allTextParts.join('\n\n'),
       args.issuePRMentions
-    ).trim();
+    );
+    const textPrompt = untrimmedTextPrompt.trim();
 
     const hasCurrentRequestContent =
       localAttachmentBlocks.length > 0 ||
@@ -2948,6 +3272,105 @@ export class MessageHandler {
       fileAttachmentBlocks.length > 0 ||
       textPrompt.length > 0;
     const replayText = args.replayPromptText?.trim() ?? '';
+
+    const preparedTurnAttachments = attachmentSlots.map((slot) => {
+      if (slot.kind === 'local') {
+        return { primaryBlocks: slot.primaryBlocks, repeatBlocks: slot.repeatBlocks };
+      }
+      if (slot.kind === 'image') {
+        const image = imagePromptAttachments[slot.orderIndex]!;
+        const links = imageResourceLinksPerSlot[slot.orderIndex] ?? [];
+        return {
+          primaryBlocks: [image.downloaded.block, ...links],
+          repeatBlocks: [...links],
+        };
+      }
+      const fileBlock = fileAttachmentBlocks[slot.orderIndex];
+      return {
+        primaryBlocks: fileBlock ? [fileBlock] : [],
+        repeatBlocks: fileBlock ? [fileBlock] : [],
+      };
+    });
+
+    const authoredSource = args.authoredInputBlocks ?? args.inputBlocks;
+    const authoredTextBlocks = authoredSource.filter(
+      (block): block is Extract<SessionInputBlock, { type: 'text' }> =>
+        block.type === 'text' && block.text.trim().length > 0
+    );
+    if (
+      preparedTurnAttachments.length > 0 &&
+      authoredTextBlocks.length === 1 &&
+      textParts.length > 0 &&
+      textPrompt.length > 0
+    ) {
+      const authoredBlock = authoredTextBlocks[0]!;
+      const authoredText = authoredBlock.text;
+      const sanitizedSpans = sanitizeMessageTextSpans(authoredText, authoredBlock.spans);
+      const attachmentSpans = (sanitizedSpans ?? []).flatMap((span) => {
+        if (span.kind !== 'attachment') return [];
+        const index = parseInlineAttachmentSpanIndex(span.target);
+        return index !== null && index >= 0 && index < preparedTurnAttachments.length
+          ? [{ span, index }]
+          : [];
+      });
+      if (attachmentSpans.length > 0) {
+        const executionBody = textParts.join('\n\n');
+        const offsetInBody = executionBody.startsWith(authoredText)
+          ? 0
+          : executionBody.endsWith(authoredText)
+            ? executionBody.length - authoredText.length
+            : executionBody.indexOf(authoredText);
+        const leadingTrimCount =
+          untrimmedTextPrompt.length - untrimmedTextPrompt.trimStart().length;
+        const prefixLen = prefixParts.length > 0 ? prefixParts.join('\n\n').length + 2 : 0;
+        const authoredOffset = offsetInBody >= 0 ? prefixLen + offsetInBody - leadingTrimCount : -1;
+        if (
+          authoredOffset >= 0 &&
+          textPrompt.slice(authoredOffset, authoredOffset + authoredText.length) === authoredText
+        ) {
+          const promptBlocks: ContentBlock[] = [];
+          if (replayText) {
+            promptBlocks.push({
+              type: 'text',
+              text: hasCurrentRequestContent
+                ? `${replayText}\n\n=== Current Request ===`
+                : replayText,
+            });
+          }
+          const referencedIndices = new Set(attachmentSpans.map((entry) => entry.index));
+          for (let idx = 0; idx < preparedTurnAttachments.length; idx += 1) {
+            if (!referencedIndices.has(idx)) {
+              promptBlocks.push(...preparedTurnAttachments[idx]!.primaryBlocks);
+            }
+          }
+          const emittedPrimary = new Set<number>();
+          let cursor = 0;
+          for (const { span, index } of attachmentSpans) {
+            const sliceEnd = authoredOffset + span.end;
+            const textSlice = textPrompt.slice(cursor, sliceEnd);
+            if (textSlice.trim().length > 0) {
+              promptBlocks.push({ type: 'text', text: textSlice });
+            }
+            const prepared = preparedTurnAttachments[index]!;
+            if (!emittedPrimary.has(index)) {
+              emittedPrimary.add(index);
+              promptBlocks.push(...prepared.primaryBlocks);
+            } else {
+              promptBlocks.push(...prepared.repeatBlocks);
+            }
+            cursor = sliceEnd;
+          }
+          const tailSlice = textPrompt.slice(cursor);
+          if (tailSlice.trim().length > 0) {
+            promptBlocks.push({ type: 'text', text: tailSlice });
+          }
+          if (promptBlocks.length === 0) {
+            throw new Error('Prompt content is empty');
+          }
+          return promptBlocks;
+        }
+      }
+    }
 
     const promptBlocks: ContentBlock[] = [];
     if (replayText) {
@@ -3064,7 +3487,9 @@ export class MessageHandler {
     }
 
     try {
-      const state = await localProjectsLegacy.getLocalProjectGitStateAtRootPath(rootPath);
+      const state = await localProjectsLegacy.getLocalProjectGitStateAtRootPath(rootPath, {
+        gitHostInstances: getDefaultGitHostService().listDescriptors(),
+      });
       if (!this.encryptedQueryServer)
         void updateMachineLocalProjectGitSummaryFields(
           this.workspaceDocument.repo,
@@ -3077,6 +3502,7 @@ export class MessageHandler {
                 defaultBranch: state.defaultBranch,
                 currentBranch: state.currentBranch,
                 githubRepoFullName: state.githubRepoFullName,
+                remoteRepo: state.remoteRepo ?? null,
               }
             : { git: false },
           this.workspaceDocument
@@ -3373,6 +3799,44 @@ export class MessageHandler {
     });
   }
 
+  async stopDeclaredWorkflowSession(sessionId: SessionId, turnId: string) {
+    const result = await this.executionService.cancelSession(
+      {
+        type: 'session/cancel',
+        workspaceId: this.workspaceId,
+        machineId: this.machineId,
+        sessionId,
+        turnId,
+      },
+      { pendingInput: 'preserve', prePromptSession: 'discard' }
+    );
+    if (!result.success) throw Error(result.error ?? 'Session stop failed');
+  }
+  async forkDeclaredWorkflowSession(
+    sourceSessionId: SessionId,
+    sourceTurnId: string,
+    principal: string,
+    authorize: () => Promise<void>
+  ) {
+    const targetSessionId = crypto.randomUUID() as SessionId;
+    const reply = await this.sessionForkService.fork({
+      sourceSessionId,
+      sourceTurnId,
+      targetSessionId,
+      requestedByUserId: principal,
+      executionRequesterUserId: principal,
+      authorizeWorkflow: authorize,
+      targetContext: { kind: 'shared' },
+    });
+    if (
+      !reply.success ||
+      reply.targetSessionId !== targetSessionId ||
+      reply.disposition === 'confirmation-required' ||
+      reply.disposition === 'failed'
+    )
+      throw Error(reply.error?.message ?? 'Workflow fork unavailable');
+    return targetSessionId;
+  }
   private async forkSessionWithAccessCheck(args: SessionForkSpec): Promise<SessionForkResponse> {
     const access = await this.verifySessionMachineAccess(
       args.sourceSessionId,
@@ -3386,6 +3850,93 @@ export class MessageHandler {
       );
     }
     return await this.sessionForkService.fork(args);
+  }
+
+  private async generateSessionTitleWithAccessCheck(
+    args: SessionGenerateTitleSpec,
+    executionRequesterUserId?: string,
+    options?: { signal?: AbortSignal }
+  ): Promise<SessionGenerateTitleResponse> {
+    const requesterUserId = executionRequesterUserId ?? args.requestedByUserId;
+    const access = await this.verifySessionMachineAccess(args.sessionId, requesterUserId);
+    if (access.outcome !== 'allowed') {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'MACHINE_ACCESS_DENIED',
+        `Title generation access verification ${access.outcome}.`
+      );
+    }
+
+    const roomId = getSessionRoomId(args.sessionId);
+    const metaRecord = await this.workspaceDocument.repo.getDocMeta(roomId);
+    if (!metaRecord || isLoroRepoDocDeleted(metaRecord)) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'SESSION_NOT_FOUND',
+        'Session was not found.'
+      );
+    }
+    const meta = metaRecord.meta as SessionMeta | undefined;
+    if (!meta) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'SESSION_NOT_FOUND',
+        'Session metadata is unavailable.'
+      );
+    }
+    if (meta.machineId !== this.machineId) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'MACHINE_ACCESS_DENIED',
+        'Session belongs to another machine.'
+      );
+    }
+    if (meta.isArchived) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'SESSION_ARCHIVED',
+        'Archived sessions cannot regenerate titles.'
+      );
+    }
+
+    const resolvedProvider = await this.resolveIsolatedTitleProvider(meta);
+    if (!resolvedProvider.ok) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'PROVIDER_UNAVAILABLE',
+        resolvedProvider.message
+      );
+    }
+
+    const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(args.sessionId, {
+      ...(meta.historyBackend ? { historyBackend: meta.historyBackend } : {}),
+    });
+    const backend = await this.getSessionBackend(sessionDoc);
+    const recentEntries = await backend.readHistorySelection(selectRecentTitleHistoryPositions);
+    const historyDigest = buildRecentTitleHistoryDigest(recentEntries);
+    if (!historyDigest) {
+      return sessionGenerateTitleFailure(
+        args.sessionId,
+        'EMPTY_HISTORY',
+        'Not enough conversation history to generate a title.'
+      );
+    }
+
+    const result = await generateTitleFromHistoryIsolated({
+      ...resolvedProvider.launch,
+      historyDigest,
+      logger: this.logger,
+      signal: options?.signal,
+    });
+    if (!result.success) {
+      return sessionGenerateTitleFailure(args.sessionId, result.code, result.message);
+    }
+    return {
+      type: 'session/generate-title_response',
+      sessionId: args.sessionId,
+      success: true,
+      title: result.title,
+    };
   }
 
   private async editAndResendSessionWithAccessCheck(
@@ -3486,6 +4037,7 @@ export class MessageHandler {
       };
       if (typeof command.machineId === 'string') options.machine = command.machineId;
       if (typeof command.agentConfigId === 'string') options.agentConfig = command.agentConfigId;
+      if (typeof command.title === 'string') options.title = command.title;
       if (typeof command.agentRoleId === 'string') options.agentRoleId = command.agentRoleId;
       if (typeof command.agentRoleRevision === 'number') {
         options.agentRoleRevision = command.agentRoleRevision;
@@ -3497,6 +4049,16 @@ export class MessageHandler {
       }
       if (typeof command.useCurrentSessionAsParent === 'boolean') {
         options.useCurrentSessionAsParent = command.useCurrentSessionAsParent;
+      }
+      if (command.standalone === true) {
+        options.conversationPlacement = { kind: 'standalone' };
+      } else if (typeof command.parentConversationId === 'string') {
+        options.conversationPlacement = {
+          kind: 'subconversation',
+          parentConversationId: command.parentConversationId as SessionId,
+        };
+      } else if (command.parentConversationId === null) {
+        options.conversationPlacement = { kind: 'standalone' };
       }
       const workContext = command.workContext;
       if (workContext && typeof workContext === 'object' && !Array.isArray(workContext)) {
@@ -3542,9 +4104,18 @@ export class MessageHandler {
     config: MessageHandlerConfig
   ) {
     this.sessionManager = sessionManager;
+    this.pluginRpc = config.pluginRpc;
+    sessionManager.capturePluginToolTurn = (sid) => {
+      const turn = this.cleanedUp ? undefined : this.executionService?.capturePluginToolTurn(sid);
+      if (!turn) return undefined;
+      return {
+        ...turn,
+        executeHostCall: (call, signal) => this.executeLivePluginTool(sid, turn, call, signal),
+      };
+    };
     this.sorbetCredentials = config.sorbetCredentials;
+    this.refreshSorbetStoreMirror = config.refreshSorbetStoreMirror;
     this.encryptedAttachments = config.encryptedWorkspace === true;
-    // Create a child logger with workspace context for file logging
     this.logger = logger.child({
       workspaceName: config.workspaceSlug || config.workspaceId,
     });
@@ -3555,6 +4126,13 @@ export class MessageHandler {
     this.machineName = config.machineName;
     this.cliVersion = config.cliVersion;
     this.machineId = config.machineId as MachineId;
+    this.pluginTurnEvents = new PluginTurnEvents(
+      workspaceDocument,
+      this.workspaceId,
+      this.machineId,
+      this.userId,
+      (id) => this.logger.warn(`[${id}] Plugin turn event unavailable`)
+    );
     this.sessionActivePresence = new SessionActivePresenceControllerLegacy(
       this.workspaceDocument,
       this.machineId,
@@ -3562,6 +4140,7 @@ export class MessageHandler {
     );
     this.supportRegistryAgentTypes = config.supportRegistryAgentTypes ?? [];
     this.closeSessionTerminals = config.closeSessionTerminals;
+    this.hasSessionTerminals = config.hasSessionTerminals;
     this.readHostedPresenceStates = config.readHostedPresenceStates;
     this.cleanupLocalProjectWorktreeSetupIfUnreferenced =
       config.cleanupLocalProjectWorktreeSetupIfUnreferenced;
@@ -3590,7 +4169,26 @@ export class MessageHandler {
       `[machine-lifecycle] launchMode=${this.machineLifecycleCapability.launchMode} canRestart=${this.machineLifecycleCapability.canRemoteRestart} canUpgrade=${this.machineLifecycleCapability.canRemoteUpgrade}`
     );
     this.cloudPort = config.cloudPort;
+    this.tonboHold = config.tonboHold ?? noopTonboHoldHandle;
     this.notificationService = this.cloudPort.notifications;
+    this.liveActivitySyncCoordinator = new LiveActivitySyncCoordinator({
+      buildSummary: (userId, previousItems) => this.buildLiveActivitySummary(userId, previousItems),
+      sendSummary: async (userId, summary) => {
+        if (!this.notificationService) {
+          return { sent: false, reason: 'notifications_disabled' };
+        }
+        return await this.notificationService.syncLiveActivitySummary({
+          workspaceId: this.workspaceId,
+          userId,
+          ...summary,
+        });
+      },
+      onError: (userId, error) => {
+        this.logger.debug(
+          `[live-activity] Failed to sync summary for user ${userId}: ${formatErrorMessage(error)}`
+        );
+      },
+    });
     this.usageTrackingService = this.cloudPort.usage;
     this.localProjectControlService = new LocalProjectControlService(this.logger);
     this.codeCollabV2DiffStore = new CodeCollabV2DiffStore(this.workspaceId);
@@ -3607,18 +4205,6 @@ export class MessageHandler {
       workspaceId: this.workspaceId,
       workspaceWatchCoordinator: config.workspaceWatchCoordinator,
       publishFileIndex: async (state) => {
-        const publishStartedAtMs = Date.now();
-        const pathCount = Object.keys(state.fileIndex).length;
-        const result = await publishCodeCollabFileIndexFlock({
-          repo: this.workspaceDocument.repo,
-          signal: state.signal,
-          flockDocId: getCodeCollabFileIndexFlockDocId(this.workspaceId, state.ownerSessionId),
-          fileIndex: state.fileIndex,
-          updatedAtMs: state.updatedAtMs,
-          reconcileRemote: state.reconcileRemote,
-          resetDiffGenerations: state.resetDiffGenerations,
-          bumpDiffPaths: state.bumpDiffPaths,
-        });
         state.signal?.throwIfAborted();
         if (state.persistAllChangesDiffStats) {
           try {
@@ -3631,43 +4217,10 @@ export class MessageHandler {
             );
           }
         }
-        this.logger.info(
-          `[code-collab-v2] file-index flock publish completed ownerSessionId=${
-            state.ownerSessionId
-          } paths=${pathCount} changed=${result.changed} reconcileRemote=${
-            state.reconcileRemote
-          } durationMs=${Date.now() - publishStartedAtMs}`
-        );
-        return result;
-      },
-      publishFileIndexSignal: async (state) => {
-        const publishStartedAtMs = Date.now();
-        const result = await publishCodeCollabFileIndexSignalFlock({
-          repo: this.workspaceDocument.repo,
-          signal: state.signal,
-          flockDocId: getCodeCollabFileIndexSignalFlockDocId(
-            this.workspaceId,
-            state.ownerSessionId
-          ),
-          updatedAtMs: state.updatedAtMs,
-        });
-        this.logger.info(
-          `[code-collab-v2] file-index signal publish completed ownerSessionId=${
-            state.ownerSessionId
-          } revision=${result.revision} changed=${result.changed} durationMs=${
-            Date.now() - publishStartedAtMs
-          }`
-        );
       },
     });
-    const canDownloadLargeFiles = async () => {
-      const entitlement = await this.cloudPort.billing?.getWorkspaceEntitlement(this.workspaceId);
-      return Boolean(
-        entitlement && !entitlement.checkoutPending && entitlement.effectivePlanTier !== 'free'
-      );
-    };
     this.filePreviewService = new FilePreviewService({
-      canDownloadLargeFiles,
+      canDownloadLargeFiles: this.canDownloadLargeFiles,
       onDiagnostic: (event) => this.logger.debug(`[file-preview] ${JSON.stringify(event)}`),
       resolveLocalWorkspace: this.resolveLocalFilePreviewWorkspace,
       resolveWorkspace: this.resolveFilePreviewWorkspace,
@@ -3677,26 +4230,31 @@ export class MessageHandler {
       diffStore: this.diffBlobStoreReader,
       readOnly: true,
       resolveWorkspace: this.resolveEncryptedCodeCollabV2Workspace,
+      getPublishedDiffGeneration: (ownerSessionId, fileKey) =>
+        this.codeCollabV2Service.getPublishedDiffGeneration(ownerSessionId, fileKey),
+      searchCache: this.codeCollabV2Service.getSharedSearchCache(),
     });
     if (config.encryptedWorkspace) {
       this.encryptedCodeCollabReader = this.diffBlobReader;
       this.encryptedFileReader = new FilePreviewService({
         allowGitDiscovery: false,
-        canDownloadLargeFiles,
+        canDownloadLargeFiles: this.canDownloadLargeFiles,
         resolveWorkspace: (sessionId, rootId) =>
           this.resolveEncryptedCodeCollabV2Workspace(sessionId, { rootId }),
         resolveLocalWorkspace: (sessionId, rootId) =>
           this.resolveEncryptedCodeCollabV2Workspace(sessionId, { rootId }),
       });
     }
-    this.sessionManager.setRequestPermissionHandler((sessionId, requestId, request, agentClient) =>
-      this.handleAgentPermissionRequest(
-        sessionId,
-        requestId,
-        request,
-        agentClient?.currentModel,
-        agentClient
-      )
+    this.sessionManager.setRequestPermissionHandler(
+      (sessionId, requestId, request, agentClient, signal) =>
+        this.handleAgentPermissionRequest(
+          sessionId,
+          requestId,
+          request,
+          agentClient?.currentModel,
+          agentClient,
+          signal
+        )
     );
     this.turnPostProcessingService = new TurnPostProcessingService({
       logger: this.logger,
@@ -3708,6 +4266,9 @@ export class MessageHandler {
     this.executionService = new SessionExecutionService({
       encryptedExecution: this.encryptedExecution,
       encryptedWorkspace: config.encryptedWorkspace,
+      ...(this.cloudPort.ensureCloudMachineAwake
+        ? { ensureCloudMachineAwake: this.cloudPort.ensureCloudMachineAwake }
+        : {}),
       logger: this.logger,
       sessionManager: this.sessionManager,
       workspaceDocument: this.workspaceDocument,
@@ -3715,6 +4276,7 @@ export class MessageHandler {
       userId: this.userId,
       workspaceId: this.workspaceId,
       preferredBaseBranch: this.preferredBaseBranch,
+      tonboHold: this.tonboHold,
       touchSession: (sessionId) => this.touchSession(sessionId),
       holdSessionActivePresence: (sessionId, phase) =>
         this.sessionActivePresence.native.hold(sessionId, phase),
@@ -3729,7 +4291,6 @@ export class MessageHandler {
         this.activateConversationTurnForACPUpdates(sessionId, turnId),
       clearConversationTurn: (sessionId, turnId) =>
         this.clearConversationTurnIfMatches(sessionId, turnId),
-      getActiveTurnId: (sessionId) => this.store.getActiveTurnId(sessionId),
       clearActiveTurnId: (sessionId, turnId) => this.clearActiveTurnIdIfMatches(sessionId, turnId),
       hasPromptEventsForTurn: (sessionId, turnId) => this.hasPromptEventsForTurn(sessionId, turnId),
       observePromptContentForTurn: (sessionId, turnId) =>
@@ -3741,6 +4302,7 @@ export class MessageHandler {
             sessionId: SessionId;
             acpSessionId: ACPSessionId | null;
             agentClient: AgentClient | null;
+            getAgentIdentity?: () => { agentConfigId?: AgentConfigId };
           },
           acpConfig,
           context
@@ -3756,8 +4318,9 @@ export class MessageHandler {
       syncSessionBranchName: (sessionId, session, signal) =>
         workspaceGitService.syncSession(sessionId, session, signal),
       turnFinalization: {
-        finalizeACPState: async (sessionId, turnId) =>
-          await this.finalizeACPState(sessionId, turnId),
+        onRecoveredTurnFinished: (...args) => this.publishFinishedPluginTurn(...args),
+        finalizeACPState: async (sessionId, turnId, stopReason) =>
+          await this.finalizeACPState(sessionId, turnId, stopReason),
         persistCodeCollabTurnDiffs: async (sessionId, turnId, signal) =>
           await this.persistCodeCollabTurnDiffs(sessionId, turnId, signal),
         flushSessionUsage: async (sessionId) => await this.flushSessionUsage(sessionId),
@@ -3769,9 +4332,19 @@ export class MessageHandler {
         syncWorkspaceGitState: async (sessionId, session, signal) =>
           await this.turnPostProcessingService.syncWorkspaceGitState(sessionId, session, signal),
         onTurnOutcome: async (fact) => {
-          if (this.deletedSessionIds.has(fact.sessionId)) return;
+          if (this.deletedSessionIds.has(fact.sessionId)) {
+            if (fact.scope.recipientId) {
+              void this.syncLiveActivitySummary(fact.scope.recipientId);
+            }
+            return;
+          }
           const attention = projectTurnAttention(fact);
-          if (!attention) return;
+          if (!attention) {
+            if (fact.scope.recipientId) {
+              void this.syncLiveActivitySummary(fact.scope.recipientId);
+            }
+            return;
+          }
           const { scope, source, outcome } = attention;
           const presentation = await this.buildNotificationPresentation(
             source.sessionId,
@@ -3812,8 +4385,8 @@ export class MessageHandler {
         },
       },
       awaitTurnHistoryGate: (sessionId) => this.awaitTurnHistoryGate(sessionId),
-      recordChatFailure: async (sessionDoc, reason, message, code) =>
-        await this.recordChatFailure(sessionDoc, reason, message, code),
+      recordChatFailure: async (sessionDoc, reason, message, code, meta) =>
+        await this.recordChatFailure(sessionDoc, reason, message, code, meta),
       recordSessionStopFailure: async (sessionId, turnId, failure) =>
         await this.recordAgentWarning(
           sessionId,
@@ -3907,9 +4480,9 @@ export class MessageHandler {
       hasCompleteMetadata: () =>
         this.cloudPort.kind === 'local' || this.workspaceDocument.hasCompletedInitialMetaSync(),
       readOwnerState: (sessionId) => this.readWorktreeOwnerState(sessionId),
-      isRuntimeActive: (sessionId) =>
-        this.sessionManager.isArchiveInFlight(sessionId) ||
-        this.sessionManager.hasSession(sessionId),
+      isRuntimeActive: (sessionId, worktreePath) =>
+        this.isWorktreeRuntimeActive(sessionId, worktreePath),
+      now: () => getServerNow(),
       runCleanupScript: (input) => this.runArchivedWorktreeCleanupScript(input),
       archiveProjectGroup: (input) =>
         archiveProjectGroup({
@@ -3937,6 +4510,38 @@ export class MessageHandler {
       userId: this.userId,
       runtimeBaseUrl: this.cloudPort.runtimeArtifacts.baseUrl,
       remotePreview: this.cloudPort.remotePreview,
+      verifySessionAccess: async ({ sessionId, requesterUserId, localProjectId }) => {
+        let scope: readonly string[] = [];
+        try {
+          scope = await this.resolveSessionExecutionScope(sessionId);
+        } catch {
+          return {
+            allowed: false,
+            message: 'Unable to verify session access for preview.',
+          };
+        }
+        const targets: readonly (string | undefined)[] =
+          scope.length > 0 || localProjectId
+            ? [...new Set([...scope, ...(localProjectId ? [localProjectId] : [])])]
+            : [undefined];
+        for (const targetProjectId of targets) {
+          const access = await this.verifyMachineAccess({
+            sessionId,
+            requesterUserId,
+            ...(targetProjectId ? { localProjectId: targetProjectId } : {}),
+          });
+          if (access.outcome !== 'allowed') {
+            return {
+              allowed: false,
+              message:
+                access.outcome === 'denied'
+                  ? 'You do not have access to this machine or project preview.'
+                  : 'Unable to verify session access for preview.',
+            };
+          }
+        }
+        return { allowed: true };
+      },
     });
     const devicePreviewOptions = {
       iceServers: this.cloudPort.remotePreview?.simulatorIceServers
@@ -4019,10 +4624,21 @@ export class MessageHandler {
         } satisfies Partial<SessionMeta>);
       },
     });
+    if (!config.encryptedWorkspace && process.env.LODY_CODE_COLLAB_V3_STREAMS_READ === '1') {
+      this.collabReads = new CodeCollabV3Reader({
+        now: getServerNow,
+        writer: this.codeCollabV2Service,
+        diffStore: this.diffBlobStoreReader,
+        resolveWorkspace: this.resolveEncryptedCodeCollabV2Workspace,
+      });
+    }
     const streamsTokens = config.encryptedWorkspace ? null : this.cloudPort.streamsTokens;
     if (streamsTokens || config.encryptedWorkspace) {
       const cliHttpFetch = getCliHttpFetch({ logger: this.logger });
-      const rpcConnectTimeoutMs = readTimeoutEnv('LODY_LORO_RPC_CONNECT_TIMEOUT_MS', 30_000);
+      const rpcConnectTimeoutMs = readTimeoutEnv(
+        'LODY_LORO_RPC_CONNECT_TIMEOUT_MS',
+        DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS
+      );
       this.logger.debug(
         `[rpc-server:${this.machineId}] using Loro Streams RPC connect timeout ${rpcConnectTimeoutMs}ms`
       );
@@ -4030,23 +4646,55 @@ export class MessageHandler {
         workspaceId: this.workspaceId,
       });
       this.machineRpcTokenProvider = streamsTokenProvider ?? null;
+      const streamsWebSocketEnabled = resolveCliLoroStreamsWebSocketEnabled(
+        undefined,
+        process.env.LODY_LORO_STREAMS_WS_ENABLED
+      );
+      const authCallback = streamsTokenProvider?.createAuthCallback();
       const jsonStreamClient = streamsTokenProvider
         ? createLoroStreamsJsonStreamClient({
+            host: cliStreamsHost,
             bucketId: LORO_STREAMS_BUCKET_ID,
             getToken: async () => await streamsTokenProvider.getToken(),
+            ...(authCallback ? { auth: authCallback } : {}),
             getBaseUrl: () =>
               streamsTokenProvider.getGatewayBaseUrl() ??
               this.machineRpcGatewayBaseUrl ??
               undefined,
+            ...(streamsWebSocketEnabled
+              ? {
+                  webSocket: {
+                    enabled: true,
+                    authPoolKey: this.workspaceId,
+                    ...(authCallback ? { auth: createLoroStreamsWebSocketAuth(authCallback) } : {}),
+                  },
+                }
+              : {}),
             fetchImpl: cliHttpFetch,
             timeout: {
               connectTimeoutMs: rpcConnectTimeoutMs,
             },
           })
         : undefined;
+      this.machineRpcJsonStreamClient = jsonStreamClient ?? null;
       const fileReader = this.encryptedFileReader ?? this.filePreviewService;
       const codeReader = this.encryptedCodeCollabReader ?? this.codeCollabV2Service;
+      const authorize = this.cloudPort.access.authorizeCollabRead;
+      const serveCollabRead =
+        jsonStreamClient && this.collabReads && authorize
+          ? createStreamsReadHost({
+              workspaceId: this.workspaceId,
+              machineId: this.machineId,
+              userId: this.userId,
+              now: getServerNow,
+              reader: this.collabReads,
+              authorize,
+              active: () => !this.cleanedUp && this.machineAccessRegistrationEnabled,
+              target: this.resolveV3ReadTarget,
+            })
+          : undefined;
       const queryServer = new LoroStreamsMachineRpcServer({
+        serveCollabRead,
         logger: this.logger,
         workspaceId: this.workspaceId,
         machineId: this.machineId,
@@ -4074,399 +4722,452 @@ export class MessageHandler {
               )
             ),
         },
-        getMachineStatus: async (args) =>
-          await this.readMachineStatus({
-            type: 'machine/status',
-            machineId: this.machineId,
-            workspaceId: this.workspaceId,
-            ...(args?.includeDisk ? { includeDisk: true as const } : {}),
-            ...(args?.includeDaemonUpdate ? { includeDaemonUpdate: true as const } : {}),
-          }),
-        getPreviewControl: async () => ({
-          type: 'machine/preview-control_response',
-          machineId: this.machineId,
-          success: true,
-          runtimeNonce: this.previewService.controlAuthority.runtimeNonce,
-        }),
-        getAutomationControl: config.remoteAutomation?.handshake,
-        controlAutomation: config.remoteAutomation?.control,
-        pingMachine: async ({ requestId }) =>
-          await this.executionService.pingMachine({
-            type: 'machine/ping',
-            machineId: this.machineId,
-            workspaceId: this.workspaceId,
-            requestId,
-          }),
-        restartMachine: async ({ requesterUserId, requestToken, requestId, restoreMachineId }) =>
-          await this.prepareMachineRestart({
-            restoreMachineId,
-            requesterUserId,
-            requestToken,
-            requestId,
-          }),
-        upgradeMachine: async ({
-          requesterUserId,
-          requestToken,
-          requestId,
-          targetVersion,
-          upgrade,
-        }) =>
-          await this.prepareMachineUpgrade({
-            requesterUserId,
-            requestToken,
-            requestId,
-            targetVersion,
-            upgrade,
-          }),
+        onFatalAuthFailure: (error) => this.onFatalAuthFailure?.(error),
         onMachineLifecycleResponseSettled: ({ response }) => {
           if (response.accepted) {
             this.triggerPendingProcessLifecycleAction(response.requestId);
           }
         },
-        refreshMachineProviderRateLimits: async (configId) =>
-          this.executionService.refreshProviderRateLimits(configId),
-        refreshMachineAcpCapabilities: async ({
-          configId,
-          force,
-          readModelOptions,
-          onAcpBinaryProgress,
-          signal,
-        }) =>
-          await this.executionService.refreshMachineAcpCapabilities(
-            {
-              type: 'machine/acp-capabilities-refresh',
-              machineId: this.machineId,
-              workspaceId: this.workspaceId,
-              configId,
-              force,
-              ...(readModelOptions ? { readModelOptions } : {}),
+        subscribeSessionHistory: async (args) => {
+          this.getTonboHold().markActivity('rpc:session/history-subscribe');
+          return await this.subscribeSessionHistory({
+            ...args,
+            publish: async (publication, publishSignal) => {
+              this.getTonboHold().markActivity('rpc:session/history-publish');
+              await args.publish(publication, publishSignal);
             },
-            { onAcpBinaryProgress, signal }
-          ),
-        authenticateMachineAcp: async (args) => {
-          const common = {
-            type: 'machine/acp-authenticate' as const,
-            machineId: this.machineId,
-            workspaceId: this.workspaceId,
-            requestId: args.requestId,
-          };
-          const message: MachineAcpAuthenticateRequestValidated = (() => {
-            switch (args.action) {
-              case 'start':
-                return {
-                  ...common,
-                  action: args.action,
-                  configId: args.configId,
-                  methodId: args.methodId,
-                };
-              case 'cancel':
-                return {
-                  ...common,
-                  action: args.action,
-                  authenticationRequestId: args.authenticationRequestId,
-                };
-              case 'submit-code':
-                return {
-                  ...common,
-                  action: args.action,
-                  authenticationRequestId: args.authenticationRequestId,
-                  authorizationCode: args.authorizationCode,
-                };
-              case 'submit-input':
-                return {
-                  ...common,
-                  action: args.action,
-                  authenticationRequestId: args.authenticationRequestId,
-                  interactionId: args.interactionId,
-                  authenticationInput: args.authenticationInput,
-                };
-              default:
-                throw new Error('Unsupported ACP authentication action');
-            }
-          })();
-          return await this.authenticateMachineAcpAndResumeSetup(message, {
-            onProgress: args.onProgress,
           });
         },
-        getMachineAcpBinaryStatus: async ({ agentType }) =>
-          await this.executionService.getMachineAcpBinaryStatus({
-            type: 'machine/acp-binary-status',
+        ...wrapMachineRpcHandlers(this.getTonboHold(), {
+          controlSorbet:
+            this.encryptedAttachments || !this.sorbetCredentials
+              ? undefined
+              : async (operation) => {
+                  const response = await this.handleLocalMachineRpc({
+                    ...operation,
+                    machineId: this.machineId,
+                    workspaceId: this.workspaceId,
+                    timeoutMs: 35_000,
+                  } as LocalMachineRpcRequestValidated);
+                  if (!response.ok) throw new Error('Sorbet remote operation failed.');
+                  return response.result;
+                },
+          controlGitHost: this.encryptedAttachments
+            ? undefined
+            : async (operation) =>
+                await handleMachineGitHostControl(operation, undefined, {
+                  listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
+                }),
+          controlAgentConfig: this.encryptedAttachments
+            ? undefined
+            : async (operation) => this.controlMachineAgents(operation),
+          getMachineStatus: async (args) =>
+            await this.readMachineStatus({
+              type: 'machine/status',
+              machineId: this.machineId,
+              workspaceId: this.workspaceId,
+              ...(args?.includeDisk ? { includeDisk: true as const } : {}),
+              ...(args?.includeDaemonUpdate ? { includeDaemonUpdate: true as const } : {}),
+            }),
+          getPreviewControl: async () => ({
+            type: 'machine/preview-control_response',
             machineId: this.machineId,
-            workspaceId: this.workspaceId,
-            agentType,
+            success: true,
+            runtimeNonce: this.previewService.controlAuthority.runtimeNonce,
           }),
-        memoryProvider: handleRelayedMemoryProviderRequest,
-        listMachinePiExtensions: async ({ configId }) =>
-          await this.executionService.listMachinePiExtensions(configId),
-        installMachineAcpBinary: async ({ agentType, onAcpBinaryProgress }) =>
-          await this.executionService.installMachineAcpBinary(
-            {
-              type: 'machine/acp-binary-install',
+          getAutomationControl: config.remoteAutomation?.handshake,
+          controlAutomation: config.remoteAutomation?.control,
+          pingMachine: async ({ requestId }) =>
+            await this.executionService.pingMachine({
+              type: 'machine/ping',
+              machineId: this.machineId,
+              workspaceId: this.workspaceId,
+              requestId,
+            }),
+          restartMachine: async ({ requesterUserId, requestToken, requestId, restoreMachineId }) =>
+            await this.prepareMachineRestart({
+              restoreMachineId,
+              requesterUserId,
+              requestToken,
+              requestId,
+            }),
+          upgradeMachine: async ({
+            requesterUserId,
+            requestToken,
+            requestId,
+            targetVersion,
+            upgrade,
+          }) =>
+            await this.prepareMachineUpgrade({
+              requesterUserId,
+              requestToken,
+              requestId,
+              targetVersion,
+              upgrade,
+            }),
+          refreshMachineProviderRateLimits: async (configId) =>
+            this.executionService.refreshProviderRateLimits(configId),
+          refreshMachineAcpCapabilities: async ({
+            configId,
+            force,
+            readModelOptions,
+            onAcpBinaryProgress,
+            signal,
+          }) =>
+            await this.executionService.refreshMachineAcpCapabilities(
+              {
+                type: 'machine/acp-capabilities-refresh',
+                machineId: this.machineId,
+                workspaceId: this.workspaceId,
+                configId,
+                force,
+                ...(readModelOptions ? { readModelOptions } : {}),
+              },
+              { onAcpBinaryProgress, signal }
+            ),
+          authenticateMachineAcp: async (args) => {
+            const common = {
+              type: 'machine/acp-authenticate' as const,
+              machineId: this.machineId,
+              workspaceId: this.workspaceId,
+              requestId: args.requestId,
+            };
+            const message: MachineAcpAuthenticateRequestValidated = (() => {
+              switch (args.action) {
+                case 'start':
+                  return {
+                    ...common,
+                    action: args.action,
+                    configId: args.configId,
+                    methodId: args.methodId,
+                  };
+                case 'cancel':
+                  return {
+                    ...common,
+                    action: args.action,
+                    authenticationRequestId: args.authenticationRequestId,
+                  };
+                case 'submit-code':
+                  return {
+                    ...common,
+                    action: args.action,
+                    authenticationRequestId: args.authenticationRequestId,
+                    authorizationCode: args.authorizationCode,
+                  };
+                case 'submit-input':
+                  return {
+                    ...common,
+                    action: args.action,
+                    authenticationRequestId: args.authenticationRequestId,
+                    interactionId: args.interactionId,
+                    authenticationInput: args.authenticationInput,
+                  };
+                default:
+                  throw new Error('Unsupported ACP authentication action');
+              }
+            })();
+            return await this.authenticateMachineAcpAndResumeSetup(message, {
+              onProgress: args.onProgress,
+            });
+          },
+          getMachineAcpBinaryStatus: async ({ agentType, includeRuntimeUpdate }) =>
+            await this.executionService.getMachineAcpBinaryStatus({
+              type: 'machine/acp-binary-status',
               machineId: this.machineId,
               workspaceId: this.workspaceId,
               agentType,
-            },
-            { onAcpBinaryProgress }
-          ),
-        submitBugReport: async ({ description, reporterUserId, requestToken, clientLog }) => {
-          if (!this.cloudPort.bugReports) {
-            return {
-              type: 'machine/bug-report_response' as const,
-              machineId: this.machineId,
-              success: false,
-              error: 'Bug reporting is unavailable on this platform.',
-            };
-          }
-          return await this.cloudPort.bugReports.submit({
-            workspaceId: this.workspaceId,
-            machineId: this.machineId,
-            description,
-            reporterUserId,
-            requestToken,
-            machineUserId: this.userId,
-            ...(clientLog ? { clientLog } : {}),
-          });
-        },
-        cancelSession: async ({ sessionId, turnId, subagentTaskId, cancelId, pauseInbox }) => {
-          const result = await this.executionService.cancelSession(
-            {
-              type: 'session/cancel',
-              machineId: this.machineId,
+              includeRuntimeUpdate,
+            }),
+          memoryProvider: (request) =>
+            handleRelayedMemoryProviderRequest(request, undefined, this.memoryProviderHost()),
+          listMachinePiExtensions: async ({ configId }) =>
+            await this.executionService.listMachinePiExtensions(configId),
+          installMachineAcpBinary: async ({ agentType, onAcpBinaryProgress }) =>
+            await this.executionService.installMachineAcpBinary(
+              {
+                type: 'machine/acp-binary-install',
+                machineId: this.machineId,
+                workspaceId: this.workspaceId,
+                agentType,
+              },
+              { onAcpBinaryProgress }
+            ),
+          submitBugReport: async ({ description, reporterUserId, requestToken, clientLog }) => {
+            if (!this.cloudPort.bugReports) {
+              return {
+                type: 'machine/bug-report_response' as const,
+                machineId: this.machineId,
+                success: false,
+                error: 'Bug reporting is unavailable on this platform.',
+              };
+            }
+            return await this.cloudPort.bugReports.submit({
               workspaceId: this.workspaceId,
+              machineId: this.machineId,
+              description,
+              reporterUserId,
+              requestToken,
+              machineUserId: this.userId,
+              ...(clientLog ? { clientLog } : {}),
+            });
+          },
+          cancelSession: async ({ sessionId, turnId, subagentTaskId, cancelId, pauseInbox }) => {
+            const result = await this.executionService.cancelSession(
+              {
+                type: 'session/cancel',
+                machineId: this.machineId,
+                workspaceId: this.workspaceId,
+                sessionId,
+                turnId,
+                subagentTaskId,
+                cancelId,
+                pauseInbox,
+              },
+              { pendingInput: 'preserve', prePromptSession: 'discard' }
+            );
+            return {
+              type: 'session/cancel_response' as const,
               sessionId,
-              turnId,
-              subagentTaskId,
-              cancelId,
-              pauseInbox,
-            },
-            { pendingInput: 'preserve', prePromptSession: 'discard' }
-          );
-          return {
-            type: 'session/cancel_response' as const,
-            sessionId,
-            success: result.success,
-            error: result.error,
-          };
-        },
-        getSessionLiveStatus: async ({ sessionId, includeActivity }) =>
-          await this.readSessionLiveStatus(sessionId, includeActivity === true),
-        withdrawSessionInput: async ({ userId, ...args }) =>
-          await this.withdrawSessionInputWithAccessCheck(args, userId),
-        steerSession: async (args) => await this.steerSessionWithAccessCheck(args),
-        controlSessionGoal: async (args) => await this.controlSessionGoalWithAccessCheck(args),
-        terminateSession: async ({ sessionId }) => await this.terminateAcpSession(sessionId),
-        forkSession: async (args) => await this.forkSessionWithAccessCheck(args),
-        editAndResendSession: async (args) => await this.editAndResendSessionWithAccessCheck(args),
-        dispatchSessionTurn: async ({
-          sessionId,
-          userTurnId,
-          userId,
-          timestamp,
-          inputConfig,
-          inputOrigin,
-        }) => {
-          const disposition = await this.sessionDispatchWatcher.offerRpcTurn({
+              success: result.success,
+              error: result.error,
+            };
+          },
+          getSessionLiveStatus: async ({ sessionId, includeActivity }) =>
+            await this.readSessionLiveStatus(sessionId, includeActivity === true),
+          withdrawSessionInput: async ({ userId, ...args }) =>
+            await this.withdrawSessionInputWithAccessCheck(args, userId),
+          steerSession: async (args) => await this.steerSessionWithAccessCheck(args),
+          controlSessionGoal: async (args) => await this.controlSessionGoalWithAccessCheck(args),
+          terminateSession: async ({ sessionId }) => await this.terminateAcpSession(sessionId),
+          forkSession: async (args) => await this.forkSessionWithAccessCheck(args),
+          generateSessionTitle: async (args, options) =>
+            await this.generateSessionTitleWithAccessCheck(args, undefined, options),
+          editAndResendSession: async (args) =>
+            await this.editAndResendSessionWithAccessCheck(args),
+          dispatchSessionTurn: async ({
             sessionId,
             userTurnId,
             userId,
             timestamp,
-            inputOrigin,
             inputConfig,
-          });
-          return {
-            type: 'session/dispatch-turn_response' as const,
+            inputOrigin,
+          }) => {
+            const disposition = await this.sessionDispatchWatcher.offerRpcTurn({
+              sessionId,
+              userTurnId,
+              userId,
+              timestamp,
+              inputOrigin,
+              inputConfig,
+            });
+            return {
+              type: 'session/dispatch-turn_response' as const,
+              sessionId,
+              userTurnId,
+              accepted:
+                disposition === 'accepted' ||
+                disposition === 'duplicate' ||
+                disposition === 'already-terminal',
+              disposition,
+            };
+          },
+          resolveSessionHistoryOwnerSessionId: this.resolveSessionHistoryOwnerSessionId,
+          authorizeSessionHistoryRead: async ({ sessionId, readProof }) => {
+            if (
+              this.encryptedAttachments ||
+              !readProof ||
+              !this.cloudPort.access.verifySessionHistoryRead
+            )
+              return false;
+            const target = await this.resolveSessionHistoryAccessTarget(sessionId);
+            return await this.cloudPort.access.verifySessionHistoryRead({
+              workspaceId: this.workspaceId,
+              machineId: this.machineId,
+              sessionId,
+              ...target,
+              requestToken: readProof,
+            });
+          },
+          authorizeSessionHistoryWrite: async ({
             sessionId,
-            userTurnId,
-            accepted:
-              disposition === 'accepted' ||
-              disposition === 'duplicate' ||
-              disposition === 'already-terminal',
-            disposition,
-          };
-        },
-        resolveSessionHistoryOwnerSessionId: this.resolveSessionHistoryOwnerSessionId,
-        authorizeSessionHistoryRead: async ({ sessionId, readProof }) => {
-          if (
-            this.encryptedAttachments ||
-            !readProof ||
-            !this.cloudPort.access.verifySessionHistoryRead
-          )
-            return false;
-          const target = await this.resolveSessionHistoryAccessTarget(sessionId);
-          return await this.cloudPort.access.verifySessionHistoryRead({
-            workspaceId: this.workspaceId,
-            machineId: this.machineId,
-            sessionId,
-            ...target,
-            requestToken: readProof,
-          });
-        },
-        authorizeSessionHistoryWrite: async ({
-          sessionId,
-          writeProof,
-          requestId,
-          operation,
-          payload,
-        }) => {
-          if (
-            this.encryptedAttachments ||
-            !writeProof ||
-            !this.cloudPort.access.verifySessionHistoryWrite
-          )
-            return null;
-          const target = await this.resolveSessionHistoryAccessTarget(sessionId);
-          return await this.cloudPort.access.verifySessionHistoryWrite({
-            workspaceId: this.workspaceId,
-            machineId: this.machineId,
-            sessionId,
-            ...target,
-            requestToken: writeProof,
+            writeProof,
             requestId,
-            intentDigest: await sessionHistoryWriteIntentDigest(requestId, operation, payload),
-          });
-        },
-        readSessionHistory: async ({ sessionId, query, signal }) =>
-          await this.readSessionHistoryForRpc(sessionId, query, signal),
-        subscribeSessionHistory: (args) => this.subscribeSessionHistory(args),
-        writeSessionHistory: async ({ sessionId, operation, payload }) =>
-          await this.writeSessionHistoryForRpc(sessionId, operation, payload),
-        resolveCodeCollabOwnerSessionId: config.encryptedWorkspace
-          ? this.resolveEncryptedCodeCollabOwnerSessionId
-          : this.resolveCodeCollabV2OwnerSessionId,
-        previewFile: async (request) => await fileReader.previewFile(request),
-        listSessionDirectory: async (request: SessionDirectoryListRequest) =>
-          await listSessionDirectory(
-            {
-              resolveWorkspace: config.encryptedWorkspace
-                ? (sessionId, rootId) =>
-                    this.resolveEncryptedCodeCollabV2Workspace(sessionId, { rootId })
-                : this.resolveFilePreviewWorkspace,
-              listDirectory: async (rootPath, relativePath, limit) =>
-                await this.localProjectControlService.listProjectDirectory(rootPath, relativePath, {
-                  limit,
-                }),
-            },
-            request
-          ),
-        downloadFileChunk: async (request) => {
-          if (
-            request.attachment?.machineId !== undefined &&
-            request.attachment.machineId !== this.machineId
-          )
-            return { status: 'error', code: 'invalid_path' };
-          return fileReader.downloadFileChunk(
-            request.attachment ? { ...request, path: request.attachment.path } : request
-          );
-        },
-        openCodeCollabText: async (request) => await codeReader.openText(request),
-        refreshCodeCollabText: async (request) => await codeReader.refreshText(request),
-        saveCodeCollabText: async (request) => await this.codeCollabV2Service.saveText(request),
-        openCodeCollabDiffManifest: async (request, context) =>
-          await this.diffBlobReader.openDiffManifest(request, context),
-        readCodeCollabBlob: async (request, context) =>
-          await this.diffBlobReader.readBlob(request, context),
-        openCodeCollabCurrentDiff: async (request) =>
-          await this.codeCollabV2Service.openCurrentDiff(request),
-        openCodeCollabAllChangesDiff: async (request) =>
-          await this.codeCollabV2Service.openAllChangesDiff(request),
-        openCodeCollabTurnDiff: async (request) =>
-          await this.codeCollabV2Service.openTurnDiff(request),
-        initCodeCollabDirectory: async (request) =>
-          await this.codeCollabV2Service.initDirectory(request),
-        getCodeCollabLspDefinition: async (request) => await codeReader.lspDefinition(request),
-        getCodeCollabLspReferences: async (request) => await codeReader.lspReferences(request),
-        controlIosSimulator: async ({ proof, responseKey, ...request }) =>
-          this.iosSimulatorService.control(request, true, () =>
-            this.previewService.authorizeRemoteControl(
-              request.sessionId as SessionId,
-              request.requestedByUserId,
-              { action: 'ios-simulator', command: request.command, responseKey },
-              proof
+            operation,
+            payload,
+          }) => {
+            if (
+              this.encryptedAttachments ||
+              !writeProof ||
+              !this.cloudPort.access.verifySessionHistoryWrite
             )
-          ),
-        controlAndroidEmulator: async ({ proof, responseKey, ...request }) =>
-          this.androidEmulatorService.control(request, true, () =>
-            this.previewService.authorizeRemoteControl(
-              request.sessionId as SessionId,
-              request.requestedByUserId,
-              { action: 'android-emulator', command: request.command, responseKey },
-              proof
+              return null;
+            const target = await this.resolveSessionHistoryAccessTarget(sessionId);
+            return await this.cloudPort.access.verifySessionHistoryWrite({
+              workspaceId: this.workspaceId,
+              machineId: this.machineId,
+              sessionId,
+              ...target,
+              requestToken: writeProof,
+              requestId,
+              intentDigest: await sessionHistoryWriteIntentDigest(requestId, operation, payload),
+            });
+          },
+          readSessionHistory: async ({ sessionId, query, signal }) =>
+            await this.readSessionHistoryForRpc(sessionId, query, signal),
+          writeSessionHistory: async ({ sessionId, operation, payload }) =>
+            await this.writeSessionHistoryForRpc(sessionId, operation, payload),
+          resolveCodeCollabOwnerSessionId: config.encryptedWorkspace
+            ? this.resolveEncryptedCodeCollabOwnerSessionId
+            : this.resolveCodeCollabV2OwnerSessionId,
+          previewFile: async (request) => await fileReader.previewFile(request),
+          listSessionDirectory: async (request: SessionDirectoryListRequest) =>
+            await listSessionDirectory(
+              {
+                resolveWorkspace: config.encryptedWorkspace
+                  ? (sessionId, rootId) =>
+                      this.resolveEncryptedCodeCollabV2Workspace(sessionId, { rootId })
+                  : this.resolveFilePreviewWorkspace,
+                listDirectory: async (rootPath, relativePath, limit) =>
+                  await this.localProjectControlService.listProjectDirectory(
+                    rootPath,
+                    relativePath,
+                    {
+                      limit,
+                    }
+                  ),
+              },
+              request
+            ),
+          downloadFileChunk: async (request) => {
+            if (
+              request.attachment?.machineId !== undefined &&
+              request.attachment.machineId !== this.machineId
             )
-          ),
-        getSessionPreviewStatus: async ({ proof, ...request }) => {
-          await this.previewService.authorizeRemoteControl(
-            request.sessionId,
-            request.requestedByUserId,
-            { action: 'status', renewEndpointId: request.renewEndpointId },
-            proof
-          );
-          return this.previewService.getStatus({
-            ...request,
-            type: 'session/preview-status',
-            machineId: this.machineId,
-            workspaceId: this.workspaceId,
-          });
-        },
-        createSessionPreview: async ({ proof, ...request }) => {
-          await this.previewService.authorizeRemoteControl(
-            request.sessionId,
-            request.requestedByUserId,
-            { action: 'create', target: request.target, restart: request.restart ?? false },
-            proof
-          );
-          return this.previewService.createPreview({
-            ...request,
-            type: 'session/preview-create',
-            machineId: this.machineId,
-            workspaceId: this.workspaceId,
-          });
-        },
-        revokeSessionPreview: async ({ proof, ...request }) => {
-          await this.previewService.authorizeRemoteControl(
-            request.sessionId,
-            request.requestedByUserId,
-            { action: 'revoke', ...(request.stopProcess ? { stopProcess: true } : {}) },
-            proof
-          );
-          return this.previewService.revokePreview({
-            ...request,
-            type: 'session/preview-revoke',
-            machineId: this.machineId,
-            workspaceId: this.workspaceId,
-          });
-        },
-        probeLocalProjectMember: async ({ localProjectId, requestedByUserId }) => {
-          const access = await this.verifyRequesterMachineAccess({
-            workspaceId: this.workspaceId,
-            machineId: this.machineId,
-            requesterUserId: requestedByUserId,
-            localProjectId,
-          });
-          if (!access.allowed) throw new Error('Project group member access denied');
-          return this.probeProjectLocalMember(localProjectId);
-        },
-        getLocalProjectGitState: async ({ localProjectId, requestedByUserId }) =>
-          await this.getLocalProjectGitStateForRpc({
-            localProjectId,
-            requestedByUserId,
-          }),
-        listLocalProjectBranches: async ({
-          localProjectId,
-          requestedByUserId,
-          query,
-          limit,
-          cursor,
-        }) =>
-          await this.listLocalProjectBranchesForRpc({
+              return { status: 'error', code: 'invalid_path' };
+            return fileReader.downloadFileChunk(
+              request.attachment ? { ...request, path: request.attachment.path } : request
+            );
+          },
+          openCodeCollabText: async (request) => await codeReader.openText(request),
+          refreshCodeCollabText: async (request) => await codeReader.refreshText(request),
+          saveCodeCollabText: async (request) => await this.codeCollabV2Service.saveText(request),
+          openCodeCollabDiffManifest: async (request, context) =>
+            await this.diffBlobReader.openDiffManifest(request, context),
+          readCodeCollabBlob: async (request, context) =>
+            await this.diffBlobReader.readBlob(request, context),
+          openCodeCollabCurrentDiff: async (request) =>
+            await this.codeCollabV2Service.openCurrentDiff(request),
+          openCodeCollabAllChangesDiff: async (request) =>
+            await this.codeCollabV2Service.openAllChangesDiff(request),
+          openCodeCollabTurnDiff: async (request) =>
+            await this.codeCollabV2Service.openTurnDiff(request),
+          initCodeCollabDirectory: async (request) =>
+            await this.codeCollabV2Service.initDirectory(request),
+          searchCodeCollabFiles: async (request) => await this.diffBlobReader.searchFiles(request),
+          listCodeCollabDirectory: async (request) => await this.diffBlobReader.listDir(request),
+          checkCodeCollabPaths: async (request) => await this.diffBlobReader.checkPaths(request),
+          getCodeCollabLspDefinition: async (request) => await codeReader.lspDefinition(request),
+          getCodeCollabLspReferences: async (request) => await codeReader.lspReferences(request),
+          controlIosSimulator: async ({ proof, responseKey, ...request }) =>
+            this.iosSimulatorService.control(request, true, () =>
+              this.previewService.authorizeRemoteControl(
+                request.sessionId as SessionId,
+                request.requestedByUserId,
+                { action: 'ios-simulator', command: request.command, responseKey },
+                proof
+              )
+            ),
+          controlAndroidEmulator: async ({ proof, responseKey, ...request }) =>
+            this.androidEmulatorService.control(request, true, () =>
+              this.previewService.authorizeRemoteControl(
+                request.sessionId as SessionId,
+                request.requestedByUserId,
+                { action: 'android-emulator', command: request.command, responseKey },
+                proof
+              )
+            ),
+          getSessionPreviewStatus: async ({ proof, ...request }) =>
+            this.previewService.getStatus(
+              {
+                ...request,
+                type: 'session/preview-status',
+                machineId: this.machineId,
+                workspaceId: this.workspaceId,
+              },
+              { skipAccessCheck: true, includeLegacyToken: proof !== undefined }
+            ),
+          createSessionPreview: async ({ proof, ...request }) =>
+            this.previewService.createPreview(
+              {
+                ...request,
+                type: 'session/preview-create',
+                machineId: this.machineId,
+                workspaceId: this.workspaceId,
+              },
+              { skipAccessCheck: true, includeLegacyToken: proof !== undefined }
+            ),
+          revokeSessionPreview: async ({ proof, ...request }) => {
+            if (request.stopProcess) {
+              if (!proof) {
+                throw new Error(
+                  'Stopping the preview process requires preview control authorization.'
+                );
+              }
+              await this.previewService.authorizeRemoteControl(
+                request.sessionId,
+                request.requestedByUserId,
+                { action: 'revoke', stopProcess: true },
+                proof
+              );
+              return this.previewService.revokePreview({
+                ...request,
+                type: 'session/preview-revoke',
+                machineId: this.machineId,
+                workspaceId: this.workspaceId,
+              });
+            }
+            return this.previewService.revokePreview(
+              {
+                ...request,
+                type: 'session/preview-revoke',
+                machineId: this.machineId,
+                workspaceId: this.workspaceId,
+              },
+              { skipAccessCheck: true }
+            );
+          },
+          probeLocalProjectMember: async ({ localProjectId, requestedByUserId }) => {
+            const access = await this.verifyRequesterMachineAccess({
+              workspaceId: this.workspaceId,
+              machineId: this.machineId,
+              requesterUserId: requestedByUserId,
+              localProjectId,
+            });
+            if (!access.allowed) throw new Error('Project group member access denied');
+            return this.probeProjectLocalMember(localProjectId);
+          },
+          getLocalProjectGitState: async ({ localProjectId, requestedByUserId }) =>
+            await this.getLocalProjectGitStateForRpc({
+              localProjectId,
+              requestedByUserId,
+            }),
+          listLocalProjectBranches: async ({
             localProjectId,
             requestedByUserId,
             query,
             limit,
             cursor,
-          }),
-        dispatchLocalProjectControl: async (request) =>
-          await this.dispatchLocalProjectControlViaRpc(request),
-        onFatalAuthFailure: (error) => this.onFatalAuthFailure?.(error),
+          }) =>
+            await this.listLocalProjectBranchesForRpc({
+              localProjectId,
+              requestedByUserId,
+              query,
+              limit,
+              cursor,
+            }),
+          dispatchLocalProjectControl: async (request) =>
+            await this.dispatchLocalProjectControlViaRpc(request),
+        }),
       });
       if (config.encryptedWorkspace) this.encryptedQueryServer = queryServer;
       else this.machineRpcServer = queryServer;
@@ -4494,9 +5195,11 @@ export class MessageHandler {
       machineId: this.machineId,
       workspaceId: this.workspaceId,
       currentUserId: this.userId,
+      tonboHold: this.tonboHold,
       userResolver: this.sessionUserResolver,
       workspaceDocument: this.workspaceDocument,
       executionService: this.executionService,
+      hasPendingPermissionRequest: (sessionId) => this.pendingPermissionRequests.has(sessionId),
       accessPolicy: makeSessionAccessPolicy(this.localWorkspaceCatalog),
       canUseMachine: async (args) => await this.verifyMachineAccess(args),
       ...(this.encryptedExecution
@@ -4618,6 +5321,7 @@ export class MessageHandler {
     // This prevents dispatch from racing ahead of local session startup prerequisites.
     this.setupSessionLifecycleWatchers();
     this.startWorktreeGc();
+    this.startUsageOnlineFlush();
     void this.machineFlockCommandWatcher.start();
     void this.discardLegacySessionCommands();
   }
@@ -4639,6 +5343,12 @@ export class MessageHandler {
 
       if (hasMeta) {
         await this.publishMachineDotlodyPath();
+        if (
+          this.machineAccessRegistrationEnabled &&
+          this.machineAccessRegistrationExpiresAtMs <= Date.now()
+        ) {
+          void this.attemptMachineAccessRegistration();
+        }
         this.logger.debug('Machine already registered in machine meta after reconnect');
         return;
       }
@@ -4648,7 +5358,7 @@ export class MessageHandler {
         id: this.machineId,
         name: this.machineName,
         ownerUserId: this.userId,
-        hostType: 'user',
+        hostType: resolveMachineHostType(),
         cliVersion: this.cliVersion,
         os: process.platform,
         rpcVersion: supportsStreamsRpc ? LORO_STREAMS_RPC_VERSION : undefined,
@@ -4661,21 +5371,29 @@ export class MessageHandler {
                 e2eeSessionFork: E2EE_SESSION_FORK_PROTOCOL_VERSION,
                 e2eeSessionEditAndResend: E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
                 e2eeRemoteControl: E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
-                e2eeRoostHistory: E2EE_ROOST_HISTORY_PROTOCOL_VERSION,
+                e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
+            : {}),
+          ...(getBoundMachineAgentStore(this.workspaceDocument.repo, this.machineId)
+            ? { machineAgentConfig: MACHINE_AGENT_CONFIG_PROTOCOL_VERSION }
             : {}),
           ...(this.sorbetCredentials
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+                sorbetPlugins: SORBET_PLUGINS_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+                      sorbetPluginsRemote: SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
                     }
-                  : {}),
+                  : {
+                      [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
+                        SORBET_REMOTE_RPC_PROTOCOL_VERSION,
+                    }),
               }
             : {}),
           ...(this.cloudPort.remoteAutomation ? { remoteAutomationControl: 1 } : {}),
@@ -4716,9 +5434,7 @@ export class MessageHandler {
         const meta = await sessionDoc.getMetaState();
         if (!meta) continue;
         if (meta.machineId !== this.machineId) continue;
-        // Skip sessions that are already idle
         if (meta.status?.type === 'idle') continue;
-        // Skip sessions that are still actively running locally.
         if (this.hasSessionActivePresence(sessionId)) continue;
 
         await sessionDoc.setStatus(SessionStatusFactory.idle());
@@ -4747,6 +5463,7 @@ export class MessageHandler {
     // ACP updates are delivered out-of-band from the agent process and must be merged into the
     // session history. We buffer them briefly to reduce the number of CRDT writes.
     this.sessionManager.on('onACPUpdateMessage', (sessionId, update) => {
+      this.getTonboHold().markActivity('acp-update');
       this.enqueueACPUpdate(sessionId, update);
     });
 
@@ -4786,8 +5503,12 @@ export class MessageHandler {
       ) => {
         if (agentConfigId)
           this.executionService.noteProviderRateLimitsUpdate(agentConfigId, binding, snapshot);
-        for (const limits of snapshot.rateLimits)
-          void this.workspaceDocument.updateRateLimits(machineId, agentConfigId, cliType, limits);
+        void this.workspaceDocument.updateRateLimits(
+          machineId,
+          agentConfigId,
+          cliType,
+          snapshot.rateLimits
+        );
       }
     );
 
@@ -4805,7 +5526,7 @@ export class MessageHandler {
 
     this.sessionManager.on('onNativeWorkChanged', (sessionId, work) => {
       this.sessionActivePresence.native.setNativeWork(sessionId, work);
-      if (work === null) this.automationSessionAuthority?.notifyNativeIdle(sessionId);
+      if (work !== 'running') this.automationSessionAuthority?.notifyNativeIdle(sessionId);
     });
 
     this.sessionManager.on('onSessionTitleUpdate', (sessionId, title) => {
@@ -4905,6 +5626,7 @@ export class MessageHandler {
     impact?: ReturnType<typeof getMachineCommandEventImpact>,
     authoritative = true
   ): void {
+    if (!impact || impact.machineAgents) void this.workspaceDocument.publishMachineAgents();
     if (!impact || impact.deleteLocalProject) void this.processDeleteLocalProjectRequests();
     if (!impact || impact.localProject) {
       void reconcileMissingLocalProjectGitSummaries(
@@ -5112,6 +5834,16 @@ export class MessageHandler {
       });
   }
 
+  private isWorktreeRuntimeActive(sessionId: SessionId, worktreePath?: string): boolean {
+    if (this.localProjectWorktreeRemovalInFlight > 0) {
+      return true;
+    }
+    if (this.sessionManager.isWorktreeSessionBusy(sessionId)) {
+      return true;
+    }
+    return this.hasSessionTerminals?.(sessionId, worktreePath) === true;
+  }
+
   private async readWorktreeOwnerState(sessionId: SessionId): Promise<WorktreeOwnerState> {
     const snapshot = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
     if (!snapshot) {
@@ -5123,6 +5855,12 @@ export class MessageHandler {
     }
     if (meta?.isArchived === true && !meta.parentSessionId) {
       return { kind: 'archived', meta };
+    }
+    if (meta) {
+      const settledSinceMs = resolveSettledSinceMs(meta, getServerNow());
+      if (settledSinceMs !== null) {
+        return { kind: 'settled', meta, settledSinceMs };
+      }
     }
     return { kind: 'active' };
   }
@@ -5141,11 +5879,10 @@ export class MessageHandler {
     const config = await resolveSessionWorktreeCleanupConfig({
       token: this.token,
       workspaceId: this.workspaceId,
-      machineId: this.machineId,
-      sessionId,
       sessionMeta: meta,
-      workspaceDocument: this.workspaceDocument,
       logger: this.logger,
+      mayRun: (item) =>
+        mayRunShared(getMachineAgentStore(this.workspaceDocument.repo, this.machineId), item),
     });
     if (!config) {
       return;
@@ -5189,6 +5926,13 @@ export class MessageHandler {
       const current = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
       if (!current?.meta || isLoroRepoDocDeleted(current)) return;
       if ((current.meta as SessionMeta).isArchived === true) {
+        try {
+          this.workspaceDocument.releaseArchivedPluginSession(sessionId);
+        } catch (error) {
+          this.logger.warn(
+            `[${sessionId}] Failed to release plugin session receipt: ${formatErrorMessage(error)}`
+          );
+        }
         await this.releaseArchivedSessionRuntime(sessionId);
       } else {
         try {
@@ -5225,7 +5969,9 @@ export class MessageHandler {
       this.iosSimulatorService.closeSession(sessionId),
       this.androidEmulatorService.closeSession(sessionId),
     ]);
-    await this.finalizeACPState(sessionId);
+    if (this.store.has(sessionId) || this.sessionManager.hasSession(sessionId)) {
+      await this.finalizeACPState(sessionId);
+    }
     await this.previewService.closeSessionPreviewForCleanup(sessionId, 'Session archived');
     await this.terminateActiveChildSessions(sessionId, 'Parent session archived');
 
@@ -5244,7 +5990,14 @@ export class MessageHandler {
       releaseFailure,
       recordWarning: (warning) => this.recordAgentWarning(sessionId, warning),
     });
-    this.store.get(sessionId).logger = null;
+    this.pluginTurnEvents.publish(
+      sessionId,
+      async () => (await this.workspaceDocument.getOrCreateSessionDoc(sessionId)).getMetaState(),
+      async () => ({ type: 'session.archived' })
+    );
+    if (this.store.has(sessionId)) {
+      this.store.get(sessionId).logger = null;
+    }
     this.logger.debug(`[${sessionId}] Archived session runtime released`);
   }
 
@@ -5270,6 +6023,12 @@ export class MessageHandler {
     // tail flush could write into a deleted document.
     this.deletedSessionIds.add(sessionId);
     await this.quiesceACPFlushForDeletion(sessionId);
+    try {
+      const { forgetPluginToolResults } = await import('../plugins/tool-result-history');
+      forgetPluginToolResults(this.workspaceDocument.pluginResultRepository, sessionId);
+    } catch (error) {
+      this.logger.warn(`[${sessionId}] Plugin result cleanup failed: ${formatErrorMessage(error)}`);
+    }
 
     try {
       // Transient non-owner open: skip the open-time maintenance writes so this
@@ -5302,6 +6061,7 @@ export class MessageHandler {
     // Some best-effort deletion tails may consult transient session state for
     // diagnostics. Re-assert the deletion barrier before returning so those
     // reads cannot leave an empty state record behind.
+    this.authenticToolCallsBySession?.delete(sessionId);
     this.store.deleteSession(sessionId);
     void this.worktreeGc.schedule();
   }
@@ -5461,6 +6221,19 @@ export class MessageHandler {
   }
 
   private async deleteLocalProjectResources(
+    localProjectId: LocalProjectId,
+    command: MachineDeleteLocalProjectCommand
+  ): Promise<MachineDeleteLocalProjectCommand['cleanupResult'] | undefined> {
+    this.localProjectWorktreeRemovalInFlight += 1;
+    try {
+      await this.worktreeGc.waitForIdle?.();
+      return await this.deleteLocalProjectResourcesInner(localProjectId, command);
+    } finally {
+      this.localProjectWorktreeRemovalInFlight -= 1;
+    }
+  }
+
+  private async deleteLocalProjectResourcesInner(
     localProjectId: LocalProjectId,
     command: MachineDeleteLocalProjectCommand
   ): Promise<MachineDeleteLocalProjectCommand['cleanupResult'] | undefined> {
@@ -5631,11 +6404,15 @@ export class MessageHandler {
     try {
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const history = (await this.getSessionBackend(sessionDoc)).history;
-      const total = await history.count();
       let turnStartedAt: number | undefined;
       let queuedInputs = 0;
       // Shallow rows only: queued inputs follow the running turn, within a bounded tail.
-      const rows = await history.readDirectory(Math.max(0, total - 50), total);
+      const rows = history.readLatestDirectoryPage
+        ? (await history.readLatestDirectoryPage(50)).rows
+        : await (async () => {
+            const total = await history.count();
+            return history.readDirectory(Math.max(0, total - 50), total);
+          })();
       for (let index = rows.length - 1; index >= 0; index -= 1) {
         const row = rows[index]?.scalars;
         if (!row) continue;
@@ -5670,18 +6447,28 @@ export class MessageHandler {
     if (this.store.recordSuppressedAcpReplay(sessionId)) {
       return;
     }
+    const state = this.store.get(sessionId);
     const target = this.store.getCurrentACPUpdateTarget(sessionId);
-    if (target) this.recordLiveActivity(sessionId, update);
-    if (!target && update.update.sessionUpdate === 'available_commands_update') {
-      // Standard agents advertise commands right after session/new, before any assistant entry.
-      this.persistOutOfTurnAvailableCommands(sessionId, update);
-      return;
-    }
-    if (!target && update.update.sessionUpdate === 'config_option_update') {
+    const { update: event } = update;
+    const isConfigSelection =
+      event.sessionUpdate === 'config_option_update' ||
+      event.sessionUpdate === 'current_mode_update';
+    if (
+      event.sessionUpdate === 'config_option_update' &&
+      (!target || state.applyingConfigDepth > 0)
+    ) {
       this.recordSessionObservedModelConfigOptions(
         sessionId,
-        normalizeConfigOptions(update.update.configOptions)
+        normalizeConfigOptions(event.configOptions)
       );
+      return;
+    }
+    if (state.applyingConfigDepth > 0 && isConfigSelection) {
+      return;
+    }
+    if (target) this.recordLiveActivity(sessionId, update);
+    if (!target && event.sessionUpdate === 'available_commands_update') {
+      // Standard agents advertise commands right after session/new, before any assistant entry.
       this.persistOutOfTurnAvailableCommands(sessionId, update);
       return;
     }
@@ -5700,7 +6487,7 @@ export class MessageHandler {
         this.touchSession(sessionId);
       }
       if (!reportsSessionActivity && isVisible) {
-        this.sessionActivePresence.native.noteLateActivity(sessionId);
+        this.sessionActivePresence.native.noteLateActivity(sessionId, getServerNow());
       }
       this.captureACPUpdateInvariant(
         'late_acp_update_routed_to_finalized_turn',
@@ -5712,11 +6499,11 @@ export class MessageHandler {
         }
       );
     }
-    const state = this.store.get(sessionId);
     this.recordTurnEvent(sessionId, target.turnEpoch, isVisible);
     state.acpUpdateBuffer.push({
       operationId: uuidV4(),
       notification: update,
+      ...(isConfigSelection ? { configGeneration: state.configGeneration } : {}),
       target,
     });
     this.scheduleFlushACPUpdates(sessionId);
@@ -5772,6 +6559,7 @@ export class MessageHandler {
       state.acpUpdateBuffer = [];
     }
     await this.quiesceCodeCollabTurnPersistenceForDeletion(sessionId);
+    this.authenticToolCallsBySession?.delete(sessionId);
     this.store.deleteSession(sessionId);
   }
 
@@ -6032,6 +6820,199 @@ export class MessageHandler {
     return out;
   }
 
+  private recordAuthenticEncryptedToolCalls(
+    sessionId: SessionId,
+    assistantEntryId: string,
+    persistedNotifications: readonly AcpSessionNotification[],
+    model?: ModelInfo
+  ): void {
+    if (!this.workspaceDocument.isEncryptedWorkspace?.()) return;
+    const toolUpdates = persistedNotifications.filter((notification) => {
+      if (
+        notification.update.sessionUpdate !== 'tool_call' &&
+        notification.update.sessionUpdate !== 'tool_call_update'
+      ) {
+        return false;
+      }
+      const toolCallId = (notification.update as { toolCallId?: unknown }).toolCallId;
+      return typeof toolCallId === 'string' && toolCallId.length > 0;
+    });
+    if (toolUpdates.length === 0) return;
+    let turns = this.authenticToolCallsBySession?.get(sessionId);
+    if (!turns) {
+      turns = new Map<string, SessionHistoryInput>();
+      this.authenticToolCallsBySession?.set(sessionId, turns);
+    }
+    const seed: SessionHistoryInput[] = [...turns.values()];
+    if (!turns.has(assistantEntryId)) {
+      seed.push({
+        id: assistantEntryId,
+        role: 'assistant',
+        timestamp: new Date(getServerNow()).toISOString(),
+        items: [],
+        fileDiff: [],
+      });
+    }
+    const next = planAgentHistoryMutation(
+      seed,
+      toolUpdates.map((value) => ({ kind: 'notification' as const, value })),
+      model,
+      { targetAssistantEntryId: assistantEntryId }
+    ).history;
+    for (const entry of next) {
+      if (entry.role !== 'assistant' || !entry.id) continue;
+      if (turns.has(entry.id)) turns.delete(entry.id);
+      turns.set(entry.id, entry);
+    }
+    while (turns.size > 16) {
+      const oldestTurnId = turns.keys().next().value;
+      if (oldestTurnId === undefined) break;
+      turns.delete(oldestTurnId);
+    }
+    const sessionListeners = this.authenticToolCallListenersBySession?.get(sessionId);
+    if (sessionListeners && sessionListeners.size > 0) {
+      const touchedIds = new Set<string>();
+      for (const notification of toolUpdates) {
+        const toolCallId = (notification.update as { toolCallId?: unknown }).toolCallId;
+        if (typeof toolCallId === 'string' && sessionListeners.has(toolCallId)) {
+          touchedIds.add(toolCallId);
+        }
+      }
+      for (const toolCallId of touchedIds) {
+        const latest = this.findAuthenticEncryptedToolCall(sessionId, assistantEntryId, toolCallId);
+        if (
+          !latest ||
+          typeof latest !== 'object' ||
+          Array.isArray(latest) ||
+          (latest as { type?: unknown }).type !== 'tool_call'
+        ) {
+          continue;
+        }
+        const listeners = sessionListeners.get(toolCallId);
+        if (!listeners) continue;
+        for (const listener of [...listeners]) {
+          listener(latest as Extract<MessageContent, { type: 'tool_call' }>);
+        }
+      }
+    }
+  }
+
+  private subscribeAuthenticEncryptedToolCall(
+    sessionId: SessionId,
+    toolCallId: string,
+    listener: (toolCall: Extract<MessageContent, { type: 'tool_call' }>) => void
+  ): () => void {
+    this.authenticToolCallListenersBySession ??= new Map();
+    let byTool = this.authenticToolCallListenersBySession.get(sessionId);
+    if (!byTool) {
+      byTool = new Map();
+      this.authenticToolCallListenersBySession.set(sessionId, byTool);
+    }
+    let listeners = byTool.get(toolCallId);
+    if (!listeners) {
+      listeners = new Set();
+      byTool.set(toolCallId, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0) byTool.delete(toolCallId);
+      if (byTool.size === 0) this.authenticToolCallListenersBySession?.delete(sessionId);
+    };
+  }
+
+  private recordAuthenticEncryptedPermissionToolCall(
+    sessionId: SessionId,
+    assistantEntryId: string | undefined,
+    requestId: string,
+    request: RequestPermissionRequest
+  ): Extract<MessageContent, { type: 'tool_call' }> {
+    const prior = this.findAuthenticEncryptedToolCall(
+      sessionId,
+      assistantEntryId,
+      request.toolCall.toolCallId
+    );
+    const merged = applyPermissionRequestToToolCall(requestId, request, prior);
+    if (assistantEntryId && this.workspaceDocument.isEncryptedWorkspace?.()) {
+      let turns = this.authenticToolCallsBySession?.get(sessionId);
+      if (!turns) {
+        turns = new Map<string, SessionHistoryInput>();
+        this.authenticToolCallsBySession?.set(sessionId, turns);
+      }
+      let targetTurnId = assistantEntryId;
+      if (
+        !turns
+          .get(targetTurnId)
+          ?.items?.some(
+            (item) => item.type === 'tool_call' && item.toolCallId === merged.toolCallId
+          )
+      ) {
+        for (const [id, entry] of [...turns.entries()].reverse()) {
+          if (
+            entry.role === 'assistant' &&
+            Array.isArray(entry.items) &&
+            entry.items.some(
+              (item) => item.type === 'tool_call' && item.toolCallId === merged.toolCallId
+            )
+          ) {
+            targetTurnId = id;
+            break;
+          }
+        }
+      }
+      const existing = turns.get(targetTurnId);
+      const items = Array.isArray(existing?.items) ? [...existing.items] : [];
+      const existingIdx = items.findIndex(
+        (item) => item.type === 'tool_call' && item.toolCallId === merged.toolCallId
+      );
+      if (existingIdx >= 0) items[existingIdx] = merged;
+      else items.push(merged);
+      const updated: SessionHistoryInput = existing
+        ? { ...existing, items }
+        : {
+            id: targetTurnId,
+            role: 'assistant',
+            timestamp: new Date(getServerNow()).toISOString(),
+            items,
+            fileDiff: [],
+          };
+      turns.delete(targetTurnId);
+      turns.set(targetTurnId, updated);
+      while (turns.size > 16) {
+        const oldestTurnId = turns.keys().next().value;
+        if (oldestTurnId === undefined) break;
+        turns.delete(oldestTurnId);
+      }
+    }
+    return merged;
+  }
+
+  private findAuthenticEncryptedToolCall(
+    sessionId: SessionId,
+    turnId: string | undefined,
+    toolCallId: string
+  ): unknown {
+    const turns = this.authenticToolCallsBySession?.get(sessionId);
+    if (!turns || turns.size === 0) return undefined;
+    const findInEntry = (entry: SessionHistoryInput | undefined) => {
+      if (!entry || entry.role !== 'assistant' || !Array.isArray(entry.items)) return undefined;
+      for (const item of entry.items) {
+        if (item.type === 'tool_call' && item.toolCallId === toolCallId) return item;
+      }
+      return undefined;
+    };
+    if (turnId) {
+      const direct = findInEntry(turns.get(turnId));
+      if (direct) return direct;
+    }
+    for (const entry of [...turns.values()].reverse()) {
+      if (turnId && entry.id === turnId) continue;
+      const found = findInEntry(entry);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
   private async appendACPUpdatesToAssistantEntry(args: {
     sessionId: SessionId;
     sessionDoc: SessionDocument;
@@ -6075,6 +7056,14 @@ export class MessageHandler {
               const ownerTurnId = assistantEntryId ?? args.turnId;
               await this.collectCodeCollabStandardDiffs(args.sessionId, ownerTurnId, diffs);
               if (ownerTurnId !== args.turnId) lateEvidenceOwners.add(ownerTurnId);
+            },
+            onPersistedBatch: (persistedBatch, targetAssistantEntryId) => {
+              this.recordAuthenticEncryptedToolCalls(
+                args.sessionId,
+                targetAssistantEntryId ?? args.assistantEntryId,
+                persistedBatch,
+                args.modelInfo
+              );
             },
             backend,
           },
@@ -6250,7 +7239,12 @@ export class MessageHandler {
             }
           }
           const runtimeConfigPatch = mergeAcpRuntimeConfigUpdates(
-            group.updates.map((update) => update.notification)
+            group.updates
+              .filter(
+                ({ configGeneration }) =>
+                  configGeneration === undefined || configGeneration === state.configGeneration
+              )
+              .map((update) => update.notification)
           );
           if (runtimeConfigPatch && group.target.userTurnId) {
             await backend.applyAcpRuntimeConfigPatch(group.target.userTurnId, runtimeConfigPatch);
@@ -6278,6 +7272,9 @@ export class MessageHandler {
       }
       span.end();
     } catch (error) {
+      // A global-budget rejection is recoverable: unload idle docs now so the
+      // retry below can fit, instead of waiting for the next idle sweep.
+      reportIfLoroMemoryLimit(error);
       // At-least-once: re-queue every update that was not persisted at the head
       // of the buffer (ahead of updates enqueued during this flush), so a later
       // flush — scheduled, forced, or the finalize drain — retries instead of
@@ -6410,6 +7407,33 @@ export class MessageHandler {
     }
   }
 
+  private appendPendingCodeCollabTurnDiffEvent(
+    key: string,
+    event: CodeCollabV2PendingDiffStoreEvent
+  ): void {
+    // Fold repeated edits to the same path incrementally during a turn so a loop of
+    // 30 edits to a large file retains 1 merged pair instead of 30 full copies in RAM.
+    const existing = this.codeCollabV2TurnDiffs.get(key);
+    if (!existing) {
+      this.codeCollabV2TurnDiffs.set(key, [event]);
+      return;
+    }
+    const priorIndex = existing.findIndex((item) => item.path === event.path);
+    if (priorIndex < 0) {
+      existing.push(event);
+      return;
+    }
+    const prior = existing[priorIndex]!;
+    const shouldReplaceOldText =
+      prior.oldTextEvidence === 'standard-null' && event.oldTextEvidence === 'strong';
+    existing[priorIndex] = {
+      path: event.path,
+      oldText: shouldReplaceOldText ? event.oldText : prior.oldText,
+      newText: event.newText,
+      oldTextEvidence: shouldReplaceOldText ? event.oldTextEvidence : prior.oldTextEvidence,
+    };
+  }
+
   private async collectCodeCollabStandardDiffs(
     sessionId: SessionId,
     turnId: string,
@@ -6429,7 +7453,6 @@ export class MessageHandler {
       return;
     }
     const key = this.codeCollabTurnDiffKey(sessionId, turnId);
-    const existing = this.codeCollabV2TurnDiffs.get(key) ?? [];
     for (const diff of diffs) {
       const event = await pendingEventFromStandardDiffEvidence({
         workspaceRoot: resolved.workspaceRoot,
@@ -6437,11 +7460,8 @@ export class MessageHandler {
         diff,
       });
       if (event) {
-        existing.push(event);
+        this.appendPendingCodeCollabTurnDiffEvent(key, event);
       }
-    }
-    if (existing.length > 0) {
-      this.codeCollabV2TurnDiffs.set(key, existing);
     }
   }
 
@@ -6467,9 +7487,7 @@ export class MessageHandler {
     // loss because this event is delivered only once.
     const event = pendingEventFromWriteTextFileEvidence(evidence);
     const key = this.codeCollabTurnDiffKey(sessionId, turnId);
-    const existing = this.codeCollabV2TurnDiffs.get(key) ?? [];
-    existing.push(event);
-    this.codeCollabV2TurnDiffs.set(key, existing);
+    this.appendPendingCodeCollabTurnDiffEvent(key, event);
   }
 
   private collectCodeCollabEditEvidence(
@@ -6487,10 +7505,9 @@ export class MessageHandler {
   }
 
   // Gap-fill edit-tool changes (apply_patch et al) that produced no fs/write_text_file or
-  // standard ACP diff evidence: new text is the file's current on-disk content, old text is
-  // chained from the prior recorded state for the path (see pendingEventFromAgentEditEvidence).
-  // `getLatestText` is read before recordTurnDiffs, so it reflects the pre-turn state. Paths
-  // already covered by strong ACP evidence this turn are skipped (that evidence is exact).
+  // standard ACP diff evidence by reverse-applying unified git patches / verified replacements
+  // against the final on-disk files, falling back to `getLatestText` chaining only when needed.
+  // Paths already covered by strong ACP evidence this turn are skipped (that evidence is exact).
   private async buildCodeCollabEditGapEvents(
     workspaceRoot: string,
     ownerSessionId: SessionId,
@@ -6509,69 +7526,28 @@ export class MessageHandler {
         coveredRelativePaths.add(resolved.relativePath);
       }
     }
-    // Dedup edits per path; the converter reads the file's final on-disk state, so the last
-    // edit to a path in the turn subsumes earlier ones.
-    const latestEditByPath = new Map<string, AcpAgentEditEvidence>();
-    for (const edit of editEvidence) {
-      latestEditByPath.set(edit.path, edit);
-    }
-    const gapEvents: CodeCollabV2PendingDiffStoreEvent[] = [];
-    for (const edit of latestEditByPath.values()) {
-      signal?.throwIfAborted();
-      const resolved = resolveCodeCollabV2EvidencePath(workspaceRoot, edit.path, fileRoots);
-      if (!resolved || coveredRelativePaths.has(resolved.relativePath)) {
-        continue;
-      }
-      const normalizedEdit = {
-        path: edit.path,
-        changeType: edit.changeType,
-        contentOldText: edit.contentOldText,
-        oldString: edit.oldString,
-        newString: edit.newString,
-      };
-      const hasDirectOldEvidence =
-        typeof edit.contentOldText === 'string' ||
-        (edit.oldString !== undefined && edit.newString !== undefined);
-      let latestText: AgentEditLatestText = { status: 'untracked' };
-      let event = hasDirectOldEvidence
-        ? await pendingEventFromAgentEditEvidence({
-            workspaceRoot,
-            fileRoots,
-            edit: normalizedEdit,
-            latestText,
-          })
-        : null;
-      if (!event) {
-        latestText = await this.codeCollabV2DiffStore.getLatestText({
+    const result = await pendingEventsFromAgentEditEvidenceBatch({
+      workspaceRoot,
+      fileRoots,
+      coveredRelativePaths,
+      edits: editEvidence,
+      getLatestText: (relativePath) =>
+        this.codeCollabV2DiffStore.getLatestText({
           ownerSessionId,
-          path: resolved.relativePath,
+          path: relativePath,
           maxRawBytes: CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes,
-        });
-        signal?.throwIfAborted();
-        event = await pendingEventFromAgentEditEvidence({
-          workspaceRoot,
-          fileRoots,
-          edit: normalizedEdit,
-          latestText,
-        });
-      }
-      signal?.throwIfAborted();
-      if (!event) {
-        const message = `Code Collab v2 edit evidence for ${edit.path} (${edit.changeType}) could not be converted into a turn diff event; missing pre-image or unreadable current file`;
-        this.logger.error(
-          `[${ownerSessionId}] ${message} latestText=${latestText.status} workspaceRoot=${workspaceRoot}`
-        );
-        throw new Error(message);
-      }
-      gapEvents.push(event);
+        }),
+      signal,
+    });
+    if (!result.ok) {
+      const { failure } = result;
+      const message = `Code Collab v2 edit evidence for ${failure.path} (${failure.changeType}) could not be converted into a turn diff event; missing pre-image or unreadable current file`;
+      this.logger.error(
+        `[${ownerSessionId}] ${message} latestText=${failure.latestTextStatus} workspaceRoot=${workspaceRoot}`
+      );
+      throw new Error(message);
     }
-    return gapEvents;
-  }
-
-  private mergeCodeCollabTurnDiffEvents(
-    events: readonly CodeCollabV2PendingDiffStoreEvent[]
-  ): CodeCollabV2DiffStoreEvent[] {
-    return mergePendingDiffStoreEvents(events);
+    return [...result.events];
   }
 
   private async persistCodeCollabTurnDiffsOnce(
@@ -6611,7 +7587,7 @@ export class MessageHandler {
         signal
       );
       signal?.throwIfAborted();
-      const mergedEvents = this.mergeCodeCollabTurnDiffEvents([...acpEvents, ...gapEvents]);
+      const mergedEvents = mergePendingDiffStoreEvents([...acpEvents, ...gapEvents]);
       if (mergedEvents.length === 0) {
         return false;
       }
@@ -6855,7 +7831,45 @@ export class MessageHandler {
     }
   }
 
-  private async finalizeACPState(sessionId: SessionId, turnId?: string): Promise<void> {
+  private publishFinishedPluginTurn(
+    sessionId: SessionId,
+    sessionDoc: SessionDocument,
+    backend: SessionBackend,
+    turnId: string,
+    endedAt: number,
+    stopReason: import('@lody/plugin-sdk').TurnStopReason
+  ) {
+    this.pluginTurnEvents.publish(
+      sessionId,
+      () => sessionDoc.getMetaState(),
+      async () => {
+        await backend.flushLocalWrites();
+        const r = await backend.history.readTurn(turnId);
+        if (
+          r.state !== 'ready' ||
+          r.turn.role !== 'assistant' ||
+          !r.turn.finished ||
+          r.turn.endedAt !== endedAt
+        )
+          return;
+        const start = Date.parse(r.turn.timestamp);
+        return {
+          type: 'session.turn.completed',
+          stopReason,
+          turnId,
+          userTurnId: r.turn.userTurnId,
+          endedAt,
+          ...(Number.isFinite(start) && endedAt >= start ? { durationMs: endedAt - start } : {}),
+        };
+      }
+    );
+  }
+
+  private async finalizeACPState(
+    sessionId: SessionId,
+    turnId?: string,
+    stopReason: import('@lody/plugin-sdk').TurnStopReason = 'unknown'
+  ): Promise<void> {
     const finalizesCurrentTurn = !turnId || this.store.getTurnId(sessionId) === turnId;
     const gateToFinalize =
       finalizesCurrentTurn && this.store.has(sessionId)
@@ -6888,13 +7902,15 @@ export class MessageHandler {
       // than waiting for clearTurnState after the finalization tail. The captured
       // gate belongs to this finalization, never to a successor turn.
       gateToFinalize?.dispose();
-      await backend.applyHistoryAction({
+      const persisted = await backend.applyHistoryAction({
         kind: 'finish-assistant',
         turnId,
         endedAt,
         permissionWaitMs,
       });
       historyFinalized = true;
+      if (turnId && persisted.matched && finalizedTarget)
+        this.publishFinishedPluginTurn(sessionId, sessionDoc, backend, turnId, endedAt, stopReason);
       if (finalizedTarget) {
         await this.flushTurnTokenUsage(sessionId, finalizedTarget.assistantEntryId);
       }
@@ -7064,11 +8080,17 @@ export class MessageHandler {
       userTurnId,
       hasUserTurn: async (id) => {
         const backend = await this.getSessionBackend(sessionDoc);
-        return (await backend.readHistoryQuery()).some(
-          (row) => row.id === id && row.role === 'user'
-        );
+        const read = await backend.readTurn(id);
+        return read.state === 'ready' && read.turn.role === 'user';
       },
       subscribeHistory: (listener) => subscribeSessionChanges(sessionDoc, listener),
+      ...(sessionDoc.historyBackend === 'roost' && sessionDoc.syncRoostHistory
+        ? {
+            triggerCatchUp: async (signal: AbortSignal) => {
+              await sessionDoc.syncRoostHistory?.({ timeoutMs: 2_000, signal });
+            },
+          }
+        : {}),
       onBeforeOpen: async (_reason, signal) => {
         await this.writeAssistantEntryForTurn(
           sessionId,
@@ -7109,19 +8131,69 @@ export class MessageHandler {
     );
   }
 
+  private clearMachineAccessRegistrationRetryTimer(): void {
+    if (this.machineAccessRegistrationRetryTimer) {
+      clearTimeout(this.machineAccessRegistrationRetryTimer);
+      this.machineAccessRegistrationRetryTimer = null;
+    }
+  }
+
+  pauseMachineAccessRegistration(): void {
+    this.machineAccessRegistrationEnabled = false;
+    this.machineAccessRegistrationRetryAttempt = 0;
+    this.clearMachineAccessRegistrationRetryTimer();
+  }
+
+  private scheduleMachineAccessRegistrationRetry(): void {
+    if (
+      this.cleanedUp ||
+      !this.machineAccessRegistrationEnabled ||
+      this.machineAccessRegistrationRetryTimer ||
+      this.machineAccessRegistrationInFlight
+    ) {
+      return;
+    }
+    const attempt = this.machineAccessRegistrationRetryAttempt + 1;
+    this.machineAccessRegistrationRetryAttempt = attempt;
+    const delayMs = Math.min(
+      MessageHandler.MACHINE_ACCESS_REGISTRATION_RETRY_INITIAL_DELAY_MS *
+        2 ** Math.min(attempt - 1, 5),
+      MessageHandler.MACHINE_ACCESS_REGISTRATION_RETRY_MAX_DELAY_MS
+    );
+    this.logger.debug(
+      `[machine:${this.machineId}] Scheduling backend machine access registration retry attempt=${attempt} delayMs=${delayMs}`
+    );
+    const timer = setTimeout(() => {
+      if (this.machineAccessRegistrationRetryTimer === timer) {
+        this.machineAccessRegistrationRetryTimer = null;
+      }
+      void this.attemptMachineAccessRegistration();
+    }, delayMs);
+    timer.unref?.();
+    this.machineAccessRegistrationRetryTimer = timer;
+  }
+
   private async registerMachineAccess(): Promise<void> {
     await this.ensureMachineAccessRegistered();
   }
 
   private async attemptMachineAccessRegistration(): Promise<void> {
+    if (this.cleanedUp || !this.machineAccessRegistrationEnabled) {
+      return;
+    }
+    this.clearMachineAccessRegistrationRetryTimer();
     try {
       await this.registerMachineAccess();
     } catch (error) {
+      if (this.cleanedUp || !this.machineAccessRegistrationEnabled) {
+        return;
+      }
       this.logger.warn(
         `Failed to register backend machine access: ${formatErrorMessage(error, {
           includeStack: true,
         })}`
       );
+      this.scheduleMachineAccessRegistrationRetry();
     }
   }
 
@@ -7136,12 +8208,22 @@ export class MessageHandler {
     const startedAtMs = now;
     const registration = this.cloudPort.access
       .registerMachineAccess({
+        ...(this.collabReads &&
+        this.machineRpcJsonStreamClient &&
+        this.cloudPort.access.authorizeCollabRead
+          ? { codeCollabV3StreamsContext: this.collabReads.streams }
+          : {}),
         workspaceId: this.workspaceId,
         machineId: this.machineId,
       })
       .then(() => {
+        if (this.cleanedUp || !this.machineAccessRegistrationEnabled) {
+          return;
+        }
         this.machineAccessRegistrationExpiresAtMs =
           Date.now() + MessageHandler.MACHINE_ACCESS_REGISTRATION_CACHE_TTL_MS;
+        this.machineAccessRegistrationRetryAttempt = 0;
+        this.clearMachineAccessRegistrationRetryTimer();
         // Note: registration success is NOT a canUseMachine verdict; access
         // snapshots are written only from real canUseMachine results.
         this.logCodeCollabDebug(
@@ -7181,7 +8263,7 @@ export class MessageHandler {
         id: this.machineId,
         name: registeredName,
         ownerUserId: this.userId,
-        hostType: 'user',
+        hostType: resolveMachineHostType(),
         cliVersion: this.cliVersion,
         os: process.platform,
         rpcVersion: supportsStreamsRpc ? LORO_STREAMS_RPC_VERSION : machineMeta?.rpcVersion,
@@ -7194,21 +8276,29 @@ export class MessageHandler {
                 e2eeSessionFork: E2EE_SESSION_FORK_PROTOCOL_VERSION,
                 e2eeSessionEditAndResend: E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
                 e2eeRemoteControl: E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
-                e2eeRoostHistory: E2EE_ROOST_HISTORY_PROTOCOL_VERSION,
+                e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
+            : {}),
+          ...(getBoundMachineAgentStore(this.workspaceDocument.repo, this.machineId)
+            ? { machineAgentConfig: MACHINE_AGENT_CONFIG_PROTOCOL_VERSION }
             : {}),
           ...(this.sorbetCredentials
             ? {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
-                sorbetHostSettings: SORBET_HOST_SETTINGS_PROTOCOL_VERSION,
+                sorbetHostSettings: SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+                sorbetPlugins: SORBET_PLUGINS_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
                       sorbetProvidersRemote: SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
-                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_REMOTE_PROTOCOL_VERSION,
+                      sorbetHostSettingsRemote: SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
+                      sorbetPluginsRemote: SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
                     }
-                  : {}),
+                  : {
+                      [MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc]:
+                        SORBET_REMOTE_RPC_PROTOCOL_VERSION,
+                    }),
               }
             : {}),
           ...(this.cloudPort.remoteAutomation ? { remoteAutomationControl: 1 } : {}),
@@ -7498,11 +8588,13 @@ export class MessageHandler {
       }
     }
 
-    const repoFullName = resolveProjectGitHubRepo(project) ?? meta.repoFullName?.trim();
-    if (repoFullName) {
-      const repoId = deriveRepoIdFromGitHubRepo(repoFullName);
+    const managedRemoteRepoId = deriveWorktreeRepoId({
+      project,
+      repoFullName: resolveProjectGitHubRepo(project) ?? meta.repoFullName?.trim(),
+    });
+    if (managedRemoteRepoId) {
       const worktreeManager = getWorktreeManager({
-        repoId,
+        repoId: managedRemoteRepoId,
         logger: this.logger,
       });
 
@@ -7510,13 +8602,16 @@ export class MessageHandler {
         return {
           ok: true,
           workspaceRoot: worktreeManager.getWorktreeHostPath(ownerSessionId),
-          source: `github-worktree-existing:${ownerSessionId}`,
+          source:
+            project?.kind === 'gitlab'
+              ? `gitlab-worktree-existing:${ownerSessionId}`
+              : `github-worktree-existing:${ownerSessionId}`,
           ...ownerSessionIdField(ownerSessionId),
         };
       }
 
       this.logCodeCollabDebug(
-        `[${sessionId}] Code Collab v2 workspace resolution waiting for session workspace ownerSessionId=${ownerSessionId} repo=${repoFullName}`
+        `[${sessionId}] Code Collab v2 workspace resolution waiting for session workspace ownerSessionId=${ownerSessionId} repo=${managedRemoteRepoId}`
       );
       const waited = await waitForSessionWorkspaceRoot({
         targetSessionId: ownerSessionId,
@@ -7538,7 +8633,10 @@ export class MessageHandler {
         return {
           ok: true,
           workspaceRoot: worktreeManager.getWorktreeHostPath(ownerSessionId),
-          source: `github-worktree-existing-after-wait:${ownerSessionId}`,
+          source:
+            project?.kind === 'gitlab'
+              ? `gitlab-worktree-existing-after-wait:${ownerSessionId}`
+              : `github-worktree-existing-after-wait:${ownerSessionId}`,
           ...ownerSessionIdField(ownerSessionId),
         };
       }
@@ -7647,23 +8745,30 @@ export class MessageHandler {
           this.machineId,
           project.localProjectId
         );
-        if (root)
+        if (root) {
           workspaceRoot =
             owner.isWorktree || project.useWorktree
-              ? new WorktreeManager({
-                  repoId: deriveRepoIdFromLocalProjectPath(root),
-                  logger: this.logger,
-                }).getWorktreeHostPath(ownerSessionId)
+              ? getWorktreeHostPathFromDotlodyPath(
+                  deriveRepoIdFromLocalProjectPath(root),
+                  ownerSessionId,
+                  getLodyDataDir()
+                )
               : root;
+        }
       } else {
-        const repo = resolveProjectGitHubRepo(project) ?? owner.repoFullName?.trim();
-        if (repo)
-          workspaceRoot = new WorktreeManager({
-            repoId: deriveRepoIdFromGitHubRepo(repo),
-            logger: this.logger,
-          }).getWorktreeHostPath(ownerSessionId);
-        else if (!project && !owner.isWorktree)
+        const repoId = deriveWorktreeRepoId({
+          project,
+          repoFullName: owner.repoFullName?.trim(),
+        });
+        if (repoId) {
+          workspaceRoot = getWorktreeHostPathFromDotlodyPath(
+            repoId,
+            ownerSessionId,
+            getLodyDataDir()
+          );
+        } else if (!project && !owner.isWorktree) {
           workspaceRoot = getDefaultSessionWorkdir(ownerSessionId);
+        }
       }
     }
     if (!workspaceRoot || !fs.statSync(workspaceRoot, { throwIfNoEntry: false })?.isDirectory())
@@ -7835,6 +8940,29 @@ export class MessageHandler {
     return resolved;
   };
 
+  private readonly resolveV3ReadTarget = async (sessionId: SessionId, rootId: string) => {
+    const workspace = await this.resolveEncryptedCodeCollabV2Workspace(sessionId, { rootId });
+    if (!workspace.ok) throw new Error('permission_denied');
+    const ownerSessionId = workspace.ownerSessionId;
+    const meta = await this.resolveCodeCollabOwnerSessionMeta(ownerSessionId);
+    if (!meta || meta.machineId !== this.machineId || meta.isArchived || meta.parentSessionId)
+      throw new Error('permission_denied');
+    if (sessionId !== ownerSessionId) {
+      const child = await this.resolveCodeCollabOwnerSessionMeta(sessionId);
+      if (
+        !child ||
+        !isContainedSession({ ...child, id: sessionId }, { ...meta, id: ownerSessionId })
+      )
+        throw new Error('permission_denied');
+    }
+    return {
+      ownerSessionId,
+      workspaceRoot: workspace.workspaceRoot,
+      sessionOwnerUserId: meta.userId,
+      localProjectId: meta.project?.kind === 'local' ? meta.project.localProjectId : undefined,
+    };
+  };
+
   private readonly resolveEncryptedCodeCollabOwnerSessionId = async (
     sessionId: SessionId
   ): Promise<SessionId> => {
@@ -7937,9 +9065,27 @@ export class MessageHandler {
    * its authenticated command behavior; only the local platform adds the local host.
    */
   private withDaemonCommandScope<T>(run: () => T): T {
-    const localSessionHost: import('./session-command-environment').DaemonLocalSessionHost = {
+    const localSessionHost = {
+      cancelSession: async (sessionId, turnId, mode) => {
+        const targetTurnId =
+          turnId ?? this.executionService.getExecutionSnapshot(sessionId).activeTurnId;
+        if (!targetTurnId) return { success: false, error: 'Session has no active turn' };
+        return this.executionService.cancelSession(
+          {
+            type: 'session/cancel',
+            machineId: this.machineId,
+            workspaceId: this.workspaceId,
+            sessionId,
+            turnId: targetTurnId,
+            ...(mode === 'interrupt' ? { pauseInbox: false } : {}),
+          },
+          { pendingInput: 'preserve', prePromptSession: 'discard', pauseInbox: false }
+        );
+      },
       readActiveTurnId: (sessionId) =>
         this.executionService.getExecutionSnapshot(sessionId).activeTurnId,
+      markTurnSettleOnCompletion: (sessionId) =>
+        this.executionService.markTurnSettleOnCompletion(sessionId),
       steerSession: async (input) => await this.steerSessionWithAccessCheck(input),
       dispatchSession: async (sessionId, input) => {
         if (input?.inputOrigin === 'human')
@@ -7951,7 +9097,7 @@ export class MessageHandler {
           });
         void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);
       },
-    };
+    } satisfies import('./session-command-environment').DaemonLocalSessionHost;
     if (this.cloudPort.kind !== 'local')
       return runWithDaemonWorkspace(
         {
@@ -8000,21 +9146,6 @@ export class MessageHandler {
               ...(activity ? { activity } : {}),
             };
           },
-          cancelSession: async (sessionId, turnId) => {
-            const targetTurnId =
-              turnId ?? this.executionService.getExecutionSnapshot(sessionId).activeTurnId;
-            if (!targetTurnId) return { success: false, error: 'Session has no active turn' };
-            return this.executionService.cancelSession(
-              {
-                type: 'session/cancel',
-                machineId: this.machineId,
-                workspaceId: this.workspaceId,
-                sessionId,
-                turnId: targetTurnId,
-              },
-              { pendingInput: 'preserve', prePromptSession: 'discard', pauseInbox: false }
-            );
-          },
           withdrawQueuedInput: async (args) => await this.withdrawQueuedInput(args),
           ...localSessionHost,
         },
@@ -8027,122 +9158,195 @@ export class MessageHandler {
     request: Extract<LocalMachineRpcRequestValidated, { method: 'machine/acp-interaction' }>,
     context: import('./e2ee/feature-rpc').EncryptedFeatureContext
   ): Promise<LocalMachineRpcResponse> {
-    if (
-      !this.encryptedAttachments ||
-      request.workspaceId !== this.workspaceId ||
-      request.machineId !== this.machineId ||
-      this.acpInteractionStopping ||
-      context.signal.aborted ||
-      !context.authority ||
-      context.authority.signal.aborted ||
-      !context.authority.isCurrent()
-    )
-      throw new Error('e2ee_feature_unavailable');
-    if (!this.acpInteractionOwner) {
-      this.acpInteractionOwner = Promise.all([
-        import('./e2ee/acp-interaction-owner'),
-        import('@lody/loro-streams-rpc'),
-        import('@lody/shared'),
-      ]).then(
-        ([{ createAcpInteractionOwner }, { createRpcSecretRecipient, encryptRpcSecret }, shared]) =>
-          createAcpInteractionOwner({
-            workspaceId: this.workspaceId,
-            machineId: this.machineId,
-            createRecipient: createRpcSecretRecipient,
-            encrypt: encryptRpcSecret,
-            start: ({ requestId, configId, kind, force, methodId, signal, onProgress }) => {
-              const common = { machineId: this.machineId, workspaceId: this.workspaceId };
-              if (kind === 'probe') {
-                return {
-                  result: this.executionService.refreshMachineAcpCapabilities(
-                    {
-                      ...common,
-                      type: 'machine/acp-capabilities-refresh',
-                      configId: configId as AgentConfigId,
-                      force,
-                    },
-                    { signal, onAcpBinaryProgress: onProgress }
+    return await this.getTonboHold().withWork(
+      `e2ee-rpc:${request.method}:${context.requestId}`,
+      async () => {
+        if (
+          !this.encryptedAttachments ||
+          request.workspaceId !== this.workspaceId ||
+          request.machineId !== this.machineId ||
+          this.acpInteractionStopping ||
+          context.signal.aborted ||
+          !context.authority ||
+          context.authority.signal.aborted ||
+          !context.authority.isCurrent()
+        )
+          throw new Error('e2ee_feature_unavailable');
+        if (!this.acpInteractionOwner) {
+          this.acpInteractionOwner = Promise.all([
+            import('./e2ee/acp-interaction-owner'),
+            import('@lody/loro-streams-rpc'),
+            import('@lody/shared'),
+          ]).then(
+            ([
+              { createAcpInteractionOwner },
+              { createRpcSecretRecipient, encryptRpcSecret },
+              shared,
+            ]) =>
+              createAcpInteractionOwner({
+                workspaceId: this.workspaceId,
+                machineId: this.machineId,
+                // Encrypted workspaces refuse rpc-secret v1 on both sides.
+                createRecipient: async () => {
+                  const recipient = await createRpcSecretRecipient();
+                  return {
+                    publicKey: shared.RpcSecretPublicKeyV2Schema.parse(recipient.publicKey),
+                    decrypt: (envelope, context) =>
+                      recipient.decrypt(envelope, context, shared.RpcSecretEnvelopeV2Schema),
+                    dispose: () => recipient.dispose(),
+                  };
+                },
+                encrypt: async (key, plaintext, context) =>
+                  shared.RpcSecretEnvelopeV2Schema.parse(
+                    await encryptRpcSecret(
+                      key,
+                      plaintext,
+                      context,
+                      shared.RpcSecretEnvelopeV2Schema
+                    )
                   ),
-                  cancel: () => {},
-                };
-              }
-              return {
-                result: this.authenticateMachineAcpAndResumeSetup(
-                  {
-                    ...common,
+                start: ({ requestId, configId, kind, force, methodId, signal, onProgress }) => {
+                  const common = { machineId: this.machineId, workspaceId: this.workspaceId };
+                  if (kind === 'probe') {
+                    return {
+                      result: this.executionService.refreshMachineAcpCapabilities(
+                        {
+                          ...common,
+                          type: 'machine/acp-capabilities-refresh',
+                          configId: configId as AgentConfigId,
+                          force,
+                        },
+                        { signal, onAcpBinaryProgress: onProgress }
+                      ),
+                      cancel: () => {},
+                    };
+                  }
+                  return {
+                    result: this.authenticateMachineAcpAndResumeSetup(
+                      {
+                        ...common,
+                        type: 'machine/acp-authenticate',
+                        action: 'start',
+                        requestId,
+                        configId: configId as AgentConfigId,
+                        methodId,
+                      },
+                      { onProgress, signal }
+                    ),
+                    cancel: async () => {
+                      await this.executionService.authenticateMachineAcp({
+                        ...common,
+                        type: 'machine/acp-authenticate',
+                        action: 'cancel',
+                        requestId,
+                        authenticationRequestId: requestId,
+                      });
+                    },
+                  };
+                },
+                submit: async ({ requestId, interactionId, input }) => {
+                  let decoded: unknown;
+                  try {
+                    decoded = JSON.parse(input) as unknown;
+                  } catch {
+                    throw new Error('e2ee_acp_invalid_input');
+                  }
+                  if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded))
+                    throw new Error('e2ee_acp_invalid_input');
+                  const keys = Object.keys(decoded);
+                  if (
+                    !('action' in decoded) ||
+                    (decoded.action === 'submit-code'
+                      ? keys.some((key) => key !== 'action' && key !== 'authorizationCode')
+                      : decoded.action === 'submit-input'
+                        ? keys.some((key) => key !== 'action' && key !== 'authenticationInput')
+                        : true)
+                  )
+                    throw new Error('e2ee_acp_invalid_input');
+                  const message = shared.MachineAcpAuthenticateRequestSchema.safeParse({
+                    ...decoded,
                     type: 'machine/acp-authenticate',
-                    action: 'start',
-                    requestId,
-                    configId: configId as AgentConfigId,
-                    methodId,
-                  },
-                  { onProgress, signal }
-                ),
-                cancel: async () => {
-                  await this.executionService.authenticateMachineAcp({
-                    ...common,
-                    type: 'machine/acp-authenticate',
-                    action: 'cancel',
+                    machineId: this.machineId,
+                    workspaceId: this.workspaceId,
                     requestId,
                     authenticationRequestId: requestId,
+                    ...('action' in decoded && decoded.action === 'submit-input'
+                      ? { interactionId }
+                      : {}),
                   });
+                  if (
+                    !message.success ||
+                    (message.data.action !== 'submit-input' &&
+                      message.data.action !== 'submit-code')
+                  )
+                    throw new Error('e2ee_acp_invalid_input');
+                  const result = await this.executionService.authenticateMachineAcp({
+                    ...message.data,
+                    machineId: this.machineId,
+                    workspaceId: this.workspaceId,
+                  });
+                  if (!result.success || result.disposition === 'not-running')
+                    throw new Error('e2ee_acp_input_rejected');
                 },
-              };
-            },
-            submit: async ({ requestId, interactionId, input }) => {
-              let decoded: unknown;
-              try {
-                decoded = JSON.parse(input) as unknown;
-              } catch {
-                throw new Error('e2ee_acp_invalid_input');
-              }
-              if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded))
-                throw new Error('e2ee_acp_invalid_input');
-              const keys = Object.keys(decoded);
-              if (
-                !('action' in decoded) ||
-                (decoded.action === 'submit-code'
-                  ? keys.some((key) => key !== 'action' && key !== 'authorizationCode')
-                  : decoded.action === 'submit-input'
-                    ? keys.some((key) => key !== 'action' && key !== 'authenticationInput')
-                    : true)
-              )
-                throw new Error('e2ee_acp_invalid_input');
-              const message = shared.MachineAcpAuthenticateRequestSchema.safeParse({
-                ...decoded,
-                type: 'machine/acp-authenticate',
-                machineId: this.machineId,
-                workspaceId: this.workspaceId,
-                requestId,
-                authenticationRequestId: requestId,
-                ...('action' in decoded && decoded.action === 'submit-input'
-                  ? { interactionId }
-                  : {}),
-              });
-              if (
-                !message.success ||
-                (message.data.action !== 'submit-input' && message.data.action !== 'submit-code')
-              )
-                throw new Error('e2ee_acp_invalid_input');
-              const result = await this.executionService.authenticateMachineAcp({
-                ...message.data,
-                machineId: this.machineId,
-                workspaceId: this.workspaceId,
-              });
-              if (!result.success || result.disposition === 'not-running')
-                throw new Error('e2ee_acp_input_rejected');
-            },
-          })
-      );
-    }
-    const owner = await this.acpInteractionOwner;
-    if (this.acpInteractionStopping || context.signal.aborted)
-      throw new Error('e2ee_feature_unavailable');
-    try {
-      return { ok: true, result: await owner.handle(request.params, context) };
-    } catch {
-      return { ok: false, error: 'Encrypted ACP interaction failed.' };
-    }
+              })
+          );
+        }
+        const owner = await this.acpInteractionOwner;
+        if (this.acpInteractionStopping || context.signal.aborted)
+          throw new Error('e2ee_feature_unavailable');
+        try {
+          return { ok: true, result: await owner.handle(request.params, context) };
+        } catch {
+          return { ok: false, error: 'Encrypted ACP interaction failed.' };
+        }
+      }
+    );
+  }
+
+  /** The one place that changes this machine's Agents, whichever route a request took. */
+  private controlMachineAgents(operation: AgentConfigControlOperation): AgentConfigControlResult {
+    const store = getBoundMachineAgentStore(this.workspaceDocument.repo, this.machineId);
+    if (!store) throw new Error('This machine does not own its Agents in this workspace');
+    const outcome = store.control(operation);
+    if (outcome.ok && operation.action !== 'list') void this.providerSetupManager.kick();
+    return outcome;
+  }
+
+  async handleEncryptedAgentConfig(
+    request: Extract<LocalMachineRpcRequestValidated, { method: 'machine/agent-config' }>,
+    context: import('./e2ee/feature-rpc').EncryptedFeatureContext
+  ): Promise<LocalMachineRpcResponse> {
+    return await this.getTonboHold().withWork(
+      `e2ee-rpc:${request.method}:${context.requestId}`,
+      async () => {
+        const { params } = request;
+        const { authority } = context;
+        if (
+          !this.encryptedAttachments ||
+          this.acpInteractionStopping ||
+          !authority ||
+          (params.action !== 'prepare' && params.action !== 'execute')
+        )
+          return { ok: false, error: 'Agent configuration request refused.' };
+        const { AgentConfigExchanges } = await import('@lody/loro-streams-rpc');
+        this.agentConfigExchanges ??= new AgentConfigExchanges({
+          workspaceId: this.workspaceId,
+          machineId: this.machineId,
+          now: getServerNow,
+          control: (operation) => this.controlMachineAgents(operation),
+        });
+        try {
+          const result = await this.agentConfigExchanges.handle(params, {
+            requesterDevice: context.requesterDevice,
+            isCurrent: () =>
+              !context.signal.aborted && !authority.signal.aborted && authority.isCurrent(),
+          });
+          return { ok: true, result };
+        } catch {
+          return { ok: false, error: 'Agent configuration request failed.' };
+        }
+      }
+    );
   }
 
   private async downloadOwnerLocalAttachment(
@@ -8159,38 +9363,591 @@ export class MessageHandler {
     >,
     context: import('./e2ee/feature-rpc').EncryptedFeatureContext
   ): Promise<LocalMachineRpcResponse> {
-    const isCurrent = () =>
-      !!context.authority &&
-      !context.signal.aborted &&
-      !context.authority.signal.aborted &&
-      context.authority.isCurrent();
-    const authorize = async () => {
-      if (!isCurrent()) throw new Error('e2ee_feature_authority_withdrawn');
-    };
-    await authorize();
-    const result =
-      request.method === 'ios-simulator/control'
-        ? await this.iosSimulatorService.control(request.params, true, authorize, isCurrent)
-        : await this.androidEmulatorService.control(request.params, true, authorize, isCurrent);
-    await authorize();
-    return { ok: true, result };
+    return await this.getTonboHold().withWork(
+      `e2ee-rpc:${request.method}:${uuidV4()}`,
+      async () => {
+        const isCurrent = () =>
+          !!context.authority &&
+          !context.signal.aborted &&
+          !context.authority.signal.aborted &&
+          context.authority.isCurrent();
+        const authorize = async () => {
+          if (!isCurrent()) throw new Error('e2ee_feature_authority_withdrawn');
+        };
+        await authorize();
+        const result =
+          request.method === 'ios-simulator/control'
+            ? await this.iosSimulatorService.control(request.params, true, authorize, isCurrent)
+            : await this.androidEmulatorService.control(request.params, true, authorize, isCurrent);
+        await authorize();
+        return { ok: true, result };
+      }
+    );
   }
 
+  /**
+   * Re-reads the store after a write that just succeeded. Fire-and-forget by
+   * design: the write already answered the caller, and a mirror that fails only
+   * means the Flock rows keep the previous read and its older stamp.
+   */
+  private mirrorSorbetStoreAfterWrite(): void {
+    void this.refreshSorbetStoreMirror?.().catch((error: unknown) =>
+      this.logger.warn(`Sorbet store mirror refresh failed: ${String(error)}`)
+    );
+  }
+
+  /** Model A. The generation-bound host invocation supplies the source; payload references only narrow it. */
+  private async executeLivePluginTool(
+    sid: SessionId,
+    turn: { turnId: string; sourceTurnId: string; userId: string; isCurrent(): boolean },
+    call: Parameters<import('../plugins/machine-host-port').DispatchMachineHostCall>[0],
+    signal: AbortSignal
+  ) {
+    const deny = (): never => {
+      throw Object.assign(Error('Plugin tool forbidden'), { code: 'forbidden' });
+    };
+    const gate = this.encryptedExecution;
+    if (
+      !gate ||
+      call.origin.type !== 'invoke' ||
+      call.origin.frame.kind !== 'tool' ||
+      call.origin.frame.actorUserId !== turn.userId ||
+      call.op !== 'lody.execute' ||
+      call.workspaceId !== this.workspaceId ||
+      call.machineId !== this.machineId
+    )
+      return deny();
+    const { pluginInvocationParams, pluginSessionCreateParams } =
+      await import('@lody/shared/plugins/machine-rpc');
+    const source = pluginInvocationParams.shape.target.parse(call.origin.frame.target);
+    const target = pluginInvocationParams.shape.target.parse(call.payload.target);
+    const project = source.projectId;
+    if (
+      !project ||
+      source.sessionId !== sid ||
+      source.workspaceId !== this.workspaceId ||
+      source.machineId !== this.machineId ||
+      target.workspaceId !== this.workspaceId ||
+      target.machineId !== this.machineId ||
+      target.projectId !== project
+    )
+      return deny();
+    const root = { sessionId: sid, userTurnId: turn.sourceTurnId };
+    let fence = () => false;
+    const check = () => {
+      signal.throwIfAborted();
+      if (this.cleanedUp || !turn.isCurrent() || !fence()) deny();
+    };
+    const authorize = async () => {
+      if (!turn.isCurrent()) deny();
+      const row = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sid));
+      const meta = row?.meta as SessionMeta | undefined;
+      if (
+        !row ||
+        row.deleted ||
+        !meta ||
+        meta.machineId !== this.machineId ||
+        meta.isArchived ||
+        meta.collaborationStopped ||
+        meta.project?.kind !== 'local' ||
+        meta.project.localProjectId !== project
+      )
+        return deny();
+      const scope = await this.resolveSessionExecutionScope(sid);
+      if (!scope.length || scope.some((id) => id !== project)) return deny();
+      const proof = await Effect.runPromise(gate.authorizePluginToolRoot(root, [project]));
+      const live = this.executionService.getEncryptedControlPrincipal(sid);
+      if (
+        !proof ||
+        proof.userId !== turn.userId ||
+        !live ||
+        (live.kind === 'member' &&
+          (live.requesterDevice !== proof.device || !live.localProjectIds.includes(project)))
+      )
+        return deny();
+      fence = proof.isCurrent;
+      check();
+    };
+    await authorize();
+    const reserve = (key: string) => {
+      check();
+      if (!this.executionService.reserveEncryptedDerivation(sid, root.userTurnId, key)) deny();
+    };
+    let creationKey: string | undefined;
+    const sign = async (input: {
+      sessionId: SessionId;
+      userTurnId: string;
+      inputConfig: SessionHistoryInput['inputConfig'];
+    }) => {
+      await authorize();
+      reserve(creationKey ?? JSON.stringify([input.sessionId, input.userTurnId]));
+      const e2eeIntent = await this.workspaceDocument.signMachineInput({
+        ...input,
+        targetMachineId: this.machineId,
+        derivedFrom: root,
+      });
+      check();
+      if (!e2eeIntent) return deny();
+      return { e2eeIntent, derivedFrom: root };
+    };
+    const id = call.payload.descriptorId;
+    if (id === 'sessionCreate') {
+      const input = pluginSessionCreateParams.shape.input.parse(call.payload.input);
+      const same = (r: typeof source) =>
+        r.workspaceId === source.workspaceId &&
+        r.machineId === source.machineId &&
+        r.projectId === project &&
+        r.sessionId === sid;
+      if (
+        target.sessionId ||
+        (input.originTurn &&
+          (input.originTurn.userTurnId !== root.userTurnId || !same(input.originTurn.session))) ||
+        (input.parentSession && !same(input.parentSession)) ||
+        input.pullRequestUrl ||
+        input.skillIds?.length
+      )
+        return deny();
+      const params = {
+        pluginId: call.pluginId,
+        scope: 'project' as const,
+        target,
+        input: {
+          ...input,
+          originTurn: { session: { ...source, sessionId: sid }, userTurnId: root.userTurnId },
+        },
+      };
+      creationKey = JSON.stringify(['plugin-create', call.pluginId, project, input.requestId]);
+      reserve(creationKey);
+      const { acceptVerifiedPluginCreation } =
+        await import('../plugins/workflow/daemon-command-runtime');
+      const receipt = await acceptVerifiedPluginCreation(
+        this.workspaceDocument,
+        turn.userId,
+        params,
+        async () => {
+          await authorize();
+          check();
+          return this.workspaceDocument.createClientPluginSession(
+            params,
+            turn.userId,
+            this.machineId,
+            check
+          );
+        },
+        check,
+        sign
+      );
+      return { ...target, sessionId: receipt.sessionId };
+    }
+    if (target.sessionId !== sid || id !== 'sessionSend') return deny();
+    const { lifecycleCommandInputs } = await import('@lody/shared/commands/host-commands');
+    const doc = await this.workspaceDocument.getOrCreateSessionDoc(sid);
+    const meta = await doc.getMetaState();
+    if (
+      !meta ||
+      meta.machineId !== this.machineId ||
+      meta.project?.kind !== 'local' ||
+      meta.project.localProjectId !== project ||
+      meta.isArchived ||
+      meta.collaborationStopped
+    )
+      return deny();
+    const input = lifecycleCommandInputs.sessionSend.parse(call.payload.input);
+    if (input.delivery === 'steer' || !meta.cliType || !meta.agentType) return deny();
+    const userTurnId = crypto.randomUUID();
+    const inputConfig = {
+      prompt: input.prompt,
+      inputBlocks: [{ type: 'text' as const, text: input.prompt }],
+      cliType: meta.cliType,
+      agentType: meta.agentType,
+    };
+    const signed = await sign({ sessionId: sid, userTurnId, inputConfig });
+    check();
+    await doc.pushMessageQueue({
+      ...signed,
+      userTurnId,
+      operationId: 'queue:' + userTurnId,
+      userId: turn.userId,
+      task: input.prompt,
+      timestamp: new Date().toISOString(),
+      isEditing: false,
+      editingStartedAt: undefined,
+      project: meta.project,
+      acpSessionConfig: inputConfig,
+    });
+    const current = await doc.getMetaState();
+    if (!doc.handle) return deny();
+    const frontiers = doc.handle.doc.frontiers();
+    const updatedAt = Math.max(
+      Date.now(),
+      (current?.messageQueueUpdatedAt ?? 0) + 1,
+      (current?.messageQueueCheckedAt ?? 0) + 1
+    );
+    check();
+    await this.workspaceDocument.repo.upsertDocMeta(doc.roomId, {
+      messageQueueUpdatedAt: updatedAt,
+      messageQueueUpdateVersion: { updatedAt, frontiers },
+    });
+    return { turnId: userTurnId, disposition: 'queued' };
+  }
+
+  async handlePluginMachineRpc(
+    request: PluginMachineRequest,
+    userId: string,
+    machineOwner: boolean,
+    signal?: AbortSignal,
+    scopeGrant?: { projectId?: string; sessionId?: string },
+    isCurrent?: () => boolean
+  ): Promise<LocalMachineRpcResponse> {
+    if (
+      !userId ||
+      request.workspaceId !== this.workspaceId ||
+      request.machineId !== this.machineId ||
+      request.ownerSessionId ||
+      signal?.aborted
+    )
+      return { ok: false, code: 'forbidden', error: 'Plugin request forbidden' };
+    if (Buffer.byteLength(JSON.stringify(request)) > 262144)
+      return { ok: false, code: 'validation_failed', error: 'Plugin request exceeds 256 KiB' };
+    if (
+      'scope' in request.params &&
+      (request.params.target.machineId !== this.machineId ||
+        request.params.target.workspaceId !== this.workspaceId ||
+        (!machineOwner && request.params.scope === 'machine'))
+    )
+      return { ok: false, code: 'forbidden', error: 'Plugin target forbidden' };
+    if (!this.pluginRpc) return { ok: false, error: 'Plugin host unavailable' };
+    const create = async (
+      p: Omit<
+        Extract<PluginMachineRequest, { method: 'plugin/session-create' }>['params'],
+        'clientDigest'
+      >,
+      check: () => void
+    ) => {
+      check();
+      signal?.throwIfAborted();
+
+      if (
+        p.target.sessionId ||
+        (p.scope === 'machine'
+          ? !machineOwner || p.target.projectId !== undefined
+          : !scopeGrant?.projectId || p.target.projectId !== scopeGrant.projectId)
+      )
+        throw Error('Plugin create forbidden');
+      const origin = p.input.originTurn;
+      for (const ref of [p.input.parentSession, origin?.session]) {
+        if (!ref) continue;
+        if (
+          ref.workspaceId !== this.workspaceId ||
+          ref.machineId !== this.machineId ||
+          (!machineOwner && ref.projectId !== scopeGrant?.projectId)
+        )
+          throw Error('Plugin session reference forbidden');
+        const sid = ref.sessionId as SessionId;
+        const record = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sid));
+        const meta = record?.meta as SessionMeta | undefined;
+        if (
+          !meta ||
+          record?.deleted ||
+          meta.machineId !== this.machineId ||
+          (ref.projectId &&
+            (meta.project?.kind !== 'local' || meta.project.localProjectId !== ref.projectId))
+        )
+          throw Error('Plugin session reference forbidden');
+        if (!machineOwner) {
+          const scope = await this.resolveSessionExecutionScope(sid);
+          if (!scope.length || !scope.every((project) => project === scopeGrant?.projectId))
+            throw Error('Plugin session reference forbidden');
+        }
+      }
+      if (p.input.skillIds?.length) {
+        const catalogs = [await this.localProjectControlService.listGlobalSkills()];
+        if (p.target.projectId) {
+          const root = await this.sessionManager.resolveLocalProjectRootPath(
+            p.target.projectId as LocalProjectId
+          );
+          if (!root) throw Error('Plugin project unavailable');
+          catalogs.push(
+            await this.localProjectControlService.listProjectSkills(
+              root,
+              (await import('@lody/shared')).getSkillScanCandidateDirs()
+            )
+          );
+        }
+        const ids = new Set(
+          catalogs.flatMap((c) => c.groups.flatMap((g) => g.skills.map((s) => s.id)))
+        );
+        for (const g of (await this.workspaceDocument.workflowSkills?.()) ?? [])
+          for (const skill of g.skills) ids.add(skill.id);
+        if (!p.input.skillIds.every((id) => ids.has(id))) throw Error('Plugin skill unavailable');
+      }
+      if (origin) {
+        if (!this.encryptedExecution) throw Error('Signed turn origin unavailable');
+        const ref = {
+          sessionId: origin.session.sessionId,
+          userTurnId: origin.userTurnId,
+        };
+        const verified = await Effect.runPromise(
+          this.encryptedExecution.resolveDerivationOrigin(ref)
+        );
+        if (
+          !verified?.origin ||
+          verified.origin.sessionId !== ref.sessionId ||
+          verified.origin.userTurnId !== ref.userTurnId ||
+          (!machineOwner &&
+            this.executionService.getActiveInvocationContext(ref.sessionId as SessionId)
+              ?.sourceTurnId !== ref.userTurnId)
+        )
+          throw Error('Signed turn origin forbidden');
+      }
+      const admitWrite = () => {
+        check();
+        signal?.throwIfAborted();
+        if (isCurrent && !isCurrent()) throw Error('Plugin authority withdrawn');
+        if (
+          origin &&
+          (!isCurrent ||
+            (!machineOwner &&
+              this.executionService.getActiveInvocationContext(
+                origin.session.sessionId as SessionId
+              )?.sourceTurnId !== origin.userTurnId))
+        )
+          throw Error('Signed turn origin forbidden');
+      };
+      admitWrite();
+      return this.workspaceDocument.createClientPluginSession(
+        p,
+        userId,
+        this.machineId,
+        admitWrite
+      );
+    };
+    const check = () => {
+      signal?.throwIfAborted();
+      if (isCurrent && !isCurrent()) throw Error('Plugin authority withdrawn');
+    };
+    return {
+      ok: true,
+      result: await this.pluginRpc(
+        request,
+        {
+          ...scopeGrant,
+          checkProjectWrite: check,
+          userId,
+          machineOwner,
+          ...(request.method === 'plugin/session-create'
+            ? { createSession: () => create(request.params, check) }
+            : {}),
+          ...('descriptorId' in request.params
+            ? {
+                executeHostCall: bindDaemonCommands({
+                  workspaceId: this.workspaceId,
+                  machineId: this.machineId,
+                  pluginId: request.params.pluginId,
+                  userId,
+                  machineOwner,
+                  ...scopeGrant,
+                  check,
+                  create,
+                  manager: this.workspaceDocument,
+                  execution: this.executionService,
+                  sessionScope: (sid) => this.resolveSessionExecutionScope(sid),
+                  signalDispatch: (sid) => {
+                    if (!this.cleanedUp) void this.sessionDispatchWatcher.enqueueSessionCheck(sid);
+                  },
+                }),
+              }
+            : {}),
+        },
+        signal
+      ),
+    };
+  }
   async handleLocalMachineRpc(
     request: LocalMachineRpcRequestValidated,
-    signal?: AbortSignal,
-    context?: import('./e2ee/feature-rpc').EncryptedFeatureContext
+    signal?: AbortSignal
   ): Promise<LocalMachineRpcResponse> {
-    try {
-      if (request.method === 'session/history-write' && context)
-        return await this.handleEncryptedHistoryWrite(request, context);
-      const result = await this.dispatchLocalMachineRpc(request, signal);
-      return { ok: true, result };
-    } catch (error) {
-      if (isCodeCollabV2ServiceErrorForLocalRpc(error)) {
-        return { ok: true, result: error.toRpcError() };
+    if (!isPluginMachineRequest(request) && isCodeCollabV3Method(request.method)) {
+      const reader = this.collabReads;
+      const { method, params } = request;
+      if (
+        reader &&
+        !this.cleanedUp &&
+        request.workspaceId === this.workspaceId &&
+        request.machineId === this.machineId &&
+        method !== 'code-collab/v3-save'
+      ) {
+        try {
+          const rootId =
+            'rootId' in params && typeof params.rootId === 'string' ? params.rootId : 'main';
+          if (!('sessionId' in params) || typeof params.sessionId !== 'string')
+            throw new Error('invalid_request');
+          const sessionId = params.sessionId as SessionId;
+          signal?.throwIfAborted();
+          const target = await this.resolveV3ReadTarget(sessionId, rootId);
+          const result =
+            method === 'code-collab/v3-context'
+              ? reader.local
+              : await reader.run(method, params, 'local', target);
+          if (
+            signal?.aborted ||
+            this.cleanedUp ||
+            JSON.stringify(target) !==
+              JSON.stringify(await this.resolveV3ReadTarget(sessionId, rootId))
+          )
+            throw new Error('permission_denied');
+          return { ok: true, result };
+        } catch {
+          return { ok: true, result: { status: 'error', code: 'permission_denied' } };
+        }
       }
-      return { ok: false, error: formatErrorMessage(error) };
+      return {
+        ok: false,
+        code: 'method_unavailable',
+        error: 'method_unavailable',
+      };
+    }
+    return await this.getTonboHold().withWork(
+      `local-rpc:${request.method}:${uuidV4()}`,
+      async () => {
+        try {
+          if (isPluginMachineRequest(request)) {
+            const p = request.params;
+            const denied = {
+              ok: false as const,
+              code: 'forbidden',
+              error: 'Unknown plugin target',
+            };
+            if (request.machineId !== this.machineId || request.workspaceId !== this.workspaceId)
+              return denied;
+            let grant: { projectId?: string; sessionId?: string } | undefined;
+            if ('scope' in p && p.scope === 'project') {
+              const id = p.target.projectId as LocalProjectId | undefined;
+              if (!id || !(await this.sessionManager.resolveLocalProjectRootPath(id)))
+                return denied;
+              grant = { projectId: id };
+            } else if ('scope' in p && p.scope === 'session') {
+              const id = p.target.sessionId as SessionId | undefined;
+              if (!id) return denied;
+              const projects = await this.resolveSessionExecutionScope(id);
+              if (p.target.projectId && !projects.includes(p.target.projectId)) return denied;
+              grant = { sessionId: id, projectId: p.target.projectId };
+            }
+            return await this.handlePluginMachineRpc(request, this.userId, true, signal, grant);
+          }
+          const result = await this.dispatchLocalMachineRpc(request, signal);
+          return { ok: true, result };
+        } catch (error) {
+          if (isCodeCollabV2ServiceErrorForLocalRpc(error)) {
+            return { ok: true, result: error.toRpcError() };
+          }
+          return { ok: false, error: formatErrorMessage(error) };
+        }
+      }
+    );
+  }
+
+  async handleRemoteMachineRpcProxy(
+    request: LocalMachineRpcRequestValidated,
+    signal?: AbortSignal,
+    deadlineAtMs?: number
+  ): Promise<LocalMachineRpcResponse> {
+    if (!isPluginMachineRequest(request) && isCodeCollabV3Method(request.method)) {
+      return {
+        ok: false,
+        code: 'method_unavailable',
+        error: 'method_unavailable',
+      };
+    }
+    if (
+      this.cleanedUp ||
+      this.hostsEncryptedWorkspace?.() ||
+      !this.machineRpcJsonStreamClient ||
+      !this.machineRpcTokenProvider
+    ) {
+      return {
+        ok: false,
+        code: 'remote_rpc_unavailable',
+        error: 'Remote machine RPC proxy unavailable',
+      };
+    }
+    try {
+      if (!this.machineRpcGatewayBaseUrl) {
+        this.machineRpcGatewayBaseUrl = await prepareCliStreamsGatewayBaseUrl(
+          this.machineRpcTokenProvider
+        );
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'remote_rpc_unavailable',
+        error: formatErrorMessage(error),
+      };
+    }
+    if (this.cleanedUp) {
+      return {
+        ok: false,
+        code: 'remote_rpc_unavailable',
+        error: 'Remote machine RPC proxy unavailable',
+      };
+    }
+    const remainingMs =
+      deadlineAtMs !== undefined
+        ? Math.round(deadlineAtMs - getServerNow())
+        : (request.timeoutMs ?? 30_000);
+    if (deadlineAtMs !== undefined && remainingMs <= 0) {
+      return {
+        ok: false,
+        code: 'timeout',
+        error: `Machine ${request.machineId} did not answer before the RPC deadline.`,
+      };
+    }
+    const streamClient = this.machineRpcJsonStreamClient;
+    if (!this.machineRpcResponseDispatcher) {
+      this.machineRpcResponseDispatcher = new LoroStreamsRpcResponseDispatcher({
+        workspaceId: this.workspaceId,
+        streamClient,
+        responseStreamId: `${getLoroWorkspaceRpcResponseStreamId(this.workspaceId)}:${uuidV4()}`,
+        logger: this.logger,
+        retentionSeconds: LORO_STREAMS_RPC_RETENTION_SECONDS,
+        logLabel: `daemon-proxy:${this.workspaceId}`,
+        precreateResponseStream: true,
+      });
+    }
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId: this.workspaceId,
+      machineId: request.machineId,
+      streamClient,
+      responseDispatcher: this.machineRpcResponseDispatcher,
+      rpcVersion: LORO_STREAMS_RPC_VERSION,
+      retentionSeconds: LORO_STREAMS_RPC_RETENTION_SECONDS,
+      now: getServerNow,
+      logger: this.logger,
+    });
+    try {
+      const outcome = await client.callRaw({
+        method: request.method as import('@lody/loro-streams-rpc').LoroStreamsRpcMethod,
+        params: request.params,
+        timeoutMs: remainingMs,
+        ...(deadlineAtMs !== undefined ? { expiresAt: deadlineAtMs } : {}),
+        signal,
+      });
+      if (!outcome) {
+        return {
+          ok: false,
+          code: 'timeout',
+          error: `Machine ${request.machineId} did not answer the RPC request.`,
+        };
+      }
+      return outcome as LocalMachineRpcResponse;
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'request_failed',
+        error: formatErrorMessage(error),
+      };
+    } finally {
+      client.stop();
     }
   }
 
@@ -8198,6 +9955,7 @@ export class MessageHandler {
   async offerEncryptedRpcTurn(
     input: import('@lody/shared/e2ee-rpc').E2eeDispatchInput
   ): Promise<import('@lody/shared/e2ee-rpc').E2eeDispatchAck> {
+    this.getTonboHold().markActivity('e2ee-rpc-user-turn');
     const inputConfig = normalizeSessionTurnInputConfig(input.inputConfig);
     if (!this.executionService || !inputConfig) throw new Error('e2ee_rpc_input');
     const sessionId = input.sessionId as SessionId;
@@ -8255,7 +10013,7 @@ export class MessageHandler {
   }
 
   private async dispatchLocalMachineRpc(
-    request: LocalMachineRpcRequestValidated,
+    request: Exclude<LocalMachineRpcRequestValidated, PluginMachineRequest>,
     signal?: AbortSignal
   ): Promise<LocalMachineRpcResult> {
     const assertOwner = async (sessionId: SessionId): Promise<void> => {
@@ -8273,19 +10031,16 @@ export class MessageHandler {
     };
 
     switch (request.method) {
-      case 'session/history-write':
-        throw new Error('e2ee_verified_request_required');
-      case 'session/history-read':
-        return SessionHistoryReadResponseSchema.parse(
-          await this.readSessionHistoryForRpc(
-            request.params.sessionId,
-            request.params.query,
-            signal
-          )
-        );
-
       case 'machine/acp-interaction':
         throw new Error('e2ee_feature_unavailable');
+      case 'machine/agent-config':
+        if (request.params.action === 'prepare' || request.params.action === 'execute')
+          throw new Error('e2ee_feature_unavailable');
+        return {
+          type: 'machine/agent-config',
+          action: 'operation',
+          outcome: this.controlMachineAgents(request.params),
+        };
       case 'machine/status':
         return this.executionService.getMachineStatus({
           type: 'machine/status',
@@ -8351,7 +10106,11 @@ export class MessageHandler {
       case 'sorbet/providers-refresh':
       case 'sorbet/models-list':
       case 'sorbet/host-settings-get':
-      case 'sorbet/host-settings-update': {
+      case 'sorbet/host-settings-update':
+      case 'sorbet/plugins-scan':
+      case 'sorbet/plugins-config-get':
+      case 'sorbet/plugins-config-update':
+      case 'sorbet/plugins-entry-configure': {
         if (
           request.workspaceId !== this.workspaceId ||
           request.machineId !== this.machineId ||
@@ -8359,7 +10118,7 @@ export class MessageHandler {
         )
           throw new Error('Sorbet credentials scope mismatch');
         if (!this.sorbetCredentials) throw new Error('Sorbet credentials unsupported');
-        // Host settings are machine-wide; the rest resolve a builtin Sorbet config first.
+        // Host settings and plugins are machine-wide; the rest resolve a builtin Sorbet config first.
         const isHostSettings =
           request.method === 'sorbet/host-settings-get' ||
           request.method === 'sorbet/host-settings-update';
@@ -8370,18 +10129,91 @@ export class MessageHandler {
             if (request.method === 'sorbet/host-settings-get') {
               return SorbetHostSettingsResultSchema.parse({
                 type: 'sorbet/host-settings-get',
-                settings: await this.sorbetCredentials.getHostSettings(signal),
+                settings: await this.sorbetCredentials.getHostSettings(
+                  {
+                    includeHarnessFeedback: request.params.includeHarnessFeedback === true,
+                    includeLocale: request.params.includeLocale === true,
+                    includeTools: request.params.includeTools === true,
+                  },
+                  signal
+                ),
               });
             }
             return SorbetHostSettingsResultSchema.parse({
               type: 'sorbet/host-settings-update',
               settings: await this.sorbetCredentials.updateHostSettings(
                 request.params.patch,
-                signal
+                signal,
+                {
+                  includeLocale: request.params.includeLocale === true,
+                  includeTools: request.params.includeTools === true,
+                }
               ),
             });
           } catch {
             throw new Error('Sorbet host settings operation failed');
+          }
+        }
+        const isPlugins =
+          request.method === 'sorbet/plugins-scan' ||
+          request.method === 'sorbet/plugins-config-get' ||
+          request.method === 'sorbet/plugins-config-update' ||
+          request.method === 'sorbet/plugins-entry-configure';
+        if (isPlugins) {
+          try {
+            const { SorbetPluginsResultSchema } = await import('@lody/shared/local-machine-rpc');
+            if (request.method === 'sorbet/plugins-scan') {
+              return SorbetPluginsResultSchema.parse({
+                type: 'sorbet/plugins-scan',
+                scan: await this.sorbetCredentials.scanPlugins(request.params, signal),
+              });
+            }
+            if (request.method === 'sorbet/plugins-config-get') {
+              return SorbetPluginsResultSchema.parse({
+                type: 'sorbet/plugins-config-get',
+                config: await this.sorbetCredentials.getPluginsConfig(signal),
+              });
+            }
+            if (request.method === 'sorbet/plugins-config-update') {
+              return SorbetPluginsResultSchema.parse({
+                type: 'sorbet/plugins-config-update',
+                config: await this.sorbetCredentials.updatePluginsConfig(
+                  request.params.patch,
+                  signal
+                ),
+              });
+            }
+            return SorbetPluginsResultSchema.parse({
+              type: 'sorbet/plugins-entry-configure',
+              config: await this.sorbetCredentials.configurePluginEntry(request.params, signal),
+            });
+          } catch {
+            throw new Error('Sorbet plugins operation failed');
+          }
+        }
+        if (request.method === 'sorbet/credentials-list') {
+          try {
+            const { SorbetCredentialsResultSchema } =
+              await import('@lody/shared/local-machine-rpc');
+            if (request.params.configId && this.sorbetCredentials.listWithCatalog) {
+              return SorbetCredentialsResultSchema.parse({
+                type: 'sorbet/credentials-list',
+                ...(await this.sorbetCredentials.listWithCatalog(
+                  request.params.configId as AgentConfigId,
+                  signal
+                )),
+              });
+            }
+            const credentials = request.params.configId
+              ? await this.sorbetCredentials.list(request.params.configId as AgentConfigId, signal)
+              : [];
+            return SorbetCredentialsResultSchema.parse({
+              type: 'sorbet/credentials-list',
+              ...(await this.sorbetCredentials.catalog(signal)),
+              credentials,
+            });
+          } catch {
+            throw new Error('Sorbet credentials operation failed');
           }
         }
         const configId = request.params.configId as AgentConfigId;
@@ -8397,16 +10229,10 @@ export class MessageHandler {
         )
           throw new Error('Sorbet credentials configuration unavailable');
         try {
-          const { SorbetCredentialsResultSchema, SorbetProvidersResultSchema } =
-            await import('@lody/shared/local-machine-rpc');
-          if (request.method === 'sorbet/credentials-list') {
-            return SorbetCredentialsResultSchema.parse({
-              type: 'sorbet/credentials-list',
-              credentials: await this.sorbetCredentials.list(configId, signal),
-            });
-          }
+          const { SorbetProvidersResultSchema } = await import('@lody/shared/local-machine-rpc');
           if (request.method === 'sorbet/credentials-logout') {
             await this.sorbetCredentials.logout(configId, request.params.providerId, signal);
+            this.mirrorSorbetStoreAfterWrite();
             return { type: 'sorbet/credentials-logout' };
           }
           if (request.method === 'sorbet/providers-list') {
@@ -8416,24 +10242,28 @@ export class MessageHandler {
             });
           }
           if (request.method === 'sorbet/providers-create') {
+            const created = await this.sorbetCredentials.createProvider(
+              configId,
+              request.params.provider,
+              signal
+            );
+            this.mirrorSorbetStoreAfterWrite();
             return SorbetProvidersResultSchema.parse({
               type: 'sorbet/providers-create',
-              provider: await this.sorbetCredentials.createProvider(
-                configId,
-                request.params.provider,
-                signal
-              ),
+              provider: created,
             });
           }
           if (request.method === 'sorbet/providers-update') {
+            const updated = await this.sorbetCredentials.updateProvider(
+              configId,
+              request.params.providerId,
+              request.params.provider,
+              signal
+            );
+            this.mirrorSorbetStoreAfterWrite();
             return SorbetProvidersResultSchema.parse({
               type: 'sorbet/providers-update',
-              provider: await this.sorbetCredentials.updateProvider(
-                configId,
-                request.params.providerId,
-                request.params.provider,
-                signal
-              ),
+              provider: updated,
             });
           }
           if (request.method === 'sorbet/providers-delete') {
@@ -8442,6 +10272,7 @@ export class MessageHandler {
               request.params.providerId,
               signal
             );
+            this.mirrorSorbetStoreAfterWrite();
             return { type: 'sorbet/providers-delete' };
           }
           if (request.method === 'sorbet/providers-refresh') {
@@ -8450,6 +10281,7 @@ export class MessageHandler {
               request.params.providerId,
               signal
             );
+            this.mirrorSorbetStoreAfterWrite();
             return { type: 'sorbet/providers-refresh' };
           }
           return SorbetProvidersResultSchema.parse({
@@ -8472,6 +10304,11 @@ export class MessageHandler {
           request.ownerSessionId
         )
           throw new Error('MCP local authentication scope mismatch.');
+        if (request.method === 'mcp/list-tools') {
+          const item = stdioApprovalItem(request.params.server);
+          if (item && !mayRunShared(getMachineAgentStore(this.workspaceDocument.repo), item))
+            throw new Error(needsOwnerApproval(item));
+        }
         return request.method === 'mcp/list-tools'
           ? await this.sessionManager.mcpAuthentication.listTools(
               request.params.server,
@@ -8537,6 +10374,15 @@ export class MessageHandler {
       case 'code-collab/init-directory':
         await assertOwner(request.params.sessionId as SessionId);
         return await this.codeCollabV2Service.initDirectory(request.params);
+      case 'code-collab/search-files':
+        await assertOwner(request.params.sessionId as SessionId);
+        return await this.diffBlobReader.searchFiles(request.params);
+      case 'code-collab/list-dir':
+        await assertOwner(request.params.sessionId as SessionId);
+        return await this.diffBlobReader.listDir(request.params);
+      case 'code-collab/check-paths':
+        await assertOwner(request.params.sessionId as SessionId);
+        return await this.diffBlobReader.checkPaths(request.params);
       case 'code-collab/lsp-definition':
         await assertOwner(request.params.sessionId as SessionId);
         return await this.codeCollabV2Service.lspDefinition(request.params);
@@ -8545,7 +10391,7 @@ export class MessageHandler {
         return await this.codeCollabV2Service.lspReferences(request.params);
       case 'file/preview':
         await assertOwner(request.params.sessionId as SessionId);
-        return await this.filePreviewService.previewFile(request.params);
+        return await this.filePreviewService.previewFile(request.params, 'local-ipc');
       case 'file/resolve-local':
         return await this.filePreviewService.resolveLocalFile(
           request.params,
@@ -8715,7 +10561,15 @@ export class MessageHandler {
       case 'session/terminate':
         return await this.terminateAcpSession(request.params.sessionId as SessionId);
       case 'machine/memory':
-        return await handleMemoryProviderRequest(request.params);
+        return await handleMemoryProviderRequest(
+          request.params,
+          undefined,
+          this.memoryProviderHost()
+        );
+      case 'machine/git-host-control':
+        return await handleMachineGitHostControl(request.params, undefined, {
+          listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
+        });
       case 'machine/pi-extensions':
         return await this.executionService.listMachinePiExtensions(
           request.params.configId as AgentConfigId | undefined
@@ -8726,8 +10580,19 @@ export class MessageHandler {
           localProjectId: request.params.localProjectId as LocalProjectId,
           requestedByUserId: request.params.requestedByUserId,
         });
-      // Encrypted ingress serves these through `readEncryptedMachineRequest`.
       case 'file/list-dir':
+        await assertOwner(request.params.sessionId as SessionId);
+        return await listSessionDirectory(
+          {
+            resolveWorkspace: this.resolveFilePreviewWorkspace,
+            listDirectory: async (rootPath, relativePath, limit) =>
+              await this.localProjectControlService.listProjectDirectory(rootPath, relativePath, {
+                limit,
+              }),
+          },
+          request.params
+        );
+      // Encrypted ingress serves these through `readEncryptedMachineRequest`.
       case 'session/withdraw-input':
       case 'local-project/control':
       case 'machine/acp-binary-install':
@@ -8735,6 +10600,10 @@ export class MessageHandler {
         throw new Error('e2ee_feature_unavailable');
       case 'session/fork':
         return await this.forkSessionWithAccessCheck(request.params);
+      case 'session/generate-title':
+        return await this.generateSessionTitleWithAccessCheck(request.params, undefined, {
+          signal,
+        });
       case 'session/edit-and-resend': {
         const inputConfig = normalizeSessionTurnInputConfig(request.params.inputConfig);
         if (!inputConfig) {
@@ -8749,6 +10618,17 @@ export class MessageHandler {
           inputConfig,
         });
       }
+      case 'machine/resolve-fork-claim':
+      case 'machine/list-fork-conflicts': {
+        throw new Error(`${request.method} requires an encrypted workspace RPC channel`);
+      }
+      case 'code-collab/v3-context':
+      case 'code-collab/v3-query':
+      case 'code-collab/v3-read':
+      case 'code-collab/v3-diff':
+      case 'code-collab/v3-diff-read':
+      case 'code-collab/v3-save':
+        throw new Error('method_unavailable');
       default: {
         const exhaustive: never = request;
         throw new Error(`Unsupported local Machine RPC method: ${String(exhaustive)}`);
@@ -8903,6 +10783,36 @@ export class MessageHandler {
         }
         break;
       }
+      case 'today/asset-store-local':
+      case 'today/asset-resolve-local': {
+        const responseType =
+          message.type === 'today/asset-store-local'
+            ? ('today/asset-store-local_response' as const)
+            : ('today/asset-resolve-local_response' as const);
+        try {
+          if (
+            context.source !== 'local' ||
+            message.machineId !== this.machineId ||
+            message.workspaceId !== this.workspaceId
+          )
+            throw new Error('Local Today assets are unavailable for this target');
+          const target = { workspaceId: message.workspaceId, assetId: message.assetId };
+          if (message.type === 'today/asset-store-local') {
+            await storeTodayAsset({ ...target, bytes: Buffer.from(message.base64, 'base64') });
+            context.send({ type: 'today/asset-store-local_response', success: true });
+          } else {
+            const assetPath = await resolveTodayAsset(target);
+            context.send({
+              type: 'today/asset-resolve-local_response',
+              success: true,
+              path: assetPath,
+            });
+          }
+        } catch (error) {
+          context.send({ type: responseType, success: false, error: formatErrorMessage(error) });
+        }
+        break;
+      }
       case 'session/attachment-prepare': {
         try {
           if (
@@ -8959,6 +10869,9 @@ export class MessageHandler {
   /** Synced ownership/containment is the accepted UI trust boundary, not a registry. */
   /** Every local project this machine would run a session's work in (encrypted sharing). */
   async resolveSessionExecutionScope(sessionId: SessionId): Promise<readonly string[]> {
+    const entry = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
+    if (!entry || entry.deleted || entry.meta.machineId !== this.machineId)
+      throw new Error('Unknown session execution target');
     return await this.executionService.encryptedSessionExecutionScope(sessionId);
   }
 
@@ -8982,126 +10895,147 @@ export class MessageHandler {
     return await this.withdrawQueuedInput(args);
   }
 
-  private async handleEncryptedHistoryWrite(
-    request: Extract<LocalMachineRpcRequestValidated, { method: 'session/history-write' }>,
-    context: import('./e2ee/feature-rpc').EncryptedFeatureContext
-  ): Promise<LocalMachineRpcResponse> {
-    const { sessionId, operation, payload } = request.params;
-    const entry = parseHistoryWrite(HistoryEntryWriteSchema, payload.entry) as SessionHistoryInput;
-    if (!context.requester || entry.userId !== context.requester.accountId)
-      throw new Error('e2ee_feature_requester');
-    await this.workspaceDocument.verifyRoostInput(sessionId, entry, context.requesterDevice);
-    const assertCurrent = () => {
-      if (
-        !context.authority ||
-        context.authority.signal.aborted ||
-        context.signal.aborted ||
-        !context.authority.isCurrent()
-      )
-        throw new Error('e2ee_authority_changed');
-    };
-    assertCurrent();
-    return {
-      ok: true,
-      result: SessionHistoryWriteResponseSchema.parse(
-        await this.writeSessionHistoryForRpc(sessionId, operation, { entry }, assertCurrent)
-      ),
-    };
-  }
-
   /** Session and project work the encrypted receiver admitted for a verified signer. It
    * runs as the signer's execution identity, passed beside the signed request. */
   async handleEncryptedSessionWork(
     request: LocalMachineRpcRequestValidated,
     requester: { accountId: string; executionUserId: string }
   ): Promise<LocalMachineRpcResponse> {
-    const params: object = request.params;
-    const named =
-      'userId' in params
-        ? params.userId
-        : 'requestedByUserId' in params
-          ? params.requestedByUserId
-          : requester.accountId;
-    if (named !== requester.accountId) throw new Error('e2ee_feature_requester');
-    const as = requester.executionUserId;
-    const run = async (): Promise<LocalMachineRpcResult> => {
-      switch (request.method) {
-        case 'session/cancel':
-        case 'session/terminate':
-          return await this.dispatchLocalMachineRpc(request);
-        case 'session/steer':
-          return await this.steerSessionWithAccessCheck(
-            { ...request.params, sessionId: request.params.sessionId as SessionId },
-            as
-          );
-        case 'session/goal':
-          return await this.controlSessionGoalWithAccessCheck(request.params, as);
-        case 'session/withdraw-input':
-          return await this.withdrawSessionInputWithAccessCheck(
-            {
-              sessionId: request.params.sessionId as SessionId,
-              userTurnId: request.params.userTurnId,
-              requesterSessionId: request.params.requesterSessionId as SessionId,
-            },
-            as
-          );
-        case 'local-project/list-branches':
-          return await this.listLocalProjectBranchesForRpc(
-            { ...request.params, localProjectId: request.params.localProjectId as LocalProjectId },
-            as
-          );
-        case 'local-project/git-state':
-          return await this.getLocalProjectGitStateForRpc(
-            { ...request.params, localProjectId: request.params.localProjectId as LocalProjectId },
-            as
-          );
-        case 'project/probe-local-member': {
-          const localProjectId = request.params.localProjectId as LocalProjectId;
-          const access = await this.verifyRequesterMachineAccess({
-            workspaceId: this.workspaceId,
-            machineId: this.machineId,
-            requesterUserId: as,
-            localProjectId,
-          });
-          if (!access.allowed) throw new Error('Project group member access denied');
-          return await this.probeProjectLocalMember(localProjectId);
+    return await this.getTonboHold().withWork(
+      `e2ee-session:${request.method}:${uuidV4()}`,
+      async () => {
+        const params: object = request.params;
+        const named =
+          'userId' in params
+            ? params.userId
+            : 'requestedByUserId' in params
+              ? params.requestedByUserId
+              : requester.accountId;
+        if (named !== requester.accountId) throw new Error('e2ee_feature_requester');
+        const as = requester.executionUserId;
+        const run = async (): Promise<LocalMachineRpcResult> => {
+          switch (request.method) {
+            case 'session/cancel':
+            case 'session/terminate':
+              return await this.dispatchLocalMachineRpc(request);
+            case 'session/steer':
+              return await this.steerSessionWithAccessCheck(
+                { ...request.params, sessionId: request.params.sessionId as SessionId },
+                as
+              );
+            case 'session/goal':
+              return await this.controlSessionGoalWithAccessCheck(request.params, as);
+            case 'session/generate-title':
+              return await this.generateSessionTitleWithAccessCheck(request.params, as);
+            case 'session/withdraw-input':
+              return await this.withdrawSessionInputWithAccessCheck(
+                {
+                  sessionId: request.params.sessionId as SessionId,
+                  userTurnId: request.params.userTurnId,
+                  requesterSessionId: request.params.requesterSessionId as SessionId,
+                },
+                as
+              );
+            case 'session/preview-create':
+              return await this.previewService.createPreview(
+                {
+                  ...request.params,
+                  type: request.method,
+                  machineId: this.machineId,
+                  workspaceId: this.workspaceId,
+                },
+                { accessRequesterUserId: as }
+              );
+            case 'session/preview-revoke':
+              return await this.previewService.revokePreview(
+                {
+                  ...request.params,
+                  type: request.method,
+                  machineId: this.machineId,
+                  workspaceId: this.workspaceId,
+                },
+                { accessRequesterUserId: as }
+              );
+            case 'session/preview-status':
+              return await this.previewService.getStatus(
+                {
+                  ...request.params,
+                  type: request.method,
+                  machineId: this.machineId,
+                  workspaceId: this.workspaceId,
+                },
+                { accessRequesterUserId: as }
+              );
+            case 'local-project/list-branches':
+              return await this.listLocalProjectBranchesForRpc(
+                {
+                  ...request.params,
+                  localProjectId: request.params.localProjectId as LocalProjectId,
+                },
+                as
+              );
+            case 'local-project/git-state':
+              return await this.getLocalProjectGitStateForRpc(
+                {
+                  ...request.params,
+                  localProjectId: request.params.localProjectId as LocalProjectId,
+                },
+                as
+              );
+            case 'project/probe-local-member': {
+              const localProjectId = request.params.localProjectId as LocalProjectId;
+              const access = await this.verifyRequesterMachineAccess({
+                workspaceId: this.workspaceId,
+                machineId: this.machineId,
+                requesterUserId: as,
+                localProjectId,
+              });
+              if (!access.allowed) throw new Error('Project group member access denied');
+              return await this.probeProjectLocalMember(localProjectId);
+            }
+            default:
+              throw new Error('e2ee_feature_method');
+          }
+        };
+        try {
+          return { ok: true, result: await run() };
+        } catch (error) {
+          return { ok: false, error: formatErrorMessage(error) };
         }
-        default:
-          throw new Error('e2ee_feature_method');
       }
-    };
-    try {
-      return { ok: true, result: await run() };
-    } catch (error) {
-      return { ok: false, error: formatErrorMessage(error) };
-    }
+    );
   }
 
   async handleEncryptedSessionFork(
     spec: SessionForkSpec,
     executionRequesterUserId: string
   ): Promise<LocalMachineRpcResponse> {
-    try {
-      const access = await this.verifySessionMachineAccess(
-        spec.sourceSessionId,
-        executionRequesterUserId
-      );
-      if (access.outcome !== 'allowed')
-        return {
-          ok: true,
-          result: sessionForkFailure(
-            spec,
-            'MACHINE_ACCESS_DENIED',
-            `Fork access verification ${access.outcome}.`
-          ),
-        };
-      return {
-        ok: true,
-        result: await this.sessionForkService.fork({ ...spec, executionRequesterUserId }),
-      };
-    } catch (error) {
-      return { ok: false, error: formatErrorMessage(error) };
-    }
+    return await this.getTonboHold().withWork(
+      `e2ee-fork:${spec.targetSessionId}:${uuidV4()}`,
+      async () => {
+        try {
+          const access = await this.verifySessionMachineAccess(
+            spec.sourceSessionId,
+            executionRequesterUserId
+          );
+          if (access.outcome !== 'allowed')
+            return {
+              ok: true,
+              result: sessionForkFailure(
+                spec,
+                'MACHINE_ACCESS_DENIED',
+                `Fork access verification ${access.outcome}.`
+              ),
+            };
+          return {
+            ok: true,
+            result: await this.sessionForkService.fork({ ...spec, executionRequesterUserId }),
+          };
+        } catch (error) {
+          return { ok: false, error: formatErrorMessage(error) };
+        }
+      }
+    );
   }
 
   async resolveSessionHistoryAccessTarget(sessionId: SessionId) {
@@ -9214,9 +11148,12 @@ export class MessageHandler {
   private async readSessionHistoryForRpc(
     sessionId: SessionId,
     query: SessionHistoryReadQuery & { inlineOnly?: true },
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    source: MessageDispatchSource = 'runtime'
   ): Promise<SessionHistoryReadResponse> {
     try {
+      if (this.encryptedAttachments && source !== 'local')
+        throw new Error('e2ee_history_backend_unavailable');
       await this.resolveSessionHistoryOwnerSessionId(sessionId, { signal });
       this.touchSession(sessionId);
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
@@ -9224,6 +11161,8 @@ export class MessageHandler {
       if (backend.kind !== 'roost') {
         throw new Error(`Session ${sessionId} does not use Roost history.`);
       }
+      if (query.kind === 'readLatestPage')
+        this.workspaceDocument.prioritizeRoostCloudHistory(sessionId);
       const catchupSignal = signal
         ? AbortSignal.any([signal, this.historyOwnerAbort.signal])
         : this.historyOwnerAbort.signal;
@@ -9233,9 +11172,26 @@ export class MessageHandler {
         await backend.flushLocalWrites();
         const response = await backend.readHistoryCatchup(query, catchupSignal);
         if (!response) throw new Error('History incremental recovery is unavailable');
+        if (
+          query.includeBodies === undefined &&
+          response.result &&
+          typeof response.result === 'object' &&
+          'state' in response.result &&
+          (response.result as { state?: unknown }).state === 'ready'
+        ) {
+          const {
+            structure: _structure,
+            removedIds: _removedIds,
+            ...legacyReady
+          } = response.result as Record<string, unknown>;
+          return { ...response, result: legacyReady };
+        }
         return response;
       }
-      if ((query.kind === 'readRange' || query.kind === 'readTurn') && query.atCheckpoint) {
+      if (
+        (query.kind === 'readRange' || query.kind === 'readTurn' || query.kind === 'readTurns') &&
+        query.atCheckpoint
+      ) {
         const retained = await backend.readHistoryCatchup?.(query, catchupSignal);
         if (retained) return retained;
       }
@@ -9261,6 +11217,92 @@ export class MessageHandler {
         const before = await history.getPublication();
         let result: unknown;
         let pageTurns: SessionHistoryReadResponse['pageTurns'];
+        const readPageTurnsByRowId = async (
+          rows: readonly import('@lody/shared/session-data').SessionDirectoryRow[]
+        ): Promise<SessionHistoryInput[]> => {
+          const ids = rows.map((row) => {
+            if (!row.turnId) throw new Error('History page row is missing turn id');
+            return row.turnId;
+          });
+          const reads = history.readTurns
+            ? await history.readTurns(ids)
+            : await Promise.all(ids.map((id) => history.readTurn(id)));
+          return reads.map((read) => {
+            if (read.state !== 'ready') throw new Error('History page body is unavailable');
+            return read.turn as SessionHistoryInput;
+          });
+        };
+        let legacyHistoryCount: number | undefined;
+        const readLegacyPositionedPage = async (
+          limit: number,
+          cursor?: string
+        ): Promise<import('@lody/shared/session-data').SessionHistoryDirectoryPage> => {
+          let rawPage: import('@lody/shared/session-data').SessionHistoryDirectoryPage | undefined;
+          try {
+            rawPage =
+              cursor === undefined
+                ? await history.readLatestDirectoryPage!(limit)
+                : await history.readOlderDirectoryPage!(cursor, limit);
+          } catch (error) {
+            if (cursor === undefined || !/^\d+$/.test(cursor)) throw error;
+          }
+          if (rawPage && rawPage.startPosition !== undefined && rawPage.totalCount !== undefined) {
+            return rawPage;
+          }
+          const rawCount = await history.count();
+          const allRows = await history.readDirectory(0, rawCount);
+          const totalCount = allRows.length;
+          legacyHistoryCount = totalCount;
+          if (totalCount === 0) {
+            return {
+              ...(rawPage ?? {}),
+              rows: [],
+              startPosition: 0,
+              totalCount: 0,
+              hasMoreOlder: false,
+              cursor: null,
+            };
+          }
+          let end = totalCount;
+          if (cursor !== undefined) {
+            if (/^\d+$/.test(cursor)) {
+              end = Math.max(0, Math.min(Number(cursor), totalCount));
+            } else {
+              let resolvedEnd = -1;
+              if (cursor.startsWith('id:')) {
+                const targetId = cursor.slice(3);
+                resolvedEnd = allRows.findIndex((row) => row.turnId === targetId);
+              } else {
+                resolvedEnd = allRows.findIndex((row) => row.cursor === cursor);
+              }
+              if (resolvedEnd < 0 && rawPage && rawPage.rows.length > 0) {
+                const lastTurnId = rawPage.rows[rawPage.rows.length - 1]?.turnId;
+                const foundLast = lastTurnId
+                  ? allRows.findIndex((row) => row.turnId === lastTurnId)
+                  : -1;
+                if (foundLast >= 0) resolvedEnd = foundLast + 1;
+              }
+              if (resolvedEnd < 0) {
+                throw new Error('History page anchor could not be resolved for positional client');
+              }
+              end = resolvedEnd;
+            }
+          }
+          const startPosition = Math.max(0, end - limit);
+          const rows = allRows.slice(startPosition, end).map((row, index) => ({
+            ...row,
+            position: startPosition + index,
+          }));
+          const hasMoreOlder = startPosition > 0;
+          return {
+            ...(rawPage ?? {}),
+            rows,
+            startPosition,
+            totalCount,
+            hasMoreOlder,
+            cursor: hasMoreOlder ? String(startPosition) : null,
+          };
+        };
         switch (query.kind) {
           case 'count':
             result = query.withCheckpoint
@@ -9272,6 +11314,11 @@ export class MessageHandler {
             break;
           case 'readTurn':
             result = await history.readTurn(query.turnId);
+            break;
+          case 'readTurns':
+            result = history.readTurns
+              ? await history.readTurns(query.turnIds)
+              : await Promise.all(query.turnIds.map((id) => history.readTurn(id)));
             break;
           case 'inputAcceptance':
             if (!backend.inputAcceptance) throw new Error('Input acceptance is unavailable');
@@ -9295,17 +11342,14 @@ export class MessageHandler {
               );
             }
             {
-              const page = await history.readLatestDirectoryPage(query.limit);
+              const page = query.cursorAddressed
+                ? await history.readLatestDirectoryPage(query.limit)
+                : await readLegacyPositionedPage(query.limit);
               result =
                 query.withCheckpoint && history.getCheckpoint
                   ? { ...page, checkpoint: await history.getCheckpoint() }
                   : page;
-              pageTurns = (
-                await history.readRange(page.startPosition, page.startPosition + page.rows.length)
-              ).map((read) => {
-                if (read.state !== 'ready') throw new Error('History page body is unavailable');
-                return read.turn as SessionHistoryInput;
-              });
+              pageTurns = await readPageTurnsByRowId(page.rows);
             }
             break;
           case 'readOlderPage':
@@ -9315,17 +11359,44 @@ export class MessageHandler {
               );
             }
             {
-              const page = await history.readOlderDirectoryPage(query.cursor, query.limit);
+              const page = query.cursorAddressed
+                ? await history.readOlderDirectoryPage(query.cursor, query.limit)
+                : await readLegacyPositionedPage(query.limit, query.cursor);
               result =
                 query.withCheckpoint && history.getCheckpoint
                   ? { ...page, checkpoint: await history.getCheckpoint() }
                   : page;
-              pageTurns = (
-                await history.readRange(page.startPosition, page.startPosition + page.rows.length)
-              ).map((read) => {
-                if (read.state !== 'ready') throw new Error('History page body is unavailable');
-                return read.turn as SessionHistoryInput;
-              });
+              pageTurns = await readPageTurnsByRowId(page.rows);
+            }
+            break;
+          case 'readOldestPage':
+            if (!history.readOldestDirectoryPage) {
+              throw new Error(
+                `Session ${sessionId} history backend does not support forward pages.`
+              );
+            }
+            {
+              const page = await history.readOldestDirectoryPage(query.limit);
+              result =
+                query.withCheckpoint && history.getCheckpoint
+                  ? { ...page, checkpoint: await history.getCheckpoint() }
+                  : page;
+              pageTurns = await readPageTurnsByRowId(page.rows);
+            }
+            break;
+          case 'readNewerPage':
+            if (!history.readNewerDirectoryPage) {
+              throw new Error(
+                `Session ${sessionId} history backend does not support forward pages.`
+              );
+            }
+            {
+              const page = await history.readNewerDirectoryPage(query.cursor, query.limit);
+              result =
+                query.withCheckpoint && history.getCheckpoint
+                  ? { ...page, checkpoint: await history.getCheckpoint() }
+                  : page;
+              pageTurns = await readPageTurnsByRowId(page.rows);
             }
             break;
           case 'readAll':
@@ -9334,6 +11405,10 @@ export class MessageHandler {
           case 'readTurnOutput':
             result = await history.readTurnOutput(query.userTurnId);
             break;
+          default:
+            throw new Error(
+              `Unsupported session history read query: ${String((query as { kind?: unknown }).kind)}`
+            );
         }
         await backend.flushLocalWrites();
         const after = await history.getPublication();
@@ -9343,9 +11418,13 @@ export class MessageHandler {
         )
           continue;
         const protectedRead =
-          ((query.kind === 'readLatestPage' || query.kind === 'readOlderPage') &&
+          ((query.kind === 'readLatestPage' ||
+            query.kind === 'readOlderPage' ||
+            query.kind === 'readOldestPage' ||
+            query.kind === 'readNewerPage') &&
             query.withCheckpoint) ||
           ((query.kind === 'readTurn' ||
+            query.kind === 'readTurns' ||
             query.kind === 'readRange' ||
             query.kind === 'readQuery' ||
             query.kind === 'readDirectory') &&
@@ -9355,6 +11434,7 @@ export class MessageHandler {
           const current = await history.getCheckpoint();
           const expected =
             query.kind === 'readTurn' ||
+            query.kind === 'readTurns' ||
             query.kind === 'readRange' ||
             query.kind === 'readQuery' ||
             query.kind === 'readDirectory'
@@ -9369,7 +11449,11 @@ export class MessageHandler {
           success: true,
           result,
           historyRevision: after.historyRevision,
-          historyCount: after.historyCount,
+          ...(legacyHistoryCount !== undefined
+            ? { historyCount: legacyHistoryCount }
+            : after.historyCount !== undefined
+              ? { historyCount: after.historyCount }
+              : {}),
           historyChange: after.historyChange,
           ...(pageTurns ? { pageTurns } : {}),
         };
@@ -9380,9 +11464,13 @@ export class MessageHandler {
     } catch (error) {
       const protectedRead =
         query.kind === 'readChanges' ||
-        ((query.kind === 'readLatestPage' || query.kind === 'readOlderPage') &&
+        ((query.kind === 'readLatestPage' ||
+          query.kind === 'readOlderPage' ||
+          query.kind === 'readOldestPage' ||
+          query.kind === 'readNewerPage') &&
           query.withCheckpoint) ||
         ((query.kind === 'readTurn' ||
+          query.kind === 'readTurns' ||
           query.kind === 'readRange' ||
           query.kind === 'readQuery' ||
           query.kind === 'readDirectory') &&
@@ -9421,8 +11509,7 @@ export class MessageHandler {
   private async writeSessionHistoryForRpc(
     sessionId: SessionId,
     operation: SessionHistoryWriteOperation,
-    rawPayload: Record<string, unknown>,
-    assertCurrent?: () => void
+    rawPayload: Record<string, unknown>
   ): Promise<SessionHistoryWriteResponse> {
     try {
       await this.resolveSessionHistoryOwnerSessionId(sessionId);
@@ -9432,9 +11519,7 @@ export class MessageHandler {
       if (backend.kind !== 'roost') {
         throw new Error(`Session ${sessionId} does not use Roost history.`);
       }
-      if (this.encryptedAttachments && !assertCurrent)
-        throw new Error('e2ee_verified_request_required');
-      assertCurrent?.();
+      if (this.encryptedAttachments) throw new Error('e2ee_verified_request_required');
       const payload = rawPayload;
       let result: unknown;
       switch (operation) {
@@ -9442,8 +11527,7 @@ export class MessageHandler {
           if (!backend.inputAcceptance?.acceptAndDispatch)
             throw new Error('Input dispatch is unavailable');
           const receipt = await backend.inputAcceptance.acceptAndDispatch(
-            parseHistoryWrite(HistoryEntryWriteSchema, payload.entry) as never,
-            assertCurrent
+            parseHistoryWrite(HistoryEntryWriteSchema, payload.entry) as never
           );
           result = receipt;
           if (receipt.status === 'accepted' && receipt.active && !this.cleanedUp)
@@ -9453,8 +11537,7 @@ export class MessageHandler {
         case 'accept_input':
           if (!backend.inputAcceptance) throw new Error('Input acceptance is unavailable');
           result = await backend.inputAcceptance.accept(
-            parseHistoryWrite(HistoryEntryWriteSchema, payload.entry) as never,
-            assertCurrent
+            parseHistoryWrite(HistoryEntryWriteSchema, payload.entry) as never
           );
           break;
         case 'append':
@@ -9521,6 +11604,25 @@ export class MessageHandler {
       }
       await this.reconcileLocalImageReceipts(sessionId, sessionDoc);
       await backend.flushLocalWrites();
+      if (
+        operation === 'replace' ||
+        operation === 'apply_action' ||
+        operation === 'replace_editable_tail' ||
+        operation === 'apply_import'
+      ) {
+        try {
+          const { collectReplacedPluginResults } = await import('../plugins/tool-result-history');
+          await collectReplacedPluginResults(
+            this.workspaceDocument.pluginResultRepository,
+            sessionId,
+            backend
+          );
+        } catch (error) {
+          this.logger.warn(
+            `[${sessionId}] Plugin artifact cleanup failed: ${formatErrorMessage(error)}`
+          );
+        }
+      }
       if (!backend.history.getPublication)
         throw new Error('Native history publication is unavailable');
       const historyCursor = await backend.history.getPublication();
@@ -9558,7 +11660,8 @@ export class MessageHandler {
   ): Promise<void> {
     if (
       message.workspaceId !== this.workspaceId ||
-      (this.encryptedAttachments && dispatchContext.source !== 'local')
+      (this.encryptedAttachments &&
+        (dispatchContext.source !== 'local' || message.machineId !== this.machineId))
     ) {
       dispatchContext.send({
         type: 'session/history-read_response',
@@ -9568,7 +11671,14 @@ export class MessageHandler {
       });
       return;
     }
-    dispatchContext.send(await this.readSessionHistoryForRpc(message.sessionId, message.query));
+    dispatchContext.send(
+      await this.readSessionHistoryForRpc(
+        message.sessionId,
+        message.query,
+        undefined,
+        dispatchContext.source
+      )
+    );
   }
 
   private async handleSessionHistorySubscription(
@@ -9603,13 +11713,16 @@ export class MessageHandler {
     message: SessionHistoryWriteRequest,
     dispatchContext: MessageDispatchContext
   ): Promise<void> {
-    if (message.workspaceId !== this.workspaceId) {
+    if (message.workspaceId !== this.workspaceId || this.encryptedAttachments) {
       dispatchContext.send({
         type: 'session/history-write_response',
         sessionId: message.sessionId,
         operation: message.operation,
         success: false,
-        error: `Workspace mismatch for session ${message.sessionId}`,
+        error:
+          message.workspaceId !== this.workspaceId
+            ? `Workspace mismatch for session ${message.sessionId}`
+            : 'Session history write access was refused.',
       });
       return;
     }
@@ -9641,14 +11754,7 @@ export class MessageHandler {
     dispatchContext: MessageDispatchContext
   ): Promise<void> {
     this.touchSession(message.sessionId);
-    // An encrypted shared member's display account is not an identity to attribute.
-    const invokingUserId =
-      dispatchContext.source === 'local' &&
-      (!this.encryptedExecution ||
-        this.executionService.getEncryptedControlPrincipal(message.sessionId)?.kind === 'owner')
-        ? this.executionService.getActiveInvocationContext(message.sessionId)?.requesterUserId
-        : undefined;
-    const response = await this.previewService.reportCandidate(message, invokingUserId);
+    const response = await this.previewService.reportCandidate(message);
     dispatchContext.send(response);
   }
 
@@ -9884,7 +11990,9 @@ export class MessageHandler {
       attachedTo = 'new_entry';
     }
 
-    await sessionDoc.setLastMessageAt();
+    await sessionDoc.setLastMessageAt(undefined, {
+      alertUser: this.executionService.shouldAlertUserForActiveTurn(sessionId),
+    });
 
     const remainingUploads = files.length - uploadedImages.length;
     const partialUploadMessage =
@@ -9910,10 +12018,7 @@ export class MessageHandler {
    * symlink final component), reject non-files/empty/oversize, compute sha256
    * and text-previewability by streaming (bounded memory).
    */
-  private validateSessionFileUploadPath(
-    filePath: string,
-    options?: { containWithin?: string; fileRoots?: readonly SessionFileRoot[] }
-  ) {
+  private validateSessionFileUploadPath(filePath: string, options?: { baseDir?: string }) {
     return this.attachmentTransfer().validateSessionFileUploadPath(filePath, options);
   }
 
@@ -10032,29 +12137,25 @@ export class MessageHandler {
       return;
     }
 
-    // This channel is agent-facing (MCP lody_upload, kind=files): paths MUST stay
-    // inside the session workspace, or the tool would let a prompt-injected
-    // agent exfiltrate arbitrary host files past its own read-approval gate.
     const workspaceRoot = this.resolveSessionWorkspaceRoot(sessionId);
-    if (!workspaceRoot) {
-      respond({
-        success: false,
-        workspaceId: this.workspaceId,
-        error: 'workspace_unavailable',
-        message: 'Session workspace is not available on this machine',
-      });
-      return;
-    }
-
-    const rootResolution = await this.resolveCodeCollabV2Workspace(sessionId);
-    const fileRoots = rootResolution.ok
-      ? (rootResolution.fileRoots ?? [{ id: 'main', absolutePath: workspaceRoot }])
-      : [];
-    // Validate every path up front (existence/readable/size + sha256/textPreview).
+    const rootResolution = workspaceRoot
+      ? await this.resolveCodeCollabV2Workspace(sessionId)
+      : null;
+    const fileRoots = rootResolution?.ok
+      ? (rootResolution.fileRoots ??
+        (workspaceRoot ? [{ id: 'main', absolutePath: workspaceRoot }] : []))
+      : workspaceRoot
+        ? [{ id: 'main', absolutePath: workspaceRoot }]
+        : [];
     let validatedFiles: ValidatedUploadFile[];
     try {
       validatedFiles = await Promise.all(
-        message.paths.map((filePath) => this.validateSessionFileUploadPath(filePath, { fileRoots }))
+        message.paths.map((filePath) =>
+          this.validateSessionFileUploadPath(
+            filePath,
+            workspaceRoot ? { baseDir: workspaceRoot } : undefined
+          )
+        )
       );
     } catch (error) {
       respond({
@@ -10068,6 +12169,15 @@ export class MessageHandler {
 
     const uploadedFiles: UploadedSessionFile[] = [];
     const failures: string[] = [];
+    const realFileRoots: SessionFileRoot[] = [];
+    for (const root of fileRoots) {
+      try {
+        realFileRoots.push({
+          ...root,
+          absolutePath: await fs.promises.realpath(root.absolutePath),
+        });
+      } catch {}
+    }
 
     for (const file of validatedFiles) {
       try {
@@ -10076,13 +12186,18 @@ export class MessageHandler {
           sessionId,
           file,
         });
-        // Validation above canonicalized the path and proved containment. Keep
-        // only the workspace-relative provenance in history so a local Lody
-        // client can reopen the live artifact without publishing a host path.
-        const source = resolveSessionFilePath(fileRoots, file.absolutePath);
-        if (!source) throw new Error('File is outside the session workspace');
-        const sourcePath = encodeSessionFilePath(source);
-        uploadedFiles.push({ ...uploaded, sourcePath });
+        let source: ReturnType<typeof resolveSessionFilePath> | undefined;
+        if (realFileRoots.length > 0) {
+          try {
+            source = resolveSessionFilePath(
+              realFileRoots,
+              await fs.promises.realpath(file.absolutePath)
+            );
+          } catch {}
+        }
+        uploadedFiles.push(
+          source ? { ...uploaded, sourcePath: encodeSessionFilePath(source) } : uploaded
+        );
       } catch (error) {
         failures.push(`${file.fileName}: ${formatErrorMessage(error)}`);
       }
@@ -10126,7 +12241,9 @@ export class MessageHandler {
       attachedTo = 'new_entry';
     }
 
-    await sessionDoc.setLastMessageAt();
+    await sessionDoc.setLastMessageAt(undefined, {
+      alertUser: this.executionService.shouldAlertUserForActiveTurn(sessionId),
+    });
 
     const partialMessage =
       failures.length > 0
@@ -10168,6 +12285,17 @@ export class MessageHandler {
         ...response,
       } as SessionFileSendLocalResponse);
     };
+
+    // As for local image and attachment preparation: a protected send uses encrypted transfer.
+    if (this.encryptedAttachments) {
+      respond({
+        success: false,
+        workspaceId: this.workspaceId,
+        error: 'encrypted_transfer_required',
+        message: 'Local file handoff is unavailable in an encrypted workspace',
+      });
+      return;
+    }
 
     const sessionMetaRecord = await this.workspaceDocument.repo.getDocMeta(
       getSessionRoomId(sessionId)
@@ -11143,6 +13271,15 @@ export class MessageHandler {
     dispatchContext.send(response);
   }
 
+  async refreshMachineAgentCapabilities(configId: AgentConfigId): Promise<void> {
+    await this.executionService.refreshMachineAcpCapabilities({
+      type: 'machine/acp-capabilities-refresh',
+      machineId: this.machineId,
+      workspaceId: this.workspaceId,
+      configId,
+    });
+  }
+
   private async handleMachineAcpAuthenticate(
     message: MachineAcpAuthenticateRequestValidated,
     dispatchContext: MessageDispatchContext = this.createRuntimeDispatchContext()
@@ -11164,6 +13301,9 @@ export class MessageHandler {
       response.success &&
       response.disposition === 'authenticated'
     ) {
+      if (response.agentType === 'sorbet') {
+        this.mirrorSorbetStoreAfterWrite();
+      }
       try {
         // Re-read and probe the durable task's own config. Never publish based
         // on caller-supplied launch fields from this unauthenticated RPC.
@@ -11258,10 +13398,34 @@ export class MessageHandler {
     sessionId: SessionId,
     requestId: string,
     request: RequestPermissionRequest,
-    model?: ModelInfo,
-    agentClient?: Pick<AgentClient, 'getAutomaticToolPermissionOutcome' | 'subscribeConfigOptions'>
+    _model?: ModelInfo,
+    agentClient?: Pick<AgentClient, 'getAutomaticToolPermissionOutcome' | 'subscribeConfigOptions'>,
+    signal?: AbortSignal
   ): Promise<RequestPermissionResponse> {
-    const permissionTurnId = this.store.getTurnId(sessionId);
+    // Follow the same target authority as ACP tool_call updates so deferred
+    // turns (`ownsACPUpdates: false`) and background continuations attach
+    // permission requests to the exact assistant entry that received the tool.
+    const readPermissionOwner = () => {
+      const acpTarget = this.store.getCurrentACPUpdateTarget?.(sessionId);
+      if (acpTarget) {
+        const historyTarget: PermissionRequestTarget =
+          acpTarget.source === 'finalized_turn'
+            ? { mode: 'finalized-continuation', assistantEntryId: acpTarget.assistantEntryId }
+            : { mode: 'active', assistantEntryId: acpTarget.assistantEntryId };
+        return { acpTarget, turnId: acpTarget.turnId, historyTarget };
+      }
+      const turnId = this.store.getTurnId(sessionId);
+      return {
+        acpTarget: undefined,
+        turnId,
+        historyTarget: turnId
+          ? ({ mode: 'active', assistantEntryId: turnId } satisfies PermissionRequestTarget)
+          : undefined,
+      };
+    };
+    const initialOwner = readPermissionOwner();
+    const permissionAssistantEntryId = initialOwner.historyTarget?.assistantEntryId;
+    const permissionHold = this.executionService.capturePermissionWaitHandle(sessionId);
     const isAskUserQuestionRequest = isAskUserQuestionPermissionRequest(request);
     const askUserQuestionMeta = isAskUserQuestionRequest
       ? parseAskUserQuestionPermissionMeta(request._meta)
@@ -11321,12 +13485,46 @@ export class MessageHandler {
       );
     };
 
+    if (signal?.aborted) {
+      capturePermissionResolved('cancelled', {
+        resolutionSource: 'agent_aborted',
+      });
+      return { outcome: { outcome: 'cancelled' } };
+    }
+
     const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
     const backend = await this.getSessionBackend(doc);
     let sessionTitle: string | undefined;
     let metaUserId: string | undefined;
     let historyUserId: string | undefined;
     let permissionRequestPersisted = false;
+
+    const persistCancellationIfNeeded = async (): Promise<void> => {
+      if (!permissionRequestPersisted || this.deletedSessionIds.has(sessionId)) return;
+      const cancelled: RequestPermissionResponse['outcome'] = { outcome: 'cancelled' };
+      try {
+        if (
+          backend.kind === 'roost' &&
+          backend.adoptPermissionOutcome &&
+          this.workspaceDocument.isEncryptedWorkspace?.()
+        ) {
+          await backend.adoptPermissionOutcome(requestId, cancelled, {
+            ...(permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : {}),
+          });
+        } else {
+          await updatePermissionOutcomeInHistory(doc, requestId, cancelled, this.logger, backend);
+          if (backend.kind === 'roost' && backend.adoptPermissionOutcome) {
+            await backend.adoptPermissionOutcome(requestId, cancelled, {
+              ...(permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : {}),
+            });
+          }
+        }
+      } catch (error) {
+        this.logger.debug(
+          `[${sessionId}] Failed to cancel orphaned permission request ${requestId}: ${formatErrorMessage(error)}`
+        );
+      }
+    };
 
     try {
       // Notifications only enqueue on receipt. A permission request is a
@@ -11335,39 +13533,64 @@ export class MessageHandler {
       await this.awaitTurnHistoryGate(sessionId);
       await this.flushSessionContextWindowUsage(sessionId);
       await this.flushACPUpdatesNow(sessionId);
-      if (
-        this.deletedSessionIds.has(sessionId) ||
-        this.store.getTurnId(sessionId) !== permissionTurnId
-      ) {
-        throw new Error('Permission owner changed while draining ACP history');
-      }
-      const acpState = this.store.get(sessionId);
-      if (acpState.acpUpdateBuffer.length > 0 || acpState.acpFlushInFlight) {
-        // The bounded drain can return with failed writes still queued. Do not
-        // overtake them; use the existing unobservable-permission cancellation.
-        throw new Error('ACP history has not drained before permission persistence');
-      }
-      permissionRequestPersisted = await ensurePermissionRequestOnToolCall(
-        doc,
-        requestId,
-        request,
-        model,
-        backend
-      );
-      await doc.setLastMessageAt();
-      const meta = await backend.getMetaState();
-      sessionTitle = meta?.title;
-      metaUserId = meta?.userId;
+      if (!signal?.aborted) {
+        const currentOwner = readPermissionOwner();
+        const sameOwner = initialOwner.acpTarget
+          ? sameACPUpdateTarget(currentOwner.acpTarget, initialOwner.acpTarget)
+          : currentOwner.turnId === initialOwner.turnId &&
+            currentOwner.acpTarget?.source !== 'finalized_turn';
+        if (this.deletedSessionIds.has(sessionId) || !sameOwner) {
+          throw new Error('Permission owner changed while draining ACP history');
+        }
+        const acpState = this.store.get(sessionId);
+        if (acpState.acpUpdateBuffer.length > 0 || acpState.acpFlushInFlight) {
+          // The bounded drain can return with failed writes still queued. Do not
+          // overtake them; use the existing unobservable-permission cancellation.
+          throw new Error('ACP history has not drained before permission persistence');
+        }
+        permissionRequestPersisted = await ensurePermissionRequestOnToolCall(
+          doc,
+          requestId,
+          request,
+          { backend, target: initialOwner.historyTarget }
+        );
+        await doc.setLastMessageAt();
+        const meta = await backend.getMetaState();
+        sessionTitle = meta?.title;
+        metaUserId = meta?.userId;
 
-      historyUserId = backend.readLatestUserId
-        ? await backend.readLatestUserId()
-        : await readLatestUserId(backend.history);
+        historyUserId = backend.readLatestUserId
+          ? await backend.readLatestUserId()
+          : await readLatestUserId(backend.history);
+      }
     } catch (error) {
       this.logger.error(
         `[${sessionId}] Failed to append permission request to history: ${formatErrorMessage(
           error
         )}`
       );
+    }
+
+    if (signal?.aborted) {
+      await persistCancellationIfNeeded();
+      capturePermissionResolved('cancelled', {
+        resolutionSource: 'agent_aborted',
+      });
+      return { outcome: { outcome: 'cancelled' } };
+    }
+
+    if (
+      this.deletedSessionIds.has(sessionId) ||
+      (permissionHold && !permissionHold.isCurrentTurn())
+    ) {
+      await persistCancellationIfNeeded();
+      this.logger.warn(
+        `[${sessionId}] Permission request ${requestId} owner turn ended before waiting; cancelling`
+      );
+      capturePermissionResolved('cancelled', {
+        resolutionSource: 'turn_ended',
+      });
+      return { outcome: { outcome: 'cancelled' } };
     }
 
     if (!permissionRequestPersisted) {
@@ -11385,13 +13608,23 @@ export class MessageHandler {
       : agentClient?.getAutomaticToolPermissionOutcome(request, false);
     if (automaticOutcome) {
       try {
-        await updatePermissionOutcomeInHistory(
-          doc,
-          requestId,
-          automaticOutcome,
-          this.logger,
-          backend
-        );
+        if (
+          backend.kind === 'roost' &&
+          backend.adoptPermissionOutcome &&
+          this.workspaceDocument.isEncryptedWorkspace?.()
+        ) {
+          await backend.adoptPermissionOutcome(requestId, automaticOutcome, {
+            ...(permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : {}),
+          });
+        } else {
+          await updatePermissionOutcomeInHistory(
+            doc,
+            requestId,
+            automaticOutcome,
+            this.logger,
+            backend
+          );
+        }
       } catch (error) {
         this.logger.error(
           `[${sessionId}] Failed to persist automatic permission outcome: ${formatErrorMessage(error)}`
@@ -11402,10 +13635,60 @@ export class MessageHandler {
       return { outcome: automaticOutcome };
     }
 
+    const authenticPermissionPrompts = new Map<string, PermissionResponsePromptBinding>();
+    const recordAuthenticPermissionPrompt = (
+      prompt: PermissionResponsePromptBinding | undefined
+    ) => {
+      const key = prompt ? permissionResponsePromptKey(prompt) : undefined;
+      if (!prompt || !key) return;
+      if (authenticPermissionPrompts.has(key)) authenticPermissionPrompts.delete(key);
+      authenticPermissionPrompts.set(key, prompt);
+      while (authenticPermissionPrompts.size > 32) {
+        const oldestKey = authenticPermissionPrompts.keys().next().value;
+        if (oldestKey === undefined) break;
+        authenticPermissionPrompts.delete(oldestKey);
+      }
+    };
+    const recordAuthenticToolCallPrompt = (toolCall: unknown) => {
+      if (!toolCall || typeof toolCall !== 'object' || Array.isArray(toolCall)) return;
+      const permissionRequest = (toolCall as { permissionRequest?: unknown }).permissionRequest;
+      if (permissionRequest !== undefined) {
+        const candidateRequestId =
+          typeof permissionRequest === 'object' &&
+          permissionRequest !== null &&
+          !Array.isArray(permissionRequest)
+            ? (permissionRequest as { requestId?: unknown }).requestId
+            : undefined;
+        if (candidateRequestId !== requestId) return;
+        recordAuthenticPermissionPrompt(extractPermissionResponsePrompt(toolCall));
+        return;
+      }
+      recordAuthenticPermissionPrompt(
+        extractPermissionResponsePromptFromRequest(requestId, request, toolCall)
+      );
+    };
+    let unsubscribeAuthenticToolCall: (() => void) | undefined;
+    if (this.workspaceDocument.isEncryptedWorkspace?.()) {
+      unsubscribeAuthenticToolCall = this.subscribeAuthenticEncryptedToolCall(
+        sessionId,
+        request.toolCall.toolCallId,
+        recordAuthenticToolCallPrompt
+      );
+      const initialToolCall = this.recordAuthenticEncryptedPermissionToolCall(
+        sessionId,
+        permissionAssistantEntryId,
+        requestId,
+        request
+      );
+      recordAuthenticToolCallPrompt(initialToolCall);
+    }
+
     const pendingRequests = this.pendingPermissionRequests.get(sessionId) ?? new Set<string>();
     pendingRequests.add(requestId);
     this.pendingPermissionRequests.set(sessionId, pendingRequests);
+    permissionHold?.beginPermissionWait(requestId);
 
+    let releasePermissionPresence: (() => void) | undefined;
     try {
       // The durable marker rides the same meta write as the status. Status is
       // repaired to idle by the heartbeat TTL; this is not, because an offline
@@ -11414,6 +13697,7 @@ export class MessageHandler {
         awaitingUserSince: getServerNow(),
       });
       this.setSessionActivePresencePhase(sessionId, 'requestPermission');
+      releasePermissionPresence = this.sessionActivePresence?.beginPermissionWait?.(sessionId);
     } catch (error) {
       this.logger.error(
         `[${sessionId}] Failed to mark session as waiting for permission: ${formatErrorMessage(
@@ -11470,21 +13754,29 @@ export class MessageHandler {
             presentation,
           });
       });
-      void this.syncLiveActivitySummary(permissionUserId);
+      void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
     }
 
-    // Track when permission was requested for duration calculation
     this.permissionRequestStartTimes.set(requestId, Date.now());
 
-    // Subscribe to LoroDoc and wait for outcome
     return new Promise<RequestPermissionResponse>((resolve) => {
       let timedOutResolution = false;
       let unsubscribe: (() => void) | null = null;
       let unsubscribeConfig: (() => void) | undefined;
       let timeoutId: NodeJS.Timeout | null = null;
       let resolving = false;
+      const onSignalAbort = () => {
+        if (resolved) return;
+        void resolveWithOutcome({ outcome: 'cancelled' }, 'agent_aborted', true);
+      };
 
       const cleanup = () => {
+        signal?.removeEventListener('abort', onSignalAbort);
+        releasePermissionPresence?.();
+        releasePermissionPresence = undefined;
+        unsubscribeAuthenticToolCall?.();
+        unsubscribeAuthenticToolCall = undefined;
+        permissionHold?.endPermissionWait(requestId);
         unsubscribeConfig?.();
         unsubscribeConfig = undefined;
         if (unsubscribe) {
@@ -11504,24 +13796,43 @@ export class MessageHandler {
       ) => {
         if (resolved || resolving) return;
         resolving = true;
-        let effectiveOutcome = outcome;
+        let effectiveOutcome = stripPermissionOutcomeE2eeIntent(
+          outcome as PermissionOutcome
+        ) as RequestPermissionResponse['outcome'];
 
         if (persistOutcome) {
           try {
-            const applied = await updatePermissionOutcomeInHistory(
-              doc,
-              requestId,
-              outcome,
-              this.logger,
-              backend
-            );
-            if (!applied) {
-              // A user decision may have committed while the automatic path was
-              // awaiting its history read. The history writer is conditional;
-              // adopt the already-persisted outcome instead of returning the
-              // automatic result that lost the race.
+            if (
+              backend.kind === 'roost' &&
+              backend.adoptPermissionOutcome &&
+              this.workspaceDocument.isEncryptedWorkspace?.()
+            ) {
               const storedOutcome = await readStoredOutcome();
-              effectiveOutcome = storedOutcome ?? { outcome: 'cancelled' };
+              if (storedOutcome) {
+                effectiveOutcome = stripPermissionOutcomeE2eeIntent(
+                  storedOutcome as PermissionOutcome
+                ) as RequestPermissionResponse['outcome'];
+              }
+            } else {
+              const applied = await updatePermissionOutcomeInHistory(
+                doc,
+                requestId,
+                effectiveOutcome,
+                this.logger,
+                backend
+              );
+              if (!applied) {
+                // A user decision may have committed while the automatic path was
+                // awaiting its history read. The history writer is conditional;
+                // adopt the already-persisted outcome instead of returning the
+                // automatic result that lost the race.
+                const storedOutcome = await readStoredOutcome();
+                effectiveOutcome = storedOutcome
+                  ? (stripPermissionOutcomeE2eeIntent(
+                      storedOutcome as PermissionOutcome
+                    ) as RequestPermissionResponse['outcome'])
+                  : { outcome: 'cancelled' };
+              }
             }
           } catch (error) {
             this.logger.error(
@@ -11531,11 +13842,26 @@ export class MessageHandler {
           }
         }
 
+        // Multi-writer Roost: the execution machine writes the adopted outcome
+        // directly onto the assistant turn body (if unsealed) or its state record
+        // (if sealed) so all devices converge even when concurrent responses race.
+        if (backend.kind === 'roost' && backend.adoptPermissionOutcome) {
+          try {
+            await backend.adoptPermissionOutcome(requestId, effectiveOutcome, {
+              ...(permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : {}),
+            });
+          } catch (error) {
+            this.logger.debug(
+              `[${sessionId}] Failed to persist adopted Roost permission outcome ${requestId}: ${formatErrorMessage(error)}`
+            );
+          }
+        }
+
         resolved = true;
         resolving = false;
         cleanup();
+        this.getTonboHold().markActivity('permission-resolved');
 
-        // Accumulate permission wait time for this session
         const requestStartTime = this.permissionRequestStartTimes.get(requestId);
         if (requestStartTime) {
           const waitMs = Date.now() - requestStartTime;
@@ -11567,6 +13893,20 @@ export class MessageHandler {
           `[${sessionId}] Permission request ${requestId} resolved with outcome: ${effectiveOutcome.outcome}`
         );
 
+        this.pluginTurnEvents.publish(
+          sessionId,
+          async () =>
+            (await this.workspaceDocument.getOrCreateSessionDoc(sessionId)).getMetaState(),
+          async () => ({
+            type: 'session.interaction.resolved',
+            requestId,
+            kind: isAskUserQuestionRequest ? 'elicitation' : 'permission',
+            outcome:
+              effectiveOutcome.outcome === 'selected'
+                ? { outcome: 'selected', optionId: effectiveOutcome.optionId }
+                : { outcome: 'cancelled' },
+          })
+        );
         if (!timedOutResolution) {
           capturePermissionResolved(
             effectiveOutcome.outcome === 'selected' ? 'allow' : 'cancelled',
@@ -11600,17 +13940,22 @@ export class MessageHandler {
 
           // This callback fires from a mirror subscription and can run after
           // the visible active scope ended; only restore `running` while active
-          // presence is still owned locally.
-          if (
-            !this.pendingPermissionRequests.has(sessionId) &&
-            shouldRestoreRunningAfterPermission({
+          // presence is still owned locally. Out-of-turn permission prompts
+          // (background continuations) clear durable `requestPermission` back to
+          // `idle` while live presence follows native work.
+          if (!this.pendingPermissionRequests.has(sessionId)) {
+            const nextStatus = resolveStatusAfterPermission({
               hasActivePresence: this.hasSessionActivePresence(sessionId),
               status: currentStatus,
-            })
-          ) {
-            await doc.setStatus(SessionStatusFactory.running());
-            this.setSessionActivePresencePhase(sessionId, 'thinking');
-            void this.syncLiveActivitySummary(permissionUserId);
+            });
+            if (nextStatus === 'running') {
+              await doc.setStatus(SessionStatusFactory.running());
+              this.setSessionActivePresencePhase(sessionId, 'thinking');
+              void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
+            } else if (nextStatus === 'idle') {
+              await doc.setStatus(SessionStatusFactory.idle());
+              void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
+            }
           }
         } catch (error) {
           this.logger.debug(
@@ -11624,26 +13969,89 @@ export class MessageHandler {
       };
 
       // Check if outcome already exists (e.g., from a previous device). Reads the
-      // exact assistant turn when its identity is available.
+      // exact assistant turn when its identity is available. On encrypted workspaces,
+      // every history-sourced outcome must carry a valid `e2eeIntent` signed by a
+      // device authorized to execute on this machine and session's local projects.
       const readStoredOutcome = async (): Promise<
         RequestPermissionResponse['outcome'] | undefined
       > => {
-        const history = permissionTurnId
-          ? await backend
-              .readTurn(permissionTurnId)
-              .then((read) => (read.state === 'ready' ? [read.turn as SessionHistoryInput] : []))
-          : await backend.readHistorySelection((rows) => {
-              const first = rows.findIndex((row) =>
-                row.items?.some(
-                  (item) =>
-                    item.type === 'tool_call' &&
-                    (item.permissionRequest as { requestId?: unknown } | undefined)?.requestId ===
-                      requestId
-                )
-              );
-              return first < 0 ? [] : [first];
+        const readTurnOutcome = async () => {
+          const history = permissionAssistantEntryId
+            ? await backend
+                .readTurn(permissionAssistantEntryId)
+                .then((read) => (read.state === 'ready' ? [read.turn as SessionHistoryInput] : []))
+            : await backend.readHistorySelection((rows) => {
+                const first = rows.findIndex((row) =>
+                  row.items?.some(
+                    (item) =>
+                      item.type === 'tool_call' &&
+                      (item.permissionRequest as { requestId?: unknown } | undefined)?.requestId ===
+                        requestId
+                  )
+                );
+                return first < 0 ? [] : [first];
+              });
+          return findPermissionOutcomeInHistory(history, requestId);
+        };
+        if (!this.workspaceDocument.isEncryptedWorkspace?.()) {
+          return await readTurnOutcome();
+        }
+        const candidates: PermissionOutcome[] = [];
+        if (backend.readPermissionResponses) {
+          candidates.push(
+            ...(await backend.readPermissionResponses(
+              requestId,
+              permissionAssistantEntryId ? { turnId: permissionAssistantEntryId } : undefined
+            ))
+          );
+        }
+        const turnOutcome = await readTurnOutcome();
+        if (turnOutcome) candidates.push(turnOutcome as PermissionOutcome);
+        if (!candidates.length) return undefined;
+        let localProjectIds: readonly string[];
+        try {
+          localProjectIds = await this.resolveSessionExecutionScope(sessionId);
+        } catch (error) {
+          this.logger.debug(
+            `[${sessionId}] Refusing encrypted permission outcome ${requestId}: execution scope unavailable (${formatErrorMessage(error)})`
+          );
+          return undefined;
+        }
+        const latestTrackedToolCall = this.findAuthenticEncryptedToolCall(
+          sessionId,
+          permissionAssistantEntryId,
+          request.toolCall.toolCallId
+        );
+        if (latestTrackedToolCall) {
+          recordAuthenticToolCallPrompt(latestTrackedToolCall);
+        }
+        if (authenticPermissionPrompts.size === 0) {
+          this.logger.debug(
+            `[${sessionId}] Refusing encrypted permission outcome ${requestId}: prompt binding unavailable`
+          );
+          return undefined;
+        }
+        const promptsToCheck = [...authenticPermissionPrompts.values()].reverse();
+        for (const candidate of candidates) {
+          let lastReason: string | undefined;
+          for (const prompt of promptsToCheck) {
+            const verified = await this.workspaceDocument.verifyEncryptedPermissionResponse({
+              sessionId,
+              requestId,
+              outcome: candidate,
+              prompt,
+              localProjectIds,
             });
-        return findPermissionOutcomeInHistory(history, requestId);
+            if (verified.allowed) {
+              return verified.outcome as RequestPermissionResponse['outcome'];
+            }
+            lastReason = verified.reason;
+          }
+          this.logger.debug(
+            `[${sessionId}] Ignoring unverified encrypted permission outcome ${requestId}: ${lastReason}`
+          );
+        }
+        return undefined;
       };
       let checkingHistory = false;
       let historyCheckRequested = false;
@@ -11672,7 +14080,6 @@ export class MessageHandler {
         }
       };
 
-      // Subscribe to control and history changes alike.
       unsubscribe = subscribeSessionChanges(doc, () => {
         void checkForOutcome();
       });
@@ -11699,9 +14106,13 @@ export class MessageHandler {
 
       // Check immediately in case outcome was already written
       // or the config changed while history/status/notifications were being prepared.
-      void checkAutomaticOutcome(false);
+      if (signal?.aborted) {
+        onSignalAbort();
+      } else {
+        signal?.addEventListener('abort', onSignalAbort, { once: true });
+        void checkAutomaticOutcome(false);
+      }
 
-      // Setup timeout
       timeoutId = setTimeout(() => {
         void (async () => {
           if (resolved) return;
@@ -11722,21 +14133,28 @@ export class MessageHandler {
             resolutionSource: usesProviderAutoResolution ? 'provider_auto_resolution' : 'timeout',
           });
 
-          // Update history to mark as cancelled due to timeout
-          try {
-            await updatePermissionOutcomeInHistory(
-              doc,
-              requestId,
-              { outcome: 'cancelled' },
-              this.logger,
-              backend
-            );
-          } catch (error) {
-            this.logger.error(
-              `[${sessionId}] Failed to update permission timeout in history: ${formatErrorMessage(
-                error
-              )}`
-            );
+          if (
+            !(
+              backend.kind === 'roost' &&
+              backend.adoptPermissionOutcome &&
+              this.workspaceDocument.isEncryptedWorkspace?.()
+            )
+          ) {
+            try {
+              await updatePermissionOutcomeInHistory(
+                doc,
+                requestId,
+                { outcome: 'cancelled' },
+                this.logger,
+                backend
+              );
+            } catch (error) {
+              this.logger.error(
+                `[${sessionId}] Failed to update permission timeout in history: ${formatErrorMessage(
+                  error
+                )}`
+              );
+            }
           }
 
           void resolveWithOutcome({ outcome: 'cancelled' });
@@ -11745,25 +14163,71 @@ export class MessageHandler {
     });
   }
 
-  // The session-create trigger (session-execution-service deps) doesn't know about
-  // agent configs, so the per-agent titleGeneration overrides (model/mode config
-  // options) are resolved here from the session meta's agentConfigId.
-  private async resolveTitleConfig(
-    sessionId: SessionId,
-    agentConfigId: AgentConfigId | undefined
-  ): Promise<TitleGenerationConfig | undefined> {
-    if (!agentConfigId) {
-      return undefined;
+  private async resolveIsolatedTitleProvider(
+    meta: Pick<SessionMeta, 'agentConfigId' | 'cliType' | 'agentType'> | null | undefined,
+    overrides?: {
+      cliType?: IsolatedTitleLaunchOptions['cliType'];
+      agentType?: IsolatedTitleLaunchOptions['agentType'];
+      customAcp?: CustomAcpLaunchSpec;
+      runtimeOverrides?: BuiltinRuntimeOverrides;
+      env?: Record<string, string>;
+      titleConfig?: TitleGenerationConfig;
     }
-    try {
-      const agentConfigMeta = await this.workspaceDocument.getAgentConfigById(agentConfigId);
-      return agentConfigMeta?.titleGeneration;
-    } catch (error) {
-      this.logger.debug(
-        `[${sessionId}] Failed to load agent config ${agentConfigId} for title generation: ${formatErrorMessage(error)}`
-      );
-      return undefined;
+  ): Promise<{ ok: true; launch: IsolatedTitleLaunchOptions } | { ok: false; message: string }> {
+    const provider = meta?.agentConfigId
+      ? await this.workspaceDocument.getAgentConfigById(meta.agentConfigId, this.machineId)
+      : null;
+    if (meta?.agentConfigId && !provider) {
+      return {
+        ok: false,
+        message: 'The session provider configuration is unavailable on this machine.',
+      };
     }
+
+    if (getMachineAgentStore(this.workspaceDocument.repo)) {
+      if (!provider) return { ok: false, message: 'The session has no configured agent provider.' };
+      overrides = { titleConfig: overrides?.titleConfig };
+    }
+
+    const cliType = overrides?.cliType ?? provider?.cliType ?? meta?.cliType;
+    const agentType = overrides?.agentType ?? provider?.agentType ?? meta?.agentType;
+    if (!cliType || !agentType) {
+      return {
+        ok: false,
+        message: 'The session has no configured agent provider.',
+      };
+    }
+
+    let managedProfile: ResolvedManagedProfile | undefined;
+    if (provider) {
+      try {
+        managedProfile = await resolveProfileForProvider(
+          { workspaceId: this.workspaceId, machineId: this.machineId },
+          provider
+        );
+      } catch (error) {
+        if (error instanceof MissingBoundAccountProfileError) {
+          return { ok: false, message: error.message };
+        }
+        throw error;
+      }
+    }
+
+    return {
+      ok: true,
+      launch: {
+        agentConfigId: provider?.id,
+        magpieGatewayUrl: provider?.magpieGatewayUrl,
+        managedProfile: managedProfile ? toProfileExecution(managedProfile) : undefined,
+        cliType,
+        agentType,
+        customAcp: overrides?.customAcp ?? provider?.customAcp,
+        runtimeOverrides: overrides?.runtimeOverrides ?? provider?.runtimeOverrides,
+        env: overrides?.env ?? provider?.env,
+        userExplicitEnv: overrides?.env ?? provider?.env,
+        titleConfig: overrides?.titleConfig ?? provider?.titleGeneration,
+      },
+    };
   }
 
   /**
@@ -11820,6 +14284,7 @@ export class MessageHandler {
         meta: {
           message: warning.message,
           ...(warning.source ? { source: warning.source } : {}),
+          ...(warning.branch ? { branch: warning.branch } : {}),
         },
       };
       const systemNotice: SessionHistoryInput = {
@@ -11889,42 +14354,24 @@ export class MessageHandler {
       }
 
       this.logger.debug(`[${sessionId}] Generating session title because title is missing`);
-      const resolvedTitleConfig =
-        titleConfig ?? (await this.resolveTitleConfig(sessionId, meta?.agentConfigId));
-      const provider = meta?.agentConfigId
-        ? await this.workspaceDocument.getAgentConfigById(meta.agentConfigId, this.machineId)
-        : null;
-      if (meta?.agentConfigId && !provider) return null;
-      const profileStore = getCodexProfileStore();
-      if (
-        provider &&
-        !provider.codexAuth &&
-        (await profileStore.isAccountBound({
-          workspaceId: this.workspaceId,
-          machineId: this.machineId,
-          configId: provider.id,
-        }))
-      ) {
-        this.logger.debug(
-          `[${sessionId}] Skipping session title generation: Codex account reference is missing`
-        );
-        return null;
-      }
-      const codexProfile = provider?.codexAuth
-        ? await profileStore.resolve(this.workspaceId, provider)
-        : undefined;
-      const title = await generateTitleIsolated({
-        agentConfigId: provider?.id,
-        magpieGatewayUrl: provider?.magpieGatewayUrl,
-        codexProfile: codexProfile ? { profile: codexProfile } : undefined,
+      const resolvedProvider = await this.resolveIsolatedTitleProvider(meta, {
         cliType,
         agentType,
         customAcp,
         runtimeOverrides,
+        env,
+        titleConfig,
+      });
+      if (!resolvedProvider.ok) {
+        this.logger.debug(
+          `[${sessionId}] Skipping session title generation: ${resolvedProvider.message}`
+        );
+        return null;
+      }
+      const title = await generateTitleIsolated({
+        ...resolvedProvider.launch,
         taskPrompt,
         logger: this.logger,
-        env,
-        titleConfig: resolvedTitleConfig,
       });
       if (!title) {
         this.logger.debug(`[${sessionId}] Session title generation returned empty result`);
@@ -11974,6 +14421,7 @@ export class MessageHandler {
   }
 
   async activateRemoteServices(): Promise<void> {
+    this.machineAccessRegistrationEnabled = true;
     this.startMachineRpcServer();
     await this.attemptMachineAccessRegistration();
   }
@@ -11982,6 +14430,7 @@ export class MessageHandler {
     if (
       this.cleanedUp ||
       !this.machineRpcServer ||
+      this.machineRpcServerStarted ||
       this.machineRpcServerStartPromise ||
       this.machineRpcServerRetryTimer
     ) {
@@ -12008,6 +14457,7 @@ export class MessageHandler {
         if (this.cleanedUp) {
           return;
         }
+        this.machineRpcServerStarted = true;
         this.machineRpcServerStartAttempt = 0;
         this.logger.debug(
           `[startup] Machine RPC listener ready durationMs=${Date.now() - startedAt} attempt=${attempt}`
@@ -12173,22 +14623,48 @@ export class MessageHandler {
     }
   }
 
-  private async listRegisteredLocalProjectRootPathsForCurrentWorkspace(): Promise<
-    Record<LocalProjectId, string>
+  private async listRegisteredLocalProjectsWithRootPaths(): Promise<
+    Array<{ localProjectId: LocalProjectId; name: string; rootPath: string }>
   > {
     const projects = await readMachineLocalProjects(
       this.workspaceDocument.repo,
       this.workspaceId,
       this.machineId
     );
-    const rootPaths: Record<string, string> = {};
+    const result: Array<{ localProjectId: LocalProjectId; name: string; rootPath: string }> = [];
     for (const [localProjectId, project] of Object.entries(projects)) {
       // Legacy machine meta is not validated on read, so a row can omit rootPath.
       const rootPath = (project as { rootPath?: unknown } | undefined)?.rootPath;
-      if (typeof rootPath !== 'string') continue;
-      const trimmed = rootPath.trim();
-      if (!trimmed) continue;
-      rootPaths[localProjectId] = trimmed;
+      if (typeof rootPath !== 'string' || !rootPath.trim()) continue;
+      const rawName = (project as { name?: unknown } | undefined)?.name;
+      const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : localProjectId;
+      result.push({
+        localProjectId: localProjectId as LocalProjectId,
+        name,
+        rootPath: rootPath.trim(),
+      });
+    }
+    return result;
+  }
+
+  private async listRegisteredLocalProjectsForGitHostDiscovery(): Promise<
+    Array<{ name: string; rootPath: string }>
+  > {
+    return (await this.listRegisteredLocalProjectsWithRootPaths()).map(({ name, rootPath }) => ({
+      name,
+      rootPath,
+    }));
+  }
+
+  private async listRegisteredLocalProjectRootPathsForCurrentWorkspace(): Promise<
+    Record<LocalProjectId, string>
+  > {
+    const rootPaths: Record<string, string> = {};
+    for (const {
+      localProjectId,
+      rootPath,
+    } of await this.listRegisteredLocalProjectsWithRootPaths()) {
+      rootPaths[localProjectId] = rootPath;
     }
     return rootPaths as Record<LocalProjectId, string>;
   }
@@ -12394,7 +14870,10 @@ export class MessageHandler {
           result: await this.localProjectControlService.listProjectSkills(
             rootPath,
             request.skillDirs,
-            { knownFingerprint: request.knownFingerprint }
+            {
+              knownFingerprint: request.knownFingerprint,
+              includeDisplayNames: request.includeDisplayNames,
+            }
           ),
         };
       }
@@ -12402,9 +14881,14 @@ export class MessageHandler {
       return {
         ok: true,
         type: 'local-project/read-file',
-        result: this.localProjectControlService.readProjectFile(rootPath, request.relativePath, {
-          maxBytes: request.maxBytes,
-        }),
+        result: await this.localProjectControlService.readProjectFileAsync(
+          rootPath,
+          request.relativePath,
+          {
+            maxBytes: request.maxBytes,
+            remoteEntitlement: this.canDownloadLargeFiles,
+          }
+        ),
       };
     } catch (error) {
       return this.toLocalProjectControlError(
@@ -12442,13 +14926,26 @@ export class MessageHandler {
         );
       }
 
+      const native = await this.localProjectControlService.listGlobalSkills({
+        magpieGatewayUrl: request.magpieGatewayUrl,
+        includeDisplayNames: request.includeDisplayNames,
+      });
+      const workflow = (await this.workspaceDocument.workflowSkills()).map((group) =>
+        skillGroupForClient(group, request.includeDisplayNames)
+      );
+      const contentFingerprint = crypto
+        .createHash('sha256')
+        .update(JSON.stringify([native.contentFingerprint, workflow]))
+        .digest('hex');
+      const unchanged = request.knownFingerprint === contentFingerprint;
       return {
         ok: true,
         type: 'local-project/list-global-skills',
-        result: await this.localProjectControlService.listGlobalSkills({
-          magpieGatewayUrl: request.magpieGatewayUrl,
-          knownFingerprint: request.knownFingerprint,
-        }),
+        result: {
+          groups: unchanged ? [] : [...native.groups, ...workflow],
+          contentFingerprint,
+          ...(unchanged ? { unchanged: true } : {}),
+        },
       };
     } catch (error) {
       return this.toLocalProjectControlError(
@@ -12576,6 +15073,7 @@ export class MessageHandler {
   cancelPendingPermissionRequests(): void {
     this.permissionRequestStartTimes.clear();
     this.pendingPermissionRequests.clear();
+    this.authenticToolCallsBySession?.clear();
   }
 
   /**
@@ -12611,6 +15109,7 @@ export class MessageHandler {
   /** Flush pending ACP updates and tear down session resources. */
   async prepareForShutdown(): Promise<void> {
     this.acpInteractionStopping = true;
+    this.agentConfigExchanges?.close();
     await (await this.acpInteractionOwner)?.close();
     this.sessionDispatchWatcher.stop();
     this.executionService.stopCompletionPublication();
@@ -12622,6 +15121,7 @@ export class MessageHandler {
 
   async cleanup(): Promise<void> {
     this.acpInteractionStopping = true;
+    this.agentConfigExchanges?.close();
     await (await this.acpInteractionOwner)?.close();
     this.executionService.stopCompletionPublication();
     const inboxShutdown = this.operationCoordinator.recoverStop();
@@ -12629,6 +15129,7 @@ export class MessageHandler {
       this.logger.error('Inbox shutdown retains resources', cause)
     );
     this.cancelPendingHistorySubscriptions();
+    this.pluginTurnEvents.close();
     this.historyOwnerAbort.abort();
     await Promise.all([
       this.iosSimulatorService.closeAll(),
@@ -12636,12 +15137,15 @@ export class MessageHandler {
     ]);
     this.logger.debug('Cleaning up message handler resources');
     this.cleanedUp = true;
+    this.liveActivitySyncCoordinator.dispose();
     this.sessionActivePresence.native.retire();
     this.cancelAllCodeCollabTurnRetryTimers();
+    this.pauseMachineAccessRegistration();
     if (this.machineRpcServerRetryTimer) {
       clearTimeout(this.machineRpcServerRetryTimer);
       this.machineRpcServerRetryTimer = null;
     }
+    this.machineRpcServerStarted = false;
     // Stop scheduling/retrying local-file backfill; in-flight uploads finish but
     // no new attempts start. Pending blobs are recovered on next startup scan.
     this.sessionFileBackfillStopped = true;
@@ -12649,9 +15153,12 @@ export class MessageHandler {
     await Promise.allSettled(this.localImageBackfills.values());
     this.cancelPendingPermissionRequests();
     this.machineRpcServer?.stop();
+    this.machineRpcResponseDispatcher?.stop();
+    this.machineRpcResponseDispatcher = null;
     this.encryptedQueryServer?.stop();
     this.sessionDispatchWatcher.stop();
     this.diffBlobReader?.dispose();
+    this.collabReads?.dispose();
     this.codeCollabV2Service.dispose();
     for (const handle of this.sessionLifecycleWatchHandles) handle.unsubscribe();
     this.sessionLifecycleWatchHandles = [];
@@ -12661,6 +15168,8 @@ export class MessageHandler {
     }
     this.detachWorktreeGcSyncListener?.();
     this.detachWorktreeGcSyncListener = null;
+    this.detachUsageOnlineFlushListener?.();
+    this.detachUsageOnlineFlushListener = null;
     this.machineFlockCommandWatcher.stop();
     this.providerSetupManager.stop();
     // Terminating sessions is the producer barrier: agent callbacks may still
@@ -12673,13 +15182,13 @@ export class MessageHandler {
     await this.sessionActivePresence.close();
     await inboxShutdown;
     await this.flushAllACPUpdates();
-    // Wait for any in-flight flushes to complete
     const inFlightPromises = this.store
       .sessionIds()
       .map((id) => this.store.get(id).acpFlushInFlight)
       .filter((p): p is Promise<void> => p !== null);
     await Promise.all(inFlightPromises);
     await this.drainCodeCollabTurnPersistenceForCleanup();
+    await this.flushWorkspaceUsageForCleanup();
     const cleanupErrors: unknown[] = [];
     for (const close of [
       async () => await this.diffBlobStoreReader?.close(),
@@ -12804,7 +15313,48 @@ export class MessageHandler {
     }
   }
 
-  private async buildLiveActivitySummary(userId: string): Promise<LiveActivitySummary> {
+  private resolveLiveActivitySessionStatuses(
+    sessionMetas: readonly SessionMeta[],
+    nowMs: number
+  ): ReadonlyMap<string, SessionStatus> {
+    const freshPresenceBySession = new Map<string, SessionStatus>();
+    try {
+      const states = this.workspaceDocument.getPresenceStates?.() ?? {};
+      for (const state of Object.values(states)) {
+        if (state.kind !== 'session') continue;
+        if (!isFreshLodyPresenceState(state, nowMs)) continue;
+        freshPresenceBySession.set(state.sessionId, state.status);
+      }
+    } catch (error) {
+      reportIfWasmFault(error);
+    }
+
+    const liveStatuses = new Map<string, SessionStatus>();
+    for (const meta of sessionMetas) {
+      if (meta.status?.type === 'idle') continue;
+      if (this.pendingPermissionRequests.has(meta.id)) {
+        liveStatuses.set(meta.id, SessionStatusFactory.requestPermission());
+        continue;
+      }
+      const presenceStatus = freshPresenceBySession.get(meta.id);
+      const hasActivePresence = this.hasSessionActivePresence(meta.id) || presenceStatus != null;
+      const isHeartbeatActive = isSessionActiveWithHeartbeat(meta.status, meta.lastRunningSeen);
+      if (!hasActivePresence && !isHeartbeatActive) continue;
+      if (meta.status?.type === 'requestPermission') {
+        liveStatuses.set(meta.id, SessionStatusFactory.requestPermission());
+      } else if (meta.status != null) {
+        liveStatuses.set(meta.id, meta.status);
+      } else if (presenceStatus != null) {
+        liveStatuses.set(meta.id, presenceStatus);
+      }
+    }
+    return liveStatuses;
+  }
+
+  private async buildLiveActivitySummary(
+    userId: string,
+    previousItems: readonly LiveActivityConversationItem[] = []
+  ): Promise<LiveActivitySummary> {
     const sessionMetas = (
       await Promise.all(
         [...this.workspaceDocument.sessions.values()].map(async (sessionDoc) => {
@@ -12817,6 +15367,7 @@ export class MessageHandler {
       )
     ).filter((meta): meta is SessionMeta => meta !== undefined);
     const nowMs = getServerNow();
+    const liveSessionStatuses = this.resolveLiveActivitySessionStatuses(sessionMetas, nowMs);
     const items = buildLiveActivityConversationItems({
       sessions: sessionMetas,
       currentUserId: userId,
@@ -12828,51 +15379,58 @@ export class MessageHandler {
         unread: 'Completed',
       },
       formatUpdatedAt: (updatedAt) => formatLiveActivityUpdatedAt(updatedAt, nowMs),
+      maxItems: 4,
+      liveSessionStatuses,
+      previousItems,
     });
+    const statusCounts = countLiveActivityConversationStatuses({
+      sessions: sessionMetas,
+      currentUserId: userId,
+      liveSessionStatuses,
+    });
+    const totalCount = countLiveActivityConversationCandidates({
+      sessions: sessionMetas,
+      currentUserId: userId,
+      liveSessionStatuses,
+    });
+    const maxContentStateBytes = 3200;
+    const boundedItems = [...items];
+    while (
+      boundedItems.length > 0 &&
+      Buffer.byteLength(
+        JSON.stringify({ totalCount, statusCounts, items: boundedItems, updatedAt: nowMs }),
+        'utf8'
+      ) > maxContentStateBytes
+    ) {
+      boundedItems.pop();
+    }
     const summary: LiveActivitySummary = {
       activityId: buildLodyConversationsLiveActivityId({
         workspaceId: this.workspaceId,
         userId,
         schemaVersion: LODY_CONVERSATIONS_LIVE_ACTIVITY_SCHEMA_VERSION,
       }),
-      totalCount: countLiveActivityConversationCandidates({
-        sessions: sessionMetas,
-        currentUserId: userId,
-      }),
-      statusCounts: countLiveActivityConversationStatuses({
-        sessions: sessionMetas,
-        currentUserId: userId,
-      }),
-      items,
+      totalCount,
+      statusCounts,
+      items: boundedItems,
       updatedAt: nowMs,
     };
     return summary;
   }
 
-  private async syncLiveActivitySummary(userId: string): Promise<LiveActivitySummarySyncResult> {
+  private async syncLiveActivitySummary(
+    userId: string,
+    options?: LiveActivitySyncRequestOptions
+  ): Promise<LiveActivitySummarySyncResult> {
     if (!this.notificationService) {
       return { sent: false, reason: 'notifications_disabled' };
     }
-
-    try {
-      const summary = await this.buildLiveActivitySummary(userId);
-      return await this.notificationService.syncLiveActivitySummary({
-        workspaceId: this.workspaceId,
-        userId,
-        ...summary,
-      });
-    } catch (error) {
-      this.logger.debug(
-        `[live-activity] Failed to sync summary for user ${userId}: ${formatErrorMessage(error)}`
-      );
-      return { sent: false, reason: 'summary_build_failed' };
-    }
+    return await this.liveActivitySyncCoordinator.sync(userId, options);
   }
 
   /**
-   * Process queued messages after a conversation round completes naturally.
-   * This is NOT called when the session is cancelled - cancellation means the user
-   * wants to pause, so we should not automatically process the next message.
+   * Recheck after natural completion or explicit interrupt-and-send.
+   * Ordinary Stop leaves the queue paused.
    */
   private async processMessageQueue(sessionId: SessionId): Promise<void> {
     void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);
@@ -12913,6 +15471,9 @@ export class MessageHandler {
       return;
     state.turn.hasPromptEvents = true;
     state.turn.hasVisibleOutput ||= visible;
+    if (visible) {
+      this.sessionActivePresence.native.noteOutput(sessionId, getServerNow());
+    }
   }
 
   /** Drain the existing image owner before observing content, while this epoch still owns the turn. */
@@ -12982,6 +15543,13 @@ export class MessageHandler {
    */
   async hasActiveGoal(sessionId: SessionId): Promise<boolean> {
     // Peek first: GC asks this of cached docs, and an open would count as an access.
+    if (!this.workspaceDocument.peekSessionDoc(sessionId)) {
+      const idle = await this.workspaceDocument.openIdleSessionReader(sessionId);
+      if (idle) {
+        const legacyMeta = (await idle.getMetaState()) as SessionLegacyMetaFields | undefined;
+        return isSessionGoalActive((await idle.readLatestGoal()) ?? legacyMeta?.latestGoal);
+      }
+    }
     const sessionDoc =
       this.workspaceDocument.peekSessionDoc(sessionId) ??
       (await this.workspaceDocument.getOrCreateSessionDoc(sessionId));
@@ -13007,6 +15575,7 @@ export class MessageHandler {
   getNativeWork(sessionId: SessionId): NativeAgentWork {
     const session = this.sessionManager.getSession(sessionId);
     if (!session || session.hasLiveAgentProcess?.() === false) return null;
+    if (this.pendingPermissionRequests.has(sessionId)) return 'running';
     const client = session.agentClient;
     if (client?.reportsSessionActivity()) return client.getNativeWork();
     return this.sessionActivePresence.native.hasLateActivity(sessionId) ? 'running' : null;
@@ -13083,6 +15652,7 @@ export class MessageHandler {
       execution.hasRewriteBarrier ||
       this.operationCoordinator.hasTurnWorkForRequester(sessionId) ||
       this.hasSessionActivePresence(sessionId) ||
+      this.pendingPermissionRequests.has(sessionId) ||
       this.sessionDispatchWatcher.hasPendingDispatch(sessionId)
     );
   }
@@ -13096,9 +15666,11 @@ export class MessageHandler {
       hasOtherWork: (sessionId) =>
         this.operationCoordinator.hasPendingWorkForRequester(sessionId) ||
         this.hasSessionActivePresence(sessionId) ||
+        this.pendingPermissionRequests.has(sessionId) ||
         this.sessionDispatchWatcher.hasPendingDispatch(sessionId),
       hasGoal: (sessionId) => this.hasActiveGoal(sessionId),
-      nativeActivity: (sessionId) => this.getNativeWork(sessionId) ?? 'idle',
+      nativeActivity: (sessionId) =>
+        this.getNativeWork(sessionId) === 'running' ? 'running' : 'idle',
       author: (sessionId) =>
         this.executionService.getActiveInvocationContext(sessionId)?.requesterUserId,
       canEdit: (sessionId, userId) => this.verifyAutomationEditAccess(sessionId, userId),
@@ -13173,9 +15745,15 @@ export class MessageHandler {
 
     // 4. Drop transient tracking last — only after all cleanup succeeded,
     //    so getTrackedSessionIds() can still see it for retry if steps above throw.
+    this.authenticToolCallsBySession?.delete(sessionId);
     this.store.deleteSession(sessionId);
 
     this.logger.debug(`[GC] Session ${sessionId} cleaned`);
   }
 }
-import { getCodexProfileStore } from '@/agent/codex-profile-store';
+import {
+  MissingBoundAccountProfileError,
+  resolveProfileForProvider,
+  toProfileExecution,
+  type ResolvedManagedProfile,
+} from '@/agent/managed-profile';

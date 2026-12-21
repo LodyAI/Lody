@@ -1,41 +1,14 @@
-import { BUILTIN_AGENTS } from '../ai';
-
-const eventNames = new Set([
-  'acp/agent_config_used',
-  'app/active',
-  'app/boot_failed',
-  'app/launch',
-  'auth/email_sign_up_succeeded',
-  'auth/oauth_returned',
-  'mobile/boot_failed',
-  'session/chat',
-  'session/message_submit_requested',
-  'session/start_success',
-]);
-
-const agentProviderEvents = new Set([
-  'acp/agent_config_used',
-  'session/chat',
-  'session/message_submit_requested',
-  'session/start_success',
-]);
-
 const platforms = new Set(['web', 'electron', 'mobile', 'cli'] as const);
 const nativePlatforms = new Set(['ios', 'android'] as const);
-const cliTypes = new Set(['builtin', 'registry', 'custom'] as const);
-const builtinAgentTypes = new Set<string>(BUILTIN_AGENTS.map((agent) => agent.agentType));
 
 export type TelemetryPlatform = 'web' | 'electron' | 'mobile' | 'cli';
 export type TelemetryNativePlatform = 'ios' | 'android';
-export type TelemetryCliType = 'builtin' | 'registry' | 'custom';
-
-export function isPostHogProductEvent(name: string): boolean {
-  return eventNames.has(name);
-}
-
-export function isAgentProviderTelemetryEvent(name: string): boolean {
-  return agentProviderEvents.has(name);
-}
+export type TelemetryPaywallKind =
+  | 'free_session_limit'
+  | 'free_turn_warning'
+  | 'free_turn_limit'
+  | 'checkout_pending';
+export type TelemetryBillingEntrySource = 'paywall' | 'settings' | 'referral';
 
 export function isTelemetryPlatform(value: unknown): value is TelemetryPlatform {
   return typeof value === 'string' && platforms.has(value as TelemetryPlatform);
@@ -45,13 +18,51 @@ export function isTelemetryNativePlatform(value: unknown): value is TelemetryNat
   return typeof value === 'string' && nativePlatforms.has(value as TelemetryNativePlatform);
 }
 
-export function isTelemetryCliType(value: unknown): value is TelemetryCliType {
-  return typeof value === 'string' && cliTypes.has(value as TelemetryCliType);
-}
-
-export function normalizeTelemetryAgentType(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim().toLowerCase();
-  if (!trimmed) return undefined;
-  return builtinAgentTypes.has(trimmed) ? trimmed : 'other';
-}
+/** Property keys never uploaded on any event: credentials, URLs, paths, names and error text. */
+export const POSTHOG_PROPERTY_DENYLIST: readonly string[] = [
+  '$current_url',
+  '$host',
+  '$initial_current_url',
+  '$initial_host',
+  '$initial_pathname',
+  '$initial_referrer',
+  '$initial_referring_domain',
+  '$pathname',
+  '$prev_pageview_pathname',
+  '$referrer',
+  '$referring_domain',
+  '$session_entry_pathname',
+  '$session_entry_referrer',
+  '$session_entry_referring_domain',
+  '$session_entry_url',
+  'access_token',
+  'api_key',
+  'auth_token',
+  'authorization',
+  'authorizationCode',
+  'blockers',
+  'branch',
+  'branch_name',
+  'branchName',
+  'cookie',
+  'email',
+  'error',
+  'error_message',
+  'file_path',
+  'full_name',
+  'githubRepoFullName',
+  'href',
+  'message',
+  'name',
+  'password',
+  'path',
+  'repoFullName',
+  'repo_full_name',
+  'refresh_token',
+  'secret',
+  'sessionRepoFullName',
+  'stack',
+  'token',
+  'url',
+  'workspace_slug',
+];

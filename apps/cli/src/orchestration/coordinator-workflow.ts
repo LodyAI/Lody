@@ -19,7 +19,9 @@ import { Cause, Context, Effect, Exit, FiberMap, Layer, Scope, Semaphore } from 
 import { CoordinatorActivity } from './coordinator-activity';
 import {
   assistantOutputPreview,
+  buildHeldResultsNotice,
   findSteerSuccessor,
+  isStandaloneCreateOperationItem,
   isTerminalAssistantEntry,
   MAX_STEER_HANDOFF_HOPS,
   progressIsSettled,
@@ -32,6 +34,7 @@ import {
   TargetCatchUpTimeoutError,
   type CoordinatorHistory,
 } from './coordinator-ports';
+import type { DepthLimitedIntent, InboxBatch } from './inbox/model';
 import { OperationRepository } from './operation-repository';
 
 /** Where a delegated target's work stands after following applied steer handoffs. */
@@ -54,6 +57,8 @@ export class CoordinatorWorkflow {
   recoverSubscriptions = () =>
     Effect.forEach([...this.subscriptions.values()], (detach) => detach, { discard: true });
   private readonly projectedBatches = new Set<string>();
+  private readonly receiptFailureWarnings = new Map<string, string>();
+  private readonly operationFailureWarnings = new Map<string, string>();
   private readonly subscriptions = new Map<string, Effect.Effect<void>>();
   private readonly materializationRetryAttempts = new Map<string, number>();
   constructor(
@@ -113,6 +118,7 @@ export class CoordinatorWorkflow {
     function* (this: CoordinatorWorkflow, _reason: string): Effect.fn.Return<void, unknown> {
       if (!this.started) return;
       yield* this.projectInboxReceipts();
+      yield* this.reportDepthLimitedResults();
       const active = yield* this.operations.listActive(
         this.options.workspaceId,
         this.options.machineId
@@ -120,7 +126,21 @@ export class CoordinatorWorkflow {
       const activeKeys = new Set(active.map((operation) => this.operationKey(operation)));
       yield* this.dropInactiveResources(activeKeys);
       for (const operation of active) {
-        yield* this.reconcileOperation(operation);
+        if (!this.started) return;
+        const key = this.operationKey(operation);
+        yield* this.reconcileOperation(operation).pipe(
+          Effect.tap(() => Effect.sync(() => this.operationFailureWarnings.delete(key))),
+          Effect.catchCause((cause) => {
+            if (Cause.hasInterrupts(cause)) return Effect.failCause(cause);
+            const summary = String(Cause.squash(cause));
+            if (this.operationFailureWarnings.get(key) === summary) return Effect.void;
+            this.operationFailureWarnings.set(key, summary);
+            return this.ports.warn(
+              `[orchestration] Operation reconciliation failed for ${operation.operationId} (requester ${operation.requesterSessionId}): ${summary}`,
+              cause
+            );
+          })
+        );
       }
       const pendingProgress = yield* this.operations.listPendingProgress(
         this.options.workspaceId,
@@ -148,25 +168,84 @@ export class CoordinatorWorkflow {
       );
       for (const key of this.projectedBatches)
         if (!retained.has(key)) this.projectedBatches.delete(key);
+      for (const key of this.receiptFailureWarnings.keys())
+        if (!retained.has(key)) this.receiptFailureWarnings.delete(key);
       for (const batch of batches) {
+        if (!this.started) return;
         const key = JSON.stringify([batch.batchId, batch.state]);
         if (this.projectedBatches.has(key)) continue;
-        const meta = yield* this.ports.metadata(batch.sessionId as SessionId);
-        if (!meta?.meta) continue;
-        const doc = yield* this.ports.session(batch.sessionId as SessionId);
-        const backend = doc;
-        if (!this.started) return;
-        yield* backend.applyHistoryAction({
-          kind: 'operation-batch-status',
-          batchId: batch.batchId,
-          turnId: batch.kind === 'automatic' ? batch.inputId : `operation-batch:${batch.batchId}`,
-          status:
-            batch.state === 'superseded'
-              ? 'not_submitted'
-              : (batch.state as 'submitted' | 'unknown' | 'settled'),
-        });
-        this.projectedBatches.add(key);
+        yield* this.projectInboxReceipt(batch, key).pipe(
+          Effect.tap(() => Effect.sync(() => this.receiptFailureWarnings.delete(key))),
+          Effect.catchCause((cause) => {
+            if (Cause.hasInterrupts(cause)) return Effect.failCause(cause);
+            const summary = String(Cause.squash(cause));
+            if (this.receiptFailureWarnings.get(key) === summary) return Effect.void;
+            this.receiptFailureWarnings.set(key, summary);
+            return this.ports.warn(
+              `[inbox] Receipt projection failed for batch ${batch.batchId} (session ${batch.sessionId}): ${summary}`,
+              cause
+            );
+          })
+        );
       }
+    }.bind(this)
+  );
+  private projectInboxReceipt = Effect.fnUntraced(
+    function* (
+      this: CoordinatorWorkflow,
+      batch: InboxBatch,
+      key: string
+    ): Effect.fn.Return<void, unknown> {
+      const meta = yield* this.ports.metadata(batch.sessionId as SessionId);
+      if (!meta?.meta) return;
+      const doc = yield* this.ports.session(batch.sessionId as SessionId);
+      if (!this.started) return;
+      yield* doc.applyHistoryAction({
+        kind: 'operation-batch-status',
+        batchId: batch.batchId,
+        turnId: batch.kind === 'automatic' ? batch.inputId : `operation-batch:${batch.batchId}`,
+        status:
+          batch.state === 'superseded'
+            ? 'not_submitted'
+            : (batch.state as 'submitted' | 'unknown' | 'settled'),
+      });
+      this.projectedBatches.add(key);
+    }.bind(this)
+  );
+  reportDepthLimitedResults = Effect.fnUntraced(
+    function* (this: CoordinatorWorkflow): Effect.fn.Return<void, unknown> {
+      for (const limited of yield* this.ports.depthLimited) {
+        yield* this.reportHeldResults(limited).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterrupts(cause)
+              ? Effect.failCause(cause)
+              : this.ports.warn(
+                  `[inbox] Chain-cap notice for ${limited.sessionId} not written`,
+                  Cause.squash(cause)
+                )
+          )
+        );
+      }
+    }.bind(this)
+  );
+  reportHeldResults = Effect.fnUntraced(
+    function* (
+      this: CoordinatorWorkflow,
+      limited: DepthLimitedIntent
+    ): Effect.fn.Return<void, unknown> {
+      if (limited.pendingResults <= 0) {
+        yield* this.ports.acknowledgeDepthLimited(limited.intentId);
+        return;
+      }
+      const sessionId = limited.sessionId as SessionId;
+      if (!(yield* this.ports.metadata(sessionId))?.meta) return;
+      const backend = yield* this.ports.session(sessionId);
+      if (!this.started) return;
+      yield* backend.applyHistoryAction({
+        kind: 'upsert-turn',
+        turn: buildHeldResultsNotice(limited, new Date(this.now()).toISOString()),
+      });
+      yield* this.ports.acknowledgeDepthLimited(limited.intentId);
     }.bind(this)
   );
   reconcileOperation = Effect.fnUntraced(
@@ -231,7 +310,6 @@ export class CoordinatorWorkflow {
       this: CoordinatorWorkflow,
       operation: StoredLodyOperation
     ): Effect.fn.Return<void, unknown> {
-      if (operation.kind !== 'session_create' && operation.kind !== 'session_create_many') return;
       const metaRecord = yield* this.ports.metadata(operation.requesterSessionId);
       if (!metaRecord?.meta) return;
       const sessionDoc = yield* this.ports.session(operation.requesterSessionId);
@@ -281,11 +359,17 @@ export class CoordinatorWorkflow {
       operation: StoredLodyOperation
     ): Effect.fn.Return<OperationProgressStatusByTarget, unknown> {
       const statuses = new Map<string, OperationProgressStatus>();
-      yield* this.mapItemsWithConcurrency(operation.items, 5, (item) =>
+      yield* this.mapItemsWithConcurrency(operation.items, 5, (item, index) =>
         Effect.gen(
           function* (this: CoordinatorWorkflow) {
             if (!('target' in item) || !item.target) return;
             if (item.status === 'active' && !item.inputDurable) return;
+            if (
+              (item.status === 'succeeded' && item.standalone === true) ||
+              isStandaloneCreateOperationItem(operation, index)
+            ) {
+              return;
+            }
             const target = item.target;
             const metaRecord = yield* this.ports.metadata(target.sessionId);
             if (!metaRecord?.meta) return;
@@ -302,7 +386,7 @@ export class CoordinatorWorkflow {
               (entry) => entry.role === 'assistant' && entry.userTurnId === target.userTurnId
             );
             const key = getOperationProgressTargetKey(target);
-            if (userTurn.status === 'failed') {
+            if (userTurn.status === 'failed' || userTurn.status === 'delivery_unknown') {
               statuses.set(key, 'failed');
               return;
             }
@@ -571,6 +655,14 @@ export class CoordinatorWorkflow {
           return item;
         }
       }
+      if (isStandaloneCreateOperationItem(operation, index)) {
+        return {
+          status: 'succeeded',
+          ...(item.label ? { label: item.label } : {}),
+          target: item.target,
+          standalone: true,
+        };
+      }
       const metaRecord = yield* this.ports.metadata(item.target.sessionId);
       if (!metaRecord?.meta) {
         return isAtDeadline()
@@ -641,7 +733,10 @@ export class CoordinatorWorkflow {
       if (handoff?._tag === 'Failed') return targetFailed();
       if (handoff?._tag === 'Cancelled') return targetCancelled(handoff.cancellationReason);
       if (handoff?._tag === 'Done') {
-        const output = assistantOutputPreview(handoff.assistant);
+        const output = assistantOutputPreview(handoff.assistant, {
+          sessionId: item.target.sessionId,
+          turnId: handoff.assistant.id,
+        });
         return {
           status: 'succeeded',
           ...(item.label ? { label: item.label } : {}),
@@ -760,6 +855,9 @@ export class CoordinatorWorkflow {
       }
       for (const key of this.materializationRetryAttempts.keys()) {
         if (isInactiveMaterialKey(key)) this.materializationRetryAttempts.delete(key);
+      }
+      for (const key of this.operationFailureWarnings.keys()) {
+        if (!keys.has(key)) this.operationFailureWarnings.delete(key);
       }
     }.bind(this)
   );

@@ -24,7 +24,7 @@ replaces a child whose source closes, reloads, or crashes.
   Pin and fullscreen updates are addressed to the native companion. Product menu
   actions use the opener, and the close-window shortcut closes the companion.
 - A binding is valid only for the exact active runtime and workspace. Leaving that
-  scope or disabling Today closes the child and releases its page reference. Native
+  scope closes the child and releases its page reference. Native
   source close, reload, crash, or a failed first reveal returns to the
   [independent window](2026-11-25-today-window-local-open.md) with the last member,
   date, and pin state. Quit suppresses the replacement. Main does not replay edits.

@@ -1,15 +1,13 @@
 import {
   type AnalyticsOutcome,
   type AnalyticsSamplingTier,
-  isTelemetryCliType,
   isTelemetryNativePlatform,
-  isTelemetryPlatform,
-  normalizeTelemetryAgentType,
+  POSTHOG_PROPERTY_DENYLIST,
   pickSampleRate,
   shouldSampleEvent,
   type TelemetryNativePlatform,
   type TelemetryPlatform,
-} from '@lody/shared';
+} from '@lody/shared/analytics';
 import { readNativeAppInfo } from './native-app-info';
 import { isNativeAppShell } from './native-platform';
 
@@ -18,53 +16,7 @@ export type { AppDeviceClass } from './device-class';
 
 const PERFORMANCE_UNAVAILABLE_VALUE = null;
 
-export const POSTHOG_PROPERTY_DENYLIST: string[] = [
-  '$current_url',
-  '$host',
-  '$initial_current_url',
-  '$initial_host',
-  '$initial_pathname',
-  '$initial_referrer',
-  '$initial_referring_domain',
-  '$pathname',
-  '$prev_pageview_pathname',
-  '$referrer',
-  '$referring_domain',
-  '$session_entry_pathname',
-  '$session_entry_referrer',
-  '$session_entry_referring_domain',
-  '$session_entry_url',
-  'access_token',
-  'api_key',
-  'auth_token',
-  'authorization',
-  'authorizationCode',
-  'blockers',
-  'branch',
-  'branch_name',
-  'branchName',
-  'cookie',
-  'email',
-  'error',
-  'error_message',
-  'file_path',
-  'full_name',
-  'githubRepoFullName',
-  'href',
-  'message',
-  'name',
-  'password',
-  'path',
-  'repoFullName',
-  'repo_full_name',
-  'refresh_token',
-  'secret',
-  'sessionRepoFullName',
-  'stack',
-  'token',
-  'url',
-  'workspace_slug',
-];
+export { POSTHOG_PROPERTY_DENYLIST };
 
 // PostHog carries the project API key as the reserved `token` event property
 // (`properties.token = config.token`) and applies `property_denylist` *after*
@@ -75,9 +27,14 @@ export const POSTHOG_PROPERTY_DENYLIST: string[] = [
 // must exclude the reserved keys.
 const POSTHOG_RESERVED_PROPERTY_KEYS = new Set<string>(['token', 'api_key']);
 
-export const POSTHOG_INIT_PROPERTY_DENYLIST: string[] = POSTHOG_PROPERTY_DENYLIST.filter(
-  (key) => !POSTHOG_RESERVED_PROPERTY_KEYS.has(key)
-);
+let posthogInitPropertyDenylist: string[] | undefined;
+
+export function getPostHogInitPropertyDenylist(): string[] {
+  posthogInitPropertyDenylist ??= POSTHOG_PROPERTY_DENYLIST.filter(
+    (key) => !POSTHOG_RESERVED_PROPERTY_KEYS.has(key)
+  );
+  return posthogInitPropertyDenylist;
+}
 
 export type PostHogAnalyticsProperties = Record<string, unknown>;
 
@@ -210,33 +167,21 @@ export function detectTelemetryPlatform(): {
   return { platform: 'web' };
 }
 
+let posthogPropertyDenylistKeys: ReadonlySet<string> | undefined;
+const getPostHogPropertyDenylistKeys = (): ReadonlySet<string> => {
+  posthogPropertyDenylistKeys ??= new Set<string>(POSTHOG_PROPERTY_DENYLIST);
+  return posthogPropertyDenylistKeys;
+};
+
 export function sanitizePostHogProperties(
   properties: PostHogAnalyticsProperties | null | undefined
 ): PostHogAnalyticsProperties {
   if (!properties) return {};
+  const denylist = getPostHogPropertyDenylistKeys();
   const safe: PostHogAnalyticsProperties = {};
-  const userId = properties.user_id;
-  if (typeof userId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(userId)) {
-    safe.user_id = userId;
-  }
-  if (isTelemetryPlatform(properties.platform)) {
-    safe.platform = properties.platform;
-  }
-  if (isTelemetryNativePlatform(properties.native_platform)) {
-    safe.native_platform = properties.native_platform;
-  }
-  if (isTelemetryCliType(properties.cli_type)) {
-    safe.cli_type = properties.cli_type;
-  }
-  const agentType = normalizeTelemetryAgentType(properties.agent_type);
-  if (agentType !== undefined) {
-    safe.agent_type = agentType;
-  }
-  if (typeof properties.is_new_user === 'boolean') {
-    safe.is_new_user = properties.is_new_user;
-  }
-  if (properties.outcome === 'success' || properties.outcome === 'failed') {
-    safe.outcome = properties.outcome;
+  for (const [key, value] of Object.entries(properties)) {
+    if (value === undefined || denylist.has(key)) continue;
+    safe[key] = value;
   }
   return safe;
 }
@@ -288,7 +233,7 @@ export function capturePostHogOutcome(
 
   postHog.capture(eventName, {
     outcome,
-    ...sanitizePostHogProperties(properties),
+    ...sanitizePostHogProperties({ ...properties, outcome }),
   });
 }
 

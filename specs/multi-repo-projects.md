@@ -191,9 +191,10 @@ automatically and shown in the UI as "`proto` is the submodule `proto/` of
 cannot find it. Once set, the Member is a **submodule Member**:
 
 - It is not fetched on its own and is not flattened into the main directory.
-  After the parent Member's worktree is created, Lody runs
-  `git submodule update --init --recursive`, and the submodule Member appears at
-  the parent's submodule path, for example `api/proto/`.
+  After the parent Member's worktree is created, Lody initializes only that
+  configured submodule Member non-recursively (`git submodule update --init -- <path>`),
+  and the submodule Member appears at the parent's submodule path, for example
+  `api/proto/`.
 - A submodule is checked out at a detached HEAD. Lody then creates the task branch
   at that path, starting from the commit recorded in the parent repository. The
   base is the gitlink commit, not the child repository's default branch.
@@ -202,13 +203,15 @@ cannot find it. Once set, the Member is a **submodule Member**:
   are linked correctly. Create PR opens the submodule's PR first, then the parent's
   PR that updates the pointer, and links the child PR from the parent PR.
   Merge-order guidance puts the submodule first.
-- It is always materialized with its parent; the parent's worktree checks out
-  every submodule it declares anyway.
+- It is always materialized with its parent; only configured submodule Members
+  are checked out during materialization.
 - Creating a conversation checks that the path is still a submodule pointing to the
   same repository in the parent's base commit. A mismatch is reported to the user;
   Lody does not silently flatten the Member instead.
-- Submodules that are not Members are also initialized by `--recursive`. They can
-  be edited, but they are not observed and produce no PRs.
+- Submodules that are not Members remain uninitialized during materialization so
+  the agent can initialize them dynamically on demand. If initialized later, they
+  can be edited, are not observed, produce no PRs, and unsaved commits in them
+  still block archive.
 
 ## Project instructions
 

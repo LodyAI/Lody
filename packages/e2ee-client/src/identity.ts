@@ -1,6 +1,6 @@
 import { Result } from 'effect';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { decodeCbor, encodeCbor } from '@lody/e2ee-core/protocol';
+import { Bytes, decodeCbor, deriveDeviceKeySet, encodeCbor } from '@lody/e2ee-core/protocol';
 import type { ClientCustodyBinding } from '@lody/e2ee-core/services';
 import { verifyPersonalOffer, type PersonalPairingOffer } from './pairing';
 import { toHex } from './bytes';
@@ -80,4 +80,26 @@ export function openCredentialPacket(
     },
     catch: (cause) => fail('corrupt', cause),
   });
+}
+
+/**
+ * Recomputes a client identity's deviceId (formats-v1 §3.2) from its three seeds:
+ * the 32-byte signature seed, the X-Wing seed and the Ed25519 transport seed.
+ * The seeds stay caller-owned. Without the signature-key WebAssembly module the
+ * identity cannot be created or reopened (`keys-unavailable`); a malformed seed
+ * or key is `corrupt`.
+ */
+export function clientDeviceId(seeds: {
+  readonly signatureSeed: Uint8Array;
+  readonly encryptionSeed: Uint8Array;
+  readonly transportSeed: Uint8Array;
+}): Result.Result<Bytes.DeviceId, ReturnType<typeof fail>> {
+  const set = deriveDeviceKeySet(seeds);
+  if (Result.isFailure(set))
+    return Result.fail(
+      set.failure._tag === 'NativeSignatureError'
+        ? fail('keys-unavailable', set.failure)
+        : fail('corrupt', set.failure)
+    );
+  return Result.mapError(Bytes.deviceId(set.success.deviceId), (cause) => fail('corrupt', cause));
 }

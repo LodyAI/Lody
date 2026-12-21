@@ -1,7 +1,50 @@
+import {
+  McpSendAttentionDialog,
+  type McpSendAttentionRequest,
+} from '@/components/chat/mcp-send-attention';
+import type { McpSendAttention } from '@/hooks/use-session-mcp-selection';
+import {
+  hasComposerTransforms,
+  prepareComposerText,
+  confirmPluginPrompt,
+} from '../../plugins/composer-before-send';
+import { buildAgentPrompt } from '@/lib';
+import {
+  hydrateSessionDraft,
+  sessionDraftsCache,
+  type PendingFile,
+  sessionFileDraftsCache,
+  sessionPastedTextDraftsCache,
+  sessionQuoteDraftKeys,
+  getSessionFileDrafts,
+  setSessionFileDrafts,
+  sessionMentionRangesCache,
+  getSessionMentionRanges,
+  setSessionMentionRanges,
+} from '../../lib/session-composer-drafts';
+import { pluginAttachmentFile } from '../../plugins/workspace-drafts';
+import type { DraftItem } from '@lody/plugin-sdk/client';
+import {
+  getComposerInlineAttachmentsPolicy,
+  slashContributions,
+} from '../../plugins/composer-contributions';
+import {
+  isPureAttachmentMentionDraft,
+  type ComposerAttachmentAddSource,
+  type ComposerAttachmentMentionItem,
+} from '@/components/mentions/mention-attachment-source';
+import { PluginComposerActions } from '../../plugins/shell-surfaces';
+import { eventRefs } from '../../plugins/session-events';
+import { composerDraftChanged, messageSubmitted } from '../../plugins/session-events';
+import { registerPluginDraftComposer } from '../../plugins/workspace-navigation';
 import { SessionMetaIdentityMarker } from './automation/session-meta-identity-marker';
+import { setSessionChatInputTextDraft } from '../../lib/session-text-draft-cache';
+export { setSessionChatInputTextDraft };
+
 import { McpDefaultsRecovery } from '../chat/mcp-defaults-recovery';
 import { getSessionChatInputAreaShellClassName } from '@/components/chat/composer-surface';
 export { getSessionChatInputAreaShellClassName } from '@/components/chat/composer-surface';
+import { getKeptAttachmentMentionId } from './message-queue/queued-message-edit';
 import { useScheduledMessage } from '../schedules/use-scheduled-message';
 import { useLatestRef } from '@/hooks/use-latest-ref';
 import type { ConversationView } from '@/lib/conversation-view/types';
@@ -9,14 +52,44 @@ import { useComposerMessageRecall } from './composer-message-recall';
 import { ScheduledMessageTimeDialog } from '../schedules/scheduled-message-time';
 import { formatUpcoming } from '../schedules/schedule-format';
 import type { AgentConfigMeta } from '@lody/shared';
-import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
+import {
+  resolveRunConfigAgentLock,
+  type AgentLockMode,
+  type ComposerAgentState,
+  type PendingSwitchNotice,
+} from '@/lib/session-agent-switch';
+import {
+  canShowSubscriptionRateLimits,
+  getContextWindowUsageData,
+  resolveAgentQuotaSummary,
+} from '@/lib/session-usage';
+import {
+  canOpenDesktopSlashHubForElement,
+  openDesktopSlashHubForElement,
+} from '@/components/mentions/desktop-slash-command-hub';
+import {
+  buildSlashHubAgentOptions,
+  buildSlashHubRoleItems,
+  buildSlashHubRunConfigParts,
+} from '@/components/mentions/slash-hub-controller-helpers';
+import type {
+  SlashHubCloudMachinePower,
+  SlashHubController,
+  SlashHubSessionActions,
+} from '@/components/mentions/slash-hub-types';
+import { getMachineMetaMapAtom } from '@/atoms/machines';
+import { onlineMachineResourcesAtom } from '@/atoms/presence';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
 import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
 import { useSessionPromptSuggestion } from '@/hooks/use-session-prompt-suggestion';
-import { snapshotAgentRole, machineSupportsMessageQuotes } from '@lody/shared';
+import {
+  snapshotAgentRole,
+  machineSupportsInlineAttachments,
+  machineSupportsMessageQuotes,
+  stripInlineAttachmentSpansFromInputBlocks,
+} from '@lody/shared';
 import {
   conversationQuoteDraftKey,
-  loadConversationQuoteDraft,
   saveConversationQuoteDraft,
 } from '@/lib/conversation-quote-draft';
 import { formatMessageQuoteExcerpt } from '@/components/ai-gui/message-quote-markdown';
@@ -28,6 +101,11 @@ import {
   snapshotAttachmentDrafts,
   type SessionAttachmentDraft,
 } from '@/lib/session-attachment-draft';
+import type { PendingImage } from '@/atoms/chat-landing-draft';
+import {
+  mergeRestoredTextAndMentions,
+  type RestoredPendingSendDraft,
+} from '@/lib/pending-send-draft-restore';
 import {
   useState,
   useCallback,
@@ -40,19 +118,28 @@ import {
   useImperativeHandle,
 } from 'react';
 import { useAtomValue } from 'jotai';
-import { ArrowUp } from 'lucide-react';
+import {
+  ArrowUp,
+  Check,
+  File as FileIcon,
+  MessageSquareQuote,
+  Pencil,
+  Trash2,
+  TriangleAlert,
+  X,
+} from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { Button } from '@lody/ui/button';
+import { AlertDialog } from '@/ui/dialog';
 import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
 import { useSessionAgentRole, type SessionAgentRoleControl } from '@/hooks/use-session-agent-role';
 import { buildAgentRoleFormValueFromRunConfig } from '@/lib/agent-role-form';
 import {
-  doesAgentRolePinPermissionMode,
+  isPermissionModePinnedByRole,
   resolveTurnAgentRoleForRunConfig,
   type ComposerRunConfigOverrides,
   type SessionTurnAgentRoleSelection as ComposerTurnAgentRoleSelection,
 } from '@/lib/composer-agent-roles';
-import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import {
   AgentRoleEditorDialog,
   openAgentRoleEditorForCreate,
@@ -88,6 +175,8 @@ import {
   type PersistedMentionRange,
 } from '@/components/mentions/mention-persistence';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
+import { QueuedImagePreview } from '@/components/sessions/message-queue/queued-image-preview';
 import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
 import { captureAgentRoleMentionsApplied } from '@/lib/agent-role-analytics';
@@ -120,19 +209,19 @@ import type {
   AcpConfigOptionSelector,
   AcpConfigOptionValue,
 } from '@/components/shared/acp-selector-options';
-import { currentWorkspaceIdAtom, mobileKeyboardActionAtom } from '@/atoms';
-import { getAllAgentConfigAtom } from '@/atoms';
+import {
+  currentWorkspaceIdAtom,
+  currentWorkspaceSlugAtom,
+  mobileKeyboardActionAtom,
+} from '@/atoms';
+import { getAgentConfigsByMachineAtomFamily } from '@/atoms/agents';
 import { getDroppedFileLocalPath, toPathMentionInsertion } from '@/lib/dropped-local-path';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { toast } from '@/lib/toast';
 import { validateSessionImageFile } from '@/lib/session-image-upload';
 import { formatDocumentSelection, type DocumentSelection } from '@/lib/document-selection';
 import { PendingImageMarkupDialog } from './pending-image-markup-dialog';
-import {
-  SESSION_FILE_MAX_SIZE_MB,
-  validateSessionFile,
-  type SessionFileTransferPhase,
-} from '@/lib/session-file-upload';
+import { SESSION_FILE_MAX_SIZE_MB, validateSessionFile } from '@/lib/session-file-upload';
 import { formatFileSize } from '@/lib/session-file-presentation';
 import { SESSION_FILE_MAX_COUNT, SESSION_IMAGE_MAX_SIZE_BYTES } from '@lody/shared';
 import type { McpServerId, SessionFilePayload } from '@lody/shared';
@@ -149,16 +238,22 @@ import {
 } from '@/lib/pasted-text-draft';
 import { wrapPastedTextChipLabel } from '@/components/mentions/mention-chips';
 import { toIntlLocale } from '@/lib/intl-locale';
-import type { AgentSelection } from '@/components/shared/agent-selector';
 import { isNativeAppShell } from '@/lib/native-platform';
 import {
   resolveMobileKeyboardEnterKeyHint,
   shouldSubmitOnEnterForMobileKeyboardAction,
 } from '@/lib/mobile-keyboard-action';
 import { selectPastedClipboardFiles, splitImageAndFileAttachments } from '@/lib/file-drop';
-import { isPlainLinkPasteShortcut, parseAppSessionUrl } from '@/lib/session-app-url';
-import { readPastedSessionLink } from '@/lib/session-deep-link';
+import { isPlainLinkPasteShortcut, readPastedWorkspaceSessionLink } from '@/lib/session-app-url';
+import { learnAgentStartDefaults } from '@/lib/local-storage-cache';
+import { useAgentPermissionDefault } from '@/hooks/use-agent-permission-default';
+import {
+  describeRunConfigSelection,
+  recordRecentRunConfig,
+  sanitizeConfigOptionValues,
+} from '@/lib/recent-run-configs';
 import { SessionUsagePopover } from './session-usage-popover';
+import { useDesktopComposerFooterBudget } from './use-desktop-composer-footer-budget';
 import type { MachineRateLimits } from '@/lib/session-usage';
 import {
   type ComposerInputElement,
@@ -166,8 +261,6 @@ import {
   getComposerText,
   setComposerSelection,
 } from '@/ui/mention/composer-input';
-
-const sessionDraftsCache = new Map<SessionId, string>();
 
 const styles = stylex.create({
   mobileUsage: { height: 'calc(var(--spacing) * 8)' },
@@ -232,20 +325,12 @@ const styles = stylex.create({
     fontSize: '0.75rem',
     lineHeight: '1rem',
   },
-  freeTurnNotice: {
+  amberBannerSurface: {
     display: 'flex',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    columnGap: 'calc(var(--spacing) * 1.5)',
-    rowGap: 'calc(var(--spacing) * 1)',
-    marginBottom: 'calc(var(--spacing) * 2)',
-    paddingBlock: 'calc(var(--spacing) * 2)',
-    paddingInline: 'calc(var(--spacing) * 3)',
     borderWidth: 1,
     borderStyle: 'solid',
     borderColor:
-      'color-mix(in oklab, var(--color-amber-500, oklch(76.9% 0.188 70.08)) 30%, transparent)',
-    borderRadius: 'var(--radius-lg)',
+      'color-mix(in oklab, var(--color-amber-500, oklch(76.9% 0.188 70.08)) 32%, transparent)',
     backgroundColor:
       'color-mix(in oklab, var(--color-amber-500, oklch(76.9% 0.188 70.08)) 10%, transparent)',
     color: {
@@ -253,13 +338,8 @@ const styles = stylex.create({
       ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
         'var(--color-amber-100, oklch(96.2% 0.059 95.617))',
     },
-    fontSize: '0.75rem',
-    fontWeight: 500,
-    lineHeight: '1rem',
-    boxShadow: '0 1px 2px 0 rgb(0 0 0 / 0.05)',
   },
-  freeTurnUpgrade: {
-    fontWeight: 600,
+  amberBannerLink: {
     color: {
       default: 'var(--color-amber-700, oklch(55.5% 0.163 48.998))',
       ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
@@ -272,6 +352,26 @@ const styles = stylex.create({
     },
     textDecorationLine: 'underline',
     textUnderlineOffset: '2px',
+    cursor: 'pointer',
+  },
+  freeTurnNotice: {
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: 'calc(var(--spacing) * 1.5)',
+    rowGap: 'calc(var(--spacing) * 1)',
+    marginBottom: 'calc(var(--spacing) * 2)',
+    paddingBlock: 'calc(var(--spacing) * 2)',
+    paddingInline: 'calc(var(--spacing) * 3)',
+    borderColor:
+      'color-mix(in oklab, var(--color-amber-500, oklch(76.9% 0.188 70.08)) 30%, transparent)',
+    borderRadius: 'var(--radius-lg)',
+    fontSize: '0.75rem',
+    fontWeight: 500,
+    lineHeight: '1rem',
+    boxShadow: '0 1px 2px 0 rgb(0 0 0 / 0.05)',
+  },
+  freeTurnUpgrade: {
+    fontWeight: 600,
   },
   stopGlyph: {
     borderRadius: '3px',
@@ -284,55 +384,281 @@ const styles = stylex.create({
   topSpacer: { height: 'calc(var(--spacing) * 1)' },
   hiddenInput: { display: 'none' },
   externalSyncLabel: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  queueEditActions: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1.5)',
+  },
+  // A strip inside the input card: the card stays glued under the info bar.
+  queueEditBanner: {
+    display: 'flex',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    columnGap: 'calc(var(--spacing) * 1.5)',
+    rowGap: 'calc(var(--spacing) * 1.5)',
+    paddingBottom: 'calc(var(--spacing) * 1.5)',
+    marginBottom: 'calc(var(--spacing) * 1)',
+    borderBottomWidth: '0.5px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'color-mix(in oklab, hsl(var(--foreground) / 1) 10%, transparent)',
+    fontSize: '12px',
+    lineHeight: '16px',
+    color: colors.secondaryLabel,
+  },
+  queueEditGlyph: { flexShrink: 0, color: colors.accent },
+  queueEditTitle: { fontWeight: 500, color: colors.secondaryLabel, marginInlineEnd: 'auto' },
+  // Touch keyboards have no Escape; the Cancel button is the way out there.
+  queueEditHint: {
+    whiteSpace: 'nowrap',
+    display: { default: 'inline', '@media (pointer: coarse), (max-width: 600px)': 'none' },
+  },
+  queueEditKept: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1)',
+    width: '100%',
+  },
+  queueEditChip: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1)',
+    maxWidth: '220px',
+    height: '26px',
+    paddingInlineStart: 'calc(var(--spacing) * 1)',
+    paddingInlineEnd: 'calc(var(--spacing) * 0.5)',
+    borderRadius: '6px',
+    backgroundColor: 'hsl(var(--foreground) / 0.06)',
+    color: colors.label,
+  },
+  queueEditChipLabel: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  queueEditChipRemove: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '20px',
+    height: '20px',
+    borderWidth: 0,
+    borderRadius: '4px',
+    backgroundColor: { default: 'transparent', ':hover': 'hsl(var(--foreground) / 0.08)' },
+    color: colors.secondaryLabel,
+    cursor: 'pointer',
+  },
+  agentSwitchBanner: {
+    flexDirection: 'column',
+    gap: 'calc(var(--spacing) * 1)',
+    paddingBlock: 'calc(var(--spacing) * 1.5)',
+    paddingInline: 'calc(var(--spacing) * 2)',
+    marginBottom: 'calc(var(--spacing) * 1.5)',
+    borderRadius: 'var(--radius-md)',
+    fontSize: '12px',
+    lineHeight: '16px',
+  },
+  agentSwitchHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1.5)',
+  },
+  agentSwitchGlyph: {
+    flexShrink: 0,
+    color: {
+      default: 'var(--color-amber-600, oklch(66.6% 0.179 58.318))',
+      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
+        'var(--color-amber-300, oklch(87.9% 0.169 91.605))',
+    },
+  },
+  agentSwitchTitle: {
+    fontWeight: 600,
+    marginInlineEnd: 'auto',
+  },
+  agentSwitchRevert: {
+    borderWidth: 0,
+    padding: 0,
+    backgroundColor: 'transparent',
+    fontSize: '12px',
+    fontWeight: 500,
+    lineHeight: '16px',
+  },
+  agentSwitchBody: {
+    opacity: 0.9,
+  },
 });
 
-type PendingImage = {
-  localId: string;
-  previewUrl: string;
-  file: File;
-  status: 'draft' | 'uploading' | 'uploaded' | 'failed';
-  progress: number;
-  error?: string;
-  uploaded?: SessionImagePayload;
-  abort?: AbortController;
-};
+function AgentSwitchBanner({ switchInfo }: { switchInfo: PendingSwitchNotice }) {
+  const { t } = useTranslation();
+  return (
+    <div
+      {...stylex.props(styles.amberBannerSurface, styles.agentSwitchBanner)}
+      role="status"
+      data-agent-switch-banner=""
+    >
+      <div {...stylex.props(styles.agentSwitchHeader)}>
+        <TriangleAlert
+          size={13}
+          strokeWidth={2}
+          aria-hidden="true"
+          {...stylex.props(styles.agentSwitchGlyph)}
+        />
+        <span {...stylex.props(styles.agentSwitchTitle)}>
+          {t('sessions.agentSwitch.bannerTitle', 'Switching to {{to}} on next message', {
+            to: switchInfo.toName,
+          })}
+        </span>
+        <button
+          type="button"
+          data-agent-switch-revert=""
+          {...stylex.props(styles.amberBannerLink, styles.agentSwitchRevert)}
+          onClick={switchInfo.onRevert}
+        >
+          {t('sessions.agentSwitch.revert', 'Revert')}
+        </button>
+      </div>
+      <div {...stylex.props(styles.agentSwitchBody)}>
+        {t(
+          'sessions.agentSwitch.bannerDescription',
+          'Starts a fresh session for the next turn: prompt cache resets (responses may be slower or lower quality), long history is passed as bounded text, and permissions reset to target defaults.'
+        )}
+      </div>
+    </div>
+  );
+}
 
-type PendingFile = {
-  localId: string;
-  file: File;
-  status: 'draft' | SessionFileTransferPhase | 'uploaded' | 'failed';
-  progress: number;
-  error?: string;
-  uploaded?: SessionFilePayload;
-  /** Abort controller for the in-flight upload (cleared on terminal state). */
-  abort?: AbortController;
-};
+/** Above the composer while it edits a queued message: what is edited, and what it still carries. */
+function QueueEditBanner({
+  sessionId,
+  edit,
+  onDelete,
+  disabled,
+}: {
+  sessionId: SessionId;
+  edit: SessionComposerQueueEdit;
+  onDelete?: () => Promise<void>;
+  disabled: boolean;
+}) {
+  const { t } = useTranslation();
+  const [confirming, setConfirming] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const mobile = useIsMobile();
+  return (
+    <div {...stylex.props(styles.queueEditBanner)} role="status" data-queue-edit-banner="">
+      <Pencil
+        size={12}
+        strokeWidth={2}
+        aria-hidden="true"
+        {...stylex.props(styles.queueEditGlyph)}
+      />
+      <span {...stylex.props(styles.queueEditTitle)}>
+        {t('sessions.messageQueue.editBanner', 'Editing queued message {{position}}', {
+          position: edit.position,
+        })}
+      </span>
+      <span {...stylex.props(styles.queueEditHint)}>
+        {t('sessions.messageQueue.editBannerHint', 'Esc to cancel')}
+      </span>
+      {onDelete && (
+        <>
+          <Button
+            type="button"
+            variant="ghost"
+            size={mobile ? 'medium' : 'small'}
+            disabled={disabled || !edit.position}
+            aria-haspopup="dialog"
+            onClick={() => setConfirming(true)}
+          >
+            <Trash2 size={14} aria-hidden="true" />
+            {t('common.delete', 'Delete')}
+          </Button>
+          <AlertDialog.Root
+            open={confirming}
+            onOpenChange={(open) => {
+              if (!deleting) setConfirming(open);
+            }}
+          >
+            <AlertDialog.Content width={400}>
+              <AlertDialog.Header>
+                <AlertDialog.Title>
+                  {t('sessions.messageQueue.deleteTitle', 'Delete queued message {{position}}?', {
+                    position: edit.position,
+                  })}
+                </AlertDialog.Title>
+                <AlertDialog.Description>
+                  {t(
+                    'sessions.messageQueue.deleteDescription',
+                    'This will remove the message from the queue and discard your edits. You cannot undo this.'
+                  )}
+                </AlertDialog.Description>
+              </AlertDialog.Header>
+              <AlertDialog.Footer>
+                <AlertDialog.Cancel disabled={deleting}>
+                  {t('common.cancel', 'Cancel')}
+                </AlertDialog.Cancel>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  disabled={disabled || deleting || !edit.position}
+                  onClick={async () => {
+                    setDeleting(true);
+                    try {
+                      await onDelete();
+                    } finally {
+                      setDeleting(false);
+                      setConfirming(false);
+                    }
+                  }}
+                >
+                  {t('common.delete', 'Delete')}
+                </Button>
+              </AlertDialog.Footer>
+            </AlertDialog.Content>
+          </AlertDialog.Root>
+        </>
+      )}
+      {edit.keptBlocks.length > 0 ? (
+        <div {...stylex.props(styles.queueEditKept)}>
+          {edit.keptBlocks.map((block, index) => (
+            <span key={index} {...stylex.props(styles.queueEditChip)}>
+              {block.type === 'image' ? (
+                <QueuedImagePreview sessionId={sessionId} image={block} size={20} />
+              ) : block.type === 'file' || block.type === 'local_attachment' ? (
+                <FileIcon size={14} strokeWidth={1.75} aria-hidden="true" />
+              ) : (
+                <MessageSquareQuote size={14} strokeWidth={1.75} aria-hidden="true" />
+              )}
+              <span {...stylex.props(styles.queueEditChipLabel)}>{keptBlockLabel(block, t)}</span>
+              <button
+                type="button"
+                {...stylex.props(styles.queueEditChipRemove)}
+                aria-label={t('sessions.messageQueue.removeAttachment', 'Remove from this message')}
+                onClick={() => edit.onRemoveKeptBlock(index)}
+              >
+                <X size={12} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            </span>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function keptBlockLabel(block: SessionInputBlock, t: TFunction) {
+  if (block.type === 'image') return t('sessions.messageQueue.keptImage', 'Image');
+  if (block.type === 'file' || block.type === 'local_attachment')
+    return 'fileName' in block && typeof block.fileName === 'string'
+      ? block.fileName
+      : t('sessions.messageQueue.keptFile', 'File');
+  if (block.type === 'comment_reference')
+    return t('sessions.messageQueue.keptComment', 'Comment reference');
+  if (block.type === 'visual_annotation_reference')
+    return t('sessions.messageQueue.keptAnnotation', 'Annotation');
+  return t('sessions.messageQueue.keptReference', 'Reference');
+}
 
 const sessionImageDraftsCache = new Map<SessionId, PendingImage[]>();
-const sessionFileDraftsCache = new Map<SessionId, PendingFile[]>();
-const sessionPastedTextDraftsCache = new Map<SessionId, PastedTextDraft[]>();
-const sessionQuoteDraftKeys = new Map<SessionId, string>();
 
 const getSessionImageDrafts = (sessionId: SessionId): PendingImage[] => [
   ...(sessionImageDraftsCache.get(sessionId) ?? []),
 ];
-
-const getSessionFileDrafts = (sessionId: SessionId): PendingFile[] => [
-  ...(sessionFileDraftsCache.get(sessionId) ?? []),
-];
-
-const setSessionFileDrafts = (
-  sessionId: SessionId,
-  files: readonly PendingFile[]
-): PendingFile[] => {
-  const next = [...files];
-  if (next.length === 0) {
-    sessionFileDraftsCache.delete(sessionId);
-  } else {
-    sessionFileDraftsCache.set(sessionId, next);
-  }
-  return next;
-};
 
 const abortPendingFileUploads = (files: readonly PendingFile[]): void => {
   for (const file of files) {
@@ -343,31 +669,6 @@ const abortPendingFileUploads = (files: readonly PendingFile[]): void => {
 const getSessionPastedTextDrafts = (sessionId: SessionId): PastedTextDraft[] => [
   ...(sessionPastedTextDraftsCache.get(sessionId) ?? []),
 ];
-
-/**
- * Mention ranges for the session's draft, kept beside its text.
- *
- * Same lifetime as the other draft caches — in memory, so it covers leaving the
- * session and coming back, which is where the ranges were being lost. It does
- * not survive a restart, but neither does the draft text here, so there is
- * nothing to restore them onto.
- */
-const sessionMentionRangesCache = new Map<SessionId, PersistedMentionRange[]>();
-
-const getSessionMentionRanges = (sessionId: SessionId): PersistedMentionRange[] => [
-  ...(sessionMentionRangesCache.get(sessionId) ?? []),
-];
-
-const setSessionMentionRanges = (
-  sessionId: SessionId,
-  ranges: readonly PersistedMentionRange[]
-): void => {
-  if (ranges.length === 0) {
-    sessionMentionRangesCache.delete(sessionId);
-  } else {
-    sessionMentionRangesCache.set(sessionId, [...ranges]);
-  }
-};
 
 const setSessionImageDrafts = (
   sessionId: SessionId,
@@ -396,25 +697,110 @@ const setSessionPastedTextDrafts = (
 };
 
 const revokeImagePreviewUrls = (
-  images: readonly Pick<PendingImage, 'previewUrl' | 'abort'>[]
+  images: readonly Pick<PendingImage, 'previewUrl' | 'ownsPreviewUrl' | 'abort'>[]
 ): void => {
   for (const image of images) {
     image.abort?.abort();
-    URL.revokeObjectURL(image.previewUrl);
+    if (image.ownsPreviewUrl !== false && image.previewUrl) {
+      URL.revokeObjectURL(image.previewUrl);
+    }
+  }
+};
+
+export type PendingSendRestoreLimitCheck = { ok: true } | { ok: false; reason: 'images' | 'files' };
+
+export const checkPendingSendRestoreCapacity = (
+  sessionId: SessionId,
+  draft: Pick<RestoredPendingSendDraft, 'images' | 'files'>
+): PendingSendRestoreLimitCheck => {
+  if (getSessionImageDrafts(sessionId).length + draft.images.length > SESSION_IMAGE_MAX_COUNT) {
+    return { ok: false, reason: 'images' };
+  }
+  if (getSessionFileDrafts(sessionId).length + draft.files.length > SESSION_FILE_MAX_COUNT) {
+    return { ok: false, reason: 'files' };
+  }
+  return { ok: true };
+};
+
+/**
+ * Restore a failed pending send directly into the session's in-memory draft
+ * caches when the composer is temporarily unmounted (e.g. replaced by a
+ * permission card). Existing draft content is preserved after the restored send.
+ */
+export const restorePendingSendDraftToSessionCaches = (
+  sessionId: SessionId,
+  draft: RestoredPendingSendDraft
+): void => {
+  const existingText = sessionDraftsCache.get(sessionId) ?? '';
+  const existingMentions = getSessionMentionRanges(sessionId);
+  const merged = mergeRestoredTextAndMentions({
+    restoredText: draft.text,
+    restoredMentions: draft.mentions,
+    existingText,
+    existingMentions,
+  });
+  setSessionChatInputTextDraft(sessionId, merged.text);
+  setSessionMentionRanges(sessionId, merged.mentions);
+  if (draft.images.length > 0) {
+    setSessionImageDrafts(sessionId, [...draft.images, ...getSessionImageDrafts(sessionId)]);
+  }
+  if (draft.files.length > 0) {
+    setSessionFileDrafts(sessionId, [...draft.files, ...getSessionFileDrafts(sessionId)]);
   }
 };
 
 /**
- * Seed the composer text draft for a session that has not mounted yet. The
- * composer hydrates from this cache on mount, so callers can hand text across
- * a tab promotion without holding a ref to the future component.
+ * The draft a composer held when a queued-message edit took it over. Same
+ * lifetime as the draft caches: it survives leaving the Session and returns
+ * when the edit ends. Comment and annotation chips are component state, so
+ * they ride along here too.
  */
-export const setSessionChatInputTextDraft = (sessionId: SessionId, text: string): void => {
-  if (text) {
-    sessionDraftsCache.set(sessionId, text);
-  } else {
-    sessionDraftsCache.delete(sessionId);
+type QueueEditDraftStash = {
+  text: string | undefined;
+  images: PendingImage[];
+  files: PendingFile[];
+  pastedText: PastedTextDraft[];
+  mentions: PersistedMentionRange[];
+  comments: CommentReferenceChipItem[];
+  annotations: VisualAnnotationReferenceChipItem[];
+};
+const sessionQueueEditStash = new Map<SessionId, QueueEditDraftStash>();
+
+/**
+ * End a queued-message edit's hold on this Session's draft caches.
+ * `restore` discards the edit's content (aborting its uploads) and brings back
+ * the stashed draft; `keep` turns the edit's content into the ordinary draft,
+ * followed by the stashed one. Returns the chips the mounted composer restores.
+ */
+export const finishQueuedMessageEditDraft = (
+  sessionId: SessionId,
+  mode: 'restore' | 'keep'
+): Pick<QueueEditDraftStash, 'comments' | 'annotations'> | null => {
+  const stash = sessionQueueEditStash.get(sessionId);
+  if (!stash) return null;
+  sessionQueueEditStash.delete(sessionId);
+  if (mode === 'restore') {
+    revokeImagePreviewUrls(getSessionImageDrafts(sessionId));
+    abortPendingFileUploads(getSessionFileDrafts(sessionId));
+    setSessionChatInputTextDraft(sessionId, stash.text ?? '');
+    setSessionImageDrafts(sessionId, stash.images);
+    setSessionFileDrafts(sessionId, stash.files);
+    setSessionPastedTextDrafts(sessionId, stash.pastedText);
+    setSessionMentionRanges(sessionId, stash.mentions);
+    return { comments: stash.comments, annotations: stash.annotations };
   }
+  const current = sessionDraftsCache.get(sessionId)?.trim() ?? '';
+  const stashed = stash.text?.trim() ?? '';
+  // The stashed ranges sit at offsets of a text that now follows another one.
+  if (stashed)
+    setSessionChatInputTextDraft(sessionId, current ? `${current}\n\n${stashed}` : stashed);
+  setSessionImageDrafts(sessionId, [...getSessionImageDrafts(sessionId), ...stash.images]);
+  setSessionFileDrafts(sessionId, [...getSessionFileDrafts(sessionId), ...stash.files]);
+  setSessionPastedTextDrafts(sessionId, [
+    ...getSessionPastedTextDrafts(sessionId),
+    ...stash.pastedText,
+  ]);
+  return { comments: stash.comments, annotations: stash.annotations };
 };
 
 export const clearSessionChatInputDrafts = (sessionId: SessionId): void => {
@@ -470,7 +856,29 @@ const createLocalImageId = (): string => {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 };
 
+/** A queued message being edited in this composer. */
+export type SessionComposerQueueEdit = {
+  cid: string;
+  /** 1-based position of the row in the queue. */
+  position: number;
+  /** Images, files and references the edited message still carries. */
+  keptBlocks: readonly SessionInputBlock[];
+  onRemoveKeptBlock: (index: number) => void;
+};
+
 export interface SessionChatInputAreaProps {
+  /**
+   * Set while a queued message is edited here: Send saves the edit, and the
+   * cancel button or Escape ends it without changing the queue.
+   */
+  queueEdit?: SessionComposerQueueEdit | null;
+  onQueueEditDelete?: () => Promise<void>;
+  onQueueEditCancel?: () => void;
+  /**
+   * Keys the explicit Role choice. A queue edit passes its own scope so the
+   * Session's unsent choice survives the edit.
+   */
+  agentRoleSelectionScope?: string;
   /** Claims a one-shot navigation focus request; absent for ordinary session visits. */
   claimNavigationFocus?: () => boolean;
   session: SessionMeta;
@@ -496,6 +904,8 @@ export interface SessionChatInputAreaProps {
   mcpSelectionReady?: boolean;
   mcpDefaultsFailed?: boolean;
   onRetryMcpDefaults?: () => void;
+  /** Asks before a send whose selected MCP servers the execution machine cannot use. */
+  mcpAttention?: McpSendAttention;
   /** True when the composer run config differs through an unsent user edit. */
   runConfigHasUserEdits?: boolean;
   modeOptions: AcpSessionSelectOption[];
@@ -503,16 +913,6 @@ export interface SessionChatInputAreaProps {
   /** Subscription limits already resolved from this session's machine Flock data. */
   rateLimits?: MachineRateLimits;
   quotaConfig?: AgentConfigMeta;
-  /**
-   * Whether to offer the third-party Codex reset forecast, resolved by the
-   * container from `canShowCodexResetForecast` with the session's full
-   * `AgentConfigMeta`. It must be decided there, not here: this component only
-   * sees `cliType`/`agentType`, which cannot tell a first-party Codex provider
-   * from a Codex-compatible one pointed at another vendor via env or brand.
-   * Defaults to hidden, so a container that has not resolved its config yet
-   * never shows an OpenAI forecast beside someone else's quota.
-   */
-  showCodexResetForecast?: boolean;
   isContextCompacting?: boolean;
   /** Dynamic config option selectors from the agent's configOptions. */
   configOptionSelectors?: AcpConfigOptionSelector[];
@@ -537,6 +937,7 @@ export interface SessionChatInputAreaProps {
    * which may stack the queue directly on the composer), so skip the spacer.
    */
   hideTopSpacer?: boolean;
+  firstTurnPromptPrefix?: string;
   onModeChange: (value: string) => void;
   onModelChange: (value: string) => void;
   onConfigOptionChange?: (configId: string, value: AcpConfigOptionValue) => void;
@@ -549,8 +950,8 @@ export interface SessionChatInputAreaProps {
   /** Restore the archived workspace using the host's existing lifecycle action. */
   onRestoreSession?: () => void | Promise<void>;
   onRemoveQueueItem: (itemId: string) => Promise<void>;
-  /** When provided and conversation is empty, the agent config badge becomes a selector. */
-  onAgentConfigChange?: (selection: AgentSelection) => void;
+  /** Consolidated agent target and switch state; defaults to locked/unlocked committed session agent. */
+  composerAgent?: ComposerAgentState;
   /**
    * New-Session surfaces may provide complete Role semantics. Existing
    * Sessions omit this and keep the same-agent-type run-config-only behavior.
@@ -573,12 +974,15 @@ export interface SessionChatInputAreaProps {
   onVisualAnnotationReferencesSubmitted?: (
     references: VisualAnnotationReferencePayload[]
   ) => void | Promise<void>;
+  slashHubSessionActions?: SlashHubSessionActions;
+  slashHubCloudMachine?: SlashHubCloudMachinePower;
 }
 
 export type SessionTurnAgentRoleSelection = ComposerTurnAgentRoleSelection;
 
 export type SessionSendMessageOptions = {
   attachments?: SessionAttachmentDraft[];
+  effectivePrompt?: string;
   /** Swaps the configured busy-send behavior (queue <-> steer) for this send. */
   invertSubmitBehavior?: boolean;
   /**
@@ -588,6 +992,8 @@ export type SessionSendMessageOptions = {
   mcpServerIds?: readonly McpServerId[];
   /** Local UI intent; never part of the durable input config. */
   skipMcpOnce?: boolean;
+  /** The user already saw which selected MCP servers cannot load and chose to continue. */
+  mcpAttentionAcknowledged?: boolean;
 };
 
 export type SessionChatInputAreaHandle = {
@@ -596,6 +1002,8 @@ export type SessionChatInputAreaHandle = {
   addDocumentSelection: (selection: DocumentSelection) => boolean;
   setInputText: (text: string) => void;
   focusInput: () => void;
+  canOpenSlashHub: () => boolean;
+  openSlashHub: () => boolean;
   addCommentReference: (reference: CommentReferencePayload) => boolean;
   toggleCommentReference: (reference: CommentReferencePayload) => boolean;
   addVisualAnnotationReference: (reference: VisualAnnotationReferencePayload) => boolean;
@@ -612,6 +1020,19 @@ export type SessionChatInputAreaHandle = {
     sessionId: string,
     options?: { at?: number; replaceEnd?: number }
   ) => boolean;
+  /** Stash the current draft and load a queued message's text (and optional unsaved attachments) for editing. */
+  beginQueueEdit: (
+    text: string,
+    mentions?: readonly PersistedMentionRange[],
+    extra?: Pick<
+      RestoredPendingSendDraft,
+      'images' | 'files' | 'commentReferences' | 'visualAnnotationReferences'
+    >
+  ) => void;
+  /** End the edit's hold on the draft; see `finishQueuedMessageEditDraft`. */
+  finishQueueEdit: (mode: 'restore' | 'keep') => void;
+  /** Restore a failed pending send back into the composer for editing. */
+  restorePendingSendDraft: (draft: RestoredPendingSendDraft) => boolean;
   /** Role identity committed in the currently rendered composer. */
   getAgentRoleSelection: (
     runConfigOverrides?: ComposerRunConfigOverrides
@@ -622,6 +1043,10 @@ export const SessionChatInputArea = memo(
   forwardRef<SessionChatInputAreaHandle, SessionChatInputAreaProps>(function SessionChatInputArea(
     {
       session,
+      queueEdit = null,
+      onQueueEditCancel,
+      onQueueEditDelete,
+      agentRoleSelectionScope,
       isVisible = true,
       claimNavigationFocus,
       sessionLocalProjectRootPath,
@@ -641,12 +1066,12 @@ export const SessionChatInputArea = memo(
       mcpSelectionReady,
       mcpDefaultsFailed,
       onRetryMcpDefaults,
+      mcpAttention,
       runConfigHasUserEdits,
       modeOptions,
       modelOptions,
       rateLimits,
       quotaConfig,
-      showCodexResetForecast = false,
       isContextCompacting = false,
       configOptionSelectors,
       configOptionValues,
@@ -655,6 +1080,7 @@ export const SessionChatInputArea = memo(
       availableCommands,
       commandsEnabled = true,
       hideTopSpacer = false,
+      firstTurnPromptPrefix,
       freeTurnLimitNotice,
       mcp,
       onModeChange,
@@ -664,7 +1090,7 @@ export const SessionChatInputArea = memo(
       onStop,
       onRestoreSession,
       onRemoveQueueItem: _onRemoveQueueItem,
-      onAgentConfigChange,
+      composerAgent,
       agentRoleControl,
       onAgentRoleSaved,
       initialInputText,
@@ -675,6 +1101,8 @@ export const SessionChatInputArea = memo(
       onCommentReferencesChange,
       onVisualAnnotationReferencesChange,
       onVisualAnnotationReferencesSubmitted,
+      slashHubSessionActions,
+      slashHubCloudMachine,
     }: SessionChatInputAreaProps,
     ref: React.ForwardedRef<SessionChatInputAreaHandle>
   ) {
@@ -708,22 +1136,10 @@ export const SessionChatInputArea = memo(
     );
     const numberFormatter = useMemo(() => new Intl.NumberFormat(intlLocale), [intlLocale]);
     const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
+    const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
     useMemo(() => {
-      if (!workspaceId) return;
-      const key = conversationQuoteDraftKey(workspaceId, session.id);
-      sessionQuoteDraftKeys.set(session.id, key);
-      if (sessionDraftsCache.has(session.id)) return;
-      try {
-        const saved = loadConversationQuoteDraft(localStorage, key);
-        if (saved) {
-          sessionDraftsCache.set(session.id, saved.text);
-          sessionPastedTextDraftsCache.set(session.id, saved.drafts);
-          setSessionMentionRanges(session.id, saved.mentions ?? []);
-        }
-      } catch {
-        /* Storage can be unavailable; writing below surfaces a warning. */
-      }
-    }, [session.id, workspaceId]);
+      if (workspaceId) hydrateSessionDraft(workspaceId, session.id);
+    }, [workspaceId, session.id]);
     const postHog = usePostHog();
     const isArchived = session.isArchived === true;
     // Scoped by this composer's session id; the hook resolves its machine and
@@ -774,6 +1190,29 @@ export const SessionChatInputArea = memo(
         cancelNavigationDismissal.current = dismissComposerKeyboardAfterPaint(textareaRef.current);
       }
     }, [claimNavigationFocus, usesMobileKeyboardAction]);
+    const resolvedComposerAgent: ComposerAgentState = composerAgent ?? {
+      target: {
+        agentConfigId: session.agentConfigId,
+        cliType: session.cliType,
+        agentType: session.agentType,
+      },
+      mode: { kind: isEmptyConversation ? 'unlocked' : 'locked' },
+    };
+    const activeAgentConfigId = resolvedComposerAgent.target.agentConfigId ?? session.agentConfigId;
+    const activeCliType = resolvedComposerAgent.target.cliType;
+    const activeAgentType = resolvedComposerAgent.target.agentType;
+    const effectiveQuotaConfig = resolvedComposerAgent.target.agentConfig ?? quotaConfig;
+    const resolvedAgentLockMode: AgentLockMode = resolvedComposerAgent.mode.kind;
+    const resolvedOnAgentConfigChange =
+      resolvedComposerAgent.mode.kind !== 'locked'
+        ? resolvedComposerAgent.mode.onSelectAgent
+        : undefined;
+    const pendingAgentSwitch =
+      resolvedComposerAgent.mode.kind === 'switch-only'
+        ? resolvedComposerAgent.mode.pendingSwitch
+        : null;
+    const composerAgentModeRef = useLatestRef(resolvedComposerAgent.mode);
+    const permissionDefault = useAgentPermissionDefault(activeAgentConfigId);
     const agentRoleTurnSelectionRef = useRef<SessionTurnAgentRoleSelection>(undefined);
     const selectedAgentRoleRef = useRef<AgentRole | undefined>(undefined);
     /** Readable Roles, for attributing accepted `@Role` mentions in analytics. */
@@ -951,9 +1390,11 @@ export const SessionChatInputArea = memo(
     const sessionProjectKind =
       session.project?.kind === 'local'
         ? 'local'
-        : session.project?.kind === 'github' || session.repoFullName
-          ? 'github'
-          : null;
+        : session.project?.kind === 'gitlab'
+          ? 'gitlab'
+          : session.project?.kind === 'github' || session.repoFullName
+            ? 'github'
+            : null;
     const sessionLocalProjectId =
       session.project?.kind === 'local' ? session.project.localProjectId : null;
 
@@ -961,6 +1402,10 @@ export const SessionChatInputArea = memo(
     const [userInput, setUserInputState] = useState(
       () => sessionDraftsCache.get(session.id) ?? initialInputText ?? ''
     );
+    useEffect(() => {
+      if (!workspaceId) return;
+      composerDraftChanged(workspaceId, session, userInput.trim().length > 0);
+    }, [session, userInput, workspaceId]);
     // The visible draft can move into an in-flight submission immediately while
     // its actual state stays intact until the durable writer accepts it. A
     // rejected send simply reveals the preserved draft again.
@@ -991,16 +1436,16 @@ export const SessionChatInputArea = memo(
     const scheduledSaveRef = useLatestRef(scheduled.save);
     const refreshQuota = useProviderQuotaRefresh(
       session.machineId,
-      session.agentConfigId,
+      activeAgentConfigId,
       isVisible &&
-        !!quotaConfig &&
-        !!session.agentConfigId &&
-        quotaMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits?.query === true &&
+        !!effectiveQuotaConfig &&
+        !!activeAgentConfigId &&
+        quotaMachine?.acpCapabilities?.[activeAgentConfigId]?.rateLimits?.query === true &&
         canShowSubscriptionRateLimits({
-          cliType: quotaConfig.cliType,
-          agentType: quotaConfig.agentType,
-          config: quotaConfig,
-          capability: quotaMachine?.acpCapabilities?.[session.agentConfigId]?.rateLimits,
+          cliType: effectiveQuotaConfig.cliType,
+          agentType: effectiveQuotaConfig.agentType,
+          config: effectiveQuotaConfig,
+          capability: quotaMachine?.acpCapabilities?.[activeAgentConfigId]?.rateLimits,
         })
     );
     // Handle into the composer's mention machinery, for mentions that originate
@@ -1018,6 +1463,9 @@ export const SessionChatInputArea = memo(
         if (!arePersistedMentionRangesEqual(getSessionMentionRanges(session.id), next)) {
           setSessionMentionRanges(session.id, next);
           setDraftMentionRevision((revision) => revision + 1);
+        }
+        if (next.length === 0) {
+          setPersistedMentionRanges((current) => (current.length === 0 ? current : []));
         }
       },
       [session.id, submissionPending]
@@ -1081,6 +1529,8 @@ export const SessionChatInputArea = memo(
     const quoteStorageWarning = useRef<string | null>(null);
     useEffect(() => {
       if (!workspaceId) return;
+      // An edit's text is not the Session's draft; the stored draft stays as it was.
+      if (sessionQueueEditStash.has(session.id)) return;
       const key = conversationQuoteDraftKey(workspaceId, session.id);
       let saved = false;
       try {
@@ -1232,7 +1682,7 @@ export const SessionChatInputArea = memo(
 
     /** Enqueue a batch of non-image (or oversize-image) files as attachments. */
     const enqueueFileAttachments = useCallback(
-      (files: File[]) => {
+      (files: File[], source?: ComposerAttachmentAddSource) => {
         if (isArchived || files.length === 0) {
           return;
         }
@@ -1263,6 +1713,7 @@ export const SessionChatInputArea = memo(
           nextEntries.push({
             localId: createLocalFileId(),
             file,
+            source,
             status: 'draft',
             progress: 0,
           });
@@ -1279,6 +1730,18 @@ export const SessionChatInputArea = memo(
       [isArchived, session.id, t, updatePendingFilesForSession]
     );
 
+    const appendPluginDraft = useCallback(
+      (item: DraftItem) => {
+        if (item.kind === 'attachment')
+          enqueueFileAttachments([pluginAttachmentFile(item.snapshot)]);
+        else setUserInput((sessionDraftsCache.get(session.id) ?? userInput) + item.text);
+      },
+      [enqueueFileAttachments, session.id, userInput, setUserInput]
+    );
+    useEffect(() => {
+      if (workspaceId && !isArchived)
+        return registerPluginDraftComposer(workspaceId, session.id, appendPluginDraft);
+    }, [workspaceId, isArchived, session.id, appendPluginDraft]);
     const handleAddFiles = useCallback(
       (files: File[], source: 'file_input' | 'electron_picker' | 'paste' | 'drop') => {
         if (isArchived) {
@@ -1319,6 +1782,7 @@ export const SessionChatInputArea = memo(
             localId: createLocalImageId(),
             previewUrl: URL.createObjectURL(file),
             file,
+            source: source === 'paste' || source === 'drop' ? source : 'picker',
             status: 'draft',
             progress: 0,
           };
@@ -1334,7 +1798,10 @@ export const SessionChatInputArea = memo(
               { count: oversizeImageFiles.length }
             )
           );
-          enqueueFileAttachments(oversizeImageFiles);
+          enqueueFileAttachments(
+            oversizeImageFiles,
+            source === 'paste' || source === 'drop' ? source : 'picker'
+          );
         }
 
         if (nextEntries.length === 0) {
@@ -1469,7 +1936,7 @@ export const SessionChatInputArea = memo(
             handleAddFiles(images, 'file_input');
           }
           if (attachments.length > 0) {
-            enqueueFileAttachments(attachments);
+            enqueueFileAttachments(attachments, 'picker');
           }
         }
         event.target.value = '';
@@ -1649,7 +2116,7 @@ export const SessionChatInputArea = memo(
           handleAddFiles(images, 'paste');
         }
         if (attachments.length > 0) {
-          enqueueFileAttachments(attachments);
+          enqueueFileAttachments(attachments, 'paste');
         }
       },
       [disableImageUpload, enqueueFileAttachments, handleAddFiles]
@@ -1672,7 +2139,7 @@ export const SessionChatInputArea = memo(
 
         // Cmd/Ctrl+Shift+V keeps a conversation URL as a plain link.
         const sessionUrl = text
-          ? (readPastedSessionLink(text, workspaceId) ?? parseAppSessionUrl(text))
+          ? readPastedWorkspaceSessionLink(text, { workspaceId, workspaceSlug })
           : null;
         if (sessionUrl) {
           if (isPlainLinkPasteShortcut(event)) {
@@ -1742,6 +2209,7 @@ export const SessionChatInputArea = memo(
         insertSessionMention,
         isArchived,
         workspaceId,
+        workspaceSlug,
         postHog,
         t,
       ]
@@ -1759,7 +2227,7 @@ export const SessionChatInputArea = memo(
           handleAddFiles(images, 'drop');
         }
         if (attachments.length > 0) {
-          enqueueFileAttachments(attachments);
+          enqueueFileAttachments(attachments, 'drop');
         }
       },
       [disableImageUpload, enqueueFileAttachments, handleAddFiles, isArchived]
@@ -1814,9 +2282,200 @@ export const SessionChatInputArea = memo(
       ]
     );
 
+    /** Reload component state from the draft caches after an edit transition. */
+    const syncDraftFromCaches = useCallback(
+      (
+        chips: Pick<QueueEditDraftStash, 'comments' | 'annotations'> | null,
+        mode: 'restore' | 'keep'
+      ) => {
+        const id = session.id;
+        setUserInputState(sessionDraftsCache.get(id) ?? '');
+        onInputValueChange?.(sessionDraftsCache.get(id) ?? '');
+        setPendingImages(getSessionImageDrafts(id));
+        setPendingFiles(getSessionFileDrafts(id));
+        setPastedTextDrafts(getSessionPastedTextDrafts(id));
+        if (mode === 'restore') {
+          mentionRangesRef.current = [];
+          setPersistedMentionRanges(getSessionMentionRanges(id));
+          setDraftMentionRevision((revision) => revision + 1);
+          mentionActionsRef.current?.resetMentionsForDraftSwap();
+        }
+        if (chips) {
+          publishCommentReferences(
+            mode === 'restore'
+              ? chips.comments
+              : [...commentReferencesRef.current, ...chips.comments]
+          );
+          publishVisualAnnotationReferences(
+            mode === 'restore'
+              ? chips.annotations
+              : [...visualAnnotationReferencesRef.current, ...chips.annotations]
+          );
+        }
+      },
+      [onInputValueChange, publishCommentReferences, publishVisualAnnotationReferences, session.id]
+    );
+
+    const beginQueueEdit = useCallback(
+      (
+        text: string,
+        mentions?: readonly PersistedMentionRange[],
+        extra?: Pick<
+          RestoredPendingSendDraft,
+          'images' | 'files' | 'commentReferences' | 'visualAnnotationReferences'
+        >
+      ) => {
+        const id = session.id;
+        // One edit at a time: a second begin keeps the original stash.
+        if (!sessionQueueEditStash.has(id))
+          sessionQueueEditStash.set(id, {
+            // The visible text, which a seeded draft may not have cached yet.
+            text: textareaRef.current
+              ? getComposerText(textareaRef.current)
+              : sessionDraftsCache.get(id),
+            images: getSessionImageDrafts(id),
+            files: getSessionFileDrafts(id),
+            pastedText: getSessionPastedTextDrafts(id),
+            mentions: getSessionMentionRanges(id),
+            comments: commentReferencesRef.current,
+            annotations: visualAnnotationReferencesRef.current,
+          });
+        // The stash owns these resources now: drop them without revoking.
+        const nextImages = extra?.images ? [...extra.images] : [];
+        const nextFiles = extra?.files ? [...extra.files] : [];
+        setSessionImageDrafts(id, nextImages);
+        setSessionFileDrafts(id, nextFiles);
+        setPendingImages(nextImages);
+        setPendingFiles(nextFiles);
+        publishCommentReferences(
+          (extra?.commentReferences ?? []).map((reference) => ({
+            localId: createLocalFileId(),
+            reference,
+          }))
+        );
+        publishVisualAnnotationReferences(
+          (extra?.visualAnnotationReferences ?? []).map((reference) => ({
+            localId: createLocalFileId(),
+            reference,
+          }))
+        );
+        setInputText(text);
+        if (mentions && mentions.length > 0) {
+          const seeded = [...mentions];
+          setSessionMentionRanges(id, seeded);
+          setPersistedMentionRanges(seeded);
+          setDraftMentionRevision((revision) => revision + 1);
+        }
+        mentionActionsRef.current?.resetMentionsForDraftSwap();
+        const input = textareaRef.current;
+        if (input) {
+          input.focus();
+          const end = getComposerText(input).length;
+          setComposerSelection(input, end, end);
+        }
+      },
+      [publishCommentReferences, publishVisualAnnotationReferences, session.id, setInputText]
+    );
+
+    const restorePendingSendDraft = useCallback(
+      (draft: RestoredPendingSendDraft): boolean => {
+        if (isArchived || submissionPending) return false;
+        const id = session.id;
+        const existingImages = getSessionImageDrafts(id);
+        const existingFiles = getSessionFileDrafts(id);
+        if (
+          existingImages.length + draft.images.length > SESSION_IMAGE_MAX_COUNT ||
+          existingFiles.length + draft.files.length > SESSION_FILE_MAX_COUNT
+        ) {
+          return false;
+        }
+        const existingText = textareaRef.current
+          ? getComposerText(textareaRef.current)
+          : (sessionDraftsCache.get(id) ?? '');
+        const existingMentions = toPersistedMentionRanges(mentionRangesRef.current);
+        const merged = mergeRestoredTextAndMentions({
+          restoredText: draft.text,
+          restoredMentions: draft.mentions,
+          existingText,
+          existingMentions:
+            existingMentions.length > 0 ? existingMentions : getSessionMentionRanges(id),
+        });
+        if (draft.images.length > 0) {
+          const nextImages = [...draft.images, ...existingImages];
+          setSessionImageDrafts(id, nextImages);
+          setPendingImages(nextImages);
+        }
+        if (draft.files.length > 0) {
+          const nextFiles = [...draft.files, ...existingFiles];
+          setSessionFileDrafts(id, nextFiles);
+          setPendingFiles(nextFiles);
+        }
+        if (draft.commentReferences.length > 0) {
+          let nextComments = commentReferencesRef.current;
+          for (const reference of draft.commentReferences) {
+            nextComments = addCommentReferenceItem(
+              nextComments,
+              reference,
+              createLocalFileId
+            ).items;
+          }
+          publishCommentReferences(nextComments);
+        }
+        if (draft.visualAnnotationReferences.length > 0) {
+          let nextAnnotations = visualAnnotationReferencesRef.current;
+          for (const reference of draft.visualAnnotationReferences) {
+            nextAnnotations = addVisualAnnotationReferenceItem(
+              nextAnnotations,
+              reference,
+              createLocalFileId
+            ).items;
+          }
+          publishVisualAnnotationReferences(nextAnnotations);
+        }
+        setUserInput(merged.text);
+        mentionRangesRef.current = [];
+        setSessionMentionRanges(id, merged.mentions);
+        setPersistedMentionRanges(merged.mentions);
+        setDraftMentionRevision((revision) => revision + 1);
+        mentionActionsRef.current?.resetMentionsForDraftSwap();
+        requestAnimationFrame(() => {
+          const input = textareaRef.current;
+          if (!input) return;
+          input.focus();
+          const end = getComposerText(input).length;
+          setComposerSelection(input, end, end);
+        });
+        return true;
+      },
+      [
+        isArchived,
+        publishCommentReferences,
+        publishVisualAnnotationReferences,
+        session.id,
+        setUserInput,
+        submissionPending,
+      ]
+    );
+
+    const finishQueueEdit = useCallback(
+      (mode: 'restore' | 'keep') => {
+        const chips = finishQueuedMessageEditDraft(session.id, mode);
+        syncDraftFromCaches(chips, mode);
+      },
+      [session.id, syncDraftFromCaches]
+    );
+
+    const cancelQueueEdit = useCallback(() => {
+      onQueueEditCancel?.();
+      finishQueueEdit('restore');
+    }, [finishQueueEdit, onQueueEditCancel]);
+
     useImperativeHandle(
       ref,
       () => ({
+        beginQueueEdit,
+        finishQueueEdit,
+        restorePendingSendDraft,
         addMessageQuote: (text) => {
           if (isArchived || submissionPending || !text.trim()) return false;
           if (!machineSupportsMessageQuotes(quoteMachineRef.current)) {
@@ -1839,6 +2498,8 @@ export const SessionChatInputArea = memo(
         focusInput: () => {
           textareaRef.current?.focus();
         },
+        canOpenSlashHub: () => canOpenDesktopSlashHubForElement(textareaRef.current),
+        openSlashHub: () => openDesktopSlashHubForElement(textareaRef.current),
         addCommentReference,
         toggleCommentReference,
         addVisualAnnotationReference,
@@ -1855,6 +2516,9 @@ export const SessionChatInputArea = memo(
           }),
       }),
       [
+        beginQueueEdit,
+        finishQueueEdit,
+        restorePendingSendDraft,
         isArchived,
         submissionPending,
         quoteMachineRef,
@@ -1882,7 +2546,7 @@ export const SessionChatInputArea = memo(
     );
     const { absorbChange: absorbRecallChange } = useComposerMessageRecall({
       sessionId: session.id,
-      view: isArchived ? null : messageHistory,
+      view: isArchived || queueEdit ? null : messageHistory,
       inputRef: textareaRef,
       value: userInput,
       canStart:
@@ -1916,9 +2580,18 @@ export const SessionChatInputArea = memo(
       [pastedTextDrafts, session.id, updatePastedTextDraftsForSession]
     );
 
+    const queueEditRef = useLatestRef(queueEdit);
+    const [mcpAttentionRequest, setMcpAttentionRequest] = useState<
+      (McpSendAttentionRequest & { options: SessionSendMessageOptions }) | null
+    >(null);
+    const preparing = useRef<AbortController | null>(null);
+    useEffect(() => () => preparing.current?.abort(), [workspaceId, session.id, isVisible]);
     const sendMessage = useCallback(
       async (options?: SessionSendMessageOptions) => {
         if (!isVisible) return;
+        // An edit saves through the host; scheduling and busy routing do not apply.
+        const editing = queueEditRef.current !== null;
+        const scheduledAt = editing ? null : scheduled.at;
         if (freeTurnLimitNotice && freeTurnLimitNotice.current >= freeTurnLimitNotice.limit) {
           capturePostHogEvent(postHog, 'session/input_blocked', {
             reason: 'free_session_turn_limit_reached',
@@ -1945,6 +2618,19 @@ export const SessionChatInputArea = memo(
           (mcpSelectionReady === false && options?.mcpServerIds === undefined)
         ) {
           return;
+        }
+        if (mcpAttention && !options?.mcpAttentionAcknowledged) {
+          const mcpServerIds = [...(options?.mcpServerIds ?? mcp?.selectedIds ?? [])];
+          const issues = mcpAttention.issuesFor(mcpServerIds);
+          if (issues.length > 0) {
+            setMcpAttentionRequest({
+              machineName: mcpAttention.machineName,
+              remote: mcpAttention.remote,
+              issues,
+              options: { ...options, mcpServerIds },
+            });
+            return;
+          }
         }
         if (isMachineRemoved) {
           capturePostHogEvent(postHog, 'session/input_blocked', {
@@ -1982,21 +2668,129 @@ export const SessionChatInputArea = memo(
           return;
         }
         const currentValue = textareaRef.current ? getComposerText(textareaRef.current) : userInput;
+        const inlinePolicy = getComposerInlineAttachmentsPolicy(workspaceId);
+        const keptAttachmentBlocks = editing
+          ? (queueEditRef.current?.keptBlocks ?? []).filter(
+              (
+                block
+              ): block is Extract<
+                SessionInputBlock,
+                { type: 'image' | 'file' | 'local_attachment' }
+              > =>
+                block.type === 'image' || block.type === 'file' || block.type === 'local_attachment'
+            )
+          : [];
+        const sendAttachmentItems: ComposerAttachmentMentionItem[] | undefined = inlinePolicy
+          ? (() => {
+              const items: ComposerAttachmentMentionItem[] = [];
+              keptAttachmentBlocks.forEach((block) => {
+                const attachmentIndex = items.length;
+                const isImage =
+                  block.type === 'image' ||
+                  (block.type === 'local_attachment' && block.kind === 'image');
+                items.push({
+                  id: getKeptAttachmentMentionId(block),
+                  kind: isImage ? 'image' : 'file',
+                  name: block.fileName ?? `image-${attachmentIndex + 1}.png`,
+                  sizeLabel: formatFileSize(block.sizeBytes),
+                  ordinal: attachmentIndex + 1,
+                  attachmentIndex,
+                  source: 'restored',
+                });
+              });
+              for (const image of pendingImages) {
+                const attachmentIndex = items.length;
+                items.push({
+                  id: image.localId,
+                  kind: 'image',
+                  name: image.file.name || `image-${attachmentIndex + 1}.png`,
+                  sizeLabel: formatFileSize(image.file.size),
+                  previewUrl: image.previewUrl,
+                  ordinal: attachmentIndex + 1,
+                  attachmentIndex,
+                });
+              }
+              for (const file of pendingFiles) {
+                const attachmentIndex = items.length;
+                items.push({
+                  id: file.localId,
+                  kind: 'file',
+                  name: file.file.name || `file-${attachmentIndex + 1}`,
+                  sizeLabel: formatFileSize(file.file.size),
+                  ordinal: attachmentIndex + 1,
+                  attachmentIndex,
+                });
+              }
+              return items;
+            })()
+          : undefined;
+        const pureAttachmentDraft =
+          Boolean(inlinePolicy) &&
+          (sendAttachmentItems?.length ?? 0) > 0 &&
+          isPureAttachmentMentionDraft(currentValue, mentionRangesRef.current);
         // One pass: pasted placeholders, `$skill`, `@session:`, and the mentions
         // that need no rewrite all resolve against the same original text, and
         // the spans record where each landed.
-        const expandedPrompt = expandPromptMentionsRef.current({
-          text: currentValue,
-          mentions: mentionRangesRef.current,
-          pastedTextDrafts: currentPastedTextDrafts,
-        });
-        const trimmedPrompt = expandedPrompt.text.trim();
+        const expandedPrompt = pureAttachmentDraft
+          ? { text: '', spans: undefined }
+          : expandPromptMentionsRef.current({
+              text: currentValue,
+              mentions: mentionRangesRef.current,
+              pastedTextDrafts: currentPastedTextDrafts,
+              attachmentItems: sendAttachmentItems,
+            });
+        let trimmedPrompt = expandedPrompt.text.trim();
         // The trim moves every character left; re-anchor before the offsets ship.
-        const trimmedSpans = reanchorMessageTextSpansForTrim(
+        let trimmedSpans = reanchorMessageTextSpansForTrim(
           expandedPrompt.text,
           trimmedPrompt,
           expandedPrompt.spans
         );
+        let effectivePrompt = buildAgentPrompt(trimmedPrompt, firstTurnPromptPrefix);
+        if (preparing.current) return;
+        const match = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(currentValue);
+        const command =
+          workspaceId && match
+            ? slashContributions(workspaceId).find((c) => c.name === match[1])
+            : undefined;
+        // A schedule signs its declaration; it is not an interactive memberInput.
+        if (workspaceId && (command || (!scheduled.at && hasComposerTransforms(workspaceId)))) {
+          const controller = new AbortController();
+          preparing.current = controller;
+          const cancel = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') controller.abort();
+          };
+          window.addEventListener('keydown', cancel);
+          try {
+            const isCurrent = () =>
+              !controller.signal.aborted &&
+              (!textareaRef.current || getComposerText(textareaRef.current) === currentValue);
+            if (command) {
+              const result = await command.run(match?.[2] ?? '');
+              if (isCurrent()) setUserInput(result ?? '');
+              return;
+            }
+            const result = await prepareComposerText(
+              workspaceId,
+              effectivePrompt,
+              controller.signal,
+              isCurrent,
+              confirmPluginPrompt
+            );
+            if (!result) return;
+            if (result.changed) {
+              effectivePrompt = trimmedPrompt = result.text;
+              trimmedSpans = undefined;
+            }
+          } catch (error) {
+            if (!controller.signal.aborted)
+              toast.error(error instanceof Error ? error.message : 'Plugin action failed');
+            return;
+          } finally {
+            window.removeEventListener('keydown', cancel);
+            preparing.current = null;
+          }
+        }
         const textBlocks: SessionInputBlock[] = trimmedPrompt
           ? [
               {
@@ -2027,7 +2821,8 @@ export const SessionChatInputArea = memo(
           pendingImages.length === 0 &&
           pendingFiles.length === 0 &&
           commentRefBlocks.length === 0 &&
-          visualAnnotationRefBlocks.length === 0
+          visualAnnotationRefBlocks.length === 0 &&
+          !(editing && (queueEditRef.current?.keptBlocks.length ?? 0) > 0)
         ) {
           capturePostHogEvent(postHog, 'session/input_blocked', {
             reason: 'empty_input',
@@ -2055,30 +2850,39 @@ export const SessionChatInputArea = memo(
         try {
           const images = pendingImages;
           const files = pendingFiles;
-          const inputBlocks: SessionInputBlock[] = [
+          const rawInputBlocks: SessionInputBlock[] = [
             ...commentRefBlocks,
             ...visualAnnotationRefBlocks,
             ...images.flatMap((image) =>
               image.status === 'uploaded' && image.uploaded
                 ? [toImageInputBlock(image.uploaded)]
-                : []
+                : image.status === 'uploaded' && image.localAttachment
+                  ? [image.localAttachment]
+                  : []
             ),
             ...files.flatMap((file) =>
-              file.status === 'uploaded' && file.uploaded ? [toFileInputBlock(file.uploaded)] : []
+              file.status === 'uploaded' && file.uploaded
+                ? [toFileInputBlock(file.uploaded)]
+                : file.status === 'uploaded' && file.localAttachment
+                  ? [file.localAttachment]
+                  : []
             ),
             ...textBlocks,
           ];
+          const inputBlocks = !machineSupportsInlineAttachments(quoteMachineRef.current)
+            ? stripInlineAttachmentSpansFromInputBlocks(rawInputBlocks)
+            : rawInputBlocks;
           submittedDraft.images = sessionImageDraftsCache.get(session.id);
           submittedDraft.files = sessionFileDraftsCache.get(session.id);
           // Use the committed callback and Role after waiting: routing and run
           // config must come from the same current composer state.
           const role = agentRoleTurnSelectionRef.current;
-          accepted = scheduled.at
+          accepted = scheduledAt
             ? await scheduledSaveRef.current({
                 inputBlocks,
                 attachments,
                 agent: {
-                  agentConfigId: session.agentConfigId ?? '',
+                  agentConfigId: activeAgentConfigId ?? '',
                   ...(selectedModeId ? { modeId: selectedModeId } : {}),
                   ...(selectedModelId ? { modelId: selectedModelId } : {}),
                   ...(configOptionValues ? { configOptionValues } : {}),
@@ -2097,15 +2901,51 @@ export const SessionChatInputArea = memo(
                 },
               })
             : await onSendMessage(inputBlocks, role, {
-                ...options,
+                ...(editing ? {} : options),
+                effectivePrompt,
                 attachments,
                 ...(mcpServerIds ? { mcpServerIds } : {}),
               });
           if (accepted) {
+            if (scheduledAt && composerAgentModeRef.current.kind === 'switch-only') {
+              composerAgentModeRef.current.pendingSwitch?.onRevert();
+            }
+            if (!scheduled.at && workspaceId) messageSubmitted(workspaceId, session);
             // A sent message answers the prediction shown before it; the next turn
             // publishes its own suggestion.
-            if (!scheduled.at)
+            if (!scheduledAt && !editing)
               promptSuggestionRef.current.markPromptSuggestionAnswered(shownPromptSuggestion);
+            // A configuration picked inside a conversation is what the person
+            // wants next time too. A Role's values are the Role's, not theirs.
+            if (!scheduledAt && !editing && !role && activeAgentConfigId) {
+              const sent = agentRoleRunConfigRef.current;
+              learnAgentStartDefaults(activeAgentConfigId, {
+                modeId: sent.modeId,
+                modelId: modelOptions.length > 0 ? sent.modelId : null,
+                configOptionValues: sent.configOptionValues,
+              });
+              const face = describeRunConfigSelection({
+                modelOptions,
+                selectedModelId: sent.modelId,
+                configOptionSelectors: configOptionSelectors ?? [],
+                configOptionValues: sent.configOptionValues,
+              });
+              recordRecentRunConfig(
+                workspaceId,
+                {
+                  agentId: activeAgentConfigId,
+                  machineId: session.machineId,
+                  modelId: face.modelId,
+                  modelLabel: face.modelLabel,
+                  reasoningLabel: face.reasoningLabel,
+                  planOn: face.planOn,
+                  fastOn: face.fastOn,
+                  configOptionValues: sanitizeConfigOptionValues(sent.configOptionValues),
+                  agentRoleId: null,
+                },
+                Date.now()
+              );
+            }
             captureAgentRoleMentionsApplied(postHog, {
               spans: trimmedSpans,
               roles: workspaceAgentRolesRef.current,
@@ -2136,8 +2976,13 @@ export const SessionChatInputArea = memo(
               // write component state from a retired submission.
               clearSessionChatInputDrafts(session.id);
             }
-            if (!scheduled.at && submittedVisualAnnotationReferences.length > 0) {
+            if (!scheduledAt && submittedVisualAnnotationReferences.length > 0) {
               void onVisualAnnotationReferencesSubmitted?.(submittedVisualAnnotationReferences);
+            }
+            // The saved edit hands the composer back to the draft it stashed.
+            if (editing) {
+              if (submission.isCurrent()) finishQueueEdit('restore');
+              else finishQueuedMessageEditDraft(session.id, 'restore');
             }
           }
         } finally {
@@ -2154,12 +2999,19 @@ export const SessionChatInputArea = memo(
         isArchived,
         durableAgentRoleReady,
         mcp,
+        mcpAttention,
         mcpSelectionReady,
+        firstTurnPromptPrefix,
         scheduled.at,
         scheduledSaveRef,
+        queueEditRef,
+        finishQueueEdit,
         selectedModeId,
         selectedModelId,
         configOptionValues,
+        configOptionSelectors,
+        modelOptions,
+        workspaceId,
         isExternalHistoryRefreshing,
         isMachineRemoved,
         isVisible,
@@ -2170,7 +3022,7 @@ export const SessionChatInputArea = memo(
         publishVisualAnnotationReferences,
         postHog,
         session.id,
-        session.agentConfigId,
+        activeAgentConfigId,
         session.machineId,
         sessionProjectKind,
         updatePastedTextDraftsForSession,
@@ -2184,6 +3036,18 @@ export const SessionChatInputArea = memo(
 
     const handleKeyDown = useCallback(
       (e: React.KeyboardEvent<ComposerInputElement>) => {
+        // Escape ends an edit only once nothing inside the composer (a mention
+        // or command menu, an IME candidate) claimed it first.
+        if (
+          e.key === 'Escape' &&
+          queueEditRef.current &&
+          !e.defaultPrevented &&
+          !isImeComposingKeyboardEvent(e)
+        ) {
+          e.preventDefault();
+          cancelQueueEdit();
+          return;
+        }
         if (e.key !== 'Enter' || isImeComposingKeyboardEvent(e)) {
           return;
         }
@@ -2206,7 +3070,7 @@ export const SessionChatInputArea = memo(
         e.preventDefault();
         void sendMessage();
       },
-      [mobileKeyboardAction, sendMessage, usesMobileKeyboardAction]
+      [cancelQueueEdit, mobileKeyboardAction, queueEditRef, sendMessage, usesMobileKeyboardAction]
     );
 
     const hasDraft =
@@ -2219,12 +3083,13 @@ export const SessionChatInputArea = memo(
     const hasUploadedImages = pendingImages.length > 0;
     const hasUploadedFiles = pendingFiles.length > 0;
     const hasSendableContent =
+      (queueEdit?.keptBlocks.length ?? 0) > 0 ||
       userInput.trim().length > 0 ||
       hasUploadedImages ||
       hasUploadedFiles ||
       commentReferences.length > 0 ||
       visualAnnotationReferences.length > 0;
-    const showStopButton = canStopAgent && !hasDraft && !isArchived && !scheduled.at;
+    const showStopButton = canStopAgent && !hasDraft && !isArchived && !scheduled.at && !queueEdit;
     const isSendActionDisabled =
       !isVisible ||
       submissionPending ||
@@ -2246,19 +3111,19 @@ export const SessionChatInputArea = memo(
     });
     const skillAgent = useMemo(
       () =>
-        !isArchived && session.cliType && session.agentType
+        !isArchived && activeCliType && activeAgentType
           ? {
-              magpieGatewayUrl: quotaConfig?.magpieGatewayUrl,
-              cliType: session.cliType,
-              agentType: session.agentType,
+              magpieGatewayUrl: effectiveQuotaConfig?.magpieGatewayUrl,
+              cliType: activeCliType,
+              agentType: activeAgentType,
               machineId: session.machineId,
             }
           : undefined,
       [
-        quotaConfig?.magpieGatewayUrl,
+        activeAgentType,
+        activeCliType,
+        effectiveQuotaConfig?.magpieGatewayUrl,
         isArchived,
-        session.agentType,
-        session.cliType,
         session.machineId,
       ]
     );
@@ -2280,6 +3145,10 @@ export const SessionChatInputArea = memo(
           id: image.localId,
           name: image.file.name,
           previewUrl: image.previewUrl,
+          sizeLabel: formatFileSize(
+            image.uploaded?.sizeBytes ?? image.localAttachment?.sizeBytes ?? image.file.size
+          ),
+          source: image.source,
           status: image.status,
           progress: image.progress,
           error: image.error,
@@ -2291,30 +3160,84 @@ export const SessionChatInputArea = memo(
         pendingFiles.map((file) => ({
           id: file.localId,
           name: file.file.name,
-          sizeLabel: formatFileSize(file.file.size),
+          sizeLabel: formatFileSize(
+            file.uploaded?.sizeBytes ?? file.localAttachment?.sizeBytes ?? file.file.size
+          ),
+          source: file.source,
           status: file.status,
           progress: file.progress,
           error: file.error,
         })),
       [pendingFiles]
     );
+    const queueEditExtraAttachmentItems = useMemo<
+      ComposerAttachmentMentionItem[] | undefined
+    >(() => {
+      if (!queueEdit) return undefined;
+      const items: ComposerAttachmentMentionItem[] = [];
+      for (const block of queueEdit.keptBlocks) {
+        if (block.type !== 'image' && block.type !== 'file' && block.type !== 'local_attachment') {
+          continue;
+        }
+        const attachmentIndex = items.length;
+        const isImage =
+          block.type === 'image' || (block.type === 'local_attachment' && block.kind === 'image');
+        items.push({
+          id: getKeptAttachmentMentionId(block),
+          kind: isImage ? 'image' : 'file',
+          name: block.fileName ?? `image-${attachmentIndex + 1}.png`,
+          sizeLabel: formatFileSize(block.sizeBytes),
+          ordinal: attachmentIndex + 1,
+          attachmentIndex,
+          source: 'restored',
+        });
+      }
+      return items.length > 0 ? items : undefined;
+    }, [queueEdit]);
+    const queueEditWithInlineCleanup = useMemo<SessionComposerQueueEdit | null>(() => {
+      if (!queueEdit) return null;
+      return {
+        ...queueEdit,
+        onRemoveKeptBlock: (index: number) => {
+          const removed = queueEdit.keptBlocks[index];
+          if (
+            removed &&
+            (removed.type === 'image' ||
+              removed.type === 'file' ||
+              removed.type === 'local_attachment')
+          ) {
+            mentionActionsRef.current?.removeAttachmentMentions(
+              getKeptAttachmentMentionId(removed)
+            );
+          }
+          queueEdit.onRemoveKeptBlock(index);
+        },
+      };
+    }, [queueEdit]);
     /* Mobile consolidates every run knob (model / reasoning / permission
        mode / agent / Plan / Fast) into ONE compact button that opens the
        run-config sheet — the footer just holds that button next to the +
        menu. Same control is used by the mobile new-chat sheet. */
-    const mobileAgentSelection =
-      session.agentConfigId && session.machineId
-        ? { agentId: session.agentConfigId, machineId: session.machineId }
+    const composerAgentSelection =
+      activeAgentConfigId && session.machineId
+        ? { agentId: activeAgentConfigId, machineId: session.machineId }
         : null;
+    const allowedAgentMachineIds = useMemo(
+      () => (session.machineId ? [session.machineId] : []),
+      [session.machineId]
+    );
     /* Existing Sessions use their exact machine/provider, run-config-only Role control.
        A not-yet-created child-tab draft supplies its own complete new-Session
        control instead. The row is NOT gated on `isEmptyConversation`: these
        values stay changeable every turn in an existing conversation too. */
     const [agentRoleEditor, setAgentRoleEditor] = useState<AgentRoleEditorState | null>(null);
     const { roles: accessibleAgentRoles } = useWorkspaceAgentRoles();
+    const sessionMachineMetaMap = useAtomValue(getMachineMetaMapAtom);
+    const sessionOnlineMachineResources = useAtomValue(onlineMachineResourcesAtom);
     workspaceAgentRolesRef.current = accessibleAgentRoles;
     const sessionAgentRole = useSessionAgentRole({
       sessionId: session.id,
+      selectionScope: agentRoleSelectionScope,
       provenanceRoleId: session.agentRoleId,
       provenanceRoleRevision: session.agentRoleRevision,
       durableRoleId: durableAgentRoleId,
@@ -2323,7 +3246,7 @@ export const SessionChatInputArea = memo(
       durableKnownSourceTurnKeys: durableAgentRoleKnownTurnKeys,
       durableRoleReady: durableAgentRoleReady,
       machineId: session.machineId,
-      agentConfigId: session.agentConfigId,
+      agentConfigId: activeAgentConfigId,
       modelOptions,
       selectedModelId,
       onModelChange,
@@ -2341,10 +3264,11 @@ export const SessionChatInputArea = memo(
           (item) => item.role.id === effectiveAgentRoleControl.selectedRoleId
         )
       : undefined;
-    const agentConfigs = useAtomValue(getAllAgentConfigAtom);
+    const machineAgentConfigs = useAtomValue(getAgentConfigsByMachineAtomFamily(session.machineId));
     const compactPlaceholderName =
       selectedAgentRoleItem?.role.name ??
-      agentConfigs.find((config) => config.id === session.agentConfigId)?.name ??
+      resolvedComposerAgent.target.agentConfig?.name ??
+      machineAgentConfigs.find((config) => config.id === activeAgentConfigId)?.name ??
       null;
     const selectedAgentRoleItemId = selectedAgentRoleItem?.role.id;
     const selectedAgentRoleItemRevision = selectedAgentRoleItem?.role.revision;
@@ -2395,7 +3319,7 @@ export const SessionChatInputArea = memo(
             openAgentRoleEditorForCreate(
               buildAgentRoleFormValueFromRunConfig({
                 machineId: session.machineId,
-                agentConfigId: session.agentConfigId,
+                agentConfigId: activeAgentConfigId,
                 modeId: selectedModeId,
                 modelId: modelOptions.length > 0 ? selectedModelId : null,
                 configOptionValues,
@@ -2408,7 +3332,7 @@ export const SessionChatInputArea = memo(
         modelOptions.length,
         selectedModelId,
         selectedModeId,
-        session.agentConfigId,
+        activeAgentConfigId,
         session.machineId,
         effectiveAgentRoleControl,
       ]
@@ -2418,14 +3342,12 @@ export const SessionChatInputArea = memo(
       const selectedRole = effectiveAgentRoleControl.items.find(
         (item) => item.role.id === effectiveAgentRoleControl.selectedRoleId
       )?.role;
-      if (!selectedRole) return false;
-      const { source } = resolvePermissionModeFace({
+      return isPermissionModePinnedByRole(selectedRole, {
         modeOptions,
         selectedModeId,
         configOptionSelectors,
         configOptionValues,
       });
-      return doesAgentRolePinPermissionMode(selectedRole, source);
     }, [
       configOptionSelectors,
       configOptionValues,
@@ -2437,10 +3359,10 @@ export const SessionChatInputArea = memo(
     const mobileFooterSelectorNode = isMobile ? (
       <MobileSessionRunConfig
         disabled={submissionPending}
-        agentSelection={mobileAgentSelection}
-        allowedMachineIds={session.machineId ? [session.machineId] : []}
-        agentLocked={!isEmptyConversation}
-        onAgentConfigChange={onAgentConfigChange}
+        agentSelection={composerAgentSelection}
+        allowedMachineIds={allowedAgentMachineIds}
+        agentLockMode={resolvedAgentLockMode}
+        onAgentConfigChange={resolvedOnAgentConfigChange}
         modelOptions={modelOptions}
         selectedModelId={selectedModelId}
         onModelChange={onModelChange}
@@ -2450,14 +3372,10 @@ export const SessionChatInputArea = memo(
         configOptionSelectors={configOptionSelectors}
         configOptionValues={configOptionValues}
         onConfigOptionChange={onConfigOptionChange}
-        fallbackAgent={{ cliType: session.cliType, agentType: session.agentType }}
+        fallbackAgent={{ cliType: activeCliType, agentType: activeAgentType }}
         agentRoles={agentRolesProp}
       />
     ) : null;
-    const desktopAgentMachineIds = useMemo(
-      () => (session.machineId ? [session.machineId] : undefined),
-      [session.machineId]
-    );
     /* Desktop mirrors the mobile consolidation with TWO buttons: one
        run-config dropdown (agent/model/reasoning submenus + Plan/Fast
        toggles) and a standalone permission-mode button showing the full
@@ -2472,15 +3390,11 @@ export const SessionChatInputArea = memo(
               ? t('sessions.sendConfigLocked', 'Configuration is locked while sending')
               : undefined
           }
-          agentSelection={
-            session.agentConfigId && session.machineId
-              ? { agentId: session.agentConfigId, machineId: session.machineId }
-              : null
-          }
-          allowedMachineIds={desktopAgentMachineIds}
-          agentLocked={!isEmptyConversation}
-          fallbackAgent={{ cliType: session.cliType, agentType: session.agentType }}
-          onAgentConfigChange={onAgentConfigChange}
+          agentSelection={composerAgentSelection}
+          allowedMachineIds={allowedAgentMachineIds}
+          agentLockMode={resolvedAgentLockMode}
+          fallbackAgent={{ cliType: activeCliType, agentType: activeAgentType }}
+          onAgentConfigChange={resolvedOnAgentConfigChange}
           modelOptions={modelOptions}
           selectedModelId={selectedModelId}
           onModelChange={onModelChange}
@@ -2500,6 +3414,7 @@ export const SessionChatInputArea = memo(
             configOptionSelectors={configOptionSelectors}
             configOptionValues={configOptionValues}
             onConfigOptionChange={onConfigOptionChange}
+            permissionDefault={permissionDefault}
           />
         )}
       </>
@@ -2512,12 +3427,17 @@ export const SessionChatInputArea = memo(
       configOptionSelectors,
       configOptionValues,
     });
+    const desktopFooterBudget = useDesktopComposerFooterBudget(!isMobile);
     const footerSelectorNode = (
-      <div {...stylex.props(styles.footerSelectors)}>
+      <div
+        ref={isMobile ? undefined : desktopFooterBudget.rowRef}
+        {...stylex.props(styles.footerSelectors)}
+      >
         {/* Mobile: run-config button is w-full inside this flex-1 slot so the
             model label can shrink. Desktop: two trigger buttons sit natural-
             width with gap (fragment children of this flex row). */}
         <div
+          ref={isMobile ? undefined : desktopFooterBudget.controlsRef}
           {...stylex.props(isMobile ? styles.footerSelectorMobile : styles.footerSelectorDesktop)}
         >
           {mobileFooterSelectorNode ?? desktopFooterSelectorNode}
@@ -2526,13 +3446,14 @@ export const SessionChatInputArea = memo(
           onRefreshQuota={refreshQuota}
           contextWindowUsage={session.contextWindowUsage}
           rateLimits={rateLimits}
-          agentType={session.agentType}
-          agentConfigId={session.agentConfigId}
+          agentType={activeAgentType}
+          agentConfigId={activeAgentConfigId}
           modelId={selectedModelId}
           modelLabel={selectedModelLabel}
           isContextCompacting={isContextCompacting}
           showRateLimitWithoutContext
-          showCodexResetForecast={showCodexResetForecast}
+          displayMode={isMobile ? 'compact' : 'desktop-strip'}
+          stripLayoutBudget={isMobile ? undefined : desktopFooterBudget.budget}
           xstyle={isMobile && styles.mobileUsage}
         />
       </div>
@@ -2546,7 +3467,7 @@ export const SessionChatInputArea = memo(
         </div>
       ) : null;
     const freeTurnLimitNoticeNode = freeTurnLimitNotice ? (
-      <div {...stylex.props(styles.freeTurnNotice)}>
+      <div {...stylex.props(styles.amberBannerSurface, styles.freeTurnNotice)}>
         <span>
           {t('sessions.freeTurnLimitNotice', {
             current: numberFormatter.format(freeTurnLimitNotice.current),
@@ -2556,7 +3477,7 @@ export const SessionChatInputArea = memo(
         {freeTurnLimitNotice.onUpgrade ? (
           <button
             type="button"
-            {...stylex.props(styles.freeTurnUpgrade)}
+            {...stylex.props(styles.amberBannerLink, styles.freeTurnUpgrade)}
             onClick={freeTurnLimitNotice.onUpgrade}
           >
             {t('sessions.freeTurnLimitUpgrade')}
@@ -2565,42 +3486,22 @@ export const SessionChatInputArea = memo(
       </div>
     ) : null;
     /* Keep desktop actions compact while preserving the mobile touch target. */
-    const primaryActionNode =
-      isArchived && onRestoreSession ? (
+    const primaryActionNode = queueEdit ? (
+      <span {...stylex.props(styles.queueEditActions)}>
         <Button
+          data-testid="composer-queue-edit-cancel"
           type="button"
           variant="secondary"
           size={isMobile ? 'medium' : 'small'}
-          disabled={restoring}
-          onClick={() => void handleRestore()}
-        >
-          {restoring ? <Spinner size="small" /> : null}
-          {t('archive.restore', 'Restore session')}
-        </Button>
-      ) : showStopButton ? (
-        <Button
-          onClick={() => {
-            void onStop();
-          }}
-          variant="solid"
-          size={isMobile ? 'medium' : 'small'}
           shape="pill"
-          icon
-          aria-label={t('sessions.stop')}
-          className={stylex.props(composerActionButtonTheme).className}
-          xstyle={styles.primaryAction}
+          onClick={cancelQueueEdit}
+          onMouseDown={(event) => event.preventDefault()}
+          disabled={submissionPending}
         >
-          <span
-            {...stylex.props(
-              styles.stopGlyph,
-              isMobile ? styles.stopGlyphMobile : styles.stopGlyphDesktop
-            )}
-            aria-hidden="true"
-          />
+          {t('common.cancel', 'Cancel')}
         </Button>
-      ) : (
         <Button
-          data-testid="composer-send"
+          data-testid="composer-queue-edit-save"
           type="button"
           icon
           variant="solid"
@@ -2611,24 +3512,81 @@ export const SessionChatInputArea = memo(
           }}
           onMouseDown={(event) => event.preventDefault()}
           disabled={!hasSendableContent || isSendActionDisabled}
-          aria-label={
-            isExternalHistoryRefreshing && externalHistorySyncLabel
-              ? externalHistorySyncLabel
-              : t('sessions.send')
-          }
+          aria-label={t('sessions.messageQueue.saveEdit', 'Save changes (Enter)')}
           className={stylex.props(composerActionButtonTheme).className}
           xstyle={styles.primaryAction}
         >
-          {submissionPending || isExternalHistoryRefreshing ? (
+          {submissionPending ? (
             <Spinner size={isMobile ? 'medium' : 'small'} />
           ) : (
-            <ArrowUp {...stylex.props(isMobile ? styles.sendIconMobile : styles.sendIconDesktop)} />
+            <Check {...stylex.props(isMobile ? styles.sendIconMobile : styles.sendIconDesktop)} />
           )}
         </Button>
-      );
+      </span>
+    ) : isArchived && onRestoreSession ? (
+      <Button
+        type="button"
+        variant="secondary"
+        size={isMobile ? 'medium' : 'small'}
+        disabled={restoring}
+        onClick={() => void handleRestore()}
+      >
+        {restoring ? <Spinner size="small" /> : null}
+        {t('archive.restore', 'Restore session')}
+      </Button>
+    ) : showStopButton ? (
+      <Button
+        data-testid="composer-stop"
+        onClick={() => {
+          void onStop();
+        }}
+        variant="solid"
+        size={isMobile ? 'medium' : 'small'}
+        shape="pill"
+        icon
+        aria-label={t('sessions.stop')}
+        className={stylex.props(composerActionButtonTheme).className}
+        xstyle={styles.primaryAction}
+      >
+        <span
+          {...stylex.props(
+            styles.stopGlyph,
+            isMobile ? styles.stopGlyphMobile : styles.stopGlyphDesktop
+          )}
+          aria-hidden="true"
+        />
+      </Button>
+    ) : (
+      <Button
+        data-testid="composer-send"
+        type="button"
+        icon
+        variant="solid"
+        size={isMobile ? 'medium' : 'small'}
+        shape="pill"
+        onClick={() => {
+          void sendMessage();
+        }}
+        onMouseDown={(event) => event.preventDefault()}
+        disabled={!hasSendableContent || isSendActionDisabled}
+        aria-label={
+          isExternalHistoryRefreshing && externalHistorySyncLabel
+            ? externalHistorySyncLabel
+            : t('sessions.send')
+        }
+        className={stylex.props(composerActionButtonTheme).className}
+        xstyle={styles.primaryAction}
+      >
+        {submissionPending || isExternalHistoryRefreshing ? (
+          <Spinner size={isMobile ? 'medium' : 'small'} />
+        ) : (
+          <ArrowUp {...stylex.props(isMobile ? styles.sendIconMobile : styles.sendIconDesktop)} />
+        )}
+      </Button>
+    );
 
     const scheduledAction =
-      scheduled.at && scheduled.available && !isArchived && !submissionPending
+      scheduled.at && scheduled.available && !isArchived && !submissionPending && !queueEdit
         ? {
             label: t('scheduledMessage.composerAction', {
               time: formatUpcoming(
@@ -2647,6 +3605,178 @@ export const SessionChatInputArea = memo(
        footer — that footer now holds a single `MobileSessionRunConfig`
        button that opens the run-config sheet (which owns its own picker
        coordinator). So the composer renders the same on both platforms. */
+    const desktopSlashHubController = useMemo<SlashHubController | undefined>(() => {
+      if (isMobile || isArchived || submissionPending) return undefined;
+
+      const { agentLocked, presetLocked } = resolveRunConfigAgentLock({
+        agentLockMode: resolvedAgentLockMode,
+        hasChangeHandler: resolvedOnAgentConfigChange != null,
+        optionCount: machineAgentConfigs.length,
+      });
+
+      const runConfigParts = buildSlashHubRunConfigParts({
+        modelOptions,
+        selectedModelId,
+        onModelChange,
+        modeOptions,
+        selectedModeId,
+        onModeChange,
+        configOptionSelectors: configOptionSelectors ?? [],
+        configOptionValues,
+        onConfigOptionChange,
+        permissionLockedByRole: selectedAgentRolePinsPermissionMode,
+        presetLocked,
+      });
+
+      const agentOptions = buildSlashHubAgentOptions({
+        agentConfigs: machineAgentConfigs,
+        agentSelection: composerAgentSelection,
+        machineMetaMap: sessionMachineMetaMap,
+        onlineMachineResources: sessionOnlineMachineResources,
+        selectedModelId,
+      });
+
+      const currentAgentConfig =
+        resolvedComposerAgent.target.agentConfig ??
+        machineAgentConfigs.find((cfg) => cfg.id === activeAgentConfigId) ??
+        null;
+
+      const sessionRoleAvailabilityById = new Map(
+        effectiveAgentRoleControl.items.map((item) => [item.role.id, item.availability])
+      );
+      const roleItems = buildSlashHubRoleItems({
+        surface: 'session',
+        roles: accessibleAgentRoles,
+        currentMachineId: session.machineId,
+        agentConfigs: machineAgentConfigs,
+        machineMetaMap: sessionMachineMetaMap,
+        onlineMachineResources: sessionOnlineMachineResources,
+        resolveAvailability: (role) =>
+          sessionRoleAvailabilityById.get(role.id) ?? {
+            kind: 'unavailable',
+            reason: 'machine_offline',
+          },
+        t,
+      });
+
+      const usageSummary = resolveAgentQuotaSummary({
+        rateLimits,
+        agentType: activeAgentType,
+        agentConfigId: activeAgentConfigId,
+        modelId: selectedModelId,
+      });
+      const contextData = getContextWindowUsageData(session.contextWindowUsage);
+
+      const captureUndoSnapshot = () => {
+        const prevAgent = composerAgentSelection;
+        const prevModelId = selectedModelId;
+        const prevModeId = selectedModeId;
+        const prevConfigValues = { ...(configOptionValues ?? {}) };
+        const prevRoleId = effectiveAgentRoleControl.selectedRoleId;
+        const prevMcpIds = mcp ? [...mcp.selectedIds] : null;
+        return () => {
+          if (prevAgent && resolvedOnAgentConfigChange) {
+            resolvedOnAgentConfigChange(prevAgent);
+          }
+          if (prevRoleId) {
+            effectiveAgentRoleControl.onSelect(prevRoleId);
+          } else {
+            effectiveAgentRoleControl.onSelect(null);
+            if (prevModelId) onModelChange?.(prevModelId);
+            if (prevModeId) onModeChange?.(prevModeId);
+            for (const [cfgId, cfgVal] of Object.entries(prevConfigValues)) {
+              onConfigOptionChange?.(cfgId, cfgVal);
+            }
+          }
+          if (prevMcpIds && mcp) {
+            mcp.onSelectedIdsChange(prevMcpIds);
+          }
+        };
+      };
+
+      const sessionMachineMeta = sessionMachineMetaMap.get(session.machineId);
+
+      return {
+        surface: 'session',
+        currentMachineId: session.machineId,
+        currentMachineName: sessionMachineMeta?.name ?? null,
+        currentMachineResources: sessionOnlineMachineResources.get(session.machineId) ?? null,
+        agent: {
+          currentConfig: currentAgentConfig,
+          locked: agentLocked,
+          options: agentOptions,
+          onSelect: (selection) => resolvedOnAgentConfigChange?.(selection),
+        },
+        ...runConfigParts,
+        usage: {
+          summary: usageSummary,
+          contextUsedPercent: contextData?.usedPercentage ?? null,
+          onRefresh: refreshQuota,
+        },
+        roles: {
+          activeRoleId: effectiveAgentRoleControl.selectedRoleId,
+          activeRoleName: selectedAgentRoleItem?.role.name ?? null,
+          items: roleItems,
+          onSelectRole: (roleItem) => {
+            if (!roleItem.selectable) return;
+            effectiveAgentRoleControl.onSelect(roleItem.role.id);
+          },
+        },
+        mcp,
+        sessionActions: slashHubSessionActions,
+        cloudMachine: slashHubCloudMachine,
+        onAttach: attachmentAddEnabled ? handleAttachmentAddClick : undefined,
+        schedule:
+          (scheduled.available || scheduled.featureUnavailable) && !isArchived && !queueEdit
+            ? scheduled.disabledReason
+              ? { status: 'unavailable', reason: scheduled.disabledReason }
+              : { status: 'available', onRun: scheduled.openPicker }
+            : undefined,
+        captureUndoSnapshot,
+      };
+    }, [
+      accessibleAgentRoles,
+      activeAgentConfigId,
+      activeAgentType,
+      attachmentAddEnabled,
+      composerAgentSelection,
+      configOptionSelectors,
+      configOptionValues,
+      effectiveAgentRoleControl,
+      handleAttachmentAddClick,
+      isArchived,
+      isMobile,
+      machineAgentConfigs,
+      mcp,
+      modeOptions,
+      modelOptions,
+      onConfigOptionChange,
+      onModeChange,
+      onModelChange,
+      queueEdit,
+      rateLimits,
+      refreshQuota,
+      resolvedAgentLockMode,
+      resolvedComposerAgent.target.agentConfig,
+      resolvedOnAgentConfigChange,
+      scheduled.available,
+      scheduled.disabledReason,
+      scheduled.featureUnavailable,
+      scheduled.openPicker,
+      selectedAgentRoleItem?.role.name,
+      selectedAgentRolePinsPermissionMode,
+      selectedModeId,
+      selectedModelId,
+      session.contextWindowUsage,
+      session.machineId,
+      sessionMachineMetaMap,
+      sessionOnlineMachineResources,
+      slashHubCloudMachine,
+      slashHubSessionActions,
+      submissionPending,
+      t,
+    ]);
+
     const composerNode = (
       <ChatComposer
         tone={tone}
@@ -2710,15 +3840,17 @@ export const SessionChatInputArea = memo(
             ? undefined
             : (id) => {
                 const image = pendingImages.find((entry) => entry.localId === id);
-                if (image && image.status !== 'uploading')
+                if (image && image.status !== 'uploading' && image.file.size > 0)
                   setImageMarkup({ sessionId: session.id, id, file: image.file });
               }
         }
         onImageRetry={submissionPending || isArchived ? undefined : handleRetryImage}
         fileItems={submissionPending ? [] : fileItems}
+        extraAttachmentMentionItems={submissionPending ? undefined : queueEditExtraAttachmentItems}
         mcp={mcp}
+        slashHub={desktopSlashHubController}
         onScheduleSend={
-          (scheduled.available || scheduled.featureUnavailable) && !isArchived
+          (scheduled.available || scheduled.featureUnavailable) && !isArchived && !queueEdit
             ? scheduled.openPicker
             : undefined
         }
@@ -2739,6 +3871,19 @@ export const SessionChatInputArea = memo(
         autoResize
         maxRows={11}
         focusOnContainerClick
+        headerStrip={
+          queueEditWithInlineCleanup ? (
+            <QueueEditBanner
+              sessionId={session.id}
+              edit={queueEditWithInlineCleanup}
+              key={queueEditWithInlineCleanup.cid}
+              onDelete={onQueueEditDelete}
+              disabled={submissionPending}
+            />
+          ) : pendingAgentSwitch ? (
+            <AgentSwitchBanner switchInfo={pendingAgentSwitch} />
+          ) : undefined
+        }
       />
     );
 
@@ -2757,6 +3902,12 @@ export const SessionChatInputArea = memo(
           }
         }}
       >
+        {workspaceId && isVisible && !isArchived && (
+          <PluginComposerActions
+            {...eventRefs(workspaceId, session)}
+            appendToDraft={appendPluginDraft}
+          />
+        )}
         <SessionMetaIdentityMarker sessionId={session.id} isVisible={isVisible} />
         {/* The Role editor is a Dialog, so it is hosted OUT here rather than
             inside the run-config menu or the mobile drawer, where it would
@@ -2804,6 +3955,35 @@ export const SessionChatInputArea = memo(
             />
           ) : null}
           {composerNode}
+          {mcpAttention ? (
+            <McpSendAttentionDialog
+              request={mcpAttentionRequest}
+              onCancel={() => setMcpAttentionRequest(null)}
+              onOpenSettings={(serverId) => {
+                setMcpAttentionRequest(null);
+                mcpAttention.openSettings(serverId as McpServerId);
+              }}
+              onWithout={() => {
+                const request = mcpAttentionRequest;
+                setMcpAttentionRequest(null);
+                if (!request) return;
+                const blocked = new Set(request.issues.map((issue) => issue.serverId));
+                void sendMessage({
+                  ...request.options,
+                  mcpServerIds: (request.options.mcpServerIds ?? []).filter(
+                    (id) => !blocked.has(id)
+                  ),
+                  mcpAttentionAcknowledged: true,
+                });
+              }}
+              onContinue={() => {
+                const request = mcpAttentionRequest;
+                setMcpAttentionRequest(null);
+                if (request)
+                  void sendMessage({ ...request.options, mcpAttentionAcknowledged: true });
+              }}
+            />
+          ) : null}
           {imageMarkup?.sessionId === session.id && !isArchived && !submissionPending ? (
             <PendingImageMarkupDialog
               key={imageMarkup.id}
@@ -2838,15 +4018,19 @@ export const SessionChatInputArea = memo(
                           ...image,
                           file: selection.image!,
                           previewUrl,
+                          ownsPreviewUrl: true,
                           status: 'draft',
                           progress: 0,
                           error: undefined,
                           uploaded: undefined,
+                          localAttachment: undefined,
                         }
                       : image
                   )
                 );
-                URL.revokeObjectURL(original.previewUrl);
+                if (original.ownsPreviewUrl !== false && original.previewUrl) {
+                  URL.revokeObjectURL(original.previewUrl);
+                }
                 setImageMarkup(null);
                 return true;
               }}

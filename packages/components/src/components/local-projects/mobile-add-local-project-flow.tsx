@@ -18,7 +18,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { Spinner } from '@/ui/spinner';
 import type { LocalProjectBrowseDirectoryEntry } from '@lody/shared';
 import { Badge } from '@lody/ui/badge';
@@ -30,6 +30,7 @@ import {
   RemoteDirectoryNewFolderControl,
 } from './remote-directory-new-folder-control';
 import {
+  canAddProjectsToPickerMachine,
   describeBrowseError,
   getTailPriorityBreadcrumbs,
   splitBreadcrumbs,
@@ -37,6 +38,7 @@ import {
   type RemoteDirectoryPickerArgs,
   type RemoteDirectoryPickerController,
 } from './use-remote-directory-picker';
+import { formatLocalProjectMachineSubtitle } from './local-project-machine-options';
 import { localProjectsSurface as surface } from './surface';
 
 const styles = stylex.create({
@@ -135,11 +137,11 @@ function MobileMachineList({ controller: c }: { controller: RemoteDirectoryPicke
         <div role="alert" {...stylex.props(surface.notice)}>
           <Lock {...stylex.props(surface.noticeGlyph)} aria-hidden />
           <span>
-            {c.blockedMachine.ownerName
+            {c.blockedMachine.ownership.kind === 'teammate' && c.blockedMachine.ownership.ownerName
               ? t(
                   'localProjects.add.ownerRequired',
                   'This machine belongs to {{owner}}. Only {{owner}} can add a project from it.',
-                  { owner: c.blockedMachine.ownerName }
+                  { owner: c.blockedMachine.ownership.ownerName }
                 )
               : t(
                   'localProjects.add.ownerRequiredUnknown',
@@ -148,63 +150,57 @@ function MobileMachineList({ controller: c }: { controller: RemoteDirectoryPicke
           </span>
         </div>
       ) : null}
-      {c.machines.map((machine, index) => (
-        <Fragment key={machine.id}>
-          {index > 0 ? <div {...stylex.props(surface.separator)} aria-hidden /> : null}
-          <button
-            type="button"
-            disabled={machine.canAddProjects && !machine.online}
-            aria-disabled={machine.canAddProjects && !machine.online}
-            onClick={() => c.selectMachine(machine.id)}
-            {...stylex.props(
-              surface.row,
-              machine.canAddProjects && !machine.online ? surface.rowDisabled : surface.rowActive
-            )}
-          >
-            <MonitorSmartphone {...stylex.props(surface.rowGlyph)} strokeWidth={1.6} />
-            <span {...stylex.props(surface.rowText)}>
-              <span {...stylex.props(surface.rowTitle)}>{machine.name}</span>
-              <span {...stylex.props(surface.rowName)}>
-                {machine.canAddProjects
-                  ? t('localProjects.add.yourMachine', 'Your machine')
-                  : machine.ownerName
-                    ? t('localProjects.add.ownedBy', 'Owned by {{owner}}', {
-                        owner: machine.ownerName,
-                      })
-                    : t(
-                        'localProjects.add.ownedByWorkspaceMember',
-                        'Owned by another workspace member'
-                      )}
-              </span>
-            </span>
-            <span {...stylex.props(surface.rowTrailing)}>
-              <span
-                {...stylex.props(
-                  surface.rowTrailingText,
-                  machine.online ? surface.rowTrailingOnline : undefined
-                )}
-              >
-                {machine.online
-                  ? t('localProjects.add.online', 'Online')
-                  : t('localProjects.add.offline', 'Offline')}
-              </span>
-              {!machine.canAddProjects ? (
-                <span {...stylex.props(surface.rowTrailingNote)}>
-                  {t('localProjects.add.ownerOnly', 'Owner only')}
+      {c.machines.map((machine, index) => {
+        const canAddProjects = canAddProjectsToPickerMachine(machine);
+        return (
+          <Fragment key={machine.id}>
+            {index > 0 ? <div {...stylex.props(surface.separator)} aria-hidden /> : null}
+            <button
+              type="button"
+              disabled={canAddProjects && !machine.online}
+              aria-disabled={canAddProjects && !machine.online}
+              onClick={() => c.selectMachine(machine.id)}
+              {...stylex.props(
+                surface.row,
+                canAddProjects && !machine.online ? surface.rowDisabled : surface.rowActive
+              )}
+            >
+              <MonitorSmartphone {...stylex.props(surface.rowGlyph)} strokeWidth={1.6} />
+              <span {...stylex.props(surface.rowText)}>
+                <span {...stylex.props(surface.rowTitle)}>{machine.name}</span>
+                <span {...stylex.props(surface.rowName)}>
+                  {formatLocalProjectMachineSubtitle(machine, t)}
                 </span>
-              ) : null}
-            </span>
-            {machine.canAddProjects ? (
-              <ChevronRight
-                {...stylex.props(surface.rowChevron, !machine.online && surface.rowChevronHidden)}
-                aria-hidden
-              />
-            ) : (
-              <Lock {...stylex.props(surface.rowLock)} aria-hidden />
-            )}
-          </button>
-        </Fragment>
-      ))}
+              </span>
+              <span {...stylex.props(surface.rowTrailing)}>
+                <span
+                  {...stylex.props(
+                    surface.rowTrailingText,
+                    machine.online ? surface.rowTrailingOnline : undefined
+                  )}
+                >
+                  {machine.online
+                    ? t('localProjects.add.online', 'Online')
+                    : t('localProjects.add.offline', 'Offline')}
+                </span>
+                {!canAddProjects ? (
+                  <span {...stylex.props(surface.rowTrailingNote)}>
+                    {t('localProjects.add.ownerOnly', 'Owner only')}
+                  </span>
+                ) : null}
+              </span>
+              {canAddProjects ? (
+                <ChevronRight
+                  {...stylex.props(surface.rowChevron, !machine.online && surface.rowChevronHidden)}
+                  aria-hidden
+                />
+              ) : (
+                <Lock {...stylex.props(surface.rowLock)} aria-hidden />
+              )}
+            </button>
+          </Fragment>
+        );
+      })}
     </div>
   );
 }
@@ -397,6 +393,14 @@ function MobileBrowse({ controller: c }: { controller: RemoteDirectoryPickerCont
       {/* Footer — the creation form appears only after invoking the path-bar action. */}
       <div {...stylex.props(surface.footer)}>
         <RemoteDirectoryNewFolderControl controller={c} />
+        {c.homeFolderConfirmPending ? (
+          <p role="alert" {...stylex.props(surface.footerWarning)}>
+            {t(
+              'localProjects.add.homeFolderWarning',
+              'This is your home folder. An agent working here can reach all of your files. Open the folder you want to work in, or press again to use the home folder anyway.'
+            )}
+          </p>
+        ) : null}
         {c.addError ? <p {...stylex.props(surface.footerError)}>{c.addError}</p> : null}
         <Button
           type="button"
@@ -406,7 +410,9 @@ function MobileBrowse({ controller: c }: { controller: RemoteDirectoryPickerCont
           onClick={() => void c.addCurrentFolder()}
         >
           {c.adding ? <Spinner {...stylex.props(surface.glyphMd)} /> : null}
-          {t('localProjects.add.useThisFolder', 'Add')}
+          {c.homeFolderConfirmPending
+            ? t('localProjects.add.addHomeFolderAnyway', 'Add home folder anyway')
+            : t('localProjects.add.useThisFolder', 'Add')}
         </Button>
       </div>
     </>

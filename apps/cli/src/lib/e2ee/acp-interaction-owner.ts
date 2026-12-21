@@ -8,7 +8,7 @@ import {
   e2eeAcpInteractionInputContext,
   e2eeAcpInteractionResponseContext,
 } from '@lody/shared/e2ee-rpc';
-import type { RpcSecretEnvelope, RpcSecretPublicKey } from '@lody/shared';
+import type { RpcSecretEnvelopeV2, RpcSecretPublicKeyV2 } from '@lody/shared';
 
 type Params = z.infer<typeof E2eeAcpInteractionParamsSchema>;
 type Start = Extract<Params, { action: 'start' }>;
@@ -20,8 +20,10 @@ type Context = {
   authority?: { isCurrent(): boolean; signal: AbortSignal };
 };
 type Recipient = {
-  publicKey: RpcSecretPublicKey;
-  decrypt(envelope: RpcSecretEnvelope, context: string): Promise<string>;
+  publicKey: RpcSecretPublicKeyV2;
+  decrypt(envelope: RpcSecretEnvelopeV2, context: string): Promise<string>;
+  /** Zeroes the seed; called whenever the session drops its recipient. */
+  dispose(): void;
 };
 type Work = { result: Promise<unknown>; cancel(): Promise<void> | void };
 
@@ -56,7 +58,11 @@ export function createAcpInteractionOwner(options: {
   workspaceId: string;
   machineId: string;
   createRecipient(): Promise<Recipient>;
-  encrypt(key: RpcSecretPublicKey, plaintext: string, context: string): Promise<RpcSecretEnvelope>;
+  encrypt(
+    key: RpcSecretPublicKeyV2,
+    plaintext: string,
+    context: string
+  ): Promise<RpcSecretEnvelopeV2>;
   start(args: {
     requestId: string;
     configId: Start['configId'];
@@ -85,7 +91,12 @@ export function createAcpInteractionOwner(options: {
   if (!Number.isFinite(closeTimeout) || closeTimeout <= 0 || closeTimeout > 30_000)
     throw new Error('e2ee_acp_invalid_close_timeout');
   let closed = false;
+  const dropRecipient = (session: Session) => {
+    session.recipient?.dispose();
+    session.recipient = undefined;
+  };
   const remove = (id: string, session: Session) => {
+    dropRecipient(session);
     if (session.authority && session.onRevoke)
       session.authority.signal.removeEventListener('abort', session.onRevoke);
     if (sessions.get(id) === session) sessions.delete(id);
@@ -97,7 +108,7 @@ export function createAcpInteractionOwner(options: {
         session.progress = [];
         session.progressBytes = 0;
         session.result = undefined;
-        session.recipient = undefined;
+        dropRecipient(session);
       }
       return;
     }
@@ -105,7 +116,7 @@ export function createAcpInteractionOwner(options: {
     session.progress = [];
     session.progressBytes = 0;
     session.result = undefined;
-    session.recipient = undefined;
+    dropRecipient(session);
     session.controller.abort();
     if (session.work)
       void Promise.resolve()
@@ -129,7 +140,7 @@ export function createAcpInteractionOwner(options: {
         session.progress = [];
         session.progressBytes = 0;
         session.result = undefined;
-        session.recipient = undefined;
+        dropRecipient(session);
       }
     }
     return current;
@@ -236,7 +247,7 @@ export function createAcpInteractionOwner(options: {
           if (now() >= context.expiresAt) throw new Error('e2ee_acp_start_expired');
           if (!checkAuthority(session)) throw new Error('e2ee_acp_authority_revoked');
           if (closed || session.state !== 'running') {
-            session.recipient = undefined;
+            dropRecipient(session);
             session.settled = true;
             expire(id, session);
             return reply(id, session, context);
@@ -365,7 +376,7 @@ export function createAcpInteractionOwner(options: {
                 try {
                   session.result = bounded(result);
                   session.state = 'completed';
-                  session.recipient = undefined;
+                  dropRecipient(session);
                 } catch {
                   stop(session, 'cancelled');
                 }
@@ -422,16 +433,23 @@ export function createAcpInteractionOwner(options: {
         session.submitted.add(params.interactionId);
         let invoked = false;
         try {
-          const input = await session.recipient.decrypt(
-            params.inputEnvelope,
-            e2eeAcpInteractionInputContext({
-              workspaceId: options.workspaceId,
-              machineId: options.machineId,
-              requesterDevice: session.requester,
-              interactionRequestId: id,
-              interactionId: params.interactionId,
-            })
-          );
+          const input = await session.recipient
+            .decrypt(
+              params.inputEnvelope,
+              e2eeAcpInteractionInputContext({
+                workspaceId: options.workspaceId,
+                machineId: options.machineId,
+                requesterDevice: session.requester,
+                interactionRequestId: id,
+                interactionId: params.interactionId,
+              })
+            )
+            .catch((cause: unknown) => {
+              // Revocation or cancellation disposes the recipient under a pending decrypt.
+              if (!checkAuthority(session)) throw new Error('e2ee_acp_authority_revoked');
+              if (session.state !== 'running') throw new Error('e2ee_acp_input_unavailable');
+              throw cause;
+            });
           if (!checkAuthority(session)) throw new Error('e2ee_acp_authority_revoked');
           ensureLive(id, session);
           if (session.state !== 'running' || Buffer.byteLength(input) > 65536)

@@ -10,7 +10,11 @@ import {
   isAcpCapabilityCacheEntryCurrent,
   type AcpCapabilityCacheEntry,
 } from '../src/ai';
-import { getModelEffortChoices, resolveDeclaredEffortSupport } from '../src/acp-model-capabilities';
+import {
+  getModelEffortChoices,
+  readAcpModelCapabilitiesMeta,
+  resolveDeclaredEffortSupport,
+} from '../src/acp-model-capabilities';
 
 const entry = (cacheVersion?: number): AcpCapabilityCacheEntry => ({
   cliType: 'builtin',
@@ -296,5 +300,18 @@ describe('declared per-model controls', () => {
     expect(resolveDeclaredEffortSupport(codex, 'haiku')).toEqual({ state: 'unknown' });
     expect(resolveDeclaredEffortSupport(codex, 'empty')).toEqual({ state: 'unsupported' });
     expect(resolveDeclaredEffortSupport(claude, 'undeclared')).toEqual({ state: 'unknown' });
+  });
+
+  it('reads declared model capabilities from both legacy _meta.lody and V2 ai.lody/model_capabilities', () => {
+    const declaration = {
+      version: 1,
+      models: {
+        'gpt-6.2-astra': { effortValues: ['medium', 'high'], fastMode: true },
+      },
+    };
+    expect(readAcpModelCapabilitiesMeta(response(declaration))).toEqual(declaration.models);
+    expect(
+      readAcpModelCapabilitiesMeta({ _meta: { 'ai.lody/model_capabilities': declaration } })
+    ).toEqual(declaration.models);
   });
 });

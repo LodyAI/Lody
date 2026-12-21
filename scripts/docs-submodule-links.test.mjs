@@ -81,12 +81,62 @@ test('document checks retain link diagnostics when the repository index exceeds 
     input: '',
     encoding: 'utf8',
   }).trim();
-  const entries = Array.from({ length: 8000 }, (_, i) =>
-    `100644 ${blob}\tapps/mobile/${'native-source-'.repeat(10)}${i}.swift\n`
+  const entries = Array.from(
+    { length: 8000 },
+    (_, i) => `100644 ${blob}\tapps/mobile/${'native-source-'.repeat(10)}${i}.swift\n`
   ).join('');
   assert.ok(Buffer.byteLength(entries) > 1024 * 1024);
   execFileSync('git', ['update-index', '--index-info'], { cwd: root, input: entries });
 
   const status = await documentStatus(root);
   assert.deepEqual(brokenLinks(status), ['README.md: broken local link missing.md']);
+});
+
+test('AGENTS.md budgets inside uninitialized submodules warn instead of failing', async (t) => {
+  const root = createRepository('# Fixture repository\n');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'scripts/docs'), { recursive: true });
+  writeFileSync(
+    join(root, 'scripts/docs/agents-budgets.json'),
+    JSON.stringify({
+      default: 1200,
+      files: {
+        'packages/adapter/AGENTS.md': 1400,
+      },
+    })
+  );
+
+  const status = await documentStatus(root);
+
+  assert.deepEqual(status.errors, []);
+  assert.ok(
+    status.warnings.some((warning) =>
+      warning.startsWith('1 AGENTS.md budgets inside uninitialized')
+    )
+  );
+});
+
+test('missing AGENTS.md budgets outside uninitialized submodules stay errors', async (t) => {
+  const root = createRepository('# Fixture repository\n');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'scripts/docs'), { recursive: true });
+  writeFileSync(
+    join(root, 'scripts/docs/agents-budgets.json'),
+    JSON.stringify({
+      default: 1200,
+      files: {
+        'packages/missing/AGENTS.md': 1400,
+        'packages/adapter/AGENTS.md': 1400,
+      },
+    })
+  );
+  mkdirSync(join(root, 'packages/adapter'), { recursive: true });
+  execFileSync('git', ['init', '--quiet'], { cwd: join(root, 'packages/adapter') });
+
+  const status = await documentStatus(root);
+
+  assert.equal(
+    status.errors.filter((error) => error.includes('is budgeted but does not exist')).length,
+    2
+  );
 });

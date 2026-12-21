@@ -106,6 +106,10 @@ export type MentionPrepare = (request: {
 /** The custom view of an atomic node; the editor owns its canonical text. */
 interface MentionChip {
   icon?: React.ReactNode;
+  /** Optional custom display label replacing the delimiter-trimmed canonical slice. */
+  label?: React.ReactNode;
+  /** Optional muted secondary metadata rendered after the label. */
+  trailing?: React.ReactNode;
   className?: string;
   /** Canonical prefix omitted from the visible label. @default 1 */
   textPrefixLength?: number;
@@ -155,6 +159,12 @@ interface MentionInsertRequest {
    */
   separate?: boolean;
   suffix?: string;
+  /**
+   * Ranges relative to `text` for prepared content (a Prompt Shortcut body).
+   * When set, `text` is not one mention: these ranges are recorded instead and
+   * `value` is unused, matching a menu commit of a `PreparedMention`.
+   */
+  mentions?: Mention[];
 }
 
 interface MentionSelectionRange {
@@ -774,7 +784,8 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
             suffix: entry.suffix,
             value: entry.value,
             kind: entry.kind,
-            commitRange: true,
+            commitRange: !entry.mentions,
+            mentions: entry.mentions,
           });
         }
         return result;
@@ -786,7 +797,9 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
       setValue((prev) => {
         const next = [...(prev ?? [])];
         for (const entry of requests) {
-          if (!next.includes(entry.value)) next.push(entry.value);
+          for (const inserted of entry.mentions?.map((mention) => mention.value) ?? [entry.value]) {
+            if (!next.includes(inserted)) next.push(inserted);
+          }
         }
         return next;
       });

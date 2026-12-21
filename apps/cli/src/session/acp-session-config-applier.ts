@@ -51,6 +51,7 @@ function shouldSkipFableFastModeDisable(args: {
 type LiveConfigOption = {
   id: string;
   type?: string;
+  currentValue?: unknown;
   options?: ReadonlyArray<{ value?: string; options?: ReadonlyArray<{ value?: string }> }>;
 };
 
@@ -230,41 +231,69 @@ export async function applyAcpSessionRunConfig(args: {
   const targetModelId =
     config.modelId ?? (typeof configOptionModelId === 'string' ? configOptionModelId : undefined);
 
+  const liveModeOption = (agentConfigOptions as readonly LiveConfigOption[]).find(
+    (option) => option.id === modeConfigId
+  );
+  const liveModelOption = (agentConfigOptions as readonly LiveConfigOption[]).find(
+    (option) => option.id === modelConfigId
+  );
+  const hadPendingConfigUpdates = agentClient.hasPendingConfigUpdates?.() === true;
+  const hasPendingConfigUpdates = (): boolean =>
+    hadPendingConfigUpdates || agentClient.hasPendingConfigUpdates?.() === true;
+  let modeChanged = false;
+  let modelChanged = false;
+
   // Modes can change the model, and models can reset model-dependent options.
   // Resolve both representations before applying effort, regardless of key order.
+  // Skip redundant JSON-RPC round-trips when `session/new` already reports the
+  // exact live value and no inbound config notification is pending.
   if (targetModeId) {
     assertNotAborted();
-    try {
-      await agentClient.setSessionMode?.(acpSessionId, targetModeId);
+    if (!hasPendingConfigUpdates() && liveModeOption?.currentValue === targetModeId) {
       confirmedLegacyModeId = targetModeId;
-    } catch (error) {
+    } else {
+      try {
+        await agentClient.setSessionMode?.(acpSessionId, targetModeId);
+        confirmedLegacyModeId = targetModeId;
+        modeChanged = true;
+      } catch (error) {
+        assertNotAborted();
+        recordRejection(
+          `mode=${JSON.stringify(targetModeId)}`,
+          suppressKnownRunConfigWarnings && targetModeId === ACP_PLAN_PERMISSION_MODE_ID
+        );
+        logger.debug(
+          `[${sessionId}] Failed to set ACP mode ${JSON.stringify(targetModeId)}: ${String(error)}`
+        );
+      }
       assertNotAborted();
-      recordRejection(
-        `mode=${JSON.stringify(targetModeId)}`,
-        suppressKnownRunConfigWarnings && targetModeId === ACP_PLAN_PERMISSION_MODE_ID
-      );
-      logger.debug(
-        `[${sessionId}] Failed to set ACP mode ${JSON.stringify(targetModeId)}: ${String(error)}`
-      );
     }
-    assertNotAborted();
   }
   if (targetModelId) {
     assertNotAborted();
-    try {
-      await agentClient.unstable_setSessionModel?.(acpSessionId, targetModelId);
+    const currentModelAfterMode = modeChanged
+      ? ((agentClient.getConfigOptions?.() ?? []) as readonly LiveConfigOption[]).find(
+          (option) => option.id === modelConfigId
+        )?.currentValue
+      : liveModelOption?.currentValue;
+    if (!modeChanged && !hasPendingConfigUpdates() && currentModelAfterMode === targetModelId) {
       confirmedLegacyModelId = targetModelId;
-    } catch (error) {
+    } else {
+      try {
+        await agentClient.unstable_setSessionModel?.(acpSessionId, targetModelId);
+        confirmedLegacyModelId = targetModelId;
+        modelChanged = true;
+      } catch (error) {
+        assertNotAborted();
+        recordRejection(`model=${JSON.stringify(targetModelId)}`, false);
+        logger.debug(
+          `[${sessionId}] Failed to set ACP model ${JSON.stringify(targetModelId)}: ${String(error)}`
+        );
+      }
       assertNotAborted();
-      recordRejection(`model=${JSON.stringify(targetModelId)}`, false);
-      logger.debug(
-        `[${sessionId}] Failed to set ACP model ${JSON.stringify(targetModelId)}: ${String(error)}`
-      );
     }
-    assertNotAborted();
   }
 
-  const liveConfigOptions = (agentClient.getConfigOptions?.() ?? []) as readonly LiveConfigOption[];
   for (const [configId, rawValue] of configOptionEntries) {
     assertNotAborted();
     if (configId === modeConfigId || configId === modelConfigId) {
@@ -273,6 +302,8 @@ export async function applyAcpSessionRunConfig(args: {
     if (shouldSkipFableFastModeDisable({ modelId: targetModelId, configId, value: rawValue })) {
       continue;
     }
+    const liveConfigOptions = (agentClient.getConfigOptions?.() ??
+      []) as readonly LiveConfigOption[];
     const resolvedFast = resolveLiveFastModeValue(configId, rawValue, liveConfigOptions);
     if (resolvedFast.skip) {
       logger.debug(
@@ -281,6 +312,15 @@ export async function applyAcpSessionRunConfig(args: {
       continue;
     }
     const value = resolvedFast.value;
+    const liveOption = liveConfigOptions.find((option) => option.id === configId);
+    if (
+      !modeChanged &&
+      !modelChanged &&
+      !hasPendingConfigUpdates() &&
+      liveOption?.currentValue === value
+    ) {
+      continue;
+    }
     try {
       await agentClient.setSessionConfigOption(acpSessionId, configId, value);
     } catch (error) {

@@ -34,7 +34,7 @@ Translation: current
 | 会话主页面与 Tabs    | [`session-detail`](../../../../packages/components/src/components/sessions/session-detail.tsx)、[`session-tab-bar`](../../../../packages/components/src/components/sessions/session-tab-bar.tsx)、[`desktop-session-detail-layout`](../../../../packages/components/src/components/sessions/desktop-session-detail-layout.tsx)、[`session-side-panel-tab-bar`](../../../../packages/components/src/components/sessions/session-side-panel-tab-bar.tsx)                           |
 | Usage 分享图片编辑器 | [`usage-share-image-dialog`](../../../../packages/components/src/components/settings/usage-share-image-dialog.tsx)、[`usage-share-card`](../../../../packages/components/src/components/settings/usage-share-card.tsx)                                                                                                                                                                                                                                                           |
 
-此次迁移延续[共享视觉提示](../../implemented/simplification/2026-09-26-shared-cues-stylex.zh.md)、[Provider 就绪标记](../../implemented/simplification/2026-09-26-agent-readiness-stylex.zh.md)、[会话控件](../../implemented/simplification/2026-09-26-session-controls-stylex.zh.md)和[就绪标记头像外观](../../implemented/simplification/2026-09-26-agent-readiness-avatar-stylex.zh.md)中的组件本地样式归属、语义 token 复用及原值兼容原则。
+此次迁移延续[共享视觉提示](../../implemented/simplification/2026-09-26-shared-cues-stylex.zh.md)、[Provider 就绪标记](../../implemented/simplification/2026-09-26-agent-readiness-stylex.zh.md)、[会话控件](../../implemented/simplification/2026-09-26-session-controls-stylex.zh.md)和就绪标记头像外观中的组件本地样式归属、语义 token 复用及原值兼容原则。
 
 ## 验证
 

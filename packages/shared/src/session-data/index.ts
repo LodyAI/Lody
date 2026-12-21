@@ -23,6 +23,29 @@ export {
 
 export { createLoroSessionData, type LoroSessionData, type LoroSessionDataOptions } from './loro';
 export {
+  createRemoteLoroHistoryReader,
+  readRemoteHistoryTranscript,
+  readRemoteLatestGoal,
+  type RemoteListField,
+  type RemoteLoroHistoryPort,
+  type RemotePathChange,
+  type RemotePathEvent,
+} from './remote-loro';
+export {
+  createRemoteControlState,
+  createRemoteHistoryCommands,
+  diffJson,
+  RemoteWriteConflictError,
+  RemoteWriteIndeterminateError,
+  RemoteWriteRejectedError,
+  shareObservation,
+  type RemoteControlState,
+  type RemotePatchOp,
+  type RemotePatchPrecondition,
+  type RemoteSessionDocPort,
+} from './remote-document';
+export { engineDocSchemaFromMirror } from './engine-doc-schema';
+export {
   createRoostHistoryReader,
   createRoostSessionData,
   projectRoostSegments,
@@ -35,6 +58,29 @@ export {
   type RoostSessionData,
   type RoostSessionDataOptions,
 } from './roost';
+export {
+  ROOST_MESSAGE_STATE_FORMAT,
+  RoostMessageStatePatchSchema,
+  RoostMessageStateDeltaSchema,
+  applyRoostMessageState,
+  parseRoostPermissionResponse,
+  collectPendingPermissionRequestIds,
+  applyRoostPermissionResponses,
+  projectRoostEntry,
+  isValidEncryptedProposalOutcomeUpdate,
+  preservesImmutableEncryptedUserFields,
+  sanitizeInheritedInvalidRoostFields,
+  isValidRoostBusinessId,
+  isValidRoostPrimaryContent,
+  selectAuthoritativeRoostPrimary,
+  isValidRoostDispatchScalars,
+  jsonStringifyRoostSafe,
+  normalizeRoostSessionEntry,
+  stripMutableUserTurnFields,
+  type RoostMessageStatePatch,
+  type RoostMessageStateDelta,
+  type RoostPermissionResponseRecord,
+} from './roost-message-state';
 
 export * from './history-import';
 
@@ -44,6 +90,14 @@ export {
   historyActionTarget,
   type HistoryAction,
 } from './history-actions';
+
+export {
+  isActivePermissionEntry,
+  canAttachPermissionToEntry,
+  findFallbackPermissionTargetIndex,
+  type PermissionRequestTarget,
+  type PermissionTargetCandidate,
+} from './permission-request';
 
 export {
   findProgressMessageId,
@@ -74,6 +128,7 @@ export {
   summarizeHistoryQuery,
   historyQueryRow,
   selectTranscriptHistoryPositions,
+  selectTranscriptTail,
   selectHistoryActionRows,
   selectAgentHistoryRows,
   type HistoryQueryRow,

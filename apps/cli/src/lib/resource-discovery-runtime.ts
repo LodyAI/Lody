@@ -1,4 +1,5 @@
 import {
+  ACP_CAPABILITY_ROW_FAMILIES,
   getMachineFlockAcpCapabilities,
   getMachineFlockRateLimits,
   MACHINE_PROTOCOL_CAPABILITIES,
@@ -23,10 +24,12 @@ import {
 import type { LoroDocumentManager } from './loro/doc';
 import { readSessionMachineAccess, type DelegatedSessionRequester } from '@/commands/session';
 import { listMergedAgentConfigs } from './agent-config-machine-flock';
+import { openMachineAgentRows } from './machine-agent-rows';
 import { readMachineLocalProjects } from './local-project-meta';
 import { listWorkspaceGitHubRepositoriesForCliToken } from './workspace';
 import { listWorkspaceMcpCatalog } from './workspace-mcp-store';
 import { ResourceDiscovery } from './resource-discovery';
+import type { TurnMentionLookup } from '@/mcp/entity-selector';
 import { getCliPlatformKind } from './cli-platform';
 import { getDaemonWorkspace, getSessionCommandEnvironment } from './session-command-environment';
 
@@ -38,6 +41,7 @@ export async function createResourceDiscovery(args: {
   workspaceId: WorkspaceId;
   delegatedRequester?: DelegatedSessionRequester;
   selectedMcpServerIds?: readonly string[];
+  turnMentions?: TurnMentionLookup;
   offline?: boolean;
   requireFreshCatalogs?: boolean;
   initialCatalogWaitMs?: number;
@@ -65,13 +69,29 @@ export async function createResourceDiscovery(args: {
   const synced = new Set<string>();
   const baselines = new Map<string | undefined, boolean>();
   const machineBaselines = new Map<MachineId, boolean>();
+  const localMachineFlockId = getMachineFlockDocId(workspaceId, auth.machineId);
   const deadline = performance.now() + (args.offline ? 0 : (args.initialCatalogWaitMs ?? 1_000));
+  const hasPersistedCatalog = (id: string | undefined): boolean => {
+    try {
+      return manager.hasPersistedCatalogRemoteState(id);
+    } catch {
+      return false;
+    }
+  };
   async function baseline(id: string | undefined) {
     if (!isDaemon || shouldSync || baselines.has(id)) return;
-    baselines.set(
-      id,
-      await manager.catalogBaselineReady(id, Math.max(0, deadline - performance.now()))
-    );
+    // This daemon is authoritative for its own Machine Flock; never block on cloud catch-up.
+    if (id === localMachineFlockId || (await manager.catalogBaselineReady(id, 0))) {
+      baselines.set(id, true);
+      return;
+    }
+    const persisted = hasPersistedCatalog(id);
+    const remaining = Math.max(0, deadline - performance.now());
+    // Local-first: still wait briefly for fresh remote updates, but cap persisted flocks so one
+    // slow remote room cannot starve cold reads, and fall back to persisted local state as ready.
+    const waitMs = persisted ? Math.min(250, remaining) : remaining;
+    const ready = await manager.catalogBaselineReady(id, waitMs);
+    baselines.set(id, ready || persisted);
   }
   async function sync(id: string) {
     // First-baseline waits share one request budget. Timeout keeps the daemon
@@ -106,6 +126,7 @@ export async function createResourceDiscovery(args: {
     workspaceId,
     userId: args.delegatedRequester?.userId ?? auth.userId,
     selectedMcpServerIds: args.selectedMcpServerIds,
+    turnMentions: args.turnMentions,
     machines: async () => {
       await baseline(undefined);
       return (await listAliveDocMetas<MachineMeta>(manager, isMachineDocRoomId)).map(
@@ -139,10 +160,19 @@ export async function createResourceDiscovery(args: {
         machineId,
         baselines.get(getMachineFlockDocId(workspaceId, machineId)) !== false
       );
-      return listMergedAgentConfigs(manager.repo, workspaceId, [machineId]);
+      return [
+        ...(await listMergedAgentConfigs(manager.repo, workspaceId, [machineId])).filter(
+          (config) => config.machineId === machineId
+        ),
+        ...(!args.delegatedRequester && machineId === auth.machineId
+          ? await manager.workflowProviders(machineId)
+          : []),
+      ];
     },
     capabilities: async (machineId: MachineId) => {
-      const rows = await readMachineFlockRows(machineId);
+      await sync(getMachineFlockDocId(workspaceId, machineId));
+      const { flock } = await openMachineAgentRows(manager.repo, workspaceId, machineId);
+      const rows = readMachineFlockRowsFromFlock(flock, { families: ACP_CAPABILITY_ROW_FAMILIES });
       machineBaselines.set(
         machineId,
         baselines.get(getMachineFlockDocId(workspaceId, machineId)) !== false
@@ -192,11 +222,28 @@ export async function createResourceDiscovery(args: {
       const id = getWorkspaceFlockDocId(workspaceId);
       await sync(id);
       const handle = await manager.repo.openFlockDoc(id);
-      return listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(handle.flock));
+      return [
+        ...listWorkspaceAgentRoles(readWorkspaceFlockRowsFromFlock(handle.flock)),
+        ...(!args.delegatedRequester ? await manager.workflowAgentRoles(auth.machineId) : []),
+      ];
     },
     mcpServers: async () => {
       await sync(getWorkspaceFlockDocId(workspaceId));
-      return listWorkspaceMcpCatalog(manager.repo, workspaceId);
+      return [
+        ...(await listWorkspaceMcpCatalog(manager.repo, workspaceId)),
+        ...(!args.delegatedRequester
+          ? (await manager.pluginWorkflows()).flatMap((g) =>
+              [...g.mcpServers.values()].map((s) => ({
+                id: s.id as import('@lody/shared').McpServerId,
+                name: s.title,
+                description: s.description,
+                transport: s.transport,
+                createdAt: 0,
+                updatedAt: 0,
+              }))
+            )
+          : []),
+      ];
     },
     repositories: async () => {
       if (getCliPlatformKind() === 'local') return [];

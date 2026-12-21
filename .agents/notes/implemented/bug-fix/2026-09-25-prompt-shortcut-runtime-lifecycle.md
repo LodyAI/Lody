@@ -29,7 +29,7 @@ checks cover the remaining initialization dependencies. New replicas still wait 
 the previous writer's durable close. Making disposed runtime methods silently ignore
 calls would hide stale consumers and leave the provider pointing at an unusable service.
 
-This complements the [mobile beta control](2026-09-25-mobile-prompt-shortcuts-beta.md):
+This complements the mobile beta control:
 that control can trigger retirement, but the lifecycle bug affects every platform.
 
 ## Validation

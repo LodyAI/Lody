@@ -19,7 +19,7 @@ writes. Production GitHub and Windows end-to-end behavior remain unverified.
 
 The [draft contract](../../../../specs/github-identity-fallback.md) replaces the
 fail-closed-on-policy-outage decision in
-[policy recovery](../bug-fix/2026-10-01-github-policy-recovery.md).
+policy recovery.
 Lower-priority credentials may have broader rights. This is the requested
 availability policy, not evidence that the original identity-service fault is fixed.
 Machine eligibility still comes from matching trusted conversation/machine owners;
@@ -42,7 +42,11 @@ custom remote protocol is retained.
 
 gh keeps the existing target/flag parser to avoid routing credentials to an
 incorrect repository. It executes native commands directly; only known no-output reads
-or definitively rejected single REST requests can advance. Compound writes stop
+or definitively rejected single REST requests can advance. A read advances only on
+an identity-scoped error (HTTP 401/403/404, unresolvable resource, rate limit); a
+usage, empty-result or network error returns gh's own message and exit status, and
+a read every identity was refused keeps gh's status instead of `credentials_exhausted`,
+which had sent agents debugging credentials for a mistyped `--json` field. Compound writes stop
 with their native result, even on an authorization-looking error, because an
 earlier internal request may already have succeeded.
 

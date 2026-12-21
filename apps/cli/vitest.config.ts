@@ -16,7 +16,6 @@ const isolatedFiles = new Set([
   'src/lib/loro/presence.test.ts',
   // These suites replace process.env itself; Vitest retains the original object
   // for vi.stubEnv, so subsequent files must start with fresh worker state.
-  'src/lib/auth.test.ts',
   'src/mcp/daemon-session-tools.test.ts',
   'tests/cli-platform.test.ts',
   'tests/local-platform-zero-cloud.test.ts',

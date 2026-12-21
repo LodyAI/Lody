@@ -1,12 +1,6 @@
-import { makeClientRecovery } from '@lody/client-e2ee/recovery';
 import { makeRecoveryWorkspaces } from '@lody/client-e2ee/recovery-workspaces';
 import { LODY_CLOUD_RECOVERY_SERVICE_LOCATOR } from '@lody/e2ee-client/recovery-locator';
 export { visibleSecurityEvents } from '@lody/client-e2ee/recovery';
-export type {
-  ClientRecoveryUnlock as MobileRecoveryUnlock,
-  ClientSecurityEvent as MobileSecurityEvent,
-  ClientRecoverySummary as MobileRecoverySummary,
-} from '@lody/client-e2ee/recovery';
 export type {
   RecoveryWorkspaceProgress as MobileRecoveryWorkspaceProgress,
   RecoveryWorkspaceResult as MobileRecoveryWorkspaceResult,
@@ -21,14 +15,8 @@ export const mobileRecoverySite = (env: { readonly VITE_SITE_URL?: string } = im
   env.VITE_SITE_URL?.trim() || LODY_CLOUD_RECOVERY_SERVICE_LOCATOR;
 
 type FixedOptions = 'platform' | 'serviceLocator';
-export const makeMobileRecovery = (
-  options: Omit<Parameters<typeof makeClientRecovery>[0], FixedOptions>
-) => makeClientRecovery({ ...options, platform: 'mobile', serviceLocator: mobileRecoverySite() });
-export type MobileRecovery = ReturnType<typeof makeMobileRecovery>;
 
-export type MobileRecoveryOptions = Omit<Parameters<typeof makeClientRecovery>[0], FixedOptions>;
-
-/** Fixed mobile namespace for the shared per-workspace recovery engine. The account screen does not call this. */
+/** Fixed mobile namespace for the shared per-workspace recovery engine. */
 export const makeMobileRecoveryWorkspaces = (
   options: Omit<Parameters<typeof makeRecoveryWorkspaces>[0], FixedOptions>
 ) =>

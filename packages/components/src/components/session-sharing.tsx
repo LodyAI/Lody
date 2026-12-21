@@ -15,7 +15,7 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
@@ -540,6 +540,15 @@ function SessionAccessMembers({
             {available.map((member) => (
               <Menu.Item
                 key={member.userId}
+                label={member.name}
+                icon={
+                  <span {...stylex.props(accessPanel.actionIcon)} aria-hidden="true">
+                    <UserAvatar
+                      user={{ id: member.userId, name: member.name, image: member.image }}
+                      size="mini"
+                    />
+                  </span>
+                }
                 onClick={() => {
                   void change(member.userId, true);
                 }}

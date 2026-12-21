@@ -3,35 +3,67 @@ import { popup } from '@lody/ui/popup/popup.tokens.stylex';
 import { WorkspaceFeatureReasonText } from '@/components/workspace-feature-notice';
 import { useWorkspaceFeatureReason } from '@/hooks/use-workspace-feature';
 import { useRef, useState } from 'react';
-import { Clock, ChevronLeft, ChevronRight, Paperclip, Plug, Plus } from 'lucide-react';
+import { Clock, ChevronLeft, ChevronRight, Paperclip, Plug, Plus, Settings2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { describeMcpConnection, type McpServerId, type WorkspaceMcpServerMeta } from '@lody/shared';
+import {
+  describeMcpConnection,
+  describeMcpServer,
+  type McpServerId,
+  type WorkspaceMcpServerMeta,
+} from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { button } from '@lody/ui/button/button.tokens.stylex';
 import { Tooltip } from '@lody/ui/tooltip';
 import { Menu } from '@/ui/menu';
 import { MCP_TRANSPORT_LABELS } from '@/components/shared/mcp-transport';
+import { McpAvailabilityDot, mcpAvailabilityTone } from '@/components/settings/mcp-machine-access';
+import { summarizeMcpSelection, type McpAvailability } from '@/components/settings/mcp-row-state';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontSize, themeSpace } from '../../style/theme-scale.stylex';
 
-/** Per-turn MCP selection, surfaced as a second level of the "+" menu. */
+/** Per-turn or per-schedule MCP selection, surfaced as a second level of the "+" menu. */
 export interface AttachmentAddMenuMcp {
   servers: readonly WorkspaceMcpServerMeta[];
   selectedIds: readonly McpServerId[];
   onSelectedIdsChange: (ids: McpServerId[]) => void;
-  /** Existing conversation: the change applies the next time the agent starts. */
+  missingServerIds?: readonly McpServerId[];
   existingSession?: boolean;
+  menuLabel?: string;
+  followDefault?: {
+    active: boolean;
+    detail?: string;
+    onSelect: () => void;
+  };
+  disableAll?: {
+    active: boolean;
+    label?: string;
+    hint?: string;
+    onSelect: () => void;
+  };
+  footerHint?: string;
+  onManageMcp?: () => void;
+  onOpenServer?: (serverId: McpServerId) => void;
   disabled?: boolean;
+  /**
+   * The machine this turn or schedule runs on and what it last observed of each
+   * server. A checkbox is only a wish; this is what says whether it will load.
+   */
+  target?: {
+    machineName: string;
+    availability: ReadonlyMap<string, McpAvailability>;
+  };
 }
 
 export interface AttachmentAddMenuProps {
   /** Larger trigger + roomier items for touch; desktop and mobile both use the
-   *  same upward popover dropdown. */
+   *  same popover dropdown. */
   isMobile: boolean;
   /** Smaller trigger for the landing composer variant. */
   isLanding?: boolean;
   isSheet?: boolean;
+  /** Direction the menu opens relative to the "+" button. Defaults to "top" for bottom-anchored composers. */
+  menuSide?: 'top' | 'bottom';
   /** Disables the whole trigger (e.g. the prompt is disabled). */
   disabled?: boolean;
   /** Omit the callback to hide the attachment item entirely. The picker is
@@ -40,7 +72,7 @@ export interface AttachmentAddMenuProps {
   attachmentDisabled?: boolean;
   onScheduleSend?: () => void;
   scheduleDisabledReason?: string;
-  /** Omit (or pass an empty catalog) to hide the MCP entry entirely. */
+  /** Omit (or pass an empty catalog with no overrides) to hide the MCP entry entirely. */
   mcp?: AttachmentAddMenuMcp;
 }
 
@@ -69,14 +101,9 @@ const styles = stylex.create({
     paddingBlock: 'calc(var(--spacing) * 2.5)',
     fontSize: '15px',
   },
-  checkboxMobile: { paddingBlock: 'calc(var(--spacing) * 2.5)' },
   back: { fontWeight: 'var(--font-weight-medium)' },
   content: { width: 'max-content' },
   mcpContent: { width: '20rem', maxWidth: 'calc(100vw - 2rem)' },
-  rowMono: {
-    fontFamily: 'var(--font-mono)',
-    fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
-  },
   /** The pushed MCP panel enters from the right; the root returns from the left. */
   panelFromRight: {
     animationName: enterFromRight,
@@ -104,7 +131,6 @@ const styles = stylex.create({
     flexShrink: 0,
     color: themeColors.mutedForeground,
   },
-  /** The multi-select row's own column: the name over its detail. */
   rowBody: {
     display: 'flex',
     minWidth: 0,
@@ -131,12 +157,62 @@ const styles = stylex.create({
     lineHeight: '1.375',
     color: themeColors.mutedForeground,
   },
+  fullHint: { display: 'block' },
+  rowMono: {
+    fontFamily: 'var(--font-mono)',
+    fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
+  },
+  rowWarning: { color: 'hsl(var(--status-warning) / 1)' },
   hint: {
     userSelect: 'none',
     paddingInline: themeSpace[2.5],
     paddingBottom: themeSpace[1.5],
     paddingTop: themeSpace[1.5],
     fontSize: '11px',
+    lineHeight: '1.375',
+    color: themeColors.mutedForeground,
+  },
+  target: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '1px',
+    margin: 0,
+    paddingInline: themeSpace[2.5],
+    paddingBlock: themeSpace[1.5],
+    fontSize: themeFontSize.xs,
+    lineHeight: '1.375',
+    color: themeColors.mutedForeground,
+    userSelect: 'none',
+  },
+  targetMachine: { color: themeColors.foreground, fontWeight: 'var(--font-weight-medium)' },
+  tally: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: themeSpace[2] },
+  tallyItem: { display: 'inline-flex', alignItems: 'center', gap: themeSpace[1] },
+  /** Name on the left, this machine's state on the right of the same line. */
+  rowLine: {
+    display: 'flex',
+    alignItems: 'baseline',
+    gap: themeSpace[2],
+    minWidth: 0,
+  },
+  rowState: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    flexShrink: 0,
+    gap: themeSpace[1],
+    marginInlineStart: 'auto',
+    fontSize: themeFontSize.xs,
+    lineHeight: '1.375',
+    whiteSpace: 'nowrap',
+    color: themeColors.mutedForeground,
+  },
+  rowStateAttention: { color: 'hsl(var(--status-warning) / 1)' },
+  rowStateError: { color: themeColors.destructive },
+  checkboxMobile: { paddingBlock: 'calc(var(--spacing) * 2.5)' },
+  emptyNote: {
+    margin: 0,
+    paddingInline: themeSpace[2.5],
+    paddingBlock: themeSpace[2],
+    fontSize: themeFontSize.xs,
     lineHeight: '1.375',
     color: themeColors.mutedForeground,
   },
@@ -160,6 +236,7 @@ export function AttachmentAddMenu({
   isMobile,
   isLanding,
   isSheet,
+  menuSide = 'top',
   disabled,
   onAddAttachment,
   attachmentDisabled,
@@ -177,10 +254,18 @@ export function AttachmentAddMenu({
   // keyboard returns instead), so choosing the picker skips the composer
   // focus restore every other selection gets.
   const filePickerOpenedRef = useRef(false);
-  const triggerLabel = t('sessions.addAttachmentMenu', 'Add attachment');
+  const triggerLabel =
+    onAddAttachment || onScheduleSend
+      ? t('sessions.addAttachmentMenu', 'Add attachment')
+      : t('session.mcp.title', 'MCP servers');
 
   const mcpServers = mcp?.servers ?? [];
-  const hasMcp = mcpServers.length > 0;
+  const missingServerIds = mcp?.missingServerIds ?? [];
+  const hasMcp =
+    Boolean(mcp) &&
+    (mcpServers.length > 0 ||
+      missingServerIds.length > 0 ||
+      Boolean(mcp?.followDefault && !mcp.followDefault.active));
   if (!onAddAttachment && !hasMcp && !onScheduleSend) {
     return null;
   }
@@ -192,9 +277,10 @@ export function AttachmentAddMenu({
     ? mcp.selectedIds.filter((id) => mcpServers.some((server) => server.id === id)).length
     : 0;
   const mcpLabel =
-    selectedCount > 0
-      ? t('session.mcp.loadCount', { count: selectedCount })
-      : t('session.mcp.loadNone');
+    mcp?.menuLabel ??
+    (selectedCount > 0
+      ? t('session.mcp.selectedCount', { count: selectedCount })
+      : t('session.mcp.selectedNone'));
 
   const scheduleDisabled = Boolean(scheduleFeatureReason || scheduleDisabledReason);
   const scheduleItem = onScheduleSend ? (
@@ -270,7 +356,7 @@ export function AttachmentAddMenu({
       </Menu.Trigger>
       <Menu.Content
         align="start"
-        side="top"
+        side={menuSide}
         finalFocus={() => !filePickerOpenedRef.current}
         /* Size to the widest item (`w-max`) so short attachment labels don't
            leave a wide blank gutter; a small floor keeps it from
@@ -317,7 +403,7 @@ export function AttachmentAddMenu({
             {scheduleEntry}
             {hasMcp && mcp ? (
               <>
-                {onAddAttachment ? <Menu.Separator /> : null}
+                {onAddAttachment || scheduleEntry ? <Menu.Separator /> : null}
                 {isMobile ? (
                   <Menu.Item
                     xstyle={[styles.item, isMobile && styles.itemMobile]}
@@ -340,11 +426,13 @@ export function AttachmentAddMenu({
                     >
                       {mcpLabel}
                     </Menu.SubmenuTrigger>
-                    {/* `end` keeps the panel above the composer toolbar. The
-                        trigger is the last row of a menu that opens upward;
-                        `start` (the submenu default) hangs the description and
-                        the footnote down onto the model row. */}
-                    <Menu.Content align="end" sideOffset={8} xstyle={styles.mcpContent}>
+                    {/* `end` keeps the panel above a bottom-anchored composer toolbar;
+                        `start` keeps a top-anchored schedule editor's panel downward. */}
+                    <Menu.Content
+                      align={menuSide === 'bottom' ? 'start' : 'end'}
+                      sideOffset={8}
+                      xstyle={styles.mcpContent}
+                    >
                       <McpServerItems mcp={mcp} isMobile={isMobile} />
                     </Menu.Content>
                   </Menu.Submenu>
@@ -361,7 +449,12 @@ export function AttachmentAddMenu({
 /** The multi-select rows themselves, shared by the desktop submenu and the
  *  mobile pushed panel. Toggling keeps the menu open — that is the feedback. */
 function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile: boolean }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const missingServerIds = mcp.missingServerIds ?? [];
+  const hasPresets = Boolean(mcp.followDefault || mcp.disableAll);
+  const hasServers = mcp.servers.length > 0 || missingServerIds.length > 0;
+  const footerHint =
+    mcp.footerHint ?? (mcp.existingSession ? t('session.mcp.nextStartHint') : undefined);
   const selected = new Set(mcp.selectedIds);
   const toggle = (id: McpServerId, checked: boolean) => {
     mcp.onSelectedIdsChange(
@@ -371,42 +464,227 @@ function McpServerItems({ mcp, isMobile }: { mcp: AttachmentAddMenuMcp; isMobile
     );
   };
 
+  const target = mcp.target;
   return (
     <>
-      {mcp.servers.map((server) => {
-        const detail =
-          server.description ??
-          describeMcpConnection(server.connection) ??
-          MCP_TRANSPORT_LABELS[server.transport];
-        return (
-          <Menu.CheckboxItem
-            key={server.id}
-            checked={selected.has(server.id)}
-            disabled={mcp.disabled}
-            // Stays `items-center` (the shared selection-item default): the check
-            // indicator is absolutely positioned from its static spot, so the row's
-            // own alignment is what centers it against the two-line label.
-            xstyle={isMobile && styles.checkboxMobile}
-            closeOnClick={false}
-            onCheckedChange={(checked) => toggle(server.id, checked === true)}
-          >
-            <span {...stylex.props(styles.rowBody)}>
-              <span {...stylex.props(styles.rowName, isMobile && styles.rowNameMobile)}>
-                {server.name}
-              </span>
-              <span {...stylex.props(styles.rowDetail, !server.description && styles.rowMono)}>
-                {detail}
-              </span>
+      {target ? (
+        <>
+          <McpTargetHeader
+            machineName={target.machineName}
+            summary={summarizeMcpSelection(mcp.servers, mcp.selectedIds, target.availability)}
+          />
+          <Menu.Separator />
+        </>
+      ) : null}
+      {mcp.followDefault ? (
+        <Menu.CheckboxItem
+          checked={mcp.followDefault.active}
+          disabled={mcp.disabled}
+          xstyle={isMobile && styles.checkboxMobile}
+          closeOnClick={false}
+          onCheckedChange={() => mcp.followDefault?.onSelect()}
+        >
+          <span {...stylex.props(styles.rowBody)}>
+            <span {...stylex.props(styles.rowName, isMobile && styles.rowNameMobile)}>
+              {t('schedules.mcp.followDefault', 'Follow default')}
             </span>
-          </Menu.CheckboxItem>
-        );
-      })}
-      {mcp.existingSession ? (
+            {mcp.followDefault.detail ? (
+              <span {...stylex.props(styles.rowDetail)}>{mcp.followDefault.detail}</span>
+            ) : null}
+          </span>
+        </Menu.CheckboxItem>
+      ) : null}
+      {mcp.disableAll ? (
+        <Menu.CheckboxItem
+          checked={mcp.disableAll.active}
+          disabled={mcp.disabled}
+          xstyle={isMobile && styles.checkboxMobile}
+          closeOnClick={false}
+          onCheckedChange={() => mcp.disableAll?.onSelect()}
+        >
+          <span {...stylex.props(styles.rowBody)}>
+            <span {...stylex.props(styles.rowName, isMobile && styles.rowNameMobile)}>
+              {mcp.disableAll.label ?? t('schedules.mcp.disableAll', 'None (disable external MCP)')}
+            </span>
+            {mcp.disableAll.hint ? (
+              <span {...stylex.props(styles.rowDetail, styles.fullHint)}>
+                {mcp.disableAll.hint}
+              </span>
+            ) : null}
+          </span>
+        </Menu.CheckboxItem>
+      ) : null}
+      {hasPresets ? <Menu.Separator /> : null}
+      {hasServers ? (
+        <>
+          {mcp.servers.map((server) => {
+            const missingConnection = !server.connection;
+            const opensServerSettings =
+              missingConnection && !selected.has(server.id) && mcp.onOpenServer !== undefined;
+            const description = describeMcpServer(server, i18n.language);
+            const state = target?.availability.get(server.id);
+            const detail = missingConnection
+              ? t('schedules.mcp.missingConnection', 'No connection configured')
+              : (description ??
+                describeMcpConnection(server.connection) ??
+                MCP_TRANSPORT_LABELS[server.transport]);
+            return (
+              <Menu.CheckboxItem
+                key={server.id}
+                title={target && !missingConnection ? detail : undefined}
+                checked={selected.has(server.id)}
+                disabled={mcp.disabled}
+                xstyle={isMobile && styles.checkboxMobile}
+                closeOnClick={opensServerSettings}
+                onCheckedChange={(checked) => {
+                  if (opensServerSettings) {
+                    mcp.onOpenServer?.(server.id);
+                    return;
+                  }
+                  toggle(server.id, checked === true);
+                }}
+              >
+                <span {...stylex.props(styles.rowBody)}>
+                  <span {...stylex.props(styles.rowLine)}>
+                    <span {...stylex.props(styles.rowName, isMobile && styles.rowNameMobile)}>
+                      {server.name}
+                    </span>
+                    {state && target && !missingConnection ? (
+                      <span
+                        {...stylex.props(
+                          styles.rowState,
+                          mcpAvailabilityTone(state) === 'error' && styles.rowStateError,
+                          mcpAvailabilityTone(state) === 'attention' && styles.rowStateAttention
+                        )}
+                        data-mcp-availability={state}
+                      >
+                        <McpAvailabilityDot state={state} />
+                        {t(`settings.mcp.availability.${state}`)}
+                      </span>
+                    ) : null}
+                  </span>
+                  {missingConnection || !target ? (
+                    <span
+                      {...stylex.props(
+                        styles.rowDetail,
+                        !missingConnection && !description && styles.rowMono,
+                        missingConnection && styles.rowWarning
+                      )}
+                    >
+                      {detail}
+                    </span>
+                  ) : null}
+                </span>
+              </Menu.CheckboxItem>
+            );
+          })}
+          {missingServerIds.map((id) => (
+            <Menu.CheckboxItem
+              key={`missing:${id}`}
+              checked={selected.has(id)}
+              disabled={mcp.disabled}
+              xstyle={isMobile && styles.checkboxMobile}
+              closeOnClick={false}
+              onCheckedChange={(checked) => toggle(id, checked === true)}
+            >
+              <span {...stylex.props(styles.rowBody)}>
+                <span
+                  {...stylex.props(
+                    styles.rowName,
+                    styles.rowMono,
+                    isMobile && styles.rowNameMobile
+                  )}
+                >
+                  {id}
+                </span>
+                <span {...stylex.props(styles.rowDetail, styles.rowWarning)}>
+                  {t('schedules.mcp.removedServer', 'Removed from workspace')}
+                </span>
+              </span>
+            </Menu.CheckboxItem>
+          ))}
+          {footerHint ? (
+            <>
+              <Menu.Separator />
+              <p {...stylex.props(styles.hint)}>{footerHint}</p>
+            </>
+          ) : null}
+        </>
+      ) : (
+        <p {...stylex.props(styles.emptyNote)}>
+          {t('schedules.mcp.empty', 'No MCP servers configured in this workspace.')}
+        </p>
+      )}
+      {mcp.onManageMcp ? (
         <>
           <Menu.Separator />
-          <p {...stylex.props(styles.hint)}>{t('session.mcp.nextStartHint')}</p>
+          <Menu.Item
+            icon={Settings2}
+            xstyle={[styles.item, isMobile && styles.itemMobile]}
+            onClick={mcp.onManageMcp}
+          >
+            {t('workspace.projects.defaultMcp.manage', 'Manage MCP servers')}
+          </Menu.Item>
         </>
       ) : null}
     </>
+  );
+}
+
+/**
+ * The machine, once, and what is known of the selection on it: how many the
+ * machine listed recently, how many it reported a problem with, and how many
+ * nothing is known about. Unknown is never folded into "not available".
+ */
+function McpTargetHeader({
+  machineName,
+  summary,
+}: {
+  machineName: string;
+  summary: ReturnType<typeof summarizeMcpSelection>;
+}) {
+  const { t } = useTranslation();
+  const { selectedCount, availableCount, issues, unknownCount } = summary;
+  const parts: { key: string; state: McpAvailability; text: string }[] = [];
+  if (availableCount > 0)
+    parts.push({
+      key: 'available',
+      state: 'available',
+      text: t('session.mcp.tally.available', { count: availableCount }),
+    });
+  if (issues.length > 0)
+    parts.push({
+      key: 'attention',
+      state: 'needs_sign_in',
+      text: t('session.mcp.tally.attention', { count: issues.length }),
+    });
+  if (unknownCount > 0)
+    parts.push({
+      key: 'unknown',
+      state: 'not_reported',
+      text: t('session.mcp.tally.unknown', { count: unknownCount }),
+    });
+  return (
+    <div {...stylex.props(styles.target)} data-mcp-target>
+      <span {...stylex.props(styles.targetMachine)}>
+        {t('session.mcp.targetMachine', { machine: machineName })}
+      </span>
+      {selectedCount === 0 ? (
+        <span>{t('session.mcp.selectedNone')}</span>
+      ) : unknownCount === selectedCount ? (
+        <span data-mcp-tally="unknown-only">
+          {t('session.mcp.tally.allUnknown', { count: selectedCount })}
+        </span>
+      ) : (
+        <span {...stylex.props(styles.tally)} data-mcp-tally="mixed">
+          {parts.map((part) => (
+            <span key={part.key} {...stylex.props(styles.tallyItem)} data-mcp-tally-part={part.key}>
+              <McpAvailabilityDot state={part.state} />
+              {part.text}
+            </span>
+          ))}
+        </span>
+      )}
+    </div>
   );
 }

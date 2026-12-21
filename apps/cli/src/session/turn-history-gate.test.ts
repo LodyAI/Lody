@@ -418,4 +418,85 @@ describe('TurnHistoryGate', () => {
     await flushMicrotasks();
     expect(gate.isOpen).toBe(true);
   });
+
+  it('retries triggerCatchUp with bounded exponential backoff until user turn arrives and cancels on open or dispose', async () => {
+    const doc = createFakeDoc([]);
+    const catchUpTimes: number[] = [];
+    let aborted = false;
+    const gate = TurnHistoryGate.waitForUserTurn({
+      logger,
+      sessionId,
+      userTurnId,
+      readHistory: doc.readHistory,
+      subscribeHistory: doc.subscribeHistory,
+      catchUpBaseDelayMs: 100,
+      catchUpMaxDelayMs: 400,
+      random: () => 0.5,
+      triggerCatchUp: async (signal) => {
+        signal.addEventListener('abort', () => {
+          aborted = true;
+        });
+        catchUpTimes.push(Date.now());
+        if (catchUpTimes.length === 3) {
+          doc.setHistory([userEntry(userTurnId)]);
+        }
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await flushMicrotasks();
+    expect(catchUpTimes).toHaveLength(1);
+    expect(gate.isOpen).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(100);
+    await flushMicrotasks();
+    expect(catchUpTimes).toHaveLength(2);
+    expect(gate.isOpen).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(200);
+    await flushMicrotasks();
+    expect(catchUpTimes).toHaveLength(3);
+    expect(gate.isOpen).toBe(true);
+    expect(aborted).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushMicrotasks();
+    expect(catchUpTimes).toHaveLength(3);
+  });
+
+  it('starts triggerCatchUp backoff even when the initial hasUserTurn probe throws', async () => {
+    const doc = createFakeDoc([]);
+    let firstProbe = true;
+    let catchUpCalls = 0;
+    const gate = TurnHistoryGate.waitForUserTurn({
+      logger,
+      sessionId,
+      userTurnId,
+      hasUserTurn: async () => {
+        if (firstProbe) {
+          firstProbe = false;
+          throw new Error('transient read error');
+        }
+        return (await doc.readHistory()).some((entry) => entry.id === userTurnId);
+      },
+      subscribeHistory: doc.subscribeHistory,
+      catchUpBaseDelayMs: 100,
+      catchUpMaxDelayMs: 400,
+      random: () => 0.5,
+      triggerCatchUp: async () => {
+        catchUpCalls += 1;
+        if (catchUpCalls === 2) {
+          doc.setHistory([userEntry(userTurnId)]);
+        }
+      },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await flushMicrotasks();
+    expect(catchUpCalls).toBe(1);
+    expect(gate.isOpen).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(100);
+    await flushMicrotasks();
+    expect(catchUpCalls).toBe(2);
+    expect(gate.isOpen).toBe(true);
+  });
 });

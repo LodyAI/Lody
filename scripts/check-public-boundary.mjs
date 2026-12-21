@@ -51,9 +51,15 @@ const publicRuntimeArtifactHostAllowlist = new Set([
   'apps/mobile/android/runtime/vendor/cloud-runtime/src/runtime/sharing/runtime.ts',
   'apps/mobile/ios/packages/cloud-runtime/src/runtime/server-clock.ts',
   'apps/mobile/android/runtime/vendor/cloud-runtime/src/runtime/server-clock.ts',
+  'apps/mobile/ios/packages/cloud-runtime/vendor/upstream-e2ee/packages/platform/src/runtime-artifacts.ts',
   'apps/cli/src/ios-simulator/baguette-manifest.json',
   'packages/platform/src/runtime-artifacts.ts',
 ]);
+// The official installer URLs are the public install path. Documentation and the public
+// site may show them; every other use of the host keeps an allowlisted owner.
+const publicInstallerUrlPattern = /https:\/\/api\.lody\.ai\/install\.(?:sh|ps1)(?![\w.-])/gu;
+const isPublicInstallDocumentation = (file) =>
+  documentationExtensions.has(path.extname(file)) || file.startsWith('site-docs/');
 const hostedScriptNamePattern = /(?:^|:)(?:cloud|prod|production|staging)(?:$|:)/u;
 
 function listRepositoryFiles() {
@@ -145,8 +151,11 @@ async function main() {
     if (hostedPresetPattern.test(presetContent)) {
       violations.push(`${file}: publishable text contains a hosted deployment preset`);
     }
+    const artifactHostContent = isPublicInstallDocumentation(file)
+      ? content.replaceAll(publicInstallerUrlPattern, '')
+      : content;
     if (
-      publicRuntimeArtifactHostPattern.test(content) &&
+      publicRuntimeArtifactHostPattern.test(artifactHostContent) &&
       !publicRuntimeArtifactHostAllowlist.has(file)
     ) {
       violations.push(`${file}: public runtime artifact host is outside its allowlisted owners`);

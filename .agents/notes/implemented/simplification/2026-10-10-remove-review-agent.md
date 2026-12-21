@@ -15,7 +15,7 @@ The removal therefore covers the UI, daemon loop, reviewer MCP tool, and shared
 review policy/run implementation. Historical data remains intact; its legacy pointer
 is inert, and manual PR actions continue to use shared prompts.
 
-The intended behavior is in the [retirement draft](../../../../specs/review-agent-retirement.md).
+The intended behavior is in the retirement draft.
 The fleet no longer assembles a review scheduler or credential resolver. Session menus,
 Provider settings, experiment preferences, translations, and stories lose their review
 surfaces. The deleted engine tests cover removed behavior; the structural gate test is

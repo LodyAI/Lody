@@ -1,78 +1,161 @@
 import { SiteAnchor } from '@site/components/site-anchor';
-import { getMDXComponents } from '@site/components/mdx';
-import { SiteFooter } from '@site/components/site-footer';
-import { SiteNav } from '@site/components/site-nav';
-import browserCollections from '@site/.source/browser';
+import { ArticleContent, preloadArticle } from '@site/components/article-content';
+import { SiteHeading, SitePage } from './site-page';
 import {
   formatChangelogDate,
   type ChangelogEntry,
   type ChangelogLocale,
 } from '@site/lib/changelog';
-import type { MDXComponents } from 'mdx/types';
+import {
+  localeCode,
+  localizeSitePath,
+  type ChangelogPostRouteData,
+  type SiteLocale,
+} from '@site/src/site-pages/shared';
 
-const copy = {
+type ChangelogCopy = {
+  title: string;
+  lead: string;
+  archive: string;
+
+  latestTag: string;
+  releaseCount: (n: number) => string;
+  permalink: string;
+  back: string;
+  newer: string;
+  older: string;
+};
+
+const copy: Record<SiteLocale, ChangelogCopy> = {
   en: {
-    eyebrow: 'Product updates',
     title: 'Changelog',
-    lead: 'Every release, improvement, and fix shipped to Lody.',
-    latestLabel: 'latest',
+    archive: 'Earlier releases',
+    lead: 'Every release, improvement, and fix shipped to Lody',
+
     latestTag: 'Latest',
     releaseCount: (n: number) => `${n} release${n === 1 ? '' : 's'}`,
     permalink: 'Read the full release notes',
     back: 'All releases',
-    changelogHref: '/changelog',
     newer: 'Newer release',
     older: 'Older release',
-    languageHref: '/zh/changelog',
   },
   zh: {
-    eyebrow: '产品动态',
     title: '更新日志',
-    lead: 'Lody 的每一次发布、改进与修复。',
-    latestLabel: '最新',
+    archive: '历史版本',
+    lead: 'Lody 的每一次发布、改进与修复',
+
     latestTag: '最新',
     releaseCount: (n: number) => `${n} 个版本`,
     permalink: '查看完整更新说明',
     back: '全部版本',
-    changelogHref: '/zh/changelog',
     newer: '更新的版本',
     older: '更早的版本',
-    languageHref: '/changelog',
   },
-} as const;
+  'zh-hant': {
+    title: '更新日誌',
+    archive: '歷史版本',
+    lead: 'Lody 的每一次發佈、改進與修正',
 
-// Changelog content owns its date + version via frontmatter (rendered in the rail), and
-// anchor links add docs-only `#` affordances that read as clutter here. Render headings as
-// plain elements so `.cl-prose` is the single source of typography.
-const changelogMdxComponents: MDXComponents = {
-  ...getMDXComponents(),
-  h1: (props) => <h2 {...props} />,
-  h2: (props) => <h2 {...props} />,
-  h3: (props) => <h3 {...props} />,
-  h4: (props) => <h4 {...props} />,
-};
+    latestTag: '最新',
+    releaseCount: (n: number) => `${n} 個版本`,
+    permalink: '查看完整更新說明',
+    back: '所有版本',
+    newer: '較新版本',
+    older: '較早版本',
+  },
+  ja: {
+    title: '更新履歴',
+    archive: '過去のリリース',
+    lead: 'Lody に届けられたすべてのリリース、改善、修正',
 
-const changelogContentLoaders = {
-  en: browserCollections.changelogEn.createClientLoader({
-    id: 'changelogEn',
-    component({ default: MDX }) {
-      return <MDX components={changelogMdxComponents} />;
+    latestTag: '最新',
+    releaseCount: (n: number) => `${n} 件のリリース`,
+    permalink: 'リリースノート全文を読む',
+    back: 'すべてのリリース',
+    newer: '新しいリリース',
+    older: '以前のリリース',
+  },
+  ko: {
+    title: '변경 로그',
+    archive: '이전 릴리스',
+    lead: 'Lody에 반영된 모든 릴리스, 개선 사항 및 버그 수정',
+
+    latestTag: '최신',
+    releaseCount: (n: number) => `릴리스 ${n}개`,
+    permalink: '전체 릴리스 노트 보기',
+    back: '모든 릴리스',
+    newer: '최신 릴리스',
+    older: '이전 릴리스',
+  },
+  es: {
+    title: 'Novedades',
+    archive: 'Versiones anteriores',
+    lead: 'Cada lanzamiento, mejora y corrección enviada a Lody',
+
+    latestTag: 'Última',
+    releaseCount: (n: number) => `${n} lanzamiento${n === 1 ? '' : 's'}`,
+    permalink: 'Leer las notas completas de la versión',
+    back: 'Todas las versiones',
+    newer: 'Versión más reciente',
+    older: 'Versión anterior',
+  },
+  fr: {
+    title: 'Nouveautés',
+    archive: 'Versions précédentes',
+    lead: 'Chaque version, amélioration et correctif déployé dans Lody',
+
+    latestTag: 'Dernière',
+    releaseCount: (n: number) => `${n} version${n === 1 ? '' : 's'}`,
+    permalink: 'Lire les notes de version complètes',
+    back: 'Toutes les versions',
+    newer: 'Version plus récente',
+    older: 'Version précédente',
+  },
+  ru: {
+    title: 'История изменений',
+    archive: 'Предыдущие версии',
+    lead: 'Каждый релиз, улучшение и исправление в Lody',
+
+    latestTag: 'Актуальная',
+    releaseCount: (n: number) => {
+      const mod10 = n % 10;
+      const mod100 = n % 100;
+      if (mod10 === 1 && mod100 !== 11) return `${n} релиз`;
+      if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${n} релиза`;
+      return `${n} релизов`;
     },
-  }),
-  zh: browserCollections.changelogZh.createClientLoader({
-    id: 'changelogZh',
-    component({ default: MDX }) {
-      return <MDX components={changelogMdxComponents} />;
-    },
-  }),
+    permalink: 'Читать полные примечания к релизу',
+    back: 'Все релизы',
+    newer: 'Следующий релиз',
+    older: 'Предыдущий релиз',
+  },
 };
 
 export async function preloadChangelogContent(locale: ChangelogLocale, docPath: string) {
-  await changelogContentLoaders[locale].preload(docPath);
+  await preloadArticle('changelog', locale, docPath);
 }
 
-export async function preloadChangelogContents(locale: ChangelogLocale, docPaths: string[]) {
-  await Promise.all(docPaths.map((docPath) => preloadChangelogContent(locale, docPath)));
+// The index only needs frontmatter. Keep older notes reachable without
+// JavaScript and fetch the full MDX module only on the detail route.
+function archiveByMonth(entries: ChangelogEntry[], locale: ChangelogLocale) {
+  const formatter = new Intl.DateTimeFormat(localeCode(locale), {
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+  const months = new Map<string, ChangelogEntry[]>();
+  for (const entry of entries) {
+    const key = entry.date?.slice(0, 7) ?? '';
+    const group = months.get(key);
+    if (group) group.push(entry);
+    else months.set(key, [entry]);
+  }
+  return Array.from(months, ([key, releases]) => ({
+    label: /^\d{4}-\d{2}$/u.test(key)
+      ? formatter.format(new Date(key + '-01T00:00:00Z'))
+      : copy[locale].archive,
+    releases,
+  }));
 }
 
 function ArrowRightIcon() {
@@ -119,34 +202,15 @@ export function ChangelogIndexPage({
   locale: ChangelogLocale;
 }) {
   const t = copy[locale];
-  const latest = entries[0];
-  const lastIndex = entries.length - 1;
+  const recent = entries.slice(0, 6);
+  const archive = archiveByMonth(entries.slice(recent.length), locale);
 
   return (
-    <main className="lody-changelog-shell cl-shell marketing-shell">
-      <SiteNav locale={locale} languageHref={t.languageHref} />
-      <div className="cl-container">
-        <header className="cl-header">
-          <p className="cl-eyebrow mkt-eyebrow">
-            <span className="cl-eyebrow-dot mkt-eyebrow-dot" />
-            {t.eyebrow}
-          </p>
-          <h1 className="cl-title mkt-title">{t.title}</h1>
-          <p className="cl-lead mkt-lead">{t.lead}</p>
-          {latest ? (
-            <div className="cl-meta-strip">
-              <span className="cl-meta-version">
-                <b>v{latest.version}</b>
-                <span className="cl-meta-version-label">{t.latestLabel}</span>
-              </span>
-              <span className="cl-meta-dot" aria-hidden="true" />
-              <span className="cl-meta-count">{t.releaseCount(entries.length)}</span>
-            </div>
-          ) : null}
-        </header>
-
+    <SitePage locale={locale}>
+      <main className="cl-container">
+        <SiteHeading title={t.title} lead={t.lead} />
         <ol className="cl-timeline">
-          {entries.map((entry, index) => {
+          {recent.map((entry, index) => {
             const dateLabel = formatChangelogDate(entry.date, locale) ?? entry.title;
 
             return (
@@ -162,13 +226,15 @@ export function ChangelogIndexPage({
                 </div>
                 <div className="cl-rail" aria-hidden="true">
                   <span className={index === 0 ? 'cl-node cl-node--active' : 'cl-node'} />
-                  {index < lastIndex ? <span className="cl-rail-line" /> : null}
+                  {index < recent.length - 1 ? <span className="cl-rail-line" /> : null}
                 </div>
                 <div className="cl-body">
-                  <div className="cl-prose">
-                    {changelogContentLoaders[locale].useContent(entry.docPath)}
-                  </div>
-                  <SiteAnchor className="cl-permalink" href={entry.url}>
+                  {entry.description && <p>{entry.description}</p>}
+                  <SiteAnchor
+                    className="cl-permalink"
+                    href={entry.url}
+                    aria-label={t.permalink + ' · v' + entry.version}
+                  >
                     {t.permalink}
                     <ArrowRightIcon />
                   </SiteAnchor>
@@ -177,9 +243,33 @@ export function ChangelogIndexPage({
             );
           })}
         </ol>
-      </div>
-      <SiteFooter locale={locale} />
-    </main>
+        {archive.length > 0 ? (
+          <section className="cl-archive">
+            <h2>{t.archive}</h2>
+            {archive.map(({ label, releases }) => (
+              <details key={label}>
+                <summary>
+                  {label}
+                  <span>{t.releaseCount(releases.length)}</span>
+                  <ArrowRightIcon />
+                </summary>
+                <ol>
+                  {releases.map((entry) => (
+                    <li key={entry.url}>
+                      <SiteAnchor href={entry.url}>
+                        <span>v{entry.version}</span>
+                        <time dateTime={entry.date}>{entry.date ?? entry.title}</time>
+                        {entry.description && <p>{entry.description}</p>}
+                      </SiteAnchor>
+                    </li>
+                  ))}
+                </ol>
+              </details>
+            ))}
+          </section>
+        ) : null}
+      </main>
+    </SitePage>
   );
 }
 
@@ -187,63 +277,62 @@ export function ChangelogDetailPage({
   entry,
   newer,
   older,
+  localeFallbacks,
   locale,
-}: {
-  entry: ChangelogEntry;
-  newer?: ChangelogEntry;
-  older?: ChangelogEntry;
-  locale: ChangelogLocale;
-}) {
+}: ChangelogPostRouteData & { locale: ChangelogLocale }) {
   const t = copy[locale];
   const dateLabel = formatChangelogDate(entry.date, locale) ?? entry.title;
+  const changelogHref = localizeSitePath('/changelog', locale);
 
   return (
-    <main className="lody-changelog-shell cl-shell marketing-shell">
-      <SiteNav locale={locale} languageHref={`${t.languageHref}/${entry.slug}`} />
-      <article className="cl-detail">
-        <SiteAnchor className="cl-back" href={t.changelogHref}>
-          <ArrowLeftIcon />
-          {t.back}
-        </SiteAnchor>
+    <SitePage locale={locale} localeFallbacks={localeFallbacks} water="short">
+      <main>
+        <article className="cl-detail">
+          <SiteAnchor className="cl-back" href={changelogHref}>
+            <ArrowLeftIcon />
+            {t.back}
+          </SiteAnchor>
 
-        <header className="cl-detail-header">
-          <div className="cl-detail-tags">
-            <span className="cl-detail-version">v{entry.version}</span>
+          <header className="cl-detail-header">
+            <div className="cl-detail-tags">
+              <time dateTime={entry.date}>{dateLabel}</time>
+            </div>
+            <h1 className="cl-detail-title">v{entry.version}</h1>
+            {entry.description ? <p className="cl-detail-lead">{entry.description}</p> : null}
+          </header>
+
+          <div className="cl-prose">
+            <ArticleContent collection="changelog" locale={locale} docPath={entry.docPath} />
           </div>
-          <h1 className="cl-detail-title">{dateLabel}</h1>
-          {entry.description ? <p className="cl-detail-lead">{entry.description}</p> : null}
-        </header>
 
-        <div className="cl-prose">{changelogContentLoaders[locale].useContent(entry.docPath)}</div>
-
-        {newer || older ? (
-          <nav className="cl-pager">
-            {older ? (
-              <SiteAnchor className="cl-pager-link" href={older.url}>
-                <span className="cl-pager-dir">{t.older}</span>
-                <span className="cl-pager-label">
-                  {formatChangelogDate(older.date, locale) ?? older.title}
-                </span>
-                <span className="cl-pager-version">v{older.version}</span>
-              </SiteAnchor>
-            ) : (
-              <span />
-            )}
-            {newer ? (
-              <SiteAnchor className="cl-pager-link cl-pager-link--next" href={newer.url}>
-                <span className="cl-pager-dir">{t.newer}</span>
-                <span className="cl-pager-label">
-                  {formatChangelogDate(newer.date, locale) ?? newer.title}
-                </span>
-                <span className="cl-pager-version">v{newer.version}</span>
-              </SiteAnchor>
-            ) : (
-              <span />
-            )}
-          </nav>
-        ) : null}
-      </article>
-      <SiteFooter locale={locale} />
-    </main>
+          {newer || older ? (
+            <nav className="cl-pager">
+              {older ? (
+                <SiteAnchor className="cl-pager-link" href={older.url}>
+                  <span className="cl-pager-dir">{t.older}</span>
+                  <span className="cl-pager-label">
+                    {formatChangelogDate(older.date, locale) ?? older.title}
+                  </span>
+                  <span className="cl-pager-version">v{older.version}</span>
+                </SiteAnchor>
+              ) : (
+                <span />
+              )}
+              {newer ? (
+                <SiteAnchor className="cl-pager-link cl-pager-link--next" href={newer.url}>
+                  <span className="cl-pager-dir">{t.newer}</span>
+                  <span className="cl-pager-label">
+                    {formatChangelogDate(newer.date, locale) ?? newer.title}
+                  </span>
+                  <span className="cl-pager-version">v{newer.version}</span>
+                </SiteAnchor>
+              ) : (
+                <span />
+              )}
+            </nav>
+          ) : null}
+        </article>
+      </main>
+    </SitePage>
   );
 }

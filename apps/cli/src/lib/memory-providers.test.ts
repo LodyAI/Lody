@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { MemoryProviderRequest } from '@lody/shared';
@@ -8,8 +11,10 @@ import {
   memoryEnvironment,
   type MemoryCommandRunner,
   type MemoryProvider,
+  type MemoryProviderHost,
 } from './memory-providers';
 import { createEverMeMemoryProvider } from './everme-provider';
+import { createPowerContextMemoryProvider } from './powercontext-provider';
 
 describe('Nowledge memory provider', () => {
   it.each(['ok', 'healthy'])(
@@ -655,5 +660,329 @@ describe('EverMe uninstall', () => {
     expect(refused.uninstall).toBeUndefined();
     finish?.();
     await settle();
+  });
+});
+
+describe('PowerContext agent connections', () => {
+  const hosts = ['claude-code', 'codex', 'kimi-code', 'opencode', 'pi'];
+  const command = (host: string) => host.replace('-', '_');
+  /**
+   * A machine as `powercontext doctor --json` reports it: only check names and
+   * statuses carry meaning, and doctor exits 1 whenever any check failed.
+   */
+  const harness = (
+    options: {
+      absent?: string[];
+      /** Hosts whose Server check passes; all of them by default. */
+      serverUp?: string[];
+      /** Saved Kimi configuration; doctor reports `configuration` only while none is saved. */
+      saved?: string[];
+      /** Hosts with one more check that fails, as Kimi's Scope check can. */
+      failing?: string[];
+      /** 1-based doctor runs that print nothing, exiting with this code. */
+      silent?: Record<number, 'failed' | 'ENOENT'>;
+      setup?: (args: string[]) => Awaited<ReturnType<MemoryCommandRunner>> | undefined;
+    } = {}
+  ) => {
+    const registered = new Set<string>(['claude-code']);
+    const setups: string[][] = [];
+    const doctored: string[][] = [];
+    const run: MemoryCommandRunner = async (args) => {
+      const selected = args.slice(1, -1);
+      doctored.push(selected);
+      const silent = options.silent?.[doctored.length];
+      if (silent) return { stdout: '', code: silent };
+      const status = (ok: boolean) => ({ ok, status: ok ? 'ok' : 'failed', detail: 'synthetic' });
+      const report = Object.fromEntries(
+        selected.map((host) => {
+          const present = !options.absent?.includes(host);
+          const checks = {
+            [command(host)]: status(present),
+            [host === 'pi' ? 'package' : 'plugin']: status(present && registered.has(host)),
+            [host === 'kimi-code' ? 'server' : 'server_liveness']: status(
+              options.serverUp?.includes(host) ?? true
+            ),
+            ...(host === 'kimi-code' && !registered.has(host) && !options.saved?.includes(host)
+              ? { configuration: status(false) }
+              : {}),
+            scope: status(!options.failing?.includes(host)),
+          };
+          const ok = Object.values(checks).every((check) => check.ok);
+          return [host, { ok, status: ok ? 'ok' : 'failed', checks }];
+        })
+      );
+      return { stdout: JSON.stringify({ ok: false, hosts: report }), code: 1 };
+    };
+    const runSetup: MemoryCommandRunner = async (args) => {
+      setups.push(args);
+      const result = options.setup?.(args);
+      if (result) return result;
+      if (args.includes('--remove')) registered.delete(args[1] ?? '');
+      else registered.add(args[1] ?? '');
+      return { stdout: '{"ok":true}' };
+    };
+    const provider = createPowerContextMemoryProvider(run, runSetup);
+    return { provider, setups, doctored, registered };
+  };
+  const ask = (provider: MemoryProvider, request: MemoryProviderRequest) =>
+    handleMemoryProviderRequest(request, [provider]);
+  const finished = async (provider: MemoryProvider) => {
+    for (let tick = 0; tick < 20; tick++) {
+      const reply = await ask(provider, { action: 'connectPoll', providerId: 'powercontext' });
+      if (reply.agentsJob?.status !== 'running') return reply;
+      await settle();
+    }
+    throw new Error('the connect job never finished');
+  };
+
+  it('reads each agent from doctor’s check names and statuses', async () => {
+    const { provider } = harness({ absent: ['pi'] });
+    const reply = await ask(provider, { action: 'list', providerId: 'powercontext' });
+    expect(reply.status).toBe('ready');
+    expect(
+      reply.agents?.map(({ id, integration, connectable, connected, notice }) => ({
+        id,
+        integration,
+        connectable,
+        connected,
+        notice,
+      }))
+    ).toEqual([
+      { id: 'claude', integration: 'hook', connectable: true, connected: true, notice: undefined },
+      { id: 'codex', integration: 'mcp', connectable: true, connected: false, notice: undefined },
+      { id: 'kimi', integration: 'hook', connectable: true, connected: false, notice: undefined },
+      {
+        id: 'opencode',
+        integration: 'hook',
+        connectable: true,
+        connected: false,
+        notice: undefined,
+      },
+      {
+        id: 'pi',
+        integration: 'hook',
+        connectable: false,
+        connected: false,
+        notice: 'absent_on_machine',
+      },
+    ]);
+    expect(reply.agents?.find((agent) => agent.id === 'claude')?.aliases).toEqual(['claude-p']);
+  });
+
+  it('tells a missing CLI apart from a Server nobody can reach', async () => {
+    const missing = createPowerContextMemoryProvider(async () => ({ stdout: '', code: 'ENOENT' }));
+    expect((await ask(missing, { action: 'list', providerId: 'powercontext' })).status).toBe(
+      'not_installed'
+    );
+    const reachedByPi = harness({ serverUp: ['pi'] });
+    expect(
+      (await ask(reachedByPi.provider, { action: 'list', providerId: 'powercontext' })).status
+    ).toBe('ready');
+    const stopped = harness({ serverUp: [] });
+    const reply = await ask(stopped.provider, {
+      action: 'connect',
+      providerId: 'powercontext',
+      targets: ['codex'],
+    });
+    expect(reply).toEqual({ type: 'machine/memory', status: 'not_running', memories: [] });
+    expect(stopped.setups).toEqual([]);
+    const garbled = createPowerContextMemoryProvider(async () => ({ stdout: 'Usage:', code: 2 }));
+    expect((await ask(garbled, { action: 'list', providerId: 'powercontext' })).status).toBe(
+      'error'
+    );
+  });
+
+  it('connects through setup, re-reading only the hosts it touched', async () => {
+    const { provider, setups, doctored } = harness();
+    await ask(provider, {
+      action: 'connect',
+      providerId: 'powercontext',
+      targets: ['claude-p', 'kimi', 'kimi-code', 'opencode'],
+    });
+    const done = await finished(provider);
+    expect(setups).toEqual([
+      ['setup', 'kimi-code', '--json', '--workspace-scope'],
+      ['setup', 'opencode', '--json'],
+    ]);
+    expect(doctored.at(-1)).toEqual(['kimi-code', 'opencode']);
+    expect(done.agentsJob).toEqual({ status: 'done' });
+    expect(done.agents?.filter((agent) => agent.connected).map((agent) => agent.id)).toEqual([
+      'claude',
+      'kimi',
+      'opencode',
+    ]);
+  });
+
+  it('keeps the saved Kimi Scope choice when setup runs again', async () => {
+    const { provider, setups } = harness({ saved: ['kimi-code'] });
+    await ask(provider, { action: 'connect', providerId: 'powercontext', targets: ['kimi'] });
+    await finished(provider);
+    expect(setups).toEqual([['setup', 'kimi-code', '--json']]);
+  });
+
+  it('keeps a Kimi Scope saved in a terminal after the panel last read', async () => {
+    const saved: string[] = [];
+    const { provider, setups } = harness({ saved });
+    await ask(provider, { action: 'list', providerId: 'powercontext' });
+    saved.push('kimi-code');
+    await ask(provider, { action: 'connect', providerId: 'powercontext', targets: ['kimi'] });
+    await finished(provider);
+    expect(setups).toEqual([['setup', 'kimi-code', '--json']]);
+  });
+
+  it('unselects in Lody the Pi extension its removal deleted, keeping the others', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'powercontext-pi-'));
+    const ours = join(directory, 'powercontext.ts');
+    const theirs = join(directory, 'other.ts');
+    writeFileSync(ours, '');
+    writeFileSync(theirs, '');
+    const { provider, registered } = harness({
+      setup: (args) => {
+        if (args.join(' ') === 'setup pi --remove --json') rmSync(ours);
+        return undefined;
+      },
+    });
+    registered.add('pi');
+    const unselected: string[][] = [];
+    const host: MemoryProviderHost = {
+      piExtensionSelections: async () => [ours, theirs, join(directory, 'already-missing.ts')],
+      unselectPiExtensions: async (paths) => {
+        unselected.push([...paths]);
+      },
+    };
+    await handleMemoryProviderRequest(
+      { action: 'disconnect', providerId: 'powercontext', targets: ['pi'] },
+      [provider],
+      host
+    );
+    const done = await finished(provider);
+    expect(done.agents?.find((agent) => agent.id === 'pi')?.connected).toBe(false);
+    expect(unselected).toEqual([[ours]]);
+    rmSync(directory, { recursive: true });
+  });
+
+  it('unselects the Pi extension a failed removal already deleted', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'powercontext-pi-'));
+    const ours = join(directory, 'powercontext.ts');
+    writeFileSync(ours, '');
+    /** PowerContext deletes the package before it drops the connection, which can still fail. */
+    const { provider, registered } = harness({
+      setup: (args) => {
+        if (args.join(' ') !== 'setup pi --remove --json') return undefined;
+        rmSync(ours);
+        registered.delete('pi');
+        return { stdout: '', stderr: 'Could not remove pi', code: 1 };
+      },
+    });
+    registered.add('pi');
+    const unselected: string[][] = [];
+    const host: MemoryProviderHost = {
+      piExtensionSelections: async () => [ours],
+      unselectPiExtensions: async (paths) => {
+        unselected.push([...paths]);
+      },
+    };
+    await handleMemoryProviderRequest(
+      { action: 'disconnect', providerId: 'powercontext', targets: ['pi'] },
+      [provider],
+      host
+    );
+    const done = await finished(provider);
+    /** Doctor's `package` check already fails, so the row reads as disconnected. */
+    expect(done.agents?.find((agent) => agent.id === 'pi')).toMatchObject({ connected: false });
+    expect(unselected).toEqual([[ours]]);
+    rmSync(directory, { recursive: true });
+  });
+
+  it('flags a connected agent whose checks failed, after setup and on every read', async () => {
+    const { provider, registered } = harness({
+      failing: ['claude-code', 'kimi-code'],
+      setup: (args) => {
+        registered.add(args[1] ?? '');
+        return { stdout: '{"ok":false}', code: 1 };
+      },
+    });
+    const listed = await ask(provider, { action: 'list', providerId: 'powercontext' });
+    expect(listed.agents?.find((agent) => agent.id === 'claude')?.notice).toBe('check_failed');
+    await ask(provider, { action: 'connect', providerId: 'powercontext', targets: ['kimi', 'pi'] });
+    const agents = (await finished(provider)).agents;
+    expect(agents?.find((agent) => agent.id === 'kimi')).toMatchObject({
+      connected: true,
+      notice: 'check_failed',
+    });
+    expect(agents?.find((agent) => agent.id === 'pi')?.notice).toBe('select_extension');
+  });
+
+  it('shares one doctor run across reads until it goes stale', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    try {
+      const { provider, doctored } = harness();
+      const list = () => ask(provider, { action: 'list', providerId: 'powercontext' });
+      await Promise.all([list(), list()]);
+      await list();
+      expect(doctored).toHaveLength(1);
+      await ask(provider, { action: 'connect', providerId: 'powercontext', targets: ['codex'] });
+      await finished(provider);
+      const after = await list();
+      expect(doctored).toEqual([hosts, ['codex']]);
+      expect(after.agents?.find((agent) => agent.id === 'codex')?.connected).toBe(true);
+      now.mockReturnValue(1_000_000 + 5 * 60_000);
+      await list();
+      expect(doctored).toHaveLength(3);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it.each([
+    ['No such option: --remove (Possible options: --ref)', 'provider_outdated'],
+    ['Invalid value: --env-file cannot be combined with --remove', 'disconnect_failed'],
+  ])('reads a usage error on removal (%s) as %s', async (stderr, notice) => {
+    const { provider } = harness({ setup: () => ({ stdout: '', stderr, code: 2 }) });
+    await ask(provider, { action: 'disconnect', providerId: 'powercontext', targets: ['claude'] });
+    const claude = (await finished(provider)).agents?.find((agent) => agent.id === 'claude');
+    expect(claude).toMatchObject({ connected: true, notice });
+  });
+
+  it.each([
+    ['failed', 'failed'],
+    ['ENOENT', 'done'],
+  ] as const)('reads again after a job whose re-read %s', async (code, job) => {
+    const { provider, doctored } = harness({ silent: { 2: code } });
+    await ask(provider, { action: 'connect', providerId: 'powercontext', targets: ['codex'] });
+    expect((await finished(provider)).agentsJob).toMatchObject({ status: job });
+    const listed = await ask(provider, { action: 'list', providerId: 'powercontext' });
+    expect(doctored).toHaveLength(3);
+    expect(listed.agents?.find((agent) => agent.id === 'codex')?.connected).toBe(true);
+  });
+
+  it('reads fresh on an explicit refresh and never caches a missing CLI', async () => {
+    const { provider, doctored } = harness();
+    await ask(provider, { action: 'list', providerId: 'powercontext' });
+    await ask(provider, { action: 'list', providerId: 'powercontext', fresh: true });
+    expect(doctored).toHaveLength(2);
+    let missing = 0;
+    const absent = createPowerContextMemoryProvider(async () => {
+      missing++;
+      return { stdout: '', code: 'ENOENT' };
+    });
+    await ask(absent, { action: 'list', providerId: 'powercontext' });
+    await ask(absent, { action: 'list', providerId: 'powercontext' });
+    expect(missing).toBe(2);
+  });
+
+  it('refuses a relayed request without running the PowerContext CLI', async () => {
+    const ran: string[][] = [];
+    const record: MemoryCommandRunner = async (args) => {
+      ran.push(args);
+      return { stdout: '{}' };
+    };
+    const provider = createPowerContextMemoryProvider(record, record);
+    const result = await handleRelayedMemoryProviderRequest(
+      { action: 'connect', providerId: 'powercontext', targets: ['claude'] },
+      [provider]
+    );
+    expect(result.status).toBe('error');
+    expect(ran).toEqual([]);
   });
 });

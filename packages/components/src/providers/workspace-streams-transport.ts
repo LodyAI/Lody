@@ -1,3 +1,5 @@
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
+import { rendererStreamsHost } from '@/lib/streams-host';
 import { createWorkspaceStreamsTransportAdapter } from '@lody/shared/workspace-streams-persistence';
 import { recordStreamsHttpFallback } from '@lody/shared/streams-transport-diagnostics';
 import { streamsSnapshotCodec } from '@lody/shared/streams-snapshot-codec';
@@ -7,6 +9,7 @@ import { RepoSyncError, RepoTransportError } from 'loro-repo';
 import {
   createLoroStreamUrl,
   loroStreamsWebSocketOptions,
+  type LoroStreamsWebSocketOptions,
   getLoroMetaStreamId,
   getLoroStreamIdForDocId,
   getLoroStreamsShardUrls,
@@ -47,6 +50,8 @@ export type WorkspaceStreamsTransportOptions = {
   auth: ConstructorParameters<typeof StreamsTransportAdapter>[0]['auth'];
   streamsBaseUrl: string;
   webSocketEnabled?: boolean;
+  webSocketAuth?: LoroStreamsWebSocketOptions['auth'];
+  authPoolKey?: string;
   shardHostSuffix: string | undefined;
   /** Explicit transport policy, separate from workspace admission evidence. */
   content: WorkspaceStreamsContent;
@@ -104,6 +109,11 @@ export const createWorkspaceStreamsTransport = (
     recordStreamsHttpFallback('no-ws');
   }
 
+  const shardUrls = getLoroStreamsShardUrls(options.streamsBaseUrl, options.shardHostSuffix);
+  const attribution = createStreamsAttribution(rendererStreamsHost(), {
+    target: options.streamsBaseUrl,
+    shardUrls,
+  });
   return createWorkspaceStreamsTransportAdapter(
     (persistence) =>
       new StreamsTransportAdapter({
@@ -130,10 +140,12 @@ export const createWorkspaceStreamsTransport = (
         ...loroStreamsWebSocketOptions(
           options.webSocketEnabled === true,
           options.streamsBaseUrl,
-          options.workspaceId
+          options.authPoolKey ?? options.workspaceId,
+          options.webSocketAuth
         ),
         baseUrl: options.streamsBaseUrl,
-        shardUrls: getLoroStreamsShardUrls(options.streamsBaseUrl, options.shardHostSuffix),
+        shardUrls,
+        fetch: attribution.fetch,
         snapshotUpload:
           content?.mode === 'protected' ? content.snapshotUpload : { canUpload: async () => true },
         ...(content?.mode === 'protected'
@@ -154,6 +166,7 @@ export const createWorkspaceStreamsTransport = (
       }),
     {
       auth: options.auth,
+      attribution,
       owner: options.incompleteRecoveryScope ?? options.repo,
       persistence: createRepoStreamsPersistence(options.repo, {
         documentRemoteCursorStore: options.documentRemoteCursorStore,

@@ -123,8 +123,8 @@ next scan.
 Agent-to-human ACP `image`, `resource` and `resource_link` output is materialized by
 `acp-agent-attachments.ts` during the `message-handler.ts` ACP flush: upload to the
 injected image/file capability, then append `image_group` / `file` history blocks. A
-`resource_link file://...` is accepted only when it is contained in the session
-workspace.
+`resource_link file://...` accepts any readable regular non-symlink file, omitting
+`sourcePath` when the path lies outside the session roots.
 
 ## CLI and MCP input
 

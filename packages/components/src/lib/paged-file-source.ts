@@ -5,6 +5,8 @@ export type PagedFileSource = {
   readonly sizeBytes: number;
   readonly pageBytes: number;
   readPage(page: number, signal: AbortSignal): Promise<string>;
+  /** Resolve a 1-based line number to its starting byte offset for page jump. */
+  locateLine?(line: number, signal?: AbortSignal): Promise<number | null>;
 };
 
 export function createLocalPagedFileSource(url: string, sizeBytes: number): PagedFileSource {

@@ -1,9 +1,33 @@
 import {
+  pluginSessionCreateParams,
+  pluginCatalogParams,
+  pluginControlParams,
+  pluginInvocationParams,
+  pluginRpcResultSchema,
+} from './plugins/machine-rpc';
+import {
   CodeCollabOpenDiffManifestRequestSchema,
   CodeCollabOpenDiffManifestResponseSchema,
   CodeCollabReadBlobRequestSchema,
   CodeCollabReadBlobResponseSchema,
 } from './code-collab-diff';
+import {
+  CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
+  CodeCollabV3ContextRequestSchema,
+  CodeCollabV3ContextResponseSchema,
+  CodeCollabV3DiffReadRequestSchema,
+  CodeCollabV3DiffReadResponseSchema,
+  CodeCollabV3DiffRequestSchema,
+  CodeCollabV3DiffResponseSchema,
+  CodeCollabV3QueryRequestSchema,
+  CodeCollabV3QueryResponseSchema,
+  CodeCollabV3ReadRequestSchema,
+  CodeCollabV3ReadResponseSchema,
+  CodeCollabV3SaveRequestSchema,
+  CodeCollabV3SaveResponseSchema,
+  isCodeCollabV3Method,
+  measureCodeCollabV3MessageBytes,
+} from './code-collab-v3';
 import {
   AndroidEmulatorCommandSchema,
   AndroidEmulatorRequestSchema,
@@ -13,6 +37,12 @@ import { SessionFileRootIdSchema } from './project-path';
 import { FileDownloadRequestSchema, FileDownloadResponseSchema } from './file-download';
 import { ProjectLocalMemberProbeSchema } from './workspace-project';
 import { MemoryProviderRequestSchema, MemoryProviderResponseSchema } from './memory-provider';
+import { AgentConfigRpcParamsSchema, AgentConfigRpcResultSchema } from './agent-config-control';
+import {
+  MachineGitHostControlOperationSchema,
+  MachineGitHostControlResultSchema,
+  MachineGitHostResultSecretEnvelopeSchema,
+} from './git-host';
 import {
   IosSimulatorCommandSchema,
   IosSimulatorRequestSchema,
@@ -29,19 +59,24 @@ import {
   LocalProjectGitStateSchema,
   MachineAcpBinaryInstallResponseSchema,
   MachineProviderRateLimitsRefreshResponseSchema,
-  SessionHistoryReadQuerySchema,
-  SessionHistoryReadResponseSchema,
-  SessionHistoryWriteResponseSchema,
 } from './message-schemas';
-import { RpcSecretEnvelopeSchema, RpcSecretPublicKeySchema } from './rpc-secret';
+import {
+  createRpcSecretEnvelopeV2Schema,
+  RpcSecretEnvelopeV2Schema,
+  RpcSecretPublicKeyV2Schema,
+} from './rpc-secret';
 import { McpAuthenticationResultSchema, McpLocalAuthenticationSchema } from './mcp-authentication';
 import { SESSION_GOAL_ACTIONS } from './goal';
 import {
+  CodeCollabV2CheckPathsOkSchema,
+  CodeCollabV2CheckPathsRequestSchema,
   CodeCollabV2ErrorSchema,
   CodeCollabV2FileIndexRequestSchema,
   CodeCollabV2FileIndexSnapshotSchema,
   CodeCollabV2InitDirectoryOkSchema,
   CodeCollabV2InitDirectoryRequestSchema,
+  CodeCollabV2ListDirOkSchema,
+  CodeCollabV2ListDirRequestSchema,
   CodeCollabV2LspUnsupportedSchema,
   CodeCollabV2OpenAllChangesDiffRequestSchema,
   CodeCollabV2OpenAllChangesDiffResponseSchema,
@@ -55,6 +90,8 @@ import {
   CodeCollabV2RefreshTextResponseSchema,
   CodeCollabV2SaveTextRequestSchema,
   CodeCollabV2SaveTextResponseSchema,
+  CodeCollabV2SearchFilesOkSchema,
+  CodeCollabV2SearchFilesRequestSchema,
 } from './code-collab';
 import {
   FilePreviewV3RequestSchema,
@@ -66,12 +103,15 @@ import {
   MachineStatusResponseSchema,
   MachinePingResponseSchema,
   MachineAcpBinaryStatusResponseSchema,
+  MachineIdSchema,
   SessionCancelResponseSchema,
   SessionDispatchTurnResponseSchema,
   SessionEditAndResendResponseSchema,
   SessionEditAndResendSpecSchema,
   SessionForkResponseSchema,
   SessionForkSpecSchema,
+  SessionGenerateTitleResponseSchema,
+  SessionGenerateTitleSpecSchema,
   SessionIdSchema,
   AgentConfigIdSchema,
   SessionPreviewEndpointAcquireResponseSchema,
@@ -89,6 +129,7 @@ import {
 } from './message-schemas';
 
 export const LOCAL_MACHINE_RPC_PATH = '/machine-rpc';
+export const LOCAL_MACHINE_RPC_PROXY_PATH = '/machine-rpc-proxy';
 
 const BaseLocalMachineRpcRequestSchema = z
   .object({
@@ -157,11 +198,24 @@ const SorbetCredentialSchema = z
     type: SorbetCredentialTypeSchema,
   })
   .strict();
+export const SorbetAuthenticationMethodSchema = z
+  .object({
+    id: z.string().min(1).max(4096),
+    providerId: SorbetProviderIdSchema,
+    providerName: z.string().min(1).max(1024),
+    type: z.enum(['api_key', 'oauth']),
+    name: z.string().min(1).max(1024),
+    isCustom: z.boolean(),
+  })
+  .strict();
+export type SorbetAuthenticationMethod = z.infer<typeof SorbetAuthenticationMethodSchema>;
+
 export const SorbetCredentialsResultSchema = z.discriminatedUnion('type', [
   z
     .object({
       type: z.literal('sorbet/credentials-list'),
       credentials: z.array(SorbetCredentialSchema).max(SORBET_CREDENTIALS_MAX_COUNT),
+      authenticationMethods: z.array(SorbetAuthenticationMethodSchema).max(2000).optional(),
     })
     .strict(),
   z.object({ type: z.literal('sorbet/credentials-logout') }).strict(),
@@ -178,11 +232,11 @@ export const SorbetCustomProviderProtocolSchema = z.enum([
   'openai-responses',
   'openai-completions',
 ]);
-export const SORBET_CUSTOM_PROVIDER_MODELS_MAX_COUNT = 200;
+export const SORBET_CUSTOM_PROVIDER_MODELS_MAX_COUNT = 10_000;
 const SorbetCustomProviderModelSchema = z
   .object({
-    id: z.string().trim().min(1).max(200),
-    name: z.string().trim().min(1).max(200).optional(),
+    id: z.string().trim().min(1).max(1024),
+    name: z.string().trim().min(1).max(1024).optional(),
   })
   .strict();
 export const SorbetCustomProviderInputSchema = z
@@ -260,17 +314,206 @@ export const SorbetHostSettingsNetworkSchema = z
     allowLocalBinding: z.boolean().optional(),
   })
   .strict();
+export const SORBET_SUPPORTED_LOCALES = ['en', 'zh'] as const;
+export type SorbetSupportedLocale = (typeof SORBET_SUPPORTED_LOCALES)[number];
+
+/**
+ * Normalizes a BCP 47 or POSIX locale tag (for example `zh-CN`, `zh_CN`,
+ * `zh_Hant`, `en-US`, or `C.UTF-8`) into a Sorbet catalog locale (`'en' | 'zh'`).
+ */
+export function normalizeSorbetLocale(input?: string): SorbetSupportedLocale {
+  if (input === undefined) return 'en';
+  const trimmed = input.trim();
+  if (trimmed.length === 0) return 'en';
+  const withoutSuffix = trimmed.split(/[.@]/, 1)[0] ?? '';
+  const primary = (withoutSuffix.split(/[-_]/, 1)[0] ?? '').toLowerCase();
+  return primary === 'zh' ? 'zh' : 'en';
+}
+
+const SorbetToolReadSummarizePolicySchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    minBytes: z
+      .number()
+      .int()
+      .min(1)
+      .max(256 * 1024 * 1024)
+      .optional(),
+    minLines: z.number().int().min(1).max(1_000_000).optional(),
+    cacheEntries: z.number().int().min(1).max(4_096).optional(),
+  })
+  .strict();
+const SorbetToolReadPolicySchema = z
+  .object({
+    maxLines: z.number().int().min(1).max(100_000).optional(),
+    maxBytes: z
+      .number()
+      .int()
+      .min(1)
+      .max(16 * 1024 * 1024)
+      .optional(),
+    maxColumn: z.number().int().min(1).max(65_536).optional(),
+    singleReadBufferMaxBytes: z
+      .number()
+      .int()
+      .min(1)
+      .max(256 * 1024 * 1024)
+      .optional(),
+    summarize: SorbetToolReadSummarizePolicySchema.optional(),
+    artifactMaxBytes: z
+      .number()
+      .int()
+      .min(0)
+      .max(1024 * 1024 * 1024)
+      .optional(),
+    inlineSlackBytes: z
+      .number()
+      .int()
+      .min(1)
+      .max(1024 * 1024)
+      .optional(),
+    minCompressBytes: z
+      .number()
+      .int()
+      .min(1)
+      .max(16 * 1024 * 1024)
+      .optional(),
+    stripAnsi: z.boolean().optional(),
+    selectorGrammar: z.boolean().optional(),
+  })
+  .strict();
+const SorbetToolSearchDirectoryCachePolicySchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    racilyCleanMs: z.number().int().min(1).max(60_000).optional(),
+    maxBytes: z
+      .number()
+      .int()
+      .min(1)
+      .max(512 * 1024 * 1024)
+      .optional(),
+  })
+  .strict();
+const SorbetToolSearchPolicySchema = z
+  .object({
+    backend: z.enum(['auto', 'walk', 'ripgrep']).optional(),
+    respectGitignore: z.boolean().optional(),
+    defaultFileLimit: z.number().int().min(1).max(1_000).optional(),
+    multiFilePerFileMatches: z.number().int().min(1).max(1_000).optional(),
+    singleFileMatches: z.number().int().min(1).max(10_000).optional(),
+    internalTotalCap: z.number().int().min(1).max(100_000).optional(),
+    maxColumnBytes: z.number().int().min(1).max(65_536).optional(),
+    maxFileBytes: z
+      .number()
+      .int()
+      .min(1)
+      .max(256 * 1024 * 1024)
+      .optional(),
+    gitignoreProbeTimeoutMs: z.number().int().min(1).max(120_000).optional(),
+    globLimit: z.number().int().min(1).max(10_000).optional(),
+    globTimeoutMs: z.number().int().min(1).max(120_000).optional(),
+    grepTimeoutMs: z.number().int().min(1).max(300_000).optional(),
+    directoryCache: SorbetToolSearchDirectoryCachePolicySchema.optional(),
+  })
+  .strict();
+const SorbetToolEditSnapshotStorePolicySchema = z
+  .object({
+    maxPaths: z.number().int().min(1).max(100_000).optional(),
+    maxVersionsPerPath: z.number().int().min(1).max(64).optional(),
+    maxTotalBytes: z
+      .number()
+      .int()
+      .min(1)
+      .max(1024 * 1024 * 1024)
+      .optional(),
+    maxTextBytes: z
+      .number()
+      .int()
+      .min(1)
+      .max(256 * 1024 * 1024)
+      .optional(),
+    issuedTagLimit: z.number().int().min(1).max(4_096).optional(),
+  })
+  .strict();
+const SorbetToolEditSeenLinesPolicySchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    revealAnchorCap: z.number().int().min(1).max(1_000).optional(),
+    revealRowCap: z.number().int().min(1).max(5_000).optional(),
+    revealLineChars: z.number().int().min(1).max(65_536).optional(),
+  })
+  .strict();
+const SorbetToolEditRecoveryPolicySchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    authoredLinesFloor: z.number().gt(0).max(1).optional(),
+    authoredLinesMargin: z.number().min(0).max(1).optional(),
+    carryMaxEdits: z.number().int().min(1).max(100_000).optional(),
+    syntaxCheck: z.boolean().optional(),
+  })
+  .strict();
+const SorbetToolEditPolicySchema = z
+  .object({
+    mode: z.enum(['exact', 'anchored']).optional(),
+    tagWidthBits: z.union([z.literal(16), z.literal(24), z.literal(32)]).optional(),
+    snapshotStore: SorbetToolEditSnapshotStorePolicySchema.optional(),
+    seenLines: SorbetToolEditSeenLinesPolicySchema.optional(),
+    recovery: SorbetToolEditRecoveryPolicySchema.optional(),
+    noopHardLimit: z.number().int().min(1).max(100).optional(),
+    rejectTruncatedWriteBack: z.boolean().optional(),
+  })
+  .strict();
+/** Sorbet's read/search/edit tool execution policy; omitted fields use Sorbet's defaults. */
+export const SorbetToolPolicySchema = z
+  .object({
+    read: SorbetToolReadPolicySchema.optional(),
+    search: SorbetToolSearchPolicySchema.optional(),
+    edit: SorbetToolEditPolicySchema.optional(),
+  })
+  .strict();
+export type SorbetToolPolicy = z.infer<typeof SorbetToolPolicySchema>;
 export const SorbetHostSettingsSchema = z
   .object({
+    locale: z.string().trim().min(1).max(64).optional(),
     sandboxMode: z.enum(['workspace-read', 'workspace-write', 'disabled']).optional(),
     permissionModeCeiling: z.enum(['ask', 'auto', 'full-access']).optional(),
     network: SorbetHostSettingsNetworkSchema.optional(),
+    defaultModel: SorbetHostSettingsModelRefSchema.optional(),
     approvalReviewer: SorbetHostSettingsModelRefSchema.optional(),
     defaultChildModel: SorbetHostSettingsModelRefSchema.optional(),
+    harnessFeedback: z.object({ enabled: z.boolean() }).strict().optional(),
+    tools: SorbetToolPolicySchema.optional(),
   })
   .strict();
 export type SorbetHostSettings = z.infer<typeof SorbetHostSettingsSchema>;
-export type SorbetHostSettingsUpdate = SorbetHostSettings;
+
+/**
+ * Update patches admit `null` on clearable fields (`locale` and model
+ * references): the machine's merge turns a null field into a deletion,
+ * restoring the built-in fallback (system locale, or child model following
+ * the main model again). Reads never carry null.
+ */
+export const SorbetHostSettingsUpdateSchema = SorbetHostSettingsSchema.extend({
+  locale: z.string().trim().min(1).max(64).nullable().optional(),
+  defaultModel: SorbetHostSettingsModelRefSchema.nullable().optional(),
+  approvalReviewer: SorbetHostSettingsModelRefSchema.nullable().optional(),
+  defaultChildModel: SorbetHostSettingsModelRefSchema.nullable().optional(),
+}).strict();
+export type SorbetHostSettingsUpdate = z.infer<typeof SorbetHostSettingsUpdateSchema>;
+const SorbetHostSettingsGetParamsSchema = z
+  .object({
+    includeHarnessFeedback: z.literal(true).optional(),
+    includeLocale: z.literal(true).optional(),
+    includeTools: z.literal(true).optional(),
+  })
+  .strict();
+const SorbetHostSettingsUpdateParamsSchema = z
+  .object({
+    patch: SorbetHostSettingsUpdateSchema,
+    includeLocale: z.literal(true).optional(),
+    includeTools: z.literal(true).optional(),
+  })
+  .strict();
 
 export const SorbetHostSettingsResultSchema = z.discriminatedUnion('type', [
   z
@@ -288,6 +531,338 @@ export const SorbetHostSettingsResultSchema = z.discriminatedUnion('type', [
 ]);
 export type SorbetHostSettingsResult = z.infer<typeof SorbetHostSettingsResultSchema>;
 
+/**
+ * Sorbet's external/Pi plugin discovery, AST preflight scan, and `plugins.json`
+ * configuration contracts, mirrored explicitly from `@sorbetai/control`.
+ */
+export type SorbetPluginJsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | SorbetPluginJsonValue[]
+  | { [key: string]: SorbetPluginJsonValue };
+
+export const SorbetPluginJsonValueSchema: z.ZodType<SorbetPluginJsonValue> = z.lazy(() =>
+  z.union([
+    z.string(),
+    z.number().finite(),
+    z.boolean(),
+    z.null(),
+    z.array(SorbetPluginJsonValueSchema),
+    z.record(z.string(), SorbetPluginJsonValueSchema),
+  ])
+);
+
+export const SorbetPluginDiscoveryConfigSchema = z
+  .object({
+    piUser: z.boolean().optional(),
+    piWorkspace: z.boolean().optional(),
+  })
+  .strict();
+export type SorbetPluginDiscoveryConfig = z.infer<typeof SorbetPluginDiscoveryConfigSchema>;
+
+export const SorbetPluginEntryConfigSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    config: SorbetPluginJsonValueSchema.optional(),
+  })
+  .strict();
+export type SorbetPluginEntryConfig = z.infer<typeof SorbetPluginEntryConfigSchema>;
+
+export const SorbetPluginWorkspaceConfigSchema = z
+  .object({
+    entries: z.record(z.string().min(1).max(200), SorbetPluginEntryConfigSchema).optional(),
+  })
+  .strict();
+export type SorbetPluginWorkspaceConfig = z.infer<typeof SorbetPluginWorkspaceConfigSchema>;
+
+export const SorbetPluginsConfigSchema = z
+  .object({
+    discovery: SorbetPluginDiscoveryConfigSchema.optional(),
+    entries: z.record(z.string().min(1).max(200), SorbetPluginEntryConfigSchema).optional(),
+    workspaces: z.record(z.string().min(1).max(4096), SorbetPluginWorkspaceConfigSchema).optional(),
+  })
+  .strict();
+export type SorbetPluginsConfig = z.infer<typeof SorbetPluginsConfigSchema>;
+
+export const SorbetConfigurePluginEntryInputSchema = z
+  .object({
+    entryId: z.string().min(1).max(200),
+    workspace: z.string().min(1).max(4096).optional(),
+    enabled: z.boolean().nullable().optional(),
+    config: SorbetPluginJsonValueSchema.optional(),
+    clearConfig: z.boolean().optional(),
+  })
+  .strict();
+export type SorbetConfigurePluginEntryInput = z.infer<typeof SorbetConfigurePluginEntryInputSchema>;
+
+export const SorbetPluginScanOptionsSchema = z
+  .object({
+    workspace: z.string().trim().min(1).max(4096).optional(),
+    skipPiPreflight: z.boolean().optional(),
+  })
+  .strict();
+export type SorbetPluginScanOptions = z.infer<typeof SorbetPluginScanOptionsSchema>;
+
+export const SorbetPluginScanDiagnosticSchema = z
+  .object({
+    severity: z.enum(['warning', 'error']),
+    code: z.string().min(1).max(200),
+    message: z.string().max(4096),
+    sourceId: z.string().min(1).max(200).optional(),
+    entryId: z.string().min(1).max(200).optional(),
+    path: z.string().max(4096).optional(),
+  })
+  .strict();
+export type SorbetPluginScanDiagnostic = z.infer<typeof SorbetPluginScanDiagnosticSchema>;
+
+export const SorbetPluginScanSourceSchema = z
+  .object({
+    id: z.string().min(1).max(200),
+    kind: z.enum(['primary', 'pi-user', 'pi-workspace']),
+    ecosystem: z.enum(['sorbet', 'pi']),
+    entryPrefix: z.string().min(1).max(200),
+    path: z.string().max(4096),
+    canonicalPath: z.string().max(4096),
+    enabled: z.boolean(),
+    exists: z.boolean(),
+    deduplicatedBy: z.string().min(1).max(200).optional(),
+  })
+  .strict();
+export type SorbetPluginScanSource = z.infer<typeof SorbetPluginScanSourceSchema>;
+
+export const SorbetScannedPluginEntrySchema = z
+  .object({
+    entryId: z.string().min(1).max(200),
+    sourceId: z.string().min(1).max(200),
+    ecosystem: z.enum(['sorbet', 'pi']),
+    format: z.enum([
+      'sorbet-directory',
+      'pi-package',
+      'pi-bare-directory',
+      'pi-single-file',
+      'pi-skills',
+    ]),
+    name: z.string().min(1).max(200),
+    version: z.string().min(1).max(200),
+    description: z.string().max(4096).optional(),
+    path: z.string().max(4096),
+    entrypoints: z.array(z.string().max(1024)).max(256),
+    skillDirectories: z.array(z.string().max(1024)).max(256),
+    hasLocalNodeModules: z.boolean(),
+    configuredEnabled: z.boolean().optional(),
+    effectiveEnabled: z.boolean(),
+    config: SorbetPluginJsonValueSchema.optional(),
+    status: z.enum(['ready', 'invalid']),
+    diagnostics: z.array(SorbetPluginScanDiagnosticSchema).max(512),
+  })
+  .strict();
+export type SorbetScannedPluginEntry = z.infer<typeof SorbetScannedPluginEntrySchema>;
+
+export const SorbetPluginScanResultSchema = z
+  .object({
+    dataDirectory: z.string().max(4096),
+    workspace: z.string().max(4096).optional(),
+    config: SorbetPluginsConfigSchema,
+    sources: z.array(SorbetPluginScanSourceSchema).max(64),
+    entries: z.array(SorbetScannedPluginEntrySchema).max(512),
+    diagnostics: z.array(SorbetPluginScanDiagnosticSchema).max(1024),
+  })
+  .strict();
+export type SorbetPluginScanResult = z.infer<typeof SorbetPluginScanResultSchema>;
+
+export const SorbetPluginsResultSchema = z.discriminatedUnion('type', [
+  z
+    .object({
+      type: z.literal('sorbet/plugins-scan'),
+      scan: SorbetPluginScanResultSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('sorbet/plugins-config-get'),
+      config: SorbetPluginsConfigSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('sorbet/plugins-config-update'),
+      config: SorbetPluginsConfigSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('sorbet/plugins-entry-configure'),
+      config: SorbetPluginsConfigSchema,
+    })
+    .strict(),
+]);
+export type SorbetPluginsResult = z.infer<typeof SorbetPluginsResultSchema>;
+
+/** Closed remote-management surface for a Sorbet daemon on a shared workspace. */
+export const SorbetRemoteControlOperationSchema = z.discriminatedUnion('method', [
+  z
+    .object({
+      method: z.literal('sorbet/credentials-list'),
+      params: z.object({ configId: AgentConfigIdSchema.optional() }).strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/credentials-logout'),
+      params: z
+        .object({ configId: AgentConfigIdSchema, providerId: SorbetProviderIdSchema })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/providers-list'),
+      params: z.object({ configId: AgentConfigIdSchema }).strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/providers-create'),
+      params: z
+        .object({ configId: AgentConfigIdSchema, provider: SorbetCustomProviderInputSchema })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/providers-update'),
+      params: z
+        .object({
+          configId: AgentConfigIdSchema,
+          providerId: SorbetProviderIdSchema,
+          provider: SorbetCustomProviderEditSchema,
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/providers-delete'),
+      params: z
+        .object({ configId: AgentConfigIdSchema, providerId: SorbetProviderIdSchema })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/providers-refresh'),
+      params: z
+        .object({ configId: AgentConfigIdSchema, providerId: SorbetProviderIdSchema.optional() })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/models-list'),
+      params: z
+        .object({ configId: AgentConfigIdSchema, providerId: SorbetProviderIdSchema.optional() })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/host-settings-get'),
+      params: SorbetHostSettingsGetParamsSchema,
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/host-settings-update'),
+      params: SorbetHostSettingsUpdateParamsSchema,
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/plugins-scan'),
+      params: SorbetPluginScanOptionsSchema,
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/plugins-config-get'),
+      params: z.object({}).strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/plugins-config-update'),
+      params: z.object({ patch: SorbetPluginsConfigSchema }).strict(),
+    })
+    .strict(),
+  z
+    .object({
+      method: z.literal('sorbet/plugins-entry-configure'),
+      params: SorbetConfigurePluginEntryInputSchema,
+    })
+    .strict(),
+]);
+export type SorbetRemoteControlOperation = z.infer<typeof SorbetRemoteControlOperationSchema>;
+export const SorbetRemoteControlResultSchema = z.union([
+  SorbetCredentialsResultSchema,
+  SorbetProvidersResultSchema,
+  SorbetHostSettingsResultSchema,
+  SorbetPluginsResultSchema,
+]);
+export type SorbetRemoteControlResult = z.infer<typeof SorbetRemoteControlResultSchema>;
+
+export const SorbetRemoteResultEnvelopeSchema = createRpcSecretEnvelopeV2Schema(524_288);
+
+function createSealedControlResponseSchema<TType extends string, TEnvelope extends z.ZodTypeAny>(
+  type: TType,
+  resultEnvelope: TEnvelope
+) {
+  return z.discriminatedUnion('action', [
+    z
+      .object({
+        type: z.literal(type),
+        machineId: MachineIdSchema,
+        success: z.literal(true),
+        action: z.literal('prepare'),
+        requestId: z.string().uuid(),
+        runtimeNonce: z.string().uuid(),
+        operationPublicKey: RpcSecretPublicKeyV2Schema,
+        expiresAt: z.number().int().nonnegative(),
+      })
+      .strict(),
+    z
+      .object({
+        type: z.literal(type),
+        machineId: MachineIdSchema,
+        success: z.literal(true),
+        action: z.literal('execute'),
+        requestId: z.string().uuid(),
+        runtimeNonce: z.string().uuid(),
+        resultEnvelope,
+      })
+      .strict(),
+  ]);
+}
+
+export const SorbetRemoteControlResponseSchema = createSealedControlResponseSchema(
+  'machine/sorbet-control_response',
+  SorbetRemoteResultEnvelopeSchema
+);
+export type SorbetRemoteControlResponse = z.infer<typeof SorbetRemoteControlResponseSchema>;
+
+export const MachineGitHostRemoteControlResponseSchema = createSealedControlResponseSchema(
+  'machine/git-host-control_response',
+  MachineGitHostResultSecretEnvelopeSchema
+);
+export type MachineGitHostRemoteControlResponse = z.infer<
+  typeof MachineGitHostRemoteControlResponseSchema
+>;
+
+/**
+ * Encrypted-workspace ACP interaction (`e2eeAcpInteraction` v2). Its secret keys and
+ * envelopes are `rpc-secret` v2 only: an encrypted workspace refuses v1 on both sides.
+ */
 export const E2eeAcpInteractionParamsSchema = z.union([
   z
     .object({
@@ -295,7 +870,7 @@ export const E2eeAcpInteractionParamsSchema = z.union([
       kind: z.literal('probe'),
       configId: AgentConfigIdSchema,
       force: z.boolean().optional(),
-      responseKey: RpcSecretPublicKeySchema,
+      responseKey: RpcSecretPublicKeyV2Schema,
     })
     .strict(),
   z
@@ -304,7 +879,7 @@ export const E2eeAcpInteractionParamsSchema = z.union([
       kind: z.literal('authenticate'),
       configId: AgentConfigIdSchema,
       methodId: z.string().trim().min(1).max(1024).optional(),
-      responseKey: RpcSecretPublicKeySchema,
+      responseKey: RpcSecretPublicKeyV2Schema,
     })
     .strict(),
   z
@@ -325,7 +900,7 @@ export const E2eeAcpInteractionParamsSchema = z.union([
       action: z.literal('submit'),
       interactionRequestId: z.string().regex(/^[0-9a-f]{32}$/),
       interactionId: z.string().trim().min(1).max(1024),
-      inputEnvelope: RpcSecretEnvelopeSchema,
+      inputEnvelope: RpcSecretEnvelopeV2Schema,
     })
     .strict(),
   z
@@ -341,33 +916,51 @@ export const E2eeAcpInteractionResultSchema = z
     type: z.literal('machine/acp-interaction'),
     interactionRequestId: z.string().regex(/^[0-9a-f]{32}$/),
     state: z.enum(['running', 'completed', 'cancelled', 'expired']),
-    inputPublicKey: RpcSecretPublicKeySchema.optional(),
-    responseEnvelope: RpcSecretEnvelopeSchema.optional(),
+    inputPublicKey: RpcSecretPublicKeyV2Schema.optional(),
+    responseEnvelope: RpcSecretEnvelopeV2Schema.optional(),
   })
   .strict();
 
 export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   BaseLocalMachineRpcRequestSchema.extend({
-    method: z.literal('session/history-write'),
-    params: z
-      .object({
-        sessionId: SessionIdSchema,
-        operation: z.enum(['accept_input', 'accept_input_and_dispatch']),
-        payload: z.object({ entry: z.record(z.string(), z.unknown()) }).strict(),
-      })
-      .strict(),
-  }).strict(),
+    method: z.literal('plugin/session-create'),
+    params: pluginSessionCreateParams,
+  }),
   BaseLocalMachineRpcRequestSchema.extend({
-    method: z.literal('session/history-read'),
-    params: z.object({ sessionId: SessionIdSchema, query: SessionHistoryReadQuerySchema }).strict(),
-  }).strict(),
+    method: z.literal('plugin/control'),
+    params: pluginControlParams,
+  }),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('plugin/catalog'),
+    params: pluginCatalogParams,
+  }),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('plugin/query'),
+    params: pluginInvocationParams,
+  }),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('plugin/mutate'),
+    params: pluginInvocationParams,
+  }),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('plugin/attachment-search'),
+    params: pluginInvocationParams,
+  }),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('plugin/attachment-resolve'),
+    params: pluginInvocationParams,
+  }),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/acp-interaction'),
     params: E2eeAcpInteractionParamsSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/agent-config'),
+    params: AgentConfigRpcParamsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/credentials-list'),
-    params: z.object({ configId: AgentConfigIdSchema }).strict(),
+    params: z.object({ configId: AgentConfigIdSchema.optional() }).strict(),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/credentials-logout'),
@@ -415,11 +1008,27 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/host-settings-get'),
-    params: z.object({}).strict(),
+    params: SorbetHostSettingsGetParamsSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/host-settings-update'),
-    params: z.object({ patch: SorbetHostSettingsSchema }).strict(),
+    params: SorbetHostSettingsUpdateParamsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('sorbet/plugins-scan'),
+    params: SorbetPluginScanOptionsSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('sorbet/plugins-config-get'),
+    params: z.object({}).strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('sorbet/plugins-config-update'),
+    params: z.object({ patch: SorbetPluginsConfigSchema }).strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('sorbet/plugins-entry-configure'),
+    params: SorbetConfigurePluginEntryInputSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/status'),
@@ -435,8 +1044,25 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: z.object({ requestId: z.string().trim().min(1) }).strict(),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/resolve-fork-claim'),
+    params: z
+      .object({
+        envelopeHex: z.string().regex(/^(?:[0-9a-f]{2})+$/),
+      })
+      .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/list-fork-conflicts'),
+    params: z.object({}).strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/acp-binary-status'),
-    params: z.object({ agentType: z.string().trim().min(1) }).strict(),
+    params: z
+      .object({
+        agentType: z.string().trim().min(1),
+        includeRuntimeUpdate: z.literal(true).optional(),
+      })
+      .strict(),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/live-status'),
@@ -511,15 +1137,28 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('mcp/authentication'),
-    params: z
-      .object({
-        server: z.custom<WorkspaceMcpServerMeta>(isWorkspaceMcpServerMeta),
-        requesterUserId: z.string().min(1),
-        action: z.enum(['status', 'configure', 'authorize', 'cancel', 'signout']),
-        authentication: McpLocalAuthenticationSchema.optional(),
-        attemptId: z.string().max(128).optional(),
-      })
-      .strict(),
+    params: z.union([
+      z
+        .object({
+          server: z.custom<WorkspaceMcpServerMeta>(isWorkspaceMcpServerMeta),
+          requesterUserId: z.string().min(1),
+          action: z.enum(['status', 'configure', 'authorize', 'cancel', 'signout']),
+          authentication: McpLocalAuthenticationSchema.optional(),
+          attemptId: z.string().max(128).optional(),
+        })
+        .strict(),
+      /** `mcpLocalAuthentication` v2: finish a waiting attempt from the browser's final address. */
+      z
+        .object({
+          server: z.custom<WorkspaceMcpServerMeta>(isWorkspaceMcpServerMeta),
+          requesterUserId: z.string().min(1),
+          action: z.literal('complete'),
+          attemptId: z.string().min(1).max(128),
+          /** The browser's final redirect URL, or only its query string. */
+          callbackUrl: z.string().min(1).max(16_384),
+        })
+        .strict(),
+    ]),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/call-tool'),
@@ -585,6 +1224,42 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: CodeCollabV2InitDirectoryRequestSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/search-files'),
+    params: CodeCollabV2SearchFilesRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/list-dir'),
+    params: CodeCollabV2ListDirRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/check-paths'),
+    params: CodeCollabV2CheckPathsRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/v3-context'),
+    params: CodeCollabV3ContextRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/v3-query'),
+    params: CodeCollabV3QueryRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/v3-read'),
+    params: CodeCollabV3ReadRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/v3-diff'),
+    params: CodeCollabV3DiffRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/v3-diff-read'),
+    params: CodeCollabV3DiffReadRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('code-collab/v3-save'),
+    params: CodeCollabV3SaveRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('code-collab/lsp-definition'),
     params: z
       .object({
@@ -636,6 +1311,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/fork'),
     params: SessionForkSpecSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/generate-title'),
+    params: SessionGenerateTitleSpecSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/edit-and-resend'),
@@ -735,6 +1414,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/memory'),
     params: MemoryProviderRequestSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/git-host-control'),
+    params: MachineGitHostControlOperationSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/pi-extensions'),
@@ -899,13 +1582,15 @@ export const SessionLiveStatusResponseSchema = z.discriminatedUnion('success', [
     })
     .strict(),
 ]);
+export type SessionLiveStatusResponse = z.infer<typeof SessionLiveStatusResponseSchema>;
 
 export const LocalMachineRpcResultSchema = z.union([
-  SessionHistoryReadResponseSchema,
-  SessionHistoryWriteResponseSchema,
+  AgentConfigRpcResultSchema,
+  pluginRpcResultSchema,
   E2eeAcpInteractionResultSchema,
   SorbetProvidersResultSchema,
   SorbetHostSettingsResultSchema,
+  SorbetPluginsResultSchema,
   MachineStatusResponseSchema,
   MachinePingResponseSchema,
   MachineAcpBinaryStatusResponseSchema,
@@ -914,6 +1599,7 @@ export const LocalMachineRpcResultSchema = z.union([
   ProjectProbeLocalMemberResultSchema,
   LocalProjectListBranchesRpcResponseSchema,
   MemoryProviderResponseSchema,
+  MachineGitHostControlResultSchema,
   IosSimulatorResponseSchema,
   AndroidEmulatorResponseSchema,
   McpToolListResultSchema,
@@ -931,14 +1617,24 @@ export const LocalMachineRpcResultSchema = z.union([
   CodeCollabV2OpenAllChangesDiffResponseSchema,
   CodeCollabV2OpenTurnDiffResponseSchema,
   CodeCollabV2InitDirectoryOkSchema,
+  CodeCollabV2SearchFilesOkSchema,
+  CodeCollabV2ListDirOkSchema,
+  CodeCollabV2CheckPathsOkSchema,
   CodeCollabV2LspUnsupportedSchema,
   CodeCollabV2ErrorSchema,
+  CodeCollabV3ContextResponseSchema,
+  CodeCollabV3QueryResponseSchema,
+  CodeCollabV3ReadResponseSchema,
+  CodeCollabV3DiffResponseSchema,
+  CodeCollabV3DiffReadResponseSchema,
+  CodeCollabV3SaveResponseSchema,
   FilePreviewV3ResponseSchema,
   LocalFileResolutionSchema,
   SessionCancelResponseSchema,
   SessionDispatchTurnResponseSchema,
   SessionEditAndResendResponseSchema,
   SessionForkResponseSchema,
+  SessionGenerateTitleResponseSchema,
   SessionPreviewEndpointAcquireResponseSchema,
   SessionPreviewEndpointReleaseResponseSchema,
   SessionSteerResponseSchema,
@@ -954,6 +1650,33 @@ export const LocalMachineRpcResultSchema = z.union([
   MachineAcpBinaryInstallResponseSchema,
   MachineProviderRateLimitsRefreshResponseSchema,
   SessionWithdrawInputResponseSchema,
+  z
+    .object({
+      type: z.literal('machine/resolve-fork-claim'),
+      outcome: z.enum(['resolved', 'already-resolved', 'not-found']),
+      pendingOwnerConflicts: z.number().int().nonnegative(),
+      resumed: z.boolean(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('machine/list-fork-conflicts'),
+      workspaceId: z.string().min(1),
+      genesis: z.string().regex(/^[0-9a-f]{64}$/),
+      targetMachineDeviceId: z.string().regex(/^[0-9a-f]{64}$|^$/),
+      conflicts: z.array(
+        z
+          .object({
+            conflictSignerDeviceId: z.string().regex(/^[0-9a-f]{64}$/),
+            conflictPosition: z.number().int().nonnegative(),
+            localHead: z.string().regex(/^[0-9a-f]{64}$/),
+            claimedHead: z.string().regex(/^[0-9a-f]{64}$/),
+            recordedAt: z.number().int().nonnegative(),
+          })
+          .strict()
+      ),
+    })
+    .strict(),
 ]);
 export type SorbetCredentialsListRequest = Extract<
   LocalMachineRpcRequest,
@@ -1024,4 +1747,48 @@ export function safeParseLocalMachineRpcRequest(
   }
 }
 
+export const LocalMachineRpcProxyRequestSchema = z
+  .object({
+    requesterUserId: z.string().trim().min(1),
+    requesterMachineId: z.string().trim().min(1),
+    verifiedSessionControl: z.literal(true).optional(),
+    deadlineAtMs: z.number().int().positive().optional(),
+    request: LocalMachineRpcRequestSchema,
+  })
+  .strict();
+export type LocalMachineRpcProxyRequest = z.input<typeof LocalMachineRpcProxyRequestSchema>;
+export type LocalMachineRpcProxyRequestValidated = z.infer<
+  typeof LocalMachineRpcProxyRequestSchema
+>;
+
+export function safeParseLocalMachineRpcProxyRequest(
+  raw: string
+):
+  | { readonly success: true; readonly data: LocalMachineRpcProxyRequestValidated }
+  | { readonly success: false; readonly error: z.ZodError } {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    const result = LocalMachineRpcProxyRequestSchema.safeParse(parsed);
+    if (!result.success) {
+      return { success: false, error: result.error };
+    }
+    return { success: true, data: result.data };
+  } catch (error) {
+    return {
+      success: false,
+      error:
+        error instanceof z.ZodError
+          ? error
+          : new z.ZodError([
+              {
+                code: z.ZodIssueCode.custom,
+                path: [],
+                message: 'Invalid JSON',
+              },
+            ]),
+    };
+  }
+}
+
 export { FilePreviewV3ErrorSchema } from './file-preview';
+export { CODE_COLLAB_V3_MAX_MESSAGE_BYTES, isCodeCollabV3Method, measureCodeCollabV3MessageBytes };

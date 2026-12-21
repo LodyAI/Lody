@@ -14,6 +14,8 @@ import {
 } from '../src/lib/code-collab-session-file-provider';
 import { manifestEntryToDiff } from '../src/lib/diff-blob-client';
 import { useSessionAllChangesDiffData } from '../src/components/sessions/use-session-all-changes-diff-data';
+import { PagedFileViewer } from '../src/components/sessions/paged-file-viewer';
+import type { PagedFileSource } from '../src/lib/paged-file-source';
 
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
@@ -337,13 +339,19 @@ describe('useSessionConversationDiffData', () => {
   });
 
   it('rebinds a historical partial diff to the current runtime after reopening a workspace', async () => {
-    const paths = ['runtime-bound.ts'];
+    const filePath = 'runtime-bound.ts';
+    const paths = [filePath];
     const checkpoints = [
       {
-        filePath: paths[0],
+        filePath,
         add: 1,
         del: 1,
-        cc: { v: 1 as const, fileId: 'runtime-bound', opId: '2:1', baseOpId: '1:1' },
+        cc: {
+          v: 1 as const,
+          fileId: 'runtime-bound',
+          opId: '2:1' as const,
+          baseOpId: '1:1' as const,
+        },
       },
     ];
     let retired = false;
@@ -351,7 +359,7 @@ describe('useSessionConversationDiffData', () => {
       createDiffProvider(async () =>
         manifestEntryToDiff(
           {
-            path: paths[0],
+            path: filePath,
             status: 'ok',
             base: { key: `sha256:${'1'.repeat(64)}`, rawBytes: 7, format: { encoding: 'utf8' } },
             head: { key: `sha256:${'2'.repeat(64)}`, rawBytes: 6, format: { encoding: 'utf8' } },
@@ -489,12 +497,18 @@ describe('useSessionConversationDiffData', () => {
   });
 
   it('retains an immutable turn snapshot while its provider is rebuilt', async () => {
-    const paths = ['immutable.ts'];
+    const filePath = 'immutable.ts';
+    const paths = [filePath];
     const checkpoint = {
-      filePath: paths[0],
+      filePath,
       add: 1,
       del: 1,
-      cc: { v: 1 as const, fileId: 'immutable-file', opId: '2:9', baseOpId: '1:9' },
+      cc: {
+        v: 1 as const,
+        fileId: 'immutable-file',
+        opId: '2:9' as const,
+        baseOpId: '1:9' as const,
+      },
     };
     const provider = createDiffProvider(async (path) => ({
       status: 'ready',
@@ -636,6 +650,107 @@ describe('useSessionConversationDiffData', () => {
     await flushMicrotasks();
     expect(state?.base).toBe('head');
     expect(state?.normalizedPaths).toEqual(['worktree.ts']);
+  });
+
+  it('resolves only visible deferred files from a single viewport batch', async () => {
+    const prefetched: Array<readonly string[]> = [];
+    const provider = {
+      kind: 'code-collab',
+      getAllChangesDiff: async () => ({
+        status: 'ready' as const,
+        base: 'main',
+        truncated: false,
+        entries: [
+          { path: 'a.ts', diff: { status: 'deferred' as const } },
+          { path: 'b.ts', diff: { status: 'deferred' as const } },
+          { path: 'c.ts', diff: { status: 'deferred' as const } },
+        ],
+      }),
+      getDiff: async (path: string) => ({
+        status: 'unavailable' as const,
+        path,
+        reason: 'metadata-only' as const,
+      }),
+      prefetchViewportDiffs: async (paths: readonly string[]) => {
+        prefetched.push(paths);
+      },
+    } as unknown as SessionFileProvider;
+
+    const visiblePaths = ['a.ts', 'b.ts'];
+    let state: ReturnType<typeof useSessionAllChangesDiffData> | undefined;
+    function Harness() {
+      state = useSessionAllChangesDiffData({
+        sessionId: 'session-1' as SessionId,
+        filePaths: ['a.ts', 'b.ts', 'c.ts'],
+        loadFilePaths: visiblePaths,
+        fileProvider: provider,
+        enabled: true,
+      });
+      return null;
+    }
+
+    render(<Harness />);
+    await flushMicrotasks(8);
+    expect(state?.resolvedByPath['a.ts']).toMatchObject({
+      status: 'error',
+      message: 'Diff is unavailable: metadata-only',
+    });
+    expect(state?.resolvedByPath['b.ts']).toMatchObject({
+      status: 'error',
+      message: 'Diff is unavailable: metadata-only',
+    });
+    expect(state?.resolvedByPath['c.ts']).toBeUndefined();
+    expect(prefetched).toEqual([['a.ts', 'b.ts']]);
+  });
+
+  it('jumps PagedFileViewer via source.locateLine and exposes explicit onLoadFullForEdit action', async () => {
+    const prevResizeObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    try {
+      const readPages: number[] = [];
+      const locateLines: number[] = [];
+      const onLoadFullForEdit = vi.fn();
+      const source: PagedFileSource = {
+        sizeBytes: 200_000,
+        pageBytes: 65_536,
+        async readPage(page) {
+          readPages.push(page);
+          return `page-${page}-content`;
+        },
+        async locateLine(line) {
+          locateLines.push(line);
+          // Byte offset 140_000 lands on page 2 (Math.floor(140_000 / 65_536) === 2)
+          return 140_000;
+        },
+      };
+
+      render(
+        <PagedFileViewer
+          source={source}
+          targetLine={420}
+          focusRequestSeq={1}
+          onLoadFullForEdit={onLoadFullForEdit}
+        />
+      );
+      await flushMicrotasks(8);
+      expect(locateLines).toEqual([420]);
+      expect(readPages).toContain(2);
+
+      const loadFullBtn = Array.from(container!.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Load full file to edit')
+      );
+      expect(loadFullBtn).toBeDefined();
+      act(() => {
+        loadFullBtn!.click();
+      });
+      expect(onLoadFullForEdit).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.ResizeObserver = prevResizeObserver;
+    }
   });
 });
 

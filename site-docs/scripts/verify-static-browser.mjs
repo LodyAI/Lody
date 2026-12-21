@@ -21,7 +21,24 @@ const browser = await chromium.launch({
 });
 const results = [];
 const baselines = new Map();
-const pagePaths = collectSitePaths(packageRoot).filter((p) => !['/404', '/zh/404'].includes(p));
+const LOCALE_HTML_LANG = [
+  ['/zh-hant', 'zh-Hant'],
+  ['/zh', 'zh-CN'],
+  ['/ja', 'ja'],
+  ['/ko', 'ko'],
+  ['/es', 'es'],
+  ['/fr', 'fr'],
+  ['/ru', 'ru'],
+];
+const expectedHtmlLang = (urlPath) => {
+  for (const [prefix, lang] of LOCALE_HTML_LANG) {
+    if (urlPath === prefix || urlPath.startsWith(`${prefix}/`)) return lang;
+  }
+  return 'en';
+};
+const pagePaths = collectSitePaths(packageRoot).filter(
+  (p) => !/^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?404$/u.test(p)
+);
 const normalize = (p) => p.replace(/\/$/u, '') || '/';
 const directoryPath = (p) => (p === '/' ? '/' : `${normalize(p)}/`);
 const pagePathSet = new Set(pagePaths);
@@ -66,11 +83,13 @@ function snapshot(page) {
   return page.evaluate(() => ({
     title: document.title,
     description: document.querySelector('meta[name=description]')?.content,
+    robots: document.querySelector('meta[name=robots]')?.content ?? null,
     canonical: document.querySelector('link[rel=canonical]')?.href,
     ogUrl: document.querySelector('meta[property="og:url"]')?.content,
     alternates: [...document.querySelectorAll('link[hreflang]')].map((el) => el.href),
     lang: document.documentElement.lang,
     headings: [...document.querySelectorAll('h1')].map((el) => el.textContent.trim()),
+    ids: [...document.querySelectorAll('[id]')].map((el) => el.id),
     missingFragmentTargets: [...document.querySelectorAll('a[href^="#"]')]
       .map((el) => el.getAttribute('href'))
       .filter(
@@ -79,9 +98,16 @@ function snapshot(page) {
     paragraphs: [...document.querySelectorAll('main p, #nd-page p')]
       .map((el) => el.textContent.trim())
       .filter(Boolean),
-    articleText: document.querySelector('#nd-page .prose, .blog-prose')?.innerText,
+    articleText: document.querySelector('#nd-page .prose, .blog-prose, .cl-prose')?.innerText,
     text: (document.querySelector('main, #nd-page') ?? document.body).innerText,
+    stylesheets: [...document.querySelectorAll('link[rel~="stylesheet"][href]')].map(
+      (el) => el.href
+    ),
     links: [...document.querySelectorAll('a[href]')].map((el) => el.getAttribute('href')),
+    linkDetails: [...document.querySelectorAll('a[href]')].map((el) => ({
+      href: el.getAttribute('href'),
+      rel: el.getAttribute('rel'),
+    })),
     jsonLd: [...document.querySelectorAll('script[type="application/ld+json"]')].map((el) =>
       JSON.parse(el.textContent)
     ),
@@ -121,6 +147,9 @@ async function scan() {
   const context = await newContext({ js: false });
   const queue = [...pagePaths];
   const targets = new Set();
+  const stylesheets = new Set();
+  const idsByPath = new Map();
+  const hashLinks = [];
   try {
     await Promise.all(
       Array.from({ length: 3 }, async () => {
@@ -132,10 +161,42 @@ async function scan() {
             const data = await snapshot(page);
             assert.ok(data.title.trim().length > 0);
             assert.ok(data.description?.length > 5);
-            const canonicalPath =
-              urlPath === '/home' ? '/' : urlPath === '/zh/home' ? '/zh' : urlPath;
-            assert.equal(data.canonical, `https://lody.ai${directoryPath(canonicalPath)}`);
-            assert.equal(data.ogUrl, data.canonical);
+            const isIntentionalNoindex =
+              urlPath === '/home' ||
+              /^\/(?:zh-hant|zh|ja|ko|es|fr|ru)\/home$/u.test(urlPath) ||
+              /^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?download\/nightly$/u.test(urlPath) ||
+              /^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?changelog\/.+$/u.test(urlPath);
+            if (isIntentionalNoindex) {
+              assert.match(
+                data.robots ?? '',
+                /noindex/u,
+                `Non-indexable route ${urlPath} must be noindex`
+              );
+              assert.equal(
+                data.canonical,
+                undefined,
+                `Non-indexable route ${urlPath} must omit canonical`
+              );
+              assert.equal(
+                data.ogUrl,
+                undefined,
+                `Non-indexable route ${urlPath} must omit og:url`
+              );
+              assert.deepEqual(
+                data.alternates,
+                [],
+                `Non-indexable route ${urlPath} must omit hreflang`
+              );
+              assert.deepEqual(data.jsonLd, [], `Non-indexable route ${urlPath} must omit JSON-LD`);
+            } else {
+              assert.doesNotMatch(
+                data.robots ?? '',
+                /noindex/u,
+                `Indexable page ${urlPath} must not carry noindex`
+              );
+              assert.equal(data.canonical, `https://lody.ai${directoryPath(urlPath)}`);
+              assert.equal(data.ogUrl, data.canonical);
+            }
             for (const alternate of data.alternates) {
               const url = new URL(alternate);
               assert.equal(
@@ -148,21 +209,44 @@ async function scan() {
                 `Unknown alternate: ${alternate}`
               );
             }
-            assert.equal(data.lang, urlPath.startsWith('/zh') ? 'zh-CN' : 'en');
+            assert.equal(data.lang, expectedHtmlLang(urlPath));
             assert.ok(data.headings.length > 0);
-            if (/^\/(zh\/)?docs(\/|$)/u.test(urlPath)) {
+            if (/^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?docs(?:\/|$)/u.test(urlPath)) {
               assert.equal(data.headings.length, 1);
               assert.deepEqual(data.missingFragmentTargets, [], 'Docs anchors must resolve');
             }
             assert.ok(await page.locator('h1').first().isVisible());
             assert.ok(data.text.length > 80);
-            if (/^\/(zh\/)?docs(\/|$)/u.test(urlPath) || /^\/(zh\/)?blog\//u.test(urlPath)) {
+            if (
+              /^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?docs(?:\/|$)/u.test(urlPath) ||
+              /^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?blog\//u.test(urlPath)
+            ) {
               assert.ok(data.articleText?.length > 40, 'Prerendered article body must be present');
             }
             assert.ok(!data.text.includes('Something went wrong!'));
+            for (const href of data.stylesheets) {
+              if (new URL(href).origin === origin) stylesheets.add(href);
+            }
             assert.ok(data.links.length > 0);
-            for (const href of data.links) {
+            idsByPath.set(normalize(urlPath), new Set(data.ids));
+            for (const { href, rel } of data.linkDetails) {
               const url = new URL(href, page.url());
+              if ([origin, 'https://lody.ai'].includes(url.origin)) {
+                if (!href.startsWith('#')) {
+                  assert.doesNotMatch(
+                    normalize(url.pathname),
+                    /^(?:\/(?:zh-hant|zh|ja|ko|es|fr|ru))?\/home$/u,
+                    `Internal link on ${urlPath} must not target noindex /home: ${href}`
+                  );
+                }
+                if (/^\/login(\/|$)/u.test(url.pathname)) {
+                  const relTokens = (rel ?? '').toLowerCase().split(/\s+/u).filter(Boolean);
+                  assert.ok(
+                    relTokens.includes('nofollow'),
+                    `App-owned /login link on ${urlPath} must carry rel="nofollow": ${href}`
+                  );
+                }
+              }
               // Hosted app/auth and third-party destinations are outside this static build.
               if (
                 [origin, 'https://lody.ai'].includes(url.origin) &&
@@ -176,6 +260,15 @@ async function scan() {
                   );
                 }
                 targets.add(url.pathname);
+                if (url.hash.length > 1) {
+                  hashLinks.push({
+                    from: urlPath,
+                    href,
+                    targetPath: normalize(url.pathname),
+                    id: decodeURIComponent(url.hash.slice(1)),
+                    rawId: url.hash.slice(1),
+                  });
+                }
               }
             }
             baselines.set(urlPath, data);
@@ -185,6 +278,16 @@ async function scan() {
         await page.close();
       })
     );
+    await run('prerendered stylesheets must resolve to published client CSS', async () => {
+      assert.ok(stylesheets.size > 0);
+      for (const href of stylesheets) {
+        const response = await fetch(href, { redirect: 'manual' });
+        await response.body?.cancel();
+        assert.equal(response.status, 200, href);
+        assert.match(response.headers.get('content-type') ?? '', /^text\/css\b/iu, href);
+      }
+      return { stylesheets: stylesheets.size };
+    });
     await run('all internal static link targets', async () => {
       const broken = [];
       for (const target of targets) {
@@ -194,6 +297,35 @@ async function scan() {
       }
       assert.deepEqual(broken, []);
       return { targets: targets.size };
+    });
+    await run('all internal #fragment targets resolve', async () => {
+      const broken = [];
+      for (const item of hashLinks) {
+        const ids = idsByPath.get(item.targetPath);
+        if (!ids || (!ids.has(item.id) && !ids.has(item.rawId))) {
+          broken.push(item);
+        }
+      }
+      assert.deepEqual(broken, []);
+      return { checkedFragments: hashLinks.length };
+    });
+    await run('sitemap index and 8 locale sitemaps are published', async () => {
+      const indexResponse = await fetch(`${origin}/sitemap.xml`, { redirect: 'manual' });
+      assert.equal(indexResponse.status, 200);
+      const indexXml = await indexResponse.text();
+      assert.match(indexXml, /<sitemapindex\b/u);
+      const localeLocs = [...indexXml.matchAll(/<sitemap><loc>(.*?)<\/loc>/gu)].map(
+        (match) => match[1]
+      );
+      assert.equal(localeLocs.length, 8);
+      for (const loc of localeLocs) {
+        const pathname = new URL(loc).pathname;
+        const response = await fetch(`${origin}${pathname}`, { redirect: 'manual' });
+        assert.equal(response.status, 200, `Missing published sitemap: ${pathname}`);
+        const xml = await response.text();
+        assert.match(xml, /<urlset\b/u);
+      }
+      return { localeSitemaps: localeLocs.length };
     });
     await run('unknown URL is a static noindex 404', async () => {
       const page = await context.newPage();
@@ -216,6 +348,8 @@ async function faults() {
     '/zh/docs',
     '/docs/quickstart',
     '/zh/docs/quickstart',
+    '/docs/compare/share-link-vs-live-handoff',
+    '/zh/docs/compare/share-link-vs-live-handoff',
     '/blog',
     '/zh/blog',
     '/blog/introducing-lody',
@@ -237,7 +371,9 @@ async function faults() {
         await settled(page);
         const theme = await page.locator('html').getAttribute('class');
         await page
-          .getByRole('button', { name: /Toggle color theme|Switch to (light|dark) theme/u })
+          .getByRole('button', {
+            name: /Toggle color theme|切换配色主题|Switch to (light|dark) theme/u,
+          })
           .first()
           .click();
         await page.waitForFunction(
@@ -253,6 +389,18 @@ async function faults() {
         assert.equal(after.title, before.title);
         assert.equal(after.canonical, before.canonical);
         assert.deepEqual(after.headings, before.headings);
+        assert.deepEqual(
+          after.jsonLd,
+          before.jsonLd,
+          'Hydration must preserve single non-duplicated JSON-LD payload'
+        );
+        if (
+          /^(?:\/|\/zh|\/blog(?:\/.+)?|\/zh\/blog(?:\/.+)?|\/(?:zh\/)?docs\/compare\/.+)$/u.test(
+            urlPath
+          )
+        ) {
+          assert.equal(after.jsonLd.length, 1, `Expected 1 JSON-LD script on ${urlPath}`);
+        }
         for (const paragraph of before.paragraphs) assert.ok(after.paragraphs.includes(paragraph));
         assert.deepEqual(
           pageErrors,
@@ -260,18 +408,6 @@ async function faults() {
           'Healthy hydration must not replace mismatched server HTML'
         );
       });
-      if (urlPath === '/' || urlPath === '/zh') {
-        // The app preview renders real workspace components inside an
-        // OptionalEnhancement boundary, so an app-only hook it newly reaches
-        // blanks the stage without failing anything else on the page.
-        await run(`landing app preview mounts ${urlPath}`, async () => {
-          await page.locator('section.underwater-reveal').scrollIntoViewIfNeeded();
-          await page
-            .locator('.underwater-reveal__frame textarea')
-            .first()
-            .waitFor({ state: 'visible' });
-        });
-      }
     } finally {
       await context.close();
     }
@@ -285,8 +421,11 @@ async function faults() {
       }
     }
     assert.ok(routeScript, `No route chunk found for ${urlPath}`);
-    const articleScript = scripts.find((s) => /\/(quickstart|introducing-lody)-/u.test(s));
-    if (/quickstart|introducing-lody/u.test(urlPath)) assert.ok(articleScript);
+    const articleScript = scripts.find((s) =>
+      /\/(quickstart|introducing-lody|share-link-vs-live-handoff)-/u.test(s)
+    );
+    if (/quickstart|introducing-lody|share-link-vs-live-handoff/u.test(urlPath))
+      assert.ok(articleScript);
     const cases = [['route', (url) => url.pathname === routeScript]];
     if (articleScript) cases.push(['article', (url) => url.pathname === articleScript]);
     if (urlPath.includes('/docs') || urlPath.includes('/blog/'))
@@ -328,12 +467,144 @@ async function faults() {
       }
     }
   }
+  for (const urlPath of ['/', '/docs/compare/share-link-vs-live-handoff']) {
+    const before = await baseline(urlPath);
+    const edgeContext = await newContext();
+    await edgeContext.route('**/*', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort('failed');
+      if (route.request().resourceType() !== 'document') return route.continue();
+      const response = await route.fetch();
+      const html = (await response.text())
+        .replace(
+          '<head>',
+          '<head><script data-edge-probe="prepend">window.__edgePrepend=1;</script>'
+        )
+        .replace(
+          '</head>',
+          '<script data-edge-probe="append">window.__edgeAppend=1;</script></head>'
+        );
+      await route.fulfill({ response, body: html });
+    });
+    try {
+      await run(`edge head script injection ${urlPath}`, async () => {
+        const page = await edgeContext.newPage();
+        const pageErrors = [];
+        page.on('pageerror', (error) => pageErrors.push(error.message));
+        await page.goto(origin + directoryPath(urlPath));
+        await settled(page);
+        assert.ok(
+          await page.evaluate(
+            () =>
+              window.__edgePrepend === 1 &&
+              window.__edgeAppend === 1 &&
+              Object.keys(document).some((key) => key.startsWith('__reactContainer$'))
+          )
+        );
+        const after = await snapshot(page);
+        assert.deepEqual(after.jsonLd, before.jsonLd);
+        assert.equal(after.jsonLd.length, 1);
+        assert.deepEqual(pageErrors, []);
+      });
+    } finally {
+      await edgeContext.close();
+    }
+  }
+  const attributionContext = await newContext();
+  try {
+    await run(
+      'organic landing attribution across SPA navigation to download and login',
+      async () => {
+        const page = await attributionContext.newPage();
+        const pageErrors = [];
+        page.on('pageerror', (error) => pageErrors.push(error.message));
+        await page.goto(origin + '/docs/quickstart/', {
+          referer: 'https://www.google.com/search?q=lody+coding+agents',
+        });
+        await settled(page);
+
+        const bootCommands = await page.evaluate(() =>
+          (window.dataLayer ?? []).map((entry) => Array.from(entry).slice(0, 3))
+        );
+        assert.equal(bootCommands[0]?.[0], 'consent');
+        assert.equal(bootCommands[0]?.[1], 'default');
+        assert.equal(bootCommands[0]?.[2]?.analytics_storage, 'denied');
+        assert.equal(bootCommands[1]?.[0], 'consent');
+        assert.equal(bootCommands[1]?.[1], 'default');
+        assert.equal(bootCommands[1]?.[2]?.analytics_storage, 'granted');
+        assert.ok(
+          bootCommands.some((cmd) => cmd[0] === 'config' && cmd[1] === 'G-JSXEKG6RRV'),
+          'gtag config must be queued synchronously before SPA navigation'
+        );
+
+        await clickTo(page, page.locator('#nd-page a[href="/download/"]').first(), '/download');
+
+        await page.evaluate(() => {
+          document.addEventListener(
+            'click',
+            (event) => {
+              const anchor =
+                event.target instanceof Element ? event.target.closest('a[href]') : null;
+              if (
+                anchor &&
+                (anchor.getAttribute('href')?.startsWith('https://updates.lody.ai/') ||
+                  anchor.getAttribute('href') === '/login')
+              ) {
+                event.stopPropagation();
+                event.preventDefault();
+              }
+            },
+            { capture: false }
+          );
+        });
+
+        await page
+          .locator('a[href*="Lody-latest-arm64.dmg"], a[href*="-arm64.dmg"]')
+          .first()
+          .click();
+        await page.locator('.download-card a[href="/login"]').first().click();
+
+        const events = await page.evaluate(() =>
+          (window.dataLayer ?? [])
+            .map((entry) => Array.from(entry))
+            .filter((entry) => entry[0] === 'event')
+        );
+
+        const downloadEvent = events.find((entry) => entry[1] === 'download_installer');
+        assert.ok(downloadEvent, 'Expected download_installer conversion event in dataLayer');
+        assert.equal(downloadEvent[2]?.entry_page, '/docs/quickstart/');
+        assert.equal(downloadEvent[2]?.source_page, '/download/');
+        assert.equal(downloadEvent[2]?.traffic_channel, 'organic_search');
+        assert.equal(downloadEvent[2]?.referrer_host, 'www.google.com');
+        assert.equal(downloadEvent[2]?.platform, 'mac');
+        assert.equal(downloadEvent[2]?.arch, 'arm64');
+        assert.equal(downloadEvent[2]?.installer_format, 'dmg');
+        assert.equal(downloadEvent[2]?.release_channel, 'stable');
+        assert.equal(downloadEvent[2]?.cta_surface, 'download_card');
+        assert.equal(downloadEvent[2]?.transport_type, 'beacon');
+
+        const loginEvent = events.find((entry) => entry[1] === 'open_web_app');
+        assert.ok(loginEvent, 'Expected open_web_app conversion event in dataLayer');
+        assert.equal(loginEvent[2]?.entry_page, '/docs/quickstart/');
+        assert.equal(loginEvent[2]?.source_page, '/download/');
+        assert.equal(loginEvent[2]?.traffic_channel, 'organic_search');
+        assert.equal(loginEvent[2]?.referrer_host, 'www.google.com');
+        assert.equal(loginEvent[2]?.destination, '/login');
+        assert.equal(loginEvent[2]?.cta_surface, 'download_card');
+        assert.equal(loginEvent[2]?.transport_type, 'beacon');
+
+        assert.deepEqual(pageErrors, []);
+      }
+    );
+  } finally {
+    await attributionContext.close();
+  }
 }
 
 async function clickTo(page, link, destination) {
   await link.click();
   await page.waitForURL((url) => normalize(url.pathname) === destination);
-  const expectedCanonical = destination.replace(/\/home$/u, '') || '/';
+  const expectedCanonical = destination || '/';
   await page.waitForFunction((expected) => {
     const canonical = document.querySelector('link[rel=canonical]')?.href;
     return canonical && (new URL(canonical).pathname.replace(/\/$/u, '') || '/') === expected;
@@ -342,11 +613,170 @@ async function clickTo(page, link, destination) {
   assert.equal(new URL(page.url()).pathname, directoryPath(destination));
   assert.equal(
     new URL((await snapshot(page)).canonical).pathname.replace(/\/$/u, '') || '/',
-    destination.replace(/\/home$/u, '') || '/'
+    destination || '/'
   );
 }
 
+const navName = (prefix, mobile) =>
+  mobile
+    ? prefix === '/zh'
+      ? '移动端主导航'
+      : 'Primary mobile'
+    : prefix === '/zh'
+      ? '主导航'
+      : 'Primary';
+
 async function navigation() {
+  for (const [prefix, region] of [
+    ['', 'eea'],
+    ['/zh', 'other'],
+  ]) {
+    const context = await newContext({ mobile: Boolean(prefix) });
+    try {
+      await run(`change analytics consent from the homepage footer (${region})`, async () => {
+        await context.addCookies([{ name: 'lody-consent-region', value: region, url: origin }]);
+        const page = await context.newPage();
+        await page.goto(origin + prefix + '/');
+        await settled(page);
+        if (region === 'eea') {
+          await page.getByRole('button', { name: 'Accept analytics cookies' }).click();
+        }
+        const link = page.locator('footer a[href$="#cookie-preferences"]');
+        await clickTo(page, link, prefix + '/privacy');
+        assert.equal(new URL(page.url()).hash, '#cookie-preferences');
+        const controls = page.locator('#cookie-preferences');
+        const granted = controls.locator('input[value="granted"]');
+        const denied = controls.locator('input[value="denied"]');
+        await controls.locator('input:enabled').first().waitFor();
+        assert.equal(await granted.isChecked(), region === 'eea');
+        assert.equal(await denied.isChecked(), false);
+        for (const choice of ['denied', 'granted']) {
+          const radio = choice === 'denied' ? denied : granted;
+          await radio.check();
+          const consent = await page.evaluate(() => {
+            const update = window.dataLayer.findLast(
+              (entry) => entry[0] === 'consent' && entry[1] === 'update'
+            );
+            return update?.[2];
+          });
+          assert.deepEqual(consent, {
+            ad_storage: 'denied',
+            ad_user_data: 'denied',
+            ad_personalization: 'denied',
+            analytics_storage: choice,
+          });
+          await page.reload();
+          await settled(page);
+          await controls.locator('input:enabled').first().waitFor();
+          assert.equal(await radio.isChecked(), true);
+        }
+      });
+    } finally {
+      await context.close();
+    }
+  }
+
+  const releaseContext = await newContext({ js: false, mobile: true });
+  try {
+    await run('All releases remain reachable on a phone without JavaScript', async () => {
+      const page = await releaseContext.newPage();
+      await page.goto(origin + '/changelog/');
+      const releases = pagePaths.filter((path) => /^\/changelog\/.+/u.test(path));
+      assert.ok(releases.length > 0);
+      const links = await page
+        .locator('main a[href^="/changelog/"]')
+        .evaluateAll((anchors) => anchors.map((a) => a.pathname));
+      assert.deepEqual(new Set(links.map(normalize)), new Set(releases.map(normalize)));
+      const oldest = page.locator('main details').last();
+      await oldest.locator('summary').click();
+      const link = oldest.getByRole('link').last();
+      const path = await link.getAttribute('href');
+      const version = await link.locator('span').innerText();
+      await link.click();
+      await page.waitForURL((url) => url.pathname === path);
+      assert.equal(await page.locator('h1').innerText(), version);
+      assert.ok((await snapshot(page)).articleText?.length > 40);
+    });
+  } finally {
+    await releaseContext.close();
+  }
+  for (const mobile of [false, true]) {
+    // Observe the static page before the hydrated app deliberately warms both themes.
+    const release = Promise.withResolvers();
+    const context = await newContext({
+      mobile,
+      block: async (url) => {
+        if (/^\/assets\/index-.*\.js$/u.test(url.pathname)) await release.promise;
+        return false;
+      },
+    });
+    try {
+      await run(
+        `A saved light theme loads matching screenshots before warming the other theme on ${mobile ? 'mobile' : 'desktop'}`,
+        async () => {
+          await context.addInitScript(() => localStorage.setItem('theme', 'light'));
+          const page = await context.newPage();
+          const captures = new Set();
+          const gallery = new Set();
+          page.on('request', (request) => {
+            const { pathname } = new URL(request.url());
+            if (/^\/landing\/(?:workspace|phone|handset|workflow\/machines)-/u.test(pathname))
+              captures.add(pathname);
+            if (pathname.startsWith('/landing/')) gallery.add(pathname);
+          });
+          const hero = page.locator('main section').first().getByRole('img');
+          const card = page.locator('#workflow-list a').first();
+          await page.goto(origin, { waitUntil: 'domcontentloaded' });
+          await page.waitForFunction(() =>
+            [...document.querySelectorAll('link[rel=stylesheet]')].every((link) => link.sheet)
+          );
+          await hero.evaluate((image) => image.decode());
+          const picker = page.locator('#connect').getByRole('img');
+          await picker.scrollIntoViewIfNeeded();
+          await picker.evaluate((image) => image.decode());
+          const expected = mobile
+            ? ['/landing/phone-sm-en-light.avif']
+            : ['/landing/workspace-en-light.webp', '/landing/handset-en-light.webp'];
+          assert.deepEqual(
+            captures,
+            new Set([...expected, '/landing/workflow/machines-en-light.webp'])
+          );
+          await card.scrollIntoViewIfNeeded();
+          const preview = card.locator('img:visible');
+          await preview.evaluate((image) => image.decode());
+          const initial = await preview.evaluate((image) => new URL(image.currentSrc).pathname);
+          assert.match(initial, /-light\.webp$/u);
+          assert.ok(gallery.has(initial));
+          assert.ok(
+            !gallery.has(initial.replace(/-light\.webp$/u, '.webp')),
+            'Avoid fetching the opposite theme before hydration'
+          );
+          release.resolve();
+          await settled(page);
+          await card.click();
+          const enlarged = page.getByRole('dialog').getByRole('img');
+          await enlarged.evaluate((image) => image.decode());
+          const href = await card.getAttribute('href');
+          assert.equal(href, initial);
+          await page.waitForFunction(
+            () =>
+              document.querySelector('#workflow-list a img[data-theme="dark"]')?.naturalWidth > 0
+          );
+          assert.equal(await enlarged.getAttribute('src'), href);
+          await page.keyboard.press('Escape');
+          await page.getByRole('button', { name: 'Toggle color theme' }).click();
+          await page.locator('html.dark').waitFor();
+          await hero.scrollIntoViewIfNeeded();
+          await hero.evaluate((image) => image.decode());
+          assert.doesNotMatch(await hero.evaluate((image) => image.currentSrc), /-light/u);
+          assert.notEqual(await card.getAttribute('href'), href);
+        }
+      );
+    } finally {
+      release.resolve();
+      await context.close();
+    }
+  }
   for (const prefix of ['', '/zh']) {
     for (const mobile of [false, true]) {
       const context = await newContext({ js: false, mobile });
@@ -356,9 +786,38 @@ async function navigation() {
           async () => {
             const page = await context.newPage();
             await page.goto(origin + (prefix || '/'));
+            // Without platform detection, keep the download first and the public source link available.
+            const intro = page.locator('main section').first();
+            assert.deepEqual(
+              await intro
+                .getByRole('link')
+                .evaluateAll((links) => links.map((a) => a.getAttribute('href'))),
+              [`${prefix}/download/`, 'https://github.com/LodyAI/Lody']
+            );
+            assert.equal(await page.locator('main a[href="/login"]').count(), 0);
+            assert.equal(await page.locator('footer a[href="/login"]').count(), 1);
+            await run(
+              'App screenshot is visible before scrolling without JS ' +
+                `${prefix || '/'} ${mobile ? 'mobile' : 'desktop'}`,
+              async () => {
+                const screenshot = page.locator('main section').first().getByRole('img');
+                await screenshot.waitFor({ state: 'visible' });
+                const visible = await screenshot.evaluate((image) => {
+                  const bounds = image.getBoundingClientRect();
+                  return {
+                    height: Math.min(bounds.bottom, innerHeight) - Math.max(bounds.top, 0),
+                    loaded: image.complete && image.naturalWidth > 0,
+                    portrait: image.naturalHeight > image.naturalWidth,
+                  };
+                });
+                assert.ok(visible.loaded, 'The screenshot should load without JavaScript');
+                assert.ok(visible.height > 0, 'Show the App in the first viewport');
+                assert.equal(visible.portrait, mobile, 'Use the App layout for this screen size');
+              }
+            );
             if (mobile) await page.locator('summary.site-nav__toggle').click();
             const nav = page.getByRole('navigation', {
-              name: mobile ? 'Primary mobile' : 'Primary',
+              name: navName(prefix, mobile),
               exact: true,
             });
             await clickTo(page, nav.locator(`a[href="${prefix}/docs/"]`), `${prefix}/docs`);
@@ -367,8 +826,21 @@ async function navigation() {
               page.locator(`#nd-page a[href="${prefix}/docs/session-handoff/"]`).first(),
               `${prefix}/docs/session-handoff`
             );
+            await page.goto(origin + prefix + '/download');
+            const nightlyLink = page.locator(
+              `.download-nightly-callout a[href="${prefix}/download/nightly/"]`
+            );
+            assert.equal(await nightlyLink.count(), 1);
+            await nightlyLink.click();
+            await page.waitForURL(
+              (url) => normalize(url.pathname) === `${prefix}/download/nightly`
+            );
+            assert.ok(await page.locator('h1').first().isVisible());
+            assert.equal(new URL(page.url()).pathname, `${prefix}/download/nightly/`);
             await page.goto(origin + prefix + '/blog');
-            const article = page.locator(`main a[href^="${prefix}/blog/"]`).first();
+            const article = page
+              .locator(`main a[href^="${prefix}/blog/"]:not([href="${prefix}/blog/"])`)
+              .first();
             const target = normalize(new URL(await article.getAttribute('href'), origin).pathname);
             await clickTo(page, article, target);
             await page.screenshot({
@@ -377,6 +849,7 @@ async function navigation() {
                 `${prefix ? 'zh' : 'en'}-${mobile ? 'mobile' : 'desktop'}-no-js.png`
               ),
             });
+            await clickTo(page, page.locator('a.site-nav__brand'), prefix || '/');
           }
         );
       } finally {
@@ -407,7 +880,7 @@ async function navigation() {
         await clickTo(
           page,
           page
-            .getByRole('navigation', { name: 'Primary mobile' })
+            .getByRole('navigation', { name: navName(prefix, true), exact: true })
             .locator(`a[href="${prefix}/blog/"]`),
           `${prefix}/blog`
         );
@@ -438,7 +911,7 @@ async function navigation() {
         await clickTo(
           page,
           page
-            .getByRole('navigation', { name: 'Primary mobile' })
+            .getByRole('navigation', { name: navName(prefix, true), exact: true })
             .locator(`a[href="${prefix}/docs/"]`),
           `${prefix}/docs`
         );
@@ -516,6 +989,12 @@ async function anchors() {
         for (const [source, label, destination, id] of [
           ['/docs/', 'Daemon Mode', '/docs/cli', 'daemon-mode'],
           ['/zh/docs/local-project/', 'CLI 命令', '/zh/docs/cli', 'project-命令'],
+          [
+            '/es/docs/compare/share-link-vs-live-handoff/',
+            'Bifurcar una sesión',
+            '/es/docs/session',
+            'bifurcar-una-sesión',
+          ],
         ]) {
           await run(
             `docs anchor ${source} ${mobile ? 'mobile' : 'desktop'} ${js ? 'hydrated' : 'no-js'}`,
@@ -540,16 +1019,18 @@ async function anchors() {
               await page.reload();
               if (js) await settled(page);
               await anchorPosition(page, id);
-              // Exercise the existing fragment-only table link on the destination too.
-              await page.evaluate(() => window.scrollTo(0, 0));
-              await page
-                .locator('#nd-page table')
-                .getByRole('link', {
-                  name: source === '/docs/' ? 'Daemon mode' : 'Project 命令',
-                  exact: true,
-                })
-                .click();
-              await anchorPosition(page, id);
+              if (destination.endsWith('/docs/cli')) {
+                // Exercise the existing fragment-only table link on the destination too.
+                await page.evaluate(() => window.scrollTo(0, 0));
+                await page
+                  .locator('#nd-page table')
+                  .getByRole('link', {
+                    name: source === '/docs/' ? 'Daemon mode' : 'Project 命令',
+                    exact: true,
+                  })
+                  .click();
+                await anchorPosition(page, id);
+              }
               assert.deepEqual(errors, []);
               await page.close();
             }
@@ -584,7 +1065,12 @@ async function anchors() {
           await page.goto(`${origin}${prefix}/docs/session/`);
           await settled(page);
           if (mobile) await page.getByRole('button', { name: 'Open Sidebar', exact: true }).click();
-          await clickTo(page, page.locator(`a[href="${source}"]`).first(), normalize(source));
+          // The site header also links to /docs/. Use the open docs sidebar
+          // so both screen sizes exercise the Fumadocs link adapter.
+          const sidebarLink = page
+            .locator('a[href="' + source + '"]:visible:not(.site-nav *)')
+            .first();
+          await clickTo(page, sidebarLink, normalize(source));
           const expectedHref = `${prefix}/docs/cli/${query}#${encodeURI(id)}`;
           const link = page.locator('#nd-page').getByRole('link', {
             name: prefix ? 'CLI 命令' : 'Daemon Mode',
@@ -606,6 +1092,8 @@ async function anchors() {
           assert.deepEqual(errors, []);
         });
       } finally {
+        // A route preload may still be reading its response after the anchor settles.
+        await context.unrouteAll({ behavior: 'wait' });
         await context.close();
       }
     }

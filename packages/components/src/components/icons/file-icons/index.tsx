@@ -1,6 +1,7 @@
-import { useMemo, type ComponentType } from 'react';
+import { FileIconContext } from './context';
+import { useContext, useMemo, type ComponentType } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { getFileIconUrl, getFolderIconUrl } from '@/components/icons/file-icons/asset-url';
 import { ICON_GLYPH_BOX_CLASS, iconSurface } from '@/components/icons/surface';
 import {
@@ -75,10 +76,11 @@ interface FolderIconProps {
 }
 
 export const FileIcon = ({ filePath, className = ICON_GLYPH_BOX_CLASS }: FileIconProps) => {
-  const iconUrl = useMemo(() => {
-    const iconName = getFileIconName(filePath);
-    return getFileIconUrl(iconName);
-  }, [filePath]);
+  const resolve = useContext(FileIconContext);
+  const iconUrl = useMemo(
+    () => resolve?.(filePath) ?? getFileIconUrl(getFileIconName(filePath)),
+    [resolve, filePath]
+  );
 
   return <img src={iconUrl} alt="" className={className} />;
 };
@@ -107,7 +109,10 @@ export const MonochromeFileIcon = ({
   filePath,
   className = ICON_GLYPH_BOX_CLASS,
 }: FileIconProps) => {
+  const pluginIcon = useContext(FileIconContext)?.(filePath);
   const iconUrl = useMemo(() => getFileIconUrl(getFileIconName(filePath)), [filePath]);
+  // A favicon with an opaque background would turn into a solid square as a mask.
+  if (pluginIcon) return <img src={pluginIcon} alt="" className={className} />;
   const glyph = stylex.props(iconSurface.maskedFileGlyph);
   return (
     <span
@@ -155,23 +160,27 @@ export const FolderIcon = ({ folderPath, className = ICON_GLYPH_BOX_CLASS }: Fol
 //     defeated row memoization.
 //  2. The cache is bounded by the icon set shipped in this package (a few
 //     hundred SVG names), not by the number of files in the repository.
-const fileIconComponentCache = new Map<string, ComponentType<{ className?: string }>>();
 const folderIconComponentCache = new Map<string, ComponentType<{ className?: string }>>();
 
-export const createFileIconComponent = (filePath: string) => {
-  const iconName = getFileIconName(filePath);
-  const cached = fileIconComponentCache.get(iconName);
-  if (cached) {
-    return cached;
-  }
-  const iconUrl = getFileIconUrl(iconName);
-  const FileIconComponent = ({ className = ICON_GLYPH_BOX_CLASS }: { className?: string }) => (
-    <img src={iconUrl} alt="" className={className} />
-  );
-  FileIconComponent.displayName = `FileIconComponent(${iconName})`;
-  fileIconComponentCache.set(iconName, FileIconComponent);
-  return FileIconComponent;
-};
+// Scope the cache to this resolver so disabling an editor releases its object URLs.
+export function useFileIconFactory() {
+  const resolve = useContext(FileIconContext);
+  return useMemo(() => {
+    const cache = new Map<string, ComponentType<{ className?: string }>>();
+    return (filePath: string) => {
+      const pluginIcon = resolve?.(filePath);
+      const key = pluginIcon ?? getFileIconName(filePath);
+      const cached = cache.get(key);
+      if (cached) return cached;
+      const url = pluginIcon ?? getFileIconUrl(key);
+      const FileIconComponent = ({ className = ICON_GLYPH_BOX_CLASS }: { className?: string }) => (
+        <img src={url} alt="" className={className} />
+      );
+      cache.set(key, FileIconComponent);
+      return FileIconComponent;
+    };
+  }, [resolve]);
+}
 
 export const createFolderIconComponent = (folderPath: string) => {
   const iconName = getFolderIconName(folderPath);

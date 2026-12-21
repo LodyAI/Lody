@@ -29,16 +29,20 @@ and file responsibilities: [../README.md](../README.md).
 - The broker binds only `127.0.0.1`; every credential and health request requires
   its bearer token. Current session execution has no Docker bridge consumer.
 
-- GitHub auth: conversation-owner personal → matching-owner machine → repo App,
-  once per source. Failures advance without a policy RPC; local context grants
-  machine eligibility. Never persist managed tokens or replay uncertain writes.
-  Checkout/LFS share the pinned helper context. Contract: [identity fallback](../../../../../specs/github-identity-fallback.md).
+- GitHub auth: personal → owner-local → repo App, once per source (`GH_TOKEN` /
+  `LODY_GITHUB_AUTH=local` select owner-local; non-owners fail closed). Never
+  persist managed tokens or replay uncertain writes; integration-denied writes
+  advance only `personal` → owner `local` ([spec](../../../../../specs/github-identity-fallback.md)).
 
 - INVARIANT: agent PATH merges keep the session's `gh` shim dir first
   ([note](../../../../../.agents/notes/implemented/bug-fix/2026-09-26-gh-shim-broker-and-path.md)).
 
-- Local projects/worktrees and locally resolved Members use native Git/GitHub
-  auth. Never enroll them on refresh; pin `repositoryCheckout` through archive/restore.
+- Isolated `gh` attempts never execute a mise shim; they run the binary mise
+  resolves ([note](../../../../../.agents/notes/implemented/bug-fix/2026-12-04-gh-isolated-mise-shim.md)).
+
+- Local projects, locally resolved Members, and non-cloud owner non-GitHub
+  sessions use native auth (non-owners/Cloud Machines still enroll); never
+  re-enroll on refresh and pin `repositoryCheckout` across archive/restore.
 
 - Host clone/fetch must receive the prepared session's managed Git PATH/GIT_EXEC_PATH/config in
   `brokerAuth.transportEnv`, not just a helper: HTTP headers authenticate before
@@ -54,9 +58,10 @@ and file responsibilities: [../README.md](../README.md).
   correct workspace never takes the pointer back. A session in workspace A would then
   authenticate through B's token manager and fail with `repo_not_linked` →
   `terminal prompts disabled`.
-- Keep `brokerAuth` a per-call argument: `getWorktreeManager` caches by `repoId` alone, so two
-  workspaces sharing a repo share one manager instance. The helper's connection-refused
-  fallback is scoped by `LODY_GIT_CRED_BROKER_STATE_FILE`
+- Keep `WorktreeGitAuth` per-call on shared `WorktreeManager` instances, append GitLab config
+  via `appendGitConfigEnvOverlay`, and restore evicted `gitlab` parents in `resolveSharedWorkdir`
+  ([git-hosts](../../lib/git-hosts/AGENTS.md)). The GitHub helper's
+  connection-refused fallback is scoped by `LODY_GIT_CRED_BROKER_STATE_FILE`
   (per-workspace `broker-<workspaceId>.json`) for the same reason. Diagnostics must probe the
   same broker the failing command used, or they report a misroute as the caller's workspace
   lacking the repo link. Regression test: `worktree-manager-broker-auth.test.ts`.
@@ -102,22 +107,40 @@ and file responsibilities: [../README.md](../README.md).
 - A fresh local/GitHub worktree always owns a newly allocated branch from its selected base
   ref; suffix collisions instead of attaching to an existing ref. Reattaching an existing
   branch is reserved for an explicit `restoreBranchName` from the same Session.
+- `createWorktree` refreshes a selected local-project base (`refs/heads/*` or
+  `refs/remotes/*`) only when it cuts a fresh worktree; an existing worktree, a restored
+  branch, a fork's exact start point and an unselected `HEAD` base never fetch. The fetch
+  writes only that branch's remote-tracking ref (`--refmap=`, `--`): never move the user's
+  branches or checkout. A local branch yields to its upstream (else the sole same-named
+  remote branch) only when the upstream strictly contains it; a selected remote branch is
+  used as chosen. Typed Git failures keep the selected base so a refresh never fails a
+  start, while defects and interruption propagate. Callers persist a changed base, a
+  retried start keeps the recorded one, and every differing or failed outcome becomes an
+  `onAgentWarning` notice whose source has UI copy
+  ([decision](../../../../../.agents/notes/implemented/bug-fix/2026-12-01-local-worktree-base-fetch.md)).
 - Script history callbacks wait at most 1s and warn on failure; only script execution determines success.
 - Worktree setup scripts are per worktree-directory lifetime: session runtime restore after
-  idle GC must skip setup when the session's worktree directory already exists, but setup still
-  runs when a missing worktree directory is materialized again.
+  idle GC must skip setup when the session's worktree directory already exists unless settled
+  artifact cleanup removed its build/dependency directories (recorded by its local
+  `artifact-cleaned` marker), and setup still runs when a missing worktree directory is
+  materialized again.
 - `worktree-config-resolver.ts` follows the durable launch-config rule in
   [../AGENTS.md](../AGENTS.md): do not write per-session `sessionLaunchConfig`.
+- `resolveBaseRef` fails closed with `BRANCH_NOT_FOUND` for missing explicit remote branches except synthesized `main`/`master`.
 - Worktree archive/delete keeps branches and requires a backup commit. `worktree-gc.ts`
   reconciles Session state (no command/acknowledgement): only archived/deleted root owners
-  after complete metadata; unknown stays intact.
+  remove worktrees after complete metadata; unknown stays intact. Root owners that remain
+  in the Settled tier past the 24h grace period with no active/starting runtime or shared
+  workdir terminals have only their gitignored build-artifact directories
+  (`worktree-artifact-cleaner.ts`, excluding recovery/user-state dirs, nested `.git` repos,
+  and symlinks) removed while keeping the worktree and branch intact.
   Chat workdirs: delete recursively for deleted roots; archive uses empty-only `rmdir`.
   Contract: specs/session-worktree-lifecycle.md.
 
 - Project roots use registrations. Repair links, never removing a correct one (tabs share
   it); archive unlinks without following targets.
-  Submodule init uses actual gitlinks; backup requires its own checkout. Only complete,
-  standalone, non-shallow repositories may lend objects. Unselected references must
-  match the effective submodule URL, stay inside the local source tree without
-  symlinks, and have no alternates. Always dissociate borrowed objects before
-  descending; selected Members retain their own initialization owner.
+  Materialization initializes only configured submodule Members non-recursively against
+  actual gitlinks, leaving unselected submodules for on-demand agent fetching. Only
+  complete, standalone, non-shallow repositories may lend objects to selected local
+  Members (`--dissociate`). Backup requires an independent checkout; archive deinitializes
+  materialized members deepest-first and preserves unsaved commits in unselected submodules.

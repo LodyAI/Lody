@@ -1,8 +1,15 @@
+import { pluginProposalMetaSchema } from './plugins/proposal';
 import {
   ManagedDaemonUpdateStatusSchema,
   ManagedDaemonUpgradeOptionsSchema,
 } from './daemon-update';
 import { EncryptedAttachmentSchema } from './encrypted-attachment';
+import {
+  TODAY_ASSET_ID_PATTERN,
+  TODAY_IMAGE_MAX_BYTES,
+  TODAY_IMAGE_MIME_TYPES,
+} from './today-rich-node';
+import { GitLabRepoRefSchema, RemoteRepoRefSchema } from './git-host';
 import { ProjectLocalMemberProbeSchema, SessionProjectRunSchema } from './workspace-project';
 import { automationOriginSchema } from './automations/contracts';
 import { AgentRoleProposalMetaSchema } from './agent-role-proposal';
@@ -32,10 +39,10 @@ import {
   type SessionTurnInputConfig,
 } from './ai';
 import { SESSION_GOAL_ACTIONS } from './goal';
-import type { AgentRoleId, SessionId } from './ids';
+import type { AgentConfigId, AgentRoleId, SessionId } from './ids';
 import type { ProjectRef } from './project';
 import { MAX_MESSAGE_TEXT_SPAN_MARK_LENGTH, MESSAGE_TEXT_SPAN_KINDS } from './message-text-spans';
-import { RpcSecretPublicKeySchema } from './rpc-secret';
+import { RpcSecretPublicKeyV2Schema } from './rpc-secret';
 import { LodyOperationIdSchema, LodyOperationCompletionSchema } from './session-orchestration';
 import { normalizeMcpServerIdSelection } from './workspace-mcp';
 import {
@@ -47,10 +54,14 @@ import {
   ACP_AUTHORIZATION_URL_MAX_LENGTH,
   isAcpAuthenticationFormWithinByteLimit,
 } from './acp-authentication-limits';
+import { MAX_AGENT_SWITCHED_NOT_SUBMITTED_ACP_SESSION_IDS } from './session-agent-switch';
 
 const SharedStringSchema = z.string();
 const SharedOptionalStringSchema = SharedStringSchema.optional();
 const SharedTrimmedNonEmptyStringSchema = SharedStringSchema.trim().min(1);
+const TrimmedAgentConfigIdSchema = SharedTrimmedNonEmptyStringSchema.transform(
+  (value) => value as AgentConfigId
+);
 
 export const SessionIdSchema = z.string().transform((value) => value as SessionId);
 export const MachineIdSchema = z.string();
@@ -58,6 +69,15 @@ export const WorkspaceIdSchema = z.string();
 export const AgentConfigIdSchema = z.string();
 export const ACPSessionIdSchema = z.string();
 export const LocalProjectIdSchema = z.string();
+
+export const SessionPendingAcpForkSchema = z
+  .object({
+    sourceAcpSessionId: SharedTrimmedNonEmptyStringSchema.transform(
+      (value) => value as ACPSessionId
+    ),
+    forkSessionTurnId: SharedTrimmedNonEmptyStringSchema,
+  })
+  .strict();
 
 export const WorktreeSetupScriptConfigSchema = z
   .object({
@@ -423,6 +443,7 @@ export const ACPTurnConfigSchema = z
   .object({
     prompt: SharedStringSchema,
     inputBlocks: SessionInputBlocksSchema.optional(),
+    agentConfigId: TrimmedAgentConfigIdSchema.optional(),
     cliType: AgentConfigCliTypeSchema,
     agentType: SharedTrimmedNonEmptyStringSchema,
     modeId: SharedOptionalStringSchema,
@@ -454,6 +475,7 @@ export const SessionHistoryInputConfigSchema = ACPTurnConfigSchema.partial()
   .extend({
     _lodyDeliveryKind: SessionHistoryDeliveryKindSchema.optional(),
     _lodyAutomation: automationOriginSchema.optional(),
+    _lodyStandaloneCreate: z.literal(true).optional(),
   })
   .strip();
 
@@ -512,6 +534,11 @@ export const normalizeSessionTurnInputConfig = (
     throw new Error('Invalid local attachment input');
   if (inputBlocks) {
     normalized.inputBlocks = inputBlocks;
+  }
+
+  const agentConfigId = trimOptionalString(record.agentConfigId);
+  if (agentConfigId) {
+    normalized.agentConfigId = agentConfigId as AgentConfigId;
   }
 
   const cliType = maybeParseField(AgentConfigCliTypeSchema, record.cliType);
@@ -597,6 +624,10 @@ export const normalizeSessionTurnInputConfig = (
     normalized._lodyDeliveryKind = deliveryKind;
   }
 
+  if (record._lodyStandaloneCreate === true) {
+    normalized._lodyStandaloneCreate = true;
+  }
+
   const looseParsed = LooseSessionTurnInputConfigSchema.safeParse(record);
   if (!looseParsed.success && Object.keys(normalized).length === 0) {
     return undefined;
@@ -604,6 +635,8 @@ export const normalizeSessionTurnInputConfig = (
 
   return Object.keys(normalized).length > 0 ? normalized : undefined;
 };
+
+export { RemoteRepoRefSchema };
 
 export const ProjectRefSchema = z.discriminatedUnion('kind', [
   z
@@ -615,10 +648,18 @@ export const ProjectRefSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
+      kind: z.literal('gitlab'),
+      remoteRepo: GitLabRepoRefSchema,
+      branch: SharedTrimmedNonEmptyStringSchema,
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal('local'),
       localProjectId: LocalProjectIdSchema,
       branch: z.string().trim().min(1).optional(),
       githubRepoFullName: z.string().trim().min(1).optional(),
+      remoteRepo: RemoteRepoRefSchema.optional(),
       useWorktree: z.boolean().optional(),
     })
     .strict(),
@@ -977,6 +1018,67 @@ export function sessionForkFailure(
   };
 }
 
+export const SessionGenerateTitleErrorCodeSchema = z.enum([
+  'SESSION_NOT_FOUND',
+  'SESSION_ARCHIVED',
+  'MACHINE_ACCESS_DENIED',
+  'EMPTY_HISTORY',
+  'PROVIDER_UNAVAILABLE',
+  'GENERATION_FAILED',
+  'TIMEOUT',
+  'CANCELLED',
+  'UNSUPPORTED',
+  'INTERNAL_ERROR',
+]);
+
+export const SessionGenerateTitleSpecSchema = z
+  .object({
+    sessionId: SessionIdSchema,
+    requestedByUserId: SharedTrimmedNonEmptyStringSchema,
+  })
+  .strict();
+
+export const SessionGenerateTitleResponseSchema = z.discriminatedUnion('success', [
+  z
+    .object({
+      type: z.literal('session/generate-title_response'),
+      sessionId: SessionIdSchema,
+      success: z.literal(true),
+      title: SharedTrimmedNonEmptyStringSchema,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('session/generate-title_response'),
+      sessionId: SessionIdSchema,
+      success: z.literal(false),
+      error: z
+        .object({
+          code: SessionGenerateTitleErrorCodeSchema,
+          message: SharedTrimmedNonEmptyStringSchema,
+        })
+        .strict(),
+    })
+    .strict(),
+]);
+
+export type SessionGenerateTitleErrorCode = z.infer<typeof SessionGenerateTitleErrorCodeSchema>;
+export type SessionGenerateTitleSpec = z.infer<typeof SessionGenerateTitleSpecSchema>;
+export type SessionGenerateTitleResponse = z.infer<typeof SessionGenerateTitleResponseSchema>;
+
+export function sessionGenerateTitleFailure(
+  sessionId: SessionGenerateTitleResponse['sessionId'],
+  code: SessionGenerateTitleErrorCode,
+  message: string
+): Extract<SessionGenerateTitleResponse, { success: false }> {
+  return {
+    type: 'session/generate-title_response',
+    sessionId,
+    success: false,
+    error: { code, message },
+  };
+}
+
 /**
  * Machine RPC fast-path dispatch of a user turn (`session/dispatch-turn`).
  * `accepted` means the machine durably holds the turn payload (or already ran
@@ -1202,42 +1304,34 @@ export const MachineUpgradeResponseSchema = z
   })
   .strict();
 
-const AcpModeSchema = z
-  .object({
-    id: SharedStringSchema,
-    name: SharedStringSchema,
-    description: SharedOptionalStringSchema,
-  })
-  .strict();
+const AcpModeSchema = z.object({
+  id: SharedStringSchema,
+  name: SharedStringSchema,
+  description: SharedOptionalStringSchema,
+});
 
-const AcpModelSchema = z
-  .object({
-    modelId: SharedStringSchema,
-    name: SharedOptionalStringSchema,
-    description: SharedOptionalStringSchema,
-  })
-  .strict();
+const AcpModelSchema = z.object({
+  modelId: SharedStringSchema,
+  name: SharedOptionalStringSchema,
+  description: SharedOptionalStringSchema,
+});
 
-const AcpConfigOptionValueSummarySchema = z
-  .object({
-    value: SharedStringSchema,
-    name: SharedStringSchema,
-    description: SharedOptionalStringSchema,
-    group: SharedOptionalStringSchema,
-  })
-  .strict();
+const AcpConfigOptionValueSummarySchema = z.object({
+  value: SharedStringSchema,
+  name: SharedStringSchema,
+  description: SharedOptionalStringSchema,
+  group: SharedOptionalStringSchema,
+});
 
-const AcpConfigOptionSummarySchema = z
-  .object({
-    id: SharedStringSchema,
-    name: SharedStringSchema,
-    description: SharedOptionalStringSchema,
-    category: SharedOptionalStringSchema,
-    type: z.enum(['select', 'boolean']),
-    currentValue: AcpConfigOptionValueSchema,
-    options: z.array(AcpConfigOptionValueSummarySchema),
-  })
-  .strict();
+const AcpConfigOptionSummarySchema = z.object({
+  id: SharedStringSchema,
+  name: SharedStringSchema,
+  description: SharedOptionalStringSchema,
+  category: SharedOptionalStringSchema,
+  type: z.enum(['select', 'boolean']),
+  currentValue: AcpConfigOptionValueSchema,
+  options: z.array(AcpConfigOptionValueSummarySchema),
+});
 
 const MachineAcpAuthMethodSummarySchema = z
   .object({
@@ -1249,37 +1343,35 @@ const MachineAcpAuthMethodSummarySchema = z
   })
   .strict();
 
-const AcpCapabilityCacheEntrySchema = z
-  .object({
-    cliType: AgentConfigCliTypeSchema,
-    agentType: SharedTrimmedNonEmptyStringSchema,
-    cacheVersion: z.number().optional(),
-    provenance: z.literal('runtime').optional(),
-    sourceVersion: SharedOptionalStringSchema,
-    modes: z.array(AcpModeSchema),
-    models: z.array(AcpModelSchema),
-    configOptions: z.array(AcpConfigOptionSummarySchema).optional(),
-    modelReasoningEfforts: z.record(SharedStringSchema, z.array(SharedStringSchema)).optional(),
-    availableCommands: z
-      .array(
-        z
-          .object({
-            name: SharedStringSchema,
-            description: SharedOptionalStringSchema,
-          })
-          .strict()
-      )
-      .optional(),
-    authMethods: z.array(MachineAcpAuthMethodSummarySchema).optional(),
-    sessionFork: z.boolean().optional(),
-    acknowledgedSteer: z.boolean().optional(),
-    sessionTitle: z.boolean().optional(),
-    rateLimits: z.object({ version: z.literal(1), query: z.literal(true).optional() }).optional(),
-    goalActions: z.array(z.enum(SESSION_GOAL_ACTIONS)).optional(),
-    sessionForkWorktree: z.boolean().optional(),
-    fetchedAt: z.number(),
-  })
-  .strict();
+const AcpCapabilityCacheEntrySchema = z.object({
+  cliType: AgentConfigCliTypeSchema,
+  agentType: SharedTrimmedNonEmptyStringSchema,
+  cacheVersion: z.number().optional(),
+  provenance: z.literal('runtime').optional(),
+  sourceVersion: SharedOptionalStringSchema,
+  modes: z.array(AcpModeSchema),
+  models: z.array(AcpModelSchema),
+  configOptions: z.array(AcpConfigOptionSummarySchema).optional(),
+  modelReasoningEfforts: z.record(SharedStringSchema, z.array(SharedStringSchema)).optional(),
+  availableCommands: z
+    .array(
+      z.object({
+        name: SharedStringSchema,
+        description: SharedOptionalStringSchema,
+        kind: z.enum(['command', 'skill']).optional(),
+        inputHint: SharedOptionalStringSchema,
+      })
+    )
+    .optional(),
+  authMethods: z.array(MachineAcpAuthMethodSummarySchema).optional(),
+  sessionFork: z.boolean().optional(),
+  acknowledgedSteer: z.boolean().optional(),
+  sessionTitle: z.boolean().optional(),
+  rateLimits: z.object({ version: z.literal(1), query: z.literal(true).optional() }).optional(),
+  goalActions: z.array(z.enum(SESSION_GOAL_ACTIONS)).optional(),
+  sessionForkWorktree: z.boolean().optional(),
+  fetchedAt: z.number(),
+});
 
 const MachineAcpAuthenticationFormFieldSchema = z.discriminatedUnion('type', [
   z
@@ -1401,40 +1493,40 @@ export const MachineAcpCapabilitiesRefreshRequestSchema = z
   })
   .strict();
 
-export const MachineAcpCapabilitiesRefreshResponseSchema = z
-  .object({
-    type: z.literal('machine/acp-capabilities-refresh_response'),
-    machineId: MachineIdSchema,
-    configId: AgentConfigIdSchema,
-    cliType: AgentConfigCliTypeSchema,
-    agentType: SharedTrimmedNonEmptyStringSchema,
-    success: z.boolean(),
-    modes: z.array(AcpModeSchema).optional(),
-    models: z.array(AcpModelSchema).optional(),
-    configOptions: z
-      .array(
-        z.object({
-          id: SharedStringSchema,
-          name: SharedStringSchema,
-          category: SharedOptionalStringSchema,
-          optionCount: z.number(),
-        })
-      )
-      .optional(),
-    capability: AcpCapabilityCacheEntrySchema.optional(),
-    availableCommands: z
-      .array(
-        z.object({
-          name: SharedStringSchema,
-          description: SharedOptionalStringSchema,
-        })
-      )
-      .optional(),
-    authRequired: z.boolean().optional(),
-    authMethods: z.array(MachineAcpAuthMethodSummarySchema).optional(),
-    error: SharedOptionalStringSchema,
-  })
-  .strict();
+export const MachineAcpCapabilitiesRefreshResponseSchema = z.object({
+  type: z.literal('machine/acp-capabilities-refresh_response'),
+  machineId: MachineIdSchema,
+  configId: AgentConfigIdSchema,
+  cliType: AgentConfigCliTypeSchema,
+  agentType: SharedTrimmedNonEmptyStringSchema,
+  success: z.boolean(),
+  modes: z.array(AcpModeSchema).optional(),
+  models: z.array(AcpModelSchema).optional(),
+  configOptions: z
+    .array(
+      z.object({
+        id: SharedStringSchema,
+        name: SharedStringSchema,
+        category: SharedOptionalStringSchema,
+        optionCount: z.number(),
+      })
+    )
+    .optional(),
+  capability: AcpCapabilityCacheEntrySchema.optional(),
+  availableCommands: z
+    .array(
+      z.object({
+        name: SharedStringSchema,
+        description: SharedOptionalStringSchema,
+        kind: z.enum(['command', 'skill']).optional(),
+        inputHint: SharedOptionalStringSchema,
+      })
+    )
+    .optional(),
+  authRequired: z.boolean().optional(),
+  authMethods: z.array(MachineAcpAuthMethodSummarySchema).optional(),
+  error: SharedOptionalStringSchema,
+});
 
 const MachineAcpAuthenticateRequestBaseSchema = z.object({
   type: z.literal('machine/acp-authenticate'),
@@ -1521,8 +1613,8 @@ export const MachineAcpAuthenticationProgressMessageSchema = z
       .optional(),
     userCode: z.string().trim().min(1).max(128).optional(),
     acceptsAuthorizationCode: z.boolean().optional(),
-    authorizationCodePublicKey: RpcSecretPublicKeySchema.optional(),
-    authenticationInputPublicKey: RpcSecretPublicKeySchema.optional(),
+    authorizationCodePublicKey: RpcSecretPublicKeyV2Schema.optional(),
+    authenticationInputPublicKey: RpcSecretPublicKeyV2Schema.optional(),
     requiresAuthorizationConsent: z.boolean().optional(),
     expiresInSeconds: z.number().int().positive().optional(),
     stream: z.enum(['stdout', 'stderr']).optional(),
@@ -1589,6 +1681,7 @@ export const MachineAcpBinaryStatusRequestSchema = z
     machineId: MachineIdSchema,
     workspaceId: WorkspaceIdSchema,
     agentType: SharedTrimmedNonEmptyStringSchema,
+    includeRuntimeUpdate: z.literal(true).optional(),
   })
   .strict();
 
@@ -1610,6 +1703,21 @@ export const MachineAcpBinaryStatusResponseSchema = z
     platformArch: SharedOptionalStringSchema,
     installPath: SharedOptionalStringSchema,
     version: SharedOptionalStringSchema,
+    runtimeUpdate: z
+      .object({
+        targetVersion: SharedTrimmedNonEmptyStringSchema,
+        phase: z.enum([
+          'available',
+          'downloading',
+          'verifying',
+          'extracting',
+          'publishing',
+          'failed',
+        ]),
+        percent: z.number().min(0).max(100).optional(),
+      })
+      .strict()
+      .optional(),
     current: SharedOptionalStringSchema,
     required: SharedOptionalStringSchema,
     error: SharedOptionalStringSchema,
@@ -1798,6 +1906,44 @@ export const SessionImageResolveLocalResponseSchema = z
   .object({
     type: z.literal('session/image-resolve-local_response'),
     sessionId: SessionIdSchema,
+    success: z.boolean(),
+    error: SharedOptionalStringSchema,
+    path: SharedOptionalStringSchema,
+  })
+  .strict();
+
+/** Local-only workspaces: the daemon keeps Today image bytes in its data dir. */
+export const TodayAssetStoreLocalRequestSchema = z
+  .object({
+    type: z.literal('today/asset-store-local'),
+    machineId: MachineIdSchema,
+    workspaceId: WorkspaceIdSchema,
+    assetId: z.string().regex(TODAY_ASSET_ID_PATTERN),
+    mime: z.enum(TODAY_IMAGE_MIME_TYPES),
+    base64: z
+      .string()
+      .min(1)
+      .max(Math.ceil(TODAY_IMAGE_MAX_BYTES / 3) * 4),
+  })
+  .strict();
+export const TodayAssetStoreLocalResponseSchema = z
+  .object({
+    type: z.literal('today/asset-store-local_response'),
+    success: z.boolean(),
+    error: SharedOptionalStringSchema,
+  })
+  .strict();
+export const TodayAssetResolveLocalRequestSchema = z
+  .object({
+    type: z.literal('today/asset-resolve-local'),
+    machineId: MachineIdSchema,
+    workspaceId: WorkspaceIdSchema,
+    assetId: z.string().regex(TODAY_ASSET_ID_PATTERN),
+  })
+  .strict();
+export const TodayAssetResolveLocalResponseSchema = z
+  .object({
+    type: z.literal('today/asset-resolve-local_response'),
     success: z.boolean(),
     error: SharedOptionalStringSchema,
     path: SharedOptionalStringSchema,
@@ -2134,6 +2280,13 @@ export const SessionHistoryReadQuerySchema = z
         atCheckpoint: z.string().min(1).max(1024).optional(),
       })
       .strict(),
+    z
+      .object({
+        kind: z.literal('readTurns'),
+        turnIds: z.array(SharedTrimmedNonEmptyStringSchema).max(500),
+        atCheckpoint: z.string().min(1).max(1024).optional(),
+      })
+      .strict(),
     z.object({ kind: z.literal('inputAcceptance'), entry: z.unknown() }).strict(),
     z
       .object({
@@ -2156,11 +2309,28 @@ export const SessionHistoryReadQuerySchema = z
         kind: z.literal('readLatestPage'),
         limit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE),
         withCheckpoint: z.boolean().optional(),
+        cursorAddressed: z.literal(true).optional(),
       })
       .strict(),
     z
       .object({
         kind: z.literal('readOlderPage'),
+        cursor: z.string().min(1),
+        limit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE),
+        withCheckpoint: z.boolean().optional(),
+        cursorAddressed: z.literal(true).optional(),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('readOldestPage'),
+        limit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE),
+        withCheckpoint: z.boolean().optional(),
+      })
+      .strict(),
+    z
+      .object({
+        kind: z.literal('readNewerPage'),
         cursor: z.string().min(1),
         limit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE),
         withCheckpoint: z.boolean().optional(),
@@ -2171,6 +2341,8 @@ export const SessionHistoryReadQuerySchema = z
         kind: z.literal('readChanges'),
         checkpoint: z.string().min(1).max(1024),
         includeBodiesFrom: z.number().int().nonnegative().optional(),
+        includeBodies: z.boolean().optional(),
+        latestLimit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE).optional(),
         withPatches: z.literal(true).optional(),
       })
       .strict(),
@@ -2222,8 +2394,9 @@ export const SessionHistoryChangeSchema = z
     z
       .object({
         kind: z.literal('structure'),
-        from: z.number().int().nonnegative(),
-        to: z.number().int().nonnegative(),
+        from: z.number().int().nonnegative().optional(),
+        to: z.number().int().nonnegative().optional(),
+        ids: z.array(SharedTrimmedNonEmptyStringSchema).optional(),
       })
       .strict(),
     z
@@ -2234,7 +2407,16 @@ export const SessionHistoryChangeSchema = z
       .strict(),
   ])
   .superRefine((value, ctx) => {
-    if (value.kind === 'structure' && value.to < value.from) {
+    if (value.kind !== 'structure') return;
+    if ((value.from === undefined) !== (value.to === undefined)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['to'],
+        message: 'Structure range bounds must be provided together',
+      });
+      return;
+    }
+    if (value.from !== undefined && value.to !== undefined && value.to < value.from) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['to'],
@@ -2249,7 +2431,9 @@ export const SessionHistoryChangesSchema = z.discriminatedUnion('state', [
       state: z.literal('ready'),
       checkpoint: z.string().min(1).max(1024),
       from: z.number().int().nonnegative().optional(),
+      structure: z.literal(true).optional(),
       ids: z.array(SharedTrimmedNonEmptyStringSchema),
+      removedIds: z.array(SharedTrimmedNonEmptyStringSchema).optional(),
       patches: z
         .object({
           baseCheckpoint: z.string().min(1).max(1024),
@@ -2274,7 +2458,9 @@ export const SessionHistoryChangesSchema = z.discriminatedUnion('state', [
         .object({
           changed: z.array(z.unknown()),
           from: z.number().int().nonnegative().optional(),
-          suffix: z.array(z.unknown()),
+          suffix: z.array(z.unknown()).optional(),
+          latestPage: z.unknown().optional(),
+          latestTurns: z.array(z.unknown()).optional(),
         })
         .strict()
         .optional(),
@@ -2305,14 +2491,11 @@ export const SessionHistoryReadResponseSchema = z
         message: 'Successful history read must include a result',
       });
     }
-    if (
-      value.success &&
-      (value.historyRevision === undefined || value.historyCount === undefined)
-    ) {
+    if (value.success && value.historyRevision === undefined) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['historyRevision'],
-        message: 'Successful history read must identify its durable revision and count',
+        message: 'Successful history read must identify its durable revision',
       });
     }
   });
@@ -2324,6 +2507,8 @@ export const SessionHistorySubscriptionSchema = z.discriminatedUnion('action', [
       id: z.uuid(),
       checkpoint: z.string().min(1).max(1024).optional(),
       includeBodiesFrom: z.number().int().nonnegative().optional(),
+      includeBodies: z.boolean().optional(),
+      latestLimit: z.number().int().positive().max(SESSION_HISTORY_READ_MAX_PAGE).optional(),
       withPatches: z.literal(true).optional(),
     })
     .strict(),
@@ -2357,7 +2542,14 @@ export const SessionHistorySubscriptionResponseSchema = z.discriminatedUnion('ev
           delta: z
             .object({
               baseCheckpoint: z.string().min(1).max(1024),
-              includeBodiesFrom: z.number().int().nonnegative(),
+              includeBodiesFrom: z.number().int().nonnegative().optional(),
+              includeBodies: z.boolean().optional(),
+              latestLimit: z
+                .number()
+                .int()
+                .positive()
+                .max(SESSION_HISTORY_READ_MAX_PAGE)
+                .optional(),
               withPatches: z.literal(true).optional(),
               response: SessionHistoryReadResponseSchema,
             })
@@ -2414,9 +2606,7 @@ export const SessionHistoryWriteResponseSchema = z
   .superRefine((value, ctx) => {
     if (
       value.success &&
-      (value.historyRevision === undefined ||
-        value.historyCount === undefined ||
-        value.historyChange === undefined)
+      (value.historyRevision === undefined || value.historyChange === undefined)
     ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -2446,6 +2636,8 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
   SessionFileSendLocalRequestSchema,
   SessionImagePrepareLocalRequestSchema,
   SessionImageResolveLocalRequestSchema,
+  TodayAssetStoreLocalRequestSchema,
+  TodayAssetResolveLocalRequestSchema,
   SessionAttachmentPrepareRequestSchema,
   SessionHistoryReadRequestSchema,
   SessionHistorySubscriptionRequestSchema,
@@ -2486,6 +2678,8 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
   SessionFileSendLocalResponseSchema,
   SessionImagePrepareLocalResponseSchema,
   SessionImageResolveLocalResponseSchema,
+  TodayAssetStoreLocalResponseSchema,
+  TodayAssetResolveLocalResponseSchema,
   SessionAttachmentPrepareResponseSchema,
   SessionHistoryReadResponseSchema,
   SessionHistorySubscriptionResponseSchema,
@@ -2637,6 +2831,7 @@ export const LocalProjectListSkillsRequestSchema = z
     localProjectId: LocalProjectIdSchema,
     skillDirs: z.array(SharedTrimmedNonEmptyStringSchema),
     knownFingerprint: SharedOptionalStringSchema,
+    includeDisplayNames: z.boolean().optional(),
     requestedByUserId: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -2648,6 +2843,7 @@ export const LocalProjectListGlobalSkillsRequestSchema = z
     machineId: MachineIdSchema,
     workspaceId: WorkspaceIdSchema,
     knownFingerprint: SharedOptionalStringSchema,
+    includeDisplayNames: z.boolean().optional(),
     requestedByUserId: z.string().trim().min(1).optional(),
   })
   .strict();
@@ -2840,10 +3036,21 @@ const LocalProjectDirectoryListResultSchema = z
   })
   .strict();
 
+const ProjectSkillLockfileMetaSchema = z
+  .object({
+    source: SharedStringSchema,
+    sourceType: SharedStringSchema,
+    ref: SharedOptionalStringSchema,
+    commit: SharedOptionalStringSchema,
+    skillPath: SharedOptionalStringSchema,
+  })
+  .strict();
+
 const ProjectSkillSchema = z
   .object({
     id: SharedStringSchema,
     name: SharedStringSchema,
+    displayName: SharedOptionalStringSchema,
     description: SharedOptionalStringSchema,
     version: SharedOptionalStringSchema,
     author: SharedOptionalStringSchema,
@@ -2852,6 +3059,7 @@ const ProjectSkillSchema = z
     isSymlink: z.boolean(),
     symlinkTarget: SharedOptionalStringSchema,
     content: SharedOptionalStringSchema,
+    lockfile: ProjectSkillLockfileMetaSchema.optional(),
   })
   .strict();
 
@@ -2859,6 +3067,7 @@ const ProjectSkillGroupSchema = z
   .object({
     scope: z.enum(['project', 'global', 'system']),
     dir: SharedStringSchema,
+    sourceKind: z.enum(['directory', 'lockfile']).optional(),
     skills: z.array(ProjectSkillSchema),
     truncated: z.boolean(),
     skippedExternalSymlinks: z.number().int().nonnegative().optional(),
@@ -2918,8 +3127,16 @@ export const LocalProjectGitStateSchema = z.discriminatedUnion('git', [
       currentBranch: z.string().nullable(),
       defaultBranch: z.string().nullable(),
       githubRepoFullName: z.string().nullable(),
+      remoteRepo: RemoteRepoRefSchema.nullable().optional(),
+      unmatchedRemoteHost: z.string().nullable().optional(),
       workingTree: z
         .object({
+          upstream: z
+            .object({
+              ahead: z.number().int().nonnegative(),
+              behind: z.number().int().nonnegative(),
+            })
+            .optional(),
           clean: z.boolean(),
           staged: z.boolean(),
           unstaged: z.boolean(),
@@ -3051,6 +3268,7 @@ const LocalProjectControlErrorCodeSchema = z.enum([
   'workspace_required',
   'workspace_not_found',
   'daemon_unavailable',
+  'local_agent_disabled',
   'access_denied',
   'local_project_not_found',
   'path_invalid',
@@ -3661,6 +3879,7 @@ export const ResumeFromExternalChatHistoryMetaSchema = z.object({
 export const AgentWarningMetaSchema = z.object({
   message: SharedStringSchema,
   source: SharedOptionalStringSchema,
+  branch: SharedOptionalStringSchema,
 });
 
 export const MessageItemActorSchema = z.object({
@@ -3791,6 +4010,8 @@ export const ChatFailedReasonSchema = z.enum([
   'acp_internal_error',
   'acp_upstream_api_error',
   'acp_provider_overloaded',
+  'acp_quota_exhausted',
+  'acp_billing_exhausted',
   'acp_session_storage_incompatible',
   'acp_resource_not_found',
   'acp_request_cancelled',
@@ -3801,7 +4022,10 @@ export const ChatFailedReasonSchema = z.enum([
   'acp_unknown_error',
 ]);
 
-export const ChatFailedCodeSchema = z.enum(['git_executable_not_found']);
+export const ChatFailedCodeSchema = z.enum([
+  'git_executable_not_found',
+  'antigravity_verification_required',
+]);
 
 export const ChatFailedMetaSchema = z.object({
   reason: ChatFailedReasonSchema,
@@ -3868,6 +4092,8 @@ export const ToolCallMessageSchema = z.object({
   toolName: SharedOptionalStringSchema,
   schedulingTimeZone: SharedOptionalStringSchema,
   recordedAtMs: z.number().optional(),
+  startedAtMs: z.number().optional(),
+  endedAtMs: z.number().optional(),
   permissionRequest: PermissionRequestInfoSchema.optional(),
 });
 
@@ -3987,7 +4213,12 @@ export const NonSystemNoticeMessageContentSchema = z.discriminatedUnion('type', 
   z.object({
     type: z.literal('operation_progress'),
     operationId: LodyOperationIdSchema,
-    operationKind: z.enum(['session_create', 'session_create_many']),
+    operationKind: z.enum([
+      'session_create',
+      'session_create_many',
+      'session_chat',
+      'session_chat_many',
+    ]),
     items: z.array(
       z
         .object({
@@ -4009,6 +4240,53 @@ export const SessionForkOriginMetaSchema = z.object({
   sourceSessionId: SessionIdSchema,
   sourceTurnId: SharedStringSchema,
   sourceTitle: SharedStringSchema,
+});
+
+export const MAX_SESSION_SETTLED_TARGETS = 100;
+
+const SessionSettledTitleSchema = SharedStringSchema.trim()
+  .max(500)
+  .transform((value) => value || undefined)
+  .optional();
+
+export const SessionSettledTargetSchema = z.object({
+  sessionId: SessionIdSchema,
+  title: SessionSettledTitleSchema,
+  settledAt: z.number().finite().positive(),
+  deferred: z.boolean().optional(),
+});
+
+export const SessionSettledSourceSessionSchema = z.object({
+  sessionId: SessionIdSchema,
+  title: SessionSettledTitleSchema,
+});
+
+export const SessionSettledMetaSchema = z.object({
+  targets: z.array(SessionSettledTargetSchema).min(1).max(MAX_SESSION_SETTLED_TARGETS),
+  sourceSession: SessionSettledSourceSessionSchema.optional(),
+  sourceTurnId: SharedTrimmedNonEmptyStringSchema.optional(),
+});
+
+export const AgentSwitchedMetaSchema = z.object({
+  fromAgentConfigId: TrimmedAgentConfigIdSchema.optional(),
+  fromCliType: AgentConfigCliTypeSchema.optional(),
+  fromAgentType: SharedTrimmedNonEmptyStringSchema.optional(),
+  fromAgentName: SharedStringSchema.trim()
+    .transform((value) => value || undefined)
+    .optional(),
+  toAgentConfigId: TrimmedAgentConfigIdSchema.optional(),
+  toCliType: AgentConfigCliTypeSchema,
+  toAgentType: SharedTrimmedNonEmptyStringSchema,
+  toAgentName: SharedStringSchema.trim()
+    .transform((value) => value || undefined)
+    .optional(),
+  truncated: z.boolean().optional(),
+  messagesIncluded: z.number().int().nonnegative().optional(),
+  messagesOmitted: z.number().int().nonnegative().optional(),
+  notSubmittedAcpSessionIds: z
+    .array(SharedTrimmedNonEmptyStringSchema)
+    .max(MAX_AGENT_SWITCHED_NOT_SUBMITTED_ACP_SESSION_IDS)
+    .optional(),
 });
 
 export const SystemNoticeSchema = z.discriminatedUnion('name', [
@@ -4034,6 +4312,11 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
   }),
   z.object({
     type: z.literal('system_notice'),
+    name: z.literal('plugin_proposal'),
+    meta: pluginProposalMetaSchema.optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
     name: z.literal('agent_role_proposal'),
     meta: AgentRoleProposalMetaSchema.optional(),
   }),
@@ -4051,6 +4334,16 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
     type: z.literal('system_notice'),
     name: z.literal('session_fork_origin'),
     meta: SessionForkOriginMetaSchema.optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('agent_switched'),
+    meta: AgentSwitchedMetaSchema.optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('session_settled'),
+    meta: SessionSettledMetaSchema.optional(),
   }),
 ]);
 
@@ -4327,6 +4620,7 @@ function normalizeLegacySessionProject(message: UnknownRecord): UnknownRecord {
   const localGitHubRepoFullName = projectRecord
     ? getTrimmedString(projectRecord.githubRepoFullName)
     : undefined;
+  const localRemoteRepo = projectRecord?.remoteRepo;
   const localUseWorktree = projectRecord?.useWorktree;
   const branch = explicitBranch ?? (repoFullName ? LEGACY_DEFAULT_BRANCH : undefined);
 
@@ -4338,6 +4632,7 @@ function normalizeLegacySessionProject(message: UnknownRecord): UnknownRecord {
       localProjectId,
       ...(branch ? { branch } : {}),
       ...(localGitHubRepoFullName ? { githubRepoFullName: localGitHubRepoFullName } : {}),
+      ...(localRemoteRepo !== undefined ? { remoteRepo: localRemoteRepo } : {}),
       ...(typeof localUseWorktree === 'boolean' ? { useWorktree: localUseWorktree } : {}),
     };
   }

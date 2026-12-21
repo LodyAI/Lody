@@ -14,6 +14,9 @@ on:
       target-environment:
         required: true
         type: string
+      gate-job-name:
+        default: ''
+        type: string
   workflow_dispatch:
     inputs:
       expected_sha:
@@ -94,9 +97,11 @@ jobs:
       LODY_AUTH_SITE_URL: ${{ vars.LODY_AUTH_SITE_URL }}
       LODY_SERVER_URL: ${{ vars.LODY_SERVER_URL || vars.SERVER_URL }}
       SITE_URL: ${{ vars.SITE_URL }}
+      POSTHOG_HOST: ${{ vars.VITE_PUBLIC_POSTHOG_HOST || vars.POSTHOG_HOST }}
+      LODY_POSTHOG_KEY: ${{ vars.VITE_PUBLIC_POSTHOG_KEY || vars.POSTHOG_KEY }}
       LODY_NIGHTLY_VERSION: ${{ inputs.version }}
       LODY_DAEMON_CHANNEL: ${{ inputs.channel || (github.ref_name == 'release' && 'stable' || 'next') }}
-      LODY_LORO_STREAMS_WS_ENABLED: ${{ inputs.channel == 'nightly' && '1' || '' }}
+      LODY_LORO_STREAMS_WS_ENABLED: ${{ vars.LODY_LORO_STREAMS_WS_ENABLED || '1' }}
       NODE_OPTIONS: --max-old-space-size=4096
       LODY_PLATFORM: cloud
       VITE_LODY_PLATFORM: cloud
@@ -153,6 +158,10 @@ jobs:
           bun-version: 1.4.4
       - name: Build exact cloud composition and stage complete runtime closure
         if: steps.cached.outputs.id == '0'
+        env:
+          # Windows hard links can make tsc resolve a package file to its store path,
+          # breaking that file's relative imports; copy packages there instead.
+          npm_config_package_import_method: ${{ runner.os == 'Windows' && 'copy' || 'auto' }}
         run: |
           set -euo pipefail
           corepack pnpm --filter lody... install --frozen-lockfile --prefer-offline
@@ -178,6 +187,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.cached.outputs.id == '0'
         with:
+          compression-level: 0
           name: daemon-sea-${{ github.run_id }}-${{ matrix.platform }}
           path: daemon-sea-work/release
           if-no-files-found: error
@@ -248,6 +258,12 @@ jobs:
       - name: Ensure AWS CLI is available without publication credentials
         run: bash .github/scripts/setup-aws-cli.sh
         shell: bash
+      - name: Wait for same-run release gate before SEA publication
+        if: inputs.gate-job-name != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_GATE_JOB_NAME: ${{ inputs.gate-job-name }}
+        run: node .github/scripts/wait-release-gate.mjs
       - name: Upload immutable release, then conditionally advance channel
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

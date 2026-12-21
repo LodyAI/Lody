@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { Popover } from '@lody/ui/popover';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { settingsType as type } from './type.stylex';
 
 const styles = stylex.create({
@@ -14,7 +14,6 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     maxWidth: '280px',
     margin: 0,
-    padding: space[2],
     fontSize: text.footnoteSize,
     lineHeight: type.leading,
     fontWeight: 400,

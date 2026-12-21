@@ -2,7 +2,9 @@ import {
   getCurrentPullRequestsByRepository,
   getSessionRoomId,
   isLoroRepoDocDeleted,
-  parseGitHubPullRequestUrl,
+  knownGitHostInstancesFromSession,
+  LODY_MAX_CHAIN_DEPTH,
+  parsePullRequestUrl,
   resolveSessionPullRequests,
   type AgentConfigId,
   type MachineId,
@@ -23,7 +25,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Lody } from '@/lib/lody';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
-import { createSessionBackend } from '@/session/session-backend';
+import { openSessionReadPort } from '@/session/session-backend';
 import {
   providerBindingFingerprint,
   type ProviderBinding,
@@ -44,6 +46,7 @@ export const compactActionSchema = sessionActionSchema
   .strict();
 
 const durableSessionDenials: ReadonlySet<string> = new Set([
+  'chain_depth_exceeded',
   'invocation_revoked',
   'authorization_revoked',
   'target_not_granted',
@@ -237,6 +240,19 @@ export async function canAcceptPendingWork(
   );
 }
 
+/** PR linkage lives on the owner meta; a child Tab's events stay scoped to itself. */
+async function readPullRequestOwnerMeta(
+  manager: LoroDocumentManager,
+  sessionId: string
+): Promise<SessionMeta | undefined> {
+  const read = await readSessionMeta(manager, sessionId as SessionId);
+  if (read.status !== 'ok') return undefined;
+  if (resolveSessionPullRequests(read.meta).length > 0 || !read.meta.parentSessionId)
+    return read.meta;
+  const owner = await readSessionMeta(manager, read.meta.parentSessionId);
+  return owner.status === 'ok' ? owner.meta : read.meta;
+}
+
 export async function observeCurrentPr(
   deps: { manager: LoroDocumentManager; ledger: AutomationLedger },
   receipt: AutomationReceipt,
@@ -244,15 +260,17 @@ export async function observeCurrentPr(
 ): Promise<ConditionObservation> {
   const sessionId = receipt.event.scope.sessionId;
   if (!sessionId) return { value: 'unknown', reason: 'source_session_unlinked' };
-  const read = await readSessionMeta(deps.manager, sessionId as SessionId);
-  if (read.status !== 'ok') return { value: 'unknown', reason: 'source_session_unavailable' };
-  const linked = resolveSessionPullRequests(read.meta);
-  const repository = parseGitHubPullRequestUrl(prUrl)?.repoFullName.toLowerCase();
-  const pr = linked
-    .filter(
-      (item) => parseGitHubPullRequestUrl(item.url)?.repoFullName.toLowerCase() === repository
-    )
-    .at(-1);
+  const meta = await readPullRequestOwnerMeta(deps.manager, sessionId);
+  if (!meta) return { value: 'unknown', reason: 'source_session_unavailable' };
+  const linked = resolveSessionPullRequests(meta);
+  const knownInstances = knownGitHostInstancesFromSession(meta);
+  const prRepoIdentity = (url: string): string | null => {
+    const parsed = parsePullRequestUrl(url, knownInstances);
+    if (!parsed) return null;
+    return `${parsed.provider}|${parsed.baseUrl.toLowerCase()}|${parsed.repoFullName.toLowerCase()}`;
+  };
+  const repository = prRepoIdentity(prUrl);
+  const pr = linked.filter((item) => prRepoIdentity(item.url) === repository).at(-1);
   if (!repository || !pr) return { value: 'unknown', reason: 'pr_link_unconfirmed' };
   if (pr.url !== prUrl) return { value: 'no', reason: 'pr_superseded' };
   const observation = deps.ledger.checkpoint(pullRequestCheckpointId(sessionId, prUrl));
@@ -304,22 +322,25 @@ export async function evaluateAutomationCondition(
     case 'automation.wait.ready': {
       const wait =
         typeof parameters.waitId === 'string' ? ledger.wait(parameters.waitId) : undefined;
-      if (!wait || wait.state !== 'matched' || wait.invocationId !== receipt.id)
+      // A terminal check failure is an outcome too ('failed'): its continuation
+      // carries the frozen error and joins admission on the same receipt identity.
+      if (!wait || !['matched', 'failed'].includes(wait.state) || wait.invocationId !== receipt.id)
         return { value: 'no', reason: 'wait_revoked' };
       return { value: 'yes', reason: 'wait_matched' };
     }
-    case 'session.group.settled':
+    case 'session.group.settled': {
       if (typeof parameters.rootId !== 'string') throw new Error('AUTOMATION_CONDITION_INVALID');
       return authority.settled(
         parameters.rootId as SessionId,
         receipt.rule.ownerUserId,
-        receipt.id
+        receipt.id,
+        'contained'
       );
+    }
     case 'session.turn.finalized': {
       if (typeof parameters.sessionId !== 'string' || typeof parameters.turnId !== 'string')
         throw new Error('AUTOMATION_CONDITION_INVALID');
-      const doc = await manager.getOrCreateSessionDoc(parameters.sessionId as SessionId);
-      const backend = await createSessionBackend(doc);
+      const backend = await openSessionReadPort(manager, parameters.sessionId as SessionId);
       const read = await backend.readTurn(parameters.turnId);
       if (read.state !== 'ready') return { value: 'unknown', reason: 'turn_unavailable' };
       const ended =
@@ -443,6 +464,8 @@ export async function authorizeAutomationReceipt(
   let sessionId: string;
   let unavailableFails = false;
   if (action.kind === 'agent.invoke') {
+    if ((receipt.causal?.depth ?? 0) + 1 > LODY_MAX_CHAIN_DEPTH)
+      return { value: 'no', reason: 'chain_depth_exceeded', terminalState: 'failed' };
     const invocation = automationInvocationSchema.parse(action.parameters);
     const work =
       invocation.input.kind === 'pending_work' ? ledger.work(invocation.input.ref) : undefined;

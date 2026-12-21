@@ -1,6 +1,10 @@
 import { ProductWindowIpcService } from '../product-window-ipc-service'
 import { getIpcContext, IpcMethod } from 'electron-ipc-decorator'
 import { z } from 'zod'
+import {
+  LocalMachineRpcRequestSchema,
+  type LocalMachineRpcRequest
+} from '@lody/shared/local-machine-rpc'
 import { automationSettingsSchema } from '@lody/shared/automations'
 import { assertProductWindowSender } from '../assert-sender'
 import { IPC_PUSH_CHANNELS, type SessionControlSendInput } from '@lody/shared/electron-ipc'
@@ -34,6 +38,21 @@ const publicWait = z.object({
 
 export class SessionControlIpc extends ProductWindowIpcService {
   static override readonly groupName = 'sessionControl'
+
+  @IpcMethod()
+  async remote(
+    input: Extract<LocalMachineRpcRequest, { method: 'session/cancel' | 'session/steer' }>
+  ) {
+    assertProductWindowSender(getIpcContext().event)
+    const request = LocalMachineRpcRequestSchema.parse(input)
+    if (
+      (request.method !== 'session/cancel' && request.method !== 'session/steer') ||
+      request.ownerSessionId !== undefined ||
+      request.timeoutMs !== undefined
+    )
+      throw new Error('invalid_session_control')
+    return getIpcServiceDeps().cliService.sendRemoteSessionControl(request)
+  }
 
   @IpcMethod()
   async automation(input: z.infer<typeof automationInput>) {

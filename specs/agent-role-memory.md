@@ -7,11 +7,24 @@ Translation: current
 
 ## Scenario and ownership
 
-A user chooses a machine in Settings → Memory and manages Lody's saved memory
-associations. Each provider has its own block, and a block's Add Memory opens an
-editor for that provider with Create / Import tabs. Create enrolls an identity and immediately imports it; Import
-lists the device's identities with checkboxes for batch import and copies each selected
-identity's name and description. Already-linked identities remain visible but cannot be linked again.
+A user chooses a machine in Settings → Memory and manages Lody's configured
+memories on that machine. Providers are no longer tiled directly on the page:
+they are collapsed behind the Add Memory dialog, modeled after Agent Provider
+configuration with a provider rail on the left and that provider's setup and
+configuration pane on the right. When a machine has no configured memories yet,
+the page shows an empty state displaying the supported providers' logos and
+brands alongside the Add Memory action. Clicking a brand chip opens the dialog
+with that provider selected.
+
+Each provider exposes one unified capability descriptor (`scope: 'role' | 'global'`,
+`installs`, `signsIn`, `connectsAgents`, `confirmsEveryChange`). For role-scoped
+providers (such as Nowledge Mem), the right pane offers Create / Import tabs:
+Create enrolls an identity and immediately imports it; Import lists the device's
+identities with checkboxes for batch import and copies each selected identity's
+name and description. Already-linked identities remain visible but cannot be
+linked again. For global providers (such as EverMe and PowerContext), the right
+pane walks through installation, sign-in (when supported), and per-agent
+connections in place.
 
 Providers own memory data. Lody stores association metadata in the selected
 machine's Loro/Flock document at `['memory', providerId, memoryId]`, with machine
@@ -22,14 +35,20 @@ name/description into Lody; deleting removes only this association, never provid
 A failed local save after enrollment can retry linking without enrolling again.
 Existing provider identities are not automatically imported.
 
-A provider block is headed by its logo, name and one line saying how it divides memory,
-with Add Memory beside it. Each record shows a dot for whether any Role uses it, then
-its name and a one-line description, with edit/delete actions on hover or keyboard
-focus. The page has a top-right Refresh action. A successful provider inventory that omits a saved identity shows a
-warning; offline, inactive and failed probes do not prove deletion. Probes run on
-entry, focus and every 30 seconds while visible, skipping pending requests.
-Memory settings and the Role editor's memory section keep saved cards visible during probing
-without a loading indicator; completed failures still show inline status.
+Once configured, the Memory settings page renders one unified list of added
+memories on the selected machine. Each item displays its provider's logo and
+name. Role-scoped providers contribute one row per saved identity, showing its
+description, bound Role emoji avatars (or Link a role), and edit/delete actions
+on hover or keyboard focus. Global providers that do not divide memory per Role
+contribute a single row marked Global, displaying the connected Agent Providers'
+brand logos (with integration/notice tooltips) and a Manage action that opens
+that provider's pane in the dialog. The page has a top-right Add Memory action
+(hidden while the empty state is shown) and Refresh action. A successful
+provider inventory that omits a saved identity shows a warning; offline,
+inactive and failed probes do not prove deletion. Probes run on entry, focus and
+every 30 seconds while visible, skipping pending requests. Memory settings and
+the Role editor's memory section keep saved items visible during probing without
+a loading indicator; completed failures still show inline status.
 
 The Role editor is one form with one save action. Memory belongs to a machine, so
 it is part of each machine row of the "Runs on" list
@@ -96,6 +115,20 @@ global `@everme/cli` package, using the npm and prefix the install used, and lea
 the account's memories, the sign-in and EverMe's configuration in place. One install
 or uninstall runs per machine at a time, and neither overlaps an agent connection job.
 
+## PowerContext
+
+PowerContext keeps memory on the user's own Server, so it too has no identities to pick and
+connects agents one at a time, through the same machine-only path as EverMe. Lody neither signs
+in to nor installs it: it links to the install guide, and every step delegates to the local
+`powercontext` CLI, which writes the integration into the agent's own global configuration.
+ACP startup injects nothing, so Lody sessions use whatever Scope PowerContext resolves for
+their directory. An agent is marked `hook` where the provider runs on every turn under Lody;
+every connect and disconnect asks first, because a connection may predate Lody and disconnecting
+also removes one made outside Lody, together with its stored credential. The connect
+confirmation says that prompt capture is on, that the connection applies outside Lody, and that
+in a shared session a connected agent captures every participant's prompts into this machine
+owner's PowerContext.
+
 ## Evidence
 
 - [Provider contract](../packages/shared/src/memory-provider.ts)
@@ -104,16 +137,23 @@ or uninstall runs per machine at a time, and neither overlaps an agent connectio
 - [Process boundary](../apps/cli/src/session/session.ts)
 - [EverMe adapter](../apps/cli/src/lib/everme-provider.ts)
 - [EverMe decision note](../.agents/notes/implemented/feature/2026-11-03-everme-memory-provider.md)
+- [PowerContext adapter](../apps/cli/src/lib/powercontext-provider.ts)
+- [PowerContext decision note](../.agents/notes/implemented/feature/2026-11-28-powercontext-memory-provider.md)
 
-The memory editor is window-centered and a single column, with a compact
-620 × 600 px desktop size clamped to 96dvw × 92dvh.
-Creation requires a non-blank Name and places Name and Agent ID on one row, in that order. Until manually edited,
-the ID follows the lowercase name. Space is hidden and omitted by default. Nowledge
-enrollment fixes source-app to lody.ai. Link rows show only name and description, including after selection. No expanded
-profile details are requested or displayed.
+The Add / Configure Memory dialog (`MemoryProviderDialog`) uses a two-column
+layout (900 × 640 px desktop size clamped to 96dvw × 92dvh, collapsing to a
+two-step picker/detail sheet below 768 px): a left rail listing every registered
+memory provider with its brand logo, scope label (`Per role` or `Global`) and
+active indicator, and a right pane showing the selected provider's unified
+lifecycle stage (install, sign-in, status, role identity Create/Import/Edit, or
+global agent connections). In edit mode for a saved identity, other providers in
+the rail stay disabled. Creation requires a non-blank Name and places Name and
+Agent ID on one row, in that order. Until manually edited, the ID follows the
+lowercase name. Space is hidden and omitted by default. Nowledge enrollment
+fixes source-app to lody.ai. Link rows show only name and description, including
+after selection. No expanded profile details are requested or displayed.
 
-The editor has no provider rail: the block that opened it has already chosen the
-provider. Import is the settings label for saving an association; Role binding
+Import is the settings label for saving a role-scoped association; Role binding
 continues to use Link.
 
 Machine tabs show online status dots and default to the local machine. The Nowledge

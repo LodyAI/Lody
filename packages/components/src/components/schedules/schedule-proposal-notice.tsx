@@ -1,20 +1,22 @@
 import { readSessionHistoryMetadata } from '@lody/shared/session-data';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { useAtomValue } from 'jotai';
+import { atom, useAtomValue } from 'jotai';
 import { useNavigate } from '@tanstack/react-router';
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
-import { CalendarClock } from 'lucide-react';
+import { ArrowUpRight, CalendarClock } from 'lucide-react';
 import { v4 as uuid } from 'uuid';
 import {
   applyScheduleEditProposal,
+  formatAgentRoleLabel,
   scheduleEditProposalActivityId,
   applyScheduleRecurrence,
   defaultScheduleRecurrence,
   getServerNow,
   resolveSessionConversationConfig,
   withScheduleRecurrenceTimeZone,
+  type ScheduleDestination,
   type ScheduleRecurrence,
   type ScheduleTrigger,
   getDeviceTimeZone,
@@ -27,6 +29,7 @@ import {
   type ScheduleEditProposalMeta,
   type ScheduleProposalMeta,
   type SessionId,
+  type SessionMeta,
 } from '@lody/shared';
 import { currentWorkspaceSlugAtom, userAtom } from '@/atoms';
 import { getAllAgentConfigAtom } from '@/atoms/agents';
@@ -37,6 +40,13 @@ import { useScheduleDocument, useSchedules } from '@/hooks/use-schedules';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
+import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
+import { canUserRunScheduleOnMachine, isHostedCloudMachineTarget } from '@/lib/cloud-machines';
+import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
+import {
+  isShortIntervalForCloudRecurrence,
+  useCloudMachineScheduleAlarms,
+} from '@/hooks/use-cloud-machine-schedule-alarms';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Tabs } from '@lody/ui/tabs';
@@ -44,6 +54,7 @@ import { Textarea } from '@lody/ui/textarea';
 import { settingsCard } from '@/components/settings/compact-layout';
 import type { AgentRunRef } from '@/components/shared/agent-run-ref';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
+import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { describeDestination, describeRecurrence, describeTrigger } from './schedule-format';
 import { diffPromptLines } from './schedule-prompt-diff';
 import {
@@ -58,6 +69,7 @@ import { collectScheduleSaveBlockers } from './schedule-save-blockers';
 const DARK =
   ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))';
 const COLOR_MIX = '@supports (color: color-mix(in lab, red, red))';
+const noSessionMeta = atom<SessionMeta | undefined>(undefined);
 
 const styles = stylex.create({
   receipt: {
@@ -158,12 +170,32 @@ const styles = stylex.create({
   proposalRows: {
     display: 'grid',
     gridTemplateColumns: 'auto minmax(0, 1fr)',
+    alignItems: 'baseline',
     columnGap: 'calc(var(--spacing) * 3)',
     rowGap: 'calc(var(--spacing) * 1)',
     fontSize: '0.9em',
   },
   proposalLabel: { color: 'hsl(var(--muted-foreground) / 1)' },
   proposalValue: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  chatLink: {
+    maxWidth: '100%',
+    minWidth: 0,
+    justifyContent: 'flex-start',
+    gap: 'calc(var(--spacing) * 1)',
+    verticalAlign: 'baseline',
+  },
+  chatLinkLabel: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  chatLinkIcon: {
+    width: 'calc(var(--spacing) * 3.5)',
+    height: 'calc(var(--spacing) * 3.5)',
+    flexShrink: 0,
+    color: 'hsl(var(--muted-foreground) / 1)',
+  },
   contents: { display: 'contents' },
   reasons: {
     margin: 0,
@@ -255,7 +287,7 @@ function useProposalCard<Meta>({
     },
     [navigate, slug]
   );
-  return { runtime, readOutcome, writeOutcome, openSchedule };
+  return { runtime, slug, navigate, readOutcome, writeOutcome, openSchedule };
 }
 
 export type ScheduleProposalNoticeProps = {
@@ -264,6 +296,7 @@ export type ScheduleProposalNoticeProps = {
   /** History entry carrying this notice, so the outcome can be written back. */
   entryId: string;
   itemIndex: number;
+  onNavigateSession?: (target: SessionNavigationTarget) => void;
 };
 
 /**
@@ -285,18 +318,22 @@ export function ScheduleProposalNotice({
   sessionId,
   entryId,
   itemIndex,
+  onNavigateSession,
 }: ScheduleProposalNoticeProps) {
   const { t, i18n } = useTranslation();
   const user = useAtomValue(userAtom);
-  const { runtime, writeOutcome, openSchedule } = useProposalCard<ScheduleProposalMeta>({
-    sessionId,
-    entryId,
-    itemIndex,
-  });
+  const { runtime, slug, navigate, writeOutcome, openSchedule } =
+    useProposalCard<ScheduleProposalMeta>({
+      sessionId,
+      entryId,
+      itemIndex,
+    });
   const session = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
   const agents = useAtomValue(getAllAgentConfigAtom) as AgentConfigMeta[];
   const { roles } = useWorkspaceAgentRoles();
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
+  const { machinesById: cloudMachinesById } = useWorkspaceCloudMachines();
+  const { syncUpsertScheduleAlarm, syncDeleteScheduleAlarm } = useCloudMachineScheduleAlarms();
   const local = useVisibleLocalProjects({ includeMachineFlock: true });
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -342,6 +379,20 @@ export function ScheduleProposalNotice({
     [agents, meta, roles, runConfig, session]
   );
   const target = resolved.ok ? resolved.target : null;
+  const destination: ScheduleDestination =
+    target?.destination ??
+    (meta.destination?.kind === 'own_session'
+      ? { kind: 'own_session', epoch: 0 }
+      : meta.destination?.kind === 'existing_session'
+        ? { kind: 'existing_session', sessionId: meta.destination.sessionId }
+        : { kind: 'new_session' });
+  const destinationSessionId =
+    destination.kind === 'existing_session' && destination.sessionId !== sessionId
+      ? (destination.sessionId as SessionId)
+      : null;
+  const destinationSession = useAtomValue(
+    destinationSessionId ? sessionMetaAtomFamily(getSessionRoomId(destinationSessionId)) : noSessionMeta
+  );
   const machine = target ? machines.get(target.agentConfig.machineId) : undefined;
   // A rule the agent proposed without a zone runs on the target machine's clock.
   const machineTimeZone = machine?.timeZone ?? getDeviceTimeZone();
@@ -408,6 +459,23 @@ export function ScheduleProposalNotice({
           agent: target.agent,
           agentConfig: target.agentConfig,
           machine,
+          machineIsCloudMachine: Boolean(
+            isHostedCloudMachineTarget({
+              machine,
+              workspaceId: runtime?.workspaceId,
+              cloudMachinesById,
+            })
+          ),
+          machineIsReadyCloudMachine: Boolean(
+            machine &&
+            canUserRunScheduleOnMachine({
+              machine,
+              userId: user?.id,
+              cloudMachinesById,
+              isE2eeWorkspace: runtime?.contentMode === 'e2ee',
+            }) &&
+            machine.ownerUserId !== user?.id
+          ),
           project: target.project,
           machineLocalProjectIds,
           destination: target.destination,
@@ -453,35 +521,62 @@ export function ScheduleProposalNotice({
         // The proposal id is the schedule id, so a double click or a retried
         // write cannot create two schedules.
         const scheduleId = meta.proposalId;
+        const savedWorkspaceId = runtime.workspaceId;
+        const isEncrypted = runtime.contentMode === 'e2ee';
         const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
-        await runtime.withScheduleStore(
-          scheduleId,
-          () =>
-            new ScheduleRepository(runtime.repo, runtime.workspaceId, {
-              protectedContent: runtime.contentMode === 'e2ee',
-              signDeclaration: runtime.signScheduleDeclaration,
-            }).save({
+        const didSyncAlarm = !isEncrypted
+          ? await syncUpsertScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              isEncryptedWorkspace: false,
+              lodyMachineId: final.target.agentConfig.machineId,
+              machineOwnerUserId: latestMachine?.ownerUserId,
               scheduleId,
-              activationId: uuid(),
-              activityId: `proposal-${meta.proposalId}`,
-              actorId: user.id,
-              now,
-              create: true,
-              draft: {
-                title: title.trim(),
-                prompt,
-                trigger,
-                machineId: final.target.agentConfig.machineId,
-                agent: final.target.agent,
-                ...(final.target.project ? { project: final.target.project } : {}),
-                destination: final.target.destination,
-                misfirePolicy: { kind: 'run_once' },
-                overlapPolicy: 'queue_one',
-                retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
-              },
-            }),
-          { create: true }
-        );
+              enabled: true,
+              trigger,
+              activeFrom: now,
+            })
+          : false;
+        try {
+          await runtime.withScheduleStore(
+            scheduleId,
+            () =>
+              new ScheduleRepository(runtime.repo, runtime.workspaceId, {
+                protectedContent: runtime.contentMode === 'e2ee',
+                signDeclaration: runtime.signScheduleDeclaration,
+              }).save({
+                scheduleId,
+                activationId: uuid(),
+                activityId: `proposal-${meta.proposalId}`,
+                actorId: user.id,
+                now,
+                create: true,
+                draft: {
+                  title: title.trim(),
+                  prompt,
+                  trigger,
+                  machineId: final.target.agentConfig.machineId,
+                  agent: final.target.agent,
+                  ...(final.target.project ? { project: final.target.project } : {}),
+                  destination: final.target.destination,
+                  misfirePolicy: { kind: 'run_once' },
+                  overlapPolicy: 'queue_one',
+                  retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+                },
+              }),
+            { create: true }
+          );
+        } catch (saveError) {
+          if (didSyncAlarm) {
+            void syncDeleteScheduleAlarm({
+              workspaceId: savedWorkspaceId,
+              isEncryptedWorkspace: false,
+              lodyMachineId: final.target.agentConfig.machineId,
+              machineOwnerUserId: latestMachine?.ownerUserId,
+              scheduleId,
+            }).catch(() => {});
+          }
+          throw saveError;
+        }
         await writeOutcome({ ...meta, outcome: 'created', scheduleId });
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
@@ -499,6 +594,7 @@ export function ScheduleProposalNotice({
     runtime,
     session,
     sessionId,
+    syncUpsertScheduleAlarm,
     target,
     title,
     user,
@@ -556,7 +652,43 @@ export function ScheduleProposalNotice({
     no_agent: t('schedules.proposal.noAgent', 'This conversation has no Agent to run with.'),
   };
   const reasons = problem ? [problemText[problem]] : [...editProblems, ...blockers];
-  const rows: [string, string][] = [
+  const destinationValue: ReactNode = (() => {
+    if (destination.kind === 'existing_session') {
+      if (destination.sessionId === sessionId) {
+        return t('schedules.destination.currentChat', 'Current chat');
+      }
+      const chatTitle =
+        destinationSession?.title?.trim() || t('schedules.destination.untitledChat', 'Untitled chat');
+      if (onNavigateSession || slug) {
+        return (
+          <Button
+            type="button"
+            variant="link"
+            fontSize="inherit"
+            fontWeight={400}
+            xstyle={styles.chatLink}
+            title={t('schedules.openChat', 'Open chat “{{title}}”', { title: chatTitle })}
+            onClick={() => {
+              if (onNavigateSession) {
+                onNavigateSession({ sessionId: destination.sessionId as SessionId });
+              } else if (slug) {
+                void navigate({
+                  to: '/$workspaceName/sessions/$sessionId',
+                  params: { workspaceName: slug, sessionId: destination.sessionId as SessionId },
+                });
+              }
+            }}
+          >
+            <span {...stylex.props(styles.chatLinkLabel)}>{chatTitle}</span>
+            <ArrowUpRight {...stylex.props(styles.chatLinkIcon)} aria-hidden="true" />
+          </Button>
+        );
+      }
+      return chatTitle;
+    }
+    return describeDestination(destination, t);
+  })();
+  const rows: [string, ReactNode][] = [
     // While editing, the rule has its own controls above.
     ...(editing
       ? []
@@ -566,17 +698,14 @@ export function ScheduleProposalNotice({
             recurrence
               ? describeRecurrence(recurrence, t, i18n.language, machineTimeZone)
               : t('schedules.trigger.manual', 'Manual'),
-          ] as [string, string],
+          ] as [string, ReactNode],
         ]),
-    [
-      t('schedules.sendTo', 'Send to'),
-      describeDestination(target?.destination ?? { kind: 'new_session' }, t),
-    ],
+    [t('schedules.sendTo', 'Send to'), destinationValue],
     [
       t('schedules.agent', 'Agent'),
       target
         ? [
-            target.role ? `${target.role.emoji ?? ''} ${target.role.name}`.trim() : null,
+            target.role ? formatAgentRoleLabel(target.role) : null,
             target.agentConfig.name,
             machine?.name,
           ]
@@ -590,12 +719,14 @@ export function ScheduleProposalNotice({
             t('schedules.project', 'Project'),
             target.project.kind === 'github'
               ? target.project.repoFullName
-              : ([...local.projects.values()].find(
-                  (entry) =>
-                    entry.project.id ===
-                    (target.project as { localProjectId: string }).localProjectId
-                )?.project.name ?? target.project.localProjectId),
-          ] as [string, string],
+              : target.project.kind === 'gitlab'
+                ? target.project.remoteRepo.repoPath
+                : ([...local.projects.values()].find(
+                    (entry) =>
+                      entry.project.id ===
+                      (target.project as { localProjectId: string }).localProjectId
+                  )?.project.name ?? target.project.localProjectId),
+          ] as [string, ReactNode],
         ]
       : []),
   ];
@@ -646,6 +777,9 @@ export function ScheduleProposalNotice({
                 onChange={(next) => setEdit({ ...edit, recurrence: next })}
                 now={getServerNow()}
                 timeZone={machineTimeZone}
+                targetIsCloudMachine={Boolean(
+                  target && cloudMachinesById.has(target.agentConfig.machineId)
+                )}
               />
             )}
           </div>
@@ -666,6 +800,18 @@ export function ScheduleProposalNotice({
           </div>
         ))}
       </dl>
+      {!editing &&
+      recurrence &&
+      target &&
+      cloudMachinesById.has(target.agentConfig.machineId) &&
+      isShortIntervalForCloudRecurrence(recurrence) ? (
+        <p role="note" {...stylex.props(styles.reason)}>
+          {t(
+            'schedules.cloudMachineShortIntervalHint',
+            'Cloud machines sleep automatically after 5 minutes of idle time. Intervals under 10 minutes will keep this cloud machine running continuously.'
+          )}
+        </p>
+      ) : null}
       {reasons.length ? (
         <ul {...stylex.props(styles.reasons)} aria-live="polite">
           {reasons.map((reason) => (
@@ -721,8 +867,10 @@ export function ScheduleEditProposalNotice({
     useProposalCard<ScheduleEditProposalMeta>(notice);
   const agents = useAtomValue(getAllAgentConfigAtom) as AgentConfigMeta[];
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
   const local = useVisibleLocalProjects({ includeMachineFlock: true });
   const { document, ready } = useScheduleDocument(meta.outcome ? undefined : meta.scheduleId);
+  const { syncUpsertScheduleAlarm } = useCloudMachineScheduleAlarms();
   const registry = useSchedules();
   const [busy, setBusy] = useState(false);
   const { patch } = meta;
@@ -750,34 +898,73 @@ export function ScheduleEditProposalNotice({
       try {
         if (await readOutcome()) return;
         if (outcome === 'applied') {
+          const savedWorkspaceId = runtime.workspaceId;
+          const isEncrypted = runtime.contentMode === 'e2ee';
           const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
-          await runtime.withScheduleStore(meta.scheduleId, async () => {
-            const repository = new ScheduleRepository(runtime.repo, runtime.workspaceId, {
-              protectedContent: runtime.contentMode === 'e2ee',
-              signDeclaration: runtime.signScheduleDeclaration,
+          const now = getServerNow();
+          const currentDoc = document;
+          const previewDraft = currentDoc
+            ? applyScheduleEditProposal(meta, currentDoc, now, machineTimeZone, activityId)
+            : null;
+          if (!previewDraft || !currentDoc) throw new Error(stale);
+          const targetMachine = machines.get(previewDraft.machineId as MachineId);
+          const didSyncAlarm = !isEncrypted
+            ? await syncUpsertScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: previewDraft.machineId,
+                machineOwnerUserId: targetMachine?.ownerUserId,
+                scheduleId: meta.scheduleId,
+                enabled: currentDoc.definition.enabled,
+                trigger: previewDraft.trigger,
+                activeFrom: now,
+              })
+            : false;
+          try {
+            await runtime.withScheduleStore(meta.scheduleId, async () => {
+              const repository = new ScheduleRepository(runtime.repo, runtime.workspaceId, {
+                protectedContent: runtime.contentMode === 'e2ee',
+                signDeclaration: runtime.signScheduleDeclaration,
+              });
+              const latest = await repository.read(meta.scheduleId);
+              if (!latest)
+                throw new Error(
+                  t('schedules.notFound', 'This schedule is unavailable or deleted.')
+                );
+              const draft = applyScheduleEditProposal(
+                meta,
+                latest,
+                now,
+                machines.get(latest.definition.machineId as MachineId)?.timeZone ??
+                  getDeviceTimeZone(),
+                activityId
+              );
+              if (!draft) throw new Error(stale);
+              return repository.save({
+                scheduleId: meta.scheduleId,
+                draft,
+                actorId: user.id,
+                now,
+                activationId: uuid(),
+                activityId,
+              });
             });
-            const latest = await repository.read(meta.scheduleId);
-            if (!latest)
-              throw new Error(t('schedules.notFound', 'This schedule is unavailable or deleted.'));
-            const now = getServerNow();
-            const draft = applyScheduleEditProposal(
-              meta,
-              latest,
-              now,
-              machines.get(latest.definition.machineId as MachineId)?.timeZone ??
-                getDeviceTimeZone(),
-              activityId
-            );
-            if (!draft) throw new Error(stale);
-            await repository.save({
-              scheduleId: meta.scheduleId,
-              draft,
-              actorId: user.id,
-              now,
-              activationId: uuid(),
-              activityId,
-            });
-          });
+          } catch (saveError) {
+            if (didSyncAlarm) {
+              void syncUpsertScheduleAlarm({
+                workspaceId: savedWorkspaceId,
+                isEncryptedWorkspace: false,
+                lodyMachineId: currentDoc.definition.machineId,
+                machineOwnerUserId: machines.get(currentDoc.definition.machineId as MachineId)
+                  ?.ownerUserId,
+                scheduleId: meta.scheduleId,
+                enabled: currentDoc.definition.enabled,
+                trigger: currentDoc.definition.trigger,
+                activeFrom: currentDoc.definition.activeFrom,
+              }).catch(() => {});
+            }
+            throw saveError;
+          }
         } else if (notOwner) {
           throw new Error(t('schedules.ownerOnly', 'Only the schedule owner can save changes.'));
         }
@@ -838,6 +1025,23 @@ export function ScheduleEditProposalNotice({
               agent: definition.agent as AgentRunRef,
               agentConfig: agents.find((config) => config.id === definition.agent.agentConfigId),
               machine,
+              machineIsCloudMachine: Boolean(
+                isHostedCloudMachineTarget({
+                  machine,
+                  workspaceId: runtime?.workspaceId,
+                  cloudMachinesById,
+                })
+              ),
+              machineIsReadyCloudMachine: Boolean(
+                machine &&
+                canUserRunScheduleOnMachine({
+                  machine,
+                  userId: user?.id,
+                  cloudMachinesById,
+                  isE2eeWorkspace: runtime?.contentMode === 'e2ee',
+                }) &&
+                machine.ownerUserId !== user?.id
+              ),
               project: definition.project ?? null,
               machineLocalProjectIds: new Set(
                 [...local.projects.values()]

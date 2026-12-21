@@ -60,11 +60,12 @@ vi.mock('@lody/shared/session-sharing', async (original) => ({
 }));
 import {
   prepareSharePackage,
-  createShareDeliveryKey,
+  createShareDeliveryXWingKey,
   decryptShareDelivery,
   decodeShareHistoryBytes,
   type PreparedSharePackage,
 } from '@lody/shared/session-sharing';
+import { xwingSealedBoxPort } from '@lody/loro-streams-rpc';
 import { userAtom } from '../src/atoms';
 import { activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
 import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
@@ -97,12 +98,16 @@ const key = sessionShareSecretKey('alice', 'workspace', 'share');
 describe('static publication client lifecycle', () => {
   let root: Root, container: HTMLDivElement, store: ReturnType<typeof createStore>;
   let control: ReturnType<typeof useSessionShareManagement>;
-  let recipient: Awaited<ReturnType<typeof createShareDeliveryKey>>;
+  let recipient: Awaited<ReturnType<typeof createShareDeliveryXWingKey>>;
   let showEditor = false;
   let candidates = ['root'];
   let publication: Promise<void> | undefined;
   let confirmation:
-    | { requestId: string; sessionIds: string[]; deliveryPublicKey: string }
+    | {
+        requestId: string;
+        sessionIds: string[];
+        deliveryXWingPublicKey?: string;
+      }
     | undefined;
   function Harness() {
     control = useSessionShareManagement(
@@ -135,7 +140,7 @@ describe('static publication client lifecycle', () => {
     );
   beforeEach(async () => {
     vi.stubGlobal('crypto', webcrypto);
-    recipient = await createShareDeliveryKey();
+    recipient = await createShareDeliveryXWingKey(xwingSealedBoxPort);
     cloud.state = null;
     cloud.language = 'en';
     confirmation = undefined;
@@ -972,7 +977,7 @@ describe('static publication client lifecycle', () => {
     confirmation = {
       requestId: 'request',
       sessionIds: ['root'],
-      deliveryPublicKey: recipient.publicKey,
+      deliveryXWingPublicKey: recipient.xwingPublicKey,
     };
     await render();
     await act(async () => control.onSelect(['root', 'foreign']));
@@ -984,26 +989,35 @@ describe('static publication client lifecycle', () => {
     ).toEqual(['root']);
     expect(cloud.mutation.mock.calls[0]?.[1]).toMatchObject({ confirmationRequestId: 'request' });
     const delivery = cloud.mutation.mock.calls[0]?.[1].delivery;
-    expect(await decryptShareDelivery(recipient.privateKey, 'request', delivery)).toBe(
+    expect(await decryptShareDelivery(recipient, xwingSealedBoxPort, 'request', delivery)).toBe(
       'a'.repeat(64)
     );
     expect(control.result?.url).toBe('https://share.test/s/share#access=v1.' + 'a'.repeat(64));
+  });
+  it('refuses to publish for a request without an X-Wing key instead of falling back to RSA', async () => {
+    confirmation = { requestId: 'request', sessionIds: ['root'] };
+    await render();
+    await act(async () => control.onPublish());
+    expect(control.result).toBeNull();
+    expect(control.error).not.toBeNull();
+    expect(cloud.upload).not.toHaveBeenCalled();
+    expect(cloud.mutation).not.toHaveBeenCalled();
   });
   it("publishes an independent MCP link without requiring another device's existing secret", async () => {
     cloud.state = entry;
     confirmation = {
       requestId: 'request',
       sessionIds: ['root'],
-      deliveryPublicKey: recipient.publicKey,
+      deliveryXWingPublicKey: recipient.xwingPublicKey,
     };
     await render();
     await act(async () => control.onPublish());
     const args = cloud.mutation.mock.calls[0]?.[1];
     expect(args.shareId).toBeUndefined();
     expect(args.credentialHash).toBeDefined();
-    expect(await decryptShareDelivery(recipient.privateKey, 'request', args.delivery)).toBe(
-      'a'.repeat(64)
-    );
+    expect(
+      await decryptShareDelivery(recipient, xwingSealedBoxPort, 'request', args.delivery)
+    ).toBe('a'.repeat(64));
     expect(control.result?.url).toContain('/s/share#access=v1.');
   });
 
@@ -1036,7 +1050,7 @@ describe('static publication client lifecycle', () => {
       confirmation = {
         requestId: 'request',
         sessionIds: ['root'],
-        deliveryPublicKey: recipient.publicKey,
+        deliveryXWingPublicKey: recipient.xwingPublicKey,
       };
       let entered!: () => void, release!: () => void;
       const started = new Promise<void>((resolve) => {
@@ -1079,7 +1093,7 @@ describe('static publication client lifecycle', () => {
     confirmation = {
       requestId: 'request',
       sessionIds: ['root'],
-      deliveryPublicKey: recipient.publicKey,
+      deliveryXWingPublicKey: recipient.xwingPublicKey,
     };
     cloud.mutation.mockRejectedValueOnce(new Error('Response lost'));
     await render();
@@ -1096,7 +1110,7 @@ describe('static publication client lifecycle', () => {
     confirmation = {
       requestId: 'request',
       sessionIds: ['root'],
-      deliveryPublicKey: recipient.publicKey,
+      deliveryXWingPublicKey: recipient.xwingPublicKey,
     };
     cloud.capture.mockRejectedValueOnce(new Error('Capture unavailable'));
     await render();
@@ -1148,5 +1162,26 @@ describe('static publication client lifecycle', () => {
     expect(control.conflict).toBe(true);
     await act(async () => control.onPublish());
     expect(cloud.mutation).not.toHaveBeenCalled();
+  });
+  it('blocks outbound share delivery when the encrypted workspace is halted for upgrade-required', async () => {
+    store.set(activeWorkspaceRuntimeAtom, {
+      workspaceId: 'workspace',
+      contentMode: 'e2ee',
+      admitSend: async () => {
+        throw new Error('e2ee_upgrade-required');
+      },
+    } as never);
+    confirmation = {
+      requestId: 'request',
+      sessionIds: ['root'],
+      deliveryXWingPublicKey: recipient.xwingPublicKey,
+    };
+    await render();
+    await act(async () => control.onPublish());
+    await act(async () => control.onConfirmPlaintextPublish());
+    expect(control.result).toBeNull();
+    expect(control.error).toContain('newer version of Lody');
+    expect(cloud.mutation).not.toHaveBeenCalled();
+    expect(cloud.upload).not.toHaveBeenCalled();
   });
 });

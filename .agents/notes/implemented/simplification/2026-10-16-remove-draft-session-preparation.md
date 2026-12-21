@@ -41,7 +41,7 @@ Why the claims missed is not established. Adoption required the requester, the
 project, the launch configuration and the run selection (model, memory, MCP
 servers, option values) to match exactly. That daemon predated the claim-miss
 reason logging added in
-[preparation cleanup diagnostics](../bug-fix/2026-10-16-preparation-cleanup-diagnostics.md),
+preparation cleanup diagnostics,
 so the log never recorded which field differed. One cause is visible in code for
 local worktree projects: a preparation recorded the project's branch selector
 (`main`), while the durable create compares the resolved ref (`refs/heads/main`),
@@ -52,7 +52,7 @@ control, a retirement barrier that a cold start had to wait on, a credential
 lease that transferred on adoption, speculative worktree markers, and a claim
 gate inside `AgentClient` startup. Several recent fixes existed only to keep
 that lifecycle safe:
-[retirement barrier](../../archived/bug-fix/2026-10-09-session-preparation-retirement.md),
+retirement barrier,
 [retryable unreleased resources](../bug-fix/2026-10-15-unreleased-session-resources-retry.md)
 and the cleanup diagnostics above. One of them recorded a turn that failed
 after 75 s because releasing a missed preparation timed out.

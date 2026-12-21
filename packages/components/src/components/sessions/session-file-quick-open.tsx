@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useVirtualizer } from '@tanstack/react-virtual';
+import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import { getBasename } from '@/lib';
@@ -55,6 +56,17 @@ const styles = stylex.create({
     gap: '8px',
     paddingInline: '12px',
     color: 'hsl(var(--muted-foreground))',
+  },
+  loadMoreBar: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: '8px',
+    paddingBlock: 'calc(var(--spacing) * 2)',
+    paddingInline: '12px',
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: 'hsl(var(--border))',
   },
   virtualContainer: { position: 'relative', width: '100%' },
   /** A command row may shrink below its content, so a long path truncates. */
@@ -144,8 +156,10 @@ export function SessionFileQuickOpen({
   const [query, setQuery] = useState('');
   const [items, setItems] = useState<SessionFileQuickOpenItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const listViewportRef = useRef<HTMLDivElement | null>(null);
+  const searchGeneration = useRef(0);
 
   useEffect(() => {
     if (!open) {
@@ -154,6 +168,8 @@ export function SessionFileQuickOpen({
   }, [open]);
 
   useEffect(() => {
+    searchGeneration.current++;
+    setLoadingMore(false);
     if (!open) return undefined;
 
     if (providerPending === true && !provider) {
@@ -206,6 +222,29 @@ export function SessionFileQuickOpen({
     }
     return t('sessions.fileQuickOpen.empty', 'No matching files.');
   }, [fallbackPaths.length, loading, message, provider, t]);
+
+  const searchPaging = provider?.getSearchPagingState?.(query) ?? null;
+  const handleLoadMoreSearch = useCallback(() => {
+    if (!provider?.loadMoreSearchFiles || loadingMore) return;
+    const generation = searchGeneration.current;
+    setLoadingMore(true);
+    void provider
+      .loadMoreSearchFiles(query)
+      .then((entries) => {
+        if (generation !== searchGeneration.current) return;
+        setItems(mapSessionFileProviderEntriesToQuickOpenItems(entries));
+      })
+      .catch((error: unknown) => {
+        if (generation !== searchGeneration.current) return;
+        setItems([]);
+        setMessage(error instanceof Error ? error.message : 'Failed to search files.');
+      })
+      .finally(() => {
+        if (generation === searchGeneration.current) {
+          setLoadingMore(false);
+        }
+      });
+  }, [loadingMore, provider, query]);
 
   const handleSelect = (path: string) => {
     onOpenFile(path);
@@ -309,6 +348,21 @@ export function SessionFileQuickOpen({
               </CommandGroup>
             ) : null}
           </CommandList>
+          {searchPaging?.hasMore && !loading ? (
+            <div {...stylex.props(styles.loadMoreBar)}>
+              <Button
+                type="button"
+                variant="secondary"
+                size="small"
+                disabled={loadingMore || searchPaging.loadingMore}
+                onClick={handleLoadMoreSearch}
+              >
+                {loadingMore || searchPaging.loadingMore
+                  ? t('common.loading', 'Loading…')
+                  : t('localProjects.add.loadMore', 'Load more')}
+              </Button>
+            </div>
+          ) : null}
         </Command>
       </Dialog.Content>
     </Dialog.Root>

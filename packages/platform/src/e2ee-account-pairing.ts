@@ -20,12 +20,10 @@ export type E2eeAccountPairingErrorCode =
   | 'pairing-unavailable'
   /** The service refuses new requests for this account until its hourly limit resets. */
   | 'pairing-rate-limited'
-  /** The native host cannot preserve the automatic exchange's original deadline. */
+  /** The native host cannot preserve the automatic request's original deadline. */
   | 'pairing-update-required'
-  /** The entered code differs from this device's; the error carries `attemptsLeft`. */
-  | 'pairing-code-mismatch'
-  /** Too many wrong codes: this device ended the request; the new device must request again. */
-  | 'pairing-code-locked';
+  /** The entered pairing code belongs to no request, or to a request other than this one. */
+  | 'pairing-code-mismatch';
 
 const ERROR_CODES: readonly E2eeAccountPairingErrorCode[] = [
   'pairing-tampered',
@@ -36,7 +34,6 @@ const ERROR_CODES: readonly E2eeAccountPairingErrorCode[] = [
   'pairing-rate-limited',
   'pairing-update-required',
   'pairing-code-mismatch',
-  'pairing-code-locked',
 ];
 /** Reads the typed refusal from a host error; anything else is an ordinary failure. */
 export function accountPairingErrorCode(error: unknown): E2eeAccountPairingErrorCode | null {
@@ -48,6 +45,13 @@ export function accountPairingErrorCode(error: unknown): E2eeAccountPairingError
 }
 
 export type E2eeAccountPairingWorkspace = { workspaceId: string; name: string };
+/** `deviceId`: the ledger identity the new device asks to add in this workspace, lowercase
+ * hex, from its authenticated request. Absent on an older host. `admitted`: the approver's
+ * verified ledger already contains it, so approving only delivers the admission again. */
+export type E2eeAccountPairingApprovableWorkspace = E2eeAccountPairingWorkspace & {
+  deviceId?: string;
+  admitted?: true;
+};
 
 /** The new device's own retained request. */
 export type E2eeAccountPairingRequestState = {
@@ -58,7 +62,7 @@ export type E2eeAccountPairingRequestState = {
   pairingString: string | null;
   /** The authenticated expiry this device created; never extended by a retry. */
   expiresAt: number;
-  status: 'waiting' | 'joined' | 'declined' | 'expired';
+  status: 'waiting' | 'joined' | 'declined' | 'expired' | 'upgrade-required';
   /** `blocked`: an unrelated, unfinished per-workspace pairing on this device must be
    * finished or cancelled before this workspace can be installed. */
   workspaces: (E2eeAccountPairingWorkspace & {
@@ -68,6 +72,7 @@ export type E2eeAccountPairingRequestState = {
      * a verified approval arrived without it; `waiting` means none arrived yet. Hosts
      * that do not report it leave it absent. */
     approval?: 'waiting' | 'approved' | 'omitted';
+    upgradeRequired?: boolean;
   })[];
 };
 
@@ -81,7 +86,7 @@ export type E2eeAccountPairingPreview = {
   requestedAt: number;
   expiresAt: number;
   /** Requested workspaces where this device is an active personal device. */
-  workspaces: E2eeAccountPairingWorkspace[];
+  workspaces: E2eeAccountPairingApprovableWorkspace[];
   /** Requested workspaces this device cannot sign for; they stay pending. */
   unavailable: E2eeAccountPairingWorkspace[];
 };
@@ -98,11 +103,13 @@ export interface E2eeAccountPairingRuntime {
    * host draws a new secret and shows it; with one it answers the approver's code. */
   requestAccountPairing?(input: {
     pairingString?: string;
-    /** Optional shorter original deadline for a committed automatic exchange. */
+    /** Optional shorter original deadline for an automatic request. */
     expiresAt?: number;
     /** Refuse replacing a different retained request in the native account owner. */
     preserveExisting?: true;
-    workspace?: { workspaceId: string; name: string; genesisHash: string };
+    workspaceId?: string;
+    workspace?: { workspaceId: string; name: string; genesisHash: string; membershipId?: string };
+    primaryWorkspace?: { workspaceId: string; name: string; genesisHash: string };
   }): Promise<E2eeAccountPairingRequestState>;
   /** The retained request and its latest verified progress; never creates one. */
   accountPairingRequest?(): Promise<E2eeAccountPairingRequestState | null>;
@@ -132,14 +139,20 @@ export interface E2eeAccountPairingRuntime {
   declineAccountPairing?(input: { pairingString: string; requestId: string }): Promise<void>;
 }
 
-/** Verified automatic channel state; no raw pairing secret crosses this UI port. */
+/**
+ * A new device's automatic request (proposal 2026-12-03 §11). The device draws its own
+ * pairing secret through `requestAccountPairing` and shows it; the request it announces
+ * to the account's other devices is discovery only and grants nothing.
+ */
 export type E2eeAutomaticPairingState = {
   id: string;
   workspaceId: string;
   workspaceName: string;
   deviceName: string;
   expiresAt: number;
-  comparisonCode: string | null;
+  /** The grouped 128-bit pairing code this device shows, as text and as a QR code, while
+   * its request waits. An approving device must type or scan it; nothing else approves. */
+  pairingString: string | null;
   /** `revoked` / `removed`: this device's exact access loss for this workspace ended the
    * requester; only the device (`revoked`) can pair again. Never reported by approvers. */
   phase:
@@ -151,13 +164,23 @@ export type E2eeAutomaticPairingState = {
     | 'expired'
     | 'cancelled'
     | 'revoked'
-    | 'removed';
+    | 'removed'
+    | 'upgrade-required';
 };
-/** A host-authenticated, current-workspace-only approval preview. It carries no
- * comparison code: the person types the code the new device shows, and the host
- * compares it locally. `deviceName` is the requester's own, unverified label. */
-export type E2eeAutomaticPairingReview = Omit<E2eeAutomaticPairingState, 'comparisonCode'> & {
-  requestId: string;
+/** An announced request as an approving device sees it. It carries no code: the person
+ * types or scans the code the new device shows. `deviceName` is the requester's own,
+ * unverified label. */
+export type E2eeAutomaticPairingReview = Omit<E2eeAutomaticPairingState, 'pairingString'> & {
+  /** The host-verified account pairing request, present once a matching code was entered. */
+  requestId?: string;
+  /** When that request was made. Display only. */
+  requestedAt?: number;
+  /** Requested workspaces this device can approve, the request's own `workspaceId`
+   * first. Present only after `verifyAutomaticPairingCode` accepted the entered code. */
+  workspaces?: readonly E2eeAccountPairingApprovableWorkspace[];
+  /** Requested workspaces this device cannot sign for; they stay pending for another device.
+   * Present only after `verifyAutomaticPairingCode` accepted the entered code. */
+  unavailable?: readonly E2eeAccountPairingWorkspace[];
 };
 /** Optional real runtime capability. Discovery alone never grants access. */
 export interface E2eeAutomaticPairingRuntime {
@@ -172,9 +195,20 @@ export interface E2eeAutomaticPairingRuntime {
     input: { expectedLookupId: string }
   ): Promise<E2eeAutomaticPairingState>;
   pendingAutomaticPairing?(): Promise<E2eeAutomaticPairingReview[]>;
-  /** Signs only when `enteredCode` equals this device's derived code. A mismatch refuses
-   * with `pairing-code-mismatch`; the last allowed mismatch ends the request with
-   * `pairing-code-locked`. The code never leaves this device. */
-  approveAutomaticPairing?(id: string, enteredCode: string): Promise<void>;
+  /** Verifies a typed or scanned 128-bit pairing code against the announced request `id`:
+   * the host fetches and authenticates the account pairing request under that code, and
+   * it must name the announced workspace with the announced deadline. Refuses with
+   * `pairing-code-mismatch` otherwise. Returns the review with its approvable
+   * `workspaces`, so the person can deselect any before approving. A later code
+   * replaces an earlier one until approval starts. */
+  verifyAutomaticPairingCode?(
+    id: string,
+    pairingString: string
+  ): Promise<E2eeAutomaticPairingReview>;
+  /** Signs the verified request once, through the account pairing protocol. `workspaceIds`
+   * narrows the verified review's `workspaces`; omitted, all of them are approved. The
+   * request's own workspace is always included, ids outside the review are ignored, and
+   * the first approval fixes the set for every retry. */
+  approveAutomaticPairing?(id: string, workspaceIds?: readonly string[]): Promise<void>;
   declineAutomaticPairing?(id: string): Promise<void>;
 }

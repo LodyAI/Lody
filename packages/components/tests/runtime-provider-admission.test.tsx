@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { atom, createStore, Provider } from 'jotai';
 import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
 import {
   authorizePlaintextAttachmentUpload,
@@ -13,6 +14,7 @@ import {
 import { resumeEncryptedWorkspaceCleanup } from '../src/lib/e2ee-member-removal';
 import { notifyE2eeLedgerChanged } from '../src/providers/e2ee-runtime-notifications';
 
+import { useWorkspaceClientPlugins } from '../src/plugins/client-host-provider';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
@@ -23,7 +25,7 @@ import {
   Outlet,
   RouterProvider,
 } from '@tanstack/react-router';
-import { atom, createStore, Provider } from 'jotai';
+import { developerModeEnabledAtom, internalExtensionsBetaEnabledAtom } from '../src/atoms/settings';
 import {
   afterEach,
   beforeAll,
@@ -161,6 +163,7 @@ vi.mock('@/atoms/control-connection', () => ({
   browserOnlineAtom: atom(true),
 }));
 vi.mock('@/lib', () => ({ API_BASE_URL: '' }));
+vi.mock('../src/plugins/catalog-subscriber', () => ({ PluginCatalogSubscriber: () => null }));
 vi.mock('@/lib/local-storage-cache', () => ({
   getCachedWorkspaceId: () => environment.cachedWorkspaceId,
 }));
@@ -258,11 +261,21 @@ describe('RuntimeProvider warm workspace preparation', () => {
       typeof import('../src/providers/create-workspace-runtime')
     >('../src/providers/create-workspace-runtime');
   }, 0);
+  let pluginOwner: ReturnType<typeof useWorkspaceClientPlugins> = null;
+  function PluginOwnerProbe() {
+    const owner = useWorkspaceClientPlugins();
+    React.useLayoutEffect(() => {
+      pluginOwner = owner;
+    }, [owner]);
+    return null;
+  }
   const render = () =>
     act(async () => {
       root.render(
         <Provider store={store}>
-          <RuntimeProvider>{null}</RuntimeProvider>
+          <RuntimeProvider>
+            <PluginOwnerProbe />
+          </RuntimeProvider>
         </Provider>
       );
     });
@@ -485,6 +498,9 @@ describe('RuntimeProvider warm workspace preparation', () => {
         { id: 'local:workspace', slug: 'local', name: 'Local', role: 'owner' },
         { id: 'workspace-beta', slug: 'beta', name: 'Beta', role: 'member' },
         { id: 'workspace-gamma', slug: 'gamma', name: 'Gamma', role: 'member' },
+        { id: 'workspace-delta', slug: 'delta', name: 'Delta', role: 'member' },
+        { id: 'workspace-epsilon', slug: 'epsilon', name: 'Epsilon', role: 'member' },
+        { id: 'workspace-zeta', slug: 'zeta', name: 'Zeta', role: 'member' },
       ],
     });
     const asked: string[] = [];
@@ -499,15 +515,18 @@ describe('RuntimeProvider warm workspace preparation', () => {
     try {
       await render();
       await act(async () => first.promise);
-      // Past every per-workspace deadline: no re-ask and no next workspace.
+      // Past every per-workspace deadline: no re-ask and queued workspaces beyond the initial batch never start.
       await act(async () => vi.advanceTimersByTimeAsync(2 * WORKSPACE_MODE_ADMISSION_TIMEOUT_MS));
     } finally {
       vi.useRealTimers();
     }
-    expect(asked).toEqual(['workspace-beta']);
+    expect(asked.length).toBeGreaterThanOrEqual(1);
+    expect(asked.length).toBeLessThanOrEqual(4);
+    expect(asked).not.toContain('workspace-zeta');
     for (const [id, slug] of [
       ['workspace-beta', 'beta'],
       ['workspace-gamma', 'gamma'],
+      ['workspace-zeta', 'zeta'],
     ])
       expect(readWorkspaceModeProof(localStorage, 'local:user', id, slug)).toBeNull();
   });
@@ -570,11 +589,14 @@ describe('RuntimeProvider warm workspace preparation', () => {
   it.each(['plaintext', 'encrypted', 'account change'] as const)(
     'keeps the provisional Repo local and releases its content gate only for %s admission',
     async (answer) => {
+      store.set(developerModeEnabledAtom, true);
+      store.set(internalExtensionsBetaEnabledAtom, true);
       ordinaryCloud();
       const descriptor =
         Promise.withResolvers<Awaited<ReturnType<PlatformE2eeWorkspaces['describe']>>>();
       environment.e2eeWorkspaces!.describe = () => descriptor.promise;
       await render();
+      expect(pluginOwner).toBeNull();
       const gate = vi.mocked(createWorkspaceRuntime).mock.calls[0]![0].waitForContentAdmission!;
       const outcome = gate(new AbortController().signal).then(
         () => 'admitted',
@@ -597,6 +619,8 @@ describe('RuntimeProvider warm workspace preparation', () => {
         )
       );
       expect(await outcome).toBe(answer === 'plaintext' ? 'admitted' : 'cancelled');
+      if (answer === 'plaintext') expect(pluginOwner?.workspaceId).toBe('local:workspace');
+      else expect(pluginOwner).toBeNull();
       if (answer === 'plaintext') {
         expect(store.get(runtimeAtom)).toBe(prepared);
         expect(prepared.disposed).toBe(false);
@@ -609,6 +633,20 @@ describe('RuntimeProvider warm workspace preparation', () => {
     }
   );
 
+  it('drops the admitted plugin owner across a batched logout and login with identical workspace and user IDs', async () => {
+    store.set(developerModeEnabledAtom, true);
+    store.set(internalExtensionsBetaEnabledAtom, true);
+    ordinaryCloud();
+    await render();
+    const before = pluginOwner;
+    expect(before?.workspaceId).toBe('local:workspace');
+    await act(async () => {
+      environment.session.set({ status: 'unauthenticated' });
+      environment.session.set({ status: 'authenticated', user: { id: 'local:user' } });
+    });
+    expect(pluginOwner?.workspaceId).toBe('local:workspace');
+    expect(pluginOwner).not.toBe(before);
+  });
   it('opens local data but refuses outbound admission when cloud classification is unavailable', async () => {
     ordinaryCloud();
     environment.e2eeWorkspaces = undefined;

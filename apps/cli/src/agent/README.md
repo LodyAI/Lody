@@ -8,15 +8,17 @@ reader needs to place a change.
 Protocol reference: context/acp-protocol.md. Per-agent edit-payload quirks:
 context/acp-agent-edit-evidence.md. Adapter source repositories and builtin provenance:
 [apps/cli/AGENTS.md](../../AGENTS.md). Where updates go after they arrive:
-context/message-flow.md "Upstream".
+context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stream Valve negotiation, P1 > P2 > P3 capability routing, and out-of-process `mcp/message` bridging: [ACP v2 dual-driver architecture](../../../../.agents/notes/implemented/architecture/2026-12-01-acp-v2-dual-driver-architecture.md).
 
 | Boundary           | Owner                                                                    | Responsibility                                                                             |
 | ------------------ | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
 | ACP connection     | [AgentClient](agent-client.ts)                                           | Negotiates capabilities, tracks raw requests, and classifies steer evidence.               |
+| Session runtime    | [AgentSessionRuntime](runtime/session-runtime.ts), [Legacy facade](runtime/legacy-facade.ts) | Native Effect v4 L3 state, `SubscriptionRef` activity, `Clock` deadlines/retries, single-active-turn tracking, and atomic unblock-before-join shutdown. |
+| Protocol drivers   | [V2 driver](drivers/v2/v2-driver.ts), [V1 driver](drivers/v1/v1-driver.ts), [Negotiation valve](drivers/negotiate-connection.ts), [Extensions](drivers/extensions/lody-extensions.ts) | Isolates `@agentclientprotocol/sdk` V2/V1 wire connections, detachable stream negotiation with version caching, shared wire codecs, V1 quirks, and `_lody/*` / `ai.lody/*` extensions. |
 | Process startup    | [Runner](acp-runner.ts)                                                  | Spawns agents under the shared startup gate.                                               |
 | Runtime resolution | [Managed runtimes](managed-agent-runtime.ts)                             | Resolves pinned distributions and verifies their artifacts.                                |
-| Codex credentials  | [Profiles](codex-profile-store.ts), [broker](codex-credential-broker.ts) | Host-bound homes and vault generations; redirect-denying user-side API requests.           |
-| Codex process uses | [Usage records](codex-profile-process-usage.ts)                          | Independent process records for deletion cleanup; same-profile sessions remain concurrent. |
+| Codex credentials  | [Profiles](codex-profile-store.ts), [vault](codex-credential-vault.ts), [broker](codex-credential-broker.ts) | Host-bound homes, owner-only private file vault generations, and redirect-denying user-side API requests. |
+| Managed profiles   | [Facade](managed-profile.ts), [storage](profile-storage.ts), [leases](profile-process-usage.ts), [agent store](agent-profile-store.ts), [shared assets](agent-profile-shared-assets.ts) | Unified profile resolution, session freeze, isolated env/assets (`claude`, `grok`, `minimax`, `codex`), and durable two-file process leases. |
 
 ## Files
 
@@ -37,15 +39,15 @@ context/message-flow.md "Upstream".
   `newSession`/`loadSession` share `acp-session-start-gate.ts`.
 - `acp-session-start-gate.ts` — process-wide start semaphore used by
   `Session.createAgent`, `startLocalAcpAgent`, and history-catalog ACP spawn.
-- `setting.ts` — launch resolution for every agent kind, including Sorbet's floating
-  `@sorbetai/acp@alpha` through the isolated npx cache. npm revalidates its tag with
-  a five-second fetch timeout and no fetch retries; network errors can retry a ready
-  tagged install offline. A cold offline install can still fail. The tag is not a
-  capability version: capability refresh probes again because the version is unknown,
-  and the stamped source version reports the installed build when the npx cache can name
-  it, falling back to the tag when it cannot. Its state lives at `<LodyDataDir>/sorbet`:
-  the agent owns that store's format, atomicity and migration, so Lody never parses,
-  rewrites, exports or previews it.
+- `setting.ts` — launch resolution for every agent kind. Sorbet runs the pinned
+  `@sorbetai/acp` (`apps/cli/package.json`) Node stdio entry with Lody's packaged Node runtime.
+  Missing artifacts fail with reinstall guidance; launch never downloads a substitute.
+  Desktop and SEA staging include its isolated production and peer dependency closure.
+  Desktop packaging stages the target esbuild executable at its declared exact version;
+  this is a build-time operation, never a launch-time download. ACP initialization,
+  not the connector package version, identifies a reused running service; capabilities
+  are always probed. Execution and Control share `<LodyDataDir>/sorbet`; Sorbet owns
+  its format and migration, so Lody never parses or rewrites its stores.
   The `dimcode acp` builtin is user-installed. Users manage Dimcode installation and versions; Lody disables
   upstream auto-update in its child process and never downloads a fallback. Credentials
   remain in Dimcode's own configuration or provider environment. Refresh capabilities
@@ -54,15 +56,19 @@ context/message-flow.md "Upstream".
   registry Devin, Dimcode and Kimi entries while saved configurations keep their launch
   contracts ([decision and ablations](../../../../.agents/notes/implemented/feature/2026-09-30-builtin-devin.md)).
   [Sorbet authentication and control](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)
-  sends interactive sign-in, credential metadata, logout, Provider mutations, model refresh,
-  and model catalog reads directly through `@sorbetai/control@alpha` against the same
-  `<LodyDataDir>/sorbet` directory. The existing protected Machine RPC interaction stream carries
-  prompts and progress, but no temporary ACP process or duplicate management abstraction sits
-  between the handler and Sorbet. The daemon still verifies the local Provider identity and
-  ignores stored launch overrides. Account management is also available through signed E2EE
-  owned execution when the target advertises `sorbetCredentialsRemote`; the target verifies the
-  signer belongs to its owner's membership. Metadata lists saved credential types, not account
-  identities, remote validity or environment-provided credentials.
+  sends interactive sign-in, credential metadata, logout, Provider reads, model refresh,
+  model catalog reads, Host settings (including `locale`), and external/Pi plugin scanning and
+  `plugins.json` configuration directly through the pinned `@sorbetai/control` package against the same
+  `<LodyDataDir>/sorbet` directory. Creates, edits and removals use the shared service’s advertised
+  custom Provider extension so its live registry and stored definitions change together. Closing
+  the management connection does not stop the service. Authentication prompts and progress use
+  the protected Machine RPC interaction stream. The daemon verifies the local Provider identity and ignores
+  stored launch overrides. Remote management in encrypted workspaces uses signed E2EE owned
+  execution when the target advertises `sorbetCredentialsRemote`; the target verifies the signer
+  belongs to its owner's membership. In ordinary shared workspaces, any workspace member can use
+  the explicit `machine/sorbet-control` allowlist. Its DTOs are sealed to one-time target keys before
+  entering the shared stream. Metadata lists saved credential types, not account identities,
+  remote validity or environment-provided credentials.
 - `deepseek-harness-runtime.ts` — Provider-scoped Harness homes, atomic host bundles,
   and npx launch wrapper around the `packages/acp-extension-dsh` submodule. DSH uses
   a supported standalone Node from the final launch PATH in the target working directory.
@@ -114,7 +120,7 @@ status must retain the distinction between an absent file and an unreadable one.
 ### Grok permission handling
 
 Grok's TUI combines the runtime YOLO setting with client-side `AllowOnce` responses.
-`lody-acp-extension.ts` owns this compatibility rule for builtin Grok only;
+`drivers/v1/quirks/v1-provider-quirks.ts` owns this V1 compatibility rule for builtin Grok only;
 `agent-client.ts` evaluates it against the accepted session config and exposes config
 subscriptions. `MessageHandler` persists the selected outcome in the existing permission
 history. Enabling Always Approve also drains already waiting requests and clears their UI
@@ -167,6 +173,23 @@ persisted configuration. The same reader continues recovering independently, and
 later load after its baseline uses ordinary reads without the cold warning. Existing
 startup owners retain process and relay cleanup. Other configuration diagnostics
 remain best effort. Empty selections skip the catalog entirely.
+
+Each load also returns an in-memory mount record. Its SHA-256 fingerprint covers, per
+selected ID, the catalog row's name, transport and connection, and the connection after
+`${VAR}` and passthrough resolution under the owner-only environment rule. Beside it, the
+record keeps each server's local credential revision, which `McpAuthenticationLegacy`
+advances on user-initiated configure, completed sign-in, sign-out, and whenever those
+close one of the CLI account's live relays even if the vault write then fails (never on
+token refresh). Only the CLI account's own turns observe revisions, because only they
+mount local credentials.
+`AgentClient` reports the record when a provider session starts, and for edit-and-resend
+only when the prepared candidate is adopted. Before the next prompt or steer, and again
+after a starting session becomes ready, session execution compares revisions first, then
+the fingerprint recomputed from the local catalog replica; a difference retires the ACP
+even when the selected IDs are unchanged. A changed revision retires it even when the
+catalog is unreadable; otherwise an unreadable catalog keeps the mounted servers, and a
+start that read no catalog records an unknown fingerprint, so the next readable catalog
+replaces it. The record hashes resolved secrets and is never persisted, synced or logged.
 
 ### Steer delivery classification
 
@@ -276,6 +299,15 @@ that command through the existing encrypted remote authentication-input channel.
 The command uses the selected managed runtime or `antigravityPath`, keeps its
 normal credential store, and disables auto-update.
 
+agy reports some upstream failures as assistant text (`\n⚠ <title>\n`) and ends
+the turn normally. AgentClient intercepts its account-verification banner
+(`⚠ Verification Required`) during an active prompt and rejects the prompt as an
+auth-required error carrying `ChatFailedCode` `antigravity_verification_required`;
+the UI shows dedicated verification guidance without the sign-in panel, since
+re-authenticating does not clear Google's account requirement. Lody does not
+read or persist provider verification URLs/tokens: the failure notice is
+code-only, never saved as assistant text, and never used as the session title.
+
 New Provider discovery omits `registry/antigravity-acp`. Persisted Providers retain
 the old fixed binary launch definition and show a Legacy label; neither Provider
 identity nor native session IDs are rewritten. Create a builtin Provider for new
@@ -305,7 +337,10 @@ legacy forms or canonical Core forms.
 
 Native tool updates carry the tool identity in a top-level `name`; AgentClient
 projects that bounded value into `_meta.lody.toolName` for history. Existing
-canonical metadata takes precedence. In live 1.5.9 Hydrogen experiments,
+canonical metadata takes precedence. Deterministic `update_steps` tool calls
+carrying a valid `steps` checklist array are translated in `drivers/v1/quirks/v1-provider-quirks.ts`
+into standard ACP `plan` notifications (suppressing redundant `update_steps` tool
+rows) while malformed payloads fail open as normal tool calls. In live 1.5.9 Hydrogen experiments,
 `search_web`, `invoke_subagent` and `manage_subagents` emitted ordinary tool
 start/completion updates without `content` or `rawOutput`. Child activity and
 results were reported in parent assistant text, not structured child events;
@@ -341,6 +376,13 @@ telemetry cannot fail the prompt. The existing delivery contract remains in
 [usage snapshots](../../../../specs/usage-delivery.md).
 
 ### Managed runtimes
+
+For callers that opt in with `includeRuntimeUpdate`, `machine/acp-binary-status`
+returns `runtimeUpdate` only for a host-installable missing or replacement target.
+The installed `version` still identifies what a launch can use. Download progress
+comes from the shared installer, including background updates, and observing it
+does not start a download. Explicit updates reuse `machine/acp-binary-install`,
+so only the daemon's verified pin can be installed. [Download ownership](../../../../.agents/notes/implemented/bug-fix/2026-09-21-acp-auth-runtime-download.md).
 
 Codex version/archive pins come from `codex-runtime-manifest.json`, which the outer
 `mirror:agent-runtimes` operator command atomically refreshes from the exact official GitHub
@@ -383,17 +425,24 @@ runs its pinned login command; registry, custom ACP, and builtin Devin and Sorbe
 temporary standard ACP connection in the same bounded lifecycle. The authentication connection
 advertises credential form version 1; forms support text, secret and single-select fields.
 Kimi runs `acp --login`; Antigravity runs `acp --login --disable-telemetry`
-and accepts a Google authorization code or callback URL through stdin. Its raw
-terminal output is not forwarded to progress; only its Google authorization URL
-is exposed.
+and waits for a Google authorization code or the final browser URL pasted in
+Lody. Only the complete Google sign-in URL is sent as progress, not device
+codes inferred from URL parameters or raw terminal output.
 Grok runs the official `login --device-auth`; Claude Code runs the official
 `auth login --claudeai` subscription flow. Codex ChatGPT runs official
-`login --device-auth`; managed API profiles use the existing secret-input interaction
+`login --device-auth`; managed API profiles use the existing secret-input interaction,
+owner-only private file storage (`codex-credential-vault.ts`, `0700` dir / `0600` atomic files),
 and a tools-free Responses probe. [Account profiles](../../../../specs/codex-account-profiles.md)
 owns isolation, generation rotation, concurrency and compatibility guarantees.
 Each new ChatGPT profile lets Codex use its native credential-storage default inside
 the profile's private `CODEX_HOME`; older ready profiles retain their keyring setting.
 The host never moves a global `auth.json` to switch accounts.
+[Builtin agent account profiles](../../../../specs/agent-account-profiles.md) extends
+host-bound account isolation (`CLAUDE_CONFIG_DIR`, `GROK_HOME`, `MINIMAX_DATA_DIR`)
+to `claude`, `grok`, and `minimax` (excluding `antigravity` and `kimi` per vendor
+Terms of Service), marks MiniMax profiles ready after protocol-driven ACP login,
+allows in-place re-authentication for all isolated profiles, and optionally mirrors
+allowlisted read-only host skills/instructions when `profileSharedAssets` is enabled.
 
 Remote Web transport stores only an ephemeral-ECDH/AES-GCM envelope in the 24-hour request
 stream; the target machine keeps the recipient private key in memory and decrypts
@@ -405,6 +454,15 @@ Failures propagate the original error and attempt credential deletion; inactive
 generation records remain available to the existing cleanup reconciler. The
 [recovery decision and ablations](../../../../.agents/notes/implemented/bug-fix/2026-10-07-codex-credential-failure-recovery.md)
 explain why failure handling does not restore the entire metadata snapshot.
+
+[`codex-credential-broker.ts`](codex-credential-broker.ts) owns the entire host-side
+Codex API-key HTTP boundary (`startCodexCredentialBroker` and `verifyCodexApiKeyEndpoint`).
+Its non-type-enforceable invariants must stay intact:
+
+- **Dual undici dispatchers**: Upstream forwarding uses `fetchWithUndiciDispatcher(..., getGlobalDispatcher())` rather than `globalThis.fetch`, preserving daemon proxy routing without `withCliUserAgent` rewriting Codex's `User-Agent`. Conversely, `verifyCodexApiKeyEndpoint` uses a dedicated direct `undici` `Agent` for its `127.0.0.1` loopback hop so proxy environment variables cannot intercept it.
+- **Credential & redirect containment**: Upstream requests enforce `redirect: 'error'` and timing-safe capability checks (`timingSafeEqual`), and never echo upstream error bodies, `Location`, `Set-Cookie`, API keys, or untrusted `/models` IDs into responses or logs.
+- **Codex Responses wire & retry contract**: Verification runs after the probe's ACP child shuts down (avoiding overlapping brokers) and sends a tools-free synthetic `POST /responses` (`tools: []`, `store: false`, `stream: true`, structured `input` list, `instructions`, Codex headers, no `max_output_tokens`). Optional `GET /models` discovery has an independent 4 s timeout combined with caller `signal`; only model rejections (`400`/`404`/`422`) or semantic failure responses retry subsequent candidates, while auth/redirect/rate-limit/5xx errors fast-fail.
+- **SSE/JSON acceptance & body bounds**: Explicit `failed`/`cancelled` status or non-null `error` rejects (`error: null` is valid); SSE streams closing before `response.completed`/`done`/`incomplete` fail; minimal `response.completed` (only `id`) requires a prior completed output event; `text/plain` SSE fallback is accepted; verification reads cap at 256 KiB and always cancel/release their readers in `finally`.
 
 Grok and Codex authentication requirements come from ACP session creation because
 `codex login status` cannot account for custom model providers with
@@ -495,6 +553,14 @@ Builtin Codex always uses `title-generator.ts`, including with an old title capa
 cache. Its Provider settings expose title configuration; absent a non-empty override,
 the isolated session selects `gpt-5.6-luna`, low reasoning, and full access. Unsupported
 requested options fail to the existing prompt-derived fallback. The bundled adapter
+
+On-demand title regeneration (`session/generate-title`) reuses the same isolated scratch ACP
+session path for every provider, even when the provider owns built-in first-turn titles. It
+reads recent user/assistant turns via `selectRecentTitleHistoryPositions`, strips thinking and
+internal instructions, redacts token-like values, forwards `userExplicitEnv`, aborts promptly on
+caller cancellation or RPC deadline expiry, returns the candidate title without writing
+`SessionMeta` or touching `SessionManager`, and returns a structured failure rather than falling
+back to raw history text.
 has no automatic generator, so neither the main nor title session starts an extra
 naming turn. Main conversation settings and Provider authentication are preserved.
 After startup, Codex title configuration and prompting have a five-minute deadline;
@@ -588,3 +654,14 @@ overrides, API-key profiles, explicit brands and Magpie routes remain excluded.
 Other builtin env policies and custom adapter capability semantics are unchanged.
 Keep provider-specific key rules in that module, not in individual UI consumers.
 See the [policy and source evidence](../../../../.agents/notes/implemented/bug-fix/2026-10-25-subscription-quota-environment.md).
+
+### Managed account profiles
+
+[`managed-profile.ts`](managed-profile.ts) owns the single CLI entry point for resolving (`resolveProfileForProvider`), session-freezing (`freezeSessionProfile`), spawning (`prepareProfileSpawn`), completing auth (`markProfileAuthenticated`), and reclaiming (`reconcileWorkspaceProfiles`) all isolated profiles (`codex`, `claude`, `grok`, `minimax`), atop shared [`profile-storage.ts`](profile-storage.ts) and [`profile-process-usage.ts`](profile-process-usage.ts). The non-type-enforceable invariants below must stay intact:
+
+- **Schema & disk separation**: Keep `codexAuth` (`<LodyDataDir>/codex-profiles/<profileId>/`) and `accountProfile` (`<LodyDataDir>/agent-profiles/<agentType>/<profileId>/`) separate on wire and disk, along with legacy NUL launch guards (`stripManagedProfileLegacyGuards` in [`agent-account-profile.ts`](../../../../packages/shared/src/agent-account-profile.ts)). Antigravity and Kimi remain excluded per vendor Terms of Service.
+- **Two-file process leases & liveness-guarded release**: Both Codex and agent profiles use immutable `<token>.json` registration files plus atomically written `<token>.native.json` PID proofs. `PreparedProfileLaunch.release()` checks `isPidAliveSyncLegacy` whenever a child PID was started and never unlinks a lease while its process still lives; only pre-spawn failures call `abandonBeforeSpawn()`. For Codex ACP (`directNative: false`), `LODY_CODEX_PROCESS_TOKEN` hands `.native.json` ownership to `acp-extension-codex` — never overwrite `.native.json` with the Node wrapper PID.
+- **Per-attempt auth retry leases**: Protocol-driven login in `acp-authentication.ts` acquires and releases `PreparedProfileLaunch` inside each `runNpxStartupWithRecovery` attempt (after `terminateAcpProcessTree`) so retries never overwrite an earlier child's PID proof.
+- **Canonical home paths**: `ensurePrivateRoot` permits OS-symlinked ancestors (e.g. macOS `/var/folders`), while `ensurePrivateChildDir` / `ensurePrivateHome` enforce real non-symlink `0700` leaf directories with no trailing slash (`CanonicalProfileHome`) because Claude hashes `CLAUDE_CONFIG_DIR` for macOS Keychain lookups.
+- **Fail-closed teardown & binding**: `AgentProfileStore.logoutClaudeProfile` must throw when the Claude logout launcher is unavailable or fails, leaving `home/` and `credentialsRemoved` intact for retry rather than stranding Keychain entries. `resolveProfileForProvider` fails closed on missing `isAccountBound` references (`CodexProfileStore` retains a fallback `list()` scan for legacy pre-binding rows; `AgentProfileStore` uses the durable `binding-<hash>.json` marker only). `PreparedProfileLaunch.release()` runs broker close and lease release under `Promise.allSettled`, logging rejections with `logger.warn` without dropping sibling cleanups.
+- **Effect v4 boundary**: Profile helpers stay plain Promise TS until L4 `AgentSession` migration; `PreparedProfileLaunch` is designed to lift directly into `Effect.acquireRelease`.

@@ -19,25 +19,37 @@ import {
   useVisibleLocalProjectKeySet,
   useVisibleMachineIdSet,
 } from '@/hooks/use-visible-session-metas';
+import { readWarmArchiveTreeTargets } from '@/atoms/doc-meta';
 import {
   useMoveToFocusWithConfirmation,
   useSettleSessionWithConfirmation,
   useSnoozeSessionWithConfirmation,
 } from '@/components/sessions/session-sub-conversation-confirmation';
 
-/** The fields Later, Settle and Move to Focus write; Undo puts them back. */
-export type StatusFields = Pick<SessionMeta, 'snoozedUntil' | 'settledAt' | 'focusRestoredAt'>;
+/**
+ * The fields Later, Settle and Move to Focus write; Undo puts them back. Settling
+ * a pinned conversation also unpins it, so the pin travels with them.
+ */
+export type StatusFields = Pick<
+  SessionMeta,
+  'snoozedUntil' | 'settledAt' | 'focusRestoredAt' | 'isPinned' | 'pinSectionId'
+>;
 
-const fieldsOf = (meta: Partial<SessionMeta> | undefined): StatusFields => ({
+export const statusFieldsOf = (meta: Partial<SessionMeta> | undefined): StatusFields => ({
   snoozedUntil: typeof meta?.snoozedUntil === 'number' ? meta.snoozedUntil : undefined,
   settledAt: typeof meta?.settledAt === 'number' ? meta.settledAt : undefined,
   focusRestoredAt: typeof meta?.focusRestoredAt === 'number' ? meta.focusRestoredAt : undefined,
+  isPinned: meta?.isPinned === true ? true : undefined,
+  pinSectionId: meta?.isPinned === true ? (meta.pinSectionId ?? undefined) : undefined,
 });
+const fieldsOf = statusFieldsOf;
 
 const sameFields = (a: StatusFields, b: StatusFields) =>
   a.snoozedUntil === b.snoozedUntil &&
   a.settledAt === b.settledAt &&
-  a.focusRestoredAt === b.focusRestoredAt;
+  a.focusRestoredAt === b.focusRestoredAt &&
+  a.isPinned === b.isPinned &&
+  a.pinSectionId === b.pinSectionId;
 
 /** Undo writes back only the conversations whose status fields the action changed. */
 export function planStatusUndo(
@@ -53,10 +65,11 @@ export function planStatusUndo(
 }
 
 async function readStatusFields(
+  store: ReturnType<typeof useStore>,
   runtime: WorkspaceRuntime,
   sessionId: SessionId
 ): Promise<Map<string, StatusFields>> {
-  const targets = await runtime.readSessionOperationTargets(sessionId, 'archive-tree');
+  const targets = await readWarmArchiveTreeTargets(store, runtime, sessionId);
   return new Map(targets.map((meta) => [meta.id, fieldsOf(meta)]));
 }
 
@@ -95,7 +108,7 @@ export function useMobileStatusActions() {
   const withUndo = useCallback(
     async (sessionId: SessionId, run: () => Promise<boolean>, notice: string) => {
       const runtime = store.get(activeWorkspaceRuntimeAtom);
-      const before = runtime ? await readStatusFields(runtime, sessionId) : new Map();
+      const before = runtime ? await readStatusFields(store, runtime, sessionId) : new Map();
       if (!(await run())) return;
       if (!runtime) return;
       const after = await rereadStatusFields(runtime, before.keys());
@@ -159,7 +172,8 @@ export function useCanManageSessionStatus(
 ): boolean {
   const platform = usePlatform();
   const writable = useStatusViewWritable(useOrganization().role);
-  const { visibleMachineIds, ownedMachineIds } = useVisibleMachineIdSet();
+  const { visibleMachineIds, ownedMachineIds, openLocalProjectMachineIds } =
+    useVisibleMachineIdSet();
   const { visibleLocalProjectKeys } = useVisibleLocalProjectKeySet();
   const accountId = useWorkspaceLocalAccountId();
   if (!session || !writable) return false;
@@ -169,6 +183,7 @@ export function useCanManageSessionStatus(
     visibleMachineIds,
     visibleLocalProjectKeys,
     accountId,
-    ownedMachineIds
+    ownedMachineIds,
+    openLocalProjectMachineIds
   );
 }

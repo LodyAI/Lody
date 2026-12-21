@@ -10,6 +10,19 @@ import type {
 } from '@lody/shared';
 import { isValidSessionImagePathSegment, SessionIdSchema } from '@lody/shared';
 import { z } from 'zod';
+import {
+  getSideSessionPanelTabId,
+  isPersistableSidePanelSelection,
+  normalizeSidePanelInstance,
+  parseSidePanelTabId,
+  PERSISTABLE_PANEL_INSTANCE_KINDS,
+  type PersistablePanelInstanceKind,
+  type SidePanelInstance,
+} from '@/components/sessions/side-panel/registry';
+import {
+  getEffectiveSidePanelTabSplit,
+  type SidePanelTabSplit,
+} from '@/components/sessions/side-panel/model';
 
 const DRAFT_TAB_PREFIX = 'draft:';
 const configOptionValueSchema = z.union([z.string(), z.boolean()]);
@@ -57,49 +70,82 @@ const persistedViewerTabSchema = z.discriminatedUnion('type', [
     label: z.string(),
   }),
 ]);
-const persistedSidePanelTabSchema = z.enum([
-  'files',
-  'changes',
-  'pr',
-  'browser',
-  'ios-simulator',
-  'android-emulator',
-]);
+const persistedSidePanelKindSchema = z.enum(
+  PERSISTABLE_PANEL_INSTANCE_KINDS as [
+    PersistablePanelInstanceKind,
+    ...PersistablePanelInstanceKind[],
+  ]
+);
+const persistedSidePanelInstanceSchema = z.object({
+  id: z.string().min(1),
+  kind: persistedSidePanelKindSchema,
+});
+const persistedSidePanelSplitSchema = z.tuple([z.string().min(1), z.string().min(1)]);
+
 const persistedSidePanelStateSchema = z
   .object({
     open: z.boolean(),
-    tab: persistedSidePanelTabSchema.nullable().default(null),
-    tabs: z.array(persistedSidePanelTabSchema).default([]),
-    sideSessionId: SessionIdSchema.nullable().default(null),
-    split: z
-      .tuple([persistedSidePanelTabSchema, persistedSidePanelTabSchema])
-      .nullable()
-      .default(null),
+    instances: z.array(persistedSidePanelInstanceSchema).optional(),
+    tabOrder: z.array(z.string().min(1)).optional(),
+    activeTabId: z.string().min(1).nullable().optional(),
+    tab: persistedSidePanelKindSchema.nullable().optional(),
+    tabs: z.array(persistedSidePanelKindSchema).optional(),
+    sideSessionId: SessionIdSchema.nullable().optional(),
+    split: persistedSidePanelSplitSchema.nullable().default(null),
   })
   .transform((state) => {
-    const tabs = [...new Set(state.tabs)];
-    const [splitStart, splitEnd] = state.split ?? [];
+    const rawInstances =
+      state.instances !== undefined
+        ? state.instances
+        : (state.tabs ?? []).map((kind) => ({ id: kind, kind }));
+    const instances: SidePanelInstance[] = [];
+    const seenIds = new Set<string>();
+    for (const item of rawInstances) {
+      const normalized = normalizeSidePanelInstance(item.kind, item.id);
+      if (seenIds.has(normalized.id)) continue;
+      seenIds.add(normalized.id);
+      instances.push(normalized);
+    }
+
+    const instanceIdList = instances.map((item) => item.id);
+    const instanceIds = new Set<string>(instanceIdList);
+    const split: SidePanelTabSplit | null = getEffectiveSidePanelTabSplit(
+      state.split,
+      instanceIdList
+    );
+
+    const tabOrder = Array.from(new Set(state.tabOrder ?? instanceIdList));
+
+    const legacyActiveTabId = state.sideSessionId
+      ? getSideSessionPanelTabId(state.sideSessionId)
+      : state.tab && instanceIds.has(state.tab)
+        ? state.tab
+        : null;
+    const rawActiveTabId =
+      state.activeTabId !== undefined ? state.activeTabId : legacyActiveTabId;
+    const parsedActive = rawActiveTabId ? parseSidePanelTabId(rawActiveTabId) : null;
+    const activeTabId =
+      rawActiveTabId &&
+      parsedActive &&
+      isPersistableSidePanelSelection(parsedActive.kind) &&
+      (instanceIds.has(rawActiveTabId) ||
+        parsedActive.category === 'side-session' ||
+        parsedActive.category === 'viewer')
+        ? rawActiveTabId
+        : null;
+
     return {
-      ...state,
-      tabs,
-      // A split outlives neither of its tabs.
-      split:
-        splitStart &&
-        splitEnd &&
-        splitStart !== splitEnd &&
-        tabs.includes(splitStart) &&
-        tabs.includes(splitEnd)
-          ? ([splitStart, splitEnd] as const)
-          : null,
-      // States written before functional side-panel tabs became opt-in only
-      // stored the selected tab. Treat those sessions as unopened so the new
-      // empty state is the first thing users see.
-      tab: state.tab && tabs.includes(state.tab) ? state.tab : null,
+      open: state.open,
+      instances,
+      tabOrder,
+      activeTabId,
+      split,
     };
   });
 const persistedLastActiveTabStateSchema = z.object({
   sessionTabId: z.string(),
   viewerTab: persistedViewerTabSchema.nullable(),
+  viewerTabs: z.array(persistedViewerTabSchema).optional(),
   sidePanel: persistedSidePanelStateSchema.optional(),
 });
 
@@ -118,9 +164,12 @@ export type DraftSessionTab = {
   configOptionValues?: Record<string, AcpConfigOptionValue>;
 };
 export type PersistedViewerTab = z.infer<typeof persistedViewerTabSchema>;
-export type PersistedSidePanelTab = z.infer<typeof persistedSidePanelTabSchema>;
-export type PersistedSidePanelState = z.infer<typeof persistedSidePanelStateSchema>;
-export type PersistedLastActiveTabState = z.infer<typeof persistedLastActiveTabStateSchema>;
+export type PersistedSidePanelTab = PersistablePanelInstanceKind;
+export type PersistedSidePanelInstance = SidePanelInstance;
+export type PersistedSidePanelState = z.output<typeof persistedSidePanelStateSchema>;
+export type PersistedSidePanelStateInput = z.input<typeof persistedSidePanelStateSchema>;
+export type PersistedLastActiveTabState = z.output<typeof persistedLastActiveTabStateSchema>;
+export type PersistedLastActiveTabStateInput = z.input<typeof persistedLastActiveTabStateSchema>;
 type ParsedDraftSessionTab = z.infer<typeof draftSessionTabSchema>;
 
 const createRandomId = (): string => {
@@ -304,7 +353,7 @@ export const readStoredLastActiveTabState = (
 
 export const writeStoredLastActiveTabState = (
   parentSessionId: SessionId,
-  state: PersistedLastActiveTabState
+  state: PersistedLastActiveTabStateInput
 ): void => {
   if (typeof window === 'undefined') {
     return;

@@ -13,6 +13,7 @@ import {
   Github,
   Hand,
   MessageCircle,
+  Moon,
   Pin,
   Search,
   Settings as SettingsIcon,
@@ -22,11 +23,15 @@ import {
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { Spinner } from '@lody/ui/spinner';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { MdChat, MdSettings } from 'react-icons/md';
 import { FaRegFileCode } from 'react-icons/fa';
 import type { IconType } from 'react-icons';
-import type { SessionPullRequestCiState, SessionPullRequestReadiness } from '@lody/shared';
+import type {
+  PrDisplayStatus,
+  SessionPullRequestCiState,
+  SessionPullRequestReadiness,
+} from '@lody/shared';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { withClassName } from '@/lib/stylex';
 import { useLongPress } from '@/hooks/use-long-press';
@@ -40,7 +45,10 @@ import {
   SessionPrIcon,
   SessionRowAuthorAvatar,
   SessionSendProgressRing,
+  sidebarGroupActivityToStatusFlags,
+  useSidebarGroupActivityDescription,
   type SessionRowOpenedByTreeSlot,
+  type SidebarGroupActivity,
 } from '@/components/sidebar-row-shared';
 import { MobileEdgeBackSwipeZone } from './mobile-edge-back-swipe';
 import { useMobileBackRevealClass, useMobileDrillExit } from './mobile-drill-page-layout';
@@ -50,6 +58,7 @@ import {
   type MobileChatGroupBy,
   type MobileChatListSelectionLabels,
 } from './mobile-chat-list';
+import type { MobileStatusCommands } from './use-mobile-status-list';
 import { useHorizontalFoldLayout } from './use-horizontal-fold-layout';
 import { MobileSettingsFoldContext } from './mobile-settings-fold-context';
 import { MobileInitialLetterAvatar } from './mobile-initial-letter-avatar';
@@ -139,6 +148,7 @@ const styles = stylex.create({
     flexShrink: 0,
   },
   statusWaiting: { color: themeColors.statusWarning },
+  statusFailed: { color: themeColors.destructive },
   statusWorking: { color: themeColors.primary },
   /** The dot that says a conversation is unread. */
   unreadDot: {
@@ -681,7 +691,7 @@ export type MobileProjectContext =
       avatarUrl?: string | null;
     };
 
-export type MobilePrStatus = 'open' | 'merged' | 'closed' | 'draft';
+export type MobilePrStatus = PrDisplayStatus;
 
 export type MobileConversationKind = 'chat' | 'local' | 'github';
 
@@ -719,6 +729,7 @@ export type MobileConversationItem = {
   orderKey?: string | null;
   /** The conversation's own message and read times; the Status view derives unread from them. */
   lastMessageAt?: number | null;
+  unreadMessageAt?: number | null;
   lastReadAt?: number | null;
   /** Status view state (specs/sidebar-status-view.md). */
   snoozedUntil?: number | null;
@@ -726,6 +737,12 @@ export type MobileConversationItem = {
   focusRestoredAt?: number | null;
   /** Later rows: how long until the conversation returns to Focus (`3h`). */
   snoozeCountdown?: string | null;
+  /** Quiet for seven days in Focus or the Pinned area (`statusViewIdle`); a display mark only. */
+  isIdle?: boolean;
+  /** Muted label after the title: the project of a row in a section that mixes projects. */
+  contextLabel?: string | null;
+  /** The latest turn ended in failure; counted when the row is folded under its opener. */
+  hasFailedTurn?: boolean;
   readOnly?: boolean;
   /** Machine id the conversation lives on. Powers the machine filter. */
   machineId?: string | null;
@@ -849,6 +866,12 @@ export type MobileProjectScreenProps = {
   onConversationArchive?: (conversationId: string) => void;
   /** Restore (un-archive) callback for the swipe drawer shown on each
      row of the *archived* list. */
+  /** Status view writes for the list's Settled section (row menu, Settle / Later / Move to Focus). */
+  statusCommands?: MobileStatusCommands;
+  statusWritable?: boolean;
+  statusPreferable?: boolean;
+  /** Set or detach (`null`) a conversation's parent conversation from its row menu. */
+  onConversationSetParent?: (conversationId: string, parentId: string | null) => Promise<void>;
   onConversationRestore?: (conversationId: string) => void;
   /** Hands a batch of conversation ids to the parent for *permanent*
      deletion. Only invoked from the multi-select toolbar shown in the
@@ -886,10 +909,13 @@ export type MobileProjectScreenProps = {
 function StatusIndicator({
   isWorking,
   isWaitingPermission,
+  hasFailedTurn,
   hasUnreadMessages,
 }: {
   isWorking?: boolean;
   isWaitingPermission?: boolean;
+  /** Only folded opened Sessions report it here (Waiting > Working > Failed > Unread). */
+  hasFailedTurn?: boolean;
   hasUnreadMessages?: boolean;
 }): ReactNode {
   if (isWaitingPermission) {
@@ -906,6 +932,15 @@ function StatusIndicator({
         diameter="calc(var(--spacing) * 4)"
         {...stylex.props(styles.statusRunning)}
         aria-label="running"
+      />
+    );
+  }
+  if (hasFailedTurn) {
+    return (
+      <CircleAlert
+        {...stylex.props(styles.statusGlyph, styles.statusFailed)}
+        strokeWidth={2.25}
+        aria-label="failed"
       />
     );
   }
@@ -983,16 +1018,24 @@ function ConversationRowTreeToggle({
   expanded,
   label,
   onToggle,
+  foldedStatus,
+  foldedDescription,
 }: {
   expanded: boolean;
   label: string;
   onToggle: () => void;
+  /** What the folded opened Sessions report; it takes the chevron's place. */
+  foldedStatus?: ReactNode;
+  /** Counts behind `foldedStatus` ("1 waiting for approval · 2 working"). */
+  foldedDescription?: string | null;
 }) {
+  const showsStatus = Boolean(foldedStatus) && !expanded;
   return (
     <button
       type="button"
       data-conversation-tree-toggle=""
-      aria-label={label}
+      aria-label={showsStatus && foldedDescription ? `${label} · ${foldedDescription}` : label}
+      title={showsStatus && foldedDescription ? foldedDescription : undefined}
       aria-expanded={expanded}
       onClick={(event) => {
         /* The row button is a sibling, so this never bubbles into it — but the
@@ -1004,10 +1047,14 @@ function ConversationRowTreeToggle({
       }}
       {...stylex.props(styles.treeToggle)}
     >
-      <ChevronDown
-        {...stylex.props(styles.treeChevron, !expanded && styles.treeChevronClosed)}
-        aria-hidden="true"
-      />
+      {showsStatus ? (
+        foldedStatus
+      ) : (
+        <ChevronDown
+          {...stylex.props(styles.treeChevron, !expanded && styles.treeChevronClosed)}
+          aria-hidden="true"
+        />
+      )}
     </button>
   );
 }
@@ -1047,8 +1094,15 @@ export function ConversationRow({
   onToggleSelect,
   onLongPress,
   treeSlot,
+  foldedActivity,
 }: {
   conversation: MobileConversationItem;
+  /**
+   * What a folded opener's hidden opened Sessions report (the desktop's
+   * `buildFoldedChildrenActivityMap`): drawn on the fold control, counts in its
+   * label, so folding never hides that something needs the person.
+   */
+  foldedActivity?: SidebarGroupActivity | null;
   selected: boolean;
   onClick?: () => void;
   /** When true, the row is being rendered inside the archive view —
@@ -1084,6 +1138,17 @@ export function ConversationRow({
   const hasActivity = conversationRowHasActivity(conversation);
   const treeOpener = treeSlot?.kind === 'opener' && !hasActivity ? treeSlot : null;
   const showChildConnectors = treeChild !== null && !hasActivity;
+  const foldedFlags = sidebarGroupActivityToStatusFlags(foldedActivity);
+  const foldedDescription = useSidebarGroupActivityDescription(foldedActivity);
+  const foldedStatus =
+    foldedFlags.isWaitingPermission ||
+    foldedFlags.isWorking ||
+    foldedFlags.hasFailedTurn ||
+    foldedFlags.hasUnreadMessages ? (
+      <StatusIndicator {...foldedFlags} />
+    ) : null;
+  /* Display only, and the quietest mark: any status wins over it. */
+  const showIdle = conversation.isIdle === true && !hasActivity && !foldedStatus;
   const hasChanges =
     typeof conversation.addedLines === 'number' &&
     typeof conversation.deletedLines === 'number' &&
@@ -1095,7 +1160,12 @@ export function ConversationRow({
     Boolean(conversation.prUrl?.trim()) ||
     (typeof conversation.prNumber === 'number' && conversation.prNumber > 0) ||
     prMergeStatus != null;
-  const prStatus = prMergeStatus?.phase === 'merged' ? 'merged' : (conversation.prStatus ?? 'open');
+  const prStatus: PrDisplayStatus =
+    prMergeStatus?.phase === 'merged'
+      ? 'merged'
+      : prMergeStatus?.phase === 'queued' && (conversation.prStatus ?? 'open') === 'open'
+        ? 'queued'
+        : (conversation.prStatus ?? 'open');
   const isPrMerging = prMergeStatus?.phase === 'merging';
   const isPrMergeFailed = prMergeStatus?.phase === 'failed';
   /* Readiness can linger on a terminal PR (the webhook fan-out flips status to
@@ -1107,7 +1177,8 @@ export function ConversationRow({
     !isPrMergeFailed &&
     conversation.prReadiness === 'y' &&
     prStatus !== 'merged' &&
-    prStatus !== 'closed';
+    prStatus !== 'closed' &&
+    prStatus !== 'queued';
   /* The pill takes the line diff's slot: once a PR is ready, "it can merge" is
      the more useful fact than how many lines changed. Hidden on the open
      conversation, whose own info bar owns the merge control. */
@@ -1173,11 +1244,27 @@ export function ConversationRow({
             xstyle={styles.selectionCheck}
           />
         ) : (
-          <StatusIndicator
-            isWorking={conversation.isWorking}
-            isWaitingPermission={conversation.isWaitingPermission}
-            hasUnreadMessages={conversation.hasUnreadMessages}
-          />
+          (() => {
+            /* An active folded opener has no fold control to carry its hidden
+               Sessions' status, so its own mark merges theirs and names the counts. */
+            const merged = hasActivity && foldedStatus !== null;
+            const indicator = (
+              <StatusIndicator
+                isWorking={conversation.isWorking || (merged && foldedFlags.isWorking)}
+                isWaitingPermission={
+                  conversation.isWaitingPermission || (merged && foldedFlags.isWaitingPermission)
+                }
+                hasUnreadMessages={conversation.hasUnreadMessages}
+              />
+            );
+            return merged && foldedDescription ? (
+              <span title={foldedDescription} {...stylex.props(styles.statusBox)}>
+                {indicator}
+              </span>
+            ) : (
+              indicator
+            );
+          })()
         )}
       </div>
       <SessionRowAuthorAvatar author={conversation.owner} />
@@ -1190,8 +1277,24 @@ export function ConversationRow({
         <span {...stylex.props(styles.rowTitle, archived && styles.rowTitleArchived)}>
           {conversation.title}
         </span>
+        {conversation.contextLabel ? (
+          <span data-row-context-label="" {...stylex.props(rowStyles.contextLabel)}>
+            {conversation.contextLabel}
+          </span>
+        ) : null}
         {conversation.readOnly ? (
           <Eye {...stylex.props(styles.readOnlyGlyph)} aria-label={t('sessions.access.read')} />
+        ) : null}
+        {showIdle ? (
+          <span
+            data-idle-mark=""
+            role="img"
+            aria-label={t('sidebar.status.idle', 'Idle')}
+            title={t('sidebar.status.idleHint', 'Quiet for 7 days')}
+            {...stylex.props(rowStyles.idleMark)}
+          >
+            <Moon aria-hidden="true" {...stylex.props(rowStyles.idleGlyph)} />
+          </span>
         ) : null}
       </div>
       {conversation.snoozeCountdown ? (
@@ -1221,7 +1324,11 @@ export function ConversationRow({
       ) : showPr ? (
         <SessionPrIcon
           prStatus={prStatus}
-          prCiState={prMergeStatus?.phase === 'merged' ? null : conversation.prCiState}
+          prCiState={
+            prMergeStatus?.phase === 'merged' || prMergeStatus?.phase === 'queued'
+              ? null
+              : conversation.prCiState
+          }
         />
       ) : null}
     </button>
@@ -1239,6 +1346,8 @@ export function ConversationRow({
         expanded={treeOpener.expanded}
         label={treeOpener.label}
         onToggle={treeOpener.onToggle}
+        foldedStatus={foldedStatus}
+        foldedDescription={foldedDescription}
       />
     </div>
   );
@@ -1273,6 +1382,10 @@ export function MobileProjectScreen({
   onConversationArchive,
   onConversationRestore,
   onConversationPermanentDelete,
+  statusCommands,
+  statusWritable,
+  statusPreferable,
+  onConversationSetParent,
   onNewChat,
   showArchived = false,
   onShowArchivedToggle,
@@ -1503,7 +1616,11 @@ export function MobileProjectScreen({
                     onTogglePin: onConversationTogglePin,
                     onArchive: onConversationArchive,
                     onRestore: onConversationRestore,
+                    onSetParentConversation: onConversationSetParent,
                   }}
+                  statusCommands={statusCommands}
+                  statusWritable={statusWritable}
+                  statusPreferable={statusPreferable}
                   archived={showArchived}
                   onPermanentDelete={showArchived ? onConversationPermanentDelete : undefined}
                   selectionLabels={labels.archiveSelection}
@@ -1837,6 +1954,22 @@ function ProjectEmptyState({ label }: { label: string }) {
 }
 
 const rowStyles = stylex.create({
+  contextLabel: {
+    minWidth: 0,
+    flexShrink: 1,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: textScale.captionSize,
+    color: colors.secondaryLabel,
+  },
+  idleMark: { display: 'inline-flex', flexShrink: 0 },
+  idleGlyph: {
+    width: themeSpace[3],
+    height: themeSpace[3],
+    flexShrink: 0,
+    color: colors.tertiaryLabel,
+  },
   countdown: {
     flexShrink: 0,
     fontSize: textScale.captionSize,

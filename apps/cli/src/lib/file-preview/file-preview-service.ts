@@ -1,3 +1,4 @@
+import { binaryPreviewLimit, readPreviewBytes } from './preview-read';
 import { resolveMarkdownFileLink } from '@lody/shared/node/file-link-resolution';
 import type { LocalFileResolution } from '@lody/shared/local-file-preview';
 import { createHash } from 'node:crypto';
@@ -15,6 +16,7 @@ import {
   FILE_PREVIEW_PROTOCOL_VERSION,
   FILE_PREVIEW_V3_LIMITS,
   filePreviewV3Error,
+  getAudioMimeTypeForPath,
   getImageMimeTypeForPath,
   isBinaryImagePath,
   type FilePreviewV3Content,
@@ -30,7 +32,6 @@ import { formatErrorMessage } from '@/utils/format-error';
 import {
   resolveFilePreviewPath,
   type FilePreviewPathPolicyOptions,
-  type ResolvedPreviewPath,
   type FilePreviewIoFailure,
 } from './file-preview-path-policy';
 
@@ -87,8 +88,6 @@ export type FilePreviewServiceOptions = {
   readonly resolveLocalWorkspace: FilePreviewLocalWorkspaceResolver;
   readonly limits?: Partial<typeof FILE_PREVIEW_V3_LIMITS>;
   readonly pathPolicy?: FilePreviewPathPolicyOptions;
-  /** Test seam: supplies explicit roots; production uses only the resolved session roots. */
-  readonly extraRoots?: readonly string[];
 };
 
 /**
@@ -121,7 +120,6 @@ export class FilePreviewService {
     const result = resolveFilePreviewPath({
       workspaceRoot: workspace.workspaceRoot,
       requestedPath: request.path,
-      extraRoots: this.deps.extraRoots,
       sessionRoots: workspace.fileRoots,
       options: {
         ...this.deps.pathPolicy,
@@ -286,7 +284,10 @@ export class FilePreviewService {
     }
   }
 
-  async previewFile(request: FilePreviewV3Request): Promise<FilePreviewV3Response> {
+  async previewFile(
+    request: FilePreviewV3Request,
+    transport: 'remote' | 'local-ipc' = 'remote'
+  ): Promise<FilePreviewV3Response> {
     if (request.resolveMarkdownLink && this.deps.allowGitDiscovery === false)
       return filePreviewV3Error('unsupported_protocol', {
         message:
@@ -318,7 +319,7 @@ export class FilePreviewService {
       return resolveMarkdownFileLink({
         workspaceRoot: workspace.workspaceRoot,
         requestedPath: request.path,
-        extraRoots: this.deps.extraRoots ?? [],
+        sessionRoots: workspace.fileRoots,
         options: { ...this.deps.pathPolicy, allowArbitraryPaths: false },
       });
     const resolution = this.resolvePath(request, workspace, false);
@@ -331,17 +332,12 @@ export class FilePreviewService {
     }
 
     const resolved = resolution.resolved;
-    // Decide the budget from the file NAME before reading: a known RASTER image
-    // extension gets the binary budget, everything else the text budget. A file
-    // that turns out to be binary content under a text-looking name is still
-    // handled below — it just has to fit the (larger) text budget.
-    //
-    // `isBinaryImagePath`, not `getImageMimeTypeForPath`: the latter also matches
-    // SVG, which is XML text. Sending an `.svg` as base64 bytes would cost it the
-    // source view and the editing it has today, so SVG must stay on the text path.
-    const isImageByName = isBinaryImagePath(resolved.reportedPath);
+    // Known raster and audio formats use the binary budget before reading.
+    // SVG stays editable text. Other paths are classified by content below.
+    const audioType = getAudioMimeTypeForPath(resolved.reportedPath);
+    const binaryByName = isBinaryImagePath(resolved.reportedPath) || audioType !== undefined;
     const limitBytes = Math.min(
-      isImageByName ? limits.maxBinaryBytes : limits.maxTextBytes,
+      binaryByName ? limits.maxBinaryBytes : limits.maxTextBytes,
       request.maxBytes ?? Number.MAX_SAFE_INTEGER
     );
     if (resolved.sizeBytes > limitBytes) {
@@ -353,7 +349,7 @@ export class FilePreviewService {
       });
     }
 
-    let bytes: Uint8Array;
+    let bytes: Buffer;
     try {
       bytes = await readFileWithinLimit(resolved.absolutePath, limitBytes);
     } catch (error) {
@@ -394,33 +390,42 @@ export class FilePreviewService {
       });
     }
 
-    const digest = digestBytes(bytes);
-    if (request.knownDigest === digest) {
+    const text = binaryByName ? undefined : decodePreviewText(bytes);
+    // A cached digest must never bypass a downgrade or a billing outage.
+    if (text === undefined) {
+      const binaryLimit = await binaryPreviewLimit(
+        bytes.length,
+        limits.maxBinaryBytes,
+        transport === 'local-ipc' ? transport : this.deps.canDownloadLargeFiles
+      );
+      if (bytes.length > binaryLimit) {
+        return filePreviewV3Error('too_large', {
+          message: 'Binary file is too large to preview.',
+          path: resolved.reportedPath,
+          sizeBytes: bytes.length,
+          limitBytes: binaryLimit,
+        });
+      }
+    }
+
+    const metadata = {
+      v: FILE_PREVIEW_PROTOCOL_VERSION,
+      path: resolved.reportedPath,
+      ...(resolved.external ? { external: true } : {}),
+      digest: digestBytes(bytes),
+      sizeBytes: bytes.length,
+    } as const;
+    if (request.knownDigest === metadata.digest) return { status: 'unchanged', ...metadata };
+
+    if (text === undefined) {
       return {
-        status: 'unchanged',
-        v: FILE_PREVIEW_PROTOCOL_VERSION,
-        path: resolved.reportedPath,
-        ...(resolved.external ? { external: true } : {}),
-        digest,
-        sizeBytes: bytes.byteLength,
+        status: 'ok',
+        ...metadata,
+        kind: 'binary',
+        content: { encoding: 'base64', data: bytes.toString('base64'), rawBytes: bytes.length },
+        mimeType: audioType ?? getImageMimeTypeForPath(metadata.path) ?? 'application/octet-stream',
+        readonly: true,
       };
-    }
-
-    // Binary detection is content-first: a NUL byte in the first 8 KiB means the
-    // bytes are not text no matter what the extension claims. A known image
-    // extension also forces the binary path so an image whose header happens to
-    // avoid NULs still ships as bytes rather than as mojibake text.
-    if (isImageByName || hasBinaryNul(bytes)) {
-      return this.binaryOk(resolved, bytes, digest, limits);
-    }
-
-    let text: string;
-    try {
-      text = decodeUtf8(bytes);
-    } catch {
-      // Not valid UTF-8 and no NUL in the sniff window: still not previewable as
-      // text, so hand it back as binary bytes and let the viewer decide.
-      return this.binaryOk(resolved, bytes, digest, limits);
     }
 
     let content: FilePreviewV3Content;
@@ -437,46 +442,12 @@ export class FilePreviewService {
 
     return {
       status: 'ok',
-      v: FILE_PREVIEW_PROTOCOL_VERSION,
-      path: resolved.reportedPath,
-      ...(resolved.external ? { external: true } : {}),
-      digest,
+      ...metadata,
       kind: 'text',
       content,
       format: detectTextFormat(bytes, text),
-      sizeBytes: bytes.byteLength,
       // Preview never grants write access; saving stays on the Code Collab
       // save-text path, which runs its own owner/write authorization.
-      readonly: true,
-    };
-  }
-
-  private binaryOk(
-    resolved: ResolvedPreviewPath,
-    bytes: Uint8Array,
-    digest: FilePreviewV3Digest,
-    limits: FilePreviewV3Limits
-  ): FilePreviewV3Response {
-    if (bytes.byteLength > limits.maxBinaryBytes) {
-      return filePreviewV3Error('too_large', {
-        message: 'Binary file is too large to preview.',
-        path: resolved.reportedPath,
-        sizeBytes: bytes.byteLength,
-        limitBytes: limits.maxBinaryBytes,
-      });
-    }
-    const data = Buffer.from(bytes).toString('base64');
-    const mimeType = getImageMimeTypeForPath(resolved.reportedPath);
-    return {
-      status: 'ok',
-      v: FILE_PREVIEW_PROTOCOL_VERSION,
-      path: resolved.reportedPath,
-      ...(resolved.external ? { external: true } : {}),
-      digest,
-      kind: 'binary',
-      content: { encoding: 'base64', data, rawBytes: bytes.byteLength },
-      mimeType: mimeType ?? 'application/octet-stream',
-      sizeBytes: bytes.byteLength,
       readonly: true,
     };
   }
@@ -502,28 +473,15 @@ export class FilePreviewService {
   }
 }
 
-/**
- * Read at most `limitBytes`. Reads one byte past the limit so a file that grew
- * between `stat` and `read` is reported as too large instead of silently
- * truncated — a truncated preview is a wrong preview, not a partial one.
- */
-async function readFileWithinLimit(absolutePath: string, limitBytes: number): Promise<Uint8Array> {
+async function readFileWithinLimit(absolutePath: string, limitBytes: number): Promise<Buffer> {
   const handle = await open(absolutePath, 'r');
   try {
-    const buffer = Buffer.alloc(limitBytes + 1);
-    let offset = 0;
-    for (;;) {
-      const { bytesRead } = await handle.read(buffer, offset, buffer.byteLength - offset, null);
-      if (bytesRead === 0) break;
-      offset += bytesRead;
-      if (offset >= buffer.byteLength) break;
+    const { size } = await handle.stat();
+    if (size <= limitBytes) {
+      const { bytes, truncated } = await readPreviewBytes(handle, size, limitBytes);
+      if (!truncated) return bytes;
     }
-    if (offset > limitBytes) {
-      const error = new Error('File exceeds the preview limit.') as NodeJS.ErrnoException;
-      error.code = 'EFBIG';
-      throw error;
-    }
-    return new Uint8Array(buffer.subarray(0, offset));
+    throw Object.assign(new Error('File exceeds the preview limit.'), { code: 'EFBIG' });
   } finally {
     await handle.close();
   }
@@ -533,8 +491,13 @@ function digestBytes(bytes: Uint8Array): FilePreviewV3Digest {
   return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 }
 
-function decodeUtf8(bytes: Uint8Array): string {
-  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+function decodePreviewText(bytes: Buffer): string | undefined {
+  if (bytes.subarray(0, 8192).includes(0)) return undefined;
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
 }
 
 function detectTextFormat(bytes: Uint8Array, text: string): FilePreviewV3TextFormat {
@@ -545,20 +508,23 @@ function detectTextFormat(bytes: Uint8Array, text: string): FilePreviewV3TextFor
 }
 
 function detectEol(text: string): FilePreviewV3TextFormat['eol'] {
-  const crlfCount = text.match(/\r\n/gu)?.length ?? 0;
-  const withoutCrlf = text.replace(/\r\n/gu, '');
-  const lfCount = withoutCrlf.match(/\n/gu)?.length ?? 0;
-  const crCount = withoutCrlf.match(/\r/gu)?.length ?? 0;
-  if (crCount > 0 || (crlfCount > 0 && lfCount > 0)) return 'mixed';
-  if (crlfCount > 0) return 'crlf';
-  if (lfCount > 0) return 'lf';
-  return 'unknown';
-}
-
-function hasBinaryNul(bytes: Uint8Array): boolean {
-  const limit = Math.min(bytes.byteLength, 8 * 1024);
-  for (let index = 0; index < limit; index += 1) {
-    if (bytes[index] === 0) return true;
+  let hasCrlf = false;
+  let hasLf = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 13) {
+      if (text.charCodeAt(index + 1) === 10) {
+        hasCrlf = true;
+        index += 1;
+      } else {
+        return 'mixed';
+      }
+    } else if (code === 10) {
+      hasLf = true;
+    }
+    if (hasCrlf && hasLf) return 'mixed';
   }
-  return false;
+  if (hasCrlf) return 'crlf';
+  if (hasLf) return 'lf';
+  return 'unknown';
 }

@@ -1,11 +1,8 @@
 import { usageSharingAllowed, usageSharingSince } from './usage-sharing';
 import {
-  isAgentProviderTelemetryEvent,
-  isPostHogProductEvent,
-  isTelemetryCliType,
+  POSTHOG_PROPERTY_DENYLIST,
   isTelemetryNativePlatform,
   isTelemetryPlatform,
-  normalizeTelemetryAgentType,
 } from '@lody/shared/analytics';
 import type { PostHog } from 'posthog-js';
 import { redactedTelemetryException } from '@lody/platform/telemetry';
@@ -19,9 +16,17 @@ type Event = {
   offset?: number;
 };
 
-// Minimal PostHog SDK/device fields required for ingestion and coarse platform/OS breakdown.
-// Never forward arbitrary $-prefixed fields (URLs, titles, element text, workspace groups,
-// screen/viewport/timezone fingerprints, legacy person updates, or replay/network payloads).
+// Application events and their own properties upload as captured. SDK-reserved
+// `$` events and fields are limited to what ingestion and coarse platform/OS
+// breakdown need: never forward arbitrary $-prefixed fields (URLs, titles, element
+// text, workspace groups, screen/viewport/timezone fingerprints, legacy person
+// updates, or replay/network payloads). The shared property denylist still applies,
+// and exceptions keep fixed redacted categories.
+let deniedProperties: ReadonlySet<string> | undefined;
+const getDeniedProperties = (): ReadonlySet<string> => {
+  deniedProperties ??= new Set(POSTHOG_PROPERTY_DENYLIST);
+  return deniedProperties;
+};
 const sdkFields = new Set([
   'token',
   'distinct_id',
@@ -41,11 +46,7 @@ const sdkFields = new Set([
 
 function projectEvent(event: Event): Event | null {
   if (!usageSharingAllowed()) return null;
-  if (
-    !isPostHogProductEvent(event.event) &&
-    event.event !== '$identify' &&
-    event.event !== '$exception'
-  ) {
+  if (event.event.startsWith('$') && event.event !== '$identify' && event.event !== '$exception') {
     return null;
   }
   const distinctId = event.properties?.distinct_id;
@@ -59,13 +60,18 @@ function projectEvent(event: Event): Event | null {
       !validId(value)
     )
       continue;
-    if (
-      (sdkFields.has(key) ||
-        (key === 'user_id' && typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value))) &&
-      (typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number')
-    ) {
-      properties[key] = value;
+    if (key.startsWith('$') || key === 'token' || key === 'distinct_id') {
+      if (
+        sdkFields.has(key) &&
+        (typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number')
+      ) {
+        properties[key] = value;
+      }
+      continue;
     }
+    if (value === undefined || getDeniedProperties().has(key)) continue;
+    if (event.event === '$exception' && key !== 'user_id') continue;
+    properties[key] = value;
   }
 
   // Always attach coarse platform distribution ('web' | 'electron' | 'mobile' | 'cli').
@@ -78,25 +84,6 @@ function projectEvent(event: Event): Event | null {
     : detectedPlatform.native_platform;
   if (properties.platform === 'mobile' && nativePlatform) {
     properties.native_platform = nativePlatform;
-  }
-
-  if (isAgentProviderTelemetryEvent(event.event)) {
-    if (isTelemetryCliType(event.properties?.cli_type)) {
-      properties.cli_type = event.properties.cli_type;
-    }
-    const agentType = normalizeTelemetryAgentType(event.properties?.agent_type);
-    if (agentType !== undefined) {
-      properties.agent_type = agentType;
-    }
-  }
-
-  if (event.event === 'auth/oauth_returned') {
-    if (typeof event.properties?.is_new_user === 'boolean') {
-      properties.is_new_user = event.properties.is_new_user;
-    }
-    if (event.properties?.outcome === 'success' || event.properties?.outcome === 'failed') {
-      properties.outcome = event.properties.outcome;
-    }
   }
 
   if (event.event === '$exception') {

@@ -22,12 +22,6 @@ const LazyMonacoViewer = lazy(() =>
   }))
 );
 
-/**
- * Code-splits the Monaco editor bundle: `session-monaco-text-viewer` and
- * everything it imports (`monaco-editor` JS/CSS, workers, language
- * registrations) load only when a text surface actually mounts the
- * viewer. The fallback paints a centered spinner while the chunk loads.
- */
 export function LazySessionMonacoTextViewer(props: SessionMonacoTextViewerProps) {
   return (
     <Suspense

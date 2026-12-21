@@ -1,14 +1,17 @@
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
-import { slugFromMdxFile } from './site-paths.mjs';
+import { pageHref } from '../lib/site-url.mjs';
+import { localePrefix, SITE_LOCALES, slugFromMdxFile } from './site-paths.mjs';
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const docsRoot = path.join(packageRoot, 'content', 'docs');
 const outputPath = path.join(packageRoot, 'public', 'docs-search.json');
 
 function listMdxFiles(dir) {
+  if (!statSync(dir, { throwIfNoEntry: false })?.isDirectory()) return [];
+
   return readdirSync(dir, { withFileTypes: true })
     .flatMap((entry) => {
       const entryPath = path.join(dir, entry.name);
@@ -50,13 +53,13 @@ function searchableText(body) {
     .trim();
 }
 
-const entries = ['en', 'zh'].flatMap((locale) => {
+const entries = SITE_LOCALES.flatMap((locale) => {
   const localeRoot = path.join(docsRoot, locale);
+  const baseUrl = `${localePrefix(locale)}/docs`;
   return listMdxFiles(localeRoot).map((file) => {
     const { frontmatter, body } = parseMdx(file);
     const slug = slugFromMdxFile(file, localeRoot);
-    const baseUrl = locale === 'zh' ? '/zh/docs' : '/docs';
-    const url = slug.length === 0 ? baseUrl : `${baseUrl}/${slug}`;
+    const url = pageHref(slug.length === 0 ? baseUrl : `${baseUrl}/${slug}`);
 
     return {
       id: `${locale}:${slug || 'index'}`,
@@ -71,4 +74,10 @@ const entries = ['en', 'zh'].flatMap((locale) => {
 
 mkdirSync(path.dirname(outputPath), { recursive: true });
 writeFileSync(outputPath, `${JSON.stringify(entries)}\n`, 'utf8');
+// Keep the aggregate URL for older clients. The dialog fetches just one locale.
+for (const locale of SITE_LOCALES) {
+  const local = entries.filter((entry) => entry.locale === locale);
+  const filename = path.join(packageRoot, 'public', 'docs-search-' + locale + '.json');
+  writeFileSync(filename, JSON.stringify(local) + '\n', 'utf8');
+}
 process.stdout.write(`Generated public/docs-search.json from ${entries.length} docs\n`);

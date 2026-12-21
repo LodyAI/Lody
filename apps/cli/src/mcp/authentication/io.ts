@@ -124,6 +124,24 @@ const closeServer = (server: ReturnType<typeof createServer>) =>
     server.closeAllConnections();
   });
 
+/**
+ * The one reading of an OAuth callback's query, for the loopback listener and a
+ * pasted address alike: only the attempt's own `state` authorizes it.
+ */
+export function readMcpCallback(
+  params: URLSearchParams,
+  state: string
+): McpCallback | 'declined' | 'invalid' {
+  const supplied = Buffer.from(params.get('state') ?? '');
+  const expected = Buffer.from(state);
+  if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) return 'invalid';
+  if (params.has('error')) return 'declined';
+  const code = params.get('code');
+  if (!code || code.length > 4096) return 'invalid';
+  const iss = params.get('iss');
+  return { code, ...(iss && iss.length <= 2048 ? { iss } : {}) };
+}
+
 async function callbackEndpoint(state: string): Promise<McpCallbackEndpoint> {
   let deliver: (value: McpCallback) => void = () => {};
   let fail: (error: Error) => void = () => {};
@@ -142,24 +160,19 @@ async function callbackEndpoint(state: string): Promise<McpCallbackEndpoint> {
       return;
     }
     const url = new URL(request.url ?? '/', `http://127.0.0.1:${port}`);
-    const code = url.searchParams.get('code');
-    if (url.pathname !== '/callback' || url.searchParams.get('state') !== state || claimed) {
+    const outcome =
+      url.pathname === '/callback' ? readMcpCallback(url.searchParams, state) : 'invalid';
+    if (outcome === 'invalid' || claimed) {
       response.writeHead(400).end('Authorization was not completed. Return to Lody to continue.');
       return;
     }
-    if (url.searchParams.has('error')) {
-      claimed = true;
+    claimed = true;
+    if (outcome === 'declined') {
       fail(new Error('MCP authorization was declined.'));
       response.end('Authorization was not completed. Return to Lody to continue.');
       return;
     }
-    if (!code || code.length > 4096) {
-      response.writeHead(400).end('Invalid authorization callback.');
-      return;
-    }
-    claimed = true;
-    const iss = url.searchParams.get('iss');
-    deliver({ code, ...(iss && iss.length <= 2048 ? { iss } : {}) });
+    deliver(outcome);
     response.end('Authorization received. You can return to Lody.');
   });
   server.headersTimeout = 10_000;
@@ -401,8 +414,21 @@ export function makeMcpAuthenticationIO(forward: typeof fetch = fetch): McpAuthe
           credentials: 'omit',
         });
         if (!result.ok) {
-          await result.body?.cancel();
-          return result;
+          await result.body?.cancel().catch(() => undefined);
+          if (result.status === 401) return result;
+          if (response.writableEnded || response.destroyed) return undefined;
+          const bodyless = result.status === 204 || result.status === 205 || result.status === 304;
+          const failure = new Headers({
+            'cache-control': 'no-store',
+            ...(bodyless ? {} : { 'content-type': 'text/plain' }),
+          });
+          for (const name of ['mcp-session-id', 'mcp-protocol-version']) {
+            const value = result.headers.get(name);
+            if (value) failure.set(name, value);
+          }
+          response.writeHead(result.status, Object.fromEntries(failure));
+          response.end(bodyless ? undefined : `MCP upstream responded with HTTP ${result.status}.`);
+          return undefined;
         }
         const outgoing = new Headers({ 'cache-control': 'no-store' });
         for (const name of ['content-type', 'mcp-session-id', 'mcp-protocol-version']) {

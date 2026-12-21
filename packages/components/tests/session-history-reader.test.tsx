@@ -9,6 +9,7 @@ import { createStaticStore, type PlatformProvider } from '@lody/platform';
 import { PlatformContext } from '@lody/platform/react';
 import {
   getSessionRoomId,
+  type RoostHistorySyncState,
   type SessionHistory,
   type SessionId,
   type WorkspaceId,
@@ -18,11 +19,13 @@ import { userAtom } from '../src/atoms';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import { sessionMetaCacheAtom } from '../src/atoms/doc-meta';
+import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '../src/atoms/presence';
 import { createConversationViewFromHistory } from '../src/lib/conversation-view/create-conversation-view-from-history';
 import {
   SessionHistoryReader,
   SessionHistoryView,
 } from '../src/components/sessions/session-history-reader';
+import { WINDOW_DRAG_REGION_CLASS, WINDOWS_CAPTION_PAD_CLASS } from '../src/ui/window-drag-region';
 import { initI18n } from '../src/i18n';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 
@@ -42,13 +45,17 @@ vi.mock('../src/hooks/use-session-sharing', () => ({
     }),
   }),
 }));
-vi.mock('@tanstack/react-router', () => ({ useRouter: () => ({ navigate: async () => {} }) }));
+const navigateMock = vi.fn(async () => {});
+vi.mock('@tanstack/react-router', () => ({ useRouter: () => ({ navigate: navigateMock }) }));
 // The browser story exercises the real windowed renderer; these tests exercise the
 // connected reader and real C1 export gate without a jsdom virtual viewport.
 vi.mock('../src/components/ai-gui', () => ({
   default: ({ sessionId }: { sessionId: string }) => <div data-history-stream={sessionId} />,
 }));
 vi.mock('../src/lib/toast', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock('../src/hooks/use-machine-online-status', () => ({
+  useMachineOnlineStatus: () => machineStatus,
+}));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const sessionId = 'owner-history' as SessionId;
@@ -77,6 +84,8 @@ const writes: string[] = [];
 let machineOperations = 0;
 let activeReaders = 0;
 let documentAcquisitions = 0;
+let machineStatus: 'unknown' | 'offline';
+let historySync: RoostHistorySyncState | undefined;
 let syncState: 'syncing' | 'synced' = 'synced';
 const syncListeners = new Set<(state: typeof syncState) => void>();
 const platform: PlatformProvider = {
@@ -88,10 +97,13 @@ const platform: PlatformProvider = {
 };
 beforeEach(async () => {
   await initI18n('en');
+  navigateMock.mockClear();
   writes.length = 0;
   machineOperations = 0;
   activeReaders = 0;
   documentAcquisitions = 0;
+  machineStatus = 'unknown';
+  historySync = undefined;
   syncState = 'synced';
   syncListeners.clear();
   view = createConversationViewFromHistory({
@@ -101,12 +113,14 @@ beforeEach(async () => {
   });
   const state = { session: { id: sessionId }, mq: [] };
   const sessionStore = {
+    sessionId,
     doc: {},
     get history() {
       return view;
     },
     getState: () => state,
     getSyncState: () => syncState,
+    getHistorySync: () => historySync,
     subscribe: () => () => {},
     subscribeSyncState: (listener: (next: typeof syncState) => void) => {
       syncListeners.add(listener);
@@ -225,10 +239,58 @@ async function selectCopy() {
   );
 }
 
+it('opens published read-only Roost history with an offline owner', async () => {
+  const runtime = store.get(runtimeAtom)!;
+  const admission = store.get(workspaceContentModeAtom)!;
+  store.set(runtimeAtom, { ...runtime, contentMode: 'plaintext', cloudStreamsEnabled: true });
+  store.set(workspaceContentModeAtom, {
+    ...admission,
+    descriptor: { workspaceId, contentMode: 'plaintext', contentModeVersion: 1 },
+  });
+  const metadata = store.get(sessionMetaCacheAtom);
+  const roomId = getSessionRoomId(sessionId);
+  store.set(sessionMetaCacheAtom, {
+    ...metadata,
+    [roomId]: {
+      ...metadata[roomId]!,
+      historyBackend: 'roost',
+    },
+  });
+  machineStatus = 'offline';
+  historySync = { source: 'streams', phase: 'ready', newerVersionPending: true };
+  await render();
+
+  expect(container.querySelector('[data-history-stream]')).toBeTruthy();
+  expect(container.textContent).not.toContain('History from');
+  expect(container.textContent).toContain('Showing the previous version');
+});
+
+it('opens published read-only encrypted Roost history with an offline owner', async () => {
+  const runtime = store.get(runtimeAtom)!;
+  store.set(runtimeAtom, { ...runtime, contentMode: 'e2ee', cloudStreamsEnabled: true });
+  const metadata = store.get(sessionMetaCacheAtom);
+  const roomId = getSessionRoomId(sessionId);
+  store.set(sessionMetaCacheAtom, {
+    ...metadata,
+    [roomId]: {
+      ...metadata[roomId]!,
+      historyBackend: 'roost',
+    },
+  });
+  machineStatus = 'offline';
+  historySync = { source: 'streams', phase: 'ready', newerVersionPending: false };
+  await render();
+
+  expect(container.querySelector('[data-history-stream]')).toBeTruthy();
+  expect(container.textContent).not.toContain('History from');
+});
+
 it('reads history without a composer or machine operation and requires explicit consent for copying', async () => {
   await render();
   expect(container.textContent).toContain('Prior conversation');
-  expect(container.querySelector('[role="status"]')?.textContent).toBe('Read-only');
+  expect(container.querySelector('footer [role="status"]')?.textContent).toBe(
+    'This conversation is read-only'
+  );
   expect(container.querySelector('textarea, input, [contenteditable="true"]')).toBeNull();
   expect(
     container
@@ -375,7 +437,7 @@ it.each([false, true])(
 );
 
 it.each([false, true])(
-  'shows the current pin action and machine in the read-only footer; pinned=%s',
+  'shows the current pin action, info bar machine, and read-only composer; pinned=%s',
   async (pinned) => {
     let toggled = false;
     await act(async () =>
@@ -397,8 +459,9 @@ it.each([false, true])(
         </PlatformContext.Provider>
       )
     );
+    expect(container.querySelector('[data-info-bar-surface]')?.textContent).toContain('Studio Mac');
     expect(container.querySelector('footer [role="status"]')?.textContent).toBe(
-      'Read-only · Runs on Studio Mac'
+      'This conversation is read-only'
     );
     expect(container.querySelector('textarea, input, [contenteditable="true"]')).toBeNull();
     expect(container.querySelector('footer button')).toBeNull();
@@ -413,3 +476,292 @@ it.each([false, true])(
     expect(toggled).toBe(true);
   }
 );
+
+it('renders contained child tabs in the top tab bar and navigates with explicit session: tab search', async () => {
+  const childSessionId = 'child-history' as SessionId;
+  const cached = store.get(sessionMetaCacheAtom);
+  store.set(sessionMetaCacheAtom, {
+    ...cached,
+    [getSessionRoomId(childSessionId)]: {
+      id: childSessionId,
+      parentSessionId: sessionId,
+      machineId: 'unshared-owner-machine',
+      userId: 'owner',
+      title: 'Follow-up tab',
+      cliType: 'builtin',
+      agentType: 'codex',
+      createdAt: '2026-10-01T00:05:00Z',
+    } as never,
+  });
+
+  await render();
+
+  const tablist = container.querySelector('[role="tablist"]');
+  expect(tablist).not.toBeNull();
+  const tabs = [...container.querySelectorAll<HTMLElement>('[role="tab"]')];
+  expect(tabs.map((tab) => tab.textContent?.trim())).toEqual([
+    'Prior conversation',
+    'Follow-up tab',
+  ]);
+  expect(container.querySelector('button[aria-label="New tab"]')).toBeNull();
+  expect(container.querySelector('textarea, input, [contenteditable="true"]')).toBeNull();
+
+  await act(async () => {
+    tabs[1]!.click();
+  });
+  expect(navigateMock).toHaveBeenCalledWith({
+    to: '/$workspaceName/sessions/$sessionId',
+    params: { workspaceName: 'encrypted-team', sessionId },
+    search: { tab: `session:${childSessionId}` },
+  });
+
+  await act(async () => {
+    tabs[0]!.click();
+  });
+  expect(navigateMock).toHaveBeenCalledWith({
+    to: '/$workspaceName/sessions/$sessionId',
+    params: { workspaceName: 'encrypted-team', sessionId },
+    search: { tab: `session:${sessionId}` },
+  });
+  expect(machineOperations).toBe(0);
+});
+
+it('reserves the Windows caption inset on desktop read-only headers but not on native shells', async () => {
+  const prevElectron = window.__LODY_ELECTRON__;
+  const prevPlatform = window.__LODY_PLATFORM__;
+  window.__LODY_ELECTRON__ = true;
+  window.__LODY_PLATFORM__ = { os: 'win32' };
+  try {
+    const renderHeader = async (nativeApp: boolean) => {
+      await act(async () =>
+        root.render(
+          <PlatformContext.Provider value={platform}>
+            <Provider store={store}>
+              <SessionHistoryView
+                sessionId={sessionId}
+                title="Prior conversation"
+                history={view}
+                ready
+                nativeApp={nativeApp}
+              />
+            </Provider>
+          </PlatformContext.Provider>
+        )
+      );
+      return [...container.querySelector('header')!.classList];
+    };
+
+    const desktopClasses = await renderHeader(false);
+    expect(desktopClasses).toContain(WINDOW_DRAG_REGION_CLASS);
+    expect(desktopClasses).toContain(WINDOWS_CAPTION_PAD_CLASS);
+
+    const nativeClasses = await renderHeader(true);
+    expect(nativeClasses).not.toContain(WINDOWS_CAPTION_PAD_CLASS);
+  } finally {
+    window.__LODY_ELECTRON__ = prevElectron;
+    window.__LODY_PLATFORM__ = prevPlatform;
+  }
+});
+
+it('shows pending ask_question content to read-only viewers without allowing selection or machine writes', async () => {
+  const questionMeta = (id: string, question: string, options: string[]) => ({
+    lody: {
+      elicitation: {
+        version: 1,
+        source: 'lody',
+        allowCustomAnswer: true,
+        questions: [
+          {
+            id,
+            header: 'Decision',
+            question,
+            options: options.map((label) => ({ label })),
+            multiSelect: false,
+            note: { fieldId: `${id}_note`, title: 'Additional context' },
+          },
+        ],
+      },
+    },
+  });
+
+  let currentHistory: SessionHistory[] = [
+    {
+      id: 'user-1',
+      role: 'user',
+      timestamp: '2026-10-01T00:00:00Z',
+      fileDiff: [],
+      items: [{ type: 'text', text: 'Help me pick a strategy.' }],
+    },
+    {
+      id: 'assistant-1',
+      role: 'assistant',
+      timestamp: '2026-10-01T00:00:01Z',
+      fileDiff: [],
+      finished: false,
+      items: [
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-exec',
+          title: 'Run shell command',
+          kind: 'execute',
+          status: 'pending',
+          permissionRequest: {
+            requestId: 'req-exec',
+            options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+          },
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-q1',
+          title: 'Ask user question',
+          kind: 'other',
+          status: 'pending',
+          permissionRequest: {
+            requestId: 'req-q1',
+            options: [
+              { optionId: 'answer', name: 'Submit', kind: 'allow_once' },
+              { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+            ],
+            _meta: questionMeta('strategy', 'Which rollout strategy should we pick?', [
+              'Canary',
+              'Blue-green',
+            ]),
+          },
+        },
+        {
+          type: 'tool_call',
+          toolCallId: 'tc-q2',
+          title: 'Ask user question',
+          kind: 'other',
+          status: 'pending',
+          permissionRequest: {
+            requestId: 'req-q2',
+            options: [{ optionId: 'answer', name: 'Submit', kind: 'allow_once' }],
+            _meta: questionMeta('region', 'Which region first?', ['US-East', 'EU-West']),
+          },
+        },
+      ],
+    },
+  ];
+  const historyListeners = new Set<() => void>();
+  view.dispose();
+  view = createConversationViewFromHistory({
+    sessionId,
+    getHistory: () => currentHistory,
+    subscribe: (listener) => {
+      historyListeners.add(listener);
+      return () => {
+        historyListeners.delete(listener);
+      };
+    },
+  });
+
+  const nowMs = 1_765_800_000_000;
+  store.set(lodyPresenceNowMsAtom, nowMs);
+  store.set(lodyPresenceStatesAtom, {
+    [`session:${sessionId}:inst-1`]: {
+      kind: 'session',
+      sessionId,
+      machineId: 'unshared-owner-machine' as never,
+      instanceId: 'inst-1' as never,
+      status: { type: 'requestPermission' },
+      updatedAt: nowMs,
+    },
+  });
+
+  await render();
+
+  expect(container.textContent).toContain('Which rollout strategy should we pick?');
+  expect(container.textContent).toContain('Canary');
+  expect(container.textContent).toContain('Blue-green');
+  expect(container.textContent).toContain('Waiting for the author');
+  expect(container.textContent).not.toContain('Run shell command');
+  expect(container.textContent).not.toContain('Submit');
+  expect(container.querySelector('textarea, input, [contenteditable="true"]')).toBeNull();
+
+  const canaryOption = [...container.querySelectorAll<HTMLElement>('[role="button"]')].find((el) =>
+    el.textContent?.includes('Canary')
+  );
+  expect(canaryOption).toBeDefined();
+  expect(canaryOption!.getAttribute('aria-disabled')).toBe('true');
+  expect(canaryOption!.getAttribute('aria-pressed')).toBe('false');
+  await act(async () => {
+    canaryOption!.click();
+  });
+  expect(canaryOption!.getAttribute('aria-pressed')).toBe('false');
+  expect(machineOperations).toBe(0);
+
+  const nextRequestButton = container.querySelector<HTMLButtonElement>(
+    'button[aria-label="Next request"]'
+  );
+  expect(nextRequestButton).not.toBeNull();
+  await act(async () => {
+    nextRequestButton!.click();
+  });
+  expect(container.textContent).toContain('Which region first?');
+  expect(container.textContent).toContain('US-East');
+
+  // Survives missing live presence while durable awaitingUserSince is set on meta.
+  await act(async () => {
+    store.set(lodyPresenceStatesAtom, {});
+    const cached = store.get(sessionMetaCacheAtom);
+    const roomId = getSessionRoomId(sessionId);
+    store.set(sessionMetaCacheAtom, {
+      ...cached,
+      [roomId]: { ...cached[roomId]!, awaitingUserSince: nowMs },
+    });
+  });
+  expect(container.textContent).toContain('Which region first?');
+
+  // Fresh non-waiting live presence overrides a stale durable awaitingUserSince marker.
+  await act(async () => {
+    store.set(lodyPresenceStatesAtom, {
+      [`session:${sessionId}:inst-1`]: {
+        kind: 'session',
+        sessionId,
+        machineId: 'unshared-owner-machine' as never,
+        instanceId: 'inst-1' as never,
+        status: { type: 'initializing' },
+        updatedAt: nowMs,
+      },
+    });
+  });
+  expect(container.textContent).not.toContain('Which region first?');
+
+  // Restore awaiting state before verifying outcome sync clears the card.
+  await act(async () => {
+    store.set(lodyPresenceStatesAtom, {});
+  });
+  expect(container.textContent).toContain('Which rollout strategy should we pick?');
+
+  // Clears once all questions have outcomes (flush the animation-frame subscription deterministically).
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      currentHistory = [
+        currentHistory[0]!,
+        {
+          ...currentHistory[1]!,
+          items: (currentHistory[1]!.items as Array<Record<string, unknown>>).map((item) =>
+            item.type === 'tool_call' && item.permissionRequest
+              ? {
+                  ...item,
+                  permissionRequest: {
+                    ...(item.permissionRequest as Record<string, unknown>),
+                    outcome: { outcome: 'selected', optionId: 'answer' },
+                  },
+                }
+              : item
+          ) as SessionHistory['items'],
+        },
+      ];
+      for (const listener of historyListeners) listener();
+      vi.advanceTimersToNextFrame();
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(container.textContent).not.toContain('Which region first?');
+  expect(container.textContent).not.toContain('Which rollout strategy should we pick?');
+  expect(machineOperations).toBe(0);
+});

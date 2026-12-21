@@ -10,8 +10,16 @@ import { fn } from 'storybook/test';
 import { useTranslation } from 'react-i18next';
 import { resolveRevealFileLabel } from '@/lib/session-file-actions';
 import { SessionFileBinaryPreview } from '@/components/sessions/session-file-binary-preview';
-import { SessionFileNoticeCard } from '@/components/sessions/session-file-error-state';
-import { sampleDocx, samplePptx, sampleXlsx } from './fixtures/office-viewer-files';
+import {
+  SessionFileErrorState,
+  SessionFileNoticeCard,
+} from '@/components/sessions/session-file-error-state';
+import {
+  sampleDocx,
+  sampleMultiSheetXlsx,
+  samplePptx,
+  sampleXlsx,
+} from './fixtures/office-viewer-files';
 import type { DocumentSelection } from '@/lib/document-selection';
 import { PendingImageMarkupDialog } from '@/components/sessions/pending-image-markup-dialog';
 
@@ -201,6 +209,13 @@ const acceptSelection = fn((selection: DocumentSelection) => {
   (window as Window & { documentSelection?: DocumentSelection }).documentSelection = selection;
   return true;
 });
+export const XlsxMultiSheetWorkbook: Story = {
+  args: {
+    path: '/tmp/financials.xlsx',
+    bytes: sampleMultiSheetXlsx(),
+    onAddSelectionToChat: acceptSelection,
+  },
+};
 export const PdfSelection: Story = {
   args: { ...PdfDocument.args, onAddSelectionToChat: acceptSelection },
 };
@@ -300,6 +315,19 @@ export const LargeAttachedImageMarkup: Story = {
   render: (_args, { loaded }) => <AttachedImageMarkupStory file={loaded.file} />,
 };
 
+export const FreePreviewLimit: Story = {
+  args: { path: 'recording.wav' },
+  render: () => (
+    <SessionFileErrorState
+      message="too_large"
+      reason="blob-too-large"
+      upgrade={{ limitBytes: 100 * 1024 * 1024, onClick: fn() }}
+      onRetry={fn()}
+      fileActions={{ onCopyPath: fn() }}
+    />
+  ),
+};
+
 function PreviousXlsxFallback() {
   const { t } = useTranslation();
   return (
@@ -353,4 +381,29 @@ export const UnsupportedVideo: Story = {
 
 export const InactiveVideo: Story = {
   args: { path: 'clip.webm', bytes: Uint8Array.of(1), active: false },
+};
+
+// 32 seconds of silent stereo PCM at 48 kHz, larger than one preview response.
+export const WavAudio: Story = {
+  args: { path: 'recording.wav' },
+  loaders: [
+    () => {
+      const length = 32 * 48000 * 4;
+      const bytes = new Uint8Array(44 + length);
+      const header = new DataView(bytes.buffer);
+      bytes.set(new TextEncoder().encode('RIFF    WAVEfmt '));
+      header.setUint32(4, length + 36, true);
+      header.setUint32(16, 16, true);
+      header.setUint16(20, 1, true);
+      header.setUint16(22, 2, true);
+      header.setUint32(24, 48000, true);
+      header.setUint32(28, 48000 * 4, true);
+      header.setUint16(32, 4, true);
+      header.setUint16(34, 16, true);
+      bytes.set(new TextEncoder().encode('data'), 36);
+      header.setUint32(40, length, true);
+      return { bytes };
+    },
+  ],
+  render: (args, { loaded }) => <SessionFileBinaryPreview {...args} bytes={loaded.bytes} />,
 };

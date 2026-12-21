@@ -40,6 +40,9 @@ import {
   verifyLedger,
   writeFile
 } from './e2ee-account-runtime-test-helpers.mjs'
+import { evidenceKeyBundle, possessionDigestOf } from '@lody/e2ee-core/protocol'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 
 void test('passive account inspection never reopens an absent or closed owner', async () => {
   let leases = 0,
@@ -186,7 +189,7 @@ void test('in-place and subframe navigation retain the ledger lease; document na
   await assert.rejects(ipc.status('workspace'), /e2ee_not_open/)
 })
 
-void test('uncertain admission preserves append and reconciliation failures, then accepts verified retry with a bounded ledger handoff', async () => {
+void test('uncertain admission preserves append and reconciliation failures, then accepts verified retry', async () => {
   const sender = Object.assign(new EventEmitter(), {
     id: 17,
     isDestroyed: () => false,
@@ -197,31 +200,28 @@ void test('uncertain admission preserves append and reconciliation failures, the
   const request = { workspaceId: 'workspace', requestId: 'stable-request', recordHex: 'aabb' }
   const submitted = []
   let committed = false
-  // The desktop's verified originals from genesis, handed to the local agent so it
-  // need not replay the same ledger over the network.
-  const ledgerView = (records) => ({
-    status: { length: records.length, position: `p1:workspace:${records.length}:offset:0` },
-    recordsHex: records,
-    recordPositions: records.map((_record, index) => index)
-  })
-  let ledger = ledgerView(['aa', 'bb'])
   const activations = []
-  let activationRefusal
+  // The v2 activation pins (formats-v1 §16.2) the confirmed local pairing returns.
+  const confirmed = {
+    machineId: 'machine',
+    pairingSessionId: '44'.repeat(16),
+    genesisHash: '11'.repeat(32),
+    approverDeviceId: '33'.repeat(32),
+    approverSigningPublicKey: '04' + '33'.repeat(96),
+    checkpointPosition: 0,
+    checkpointHash: '11'.repeat(32),
+    machineDeviceId: '22'.repeat(32)
+  }
   const owner = {
     accountId: 'acc1',
     bootstrap: { deviceCredential: () => Effect.succeed('synthetic-credential') },
     readers: new Map([['workspace', new Set([sender.id])]]),
     host: {
-      ledgerView: () => {
-        if (ledger === null) throw new Error('synthetic ledger export failure')
-        return Effect.succeed(ledger)
-      },
       localPairingContext: () => Effect.succeed({ pairingSessionId: '44'.repeat(16) }),
+      prepareWriterPrefix: () => Effect.succeed(null),
       approveLocalPairing: () => Effect.succeed(request),
       confirmLocalPairing: () =>
-        committed
-          ? Effect.succeed({ genesisHash: '11'.repeat(32), signingPublicKey: '22'.repeat(32) })
-          : Effect.fail(reconciliationFailure)
+        committed ? Effect.succeed(confirmed) : Effect.fail(reconciliationFailure)
     }
   }
   const warnings = []
@@ -240,9 +240,6 @@ void test('uncertain admission preserves append and reconciliation failures, the
             },
             activateLocalE2eeDevice: async (message) => {
               activations.push(JSON.parse(JSON.stringify(message)))
-              const refusal = activationRefusal
-              activationRefusal = undefined
-              if (refusal) throw refusal
             }
           }
         })
@@ -309,39 +306,10 @@ void test('uncertain admission preserves append and reconciliation failures, the
     refreshes.map((options) => options?.keyMode),
     ['distribute', 'full']
   )
+  // The local agent reads the ledger from its pinned genesis; nothing else is handed over.
   assert.deepEqual(activations, [
-    {
-      type: 'activate',
-      accountId: 'acc1',
-      workspaceId: 'workspace',
-      genesisHash: '11'.repeat(32),
-      signingPublicKey: '22'.repeat(32),
-      ledgerRecordsHex: ['aa', 'bb'],
-      ledgerPosition: 'p1:workspace:2:offset:0'
-    }
+    { version: 2, type: 'activate', accountId: 'acc1', workspaceId: 'workspace', ...confirmed }
   ])
-  // Past either IPC bound the handoff is omitted; the agent reads history itself.
-  const handoffs = []
-  for (const records of [
-    Array.from({ length: 2049 }, () => 'aa'),
-    ['aa'.repeat(8192), ...Array.from({ length: 32 }, () => 'bb'.repeat(8192))]
-  ]) {
-    ledger = ledgerView(records)
-    assert.equal((await ipc.admitLocalAgent('workspace', session)).ready, true)
-    handoffs.push(activations.at(-1).ledgerRecordsHex?.length ?? null)
-  }
-  // An older agent's strict schema refuses the fields; it is activated without them.
-  ledger = ledgerView(['aa', 'bb'])
-  activationRefusal = new Error('e2ee_local_agent_unavailable', {
-    cause: new Error('e2ee_invalid_input')
-  })
-  assert.equal((await ipc.admitLocalAgent('workspace', session)).ready, true)
-  handoffs.push(...activations.slice(-2).map((message) => message.ledgerRecordsHex?.length ?? null))
-  assert.deepEqual(handoffs, [null, null, 2, null])
-  // The handoff is optional: a failed ledger export never fails a confirmed admission.
-  ledger = null
-  assert.equal((await ipc.admitLocalAgent('workspace', session)).ready, true)
-  assert.equal(activations.at(-1).ledgerRecordsHex, undefined)
   assert.deepEqual(warnings, [])
 })
 
@@ -378,6 +346,56 @@ void test('a stalled system proxy lookup counts as direct after its bound', asyn
     }
   )
   assert.deepEqual(probes, ['https://relay-a.example', 'https://relay-b.example'])
+})
+
+void test('resolveSystemProxyEnvCached never negative-caches timed-out or failing lookups', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { resolveSystemProxyEnvCached, SYSTEM_PROXY_LOOKUP_TIMEOUT_MS } = await load(
+    './system-proxy-env.ts',
+    { electron: { session: {} }, '@lody/shared/proxy-env': proxyEnv },
+    globalThis.console,
+    {},
+    { process: { env: {} } }
+  )
+  let attempt = 0
+  const resolveProxy = () => {
+    attempt += 1
+    if (attempt === 1) return new Promise(() => {})
+    if (attempt === 2) return Promise.reject(new Error('transient pac failure'))
+    return Promise.resolve('PROXY recovered:8080')
+  }
+
+  const firstPromise = resolveSystemProxyEnvCached(['https://proxy-recover.example'], {
+    resolveProxy
+  })
+  await Promise.resolve()
+  t.mock.timers.tick(SYSTEM_PROXY_LOOKUP_TIMEOUT_MS)
+  assert.deepEqual({ ...(await firstPromise) }, {})
+
+  const second = await resolveSystemProxyEnvCached(['https://proxy-recover.example'], {
+    resolveProxy
+  })
+  assert.deepEqual({ ...second }, {})
+
+  const third = await resolveSystemProxyEnvCached(['https://proxy-recover.example'], {
+    resolveProxy
+  })
+  assert.deepEqual(
+    { ...third },
+    {
+      HTTP_PROXY: 'http://recovered:8080',
+      HTTPS_PROXY: 'http://recovered:8080',
+      ALL_PROXY: 'http://recovered:8080',
+      NO_PROXY: proxyEnv.DEFAULT_NO_PROXY
+    }
+  )
+  // Authoritative result is now cached and isolated from caller mutation.
+  third.HTTP_PROXY = 'http://mutated:9999'
+  const fourth = await resolveSystemProxyEnvCached(['https://proxy-recover.example'], {
+    resolveProxy
+  })
+  assert.equal(attempt, 3)
+  assert.equal(fourth.HTTP_PROXY, 'http://recovered:8080')
 })
 
 void test('a cold iroh open waiting on the system proxy never holds other workspaces', async () => {
@@ -449,6 +467,7 @@ void test('quit retains a supervisor whose stop failed so recovery retries the s
     {
       electron: { app: {}, powerSaveBlocker: {} },
       '../platform': { mainPlatformKind: 'cloud' },
+      '../native-engine-switch': { nativeEngineDaemonEnv: () => ({}) },
       '@lody/shared/node/installation-profile': { getLodyDataDir: () => '/synthetic-data' },
       '@lody/shared/node/local-cli-host-lease': {
         getLocalCliHostEndpoint: () => '/synthetic-host'
@@ -464,6 +483,7 @@ void test('quit retains a supervisor whose stop failed so recovery retries the s
       './system-proxy-env': {},
       '../desktop-log': {},
       '../desktop-log-core': {},
+      '../utils': await import('../utils.ts'),
       './desktop-execution-host': {},
       './local-session-control-budget': {}
     },
@@ -501,6 +521,7 @@ void test('local pairing timeout remains an unknown outcome and does not poison 
   const { CliService } = await load('./cli-service.ts', {
     electron: { app: {}, powerSaveBlocker: {} },
     '../platform': { mainPlatformKind: 'cloud' },
+    '../native-engine-switch': { nativeEngineDaemonEnv: () => ({}) },
     '@lody/shared/node/installation-profile': { getLodyDataDir: () => '/synthetic-data' },
     '@lody/shared/node/local-cli-host-lease': { getLocalCliHostEndpoint: () => '/synthetic-host' },
     '@lody/shared/node/local-ipc': { getLocalDaemonRunFilePath: () => '/synthetic-run' },
@@ -514,6 +535,7 @@ void test('local pairing timeout remains an unknown outcome and does not poison 
     './system-proxy-env': {},
     '../desktop-log': {},
     '../desktop-log-core': {},
+    '../utils': await import('../utils.ts'),
     './desktop-execution-host': {},
     './local-session-control-budget': {}
   })
@@ -873,6 +895,182 @@ void test('confirmed identity reopens offline after restart, matches bearer or c
   assert.equal(new AuthService().getCachedSessionIdentity(bearer('other-token')).userId, null)
 })
 
+void test('offline identity survives CLI cookie bootstrap and matches the signed session cookie', async () => {
+  const storage = new Map()
+  const offlineAuthIdentity = makeOfflineAuthIdentityCache({
+    get: (key) => storage.get(key),
+    set: (key, value) => storage.set(key, value),
+    delete: (key) => storage.delete(key)
+  })
+  const signedCookie = `better-auth.session_token=${encodeURIComponent('raw-token.synthetic+sig/=')}`
+  let cookie = ''
+  let offline = false
+  const { AuthService } = await load(
+    './auth-service.ts',
+    {
+      electron: { app: {}, safeStorage: {}, shell: {} },
+      '../auth': {
+        offlineAuthIdentity,
+        authClient: {
+          getCookie: () => cookie,
+          getSession: async () => {
+            if (offline) throw new Error('synthetic offline')
+            return { data: { user: { id: 'acc1' }, session: { token: 'raw-token' } } }
+          },
+          signOut: async () => {}
+        }
+      },
+      '../posthog-error-reporting': {},
+      './desktop-login': {
+        DesktopLogin: class {
+          cancel() {}
+        }
+      },
+      '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '@lody/shared/electron-ipc': {}
+    },
+    { warn: () => {} }
+  )
+  await new AuthService().getSession()
+  offline = true
+  cookie = signedCookie
+  assert.equal(new AuthService().getCachedSessionIdentity().userId, 'acc1')
+  const restarted = new AuthService()
+  const bearer = { fetchOptions: { headers: { Authorization: 'Bearer raw-token' } } }
+  assert.equal(restarted.getCachedSessionIdentity(bearer).userId, 'acc1')
+  cookie = `better-auth.session_token=${encodeURIComponent('other-token.synthetic-sig')}`
+  assert.equal(
+    JSON.stringify(await restarted.getBootstrapSession()),
+    JSON.stringify({ token: 'other-token.synthetic-sig', userId: null })
+  )
+  cookie = ''
+  assert.equal(restarted.getCachedSessionIdentity().userId, 'acc1')
+  assert.equal(await restarted.getBootstrapSession(), null)
+  assert.equal(restarted.getCachedSessionIdentity().userId, 'acc1')
+})
+
+void test('getSessionToken forwards AbortSignal to authClient.getSession and aborts without falling back', async () => {
+  const storage = new Map()
+  const offlineAuthIdentity = makeOfflineAuthIdentityCache({
+    get: (key) => storage.get(key),
+    set: (key, value) => storage.set(key, value),
+    delete: (key) => storage.delete(key)
+  })
+  let authRequestAborted = false
+  let sessionEntered
+  const entered = new Promise((resolve) => {
+    sessionEntered = resolve
+  })
+  const { AuthService } = await load(
+    './auth-service.ts',
+    {
+      electron: { app: {}, safeStorage: {}, shell: {} },
+      '../auth': {
+        offlineAuthIdentity,
+        authClient: {
+          getCookie: () => 'better-auth.session_token=fallback-cookie-token',
+          getSession: async (options) => {
+            sessionEntered()
+            const sig = options?.fetchOptions?.signal
+            return await new Promise((_resolve, reject) => {
+              sig?.addEventListener(
+                'abort',
+                () => {
+                  authRequestAborted = true
+                  reject(new DOMException('Aborted', 'AbortError'))
+                },
+                { once: true }
+              )
+            })
+          },
+          signOut: async () => {}
+        }
+      },
+      '../posthog-error-reporting': {},
+      './desktop-login': {
+        DesktopLogin: class {
+          cancel() {}
+        }
+      },
+      '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '@lody/shared/electron-ipc': {}
+    },
+    { warn: () => {} }
+  )
+  const service = new AuthService()
+  const controller = new AbortController()
+  const pending = service.getSessionToken(undefined, controller.signal)
+  await entered
+  controller.abort()
+  await assert.rejects(pending)
+  assert.equal(authRequestAborted, true)
+
+  let fallbackAborted = false
+  let fallbackEntered
+  const waitFallback = new Promise((resolve) => {
+    fallbackEntered = resolve
+  })
+  let calls = 0
+  const { AuthService: FallbackAuthService } = await load(
+    './auth-service.ts',
+    {
+      electron: { app: {}, safeStorage: {}, shell: {} },
+      '../auth': {
+        offlineAuthIdentity,
+        authClient: {
+          getCookie: () => 'better-auth.session_token=fallback-cookie-token',
+          getSession: async (options) => {
+            calls++
+            if (calls === 1) return { data: null }
+            fallbackEntered()
+            const sig = options?.fetchOptions?.signal
+            return await new Promise((_resolve, reject) => {
+              sig?.addEventListener(
+                'abort',
+                () => {
+                  fallbackAborted = true
+                  reject(new DOMException('Aborted', 'AbortError'))
+                },
+                { once: true }
+              )
+            })
+          },
+          signOut: async () => {}
+        }
+      },
+      '../posthog-error-reporting': {},
+      './desktop-login': {
+        DesktopLogin: class {
+          cancel() {}
+        }
+      },
+      '../platform': { desktopInstallationProfile: { releaseChannel: 'stable' } },
+      '@lody/shared/electron-ipc': {}
+    },
+    { warn: () => {} }
+  )
+  const fallbackService = new FallbackAuthService()
+  const fallbackController = new AbortController()
+  const fallbackPending = fallbackService.getSessionToken(undefined, fallbackController.signal)
+  await waitFallback
+  fallbackController.abort()
+  await assert.rejects(fallbackPending)
+  assert.equal(fallbackAborted, true)
+})
+
+void test('a masked host failure logs only its short code', async () => {
+  const { api, warnings } = await account()
+  await assert.rejects(
+    api.withDesktopE2eeAccount(() => Effect.fail(new Error('e2ee_not_open'))),
+    /^Error: e2ee_host_operation_failed$/
+  )
+  assert.equal(
+    JSON.stringify(warnings),
+    JSON.stringify([['[E2EE] masked failure', { code: 'not_open' }]])
+  )
+  await api.closeDesktopE2eeAccount()
+})
+
 void test('confirmed identity changes release old custody without waiting for another E2EE request', async () => {
   const { api, publishIdentity } = await account()
   const released = Promise.withResolvers()
@@ -963,7 +1161,7 @@ void test('a window reopening a workspace whose previous reader is still drainin
   assert.equal((await owner.ipc.ledgerView(f.workspaceId)).status.genesisHash, before.genesisHash)
 })
 
-void test('personal join IPC bridges the control-page observation outside the account lock and retains an offline proof', async (t) => {
+void test('personal join IPC verifies checkpoint join and enforces observed head continuity offline', async (t) => {
   const f = await personalJoinFixture(t)
   const first = await f.open('first')
   await first.create()
@@ -975,38 +1173,49 @@ void test('personal join IPC bridges the control-page observation outside the ac
     length: before.length
   }
   const offer = await first.ipc.personalPairingOffer(f.workspaceId)
+  assert.equal(offer.checkpointPosition, 0)
+  assert.equal(offer.checkpointHash, before.genesisHash)
   await second.ipc.preparePersonalJoin(offer)
-  const invitation = await f.admit(first, second, offer)
-  await Effect.runPromise(
-    second.bootstrap.acceptPersonalJoin(f.workspaceId, invitation.invitationHex)
-  )
-  // Reproduce the claim's native open before the renderer supplies its old control-page point.
-  await second.ipc.open(f.workspaceId)
+  await f.admit(first, second, offer)
+  const claimed = await second.ipc.claimPersonalJoin(f.workspaceId, offer.pairingSessionId)
+  assert.equal(claimed.status, 'admitted')
   await second.ipc.close(f.workspaceId)
-  await assert.rejects(second.ipc.open(f.workspaceId, observed), /unauthorized history/)
-  assert.equal(second.readers.has(f.workspaceId), false)
-  const ledger = await Effect.runPromise(first.host.ledgerView(f.workspaceId))
-  f.client.history = () =>
-    f.remote(() => ({
-      workspaceId: f.workspaceId,
-      genesisHash: before.genesisHash,
-      startIndex: 0,
-      recordsHex: ledger.recordsHex,
-      checkpoint: { length: ledger.status.length, headHash: ledger.status.headHash },
-      position: `p1:${f.workspaceId}:${ledger.status.length}:source:0`,
-      nextCursor: null
-    }))
-  assert.equal((await second.ipc.open(f.workspaceId, observed)).length, 2)
+  assert.equal((await second.ipc.open(f.workspaceId, observed)).length, 3)
   assert.equal(second.readers.get(f.workspaceId).get(23), 1)
   await second.close()
   second = await f.open('second')
   f.client.history = () => Effect.die('offline reopen must use retained proof')
-  assert.equal((await second.ipc.open(f.workspaceId, observed)).length, 2)
+  assert.equal((await second.ipc.open(f.workspaceId, observed)).length, 3)
   await assert.rejects(
     second.ipc.open(f.workspaceId, { ...observed, headHash: '00'.repeat(32) }),
     (error) => error.code === 'local-evidence-conflict'
   )
   assert.equal(second.readers.get(f.workspaceId).get(23), 1)
+})
+
+void test('personal join IPC fails closed on upgrade-required without locking out retry after upgrade', async (t) => {
+  const f = await personalJoinFixture(t)
+  const first = await f.open('first')
+  await first.create()
+  const second = await f.open('second')
+  const offer = await first.ipc.personalPairingOffer(f.workspaceId)
+  await second.ipc.preparePersonalJoin(offer)
+  await f.admit(first, second, offer)
+  const workingJoinSource = f.client.joinSource
+  f.client.joinSource = () => ({
+    readRecords: () =>
+      Effect.fail(Object.assign(new Error('e2ee_upgrade-required'), { code: 'upgrade-required' })),
+    readSnapshot: () => Effect.fail(new Error('unexpected snapshot read'))
+  })
+  await assert.rejects(
+    second.ipc.claimPersonalJoin(f.workspaceId, offer.pairingSessionId),
+    /e2ee_upgrade-required/
+  )
+  assert.ok(await second.ipc.pendingPersonalJoin(f.workspaceId))
+  f.client.joinSource = workingJoinSource
+  const claimed = await second.ipc.claimPersonalJoin(f.workspaceId, offer.pairingSessionId)
+  assert.equal(claimed.status, 'admitted')
+  assert.equal((await second.ipc.open(f.workspaceId)).length, 3)
 })
 
 void test('cold renderer marker recovery reads the real IPC boundary without granting status access', async (t) => {
@@ -1319,7 +1528,7 @@ void test('an immutable published session for another recipient retires only the
     const renewed = await Effect.runPromise(third.bootstrap.preparePersonalJoin(next))
     assert.equal(result.signingPublicKey, original.signingPublicKey)
     assert.equal(renewed.credentialHash, original.credentialHash)
-    assert.equal(f.rows.get(offer.pairingSessionId).status, 'published')
+    assert.equal(f.rows.get(offer.pairingSessionId).status, 'admitted')
     f.db(third, 'creations.sqlite', (db) => {
       const archived = db
         .prepare('SELECT request_hex FROM retired_personal_joins WHERE workspace_id=?')
@@ -1350,7 +1559,7 @@ void test('a pin-only recipient reconciles a foreign published request and accep
   const device = await Effect.runPromise(third.custody.openDevice(genesis))
   const publicKey = Buffer.from(device.publicKey.toBytes()).toString('hex')
   const credential = await Effect.runPromise(
-    third.custody.deviceCredential(genesis, device.publicKey)
+    third.custody.deviceCredential(genesis, device.deviceId)
   )
   f.db(third, 'creations.sqlite', (db) => db.exec('DROP TRIGGER synthetic_request_block'))
   await f.admit(first, second, offer)
@@ -1364,10 +1573,10 @@ void test('a pin-only recipient reconciles a foreign published request and accep
   assert.equal(result.signingPublicKey, publicKey)
   const reopened = await Effect.runPromise(third.custody.openDevice(genesis))
   assert.equal(
-    await Effect.runPromise(third.custody.deviceCredential(genesis, reopened.publicKey)),
+    await Effect.runPromise(third.custody.deviceCredential(genesis, reopened.deviceId)),
     credential
   )
-  assert.equal(f.rows.get(offer.pairingSessionId).status, 'published')
+  assert.equal(f.rows.get(offer.pairingSessionId).status, 'admitted')
   f.db(third, 'creations.sqlite', (db) => {
     const archived = db
       .prepare('SELECT pin,request_hex FROM retired_personal_joins WHERE workspace_id=?')
@@ -1423,6 +1632,7 @@ void test('a proven lost approval renews its offer and the same recipient can ca
   )
   const competing = await Effect.runPromise(third.bootstrap.preparePersonalJoin(offer))
   const material = JSON.parse(Buffer.from(competing.requestHex, 'hex').toString())
+  const evidence = new Uint8Array(Buffer.from(material.possessionEvidence, 'hex'))
   const ledger = await Effect.runPromise(first.host.ledgerView(f.workspaceId))
   const records = ledger.recordsHex.map((value) => Buffer.from(value, 'hex'))
   const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(offer.genesisHash, 'hex')))
@@ -1437,21 +1647,14 @@ void test('a proven lost approval renews its offer and the same recipient can ca
   const winner = await Effect.runPromise(
     signLedgerRecord(
       Result.getOrThrow(
-        prepareLedgerCommand(view, signer.publicKey, {
+        prepareLedgerCommand(view, Result.getOrThrow(Bytes.deviceId(signer.deviceId)), {
           _tag: 'AdmitDevice',
           kind: 'personal',
-          signingPublicKey: Result.getOrThrow(
-            Bytes.signingPublicKey(Buffer.from(material.signingPublicKey, 'hex'))
-          ),
-          encryptionPublicKey: Result.getOrThrow(
-            Bytes.encryptionPublicKey(Buffer.from(material.encryptionPublicKey, 'hex'))
-          ),
-          possessionSignature: Result.getOrThrow(
-            Bytes.signature(Buffer.from(material.possessionSignature, 'hex'))
-          )
+          keyBundle: Result.getOrThrow(evidenceKeyBundle(evidence)),
+          possessionDigest: possessionDigestOf(evidence)
         })
       ),
-      signer
+      signer.ledgerSigner
     )
   )
   assert.notEqual(Buffer.from(winner).toString('hex'), losing.recordHex)
@@ -1468,7 +1671,7 @@ void test('a proven lost approval renews its offer and the same recipient can ca
   assert.equal(renewed.credentialHash, original.credentialHash)
 })
 
-void test('a snapshot-joined approver cancels another recipient without retiring its own origin and retains genuine cleanup causes', async (t) => {
+void test('a checkpoint-joined approver cancels another recipient without retiring its own origin and retains genuine cleanup causes', async (t) => {
   const f = await personalJoinFixture(t)
   const first = await f.open('first')
   await first.create()
@@ -1476,10 +1679,8 @@ void test('a snapshot-joined approver cancels another recipient without retiring
   const third = await f.open('third')
   const offer = await first.ipc.personalPairingOffer(f.workspaceId)
   await second.ipc.preparePersonalJoin(offer)
-  const invitation = await f.admit(first, second, offer)
-  await Effect.runPromise(
-    second.bootstrap.acceptPersonalJoin(f.workspaceId, invitation.invitationHex)
-  )
+  const joined = await f.admit(first, second, offer)
+  await Effect.runPromise(second.bootstrap.acceptPersonalCheckpoint(f.workspaceId, joined))
   await second.attach()
   const preservedOrigin = JSON.stringify(
     await Effect.runPromise(second.bootstrap.creationFor(f.workspaceId))
@@ -1585,12 +1786,12 @@ void test('isolated desktop workspace reset archives real custody and journals, 
     /e2ee_missing-binding/
   )
   const replacement = await create('first')
-  assert.notEqual(replacement.signingPublicKey, first.signingPublicKey)
+  assert.notEqual(replacement.deviceId, first.deviceId)
   await api.resetDesktopE2eeIdentity({ workspaceId: 'first', resetId })
   assert.equal(
     (await api.withDesktopE2eeAccount((owner) => owner.host.localPairingContext('first'), 'first'))
-      .frontendSigningPublicKey,
-    replacement.signingPublicKey
+      .approverDeviceId,
+    replacement.deviceId
   )
   // A permanently unavailable OS protector never selects file protection. Recovery
   // can archive without opening custody, and later native availability allows joining.
@@ -1619,8 +1820,8 @@ void test('isolated desktop workspace reset archives real custody and journals, 
   await api.resetDesktopE2eeIdentity({ workspaceId: 'first', resetId })
   assert.equal(
     (await api.withDesktopE2eeAccount((owner) => owner.host.localPairingContext('first'), 'first'))
-      .frontendSigningPublicKey,
-    afterAccountReset.signingPublicKey
+      .approverDeviceId,
+    afterAccountReset.deviceId
   )
 })
 
@@ -1755,13 +1956,94 @@ void test('workspace-scoped cold identity IPC composes with isolated custody wit
   assert.equal(management.devices.find((entry) => entry.self).key, first.signingPublicKey)
   await ipc.updateKeys('workspace')
   await ipc.revokeDevice('workspace', sibling.signingPublicKey)
+  assert.equal(management.devices.find((entry) => entry.self).mayRevokeAndRotate, false)
+  await assert.rejects(ipc.revokeDeviceAndRotate('workspace', 'not-a-key'), /e2ee_invalid-input/)
+  await ipc.revokeDeviceAndRotate('workspace', sibling.signingPublicKey)
   await ipc.readIdentity({ accountId: 'acc1', workspaceId: 'workspace' })
   assert.equal((await ipc.status('workspace')).genesisHash, first.creation.genesisHashHex)
   await ipc.close('workspace')
 })
 
+void test('every management command that publishes an epoch distributes it to remaining recipients', async () => {
+  const sender = Object.assign(new EventEmitter(), {
+    id: 19,
+    isDestroyed: () => false,
+    send: () => {}
+  })
+  let epoch = 0
+  // Per command: the native outcome and whether its run published a new epoch.
+  let next = { outcome: 'Committed', publishes: false }
+  const owner = {
+    accountId: 'acc1',
+    bootstrap: { deviceCredential: () => Effect.succeed('synthetic-credential') },
+    readers: new Map([['workspace', new Set([sender.id])]]),
+    host: {
+      status: () => Effect.sync(() => ({ epoch })),
+      manage: () =>
+        Effect.sync(() => {
+          if (next.publishes) epoch++
+          return next.outcome
+        })
+    }
+  }
+  const { E2eeIpc } = await load('../ipc/services/e2ee-ipc.ts', {
+    '../ipc-service-deps': { getIpcServiceDeps: () => ({}) },
+    '../product-window-ipc-service': { ProductWindowIpcService: class {} },
+    'electron-ipc-decorator': {
+      IpcMethod: () => (_target, _name, descriptor) => descriptor,
+      getIpcContext: () => ({ event: { sender } })
+    },
+    '../../platform': { isLocalPlatform: () => false },
+    '../../services/e2ee-bootstrap.mjs': {},
+    '../../services/e2ee-account-runtime': {
+      withDesktopE2eeAccount: (work) => Effect.runPromise(work(owner)),
+      runDesktopE2eeOperation: (_accountId, work) => Effect.runPromise(work),
+      peekDesktopE2eeReader: (_workspaceId, _reader, work) => Effect.runPromise(work(owner)),
+      desktopE2eeCloudClient: async () => ({ accountId: 'acc1', client: {} })
+    },
+    '../assert-sender': { assertProductWindowSender: () => {} }
+  })
+  const ipc = new E2eeIpc()
+  const rounds = []
+  ipc.refreshLedger = async (_workspaceId, options) => {
+    rounds.push(options.keyMode)
+  }
+  const run = async (publishes, call, outcome = 'Committed') => {
+    next = { outcome, publishes }
+    rounds.length = 0
+    await call()
+    return [...rounds]
+  }
+  const member = 'ab'.repeat(16)
+  const device = 'cd'.repeat(32)
+  assert.deepEqual(await run(true, () => ipc.updateKeys('workspace')), ['distribute'])
+  assert.deepEqual(await run(true, () => ipc.revokeDeviceAndRotate('workspace', device)), [
+    'distribute'
+  ])
+  assert.deepEqual(
+    await run(true, () => ipc.manage('workspace', { type: 'revokeCloudMachine', target: device })),
+    ['distribute']
+  )
+  // An explicit rotate whose epoch was already published still offers the round.
+  assert.deepEqual(await run(false, () => ipc.updateKeys('workspace')), ['distribute'])
+  // Membership/device commands publish no epoch themselves...
+  assert.deepEqual(await run(false, () => ipc.revokeDevice('workspace', device)), [])
+  assert.deepEqual(await run(false, () => ipc.removeMember('workspace', member)), [])
+  assert.deepEqual(await run(false, () => ipc.setMemberRole('workspace', member, 'admin')), [])
+  assert.deepEqual(await run(false, () => ipc.transferOwnership('workspace', member)), [])
+  // ...but each first finishes a rotation an interrupted command left pending.
+  assert.deepEqual(await run(true, () => ipc.removeMember('workspace', member)), ['distribute'])
+  assert.deepEqual(await run(true, () => ipc.revokeDevice('workspace', device)), ['distribute'])
+  // A lost CAS publishes nothing and reports the conflict without a round.
+  await assert.rejects(
+    run(false, () => ipc.updateKeys('workspace'), 'Conflict'),
+    /e2ee_management_conflict/
+  )
+  assert.deepEqual(rounds, [])
+})
+
 void test('real preload bridge admits only confirmed trusted reset IPC and archives native originals', async (t) => {
-  const { api } = await nativeAccountFixture(t)
+  const { api, identity } = await nativeAccountFixture(t)
   const first = await createAccountWorkspace(api, 'workspace')
   const sender = Object.assign(new EventEmitter(), {
     id: 18,
@@ -1772,6 +2054,7 @@ void test('real preload bridge admits only confirmed trusted reset IPC and archi
   const { E2eeIpc } = await load('../ipc/services/e2ee-ipc.ts', {
     '../ipc-service-deps': {
       getIpcServiceDeps: () => ({
+        authService: { getCachedSessionIdentity: () => ({ ...identity }) },
         cliService: {
           getLocalMachineId: async () => 'machine',
           resetLocalE2eeIdentity: async () => {}
@@ -1928,7 +2211,7 @@ void test('prepareDispatch confirms access loss after its reader closes through 
                         false
                       )
                       assert.notEqual(nextCredential, retainedCredential)
-                      assert.notEqual(replacement.signingPublicKey, first.signingPublicKey)
+                      assert.notEqual(replacement.deviceId, first.deviceId)
                       await ipc.close(workspaceId)
                       const cached = await api.withDesktopE2eeAccount(
                         (owner) => owner.host.inspectCachedState(workspaceId, 'synthetic-machine'),
@@ -2042,4 +2325,146 @@ void test('prepareDispatch confirms access loss after its reader closes through 
       await assert.rejects(ipc.status('workspace'))
     })
   }
+})
+
+void test('single-workspace owner close leaves sibling encrypted workspaces attached, while account switch and sign-out detach them', async (t) => {
+  const nativeWorkspaces = await import('./native-encrypted-workspaces.ts')
+  const directory = await mkdtemp(join(tmpdir(), 'desktop-native-detach-scope-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const lost = []
+  const closed = []
+  const off = nativeWorkspaces.onNativeAccessLost((workspaceId) => lost.push(workspaceId))
+  t.after(() => off())
+  const { api, notifyIdentity, publishIdentity } = await account({
+    directory,
+    identityStorage,
+    nativeWorkspaces,
+    custody: (path) =>
+      Effect.succeed({
+        directory: path
+      }),
+    bootstrap: () => Effect.succeed({}),
+    host: () => Effect.succeed({ beginCloseWorkspace: () => Effect.succeed(Effect.void) })
+  })
+  t.after(() => api.closeDesktopE2eeAccount())
+  await api.withDesktopE2eeAccount(() => Effect.void, 'ws-a')
+  await api.withDesktopE2eeAccount(() => Effect.void, 'ws-b')
+  nativeWorkspaces.rememberNativeWorkspace(
+    'ws-a',
+    'acc1',
+    Promise.resolve({ close: () => closed.push('ws-a') })
+  )
+  nativeWorkspaces.rememberNativeWorkspace(
+    'ws-b',
+    'acc1',
+    Promise.resolve({ close: () => closed.push('ws-b') })
+  )
+  await api.resetDesktopE2eeIdentity({ workspaceId: 'ws-b', resetId: randomUUID() })
+  await Promise.resolve()
+  assert.deepEqual(lost, ['ws-b'])
+  assert.deepEqual(closed, ['ws-b'])
+  assert.ok(nativeWorkspaces.attachedNativeWorkspace('ws-a', 'acc1'))
+  assert.equal(nativeWorkspaces.attachedNativeWorkspace('ws-b', 'acc1'), undefined)
+
+  nativeWorkspaces.rememberNativeWorkspace(
+    'ws-unopened',
+    'acc1',
+    Promise.resolve({ close: () => closed.push('ws-unopened') })
+  )
+  await api.resetDesktopE2eeIdentity({ workspaceId: 'ws-unopened', resetId: randomUUID() })
+  await Promise.resolve()
+  assert.equal(nativeWorkspaces.attachedNativeWorkspace('ws-unopened', 'acc1'), undefined)
+  assert.deepEqual(closed, ['ws-b', 'ws-unopened'])
+
+  const epochBeforeSameUserRefresh = nativeWorkspaces.nativeWorkspaceEpoch('ws-a')
+  notifyIdentity()
+  assert.equal(nativeWorkspaces.nativeWorkspaceEpoch('ws-a'), epochBeforeSameUserRefresh)
+
+  publishIdentity('acc2')
+  await Promise.resolve()
+  assert.deepEqual([...new Set(lost)], ['ws-b', 'ws-unopened', 'ws-a'])
+  assert.deepEqual(closed, ['ws-b', 'ws-unopened', 'ws-a'])
+  assert.equal(nativeWorkspaces.attachedNativeWorkspace('ws-a', 'acc1'), undefined)
+
+  nativeWorkspaces.rememberNativeWorkspace(
+    'ws-c',
+    'acc2',
+    Promise.resolve({ close: () => closed.push('ws-c') })
+  )
+  await api.closeDesktopE2eeAccount()
+  await Promise.resolve()
+  assert.deepEqual([...new Set(lost)], ['ws-b', 'ws-unopened', 'ws-a', 'ws-c'])
+  assert.equal(nativeWorkspaces.attachedNativeWorkspace('ws-c', 'acc2'), undefined)
+  assert.deepEqual(closed, ['ws-b', 'ws-unopened', 'ws-a', 'ws-c'])
+})
+
+void test('E2eeIpc.close emits single-sender workspace close while sibling readers remain and detaches when the last reader leaves', async (t) => {
+  const nativeWorkspaces = await import('./native-encrypted-workspaces.ts')
+  const senderClosed = []
+  const detached = []
+  const offSender = nativeWorkspaces.onNativeSenderWorkspaceClosed((senderId, workspaceId) =>
+    senderClosed.push(`${senderId}:${workspaceId}`)
+  )
+  const offLost = nativeWorkspaces.onNativeAccessLost((workspaceId) => detached.push(workspaceId))
+  t.after(() => {
+    offSender()
+    offLost()
+  })
+  const senderA = Object.assign(new EventEmitter(), {
+    id: 101,
+    isDestroyed: () => false,
+    send: () => {}
+  })
+  const senderB = Object.assign(new EventEmitter(), {
+    id: 102,
+    isDestroyed: () => false,
+    send: () => {}
+  })
+  let activeSender = senderA
+  const { api, directory } = await nativeAccountFixture(
+    t,
+    identityStorage,
+    undefined,
+    nativeWorkspaces
+  )
+  await createAccountWorkspace(api, 'ws-multi')
+  const { E2eeIpc } = await load('../ipc/services/e2ee-ipc.ts', {
+    electron: { app: { getPath: () => directory }, BrowserWindow: {}, dialog: {} },
+    'electron-ipc-decorator': {
+      IpcMethod: () => (_target, _name, descriptor) => descriptor,
+      getIpcContext: () => ({ event: { sender: activeSender } })
+    },
+    '../product-window-ipc-service': { ProductWindowIpcService: class {} },
+    '../../platform': { isLocalPlatform: () => false },
+    '../ipc-service-deps': {
+      getIpcServiceDeps: () => ({
+        authService: {
+          getCachedSessionIdentity: () => ({ userId: 'acc1', generation: 1 }),
+          subscribeCachedSessionIdentity: () => () => {}
+        }
+      })
+    },
+    '../../services/e2ee-bootstrap.mjs': {},
+    '../../services/e2ee-account-runtime': {
+      ...api,
+      desktopE2eeCloudClient: async () => ({ accountId: 'acc1', client: {} })
+    },
+    '../../services/native-encrypted-workspaces': nativeWorkspaces,
+    '../assert-sender': { assertProductWindowSender: () => {} }
+  })
+  const ipc = new E2eeIpc()
+  activeSender = senderA
+  await ipc.open('ws-multi')
+  activeSender = senderB
+  await ipc.open('ws-multi')
+
+  activeSender = senderA
+  await ipc.close('ws-multi')
+  assert.deepEqual(senderClosed, ['101:ws-multi'])
+  assert.deepEqual(detached, [])
+
+  activeSender = senderB
+  await ipc.close('ws-multi')
+  assert.deepEqual(senderClosed, ['101:ws-multi'])
+  assert.deepEqual([...new Set(detached)], ['ws-multi'])
 })

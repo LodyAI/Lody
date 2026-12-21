@@ -9,18 +9,23 @@ callback and HTTP streams. The deprecated Promise facade connects the existing
 SessionManager and local Machine RPC to this native Effect service. Shutdown stops
 sessions before closing the service.
 
-The system credential store uses `@napi-rs/keyring` (Keychain, Credential Manager,
-or Linux Secret Service), with no plaintext fallback. Discovery checks an actual
-Bearer challenge and validates protected-resource and issuer metadata before
-reporting OAuth support. Authorization opens only after a user action, uses PKCE,
-and discards state/code/verifier on completion, cancellation or ten-minute expiry.
-Provider consent and secure-store availability remain provider/host dependent.
+Local credentials are stored in owner-only private files under `<LodyDataDir>/mcp-auth`
+(`0700` directory, `0600` atomic files, non-symlink verification, Windows owner-only DACL),
+using a deterministic SHA-256 filename mapping shared between the TypeScript CLI and Rust
+daemon. Discovery checks an actual Bearer challenge and validates protected-resource and
+issuer metadata before reporting OAuth support. Authorization opens only after a user action,
+uses PKCE, and discards state/code/verifier on completion, cancellation or ten-minute expiry.
+Provider consent remains provider/host dependent.
 
 Selected HTTP servers receive per-runtime loopback connections. Agents get a local
 capability rather than upstream credentials; Linux also verifies socket ownership.
 Unlike the built-in Lody MCP host, this relay preserves upstream GET/SSE streaming.
 It forwards only MCP protocol headers, rejects redirects, bounds requests/queues,
-and sanitizes failures. Session retirement and sign-out close these connections.
+and sanitizes failures. A runtime reuses its connection only for the same resolved
+URL and headers, and always reports the current server name; a changed target gets a
+new connection, and runtime release closes them all. Session retirement closes these
+connections; local configure and sign-out close only the CLI account's own, so
+another account's relay, which never carries those credentials, stays open.
 Stdio credentials go only to the selected local process environment. A requester
 change retires an MCP-bearing Session before another user can reuse its processes.
 
@@ -37,19 +42,38 @@ and lifecycle decisions behind them; it does not introduce additional requiremen
 
 ## Command help
 
-`lody_help({command: "lody_session_create"})` returns that command's complete
-description and input JSON Schema. `lody_help({})` lists command names and summaries.
-Help serves only bundled registrations; a command argument never selects files,
-URLs, machine state or another conversation. It executes no target command and
-changes no permissions.
+`lody_help` serves bundled registrations in three forms
+([decision](../../../../.agents/notes/implemented/feature/2026-12-01-mcp-help-on-demand.md)):
 
-[Tool help registration](tool-help.ts) preserves the original validators and
-callbacks. Tool discovery publishes only the purpose summary and a slim input
-schema: every type, enum, bound and required list, plus the short phrase on each
-top-level argument. Prose on nested fields (batch items, work contexts, unions),
-`$schema`, and generated patterns already named by a `format` are left to help, which
-returns the full description and complete schema kept once per registration.
-Validation always uses the original schema.
+- `lody_help({command})` is the default: the command's semantic description, the
+  nested field notes the catalog omits (`fields`, keyed by path such as
+  `workContext<github>.branch`), and the names of its `sections`. An action tool lists
+  every action with a one-line field summary instead.
+- `detail: "full"` adds a TypeScript-like `signature`: one line per field with its
+  bounds and description, and schemas titled with Zod `meta({ title })` written once as
+  named types. `action` narrows either form to one action.
+- `section: "batch"` or `"legacy"` returns that section's guidance and the signature of
+  the fields marked with it. Neither the default form nor the full signature includes
+  legacy fields.
+
+`lody_help({})` lists command names and summaries. A command argument never selects
+files, URLs, machine state or another conversation; help executes no target command
+and changes no permissions.
+
+Zod stays the only source. [Tool help registration](tool-help.ts) preserves the
+original validators and callbacks, and [tool-signature.ts](tool-signature.ts) renders
+help from Zod's JSON output. Tool discovery publishes only the purpose summary and a
+slim input schema: every type, enum, bound and required list, plus the short phrase on
+each top-level argument. Prose on nested fields, `$schema`, `title` and generated
+patterns already named by a `format` are left to help. A field marked with
+`HELP_SECTION_KEY: "legacy"` is not published at all, and one marked with
+`CATALOG_COLLAPSE_KEY` publishes only its type, bound and phrase. Discovery also
+normalizes non-nullable multi-type `type` arrays into `anyOf` and drops boolean `const`
+keywords for stricter MCP-to-model FunctionDeclaration converters. Validation always
+uses the original schema, so unpublished legacy fields and collapsed batch items keep
+their complete checks. A coverage test requires every field description to stay
+reachable from the catalog, default help or a section.
+
 Each registration supplies an explicit purpose summary, independent of its display
 title. Agents see these summaries in the tool list before reading help, and
 `lody_help({})` uses the same summaries. The short purpose distinguishes commands
@@ -58,18 +82,18 @@ results, and cancelling a current turn versus cancelling an Operation.
 The same path covers Session/catalog, Schedule, automation, preview and upload
 tools. Skills keep their existing resource-loading path.
 
-Server instructions and the Lody prompt require reading successful command-specific
-help before execution; tool descriptions no longer repeat the rule, which cost about
-4 KB across the catalog (see [catalog size](#catalog-size)). The index alone does not satisfy this rule,
-and the agent must not run help and the command in parallel. Already-read full help
-may be reused while it remains in context; after compaction or loss, read it again.
-This is an agent instruction,
-not a persisted read-receipt or execution gate: stateless HTTP requests do not
-share read state, and help does not block an otherwise valid operation. Tests verify
-the MCP documentation/validation boundary; they do not prove model adherence.
+The help rule is one owner-approved sentence, `LODY_HELP_INSTRUCTIONS`: read help before
+first using a command in `LODY_HELP_FIRST_COMMANDS` (create, automation) in a
+conversation, and read other commands' help on demand. It appears in the server
+instructions and in the reminder that only the first prompt of an ACP session carries;
+tool descriptions do not repeat it. This is an agent instruction, not a persisted
+read-receipt or execution gate: help does not block an otherwise valid operation.
+Tests verify the documentation/validation boundary; they do not prove model adherence.
 
 Invalid command arguments retain their original validation issues and include
-the exact `lody_help({command: "..."})` call to read before correction or retry.
+the exact `lody_help({command: "..."})` call to read before correction or retry; for a
+known action the call also names the action, and the issues end with that action's
+one-line field summary.
 The SDK input adapter keeps the original JSON Schema and validator; the daemon
 registration applies the same reminder to direct-call validation failures.
 Explicit error results also retain their content and structured error/retry
@@ -83,6 +107,16 @@ Session status, history and Operation help document observation quality, partial
 failures, truncation and pagination so agents can retrieve evidence without
 restarting work. These details stay in help rather than the discovery summaries.
 
+For a busy target, `lody_session_chat` queues by default. An explicit
+`deliveryMode: "steer"` asks the running Agent to redirect its work and can fall
+back to the queue. In a single chat or a batch item, `deliveryMode: "interrupt"`
+requests a stop only for the turn observed in another Session owned by the same
+user. Use it only with permission to stop that work. The follow-up must be durable
+and accepted by the machine first. Earlier inputs keep their position.
+`interrupt_requested` confirms a stop request. The original turn may still be
+finishing or may have ended before the request arrived. `queued` carries no stop confirmation, including on older machines
+that cannot keep the inbox running. Retrying the Operation never repeats a stop.
+
 ## Catalog size
 
 Every Lody-started Agent loads the whole `tools/list`; clients that do not defer MCP
@@ -95,12 +129,17 @@ low-frequency families are action tools
   switch to batch mode when `items` or `defaults` is present; that mode validates with
   the former batch schema, so single-only fields (attachments, quotes, resume, legacy
   wait, top-level target fields) are rejected there and per-item results and error codes
-  are unchanged.
-- An action tool publishes only `action` and an open `arguments` object. Each action's
-  real schema validates `arguments` (issues keep their `arguments.*` path and the help
-  reminder), and `lody_help({command})` returns every action's description and schema,
+  are unchanged. Both modes accept at most 20 items in the schema itself. Batch creates
+  are rare, so `lody_session_create` collapses `items`/`defaults` in the catalog to a
+  type and a phrase; batch chat keeps its small item schema.
+- An action tool publishes only `action` and an open `arguments` object. The `action`
+  phrase lists every action, with field names for the frequent ones
+  (`session_manage.archive`, `catalog.machines`, `operation.get`, chosen from pre-merge call
+  counts). Each action's real schema validates `arguments` (issues keep their
+  `arguments.*` path, the action's field summary and the help reminder), and
+  `lody_help({command})` returns every action's description and field summary,
   `lody_help({command, action})` one of them. The families are `lody_session_manage`
-  (rename, archive, share, `pr_link`, `pr_unlink`, `pr_list`), `lody_schedule` (propose,
+  (rename, archive, share, `set_parent`, `settle`, `pr_link`, `pr_unlink`, `pr_list`), `lody_schedule` (propose,
   propose_edit, pause), `lody_agent_role` (create, update), `lody_operation` (get, batch, list) and
   `lody_catalog` (machines, projects, mcp_servers, agent_configs, agent_roles, schedules).
 - Reads never share a tool with writes, so clients that auto-approve `readOnlyHint` tools
@@ -119,7 +158,8 @@ low-frequency families are action tools
 Persisted Operation kinds (`session_create_many`, `session_chat_many`) are internal and
 did not change. Measured with an in-memory client against `buildLodyMcpServer()` on
 Linux: 40 tools and 51,355 bytes on 0f24fb82c; 30 tools and 35,596 bytes after the merges
-(#3022 as merged); 21 tools and 27,769 bytes with action tools. Dynamic tool lists (`tools/list_changed`) and
+(#3022 as merged); 21 tools and 27,769 bytes with action tools; 25,332 bytes after the
+help-on-demand change, from 28,379 on its base. Dynamic tool lists (`tools/list_changed`) and
 a search/execute meta-tool were rejected: some clients ignore list changes, a changing list
 breaks prompt caches, and one execute tool loses per-tool permissions and read-only
 annotations. `lody-mcp-server.test.ts` guards the exact published names and the read-only set.
@@ -128,7 +168,8 @@ annotations. `lody-mcp-server.test.ts` guards the exact published names and the 
 
 The built-in `lody` server publishes the
 [Skills extension](https://skills.extensions.modelcontextprotocol.io/) from
-[one bundled catalog](skills/automations.ts). `skills/list` and `skills/get` return
+[one bundled catalog](skills/server.ts) covering `lody-automations`, `genui`, and `lody`.
+`skills/list` and `skills/get` return
 frontmatter and complete file manifests with SHA-256 digests and UTF-8 byte lengths.
 `resources/read` returns individual files. The App's modern HTTP handler advertises
 the extension through `server/discover`.
@@ -139,6 +180,8 @@ the extension through `server/discover`.
 | Manifest construction          | [Bundle construction](skills/catalog.ts)              | Parses SKILL.md frontmatter and hashes the exact resource bytes                   |
 | Automation workflow            | [Automations skill](skills/lody-automations/SKILL.md) | Routes conditions, settings and inspection to focused references                  |
 | Exact API parameters           | [Automation bundle](skills/automations.ts)            | Generates JSON Schema resources from the executing shared schemas                 |
+| Generative UI                  | [GenUI bundle](skills/genui.ts)                       | Bundles interactive `genui` authoring guide and control references                |
+| Lody user guide                | [Lody bundle](skills/lody.ts)                         | Mirrors `skills/skills/lody/` via `pnpm --filter lody run sync:lody-skill`        |
 
 The MCP host discovers entries through `skills/list`, exposes names and descriptions
 in its native skill catalog, and uses its skill-loading path to verify and activate
@@ -252,13 +295,13 @@ guide through help, with field descriptions on single-create inputs, batch defau
 items. The guide explains target/configuration precedence, omitted-context
 behavior, code bases, file visibility and context transfer before dispatch.
 
-| Selection                                                   | Directory and code effect                                                                                                                                                  |
-| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `useCurrentSessionAsParent=true`                            | A same-machine Tab shares the current workspace, including its existing worktree and uncommitted files. No `workContext` or nested Tab is allowed.                         |
-| `false`, `workContext.kind=local`, `worktree` omitted/false | Uses the registered project's original directory on the target machine. It does not select a session-owned worktree; an explicit branch can switch the original directory. |
-| `false`, `workContext.kind=local`, `worktree=true`          | Creates a separate worktree from the selected committed base; it does not copy uncommitted files.                                                                          |
-| `false`, `workContext.kind=github`                          | Creates a separate repository worktree on the target machine. Its preferred base is not the caller's current session branch; unavailable GitHub bases can fall back.       |
-| `false`, `workContext.kind=chat`                            | Uses a separate chat directory without a project.                                                                                                                          |
+| Selection                                                   | Directory and code effect                                                                                                                                                                            |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `useCurrentSessionAsParent=true`                            | A same-machine Tab shares the current workspace, including its existing worktree and uncommitted files. No `workContext` or nested Tab is allowed.                                                   |
+| `false`, `workContext.kind=local`, `worktree` omitted/false | Uses the registered project's original directory on the target machine. It does not select a session-owned worktree; an explicit branch can switch the original directory.                           |
+| `false`, `workContext.kind=local`, `worktree=true`          | Creates a separate worktree from the selected committed base; it does not copy uncommitted files.                                                                                                    |
+| `false`, `workContext.kind=github`                          | Creates a separate repository worktree on the target machine. Its base defaults to the repo default; an explicit non-`main`/`master` `branch` must exist on `origin` (otherwise `BRANCH_NOT_FOUND`). |
+| `false`, `workContext.kind=chat`                            | Uses a separate chat directory without a project.                                                                                                                                                    |
 
 Omitting `workContext` starts a plain chat for non-Role independent creation.
 Role creation has project-dependent defaults described by the tools: in particular,
@@ -281,6 +324,23 @@ No creation mode copies the caller's transcript. Agent-origin input identifies
 its source Session, and `lody_session_history` can supply additional authorized
 context. The caller should provide a self-contained task; single-create attachments
 transfer selected files rather than mounting or synchronizing the caller workspace.
+
+## Mid-turn Inbox visibility and read acknowledgement
+
+Session MCP tool execution attaches an `afterExecute` hook in `session-tool-router.ts`
+that runs once on the daemon side after the tool handler finishes (never duplicated across
+stdio-to-daemon IPC). When the calling Session has unclaimed finished Operations in
+`inbox_results`, non-error replies append a second text block (`[Lody Inbox] ...`)
+reporting factual unread counts and IDs without mutating `content[0].text` or adding
+workflow instructions. Advisory reads use a single non-retrying SQLite read and fail open
+on missing store, disabled Inbox, or `SQLITE_BUSY` so daemon tool calls never stall.
+
+Reading a finished Operation via `lody_operation(action: "get")`, or completely reading
+all succeeded assistant turns of an unclaimed Operation via `lody_session_history`
+(`inbox_read_turns` persists multi-target progress in SQLite), marks that unclaimed
+`inbox_results` row consumed before `afterExecute` runs. Read-receipt consumption is the
+sole permitted side effect of those read tools; claimed batches and durable `operations`
+snapshots remain untouched.
 See [session relations](../../../../specs/session-relations.md).
 
 ## Operation acceptance
@@ -411,6 +471,15 @@ completion continuations. A turn at the cap cannot start another Operation;
 the existing guard returns non-retryable `CHAIN_DEPTH_EXCEEDED` before acceptance.
 This is a depth limit, not a shared total-message or fan-out budget.
 
+From `LODY_CHAIN_DEPTH_SOFT_LIMIT` (8), `LodyOperationStore.snapshot` adds `chainBudget`
+(`hop`, `max`, `remaining`, `warning`) to every create/chat reply and later operation reads,
+computed from the frozen `initiatorChainDepth`. The warning states only the depth facts.
+The cap rejection message names the hop and maximum. For create and chat (not option or
+queue reads), `recordChainDepthRejection`
+upserts one `agent_warning` notice (`source: delegationChainDispatchRejected`) per capped
+source Turn in the calling Session; a failed notice write never changes the error reply.
+Rationale: [bound agent message chains](../../../../.agents/notes/implemented/bug-fix/2026-10-11-bound-agent-message-chains.md).
+
 MCP initialization instructions and all four create/chat tool descriptions tell
 agents to send only task-advancing messages, omit acknowledgments and courtesy
 replies, and use automatic completion delivery instead of manually sending the
@@ -506,6 +575,28 @@ mention-compatible and at most 60 characters after trimming; descriptions allow 
 Machine/config IDs must be nonempty and at most 128 characters after trimming.
 Unsupported fields are rejected.
 
+## Entity selector resolution
+
+`entity-selector.ts` resolves Session, Agent Role, Machine, Agent configuration, Local Project, and workspace MCP server selectors to canonical IDs at the MCP Session, `lody_catalog`, and CLI `session` boundary before Operation fingerprints or CRDT writes are persisted ([decision](../../../../.agents/notes/implemented/feature/2026-11-29-mcp-entity-selector-resolution.md)):
+
+- Exact canonical IDs and `lody://session/<id>` links (including full `[@Title](lody://session/...)` Markdown mentions) resolve first.
+- Sanitized `MessageTextSpan` records in the driving Turn (`sourceTurnId`) and up to 25 recent user turns in the calling Session resolve `@slug` and chip labels next, disambiguating same-titled Sessions and binding both `roleId` and `machineId` from multi-machine Role mention chips.
+- Unique `@slug`, target `alias`, or case-insensitive `name` values and unique short ID prefixes (4–35 characters) resolve against the authorized catalog; cold-replica misses in `lody_session_create` fall through to `validateSessionCreateOptions` so unconfirmed caches still return retryable `SYNC_UNAVAILABLE`.
+- Ambiguous or unknown selectors fail closed inside the strict `LodyErrorSchema` message with `Did you mean` JSON candidates (`shortId`, `name`/`title`, `slug`) ranked by prefix/substring match and bounded Damerau-Levenshtein distance over `canReadAgentRole` and authorized Sessions/Machines only.
+- An omitted agent config with several fitting configs on the target machine fails with `AGENT_CONFIG_AMBIGUOUS` (`INVALID_ITEM` in batch items), never a guess. The message names `agentConfigId` and the five candidates most recently run on that machine (a Session there whose agent replied), each with id, name, description, brand, model and last run time, and points the rest to `lody_catalog` `agent_configs`. Same-named configs such as several `Claude Code` accounts are told apart this way. The CLI keeps its `--agent-config` wording ([decision](../../../../.agents/notes/implemented/feature/2026-12-01-mcp-create-and-catalog-readability.md)).
+
+## Create titles and machine listings
+
+`lody_session_create` accepts `title` in single mode and in batch items. It is part of
+the frozen canonical command, so retries and daemon recovery create the same name, and it
+is written as `titleSource: 'user'`, like a rename, so generated titles never replace it.
+`label` stays a batch result label; a single create that passes it gets a validation issue
+naming `title`. `lody_catalog` `machines` omits `protocolCapabilities` unless `verbose`
+(the CLI `lody discovery machines` passes it) and leaves out quota windows whose reset has
+passed. Each rate-limit key keeps only its latest snapshot, but rows from versions before
+per-config keys and configs unused since are never overwritten; deleting those rows is
+deferred until desktop and mobile quota readers are checked.
+
 ## Session management authority
 
 Single/batch rename and archive derive the requester from the active Turn, then
@@ -516,3 +607,30 @@ preflight every contained target before writes or cleanup and recheck each write
 These metadata operations do not require machine presence or start execution.
 `SESSION_MANAGEMENT_DENIED` is nonretryable. A session-only read grant permits history
 reading, not these management operations.
+
+## Hierarchy, standalone creates, and explicit settle
+
+`lody_session_create` maps `standalone: true`, `parentConversationId`, and
+`useCurrentSessionAsParent: true` onto a mutually exclusive `SessionCreatePlacement`
+contract (rejected both by Zod schemas and `findCreatePlacementConflict`). When
+`parentConversationId` is provided, `resolveAuthorizedCreateParentConversationId`
+resolves selectors, checks `assertSessionManagementAccess` on both the target parent and
+its root (`resolveSessionRootConversationId`), and validates against child Tabs, archived
+parents, self-parenting, and cycles. `standalone: true` skips Role auto-Tab creation,
+writes `parentConversationId: null` and `_lodyStandaloneCreate: true`, finishes the
+Operation immediately once the target input is durable, and alerts the human user on
+completion while leaving `getActiveInvocationContext().sender` author-derived.
+
+`lody_session_manage` adds `set_parent` (single root conversation, using shared
+`validateSetParentConversation`) and `settle` (single or 1–20 batch, deduplicated after
+selector resolution, writing `settledAt = max(serverNow, lastMessageAt)` and clearing
+`snoozedUntil`, plus arming `TurnHandle.settleOnCompletion` when settling a locally
+running turn). After `upsertDocMeta` succeeds, `settle` best-effort records a
+`system_notice` (`name: "session_settled"`) in the calling conversation's history
+(coalescing consecutive calls from the same invoking turn at the tail and recording
+`deferred: true` when a non-self target has an active local turn) and a
+`sourceSession`-attributed `session_settled` notice in each settled child
+conversation without modifying `lastMessageAt` or `unreadMessageAt`.
+MCP guidance keeps completion receipts separate from settling so users can see
+finished work in Focus
+([decision](../../../../.agents/notes/implemented/feature/2026-12-06-orchestration-hierarchy-and-unread.md)).

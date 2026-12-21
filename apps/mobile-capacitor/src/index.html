@@ -7,6 +7,7 @@
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=overlaps-content"
     />
     <title>Lody</title>
+    <link rel="stylesheet" href="/index.css" />
     <style>
       html,
       body {
@@ -56,6 +57,19 @@
           };
         }
 
+        function appendPluginRecovery(parent) {
+          var safe = document.createElement('button');
+          safe.type = 'button';
+          safe.className = 'bf-button bf-secondary';
+          safe.textContent = 'Reload without plugins';
+          safe.addEventListener('click', function () {
+            var url = new URL(window.location.href);
+            url.searchParams.set('safeMode', '1');
+            window.location.replace(url.href);
+          });
+          parent.appendChild(safe);
+        }
+
         function appendResetButton(parent, styled) {
           if (!parent || !window.__LODY_NATIVE_RESET__) return;
           var reset = document.createElement('button');
@@ -90,7 +104,7 @@
           parent.appendChild(reset);
         }
 
-        var HARD_TIMEOUT_MS = 12000;
+        var HARD_TIMEOUT_MS = 25000;
         var ERROR_GRACE_MS = 1500;
         var handled = false;
         var firstError = null;
@@ -113,10 +127,17 @@
 
         function describe(error) {
           if (!error) return 'Lody failed to start.';
-          if (error.stack) return String(error.stack);
-          if (error.message) {
-            return error.name ? error.name + ': ' + error.message : error.message;
+          var head = error.message
+            ? error.name
+              ? error.name + ': ' + error.message
+              : String(error.message)
+            : '';
+          var stack = error.stack ? String(error.stack) : '';
+          if (head && stack) {
+            return stack.indexOf(error.message) !== -1 ? stack : head + '\n' + stack;
           }
+          if (head) return head;
+          if (stack) return stack;
           return String(error);
         }
 
@@ -170,6 +191,7 @@
             copy.textContent = 'Copied';
           });
           row.appendChild(reload);
+          appendPluginRecovery(row);
           row.appendChild(copy);
           appendResetButton(row);
           wrap.appendChild(title);
@@ -216,8 +238,9 @@
           if (controller && typeof controller.render === 'function') {
             try {
               controller.render(resolveRoot(), err);
+              var actions = resolveRoot().querySelector('.bf-actions');
+              if (actions) appendPluginRecovery(actions);
               if (window.__LODY_NATIVE_RESET__) {
-                var actions = resolveRoot().querySelector('.bf-actions');
                 if (!actions) throw new Error('Boot recovery actions unavailable');
                 appendResetButton(actions, true);
               }
@@ -239,6 +262,15 @@
           if (!firstError) firstError = error;
         }
 
+        function reportFailure(error) {
+          var controller = window.__LODY_BOOT__;
+          if (controller && typeof controller.fail === 'function') {
+            controller.fail(error);
+            return;
+          }
+          fail(error);
+        }
+
         window.addEventListener(
           'error',
           function (event) {
@@ -253,7 +285,7 @@
             // late markBooted() can cancel it.
             if (!booted() && !errorTimer) {
               errorTimer = setTimeout(function () {
-                if (!booted()) fail(firstError);
+                if (!booted()) reportFailure(firstError);
               }, ERROR_GRACE_MS);
             }
           },
@@ -272,7 +304,9 @@
 
         hardTimer = setTimeout(function () {
           if (!booted()) {
-            fail(firstError || new Error('Lody did not finish loading in time. Please reload.'));
+            reportFailure(
+              firstError || new Error('Lody did not finish loading in time. Please reload.')
+            );
           }
         }, HARD_TIMEOUT_MS);
 

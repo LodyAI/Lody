@@ -3,7 +3,7 @@ import { useAtomValue } from 'jotai';
 import { usePlatform } from '@lody/platform/react';
 import { selectAtom } from 'jotai/utils';
 import { getSessionRoomId, type SessionId } from '@lody/shared';
-import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
+import { sessionMetaAtomFamily, sessionMetaCacheSettledAtomFamily } from '@/atoms/doc-meta';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import {
   useVisibleLocalProjectKeySet,
@@ -74,23 +74,39 @@ export function SessionHistoryAccessBoundary({
   const tab = parseSessionTabSearch(urlTab);
   const selectedId = (tab.kind === 'session' ? tab.sessionId : sessionId) as SessionId;
   const selected = useSessionTarget(selectedId);
+  const selectedSettled = useAtomValue(sessionMetaCacheSettledAtomFamily(selectedId));
   const access = useSessionAccess();
   const {
     visibleMachineIds,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     isLoading: machinesLoading,
   } = useVisibleMachineIdSet();
   const { visibleLocalProjectKeys, isLoading: projectsLoading } = useVisibleLocalProjectKeySet();
   const validTab = selectedId === rootId || isContainedSession(selected, root);
-  const editable =
+  const rootEditable =
     !!root &&
     (ownedMachineIds.has(root.machineId) ||
-      isSessionMachineAvailable(root, visibleMachineIds, visibleLocalProjectKeys)) &&
+      isSessionMachineAvailable(
+        root,
+        visibleMachineIds,
+        visibleLocalProjectKeys,
+        openLocalProjectMachineIds
+      ));
+  const missingSelectedTab = selectedId !== rootId && !selected && selectedSettled;
+  const editable =
+    rootEditable &&
     (selectedId === rootId ||
+      missingSelectedTab ||
       (validTab &&
         !!selected &&
         (ownedMachineIds.has(selected.machineId) ||
-          isSessionMachineAvailable(selected, visibleMachineIds, visibleLocalProjectKeys))));
+          isSessionMachineAvailable(
+            selected,
+            visibleMachineIds,
+            visibleLocalProjectKeys,
+            openLocalProjectMachineIds
+          ))));
   const [checked, setChecked] = useState<object | null>(null);
   // A check whose read failed: "not shared" would then be a guess, so the reader is told
   // the check failed and may retry, which starts a new check.
@@ -104,7 +120,10 @@ export function SessionHistoryAccessBoundary({
   );
   useEffect(() => {
     let retired = false;
-    if (!root?.machineId || !access.store || editable) {
+    if (localOnly || editable) {
+      return;
+    }
+    if (!root?.machineId || !access.store) {
       setChecked(checkKey);
       return;
     }
@@ -123,7 +142,7 @@ export function SessionHistoryAccessBoundary({
     return () => {
       retired = true;
     };
-  }, [root?.machineId, access.store, editable, checkKey]);
+  }, [root?.machineId, access.store, editable, localOnly, checkKey]);
   if (editable || localOnly) return children;
   // Without a machine policy to read, the effect only records the check; waiting for
   // it would paint one loading frame.
@@ -134,7 +153,7 @@ export function SessionHistoryAccessBoundary({
     access.loading ||
     (!!root && !root.machineId) ||
     (policyRead && checked !== checkKey) ||
-    (selectedId !== rootId && !selected)
+    (selectedId !== rootId && !selected && !selectedSettled)
   )
     return <SessionAccessWait />;
   // The detail subtree handles absent metadata, workspace transitions and local-only sessions.
@@ -142,18 +161,21 @@ export function SessionHistoryAccessBoundary({
   const readable =
     (isSessionReadShared(root, access.views, undefined, accountId) ||
       (!!accountId && root.userId === accountId)) &&
-    (selectedId === rootId || (validTab && !!selected && selected.machineId === root.machineId));
+    (selectedId === rootId ||
+      missingSelectedTab ||
+      (validTab && !!selected && selected.machineId === root.machineId));
   if (!readable)
     return failed === checkKey ? (
       <SessionAccessReadFailed onRetry={() => setAttempt((n) => n + 1)} />
     ) : (
       <SessionAccessUnavailable />
     );
+  const readerSessionId = validTab ? selectedId : rootId;
   return (
     <SessionHistoryReader
-      key={`${runtime?.workspaceId}:${runtime?.accountId}:${rootId}:${selectedId}`}
+      key={`${runtime?.workspaceId}:${runtime?.accountId}:${rootId}`}
       rootSessionId={rootId}
-      sessionId={validTab ? selectedId : rootId}
+      sessionId={readerSessionId}
       onMobileBack={onMobileBack}
       onMobilePresented={onMobilePresented}
     />

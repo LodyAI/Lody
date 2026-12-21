@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
   automationResultSchema,
+  automationFailureResultSchema,
   automationRegistrationSchema,
   automationRunSchema,
   type AutomationRegistration,
@@ -14,6 +15,7 @@ import {
 } from '@lody/shared/automations';
 import { isDeepStrictEqual } from 'node:util';
 import type {
+  AutomationCausalOrigin,
   AutomationEvent,
   AutomationReceipt,
   AutomationRule,
@@ -74,8 +76,9 @@ export class AutomationLedger {
     input: AutomationRegistration,
     sessionId: string,
     userId: string,
-    now: number
-  ): AutomationWait {
+    now: number,
+    causal?: AutomationCausalOrigin
+  ): { wait: AutomationWait; superseded: AutomationWait[] } {
     const registration = automationRegistrationSchema.parse(input);
     return this.connection.withImmediate(() => {
       const existing = this.waits(userId, sessionId).find(
@@ -86,11 +89,13 @@ export class AutomationLedger {
           wait.program === registration.program &&
           wait.intervalMs === registration.intervalMs &&
           wait.expiresAt === registration.expiresAt &&
-          wait.reason === registration.reason
+          wait.reason === registration.reason &&
+          (wait.key ?? '') === (registration.key ?? '')
       );
-      if (existing) return existing;
+      if (existing) return { wait: existing, superseded: [] };
       const wait: AutomationWait = {
         ...registration,
+        ...(causal ? { causal } : {}),
         id: randomUUID(),
         sessionId,
         workspaceId: this.workspaceId,
@@ -103,9 +108,46 @@ export class AutomationLedger {
         checks: 0,
         consecutiveErrors: 0,
       };
+      const superseded: AutomationWait[] = [];
+      for (const prior of this.connection.raw
+        .prepare(
+          `SELECT payload FROM waits WHERE session_id=? AND owner_user_id=? AND slot_key=?
+          AND state IN ('waiting','checking','matched','failed')`
+        )
+        .all(sessionId, userId, registration.key ?? '') as JsonRow[]) {
+        const old = JSON.parse(prior.payload) as AutomationWait;
+        if (!this.supersedeWaitLocked(old, now)) continue;
+        superseded.push(this.wait(old.id) ?? old);
+      }
       this.writeWait(wait);
-      return wait;
+      return { wait, superseded };
     });
+  }
+  /** Unmatched waits stop being checked; a live continuation receipt is durably fenced. */
+  private supersedeWaitLocked(wait: AutomationWait, now: number): boolean {
+    if (!['waiting', 'checking', 'matched', 'failed'].includes(wait.state)) return false;
+    const receipt = wait.invocationId && this.receipt(wait.invocationId);
+    const receiptLive = receipt && !terminal.has(receipt.state);
+    if (['matched', 'failed'].includes(wait.state) && !receiptLive) return false;
+    if (receipt && receiptLive) {
+      if (['submitting', 'queued', 'running', 'unknown'].includes(receipt.state)) {
+        this.update(
+          receipt.id,
+          receipt.state,
+          { state: 'cancelling', reason: 'guard:slot_superseded' },
+          now
+        );
+      } else {
+        this.update(
+          receipt.id,
+          receipt.state,
+          { state: 'superseded', reason: 'guard:slot_superseded' },
+          now
+        );
+      }
+    }
+    this.writeWait({ ...wait, state: 'superseded', updatedAt: now });
+    return true;
   }
   /** Matching unfinished runs deduplicate, so a repeated request never starts a second process. */
   registerRun(
@@ -113,7 +155,8 @@ export class AutomationLedger {
     sessionId: string,
     userId: string,
     logDirectory: string,
-    now: number
+    now: number,
+    causal?: AutomationCausalOrigin
   ): AutomationWait {
     const { reason, ...run } = automationRunSchema.parse(input);
     return this.connection.withImmediate(() => {
@@ -136,6 +179,7 @@ export class AutomationLedger {
       const id = randomUUID();
       const wait: AutomationWait = {
         id,
+        ...(causal ? { causal } : {}),
         sessionId,
         workspaceId: this.workspaceId,
         ownerUserId: userId,
@@ -207,11 +251,12 @@ export class AutomationLedger {
     const c = waitColumns(wait);
     this.connection.raw
       .prepare(`INSERT INTO waits
-      (id,state,next_check_at,session_id,owner_user_id,invocation_id,created_at,due_at,run_pending,payload)
-      VALUES (?,?,?,?,?,?,?,?,?,?)
+      (id,state,next_check_at,session_id,owner_user_id,invocation_id,slot_key,created_at,updated_at,due_at,run_pending,payload)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET state=excluded.state,next_check_at=excluded.next_check_at,
       session_id=excluded.session_id,owner_user_id=excluded.owner_user_id,
-      invocation_id=excluded.invocation_id,created_at=excluded.created_at,due_at=excluded.due_at,
+      invocation_id=excluded.invocation_id,slot_key=excluded.slot_key,
+      created_at=excluded.created_at,updated_at=excluded.updated_at,due_at=excluded.due_at,
       run_pending=excluded.run_pending,payload=excluded.payload`)
       .run(
         wait.id,
@@ -220,7 +265,9 @@ export class AutomationLedger {
         c.session_id,
         c.owner_user_id,
         c.invocation_id,
+        c.slot_key,
         c.created_at,
+        c.updated_at,
         c.due_at,
         c.run_pending,
         JSON.stringify(wait)
@@ -351,6 +398,88 @@ export class AutomationLedger {
         .all(sessionId, since, limit) as JsonRow[]
     ).map((row) => JSON.parse(row.payload) as AutomationEvent);
   }
+  /**
+   * The one-shot outcome pipeline shared by completion and terminal failure: freeze the
+   * invocation identity, publish exactly one outcome event through the wait's internal
+   * rule, and accept its single continuation. Both terminals commit with the wait state.
+   */
+  private commitOutcome(
+    wait: AutomationWait,
+    current: AutomationWait,
+    terminal: {
+      type: 'automation.condition.completed' | 'automation.condition.failed';
+      data: AutomationEvent['data'];
+    },
+    now: number
+  ): AutomationReceipt {
+    const invocation = {
+      target: {
+        kind: 'existing' as const,
+        sessionId: wait.sessionId,
+        onUnavailable: 'blocked' as const,
+      },
+      input: { kind: 'external_event' as const, ref: wait.id },
+      ifBusy: 'enqueue' as const,
+    };
+    const rule = this.upsert(
+      {
+        id: wait.id,
+        name: wait.reason?.slice(0, 200) || 'Session condition',
+        scope: { workspaceId: this.workspaceId, sessionId: wait.sessionId },
+        selector: {
+          types: ['automation.condition.completed', 'automation.condition.failed'],
+          sources: [`automation/${wait.id}`],
+        },
+        enabled: true,
+        handler: { kind: 'agent', invocation },
+        grants: {
+          actions: ['agent.invoke'],
+          sessionIds: [wait.sessionId],
+          agentRoleIds: [],
+          bindingIds: [],
+          allowLinkedSession: false,
+          allowCapacityAttempt: false,
+        },
+        budget: {
+          maxActionsPerEvent: 1,
+          maxInvocationsPerCorrelation: 1,
+          maxPendingActions: 1,
+          maxDepth: 1,
+        },
+      },
+      wait.ownerUserId,
+      now
+    );
+    const event: AutomationEvent = {
+      id: wait.id,
+      source: `automation/${wait.id}`,
+      type: terminal.type,
+      version: 1,
+      subject: wait.id,
+      observedAt: now,
+      scope: rule.scope,
+      data: terminal.data,
+      provenance: 'callback',
+      completeness: 'observed',
+      depth: 0,
+    };
+    const eventKey = this.publish(event);
+    const delivery = this.delivery(automationIdentity(eventKey, rule.id, rule.revision));
+    if (!delivery) throw new Error('AUTOMATION_COMPLETION_DELIVERY_MISSING');
+    const receipt = this.accept(
+      delivery,
+      {
+        key: 'resume',
+        condition: { kind: 'automation.wait.ready', parameters: { waitId: wait.id } },
+        action: { kind: 'agent.invoke', parameters: invocation },
+      },
+      now,
+      current.evidence,
+      current.causal
+    );
+    this.finishDelivery(delivery, undefined, now);
+    return receipt;
+  }
   finishWait(
     wait: AutomationWait,
     result: AutomationResult,
@@ -374,71 +503,12 @@ export class AutomationLedger {
           },
           now
         );
-      const invocation = {
-        target: {
-          kind: 'existing' as const,
-          sessionId: wait.sessionId,
-          onUnavailable: 'blocked' as const,
-        },
-        input: { kind: 'external_event' as const, ref: wait.id },
-        ifBusy: 'enqueue' as const,
-      };
-      const rule = this.upsert(
-        {
-          id: wait.id,
-          name: wait.reason?.slice(0, 200) || 'Session condition',
-          scope: { workspaceId: this.workspaceId, sessionId: wait.sessionId },
-          selector: {
-            types: ['automation.condition.completed'],
-            sources: [`automation/${wait.id}`],
-          },
-          enabled: true,
-          handler: { kind: 'agent', invocation },
-          grants: {
-            actions: ['agent.invoke'],
-            sessionIds: [wait.sessionId],
-            agentRoleIds: [],
-            bindingIds: [],
-            allowLinkedSession: false,
-            allowCapacityAttempt: false,
-          },
-          budget: {
-            maxActionsPerEvent: 1,
-            maxInvocationsPerCorrelation: 1,
-            maxPendingActions: 1,
-            maxDepth: 1,
-          },
-        },
-        wait.ownerUserId,
+      const receipt = this.commitOutcome(
+        wait,
+        current,
+        { type: 'automation.condition.completed', data: result },
         now
       );
-      const event: AutomationEvent = {
-        id: wait.id,
-        source: `automation/${wait.id}`,
-        type: 'automation.condition.completed',
-        version: 1,
-        subject: wait.id,
-        observedAt: now,
-        scope: rule.scope,
-        data: result,
-        provenance: 'callback',
-        completeness: 'observed',
-        depth: 0,
-      };
-      const eventKey = this.publish(event);
-      const delivery = this.delivery(automationIdentity(eventKey, rule.id, rule.revision));
-      if (!delivery) throw new Error('AUTOMATION_COMPLETION_DELIVERY_MISSING');
-      const receipt = this.accept(
-        delivery,
-        {
-          key: 'resume',
-          condition: { kind: 'automation.wait.ready', parameters: { waitId: wait.id } },
-          action: { kind: 'agent.invoke', parameters: invocation },
-        },
-        now,
-        current.evidence
-      );
-      this.finishDelivery(delivery, undefined, now);
       return this.updateWait(
         wait.id,
         'checking',
@@ -453,10 +523,50 @@ export class AutomationLedger {
       );
     });
   }
+  /**
+   * A terminal check failure is an outcome too: the registering Session needs the error
+   * to repair or drop the wait, so failure queues one continuation with the frozen facts,
+   * on the same continuation pipeline and causal budget as a match.
+   */
+  failWait(
+    wait: AutomationWait,
+    error: string,
+    attempts: number,
+    now: number
+  ): AutomationWait | undefined {
+    return this.connection.withImmediate(() => {
+      const current = this.wait(wait.id);
+      if (!current || current.state !== 'checking') return undefined;
+      const bounded = error.slice(0, 2000);
+      const result = automationFailureResultSchema.parse({
+        resumeText: `This automation wait failed and will not run again. ${wait.run ? `Command: ${[wait.run.command, ...wait.run.args].join(' ')}. ` : ''}${attempts > 1 ? `The check failed ${attempts} times in a row; the last error is frozen below.` : 'The check error is frozen below.'}`,
+        failure: { error: bounded, attempts },
+      });
+      const receipt = this.commitOutcome(
+        wait,
+        current,
+        { type: 'automation.condition.failed', data: result },
+        now
+      );
+      return this.updateWait(
+        wait.id,
+        'checking',
+        {
+          state: 'failed',
+          invocationId: receipt.id,
+          consecutiveErrors: attempts,
+          lastError: bounded,
+        },
+        now
+      );
+    });
+  }
   cancelWait(id: string, now: number): AutomationWait | undefined {
     return this.connection.withImmediate(() => {
       const prior = this.wait(id);
-      if (!prior || ['cancelled', 'expired', 'failed'].includes(prior.state)) return prior;
+      if (!prior || ['cancelled', 'expired', 'superseded'].includes(prior.state)) return prior;
+      // A wait that already ended matched or failed has nothing left to check; the
+      // user cancel dismisses that outcome card too, alongside its continuation.
       const rule = this.rule(id);
       if (rule) {
         const {
@@ -470,7 +580,40 @@ export class AutomationLedger {
         } = rule;
         this.upsert({ ...draft, enabled: false }, ownerUserId, now, revision);
       }
+      if (['matched', 'failed'].includes(prior.state)) {
+        this.writeWait({ ...prior, state: 'cancelled', updatedAt: now });
+        return this.wait(id);
+      }
       return this.updateWait(id, prior.state, { state: 'cancelled' }, now);
+    });
+  }
+  /** Waits whose continuation is still in flight are never pruned; receipts embed their frozen rule. */
+  pruneTerminalWaits(cutoff: number): number {
+    return this.connection.withImmediate(() => {
+      const rows = this.connection.raw
+        .prepare(
+          `SELECT id,payload FROM waits
+          WHERE state IN ('cancelled','expired','failed','superseded') AND updated_at<? LIMIT 500`
+        )
+        .all(cutoff) as Array<JsonRow & { id: string }>;
+      const matchedRows = this.connection.raw
+        .prepare(
+          `SELECT w.id,w.payload FROM waits w JOIN receipts r ON r.id=w.invocation_id
+          WHERE w.state='matched' AND r.state IN ('settled','failed','cancelled','superseded')
+          AND r.updated_at<? LIMIT 500`
+        )
+        .all(cutoff) as Array<JsonRow & { id: string }>;
+      let pruned = 0;
+      for (const row of [...rows, ...matchedRows]) {
+        const wait = JSON.parse(row.payload) as AutomationWait;
+        const receipt = wait.invocationId && this.receipt(wait.invocationId);
+        if (receipt && !terminal.has(receipt.state)) continue;
+        this.connection.raw.prepare('DELETE FROM wait_reads WHERE wait_id=?').run(wait.id);
+        this.connection.raw.prepare('DELETE FROM waits WHERE id=?').run(wait.id);
+        this.connection.raw.prepare('DELETE FROM rules WHERE id=?').run(wait.id);
+        pruned += 1;
+      }
+      return pruned;
     });
   }
   stageTurn(fact: SessionAutomationObservation): void {
@@ -691,7 +834,8 @@ export class AutomationLedger {
     delivery: Delivery,
     input: AutomationContinuation,
     now: number,
-    evidence?: AutomationEvidence[]
+    evidence?: AutomationEvidence[],
+    causal?: AutomationCausalOrigin
   ): AutomationReceipt {
     const intent = automationContinuationSchema.parse(input);
     return this.connection.withImmediate(() => {
@@ -746,6 +890,7 @@ export class AutomationLedger {
         id,
         deliveryId: delivery.id,
         ...(evidence?.length ? { evidence } : {}),
+        ...(causal ? { causal } : {}),
         rule: delivery.rule,
         event: delivery.event,
         intent,
@@ -1003,6 +1148,19 @@ export class AutomationLedger {
                   : 'cancelled',
             updatedAt: now,
           });
+        const rule = this.rule(next.rule.id);
+        if (rule?.enabled && this.wait(next.rule.id)) {
+          const {
+            revision,
+            ownerUserId,
+            ownerMachineId: _machine,
+            activationSequence: _sequence,
+            createdAt: _created,
+            updatedAt: _updated,
+            ...draft
+          } = rule;
+          this.upsert({ ...draft, enabled: false }, ownerUserId, now, revision);
+        }
       }
       return next;
     });

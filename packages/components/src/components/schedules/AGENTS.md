@@ -20,37 +20,41 @@
   cache just to save. Ordinary Session config validation owns runtime support.
   No project is required (none = plain chat). No consent checkbox, directory-scope
   checkbox, full-access warning or resume dialog.
-- List is the page. `routes/…/schedules.tsx` is a layout route that mounts
+- List is the page. `routes/…/schedules.lazy.tsx` is a layout route that mounts
   `SchedulesWorkspace` once (its index and `$scheduleId` children render
-  nothing). On desktop the open schedule is a 720px modal over the list
-  (`ScheduleDetailModal`); Escape, close and the backdrop return to the list.
-  Mobile pushes a page (`ScheduleDetailPage`) with a back button. Both use one
+  nothing). On desktop `ScheduleDetailModal` is a 720px modal driven by local
+  state and `pendingDesktopScheduleModalAtom` rather than browser history:
+  opening or closing never pushes `/schedules/$scheduleId`, and deep links to
+  `/schedules/$scheduleId` hand off to the modal and `replace: true` back to
+  `/schedules`. Mobile keeps `/schedules/$scheduleId` as a pushed page
+  (`ScheduleDetailPage`) with a back button. Both use one
   `ScheduleDetailFrame`: `ScheduleDetailHeader` (kind, name, status in words,
   an enable `Switch` or Run for a manual task, a ⋯ menu with delete, close),
   then Settings / Run history tabs; a scheduled message and a new schedule have
   no tabs. The form's footer is sticky inside the modal body. Top-of-pane
-  headers join the Electron drag strip (`useWindowDragRegionClass`) with
+  headers join the Electron drag strip (`useWindowDragRegionStyle`) with
   buttons `WINDOW_DRAG_EXEMPT_CLASS`, or the strip swallows their clicks.
   Hidden desktop nav: PanelLeft expand at 96px on macOS Electron.
 - Run history: a new chat per run lists Sessions with `SessionMeta.scheduleId`;
   a schedule that posts into one chat leads with that chat and reads its runs
   from it (`useScheduleChatRuns`: user turns whose `scheduleRun.scheduleId`
   matches, via `readAll` only while the tab is open). Nothing new is stored.
-- The editor reuses the composer's parts: one box holds name, a hairline, the
-  prompt and, along its bottom, the composer's own Agent controls
-  (`ScheduleAgentControls` = `DesktopRunConfigMenu` + `DesktopPermissionModeButton`).
+- The editor reuses composer controls: one box holds name, hairline, prompt,
+  the "+" MCP menu (`AttachmentAddMenu` + `buildScheduleMcpMenu`), and
+  `ScheduleAgentControls` (`DesktopRunConfigMenu` + `DesktopPermissionModeButton`).
   Preserve ACP value types through save; never stringify option values.
-  Under the box are the chat landing's context pills — `DesktopMachineMenu`, the
-  project chip, the worktree checkbox. Destination and trigger share one card;
-  timed/manual is a row (`Tabs`) in it. The name is larger and semibold and
-  autofocuses on a new schedule. Do not fork look-alikes of
-  these controls; pass props to the shared ones.
+  Under the box sit the landing context pills (`DesktopMachineMenu`, project chip,
+  worktree checkbox). Destination and trigger share one card; timed/manual is a
+  `Tabs` row. The name is larger, semibold, and autofocuses on new schedules. Do
+  not fork look-alikes; pass props to shared controls.
 - Machine choices are owned machines with agents. New schedules use
   `pickScheduleAgent` over `readChatLandingDefaults`, then `seedScheduleAgentRunRef`
-  to restore the landing's Agent, model, options and advertised permissions from
-  `agentDefaultsCache`. Reseed on machine or Agent changes; never carry credentials.
+  for Agent defaults. Reseed on machine or Agent changes; never carry credentials.
+  `useScheduleAgentState` owns Role selection: freeze via `freezeAgentRoleIntoRunRef`
+  (requiring `BoundAgentRole`), allow offline machines (`ignoreOfflineMachines`),
+  detach on pinned-knob or reconcile drift, and keep frozen settings when a Role is deleted.
 - `collectScheduleSaveIssues` tags every blocker with the control that fixes it
-  (`form | machine | agent | destination`) and `missing | invalid`. Each is an
+  (`form | machine | agent | destination | mcp`) and `missing | invalid`. Each is an
   exclamation mark (`FieldIssueMark`) next to that control, never a list at the
   bottom; `missing` shows only after a save attempt, `invalid` at once. Only
   `form` reasons sit beside Save and disable it; everything else lets Save
@@ -90,19 +94,17 @@
   create/edit/resume/run require the machine's protocol capability. Never fall
   back to a different Agent.
 - List (`schedule-list.tsx`): two sections, Scheduled tasks and Scheduled
-  messages. Only messages get an ⓘ popover saying they send once; tasks need
-  none. Rows are name + summary (frequency · Agent · machine), destination (a
-  chat destination is a button that opens the chat) and status in words from
-  `describeScheduleState`; colour and glyph mark only states needing a look.
-  A scheduled message shows its own text (the stored title is fallback only)
-  on the viewer's clock. No status pills or dots, no resizable columns. Project, ownership (`ownerId`),
-  and status filters and sort sit above the sections. Every row has a ⋯ menu and the same
-  context menu (open, run, pause/resume, open chat, last run, delete); delete
-  always confirms. The hover action is Run for a manual task, Pause/Resume
-  (`RotateCcw`, never `Play`) for a timed one, Delete for a finished message;
-  it is visible by default and hidden only behind `@media (hover: hover)`.
-  "Clear finished" deletes every finished scheduled message after one confirm.
-  Run from the list starts at once with a toast.
+  messages. Only messages get an ⓘ popover saying they send once. Rows show
+  name + summary (frequency · owner · Role · Agent · machine), destination (a
+  chat button when bound) and status words from `describeScheduleState`.
+  A scheduled message shows its own text (title fallback) on the viewer's clock.
+  No status pills, dots, or resizable columns. Project, ownership (`ownerId`),
+  status filters and sort sit above sections. Row ⋯ and context menus match
+  (open, run, pause/resume, open chat, last run, delete); delete confirms.
+  Hover action is Run (manual), Pause/Resume (`RotateCcw`, never `Play`), or
+  Delete (ended message); hidden only behind `@media (hover: hover)`.
+  "Clear finished" deletes ended messages after one confirm.
+  Run from the list confirms busy or unknown bound chats.
 - Chrome: every control is an `@lody/ui` primitive (Button, Input, Select,
   Combobox, Menu, Popover, Switch, Tabs, Tooltip, ContextMenu, Skeleton,
   `@/ui/dialog`); `className` carries

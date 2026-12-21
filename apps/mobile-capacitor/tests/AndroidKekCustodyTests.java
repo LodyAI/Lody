@@ -97,7 +97,7 @@ public final class AndroidKekCustodyTests {
         host.install(scope); host.status(scope);
         byte[] wrapped = host.wrap(scope, "installed-epoch-key", bytes);
         check(wrapped.length == 61 && wrapped[0] == 1);
-        String[] purposes = {"signing-private-key", "encryption-private-key", "device-credential", "installed-epoch-key", "rotation-candidate"};
+        String[] purposes = {"signature-seed", "transport-private-key", "encryption-private-key", "device-credential", "installed-epoch-key", "rotation-candidate"};
         for (String purpose : purposes) {
             byte[] blob = host.wrap(scope, purpose, bytes);
             check(Arrays.equals(host.unwrap(scope, purpose, blob), bytes));
@@ -129,7 +129,7 @@ public final class AndroidKekCustodyTests {
         LodyKekCustody.Marker retainedReceipt = store.markers.get(scope.id());
         reopened.install(scope); // Exact settled installation retry reconciles without replacement.
         check(store.keys.get(scope.id()) == retainedKey && store.markers.get(scope.id()).same(retainedReceipt));
-        rejects("AUTHENTICATION_FAILED", () -> reopened.unwrap(scope, "signing-private-key", wrapped));
+        rejects("AUTHENTICATION_FAILED", () -> reopened.unwrap(scope, "transport-private-key", wrapped));
         byte[] tampered = wrapped.clone(); tampered[15] ^= 1;
         rejects("AUTHENTICATION_FAILED", () -> reopened.unwrap(scope, "installed-epoch-key", tampered));
         rejects("INVALID_REQUEST", () -> reopened.wrap(scope, "installation-probe", bytes));

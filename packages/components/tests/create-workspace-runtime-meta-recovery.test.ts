@@ -16,9 +16,11 @@ const mocks = vi.hoisted(() => {
   const setTransportAdapter = vi.fn(async () => {});
   // Mirrors loro-repo: addTransport connects the adapter before resolving, so
   // the in-flight-attach dispose test can gate on the adapter's connect().
-  const addTransport = vi.fn(async (_id: string, adapter?: { connect?: () => Promise<void> }, _options?: unknown) => {
-    await adapter?.connect?.();
-  });
+  const addTransport = vi.fn(
+    async (_id: string, adapter?: { connect?: () => Promise<void> }, _options?: unknown) => {
+      await adapter?.connect?.();
+    }
+  );
   const removeTransport = vi.fn(async () => {});
   const refreshTransportRoutes = vi.fn(async () => {});
   const transportRooms = vi.fn(() => []);
@@ -40,6 +42,7 @@ const mocks = vi.hoisted(() => {
     delete: metaCheckpointDelete,
   }));
   const tokenProviderInvalidate = vi.fn();
+  const tokenProviderClose = vi.fn(async () => {});
   const presenceStart = vi.fn();
   const presenceStop = vi.fn(async () => {});
   const streamsConnect = vi.fn(async () => undefined);
@@ -52,6 +55,7 @@ const mocks = vi.hoisted(() => {
   const machineRpcStart = vi.fn(async () => {});
   const machineRpcStop = vi.fn();
   const machineRpcOpenTurnDiff = vi.fn(async () => ({ status: 'ok' }));
+  const machineRpcAcpAuthenticate = vi.fn(async (_options: Record<string, unknown>) => null);
   const rpcResponseDispatcherStart = vi.fn(async () => {});
   const rpcResponseDispatcherStop = vi.fn();
   const presenceShouldRestartOnExternalWake = vi.fn(() => false);
@@ -99,6 +103,7 @@ const mocks = vi.hoisted(() => {
     metaCheckpointDelete,
     getReplicaCheckpointStore,
     tokenProviderInvalidate,
+    tokenProviderClose,
     presenceStart,
     presenceStop,
     streamsConnect,
@@ -108,6 +113,7 @@ const mocks = vi.hoisted(() => {
     machineRpcStart,
     machineRpcStop,
     machineRpcOpenTurnDiff,
+    machineRpcAcpAuthenticate,
     rpcResponseDispatcherStart,
     rpcResponseDispatcherStop,
     presenceShouldRestartOnExternalWake,
@@ -346,6 +352,7 @@ vi.mock('@lody/loro-streams-rpc', async (importOriginal) => ({
     start = mocks.machineRpcStart;
     stop = mocks.machineRpcStop;
     requestCodeCollabOpenTurnDiff = mocks.machineRpcOpenTurnDiff;
+    requestMachineAcpAuthenticate = mocks.machineRpcAcpAuthenticate;
   },
   LORO_STREAMS_RPC_RETENTION_SECONDS: 60,
 }));
@@ -372,16 +379,24 @@ vi.mock('@lody/shared', async (importOriginal) => {
     createLoroStreamsTokenProviderLegacy: vi.fn((options) => {
       if (mocks.realTokenProvider) return actual.createLoroStreamsTokenProviderLegacy(options);
       const providerId = ++mocks.providerIdentity.providers;
+      let providerClosed = false;
       return {
-        getToken: mocks.tokenReady,
+        getToken: async (signal?: AbortSignal) => {
+          if (providerClosed) throw new Error(`provider-${providerId}-closed`);
+          return await mocks.tokenReady(signal);
+        },
         invalidate: mocks.tokenProviderInvalidate,
-        close: async () => {},
+        close: async () => {
+          providerClosed = true;
+          await mocks.tokenProviderClose(providerId);
+        },
         retryCleanup: async () => {},
         getGatewayBaseUrl: vi.fn(() => actual.DEFAULT_LORO_STREAMS_BASE_URL),
         getShardHostSuffix: vi.fn(() => undefined),
         createAuthCallback: vi.fn(() => {
           const callbackId = ++mocks.providerIdentity.callbacks;
           return async (context?: { reason: string; previousToken?: string }) => {
+            if (providerClosed) throw new Error(`provider-${providerId}-closed`);
             mocks.authInvocations.push({ providerId, callbackId, context });
             return 'streams-token';
           };
@@ -453,6 +468,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     mocks.metaCheckpointDelete.mockClear();
     mocks.getReplicaCheckpointStore.mockClear();
     mocks.tokenProviderInvalidate.mockClear();
+    mocks.tokenProviderClose.mockClear();
     mocks.presenceStart.mockClear();
     mocks.presenceStop.mockClear();
     mocks.streamsConnect.mockReset();
@@ -462,6 +478,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     mocks.machineRpcStart.mockClear();
     mocks.machineRpcStop.mockClear();
     mocks.machineRpcOpenTurnDiff.mockClear();
+    mocks.machineRpcAcpAuthenticate.mockClear();
     mocks.rpcResponseDispatcherStart.mockClear();
     mocks.rpcResponseDispatcherStop.mockClear();
     mocks.presenceShouldRestartOnExternalWake.mockReset();
@@ -598,6 +615,34 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('keeps the active workspace Repo on window when a superseded startup is aborted', async () => {
+    const { LoroRepo: MockedRepo } = await import('loro-repo');
+    const create = vi.mocked(MockedRepo.create);
+    const createRepo = create.getMockImplementation()!;
+    const controller = new AbortController();
+    create.mockImplementationOnce(async (...args) => {
+      const repo = await createRepo(...args);
+      controller.abort();
+      return repo;
+    });
+    const active = {} as LoroRepo;
+    window.repo = active;
+    try {
+      await expect(
+        createWorkspaceRuntime({
+          content: { mode: 'plaintext' },
+          workspaceSlug: 'previous',
+          workspaceId: 'workspace-previous' as WorkspaceId,
+          apiBaseUrl: 'https://api.example.test',
+          signal: controller.signal,
+        })
+      ).rejects.toThrow();
+      expect(window.repo).toBe(active);
+    } finally {
+      delete window.repo;
+    }
+  });
+
   it('retries a failed transport close without releasing the Repo or reviving its runtime', async () => {
     const failure = new Error('temporary transport close failure');
     const entered = Promise.withResolvers<void>();
@@ -724,6 +769,52 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     expect(fresh).toBe(true);
     await runtime.dispose();
   });
+
+  it.each([{ caps: { rpcSecretV2: 1 } }])(
+    'starts remote ACP authentication for a machine with rpcSecretV2 ($caps)',
+    async ({ caps }) => {
+      vi.useRealTimers();
+      const { LoroRepo: RealRepo } = await vi.importActual<typeof import('loro-repo')>('loro-repo');
+      const repo = await RealRepo.create({});
+      mocks.repoOverride = repo;
+      await repo.upsertDocMeta('machine-remote-machine', { protocolCapabilities: caps });
+      const called = Promise.withResolvers<Record<string, unknown>>();
+      mocks.machineRpcAcpAuthenticate.mockImplementationOnce(async (options) => {
+        called.resolve(options);
+        return null;
+      });
+      const runtime = await createWorkspaceRuntime({
+        content: { mode: 'plaintext' },
+        workspaceSlug: 'workspace',
+        workspaceId: 'workspace-1' as WorkspaceId,
+        apiBaseUrl: 'https://api.example.test',
+        syncMode: 'cloud',
+      });
+      try {
+        await runtime.setAuthToken('auth-token');
+        const response = runtime.waitForMachineAcpAuthenticateResponse(
+          'remote-machine' as MachineId,
+          '01234567-89ab-4cde-8fab-0123456789ab'
+        );
+        void response.then((value) => called.reject(new Error(JSON.stringify(value))));
+        runtime.sendControl({
+          type: 'machine/acp-authenticate',
+          action: 'start',
+          workspaceId: 'workspace-1',
+          machineId: 'remote-machine',
+          configId: 'config',
+          requestId: '01234567-89ab-4cde-8fab-0123456789ab',
+        } as never);
+        expect(await called.promise).toMatchObject({
+          action: 'start',
+          configId: 'config',
+        });
+      } finally {
+        await runtime.dispose();
+        await repo.destroy();
+      }
+    }
+  );
 
   it('reopens unsent local edits after closing an offline runtime with a real repo', async () => {
     vi.useRealTimers();
@@ -1634,6 +1725,7 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       content: { mode: 'plaintext' },
       workspaceSlug: 'workspace',
       workspaceId: 'workspace-ws-pool' as WorkspaceId,
+      accountId: 'account-a',
       apiBaseUrl: 'https://api.example.test',
       token: 'auth-token',
       streamsWebSocketEnabled: true,
@@ -1642,27 +1734,31 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
     await flushPromises();
 
     const crdtOpts = mocks.streamsTransportConstructors.mock.calls[0]?.[0] as {
-      webSocket?: { enabled: true; url: string; authPoolKey: string };
+      webSocket?: { enabled: true; url: string; authPoolKey: string; auth?: unknown };
     };
     const rpcOpts = vi.mocked(createLoroStreamsJsonStreamClient).mock.calls[0]?.[0] as {
       webSocket?: {
         enabled: true;
         url: string;
         authPoolKey: string;
-        auth?: (context: { reason: 'connect' | 'initial' | 'reauth' | 'renew'; previousToken?: string }) => Promise<string>;
+        auth?: (context: {
+          reason: 'connect' | 'initial' | 'reauth' | 'renew';
+          previousToken?: string;
+        }) => Promise<string>;
       };
     };
 
     expect(crdtOpts.webSocket).toEqual({
       enabled: true,
       url: expect.any(String),
-      authPoolKey: 'workspace-ws-pool',
+      authPoolKey: 'workspace-ws-pool:account-a',
+      auth: runtime.streamsWebSocketAuth,
     });
     expect(rpcOpts.webSocket).toEqual({
       enabled: true,
       url: crdtOpts.webSocket?.url,
-      authPoolKey: 'workspace-ws-pool',
-      auth: expect.any(Function),
+      authPoolKey: 'workspace-ws-pool:account-a',
+      auth: runtime.streamsWebSocketAuth,
     });
 
     await rpcOpts.webSocket!.auth!({ reason: 'reauth', previousToken: 'stale-token' });
@@ -1671,6 +1767,308 @@ describe('createWorkspaceRuntime meta recovery lifecycle', () => {
       previousToken: 'stale-token',
     });
 
-    await runtime.dispose();
+    await rpcOpts.webSocket!.auth!({ reason: 'renew', previousToken: 'streams-token' });
+    expect(mocks.authInvocations.slice(-2).map((entry) => entry.context)).toEqual([
+      { reason: 'request', previousToken: 'streams-token' },
+      { reason: 'unauthorized', previousToken: 'streams-token' },
+    ]);
+
+    const teardownOrder: string[] = [];
+    const closedProviders: number[] = [];
+    let releaseFirstCloudRemove!: () => void;
+    let firstCloudRemoveBlocked = true;
+    mocks.removeTransport.mockImplementation(async (id: string) => {
+      teardownOrder.push(`removeTransport:${id}`);
+      if (id === 'cloud' && firstCloudRemoveBlocked) {
+        firstCloudRemoveBlocked = false;
+        await new Promise<void>((resolve) => {
+          releaseFirstCloudRemove = resolve;
+        });
+      }
+    });
+    mocks.tokenProviderClose.mockImplementation(async (providerId: number) => {
+      teardownOrder.push(`tokenProviderClose:${providerId}`);
+      closedProviders.push(providerId);
+    });
+    try {
+      mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+      const signOut = runtime.setAuthToken(null);
+      await flushPromises();
+
+      // Overlap a fast sign-in while T1 is still waiting in removeTransport('cloud').
+      const signIn = runtime.setAuthToken('auth-token-2');
+      await signIn;
+      const reattachedCrdt = mocks.streamsTransportConstructors.mock.calls.at(-1)?.[0] as {
+        auth: (context?: { reason: string }) => Promise<string>;
+      };
+      expect(await reattachedCrdt.auth({ reason: 'request' })).toBe('streams-token');
+
+      releaseFirstCloudRemove();
+      await signOut;
+
+      expect(closedProviders).toEqual([1]);
+      expect(teardownOrder.indexOf('removeTransport:cloud')).toBeLessThan(
+        teardownOrder.indexOf('tokenProviderClose:1')
+      );
+      expect(await reattachedCrdt.auth({ reason: 'request' })).toBe('streams-token');
+    } finally {
+      mocks.removeTransport.mockImplementation(async () => {});
+      mocks.tokenProviderClose.mockImplementation(async () => {});
+      await runtime.dispose();
+    }
+  });
+
+  it('gates wake verifyLive on WS enablement, network-online, >=30s hidden dwell, and cloud plane in dual mode', async () => {
+    const emitOnline = () => dispatchWindowEvent('online');
+    const setHiddenAndWake = async (hiddenMs: number) => {
+      (document as { visibilityState: string }).visibilityState = 'hidden';
+      dispatchDocumentEvent('visibilitychange');
+      vi.advanceTimersByTime(hiddenMs);
+      (document as { visibilityState: string }).visibilityState = 'visible';
+      dispatchDocumentEvent('visibilitychange');
+      await flushPromises();
+    };
+
+    mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+    const wsRuntime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-ws-wake' as WorkspaceId,
+      accountId: 'account-a',
+      apiBaseUrl: 'https://api.example.test',
+      token: 'auth-token',
+      streamsWebSocketEnabled: true,
+    });
+    try {
+      await flushPromises();
+      mocks.reconnect.mockClear();
+      emitOnline();
+      await flushPromises();
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        resetBackoff: true,
+        verifyLive: true,
+      });
+
+      mocks.reconnect.mockClear();
+      await setHiddenAndWake(5_000);
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        resetBackoff: true,
+      });
+
+      mocks.reconnect.mockClear();
+      await setHiddenAndWake(30_000);
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        resetBackoff: true,
+        verifyLive: true,
+      });
+    } finally {
+      await wsRuntime.dispose();
+    }
+
+    mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+    const httpRuntime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-http-wake' as WorkspaceId,
+      accountId: 'account-a',
+      apiBaseUrl: 'https://api.example.test',
+      token: 'auth-token',
+      streamsWebSocketEnabled: false,
+    });
+    try {
+      await flushPromises();
+      mocks.reconnect.mockClear();
+      emitOnline();
+      await flushPromises();
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        resetBackoff: true,
+      });
+
+      mocks.reconnect.mockClear();
+      await setHiddenAndWake(30_000);
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        resetBackoff: true,
+      });
+    } finally {
+      await httpRuntime.dispose();
+    }
+
+    enableElectronLocalDataPlane();
+    mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+    const dualWsRuntime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-dual-ws-wake' as WorkspaceId,
+      accountId: 'account-a',
+      apiBaseUrl: 'https://api.example.test',
+      streamsWebSocketEnabled: true,
+    });
+    try {
+      await dualWsRuntime.setAuthToken('auth-token');
+      await flushPromises();
+
+      mocks.reconnect.mockClear();
+      emitOnline();
+      await flushPromises();
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        transportIds: ['cloud'],
+        resetBackoff: true,
+        verifyLive: true,
+      });
+
+      mocks.reconnect.mockClear();
+      await setHiddenAndWake(5_000);
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        transportIds: ['local'],
+        resetBackoff: true,
+      });
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        transportIds: ['cloud'],
+        resetBackoff: true,
+      });
+
+      mocks.reconnect.mockClear();
+      await setHiddenAndWake(30_000);
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        transportIds: ['local'],
+        resetBackoff: true,
+      });
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        transportIds: ['cloud'],
+        resetBackoff: true,
+        verifyLive: true,
+      });
+    } finally {
+      await dualWsRuntime.dispose();
+    }
+
+    mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+    const dualHttpRuntime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-dual-http-wake' as WorkspaceId,
+      accountId: 'account-a',
+      apiBaseUrl: 'https://api.example.test',
+      streamsWebSocketEnabled: false,
+    });
+    try {
+      await dualHttpRuntime.setAuthToken('auth-token');
+      await flushPromises();
+      mocks.reconnect.mockClear();
+      emitOnline();
+      await flushPromises();
+      expect(mocks.reconnect).toHaveBeenCalledWith({
+        transportIds: ['cloud'],
+        resetBackoff: true,
+      });
+    } finally {
+      await dualHttpRuntime.dispose();
+    }
+  });
+
+  it('rebinds an already-joined session syncTracker from cloud to local when local machine identity resolves', async () => {
+    enableElectronLocalDataPlane();
+    const { LoroDoc } = await import('loro-crdt');
+    const sessionId = 'session-route-rebind' as SessionId;
+    const roomId = getSessionRoomId(sessionId);
+    const localMachineId = 'machine-local-rebind' as MachineId;
+
+    const cloudListeners = new Set<(status: string) => void>();
+    const localListeners = new Set<(status: string) => void>();
+    const cloudFirstSync = new Promise<void>(() => {});
+    const localBinding = {
+      transportId: 'local',
+      status: 'joined' as const,
+      firstSyncedWithRemote: Promise.resolve(),
+      onStatusChange: (cb: (status: string) => void) => {
+        localListeners.add(cb);
+        return () => localListeners.delete(cb);
+      },
+      waitUntilSynced: vi.fn(async () => {}),
+      waitFor: vi.fn(async () => ({ status: 'ok' })),
+    };
+    const cloudBinding = {
+      transportId: 'cloud',
+      status: 'connecting' as const,
+      firstSyncedWithRemote: cloudFirstSync,
+      onStatusChange: (cb: (status: string) => void) => {
+        cloudListeners.add(cb);
+        return () => cloudListeners.delete(cb);
+      },
+      waitUntilSynced: vi.fn(async () => {}),
+      waitFor: vi.fn(async () => ({ status: 'timeout' })),
+    };
+    const docSub = {
+      subscription: (transportId: string) =>
+        transportId === 'local' ? localBinding : cloudBinding,
+      unsubscribe: vi.fn(),
+    };
+    const doc = new LoroDoc();
+    mocks.repoOverride = {
+      setTransportAdapter: mocks.setTransportAdapter,
+      addTransport: mocks.addTransport,
+      removeTransport: mocks.removeTransport,
+      refreshTransportRoutes: mocks.refreshTransportRoutes,
+      transportRooms: mocks.transportRooms,
+      flush: mocks.flush,
+      destroy: mocks.destroy,
+      reconnect: mocks.reconnect,
+      listDoc: mocks.listDoc,
+      getDocMeta: vi.fn(async (docId: string) =>
+        docId === roomId
+          ? { meta: { id: sessionId, machineId: localMachineId, historyBackend: 'loro' } }
+          : undefined
+      ),
+      observeDocs: vi.fn(() => ({
+        snapshot: [
+          {
+            docId: roomId,
+            meta: { id: sessionId, machineId: localMachineId, historyBackend: 'loro' },
+          },
+        ],
+        unsubscribe: vi.fn(),
+      })),
+      openPersistedDoc: vi.fn(async () => ({
+        doc,
+        joinRoom: vi.fn(async () => docSub),
+      })),
+      unloadDoc: vi.fn(async () => {}),
+      watch: mocks.watch,
+      joinMetaRoom: mocks.joinMetaRoom,
+      getMeta: () => mocks.metaFlock,
+      getReplicaCheckpointStore: mocks.getReplicaCheckpointStore,
+    } as unknown as LoroRepo;
+
+    mocks.joinMetaRoom.mockResolvedValueOnce(createMetaSub(Promise.resolve()));
+    const runtime = await createWorkspaceRuntime({
+      content: { mode: 'plaintext' },
+      workspaceSlug: 'workspace',
+      workspaceId: 'workspace-route-rebind' as WorkspaceId,
+      accountId: 'account-a',
+      apiBaseUrl: 'https://api.example.test',
+    });
+
+    try {
+      await flushPromises();
+      const store = await runtime.acquireSessionStore(sessionId);
+      const releaseSync = store.acquireSync();
+      // Let prepareSessionTarget hit its 5s identity wait timeout so the room
+      // joins while local machine identity is still unknown (pure cloud route).
+      await vi.advanceTimersByTimeAsync(5_500);
+      await flushPromises();
+
+      expect(store.getSyncState()).toBe('connecting');
+
+      // Local machine identity arrives: notifyTargetRouteChange must rebind
+      // syncTracker from the stalled cloud binding onto the joined local binding.
+      runtime.setLocalMachineId(localMachineId);
+      await flushPromises();
+
+      expect(store.getSyncState()).toBe('synced');
+      releaseSync();
+      runtime.releaseSessionStoreRef(sessionId);
+    } finally {
+      await runtime.dispose();
+    }
   });
 });

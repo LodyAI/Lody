@@ -196,8 +196,42 @@ export const settingsActiveTabAtom = atom<SettingsTabId>(SETTINGS_DEFAULT_TAB);
 // Optional resource targets used by Account shortcuts. Routes keep the same
 // values in search params on mobile; the desktop modal keeps them here while
 // switching between its Account, Agents, Projects, and machine-detail views.
+export const settingsPluginTargetAtom = atom<{ pluginId: string; page?: string } | null>(null);
 export const settingsSelectedMachineIdAtom = atom<MachineId | null>(null);
 export const settingsSelectedProjectKeyAtom = atom<string | null>(null);
+export const settingsMachineOwnerFilterAtom = atom<string | null>(null);
+/** The part of Settings > Encryption to show first. */
+export type EncryptionSettingsSection = 'devices' | 'recovery' | 'security';
+export const parseEncryptionSettingsSection = (
+  value: unknown
+): EncryptionSettingsSection | undefined =>
+  value === 'devices' || value === 'recovery' || value === 'security' ? value : undefined;
+export const settingsEncryptionSectionAtom = atom<EncryptionSettingsSection | null>(null);
+
+/**
+ * The ONLY writer for settings navigation context: machine, project key, owner
+ * filter and encryption section are always replaced together (absent means null), so no stale
+ * context can leak into the next target. Any new settings context atom must be
+ * added here, nowhere else.
+ */
+export const settingsContextAtom = atom(
+  null,
+  (
+    _get,
+    set,
+    next: {
+      machineId?: MachineId | null;
+      projectKey?: string | null;
+      machineOwnerUserId?: string | null;
+      encryptionSection?: EncryptionSettingsSection | null;
+    }
+  ) => {
+    set(settingsSelectedMachineIdAtom, next.machineId ?? null);
+    set(settingsSelectedProjectKeyAtom, next.projectKey ?? null);
+    set(settingsMachineOwnerFilterAtom, next.machineOwnerUserId ?? null);
+    set(settingsEncryptionSectionAtom, next.encryptionSection ?? null);
+  }
+);
 
 export type SettingsActionIntent = {
   id: number;
@@ -244,7 +278,7 @@ export const fileViewerWordWrapAtom = atomWithStorage<boolean>('lody-file-viewer
 // Mobile composer keyboard return key behavior.
 export const mobileKeyboardActionAtom = atomWithStorage<MobileKeyboardAction>(
   'lody-mobile-keyboard-action',
-  'send'
+  'newline'
 );
 
 // iOS app: whether to keep the conversation Live Activity / Dynamic Island enabled.
@@ -288,6 +322,11 @@ export const queuedMessageBehaviorAtom = atom(
   (_get, set, nextValue: QueuedMessageBehavior) => {
     set(queuedMessageBehaviorStorageAtom, nextValue);
   }
+);
+
+export const steerForceInterruptAtom = atomWithStorage<boolean>(
+  'lody-steer-force-interrupt',
+  false
 );
 
 /** localStorage keys for developer-only beta gates — keep in sync with the atoms below. */
@@ -369,22 +408,6 @@ export const experimentalFeaturesEnabledAtom = atomWithStorage<boolean>(
   { getOnInit: true }
 );
 
-/** Opt-in for the Today outline notes (specs/today-outline.md). */
-export const todayExperimentEnabledAtom = atomWithStorage<boolean>(
-  'lody-today-enabled',
-  false,
-  undefined,
-  { getOnInit: true }
-);
-
-/**
- * The single gate for every Today surface. Turning the master switch off hides
- * Today without clearing its opt-in; data keeps syncing either way.
- */
-export const todayFeatureEnabledAtom = atom(
-  (get) => get(experimentalFeaturesEnabledAtom) && get(todayExperimentEnabledAtom)
-);
-
 /** Opt-in for Roost-backed history on newly created sessions. */
 export const roostHistoryExperimentEnabledAtom = atomWithStorage<boolean>(
   ROOST_HISTORY_EXPERIMENT_STORAGE_KEY,
@@ -408,3 +431,54 @@ export const lodyAgentBetaEnabledAtom = atomWithStorage<boolean>(
 export const lodyAgentFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
 );
+
+/**
+ * The Lody Agent Spotlight modal is strictly an opt-in Beta announcement.
+ * Requiring both the feature gate and the explicit Beta opt-in guarantees that
+ * promoting Lody Agent to default-on never fires an unsolicited modal on
+ * workspace load for users who did not opt into Beta.
+ */
+export const lodyAgentSpotlightEnabledAtom = atom(
+  (get) => get(lodyAgentFeatureEnabledAtom) && get(lodyAgentBetaEnabledAtom)
+);
+
+export const LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY = 'lody-agent-spotlight-seen-v1';
+
+export const lodyAgentSpotlightSeenAtom = atomWithStorage<boolean>(
+  LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const internalExtensionsBetaEnabledAtom = atomWithStorage<boolean>(
+  'lody-internal-extensions-beta-enabled',
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const internalExtensionsFeatureEnabledAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(internalExtensionsBetaEnabledAtom)
+);
+
+export const CLOUD_MACHINES_BETA_STORAGE_KEY = 'lody-cloud-machines-beta-enabled';
+
+export const cloudMachinesBetaEnabledAtom = atomWithStorage<boolean>(
+  CLOUD_MACHINES_BETA_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const cloudMachinesDeveloperGateAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(cloudMachinesBetaEnabledAtom)
+);
+
+export type MachinePairingDialogRequest =
+  | boolean
+  | {
+      defaultTab?: 'cli' | 'desktop' | 'cloud';
+    };
+
+export const requestMachinePairingDialogAtom = atom<MachinePairingDialogRequest>(false);

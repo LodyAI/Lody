@@ -1,14 +1,25 @@
 import { describe, expect, it } from 'vitest';
+import { createStore } from 'jotai';
 import {
   ACP_CAPABILITY_CACHE_VERSION,
   type AcpCapabilityCacheEntry,
   type AgentConfigId,
+  type AgentRoleId,
 } from '@lody/shared';
+import {
+  buildChatLandingDraftKey,
+  buildChatLandingSurfaceDraftKey,
+  chatLandingRunConfigDraftsAtom,
+  readChatLandingRunConfigEdits,
+  updateChatLandingRunConfigDraftAtom,
+} from '../src/atoms/chat-landing-draft';
 import { buildAcpSelectorOptions } from '../src/components/shared/acp-selector-options';
 import {
   EMPTY_ACP_SESSION_USER_CONFIG_EDITS,
+  applyAcpSessionUserConfigEdit,
   buildAcpSessionConfigCandidates,
   filterAcpSessionConfigOptionValues,
+  overlayFlatAcpSessionConfigPreferences,
   resolveAcpSessionConfigSelection,
   type AcpSessionConfigSelectionInputs,
   type AcpSessionSelectorOptionsInput,
@@ -651,5 +662,141 @@ describe.each(['custom', 'registry'] as const)('%s model-category effort selecti
       expect(resolved.configOptionValues).toEqual({});
       expect(efforts(resolved)).toEqual(['medium', 'high', 'max']);
     }
+  });
+});
+
+describe('overlayFlatAcpSessionConfigPreferences', () => {
+  it('lets flat draft overrides beat base modelConfigOptionValues only for the active model', () => {
+    const merged = overlayFlatAcpSessionConfigPreferences(
+      {
+        modeId: 'ask',
+        modelId: 'model-a',
+        configOptionValues: { plan_mode: true },
+        modelConfigOptionValues: {
+          'model-a': { thought_level: 'medium', 'fast-mode': true },
+          'model-b': { thought_level: 'low' },
+        },
+      },
+      {
+        modeId: null,
+        modelId: 'model-a',
+        configOptionValues: { thought_level: 'xhigh' },
+      }
+    );
+    expect(merged).toEqual({
+      modeId: 'ask',
+      modelId: 'model-a',
+      configOptionValues: { plan_mode: true, thought_level: 'xhigh' },
+      modelConfigOptionValues: {
+        'model-a': { 'fast-mode': true },
+        'model-b': { thought_level: 'low' },
+      },
+    });
+  });
+});
+
+describe('landing run-config draft store', () => {
+  const modelContext = {
+    fallbackModelId: 'model-alpha',
+    resolvedModelId: 'model-alpha',
+    modelConfigId: null,
+    perModelConfigIds: new Set(['thought_level']),
+  };
+
+  it('migrates flat per-model edits on model switch and isolates targets, workspaces, and surfaces', () => {
+    let edits = applyAcpSessionUserConfigEdit(
+      EMPTY_ACP_SESSION_USER_CONFIG_EDITS,
+      { type: 'config', configId: 'thought_level', value: 'high' },
+      { ...modelContext, fallbackModelId: null }
+    );
+    edits = applyAcpSessionUserConfigEdit(
+      edits,
+      { type: 'model', value: 'model-beta' },
+      { ...modelContext, fallbackModelId: null }
+    );
+    expect(edits).toEqual({
+      model: { value: 'model-beta' },
+      configOptions: {},
+      modelConfigOptions: { 'model-alpha': { thought_level: 'high' } },
+    });
+
+    const store = createStore();
+    const wsA = buildChatLandingDraftKey('user-1', 'ws-a');
+    const wsB = buildChatLandingDraftKey('user-1', 'ws-b');
+    const surfaceA = buildChatLandingSurfaceDraftKey('user-1', 'today-convert', 'ws-a');
+
+    store.set(updateChatLandingRunConfigDraftAtom, {
+      type: 'edit',
+      draftKey: wsA,
+      targetKey: 'm1:a1',
+      preferenceRevision: 'a1',
+      preserveUnsentUserEdits: false,
+      preferences: {},
+      edit: { type: 'model', value: 'model-beta' },
+      modelContext,
+    });
+    store.set(updateChatLandingRunConfigDraftAtom, {
+      type: 'edit',
+      draftKey: wsA,
+      targetKey: 'm1:a1',
+      preferenceRevision: 'a1',
+      preserveUnsentUserEdits: false,
+      preferences: {},
+      edit: { type: 'config', configId: 'thought_level', value: 'xhigh' },
+      modelContext,
+    });
+
+    const read = (draftKey: string, targetKey: string | null, preferenceRevision = 'a1') =>
+      readChatLandingRunConfigEdits(
+        store.get(chatLandingRunConfigDraftsAtom).get(draftKey),
+        targetKey,
+        { preferenceRevision, preserveUnsentUserEdits: false, preferences: {} }
+      );
+
+    expect(read(wsA, 'm1:a1')).toEqual({
+      model: { value: 'model-beta' },
+      configOptions: {},
+      modelConfigOptions: { 'model-beta': { thought_level: 'xhigh' } },
+    });
+    expect(read(wsA, 'm1:a2', 'a2')).toEqual(EMPTY_ACP_SESSION_USER_CONFIG_EDITS);
+    expect(read(wsB, 'm1:a1')).toEqual(EMPTY_ACP_SESSION_USER_CONFIG_EDITS);
+    expect(read(surfaceA, 'm1:a1')).toEqual(EMPTY_ACP_SESSION_USER_CONFIG_EDITS);
+    // Transient null target or mismatched revision during remount must not mutate stored edits.
+    expect(read(wsA, null)).toEqual(EMPTY_ACP_SESSION_USER_CONFIG_EDITS);
+    expect(read(wsA, 'm1:a1', 'role:r1:1:1')).toEqual(EMPTY_ACP_SESSION_USER_CONFIG_EDITS);
+    expect(read(wsA, 'm1:a1', 'a1').model).toEqual({ value: 'model-beta' });
+
+    // Selecting a Role atomically clears that target's prior edits and mints a monotonic token.
+    store.set(updateChatLandingRunConfigDraftAtom, {
+      type: 'select-role',
+      draftKey: wsA,
+      roleId: 'role-1' as AgentRoleId,
+      targetKey: 'm1:a1',
+    });
+    const afterRole = store.get(chatLandingRunConfigDraftsAtom).get(wsA);
+    expect(afterRole?.role?.kind).toBe('selected');
+    expect(afterRole?.byTarget['m1:a1']).toBeUndefined();
+
+    // Accepted send with active Role clears edits while retaining Role identity; logout clears all.
+    store.set(updateChatLandingRunConfigDraftAtom, {
+      type: 'edit',
+      draftKey: wsA,
+      targetKey: 'm1:a1',
+      preferenceRevision: 'role:role-1:1:1',
+      preserveUnsentUserEdits: false,
+      preferences: {},
+      edit: { type: 'config', configId: 'plan_mode', value: true },
+      modelContext,
+    });
+    store.set(updateChatLandingRunConfigDraftAtom, {
+      type: 'clear-draft',
+      draftKey: wsA,
+      preserveRole: true,
+    });
+    expect(store.get(chatLandingRunConfigDraftsAtom).get(wsA)?.byTarget).toEqual({});
+    expect(store.get(chatLandingRunConfigDraftsAtom).get(wsA)?.role?.kind).toBe('selected');
+
+    store.set(updateChatLandingRunConfigDraftAtom, { type: 'clear-all' });
+    expect(store.get(chatLandingRunConfigDraftsAtom).size).toBe(0);
   });
 });

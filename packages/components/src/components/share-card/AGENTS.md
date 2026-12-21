@@ -6,8 +6,19 @@ Intent: [chat image export](../../../../../specs/chat-share-image.md). Rationale
 WebKit export sharpness: [rendering decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-29-webkit-share-image-sharpness.md).
 
 - `chat-share-card.tsx` is ONE fixed template, not an appearance editor: one gutter
-  per band, left-aligned turns, unconditional code wrap, no height cap, no QR.
+  per band, left-aligned turns, unconditional code wrap, no prose height cap, no QR.
   Size, `mat`, backdrop and palette are the ONLY choices; none changes the layout.
+- Screenshots attached to a selected turn render at the card's content width in
+  message order at their natural aspect, from resolved data URLs only — the card
+  never fetches, never renders a placeholder, and never shows a partial image.
+  Resolution, the display-height budget and the memory ceilings live in
+  `../lib/share-card-images.ts` (wired by `../hooks/use-share-card-images.ts`);
+  `use-share-card-images.ts` binds to `sourceRuntime` (never live global workspace
+  atoms), and `share-card-images.ts` decodes and validates images directly from
+  blobs or `data:` URLs without `fetch('data:...')` (preserving Electron
+  `connect-src` CSP) before they enter the DOM; every failure or overflow hides
+  that image and keeps the rest of the card.
+  Intent: [chat image export](../../../../../specs/chat-share-image.md).
 - Pin both the bundled CSS variables and the StyleX product/conversation themes
   on the card's scope. CSS aliases inherited from the app root retain its resolved
   colours. Markdown dark selectors must respect `.light-scope` / `.dark-scope`.

@@ -15,7 +15,7 @@ DeepSeek Harness 0.2.1-rc.2 在 Electron 44.9.3 下尚未完成 ACP 初始化就
 
 同一份缓存原生加载器在 Electron 44.7.0（Node 24.21.0、V8 15.2.124.28-electron.0）和独立 Node 24.22.1 下均能读取 `internal/modules/esm/loader`。Electron 44.9.3（Node 24.22.0、V8 15.2.124.43-electron.0）可复现 `Unsupported/no-context`，错误明确指出不支持该运行时指纹。此最小对照证明了加载器失败，不验证模型接口或会话存储。
 
-用户批准改用系统 Node，并要求缺失时提示安装。本决策仅替代[内置 Node 决策](2026-09-16-dsh-bundled-node-runtime.zh.md)和 [Electron 兼容决策](2026-10-10-dsh-electron-runtime.zh.md)中的运行时选择。保留 npx 固定依赖、缓存恢复、显式 `runCli()`、Provider 目录和原有会话压缩规则。不回退 [Electron 安全升级](2026-10-26-runtime-dependency-security.zh.md)，不修改下载的原生二进制。
+用户批准改用系统 Node，并要求缺失时提示安装。本决策仅替代内置 Node 决策和 [Electron 兼容决策](2026-10-10-dsh-electron-runtime.zh.md)中的运行时选择。保留 npx 固定依赖、缓存恢复、显式 `runCli()`、Provider 目录和原有会话压缩规则。不回退 [Electron 安全升级](2026-10-26-runtime-dependency-security.zh.md)，不修改下载的原生二进制。
 
 从登录 shell 与 Provider 环境合并后的最终 PATH 中，按顺序选择绝对目录里的第一个 Node。忽略空项和相对目录，避免会话工作目录隐式提供执行程序。候选因 EACCES/EPERM 无法检查时继续搜索后续 PATH 项；没有可用候选时保留首个权限错误。其他检查错误仍明确失败。文件选中后若无法执行，仍明确失败，不静默改用其他安装。检查在实际子进程工作目录执行，并固定使用其报告的绝对 `process.execPath` 运行 Harness 和 Windows npm；保留版本管理器 shim 会使检查与实际运行的 Node 不同。检查仓库现有 Node 安全版本下限及 Node-API 10，并拒绝 Electron 程序。仅在 DSH 子进程环境移除 `ELECTRON_RUN_AS_NODE`。保留 PATH 顺序，包括首位的 GitHub shim。Windows npm JS 与 DSH 转发器使用同一个选中的 Node，保留无窗口启动和进程树管理。
 

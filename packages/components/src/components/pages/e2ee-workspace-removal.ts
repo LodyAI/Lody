@@ -9,6 +9,8 @@ import { useAuthClient } from '../../providers/convex-provider';
  * needs this device's encryption keys; the server checks ownership and billing on
  * every call, so the page's role reading is only a hint for which one to offer. */
 export interface E2eeWorkspaceRemoval {
+  /** Whether non-owner self-leave is supported by the backend for encrypted workspaces. */
+  readonly canLeave?: boolean;
   /** Owner deletion or member leave through the signed-in account. Rejects with
    * the server's error, or with a transport error whose outcome is unknown. */
   submit(kind: 'delete' | 'leave', workspaceId: string): Promise<void>;
@@ -28,14 +30,20 @@ export function useE2eeWorkspaceRemoval(): E2eeWorkspaceRemoval | undefined {
 }
 
 function useCloudWorkspaceRemoval(): E2eeWorkspaceRemoval {
-  const { deleteOrganization, leaveOrganization, refetchOrganizations } = useOrganization();
+  const { deleteOrganization, refetchOrganizations } = useOrganization();
   const authClient = useAuthClient();
   const cloudClient = useCloudPlatformClient();
   return useMemo(
     () => ({
+      canLeave: false,
       submit: async (kind, workspaceId) => {
-        if (kind === 'delete') await deleteOrganization(workspaceId, { isEncrypted: true });
-        else await leaveOrganization(workspaceId);
+        if (kind === 'delete') {
+          await deleteOrganization(workspaceId, { isEncrypted: true });
+          return;
+        }
+        throw new Error(
+          'Non-owner members cannot leave an encrypted workspace directly; ask an owner or admin to remove you from Encryption Settings.'
+        );
       },
       listed: async (workspaceId) => {
         try {
@@ -56,6 +64,6 @@ function useCloudWorkspaceRemoval(): E2eeWorkspaceRemoval {
           .catch((error: unknown) => console.warn('Workspace list refresh failed', error));
       },
     }),
-    [authClient, cloudClient, deleteOrganization, leaveOrganization, refetchOrganizations]
+    [authClient, cloudClient, deleteOrganization, refetchOrganizations]
   );
 }

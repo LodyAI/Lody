@@ -21,7 +21,7 @@ import {
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { themeColors } from '../style/theme-colors.stylex';
 import {
@@ -275,8 +275,7 @@ const updatedStyles = stylex.create({
   anchorMetrics: { zIndex: 20 },
 });
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
-import { Tooltip } from '@lody/ui/tooltip';
-import { ContextMenu } from '@lody/ui/context-menu';
+import { ContextMenu, Tooltip } from '@/ui/armed-overlays';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import {
   SessionPrIcon,
@@ -291,11 +290,12 @@ import {
   type SidebarRowKind,
 } from '@/components/sidebar-row-shared';
 import { SessionInfoHoverCard } from '@/components/session-info-hover-card';
-import type {
-  LocalProjectHistoryProvider,
-  PrStatus,
-  SessionPullRequestCiState,
-  SessionPullRequestReadiness,
+import {
+  parsePullRequestUrl,
+  type LocalProjectHistoryProvider,
+  type PrDisplayStatus,
+  type SessionPullRequestCiState,
+  type SessionPullRequestReadiness,
 } from '@lody/shared';
 import type { TaskListPullRequestOpen, TaskListTaskOwner } from '@/components/task-list';
 import { SessionSharingIndicator } from '@/components/session-sharing';
@@ -336,7 +336,7 @@ export type SidebarUpdatedItem = {
   hasUnreadMessages?: boolean;
   isOffline?: boolean;
   isWaitingPermission?: boolean;
-  prStatus?: PrStatus | null;
+  prStatus?: PrDisplayStatus | null;
   prCiState?: SessionPullRequestCiState | null;
   prReadiness?: SessionPullRequestReadiness | null;
   prNumber?: number | null;
@@ -386,18 +386,6 @@ export type SidebarUpdatedContextMenuLabels = {
  */
 function HeaderActionRow({ action }: { action: ReactNode }) {
   return <div {...stylex.props(updatedStyles.headerActionRow)}>{action}</div>;
-}
-
-function parseGitHubPrNumber(url: string): number | null {
-  try {
-    const parsed = new URL(url);
-    const match = parsed.pathname.match(/\/pull\/(\d+)(?:\/|$)/);
-    if (!match) return null;
-    const value = Number(match[1]);
-    return Number.isFinite(value) ? value : null;
-  } catch {
-    return null;
-  }
 }
 
 function toDate(value: SidebarUpdatedItem['latestMessageAt']): Date | null {
@@ -825,9 +813,9 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
     typeof item.prNumber === 'number' && Number.isFinite(item.prNumber)
       ? item.prNumber
       : prUrl
-        ? parseGitHubPrNumber(prUrl)
+        ? (parsePullRequestUrl(prUrl)?.number ?? null)
         : null;
-  const prStatus: PrStatus = item.prStatus ?? 'open';
+  const prStatus: PrDisplayStatus = item.prStatus ?? 'open';
   // Any row carrying a PR shows its status at rest and in the hover info card.
   // Local-project sessions can carry one too: their repo identity lives on
   // `session.project`, not the legacy `repoFullName` field that `kind` derives from.
@@ -839,7 +827,12 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   // be noise. Workspace mode reaches the same conclusion structurally because
   // only github rows pass through TaskList's diff path.
   const hasChanges = item.kind === 'github' && (addedLines !== 0 || deletedLines !== 0);
-  const isMergeable = showPr && item.prReadiness === 'y';
+  const isMergeable =
+    showPr &&
+    item.prReadiness === 'y' &&
+    prStatus !== 'merged' &&
+    prStatus !== 'closed' &&
+    prStatus !== 'queued';
   const showMergeablePill = isMergeable && !selected;
   const branchName =
     typeof item.branchName === 'string' && item.branchName.trim() ? item.branchName.trim() : null;
@@ -1023,6 +1016,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
           isWaitingPermission={item.isWaitingPermission}
           isWorking={item.isWorking}
           hasUnreadMessages={item.hasUnreadMessages}
+          prStatus={showPr ? prStatus : null}
           fadeClassName={stylex.props(updatedStyles.fade).className}
           restIcon={
             showPr || showMergeablePill || isMobile || item.sharing?.visibility === 'private' ? (
@@ -1035,7 +1029,12 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
                 {isMobile ? <span>{relativeTime}</span> : null}
                 {showMergeablePill ? <SessionMergeablePill /> : null}
                 {showPr ? (
-                  <SessionPrIcon compact prStatus={prStatus} prCiState={item.prCiState} />
+                  <SessionPrIcon
+                    compact
+                    prStatus={prStatus}
+                    prCiState={item.prCiState}
+                    prUrl={item.prUrl}
+                  />
                 ) : null}
                 {item.sharing ? <SessionSharingIndicator state={item.sharing} /> : null}
               </span>
@@ -1202,7 +1201,11 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       isWorktree={item.isWorktree}
       latestMessageAt={item.latestMessageAt}
       now={now}
-      repoFullName={repoFullName}
+      repo={
+        repoFullName
+          ? { fullName: repoFullName, provider: item.kind === 'gitlab' ? 'gitlab' : 'github' }
+          : null
+      }
       // Local items carry the folder name as their subtitle; surface it in the card
       // so a local session in the Updated list isn't left with only title + time.
       folderName={item.kind === 'local' ? (item.subtitle ?? undefined) : undefined}

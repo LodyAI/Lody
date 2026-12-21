@@ -283,6 +283,89 @@ describe('agent role run config', () => {
       },
     });
   });
+
+  describe('a model the runtime once reported without effort', () => {
+    const answerWithoutEffort = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select' as const,
+        currentValue: 'gpt-6.3-astra',
+        options: [
+          { value: 'gpt-6.2-sol', name: '6.2 Sol' },
+          { value: 'gpt-6.3-astra', name: '6.3 Astra' },
+        ],
+      },
+    ];
+    const upgradedCodex = (
+      overrides: Partial<AcpCapabilityCacheEntry> = {}
+    ): AcpCapabilityCacheEntry => ({
+      cliType: 'builtin',
+      agentType: 'codex',
+      provenance: 'runtime',
+      sourceVersion: 'codex-new',
+      modes: [],
+      models: [],
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'gpt-6.2-sol',
+          options: [
+            { value: 'gpt-6.2-sol', name: '6.2 Sol' },
+            { value: 'gpt-6.3-astra', name: '6.3 Astra' },
+          ],
+        },
+        {
+          id: 'reasoning_effort',
+          name: 'Reasoning effort',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'medium',
+          options: [
+            { value: 'medium', name: 'Medium' },
+            { value: 'high', name: 'High' },
+            { value: 'max', name: 'Max' },
+          ],
+        },
+      ],
+      observedModelConfigOptions: { 'gpt-6.3-astra': answerWithoutEffort },
+      observedModelConfigOptionSourceVersions: { 'gpt-6.3-astra': 'codex-old' },
+      fetchedAt: 1,
+      ...overrides,
+    });
+    const astraMax = {
+      modelId: 'gpt-6.3-astra',
+      configOptionValues: { reasoning_effort: 'max' },
+    };
+
+    it('keeps the effort the current declaration supports', () => {
+      const capability = upgradedCodex({
+        declaredModelControls: {
+          'gpt-6.3-astra': { effortValues: ['medium', 'high', 'max'] },
+        },
+        observedModelConfigOptionSourceVersions: { 'gpt-6.3-astra': 'codex-new' },
+      });
+      expect(reconcileAgentRoleRunConfig(astraMax, capability)).toBe(astraMax);
+    });
+
+    it('does not let an older runtime answer authorize removal', () => {
+      expect(reconcileAgentRoleRunConfig(astraMax, upgradedCodex())).toBe(astraMax);
+    });
+
+    it('still removes the effort when the current runtime reports the model without it', () => {
+      const capability = upgradedCodex({
+        observedModelConfigOptionSourceVersions: { 'gpt-6.3-astra': 'codex-new' },
+      });
+      expect(reconcileAgentRoleRunConfig(astraMax, capability)).toEqual({
+        modelId: 'gpt-6.3-astra',
+        configOptionValues: {},
+      });
+    });
+  });
 });
 
 describe('agent role visibility', () => {

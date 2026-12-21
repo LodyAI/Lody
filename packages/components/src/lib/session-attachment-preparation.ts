@@ -11,6 +11,7 @@ import {
   type WorkspaceId,
   type SessionInputBlock,
 } from '@lody/shared';
+import { formatAttachmentWorkspaceAccessError } from './attachment-workspace-access';
 import { prepareSessionFile } from './session-file-preparation';
 import { uploadSessionImage, validateSessionImageFile } from './session-image-upload';
 import { throwIfSendAborted, type SessionSendResources } from './session-send-resources';
@@ -186,7 +187,9 @@ export async function prepareDraftAttachments(args: {
         item.id === attachment.id
           ? {
               ...item,
-              error: error instanceof Error ? error.message : 'Attachment preparation failed',
+              error:
+                formatAttachmentWorkspaceAccessError(error) ??
+                (error instanceof Error ? error.message : 'Attachment preparation failed'),
               progress: 0,
             }
           : item

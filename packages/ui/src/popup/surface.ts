@@ -37,6 +37,7 @@ export const surface = stylex.create({
     maxWidth: 'var(--available-width)',
     padding: popup.inset,
     backgroundColor: popup.background,
+    backgroundImage: popup.fillImage,
     boxShadow: popup.shadow,
     borderRadius: popup.radius,
     cornerShape: corner.shape,
@@ -53,6 +54,7 @@ export const surface = stylex.create({
     // of the transition is a class of its own.
     opacity: 1,
     transform: 'translateY(0)',
+    transformOrigin: 'var(--transform-origin)',
     transitionProperty: 'opacity, transform',
     transitionDuration: duration.regular,
     transitionTimingFunction: ease.standard,
@@ -74,6 +76,7 @@ export const surface = stylex.create({
     // is the scrolling box, bounded by the `--available-height` it already has.
     overflowY: 'auto',
     overflowX: 'hidden',
+    overscrollBehavior: 'contain',
   },
   popupMenuCompact: { minWidth: '180px' },
   /**
@@ -93,6 +96,7 @@ export const surface = stylex.create({
     padding: popup.panelPadding,
     overflowY: 'auto',
     overflowX: 'hidden',
+    overscrollBehavior: 'contain',
     fontSize: text.bodySize,
     lineHeight: text.bodyLeading,
     fontWeight: 400,
@@ -129,8 +133,14 @@ export const surface = stylex.create({
    * cancels a rise already under way, which a card replaced mid-fade has.
    */
   popupNoTransition: { transitionProperty: 'none' },
-  /** Where the rise starts and ends: 4px below the resting position. */
-  popupHidden: { opacity: 0, transform: `translateY(${popup.rise})` },
+  /** Where the rise starts and ends: 4px below the resting position (opacity-only under reduced motion). */
+  popupHidden: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateY(${popup.rise})`,
+    },
+  },
   /**
    * The same 4px, on the other three sides.
    *
@@ -140,9 +150,27 @@ export const surface = stylex.create({
    * page: the popup starts one step further from what opened it and closes that
    * step as it arrives, whichever side it landed on.
    */
-  popupHiddenAbove: { opacity: 0, transform: `translateY(calc(-1 * ${popup.rise}))` },
-  popupHiddenAfter: { opacity: 0, transform: `translateX(${popup.rise})` },
-  popupHiddenBefore: { opacity: 0, transform: `translateX(calc(-1 * ${popup.rise}))` },
+  popupHiddenAbove: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateY(calc(-1 * ${popup.rise}))`,
+    },
+  },
+  popupHiddenAfter: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateX(${popup.rise})`,
+    },
+  },
+  popupHiddenBefore: {
+    opacity: 0,
+    transform: {
+      default: 'none',
+      '@media (prefers-reduced-motion: no-preference)': `translateX(calc(-1 * ${popup.rise}))`,
+    },
+  },
   /**
    * A Select popup that overlaps its trigger so the selected row's text sits
    * on the trigger's value reports `side="none"`. Moving it would slide that
@@ -157,6 +185,7 @@ export const surface = stylex.create({
     minHeight: 0,
     overflowY: 'auto',
     overflowX: 'hidden',
+    overscrollBehavior: 'contain',
     // A row scrolled to the edge stays clear of the scroll arrows above it.
     scrollPaddingBlock: popup.scrollArrowHeight,
     outlineStyle: 'none',
@@ -165,6 +194,7 @@ export const surface = stylex.create({
   item: {
     boxSizing: 'border-box',
     display: 'flex',
+    flexShrink: 0,
     alignItems: 'center',
     gap: popup.itemGap,
     minHeight: popup.itemHeight,
@@ -192,7 +222,10 @@ export const surface = stylex.create({
   /** The row that holds the value. */
   itemSelected: { backgroundColor: popup.selected },
   /** Where the keyboard or the pointer is; it wins over the selected fill. */
-  itemHighlighted: { backgroundColor: popup.highlight },
+  itemHighlighted: {
+    backgroundColor: popup.highlight,
+    backgroundImage: popup.highlightImage,
+  },
   /** The same 45% the whole library uses, and no pointer. */
   itemDisabled: { opacity: control.disabledOpacity, pointerEvents: 'none' },
   /**
@@ -201,14 +234,20 @@ export const surface = stylex.create({
    * the row the submenu belongs to does not go dark the moment the pointer
    * crosses into the submenu it opened.
    */
-  itemOpen: { backgroundColor: popup.highlight },
+  itemOpen: {
+    backgroundColor: popup.highlight,
+    backgroundImage: popup.highlightImage,
+  },
   /**
    * A command that destroys something. It is the only row whose label is not
    * `popup.label`, and its highlight is mixed toward `destructive` so what the
    * keyboard is on stays the thing the row is about.
    */
   itemDestructive: { color: popup.destructive },
-  itemDestructiveHighlighted: { backgroundColor: popup.destructiveHighlight },
+  itemDestructiveHighlighted: {
+    backgroundColor: popup.destructiveHighlight,
+    backgroundImage: popup.destructiveHighlightImage,
+  },
   /**
    * The label of a row. It takes the remaining width so a long one truncates
    * instead of pushing the tick out of the popup.
@@ -316,7 +355,7 @@ export const surface = stylex.create({
     fontSize: popup.text,
     fontWeight: 400,
     letterSpacing: text.controlTracking,
-    lineHeight: 1,
+    lineHeight: text.subheadlineLeading,
     cursor: 'default',
     userSelect: 'none',
     whiteSpace: 'nowrap',
@@ -332,6 +371,7 @@ export const surface = stylex.create({
   groupLabel: {
     boxSizing: 'border-box',
     display: 'flex',
+    flexShrink: 0,
     alignItems: 'center',
     minHeight: popup.itemHeight,
     paddingInline: popup.itemPaddingX,
@@ -366,6 +406,7 @@ export const surface = stylex.create({
   empty: {
     boxSizing: 'border-box',
     display: 'flex',
+    flexShrink: 0,
     alignItems: 'center',
     minHeight: { default: popup.itemHeight, ':empty': 0 },
     paddingInline: { default: popup.itemPaddingX, ':empty': 0 },
@@ -424,9 +465,8 @@ export type PopupSide = 'top' | 'bottom' | 'left' | 'right' | 'inline-start' | '
  *
  * StyleX cannot express `[data-starting-style]`, so both ends of the transition
  * are read off Base UI's transition status in JS and the hidden one is a class
- * of its own. A list only ever opens below its trigger, so `popupHidden` alone
- * covers it; a menu flips to stay on screen and a submenu opens beside its row,
- * so the direction is chosen from the side rather than assumed.
+ * of its own. A Combobox or menu flips to stay on screen and a submenu opens
+ * beside its row, so the direction is chosen from the side rather than assumed.
  */
 export function hiddenSurfaceForSide(side: PopupSide | 'none' | undefined) {
   if (side === 'top') return surface.popupHiddenAbove;

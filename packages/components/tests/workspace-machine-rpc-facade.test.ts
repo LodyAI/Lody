@@ -1,16 +1,46 @@
-import { createHash } from 'node:crypto';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createStore, type PlatformSessionState, type SessionAccessPort } from '@lody/platform';
+import { createStreamsCodeCollabV3ReadAdapter } from '../src/providers/streams-code-collab-v3-adapter';
+import { acquireSessionAccessStore } from '../src/lib/session-access-store';
+import { cloudOperations } from '../src/lib/cloud-api-operations';
 import {
+  LoroStreamsMachineRpcClient,
+  decryptCodeCollabV2RpcPayload,
+  encryptCodeCollabV2RpcPayload,
+  type LoroJsonStreamBatch,
+} from '@lody/loro-streams-rpc';
+import {
+  buildCodeCollabV3PopSigningInput,
+  type CodeCollabV3StreamsRequestProof,
+} from '@lody/shared/code-collab-v3';
+import { computeCodeCollabV3IntentDigest } from '@lody/loro-streams-rpc';
+import { createHash, createHmac, createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createRpcSecretRecipient, encryptRpcSecret } from '@lody/loro-streams-rpc';
+import {
+  agentConfigExchangeContext,
+  AgentConfigExchangeParamsSchema,
+  AgentConfigSecretEnvelopeSchema,
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+  RpcSecretPublicKeyV2Schema,
   type MachineId,
+  type MachineProtocolCapabilities,
   type McpServerId,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
-import type { LocalMachineRpcRequest } from '@lody/shared/local-machine-rpc';
+import {
+  LocalMachineRpcRequestSchema,
+  type LocalMachineRpcRequest,
+} from '@lody/shared/local-machine-rpc';
 import { isE2eeFeatureMethod } from '@lody/shared/e2ee-rpc';
-import { encryptedRemoteEditAndResendAvailable } from '../src/lib/encrypted-machine-controls';
-import { createWorkspaceMachineRpcFacade } from '../src/providers/workspace-machine-rpc-facade';
+import {
+  encryptedRemoteEditAndResendAvailable,
+  encryptedRemoteSteerAvailable,
+} from '../src/lib/encrypted-machine-controls';
+import {
+  createWorkspaceMachineRpcFacade,
+  type WorkspaceMachineRpcFacadeDeps,
+} from '../src/providers/workspace-machine-rpc-facade';
 import { CodeCollabSessionFileProvider } from '../src/lib/code-collab-session-file-provider';
 import { mintPreviewControlProof } from '../src/lib/preview-control-api';
 import { installCloudHttpPort } from '../src/lib/cloud-http-port';
@@ -21,6 +51,10 @@ const workspaceId = 'workspace-1' as WorkspaceId;
 const localMachineId = 'machine-local' as MachineId;
 const remoteMachineId = 'machine-remote' as MachineId;
 const sessionId = 'session-1' as SessionId;
+const cloudTargetRouter: WorkspaceMachineRpcFacadeDeps['targetRouter'] = {
+  getPlaneForMachine: () => 'cloud',
+  resolvePlaneForMachine: async () => 'cloud',
+};
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -28,90 +62,170 @@ afterEach(() => {
 });
 
 describe('createWorkspaceMachineRpcFacade', () => {
-  it('binds protected history retries to the owner, operation and turn on either plane', async () => {
-    let version: number | undefined;
-    let failure: 'outer' | 'inner' | undefined;
-    const ids: string[] = [];
-    const entry = {
-      id: 'turn-1',
-      role: 'user',
-      userId: 'account',
-      e2eeIntent: 'test-signature',
-      inputConfig: { inputBlocks: [] },
-    };
+  it('marks missing non-E2EE remote plugin transport as local_only', async () => {
+    const plaintextFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: false,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw Error('plaintext cloud plugin RPC must not be called');
+      },
+    });
+    await expect(
+      plaintextFacade.requestPlugin(remoteMachineId, { method: 'plugin/catalog', params: {} })
+    ).rejects.toMatchObject({ message: 'Plugin transport unavailable', code: 'local_only' });
+
+    const encryptedFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw Error('plaintext cloud plugin RPC must not be called');
+      },
+    });
+    await expect(
+      encryptedFacade.requestPlugin(remoteMachineId, { method: 'plugin/catalog', params: {} })
+    ).rejects.toMatchObject({
+      message: 'Plugin transport unavailable',
+      code: 'transport_unavailable',
+    });
+  });
+
+  it('routes plugin control through encrypted transport and rejects oversized UTF-8 invocations', async () => {
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
       protectedContent: true,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
       targetRouter: {
         getPlaneForMachine: () => 'local',
         resolvePlaneForMachine: async () => 'local',
       },
-      getMachineProtocolCapabilities: async () =>
-        version === undefined ? {} : { e2eeRoostHistory: version },
       getMachineRpcClient: async () => {
-        throw new Error('unexpected plaintext RPC');
+        throw Error('plaintext unavailable');
       },
-      requestEncryptedFeature: async (request, options) => {
-        expect(request.machineId).toBe(remoteMachineId);
-        expect(request.workspaceId).toBe(workspaceId);
-        if (failure === 'outer') return { ok: false, error: 'denied' };
-        if (request.method === 'session/history-read')
+      requestEncryptedFeature: async (request) => {
+        if (request.method === 'plugin/control')
+          return { ok: false, error: 'owner authorization denied' };
+        if (request.method !== 'plugin/catalog') throw Error('Unexpected encrypted request');
+        return { ok: true, result: { type: 'plugin/catalog', installations: [] } };
+      },
+    });
+    expect(
+      await facade.requestPlugin(remoteMachineId, { method: 'plugin/catalog', params: {} })
+    ).toMatchObject({ transport: 'encrypted', installations: [] });
+    await expect(
+      facade.requestPlugin(remoteMachineId, {
+        method: 'plugin/control',
+        params: { pluginId: 'test', action: 'reload' },
+      })
+    ).rejects.toThrow('owner authorization denied');
+    await expect(
+      facade.requestPlugin(remoteMachineId, {
+        method: 'plugin/query',
+        params: {
+          pluginId: 'test',
+          descriptorId: 'lookup',
+          scope: 'machine',
+          target: { workspaceId, machineId: remoteMachineId },
+          input: '界'.repeat(88_000),
+        },
+      })
+    ).rejects.toThrow('256 KiB');
+  });
+  it('exposes project creation approval only on an owner catalog and sends no implicit read permission', async () => {
+    const { readPluginCatalog } = await import('../src/plugins/workspace-catalog');
+    const issued: LocalMachineRpcRequest[] = [];
+    const workflowInstallation = {
+      issuer: 'owner',
+      installationId: '12345678-1234-4123-8123-123456789abc',
+      machineDigest: '1'.repeat(64),
+      targetDevice: '2'.repeat(64),
+    };
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: {
+        getPlaneForMachine: () => 'local',
+        resolvePlaneForMachine: async () => 'local',
+      },
+      getMachineRpcClient: async () => {
+        throw Error('No plaintext route');
+      },
+      requestEncryptedFeature: async (request) => {
+        if (request.method === 'plugin/catalog')
           return {
             ok: true,
             result: {
-              type: 'session/history-read_response',
-              sessionId,
-              success: failure !== 'inner',
-              result: [],
-              historyRevision: 1,
-              historyCount: 0,
+              type: request.method,
+              installations: [
+                {
+                  manifest: {
+                    id: 'test-workflow',
+                    title: 'Verifier',
+                    permissions: ['workflow.autonomous', 'sessions.write'],
+                    version: '1.0.0',
+                    sdk: '^1.0.0',
+                    machine: 'machine.js',
+                  },
+                  enabled: true,
+                  source: { kind: 'builtin' },
+                  workflowInstallation,
+                },
+              ],
             },
           };
-        if (request.method !== 'session/history-write') throw new Error('unexpected method');
-        expect(request.params.payload.entry).toEqual(entry);
-        ids.push(options!.requestId);
+        if (
+          request.method !== 'plugin/control' ||
+          request.params.action !== 'manage-workflow-grant'
+        )
+          throw Error('Unexpected request');
+        issued.push(LocalMachineRpcRequestSchema.parse(request));
         return {
           ok: true,
           result: {
-            type: 'session/history-write_response',
-            sessionId,
-            operation: request.params.operation,
-            success: failure !== 'inner',
-            result: { status: 'accepted', turnId: entry.id, active: true },
-            historyRevision: 1,
-            historyCount: 1,
-            historyChange: null,
+            type: 'plugin/control',
+            action: 'manage-workflow-grant',
+            active: request.params.grant.action === 'grant',
           },
         };
       },
     });
-    const read = () =>
-      facade.requestSessionHistoryRead(remoteMachineId, sessionId, { kind: 'readMetadata' });
-    const write = (operation: 'accept_input' | 'accept_input_and_dispatch') =>
-      facade.requestSessionHistoryWrite(remoteMachineId, {
-        sessionId,
-        operation,
-        payload: { entry },
-      });
-    for (version of [undefined, 0]) {
-      await expect(read()).rejects.toThrow();
-      await expect(write('accept_input')).rejects.toThrow();
-    }
-    version = 2;
-    await expect(read()).resolves.toMatchObject({ success: true, result: [] });
-    for (const operation of ['accept_input', 'accept_input', 'accept_input_and_dispatch'] as const)
-      await expect(write(operation)).resolves.toMatchObject({
-        result: { status: 'accepted', turnId: 'turn-1', active: true },
-      });
-    expect(ids[0]).toMatch(/^[0-9a-f]{32}$/);
-    expect(ids[1]).toBe(ids[0]);
-    expect(ids[2]).not.toBe(ids[0]);
-    for (failure of ['inner', 'outer'] as const) {
-      await expect(read()).rejects.toThrow();
-      await expect(write('accept_input')).rejects.toThrow();
-    }
+    const catalog = (owner: boolean) =>
+      readPluginCatalog(
+        workspaceId,
+        { machineId: remoteMachineId, owner },
+        facade.requestPlugin,
+        () => () => {
+          throw Error('No plugin execution');
+        }
+      );
+    expect((await catalog(false))[0]?.workflowApproval).toBeUndefined();
+    const approval = (await catalog(true))[0]!.workflowApproval!;
+    expect(issued).toEqual([]);
+    await approval('project-1', 'grant', ['reviewer'], ['sessions.create']);
+    expect(issued[0]?.params).toMatchObject({
+      action: 'manage-workflow-grant',
+      grant: {
+        grant_id: expect.any(String),
+        allowed_ops: ['sessions.create'],
+        allowed_role_ids: ['reviewer'],
+        allowed_project_ids: ['project-1'],
+        issued_by_user_id: 'owner',
+      },
+    });
+    await expect(
+      approval('project-1', 'revoke', ['reviewer'], ['sessions.create'])
+    ).rejects.toThrow('No active grant');
   });
-
   it('negotiates blob persistence and read-classified encrypted diff calls', async () => {
     for (const [plane, protectedContent, supported, persist] of [
       ['local', false, true, false],
@@ -215,7 +329,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
       getSessionToken: () => 'user-token',
-      getMachineProtocolCapabilities: async () => ({ remoteAutomationControl: 1 }),
+      getMachineProtocolCapabilities: async () => ({ remoteAutomationControl: 1, rpcSecretV2: 1 }),
       targetRouter: {
         getPlaneForMachine: () => 'cloud',
         resolvePlaneForMachine: async () => 'cloud',
@@ -270,7 +384,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
       getSessionToken: () => 'signed-in-user',
-      getMachineProtocolCapabilities: async () => ({ remoteAutomationControl: 1 }),
+      getMachineProtocolCapabilities: async () => ({ remoteAutomationControl: 1, rpcSecretV2: 1 }),
       targetRouter: {
         getPlaneForMachine: () => 'cloud',
         resolvePlaneForMachine: async () => 'cloud',
@@ -326,6 +440,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
   it('requires fileDownload capability before requesting paid download bytes', async () => {
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
+      targetRouter: cloudTargetRouter,
       getMachineProtocolCapabilities: async () => ({}),
       getMachineRpcClient: async () => {
         throw new Error('Old daemon must not receive a download request');
@@ -343,6 +458,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
   it('requires localAttachmentDownload support before sending a local reference to an older daemon', async () => {
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
+      targetRouter: cloudTargetRouter,
       getMachineProtocolCapabilities: async () => ({ fileDownload: 1 }),
       getMachineRpcClient: async () => {
         throw new Error('Local references must not become path downloads on an old daemon');
@@ -366,12 +482,14 @@ describe('createWorkspaceMachineRpcFacade', () => {
     ).toEqual({ status: 'error', code: 'unsupported_protocol' });
   });
 
-  it('keeps file search and skill fingerprints away from daemons that cannot parse them', async () => {
+  it('sends file search, skill fingerprints and display names only to daemons that can parse them', async () => {
     vi.stubGlobal('window', {});
     const sent: unknown[] = [];
+    let skillsVersion = 0;
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
-      getMachineProtocolCapabilities: async () => ({}),
+      getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> =>
+        skillsVersion ? { localProjectSkillsFingerprint: skillsVersion } : {},
       targetRouter: {
         getPlaneForMachine: () => 'cloud',
         resolvePlaneForMachine: async () => 'cloud',
@@ -394,15 +512,24 @@ describe('createWorkspaceMachineRpcFacade', () => {
     });
     expect(search).toMatchObject({ ok: false, data: { reason: 'unsupported_protocol' } });
 
-    await facade.requestLocalProjectControl({
-      type: 'local-project/list-global-skills',
+    const request = {
+      type: 'local-project/list-global-skills' as const,
       machineId: remoteMachineId,
       workspaceId,
-      magpieGatewayUrl: 'http://127.0.0.1:3425',
-      knownFingerprint: 'fp',
-    });
+    };
+    for (const version of [0, 1, 2]) {
+      skillsVersion = version;
+      await facade.requestLocalProjectControl({
+        ...request,
+        magpieGatewayUrl: 'http://127.0.0.1:3425',
+        knownFingerprint: 'fp',
+        includeDisplayNames: true,
+      });
+    }
     expect(sent).toEqual([
-      { type: 'local-project/list-global-skills', machineId: remoteMachineId, workspaceId },
+      request,
+      { ...request, knownFingerprint: 'fp' },
+      { ...request, knownFingerprint: 'fp', includeDisplayNames: true },
     ]);
   });
 
@@ -426,6 +553,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
   it('negotiates relative-link discovery without downgrading to an ordinary preview', async () => {
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
+      targetRouter: cloudTargetRouter,
       getMachineProtocolCapabilities: async () => ({}),
       getMachineRpcClient: async () => {
         throw new Error('Must not read an ambiguous path on an old daemon');
@@ -451,6 +579,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
     });
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
+      targetRouter: cloudTargetRouter,
       getMachineProtocolCapabilities: async () => {
         throw new Error('Daemon offline');
       },
@@ -467,7 +596,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
     ).toEqual(result);
   });
 
-  it.each([undefined, {}, { previewControl: 0 }])(
+  it.each<MachineProtocolCapabilities | undefined>([undefined, {}, { previewControl: 0 }])(
     'rejects unsupported remote preview control before handshake or authorization (%j)',
     async (protocolCapabilities) => {
       const facade = createWorkspaceMachineRpcFacade({
@@ -497,22 +626,24 @@ describe('createWorkspaceMachineRpcFacade', () => {
     }
   );
 
-  it('uses the dedicated handshake nonce for remote preview proof, without machine status', async () => {
-    const runtimeNonce = '00000000-0000-4000-8000-000000000001';
-    vi.mocked(mintPreviewControlProof).mockImplementation(async (intent, token) => {
-      expect(token).toBe('test-login-token');
-      expect(intent).toMatchObject({
-        workspaceId,
-        machineId: remoteMachineId,
-        sessionId,
-        requesterUserId: 'owner',
-        runtimeNonce,
-        operation: { action: 'status', renewEndpointId: 'endpoint-1' },
-      });
+  it('sends Web preview create, status, and ordinary revoke directly on v2 daemons without handshake or proof minting', async () => {
+    const requestPreviewControl = vi.fn();
+    const requestSessionPreviewStatus = vi.fn(async (request: { proof?: unknown }) => {
+      expect(request.proof).toBeUndefined();
       return {
-        runtimeNonce: intent.runtimeNonce,
-        requestId: intent.requestId,
-        requestToken: 'test-proof',
+        type: 'session/preview-status_response',
+        sessionId,
+        success: true,
+        connection: { status: 'closed', closedReason: 'idle_timeout' },
+      };
+    });
+    const requestSessionPreviewCreate = vi.fn(async (request: { proof?: unknown }) => {
+      expect(request.proof).toBeUndefined();
+      return {
+        type: 'session/preview-create_response',
+        sessionId,
+        success: true,
+        connection: { status: 'active', publicUrl: 'https://fast.trycloudflare.com/' },
       };
     });
     const facade = createWorkspaceMachineRpcFacade({
@@ -525,14 +656,86 @@ describe('createWorkspaceMachineRpcFacade', () => {
       },
       getMachineRpcClient: async () =>
         ({
+          requestPreviewControl,
+          requestSessionPreviewStatus,
+          requestSessionPreviewCreate,
+        }) as never,
+    });
+    await expect(
+      facade.requestSessionPreviewStatus(remoteMachineId, sessionId, 'owner', {
+        renewEndpointId: 'endpoint-1',
+      })
+    ).resolves.toMatchObject({
+      success: true,
+      connection: { status: 'closed', closedReason: 'idle_timeout' },
+    });
+    const target = { protocol: 'http' as const, host: '127.0.0.1', port: 5173 };
+    await expect(
+      facade.requestSessionPreviewCreate(remoteMachineId, sessionId, 'owner', target, {
+        source: 'browser_address',
+        targetClass: 'loopback',
+        target,
+        confirmedByUserId: 'owner',
+        confirmedAt: Date.now(),
+      })
+    ).resolves.toMatchObject({
+      success: true,
+      connection: { status: 'active' },
+    });
+    expect(requestPreviewControl).not.toHaveBeenCalled();
+    expect(mintPreviewControlProof).not.toHaveBeenCalled();
+  });
+
+  it('uses the dedicated handshake nonce for legacy v1 remote preview proof and caches/retries on runtime nonce change', async () => {
+    const firstNonce = '00000000-0000-4000-8000-000000000001';
+    const secondNonce = '00000000-0000-4000-8000-000000000002';
+    let currentNonce = firstNonce;
+    const requestPreviewControl = vi.fn(async () => ({
+      success: true,
+      runtimeNonce: currentNonce,
+    }));
+    vi.mocked(mintPreviewControlProof).mockImplementation(async (intent, token) => {
+      expect(token).toBe('test-login-token');
+      return {
+        runtimeNonce: intent.runtimeNonce,
+        requestId: intent.requestId,
+        requestToken: `proof-${intent.runtimeNonce}`,
+      };
+    });
+    let statusCalls = 0;
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getSessionToken: () => 'test-login-token',
+      getMachineProtocolCapabilities: async () => ({
+        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        previewControl: 1,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () =>
+        ({
           requestMachineStatus: () => {
             throw new Error('Unexpected machine status');
           },
-          requestPreviewControl: async () => ({ success: true, runtimeNonce }),
+          requestPreviewControl,
           requestSessionPreviewStatus: async (request: {
-            proof: { runtimeNonce: string; requestToken: string };
+            proof?: { runtimeNonce: string; requestToken: string };
           }) => {
-            expect(request.proof).toMatchObject({ runtimeNonce, requestToken: 'test-proof' });
+            statusCalls += 1;
+            if (statusCalls === 3 && request.proof?.runtimeNonce === firstNonce) {
+              return {
+                type: 'session/preview-status_response',
+                sessionId,
+                success: false,
+                message: 'Preview runtime changed; retry.',
+              };
+            }
+            expect(request.proof).toMatchObject({
+              runtimeNonce: currentNonce,
+              requestToken: `proof-${currentNonce}`,
+            });
             return {
               type: 'session/preview-status_response',
               sessionId,
@@ -550,6 +753,16 @@ describe('createWorkspaceMachineRpcFacade', () => {
       success: true,
       connection: { status: 'closed', closedReason: 'idle_timeout' },
     });
+    await expect(
+      facade.requestSessionPreviewStatus(remoteMachineId, sessionId, 'owner')
+    ).resolves.toMatchObject({ success: true });
+    expect(requestPreviewControl).toHaveBeenCalledTimes(1);
+
+    currentNonce = secondNonce;
+    await expect(
+      facade.requestSessionPreviewStatus(remoteMachineId, sessionId, 'owner')
+    ).resolves.toMatchObject({ success: true });
+    expect(requestPreviewControl).toHaveBeenCalledTimes(2);
   });
 
   it.each([null, { success: false, error: 'handshake unavailable' }])(
@@ -557,7 +770,10 @@ describe('createWorkspaceMachineRpcFacade', () => {
     async (handshake) => {
       const facade = createWorkspaceMachineRpcFacade({
         workspaceId,
-        getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        getMachineProtocolCapabilities: async () => ({
+          ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+          previewControl: 1,
+        }),
         targetRouter: {
           getPlaneForMachine: () => 'cloud',
           resolvePlaneForMachine: async () => 'cloud',
@@ -574,7 +790,9 @@ describe('createWorkspaceMachineRpcFacade', () => {
         facade.requestSessionPreviewStatus(remoteMachineId, sessionId, 'owner')
       ).resolves.toMatchObject({
         success: false,
-        message: handshake?.error ?? 'The machine did not provide preview control authorization.',
+        message:
+          handshake?.error ??
+          'The machine did not respond to preview control authorization in time.',
       });
       expect(mintPreviewControlProof).not.toHaveBeenCalled();
     }
@@ -608,6 +826,7 @@ describe('createWorkspaceMachineRpcFacade', () => {
     });
     const facade = createWorkspaceMachineRpcFacade({
       workspaceId,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
       targetRouter: {
         getPlaneForMachine: () => 'local',
         resolvePlaneForMachine: async () => 'local',
@@ -1104,6 +1323,271 @@ describe('createWorkspaceMachineRpcFacade', () => {
   });
 });
 
+describe('rpc-secret peer requirements in the facade', () => {
+  const nonce = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const keyType = (key: unknown) => (key as { type: string }).type;
+
+  it.each([{ caps: { rpcSecretV2: 1 }, expected: 'rpc-secret-public-key-v2' }])(
+    'signs automation and simulator intents with a $expected response key',
+    async ({ caps, expected }) => {
+      const intents: unknown[] = [];
+      const sent: Array<{ responseRecipient: { publicKey: unknown } }> = [];
+      const uninstall = installCloudHttpPort({
+        authBaseUrl: 'https://auth.test',
+        serverBaseUrl: null,
+        mintAutomationControlProof: async (intent) => {
+          intents.push(intent);
+          return { runtimeNonce: nonce, requestId: intent.requestId, requestToken: 'proof' };
+        },
+      });
+      vi.mocked(mintPreviewControlProof).mockImplementation(async (intent) => {
+        intents.push(intent);
+        return { runtimeNonce: nonce, requestId: intent.requestId, requestToken: 'proof' };
+      });
+      const facade = createWorkspaceMachineRpcFacade({
+        workspaceId,
+        getSessionToken: () => 'signed-in-user',
+        getMachineProtocolCapabilities: async () => ({
+          ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+          remoteAutomationControl: 1,
+          previewControl: 1,
+          iosSimulator: 1,
+          ...caps,
+        }),
+        targetRouter: {
+          getPlaneForMachine: () => 'cloud',
+          resolvePlaneForMachine: async () => 'cloud',
+        },
+        getMachineRpcClient: async () =>
+          ({
+            requestAutomationControlHandshake: async () => ({ success: true, runtimeNonce: nonce }),
+            requestPreviewControl: async () => ({ success: true, runtimeNonce: nonce }),
+            requestSessionAutomationControl: async (request: (typeof sent)[number]) => {
+              sent.push(request);
+              return {
+                type: 'session/automation-control_response',
+                sessionId,
+                success: true,
+                result: { type: 'settings', settings: { recoverCapacity: true } },
+              };
+            },
+            requestIosSimulatorControl: async (request: (typeof sent)[number]) => {
+              sent.push(request);
+              return { type: 'ios-simulator/control_response', sessionId, success: true };
+            },
+          }) as never,
+      });
+      try {
+        await facade.requestSessionAutomationControl(remoteMachineId, sessionId, 'user', {
+          type: 'settings',
+        });
+        await expect(
+          facade.requestIosSimulatorControl({
+            machineId: remoteMachineId,
+            sessionId,
+            requestedByUserId: 'user',
+            command: { action: 'list' },
+          })
+        ).resolves.toMatchObject({ success: true });
+      } finally {
+        uninstall();
+      }
+      // The key the hosted backend signs is the key the machine encrypts to.
+      expect(
+        intents.map((intent) =>
+          keyType(
+            (intent as { responseKey?: unknown }).responseKey ??
+              (intent as { operation: { responseKey: unknown } }).operation.responseKey
+          )
+        )
+      ).toEqual([expected, expected]);
+      expect(sent.map((request) => keyType(request.responseRecipient.publicKey))).toEqual([
+        expected,
+        expected,
+      ]);
+    }
+  );
+
+  it.each([
+    { caps: { rpcSecretV2: 1 }, outcome: 'v2' },
+    { caps: {}, outcome: 'update-required' },
+  ] as const)('negotiates Sorbet control keys (machine $caps)', async ({ caps, outcome }) => {
+    const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
+    const prepares: unknown[] = [];
+    let executed = false;
+    let machineRecipient: Awaited<ReturnType<typeof createRpcSecretRecipient>> | undefined;
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> => ({
+        sorbetRemoteRpc: 1,
+        sorbetCredentials: 2,
+        ...('rpcSecretV2' in caps ? { rpcSecretV2: caps.rpcSecretV2 } : {}),
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () =>
+        ({
+          requestMachineSorbetControl: async (params: {
+            action: string;
+            requestId: string;
+            operationEnvelope?: never;
+            responseKey?: never;
+          }) => {
+            if (params.action === 'prepare') {
+              prepares.push(params);
+              machineRecipient = await createRpcSecretRecipient();
+              return {
+                type: 'machine/sorbet-control_response',
+                machineId: remoteMachineId,
+                success: true,
+                action: 'prepare',
+                requestId: params.requestId,
+                runtimeNonce: nonce,
+                operationPublicKey: machineRecipient.publicKey,
+                expiresAt: Date.now() + 60_000,
+              };
+            }
+            executed = true;
+            const context = JSON.stringify([
+              'machine/sorbet-control',
+              workspaceId,
+              remoteMachineId,
+              params.requestId,
+              nonce,
+            ]);
+            const operation = JSON.parse(
+              await machineRecipient!.decrypt(params.operationEnvelope!, context)
+            );
+            expect(operation).toEqual({ method: 'sorbet/credentials-list', params: {} });
+            return {
+              type: 'machine/sorbet-control_response',
+              machineId: remoteMachineId,
+              success: true,
+              action: 'execute',
+              requestId: params.requestId,
+              runtimeNonce: nonce,
+              resultEnvelope: await encryptRpcSecret(
+                params.responseKey!,
+                JSON.stringify({
+                  result: {
+                    type: 'sorbet/credentials-list',
+                    credentials: [],
+                    authenticationMethods: [],
+                  },
+                }),
+                context
+              ),
+            };
+          },
+        }) as never,
+    });
+    const pending = facade.requestLocalSorbetCredentials(remoteMachineId, {
+      method: 'sorbet/credentials-list',
+      params: {},
+    });
+    if (outcome === 'update-required') {
+      await expect(pending).rejects.toThrow(/Update Lody on that machine/);
+      expect(prepares).toEqual([]);
+      expect(executed).toBe(false);
+    } else {
+      await expect(pending).resolves.toMatchObject({ type: 'sorbet/credentials-list' });
+      expect(prepares).toEqual([expect.objectContaining({ rpcSecretVersion: 2 })]);
+    }
+  });
+
+  it('decrypts large remote Sorbet model catalogs (>30 KB)', async () => {
+    const configId = 'sorbet-config' as import('@lody/shared').AgentConfigId;
+    const { createRpcSecretRecipient, encryptRpcSecret } = await import('@lody/loro-streams-rpc');
+    const { SorbetRemoteResultEnvelopeSchema } = await import('@lody/shared/local-machine-rpc');
+    const largeModels = Array.from({ length: 240 }, (_, index) => ({
+      selector: `gateway/enterprise-model-${index}`,
+      providerId: 'gateway',
+      modelId: `enterprise-model-${index}`,
+      displayName: `Enterprise Reasoning Model ${index} (200K Context Window)`,
+    }));
+    let machineRecipient: Awaited<ReturnType<typeof createRpcSecretRecipient>> | undefined;
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> => ({
+        sorbetRemoteRpc: 1,
+        sorbetProviders: 3,
+        rpcSecretV2: 1,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () =>
+        ({
+          requestMachineSorbetControl: async (params: {
+            action: string;
+            requestId: string;
+            operationEnvelope?: never;
+            responseKey?: never;
+          }) => {
+            if (params.action === 'prepare') {
+              machineRecipient = await createRpcSecretRecipient();
+              return {
+                type: 'machine/sorbet-control_response',
+                machineId: remoteMachineId,
+                success: true,
+                action: 'prepare',
+                requestId: params.requestId,
+                runtimeNonce: nonce,
+                operationPublicKey: machineRecipient.publicKey,
+                expiresAt: Date.now() + 60_000,
+              };
+            }
+            const context = JSON.stringify([
+              'machine/sorbet-control',
+              workspaceId,
+              remoteMachineId,
+              params.requestId,
+              nonce,
+            ]);
+            const operation = JSON.parse(
+              await machineRecipient!.decrypt(params.operationEnvelope!, context)
+            );
+            expect(operation).toEqual({
+              method: 'sorbet/models-list',
+              params: { configId },
+            });
+            return {
+              type: 'machine/sorbet-control_response',
+              machineId: remoteMachineId,
+              success: true,
+              action: 'execute',
+              requestId: params.requestId,
+              runtimeNonce: nonce,
+              resultEnvelope: await encryptRpcSecret(
+                params.responseKey!,
+                JSON.stringify({
+                  result: {
+                    type: 'sorbet/models-list',
+                    models: largeModels,
+                  },
+                }),
+                context,
+                SorbetRemoteResultEnvelopeSchema
+              ),
+            };
+          },
+        }) as never,
+    });
+
+    const response = await facade.requestLocalSorbetProviders(remoteMachineId, {
+      method: 'sorbet/models-list',
+      params: { configId },
+    });
+    expect(response).toEqual({
+      type: 'sorbet/models-list',
+      models: largeModels,
+    });
+  });
+});
+
 describe('machine bug report client log', () => {
   const clientLog = {
     encoding: 'gzip-base64' as const,
@@ -1147,7 +1631,7 @@ describe('machine bug report client log', () => {
     clientLog,
   };
 
-  it.each([undefined, {}, { bugReportClientLog: 0 }])(
+  it.each<Record<string, number> | undefined>([undefined, {}, { bugReportClientLog: 0 }])(
     'still files the report, without the client log, on an older daemon (%j)',
     async (protocolCapabilities) => {
       const { facade, received } = facadeFor(protocolCapabilities);
@@ -1162,6 +1646,70 @@ describe('machine bug report client log', () => {
 });
 
 describe('local MCP discovery routing', () => {
+  it.each([
+    ['local', 1],
+    ['local', 2],
+    ['encrypted', 1],
+    ['encrypted', 2],
+    ['ordinary', 0],
+    ['ordinary', 1],
+  ] as const)(
+    'gates configless credentials discovery on %s credentials v%s',
+    async (route, version) => {
+      const dispatched: unknown[] = [];
+      const result = {
+        type: 'sorbet/credentials-list',
+        credentials: [],
+        authenticationMethods: [],
+      };
+      vi.stubGlobal('window', {
+        __LODY_ELECTRON__: true,
+        ipc: {
+          invoke: async (_channel: string, request: unknown) => {
+            dispatched.push(request);
+            return { ok: true, result };
+          },
+        },
+      });
+      const protocolCapabilities: Record<string, number> =
+        route === 'encrypted'
+          ? { sorbetCredentialsRemote: version }
+          : { sorbetCredentials: version };
+      if (route === 'ordinary') {
+        protocolCapabilities.sorbetRemoteRpc = 1;
+        if (!version) delete protocolCapabilities.sorbetCredentials;
+      }
+      const facade = createWorkspaceMachineRpcFacade({
+        workspaceId,
+        getMachineProtocolCapabilities: async () => protocolCapabilities,
+        targetRouter: {
+          getPlaneForMachine: () => (route === 'local' ? 'local' : 'cloud'),
+          resolvePlaneForMachine: async () => (route === 'local' ? 'local' : 'cloud'),
+        },
+        getMachineRpcClient: async () => {
+          throw new Error('Unexpected ordinary RPC');
+        },
+        requestEncryptedFeature: async (request) => {
+          dispatched.push(request);
+          return { ok: true, result } as never;
+        },
+      });
+      const pending = facade.requestLocalSorbetCredentials(
+        route === 'local' ? localMachineId : remoteMachineId,
+        { method: 'sorbet/credentials-list', params: {} }
+      );
+      if (version === 2) {
+        await expect(pending).resolves.toEqual(result);
+        expect(dispatched).toEqual([
+          expect.objectContaining({ method: 'sorbet/credentials-list', params: {} }),
+        ]);
+      } else {
+        await expect(pending).rejects.toThrow('unsupported');
+        expect(dispatched).toEqual([]);
+      }
+    }
+  );
+
   it.each(['local', 'cloud', 'unsupported'] as const)(
     'limits Sorbet credentials to a capable local target (%s)',
     async (route) => {
@@ -1183,7 +1731,7 @@ describe('local MCP discovery routing', () => {
       });
       const facade = createWorkspaceMachineRpcFacade({
         workspaceId,
-        getMachineProtocolCapabilities: async () =>
+        getMachineProtocolCapabilities: async (): Promise<MachineProtocolCapabilities> =>
           route === 'unsupported' ? {} : { sorbetCredentials: 1 },
         targetRouter: {
           getPlaneForMachine: () => (route === 'cloud' ? 'cloud' : 'local'),
@@ -1216,6 +1764,359 @@ describe('local MCP discovery routing', () => {
       }
     }
   );
+  it('keeps Host settings usable on older machines without offering the feedback switch', async () => {
+    let version = 1;
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => ({ sorbetHostSettingsRemote: version }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('Unexpected plaintext RPC');
+      },
+      requestEncryptedFeature: async (request) => {
+        if (request.method !== 'sorbet/host-settings-get') throw new Error('Unexpected write');
+        if (version === 1 && request.params.includeHarnessFeedback)
+          throw new Error('Unknown v1 parameter');
+        return {
+          ok: true,
+          result: {
+            type: request.method,
+            settings: request.params.includeHarnessFeedback
+              ? { harnessFeedback: { enabled: false } }
+              : {},
+          },
+        };
+      },
+    });
+    const read = () =>
+      facade.requestLocalSorbetHostSettings(remoteMachineId, {
+        method: 'sorbet/host-settings-get',
+        params: {},
+      });
+    expect((await read()).settings).toEqual({});
+    await expect(
+      facade.requestLocalSorbetHostSettings(remoteMachineId, {
+        method: 'sorbet/host-settings-update',
+        params: { patch: { harnessFeedback: { enabled: true } } },
+      })
+    ).rejects.toThrow('unsupported');
+    version = 2;
+    expect((await read()).settings.harnessFeedback).toEqual({ enabled: false });
+  });
+  it('gates hostSettings.locale behind protocol v4 and forwards includeLocale only to v4+ daemons', async () => {
+    let version = 3;
+    const seen: unknown[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => ({ sorbetHostSettingsRemote: version }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('Unexpected plaintext RPC');
+      },
+      requestEncryptedFeature: async (request) => {
+        seen.push({ method: request.method, params: request.params });
+        if (request.method === 'sorbet/host-settings-get') {
+          if (version < 4 && 'includeLocale' in request.params) {
+            throw new Error('Unknown v3 parameter');
+          }
+          return {
+            ok: true,
+            result: {
+              type: 'sorbet/host-settings-get',
+              settings: request.params.includeLocale ? { locale: 'zh' } : {},
+            },
+          };
+        }
+        return {
+          ok: true,
+          result: {
+            type: 'sorbet/host-settings-update',
+            settings:
+              request.method === 'sorbet/host-settings-update' &&
+              typeof request.params.patch.locale === 'string'
+                ? { locale: request.params.patch.locale }
+                : {},
+          },
+        };
+      },
+    });
+
+    expect(
+      (
+        await facade.requestLocalSorbetHostSettings(remoteMachineId, {
+          method: 'sorbet/host-settings-get',
+          params: {},
+        })
+      ).settings
+    ).toEqual({});
+    await expect(
+      facade.requestLocalSorbetHostSettings(remoteMachineId, {
+        method: 'sorbet/host-settings-update',
+        params: { patch: { locale: 'zh' } },
+      })
+    ).rejects.toThrow('unsupported');
+    await expect(
+      facade.requestLocalSorbetHostSettings(remoteMachineId, {
+        method: 'sorbet/host-settings-update',
+        params: { patch: { locale: null } },
+      })
+    ).rejects.toThrow('unsupported');
+
+    version = 4;
+    expect(
+      (
+        await facade.requestLocalSorbetHostSettings(remoteMachineId, {
+          method: 'sorbet/host-settings-get',
+          params: {},
+        })
+      ).settings
+    ).toEqual({ locale: 'zh' });
+    expect(
+      (
+        await facade.requestLocalSorbetHostSettings(remoteMachineId, {
+          method: 'sorbet/host-settings-update',
+          params: { patch: { locale: null } },
+        })
+      ).settings
+    ).toEqual({});
+    expect(seen).toEqual([
+      { method: 'sorbet/host-settings-get', params: { includeHarnessFeedback: true } },
+      {
+        method: 'sorbet/host-settings-get',
+        params: { includeHarnessFeedback: true, includeLocale: true },
+      },
+      {
+        method: 'sorbet/host-settings-update',
+        params: { patch: { locale: null }, includeLocale: true },
+      },
+    ]);
+  });
+  it('gates the tools policy on Host settings v5', async () => {
+    let version = 4;
+    const requests: Array<{ method: string; params?: unknown }> = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => ({ sorbetHostSettingsRemote: version }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('Unexpected plaintext RPC');
+      },
+      requestEncryptedFeature: async (request) => {
+        requests.push(request);
+        if (
+          request.method !== 'sorbet/host-settings-get' &&
+          request.method !== 'sorbet/host-settings-update'
+        ) {
+          throw new Error('Unexpected method');
+        }
+        return {
+          ok: true,
+          result: {
+            type: request.method,
+            settings:
+              version === 5
+                ? { sandboxMode: 'workspace-write', tools: { edit: { mode: 'anchored' } } }
+                : { sandboxMode: 'workspace-write' },
+          },
+        };
+      },
+    });
+    const read = () =>
+      facade.requestLocalSorbetHostSettings(remoteMachineId, {
+        method: 'sorbet/host-settings-get',
+        params: {},
+      });
+    expect((await read()).settings).toEqual({ sandboxMode: 'workspace-write' });
+    expect(requests.at(-1)?.params).toEqual({
+      includeHarnessFeedback: true,
+      includeLocale: true,
+    });
+    await expect(
+      facade.requestLocalSorbetHostSettings(remoteMachineId, {
+        method: 'sorbet/host-settings-update',
+        params: { patch: { tools: { edit: { mode: 'anchored' } } } },
+      })
+    ).rejects.toThrow('Tool policy is unsupported');
+
+    version = 5;
+    expect((await read()).settings.tools).toEqual({ edit: { mode: 'anchored' } });
+    expect(requests.at(-1)?.params).toEqual({
+      includeHarnessFeedback: true,
+      includeLocale: true,
+      includeTools: true,
+    });
+    expect(
+      (
+        await facade.requestLocalSorbetHostSettings(remoteMachineId, {
+          method: 'sorbet/host-settings-update',
+          params: { patch: { tools: { edit: { mode: 'anchored' } } } },
+        })
+      ).settings.tools
+    ).toEqual({ edit: { mode: 'anchored' } });
+    expect(requests.at(-1)?.params).toEqual({
+      patch: { tools: { edit: { mode: 'anchored' } } },
+      includeLocale: true,
+      includeTools: true,
+    });
+  });
+  it('routes sorbet/plugins-* over E2EE when sorbetPluginsRemote is advertised and refuses older daemons', async () => {
+    let caps: Record<string, number> = {};
+    const received: unknown[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => caps,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('Unexpected plaintext RPC');
+      },
+      requestEncryptedFeature: async (request) => {
+        received.push(request);
+        if (request.method === 'sorbet/plugins-scan') {
+          return {
+            ok: true,
+            result: {
+              type: 'sorbet/plugins-scan',
+              scan: {
+                dataDirectory: '/tmp/sorbet',
+                config: {},
+                sources: [],
+                entries: [],
+                diagnostics: [],
+              },
+            },
+          };
+        }
+        if (request.method === 'sorbet/plugins-config-update') {
+          return {
+            ok: true,
+            result: {
+              type: 'sorbet/plugins-config-update',
+              config: { discovery: { piUser: false } },
+            },
+          };
+        }
+        throw new Error(`Unexpected method: ${request.method}`);
+      },
+    });
+
+    await expect(
+      facade.requestLocalSorbetPlugins(remoteMachineId, {
+        method: 'sorbet/plugins-scan',
+        params: {},
+      })
+    ).rejects.toThrow('unsupported on this machine');
+    expect(received).toEqual([]);
+
+    caps = { sorbetPluginsRemote: 1 };
+    const scanned = await facade.requestLocalSorbetPlugins(remoteMachineId, {
+      method: 'sorbet/plugins-scan',
+      params: {},
+    });
+    expect(scanned.type).toBe('sorbet/plugins-scan');
+    const updated = await facade.requestLocalSorbetPlugins(remoteMachineId, {
+      method: 'sorbet/plugins-config-update',
+      params: { patch: { discovery: { piUser: false } } },
+    });
+    expect(updated).toEqual({
+      type: 'sorbet/plugins-config-update',
+      config: { discovery: { piUser: false } },
+    });
+    expect(received).toHaveLength(2);
+  });
+  it('routes sorbet/plugins-entry-configure through sealed machine/sorbet-control on ordinary shared workspaces', async () => {
+    const { SorbetRemoteResultEnvelopeSchema } = await import('@lody/shared/local-machine-rpc');
+    const nonce = '550e8400-e29b-41d4-a716-446655440099';
+    let machineRecipient: Awaited<ReturnType<typeof createRpcSecretRecipient>> | null = null;
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => ({
+        rpcSecretV2: 1,
+        sorbetRemoteRpc: 1,
+        sorbetPlugins: 1,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () =>
+        ({
+          requestMachineSorbetControl: async (params: {
+            action: string;
+            requestId: string;
+            operationEnvelope?: never;
+            responseKey?: never;
+          }) => {
+            if (params.action === 'prepare') {
+              machineRecipient = await createRpcSecretRecipient();
+              return {
+                type: 'machine/sorbet-control_response',
+                machineId: remoteMachineId,
+                success: true,
+                action: 'prepare',
+                requestId: params.requestId,
+                runtimeNonce: nonce,
+                operationPublicKey: machineRecipient.publicKey,
+                expiresAt: Date.now() + 60_000,
+              };
+            }
+            const context = JSON.stringify([
+              'machine/sorbet-control',
+              workspaceId,
+              remoteMachineId,
+              params.requestId,
+              nonce,
+            ]);
+            const operation = JSON.parse(
+              await machineRecipient!.decrypt(params.operationEnvelope!, context)
+            );
+            expect(operation).toEqual({
+              method: 'sorbet/plugins-entry-configure',
+              params: { entryId: 'pi:user:helper', enabled: true },
+            });
+            return {
+              type: 'machine/sorbet-control_response',
+              machineId: remoteMachineId,
+              success: true,
+              action: 'execute',
+              requestId: params.requestId,
+              runtimeNonce: nonce,
+              resultEnvelope: await encryptRpcSecret(
+                params.responseKey!,
+                JSON.stringify({
+                  result: {
+                    type: 'sorbet/plugins-entry-configure',
+                    config: { entries: { 'pi:user:helper': { enabled: true } } },
+                  },
+                }),
+                context,
+                SorbetRemoteResultEnvelopeSchema
+              ),
+            };
+          },
+        }) as never,
+    });
+
+    const response = await facade.requestLocalSorbetPlugins(remoteMachineId, {
+      method: 'sorbet/plugins-entry-configure',
+      params: { entryId: 'pi:user:helper', enabled: true },
+    });
+    expect(response).toEqual({
+      type: 'sorbet/plugins-entry-configure',
+      config: { entries: { 'pi:user:helper': { enabled: true } } },
+    });
+  });
   it.each(['sorbet/credentials-list', 'sorbet/credentials-logout'] as const)(
     'routes remote %s only through encrypted feature RPC',
     async (method) => {
@@ -1363,9 +2264,36 @@ describe('memory provider routing', () => {
       memories: [],
     });
   });
+  it.each([
+    [4, true],
+    [3, false],
+  ])('sends a fresh read to a v%i memory daemon only if it accepts one', async (version, kept) => {
+    const received: unknown[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => ({
+        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        memoryProviders: version,
+      }),
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineRpcClient: async () =>
+        ({
+          requestMemoryProvider: async (params: unknown) => {
+            received.push(params);
+            return inventory;
+          },
+        }) as never,
+    });
+    const fresh = { action: 'list', providerId: 'powercontext', fresh: true } as const;
+    await expect(facade.requestMemoryProvider(remoteMachineId, fresh)).resolves.toEqual(inventory);
+    expect(received).toEqual([kept ? fresh : { action: 'list', providerId: 'powercontext' }]);
+  });
 });
 
-it.each([{ operationInbox: 1 }, {}])(
+it.each<MachineProtocolCapabilities>([{ operationInbox: 1 }, {}])(
   'marks UI dispatch as human only for compatible Inbox machines (%j)',
   async (caps) => {
     const received: unknown[] = [];
@@ -1527,12 +2455,9 @@ describe('encrypted file and preview routing', () => {
     await facade.requestSessionPreviewRevoke(remoteMachineId, sessionId, 'owner', {
       reason: 'user_revoked',
     });
-    expect(mintPreviewControlProof).toHaveBeenLastCalledWith(
-      expect.objectContaining({ operation: { action: 'revoke' } }),
-      'test-login-token'
-    );
+    expect(mintPreviewControlProof).not.toHaveBeenCalled();
     expect(rpcRevoke).toHaveBeenLastCalledWith(
-      expect.not.objectContaining({ stopProcess: expect.anything() })
+      expect.not.objectContaining({ stopProcess: expect.anything(), proof: expect.anything() })
     );
 
     await facade.requestSessionPreviewRevoke(remoteMachineId, sessionId, 'owner', {
@@ -1556,7 +2481,7 @@ describe('encrypted file and preview routing', () => {
     };
     const requests: unknown[] = [];
     const facade = (
-      requestEncryptedFeature?: (request: never) => Promise<never>,
+      requestEncryptedFeature?: WorkspaceMachineRpcFacadeDeps['requestEncryptedFeature'],
       capabilities: Record<string, number> = {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         e2eeSessionFork: 1,
@@ -1641,6 +2566,56 @@ describe('encrypted file and preview routing', () => {
     expect(unsigned).toEqual([]);
   });
 
+  it('routes verified cloud controls through desktop once and preserves ordinary and encrypted routes', async () => {
+    const routes: string[] = [];
+    const steer = {
+      sessionId,
+      expectedTurnId: 'turn',
+      userTurnId: 'u',
+      userId: 'owner',
+      timestamp: '2026-12-01T00:00:00Z',
+      inputConfig: { prompt: 'change direction' },
+    };
+    const facade = (verifiedSessionControl: number, protectedContent = false) =>
+      createWorkspaceMachineRpcFacade({
+        workspaceId,
+        protectedContent,
+        targetRouter: cloudTargetRouter,
+        getMachineProtocolCapabilities: async () => ({ verifiedSessionControl }),
+        desktopSessionControl: async (request) => {
+          routes.push(request.method);
+          if (request.method === 'session/steer') return { ok: false as const, error: 'refused' };
+          return {
+            ok: true as const,
+            result: {
+              type: 'session/cancel_response' as const,
+              sessionId,
+              success: request.params.pauseInbox === false,
+            },
+          };
+        },
+        getMachineRpcClient: async () =>
+          ({
+            requestSessionCancel: async () => {
+              routes.push('streams');
+              return null;
+            },
+          }) as never,
+      });
+    const desktop = facade(1);
+    expect(
+      await desktop.requestSessionCancel(remoteMachineId, sessionId, 'turn', { pauseInbox: false })
+    ).toMatchObject({ success: true });
+    expect(await desktop.requestSessionSteer(remoteMachineId, steer)).toMatchObject({
+      applied: false,
+      disposition: 'error',
+      error: 'refused',
+    });
+    await facade(0).requestSessionCancel(remoteMachineId, sessionId, 'turn');
+    await facade(1, true).requestSessionCancel(remoteMachineId, sessionId, 'turn');
+    expect(routes).toEqual(['session/cancel', 'session/steer', 'streams', 'streams']);
+  });
+
   it('refuses an encrypted steer before sending when no encrypted channel exists', async () => {
     const steer = {
       sessionId,
@@ -1691,6 +2666,39 @@ describe('encrypted file and preview routing', () => {
     expect(sent).toHaveLength(1);
   });
 
+  it('offers remote encrypted steer whenever encrypted RPC and machine e2eeRemoteControl are available', () => {
+    const machine = {
+      protocolCapabilities: {
+        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+        e2eeRemoteControl: 1,
+      },
+    };
+    const available = (overrides: Partial<Parameters<typeof encryptedRemoteSteerAvailable>[0]>) =>
+      encryptedRemoteSteerAvailable({
+        contentMode: 'e2ee',
+        protectedRpcAvailable: true,
+        machine,
+        ...overrides,
+      });
+    expect(available({})).toBe(true);
+    // Requires encrypted feature RPC on this client runtime.
+    expect(available({ protectedRpcAvailable: false })).toBe(false);
+    expect(available({ protectedRpcAvailable: undefined })).toBe(false);
+    // An older machine without e2eeRemoteControl refuses encrypted steer before signing.
+    const { e2eeRemoteControl: _omitRemoteControl, ...withoutRemoteControl } =
+      CURRENT_MACHINE_PROTOCOL_CAPABILITIES;
+    expect(
+      available({
+        machine: {
+          protocolCapabilities: withoutRemoteControl,
+        },
+      })
+    ).toBe(false);
+    expect(available({ machine: undefined })).toBe(false);
+    // Ordinary workspaces keep their existing RPC gate.
+    expect(available({ contentMode: 'plaintext' })).toBe(false);
+  });
+
   it('offers remote encrypted edit and resend only to an updated machine owner', () => {
     const machine = {
       ownerUserId: 'owner-account',
@@ -1734,7 +2742,7 @@ describe('encrypted file and preview routing', () => {
     };
     const requests: unknown[] = [];
     const facade = (
-      requestEncryptedFeature?: (request: never) => Promise<never>,
+      requestEncryptedFeature?: WorkspaceMachineRpcFacadeDeps['requestEncryptedFeature'],
       capabilities: Record<string, number> = {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         e2eeSessionEditAndResend: 1,
@@ -1960,6 +2968,115 @@ it('keeps encrypted same-machine Code Collab on local IPC even when its document
   expect(saved.get('private.ts')).toBe('local edit');
 });
 
+it('keeps encrypted same-machine project directories on local IPC', async () => {
+  const controlRequests: Array<{ type: string; machineId: string; workspaceId: string }> = [];
+  const remoteMachines: string[] = [];
+  vi.stubGlobal('window', {
+    __LODY_ELECTRON__: true,
+    ipc: {
+      invoke: async (channel: string, request: { type: string; absolutePath?: string }) => {
+        expect(channel).toBe('localProjects.control');
+        controlRequests.push(request as { type: string; machineId: string; workspaceId: string });
+        return {
+          ok: true,
+          type: request.type,
+          result:
+            request.type === 'local-project/browse-dir'
+              ? { path: request.absolutePath, parentPath: '/', entries: [], truncated: false }
+              : { path: '/project/new' },
+        };
+      },
+    },
+  });
+  const facade = createWorkspaceMachineRpcFacade({
+    workspaceId,
+    protectedContent: true,
+    getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+    targetRouter: cloudTargetRouter,
+    isLocalControlMachine: (machine) => machine === localMachineId,
+    getMachineRpcClient: async (machineId) => {
+      expect(machineId).toBe(remoteMachineId);
+      remoteMachines.push(machineId);
+      return {
+        requestLocalProjectControl: async () => ({
+          ok: true,
+          type: 'local-project/browse-dir',
+          result: { path: '/remote', parentPath: '/', entries: [], truncated: false },
+        }),
+      } as never;
+    },
+  });
+
+  await expect(
+    facade.requestLocalProjectControl({
+      type: 'local-project/browse-dir',
+      machineId: localMachineId,
+      workspaceId,
+      absolutePath: '/project',
+    })
+  ).resolves.toMatchObject({
+    ok: true,
+    type: 'local-project/browse-dir',
+    result: { path: '/project' },
+  });
+  await expect(
+    facade.requestLocalProjectControl({
+      type: 'local-project/create-directory',
+      machineId: localMachineId,
+      workspaceId,
+      parentPath: '/project',
+      name: 'new',
+    })
+  ).resolves.toMatchObject({
+    ok: true,
+    type: 'local-project/create-directory',
+    result: { path: '/project/new' },
+  });
+  expect(controlRequests).toMatchObject([
+    { type: 'local-project/browse-dir', machineId: localMachineId, workspaceId },
+    { type: 'local-project/create-directory', machineId: localMachineId, workspaceId },
+  ]);
+
+  await expect(
+    facade.requestLocalProjectControl({
+      type: 'local-project/browse-dir',
+      machineId: remoteMachineId,
+      workspaceId,
+      absolutePath: '/remote',
+    })
+  ).resolves.toMatchObject({
+    ok: true,
+    type: 'local-project/browse-dir',
+    result: { path: '/remote' },
+  });
+  expect(remoteMachines).toEqual([remoteMachineId]);
+
+  const plaintextFacade = createWorkspaceMachineRpcFacade({
+    workspaceId,
+    getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+    targetRouter: {
+      getPlaneForMachine: () => 'local',
+      resolvePlaneForMachine: async () => 'local',
+    },
+    getMachineRpcClient: async () => {
+      throw Error('plaintext local project control must not use RPC');
+    },
+  });
+  await expect(
+    plaintextFacade.requestLocalProjectControl({
+      type: 'local-project/browse-dir',
+      machineId: localMachineId,
+      workspaceId,
+      absolutePath: '/plaintext',
+    })
+  ).resolves.toMatchObject({
+    ok: true,
+    type: 'local-project/browse-dir',
+    result: { path: '/plaintext' },
+  });
+  expect(controlRequests).toHaveLength(3);
+});
+
 describe('encrypted remote files from a browser or mobile device', () => {
   const digestOf = (text: string) =>
     `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}` as const;
@@ -2055,7 +3172,12 @@ describe('encrypted remote files from a browser or mobile device', () => {
       getMachineRpcClient: async () => {
         throw new Error('plaintext RPC must stay closed');
       },
-      ...(machine ? { requestEncryptedFeature: machine.requestEncryptedFeature } : {}),
+      ...(machine
+        ? {
+            requestEncryptedFeature:
+              machine.requestEncryptedFeature as WorkspaceMachineRpcFacadeDeps['requestEncryptedFeature'],
+          }
+        : {}),
     });
 
   const providerFor = (facade: ReturnType<typeof encryptedFacade>, role: 'read' | 'write') =>
@@ -2268,3 +3390,1321 @@ it.each(['ios-simulator', 'android-emulator'] as const)(
     expect(await control(args)).toMatchObject({ success: false });
   }
 );
+
+describe('requestSessionLiveStatus', () => {
+  it('routes over local IPC on the local plane', async () => {
+    const invoke = vi.fn(async (channel: string, request: unknown) => {
+      expect(channel).toBe('machineRpc.send');
+      return {
+        ok: true as const,
+        result: {
+          type: 'session/live-status_response' as const,
+          machineId: localMachineId,
+          sessionId,
+          success: true as const,
+          state: 'running' as const,
+          observedAtMs: 1_700_000_000_000,
+        },
+        request,
+      };
+    });
+    vi.stubGlobal('window', {
+      __LODY_ELECTRON__: true,
+      ipc: { invoke },
+    });
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      targetRouter: {
+        getPlaneForMachine: () => 'local',
+        resolvePlaneForMachine: async () => 'local',
+      },
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: async () => {
+        throw new Error('unexpected cloud RPC on local plane');
+      },
+    });
+    const result = await facade.requestSessionLiveStatus(localMachineId, sessionId, {
+      timeoutMs: 2_500,
+    });
+    expect(result).toEqual({
+      type: 'session/live-status_response',
+      machineId: localMachineId,
+      sessionId,
+      success: true,
+      state: 'running',
+      observedAtMs: 1_700_000_000_000,
+    });
+    expect(invoke).toHaveBeenCalledWith('machineRpc.send', {
+      machineId: localMachineId,
+      workspaceId,
+      method: 'session/live-status',
+      params: { sessionId },
+      timeoutMs: 2_500,
+    });
+  });
+
+  it('uses encrypted feature RPC for protected remote machines and never falls back to plaintext', async () => {
+    const requests: LocalMachineRpcRequest[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: async () => {
+        throw new Error('plaintext RPC forbidden in encrypted workspaces');
+      },
+      requestEncryptedFeature: async (request) => {
+        requests.push(request);
+        return {
+          ok: true,
+          result: {
+            type: 'session/live-status_response',
+            machineId: remoteMachineId,
+            sessionId,
+            success: true,
+            state: 'waiting',
+            observedAtMs: 1_700_000_000_100,
+          },
+        } as never;
+      },
+    });
+    expect(await facade.requestSessionLiveStatus(remoteMachineId, sessionId)).toMatchObject({
+      success: true,
+      state: 'waiting',
+    });
+    expect(requests).toEqual([
+      {
+        machineId: remoteMachineId,
+        workspaceId,
+        method: 'session/live-status',
+        params: { sessionId },
+        timeoutMs: 5_000,
+      },
+    ]);
+
+    const closedFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: async () => {
+        throw new Error('plaintext RPC forbidden in encrypted workspaces');
+      },
+    });
+    expect(await closedFacade.requestSessionLiveStatus(remoteMachineId, sessionId)).toMatchObject({
+      success: false,
+      state: 'unknown',
+    });
+  });
+
+  it('uses cloud RPC for plaintext remote machines and converts timeout or failure to unknown', async () => {
+    let reply: unknown = {
+      type: 'session/live-status_response',
+      machineId: remoteMachineId,
+      sessionId,
+      success: true,
+      state: 'unknown',
+      observedAtMs: 1_700_000_000_200,
+      reason: 'No active session presence or pending daemon work was observed.',
+    };
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: async () =>
+        ({
+          requestSessionLiveStatus: async () => {
+            if (reply instanceof Error) throw reply;
+            return reply;
+          },
+        }) as never,
+    });
+    expect(await facade.requestSessionLiveStatus(remoteMachineId, sessionId)).toMatchObject({
+      success: true,
+      state: 'unknown',
+    });
+    reply = null;
+    expect(await facade.requestSessionLiveStatus(remoteMachineId, sessionId)).toMatchObject({
+      success: false,
+      state: 'unknown',
+    });
+    reply = new Error('transport offline');
+    expect(await facade.requestSessionLiveStatus(remoteMachineId, sessionId)).toMatchObject({
+      success: false,
+      state: 'unknown',
+      error: 'transport offline',
+    });
+  });
+
+  it('rejects remote automation control in encrypted workspaces', async () => {
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: async () => {
+        throw new Error('must not acquire ordinary RPC client');
+      },
+    });
+    await expect(
+      facade.requestSessionAutomationControl(remoteMachineId, sessionId, 'user-1', { type: 'list' })
+    ).rejects.toThrow('encrypted workspaces');
+  });
+});
+
+describe('Agent configuration control', () => {
+  const secret = 'SYNTHETIC_AGENT_KEY';
+  const operation = {
+    action: 'save' as const,
+    operationId: '00000000-0000-4000-8000-000000000001',
+    expectedRevision: null,
+    config: {
+      id: 'agent',
+      machineId: remoteMachineId,
+      name: 'Agent',
+      cliType: 'builtin' as const,
+      agentType: 'claude',
+      env: { ANTHROPIC_API_KEY: secret },
+    },
+  };
+  const outcome = { ok: true as const, id: 'agent', revision: 1 };
+  const owningMachine = { machineAgentConfig: 1 } as MachineProtocolCapabilities;
+  const noPlaintextClient = async () => {
+    throw new Error('plaintext route');
+  };
+
+  it('seals the operation to the remote machine and pins both requests to one device', async () => {
+    const machineKey = await createRpcSecretRecipient();
+    const frames: string[] = [];
+    const devices: Array<string | undefined> = [];
+    let received: unknown;
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      targetRouter: cloudTargetRouter,
+      getMachineProtocolCapabilities: async () => owningMachine,
+      getMachineRpcClient: noPlaintextClient,
+      requestEncryptedFeature: async (request, options) => {
+        frames.push(JSON.stringify(request));
+        devices.push(options?.expectedDevice);
+        options?.onPrepared?.('device-1');
+        const type = 'machine/agent-config' as const;
+        const params = AgentConfigExchangeParamsSchema.parse(request.params);
+        const { exchangeId } = params;
+        if (params.action === 'prepare')
+          return {
+            ok: true,
+            result: {
+              type,
+              action: 'prepare',
+              exchangeId,
+              operationKey: RpcSecretPublicKeyV2Schema.parse(machineKey.publicKey),
+            },
+          };
+        const scope = {
+          workspaceId,
+          machineId: remoteMachineId,
+          requesterDevice: 'device-1',
+          exchangeId,
+        };
+        received = JSON.parse(
+          await machineKey.decrypt(
+            params.operationEnvelope,
+            agentConfigExchangeContext('operation', scope),
+            AgentConfigSecretEnvelopeSchema
+          )
+        );
+        return {
+          ok: true,
+          result: {
+            type,
+            action: 'execute',
+            exchangeId,
+            outcomeEnvelope: AgentConfigSecretEnvelopeSchema.parse(
+              await encryptRpcSecret(
+                params.responseKey,
+                JSON.stringify(outcome),
+                agentConfigExchangeContext('outcome', scope),
+                AgentConfigSecretEnvelopeSchema
+              )
+            ),
+          },
+        };
+      },
+    });
+
+    expect(await facade.requestMachineAgentConfig(remoteMachineId, operation)).toEqual(outcome);
+    expect(received).toEqual(operation);
+    expect(devices).toEqual([undefined, 'device-1']);
+    expect(frames.join()).not.toContain(secret);
+  });
+
+  it('uses the machine client of an ordinary workspace, which seals the operation itself', async () => {
+    const received: unknown[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      targetRouter: cloudTargetRouter,
+      getMachineProtocolCapabilities: async () => owningMachine,
+      getMachineRpcClient: async (machineId) =>
+        ({
+          requestMachineAgentConfig: async (sent: unknown) => {
+            received.push([machineId, sent]);
+            return outcome;
+          },
+        }) as never,
+    });
+    expect(await facade.requestMachineAgentConfig(remoteMachineId, operation)).toEqual(outcome);
+    expect(received).toEqual([[remoteMachineId, operation]]);
+  });
+
+  it('hands the operation to this computer without the network', async () => {
+    const sent: unknown[] = [];
+    vi.stubGlobal('window', {
+      __LODY_ELECTRON__: true,
+      ipc: {
+        invoke: async (_channel: string, request: LocalMachineRpcRequest) => {
+          sent.push(request.params);
+          return {
+            ok: true,
+            result: { type: 'machine/agent-config', action: 'operation', outcome },
+          };
+        },
+      },
+    });
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      isLocalControlMachine: (id) => id === localMachineId,
+      targetRouter: cloudTargetRouter,
+      getMachineProtocolCapabilities: async () => owningMachine,
+      getMachineRpcClient: noPlaintextClient,
+      requestEncryptedFeature: async () => {
+        throw new Error('network route');
+      },
+    });
+    expect(await facade.requestMachineAgentConfig(localMachineId, operation)).toEqual(outcome);
+    expect(sent).toEqual([operation]);
+  });
+
+  it.each([
+    ['an older machine', {} as MachineProtocolCapabilities, true],
+    ['a host without the encrypted channel', owningMachine, false],
+  ])('sends nothing for %s', async (_name, capabilities, encrypted) => {
+    const sent: unknown[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      targetRouter: cloudTargetRouter,
+      getMachineProtocolCapabilities: async () => capabilities,
+      getMachineRpcClient: async () => {
+        sent.push('plaintext');
+        throw new Error('plaintext route');
+      },
+      ...(encrypted
+        ? {
+            requestEncryptedFeature: async (request: LocalMachineRpcRequest) => {
+              sent.push(request);
+              return { ok: false as const, error: 'unexpected' };
+            },
+          }
+        : {}),
+    });
+    expect(await facade.requestMachineAgentConfig(remoteMachineId, operation)).toMatchObject({
+      ok: false,
+      code: 'unavailable',
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it('authenticates reads and private save blocks on one device identity and drops late replies after withdrawal', async () => {
+    const lifetime = new AbortController();
+    const session = createStore<PlatformSessionState>({
+      status: 'authenticated',
+      user: { id: 'reader' },
+    });
+    const context = {
+      hostInstance: 'f'.repeat(32),
+      capabilityGeneration: 3,
+      capabilities: { codeCollabV3StreamsFiles: 1, codeCollabV3StreamsSave: 1 },
+    };
+    const view = {
+      machineId: remoteMachineId,
+      canManage: true,
+      readSharedSessionIds: [sessionId],
+      codeCollabV3StreamsContext: context,
+    };
+    let rows: import('@lody/platform').SessionAccessView[] = [{ ...view, canManage: false }];
+    const port: SessionAccessPort = {
+      list: async () => rows,
+      read: async () => view,
+      subscribe: () => () => {},
+      set: async () => {
+        throw Error('read only');
+      },
+    };
+    const shared = acquireSessionAccessStore(port, 'reader', workspaceId);
+    await shared.store.refresh();
+    const issued: { callerDeviceId: string; popPublicKey: string }[] = [];
+    const replyRoot = randomBytes(32);
+    const login = 'secret-login-token';
+    vi.stubGlobal('fetch', async (url: URL, options: RequestInit) => {
+      expect(url.href).toBe('https://test.invalid/api/rpc/identity');
+      expect(options).toMatchObject({
+        method: 'POST',
+        credentials: 'omit',
+        redirect: 'error',
+        headers: { Authorization: 'Bearer ' + login },
+      });
+      const body = JSON.parse(String(options.body));
+      expect(body).toEqual({
+        workspaceId,
+        callerDeviceId: expect.any(String),
+        popPublicKey: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+      });
+      issued.push(body);
+      return Response.json({
+        replyRootKey: replyRoot.toString('base64url'),
+        grantToken: 'identity-' + issued.length,
+        callerDeviceId: body.callerDeviceId,
+        authGeneration: 'generation-' + issued.length,
+        expiresAt: now + 900000,
+      });
+    });
+    let now = 1000000;
+    const sent: unknown[] = [];
+    const page = {
+      status: 'ok',
+      revision: 'rev',
+      entries: [{ name: 'index.ts', kind: 'file' }],
+      nextCursor: null,
+      coverage: 'complete',
+      consistency: 'live',
+    };
+    let receive!: (batch: LoroJsonStreamBatch) => void | Promise<void>;
+    let withdraw = false;
+    const decryptedSaves: unknown[] = [];
+    const append = async (_: string, value: unknown) => {
+      const request = JSON.parse(typeof value === 'string' ? value : JSON.stringify(value));
+      const inner = (await decryptCodeCollabV2RpcPayload(request.params, 'owner')) as {
+        v3Proof: CodeCollabV3StreamsRequestProof;
+        params: { sessionId: string; nonce: string; ciphertext: string };
+      };
+      sent.push(inner);
+      const iv = randomBytes(12);
+      const key = createHmac('sha256', replyRoot)
+        .update('lody.rpc.machine.v1\0' + request.machineId)
+        .digest();
+      if (request.method === 'code-collab/v3-save') {
+        expect(Buffer.byteLength(JSON.stringify(request))).toBeLessThanOrEqual(262144);
+        expect(Object.keys(inner.params).sort()).toEqual(['ciphertext', 'nonce', 'sessionId']);
+        expect(inner.v3Proof.kind).toBe('machine-write-pop-v1');
+        expect(inner.v3Proof.intentDigest).toBe(
+          await computeCodeCollabV3IntentDigest(inner.params)
+        );
+        const pub = await crypto.subtle.importKey(
+          'raw',
+          Buffer.from(issued.at(-1)!.popPublicKey, 'base64url'),
+          'Ed25519',
+          false,
+          ['verify']
+        );
+        const input = buildCodeCollabV3PopSigningInput({
+          ...inner.v3Proof,
+          workspaceId,
+          machineId: remoteMachineId,
+          sessionId,
+          ownerSessionId: 'owner',
+          method: request.method,
+        });
+        expect(
+          await crypto.subtle.verify(
+            'Ed25519',
+            pub,
+            Buffer.from(inner.v3Proof.popSignature, 'base64url'),
+            new Uint8Array(input)
+          )
+        ).toBe(true);
+        const saveKey = createHmac('sha256', key)
+          .update('lody.rpc.machine.save.v1\0' + request.id)
+          .digest();
+        const decipher = createDecipheriv(
+          'aes-256-gcm',
+          saveKey,
+          Buffer.from(inner.params.nonce, 'base64url')
+        );
+        decipher.setAAD(Buffer.from(request.method));
+        const sealed = Buffer.from(inner.params.ciphertext, 'base64url');
+        decipher.setAuthTag(sealed.subarray(-16));
+        decryptedSaves.push(
+          JSON.parse(
+            Buffer.concat([decipher.update(sealed.subarray(0, -16)), decipher.final()]).toString()
+          )
+        );
+      }
+      const cipher = createCipheriv('aes-256-gcm', key, iv);
+      cipher.setAAD(Buffer.from('lody.rpc.reply.v1\0' + inner.v3Proof.popSignature));
+      const ciphertext = Buffer.concat([
+        cipher.update(
+          JSON.stringify(
+            request.method === 'code-collab/v3-save'
+              ? { status: 'ok', index: 1, accepted: true }
+              : page
+          )
+        ),
+        cipher.final(),
+        cipher.getAuthTag(),
+      ]);
+      if (withdraw) {
+        rows = [];
+        await shared.store.refresh();
+      }
+      const reply = {
+        jsonrpc: '2.0',
+        id: request.id,
+        method: request.method,
+        rpcVersion: '1',
+        machineId: remoteMachineId,
+        result: {
+          ...(await encryptCodeCollabV2RpcPayload('owner', null)),
+          iv: iv.toString('base64url'),
+          ciphertext: ciphertext.toString('base64url'),
+        },
+      };
+      await receive({
+        messages: [reply],
+        messageByteLengths: [Buffer.byteLength(JSON.stringify(reply))],
+        upToDate: true,
+      });
+      return '1';
+    };
+    const client = new LoroStreamsMachineRpcClient({
+      workspaceId,
+      machineId: remoteMachineId,
+      now: () => now,
+      streamClient: {
+        ensureJsonStream: async () => {},
+        appendJson: append,
+        appendRawJson: append,
+        readJsonLive: async (_id, _state, onBatch, options) => {
+          receive = onBatch;
+          await new Promise<void>((resolve) =>
+            options?.signal?.addEventListener('abort', () => resolve(), { once: true })
+          );
+        },
+      },
+    });
+    const streams = createStreamsCodeCollabV3ReadAdapter({
+      workspaceId,
+      accountId: 'reader',
+      session,
+      port,
+      signal: lifetime.signal,
+      now: () => now,
+      tokenEndpoint: 'https://test.invalid/api/loro-streams/token',
+      getClient: async () => client,
+    });
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: false,
+      targetRouter: cloudTargetRouter,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: async () => client,
+      codeCollabV3Remote: { streams: streams.adapter },
+    });
+    const readContext = () =>
+      facade.requestCodeCollabV3Context('streams', remoteMachineId, { sessionId });
+    const query = () =>
+      facade.requestCodeCollabV3Query(
+        'streams',
+        remoteMachineId,
+        {
+          sessionId,
+          rootId: 'main',
+          hostInstance: context.hostInstance,
+          capabilityGeneration: 3,
+          kind: 'dir',
+          path: 'src',
+        },
+        { ownerSessionId: 'owner' }
+      );
+    try {
+      expect(await readContext()).toBeNull();
+      streams.setToken(login);
+      expect(
+        await facade.requestCodeCollabV3Context('streams', localMachineId, { sessionId })
+      ).toBeNull();
+      // A shared Session on somebody else's machine stays on its old path.
+      expect(await readContext()).toBeNull();
+      expect(await query()).toEqual({ status: 'error', code: 'permission_denied' });
+      rows = [{ ...view, codeCollabV3StreamsContext: undefined }];
+      await shared.store.refresh();
+      expect(await readContext()).toBeNull();
+      expect(sent).toHaveLength(0);
+      const decoded = cloudOperations.machines.listSessionAccess.decode!([
+        { ...view, codeCollabV3StreamsContext: { ...context, hostInstance: '' } },
+      ]);
+      if (!decoded.ok) throw Error('Lost access row');
+      rows = decoded.data;
+      await shared.store.refresh();
+      expect(await readContext()).toEqual({ status: 'error', code: 'unavailable' });
+      expect(await query()).toEqual({ status: 'error', code: 'permission_denied' });
+      rows = [view];
+      await shared.store.refresh();
+      expect(await readContext()).toEqual({
+        ...context,
+        status: 'ok',
+        capabilities: {
+          codeCollabV3StreamsFiles: 1,
+          codeCollabV3StreamsBrowse: 1,
+          codeCollabV3StreamsSave: 1,
+        },
+      });
+      expect(issued).toHaveLength(0);
+      expect(await query()).toEqual(page);
+      now += 120000;
+      expect(await query()).toEqual(page);
+      expect(issued).toHaveLength(1);
+      expect(JSON.stringify(sent)).not.toContain(login);
+      expect(JSON.stringify(sent)).not.toContain(replyRoot.toString('base64url'));
+      expect(sent[0]).toMatchObject({
+        params: { sessionId },
+        v3Proof: {
+          kind: 'session-read-pop-v1',
+          callerDeviceId: issued[0]!.callerDeviceId,
+          grantToken: 'identity-1',
+        },
+      });
+      const draft = randomBytes(65536);
+      const put = {
+        op: 'put' as const,
+        sessionId,
+        rootId: 'main' as const,
+        hostInstance: context.hostInstance,
+        capabilityGeneration: 3,
+        saveId: 'a'.repeat(32),
+        uploadId: 'private-upload',
+        index: 1,
+        data: draft.toString('base64'),
+        blockDigest: ('sha256:' +
+          createHash('sha256').update(draft).digest('hex')) as `sha256:${string}`,
+      };
+      const save = () =>
+        facade.requestCodeCollabV3Save('streams', remoteMachineId, put, {
+          ownerSessionId: 'owner',
+        });
+      expect(await save()).toEqual({ status: 'ok', index: 1, accepted: true });
+      expect(issued).toHaveLength(1);
+      expect(decryptedSaves).toEqual([put]);
+      expect(JSON.stringify(sent)).not.toContain('private-upload');
+      const first = streams.access.getEpoch(remoteMachineId);
+      now += 775000;
+      // Renewal invalidates the upload. Never send an old block using a new identity.
+      expect(await save()).toEqual({ status: 'error', code: 'permission_denied' });
+      expect(decryptedSaves).toEqual([put]);
+      expect(await query()).toEqual(page);
+      expect(issued).toHaveLength(2);
+      expect(issued[0]).toEqual(issued[1]);
+      expect(sent[3]).toMatchObject({
+        v3Proof: { grantToken: 'identity-2', authGeneration: 'generation-2' },
+      });
+      const before = streams.access.getEpoch(remoteMachineId);
+      expect(before).not.toBe(first);
+      withdraw = true;
+      expect(await query()).toMatchObject({ status: 'error', code: 'permission_denied' });
+      expect(streams.access.getEpoch(remoteMachineId)).not.toBe(before);
+      expect(await query()).toMatchObject({ status: 'error', code: 'permission_denied' });
+      expect(await save()).toEqual({ status: 'error', code: 'permission_denied' });
+      expect(sent).toHaveLength(5);
+      expect(await readContext()).toEqual({ status: 'error', code: 'permission_denied' });
+      rows = [view];
+      withdraw = false;
+      await shared.store.refresh();
+      session.set({ status: 'unauthenticated' });
+      expect(await query()).toMatchObject({ status: 'error', code: 'permission_denied' });
+      session.set({ status: 'authenticated', user: { id: 'reader' } });
+      streams.setToken(login);
+      expect(await readContext()).toMatchObject({ status: 'ok' });
+      expect(await query()).toEqual(page);
+      expect(issued[2]!.callerDeviceId).not.toBe(issued[0]!.callerDeviceId);
+      rows = [{ ...view, canManage: false }];
+      await shared.store.refresh();
+      expect(await readContext()).toEqual({ status: 'error', code: 'permission_denied' });
+      expect(await query()).toEqual({ status: 'error', code: 'permission_denied' });
+      lifetime.abort();
+      expect(await query()).toMatchObject({ status: 'error', code: 'permission_denied' });
+    } finally {
+      lifetime.abort();
+      client.stop();
+      shared.release();
+    }
+  });
+
+  it('routes Code Collab v3 local methods only to trusted local machines with strict byte limits', async () => {
+    const hostInstance = '0123456789abcdef0123456789abcdef';
+    const sent: LocalMachineRpcRequest[] = [];
+    let nextReply: unknown = {
+      ok: true,
+      result: {
+        status: 'ok',
+        hostInstance,
+        capabilityGeneration: 1,
+        capabilities: { codeCollabV3LocalBrowse: 1, codeCollabV3LocalDiffList: 1 },
+      },
+    };
+    vi.stubGlobal('window', {
+      __LODY_ELECTRON__: true,
+      ipc: {
+        invoke: async (channel: string, request: LocalMachineRpcRequest) => {
+          expect(channel).toBe('machineRpc.send');
+          sent.push(request);
+          return nextReply;
+        },
+      },
+    });
+
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: {
+        getPlaneForMachine: (id) => (id === localMachineId ? 'local' : 'cloud'),
+        resolvePlaneForMachine: async (id) => (id === localMachineId ? 'local' : 'cloud'),
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('Remote Streams RPC must never be called for v3');
+      },
+      requestEncryptedFeature: async () => {
+        throw new Error('E2EE remote RPC must never be called for v3');
+      },
+    });
+
+    // Cloud target returns null without calling IPC or cloud.
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        remoteMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+    expect(sent).toHaveLength(0);
+
+    // Local target succeeds and carries ownerSessionId only on outer envelope.
+    const ctx = await facade.requestLocalCodeCollabV3Context(
+      localMachineId,
+      { sessionId },
+      { ownerSessionId: 'owner-1' }
+    );
+    expect(ctx).toEqual({
+      status: 'ok',
+      hostInstance,
+      capabilityGeneration: 1,
+      capabilities: { codeCollabV3LocalBrowse: 1, codeCollabV3LocalDiffList: 1 },
+    });
+    expect(sent[0]).toMatchObject({
+      machineId: localMachineId,
+      workspaceId,
+      ownerSessionId: 'owner-1',
+      method: 'code-collab/v3-context',
+      params: { sessionId },
+    });
+
+    // v3-query dir and v3-diff succeed on local target.
+    nextReply = {
+      ok: true,
+      result: {
+        status: 'ok',
+        revision: 'rev-1',
+        entries: [{ name: 'index.ts', kind: 'file' }],
+        nextCursor: null,
+        coverage: 'complete',
+        consistency: 'live',
+      },
+    };
+    const queryRes = await facade.requestLocalCodeCollabV3Query(
+      localMachineId,
+      {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        kind: 'dir',
+        path: 'src',
+      },
+      { ownerSessionId: 'owner-1' }
+    );
+    expect(queryRes).toMatchObject({ status: 'ok', entries: [{ name: 'index.ts', kind: 'file' }] });
+
+    nextReply = {
+      ok: true,
+      result: {
+        status: 'ok',
+        revision: 'diff-rev-1',
+        comparisonId: 'cmp-1',
+        base: 'main',
+        entries: [{ path: 'src/index.ts', status: 'ok', add: 3, del: 1 }],
+        nextCursor: null,
+        coverage: 'complete',
+        consistency: 'snapshot',
+      },
+    };
+    const diffRes = await facade.requestLocalCodeCollabV3Diff(
+      localMachineId,
+      {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        source: { kind: 'current', scope: 'branch' },
+      },
+      { ownerSessionId: 'owner-1' }
+    );
+    expect(diffRes).toMatchObject({ status: 'ok', comparisonId: 'cmp-1' });
+
+    nextReply = { ok: false, error: 'method_unavailable' };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+
+    nextReply = { ok: false, code: 'method_unavailable', error: 'invalid_request' };
+    expect(
+      await facade.requestLocalCodeCollabV3Query(
+        localMachineId,
+        {
+          sessionId,
+          rootId: 'main',
+          hostInstance,
+          capabilityGeneration: 1,
+          kind: 'dir',
+          path: 'src',
+        },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+
+    nextReply = {
+      ok: false,
+      code: 'invalid_input',
+      error: "unsupported machine-rpc method 'code-collab/v3-context'",
+    };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+
+    nextReply = { ok: false, code: 'unsupported_before_dispatch', error: 'old_host' };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+
+    nextReply = { ok: false, code: 'method_unavailable', error: 'x'.repeat(262144) };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+
+    nextReply = { ok: false, code: 'permission_denied', error: 'method_unavailable' };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'permission_denied' });
+
+    nextReply = { ok: false, error: 'request_timeout' };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable', retryable: true });
+
+    nextReply = { ok: false, error: 'invalid_response:http_400' };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+
+    const futureHost = {
+      ok: true,
+      result: {
+        status: 'ok',
+        hostInstance,
+        capabilityGeneration: 1,
+        capabilities: {
+          codeCollabV3LocalBrowse: 2,
+          codeCollabV3LocalDiffList: 1,
+          codeCollabV3LocalFiles: 1,
+        },
+      },
+    };
+    nextReply = futureHost;
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual(futureHost.result);
+
+    nextReply = {
+      ok: true,
+      result: {
+        status: 'ok',
+        revision: 'rev-diff-live',
+        comparisonId: 'cmp-live',
+        entries: [{ path: 'src/index.ts', status: 'ok' }],
+        nextCursor: null,
+        coverage: 'complete',
+        consistency: 'live',
+      },
+    };
+    expect(
+      await facade.requestLocalCodeCollabV3Diff(
+        localMachineId,
+        {
+          sessionId,
+          rootId: 'main',
+          hostInstance,
+          capabilityGeneration: 1,
+          source: { kind: 'current', scope: 'branch' },
+        },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+
+    nextReply = {
+      ok: true,
+      result: { status: 'unchanged', revision: 'rev-1' },
+    };
+    expect(
+      await facade.requestLocalCodeCollabV3Query(
+        localMachineId,
+        {
+          sessionId,
+          rootId: 'main',
+          hostInstance,
+          capabilityGeneration: 1,
+          kind: 'dir',
+          path: 'src',
+        },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+    expect(
+      await facade.requestLocalCodeCollabV3Diff(
+        localMachineId,
+        {
+          sessionId,
+          rootId: 'main',
+          hostInstance,
+          capabilityGeneration: 1,
+          source: { kind: 'current', scope: 'branch' },
+          ifRevision: 'rev-expected',
+        },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+    expect(
+      await facade.requestLocalCodeCollabV3Diff(
+        localMachineId,
+        {
+          sessionId,
+          rootId: 'main',
+          hostInstance,
+          capabilityGeneration: 1,
+          source: { kind: 'current', scope: 'branch' },
+          ifRevision: 'rev-1',
+        },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'unchanged', revision: 'rev-1' });
+
+    nextReply = { ok: true, result: { invalid: true } };
+    expect(
+      await facade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+
+    // Oversized request (> 262,144 UTF-8 bytes) is rejected locally without invoking IPC.
+    const countBeforeOversize = sent.length;
+    const hugePaths = Array.from({ length: 128 }, (_, i) => `p${i}-${'中'.repeat(700)}`);
+    const oversizedReqRes = await facade.requestLocalCodeCollabV3Query(
+      localMachineId,
+      {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        kind: 'check',
+        paths: hugePaths,
+      },
+      { ownerSessionId: 'owner-1' }
+    );
+    expect(oversizedReqRes).toEqual({ status: 'error', code: 'invalid_request' });
+    expect(sent).toHaveLength(countBeforeOversize);
+
+    nextReply = {
+      ok: true,
+      result: {
+        status: 'ok',
+        revision: 'rev-huge',
+        entries: Array.from({ length: 128 }, (_, i) => ({
+          name: `f${i}-${'a'.repeat(2100)}`,
+          kind: 'file',
+        })),
+        nextCursor: null,
+        coverage: 'partial',
+        consistency: 'live',
+      },
+    };
+    expect(
+      await facade.requestLocalCodeCollabV3Query(
+        localMachineId,
+        {
+          sessionId,
+          rootId: 'main',
+          hostInstance,
+          capabilityGeneration: 1,
+          kind: 'dir',
+          path: '',
+        },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toEqual({ status: 'error', code: 'unavailable' });
+
+    // Unresolved machine route (null plane) returns null without calling IPC or cloud.
+    const pendingFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => undefined,
+      targetRouter: {
+        getPlaneForMachine: () => null,
+        resolvePlaneForMachine: async () => {
+          throw new Error('workspace_target_pending');
+        },
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('cloud fallback forbidden');
+      },
+    });
+    const sentBeforePending = sent.length;
+    expect(
+      await pendingFacade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+    expect(sent).toHaveLength(sentBeforePending);
+
+    // Encrypted same-machine control checks isLocalControlMachine and never falls back to E2EE.
+    const e2eeLocalFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      isLocalControlMachine: (id) => id === localMachineId,
+      targetRouter: cloudTargetRouter,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      getMachineRpcClient: async () => {
+        throw new Error('cloud fallback forbidden');
+      },
+      requestEncryptedFeature: async () => {
+        throw new Error('E2EE fallback forbidden');
+      },
+    });
+    nextReply = {
+      ok: true,
+      result: {
+        status: 'ok',
+        hostInstance,
+        capabilityGeneration: 1,
+        capabilities: { codeCollabV3LocalBrowse: 1 },
+      },
+    };
+    expect(
+      await e2eeLocalFacade.requestLocalCodeCollabV3Context(
+        remoteMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+    expect(
+      await e2eeLocalFacade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toMatchObject({ status: 'ok', hostInstance });
+
+    // Non-Electron environment returns null without throwing.
+    vi.stubGlobal('window', undefined);
+    expect(
+      await e2eeLocalFacade.requestLocalCodeCollabV3Context(
+        localMachineId,
+        { sessionId },
+        { ownerSessionId: 'owner-1' }
+      )
+    ).toBeNull();
+  });
+
+  it('supports Local v3 read/diff-read/save and plane-scoped remote injection without relaxing unverified planes', async () => {
+    const hostInstance = '0123456789abcdef0123456789abcdef';
+    const digestA = `sha256:${'a'.repeat(64)}`;
+    const digestB = `sha256:${'b'.repeat(64)}`;
+    const saveId = 'fedcba9876543210fedcba9876543210';
+    const dataB64 = Buffer.from('hello').toString('base64');
+    const localSent: LocalMachineRpcRequest[] = [];
+    vi.stubGlobal('window', {
+      __LODY_ELECTRON__: true,
+      ipc: {
+        invoke: async (channel: string, request: LocalMachineRpcRequest) => {
+          expect(channel).toBe('machineRpc.send');
+          localSent.push(request);
+          if (request.method === 'code-collab/v3-read') {
+            return {
+              ok: true,
+              result: {
+                status: 'ok',
+                blocks: [
+                  {
+                    version: 'v1',
+                    offset: 0,
+                    rawLength: 5,
+                    totalBytes: 5,
+                    encoding: 'raw',
+                    encodedLength: 5,
+                    blockDigest: digestA,
+                    data: dataB64,
+                  },
+                ],
+                nextOffset: null,
+              },
+            };
+          }
+          if (request.method === 'code-collab/v3-diff-read') {
+            return {
+              ok: true,
+              result: {
+                status: 'ok',
+                results: [
+                  {
+                    index: 0,
+                    blocks: [
+                      {
+                        version: 'v1',
+                        offset: 0,
+                        rawLength: 5,
+                        totalBytes: 5,
+                        encoding: 'raw',
+                        encodedLength: 5,
+                        blockDigest: digestA,
+                        data: dataB64,
+                      },
+                    ],
+                    nextOffset: null,
+                  },
+                ],
+                nextIndex: null,
+              },
+            };
+          }
+          if (request.method === 'code-collab/v3-save') {
+            return {
+              ok: true,
+              result: {
+                status: 'ok',
+                version: 'v2',
+                digest: digestB,
+                rawBytes: 5,
+              },
+            };
+          }
+          return { ok: false, error: 'unexpected_method' };
+        },
+      },
+    });
+
+    const remoteCalls: string[] = [];
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: {
+        getPlaneForMachine: (id) => (id === localMachineId ? 'local' : 'cloud'),
+        resolvePlaneForMachine: async (id) => (id === localMachineId ? 'local' : 'cloud'),
+      },
+      getMachineRpcClient: async () => {
+        throw new Error('legacy cloud fallback forbidden');
+      },
+      codeCollabV3Remote: {
+        streams: {
+          getVerifiedContext: async ({ plane }) => {
+            remoteCalls.push(`ctx:${plane}`);
+            return {
+              status: 'ok',
+              hostInstance,
+              capabilityGeneration: 1,
+              capabilities: { codeCollabV3StreamsFiles: 1 },
+            };
+          },
+          sendRequest: async ({ plane, method }) => {
+            remoteCalls.push(`${plane}:${method}`);
+            return {
+              status: 'ok',
+              blocks: [
+                {
+                  version: 'v1',
+                  offset: 0,
+                  rawLength: 5,
+                  totalBytes: 5,
+                  encoding: 'raw',
+                  encodedLength: 5,
+                  blockDigest: digestA,
+                  data: dataB64,
+                },
+              ],
+              nextOffset: null,
+            };
+          },
+        },
+      },
+    });
+
+    // Local read, diff-read, save
+    expect(
+      await facade.requestLocalCodeCollabV3Read(localMachineId, {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        handle: 'h-1',
+        offset: 0,
+        length: 5,
+      })
+    ).toMatchObject({ status: 'ok', nextOffset: null });
+    expect(
+      await facade.requestLocalCodeCollabV3DiffRead(localMachineId, {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        comparisonId: 'cmp-1',
+        reads: [{ handle: 'h-1', offset: 0, length: 5 }],
+      })
+    ).toMatchObject({ status: 'ok', nextIndex: null });
+    expect(
+      await facade.requestLocalCodeCollabV3Save(localMachineId, {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        op: 'single',
+        saveId,
+        path: 'a.txt',
+        baseVersion: 'v1',
+        baseDigest: digestA,
+        newDigest: digestB,
+        rawBytes: 5,
+        format: { encoding: 'utf8', eol: 'lf', bom: false },
+        data: dataB64,
+      })
+    ).toMatchObject({ status: 'ok', version: 'v2', digest: digestB, rawBytes: 5 });
+    expect(localSent.map((r) => r.method)).toEqual([
+      'code-collab/v3-read',
+      'code-collab/v3-diff-read',
+      'code-collab/v3-save',
+    ]);
+
+    // Injected Streams plane works; uninjected E2EE plane returns null (no relaxation).
+    expect(
+      await facade.requestCodeCollabV3Context('streams', remoteMachineId, { sessionId })
+    ).toMatchObject({ status: 'ok', capabilities: { codeCollabV3StreamsFiles: 1 } });
+    expect(
+      await facade.requestCodeCollabV3Read('streams', remoteMachineId, {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        handle: 'h-1',
+        offset: 0,
+        length: 5,
+      })
+    ).toMatchObject({ status: 'ok', nextOffset: null });
+    expect(
+      await facade.requestCodeCollabV3Context('e2ee', remoteMachineId, { sessionId })
+    ).toBeNull();
+    expect(remoteCalls).toEqual(['ctx:streams', 'streams:code-collab/v3-read']);
+
+    // Protected workspace strictly refuses ordinary Streams plane (no E2EE -> Streams downgrade).
+    const protectedFacade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      protectedContent: true,
+      getMachineProtocolCapabilities: async () => CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+      targetRouter: cloudTargetRouter,
+      getMachineRpcClient: async () => {
+        throw new Error('plaintext forbidden');
+      },
+      codeCollabV3Remote: {
+        streams: {
+          getVerifiedContext: async () => {
+            throw new Error('must not call streams on protected workspace');
+          },
+          sendRequest: async () => {
+            throw new Error('must not call streams on protected workspace');
+          },
+        },
+      },
+    });
+    expect(
+      await protectedFacade.requestCodeCollabV3Context('streams', remoteMachineId, { sessionId })
+    ).toEqual({ status: 'error', code: 'permission_denied' });
+    expect(
+      await protectedFacade.requestCodeCollabV3Read('streams', remoteMachineId, {
+        sessionId,
+        rootId: 'main',
+        hostInstance,
+        capabilityGeneration: 1,
+        handle: 'h-1',
+        offset: 0,
+        length: 5,
+      })
+    ).toEqual({ status: 'error', code: 'permission_denied' });
+  });
+});

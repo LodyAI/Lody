@@ -26,7 +26,12 @@ export type SessionFileDiffContentsLoader = (
   signal?: AbortSignal
 ) => ReturnType<FileDiffContentsLoader>;
 
-export type SessionFileProviderMode = 'live' | 'historical-turn';
+/** Only an active viewer opts into large reads. Inline resources use openFile(path). */
+export type SessionFilePreviewOptions = {
+  readonly previewSignal: AbortSignal;
+  /** Explicitly load the full file with a verified digest for editing. */
+  readonly fullEdit?: boolean;
+};
 
 export type {
   FileWorkspaceBinarySnapshot as SessionFileBinarySnapshot,
@@ -38,6 +43,15 @@ export type {
   FileWorkspaceTextSnapshot as SessionFileTextSnapshot,
   FileWorkspaceUnavailableSnapshot as SessionFileUnavailableSnapshot,
 } from './file-workspace-provider';
+
+export type SessionFileDiffPatchContinuation = {
+  readonly hasMore: boolean;
+  readonly loadedSegments: number;
+  readonly totalSegments?: number;
+  readonly loadMore: (signal?: AbortSignal) => Promise<SessionFileDiffResult>;
+  /** Explicit user action to load full base/head file comparison when patch is partial or expired. */
+  readonly loadFullComparison?: (signal?: AbortSignal) => Promise<SessionFileDiffResult>;
+};
 
 export type SessionFileDiffResult =
   | {
@@ -51,6 +65,7 @@ export type SessionFileDiffResult =
       readonly status: 'ready-parsed';
       readonly contentKey?: string;
       readonly loadDiffFiles?: SessionFileDiffContentsLoader;
+      readonly patchContinuation?: SessionFileDiffPatchContinuation;
       readonly path: string;
       readonly fileDiff: FileDiffMetadata;
       readonly oldTextLength: number;
@@ -83,6 +98,9 @@ export type SessionFileChangedFilesResult =
   | {
       readonly status: 'ready';
       readonly files: readonly SessionFileChangeEntry[];
+      readonly coverage?: 'complete' | 'partial' | 'limited';
+      /** Continue this Turn comparison and return the accumulated rows. */
+      readonly loadMore?: (signal?: AbortSignal) => Promise<SessionFileChangedFilesResult>;
     }
   | {
       readonly status: 'unavailable';
@@ -118,9 +136,19 @@ export type SessionFileAllChangesDiffResult =
       readonly message?: string;
     };
 
+export type SessionFileChangedFilesPagingState = {
+  readonly hasMore: boolean;
+  readonly loadingMore: boolean;
+  readonly isComplete: boolean;
+  readonly coverage: 'partial' | 'complete' | 'limited';
+  readonly limitedReason?: string;
+  readonly error?: string;
+};
+
 export interface SessionFileHistoryProvider {
   readonly supportsHistoricalDiffs?: boolean;
   readonly supportsCancellableDiffReads?: boolean;
+  readonly supportsV3DiffList?: boolean;
   getDiff(
     pathOrFileId: string,
     turnId?: string,
@@ -131,8 +159,10 @@ export interface SessionFileHistoryProvider {
     }
   ): Promise<SessionFileDiffResult>;
   listChangedFiles(turnId?: string): Promise<SessionFileChangedFilesResult>;
-  /** Read the complete current Branch list when the Changes surface opens. */
+  /** Refresh the current Branch list when the Changes surface opens. */
   refreshChangedFiles?(signal?: AbortSignal): Promise<SessionFileChangedFilesResult>;
+  loadMoreChangedFiles?(signal?: AbortSignal): Promise<SessionFileChangedFilesResult>;
+  getChangedFilesPagingState?(): SessionFileChangedFilesPagingState | null;
   /** A successful live Branch read can replace the older index-derived change list. */
   subscribeChangedFiles?(listener: () => void): () => void;
   // Batched "All Changes" (current disk vs base) diff. Optional: providers that cannot
@@ -142,12 +172,30 @@ export interface SessionFileHistoryProvider {
     scope?: CodeCollabAllChangesScope,
     signal?: AbortSignal
   ): Promise<SessionFileAllChangesDiffResult>;
+  loadMoreAllChangesDiff?(
+    scope?: CodeCollabAllChangesScope,
+    signal?: AbortSignal
+  ): Promise<SessionFileAllChangesDiffResult>;
+  getAllChangesPagingState?(
+    scope?: CodeCollabAllChangesScope
+  ): SessionFileChangedFilesPagingState | null;
+  /** Prefetch deferred diff descriptors for paths currently inside the viewport. */
+  prefetchViewportDiffs?(
+    paths: readonly string[],
+    options?: {
+      readonly turnId?: string;
+      readonly allChangesScope?: CodeCollabAllChangesScope;
+      readonly signal?: AbortSignal;
+    }
+  ): Promise<void>;
 }
 
 export interface SessionFileProvider
   extends Omit<FileWorkspaceProvider, 'openFile'>, SessionFileHistoryProvider {
-  downloadFile?(path: string, signal?: AbortSignal): Promise<Uint8Array | null>;
-  openFile(pathOrFileId: string, mode?: SessionFileProviderMode): Promise<FileWorkspaceOpenResult>;
+  openFile(
+    pathOrFileId: string,
+    options?: SessionFilePreviewOptions
+  ): Promise<FileWorkspaceOpenResult>;
 }
 
 export interface SessionFileLspProvider extends FileWorkspaceLspProvider {}

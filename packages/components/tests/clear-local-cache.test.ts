@@ -8,7 +8,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import {
   listPendingE2eeWorkspaces,
   readE2eeGenesisPin,
-  readObservedLedgerCheckpoint,
+  readObservedLedgerTip,
   readWorkspaceModeProof,
   retainWorkspaceModeProof,
   saveE2eeGenesisPin,
@@ -133,7 +133,7 @@ describe('maybeClearLodyCacheOnBoot', () => {
     await maybeClearLodyCacheOnBoot();
     expect(listPendingE2eeWorkspaces(localStorage, 'account')).toEqual([intent]);
     expect(readE2eeGenesisPin(localStorage, 'account', 'encrypted')).toBe(hash);
-    expect(readObservedLedgerCheckpoint(localStorage, 'account', 'encrypted')).toEqual(observed);
+    expect(readObservedLedgerTip(localStorage, 'account', 'encrypted')).toEqual(observed);
     expect(readWorkspaceModeProof(localStorage, 'account', 'encrypted', 'synthetic')).toMatchObject(
       { contentMode: 'e2ee' }
     );
@@ -143,7 +143,13 @@ describe('maybeClearLodyCacheOnBoot', () => {
   });
 
   it('clears only lody caches for a cache clear, and keeps the user signed in', async () => {
+    presentDatabases.push(
+      'lody:roost-history-v4',
+      'lody:roost-history-v3',
+      'lody-roost-replica-v2:acct-1:ws1'
+    );
     localStorage.setItem('lody:auth-token', 'token');
+    localStorage.setItem('lody:roost-device-identity-v1', 'aa'.repeat(32));
     markCacheClearPending();
 
     await maybeClearLodyCacheOnBoot();
@@ -151,9 +157,14 @@ describe('maybeClearLodyCacheOnBoot', () => {
     expect(deletedDatabases).toContain('lody:repo-file-paths');
     expect(deletedDatabases).toContain('lody:eager-sync-admission-v1');
     expect(deletedDatabases).toContain('lody-loro-repo-db-ws1');
+    expect(deletedDatabases).toContain('lody:roost-history-v4');
+    expect(deletedDatabases).toContain('lody:roost-history-v3');
+    expect(deletedDatabases).toContain('lody-roost-replica-v2:acct-1:ws1');
     expect(deletedDatabases).not.toContain('someone-elses-db');
     expect(deletedCaches).toEqual(['lody-avatars']);
     expect(localStorage.getItem('lody:auth-token')).toBe('token');
+    // Persistent device signing key survives ordinary cache clear; only hard reset clears it.
+    expect(localStorage.getItem('lody:roost-device-identity-v1')).toBe('aa'.repeat(32));
     expect(readPendingLocalClearMode()).toBeNull();
   });
 

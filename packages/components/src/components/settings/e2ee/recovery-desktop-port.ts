@@ -1,10 +1,30 @@
 import { onIpcEvent, type IpcServices } from '@/lib/electron-ipc-client';
-import type { RecoveryPasskeys, RecoveryPort } from './recovery-port';
+import type {
+  RecoveryCancelled,
+  RecoveryPasskeys,
+  RecoveryPort,
+  RecoveryReplacementResult,
+} from './recovery-port';
 
 const passkeys = (state: RecoveryPasskeys): RecoveryPasskeys => ({
   passkeys: state.passkeys,
   pending: state.pending,
 });
+
+const replacementOutcome = (
+  result:
+    | { readonly outcome: 'cancelled' }
+    | { readonly outcome: string; readonly workspace?: string; readonly step?: 'setup' | 'revoke' }
+): RecoveryCancelled | RecoveryReplacementResult => {
+  if (result.outcome === 'cancelled') return { outcome: 'cancelled' };
+  return result.outcome === 'Pending'
+    ? {
+        outcome: result.outcome,
+        ...(result.workspace ? { workspace: result.workspace } : {}),
+        ...(result.step ? { step: result.step } : {}),
+      }
+    : { outcome: result.outcome };
+};
 
 /** The desktop recovery port: main owns the file dialogs, bytes, passkey ceremony
  * and Argon2id password derivation, and answers with outcomes or `e2ee_recovery_*`
@@ -17,6 +37,7 @@ export function desktopRecoveryPort(e2ee: IpcServices['e2ee']): RecoveryPort {
         hasVault: plan.hasVault,
         replacing: plan.replacing,
         ...(plan.methods ? { methods: plan.methods } : {}),
+        ...(plan.replacingMethods ? { replacingMethods: plan.replacingMethods } : {}),
         covered: plan.covered,
         uncovered: plan.uncovered,
       };
@@ -162,13 +183,28 @@ export function desktopRecoveryPort(e2ee: IpcServices['e2ee']): RecoveryPort {
         const begun = await e2ee.beginRecoveryReplacement();
         return begun.outcome === 'begun' ? { outcome: 'begun' } : { outcome: 'cancelled' };
       },
-      finish: async ({ compromised }) => {
-        const finished = await e2ee.continueRecoveryReplacement({ compromised });
-        return { outcome: finished.outcome };
-      },
+      finish: async ({ compromised }) =>
+        replacementOutcome(await e2ee.continueRecoveryReplacement({ compromised })),
+      replace: async (input) => replacementOutcome(await e2ee.replaceRecoveryVault(input)),
+      continue: async ({ compromised, method, options }) =>
+        replacementOutcome(
+          await e2ee.continueRecoveryReplacement({
+            compromised,
+            ...(method ? { method } : {}),
+            ...(options ? { options } : {}),
+          })
+        ),
       abandon: async () => {
         const abandoned = await e2ee.abandonRecoveryReplacement();
-        return { outcome: abandoned.outcome };
+        return abandoned.outcome === 'Pending'
+          ? {
+              outcome: abandoned.outcome,
+              ...('workspace' in abandoned && abandoned.workspace
+                ? { workspace: abandoned.workspace }
+                : {}),
+              ...('step' in abandoned && abandoned.step ? { step: abandoned.step } : {}),
+            }
+          : { outcome: abandoned.outcome };
       },
     },
   };

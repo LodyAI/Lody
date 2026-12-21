@@ -28,13 +28,21 @@ import {
 
 import { useMachineFlockRows } from '@/hooks/use-machine-flock-rows';
 
-import { useSorbetTarget } from './sorbet';
-import { availableModels, useHarness } from './store';
+import { useSorbetState, useSorbetTarget } from './sorbet';
+import { availableModels } from './store';
 
 /** What the Models page renders one ACP model as, after the modelOption fold. */
 export interface HarnessModel {
   id: string;
   name: string;
+  /**
+   * The catalogue provider the selector belongs to — the endpoint id for a
+   * custom gateway, not the vendor prefix a slash-separated model id carries.
+   * ACP-folded entries (no control selector) leave both undefined.
+   */
+  providerId?: string;
+  /** The raw upstream model id; slash-separated on models a gateway serves. */
+  modelId?: string;
   /** Option-group name, when the agent grouped its model select. */
   group?: string;
   /**
@@ -102,7 +110,7 @@ export function capabilityModels(capability: AcpCapabilityCacheEntry | undefined
 /** The Models page's view of the machine the bridge resolved. */
 export function useDeviceCapabilities(): DeviceCapabilities {
   const target = useSorbetTarget();
-  const harness = useHarness();
+  const sorbet = useSorbetState();
   const rows = useMachineFlockRows(target?.machineId as MachineId | null, {
     families: [...ACP_CAPABILITY_ROW_FAMILIES],
   });
@@ -115,12 +123,14 @@ export function useDeviceCapabilities(): DeviceCapabilities {
   );
   const controlModels = useMemo<HarnessModel[]>(
     () =>
-      availableModels(harness).map((model) => ({
+      availableModels(sorbet).map((model) => ({
         id: model.id,
         name: model.name,
         meta: model.context,
+        providerId: model.provider,
+        modelId: model.modelId,
       })),
-    [harness]
+    [sorbet]
   );
   return useMemo<DeviceCapabilities>(
     () => ({
@@ -134,8 +144,8 @@ export function useDeviceCapabilities(): DeviceCapabilities {
         capability,
         (option) => option.type === 'select' && isAcpThoughtLevelConfigOption(option)
       ),
-      status: !target ? 'no-agent' : harness.status === 'loading' ? 'loading' : 'ready',
+      status: !target ? 'no-agent' : sorbet.status === 'loading' ? 'loading' : 'ready',
     }),
-    [capability, controlModels, harness.status, target]
+    [capability, controlModels, sorbet.status, target]
   );
 }

@@ -67,7 +67,7 @@ See [composition and adoption](../../packages/platform/AGENTS.md#telemetry-priva
   Android HTTP(S) VIEW filters, or native startup routing for website URLs.
 - Safari's app-id-only Smart App Banner is the explicit website-to-iOS-app entry.
 - Register `lody` in iOS `CFBundleURLTypes` for OAuth and encrypted-device pairing;
-  forward cold-launch and warm-open URLs through `ApplicationDelegateProxy`.
+  forward cold-launch and warm-open URLs and `NSUserActivity` through `ApplicationDelegateProxy`.
 - Keep OAuth's `lody://` custom scheme and native push `data.route` navigation
   separate from browser links. See
   [context/mobile-app-launch.md](AGENTS.md#app-launch-policy) for ownership
@@ -123,8 +123,8 @@ Read those invariants before editing their Swift or image assets.
 Widget publication requires a matching, explicitly plaintext runtime; other states clear native snapshots. Live Activity also supports admitted E2EE workspaces for GA, sharing summaries with push providers while omitting HTTP permission actions; approvals open the App for signed device actions.
 
 Require matched auth/runtime/workspace; latch logout per page. Token queries use
-identity; metadata reads require readiness. Pending may retain only decoded
-same-owner snapshots without renewing age. Join raw writes; drain clears/retries
+identity; metadata reads require readiness. Pending retains snapshots with
+decoded matching owners and original timestamps. Join raw writes; drain clears/retries
 before disposal. Reset clears caches; expiry stays 15m (usage: source end).
 [Ownership/recovery contract](notes/2026-10-31-widget-cache-recovery.md).
 
@@ -142,7 +142,9 @@ before disposal. Reset clears caches; expiry stays 15m (usage: source end).
 - The authenticated client reads the backend provider flag. OneSignal is the default;
   preserve its Cordova plugin, iOS service extension and SDK logout at native reset.
   Self-hosted mode explicitly opts in and uses the Capacitor bridge.
-- `src/push-notifications.ts` owns the Capacitor PushNotifications bridge;
+- `src/push-notifications.ts` owns the Capacitor PushNotifications bridge. It takes the
+  retained tap at boot and opens the newest once its recipient signs in, even unregistered;
+  logout drops it. The
   shared `packages/components/src/lib/push-notifications.ts` owns settings
   and subscription lifecycle. Native paths never use browser permission APIs.
 - OneSignal login and ActivityKit use original user/activity IDs, matching existing clients.

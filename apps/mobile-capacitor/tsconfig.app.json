@@ -20,7 +20,6 @@
     "noFallthroughCasesInSwitch": true,
     "noUncheckedSideEffectImports": true,
     "paths": {
-      "@/components/settings/account-setting": ["./src/recovery/recovery-account-setting.tsx"],
       "*": ["./*"],
       "react": ["./node_modules/@types/react"],
       "react/jsx-runtime": ["./node_modules/@types/react/jsx-runtime"],
@@ -38,6 +37,8 @@
       "@/lib/*": ["../../packages/components/src/lib/*"],
       "@/hooks": ["../../packages/components/src/hooks"],
       "@/hooks/*": ["../../packages/components/src/hooks/*"],
+      "@/queries": ["../../packages/components/src/queries"],
+      "@/queries/*": ["../../packages/components/src/queries/*"],
       "@/atoms": ["../../packages/components/src/atoms"],
       "@/atoms/*": ["../../packages/components/src/atoms/*"],
       "@/i18n": ["../../packages/components/src/i18n"],

@@ -102,6 +102,45 @@ export const DelegatedMessageRow: Story = {
   render: () => <DelegatedMessageRowDemo />,
 };
 
+const externalFeedbackMessage: SessionHistoryParsed = {
+  id: 'external-user-turn',
+  role: 'user',
+  timestamp: '2026-10-05T12:08:00.000Z',
+  read: true,
+  author: {
+    v: 1,
+    kind: 'external',
+    source: 'artideck',
+    artifact: 'document/design',
+    eventType: 'ryugi-comments',
+  },
+  items: [
+    {
+      type: 'text',
+      text: 'Comment on document/design: tighten the empty-state spacing on mobile.',
+    },
+  ],
+};
+
+export const ExternalFeedbackMessageRow: Story = {
+  render: () => (
+    <div {...stylex.props(themeStyles.glyph)}>
+      <ConversationColumn>
+        <MessageRowView
+          message={externalFeedbackMessage}
+          sessionId={targetSessionId}
+          showSenderIdentity={false}
+        />
+      </ConversationColumn>
+    </div>
+  ),
+};
+
 const themeStyles = stylex.create({
-  glyph: { width: '720px', maxWidth: '100%', backgroundColor: uiColors.background, paddingBlock: 'calc(var(--spacing) * 6)' },
+  glyph: {
+    width: '720px',
+    maxWidth: '100%',
+    backgroundColor: uiColors.background,
+    paddingBlock: 'calc(var(--spacing) * 6)',
+  },
 });

@@ -16,7 +16,7 @@ import { TodayToolbar, type TodayToolbarSurface } from '../src/components/today/
 import { TodayColumnSash, TodayPinnedCard } from '../src/components/today/today-pinned-column';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
-const desktop = vi.hoisted(() => ({ platform: 'darwin' as 'darwin' | 'win32' }));
+const desktop = vi.hoisted(() => ({ platform: 'darwin' as 'darwin' | 'win32', fullscreen: false }));
 
 // The desktop window: the workspace drag strip covers the Today page's toolbar row.
 vi.mock('../src/lib/electron', async (importOriginal) => ({
@@ -24,7 +24,7 @@ vi.mock('../src/lib/electron', async (importOriginal) => ({
   isElectronRenderer: () => true,
   isMacOSElectronRenderer: () => desktop.platform === 'darwin',
   isWindowsElectronRenderer: () => desktop.platform === 'win32',
-  useElectronFullscreen: () => false,
+  useElectronFullscreen: () => desktop.fullscreen,
 }));
 
 describe('Today toolbar window chrome', () => {
@@ -39,6 +39,7 @@ describe('Today toolbar window chrome', () => {
     container?.remove();
     container = undefined;
     desktop.platform = 'darwin';
+    desktop.fullscreen = false;
   });
 
   async function renderToolbar(surface: TodayToolbarSurface, collapsed: boolean) {
@@ -180,13 +181,9 @@ describe('Today toolbar window chrome', () => {
   it('hands the sidebar controls to pinned Today: the main page no longer owns the window edge', async () => {
     const { mainPageAtWindowEdgeAtom } = await import('../src/atoms/layout-state');
     const { todayPinnedAtom } = await import('../src/atoms/sidebar-state');
-    const { experimentalFeaturesEnabledAtom, todayExperimentEnabledAtom } =
-      await import('../src/atoms/settings');
     const store = createStore();
     store.set(sidebarCollapsedAtom, true);
     expect(store.get(mainPageAtWindowEdgeAtom)).toBe(true);
-    store.set(experimentalFeaturesEnabledAtom, true);
-    store.set(todayExperimentEnabledAtom, true);
     store.set(todayPinnedAtom, true);
     expect(store.get(mainPageAtWindowEdgeAtom)).toBe(false);
     store.set(sidebarCollapsedAtom, false);
@@ -258,5 +255,50 @@ describe('Today toolbar window chrome', () => {
     expect(onExitMultiSelect).toHaveBeenCalledTimes(1);
     expect(onBulkRestore).toHaveBeenCalledTimes(1);
     expect(onRequestBulkDelete).toHaveBeenCalledTimes(1);
+  });
+
+  it('replaces the Archive header right padding with the Windows caption inset instead of colliding with it', async () => {
+    const store = createStore();
+    store.set(sidebarCollapsedAtom, false);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const renderArchive = async (fullscreen: boolean) => {
+      desktop.platform = 'win32';
+      desktop.fullscreen = fullscreen;
+      await act(async () =>
+        root?.render(
+          withTestI18n(
+            <Provider store={store}>
+              <WebArchiveScreen
+                archiveScope="my"
+                isMultiSelectMode={false}
+                selectedCount={0}
+                isBulkActionBusy={false}
+                onArchiveScopeChange={() => {}}
+                onExitMultiSelect={() => {}}
+                onBulkRestore={() => {}}
+                onRequestBulkDelete={() => {}}
+                dialogs={null}
+              >
+                <div />
+              </WebArchiveScreen>
+            </Provider>,
+            createTestI18n({ keyLabels: true })
+          )
+        )
+      );
+      return [...container!.querySelector('header')!.classList];
+    };
+
+    const fullscreenClasses = await renderArchive(true);
+    const windowedClasses = await renderArchive(false);
+    const windowedSet = new Set(windowedClasses);
+
+    expect(fullscreenClasses).not.toContain(WINDOWS_CAPTION_PAD_CLASS);
+    expect(windowedClasses).toContain(WINDOWS_CAPTION_PAD_CLASS);
+    const replacedClasses = fullscreenClasses.filter((cls) => !windowedSet.has(cls));
+    expect(replacedClasses).toHaveLength(1);
   });
 });

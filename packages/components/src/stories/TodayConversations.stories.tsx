@@ -1,6 +1,9 @@
 import type { Meta, StoryObj } from '@storybook/react';
+import { createLocalPlatformProvider, createStaticStore } from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
 import { Provider, createStore, useStore } from 'jotai';
 import { LoroDoc } from 'loro-crdt';
+import { useTranslation } from 'react-i18next';
 import { useEffect, useMemo, useState } from 'react';
 import {
   getSessionRoomId,
@@ -129,6 +132,8 @@ const PAGE: TodayFragment[] = [
   line('Back on ', { m: 'demo-later' }, ' after lunch'),
   line('Done: ', { m: 'demo-settled' }, ', ', { m: 'demo-archived' }),
   line({ m: 'demo-idle' }),
+  // CJK without spaces: a mention keeps its own gap before text, none before punctuation.
+  line('跟进', { m: 'demo-running' }, '的进度，再看', { m: 'demo-unread' }, '。'),
   {
     text: `Pair with ${TODAY_MENTION_CHAR} on the sync review`,
     mentions: [{ start: 10, kind: 'member', id: 'member-ava' }],
@@ -142,10 +147,10 @@ const PAGE: TodayFragment[] = [
   ...parseTodayPasteText('After the blank line'),
 ];
 
-function seedStore() {
+function seedStore(sessions: DemoSession[]) {
   const store = createStore();
   const metas: Record<string, SessionMeta> = {};
-  for (const demo of SESSIONS) {
+  for (const demo of sessions) {
     metas[getSessionRoomId(demo.id as SessionId)] = {
       id: demo.id,
       title: demo.title,
@@ -226,16 +231,46 @@ const DemoConvertDialog: TodayConvertDialogComponent = ({
   );
 };
 
-function TodayWithConversations() {
-  const store = useMemo(seedStore, []);
+const storyPlatform = createLocalPlatformProvider({
+  session: createStaticStore({
+    status: 'authenticated',
+    user: { id: USER, name: 'Lin Chen', email: 'lin@lody.local' },
+  }),
+  workspaces: createStaticStore({
+    status: 'ready',
+    workspaces: [{ id: 'demo-workspace', slug: 'local', name: 'Local', role: 'owner' }],
+    activeWorkspaceId: 'demo-workspace',
+  }),
+});
+
+function TodayWithConversations({
+  page = PAGE,
+  sessions = SESSIONS,
+  date = TODAY,
+}: {
+  date?: TodayDate;
+  page?: TodayFragment[];
+  sessions?: DemoSession[];
+} = {}) {
+  const store = useMemo(() => seedStore(sessions), [sessions]);
   return (
-    <Provider store={store}>
-      <Surface />
-    </Provider>
+    <PlatformContext.Provider value={storyPlatform}>
+      <Provider store={store}>
+        <Surface page={page} sessions={sessions} date={date} />
+      </Provider>
+    </PlatformContext.Provider>
   );
 }
 
-function Surface() {
+function Surface({
+  page,
+  sessions,
+  date,
+}: {
+  page: TodayFragment[];
+  sessions: DemoSession[];
+  date: TodayDate;
+}) {
   const cache = useMemo(
     () =>
       createTodayPageStoreCache({
@@ -249,7 +284,7 @@ function Surface() {
         repo: {
           openDoc: async () => {
             const doc = new LoroDoc();
-            openTodayOutline(doc).paste({ kind: 'page-start' }, PAGE);
+            openTodayOutline(doc).paste({ kind: 'page-start' }, page);
             return {
               doc,
               joinRoom: async () => ({
@@ -261,10 +296,10 @@ function Surface() {
           isRegistered: async () => true,
           upsertDocMeta: async () => {},
           unloadDoc: async () => {},
-          observeDocs: () => ({ docIds: [getTodayDocId(USER, TODAY)], unsubscribe: () => {} }),
+          observeDocs: () => ({ docIds: [getTodayDocId(USER, date)], unsubscribe: () => {} }),
         },
       }),
-    []
+    [date, page]
   );
   const jotai = useStore();
   // The product writes session metadata through useSessionActions; here the
@@ -296,20 +331,20 @@ function Surface() {
         title:
           mention.kind === 'member'
             ? MEMBERS_BY_ID.get(mention.id)?.name
-            : SESSIONS.find((demo) => demo.id === mention.id)?.title,
+            : sessions.find((demo) => demo.id === mention.id)?.title,
       });
     setController(created);
     return () => created.dispose();
-  }, [cache]);
-  const items: SessionMentionItem[] = SESSIONS.filter((demo) => !demo.meta.isArchived).map(
-    (demo, index) => ({
+  }, [cache, sessions]);
+  const items: SessionMentionItem[] = sessions
+    .filter((demo) => !demo.meta.isArchived)
+    .map((demo, index) => ({
       slug: demo.id,
       sessionId: demo.id as SessionId,
       title: demo.title,
       activityAt: NOW - index * MINUTE,
       projectKey: 'chat',
-    })
-  );
+    }));
   return (
     <TodayEditorContext.Provider value={controller}>
       <TodayMembersContext.Provider value={MEMBERS_BY_ID}>
@@ -318,8 +353,8 @@ function Surface() {
             <TodayDaySection
               cache={cache}
               userId={USER}
-              date={TODAY}
-              today={TODAY}
+              date={date}
+              today={date}
               isTop
               onEmptyChange={() => {}}
             />
@@ -340,6 +375,71 @@ const meta: Meta<typeof TodayWithConversations> = {
 export default meta;
 
 export const Default: StoryObj<typeof TodayWithConversations> = {};
+
+/** The same shared draft as Site / Workspace, linked from a real Today outline. */
+const landingNotes = {
+  en: [
+    'Autosave drafts',
+    'Shipped',
+    'All 842 words survived a refresh',
+    'Restore the cursor after reopening',
+    'Tomorrow',
+    'Check “Saved offline” on a phone',
+    'Send the beta to Maya',
+  ],
+  zh_CN: [
+    '草稿自动保存',
+    '已上线',
+    '刷新后，842 个字都还在',
+    '重新打开时恢复光标位置',
+    '明天',
+    '在手机上检查「已存到本机」提示',
+    '把测试版发给陈夏',
+  ],
+  zh_Hant: [
+    '草稿自動儲存',
+    '已上線',
+    '重新整理後，842 個字都還在',
+    '重新開啟時還原游標位置',
+    '明天',
+    '用手機確認「已存到本機」提示',
+    '把測試版傳給陳夏',
+  ],
+};
+
+function SiteNotes() {
+  const { i18n } = useTranslation();
+  const language = i18n.language;
+  const [title, shipped, restored, cursor, tomorrow, check, beta] =
+    language === 'zh_CN' || language === 'zh_Hant' ? landingNotes[language] : landingNotes.en;
+  return (
+    <TodayWithConversations
+      date={'2026-12-08' as TodayDate}
+      sessions={[
+        {
+          id: 'drafts',
+          title,
+          meta: { lastMessageAt: NOW - MINUTE, lastReadAt: NOW - 5 * MINUTE },
+        },
+      ]}
+      page={[
+        {
+          ...line(shipped + ' ', { m: 'drafts' }),
+          children: [line(restored), { ...line(cursor), todo: 'done' }],
+        },
+        {
+          ...line(tomorrow),
+          children: [
+            { ...line(check), todo: 'todo' },
+            { ...line(beta), todo: 'todo' },
+          ],
+        },
+      ]}
+    />
+  );
+}
+
+export const Landing: StoryObj<typeof TodayWithConversations> = { render: () => <SiteNotes /> };
 
 /** The "Convert to task" dialog on its own, opened over a node's text. */
 function ConvertDialogAlone() {

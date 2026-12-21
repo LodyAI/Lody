@@ -26,7 +26,6 @@ import {
   Trash2,
   Undo2,
 } from 'lucide-react';
-import type { LucideIcon } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
@@ -44,6 +43,7 @@ import { archiveScopeAtom } from '@/atoms/sidebar-state';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
+  isArchivedInputCleanupPendingError,
   isArchivedLocalProjectRestoreUnavailableError,
   useSessionActions,
 } from '@/hooks/use-session-actions';
@@ -53,6 +53,10 @@ import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { useVisibleArchivedSessionMetas } from '@/hooks/use-visible-session-metas';
 import { availableLocalHistoryMachineIds } from '@/lib/session-visibility';
 import { AgentIcon } from '@/components/icons/agent-icon';
+import {
+  GitMergeQueueIcon,
+  type GitHostIconComponent as PrStatusIcon,
+} from '@/lib/git-host-presentation';
 import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import { UserAvatar } from '@/components/user-avatar';
 import { MobileArchiveScreen } from '@/components/mobile/mobile-archive-screen';
@@ -60,8 +64,10 @@ import { WebArchiveScreen } from './web-archive-screen';
 import {
   getMachineFlockLocalProjects,
   getSessionLaunchConfigLegacyFields,
+  remoteRepoKey,
+  resolveProjectRepoLabel,
   type MachineId,
-  type PrStatus,
+  type PrDisplayStatus,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
@@ -89,8 +95,8 @@ export type ArchivedSessionGroup = {
 };
 
 type PrStatusMeta = {
-  icon: LucideIcon;
-  tone: 'open' | 'merged' | 'closed' | 'draft';
+  icon: PrStatusIcon;
+  tone: PrDisplayStatus;
   label: string;
 };
 
@@ -210,6 +216,7 @@ const styles = stylex.create({
   prMerged: { color: 'hsl(var(--github-merged))' },
   prClosed: { color: 'hsl(var(--github-closed))' },
   prDraft: { color: 'hsl(var(--github-draft))' },
+  prQueued: { color: 'hsl(var(--github-queued))' },
   branchCell: {
     display: { default: 'none', [WIDE]: 'block' },
     flexGrow: 0,
@@ -561,6 +568,7 @@ const PR_TONE_STYLES = {
   merged: styles.prMerged,
   closed: styles.prClosed,
   draft: styles.prDraft,
+  queued: styles.prQueued,
 } as const;
 
 function SessionAgentIcon({ session, className }: { session: SessionMeta; className?: string }) {
@@ -575,7 +583,7 @@ function SessionAgentIcon({ session, className }: { session: SessionMeta; classN
   );
 }
 
-const PR_STATUS_META: Record<PrStatus, PrStatusMeta> = {
+const PR_STATUS_META: Record<PrDisplayStatus, PrStatusMeta> = {
   open: {
     icon: GitPullRequest,
     tone: 'open',
@@ -595,6 +603,11 @@ const PR_STATUS_META: Record<PrStatus, PrStatusMeta> = {
     icon: GitPullRequestDraft,
     tone: 'draft',
     label: 'Draft',
+  },
+  queued: {
+    icon: GitMergeQueueIcon,
+    tone: 'queued',
+    label: 'Queued',
   },
 };
 
@@ -633,13 +646,14 @@ function sessionMatchesArchiveQuery(
   >
 ): boolean {
   if (!query) return true;
+  const project = session.project;
+  const repoLabel = resolveProjectRepoLabel(project, session.repoFullName) ?? '';
   const haystacks: string[] = [
     sessionTitle(session),
-    session.repoFullName ?? '',
+    repoLabel,
     session.branchName ?? '',
     session.userId ?? '',
   ];
-  const project = session.project;
   if (project?.kind === 'local') {
     const key = `local:${session.machineId}:${project.localProjectId}`;
     const localLabel = localProjectLabelByKey.get(key);
@@ -677,7 +691,7 @@ function groupSessionsForArchive({
     ];
   }
 
-  const groups = new Map<string, SessionMeta[]>();
+  const groups = new Map<string, { label: string; sessions: SessionMeta[] }>();
   const localGroups = new Map<string, SessionMeta[]>();
   const noRepoSessions: SessionMeta[] = [];
 
@@ -691,13 +705,15 @@ function groupSessionsForArchive({
       continue;
     }
 
-    const repoFullName = session.repoFullName?.trim();
-    if (repoFullName) {
-      const existing = groups.get(repoFullName);
+    const repoLabel = resolveProjectRepoLabel(project, session.repoFullName);
+    if (repoLabel) {
+      const groupKey =
+        project?.kind === 'gitlab' ? remoteRepoKey(project.remoteRepo) : `github:${repoLabel}`;
+      const existing = groups.get(groupKey);
       if (existing) {
-        existing.push(session);
+        existing.sessions.push(session);
       } else {
-        groups.set(repoFullName, [session]);
+        groups.set(groupKey, { label: repoLabel, sessions: [session] });
       }
     } else {
       noRepoSessions.push(session);
@@ -720,17 +736,16 @@ function groupSessionsForArchive({
     });
   }
 
-  const sortedRepoNames = [...groups.keys()].sort((a, b) => a.localeCompare(b));
-  for (const repoFullName of sortedRepoNames) {
-    const repoSessions = groups.get(repoFullName);
-    if (repoSessions) {
-      result.push({
-        key: repoFullName,
-        kind: 'repo',
-        label: repoFullName,
-        sessions: sortArchivedSessions(repoSessions, sortMode),
-      });
-    }
+  const sortedRepoEntries = [...groups.entries()].sort(([, a], [, b]) =>
+    a.label.localeCompare(b.label)
+  );
+  for (const [groupKey, group] of sortedRepoEntries) {
+    result.push({
+      key: groupKey,
+      kind: 'repo',
+      label: group.label,
+      sessions: sortArchivedSessions(group.sessions, sortMode),
+    });
   }
 
   if (noRepoSessions.length > 0) {
@@ -753,7 +768,7 @@ type ArchivedSessionItemViewModel = {
   hasChanges: boolean;
   prUrl: string | null;
   prStatusMeta: PrStatusMeta | null;
-  PrIcon: LucideIcon | null;
+  PrIcon: PrStatusIcon | null;
   prTooltipLabel: string;
 };
 
@@ -1713,6 +1728,7 @@ export function ArchiveView() {
     workspaceHistoryReadable,
     historyOnlySessionIds,
     visibleMachineIds,
+    openLocalProjectMachineIds,
     visibleLocalProjectKeys,
   } = useVisibleArchivedSessionMetas();
   const rejectHistoryWrite = useCallback(
@@ -1741,7 +1757,8 @@ export function ArchiveView() {
         ? availableLocalHistoryMachineIds(
             archivedSessions,
             visibleMachineIds,
-            visibleLocalProjectKeys
+            visibleLocalProjectKeys,
+            openLocalProjectMachineIds
           )
         : Array.from(
             new Set(
@@ -1750,7 +1767,13 @@ export function ArchiveView() {
                 .map((session) => session.machineId as MachineId)
             )
           ),
-    [archivedSessions, workspaceHistoryReadable, visibleMachineIds, visibleLocalProjectKeys]
+    [
+      archivedSessions,
+      workspaceHistoryReadable,
+      visibleMachineIds,
+      visibleLocalProjectKeys,
+      openLocalProjectMachineIds,
+    ]
   );
   const machineFlockRowsByMachineId = useMachineFlockRowsByMachineIds(
     archivedLocalSessionMachineIds,
@@ -1814,7 +1837,11 @@ export function ArchiveView() {
       // Always allow local machine sessions (even if machine meta is missing ownerUserId due to older data).
       if (localMachineId && session.machineId === localMachineId) return true;
 
-      if (ownedMachineIds.has(session.machineId)) return true;
+      if (
+        ownedMachineIds.has(session.machineId) ||
+        openLocalProjectMachineIds.has(session.machineId)
+      )
+        return true;
 
       // My scope is already filtered by userId; keep local sessions visible even if owner meta hasn't updated yet.
       if (archiveScope === 'my' && isSessionInMyScope(session, userId)) return true;
@@ -1825,6 +1852,7 @@ export function ArchiveView() {
     archivedSessions,
     archiveScope,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     myAccountId,
     localMachineId,
     machineMetaMap,
@@ -1942,7 +1970,14 @@ export function ArchiveView() {
         return;
       }
       console.error('Failed to restore archived conversation', error);
-      toast.error(t('archive.restoreFailed', 'Failed to restore conversation.'));
+      toast.error(
+        isArchivedInputCleanupPendingError(error)
+          ? t(
+              'archive.restoreInputCleanupPending',
+              'Messages queued before archiving could not be canceled yet. Try restoring again shortly.'
+            )
+          : t('archive.restoreFailed', 'Failed to restore conversation.')
+      );
     });
   };
 
@@ -2067,15 +2102,28 @@ export function ArchiveView() {
     setBulkActionInFlight('restore');
     try {
       const failedSessionIds: SessionId[] = [];
+      let inputCleanupPending = false;
       // Serialize queue updates to avoid overwriting machine queue entries.
       for (const sessionId of sessionIds) {
         try {
           await restoreSession(sessionId);
-        } catch {
+        } catch (error) {
           failedSessionIds.push(sessionId);
+          if (isArchivedInputCleanupPendingError(error)) {
+            console.error('Failed to restore archived conversation', error);
+            inputCleanupPending = true;
+          }
         }
       }
 
+      if (inputCleanupPending) {
+        toast.error(
+          t(
+            'archive.restoreInputCleanupPending',
+            'Messages queued before archiving could not be canceled yet. Try restoring again shortly.'
+          )
+        );
+      }
       if (failedSessionIds.length > 0) {
         setSelectedIds(new Set(failedSessionIds));
         setIsMultiSelectMode(true);
@@ -2093,6 +2141,7 @@ export function ArchiveView() {
     restoreSession,
     rejectHistoryWrite,
     selectedIds,
+    t,
   ]);
 
   const handleBulkDeleteConfirm = useCallback(async () => {

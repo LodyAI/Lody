@@ -67,7 +67,7 @@ describe('desktop onboarding analytics', () => {
     mocks.capture.mockReset();
   });
 
-  it('reports the fixed event without onboarding fields', async () => {
+  it('reports the failed workspace operation with its onboarding fields', async () => {
     const platform: PlatformProvider = {
       ...TEST_CLOUD_PLATFORM,
       capabilities: CLOUD_PLATFORM_CAPABILITIES,
@@ -82,7 +82,18 @@ describe('desktop onboarding analytics', () => {
       );
     });
 
-    expect(mocks.capture.mock.calls).toEqual([['onboarding/operation_failed', {}]]);
+    expect(mocks.capture.mock.calls).toEqual([
+      [
+        'onboarding/operation_failed',
+        {
+          failure_code: 'workspace_create_failed',
+          flow_id: expect.any(String),
+          flow_schema_version: 1,
+          operation: 'workspace_create',
+          step: 'workspace',
+        },
+      ],
+    ]);
   });
 
   it('does not capture or persist a flow id when telemetry is unavailable', async () => {
@@ -104,7 +115,7 @@ describe('desktop onboarding analytics', () => {
     expect(sessionStorage.length).toBe(0);
   });
 
-  it('reports the Summary retry and failure without attempt identifiers', async () => {
+  it('reports the Summary retry and failure without the error text', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const platform: PlatformProvider = {
       ...TEST_CLOUD_PLATFORM,
@@ -131,9 +142,30 @@ describe('desktop onboarding analytics', () => {
       await Promise.resolve();
     });
 
+    const flowId = expect.any(String);
     expect(mocks.capture.mock.calls.slice(-2)).toEqual([
-      ['onboarding/operation_started', {}],
-      ['onboarding/operation_failed', {}],
+      [
+        'onboarding/operation_started',
+        {
+          flow_id: flowId,
+          flow_schema_version: 1,
+          operation: 'agent_setup_retry_request',
+          step: 'summary',
+        },
+      ],
+      [
+        'onboarding/operation_failed',
+        {
+          duration_ms: expect.any(Number),
+          failure_code: 'agent_setup_retry_failed',
+          flow_id: flowId,
+          flow_schema_version: 1,
+          operation: 'agent_setup_retry_request',
+          retryable: true,
+          step: 'summary',
+        },
+      ],
     ]);
+    expect(JSON.stringify(mocks.capture.mock.calls)).not.toContain('private machine detail');
   });
 });

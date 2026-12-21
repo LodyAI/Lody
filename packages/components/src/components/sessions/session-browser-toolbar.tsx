@@ -1,5 +1,13 @@
 import { useEffect, useRef, type ComponentProps, type FormEvent, type ReactNode } from 'react';
-import { ArrowLeft, ArrowRight, MessageCircle, RefreshCw, Share2, X } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  ExternalLink,
+  MessageCircle,
+  RefreshCw,
+  Share2,
+  X,
+} from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { Spinner } from '@lody/ui/spinner';
@@ -14,6 +22,7 @@ import {
   type PreviewConnectionStatusProps,
 } from './preview-connection-status';
 import { PreviewDisconnectButton } from './preview-disconnect-button';
+import { PublicBrowserSessionMenu } from './public-browser-session-menu';
 
 const styles = stylex.create({
   toolbarButton: { flexShrink: 0 },
@@ -26,6 +35,64 @@ const styles = stylex.create({
     paddingInline: '6px',
     paddingBottom: '6px',
     paddingTop: 'calc(0.375rem + var(--safe-area-top))',
+    transitionProperty: 'background-color',
+    transitionDuration: {
+      default: '160ms',
+      '@media (prefers-reduced-motion: reduce)': '0ms',
+    },
+    transitionTimingFunction: 'ease-out',
+  },
+  toolbarFocused: {
+    backgroundColor: 'color-mix(in oklab, hsl(var(--primary)) 6%, transparent)',
+  },
+  focusPill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '5px',
+    flexShrink: 0,
+    height: '24px',
+    paddingInline: '8px',
+    marginInlineEnd: '2px',
+    borderRadius: '9999px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'color-mix(in oklab, hsl(var(--primary)) 24%, transparent)',
+    backgroundColor: {
+      default: 'color-mix(in oklab, hsl(var(--primary)) 10%, transparent)',
+      ':hover': 'color-mix(in oklab, hsl(var(--primary)) 16%, transparent)',
+    },
+    color: colors.label,
+    fontSize: '11px',
+    lineHeight: '14px',
+    fontWeight: 500,
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+    transitionProperty: 'background-color, border-color',
+    transitionDuration: {
+      default: '140ms',
+      '@media (prefers-reduced-motion: reduce)': '0ms',
+    },
+    transitionTimingFunction: 'ease-out',
+  },
+  focusDot: {
+    width: '6px',
+    height: '6px',
+    borderRadius: '9999px',
+    flexShrink: 0,
+    backgroundColor: 'hsl(var(--primary))',
+  },
+  focusKbd: {
+    fontFamily: 'inherit',
+    fontSize: '10px',
+    lineHeight: '12px',
+    paddingInline: '4px',
+    paddingBlock: '1px',
+    borderRadius: '4px',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'color-mix(in oklab, hsl(var(--primary)) 26%, transparent)',
+    backgroundColor: 'color-mix(in oklab, hsl(var(--background)) 75%, transparent)',
+    color: colors.secondaryLabel,
   },
   form: { minWidth: 0, flex: '1 1 0%', paddingInline: '4px' },
   addressInput: { minWidth: 0, width: '100%' },
@@ -47,7 +114,11 @@ type SessionBrowserToolbarProps = {
   shareAvailable: boolean;
   hasShareUrl: boolean;
   hasLocalPreview?: boolean;
+  publicBrowserSession?: { browserId: string; url: string };
+  onOpenExternal?: () => void;
   busy: boolean;
+  previewFocused?: boolean;
+  onExitPreviewFocus?: () => void;
   onAddressChange: (address: string) => void;
   onRestoreAddress: () => void;
   onNavigate: () => void;
@@ -60,6 +131,12 @@ type SessionBrowserToolbarProps = {
   onStopSharing: () => void;
   onStopPreviewAndProcess?: () => void;
 };
+
+const TOOLBAR_TOOLTIP_COLLISION_AVOIDANCE = {
+  side: 'shift',
+  align: 'shift',
+  fallbackAxisSide: 'none',
+} as const;
 
 function ToolbarButton({
   label,
@@ -85,7 +162,9 @@ function ToolbarButton({
           </Button>
         }
       />
-      <Tooltip.Content>{label}</Tooltip.Content>
+      <Tooltip.Content side="top" collisionAvoidance={TOOLBAR_TOOLTIP_COLLISION_AVOIDANCE}>
+        {label}
+      </Tooltip.Content>
     </Tooltip.Root>
   );
 }
@@ -104,7 +183,11 @@ export function SessionBrowserToolbar({
   shareAvailable,
   hasShareUrl,
   hasLocalPreview = false,
+  publicBrowserSession,
+  onOpenExternal,
   busy,
+  previewFocused = false,
+  onExitPreviewFocus,
   onAddressChange,
   onRestoreAddress,
   onNavigate,
@@ -141,7 +224,7 @@ export function SessionBrowserToolbar({
     <Tooltip.Provider delay={350}>
       {/* Pad for the notch on mobile full-screen drawers; desktop keeps
          `--safe-area-top: 0` so the bar height is unchanged. */}
-      <div {...stylex.props(styles.toolbar)}>
+      <div {...stylex.props(styles.toolbar, previewFocused && styles.toolbarFocused)}>
         {leadingSlot}
         <ToolbarButton
           label={t('sessions.browser.back', 'Back')}
@@ -204,6 +287,51 @@ export function SessionBrowserToolbar({
           />
         </form>
 
+        {previewFocused ? (
+          <Tooltip.Root>
+            <Tooltip.Trigger
+              render={
+                <button
+                  type="button"
+                  data-testid="preview-focus-indicator"
+                  aria-label={t(
+                    'sessions.browser.previewFocusedHint',
+                    'Shortcuts are active in preview. Press Esc or click outside to return to Lody.'
+                  )}
+                  onClick={onExitPreviewFocus}
+                  {...stylex.props(styles.focusPill)}
+                >
+                  <span {...stylex.props(styles.focusDot)} aria-hidden="true" />
+                  <span>{t('sessions.browser.previewFocused', 'Preview active')}</span>
+                  <kbd {...stylex.props(styles.focusKbd)}>Esc</kbd>
+                </button>
+              }
+            />
+            <Tooltip.Content side="top" collisionAvoidance={TOOLBAR_TOOLTIP_COLLISION_AVOIDANCE}>
+              {t(
+                'sessions.browser.previewFocusedHint',
+                'Shortcuts are active in preview. Press Esc or click outside to return to Lody.'
+              )}
+            </Tooltip.Content>
+          </Tooltip.Root>
+        ) : null}
+
+        {publicBrowserSession ? (
+          <PublicBrowserSessionMenu
+            browserId={publicBrowserSession.browserId}
+            url={publicBrowserSession.url}
+            disabled={busy}
+          />
+        ) : null}
+        {onOpenExternal ? (
+          <ToolbarButton
+            label={t('sessions.browser.openExternal', 'Open in default browser')}
+            disabled={busy}
+            onClick={onOpenExternal}
+          >
+            <ExternalLink {...stylex.props(styles.icon)} />
+          </ToolbarButton>
+        ) : null}
         <Tooltip.Root>
           <Tooltip.Trigger
             render={
@@ -221,7 +349,9 @@ export function SessionBrowserToolbar({
               </Toggle>
             }
           />
-          <Tooltip.Content>{annotationLabel}</Tooltip.Content>
+          <Tooltip.Content side="top" collisionAvoidance={TOOLBAR_TOOLTIP_COLLISION_AVOIDANCE}>
+            {annotationLabel}
+          </Tooltip.Content>
         </Tooltip.Root>
         <ToolbarButton
           label={

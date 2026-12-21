@@ -11,21 +11,29 @@ Translation: current
 （`openedBySessionId=A`）。T 创建 C 时，C 记录精确来源 T，并以
 `openedByRootSessionId=A` 补充可路由的根。独立对话保留自己的工作区。
 
-归档 A 总是包含 A 和 T；B、C 及其后代只有在用户选择时才一并归档。归档一个有未归档子对话的
+可选字段 `parentConversationId`（`SessionId | null | undefined`）将可调整的逻辑父子关系与不可变的创建来源（`openedBySessionId`）及物理工作区包含（`parentSessionId`）解耦：
+
+- 省略（`undefined`）：沿用 `openedBySessionId`（兼容既有对话）。
+- `null`：显式脱离为顶层独立对话，回到自身仓库/项目分组，不再属于原父对话的连同归档、状态树与整树停止协作范围，但保留 `openedBySessionId` 来源记录。
+- `<SessionId>`：显式挂载到该根对话之下（支持将独立对话挂载为子对话或改挂到其他父对话）。
+
+通过 UI 菜单/选择器或 MCP `lody_session_manage(action: "set_parent")` 调整 `parentConversationId` 仅允许用于未归档的根对话，需要管理权限，且拒绝子 Tab、已归档目标、指向自身或形成环路；若传入子 Tab 作为父目标，校验前会规范化到其根对话。
+
+归档 A 总是包含 A 和 T；B、C 及其逻辑后代只有在用户选择时才一并归档。归档一个有未归档子对话的
 对话前，客户端先弹窗询问，显示子对话数量及其中正在工作的数量，用户可选择全部归档或仅归档此对话。
 CLI 与 MCP 归档仍只按包含关系。恢复和删除仍按包含关系选择目标。
 
-| 操作           | 目标及要求                                                              |
-| -------------- | ----------------------------------------------------------------------- |
-| 归档           | 本身和子 Tab；从就绪的 Repo 读取一份快照，不依赖 UI 投影                |
-| 连同子对话归档 | 另含沿精确 opened-by 关系递归找到的后代（需用户明确选择）；读取方式同上 |
-| 恢复           | 本身和直接子 Tab；从就绪的 Repo 读取一份快照，不依赖 UI 投影            |
-| 永久删除归档根 | 本身和直接子 Tab；从就绪的 Repo 读取一份快照，不依赖 UI 投影            |
-| 精确删除       | 仅调用方传入的 id；不要求全局缓存就绪，供创建补偿及显式清理使用         |
+| 操作           | 目标及要求                                                               |
+| -------------- | ------------------------------------------------------------------------ |
+| 归档           | 本身和子 Tab；从就绪的 Repo 读取一份快照，不依赖 UI 投影                 |
+| 连同子对话归档 | 另含沿解析后逻辑父关系递归找到的后代（需用户明确选择）；读取方式同上     |
+| 恢复           | 本身和直接子 Tab；从就绪的 Repo 读取一份快照，不依赖 UI 投影             |
+| 永久删除归档根 | 本身和直接子 Tab；从就绪的 Repo 读取一份快照，不依赖 UI 投影             |
+| 精确删除       | 仅调用方传入的 id；不要求全局缓存就绪，供创建补偿及显式清理使用          |
 
-仅支持一层 Tab 包含，创建路径拒绝嵌套 Tab。独立对话可继续创建对话；连同子对话归档时遍历去重并防止循环。
-一个条目同时具有两种关系时，包含关系优先。单独的 `openedByRootSessionId` 不作为归档边。
-列表过滤、置顶、折叠不影响归档目标。来源关系不赋予恢复或永久删除的所有权。
+仅支持一层 Tab 包含，创建路径拒绝嵌套 Tab。独立对话可继续创建或挂载子对话；连同子对话归档、状态树与整树停止协作遍历去重并防止循环。
+一个条目同时具有包含关系和逻辑父关系时，包含关系优先。单独的 `openedByRootSessionId` 不作为归档边。
+列表过滤、置顶、折叠不影响归档目标。逻辑父关系与来源关系均不赋予恢复或永久删除的所有权。
 
 恢复 A 只恢复 A 和 T，B、C 可分别恢复。永久删除 A 只删除 A 和 T，B、C 仍存在。
 精确删除 T 只删除 T。终端关闭、运行时释放、启动配置及 worktree 清理必须遵循各操作的目标集。
@@ -59,8 +67,8 @@ worker 监督、状态聚合、未读及权限路由、worker 面板和交接行
 ## 证据
 
 客户端入口为 `packages/components/src/hooks/use-session-actions.ts`，CLI 入口为
-`apps/cli/src/commands/session.ts`；MCP 归档调用 CLI。共享归档选择器为
-`packages/shared/src/session-archive-targets.ts`。两端已有的 action/command 测试覆盖行为。
+`apps/cli/src/commands/session.ts`；MCP 归档调用 CLI。共享关系与归档选择器为
+`packages/shared/src/session-relations.ts`。两端已有的 action/command 测试覆盖行为。
 反向导航由 `packages/components/src/lib/session-navigation.ts` 负责。
 
 #569 实现了原本仅按包含关系操作的基线；

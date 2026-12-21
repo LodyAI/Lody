@@ -7,7 +7,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { ChevronDown, ChevronLeft, ChevronRight, CircleStop } from 'lucide-react';
+import { ChevronDown, CircleStop } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button, ButtonGroup } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
@@ -16,12 +16,9 @@ import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { themeEasing, themeSpace } from '../../style/theme-scale.stylex';
 import {
   createAskUserQuestionPermissionOutcome,
-  isAskUserQuestionPermissionMeta,
-  parseAskUserQuestionPermissionMeta,
+  extractPermissionResponsePrompt,
   type AskUserQuestionAnswers,
   type MessageContent,
-  type SessionDoc,
-  type SessionHistory,
   type SessionId,
   type SessionStatus,
 } from '@lody/shared';
@@ -45,67 +42,24 @@ import {
   type PermissionRequest,
 } from '@/lib/permission-request-presentation';
 import { AskUserQuestionCard } from './ask-user-question-card';
+import {
+  findPendingPermissions,
+  hasPendingAskUserQuestion,
+  hasPendingPermissionRequest,
+  isSessionActiveForPendingRequests,
+  RequestPositionControl,
+  RequestQueueStrip,
+  usePendingRequestQueue,
+  type PendingAskUserQuestion,
+  type PendingPermission,
+  type PendingPermissionHistorySource,
+  type RequestPosition,
+} from './pending-permission-queue';
 
-export type { PermissionOption };
+export type { PermissionOption, RequestPosition as PermissionPromptPosition };
+export { hasPendingAskUserQuestion, hasPendingPermissionRequest };
 
 type ToolCallContent = Extract<MessageContent, { type: 'tool_call' }>;
-
-interface PendingPermission {
-  /** The turn the request lives on, so responding addresses it directly. */
-  turnId: string;
-  toolCall: ToolCallContent;
-  permission: PermissionRequest;
-  isAskUserQuestion: boolean;
-}
-
-function findPendingPermissions(history: SessionDoc['history'] | undefined): PendingPermission[] {
-  if (!history?.length) return [];
-
-  const results: PendingPermission[] = [];
-  for (let i = 0; i < history.length; i++) {
-    const entry = history[i] as SessionHistory | undefined;
-    if (!entry) continue;
-    const items = (entry.items ?? []) as unknown as MessageContent[];
-    for (let j = 0; j < items.length; j++) {
-      const item = items[j];
-      if (
-        item &&
-        item.type === 'tool_call' &&
-        (item as ToolCallContent).permissionRequest &&
-        !(item as ToolCallContent).permissionRequest?.outcome
-      ) {
-        const tc = item as ToolCallContent;
-        const permission = tc.permissionRequest!;
-        results.push({
-          turnId: entry.id,
-          toolCall: tc,
-          permission,
-          isAskUserQuestion: isAskUserQuestionPermissionMeta(permission._meta),
-        });
-      }
-    }
-  }
-  return results;
-}
-
-export function hasPendingAskUserQuestion(
-  sessionStatus: SessionStatus | undefined,
-  sessionHistory: SessionDoc['history'] | undefined
-): boolean {
-  if (sessionStatus?.type !== 'requestPermission' && sessionStatus?.type !== 'running')
-    return false;
-  const pending = findPendingPermissions(sessionHistory);
-  return pending.some((entry) => entry.isAskUserQuestion);
-}
-
-export function hasPendingPermissionRequest(
-  sessionStatus: SessionStatus | undefined,
-  sessionHistory: SessionDoc['history'] | undefined
-): boolean {
-  if (sessionStatus?.type !== 'requestPermission' && sessionStatus?.type !== 'running')
-    return false;
-  return findPendingPermissions(sessionHistory).length > 0;
-}
 
 /**
  * A block inside a card: the region rung. Its named token collapses into the
@@ -188,8 +142,6 @@ const styles = stylex.create({
     color: colors.tertiaryLabel,
     fontVariantNumeric: 'tabular-nums',
   },
-  positionLabel: { paddingInline: '2px' },
-
   /** What would run or be touched, exactly: a block of the card, in code. */
   subject: {
     boxSizing: 'border-box',
@@ -253,26 +205,7 @@ const styles = stylex.create({
   },
   menuLabel: { paddingBlock: space[1.5], textAlign: 'start' },
   menuChevron: { width: '12px', height: '12px', flexShrink: 0 },
-
-  queueStrip: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'flex-end',
-    gap: '2px',
-    marginBottom: space[1],
-    fontSize: text.footnoteSize,
-    color: colors.tertiaryLabel,
-    fontVariantNumeric: 'tabular-nums',
-  },
 });
-
-export interface PermissionPromptPosition {
-  /** Zero-based. */
-  index: number;
-  total: number;
-  onPrevious: () => void;
-  onNext: () => void;
-}
 
 export interface PermissionPromptProps {
   toolCall: ToolCallContent;
@@ -285,7 +218,7 @@ export interface PermissionPromptProps {
   /** False while this client cannot answer yet (the workspace is connecting). */
   isReady?: boolean;
   /** Where this request sits among the pending ones, when there is more than one. */
-  position?: PermissionPromptPosition;
+  position?: RequestPosition;
   /** Stop the agent instead of answering. */
   onStop?: () => void;
   /** Take keyboard focus on arrival when nothing else holds it. */
@@ -427,6 +360,7 @@ export function PermissionPrompt({
         {options.map((option) => (
           <Menu.Item
             key={option.optionId}
+            data-testid={`permission-option-${option.optionId}`}
             data-tone={resolvePermissionOptionTone(option)}
             onClick={() => onSelect(option.optionId)}
           >
@@ -468,6 +402,7 @@ export function PermissionPrompt({
           disabled={disabled}
           title={description ?? undefined}
           aria-keyshortcuts={main.optionId === dismissOptionId ? 'Escape' : undefined}
+          data-testid={`permission-option-${main.optionId}`}
           data-tone={resolvePermissionOptionTone(main)}
           onClick={() => onSelect(main.optionId)}
         >
@@ -500,6 +435,7 @@ export function PermissionPrompt({
     <div
       ref={cardRef}
       role="group"
+      data-testid="permission-request-card"
       tabIndex={-1}
       aria-label={heading}
       onKeyDown={handleKeyDown}
@@ -513,7 +449,7 @@ export function PermissionPrompt({
         </div>
         {(position && position.total > 1) || onStop ? (
           <div {...stylex.props(styles.corner)}>
-            {position && position.total > 1 ? <PositionControl position={position} /> : null}
+            {position && position.total > 1 ? <RequestPositionControl position={position} /> : null}
             {onStop ? (
               <Button
                 variant="ghost"
@@ -606,44 +542,19 @@ const QUESTION_KEYS: Record<PermissionQuestionKind, string> = {
   tool: 'sessions.permission.question.tool',
 };
 
-function PositionControl({ position }: { position: PermissionPromptPosition }) {
-  const { t } = useTranslation();
-  return (
-    <>
-      <Button
-        variant="ghost"
-        size="small"
-        icon
-        aria-label={t('sessions.permission.previous', 'Previous request')}
-        onClick={position.onPrevious}
-      >
-        <ChevronLeft aria-hidden="true" />
-      </Button>
-      <span {...stylex.props(styles.positionLabel)}>
-        {t('sessions.permission.position', '{{index}}/{{total}}', {
-          index: position.index + 1,
-          total: position.total,
-        })}
-      </span>
-      <Button
-        variant="ghost"
-        size="small"
-        icon
-        aria-label={t('sessions.permission.next', 'Next request')}
-        onClick={position.onNext}
-      >
-        <ChevronRight aria-hidden="true" />
-      </Button>
-    </>
-  );
-}
-
 export interface FloatingPermissionRequestProps {
+  onRespond?: () => void;
+  onResolved?: (
+    requestId: string,
+    kind: 'permission' | 'elicitation',
+    outcome: Parameters<ReturnType<typeof usePermissionResponse>['respondToPermission']>[2],
+    turnId?: string
+  ) => void;
   /** Mobile session drawers render outside the workspace keyboard padding. */
   liftAboveKeyboard?: boolean;
   sessionId: SessionId;
   sessionStatus: SessionStatus | undefined;
-  sessionHistory: SessionDoc['history'] | undefined;
+  sessionHistory: PendingPermissionHistorySource;
   /** Stop the agent instead of answering; the composer holding Stop is hidden. */
   onStop?: () => void;
 }
@@ -662,6 +573,8 @@ type SendError = { requestId: string; message: string } | null;
  * them, and answering one brings up the next in the same place.
  */
 export function FloatingPermissionRequest({
+  onRespond,
+  onResolved,
   liftAboveKeyboard = false,
   sessionId,
   sessionStatus,
@@ -671,29 +584,20 @@ export function FloatingPermissionRequest({
   const { t } = useTranslation();
   const { respondToPermission, isReady } = usePermissionResponse();
   const askQuestionScrollRef = useRef<HTMLDivElement>(null);
-  const [selectedRequestId, setSelectedRequestId] = useState<string | null>(null);
   const [sending, setSending] = useState<Sending>(null);
   const [sendError, setSendError] = useState<SendError>(null);
-  const lastIndexRef = useRef(0);
 
   const pendingList = useMemo(() => {
-    if (sessionStatus?.type !== 'requestPermission' && sessionStatus?.type !== 'running') return [];
+    if (!isSessionActiveForPendingRequests(sessionStatus)) return [];
     return findPendingPermissions(sessionHistory);
   }, [sessionStatus, sessionHistory]);
 
   useKeyboardAwareScrollIntoView(askQuestionScrollRef);
 
-  // The request on screen: the one chosen, or — once it is answered and gone —
-  // the one that took its place, so answering walks forward rather than back.
-  const selectedIndex = pendingList.findIndex(
-    (entry) => entry.permission.requestId === selectedRequestId
+  const { current, position } = usePendingRequestQueue(
+    pendingList,
+    (entry) => entry.permission.requestId
   );
-  const index =
-    selectedIndex !== -1
-      ? selectedIndex
-      : Math.min(lastIndexRef.current, Math.max(0, pendingList.length - 1));
-  lastIndexRef.current = index;
-  const current = pendingList[index];
 
   const respond = useCallback(
     async (
@@ -702,12 +606,20 @@ export function FloatingPermissionRequest({
       outcome: Parameters<typeof respondToPermission>[2]
     ) => {
       if (!isReady || sending) return;
+      onRespond?.();
       setSending({ requestId: entry.permission.requestId, optionId });
       setSendError(null);
       try {
         await respondToPermission(sessionId, entry.permission.requestId, outcome, {
           turnId: entry.turnId,
+          prompt: extractPermissionResponsePrompt(entry.toolCall) ?? null,
         });
+        onResolved?.(
+          entry.permission.requestId,
+          entry.askQuestionMeta !== null ? 'elicitation' : 'permission',
+          outcome,
+          entry.turnId
+        );
       } catch (error) {
         console.error('Failed to respond to permission request:', error);
         setSendError({
@@ -721,7 +633,7 @@ export function FloatingPermissionRequest({
         setSending(null);
       }
     },
-    [isReady, respondToPermission, sending, sessionId, t]
+    [isReady, onResolved, onRespond, respondToPermission, sending, sessionId, t]
   );
 
   if (!current) return null;
@@ -729,29 +641,14 @@ export function FloatingPermissionRequest({
   const requestId = current.permission.requestId;
   const sendingOptionId = sending?.requestId === requestId ? sending.optionId : null;
   const error = sendError?.requestId === requestId ? sendError.message : null;
-  const position: PermissionPromptPosition | undefined =
-    pendingList.length > 1
-      ? {
-          index,
-          total: pendingList.length,
-          onPrevious: () =>
-            setSelectedRequestId(
-              pendingList[(index - 1 + pendingList.length) % pendingList.length]!.permission
-                .requestId
-            ),
-          onNext: () =>
-            setSelectedRequestId(
-              pendingList[(index + 1) % pendingList.length]!.permission.requestId
-            ),
-        }
-      : undefined;
+  const isCurrentQuestion = current.askQuestionMeta !== null;
 
   // Keep each pending form mounted across request navigation. Only the current
   // one is visible and answerable; removing a request releases its local draft.
   return (
     <>
       <ScrollArea
-        hidden={!current.isAskUserQuestion}
+        hidden={!isCurrentQuestion}
         className={
           stylex.props(styles.askQuestionScroll, !liftAboveKeyboard && styles.askQuestionAtRest)
             .className
@@ -760,13 +657,9 @@ export function FloatingPermissionRequest({
         viewportRef={askQuestionScrollRef}
       >
         <ConversationColumn>
-          {position ? (
-            <div {...stylex.props(styles.queueStrip)}>
-              <PositionControl position={position} />
-            </div>
-          ) : null}
+          <RequestQueueStrip position={position} />
           {pendingList
-            .filter((entry) => entry.isAskUserQuestion)
+            .filter((entry): entry is PendingAskUserQuestion => entry.askQuestionMeta !== null)
             .map((entry) => {
               const isCurrent = entry.permission.requestId === requestId;
               return (
@@ -791,7 +684,7 @@ export function FloatingPermissionRequest({
             })}
         </ConversationColumn>
       </ScrollArea>
-      {!current.isAskUserQuestion ? (
+      {!isCurrentQuestion ? (
         <div {...stylex.props(styles.permissionBody)}>
           <ConversationColumn>
             <PermissionPrompt
@@ -827,7 +720,7 @@ function QuestionRequest({
   error,
   onRespond,
 }: {
-  entry: PendingPermission;
+  entry: PendingAskUserQuestion;
   isReady: boolean;
   sendingOptionId: string | null;
   error: string | null;
@@ -837,11 +730,7 @@ function QuestionRequest({
     outcome: Parameters<ReturnType<typeof usePermissionResponse>['respondToPermission']>[2]
   ) => Promise<void>;
 }) {
-  const permission = entry.permission;
-  const meta = useMemo(
-    () => parseAskUserQuestionPermissionMeta(permission._meta),
-    [permission._meta]
-  );
+  const { permission, askQuestionMeta: meta } = entry;
   const { answerOptionId, cancelOptionId } = useMemo(() => {
     const options = permission.options;
     const answer =
@@ -860,8 +749,6 @@ function QuestionRequest({
       null;
     return { answerOptionId: answer, cancelOptionId: cancel };
   }, [permission.options]);
-
-  if (!meta) return null;
 
   return (
     <AskUserQuestionCard

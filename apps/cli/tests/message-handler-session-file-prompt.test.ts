@@ -40,6 +40,7 @@ type PromptBlockBuilder = {
     sessionId: SessionId;
     userTurnId?: string;
     inputBlocks: SessionInputBlock[];
+    authoredInputBlocks?: readonly SessionInputBlock[];
   }) => Promise<ContentBlock[]>;
   fetchSessionImageForPrompt: (args: {
     workspaceId: WorkspaceId;
@@ -317,6 +318,64 @@ describe('MessageHandler session file ACP prompt blocks', () => {
       ).toEqual([{ type: 'text', text: 'Only report P0/P1.' }]);
     });
 
+    it('labels a human input only when the speaker changes', async () => {
+      const handler = createPromptHandler({ workspaceRoot: tmpDir, workspaceId });
+      const turns: Record<string, unknown> = {
+        t1: { v: 1, kind: 'human', userId: 'user-1', name: 'Owner Olivia' },
+        t2: { v: 1, kind: 'human', userId: 'member-2', name: 'Alice\nChen' },
+        t3: { v: 1, kind: 'human', userId: 'member-2', name: 'Alice Chen' },
+        t4: agentAuthor,
+        t5: { v: 1, kind: 'human', userId: 'user-1', name: 'Owner Olivia' },
+      };
+      const internals = handler as unknown as {
+        workspaceDocument: { repo: { getDocMeta: unknown }; getOrCreateSessionDoc: unknown };
+      };
+      internals.workspaceDocument.getOrCreateSessionDoc = vi.fn(async () => ({}));
+      internals.workspaceDocument.repo.getDocMeta = vi.fn(async () => ({ meta: {} }));
+      vi.spyOn(
+        handler as unknown as { getSessionBackend: () => Promise<unknown> },
+        'getSessionBackend'
+      ).mockResolvedValue({
+        history: {
+          readTurn: async (id: string) => ({
+            state: 'ready',
+            turn: { role: 'user', author: turns[id] },
+          }),
+        },
+      });
+      const text = async (userTurnId: string) => {
+        const [block] = await handler.buildAcpPromptBlocks({
+          workspaceId,
+          sessionId,
+          userTurnId,
+          inputBlocks: [{ type: 'text', text: 'go' }],
+        });
+        return block?.type === 'text' ? block.text : undefined;
+      };
+
+      expect(await text('t1')).toBe('go');
+      expect(await text('t2')).toBe('[Lody] This message is from Alice Chen.\n\ngo');
+      expect(await text('t2')).toBe('[Lody] This message is from Alice Chen.\n\ngo');
+      expect(await text('t3')).toBe('go');
+      expect(await text('t4')).toContain('sent by another agent');
+      expect(await text('t5')).toBe('[Lody] This message is from Owner Olivia.\n\ngo');
+      await handler.cleanup();
+    });
+
+    it('labels a first input from someone other than the machine owner', async () => {
+      expect(
+        await build(async () => ({
+          state: 'ready',
+          turn: { role: 'user', author: { v: 1, kind: 'human', userId: 'member-2' } },
+        }))
+      ).toEqual([
+        {
+          type: 'text',
+          text: '[Lody] This message is from another workspace member.\n\nOnly report P0/P1.',
+        },
+      ]);
+    });
+
     it('still delivers the input when its author cannot be read', async () => {
       expect(
         await build(async () => {
@@ -471,6 +530,120 @@ describe('MessageHandler session file ACP prompt blocks', () => {
       // A retried withdrawal or replace finds it already withdrawn.
       expect(await run('own-canceled')).toMatchObject({ outcome: 'already_withdrawn' });
     });
+  });
+
+  it('interleaves positioned attachments at inline spans, keeps unpositioned ones up front, and avoids duplicate base64 images on repeat references', async () => {
+    const heroBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 9]);
+    const shotBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 4, 5]);
+    const specBytes = new TextEncoder().encode('# 404 Spec\n');
+
+    const heroBlock: Extract<SessionInputBlock, { type: 'image' }> = {
+      type: 'image',
+      imageId: 'img-hero1234',
+      fileName: 'hero.png',
+      mimeType: 'image/png',
+      sizeBytes: heroBytes.byteLength,
+    };
+    const shotBlock: Extract<SessionInputBlock, { type: 'image' }> = {
+      type: 'image',
+      imageId: 'img-shot5678',
+      fileName: 'variant.png',
+      mimeType: 'image/png',
+      sizeBytes: shotBytes.byteLength,
+    };
+    const specBlock: Extract<SessionInputBlock, { type: 'file' }> = {
+      type: 'file',
+      fileId: 'file-spec9012',
+      fileName: 'spec.md',
+      mimeType: 'text/markdown',
+      sizeBytes: specBytes.byteLength,
+      sha256: sha256Hex(specBytes),
+      textPreview: true,
+      transport: 'r2',
+      uploadedAt: 456,
+    };
+
+    const specPath = path.join(
+      tmpDir,
+      ATTACHMENTS_DIR_RELATIVE,
+      buildAttachmentFileName(specBlock.fileId, specBlock.fileName)
+    );
+    fs.mkdirSync(path.dirname(specPath), { recursive: true });
+    fs.writeFileSync(specPath, specBytes);
+
+    const handler = createPromptHandler({ workspaceRoot: tmpDir, workspaceId });
+    handler.fetchSessionImageForPrompt = vi.fn(async ({ imageId }) => {
+      const bytes = imageId === heroBlock.imageId ? heroBytes : shotBytes;
+      return {
+        block: { type: 'image', mimeType: 'image/png', data: bytes.toString('base64') },
+        bytes,
+        mimeType: 'image/png',
+        sizeBytes: bytes.byteLength,
+      };
+    });
+
+    const authoredText =
+      'Match [Image #2: variant.png] against [File #3: spec.md] and refine [Image #2: variant.png].';
+    const authoredInputBlocks: SessionInputBlock[] = [
+      heroBlock,
+      shotBlock,
+      specBlock,
+      {
+        type: 'text',
+        text: authoredText,
+        spans: [
+          { start: 6, end: 29, kind: 'attachment', label: 'variant.png', target: '1' },
+          { start: 38, end: 56, kind: 'attachment', label: 'spec.md', target: '2' },
+          { start: 68, end: 91, kind: 'attachment', label: 'variant.png', target: '1' },
+        ],
+      },
+    ];
+    const executionInputBlocks: SessionInputBlock[] = [
+      heroBlock,
+      shotBlock,
+      specBlock,
+      {
+        type: 'text',
+        text: `ROLE_PREFIX\n\n${authoredText}\n\nSYSTEM_REMINDER`,
+      },
+    ];
+
+    try {
+      const promptBlocks = await handler.buildAcpPromptBlocks({
+        workspaceId,
+        sessionId,
+        inputBlocks: executionInputBlocks,
+        authoredInputBlocks,
+      });
+
+      expect(
+        promptBlocks.map((b) =>
+          b.type === 'text'
+            ? `text:${b.text}`
+            : b.type === 'image'
+              ? `image:${b.data}`
+              : `link:${'name' in b ? b.name : ''}`
+        )
+      ).toEqual([
+        // Unpositioned attachment #0 (hero.png) stays up front
+        `image:${heroBytes.toString('base64')}`,
+        'link:hero.png',
+        // First inline attachment #1 (variant.png) interleaved right after its text reference
+        'text:ROLE_PREFIX\n\nMatch [Image #2: variant.png]',
+        `image:${shotBytes.toString('base64')}`,
+        'link:variant.png',
+        // Second inline attachment #2 (spec.md) interleaved right after its text reference
+        'text: against [File #3: spec.md]',
+        'link:spec.md',
+        // Repeat reference to attachment #1 emits resource_link ONLY (no duplicate base64 image)
+        'text: and refine [Image #2: variant.png]',
+        'link:variant.png',
+        // Trailing text + system suffix
+        'text:.\n\nSYSTEM_REMINDER',
+      ]);
+    } finally {
+      await handler.cleanup();
+    }
   });
 });
 

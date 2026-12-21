@@ -9,7 +9,8 @@ import { LedgerError } from '../ledger/errors';
 export const verifyRetainedWorkspaceGenesis = Effect.fnUntraced(function* (input: {
   readonly genesis: Bytes.GenesisHash;
   readonly record: Uint8Array;
-  readonly signer: Bytes.SigningPublicKey;
+  /** The creator's deviceId, which the genesis key bundle must produce. */
+  readonly signer: Bytes.DeviceId;
   readonly installed: { read(epoch: number): Effect.Effect<Bytes.EpochKey, unknown> };
 }) {
   const record = new Uint8Array(input.record),

@@ -3,14 +3,35 @@ import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { usePostHog } from '@/lib/posthog-context';
 import { formatDistanceToNow, type Locale } from 'date-fns';
-import { enUS } from 'date-fns/locale/en-US';
-import { zhCN } from 'date-fns/locale/zh-CN';
-import { AlertCircle, Boxes, Info, PackageOpen, RefreshCw, Search, User } from 'lucide-react';
+import { getDateFnsLocale } from '@/lib/date-fns-locale';
+import {
+  AlertCircle,
+  Boxes,
+  Folder,
+  Info,
+  Lock,
+  Package,
+  PackageOpen,
+  RefreshCw,
+  Search,
+  User,
+} from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { Spinner } from '@/ui/spinner';
-import { DEFAULT_PROJECT_SKILL_DIR, type ProjectSkill, type ProjectSkillScope } from '@lody/shared';
+import {
+  DEFAULT_PROJECT_SKILL_DIR,
+  type MachineId,
+  type ProjectSkill,
+  type ProjectSkillScope,
+} from '@lody/shared';
 import { SkillDetailDialog } from './skill-detail';
-import { SkillScopeBadge, SkillSymlinkBadge, SkillVersionBadge } from './skill-badges';
+import {
+  SkillLockRefBadge,
+  SkillLockfileBadge,
+  SkillScopeBadge,
+  SkillSymlinkBadge,
+  SkillVersionBadge,
+} from './skill-badges';
 import {
   useProjectSkills,
   type ProjectSkillResolvedGroup,
@@ -47,6 +68,13 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
   },
   unreachable: { margin: 0, fontSize: uiText.footnoteSize, color: colors.secondaryLabel },
+  unreachableWithAction: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: space[2],
+    rowGap: space[1],
+  },
   view: { display: 'flex', flexDirection: 'column', gap: space[3] },
   toolbar: {
     display: 'flex',
@@ -106,6 +134,23 @@ const styles = stylex.create({
     paddingBlock: space[1.5],
     fontSize: uiText.footnoteSize,
     color: colors.secondaryLabel,
+  },
+  groupFootnoteWithAction: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    columnGap: space[3],
+    rowGap: space[2],
+    paddingInline: space[3],
+    paddingBlock: space[2],
+    fontSize: uiText.footnoteSize,
+    color: colors.secondaryLabel,
+  },
+  groupFootnoteCopy: {
+    flexGrow: 1,
+    flexBasis: '240px',
+    minWidth: 0,
   },
   row: { paddingInline: space[3], paddingBlock: '8px' },
   rowHead: { display: 'flex', alignItems: 'center', gap: space[2] },
@@ -173,7 +218,19 @@ import { settingsSurface as surface } from './surface';
  *
  * Rows open read-only Markdown details; closing them preserves the list's query.
  */
-export function ProjectSkillsTab({ source }: { source: ProjectSkillsSource | null }) {
+export function ProjectSkillsTab({
+  source,
+  machineId,
+  machineName,
+  onOpenMachineSettings,
+  onOpenWorktreeSetup,
+}: {
+  source: ProjectSkillsSource | null;
+  machineId?: MachineId;
+  machineName?: string;
+  onOpenMachineSettings?: (machineId: MachineId) => void;
+  onOpenWorktreeSetup?: () => void;
+}) {
   const { status, groups, error, stale, fetchedAt, refresh } = useProjectSkills(source);
   return (
     <ProjectSkillsView
@@ -183,6 +240,10 @@ export function ProjectSkillsTab({ source }: { source: ProjectSkillsSource | nul
       stale={stale}
       fetchedAt={fetchedAt}
       onRefresh={refresh}
+      machineId={machineId}
+      machineName={machineName}
+      onOpenMachineSettings={onOpenMachineSettings}
+      onOpenWorktreeSetup={onOpenWorktreeSetup}
     />
   );
 }
@@ -194,6 +255,10 @@ export type ProjectSkillsViewProps = {
   stale: boolean;
   fetchedAt?: number;
   onRefresh: () => void;
+  machineId?: MachineId;
+  machineName?: string;
+  onOpenMachineSettings?: (machineId: MachineId) => void;
+  onOpenWorktreeSetup?: () => void;
 };
 
 export function ProjectSkillsView({
@@ -203,11 +268,15 @@ export function ProjectSkillsView({
   stale,
   fetchedAt,
   onRefresh,
+  machineId,
+  machineName,
+  onOpenMachineSettings,
+  onOpenWorktreeSetup,
 }: ProjectSkillsViewProps) {
   const { t, i18n } = useTranslation();
   const [searchQuery, setSearchQuery] = useState('');
   const normalizedSearchQuery = searchQuery.trim().toLowerCase();
-  const locale: Locale = i18n.language?.startsWith('zh') ? zhCN : enUS;
+  const locale: Locale = getDateFnsLocale(i18n.resolvedLanguage ?? i18n.language);
   const totalSkills = useMemo(
     () => groups.reduce((sum, group) => sum + group.skills.length, 0),
     [groups]
@@ -217,9 +286,17 @@ export function ProjectSkillsView({
 
     return groups.flatMap((group) => {
       const skills = group.skills.filter((skill) =>
-        [skill.name, skill.description, skill.author, skill.relativePath].some((value) =>
-          value?.toLowerCase().includes(normalizedSearchQuery)
-        )
+        [
+          skill.name,
+          skill.displayName,
+          skill.description,
+          skill.author,
+          skill.relativePath,
+          skill.lockfile?.source,
+          skill.lockfile?.sourceType,
+          skill.lockfile?.ref,
+          skill.lockfile?.skillPath,
+        ].some((value) => value?.toLowerCase().includes(normalizedSearchQuery))
       );
       return skills.length > 0 ? [{ ...group, skills }] : [];
     });
@@ -258,12 +335,26 @@ export function ProjectSkillsView({
         Boolean(error?.includes('CLI is not accepting RPC'));
       if (unreachable) {
         return (
-          <p {...stylex.props(styles.unreachable)}>
-            {t(
-              'workspace.projects.machineUnreachable',
-              'This machine isn’t connected. Worktree setup and skills will load when it comes online.'
-            )}
-          </p>
+          <div {...stylex.props(styles.unreachable, styles.unreachableWithAction)}>
+            <span>
+              {t(
+                'workspace.projects.machineUnreachable',
+                'This machine isn’t connected. Worktree setup and skills will load when it comes online.'
+              )}
+            </span>
+            {machineId && onOpenMachineSettings ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="mini"
+                onClick={() => onOpenMachineSettings(machineId)}
+              >
+                {t('workspace.projects.openMachineSettings', 'Open {{machine}} settings', {
+                  machine: machineName ?? machineId,
+                })}
+              </Button>
+            ) : null}
+          </div>
         );
       }
       return (
@@ -367,9 +458,10 @@ export function ProjectSkillsView({
         <div {...stylex.props(styles.groups)}>
           {filteredGroups.map((group) => (
             <SkillGroupCard
-              key={`${group.scope}:${group.dir}`}
+              key={`${group.scope}:${group.sourceKind ?? 'directory'}:${group.dir}`}
               group={group}
               onSkillOpen={handleSkillOpen}
+              onOpenWorktreeSetup={onOpenWorktreeSetup}
             />
           ))}
         </div>
@@ -381,17 +473,24 @@ export function ProjectSkillsView({
 function SkillGroupCard({
   group,
   onSkillOpen,
+  onOpenWorktreeSetup,
 }: {
   group: ProjectSkillResolvedGroup;
   onSkillOpen?: (skillId: string) => void;
+  onOpenWorktreeSetup?: () => void;
 }) {
   const { t } = useTranslation();
+  const isLockfileGroup = group.sourceKind === 'lockfile';
   return (
     <div {...stylex.props(styles.group)}>
       <div {...stylex.props(styles.groupHeading)}>
-        <Boxes {...stylex.props(styles.icon14, styles.hint)} />
+        {isLockfileGroup ? (
+          <Lock {...stylex.props(styles.icon14, styles.hint)} />
+        ) : (
+          <Boxes {...stylex.props(styles.icon14, styles.hint)} />
+        )}
         <code {...stylex.props(styles.groupDir)}>{group.dir}</code>
-        <SkillScopeBadge scope={group.scope} />
+        {isLockfileGroup ? <SkillLockfileBadge /> : <SkillScopeBadge scope={group.scope} />}
       </div>
 
       <div {...stylex.props(styles.groupBody)}>
@@ -419,6 +518,22 @@ function SkillGroupCard({
             })}
           </div>
         ) : null}
+
+        {isLockfileGroup ? (
+          <div {...stylex.props(styles.groupFootnoteWithAction, surface.lineRuled)}>
+            <span {...stylex.props(styles.groupFootnoteCopy)}>
+              {t(
+                'workspace.projects.skills.lockfileWorktreeHint',
+                'Declared in skills-lock.json. Install these in Worktree setup to make them available to agents and $ mentions.'
+              )}
+            </span>
+            {onOpenWorktreeSetup ? (
+              <Button type="button" variant="secondary" size="mini" onClick={onOpenWorktreeSetup}>
+                {t('workspace.projects.skills.openWorktreeSetup', 'Worktree setup')}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -435,12 +550,23 @@ function SkillRow({
 }) {
   const { t } = useTranslation();
   const [detailOpen, setDetailOpen] = useState(false);
+  const lockfile = skill.lockfile;
+  const showLockSource =
+    Boolean(lockfile) &&
+    (lockfile!.sourceType !== 'local' || skill.relativePath === lockfile!.source);
+  const showRelativePath = !showLockSource || skill.relativePath !== lockfile?.source;
   return (
     <div {...stylex.props(styles.row)}>
       <div {...stylex.props(styles.rowHead)}>
         <div {...stylex.props(styles.rowTitle)}>
-          <span {...stylex.props(styles.rowName)}>{skill.name}</span>
+          <span
+            {...stylex.props(styles.rowName)}
+            title={skill.displayName ? skill.name : undefined}
+          >
+            {skill.displayName ?? skill.name}
+          </span>
           {skill.version ? <SkillVersionBadge version={skill.version} size="sm" /> : null}
+          {lockfile ? <SkillLockRefBadge lockfile={lockfile} size="sm" /> : null}
           {skill.isSymlink ? (
             <SkillSymlinkBadge symlinkTarget={skill.symlinkTarget} size="sm" />
           ) : null}
@@ -470,7 +596,17 @@ function SkillRow({
             {skill.author}
           </span>
         ) : null}
-        <span {...stylex.props(styles.path)}>{skill.relativePath}</span>
+        {showLockSource && lockfile ? (
+          <span {...stylex.props(styles.author)}>
+            {lockfile.sourceType === 'local' ? (
+              <Folder {...stylex.props(styles.icon12, styles.hint)} />
+            ) : (
+              <Package {...stylex.props(styles.icon12, styles.hint)} />
+            )}
+            <span {...stylex.props(styles.path)}>{lockfile.source}</span>
+          </span>
+        ) : null}
+        {showRelativePath ? <span {...stylex.props(styles.path)}>{skill.relativePath}</span> : null}
       </div>
       <SkillDetailDialog
         skill={skill}

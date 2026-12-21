@@ -60,6 +60,8 @@ import { WorkspaceKeyRoundFailure } from '@lody/e2ee-core'
 
 import {
   Bytes,
+  deviceByTransportKey,
+  deviceIdOf,
   hashRecordBytes,
   verifyLedger,
   decodeRecord,
@@ -71,7 +73,8 @@ import {
   signLedgerRecord
 } from '@lody/e2ee-core/protocol'
 
-import { makeDesktopE2eeCustody } from '../e2ee-custody.mts'
+import { DesktopSafeStorageLockedError, makeDesktopE2eeCustody } from '../e2ee-custody.mts'
+import * as e2eeIpcError from '../../../../../packages/shared/src/e2ee-ipc-error.ts'
 
 import { makeDesktopE2eeBootstrap } from './e2ee-bootstrap.mts'
 
@@ -93,10 +96,12 @@ import { isIpcInvokeChannel } from '../../preload/ipc-invoke-policy.ts'
 import * as memberJoining from './e2ee-member-join.mts'
 
 import { KEY_DELIVERY_RETRY_DELAYS } from '@lody/e2ee-client/account-requester'
-
-import { memberOfferSigningBytes } from '@lody/e2ee-client/member'
+import { joinWorkspaceFromAnchor } from '@lody/e2ee-client/checkpoint-join'
+import { PersonalHostError } from '@lody/e2ee-client'
+import { LedgerJoinSource, LedgerLogError } from '@lody/e2ee-core/services'
 
 import { PersonalPairingOfferSchema } from './e2ee-personal-pairing.mts'
+import { makeDesktopOpenKeyRound } from './e2ee-open-key-round.mts'
 
 import { desktopE2eeFailure, rememberDesktopE2eeFailure } from './e2ee-diagnostics.mts'
 
@@ -108,11 +113,12 @@ import {
 } from '../../../../../packages/components/src/lib/e2ee-ledger-history.ts'
 
 import {
-  readObservedLedgerCheckpoint,
-  retainObservedLedgerCheckpoint
+  readObservedLedgerTip,
+  retainObservedLedgerTip
 } from '../../../../../packages/components/src/lib/e2ee-workspace-storage.ts'
 
 import * as proxyEnv from '../../../../../packages/shared/src/proxy-env.ts'
+import { testDevice } from '../../../../../packages/e2ee-core/test/ledger-devices.ts'
 
 const require = createRequire(import.meta.url)
 
@@ -145,6 +151,7 @@ async function load(relative, dependencies, console = globalThis.console, env = 
  * modules split out of `E2eeIpc` share its console, clock and mocked account runtime. */
 function loadSync(relative, dependencies, console = globalThis.console, env = {}, globals = {}) {
   const exports = {}
+  const requireFromSource = createRequire(new URL(relative, import.meta.url))
   getCompiledScript(relative, env).runInNewContext({
     exports,
     Error,
@@ -152,61 +159,142 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
     Buffer,
     URL,
     Request,
+    AbortController,
+    AbortSignal,
     setTimeout,
     clearTimeout,
     console,
+    process: { argv: [] },
     ...globals,
     require: (id) =>
       Object.hasOwn(dependencies, id)
-        ? dependencies[id]
-        : id === '../../services/e2ee-recovery-history.mjs'
-          ? recoveryHistory
-          : id === './e2ee-diagnostics.mjs'
-            ? { rememberDesktopE2eeFailure }
-            : id === '../../services/e2ee-member-join.mjs'
-              ? memberJoining
-              : id === '../../services/e2ee-cloud-errors.mjs' || id === './e2ee-cloud-errors.mjs'
-                ? { E2eeMemberRemovedError, E2eeDeviceRevokedError }
-                : id === '../../services/e2ee-personal-pairing.mjs'
-                  ? { PersonalPairingOfferSchema }
-                  : id === '../../services/e2ee-account-pairing-host.mjs'
-                    ? { makeDesktopAccountPairingHost }
-                    : id === '../../services/e2ee-key-delivery.mjs'
-                      ? loadSync('./e2ee-key-delivery.mts', dependencies, console, env, globals)
-                      : id === '../../services/e2ee-agent-pairing-service.mjs'
-                        ? loadSync(
-                            './e2ee-agent-pairing-service.mts',
-                            dependencies,
-                            console,
-                            env,
-                            globals
-                          )
-                        : id === '@lody/e2ee-client/account-requester'
-                          ? { KEY_DELIVERY_RETRY_DELAYS }
-                          : id === '@lody/e2ee-core/protocol'
-                            ? { decodeRecord }
-                            : id === '../../services/e2ee-recovery-vault.mjs' ||
-                                id === '../../services/e2ee-passkey-macos.mjs'
-                              ? {}
-                              : id === '../../services/e2ee-client-loss-probe'
-                                ? // Production default: the E2E probe is disabled and forwards work.
-                                  {
-                                    observeClientLossOperation: (
-                                      _kind,
-                                      _workspace,
-                                      _sender,
-                                      work
-                                    ) => work()
-                                  }
-                                : id === '../auth-fetch'
-                                  ? loadSync(
-                                      '../auth-fetch.ts',
-                                      dependencies,
-                                      console,
-                                      env,
-                                      globals
-                                    )
-                                  : require(id)
+        ? id === '../../services/e2ee-account-runtime' &&
+          dependencies[id] &&
+          typeof dependencies[id] === 'object'
+          ? {
+              detachWorkspaceIfEmpty: (owner, workspaceId) =>
+                owner.readers.get(workspaceId)?.size
+                  ? Effect.succeed(Effect.void)
+                  : owner.host.beginCloseWorkspace(workspaceId),
+              openWithDrain: async (attempt) => {
+                const first = await attempt(false)
+                if (first.kind === 'done') return first.value
+                if (first.kind === 'aborted') {
+                  await Effect.runPromise(first.drain).catch(() => undefined)
+                  throw new Error('e2ee_closed')
+                }
+                await Effect.runPromise(first.closing).catch(() => {
+                  throw new Error(
+                    'e2ee_restart-required: Restart Lody to finish releasing encrypted resources.'
+                  )
+                })
+                const second = await attempt(true)
+                if (second.kind === 'done') return second.value
+                if (second.kind === 'aborted') {
+                  await Effect.runPromise(second.drain).catch(() => undefined)
+                  throw new Error('e2ee_closed')
+                }
+                throw new Error('e2ee_closed')
+              },
+              ...dependencies[id]
+            }
+          : dependencies[id]
+        : id === './native-workspace-meta-ipc'
+          ? { removeNativeWorkspace: async () => {}, nativeLocalIdentityCandidates: async () => [] }
+          : id === './native-encrypted-workspaces' ||
+              id === '../../services/native-encrypted-workspaces'
+            ? {
+                beginNativeWorkspaceWipe: () => () => {},
+                detachNativeAccount() {},
+                detachNativeAccountsExcept() {},
+                detachNativeWorkspace() {},
+                emitNativeAccessLost() {},
+                emitNativeSealingHeld() {},
+                emitNativeSenderWorkspaceClosed() {},
+                isNativeWorkspaceWiping: () => false,
+                onNativeSenderWorkspaceClosed: () => () => {},
+                refreshNativeWorkspace() {},
+                setNativeWorkspaceHalted() {},
+                setNativeCatchUp() {},
+                setNativeSealingHeldListener() {},
+                ...dependencies[id]
+              }
+            : id === '@lody/shared/e2ee-ipc-error'
+              ? e2eeIpcError
+              : id === '../../services/e2ee-recovery-history.mjs'
+                ? recoveryHistory
+                : id === './e2ee-diagnostics.mjs'
+                  ? { rememberDesktopE2eeFailure }
+                  : id === '../../services/e2ee-member-join.mjs'
+                    ? memberJoining
+                    : id === '../../services/e2ee-cloud-errors.mjs' ||
+                        id === './e2ee-cloud-errors.mjs'
+                      ? { E2eeMemberRemovedError, E2eeDeviceRevokedError }
+                      : id === '../../services/e2ee-personal-pairing.mjs'
+                        ? { PersonalPairingOfferSchema }
+                        : id === '../../services/e2ee-account-pairing-host.mjs'
+                          ? { makeDesktopAccountPairingHost }
+                          : id === '../../services/e2ee-key-delivery.mjs'
+                            ? loadSync(
+                                './e2ee-key-delivery.mts',
+                                dependencies,
+                                console,
+                                env,
+                                globals
+                              )
+                            : id === '../../services/e2ee-agent-pairing-service.mjs'
+                              ? loadSync(
+                                  './e2ee-agent-pairing-service.mts',
+                                  dependencies,
+                                  console,
+                                  env,
+                                  globals
+                                )
+                              : id === '@lody/e2ee-client/account-requester'
+                                ? { KEY_DELIVERY_RETRY_DELAYS }
+                                : id === '@lody/e2ee-client/checkpoint-join'
+                                  ? { joinWorkspaceFromAnchor }
+                                  : id === '@lody/e2ee-client'
+                                    ? { PersonalHostError }
+                                    : id === '@lody/e2ee-core/services'
+                                      ? { LedgerJoinSource, LedgerLogError }
+                                      : id === '@lody/e2ee-core/protocol'
+                                        ? { Bytes, decodeRecord, deviceIdOf }
+                                        : id === '../../services/e2ee-recovery-vault.mjs' ||
+                                            id === '../../services/e2ee-passkey-macos.mjs'
+                                          ? {}
+                                          : id === '../../services/e2ee-client-loss-probe'
+                                            ? // Production default: the E2E probe is disabled and forwards work.
+                                              {
+                                                observeClientLossOperation: (
+                                                  _kind,
+                                                  _workspace,
+                                                  _sender,
+                                                  work
+                                                ) => work()
+                                              }
+                                            : id === '../e2ee-custody.mjs'
+                                              ? {
+                                                  DesktopSafeStorageLockedError,
+                                                  makeDesktopE2eeCustody
+                                                }
+                                              : id === '../../power-state-broadcast'
+                                                ? {
+                                                    subscribePowerLifecycle: () => () => {},
+                                                    subscribePowerState: () => () => {},
+                                                    notifyPowerState: () => {}
+                                                  }
+                                                : id === '../auth-fetch'
+                                                  ? loadSync(
+                                                      '../auth-fetch.ts',
+                                                      dependencies,
+                                                      console,
+                                                      env,
+                                                      globals
+                                                    )
+                                                  : id === '../../services/e2ee-open-key-round.mjs'
+                                                    ? { makeDesktopOpenKeyRound }
+                                                    : requireFromSource(id)
   })
   return exports
 }
@@ -258,7 +346,10 @@ async function account(options = {}) {
         getIpcServiceDeps: () => ({
           authService: auth
         })
-      }
+      },
+      ...(options.nativeWorkspaces
+        ? { './native-encrypted-workspaces': options.nativeWorkspaces }
+        : {})
     },
     { warn: (...args) => warnings.push(args) }
   )
@@ -266,6 +357,9 @@ async function account(options = {}) {
     api,
     warnings,
     identity,
+    notifyIdentity: () => {
+      identityListener()
+    },
     publishIdentity: (userId) => {
       identity.userId = userId
       identity.generation += 1
@@ -351,6 +445,22 @@ async function personalJoinFixture(t) {
   const client = {
     machineSharing: () => ({}),
     history: () => Effect.fail(new Error('unauthorized history')),
+    joinSource: () => ({
+      readRecords: (fromIndex, limit) =>
+        remote(() => {
+          const all = relay.records ?? []
+          const slice = all.slice(fromIndex, fromIndex + limit)
+          return {
+            records: slice.map((record) => new Uint8Array(record)),
+            tip: {
+              length: all.length,
+              head: hashRecordBytes(all.at(-1))
+            },
+            nextOffset: `p1:${workspaceId}:${fromIndex + slice.length}:source-${fromIndex + slice.length}:0`
+          }
+        }),
+      readSnapshot: () => Effect.fail(new Error('not needed for genesis join'))
+    }),
     // An unclassified rejection (raw error text) must never authorize deletion.
     contentStreamsToken: () =>
       relay.memberRemoved
@@ -522,6 +632,24 @@ async function personalJoinFixture(t) {
             nextCursor: null
           })
         )
+        const prefix = await Effect.runPromise(owner.host.prepareWriterPrefix(id))
+        if (prefix)
+          await Effect.runPromise(
+            owner.host.ingestLedgerRecords(id, {
+              workspaceId: id,
+              genesisHash: prepared.genesisHashHex,
+              checkpoint: {
+                length: 2,
+                headHash: Buffer.from(
+                  hashRecordBytes(Buffer.from(prefix.recordHex, 'hex')).toBytes()
+                ).toString('hex')
+              },
+              startIndex: 1,
+              recordsHex: [prefix.recordHex],
+              position: `p1:${id}:2:source-2:0`,
+              nextCursor: null
+            })
+          )
       }
     }
     owners.add(value)
@@ -557,6 +685,8 @@ async function personalJoinFixture(t) {
   const admit = async (owner, recipient, offer) => {
     const request = await Effect.runPromise(recipient.bootstrap.preparePersonalJoin(offer))
     await Effect.runPromise(owner.host.previewPersonalAdmission(workspaceId, request.requestHex))
+    const prefix = await Effect.runPromise(owner.host.prepareWriterPrefix(workspaceId))
+    if (prefix) await append(owner, offer.genesisHash, prefix.recordHex)
     const admission = await Effect.runPromise(
       owner.host.preparePersonalAdmission(workspaceId, request.requestHex)
     )
@@ -564,15 +694,39 @@ async function personalJoinFixture(t) {
     const invitation = await Effect.runPromise(
       owner.host.personalInvitation(workspaceId, offer.pairingSessionId)
     )
+    assert.equal(invitation, null)
+    const ledger = await Effect.runPromise(owner.host.ledgerView(workspaceId))
+    const records = ledger.recordsHex.map((recordHex) => Buffer.from(recordHex, 'hex'))
+    relay.records = records
     const row = rows.get(offer.pairingSessionId)
-    row.status = 'published'
-    row.invitationHex = invitation.invitationHex
-    return invitation
+    if (row) {
+      row.status = 'admitted'
+      row.invitationHex = null
+    }
+    const genesis = Result.getOrThrow(Bytes.genesisHash(Buffer.from(offer.genesisHash, 'hex')))
+    const view = Result.getOrThrow(
+      verifyLedger({
+        anchor: genesis,
+        records,
+        checkpoint: { head: hashRecordBytes(records.at(-1)), length: records.length }
+      })
+    )
+    return {
+      origin: {
+        kind: 'genesis',
+        record: new Uint8Array(records[0]),
+        suffix: {
+          records: records.slice(1).map((record) => new Uint8Array(record)),
+          offset: `p1:${workspaceId}:${records.length}:source-${records.length}:0`
+        }
+      },
+      view
+    }
   }
   return { open, rows, relay, db, workspaceId, append, admit, client, remote }
 }
 
-async function nativeAccountFixture(t, storage = identityStorage, clock) {
+async function nativeAccountFixture(t, storage = identityStorage, clock, nativeWorkspaces) {
   const directory = await mkdtemp(join(tmpdir(), 'desktop-identity-reset-'))
   let locked = false
   const wrapping = Buffer.alloc(32, 121)
@@ -598,6 +752,7 @@ async function nativeAccountFixture(t, storage = identityStorage, clock) {
     directory,
     clock,
     identityStorage: storage,
+    nativeWorkspaces,
     custody: (path) => makeDesktopE2eeCustody({ directory: path, platform: 'linux', safeStorage }),
     bootstrap: makeDesktopE2eeBootstrap,
     host: makeDesktopE2eeRuntimeHost,
@@ -605,7 +760,7 @@ async function nativeAccountFixture(t, storage = identityStorage, clock) {
   })
   t.after(async () => {
     await native.api.closeDesktopE2eeAccount()
-    await rm(directory, { recursive: true, force: true })
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   })
   return {
     ...native,
@@ -637,7 +792,8 @@ async function createAccountWorkspace(api, workspaceId) {
           directory: owner.directory,
           creation,
           status,
-          signingPublicKey: local.frontendSigningPublicKey
+          signingPublicKey: status.signingPublicKey,
+          deviceId: local.approverDeviceId
         }
       }),
     workspaceId
@@ -661,8 +817,12 @@ async function memberIpcFixture(options = {}) {
     bootstrap: {
       deviceCredential: () => Effect.succeed('credential'),
       acceptMemberJoin: () => Effect.void,
+      acceptMemberJoinCheckpoint: () => Effect.void,
+      pendingMemberJoin: () => Effect.succeed(null),
       // No locally accepted join: every claim asks the relay first.
       acceptedMemberJoin: () => Effect.succeed(null),
+      isMemberJoinUpgradeHalted: () => Effect.succeed(false),
+      recordMemberJoinUpgradeHalt: () => Effect.void,
       ...options.bootstrap
     },
     host: {
@@ -722,6 +882,16 @@ async function memberIpcFixture(options = {}) {
           workspaceId: 'team',
           requestId: 'request',
           state: 'committed'
+        }),
+      history: () =>
+        Effect.succeed({
+          workspaceId: 'team',
+          genesisHash: '11'.repeat(32),
+          startIndex: 0,
+          recordsHex: [],
+          checkpoint: { length: 0, headHash: '11'.repeat(32) },
+          position: 'p1:team:0:0',
+          nextCursor: null
         }),
       appendRecord: () => Effect.void,
       ...options.client
@@ -820,7 +990,9 @@ const approvalRequest = '55'.repeat(16)
 // IPC results come from the service's separate VM realm.
 const plain = (value) => JSON.parse(JSON.stringify(value))
 
-const approvalDevice = '77'.repeat(32)
+// Key delivery names the admitted device by the deviceId of its KeyPackage bundle.
+const approvalBundle = testDevice(0x77).bundle
+const approvalDevice = Buffer.from(deviceIdOf(approvalBundle)).toString('hex')
 
 const personalApprovalRequest = 'personal-device-12345678-1234-1234-1234-123456789abc'
 
@@ -869,7 +1041,12 @@ async function personalApprovalFixture({
     },
     host: {
       previewPersonalAdmission: () =>
-        Effect.succeed({ pairingSessionId: session, signingPublicKey: approvalDevice }),
+        Effect.succeed({
+          pairingSessionId: session,
+          signingPublicKey: '77'.repeat(32),
+          deviceId: approvalDevice
+        }),
+      prepareWriterPrefix: () => Effect.succeed(null),
       preparePersonalAdmission: () =>
         Effect.promise(async () => {
           if (prepareGate) {
@@ -941,7 +1118,7 @@ async function memberApprovalFixture(keyRound, ledger = { relayHasAdmission: tru
       '../../services/e2ee-member-join.mjs': {
         MemberOfferSchema: memberJoining.MemberOfferSchema,
         decodeMemberKeyPackage: () => ({
-          request: { signingPublicKey: { toBytes: () => Buffer.from(approvalDevice, 'hex') } }
+          request: { keyBundle: approvalBundle }
         })
       }
     },
@@ -971,6 +1148,7 @@ async function memberApprovalFixture(keyRound, ledger = { relayHasAdmission: tru
         Effect.succeed({ invitations: [], items: [], hasMore: false, seatPreview: null })
     },
     host: {
+      prepareWriterPrefix: () => Effect.succeed(null),
       prepareMemberAdmission: () => Effect.succeed({ workspaceId: 'team', recordHex: 'ab' }),
       ingestLedgerRecords: (_workspace, page) =>
         Effect.sync(() => {
@@ -1046,13 +1224,17 @@ async function accountPairingFixture(t, options = {}) {
         return {
           mailbox: () => ({
             put: refuse,
-            read: refuse,
-            fetch: refuse,
-            status: refuse,
+            read: () => Effect.succeed(null),
+            fetch: () => Effect.succeed({ items: [], next: null }),
+            status: (slot) => Effect.succeed({ ...slot, revision: 0, status: 'pending' }),
             report: refuse,
             repair: refuse
           }),
-          staging: () => ({ stageGroup: refuse, readGroup: refuse, deleteGroup: refuse }),
+          staging: () => ({
+            stageGroup: refuse,
+            readGroup: () => Effect.succeed(null),
+            deleteGroup: refuse
+          }),
           history: () => (request) => Effect.promise(() => ledgerPage(request))
         }
       }),
@@ -1152,7 +1334,8 @@ async function accountPairingFixture(t, options = {}) {
     requester,
     approving,
     mailboxRequests,
-    appended
+    appended,
+    hostFor
   }
 }
 
@@ -1206,7 +1389,8 @@ function blockedApproverListing() {
     gates.get(workspaceId)({
       deviceKind: 'personal',
       genesisHash,
-      signingPublicKey: 'cd'.repeat(32)
+      signingPublicKey: 'cd'.repeat(32),
+      deviceId: 'ce'.repeat(32)
     })
   return {
     hints,
@@ -1242,8 +1426,12 @@ class ObservedLedgerStorage {
 }
 
 /** Two real accounts (custody, bootstrap, host and account lock) behind real E2eeIpc,
- * sharing a synthetic relay: one ledger, member requests and a reference key mailbox. */
-async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
+ * sharing a synthetic relay: one ledger, member requests and a reference key mailbox.
+ * `reportedStatus` lets the relay's delivery-state claims lag the ledger. */
+async function twoDeviceMemberJoin(
+  t,
+  { latency = () => Effect.void, reportedStatus = (value) => value } = {}
+) {
   const logs = []
   const capture = { ...console, info: (...entry) => logs.push(entry) }
   const owner = await nativeAccountFixture(t)
@@ -1264,7 +1452,7 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
       })
     )
   // Relay behaviour toward members: removal and an unbounded history chain.
-  const relay = { memberRemoved: false, endlessHistory: false }
+  const relay = { memberRemoved: false, endlessHistory: false, retired: [] }
   const history = (device) =>
     Effect.andThen(
       latency('history', { device }),
@@ -1293,32 +1481,42 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
       ledger: () => Effect.sync(view)
     }).pipe(Scope.provide(scope))
   )
+  // The relay authenticates a device credential; the mailbox names that device by the
+  // deviceId the verified ledger admitted for its transport key (bound once it is admitted).
   const port = async (publicKeyHex) => {
-    const service = Context.get(
-      await Effect.runPromise(
-        Layer.buildWithScope(
-          referenceKeyMailbox(
-            mailbox,
-            Result.getOrThrow(Bytes.signingPublicKey(Buffer.from(publicKeyHex, 'hex')))
+    let bound
+    const service = () =>
+      Effect.gen(function* () {
+        if (bound) return bound
+        const admitted = deviceByTransportKey(view().inspectState(), publicKeyHex)
+        const built = Context.get(
+          yield* Layer.buildWithScope(
+            referenceKeyMailbox(
+              mailbox,
+              admitted ? admitted.deviceId : Result.getOrThrow(Bytes.deviceId(new Uint8Array(32)))
+            ),
+            scope
           ),
-          scope
+          KeyMailbox
         )
-      ),
-      KeyMailbox
-    )
+        if (admitted) bound = built
+        return built
+      })
     // Every mailbox call pays the relay's latency, like a real HTTPS round trip.
     return Object.fromEntries(
-      Object.entries(service).map(([name, method]) => [
+      ['status', 'report', 'fetch', 'repair', 'put', 'read'].map((name) => [
         name,
         (...args) =>
           Effect.andThen(
             latency(`mailbox.${name}`, {
-              device: publicKeyHex === offer.endorser ? 'owner' : 'member',
+              device: publicKeyHex === ownerTransport ? 'owner' : 'member',
               self: publicKeyHex,
               recipient: args[0]?.recipient,
               args
             }),
-            method(...args)
+            Effect.flatMap(service(), (live) => live[name](...args)).pipe(
+              Effect.map((value) => (name === 'status' ? reportedStatus(value) : value))
+            )
           )
       ])
     )
@@ -1346,7 +1544,11 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
     return minted
   }
   const offer = await invite()
-  const ownerPort = await port(offer.endorser)
+  const ownerTransport = Buffer.from(
+    Result.getOrThrow(decodeRecord(Buffer.from(offer.genesisRecordHex, 'hex'))).body.keyBundle
+      .transportPublicKey
+  ).toString('hex')
+  const ownerPort = await port(ownerTransport)
   let memberPort
   const relayed = (device, name, value) =>
     Effect.andThen(latency(name, { device }), Effect.sync(value))
@@ -1401,7 +1603,7 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
   const memberCloudFor = (accountId, mailboxPort) => ({
     accountId,
     client: {
-      memberSubmit: ({ token, keyPackageHex }) =>
+      memberSubmit: ({ token, keyPackageHex, requestMac }) =>
         relayed('member', 'memberSubmit', () => {
           const proof = memberJoining.decodeMemberKeyPackage(keyPackageHex)
           const requestId = hexOf(proof.request.requestId.toBytes())
@@ -1410,24 +1612,55 @@ async function twoDeviceMemberJoin(t, { latency = () => Effect.void } = {}) {
             workspaceId: 'team',
             accountId,
             keyPackageHex,
-            signingPublicKey: hexOf(proof.request.signingPublicKey.toBytes()),
+            signingPublicKey: hexOf(proof.request.keyBundle.transportPublicKey),
             requestId,
             source: 'email',
             state: 'pending',
             expiresAt: 9_000_000_000_000,
-            offer: offers.get(token)
+            offer: offers.get(token),
+            ...(requestMac === undefined ? {} : { requestMac })
           }
           requests.set(requestId, request)
           return { ...request }
         }),
       memberClaim: ({ requestId }) =>
         relayed('member', 'memberClaim', () => ({ ...requests.get(requestId) })),
+      memberRetire: (input) =>
+        relayed('member', 'memberRetire', () => {
+          relay.retired.push(input)
+          return { state: 'cancelled' }
+        }),
       history: () =>
         relay.memberRemoved
           ? Effect.fail(new Error('synthetic unauthorized history'))
           : Effect.map(history('member'), (page) =>
               relay.endlessHistory ? { ...page, nextCursor: 'synthetic-more' } : page
             ),
+      joinSource: () =>
+        LedgerJoinSource.of({
+          readRecords: (fromIndex, limit) =>
+            relay.memberRemoved
+              ? Effect.fail(
+                  new LedgerLogError({ cause: new Error('synthetic unauthorized history') })
+                )
+              : Effect.andThen(
+                  latency('history', { device: 'member' }),
+                  Effect.sync(() => {
+                    const sliced = records
+                      .slice(fromIndex, fromIndex + limit)
+                      .map((entry) => new Uint8Array(entry))
+                    return {
+                      records: sliced,
+                      tip: {
+                        length: relay.endlessHistory ? records.length + 1000 : records.length,
+                        head: hashRecordBytes(records.at(-1))
+                      },
+                      nextOffset: `p1:team:${fromIndex + sliced.length}:fixture`
+                    }
+                  })
+                ),
+          readSnapshot: () => Effect.fail(new LedgerLogError({}))
+        }),
       // Credential-bound: the typed result that authorizes local cleanup.
       contentStreamsToken: () =>
         relay.memberRemoved
@@ -1527,15 +1760,13 @@ const claimCalls = (calls) => {
   return second === -1 ? calls.length : second
 }
 
-/** An invitation the relay signs with a key of its own, as a forging relay would. */
-const relaySignedOffer = (genuine, changes = {}) => {
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
-  const endorser = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex')
-  const unsigned = { ...genuine, ...changes, endorser }
-  delete unsigned.signature
-  const signature = sign(null, memberOfferSigningBytes(unsigned), privateKey).toString('hex')
-  return { ...unsigned, signature }
-}
+/** An invitation a forging relay endorses as a device of its own (formats-v1 §18.1 shape). */
+const relaySignedOffer = (genuine, changes = {}) => ({
+  ...genuine,
+  ...changes,
+  endorser: randomBytes(32).toString('hex'),
+  signature: randomBytes(3405).toString('hex')
+})
 
 const e2eeIpcDependencies = (runtime, sender, recordMethod = () => {}) => ({
   '../ipc-service-deps': { getIpcServiceDeps: () => ({ cliService: {} }) },
@@ -1578,6 +1809,27 @@ async function newDesktopAccountPairing(t, pairingSubmit) {
   const desktop = await nativeAccountFixture(t)
   const client = {
     history: () => Effect.promise(ledgerPage),
+    joinSource: () =>
+      LedgerJoinSource.of({
+        readRecords: (fromIndex, limit) =>
+          Effect.promise(async () => {
+            const page = await ledgerPage()
+            const sliced = page.recordsHex
+              .slice(fromIndex, fromIndex + limit)
+              .map((entry) => new Uint8Array(Buffer.from(entry, 'hex')))
+            return {
+              records: sliced,
+              tip: {
+                length: page.checkpoint.length,
+                head: Result.getOrThrow(
+                  Bytes.recordHash(new Uint8Array(Buffer.from(page.checkpoint.headHash, 'hex')))
+                )
+              },
+              nextOffset: page.position
+            }
+          }),
+        readSnapshot: () => Effect.fail(new LedgerLogError({}))
+      }),
     pairingSubmit,
     pairingClaim: () => Effect.succeed({ status: 'pending', approvals: [] })
   }
@@ -1674,7 +1926,7 @@ function criticalPath(t) {
 /** The J07 shape: an approver, five member devices and a removed sixth member whose
  * removal rotated to epoch 1. The approver's next full round sends the new epoch key
  * to the five remaining devices. */
-async function rotatedTeam(t, latency) {
+async function rotatedTeam(t, latency, { beforeRotate } = {}) {
   const f = await twoDeviceMemberJoin(t, { latency })
   await f.approver.open('team')
   const joined = async (joiner, submitted, accountId) => {
@@ -1695,6 +1947,7 @@ async function rotatedTeam(t, latency) {
     others.push(other)
   }
   await f.approver.removeMember('team', others.at(-1).submitted.requestId)
+  beforeRotate?.()
   await f.approver.updateKeys('team')
   return f
 }
@@ -1823,7 +2076,8 @@ export {
   isIpcInvokeChannel,
   memberJoining,
   KEY_DELIVERY_RETRY_DELAYS,
-  memberOfferSigningBytes,
+  LedgerJoinSource,
+  LedgerLogError,
   PersonalPairingOfferSchema,
   desktopE2eeFailure,
   rememberDesktopE2eeFailure,
@@ -1831,8 +2085,8 @@ export {
   drainMainProcessQuitResources,
   appendLedgerHistory,
   hostLedgerHistory,
-  readObservedLedgerCheckpoint,
-  retainObservedLedgerCheckpoint,
+  readObservedLedgerTip,
+  retainObservedLedgerTip,
   proxyEnv,
   require,
   compiledScriptCache,

@@ -238,5 +238,17 @@ describe('project placement in the sidebar', () => {
       { machineId: m2, projects: [] },
     ]);
     expect(select(false)).toEqual(sections);
+
+    // A machine filter hides non-matching machine sections even with Hide Empty Projects off.
+    expect(
+      selectVisibleLocalProjectSections({
+        sections,
+        hideEmptyProjects: false,
+        machineIds: new Set([m1]),
+        sessionCountOf: (machineId, projectId) => sessions.get(`${machineId}:${projectId}`) ?? 0,
+        projectGroupSessionCountOf: (machineId) => (machineId === m2 ? 1 : 0),
+      })
+    ).toEqual([{ machineId: m1, projects: [{ id: 'web' }, { id: 'scratch' }] }]);
   });
 });
+

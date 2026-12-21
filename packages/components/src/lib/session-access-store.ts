@@ -4,14 +4,19 @@ import { jsonValueEqual } from './json-value-equal';
 export type SessionAccessSnapshot = {
   readonly views: ReadonlyMap<string, SessionAccessView>;
   readonly loading: boolean;
+  readonly listStatus: 'pending' | 'ready' | 'failed';
 };
-export const EMPTY_SESSION_ACCESS: SessionAccessSnapshot = { views: new Map(), loading: false };
+export const EMPTY_SESSION_ACCESS: SessionAccessSnapshot = {
+  views: new Map(),
+  loading: false,
+  listStatus: 'ready',
+};
 
 /** One account/workspace lease. Version notifications are hints; only port reads publish grants.
  * Superseded requests cannot restore withdrawn grants. Failed reads remain retryable.
  */
 export function createSessionAccessStore(port: SessionAccessPort, workspaceId: string) {
-  let snapshot: SessionAccessSnapshot = { views: new Map(), loading: true };
+  let snapshot: SessionAccessSnapshot = { views: new Map(), loading: true, listStatus: 'pending' };
   let sequence = 0;
   let disposed = false;
   let listTicket = 0;
@@ -49,7 +54,12 @@ export function createSessionAccessStore(port: SessionAccessPort, workspaceId: s
     return true;
   };
   const publish = (value: SessionAccessSnapshot) => {
-    if (snapshot.loading === value.loading && sameViews(snapshot.views, value.views)) return;
+    if (
+      snapshot.loading === value.loading &&
+      snapshot.listStatus === value.listStatus &&
+      sameViews(snapshot.views, value.views)
+    )
+      return;
     snapshot = value;
     for (const listener of listeners) listener();
   };
@@ -60,7 +70,8 @@ export function createSessionAccessStore(port: SessionAccessPort, workspaceId: s
     try {
       ensureSubscribed();
       const views = await port.list(workspaceId);
-      if (!disposed && ticket === listTicket) {
+      // A version hint received during this read already queued its replacement.
+      if (!disposed && ticket === listTicket && !refreshPending) {
         const next = new Map(views.map((view) => [view.machineId, view]));
         for (const [id, completed] of completedMachineTickets) {
           if (completed <= ticket) continue;
@@ -68,14 +79,14 @@ export function createSessionAccessStore(port: SessionAccessPort, workspaceId: s
           if (current) next.set(id, current);
           else next.delete(id);
         }
-        publish({ views: next, loading: false });
+        publish({ views: next, loading: false, listStatus: 'ready' });
       }
     } catch {
       if (!disposed && ticket === listTicket) {
         const next = new Map(
           [...snapshot.views].filter(([id]) => (completedMachineTickets.get(id) ?? 0) > ticket)
         );
-        publish({ views: next, loading: false });
+        publish({ views: next, loading: false, listStatus: 'failed' });
       }
     }
   };
@@ -122,7 +133,7 @@ export function createSessionAccessStore(port: SessionAccessPort, workspaceId: s
       {
         const views = new Map(snapshot.views);
         views.set(machineId, view);
-        publish({ views, loading: false });
+        publish({ ...snapshot, views, loading: false });
       }
       return view;
     } catch (error) {
@@ -130,7 +141,7 @@ export function createSessionAccessStore(port: SessionAccessPort, workspaceId: s
         completedMachineTickets.set(machineId, ticket);
         const views = new Map(snapshot.views);
         views.delete(machineId);
-        publish({ views, loading: false });
+        publish({ ...snapshot, views, loading: false });
       }
       throw error;
     }

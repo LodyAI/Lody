@@ -1,22 +1,26 @@
 import { isSessionInMyScope } from '@/lib/session-visibility';
 import { atom } from 'jotai';
-import { findFreshSessionPresenceState, type SessionMeta, type SessionStatus } from '@lody/shared';
+import {
+  findFreshSessionPresenceState,
+  statusViewTier,
+  type SessionMeta,
+  type SessionStatus,
+} from '@lody/shared';
 import {
   getEffectiveSessionActivitySummary,
   getLatestPullRequestInfo,
 } from '@/components/sessions/session-list-rows';
 import {
   EMPTY_HOME_NOW_INPUT,
+  homeNowCarriesRow,
   homeNowInputEqual,
   type HomeNowInput,
   type HomeNowPr,
   type HomeNowRow,
 } from '@/lib/home-now';
-import { docMetaCacheReadyAtom, sessionMetaCacheAtom } from './doc-meta';
+import { docMetaCacheReadyAtom } from './doc-meta';
 import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from './presence';
-
-/** Quiet sessions older than this cannot be on the page, so they are not carried. */
-const ROW_HORIZON_MS = 14 * 24 * 60 * 60_000;
+import { createSessionListAtom } from './session-meta-cache';
 
 let previous: HomeNowInput = EMPTY_HOME_NOW_INPUT;
 
@@ -51,13 +55,21 @@ function latestPr(session: SessionMeta): HomeNowPr | null {
  * keeps its previous reference until a row the page shows changes, so the tiles re-render only
  * then.
  */
-export const createHomeNowInputAtom = (userId: string | null) =>
-  atom((get) => {
+export const createHomeNowInputAtom = (userId: string | null) => {
+  const sessionsAtom = createSessionListAtom(
+    (session) =>
+      !!session.parentSessionId ||
+      (!session.isArchived && !session.isTabClosed && isSessionInMyScope(session, userId)),
+    (_roomId, session) => session,
+    Object.is,
+    { includePending: false }
+  );
+  return atom((get) => {
     if (!userId || !get(docMetaCacheReadyAtom)) return EMPTY_HOME_NOW_INPUT;
 
     const presence = get(lodyPresenceStatesAtom);
     const nowMs = get(lodyPresenceNowMsAtom);
-    const sessions = Object.values(get(sessionMetaCacheAtom));
+    const sessions = get(sessionsAtom);
     const children = new Map<string, SessionMeta[]>();
     const live = new Map<string, SessionStatus>();
     for (const session of sessions) {
@@ -70,15 +82,24 @@ export const createHomeNowInputAtom = (userId: string | null) =>
       if (status) live.set(session.id, status);
     }
 
-    const horizon = nowMs - ROW_HORIZON_MS;
     const rows: HomeNowRow[] = [];
     for (const session of sessions) {
-      if (session.parentSessionId || !isSessionInMyScope(session, userId)) continue;
-      if (session.isArchived || session.isTabClosed) continue;
+      if (session.parentSessionId) continue;
       const activity = getEffectiveSessionActivitySummary(session, children, live);
       const lastAt = activity.latestMessageAt || toMs(session.createdAt) || 0;
-      if (!activity.isWorking && !activity.isWaitingPermission && lastAt < horizon) continue;
-      rows.push({
+      const settled =
+        statusViewTier(
+          {
+            activityAt: lastAt,
+            isWorking: activity.isWorking,
+            isWaitingPermission: activity.isWaitingPermission,
+            snoozedUntil: session.snoozedUntil ?? null,
+            settledAt: session.settledAt ?? null,
+            focusRestoredAt: session.focusRestoredAt ?? null,
+          },
+          nowMs
+        ) === 'settled';
+      const row: HomeNowRow = {
         id: session.id,
         title: session.title?.trim() || null,
         cliType: session.cliType,
@@ -87,8 +108,10 @@ export const createHomeNowInputAtom = (userId: string | null) =>
         working: activity.isWorking,
         waiting: activity.isWaitingPermission,
         unread: activity.hasUnreadMessages,
+        settled,
         pr: latestPr(session),
-      });
+      };
+      if (homeNowCarriesRow(row, nowMs)) rows.push(row);
     }
 
     const next: HomeNowInput = {
@@ -98,3 +121,4 @@ export const createHomeNowInputAtom = (userId: string | null) =>
     previous = next;
     return next;
   });
+};

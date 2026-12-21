@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { NodeFileSystem } from '@effect/platform-node-shared';
 import {
@@ -126,6 +127,10 @@ export class FileLocks extends Context.Service<
   }
 >()('lody/FileLocks') {}
 
+const RECLAIM_MARKER = '.lock.reclaim-';
+const reclaimClaimPath = (lockPath: string, raw: string) =>
+  `${lockPath}.reclaim-${createHash('sha256').update(raw).digest('hex').slice(0, 16)}`;
+
 const hasReason = (error: PlatformError, tag: string) => error.reason._tag === tag;
 const parseLock = (raw: string): { pid: number; timestamp: number; token?: string } | undefined => {
   try {
@@ -212,16 +217,59 @@ export const FileLocksLive = Layer.effect(
         (yield* probePid(info.pid).pipe(Effect.provideService(NodeProcess, nodeProcess))) !== 'ours'
       );
     });
-    const reclaim = Effect.fnUntraced(function* (lockPath: string) {
+    // A replaced generation is not ours to delete and leaves nothing to retry: the
+    // holder learns that exclusion was lost, and successors contend normally.
+    const release = Effect.fnUntraced(function* (lockPath: string, token: string) {
+      const raw = yield* read(lockPath);
+      if (raw === undefined) return 'released' as const;
+      const info = parseLock(raw);
+      if (info?.pid !== host.pid || info.token !== token) return 'lost' as const;
+      yield* remove(lockPath);
+      return 'released' as const;
+    });
+    const removeStaleClaim = Effect.fnUntraced(function* (claimPath: string) {
+      const claimRaw = yield* read(claimPath);
+      if (claimRaw === undefined || !(yield* stale(claimRaw))) return;
+      const currentClaim = yield* read(claimPath);
+      if (currentClaim === claimRaw) yield* remove(claimPath);
+    });
+    const reclaim = Effect.fnUntraced(function* (lockPath: string, token: string) {
       const raw = yield* read(lockPath);
       if (raw === undefined) return true;
       if (!(yield* stale(raw))) return false;
-      // Recheck the observed generation before removing a stale file.
-      const current = yield* read(lockPath);
-      if (current === undefined) return true;
-      if (current !== raw) return false;
-      yield* remove(lockPath);
-      return true;
+      // Serialize stale-generation unlinks across processes: without a per-generation
+      // claim, two concurrent reclaimers can both pass the recheck for a dead lock,
+      // letting the slower one unlink the live lock that the winner just acquired.
+      const claimPath = reclaimClaimPath(lockPath, raw);
+      const tryClaim = fs.link(token, claimPath).pipe(
+        Effect.as(true),
+        Effect.catch((error) =>
+          hasReason(error, 'AlreadyExists')
+            ? Effect.succeed(false)
+            : Effect.fail(new LockIoError({ path: claimPath, cause: error }))
+        )
+      );
+      return yield* Effect.acquireUseRelease(
+        tryClaim,
+        (claimed) => {
+          if (!claimed) return removeStaleClaim(claimPath).pipe(Effect.as(false));
+          return Effect.gen(function* () {
+            // Recheck the observed generation under the claim before removing lockPath.
+            const current = yield* read(lockPath);
+            if (current === undefined) return true;
+            if (current !== raw) return false;
+            yield* remove(lockPath);
+            return true;
+          });
+        },
+        (claimed) =>
+          claimed
+            ? release(claimPath, token).pipe(
+                Effect.asVoid,
+                Effect.catch(() => Effect.void)
+              )
+            : Effect.void
+      );
     });
     const stat = (file: string) =>
       fs
@@ -256,16 +304,6 @@ export const FileLocksLive = Layer.effect(
       // Retain a candidate that changed since the ownership/age check.
       if ((yield* read(owner)) !== raw) return;
       yield* remove(scratch, true);
-    });
-    // A replaced generation is not ours to delete and leaves nothing to retry: the
-    // holder learns that exclusion was lost, and successors contend normally.
-    const release = Effect.fnUntraced(function* (lockPath: string, token: string) {
-      const raw = yield* read(lockPath);
-      if (raw === undefined) return 'released' as const;
-      const info = parseLock(raw);
-      if (info?.pid !== host.pid || info.token !== token) return 'lost' as const;
-      yield* remove(lockPath);
-      return 'released' as const;
     });
 
     const makeCleanup = Effect.fnUntraced(function* <A>(
@@ -490,7 +528,7 @@ export const FileLocksLive = Layer.effect(
                         return yield* makeCleanup(lockPath, entry, lockPath, () =>
                           release(lockPath, token)
                         );
-                      if (yield* restore(reclaim(lockPath)))
+                      if (yield* restore(reclaim(lockPath, token)))
                         return yield* Effect.suspend(() => attempt);
                       if ((yield* Clock.currentTimeMillis) - admittedAt > timeout)
                         return yield* Effect.fail(new LockTimeout({ lockName: name, timeout }));
@@ -550,9 +588,29 @@ export const FileLocksLive = Layer.effect(
           const files = yield* fs
             .readDirectory(dir)
             .pipe(Effect.mapError((cause) => new LockIoError({ path: dir, cause })));
+          const lockFiles = files.filter((name) => name.endsWith('.lock'));
+          if (lockFiles.length > 0) {
+            yield* Effect.acquireUseRelease(
+              fs
+                .makeTempDirectory({ directory: dir, prefix: '.lody-lock-' })
+                .pipe(Effect.mapError((cause) => new LockIoError({ path: dir, cause }))),
+              (scratch) =>
+                Effect.gen(function* () {
+                  const token = path.join(scratch, 'owner');
+                  const timestamp = yield* Clock.currentTimeMillis;
+                  yield* fs
+                    .writeFileString(token, JSON.stringify({ pid: host.pid, timestamp, token }))
+                    .pipe(Effect.mapError((cause) => new LockIoError({ path: token, cause })));
+                  yield* Effect.forEach(lockFiles, (name) => reclaim(path.join(dir, name), token), {
+                    discard: true,
+                  });
+                }),
+              (scratch) => remove(scratch, true).pipe(Effect.catch(() => Effect.void))
+            );
+          }
           yield* Effect.forEach(
-            files.filter((name) => name.endsWith('.lock')),
-            (name) => reclaim(path.join(dir, name)),
+            files.filter((name) => name.includes(RECLAIM_MARKER)),
+            (name) => removeStaleClaim(path.join(dir, name)),
             { discard: true }
           );
           yield* Effect.forEach(

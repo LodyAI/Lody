@@ -1,6 +1,6 @@
-import { requireEncryptedRoostOwner } from './encrypted-roost-history';
 import { authorizePlaintextAttachmentPreparation } from './attachment-workspace-access';
 import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
+import { requireEncryptedRoostStreamsOwner } from './encrypted-roost-streams';
 import { requireWorkspaceFeature } from './workspace-feature';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import {
@@ -37,8 +37,11 @@ export async function acceptSessionUserTurn(
   creation?: SessionMeta,
   queue?: Record<string, unknown>,
   attachments?: SessionAttachmentDraft[],
-  onAccepted?: () => void
+  onAccepted?: () => void,
+  /** A composer edit replacing row `cid` instead of appending; requires `queue`. */
+  queueReplace?: { cid: string }
 ): Promise<'written' | 'pending'> {
+  if (queueReplace && !queue) throw new Error('A queue edit needs its queue row');
   // Do not consume a draft into a provisional plaintext namespace that may be
   // retired when the workspace is classified as encrypted.
   await runtime.waitForContentAdmission?.();
@@ -50,8 +53,11 @@ export async function acceptSessionUserTurn(
     attachments?.some(
       (attachment) =>
         !attachment.ready ||
-        attachment.ready.type !== 'file' ||
-        attachment.ready.transport !== 'local'
+        (attachment.ready.type !== 'local_attachment' &&
+          !(
+            (attachment.ready.type === 'file' || attachment.ready.type === 'image') &&
+            attachment.ready.transport === 'local'
+          ))
     )
   ) {
     // Keep remote drafts in the composer until mode is known. Native same-machine
@@ -64,7 +70,10 @@ export async function acceptSessionUserTurn(
       attachments.some((attachment) =>
         attachment.ready
           ? attachment.ready.type !== 'local_attachment' &&
-            !(attachment.ready.type === 'file' && attachment.ready.transport === 'local')
+            !(
+              (attachment.ready.type === 'file' || attachment.ready.type === 'image') &&
+              attachment.ready.transport === 'local'
+            )
           : !localTarget
       )
     )
@@ -102,7 +111,7 @@ export async function acceptSessionUserTurn(
         ? await runtime.repo.getDocMeta(getMachineRoomId(targetMachineId))
         : undefined;
       const owner = machine?.meta as MachineMeta | undefined;
-      if (runtime.contentMode === 'e2ee') requireEncryptedRoostOwner(owner);
+      if (runtime.contentMode === 'e2ee') requireEncryptedRoostStreamsOwner(owner);
       if (delivery.kind === 'dispatch' && !machineSupportsSessionInputDispatch(owner))
         throw new SessionInputNotSentError(i18next.t('sessions.inputOwnerNeedsUpdate'));
     }
@@ -118,6 +127,7 @@ export async function acceptSessionUserTurn(
       delivery,
       creation,
       queue: prepared.queue,
+      ...(queueReplace ? { queueReplace } : {}),
       attachments: attachments ?? [],
       targetMachineId: targetMachineId as MachineId | undefined,
       historyBackend: meta?.historyBackend === 'roost' ? 'roost' : 'loro',
@@ -133,6 +143,7 @@ export async function acceptSessionUserTurn(
     delivery,
     creation,
     queue: prepared.queue,
+    ...(queueReplace ? { queueReplace } : {}),
   });
   onAccepted?.();
   return 'written';

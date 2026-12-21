@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 import { useAtomValue } from 'jotai';
 import type { WorkspaceId } from '@lody/shared';
-import { useCloudQuery, usePlatform } from '@lody/platform/react';
+import { usePlatform } from '@lody/platform/react';
 import { userAtom } from '@/atoms';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
+import { useLegacyWorkspaceQuery } from '@/hooks/use-legacy-workspace-query';
+import { useLegacyWorkspaceQueriesEnabled } from '@/hooks/use-workspace-feature';
 import {
   buildWorkspaceSenderScopeKey,
   readRetainedSenderProfile,
@@ -33,17 +35,24 @@ export function useWorkspaceSenderProfile({
     [accountId, enabled, workspaceId]
   );
 
-  const userInfo = useCloudQuery(
+  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
+  const userInfo = useLegacyWorkspaceQuery(
     cloudOperations.auth.getUserById,
     enabled && normalizedUserId && workspaceId ? { userId: normalizedUserId, workspaceId } : 'skip'
   );
 
   useEffect(() => {
-    if (!enabled || !scopeKey || !normalizedUserId || userInfo === undefined) {
+    if (
+      !enabled ||
+      !legacyQueriesEnabled ||
+      !scopeKey ||
+      !normalizedUserId ||
+      userInfo === undefined
+    ) {
       return;
     }
     writeRetainedSenderProfile(platform.cloudApi, scopeKey, normalizedUserId, userInfo);
-  }, [enabled, normalizedUserId, platform.cloudApi, scopeKey, userInfo]);
+  }, [enabled, legacyQueriesEnabled, normalizedUserId, platform.cloudApi, scopeKey, userInfo]);
 
   const subscribeProfile = useCallback(
     (onChange: () => void) =>
@@ -86,10 +95,10 @@ export function useWorkspaceSenderProfile({
     if (!enabled || !normalizedUserId) {
       return undefined;
     }
-    if (userInfo !== undefined) {
+    if (legacyQueriesEnabled && userInfo !== undefined) {
       return userInfo;
     }
-    if (retainedProfile !== undefined) {
+    if (retainedProfile !== undefined && (legacyQueriesEnabled || retainedProfile !== null)) {
       return retainedProfile;
     }
     if (directoryMember !== undefined) {
@@ -109,5 +118,13 @@ export function useWorkspaceSenderProfile({
       };
     }
     return undefined;
-  }, [directoryMember, enabled, matchingCurrentUser, normalizedUserId, retainedProfile, userInfo]);
+  }, [
+    directoryMember,
+    enabled,
+    legacyQueriesEnabled,
+    matchingCurrentUser,
+    normalizedUserId,
+    retainedProfile,
+    userInfo,
+  ]);
 }

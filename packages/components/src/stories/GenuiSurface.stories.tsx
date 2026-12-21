@@ -15,38 +15,38 @@ type Story = StoryObj<typeof meta>;
 
 const interactive = `{@state const [value, setValue] = useState(65)}
 {@state const [enabled, setEnabled] = useState(true)}
-<card>
-  <column gap={8}>
-    <row>
-      <heading level={4}>Progress</heading>
-      <badge tone={enabled ? 'success' : 'neutral'}>{enabled ? 'On' : 'Off'}</badge>
-    </row>
-    <slider value={value} min={0} max={100} disabled={!enabled} onChange={(n) => setValue(n)} />
-    <row>
-      <switch checked={enabled} onCheckedChange={(v) => setEnabled(v)} />
-      <button onClick={() => setValue(65)}>Reset</button>
-    </row>
-  </column>
-</card>`;
+<Card>
+  <Column gap={8}>
+    <Row>
+      <Heading level={4}>Progress</Heading>
+      <Badge tone={enabled ? 'success' : 'neutral'}>{enabled ? 'On' : 'Off'}</Badge>
+    </Row>
+    <Slider value={value} min={0} max={100} disabled={!enabled} onChange={(n) => setValue(n)} />
+    <Row>
+      <Switch checked={enabled} onCheckedChange={(v) => setEnabled(v)} />
+      <Button onClick={() => setValue(65)}>Reset</Button>
+    </Row>
+  </Column>
+</Card>`;
 
 export const Interactive: Story = {
   args: { code: interactive },
 };
 
 export const Broken: Story = {
-  args: { code: '<card><unclosed' },
+  args: { code: '<Card><unclosed' },
 };
 
 const streaming = `{@state const [value, setValue] = useState(65)}
-<card>
-  <column gap={8}>
-    <row>
-      <heading level={4}>Progress</heading>
-      <badge tone="success">live</badge>
-    </row>
-    <slider value={value} min={0} max={100} onChange={(n) => setValue(n)} />
-    <row>
-      <button onClick={() => setValue(65)}>Re`;
+<Card>
+  <Column gap={8}>
+    <Row>
+      <Heading level={4}>Progress</Heading>
+      <Badge tone="success">live</Badge>
+    </Row>
+    <Slider value={value} min={0} max={100} onChange={(n) => setValue(n)} />
+    <Row>
+      <Button onClick={() => setValue(65)}>Re`;
 
 /** A fence still being written: committed nodes mount, the tail waits. */
 export const Streaming: Story = {
@@ -57,16 +57,16 @@ const streamingFence = `前缀文字。
 
 \`\`\`genui
 {@state const [value, setValue] = useState(65)}
-<card>
-  <column gap={8}>
-    <slider value={value} min={0} max={100} onChange={(n) => setValue(n)} />
-    <row>
-      <button onClick={() => setValue(6`;
+<Card>
+  <Column gap={8}>
+    <Slider value={value} min={0} max={100} onChange={(n) => setValue(n)} />
+    <Row>
+      <Button onClick={() => setValue(6`;
 
-const closedFence = `${streamingFence}5)}>Reset</button>
-    </row>
-  </column>
-</card>
+const closedFence = `${streamingFence}5)}>Reset</Button>
+    </Row>
+  </Column>
+</Card>
 \`\`\``;
 
 /** The real dispatch path: an unclosed ```genui fence inside markdown. */
@@ -83,7 +83,7 @@ export const InMarkdownClosed: Story = {
 const brokenFence = `前文。
 
 \`\`\`genui
-<card><slider value={v
+<Card><Slider value={v
 \`\`\`
 
 后文。`;
@@ -94,22 +94,44 @@ export const InMarkdownBroken: Story = {
   render: () => <MarkdownRenderer text={brokenFence} />,
 };
 
+const mockSchematicDoc = `分层架构示意图：
+
+\`\`\`genui
+<Mock>
+  <Mock:Row>
+    <Mock:Box tone="mid" label="Desktop" sub="Electron shell" />
+    <Mock:Box tone="mid" label="CLI & MCP" sub="Local daemon" />
+    <Mock:Box tone="mid" label="Mobile" sub="iOS & Android" />
+  </Mock:Row>
+  <Mock:Box tone="band" label="Platform Contracts & Shared UI" />
+  <Mock:Row>
+    <Mock:Box tone="soft" label="SQLite + Loro" sub="Local-first state" hint="Offline ready" />
+    <Mock:Box tone="faint" label="Cloud Relay" sub="Optional E2EE sync" hint="Zero-knowledge" />
+  </Mock:Row>
+</Mock>
+\`\`\``;
+
+export const MockSchematic: Story = {
+  args: { code: mockSchematicDoc },
+  render: () => <MarkdownRenderer text={mockSchematicDoc} />,
+};
+
 const liveDoc = `进度卡片：
 
 \`\`\`genui
 {@state const [value, setValue] = useState(65)}
-<card>
-  <column gap={8}>
-    <row>
-      <heading level={4}>Progress</heading>
-      <badge tone="success">live</badge>
-    </row>
-    <slider value={value} min={0} max={100} onChange={(n) => setValue(n)} />
-    <row>
-      <button onClick={() => setValue(65)}>Reset</button>
-    </row>
-  </column>
-</card>
+<Card>
+  <Column gap={8}>
+    <Row>
+      <Heading level={4}>Progress</Heading>
+      <Badge tone="success">live</Badge>
+    </Row>
+    <Slider value={value} min={0} max={100} onChange={(n) => setValue(n)} />
+    <Row>
+      <Button onClick={() => setValue(65)}>Reset</Button>
+    </Row>
+  </Column>
+</Card>
 \`\`\`
 
 收尾文字。`;
@@ -134,15 +156,15 @@ export const StreamingLive: Story = {
 const sendPromptDoc = `试试下面的卡片：
 
 \`\`\`genui
-<card>
-  <column gap={8}>
-    <heading level={4}>Ask the agent</heading>
-    <row gap={8}>
-      <button onClick={() => lody.sendPrompt('Summarize this PR')}>Summarize PR</button>
-      <button onClick={() => lody.sendPrompt('Fix the failing checks')}>Fix CI</button>
-    </row>
-  </column>
-</card>
+<Card>
+  <Column gap={8}>
+    <Heading level={4}>Ask the agent</Heading>
+    <Row gap={8}>
+      <Button onClick={() => lody.sendPrompt('Summarize this PR')}>Summarize PR</Button>
+      <Button onClick={() => lody.sendPrompt('Fix the failing checks')}>Fix CI</Button>
+    </Row>
+  </Column>
+</Card>
 \`\`\``;
 
 /** `lody.sendPrompt` rides the host's ordinary send path (logged here). */
@@ -160,4 +182,211 @@ export const LodySendPrompt: Story = {
       <MarkdownRenderer text={sendPromptDoc} />
     </GenuiCapabilitiesContext.Provider>
   ),
+};
+
+const timelineDoc = `我会这样调度 AI Agents：
+
+\`\`\`genui
+<Timeline
+  title="GA Critical Path"
+  columns={['12/1', '12/2', '12/3', '12/4', '12/5', '12/6', '12/7', '12/8']}
+  rows={[
+    { label: 'Agent A', subtitle: 'Runtime 分发', start: '12/1', end: '12/3', tone: 'slate' },
+    { label: 'Agent B', subtitle: 'Control RPC', start: '12/1', end: '12/3', tone: 'slate' },
+    { label: 'Agent C', subtitle: 'Onboarding', start: '12/1', end: '12/4', tone: 'slate' },
+    { label: 'Agent D', subtitle: 'Sorbet 稳定性', start: '12/1', end: '12/5', tone: 'slate' },
+    { label: 'Agent E', subtitle: 'Sandbox / E2E', start: '12/1', end: '12/6', tone: 'slate' },
+    { label: 'Integration', subtitle: '双仓库集成', start: '12/3', end: '12/6', tone: 'teal' },
+    { label: 'Dogfood', subtitle: '实际使用验证', start: '12/5', end: 6.7, tone: 'teal' },
+  ]}
+  milestones={[{ at: '12/8', label: 'GA', tone: 'teal' }]}
+  caption="五条独立研发线，逐步进入集成与实际使用验证，而不是等待所有开发工作结束后才开始测试。"
+/>
+\`\`\``;
+
+export const TimelineSchedule: Story = {
+  args: { code: timelineDoc },
+  render: () => <MarkdownRenderer text={timelineDoc} />,
+};
+
+const evolutionFlowDoc = `\`\`\`genui
+<Flow title="Lody Plugin System 的演进">
+  <Flow:Node variant="plain" title="Paseo 的启发" subtitle="Agent Workspace 可以被深度扩展" />
+  <Flow:Arrow />
+  <Flow:Node
+    variant="outlined"
+    title="早期 Lody Plugin System"
+    subtitle="动态代码 · SDK · Runtime · Distribution · Trust"
+    note="逐渐演变为通用插件平台"
+  />
+  <Flow:Arrow label="架构收敛 / #3735" />
+  <Flow:Split>
+    <Flow:Node
+      title="Internal Extensions"
+      items={['静态注册', 'UI 扩展点', '业务 RPC', '内部能力解耦']}
+    />
+    <Flow:Node
+      title="Portable Workflows"
+      items={['Roles', 'Prompt Shortcuts', 'Schedules', '社区资源共享']}
+    />
+  </Flow:Split>
+  <Flow:Node variant="subtle" subtitle="MCP / ACP 继续承担独立的外部执行扩展能力" />
+</Flow>
+\`\`\``;
+
+export const EvolutionFlow: Story = {
+  args: { code: evolutionFlowDoc },
+  render: () => <MarkdownRenderer text={evolutionFlowDoc} />,
+};
+
+const errorPropagationDoc = `\`\`\`genui
+<Flow subtitle="此前已发生的错误传播">
+  <Flow:Node variant="subtle" title="CodeMode State Owner" />
+  <Flow:Arrow />
+  <Flow:Node variant="subtle" title="Context XML Rendering" />
+  <Flow:Arrow />
+  <Flow:Node variant="subtle" title="Invalid / Duplicate Entry" />
+  <Flow:Arrow tone="danger" />
+  <Flow:Node variant="outlined" tone="danger" title="Entire Run Failed" />
+</Flow>
+\`\`\``;
+
+export const ErrorPropagationFlow: Story = {
+  args: { code: errorPropagationDoc },
+  render: () => <MarkdownRenderer text={errorPropagationDoc} />,
+};
+
+const decisionFlowDoc = `\`\`\`genui
+<Flow gap={0}>
+  <Flow:Node width="auto" variant="subtle" title="Internal Failure" />
+  <Flow:Arrow variant="line" />
+  <Flow:Node width="auto" variant="outlined" title="是否影响核心执行正确性？" />
+  <Flow:Split labels={['否', '是']}>
+    <Flow:Node variant="tinted" tone="success" title="Warning / Feedback" subtitle="继续当前 Run" />
+    <Flow:Node variant="tinted" tone="warning" title="Scoped Failure" subtitle="终止最小受影响范围" />
+  </Flow:Split>
+  <Flow:Split from={1}>
+    <Flow:Node variant="outlined" title="Task / Run Failed" subtitle="Session 仍可使用" />
+    <Flow:Node variant="tinted" tone="danger" title="Session Blocked" subtitle="仅不可安全继续时" />
+  </Flow:Split>
+</Flow>
+\`\`\``;
+
+export const DecisionFlow: Story = {
+  args: { code: decisionFlowDoc },
+  render: () => <MarkdownRenderer text={decisionFlowDoc} />,
+};
+
+const illustratedListDoc = `\`\`\`genui
+<Card>
+  <Column gap={14}>
+    <Row wrap={false} gap={16} align="center">
+      <svg viewBox="0 0 84 52" width="84" height="52" role="img" aria-label="new_session">
+        <rect x="2" y="14" width="24" height="34" rx="4" fill="currentColor" fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.35" />
+        <rect x="30" y="14" width="24" height="34" rx="4" fill="currentColor" fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.35" />
+        <rect x="58" y="14" width="24" height="34" rx="4" fill="currentColor" fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.35" />
+        <line x1="14" y1="2" x2="14" y2="11" stroke="currentColor" stroke-opacity="0.45" />
+        <line x1="42" y1="2" x2="42" y2="11" stroke="currentColor" stroke-opacity="0.45" />
+        <line x1="70" y1="2" x2="70" y2="11" stroke="currentColor" stroke-opacity="0.45" />
+      </svg>
+      <Column gap={6} flex={1}>
+        <Row><Code>new_session</Code></Row>
+        <Text>每次触发创建一个新会话，当前默认行为。</Text>
+      </Column>
+    </Row>
+    <Divider />
+    <Row wrap={false} gap={16} align="center">
+      <svg viewBox="0 0 84 52" width="84" height="52" role="img" aria-label="own_session">
+        <rect x="16" y="14" width="52" height="34" rx="5" fill="currentColor" fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.35" />
+        <rect x="22" y="21" width="26" height="4" rx="2" fill="currentColor" fill-opacity="0.28" />
+        <rect x="22" y="29" width="38" height="4" rx="2" fill="currentColor" fill-opacity="0.2" />
+        <rect x="22" y="37" width="30" height="4" rx="2" fill="currentColor" fill-opacity="0.16" />
+        <line x1="28" y1="2" x2="42" y2="12" stroke="currentColor" stroke-opacity="0.45" />
+        <line x1="42" y1="2" x2="42" y2="12" stroke="currentColor" stroke-opacity="0.45" />
+        <line x1="56" y1="2" x2="42" y2="12" stroke="currentColor" stroke-opacity="0.45" />
+      </svg>
+      <Column gap={6} flex={1}>
+        <Row><Code>own_session</Code></Row>
+        <Text>Schedule 拥有一个专属会话，后续执行始终进入该会话。</Text>
+      </Column>
+    </Row>
+    <Divider />
+    <Row wrap={false} gap={16} align="center">
+      <svg viewBox="0 0 84 52" width="84" height="52" role="img" aria-label="existing_session">
+        <rect x="16" y="8" width="52" height="38" rx="5" fill="currentColor" fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.35" />
+        <rect x="22" y="14" width="26" height="4" rx="2" fill="currentColor" fill-opacity="0.25" />
+        <line x1="22" y1="24" x2="62" y2="24" stroke="currentColor" stroke-opacity="0.28" stroke-dasharray="3 2" />
+        <rect x="22" y="30" width="34" height="4" rx="2" fill="#2a9d8f" />
+        <line x1="2" y1="32" x2="18" y2="32" stroke="#2a9d8f" stroke-width="1.6" />
+      </svg>
+      <Column gap={6} flex={1}>
+        <Row><Code>existing_session</Code></Row>
+        <Text>向已经存在的指定会话追加执行 Turn，保留原有上下文。</Text>
+      </Column>
+    </Row>
+  </Column>
+</Card>
+\`\`\``;
+
+export const IllustratedConceptList: Story = {
+  args: { code: illustratedListDoc },
+  render: () => <MarkdownRenderer text={illustratedListDoc} />,
+};
+
+const statsBentoDoc = `\`\`\`genui
+<Grid cols={2} gap={12}>
+  <Stat label="E2E Journeys" value="20 / 20" tone="success" caption="PR 报告通过" />
+  <Stat label="架构领域覆盖" value="8 / 8" caption="已定义的领域" />
+  <Stat
+    span={2}
+    label="Release Workflow 实际执行的 Journey"
+    value="1 / 20"
+    progress={1}
+    max={20}
+    progressTone="warning"
+    caption="当前发版只强制执行 ACP Release Gate。"
+  />
+</Grid>
+\`\`\``;
+
+export const StatsBento: Story = {
+  args: { code: statsBentoDoc },
+  render: () => <MarkdownRenderer text={statsBentoDoc} />,
+};
+
+const comparisonBarsDoc = `\`\`\`genui
+<BarChart
+  title="Runtime 能力与产品暴露程度"
+  subtitle="基于源码的定性判断"
+  series={[
+    { label: 'Sorbet 底层', tone: 'slate' },
+    { label: 'Lody 用户侧', tone: 'teal' },
+  ]}
+  items={[
+    { label: '基础会话与工具执行', values: [100, 90] },
+    { label: '模型及凭证管理', values: [90, 70] },
+    { label: '多 Agent 协作', values: [90, 60] },
+    { label: '持久化与故障恢复', values: [100, 60] },
+    { label: '插件与扩展能力', values: [90, 40] },
+    { label: '权限策略', values: [90, 60] },
+  ]}
+/>
+\`\`\``;
+
+export const ComparisonBars: Story = {
+  args: { code: comparisonBarsDoc },
+  render: () => <MarkdownRenderer text={comparisonBarsDoc} />,
+};
+
+const inlineTableVisualsDoc = `普通 Markdown 表格中直接内嵌 \`Mock\`、\`svg\`、\`Progress\`、\`Badge\`、\`Icon\`：
+
+| Destination | 示意图 | 覆盖度 | 状态 |
+|---|---|---|---|
+| \`new_session\` | <svg viewBox="0 0 76 38" width="76" height="38"><rect x="2" y="10" width="20" height="24" rx="3" fill="currentColor" fill-opacity="0.08" stroke="currentColor" stroke-opacity="0.35" /><rect x="28" y="10" width="20" height="24" rx="3" fill="currentColor" fill-opacity="0.08" stroke="currentColor" stroke-opacity="0.35" /><rect x="54" y="10" width="20" height="24" rx="3" fill="currentColor" fill-opacity="0.08" stroke="currentColor" stroke-opacity="0.35" /></svg> | <Progress value={100} tone="success" /> | <Badge tone="success">default</Badge> |
+| \`own_session\` | <Mock w={96} h={38}><Mock:Row><Mock:Cell w={26} tone="band" label="Nav" /><Mock:Box tone="soft" label="Session" /></Mock:Row></Mock> | <Progress value={75} tone="running" /> | <Badge tone="running">active</Badge> |
+| \`existing_session\` | <svg viewBox="0 0 76 38" width="76" height="38"><rect x="16" y="4" width="52" height="30" rx="4" fill="currentColor" fill-opacity="0.08" stroke="currentColor" stroke-opacity="0.35" /><rect x="22" y="22" width="34" height="4" rx="2" fill="#2a9d8f" /><line x1="2" y1="24" x2="18" y2="24" stroke="#2a9d8f" stroke-width="1.6" /></svg> | <Progress value={40} tone="warning" /> | <Icon name="triangle-alert" color="warning" /> |`;
+
+export const InlineTableVisuals: Story = {
+  args: { code: inlineTableVisualsDoc },
+  render: () => <MarkdownRenderer text={inlineTableVisualsDoc} />,
 };

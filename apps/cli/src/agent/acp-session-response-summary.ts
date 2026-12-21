@@ -1,4 +1,4 @@
-import type { NewSessionResponse } from '@agentclientprotocol/sdk';
+import type { NewSessionResponse } from '@/agent/drivers/protocol-driver';
 import { readLegacySessionModelState } from '@/agent/acp-capability-normalization';
 
 /**

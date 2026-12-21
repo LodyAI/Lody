@@ -89,4 +89,29 @@ describe('buildSessionRelationTree', () => {
     expect(outline(self)).toEqual(['self']);
     expect(hasSessionRelations(self)).toBe(false);
   });
+
+  it('honors mutable parentConversationId for detachment (null) and manual attachment/reparenting', () => {
+    const treeSessions = [
+      meta('parent-a'),
+      meta('parent-b'),
+      meta('detached', { openedBySessionId: sid('parent-a'), parentConversationId: null }),
+      meta('reparented', {
+        openedBySessionId: sid('parent-a'),
+        parentConversationId: sid('parent-b'),
+      }),
+      meta('attached-standalone', { parentConversationId: sid('parent-b') }),
+    ];
+
+    const detachedTree = buildSessionRelationTree(treeSessions, sid('detached'));
+    expect(outline(detachedTree)).toEqual(['detached']);
+    expect(hasSessionRelations(detachedTree)).toBe(false);
+
+    const parentATree = buildSessionRelationTree(treeSessions, sid('parent-a'));
+    expect(outline(parentATree)).toEqual(['parent-a']);
+    expect(hasSessionRelations(parentATree)).toBe(false);
+
+    const parentBTree = buildSessionRelationTree(treeSessions, sid('attached-standalone'));
+    expect(outline(parentBTree)).toEqual(['parent-b', '  reparented', '  attached-standalone']);
+    expect(hasSessionRelations(parentBTree)).toBe(true);
+  });
 });

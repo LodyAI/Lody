@@ -11,7 +11,9 @@ Current public consumers do not complete every whitepaper behavior or establish
 production E2EE. Keep unresolved decisions in their existing draft Specs, without
 repeating proposed fields in per-PR Notes. Missing integration is tracked separately
 from decisions requiring human approval. The [current decision record](../../implemented/architecture/2026-10-15-e2ee-current-decisions.md)
-does not approve any item below.
+does not approve any item below. A [2026-12-03 proposal](2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
+would replace the inviter-pinned snapshot joining of the snapshot and checkpoint trust row
+with ledger checkpoints anchored by each entry path.
 
 ## Decisions requiring review
 
@@ -24,10 +26,6 @@ does not approve any item below.
 | Other product/protocol scope                                                       | Installed-history product activation, signed comparison notes and strict deadline B remain separate. Replay now reexecutes captured original inputs without a core entropy hook; secure first sealing and ordinary tolerance are unchanged.                                                                                                |
 
 ## Integration still unfinished
-
-After [loro-streams#421](https://github.com/loro-dev/loro-streams/pull/421) is released,
-upgrade Lab's SQLite dependency and remove `patches/@loro-dev__sqlite-riverrun@0.3.0.patch`.
-The temporary patch modifies the published dist artifact; it is not a permanent fork.
 
 The [manifest](https://github.com/LodyAI/Lody/blob/5f97599e60700d6185834632df85922ea0d73ec6/.agents/docs/e2ee-migration-manifest.json) owns detailed disposition.
 Remaining work is production freshness/qualification sourcing, authorized retained-history access, machine execution and other product consumers, actual OS-keychain/platform acceptance and product assembly. The desktop main protector is implemented but not enabled. Current creation/host recovery, staged publication, model-driven finite action plans and original-input replay are implemented, with missing measurements explicitly unavailable.

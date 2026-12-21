@@ -1,0 +1,1269 @@
+#![forbid(unsafe_code)]
+#![allow(clippy::disallowed_methods)]
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+
+pub mod keys {
+    pub const HOME: &str = "HOME";
+    pub const USERPROFILE: &str = "USERPROFILE";
+    pub const USER: &str = "USER";
+    pub const USERNAME: &str = "USERNAME";
+    pub const XDG_RUNTIME_DIR: &str = "XDG_RUNTIME_DIR";
+    pub const XDG_STATE_HOME: &str = "XDG_STATE_HOME";
+    pub const LOCALAPPDATA: &str = "LOCALAPPDATA";
+    pub const SHELL: &str = "SHELL";
+    pub const COMSPEC: &str = "ComSpec";
+    pub const COLORTERM: &str = "COLORTERM";
+    pub const TERM: &str = "TERM";
+    pub const FORCE_COLOR: &str = "FORCE_COLOR";
+    pub const NO_COLOR: &str = "NO_COLOR";
+    pub const ELECTRON_RUN_AS_NODE: &str = "ELECTRON_RUN_AS_NODE";
+    pub const LODY_DATA_DIR: &str = "LODY_DATA_DIR";
+    pub const LODY_LOCKS_DIR: &str = "LODY_LOCKS_DIR";
+    pub const LODY_PLATFORM: &str = "LODY_PLATFORM";
+    pub const LODY_RUNTIME_BASE_URL: &str = "LODY_RUNTIME_BASE_URL";
+    pub const LODY_LOG_LEVEL: &str = "LODY_LOG_LEVEL";
+    pub const LODY_LOG_TRACE: &str = "LODY_LOG_TRACE";
+    pub const LODY_TRACE_EVENTS_PATH: &str = "LODY_TRACE_EVENTS_PATH";
+    pub const LODY_SESSION_ID: &str = "LODY_SESSION_ID";
+    pub const LODY_WORKSPACE_SESSION_ID: &str = "LODY_WORKSPACE_SESSION_ID";
+    pub const LODY_AUTH_URL: &str = "LODY_AUTH_URL";
+    pub const LODY_ELECTRON_SESSION_TOKEN: &str = "LODY_ELECTRON_SESSION_TOKEN";
+    pub const LODY_AUTH_SITE_URL: &str = "LODY_AUTH_SITE_URL";
+    pub const LODY_SERVER_URL: &str = "LODY_SERVER_URL";
+    pub const LODY_CODE_COLLAB_V3_STREAMS_SAVE: &str = "LODY_CODE_COLLAB_V3_STREAMS_SAVE";
+    pub const LODY_CODE_COLLAB_V3_STREAMS_READ: &str = "LODY_CODE_COLLAB_V3_STREAMS_READ";
+    pub const LODY_LORO_STREAMS_WS_ENABLED: &str = "LODY_LORO_STREAMS_WS_ENABLED";
+    pub const LODY_LORO_WASM_MAX_HEAP_MB: &str = "LODY_LORO_WASM_MAX_HEAP_MB";
+    pub const LODY_MCP_HTTP_DISABLED: &str = "LODY_MCP_HTTP_DISABLED";
+    pub const LODY_MCP_SOCKET_PATH: &str = "LODY_MCP_SOCKET_PATH";
+    pub const LODY_MCP_SESSION_ID: &str = "LODY_MCP_SESSION_ID";
+    pub const LODY_MCP_WORKSPACE_ID: &str = "LODY_MCP_WORKSPACE_ID";
+    pub const LODY_MCP_MACHINE_ID: &str = "LODY_MCP_MACHINE_ID";
+    pub const LODY_MCP_WORKDIR: &str = "LODY_MCP_WORKDIR";
+    pub const LODY_MAX_CONCURRENT_ACP_SESSION_STARTS: &str =
+        "LODY_MAX_CONCURRENT_ACP_SESSION_STARTS";
+    pub const HTTPS_PROXY: &str = "HTTPS_PROXY";
+    pub const HTTPS_PROXY_LOWER: &str = "https_proxy";
+    pub const HTTP_PROXY: &str = "HTTP_PROXY";
+    pub const HTTP_PROXY_LOWER: &str = "http_proxy";
+    pub const ALL_PROXY: &str = "ALL_PROXY";
+    pub const ALL_PROXY_LOWER: &str = "all_proxy";
+    pub const NO_PROXY: &str = "NO_PROXY";
+    pub const NO_PROXY_LOWER: &str = "no_proxy";
+    pub const LODY_CONFORMANCE_BIN: &str = "LODY_CONFORMANCE_BIN";
+    pub const LODY_CONFORMANCE_BASELINE_BIN: &str = "LODY_CONFORMANCE_BASELINE_BIN";
+    pub const LODY_CONFORMANCE_CANDIDATE_BIN: &str = "LODY_CONFORMANCE_CANDIDATE_BIN";
+    pub const LODY_APP_SERVER_HOST_SECRET: &str = "LODY_APP_SERVER_HOST_SECRET";
+    pub const LODY_APP_SERVER_RUNNER_TOKEN: &str = "LODY_APP_SERVER_RUNNER_TOKEN";
+    pub const LODY_APP_SERVER_SOCKET: &str = "LODY_APP_SERVER_SOCKET";
+    pub const LODY_TEST_PERMISSION_TIMEOUT_MS: &str = "LODY_TEST_PERMISSION_TIMEOUT_MS";
+    pub const LODY_E2EE_DEV_CUSTODY: &str = "LODY_E2EE_DEV_CUSTODY";
+    pub const LODY_E2EE_OFFER: &str = "LODY_E2EE_OFFER";
+    pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
+    pub const LODY_MACHINE_HOST_TYPE: &str = "LODY_MACHINE_HOST_TYPE";
+    pub const LODY_SCHEDULES_DISABLED: &str = "LODY_SCHEDULES_DISABLED";
+    pub const LODY_E2EE_WIPING_BARRIER_FILE: &str = "LODY_E2EE_WIPING_BARRIER_FILE";
+    pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
+    pub const LODY_TONBO_HOLD_TTL_SECONDS: &str = "LODY_TONBO_HOLD_TTL_SECONDS";
+    pub const LODY_TONBO_HOLD_IDLE_MS: &str = "LODY_TONBO_HOLD_IDLE_MS";
+    pub const GH_TOKEN: &str = "GH_TOKEN";
+    pub const GITHUB_TOKEN: &str = "GITHUB_TOKEN";
+}
+
+pub const DEFAULT_TONBO_HOLD_SOCKET: &str = "/run/tonbo-hold.sock";
+pub const DEFAULT_TONBO_HOLD_TTL_SECONDS: u64 = 300;
+pub const MIN_TONBO_HOLD_TTL_SECONDS: u64 = 60;
+pub const MAX_TONBO_HOLD_TTL_SECONDS: u64 = 3_600;
+pub const DEFAULT_TONBO_HOLD_IDLE_MS: u64 = 300_000;
+pub const DEFAULT_TONBO_HOLD_RENEW_INTERVAL_MS: u64 = 60_000;
+pub const MIN_TONBO_HOLD_RENEW_INTERVAL_MS: u64 = 15_000;
+pub const DEFAULT_TONBO_HOLD_REQUEST_TIMEOUT_MS: u64 = 5_000;
+
+pub const LOOPBACK_NO_PROXY_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+pub const DEFAULT_MAX_CONCURRENT_ACP_SESSION_STARTS: usize = 2;
+
+/// Resolved host supervisor identity passed by Electron or daemon runner via `LODY_SUPERVISOR_*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeSupervisorIdentity {
+    pub instance_id: String,
+    pub pid: u32,
+    pub launch_mode: String,
+}
+
+/// Mirrors `lody_ports::CHILD_CREDENTIAL_ENV_BLOCKLIST` (checked by a lody-entry test).
+pub const CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST: [&str; 14] = [
+    keys::ELECTRON_RUN_AS_NODE,
+    keys::LODY_APP_SERVER_HOST_SECRET,
+    keys::LODY_APP_SERVER_RUNNER_TOKEN,
+    "LODY_CLI_TOKEN",
+    "LODY_AGENT_SESSION_ID",
+    "LODY_ELECTRON_BOOTSTRAP",
+    keys::LODY_ELECTRON_SESSION_TOKEN,
+    "LODY_GIT_CRED_BROKER_STATE_FILE",
+    "LODY_GIT_CRED_BROKER_TOKEN",
+    "LODY_GIT_CRED_BROKER_URL",
+    "LODY_GIT_CRED_CONTEXT_TOKEN",
+    "LODY_MANAGED_GH_TOKEN_SHA256",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+];
+
+pub const CHILD_E2EE_ENV_PREFIX: &str = "LODY_E2EE_";
+pub const CHILD_E2EE_ENV_BLOCKLIST: [&str; 2] =
+    [keys::LODY_E2EE_DEV_CUSTODY, keys::LODY_E2EE_OFFER];
+
+pub fn is_blocked_child_env_key(key: &str) -> bool {
+    CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST.contains(&key)
+        || CHILD_E2EE_ENV_BLOCKLIST.contains(&key)
+        || key.to_ascii_uppercase().starts_with(CHILD_E2EE_ENV_PREFIX)
+}
+
+pub fn strip_blocked_child_env(env: &mut BTreeMap<String, String>) {
+    env.retain(|key, _| !is_blocked_child_env_key(key));
+}
+
+pub fn merge_loopback_no_proxy(upper: Option<&str>, lower: Option<&str>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for raw in [upper, lower].into_iter().flatten() {
+        for part in raw.split(',') {
+            let entry = part.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            if entry == "*" {
+                return "*".to_string();
+            }
+            let key = entry.to_ascii_lowercase();
+            if seen.insert(key) {
+                entries.push(entry.to_string());
+            }
+        }
+    }
+
+    for host in LOOPBACK_NO_PROXY_HOSTS {
+        if seen.insert(host.to_string()) {
+            entries.push(host.to_string());
+        }
+    }
+
+    entries.join(",")
+}
+
+pub fn apply_loopback_no_proxy(env: &mut BTreeMap<String, String>) {
+    let merged = merge_loopback_no_proxy(
+        env.get(keys::NO_PROXY).map(String::as_str),
+        env.get(keys::NO_PROXY_LOWER).map(String::as_str),
+    );
+    env.insert(keys::NO_PROXY.to_string(), merged.clone());
+    env.insert(keys::NO_PROXY_LOWER.to_string(), merged);
+}
+
+fn paths_match_executable(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallationPlatform {
+    Local,
+    Cloud,
+}
+
+impl InstallationPlatform {
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("local") => Ok(Self::Local),
+            Some("cloud") => Ok(Self::Cloud),
+            Some(other) => Err(format!(
+                "invalid {} value '{other}': expected 'local' or 'cloud'",
+                keys::LODY_PLATFORM
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Cloud => "cloud",
+        }
+    }
+
+    pub fn namespace(self) -> &'static str {
+        match self {
+            Self::Local => "lody-oss",
+            Self::Cloud => "lody",
+        }
+    }
+
+    pub fn data_directory_name(self) -> &'static str {
+        match self {
+            Self::Local => ".lody-oss",
+            Self::Cloud => ".lody",
+        }
+    }
+}
+
+/// Reads `XDG_RUNTIME_DIR` from the process environment if set and non-empty.
+pub fn xdg_runtime_dir() -> Option<PathBuf> {
+    std::env::var(keys::XDG_RUNTIME_DIR)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Reads `HOME` or `USERPROFILE` from the process environment.
+/// Reads `GH_TOKEN` or `GITHUB_TOKEN` from the process environment for host GitHub polling.
+pub fn github_env_token() -> Option<String> {
+    std::env::var(keys::GH_TOKEN)
+        .or_else(|_| std::env::var(keys::GITHUB_TOKEN))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Reads the user home directory (`HOME` or `USERPROFILE`) from the process environment.
+/// Better Auth session token Electron hands to a freshly spawned daemon so it can mint its own
+/// CLI credential on first login (mirrors TS `start.ts` `completeBootstrapLogin`).
+pub fn electron_session_token() -> Option<String> {
+    std::env::var(keys::LODY_ELECTRON_SESSION_TOKEN)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Explicit data directory and credential locations excluded from remote file listings.
+pub fn remote_sensitive_paths() -> (Option<PathBuf>, Vec<PathBuf>) {
+    const VARS: &[&str] = &[
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONFIG_FILE",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "KUBECONFIG",
+        "DOCKER_CONFIG",
+        "GNUPGHOME",
+        "SOPS_AGE_KEY_FILE",
+        "GH_CONFIG_DIR",
+        "PI_CODING_AGENT_DIR",
+    ];
+    let data_dir = std::env::var_os(keys::LODY_DATA_DIR)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut paths = Vec::new();
+    for value in VARS.iter().filter_map(std::env::var_os) {
+        paths.extend(std::env::split_paths(&value).filter(|p| !p.as_os_str().is_empty()));
+    }
+    (data_dir, paths)
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var(keys::HOME)
+        .or_else(|_| std::env::var(keys::USERPROFILE))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostEnv {
+    pub platform: InstallationPlatform,
+    pub home_dir: Option<PathBuf>,
+    pub data_dir: PathBuf,
+    pub is_default_data_dir: bool,
+    pub state_anchor_dir: Option<PathBuf>,
+    pub user_identity: String,
+    pub locks_dir_override: Option<PathBuf>,
+    pub runtime_base_url_override: Option<String>,
+    pub log_level: Option<String>,
+    pub log_trace: bool,
+    pub trace_events_path: Option<PathBuf>,
+    pub mcp_http_disabled: bool,
+    pub max_concurrent_acp_starts: usize,
+    pub electron_run_as_node: Option<String>,
+    pub auth_url: Option<String>,
+    pub auth_site_url: Option<String>,
+    pub server_url: Option<String>,
+    pub loro_streams_ws_enabled: bool,
+    pub loro_max_heap_mb: Option<u64>,
+    pub https_proxy: Option<String>,
+    pub no_proxy: Vec<String>,
+    pub e2ee_dev_custody: bool,
+    pub e2ee_offer_env: Option<String>,
+    pub e2ee_pre_health_barrier_file: Option<PathBuf>,
+    pub e2ee_wiping_barrier_file: Option<PathBuf>,
+    inherited_env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for HostEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_inherited: BTreeMap<&str, &str> = self
+            .inherited_env
+            .iter()
+            .map(|(k, v)| {
+                let display = if is_blocked_child_env_key(k) {
+                    "[REDACTED]"
+                } else {
+                    v.as_str()
+                };
+                (k.as_str(), display)
+            })
+            .collect();
+        f.debug_struct("HostEnv")
+            .field("platform", &self.platform)
+            .field("home_dir", &self.home_dir)
+            .field("data_dir", &self.data_dir)
+            .field("is_default_data_dir", &self.is_default_data_dir)
+            .field("state_anchor_dir", &self.state_anchor_dir)
+            .field("user_identity", &self.user_identity)
+            .field("locks_dir_override", &self.locks_dir_override)
+            .field("runtime_base_url_override", &self.runtime_base_url_override)
+            .field("log_level", &self.log_level)
+            .field("log_trace", &self.log_trace)
+            .field("trace_events_path", &self.trace_events_path)
+            .field("mcp_http_disabled", &self.mcp_http_disabled)
+            .field("max_concurrent_acp_starts", &self.max_concurrent_acp_starts)
+            .field("electron_run_as_node", &self.electron_run_as_node)
+            .field("auth_url", &self.auth_url)
+            .field("auth_site_url", &self.auth_site_url)
+            .field("server_url", &self.server_url)
+            .field("loro_streams_ws_enabled", &self.loro_streams_ws_enabled)
+            .field("loro_max_heap_mb", &self.loro_max_heap_mb)
+            .field("https_proxy", &self.https_proxy)
+            .field("no_proxy", &self.no_proxy)
+            .field("e2ee_dev_custody", &self.e2ee_dev_custody)
+            .field(
+                "e2ee_offer_env",
+                &self.e2ee_offer_env.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("inherited_env", &redacted_inherited)
+            .finish()
+    }
+}
+
+impl HostEnv {
+    pub fn from_process() -> Result<Self, String> {
+        let mut inherited: BTreeMap<String, String> = std::env::vars().collect();
+        let mut env = Self::from_lookup(|key| inherited.get(key).cloned())?;
+        inherited.retain(|key, _| !key.to_ascii_uppercase().starts_with(CHILD_E2EE_ENV_PREFIX));
+        env.inherited_env = inherited;
+        Ok(env)
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let trimmed = |key: &str| {
+            lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+
+        let platform = InstallationPlatform::parse(trimmed(keys::LODY_PLATFORM).as_deref())?;
+        let home_dir = trimmed(keys::HOME)
+            .or_else(|| trimmed(keys::USERPROFILE))
+            .map(PathBuf::from);
+
+        let explicit_data_dir = trimmed(keys::LODY_DATA_DIR);
+        let is_default_data_dir = explicit_data_dir.is_none();
+        let data_dir = match explicit_data_dir {
+            Some(explicit) => PathBuf::from(explicit),
+            None => match &home_dir {
+                Some(home) => home.join(platform.data_directory_name()),
+                None => PathBuf::from(platform.data_directory_name()),
+            },
+        };
+
+        let state_anchor_dir = if cfg!(windows) {
+            trimmed(keys::LOCALAPPDATA)
+                .map(PathBuf::from)
+                .or_else(|| home_dir.as_ref().map(|h| h.join("AppData").join("Local")))
+                .map(|base| base.join(platform.namespace()))
+        } else {
+            trimmed(keys::XDG_STATE_HOME)
+                .map(PathBuf::from)
+                .or_else(|| home_dir.as_ref().map(|h| h.join(".local").join("state")))
+                .map(|base| base.join(platform.namespace()))
+        };
+
+        let user_identity = trimmed(keys::USER)
+            .or_else(|| trimmed(keys::USERNAME))
+            .or_else(|| home_dir.as_ref().map(|h| h.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "local".to_string())
+            .trim()
+            .to_ascii_lowercase();
+
+        let locks_dir_override = trimmed(keys::LODY_LOCKS_DIR).map(PathBuf::from);
+        let runtime_base_url_override = trimmed(keys::LODY_RUNTIME_BASE_URL);
+        let log_level = trimmed(keys::LODY_LOG_LEVEL);
+        let log_trace = trimmed(keys::LODY_LOG_TRACE)
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let trace_events_path = trimmed(keys::LODY_TRACE_EVENTS_PATH).map(PathBuf::from);
+        let mcp_http_disabled = trimmed(keys::LODY_MCP_HTTP_DISABLED)
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let max_concurrent_acp_starts = trimmed(keys::LODY_MAX_CONCURRENT_ACP_SESSION_STARTS)
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_ACP_SESSION_STARTS);
+        let electron_run_as_node = trimmed(keys::ELECTRON_RUN_AS_NODE);
+        let (auth_url, auth_site_url, server_url) = match platform {
+            InstallationPlatform::Local => (None, None, None),
+            InstallationPlatform::Cloud => (
+                trimmed(keys::LODY_AUTH_URL),
+                trimmed(keys::LODY_AUTH_SITE_URL),
+                trimmed(keys::LODY_SERVER_URL),
+            ),
+        };
+        let loro_streams_ws_enabled = trimmed(keys::LODY_LORO_STREAMS_WS_ENABLED)
+            .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+            .unwrap_or(true);
+        let loro_max_heap_mb =
+            trimmed(keys::LODY_LORO_WASM_MAX_HEAP_MB).and_then(|v| v.parse::<u64>().ok());
+        let e2ee_dev_custody = trimmed(keys::LODY_E2EE_DEV_CUSTODY)
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
+        let e2ee_offer_env = trimmed(keys::LODY_E2EE_OFFER);
+        let e2ee_pre_health_barrier_file =
+            trimmed(keys::LODY_E2EE_PRE_HEALTH_BARRIER_FILE).map(PathBuf::from);
+        let e2ee_wiping_barrier_file =
+            trimmed(keys::LODY_E2EE_WIPING_BARRIER_FILE).map(PathBuf::from);
+
+        let https_proxy = trimmed(keys::HTTPS_PROXY)
+            .or_else(|| trimmed(keys::HTTPS_PROXY_LOWER))
+            .or_else(|| trimmed(keys::HTTP_PROXY))
+            .or_else(|| trimmed(keys::HTTP_PROXY_LOWER))
+            .or_else(|| trimmed(keys::ALL_PROXY))
+            .or_else(|| trimmed(keys::ALL_PROXY_LOWER));
+
+        let merged_no_proxy = merge_loopback_no_proxy(
+            trimmed(keys::NO_PROXY).as_deref(),
+            trimmed(keys::NO_PROXY_LOWER).as_deref(),
+        );
+        let no_proxy = merged_no_proxy
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+
+        let mut inherited_env = BTreeMap::new();
+        for key in [
+            keys::HOME,
+            keys::USERPROFILE,
+            keys::USER,
+            keys::USERNAME,
+            keys::SHELL,
+            keys::COMSPEC,
+            keys::COLORTERM,
+            keys::ELECTRON_RUN_AS_NODE,
+            keys::HTTPS_PROXY,
+            keys::HTTPS_PROXY_LOWER,
+            keys::HTTP_PROXY,
+            keys::HTTP_PROXY_LOWER,
+            keys::ALL_PROXY,
+            keys::ALL_PROXY_LOWER,
+            keys::NO_PROXY,
+            keys::NO_PROXY_LOWER,
+        ] {
+            if let Some(val) = lookup(key) {
+                inherited_env.insert(key.to_string(), val);
+            }
+        }
+
+        Ok(Self {
+            platform,
+            home_dir,
+            data_dir,
+            is_default_data_dir,
+            state_anchor_dir,
+            user_identity,
+            locks_dir_override,
+            runtime_base_url_override,
+            log_level,
+            log_trace,
+            trace_events_path,
+            mcp_http_disabled,
+            max_concurrent_acp_starts,
+            electron_run_as_node,
+            auth_url,
+            auth_site_url,
+            server_url,
+            loro_streams_ws_enabled,
+            loro_max_heap_mb,
+            https_proxy,
+            no_proxy,
+            e2ee_dev_custody,
+            e2ee_offer_env,
+            e2ee_pre_health_barrier_file,
+            e2ee_wiping_barrier_file,
+            inherited_env,
+        })
+    }
+
+    pub fn locks_dir(&self, effective_data_dir: &Path) -> PathBuf {
+        self.locks_dir_override
+            .clone()
+            .unwrap_or_else(|| effective_data_dir.join("locks"))
+    }
+
+    pub fn os_platform_tag() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "darwin"
+        } else if cfg!(target_os = "windows") {
+            "win32"
+        } else if cfg!(target_os = "linux") {
+            "linux"
+        } else {
+            "other"
+        }
+    }
+
+    pub fn shell_command(&self) -> (String, Vec<String>) {
+        if cfg!(windows) {
+            let program = self
+                .inherited_env
+                .get(keys::COMSPEC)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("powershell.exe")
+                .to_string();
+            (program, Vec::new())
+        } else {
+            let program = self
+                .inherited_env
+                .get(keys::SHELL)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/bin/sh")
+                .to_string();
+            (program, vec!["-l".to_string()])
+        }
+    }
+
+    pub fn agent_spawn_env(
+        &self,
+        command: &Path,
+        current_exe: Option<&Path>,
+    ) -> BTreeMap<String, String> {
+        let mut env = self.inherited_env.clone();
+        strip_blocked_child_env(&mut env);
+        if let (Some(exe), Some(flag)) = (current_exe, &self.electron_run_as_node)
+            && paths_match_executable(command, exe)
+        {
+            env.insert(keys::ELECTRON_RUN_AS_NODE.to_string(), flag.clone());
+        }
+        apply_loopback_no_proxy(&mut env);
+        env
+    }
+
+    /// Parses validated supervisor metadata matching TS `resolveLocalSupervisorIdentity`.
+    pub fn local_supervisor_identity(&self) -> Option<RuntimeSupervisorIdentity> {
+        let daemon_supervised = self
+            .inherited_env
+            .get("LODY_DAEMON_SUPERVISED")
+            .is_some_and(|v| v == "1");
+        let electron_supervised = self
+            .inherited_env
+            .get("LODY_ELECTRON_BOOTSTRAP")
+            .is_some_and(|v| v == "1");
+        if daemon_supervised == electron_supervised {
+            return None;
+        }
+        let launch_mode = if daemon_supervised {
+            "daemon"
+        } else {
+            "electron"
+        };
+        if self
+            .inherited_env
+            .get("LODY_SUPERVISOR_CONTRACT")
+            .map(String::as_str)
+            != Some("3")
+        {
+            return None;
+        }
+        let instance_id = self
+            .inherited_env
+            .get("LODY_SUPERVISOR_INSTANCE_ID")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let pid = self
+            .inherited_env
+            .get("LODY_SUPERVISOR_PID")
+            .map(|s| s.trim())
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&p| p > 0)?;
+        let token = self
+            .inherited_env
+            .get("LODY_SUPERVISOR_TOKEN")
+            .map(|s| s.trim())?;
+        if token.len() < 32 {
+            return None;
+        }
+        Some(RuntimeSupervisorIdentity {
+            instance_id,
+            pid,
+            launch_mode: launch_mode.to_string(),
+        })
+    }
+
+    /// Whether terminal ANSI colors are permitted by `NO_COLOR` and `TERM`.
+    #[must_use]
+    pub fn terminal_color_allowed(&self) -> bool {
+        if self.inherited_env.contains_key(keys::NO_COLOR) {
+            return false;
+        }
+        self.inherited_env.get(keys::TERM).map(String::as_str) != Some("dumb")
+    }
+
+    pub fn automation_command_env(&self) -> BTreeMap<String, String> {
+        let mut env = self.inherited_env.clone();
+        strip_blocked_child_env(&mut env);
+        apply_loopback_no_proxy(&mut env);
+        env
+    }
+
+    pub fn sanitized_terminal_env(&self, session_id: &str) -> BTreeMap<String, String> {
+        let mut env = self.inherited_env.clone();
+        strip_blocked_child_env(&mut env);
+        apply_loopback_no_proxy(&mut env);
+        env.insert(keys::TERM.to_string(), "xterm-256color".to_string());
+        let colorterm = env
+            .get(keys::COLORTERM)
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| "truecolor".to_string());
+        env.insert(keys::COLORTERM.to_string(), colorterm);
+        env.insert(keys::FORCE_COLOR.to_string(), "1".to_string());
+        env.insert(keys::LODY_SESSION_ID.to_string(), session_id.to_string());
+        env.insert(
+            keys::LODY_WORKSPACE_SESSION_ID.to_string(),
+            session_id.to_string(),
+        );
+        env
+    }
+
+    pub fn mcp_stdio_spawn_env(
+        &self,
+        effective_data_dir: &Path,
+        session_id: &str,
+        workspace_id: &str,
+        machine_id: &str,
+        workdir: &Path,
+        socket_path_override: Option<&Path>,
+    ) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        for key in [
+            keys::HOME,
+            keys::USERPROFILE,
+            keys::XDG_STATE_HOME,
+            keys::LOCALAPPDATA,
+        ] {
+            if let Some(val) = self.inherited_env.get(key).filter(|s| !s.trim().is_empty()) {
+                env.insert(key.to_string(), val.clone());
+            }
+        }
+        if let Some(flag) = &self.electron_run_as_node {
+            env.insert(keys::ELECTRON_RUN_AS_NODE.to_string(), flag.clone());
+        }
+        env.insert(
+            keys::LODY_PLATFORM.to_string(),
+            self.platform.as_str().to_string(),
+        );
+        env.insert(
+            keys::LODY_DATA_DIR.to_string(),
+            effective_data_dir.to_string_lossy().into_owned(),
+        );
+        if self.platform == InstallationPlatform::Cloud {
+            if let Some(url) = &self.auth_url {
+                env.insert(keys::LODY_AUTH_URL.to_string(), url.clone());
+            }
+            if let Some(url) = &self.auth_site_url {
+                env.insert(keys::LODY_AUTH_SITE_URL.to_string(), url.clone());
+            }
+            if let Some(url) = &self.server_url {
+                env.insert(keys::LODY_SERVER_URL.to_string(), url.clone());
+            }
+        }
+        if let Some(sock) = socket_path_override {
+            env.insert(
+                keys::LODY_MCP_SOCKET_PATH.to_string(),
+                sock.to_string_lossy().into_owned(),
+            );
+        }
+        env.insert(
+            keys::LODY_MCP_SESSION_ID.to_string(),
+            session_id.to_string(),
+        );
+        env.insert(
+            keys::LODY_MCP_WORKSPACE_ID.to_string(),
+            workspace_id.to_string(),
+        );
+        env.insert(
+            keys::LODY_MCP_MACHINE_ID.to_string(),
+            machine_id.to_string(),
+        );
+        env.insert(
+            keys::LODY_MCP_WORKDIR.to_string(),
+            workdir.to_string_lossy().into_owned(),
+        );
+        apply_loopback_no_proxy(&mut env);
+        env
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpStdioEnv {
+    pub session_id: String,
+    pub workspace_id: String,
+    pub machine_id: String,
+    pub workdir: String,
+    pub socket_path_override: Option<PathBuf>,
+}
+
+impl McpStdioEnv {
+    pub fn from_process() -> Result<Self, String> {
+        let fallback_workdir = std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        Self::from_lookup(|key| std::env::var(key).ok(), fallback_workdir.as_deref())
+    }
+
+    pub fn from_lookup<F>(lookup: F, fallback_workdir: Option<&str>) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let trimmed = |key: &str| {
+            lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty() && !v.contains('\0'))
+        };
+
+        let session_id = trimmed(keys::LODY_MCP_SESSION_ID)
+            .or_else(|| trimmed(keys::LODY_SESSION_ID))
+            .ok_or_else(|| format!("missing {}", keys::LODY_MCP_SESSION_ID))?;
+        let workspace_id = trimmed(keys::LODY_MCP_WORKSPACE_ID)
+            .ok_or_else(|| format!("missing {}", keys::LODY_MCP_WORKSPACE_ID))?;
+        let machine_id = trimmed(keys::LODY_MCP_MACHINE_ID)
+            .ok_or_else(|| format!("missing {}", keys::LODY_MCP_MACHINE_ID))?;
+        let workdir = trimmed(keys::LODY_MCP_WORKDIR)
+            .or_else(|| {
+                fallback_workdir
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains('\0'))
+                    .map(ToOwned::to_owned)
+            })
+            .ok_or_else(|| format!("missing {}", keys::LODY_MCP_WORKDIR))?;
+        let socket_path_override = trimmed(keys::LODY_MCP_SOCKET_PATH).map(PathBuf::from);
+
+        Ok(Self {
+            session_id,
+            workspace_id,
+            machine_id,
+            workdir,
+            socket_path_override,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppServerEnv {
+    pub host_secret: Option<String>,
+    pub runner_token: Option<String>,
+    pub listen_endpoint: Option<String>,
+}
+
+impl AppServerEnv {
+    pub fn from_process() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let trimmed = |key: &str| {
+            lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty() && !v.contains('\0'))
+        };
+        Self {
+            host_secret: trimmed(keys::LODY_APP_SERVER_HOST_SECRET),
+            runner_token: trimmed(keys::LODY_APP_SERVER_RUNNER_TOKEN),
+            listen_endpoint: trimmed(keys::LODY_APP_SERVER_SOCKET),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeTestEnv {
+    pub permission_timeout_ms: Option<u64>,
+}
+
+impl RuntimeTestEnv {
+    pub fn from_process() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let permission_timeout_ms = lookup(keys::LODY_TEST_PERMISSION_TIMEOUT_MS)
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0);
+        Self {
+            permission_timeout_ms,
+        }
+    }
+}
+
+/// Opt-in settings for the connected daemon Meta pressure benchmark.
+pub struct MetaPressureEnv {
+    pub sessions: usize,
+    pub updates: usize,
+    pub daemon_bin: Option<PathBuf>,
+    pub scripted_acp_bin: Option<PathBuf>,
+    pub enforce: bool,
+    pub max_cpu_ms: Option<u64>,
+}
+
+impl MetaPressureEnv {
+    pub fn from_process() -> Self {
+        let number = |key: &str| {
+            std::env::var_os(key).map(|raw| {
+                raw.to_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or_else(|| panic!("invalid {key}"))
+            })
+        };
+        let sessions = number("BENCH_SESSIONS").unwrap_or(4000);
+        let updates = number("BENCH_UPDATES").unwrap_or(12);
+        assert!(
+            (1..=50_000).contains(&sessions),
+            "BENCH_SESSIONS must be in 1..=50000"
+        );
+        assert!(
+            (1..=sessions).contains(&updates),
+            "BENCH_UPDATES must be in 1..=BENCH_SESSIONS"
+        );
+        let enforce = number("BENCH_ENFORCE").unwrap_or(0);
+        assert!(enforce <= 1, "BENCH_ENFORCE must be 0 or 1");
+        Self {
+            sessions: sessions as usize,
+            updates: updates as usize,
+            daemon_bin: std::env::var_os("BENCH_DAEMON_BIN").map(PathBuf::from),
+            scripted_acp_bin: std::env::var_os("BENCH_SCRIPTED_ACP_BIN").map(PathBuf::from),
+            enforce: enforce == 1,
+            max_cpu_ms: number("BENCH_MAX_CPU_MS"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConformanceEnv {
+    pub single_bin: Option<String>,
+    pub baseline_bin: Option<String>,
+    pub candidate_bin: Option<String>,
+}
+
+impl ConformanceEnv {
+    pub fn from_process() -> Self {
+        let trimmed = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            single_bin: trimmed(keys::LODY_CONFORMANCE_BIN),
+            baseline_bin: trimmed(keys::LODY_CONFORMANCE_BASELINE_BIN),
+            candidate_bin: trimmed(keys::LODY_CONFORMANCE_CANDIDATE_BIN),
+        }
+    }
+}
+
+pub fn clamp_tonbo_hold_ttl_seconds(value: f64) -> u64 {
+    if !value.is_finite() {
+        return DEFAULT_TONBO_HOLD_TTL_SECONDS;
+    }
+    let rounded = value.round();
+    if rounded <= MIN_TONBO_HOLD_TTL_SECONDS as f64 {
+        MIN_TONBO_HOLD_TTL_SECONDS
+    } else if rounded >= MAX_TONBO_HOLD_TTL_SECONDS as f64 {
+        MAX_TONBO_HOLD_TTL_SECONDS
+    } else {
+        rounded as u64
+    }
+}
+
+pub fn resolve_tonbo_hold_renew_interval_ms(ttl_seconds: u64) -> u64 {
+    let clamped = ttl_seconds.clamp(MIN_TONBO_HOLD_TTL_SECONDS, MAX_TONBO_HOLD_TTL_SECONDS);
+    let third_ms = clamped.saturating_mul(1_000) / 3;
+    third_ms.clamp(
+        MIN_TONBO_HOLD_RENEW_INTERVAL_MS,
+        DEFAULT_TONBO_HOLD_RENEW_INTERVAL_MS,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TonboHoldEnv {
+    pub socket_path: PathBuf,
+    pub ttl_seconds: u64,
+    pub idle_window_ms: u64,
+}
+
+impl Default for TonboHoldEnv {
+    fn default() -> Self {
+        Self {
+            socket_path: PathBuf::from(DEFAULT_TONBO_HOLD_SOCKET),
+            ttl_seconds: DEFAULT_TONBO_HOLD_TTL_SECONDS,
+            idle_window_ms: DEFAULT_TONBO_HOLD_IDLE_MS,
+        }
+    }
+}
+
+impl TonboHoldEnv {
+    pub fn from_process() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let trimmed = |key: &str| {
+            lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let socket_path = trimmed(keys::LODY_TONBO_HOLD_SOCKET)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_TONBO_HOLD_SOCKET));
+        let ttl_seconds = trimmed(keys::LODY_TONBO_HOLD_TTL_SECONDS)
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .map(clamp_tonbo_hold_ttl_seconds)
+            .unwrap_or(DEFAULT_TONBO_HOLD_TTL_SECONDS);
+        let idle_window_ms = trimmed(keys::LODY_TONBO_HOLD_IDLE_MS)
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| {
+                let rounded = v.round();
+                if rounded >= u64::MAX as f64 {
+                    u64::MAX
+                } else {
+                    rounded as u64
+                }
+            })
+            .unwrap_or(DEFAULT_TONBO_HOLD_IDLE_MS);
+        Self {
+            socket_path,
+            ttl_seconds,
+            idle_window_ms,
+        }
+    }
+}
+
+/// Ordinary remote reads default on. An explicit value other than 1 disables them.
+pub fn code_collab_v3_streams_read_enabled() -> bool {
+    streams_read_enabled(std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_READ).as_deref())
+}
+
+fn streams_read_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v == "1")
+}
+
+/// Saves additionally require an explicit opt-in on a read-enabled host.
+pub fn code_collab_v3_streams_save_enabled() -> bool {
+    code_collab_v3_streams_read_enabled()
+        && std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_SAVE).as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+}
+
+/// Managed hosts opt in explicitly. A cloud account or a Tonbo socket alone is insufficient.
+pub fn is_managed_cloud_host() -> bool {
+    managed_cloud_host(std::env::var(keys::LODY_MACHINE_HOST_TYPE).ok().as_deref())
+}
+
+fn managed_cloud_host(raw: Option<&str>) -> bool {
+    raw.map(str::trim) == Some("cloud")
+}
+
+/// Returns `true` when `LODY_SCHEDULES_DISABLED=1` disables schedule execution on this host.
+pub fn schedules_disabled_from_process() -> bool {
+    std::env::var(keys::LODY_SCHEDULES_DISABLED).as_deref() == Ok("1")
+}
+
+/// Isolate a managed checkout from ambient Git auth, URL rewriting and trace sinks.
+pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for key in [
+        "PATH",
+        "SystemRoot",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "LANG",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            env.insert(key.to_string(), value);
+        }
+    }
+    env.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
+    env.insert(
+        "GIT_CONFIG_GLOBAL".into(),
+        if cfg!(windows) { "NUL" } else { "/dev/null" }.into(),
+    );
+    env.insert("GIT_ALLOW_PROTOCOL".into(), "https".into());
+    env.insert("GIT_CONFIG_COUNT".into(), "1".into());
+    env.insert(
+        "GIT_CONFIG_KEY_0".into(),
+        format!("http.https://github.com/{repository}.git.extraHeader"),
+    );
+    env.insert("GIT_CONFIG_VALUE_0".into(), header);
+    env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_streams_reads_default_on_but_respect_explicit_disable() {
+        assert!(streams_read_enabled(None));
+        assert!(streams_read_enabled(Some("1".as_ref())));
+        for value in ["0", "", " 1", "true", "invalid"] {
+            assert!(!streams_read_enabled(Some(value.as_ref())));
+        }
+    }
+
+    #[test]
+    fn managed_cloud_host_requires_explicit_ts_compatible_opt_in() {
+        assert!(managed_cloud_host(Some(" cloud ")));
+        for raw in [None, Some(""), Some("user"), Some("Cloud"), Some("1")] {
+            assert!(!managed_cloud_host(raw));
+        }
+    }
+
+    #[test]
+    fn managed_git_auth_is_transient_and_exactly_repo_scoped() {
+        let env = github_checkout_env("example/project", "Authorization: Basic synthetic".into());
+        let probe = |target: &str| {
+            std::process::Command::new("git")
+                .env_clear()
+                .envs(&env)
+                .args(["config", "--get-urlmatch", "http.extraHeader", target])
+                .output()
+                .unwrap()
+        };
+        let result = probe("https://github.com/example/project.git");
+        assert!(result.status.success());
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap().trim(),
+            "Authorization: Basic synthetic"
+        );
+        assert!(
+            !probe("https://github.com/example/other.git")
+                .status
+                .success()
+        );
+        assert!(
+            !probe("https://example.invalid/example/project.git")
+                .status
+                .success()
+        );
+    }
+
+    #[test]
+    fn mcp_stdio_env_clears_cloud_endpoints_in_local_mode_and_omits_credentials() {
+        let mut raw = BTreeMap::new();
+        raw.insert(keys::LODY_PLATFORM.to_string(), "local".to_string());
+        raw.insert(keys::HOME.to_string(), "/Users/alice".to_string());
+        raw.insert(
+            keys::LODY_SERVER_URL.to_string(),
+            "https://api.lody.ai".to_string(),
+        );
+        raw.insert(
+            keys::LODY_AUTH_URL.to_string(),
+            "https://auth.lody.ai".to_string(),
+        );
+        raw.insert("GH_TOKEN".to_string(), "ghp_secret".to_string());
+        raw.insert("LODY_CLI_TOKEN".to_string(), "cli_secret".to_string());
+
+        let host_env = HostEnv::from_lookup(|k| raw.get(k).cloned()).unwrap();
+        let child_env = host_env.mcp_stdio_spawn_env(
+            Path::new("/Users/alice/.lody-oss"),
+            "sess-1",
+            "local",
+            "machine-1",
+            Path::new("/Users/alice/repo"),
+            Some(Path::new("/tmp/custom-control.sock")),
+        );
+
+        assert_eq!(
+            child_env.get(keys::LODY_PLATFORM).map(String::as_str),
+            Some("local")
+        );
+        assert!(!child_env.contains_key(keys::LODY_SERVER_URL));
+        assert!(!child_env.contains_key(keys::LODY_AUTH_URL));
+        assert!(!child_env.contains_key("GH_TOKEN"));
+        assert!(!child_env.contains_key("LODY_CLI_TOKEN"));
+        assert_eq!(
+            child_env
+                .get(keys::LODY_MCP_SOCKET_PATH)
+                .map(String::as_str),
+            Some("/tmp/custom-control.sock")
+        );
+
+        let parsed = McpStdioEnv::from_lookup(|k| child_env.get(k).cloned(), None).unwrap();
+        assert_eq!(parsed.session_id, "sess-1");
+        assert_eq!(parsed.workspace_id, "local");
+        assert_eq!(parsed.machine_id, "machine-1");
+        assert_eq!(parsed.workdir, "/Users/alice/repo");
+        assert_eq!(
+            parsed.socket_path_override,
+            Some(PathBuf::from("/tmp/custom-control.sock"))
+        );
+    }
+
+    #[test]
+    fn e2ee_env_parsing_redacts_debug_and_strips_child_process_environments() {
+        let raw_offer = "offer-secret-token-xyz-123";
+        let mut raw = BTreeMap::new();
+        raw.insert(keys::HOME.to_string(), "/Users/alice".to_string());
+        raw.insert(keys::LODY_E2EE_DEV_CUSTODY.to_string(), "1".to_string());
+        raw.insert(
+            keys::LODY_E2EE_OFFER.to_string(),
+            format!("  {raw_offer}  "),
+        );
+
+        let mut host_env = HostEnv::from_lookup(|k| raw.get(k).cloned()).unwrap();
+        assert!(host_env.e2ee_dev_custody);
+        assert_eq!(host_env.e2ee_offer_env.as_deref(), Some(raw_offer));
+
+        // Seed inherited_env as HostEnv::from_process() would when LODY_E2EE_* is present.
+        host_env
+            .inherited_env
+            .insert(keys::LODY_E2EE_DEV_CUSTODY.to_string(), "1".to_string());
+        host_env
+            .inherited_env
+            .insert(keys::LODY_E2EE_OFFER.to_string(), raw_offer.to_string());
+        host_env.inherited_env.insert(
+            "LODY_E2EE_CUSTOM_CREDENTIAL".to_string(),
+            "custom-secret".to_string(),
+        );
+        host_env.inherited_env.insert(
+            "lody_e2ee_lowercase_token".to_string(),
+            "lower-secret".to_string(),
+        );
+
+        let debug_output = format!("{host_env:?}");
+        assert!(!debug_output.contains(raw_offer));
+        assert!(!debug_output.contains("custom-secret"));
+        assert!(!debug_output.contains("lower-secret"));
+        assert!(debug_output.contains("[REDACTED]"));
+
+        for child_env in [
+            host_env.agent_spawn_env(Path::new("/usr/local/bin/claude"), None),
+            host_env.automation_command_env(),
+            host_env.sanitized_terminal_env("sess-e2ee"),
+            host_env.mcp_stdio_spawn_env(
+                Path::new("/Users/alice/.lody-oss"),
+                "sess-e2ee",
+                "ws-1",
+                "m-1",
+                Path::new("/Users/alice/repo"),
+                None,
+            ),
+        ] {
+            assert!(!child_env.contains_key(keys::LODY_E2EE_DEV_CUSTODY));
+            assert!(!child_env.contains_key(keys::LODY_E2EE_OFFER));
+            assert!(!child_env.contains_key("LODY_E2EE_CUSTOM_CREDENTIAL"));
+            assert!(!child_env.contains_key("lody_e2ee_lowercase_token"));
+        }
+
+        // Only exact "1" or "true" (after trimming) enables e2ee_dev_custody.
+        for (raw_val, expected) in [
+            ("1", true),
+            ("true", true),
+            (" true ", true),
+            ("TRUE", false),
+            ("yes", false),
+            ("0", false),
+            ("false", false),
+            ("", false),
+        ] {
+            let vars = BTreeMap::from([(keys::LODY_E2EE_DEV_CUSTODY.to_string(), raw_val.into())]);
+            let parsed = HostEnv::from_lookup(|k| vars.get(k).cloned()).unwrap();
+            assert_eq!(parsed.e2ee_dev_custody, expected, "raw_val={raw_val:?}");
+        }
+
+        let unset = HostEnv::from_lookup(|_| None).unwrap();
+        assert!(!unset.e2ee_dev_custody);
+        assert_eq!(unset.e2ee_offer_env, None);
+    }
+
+    #[test]
+    fn tonbo_hold_env_resolves_socket_clamped_ttl_and_idle_window() {
+        let empty = TonboHoldEnv::from_lookup(|_| None);
+        assert_eq!(empty.socket_path, PathBuf::from(DEFAULT_TONBO_HOLD_SOCKET));
+        assert_eq!(empty.ttl_seconds, 300);
+        assert_eq!(empty.idle_window_ms, 300_000);
+
+        let custom = BTreeMap::from([
+            (
+                keys::LODY_TONBO_HOLD_SOCKET.to_string(),
+                "  /tmp/custom.sock  ".to_string(),
+            ),
+            (
+                keys::LODY_TONBO_HOLD_TTL_SECONDS.to_string(),
+                "15".to_string(),
+            ),
+            (
+                keys::LODY_TONBO_HOLD_IDLE_MS.to_string(),
+                "120000".to_string(),
+            ),
+        ]);
+        let parsed = TonboHoldEnv::from_lookup(|k| custom.get(k).cloned());
+        assert_eq!(parsed.socket_path, PathBuf::from("/tmp/custom.sock"));
+        assert_eq!(parsed.ttl_seconds, 60);
+        assert_eq!(parsed.idle_window_ms, 120_000);
+
+        let upper = BTreeMap::from([
+            (
+                keys::LODY_TONBO_HOLD_TTL_SECONDS.to_string(),
+                "9999".to_string(),
+            ),
+            (keys::LODY_TONBO_HOLD_IDLE_MS.to_string(), "-10".to_string()),
+        ]);
+        let parsed_upper = TonboHoldEnv::from_lookup(|k| upper.get(k).cloned());
+        assert_eq!(parsed_upper.ttl_seconds, 3600);
+        assert_eq!(parsed_upper.idle_window_ms, 300_000);
+
+        let bad = BTreeMap::from([(
+            keys::LODY_TONBO_HOLD_TTL_SECONDS.to_string(),
+            "not-a-number".to_string(),
+        )]);
+        assert_eq!(
+            TonboHoldEnv::from_lookup(|k| bad.get(k).cloned()).ttl_seconds,
+            300
+        );
+        assert_eq!(resolve_tonbo_hold_renew_interval_ms(60), 20_000);
+        assert_eq!(resolve_tonbo_hold_renew_interval_ms(300), 60_000);
+    }
+}

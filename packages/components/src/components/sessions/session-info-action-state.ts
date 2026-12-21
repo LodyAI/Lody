@@ -1,7 +1,9 @@
 import type {
+  GitHostKind,
+  PrStatus,
+  SessionAutoDeliveryState,
   SessionPullRequestCiState,
   SessionPullRequestMergeState,
-  PrStatus,
 } from '@lody/shared';
 
 export type SessionInfoBarGitHubActionId =
@@ -12,7 +14,7 @@ export type SessionInfoBarGitHubActionId =
   | 'resolve-conflicts'
   | 'ready-for-review'
   | 'merge'
-  | 'auto-deliver';
+  | 'merge-when-ready';
 
 const SESSION_TURN_GITHUB_ACTION_IDS = new Set<SessionInfoBarGitHubActionId>([
   'create-pr',
@@ -41,14 +43,12 @@ export function resolveSessionInfoBarGitHubActionIds({
   prCiState,
   prMergeState,
   prStatus,
-  canAutoDeliver = false,
+  prMergeQueueEnabled = false,
+  prQueuedForMerge = false,
+  prAutoMergeEnabled = false,
+  canEnableAutoMerge = false,
 }: {
   canShowGitHubActions: boolean;
-  /**
-   * Auto delivery can be started here: the Session's automation settings are
-   * reachable, the workspace observes PRs, and it is not already on.
-   */
-  canAutoDeliver?: boolean;
   /** Direct GitHub mutation API is available, independently of summary observation. */
   canMutatePr: boolean;
   hasExistingPr: boolean;
@@ -65,6 +65,14 @@ export function resolveSessionInfoBarGitHubActionIds({
   prCiState?: SessionPullRequestCiState | null;
   prMergeState?: SessionPullRequestMergeState | null;
   prStatus?: PrStatus | null;
+  /** Target base branch has a GitHub merge queue enabled. */
+  prMergeQueueEnabled?: boolean;
+  /** PR is already in a GitHub merge queue. */
+  prQueuedForMerge?: boolean;
+  /** PR already has GitHub auto-merge ("Merge when ready") enabled. */
+  prAutoMergeEnabled?: boolean;
+  /** Viewer can enable GitHub auto-merge ("Merge when ready") on this PR. */
+  canEnableAutoMerge?: boolean;
 }): SessionInfoBarGitHubActionId[] {
   if (!canShowGitHubActions || isAgentBusy) return [];
 
@@ -102,13 +110,20 @@ export function resolveSessionInfoBarGitHubActionIds({
       actions.push('fix-ci-errors');
     }
     // Offer Merge whenever GitHub would accept it: clean, or unstable (checks
-    // still running or failing but not required). Blocked and behind need
-    // branch protection cleared first; dirty needs the conflicts resolved.
-    if (canMutatePr && (prMergeState === 'c' || prMergeState === 'u')) {
-      actions.push('merge');
+    // still running or failing but not required). When blocked or behind, offer
+    // Merge when ready if the viewer can enable GitHub auto-merge. Skip both
+    // once the PR is already queued or armed for auto-merge.
+    if (canMutatePr && !prQueuedForMerge && !prAutoMergeEnabled) {
+      if (
+        prMergeState === 'c' ||
+        prMergeState === 'u' ||
+        (prMergeQueueEnabled && prMergeState === 'h')
+      ) {
+        actions.push('merge');
+      } else if (canEnableAutoMerge && (prMergeState === 'b' || prMergeState === 'h')) {
+        actions.push('merge-when-ready');
+      }
     }
-    // Last: handing the remaining steps to Lody never outranks doing one now.
-    if (canAutoDeliver) actions.push('auto-deliver');
     return actions;
   }
 
@@ -126,6 +141,62 @@ export function resolveSessionInfoBarGitHubActionIds({
   if (workspaceDirty) {
     actions.push('commit-and-push');
   }
-  if (hasChanges && canAutoDeliver) actions.push('auto-deliver');
   return actions;
+}
+
+/** Why the Auto delivery action is shown in the More menu but cannot be changed. */
+export type SessionInfoBarAutoDeliveryDisabledReason =
+  /** Encrypted workspaces run no PR poller, so the Host rejects the setting. */
+  | 'encrypted-workspace'
+  /** The machine that owns the Session's automation settings cannot be reached. */
+  | 'machine-unreachable';
+
+export type SessionInfoBarAutoDeliveryState =
+  | { available: true; active: boolean }
+  | {
+      available: false;
+      active: boolean;
+      disabledReason: SessionInfoBarAutoDeliveryDisabledReason;
+    };
+
+/**
+ * Resolves the Auto delivery entry inside the context stage's right-side More
+ * menu. Owns three invariants in one place:
+ * 1. Shown only for GitHub/GitLab repositories (even before a PR/MR or local
+ *    changes exist and while the agent works); omitted for other hosts or local repos.
+ * 2. When the owning machine is unreachable, non-merged synced `SessionMeta.autoDelivery`
+ *    is the fallback evidence that Auto delivery is currently on.
+ * 3. `encrypted-workspace` takes precedence over `machine-unreachable` because
+ *    encrypted workspaces always lack PR-poller automation settings.
+ */
+export function resolveSessionInfoBarAutoDeliveryAction({
+  canShowRemoteActions,
+  gitHostProvider,
+  continuationAutoDeliver,
+  autoDeliveryStatusState,
+  isEncryptedWorkspace,
+  settingsUnavailable,
+}: {
+  canShowRemoteActions: boolean;
+  gitHostProvider: GitHostKind | 'other' | null | undefined;
+  /** `null` while settings have not loaded or the owning machine is unreachable. */
+  continuationAutoDeliver: boolean | null;
+  autoDeliveryStatusState: SessionAutoDeliveryState | null;
+  isEncryptedWorkspace: boolean;
+  settingsUnavailable: boolean;
+}): SessionInfoBarAutoDeliveryState | null {
+  if (!canShowRemoteActions || (gitHostProvider !== 'github' && gitHostProvider !== 'gitlab')) {
+    return null;
+  }
+  const active =
+    continuationAutoDeliver !== null
+      ? continuationAutoDeliver
+      : autoDeliveryStatusState !== null && autoDeliveryStatusState !== 'merged';
+  if (isEncryptedWorkspace) {
+    return { available: false, active, disabledReason: 'encrypted-workspace' };
+  }
+  if (continuationAutoDeliver === null || settingsUnavailable) {
+    return { available: false, active, disabledReason: 'machine-unreachable' };
+  }
+  return { available: true, active };
 }

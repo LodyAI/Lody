@@ -4,6 +4,14 @@ Binding rules for this directory live in [AGENTS.md](AGENTS.md); this file keeps
 the reasoning behind them so the rules can stay short. It explains only the hooks
 that carry an invariant — the directory itself is the list of hooks.
 
+## Cloud Machine wake observations
+
+- The authenticated workspace host owns the reporter and all observations. Dispose both together;
+  a late reply or queued report cannot cross a host replacement, even for the same account.
+- A wake receipt does not prove the daemon is online. Count only a new, fresh machine heartbeat.
+  Turn timings belong to the exact session/user-turn pair assigned before dispatch; never guess
+  from the latest assistant response. Reporting must not delay wake or send.
+
 ## Workspace sync diagnostics
 
 `useWorkspaceSyncStuckReport` observes readiness without changing sync or retry
@@ -64,7 +72,10 @@ pending turns from synchronized history. A send whose attachments are still
 preparing, or one queued behind such a send in the same conversation, is held
 only in the runtime's in-memory `pendingSends` and written when ready. Nothing
 persists it: closing the page mid-upload loses it, and the page asks first.
-Archive and delete cancel held sends of their targets and join in-flight writes.
+Delete cancels held sends of its targets and joins in-flight writes. Archive commits
+its metadata first, then cancels and joins in the background and archives Tabs a
+joined creation commits late; restore first waits for or retries cleanup this runtime
+has not confirmed ([decision](../../../../.agents/notes/implemented/bug-fix/2026-10-22-archive-commits-before-cleanup.md)).
 See the [attachment draft Spec](../../../../specs/session-files.md).
 
 | Area                   | Entry point                                                                                                        | Responsibility                                                                             |
@@ -214,7 +225,12 @@ through its captured writer. UI projection lag cannot change the target set.
 Later-created Sessions fall outside that snapshot, and accepted writes are not
 rolled back after a later failure. Exact deletion and ordinary Tab close bypass
 discovery. The [relation Spec](../../../../specs/session-relations.md) owns cascade
-and failure semantics.
+and failure semantics. `setSessionParentConversation` enforces `assertCanManageSessions`,
+walks the candidate ancestor chain fresh through `runtime.repo.getDocMeta` via
+`resolveSessionTreeParentId` so stale UI caches cannot hide a cycle, validates with
+`validateSetParentConversation`, and writes explicit `null` for detach. `markSessionUnread`
+lifts `unreadMessageAt` alongside `lastReadAt` when marking a quiet Agent-consumed session
+unread, leaving `lastMessageAt` untouched so sidebar ordering does not jump.
 
 ## Default conversation draft
 
@@ -403,7 +419,9 @@ the payload no longer describes.
 ## Public PR reads
 
 `use-github-pr-identity.ts` keeps hosted repository identity separate from public
-read access. When a session association is unresolved, an anonymous GitHub metadata
+read access. When a session association is unresolved — or when viewing an
+unassociated PR whose workspace has no hosted token (`repo_not_linked`,
+`installation_not_found`, or `repo_not_authorized`) — an anonymous GitHub metadata
 request may establish a public repository ID for details, reviews and diffs. It
 never grants write access or mints a token. An existing numeric ID must still match;
 redirects, private repositories and failed probes retain the recoverable error.

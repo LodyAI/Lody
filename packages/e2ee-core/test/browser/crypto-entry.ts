@@ -22,11 +22,9 @@ export async function runBrowserCrypto() {
         const context: Public.EpochHpkeContext = {
           genesis: ok(Public.Bytes.genesisHash(bytes(v.genesis))),
           epoch: ok(Public.Bytes.epochNumber(v.epoch)),
-          sender: ok(Public.Bytes.signingPublicKey(bytes(v.sender))),
-          recipient: ok(Public.Bytes.signingPublicKey(bytes(v.recipient))),
+          sender: ok(Public.Bytes.deviceId(bytes(v.sender))),
+          recipient: ok(Public.Bytes.deviceId(bytes(v.recipient))),
         };
-        const message = Uint8Array.of(83, 77, 21);
-        const signature = yield* Public.signVerified(d, message);
         const opened = yield* Public.openEpochKeyHpke(d.encryption, d.enc, context, {
           enc: bytes(v.enc),
           ct: bytes(v.ct),
@@ -42,10 +40,9 @@ export async function runBrowserCrypto() {
           )
         );
         return {
-          wasm: Public.ed25519WasmActive(),
-          signatureValid: Result.isSuccess(
-            Public.verifySignature(d.publicKey.toBytes(), message, signature.toBytes())
-          ),
+          xwingWasm: Public.xwingHpkeWasmActive(),
+          wasmCryptoAvailable: Public.isWebAssemblyCryptoAvailable(),
+          publicKeyValid: Result.isSuccess(Public.Bytes.signingPublicKey(d.publicKey.toBytes())),
           original: hex(copyEpochKeyBytes(opened)),
           roundtrip: hex(copyEpochKeyBytes(roundtrip)),
           wrongAadRejected: Result.isFailure(wrong),
@@ -53,4 +50,41 @@ export async function runBrowserCrypto() {
       })
     )
   );
+}
+
+export async function runBrowserCryptoWithoutWasm() {
+  const v = vector.epoch;
+  const pubKey = bytes('d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a');
+  const importError = await Effect.runPromise(
+    Effect.scoped(
+      Effect.flip(
+        importBrowserDevice({
+          signingPrivate: bytes('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60'),
+          encryptionPrivate: bytes(v.skR),
+        })
+      )
+    )
+  );
+  const context: Public.EpochHpkeContext = {
+    genesis: ok(Public.Bytes.genesisHash(bytes(v.genesis))),
+    epoch: ok(Public.Bytes.epochNumber(v.epoch)),
+    sender: ok(Public.Bytes.deviceId(bytes(v.sender))),
+    recipient: ok(Public.Bytes.deviceId(bytes(v.recipient))),
+  };
+  const sealError = await Effect.runPromise(
+    Effect.flip(
+      Public.sealEpochKeyHpke(
+        ok(Public.Bytes.encryptionPublicKey(bytes(v.pkR))),
+        ok(Public.Bytes.epochKey(bytes(v.pt))),
+        context
+      )
+    )
+  );
+  return {
+    xwingWasm: Public.xwingHpkeWasmActive(),
+    wasmCryptoAvailable: Public.isWebAssemblyCryptoAvailable(),
+    importErrorCode: importError.code,
+    sealErrorCode: sealError.code,
+    publicKeyValid: Result.isSuccess(Public.Bytes.signingPublicKey(pubKey)),
+  };
 }

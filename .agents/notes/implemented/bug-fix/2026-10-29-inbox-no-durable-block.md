@@ -3,7 +3,6 @@
 Status: implemented
 Translation: current
 PR: [#2067](https://github.com/LodyAI/Lody/pull/2067)
-Supersedes: [Manual Inbox recovery](../../archived/bug-fix/2026-10-21-manual-inbox-recovery.md), [No-PID spawn resource identity](../../archived/bug-fix/2026-10-17-no-pid-spawn-resource-identity.md)
 
 [中文](2026-10-29-inbox-no-durable-block.zh.md)
 

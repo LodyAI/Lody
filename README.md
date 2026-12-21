@@ -5,26 +5,26 @@
     <a href="https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528">
         <img src="https://img.shields.io/badge/App_Store-0D96F6?logo=app-store&logoColor=white"/>
     </a>
-    <a href="https://lody.ai/download">
+    <a href="https://lody.ai/download/">
         <img src="https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=F0F0F0"/>
     </a>
-    <a href="https://lody.ai/download">
+    <a href="https://lody.ai/download/">
         <img src="https://custom-icon-badges.demolab.com/badge/Windows-0078D6?logo=windows11&logoColor=white"/>
     </a>
-    <a href="https://lody.ai/download">
+    <a href="https://lody.ai/download/">
         <img src="https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black"/>
     </a>
 </p>
 
 <p align="center">
-  <a href="https://lody.ai">
+  <a href="https://lody.ai/">
     <picture>
       <img src="./site-docs/public/icon-mac.png" width="128"/>
     </picture>
   </a>
 </p>
 <h1 align="center">
-<a href="https://lody.ai" alt="lody-site">Lody</a>
+<a href="https://lody.ai/" alt="lody-site">Lody</a>
 </h1>
 <p align="center">
   <b>English</b> | <a href="./README.zh-CN.md">简体中文</a>
@@ -40,7 +40,7 @@
     <b>Documentation</b>
   </a>
   |
-  <a href="https://lody.ai/docs/quickstart">
+  <a href="https://lody.ai/docs/quickstart/">
     <b>Getting Started</b>
   </a>
 </p>
@@ -73,26 +73,38 @@ Choose any connected machine when dispatching work from desktop, mobile, web, or
 
 ## Connect a machine
 
-Run Lody on a workstation, server, or cloud VM:
+Install Lody on a workstation, server, or cloud VM with the official installer.
+
+macOS / Linux:
 
 ```bash
-npx lody daemon start
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'
 ```
 
-The command opens a sign-in link, connects the machine to your workspace, and keeps it available for work dispatched from desktop, mobile, web, or CLI.
+Windows (PowerShell):
+
+```powershell
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable'
+```
+
+The installer needs no system Node.js: it downloads a SHA-256-verified Lody runtime with Node.js included, installs the `lody` command (in `~/.local/bin` by default), signs the machine in, starts the daemon, and registers it to start again at login or boot where the OS supports it. On macOS and Linux, Lody can then update the daemon remotely; on Windows, rerun the installer to update. On a machine without a browser, the installer prints a sign-in link you can open anywhere. To skip that sign-in, choose **Add machine** from the machine menu in the app: its **Command line** option gives the same command with a one-time pairing token.
+
+Useful options: `--channel stable|next|nightly`, `--no-start` (install only), `--no-modify-path` (leave PATH and shell profiles unchanged), and `--replace` (stop an already running Lody without asking). In PowerShell they are `-Channel`, `-NoStart`, `-NoModifyPath`, and `-Replace`.
+
+The CLI is also published to npm (`npm install -g lody`, or `npx lody` for a one-off run). npm installs must be updated by hand, and npx runs cannot be updated by Lody at all, so use the installer for machines that should stay connected.
 
 ## Use Lody from the CLI
 
 The CLI is more than the process that connects a machine. From a terminal or script, you can register local projects; inspect workspaces, machines, linked repositories, and Agent configs; create and message sessions; read their history and status; or archive and restore them. Commands that support `--json` can also feed Lody workspace data into your own tools.
 
 ```bash
-npx lody session create --workspace my-team --agent-config codex \
+lody session create --workspace my-team --agent-config codex \
   --repo owner/repo "Fix the failing test"
 
-npx lody session list --workspace my-team
+lody session list --workspace my-team
 ```
 
-See the [CLI documentation](https://lody.ai/docs/cli) for the full command reference.
+See the [CLI documentation](https://lody.ai/docs/cli/) for the full command reference.
 
 ## Let Agents coordinate work across conversations
 

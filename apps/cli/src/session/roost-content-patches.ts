@@ -10,11 +10,14 @@ import type { ContentOp, IndexPut } from '@loro-dev/roost-node';
 import { encodeRoostContentText } from './roost-history-port';
 
 export const AGENT_RECEIPTS_TABLE = 'lody_agent_operation_receipts_v2';
+export type AgentReceiptIdentity =
+  | HistoryIdentity
+  | { readonly kind: 'publication'; readonly businessId: string; readonly segmentId: string };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const agentSegment = /^agent:[0-9a-f]{64}$/;
 const digestHex = /^[0-9a-f]{64}$/;
 
-export function agentReceiptKey(identity: HistoryIdentity): Uint8Array {
+export function agentReceiptKey(identity: AgentReceiptIdentity): Uint8Array {
   if (
     identity.kind === 'publication' &&
     Object.keys(identity).length === 3 &&
@@ -33,7 +36,7 @@ export function agentReceiptKey(identity: HistoryIdentity): Uint8Array {
   return Buffer.concat([Buffer.from([1]), Buffer.from(applicationJsonText(identity))]);
 }
 
-export function agentReceiptPut(identity: HistoryIdentity, digest: string): IndexPut {
+export function agentReceiptPut(identity: AgentReceiptIdentity, digest: string): IndexPut {
   if (digest.length !== 64 || !digestHex.test(digest))
     throw new Error('Roost agent operation digest is invalid');
   const value = Buffer.alloc(33);

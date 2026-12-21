@@ -21,9 +21,8 @@ Rules:
 - Renderer metadata is imported into the meta Flock with no transport; the
   metadata live monitor must start at repo init (`ready()`), or
   `getDocMeta` stays stale and dispatch misses `latestUserMsgId`.
-- Never open docs in a loop over `listAliveRoomIds` or any other workspace-wide
-  enumeration. A long-lived workspace holds thousands of historical session
-  rooms; opening them all stalls startup and floods the Streams backend.
+- Never open every workspace doc (e.g. via `listAliveRoomIds`). Thousands of
+  historical rooms would stall startup and flood Streams.
 - Bulk/startup/recovery scans must first filter to candidates through indexes
   that do not join rooms: `repo.getDocMeta(roomId)` meta records, the `e/`
   existence index (`lib/loro/repo-existence.ts`), or a purpose-built local index
@@ -36,6 +35,8 @@ Rules:
   so slow rooms still converge and no one-off read holds the room forever. A
   failed wrapper cleanup never replaces the completed read
   ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md)).
+- Read-only reports on an idle native Session use `openIdleSessionReader`; check-then-write
+  calls take a replica ([boundary](../../../../../.agents/docs/native-workspace-meta.md#daemon-replicas-only-for-running-sessions)).
 - To drop a doc you opened for inspection, first prove no other holder adopted
   it: `LoroDocumentManager.sessions` is a shared cache with **no refcounting**,
   and `cleanSessionDoc`/`destroy` disposes every holder's mirror/subscriptions
@@ -53,17 +54,19 @@ wrappers. Use it for observation in an isolated command manager, never to change
 a cached execution wrapper's policy. Read-only release must preserve status;
 see [observe scopes](../../commands/session-observe-runtime.ts).
 
+Lease legacy Meta peers through `cliMetaPeers` before transport attachment. Only
+confirmed Repo destruction may return a peer. Never copy the [pool](../../../../../.agents/docs/meta-peer-lease.md) with a workspace.
+
 ## Streams cursors are replica-bound
 
-Per identity, share `repo.sqlite3`, not replicas. Meta/Flock cursors use
-`createRepoStreamsPersistence`. Only the daemon writes shared LoroDoc cursors.
-Process seeds are captured with document loading in one SQLite transaction and
-require nonempty peer clocks covered by the synchronized document's applied version
-and no pending updates;
-process saves and deletions stay in memory. The [decision](../../../../../.agents/notes/implemented/architecture/2026-09-27-loro-repo-flock-persistence-migration.md)
-explains why unchecked shared reads lose data. Never use a shared `remoteCursorStore`
-or schedule-only `onPersist*`. The incomplete-recovery scope survives reattachment.
-Its metadata persists independently of cursors; only daemons publish it.
+Each identity shares SQLite. Meta/Flock use `createRepoStreamsPersistence`.
+Only daemons publish shared cursors and SDK recovery metadata.
+Commands capture seeds and data atomically. Cold readers coordinate by identity
+and stream. Require nonempty clocks covered by the attached replica's applied
+version without pending updates. After `persistDocNow`, advance only
+`cli_process_doc_cursors`. [Same-offset repair](../../../../../.agents/notes/implemented/architecture/2026-09-27-loro-repo-flock-persistence-migration.md)
+requires unchanged, durably uncovered progress. Never use shared `remoteCursorStore`
+or schedule-only `onPersist*`. Recovery scope survives reattachment.
 One-shot managers disable cloud ephemeral sinks. SQLite repo maintenance
 (`createSqliteRepoMaintenanceStore` / `makeSqliteRepoMaintenance`) is daemon-only
 (`shared-durable` scope): it purges local bodies and cursors for soft-deleted
@@ -79,8 +82,6 @@ workspace-shared runtime baseline. It must remove every option id matched by
 `isSensitiveAcpConfigOptionId`, even when an upstream caller already filtered the
 ACP response; otherwise a future agent can persist and broadcast credential-like
 selector values to collaborators.
-
-One-shot command managers disable cloud ephemeral sinks while keeping durable Streams sync.
 
 ## Presence is ephemeral and partitioned by origin
 
@@ -98,8 +99,8 @@ is retired even at registration. Online checks use `getMachinePresenceView`: a f
 heartbeat is online without a joined room, and absence is offline only when `synced`,
 otherwise unknown.
 
-`session-active-presence.ts` owns Turn leases, native agent activity, bounded late-stream activity, Clock heartbeats and
-latched stall signals. Only lease release retires a Turn; native or bounded late-stream activity can remain after it. Its Legacy entry owns execution/analytics. Intent:
+`session-active-presence.ts` owns Turn leases, scoped out-of-turn permission waits (`holdPermissionWait`, shadowed by leases), native/late-stream activity, Clock heartbeats and
+latched stall signals. Only lease release retires a Turn; out-of-turn activity can remain after it. Its Legacy entry owns execution/analytics. Intent:
 `specs/session-initialization-deadline.md`.
 
 `workspace-presence.ts` owns Scopes; `presence-replica.ts` is synchronous.
@@ -123,8 +124,8 @@ Share Promise Repo; close readers first. Timeouts end waiters.
 Retry baseline errors in-place. Only metadata and the workspace Flock stay joined;
 any other catalog is released after `TRANSIENT_CATALOG_IDLE_MS` without a read
 and stops retrying then. Role writes confirm remote sync.
-Default MCP fallback requires an actual persisted remote cursor for that workspace
-Flock, not local rows or an empty checkpoint generation. Keep the pinned SQLite
+Local-first catalog and default MCP fallback require an actual persisted remote cursor
+for metadata (`'meta'`) or that Flock (`'flock:<id>'`), not local rows or an empty generation. Keep the pinned SQLite
 checkpoint reader read-only; cover receipt, restart and purge through real Streams
 persistence when changing this SDK-format compatibility boundary.
 
@@ -170,3 +171,5 @@ means a doc/Flock failure: report `rooms-degraded`, retry that room with 1s to 3
 backoff, and keep cloud side effects running. While a room stays `error`, the 30s
 watchdog backs off that room alone, up to 5 minutes; other rooms are not delayed. Never
 reconnect the whole transport for one failed room ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md)).
+
+[Tonbo resume](../../../../../docker/tonbo-machine/README.md) probes only attached Streams Meta (1.5s).

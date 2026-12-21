@@ -16,6 +16,7 @@ export class McpCatalogEditingPage {
     const editor = this.page.getByRole('dialog', {
       name: /^(Add MCP server|添加 MCP 服务器)$/u,
     });
+    await editor.getByRole('tab', { name: /^(Custom|自定义)$/u }).click();
     await editor.getByLabel(/^(Server name|服务器名称)$/u).fill(this.fixture.initialServerName);
     await editor.getByLabel(/^(Description|描述)$/u).fill(this.fixture.initialDescription);
     await editor.getByLabel(/^(Command|命令)$/u).fill(this.fixture.command);
@@ -47,6 +48,16 @@ export class McpCatalogEditingPage {
     const editor = this.page.getByRole('dialog', {
       name: /^(Edit MCP server|编辑 MCP 服务器)$/u,
     });
+    await expect(editor.locator('[data-mcp-current-machine]')).toBeVisible();
+    await expect(editor.getByLabel(/^(Server name|服务器名称)$/u)).toBeHidden();
+    await editor
+      .getByRole('button', {
+        name: /^(Shared configuration \(all machines\)|共享配置（所有机器）)$/u,
+      })
+      .click();
+    await expect(editor.getByLabel(/^(Server name|服务器名称)$/u)).toHaveValue(
+      this.fixture.initialServerName
+    );
     await editor.getByLabel(/^(Server name|服务器名称)$/u).fill(this.fixture.editedServerName);
     await editor.getByLabel(/^(Description|描述)$/u).fill(this.fixture.editedDescription);
     await editor.getByRole('button', { name: /^(Save configuration|保存配置)$/u }).click();

@@ -12,6 +12,7 @@ import { BillingInvoiceDetails } from './billing-invoice-details';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePostHog } from '@/lib/posthog-context';
 import { capturePostHogEvent } from '@/lib/posthog-analytics';
+import { consumeBillingEntrySource } from '@/lib/billing-funnel-analytics';
 import { useCloudAction } from '@lody/platform/react';
 import { getBillingErrorCode } from './billing-errors';
 import { cloudOperations } from '@/lib/cloud-api-operations';
@@ -27,6 +28,8 @@ import { isElectronRenderer } from '@/lib/electron';
 import { useAppCapability } from '@/lib/app-platform';
 import { openExternalUrl } from '@/lib/native-browser';
 import { AlertDialog } from '@/ui/dialog';
+import { useVisibleSettingsTabs } from './settings-tabs';
+import { useOpenSettings } from '@/hooks/use-open-settings';
 // Relative: the consuming apps only alias a curated set of `@/` prefixes
 // (ui, components, lib, hooks, atoms), and `providers` is not one of them.
 import { useAuthClient } from '../../providers/convex-provider';
@@ -47,6 +50,7 @@ import {
 import {
   BillingSettingsView,
   formatDate,
+  formatUsd,
   type BillingOverviewData,
   type BillingInterval,
   type BillingInvoice,
@@ -95,27 +99,27 @@ function BillingSettingsScope() {
 
 function CloudBillingSettings() {
   const { t } = useTranslation();
+  const { openSettings } = useOpenSettings();
+  const visibleSettingsTabs = useVisibleSettingsTabs();
   const postHog = usePostHog();
   const { authSessionId } = useAuthenticatedConvex();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const localSessionCount = useAtomValue(sessionMetaCountAtom);
+  const [promoRefreshKey, refreshPromoPolicy] = useState(0);
   const {
     data: fetchedOverview,
     error: overviewError,
     retry: retryOverview,
   } = useCloudQueryState(
     cloudOperations.billing.getBillingOverview,
-    workspaceId ? { workspaceId } : 'skip'
+    workspaceId
+      ? { workspaceId, ...(promoRefreshKey > 0 ? { policyRefreshKey: promoRefreshKey } : {}) }
+      : 'skip'
   );
   const overviewScope = workspaceId && authSessionId ? `${authSessionId}:${workspaceId}` : null;
   // Count visits, not reactive overview refreshes or StrictMode effect replay.
   const viewedScope = useRef<string | null>(null);
-  useEffect(() => {
-    if (!overviewScope || !postHog || viewedScope.current === overviewScope) return;
-    viewedScope.current = overviewScope;
-    captureBillingEvent(postHog, 'billing/page_viewed', { workspace_id: workspaceId });
-  }, [overviewScope, postHog, workspaceId]);
 
   const trackBilling = (event: string, properties?: Record<string, unknown>) => {
     captureBillingEvent(postHog, event, { workspace_id: workspaceId, ...properties });
@@ -137,6 +141,24 @@ function CloudBillingSettings() {
   // overview (live or persisted from an earlier confirmed one) may be shown as
   // "you cannot manage billing".
   const canManageBillingKnown = overviewResolved || persistedOverview !== null;
+  useEffect(() => {
+    if (
+      !overviewScope ||
+      !postHog ||
+      !canManageBillingKnown ||
+      !overview ||
+      viewedScope.current === overviewScope
+    ) {
+      return;
+    }
+    viewedScope.current = overviewScope;
+    captureBillingEvent(postHog, 'billing/page_viewed', {
+      workspace_id: workspaceId,
+      can_manage_billing: overview.canManageBilling,
+      current_tier: overview.effectivePlanTier,
+      entry_source: consumeBillingEntrySource(Boolean(referralCode)),
+    });
+  }, [canManageBillingKnown, overview, overviewScope, postHog, referralCode, workspaceId]);
 
   useEffect(() => {
     if (!workspaceId || !authSessionId || !overviewScope || fetchedOverview === undefined) return;
@@ -190,6 +212,19 @@ function CloudBillingSettings() {
   );
 
   const [pendingAction, setPendingAction] = useState<BillingPendingAction>(null);
+  const [pendingExchange, setExchange] = useState<{
+    scope: string;
+    text: string;
+    confirm: () => void;
+  } | null>(null);
+  // Never show another workspace's confirmation, even if the response arrives after navigation.
+  const exchange =
+    pendingExchange?.scope === overviewScope &&
+    overview?.canManageBilling &&
+    overview.monthlyDiscount
+      ? pendingExchange
+      : null;
+  useEffect(() => setExchange(null), [overviewScope]);
   const [redeemPending, setRedeemPending] = useState(false);
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const [cancelPending, setCancelPending] = useState(false);
@@ -237,7 +272,8 @@ function CloudBillingSettings() {
       : null;
   useEffect(() => {
     if (checkoutInterval) setInterval(checkoutInterval);
-  }, [checkoutInterval]);
+    else if (overview?.monthlyDiscount) setInterval('month');
+  }, [checkoutInterval, overview?.monthlyDiscount?.startsAt]);
 
   // Load Stripe invoice history once the workspace has a billing account and the
   // viewer can manage billing (the query itself also enforces admin access).
@@ -456,26 +492,33 @@ function CloudBillingSettings() {
     return 'in-app';
   };
 
-  const handlePaymentMethod = async () => {
+  const openBillingPortal = async (flow: 'payment_method_update' | 'billing_details') => {
     if (!workspaceId || !overview?.canManageBilling || portalInFlight.current) return;
+    if (flow === 'billing_details' && !overview.billingDetailsPortalSupported) return;
     portalInFlight.current = true;
-    setPendingAction('portal');
+    setPendingAction(flow === 'billing_details' ? 'billing_details' : 'portal');
     try {
       const result = await createBillingPortalSession({
         workspaceId,
+        ...(flow === 'billing_details' ? { flow: 'billing_details' as const } : {}),
         ...(isDesktop ? { returnTarget: 'desktop' as const } : { returnUrl }),
       });
-      trackBilling('billing/portal_opened');
+      trackBilling('billing/portal_opened', { flow });
       await openCheckoutUrl(result.url);
     } catch (error) {
       const code = getBillingErrorCode(error);
-      trackBilling('billing/portal_failed', { reason_code: 'portal_open_failed' });
-      toast.error(t((code && BILLING_ERROR_TOAST_KEYS[code]) || 'billing.paymentMethodError'));
+      trackBilling('billing/portal_failed', { reason_code: 'portal_open_failed', flow });
+      const fallbackErrorKey =
+        flow === 'billing_details' ? 'billing.billingDetailsError' : 'billing.paymentMethodError';
+      toast.error(t((code && BILLING_ERROR_TOAST_KEYS[code]) || fallbackErrorKey));
     } finally {
       portalInFlight.current = false;
       setPendingAction(null);
     }
   };
+
+  const handlePaymentMethod = () => openBillingPortal('payment_method_update');
+  const handleBillingDetails = () => openBillingPortal('billing_details');
 
   // Ask the server before promising the newcomer discount: a stored link is only a hint.
   const [policyRefreshKey, refreshPolicy] = useState(0);
@@ -496,6 +539,14 @@ function CloudBillingSettings() {
     ),
     refreshPolicy
   );
+  useReferralPolicyRefresh(
+    Math.min(
+      overview?.pricing.promo?.nextChangeAt ?? Infinity,
+      overview?.pricing.promo?.policy?.nextChangeAt ?? Infinity,
+      overview?.pricing.promo?.retained?.expiresAt ?? Infinity
+    ),
+    refreshPromoPolicy
+  );
 
   // Credit pays toward the first subscription; members never see the Checkout.
   const dismissLead = useCloudMutation(cloudOperations.referrals.dismissLead);
@@ -510,13 +561,14 @@ function CloudBillingSettings() {
       : 'skip'
   );
 
-  const handleUpgrade = async () => {
+  const handleUpgrade = async (exchangeCampaign?: string) => {
     if (!workspaceId) return;
     setPendingAction('checkout');
     trackBilling('billing/checkout_started', { billing_interval: interval, source: 'upgrade' });
     try {
       if (overview?.referralRewardsSupported) await attachStoredReferral(attachLead);
       const result = await createCheckoutSession({
+        ...(exchangeCampaign ? { exchangeCampaign } : {}),
         workspaceId,
         interval,
         ...(referralCode && referralOffer?.sendCode ? { referralCode } : {}),
@@ -705,12 +757,32 @@ function CloudBillingSettings() {
     }
   };
 
-  const handleRedeemCode = async (code: string) => {
+  const compareCampaign = () => {
+    const monthly = overview?.monthlyDiscount;
+    const sale = monthly?.exchangeOffer;
+    const pct = interval === 'month' ? sale?.monthly : sale?.yearly;
+    if (!overviewScope || !overview || !sale || !monthly || !pct) return;
+    const standard =
+      interval === 'month' ? monthly.standardMonthly : overview.pricing.yearlyAmountCents;
+    const campaign = [sale.id, interval, pct].join(':');
+    setExchange({
+      scope: overviewScope,
+      text: t('billing.exchangeCampaign', {
+        interval: t(interval === 'month' ? 'billing.monthly' : 'billing.yearly'),
+        first: formatUsd(Math.round((standard * (100 - pct)) / 100)),
+        regular: formatUsd(standard),
+      }),
+      confirm: () => void handleUpgrade(campaign),
+    });
+  };
+
+  const handleRedeemCode = async (code: string, confirmExchange?: string): Promise<void> => {
     if (!workspaceId) return;
     setRedeemPending(true);
     let checkoutRequired = false;
     try {
       const result = await redeemCode({
+        ...(confirmExchange ? { confirmExchange } : {}),
         code,
         workspaceId,
         ...(isDesktop
@@ -719,14 +791,34 @@ function CloudBillingSettings() {
             ? { successUrl: returnUrl, cancelUrl: returnUrl }
             : {}),
       });
+      if (result.status === 'confirm_exchange') {
+        if (!overviewScope) return;
+        setExchange({
+          scope: overviewScope,
+          text: result.durationMonths
+            ? t('billing.exchangeGift', { months: result.durationMonths })
+            : t('billing.exchangeRecurring', {
+                interval: t(result.interval === 'month' ? 'billing.monthly' : 'billing.yearly'),
+                price: formatUsd(result.amount),
+              }),
+          confirm: () => void handleRedeemCode(code, result.confirmation),
+        });
+        return;
+      }
       trackBilling('billing/code_redemption_result', {
         redemption_status: result.status,
         outcome:
-          result.status === 'gift_redeemed' || result.status === 'checkout_required'
+          result.status === 'monthly_redeemed' ||
+          result.status === 'gift_redeemed' ||
+          result.status === 'checkout_required'
             ? 'success'
             : 'failed',
       });
-      if (result.status === 'gift_redeemed') {
+      if (result.status === 'monthly_redeemed') {
+        toast.success(t('billing.monthly70'));
+        setInterval('month');
+        reloadInvoices();
+      } else if (result.status === 'gift_redeemed') {
         toast.success(t('billing.redeemPlusSuccess', { date: formatDate(result.endsAt) }));
         reloadInvoices();
       } else if (result.status === 'checkout_required') {
@@ -810,7 +902,19 @@ function CloudBillingSettings() {
         externalCheckoutPending={externalCheckoutPending}
         onIntervalChange={setInterval}
         onPaymentMethod={() => void handlePaymentMethod()}
+        onOpenPeopleSettings={
+          visibleSettingsTabs.some((tab) => tab.id === 'people')
+            ? () => openSettings('people')
+            : undefined
+        }
+        onOpenUsageSettings={
+          visibleSettingsTabs.some((tab) => tab.id === 'ai-usage')
+            ? () => openSettings('ai-usage')
+            : undefined
+        }
+        onBillingDetails={() => void handleBillingDetails()}
         onUpgrade={() => void handleUpgrade()}
+        onExchangeCampaign={compareCampaign}
         onSwitchInterval={() => {
           setTargetInterval(overview?.billingInterval === 'month' ? 'year' : 'month');
           setIntervalResult(null);
@@ -882,6 +986,35 @@ function CloudBillingSettings() {
         onPaymentMethod={() => void handlePaymentMethod()}
         onViewInvoices={() => void viewOutstandingInvoice()}
       />
+      <AlertDialog.Root
+        open={exchange !== null}
+        onOpenChange={(open) => {
+          if (!open) setExchange(null);
+        }}
+      >
+        <AlertDialog.Content>
+          <AlertDialog.Header>
+            <AlertDialog.Title>
+              {t('billing.exchangeTitle', {
+                workspace:
+                  activeOrganization?.id === workspaceId ? activeOrganization?.name : workspaceSlug,
+              })}
+            </AlertDialog.Title>
+            <AlertDialog.Description>
+              {t('billing.exchangeWarning', {
+                current: formatUsd(overview?.pricing.monthlyAmountCents ?? 0),
+                offer: exchange?.text,
+              })}
+            </AlertDialog.Description>
+          </AlertDialog.Header>
+          <AlertDialog.Footer>
+            <AlertDialog.Cancel>{t('billing.keepMonthly')}</AlertDialog.Cancel>
+            <AlertDialog.Action variant="destructive" onClick={() => exchange?.confirm()}>
+              {t('billing.exchangeConfirm')}
+            </AlertDialog.Action>
+          </AlertDialog.Footer>
+        </AlertDialog.Content>
+      </AlertDialog.Root>
       <AlertDialog.Root open={cancelDialogOpen} onOpenChange={setCancelDialogOpen}>
         <AlertDialog.Content>
           <AlertDialog.Header>

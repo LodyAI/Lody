@@ -13,6 +13,7 @@ import {
   CircleX,
   GitMerge,
   GitPullRequest,
+  GitPullRequestArrow,
   GitPullRequestDraft,
   Hand,
   ChevronDown,
@@ -59,13 +60,6 @@ const styles = stylex.create({
   },
   columnsSingle: { gridTemplateColumns: 'minmax(0, 1fr)' },
   column: { display: 'flex', flexDirection: 'column', gap: space[1.5], minWidth: 0 },
-  /* The usage and the Codex reset side by side, inside one column. */
-  usagePair: {
-    display: 'grid',
-    gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-    gap: space[1.5],
-    minWidth: 0,
-  },
   count: {
     flexShrink: 0,
     minWidth: '1.5em',
@@ -208,7 +202,7 @@ const styles = stylex.create({
     outlineStyle: 'none',
     fontFamily: 'inherit',
     fontSize: text.footnoteSize,
-    lineHeight: 1,
+    lineHeight: text.footnoteLeading,
     textAlign: 'start',
     color: colors.label,
     cursor: 'pointer',
@@ -274,6 +268,8 @@ const REASON_GLYPH: Record<HomeNowReason, { glyph: LucideIcon | null; tone: styl
     ciFailed: { glyph: CircleX, tone: styles.failed },
     // The unread dot is not a lucide glyph; ReasonMark draws it.
     finished: { glyph: null, tone: styles.quiet },
+    // Settled with its pull request still open: left before it landed.
+    awaitingMerge: { glyph: GitPullRequestArrow, tone: styles.waiting },
     draft: { glyph: GitPullRequestDraft, tone: styles.quiet },
     readyToMerge: { glyph: GitMerge, tone: styles.good },
     openPr: { glyph: GitPullRequest, tone: styles.quiet },
@@ -347,6 +343,8 @@ function useRowMeta(nowMs: number) {
         return t('home.now.waiting', 'Needs your reply');
       case 'ciFailed':
         return t('home.now.ciFailed', 'CI failed{{pr}}', { pr: pr(item) });
+      case 'awaitingMerge':
+        return t('home.now.awaitingMerge', 'Awaiting merge{{pr}}', { pr: pr(item) });
       case 'draft':
         return t('home.now.draft', 'Draft{{pr}}', { pr: pr(item) });
       case 'readyToMerge':
@@ -691,20 +689,7 @@ export function NowBoard({
   const block = (item: HomeNowBlock) => {
     switch (item.kind) {
       case 'usage':
-        return (
-          <div key="usage" {...stylex.props(styles.usagePair)}>
-            <UsageTiles
-              {...usage}
-              agentIcon={agentIcon}
-              nowMs={nowMs}
-              areas={{
-                usage: { column: '1', row: '1' },
-                side: { column: '2', row: '1' },
-                wide: { column: '1 / span 2', row: '1' },
-              }}
-            />
-          </div>
-        );
+        return <UsageTiles key="usage" {...usage} agentIcon={agentIcon} nowMs={nowMs} />;
       case 'quiet':
         return (
           <Tile key="quiet" testId="home-now-quiet">

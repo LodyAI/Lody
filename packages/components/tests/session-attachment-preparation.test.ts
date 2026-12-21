@@ -15,6 +15,7 @@ import {
 } from '@lody/shared';
 import { createConversationSession } from '../src/lib/conversation-view';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
+import { snapshotAttachmentDrafts } from '../src/lib/session-attachment-draft';
 
 import {
   clearSessionImageCache,
@@ -143,6 +144,17 @@ function fixture(encrypted = false, token: string | null = 'token') {
       appendSessionTurn: async (sessionId: SessionId, entry: SessionHistory) => {
         await open(sessionId).sessionData.commands.appendTurn(entry);
       },
+      updateSessionMessage: async (
+        sessionId: SessionId,
+        cid: string,
+        patch: Record<string, unknown>
+      ) => {
+        open(sessionId).mirror.setState((draft: { mq?: Array<Record<string, unknown>> }) => {
+          draft.mq = (draft.mq ?? []).map((item) =>
+            item.$cid === cid ? { ...item, ...patch, $cid: cid } : item
+          );
+        });
+      },
     },
     requestSessionDispatchTurn: async (_machine: MachineId, args: { userTurnId: string }) => {
       dispatched.push(args.userTurnId);
@@ -185,7 +197,13 @@ function fixture(encrypted = false, token: string | null = 'token') {
       dispatchListeners.add(check);
       check();
     });
-  return { runtime, pending, turns, metas, delivered };
+  const queue = (sessionId = SESSION) =>
+    (open(sessionId).mirror.getState() as { mq?: Array<Record<string, unknown>> }).mq ?? [];
+  const seedQueue = (rows: Array<Record<string, unknown>>, sessionId = SESSION) =>
+    open(sessionId).mirror.setState((draft: { mq?: Array<Record<string, unknown>> }) => {
+      draft.mq = rows;
+    });
+  return { runtime, pending, turns, metas, delivered, queue, seedQueue };
 }
 
 function until(
@@ -708,6 +726,43 @@ it('keeps an original path without host preparation or reading file bytes', asyn
   }
 });
 
+it('sends a file dropped on the desktop by its original path without reading the dropped snapshot', async () => {
+  Object.assign(local, { enabled: true, machineId: MACHINE });
+  const dropped = new File(['synthetic'], 'report.pdf', { type: 'application/pdf' });
+  // A source app that rewrites the file after the drop leaves Chromium's
+  // snapshot unreadable; the host must read the current file from its path.
+  vi.spyOn(Blob.prototype, 'arrayBuffer').mockRejectedValue(
+    new DOMException('The requested file could not be read', 'NotReadableError')
+  );
+  const host = globalThis as { window?: unknown };
+  host.window = {
+    __LODY_WEB_UTILS__: {
+      getPathForFile: (file: File) => (file === dropped ? '/synthetic/Downloads/report.pdf' : ''),
+    },
+  };
+  const attachments = snapshotAttachmentDrafts(
+    [],
+    [{ localId: 'dropped', file: dropped, status: 'draft', progress: 0 }]
+  );
+  delete host.window;
+  const f = fixture(false, null);
+  f.pending.enqueue({ ...send('dropped-original', []), attachments });
+  await f.delivered('dropped-original');
+  expect(f.turns()[0]?.inputConfig?.inputBlocks).toEqual(
+    expect.arrayContaining([
+      {
+        type: 'local_attachment',
+        machineId: MACHINE,
+        path: '/synthetic/Downloads/report.pdf',
+        kind: 'file',
+        fileName: 'report.pdf',
+        mimeType: 'application/pdf',
+        sizeBytes: 9,
+      },
+    ])
+  );
+});
+
 it('admits same-machine draft attachments without cloud identity', async () => {
   Object.assign(local, { enabled: true, machineId: MACHINE });
   const remove = installAttachmentWorkspaceAccess({
@@ -775,4 +830,108 @@ it('rejects a remote attachment before consuming the draft when cloud admission 
   } finally {
     remove();
   }
+});
+
+const queuedRow = (overrides: Record<string, unknown> = {}) => ({
+  $cid: 'row-1',
+  task: 'Old text',
+  userId: 'author',
+  userName: 'Author',
+  userTurnId: 'turn-1',
+  timestamp: '2026-01-01T00:00:00Z',
+  isEditing: true,
+  editingStartedAt: 1,
+  acpSessionConfig: { prompt: 'Old text', cliType: 'builtin', agentType: 'codex' },
+  ...overrides,
+});
+const editSend = () => {
+  const base = send('turn-1', ['mock.png']);
+  return {
+    ...base,
+    // Production builds the turn from the same queued config it replaces.
+    entry: {
+      ...base.entry,
+      inputConfig: { ...base.entry.inputConfig, inputBlocks: [{ type: 'text', text: 'New text' }] },
+    } as SessionHistory,
+    delivery: { kind: 'queue' as const },
+    queueReplace: { cid: 'row-1' },
+    queue: {
+      userTurnId: 'turn-1',
+      task: 'New text',
+      userId: 'editor',
+      userName: 'Editor',
+      isEditing: false,
+      editingStartedAt: undefined,
+      acpSessionConfig: {
+        prompt: 'New text',
+        cliType: 'builtin',
+        agentType: 'codex',
+        inputBlocks: [{ type: 'text', text: 'New text' }],
+      },
+    },
+  };
+};
+
+it('holds a queued edit with a new image on its row, then replaces that row in place', async () => {
+  const f = fixture();
+  f.seedQueue([queuedRow(), queuedRow({ $cid: 'row-2', userTurnId: 'turn-2', task: 'Next' })]);
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  upload.run = async (file) => {
+    started.resolve();
+    await finish.promise;
+    return ready(file);
+  };
+  f.pending.enqueue(editSend());
+  await started.promise;
+  // Until the image is ready the row keeps its old content and its lock.
+  expect(f.queue()[0]).toMatchObject({ $cid: 'row-1', task: 'Old text', isEditing: true });
+  finish.resolve();
+  await until(f.pending, (sends) => sends.length === 0);
+  const rows = f.queue();
+  expect(rows.map((row) => row.$cid)).toEqual(['row-1', 'row-2']);
+  expect(rows[0]).toMatchObject({
+    userTurnId: 'turn-1',
+    task: 'New text',
+    userId: 'editor',
+    userName: 'Editor',
+    isEditing: false,
+  });
+  expect((rows[0]!.acpSessionConfig as { inputBlocks: unknown[] }).inputBlocks).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ type: 'image', imageId: 'mock.png' }),
+      expect.objectContaining({ type: 'text', text: 'New text' }),
+    ])
+  );
+  // An edit never appends a turn or a second row.
+  expect(f.turns()).toEqual([]);
+});
+
+it('fails a held edit visibly when its row was already sent or removed', async () => {
+  const f = fixture();
+  f.seedQueue([queuedRow()]);
+  const finish = Promise.withResolvers<void>();
+  upload.run = async (file) => {
+    await finish.promise;
+    return ready(file);
+  };
+  f.pending.enqueue(editSend());
+  f.seedQueue([]);
+  finish.resolve();
+  const send = await failed(f.pending, 'turn-1');
+  expect(send.error).toBe('This message was already sent or removed, so the edit was not saved.');
+  expect(f.queue()).toEqual([]);
+});
+
+it('formats attachment workspace admission errors on held sends instead of exposing raw codes', async () => {
+  const f = fixture();
+  upload.run = async () => {
+    throw new Error('attachment_workspace_mode_unverified');
+  };
+  f.pending.enqueue(send('unverified-bg', ['photo.png']));
+  const held = await failed(f.pending, 'unverified-bg');
+  expect(held.error).not.toBe('attachment_workspace_mode_unverified');
+  expect(held.attachments[0]?.error).not.toBe('attachment_workspace_mode_unverified');
+  expect(held.error).toBeTruthy();
+  expect(held.attachments[0]?.error).toBe(held.error);
 });

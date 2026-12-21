@@ -107,6 +107,40 @@ describe('BillingSettingsView', () => {
       .find((text) => text === 'Free' || text === 'Plus' || text === 'Enterprise');
   }
 
+  it('shows the retained monthly price without advertising savings on the more expensive annual plan', async () => {
+    await renderView({
+      interval: 'month',
+      overview: {
+        ...freeOverview,
+        monthlyDiscount: { startsAt: 1, pending: false, standardMonthly: 1000 },
+        pricing: { ...freeOverview.pricing, monthlyAmountCents: 700 },
+      },
+    });
+    expect(container?.textContent).toContain('30% off monthly seats');
+    expect(container?.textContent).toContain('$7');
+    expect(container?.textContent).not.toContain('Save 20%');
+  });
+
+  it('offers a yearly switch during the first paid month after a gift ends', async () => {
+    await renderView({
+      overview: {
+        ...freeOverview,
+        billingAccountId: 'billing_1',
+        effectivePlanTier: 'plus',
+        entitlementSource: 'stripe',
+        subscriptionStatus: 'active',
+        billingInterval: 'month',
+        scheduleManaged: true,
+        autoRenewAfterGift: true,
+        giftEndsAt: Date.UTC(2020, 0, 1),
+      },
+    });
+    const button = Array.from(container!.querySelectorAll('button')).find(
+      (item) => item.textContent === 'Switch to yearly'
+    );
+    expect(button?.disabled).toBe(false);
+  });
+
   it('shows the activating Plus plan instead of falling back to Free after checkout', async () => {
     await renderView({ overview: freeOverview, paymentProcessing: true });
 
@@ -137,6 +171,38 @@ describe('BillingSettingsView', () => {
         (item) => item.textContent === 'Change payment method'
       );
       expect(Boolean(button)).toBe(canManageBilling);
+      if (button) {
+        await act(async () => button.click());
+        expect(opened).toBe(1);
+      }
+    }
+  );
+
+  it.each([
+    { canManageBilling: true, billingDetailsPortalSupported: true, visible: true },
+    { canManageBilling: true, billingDetailsPortalSupported: false, visible: false },
+    { canManageBilling: false, billingDetailsPortalSupported: true, visible: false },
+  ])(
+    'gates updating billing details on billing permission ($canManageBilling) and backend support ($billingDetailsPortalSupported)',
+    async ({ canManageBilling, billingDetailsPortalSupported, visible }) => {
+      let opened = 0;
+      await renderView({
+        overview: {
+          ...freeOverview,
+          billingAccountId: 'billing_1',
+          effectivePlanTier: 'plus',
+          entitlementSource: 'stripe',
+          canManageBilling,
+          billingDetailsPortalSupported,
+        },
+        onBillingDetails: () => {
+          opened += 1;
+        },
+      });
+      const button = Array.from(container!.querySelectorAll('button')).find(
+        (item) => item.textContent === 'Update billing details'
+      );
+      expect(Boolean(button)).toBe(visible);
       if (button) {
         await act(async () => button.click());
         expect(opened).toBe(1);
@@ -328,6 +394,111 @@ describe('BillingSettingsView', () => {
     expect(container?.textContent).not.toContain('Next charge (estimated)');
   });
 
+  it('advances paid Plus renewal and post-gift charge dates past a stacked future gift phase while retaining pre-gift seat adjustments', async () => {
+    const paidPeriodEnd = Date.UTC(2029, 8, 17);
+    const nextBillingAt = Date.UTC(2029, 9, 17);
+    const stackedPaidOverview: BillingOverviewData = {
+      ...freeOverview,
+      billingAccountId: 'billing_paid_gift',
+      effectivePlanTier: 'plus',
+      entitlementSource: 'stripe',
+      subscriptionStatus: 'active',
+      billingInterval: 'year',
+      currentPeriodEnd: paidPeriodEnd,
+      promotionalEntitlementEndsAt: nextBillingAt,
+      giftStartsAt: paidPeriodEnd,
+      giftEndsAt: nextBillingAt,
+      nextBillingAt,
+      autoRenewAfterGift: true,
+      scheduledBillingInterval: 'year',
+      scheduleManaged: true,
+      seatCount: 1,
+    };
+
+    await renderView({
+      overview: stackedPaidOverview,
+      invoices: [],
+      upcomingInvoice: {
+        amountDue: 0,
+        currency: 'USD',
+        expectedAt: paidPeriodEnd,
+        renewal: { amount: 1000, quantity: 1 },
+        discount: { amount: -1000 },
+        adjustment: null,
+        creditApplied: null,
+      },
+    });
+
+    expect(container?.textContent).toContain('Next renewal');
+    expect(container?.textContent).toContain(formatDate(nextBillingAt));
+    expect(container?.textContent).not.toContain(formatDate(paidPeriodEnd));
+    expect(container?.textContent).toContain(
+      `Gift time included · yearly billing starts ${formatDate(nextBillingAt)}`
+    );
+    expect(container?.textContent).toContain('First charge after gift');
+    expect(container?.textContent).toContain('Amount pending');
+    expect(container?.textContent).not.toContain('Expected charge date');
+
+    const preGiftSeatChargeAt = Date.UTC(2029, 5, 17);
+    await renderView({
+      overview: stackedPaidOverview,
+      invoices: [],
+      upcomingInvoice: {
+        amountDue: 2400,
+        currency: 'USD',
+        expectedAt: preGiftSeatChargeAt,
+        renewal: null,
+        discount: null,
+        adjustment: { amount: 2400 },
+        creditApplied: null,
+      },
+    });
+
+    expect(container?.textContent).toContain('Expected charge date');
+    expect(container?.textContent).toContain(formatDate(preGiftSeatChargeAt));
+    expect(container?.textContent).toContain('$24');
+  });
+
+  it('uses the stacked gift end date as Access ends when a paid Plus plan cancels post-gift renewal', async () => {
+    const paidPeriodEnd = Date.UTC(2029, 8, 17);
+    const giftEndsAt = Date.UTC(2029, 9, 17);
+    await renderView({
+      overview: {
+        ...freeOverview,
+        billingAccountId: 'billing_paid_gift_canceled',
+        effectivePlanTier: 'plus',
+        entitlementSource: 'stripe',
+        subscriptionStatus: 'active',
+        billingInterval: 'year',
+        currentPeriodEnd: paidPeriodEnd,
+        promotionalEntitlementEndsAt: giftEndsAt,
+        giftStartsAt: paidPeriodEnd,
+        giftEndsAt,
+        nextBillingAt: null,
+        autoRenewAfterGift: false,
+        canResumeAfterGift: true,
+        cancelAtPeriodEnd: true,
+        scheduleManaged: true,
+      },
+      invoices: [],
+      upcomingInvoice: {
+        amountDue: 0,
+        currency: 'USD',
+        expectedAt: paidPeriodEnd,
+        renewal: { amount: 1000, quantity: 1 },
+        discount: { amount: -1000 },
+        adjustment: null,
+        creditApplied: null,
+      },
+    });
+
+    expect(container?.textContent).toContain('Access ends');
+    expect(container?.textContent).toContain(formatDate(giftEndsAt));
+    expect(container?.textContent).not.toContain(formatDate(paidPeriodEnd));
+    expect(container?.textContent).toContain(`Gift access through ${formatDate(giftEndsAt)}`);
+    expect(container?.textContent).not.toContain('Next charge (estimated)');
+  });
+
   it('explains why a member cannot upgrade and who to ask', async () => {
     await renderView({
       overview: { ...freeOverview, canManageBilling: false },
@@ -362,7 +533,7 @@ describe('BillingSettingsView', () => {
       },
     });
 
-    expect(container?.textContent).toContain('Apply a Plus gift code');
+    expect(container?.textContent).toContain('Apply a Plus code');
     expect(container?.querySelector('#billing-redemption-code')).not.toBeNull();
   });
 
@@ -379,7 +550,7 @@ describe('BillingSettingsView', () => {
       },
     });
 
-    expect(container?.textContent).not.toContain('Apply a Plus gift code');
+    expect(container?.textContent).not.toContain('Apply a Plus code');
   });
 
   it('offers deferred billing during an active gift without claiming an immediate charge', async () => {
@@ -427,5 +598,57 @@ describe('BillingSettingsView', () => {
     expect(container?.textContent).toContain('Resume subscription');
     expect(container?.textContent).not.toContain('Keep Plus after the gift ends');
     expect(container?.textContent).not.toContain('Subscribe after gift');
+  });
+
+  it('surfaces a top-of-page unpaid-invoice banner with direct pay link even while the subscription is active', async () => {
+    const viewed: string[] = [];
+    await renderView({
+      overview: {
+        ...freeOverview,
+        billingAccountId: 'billing_1',
+        effectivePlanTier: 'plus',
+        entitlementSource: 'stripe',
+        subscriptionStatus: 'active',
+        billingInterval: 'year',
+        currentPeriodEnd: Date.now() + 300 * 86400_000,
+      },
+      invoices: [
+        {
+          id: 'in_open_seat',
+          number: 'INV-OPEN-1',
+          status: 'open',
+          reason: 'seats_added',
+          seatChange: { from: 1, to: 2 },
+          amountPaid: 0,
+          amountDue: 5589,
+          amountRemaining: 5589,
+          total: 5589,
+          currency: 'USD',
+          periodStart: null,
+          periodEnd: null,
+          interval: null,
+          kind: 'subscription',
+          giftDurationMonths: null,
+          createdAt: Date.now() - 86400_000,
+          hostedInvoiceUrl: 'https://invoice.stripe.com/i/open-seat',
+        },
+      ],
+      onViewInvoice: (invoice) => {
+        viewed.push(invoice.id);
+      },
+    });
+
+    const banner = container?.querySelector('[role="status"]');
+    expect(banner?.textContent).toContain('Unpaid invoice');
+    expect(banner?.textContent).toContain('$55.89');
+    const payLink = banner?.querySelector('a');
+    expect(payLink?.getAttribute('href')).toBe('https://invoice.stripe.com/i/open-seat');
+    expect(payLink?.textContent).toContain('Pay invoice');
+    const viewButton = Array.from(banner?.querySelectorAll('button') ?? []).find((btn) =>
+      btn.textContent?.includes('View invoice')
+    );
+    expect(viewButton).toBeDefined();
+    await act(async () => viewButton!.click());
+    expect(viewed).toEqual(['in_open_seat']);
   });
 });

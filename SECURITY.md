@@ -26,4 +26,4 @@ Please give maintainers time to investigate and prepare a fix before public disc
 
 ## Review status
 
-The E2EE protocol specifications and client code have undergone internal security review and automated verification. A paid third-party external cryptographic audit has not yet been completed and is planned for a future milestone. See the [security whitepaper](specs/e2ee/whitepaper.md) for the threat model and limitations.
+The implemented E2EE formats and client code have undergone internal security review and automated verification; the post-quantum signature and checkpoint revision in whitepaper 0.21 is not implemented or verified yet. A paid third-party external cryptographic audit has not yet been completed and is planned for a future milestone. See the [security whitepaper](specs/e2ee/whitepaper.md) for the threat model and limitations.

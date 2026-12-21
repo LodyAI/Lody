@@ -165,7 +165,12 @@ describe('skill detail fragment navigation', () => {
               registration: 'registered',
               truncated: false,
               skills: [
-                SKILL,
+                {
+                  ...SKILL,
+                  displayName: '锚点演示',
+                  description: '阅读章节',
+                  relativePath: '.agents/skills/demo',
+                },
                 { ...SKILL, id: 'other', name: 'other', relativePath: '.agents/skills/other' },
               ],
             },
@@ -174,13 +179,18 @@ describe('skill detail fragment navigation', () => {
       )
     );
     const search = host.querySelector<HTMLInputElement>('input[type="search"]')!;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
-        search,
-        'anchor-demo'
-      );
-      search.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+    expect(host.textContent).toContain('other');
+    for (const query of ['anchor-demo', '章节', '锚点']) {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+          search,
+          query
+        );
+        search.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(host.textContent).toContain('锚点演示');
+      expect(host.querySelectorAll('button[aria-label="View details"]')).toHaveLength(1);
+    }
     const open = host.querySelector<HTMLButtonElement>('button[aria-label="View details"]')!;
     open.focus();
     await click(open);
@@ -189,6 +199,8 @@ describe('skill detail fragment navigation', () => {
     });
     const panel = document.querySelector('[role="dialog"]')!;
     expect(panel).not.toBeNull();
+    expect(panel.textContent).toContain('锚点演示');
+    expect(panel.textContent).toContain('anchor-demo');
     await click(panel.querySelector<HTMLAnchorElement>('a[href^="#"]')!);
     expect(panel.contains(document.activeElement)).toBe(true);
     await act(async () => {
@@ -198,9 +210,92 @@ describe('skill detail fragment navigation', () => {
       await vi.advanceTimersByTimeAsync(500);
     });
     expect(document.querySelector('[role="dialog"]')).toBeNull();
-    expect(search.value).toBe('anchor-demo');
+    expect(search.value).toBe('锚点');
     expect(host.querySelectorAll('button[aria-label="View details"]')).toHaveLength(1);
     expect(document.activeElement).toBe(open);
+  });
+
+  it('renders read-only skills-lock.json entries with worktree setup action and detail metadata', async () => {
+    vi.useFakeTimers();
+    const onOpenWorktreeSetup = vi.fn();
+    await act(async () =>
+      root.render(
+        <ProjectSkillsView
+          status="ready"
+          stale={false}
+          onRefresh={() => {}}
+          onOpenWorktreeSetup={onOpenWorktreeSetup}
+          groups={[
+            {
+              scope: 'project',
+              dir: 'skills-lock.json',
+              sourceKind: 'lockfile',
+              registration: 'found',
+              truncated: false,
+              skills: [
+                {
+                  id: 'skills-lock.json/open-code-review',
+                  name: 'open-code-review',
+                  relativePath: 'skills/open-code-review/SKILL.md',
+                  isSymlink: false,
+                  lockfile: {
+                    source: 'example-org/open-code-review',
+                    sourceType: 'github',
+                    ref: 'v1.14.5',
+                    commit: 'de86a3b8461833376ede9c1ad03cf267d9056432',
+                    skillPath: 'skills/open-code-review/SKILL.md',
+                  },
+                },
+                {
+                  id: 'skills-lock.json/workspace-mcp',
+                  name: 'workspace-mcp',
+                  description: 'Local helper skill from the repository.',
+                  version: '1.0.0',
+                  author: 'repo-team',
+                  relativePath: 'skills/workspace-mcp/SKILL.md',
+                  isSymlink: false,
+                  content: '## Local instructions\nUse the MCP server.',
+                  lockfile: {
+                    source: './skills',
+                    sourceType: 'local',
+                  },
+                },
+              ],
+            },
+          ]}
+        />
+      )
+    );
+
+    expect(host.textContent).toContain('skills-lock.json');
+    expect(host.textContent).toContain('Lockfile');
+    expect(host.textContent).toContain('open-code-review');
+    expect(host.textContent).toContain('v1.14.5');
+    expect(host.textContent).toContain('example-org/open-code-review');
+    expect(host.textContent).toContain('workspace-mcp');
+    expect(host.textContent).toContain('Local helper skill from the repository.');
+
+    const worktreeButton = Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(
+      (button) => button.textContent?.includes('Worktree setup')
+    );
+    expect(worktreeButton).toBeDefined();
+    await click(worktreeButton!);
+    expect(onOpenWorktreeSetup).toHaveBeenCalledTimes(1);
+
+    const detailButtons = host.querySelectorAll<HTMLButtonElement>(
+      'button[aria-label="View details"]'
+    );
+    expect(detailButtons).toHaveLength(2);
+    await click(detailButtons[0]!);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect(dialog).not.toBeNull();
+    expect(dialog.textContent).toContain('example-org/open-code-review');
+    expect(dialog.textContent).toContain('de86a3b');
+    expect(dialog.textContent).toContain('declared in skills-lock.json');
+    expect(dialog.textContent).toContain('not stored in this repository');
   });
 });
 

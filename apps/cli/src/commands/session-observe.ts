@@ -118,15 +118,20 @@ function projectTurn(
   };
 }
 
+type PositionedDirectoryRow = SessionDirectoryRow & { readonly position: number };
+
+const withPosition = (row: SessionDirectoryRow, fallback: number): PositionedDirectoryRow =>
+  row.position === undefined ? { ...row, position: fallback } : (row as PositionedDirectoryRow);
+
 /** Command-owned reader. It never writes history, metadata, presence or unread state. */
 export class SessionObserver {
-  private readonly rows = new Map<number, SessionDirectoryRow>();
+  private readonly rows = new Map<number, PositionedDirectoryRow>();
   private readonly positions = new Map<string, Set<number>>();
-  private readonly users = new Map<string, SessionDirectoryRow>();
+  private readonly users = new Map<string, PositionedDirectoryRow>();
   private readonly assistants = new Map<string, Map<number, SessionDirectoryScalars>>();
   private readonly turns = new Map<string, ObservedTurn>();
   private readonly active = new Map<string, ObservedTurn>();
-  private latestUser: SessionDirectoryRow | undefined;
+  private latestUser: PositionedDirectoryRow | undefined;
   private readonly dirtyIds = new Set<string>();
   private structure: { from: number; to: number } | undefined;
   private observation: SessionObservation | undefined;
@@ -160,7 +165,13 @@ export class SessionObserver {
     try {
       this.observation = this.options.history.observe((change) => this.changed(change));
       this.unsubscribeControl = this.options.subscribeControl(() => this.refresh());
-      for (const row of await this.observation.initial) this.replaceRow(row);
+      const initialRows = await this.observation.initial;
+      const seeded = initialRows.some((row) => row.position === undefined)
+        ? await this.options.history.readDirectory(0, Number.MAX_SAFE_INTEGER)
+        : initialRows;
+      for (const [index, row] of seeded.entries()) {
+        this.replaceRow(withPosition(row, index));
+      }
       this.requested = true;
       await this.drain();
       this.initialized = true;
@@ -206,9 +217,11 @@ export class SessionObserver {
     if (change.kind === 'changed') {
       for (const id of change.ids) this.dirtyIds.add(id);
     } else {
+      const from = change.from ?? 0;
+      const to = change.to ?? Number.MAX_SAFE_INTEGER;
       this.structure = {
-        from: Math.min(this.structure?.from ?? change.from, change.from),
-        to: Math.max(this.structure?.to ?? change.to, change.to),
+        from: Math.min(this.structure?.from ?? from, from),
+        to: Math.max(this.structure?.to ?? to, to),
       };
     }
     this.refresh();
@@ -230,7 +243,7 @@ export class SessionObserver {
       });
   }
 
-  private replaceRow(row: SessionDirectoryRow): void {
+  private replaceRow(row: PositionedDirectoryRow): void {
     const previous = this.rows.get(row.position);
     if (previous?.scalars) {
       const scalar = previous.scalars;
@@ -285,13 +298,16 @@ export class SessionObserver {
       const structure = this.structure;
       const dirtyIds = [...this.dirtyIds];
       const affected = new Set<string>();
-      const reads: SessionDirectoryRow[] = [];
-      if (structure)
-        reads.push(...(await this.options.history.readDirectory(structure.from, structure.to)));
+      const reads: PositionedDirectoryRow[] = [];
+      if (structure) {
+        const fetched = await this.options.history.readDirectory(structure.from, structure.to);
+        reads.push(...fetched.map((row, idx) => withPosition(row, structure.from + idx)));
+      }
       for (const id of dirtyIds) {
         for (const position of this.positions.get(id) ?? []) {
           if (!structure || position < structure.from) {
-            reads.push(...(await this.options.history.readDirectory(position, position + 1)));
+            const fetched = await this.options.history.readDirectory(position, position + 1);
+            reads.push(...fetched.map((row, idx) => withPosition(row, position + idx)));
           }
         }
       }
@@ -328,7 +344,7 @@ export class SessionObserver {
       }
       if (this.initial || structure) for (const id of this.users.keys()) affected.add(id);
       if (structure) {
-        this.latestUser = [...this.rows.values()].reduce<SessionDirectoryRow | undefined>(
+        this.latestUser = [...this.rows.values()].reduce<PositionedDirectoryRow | undefined>(
           (latest, row) =>
             row.scalars?.role === 'user' && (!latest || row.position > latest.position)
               ? row

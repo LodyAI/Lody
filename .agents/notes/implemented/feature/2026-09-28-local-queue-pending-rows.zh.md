@@ -48,4 +48,4 @@ Translation: current
 - 交接是在同一位置重新挂载，而不是复用 DOM。真实队列行的缩略图从已上传的图片加载，可能短暂显示占位。
 - 只有通过 queue 路由收进日志时才会设置 `record.queue`。guide 回退为后续队列项的发送，在提交前仍显示会话内的待发送行。
 
-相关：[侧边栏发送状态](2026-09-28-sidebar-send-status.zh.md)、[daemon 接手的 guide 结果](../bug-fix/2026-09-28-daemon-owned-guide-outcome.zh.md)、[延迟附件发送](../architecture/2026-09-14-deferred-attachment-send.zh.md)。
+相关：[侧边栏发送状态](2026-09-28-sidebar-send-status.zh.md)、daemon 接手的 guide 结果、[延迟附件发送](../architecture/2026-09-14-deferred-attachment-send.zh.md)。

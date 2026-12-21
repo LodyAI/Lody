@@ -43,16 +43,16 @@ export type SessionContinuationNoteProps = {
 };
 
 const DETAIL_COPY: Record<SessionContinuationDetail, { key: string; fallback: string }> = {
-  waiting: { key: 'sessions.continuation.detail.waiting', fallback: '等待条件满足' },
+  waiting: { key: 'sessions.continuation.detail.waiting', fallback: '等待触发中' },
   waitingOffline: {
     key: 'sessions.continuation.detail.waitingOffline',
     fallback: '机器离线，暂停检查',
   },
-  queued: { key: 'sessions.continuation.detail.queued', fallback: '条件已满足，等待执行' },
-  running: { key: 'sessions.continuation.detail.running', fallback: '条件已满足，正在执行' },
+  queued: { key: 'sessions.continuation.detail.queued', fallback: '已就绪，排队继续中' },
+  running: { key: 'sessions.continuation.detail.running', fallback: '已就绪，正在继续' },
   blockedStopped: {
     key: 'sessions.continuation.detail.blockedStopped',
-    fallback: '条件已满足，会话已停止',
+    fallback: '可以继续了，但会话已停止',
   },
   blockedPermission: {
     key: 'sessions.continuation.detail.blockedPermission',
@@ -409,12 +409,7 @@ export function SessionAutomationNoteNudge({
   dataAttributes,
 }: SessionAutomationNoteNudgeProps) {
   return (
-    <div
-      {...dataAttributes}
-      {...stylex.props(styles.nudge)}
-      role="status"
-      aria-live="polite"
-    >
+    <div {...dataAttributes} {...stylex.props(styles.nudge)} role="status" aria-live="polite">
       <span {...stylex.props(styles.icon, styles.iconAttention)} aria-hidden="true">
         <Icon size={13} strokeWidth={2} />
       </span>
@@ -648,7 +643,7 @@ export function SessionContinuationNote({
   if (descriptor.detail === 'blockedStopped') {
     return (
       <SessionAutomationNoteNudge
-        title={t('sessions.continuation.stopped.title', '条件已满足，会话已停止。')}
+        title={t('sessions.continuation.stopped.title', '可以继续了，但会话已停止。')}
         reason={title}
         dataAttributes={{
           'data-session-continuation-note': 'blocked',
@@ -713,8 +708,19 @@ export function SessionContinuationNote({
       }}
       triggerDataAttributes={{ 'data-session-continuation-trigger': '' }}
       popoverBody={
-        nextCheck || view.checkedAt !== undefined || view.expiresAt !== undefined ? (
+        nextCheck || view.checkedAt !== undefined || view.expiresAt !== undefined || view.lastError ? (
           <div {...stylex.props(styles.rows)}>
+            {view.lastError ? (
+              <SessionAutomationNoteRow
+                icon={AlertTriangle}
+                label={t('sessions.continuation.lastError', '失败原因')}
+                value={
+                  <span title={view.lastError}>
+                    {view.lastError.length > 96 ? view.lastError.slice(0, 96) + '…' : view.lastError}
+                  </span>
+                }
+              />
+            ) : null}
             {nextCheck ? (
               <SessionAutomationNoteRow
                 icon={Clock}
@@ -742,12 +748,7 @@ export function SessionContinuationNote({
       popoverFooter={
         <>
           {canAskAgent ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="mini"
-              onClick={() => onAskAgent?.(view)}
-            >
+            <Button type="button" variant="ghost" size="mini" onClick={() => onAskAgent?.(view)}>
               <MessageCircle size={14} strokeWidth={1.8} />
               {t('sessions.continuation.askAgent', '请 Agent 检查')}
             </Button>

@@ -19,14 +19,30 @@ export type SessionDispatchSelection = {
   turn?: SessionTurnRead;
 };
 
+const VALID_DISPATCH_STATUSES = new Set([
+  'prepared',
+  'pending',
+  'pending_apply',
+  'delivery_unknown',
+  'seen',
+  'processing',
+  'handled',
+  'failed',
+  'canceled',
+]);
+
 type DispatchSource = Omit<SessionDispatchEntry, 'inputConfig'> & { inputConfig?: unknown };
 export const dispatchEntry = (entry: DispatchSource): SessionDispatchEntry => ({
   id: entry.id,
   role: entry.role,
-  ...(entry.status === undefined ? {} : { status: entry.status }),
-  ...(entry.read === undefined ? {} : { read: entry.read }),
-  ...(entry.userTurnId === undefined ? {} : { userTurnId: entry.userTurnId }),
-  ...(entry.endedAt === undefined ? {} : { endedAt: entry.endedAt }),
+  ...(typeof entry.status === 'string' && VALID_DISPATCH_STATUSES.has(entry.status)
+    ? { status: entry.status }
+    : {}),
+  ...(typeof entry.read === 'boolean' ? { read: entry.read } : {}),
+  ...(typeof entry.userTurnId === 'string' ? { userTurnId: entry.userTurnId } : {}),
+  ...(typeof entry.endedAt === 'number' && Number.isFinite(entry.endedAt)
+    ? { endedAt: entry.endedAt }
+    : {}),
   ...(entry.inputConfig &&
   typeof entry.inputConfig === 'object' &&
   '_lodyDeliveryKind' in entry.inputConfig &&

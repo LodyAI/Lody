@@ -2,7 +2,7 @@ name: Desktop E2E PR
 
 on:
   pull_request:
-    types: [opened, reopened, synchronize, labeled, unlabeled]
+    types: [opened, reopened, synchronize, labeled, unlabeled, edited]
   workflow_dispatch:
     inputs:
       suite:
@@ -23,11 +23,15 @@ env:
 jobs:
   gate:
     name: Select desktop E2E suite
-    # Unrelated label edits must neither start nor cancel a desktop run.
+    # Unrelated label or description edits must neither start nor cancel a desktop run.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
-      github.event.label.name == 'e2e' || github.event.label.name == 'e2e-full'
+      (contains(fromJSON('["synchronize","opened","reopened"]'), github.event.action) &&
+       (contains(github.event.pull_request.body, 'E2E') ||
+        contains(github.event.pull_request.labels.*.name, 'e2e') ||
+        contains(github.event.pull_request.labels.*.name, 'e2e-full'))) ||
+      github.event.label.name == 'e2e' || github.event.label.name == 'e2e-full' ||
+      (github.event.action == 'edited' && github.event.changes.body != null)
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.select.outputs.run }}
@@ -44,9 +48,22 @@ jobs:
               return
             }
 
-            const labels = new Set((context.payload.pull_request?.labels ?? []).map((label) => label.name))
-            core.setOutput('run', String(labels.has('e2e') || labels.has('e2e-full')))
-            core.setOutput('suite', labels.has('e2e-full') ? 'full' : 'smoke')
+            // A PR author (usually an agent) names the features it touched on an
+            // `E2E: <feature>, ...` body line; e2e/scripts/select-pr-journeys.mjs validates them.
+            const e2eLine = (body) =>
+              String(body ?? '')
+                .split(/\r?\n/u)
+                .filter((line) => /^\s*E2E\s*:/iu.test(line))
+                .join('\n')
+            const pr = context.payload.pull_request
+            const named = e2eLine(pr?.body) !== ''
+            if (context.payload.action === 'edited' && e2eLine(context.payload.changes?.body?.from) === e2eLine(pr?.body)) {
+              core.setOutput('run', 'false')
+              return
+            }
+            const labels = new Set((pr?.labels ?? []).map((label) => label.name))
+            core.setOutput('run', String(named || labels.has('e2e') || labels.has('e2e-full')))
+            core.setOutput('suite', labels.has('e2e-full') ? 'full' : named ? 'targeted' : 'smoke')
 
   regression:
     name: Desktop E2E (${{ needs.gate.outputs.suite }})
@@ -55,8 +72,8 @@ jobs:
     concurrency:
       group: desktop-e2e-pr-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
-    runs-on: macos-15
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -70,30 +87,36 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Check suite contract
         run: pnpm --filter @lody/e2e check
 
-      - name: Build and stage bundled CLI
+      - name: Build OSS desktop and bundled CLI for E2E
+        # Keep electron-vite's renderer heap budget independent of the CLI's 2 GiB cap.
+        run: pnpm --dir apps/electron build:e2e
+
+      - name: Select desktop journeys
+        id: journeys
         env:
-          # Match the CLI's documented 2 GiB build budget instead of Node's host-derived default.
-          NODE_OPTIONS: --max-old-space-size=2048
-        run: |
-          pnpm --dir apps/electron build:cli
-          pnpm --dir apps/electron sync:cli
+          E2E_MODE: ${{ needs.gate.outputs.suite }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: node e2e/scripts/select-pr-journeys.mjs
 
-      - name: Build OSS desktop
-        # Keep build-app.mjs's renderer heap budget independent of the CLI's.
-        run: pnpm --dir apps/electron build:app
-
-      - name: Run selected desktop journeys
+      - name: Run selected desktop journeys under Xvfb
         shell: bash
+        env:
+          LODY_E2E_PATHS: ${{ steps.journeys.outputs.paths }}
         run: |
           set -o pipefail
           mkdir -p e2e/artifacts
-          pnpm --filter @lody/e2e ${{ needs.gate.outputs.suite }} 2>&1 | tee e2e/artifacts/cucumber-output.log
+          xvfb-run -a -s "-screen 0 1440x900x24" pnpm --filter @lody/e2e ${{ steps.journeys.outputs.script }} 2>&1 | tee e2e/artifacts/playwright-output.log
 
       - name: Render failed journey videos
         if: failure()

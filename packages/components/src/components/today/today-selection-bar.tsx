@@ -1,5 +1,14 @@
 import * as stylex from '@stylexjs/stylex';
-import { Copy, MessageSquarePlus, Square, SquareCheck, Trash2, Type } from 'lucide-react';
+import {
+  CalendarArrowUp,
+  Copy,
+  MessageSquarePlus,
+  Square,
+  SquareCheck,
+  Trash2,
+  Type,
+  ImageOff,
+} from 'lucide-react';
 import {
   useEffect,
   useLayoutEffect,
@@ -143,6 +152,14 @@ export function TodaySelectionBar(props: {
           <MessageSquarePlus size={16} />
           {t('today.convertToTask', 'Convert to task')}
         </Button>
+        {controller.canMoveToToday(store) ? (
+          <BarButton
+            label={t('today.moveToToday', 'Move to today')}
+            onClick={() => void controller.moveSelectionToToday()}
+          >
+            <CalendarArrowUp size={16} />
+          </BarButton>
+        ) : null}
         <span {...stylex.props(styles.divider)} />
         <BarButton
           label={t('common.copy', 'Copy')}
@@ -151,6 +168,14 @@ export function TodaySelectionBar(props: {
         >
           <Copy size={16} />
         </BarButton>
+        {controller.selectionHasImages() ? (
+          <BarButton
+            label={t('today.copy.withoutImages', 'Copy without images')}
+            onClick={() => controller.copySelection({ images: false })}
+          >
+            <ImageOff size={16} />
+          </BarButton>
+        ) : null}
         <BarButton
           label={t('common.delete', 'Delete')}
           shortcut="⌫"
@@ -168,7 +193,7 @@ const noSnapshot = () => null;
 
 function BarButton(props: {
   label: string;
-  shortcut: string;
+  shortcut?: string;
   onClick: () => void;
   children: ReactNode;
 }) {
@@ -190,7 +215,7 @@ function BarButton(props: {
       <Tooltip.Content side="top">
         <span {...stylex.props(styles.tip)}>
           {props.label}
-          <Kbd>{props.shortcut}</Kbd>
+          {props.shortcut ? <Kbd>{props.shortcut}</Kbd> : null}
         </span>
       </Tooltip.Content>
     </Tooltip.Root>

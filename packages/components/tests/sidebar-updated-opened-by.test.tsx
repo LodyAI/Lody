@@ -128,9 +128,26 @@ describe('SidebarUpdatedSessionList opened-by rendering', () => {
     vi.restoreAllMocks();
   });
 
+  it('exposes loading instead of presenting an empty sidebar to assistive technology', () => {
+    render([], { isLoading: true });
+    expect(container?.querySelector('[role="status"]')?.textContent?.trim()).toBeTruthy();
+    flushSync(() =>
+      root?.render(
+        <SidebarUpdatedSessionList
+          items={[]}
+          now={new Date('2026-04-22T12:00:00.000Z')}
+          selectedItemId={null}
+          onSelectItem={() => {}}
+        />
+      )
+    );
+    expect(container?.querySelector('[role="status"]')).toBeNull();
+  });
+
   function render(
     items: SidebarUpdatedItem[],
     options: {
+      isLoading?: boolean;
       collapsed?: Record<string, boolean>;
       selectedItemId?: string;
       showBranchNames?: boolean;
@@ -152,6 +169,7 @@ describe('SidebarUpdatedSessionList opened-by rendering', () => {
           { store },
           React.createElement(SidebarUpdatedSessionList, {
             items,
+            isLoading: options.isLoading,
             now: new Date('2026-04-22T12:00:00.000Z'),
             selectedItemId: options.selectedItemId ?? null,
             showProjectContext: options.showProjectContext,

@@ -1,12 +1,10 @@
 export {
-  isAgentProviderTelemetryEvent,
-  isPostHogProductEvent,
-  isTelemetryCliType,
+  POSTHOG_PROPERTY_DENYLIST,
   isTelemetryNativePlatform,
   isTelemetryPlatform,
-  normalizeTelemetryAgentType,
-  type TelemetryCliType,
+  type TelemetryBillingEntrySource,
   type TelemetryNativePlatform,
+  type TelemetryPaywallKind,
   type TelemetryPlatform,
 } from './posthog-events';
 

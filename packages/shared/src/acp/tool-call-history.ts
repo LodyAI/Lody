@@ -22,7 +22,7 @@ export const MAX_STORED_AUDIO_DATA_BYTES = 16 * 1024;
 const INLINE_BASE64_DATA_URI_PATTERN =
   /data:[a-z0-9.+-]+\/[a-z0-9.+-]+(?:;[a-z0-9.=+-]+)*;base64,[A-Za-z0-9+/=\r\n]{1024,}/gi;
 
-const utf8Head = (value: string, maxBytes: number): { end: number; bytes: number } => {
+export const utf8Head = (value: string, maxBytes: number): { end: number; bytes: number } => {
   let end = 0;
   let bytes = 0;
   while (end < value.length) {
@@ -40,7 +40,7 @@ const utf8Head = (value: string, maxBytes: number): { end: number; bytes: number
   return { end, bytes };
 };
 
-const utf8Tail = (value: string, maxBytes: number): { start: number; bytes: number } => {
+export const utf8Tail = (value: string, maxBytes: number): { start: number; bytes: number } => {
   let start = value.length;
   let bytes = 0;
   while (start > 0) {
@@ -55,10 +55,55 @@ const utf8Tail = (value: string, maxBytes: number): { start: number; bytes: numb
   return { start, bytes };
 };
 
-const utf8ByteLength = (value: string): number => utf8Head(value, Number.MAX_SAFE_INTEGER).bytes;
+export const utf8ByteLength = (value: string): number =>
+  utf8Head(value, Number.MAX_SAFE_INTEGER).bytes;
 
-const exceedsUtf8Bytes = (value: string, maxBytes: number): boolean =>
+export const exceedsUtf8Bytes = (value: string, maxBytes: number): boolean =>
   utf8Head(value, maxBytes).end < value.length;
+
+/** Keep a valid UTF-8 tail within `maxBytes` without splitting surrogate pairs or encoding huge strings. */
+export const truncateUtf8Tail = (
+  value: string,
+  maxBytes: number
+): { readonly text: string; readonly truncated: boolean } => {
+  if (!exceedsUtf8Bytes(value, maxBytes)) {
+    return { text: value, truncated: false };
+  }
+  const { start } = utf8Tail(value, maxBytes);
+  return { text: value.slice(start), truncated: true };
+};
+
+/**
+ * Merge snapshot-style terminal output updates by bounded suffix/prefix overlap.
+ * `maxWindow` caps overlap scanning so large terminal buffers never incur O(N^2) slicing.
+ */
+export const mergeTerminalOutputSnapshot = (
+  current: string,
+  incoming: string,
+  options?: {
+    readonly maxWindow?: number;
+    readonly minOverlap?: number;
+    readonly shouldDedupeSuffix?: (text: string) => boolean;
+  }
+): string => {
+  if (!incoming) return current;
+  if (!current) return incoming;
+  if (incoming.startsWith(current)) return current + incoming.slice(current.length);
+  if (incoming === current) return current;
+  if ((options?.shouldDedupeSuffix?.(incoming) ?? true) && current.endsWith(incoming)) {
+    return current;
+  }
+
+  const maxWindow = options?.maxWindow ?? 4096;
+  const minOverlap = options?.minOverlap ?? 1;
+  const maxOverlap = Math.min(current.length, incoming.length, maxWindow);
+  for (let overlap = maxOverlap; overlap >= minOverlap; overlap -= 1) {
+    if (current.slice(-overlap) === incoming.slice(0, overlap)) {
+      return current + incoming.slice(overlap);
+    }
+  }
+  return incoming;
+};
 
 /** Replace large embedded base64 data URIs inside text payloads without touching small examples. */
 export const scrubInlineBase64DataUris = (value: string): string => {

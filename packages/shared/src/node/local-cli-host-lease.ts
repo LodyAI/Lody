@@ -4,13 +4,21 @@ import {
   type ManagedDaemonUpgradeOptions,
 } from '../daemon-update';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
-import { getInstallationProfile } from './installation-profile';
+import path from 'node:path';
+import {
+  ensureLocalDaemonRunDir,
+  getInstallationProfile,
+  getLocalDaemonRunDir,
+} from './installation-profile';
 import type { PlatformKind } from '../platform-kind';
 
 const HOST_TCP_ADDRESS = '127.0.0.1';
 const HOST_REQUEST_TIMEOUT_MS = 800;
+const MAX_UNIX_SOCKET_PATH_BYTES = 103;
+const HOST_SOCKET_LOCK_STALE_MS = 30_000;
 const E2E_HOST_PORT_ENV = 'LODY_E2E_LOCAL_CLI_HOST_PORT';
 const E2E_HOST_PIPE_ENV = 'LODY_E2E_LOCAL_CLI_HOST_PIPE';
 const E2E_HOST_PIPE_PATTERN = /^\\\\\.\\pipe\\lody-e2e-[A-Za-z0-9-]{1,80}$/u;
@@ -27,6 +35,7 @@ export type LocalCliHostRecord = {
 
 export type LocalCliHostEndpoint =
   | { kind: 'pipe'; path: string }
+  | { kind: 'unix'; path: string }
   | { kind: 'tcp'; host: string; port: number };
 
 export type LocalCliHostLease = {
@@ -103,20 +112,32 @@ export function getE2eHostPipe(nodePlatform = process.platform): string | null {
   return pipe;
 }
 
-export function getLocalCliHostEndpoint(platform?: PlatformKind): LocalCliHostEndpoint {
+function getPosixHostSocketPath(platform?: PlatformKind): string {
   const profile = getInstallationProfile(platform);
+  const socketPath = path.join(
+    getLocalDaemonRunDir(platform),
+    `${profile.namespace}-agent-host.sock`
+  );
+  if (Buffer.byteLength(socketPath, 'utf8') > MAX_UNIX_SOCKET_PATH_BYTES) {
+    throw new Error(`local_ipc_socket_path_too_long:${socketPath}`);
+  }
+  return socketPath;
+}
+
+export function getLocalCliHostEndpoint(platform?: PlatformKind): LocalCliHostEndpoint {
   if (process.platform === 'win32') {
+    const profile = getInstallationProfile(platform);
     return {
       kind: 'pipe',
       path:
         getE2eHostPipe() ?? `\\\\.\\pipe\\${profile.namespace}-agent-host-${getUserPipeSuffix()}`,
     };
   }
-  return {
-    kind: 'tcp',
-    host: HOST_TCP_ADDRESS,
-    port: getE2eHostPort() ?? profile.localCliHostPort,
-  };
+  const e2ePort = getE2eHostPort();
+  if (e2ePort !== null) {
+    return { kind: 'tcp', host: HOST_TCP_ADDRESS, port: e2ePort };
+  }
+  return { kind: 'unix', path: getPosixHostSocketPath(platform) };
 }
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
@@ -142,21 +163,32 @@ function parseRecord(value: unknown): LocalCliHostRecord | null {
   return record as LocalCliHostRecord;
 }
 
+function isPathEndpoint(
+  endpoint: LocalCliHostEndpoint
+): endpoint is { kind: 'pipe' | 'unix'; path: string } {
+  return endpoint.kind !== 'tcp';
+}
+
 function connect(endpoint: LocalCliHostEndpoint): net.Socket {
-  return endpoint.kind === 'pipe'
+  return isPathEndpoint(endpoint)
     ? net.createConnection(endpoint.path)
     : net.createConnection({ host: endpoint.host, port: endpoint.port });
 }
 
 function listen(server: net.Server, endpoint: LocalCliHostEndpoint): void {
-  if (endpoint.kind === 'pipe') {
+  if (isPathEndpoint(endpoint)) {
     server.listen(endpoint.path);
   } else {
     server.listen(endpoint.port, endpoint.host);
   }
 }
 
-type HostProbe = { record: LocalCliHostRecord | null; accessDenied: boolean };
+type HostProbe = {
+  record: LocalCliHostRecord | null;
+  accessDenied: boolean;
+  /** The path connection failed before connecting because no listener owns it. */
+  socketDead: boolean;
+};
 
 function isAccessDenied(error: NodeJS.ErrnoException): boolean {
   // libuv reports Win32 ERROR_ACCESS_DENIED on a pipe connect as EPERM; a Unix
@@ -179,12 +211,21 @@ async function probeLocalCliHost(
     const socket = connect(endpoint);
     let buffer = '';
     let settled = false;
+    let connected = false;
+    let errorCode: string | undefined;
     const finish = (record: LocalCliHostRecord | null, accessDenied = false) => {
       if (settled) return;
       settled = true;
       socket.destroy();
-      resolve({ record, accessDenied });
+      resolve({
+        record,
+        accessDenied,
+        socketDead: !connected && (errorCode === 'ENOENT' || errorCode === 'ECONNREFUSED'),
+      });
     };
+    socket.once('connect', () => {
+      connected = true;
+    });
     socket.setTimeout(timeoutMs, () => finish(null));
     socket.on('data', (chunk) => {
       buffer += chunk.toString('utf8');
@@ -200,9 +241,85 @@ async function probeLocalCliHost(
         finish(null);
       }
     });
-    socket.once('error', (error: NodeJS.ErrnoException) => finish(null, isAccessDenied(error)));
+    socket.once('error', (error: NodeJS.ErrnoException) => {
+      errorCode = error.code;
+      finish(null, isAccessDenied(error));
+    });
     socket.once('end', () => finish(null));
   });
+}
+
+function unixSocketExists(socketPath: string): boolean {
+  let stats: fs.Stats;
+  try {
+    stats = fs.lstatSync(socketPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  if (!stats.isSocket()) {
+    throw new Error(`local_ipc_socket_path_not_socket:${socketPath}`);
+  }
+  return true;
+}
+
+function removeStaleUnixSocket(socketPath: string): void {
+  const gravePath = `${socketPath}.${process.pid}.${crypto.randomUUID()}.stale`;
+  try {
+    fs.renameSync(socketPath, gravePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
+  }
+  try {
+    fs.unlinkSync(gravePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+function hostSocketLockIsStale(lockPath: string): boolean {
+  try {
+    const stats = fs.lstatSync(lockPath);
+    // The lock is only held across a bounded local probe and listen; the
+    // acquisition lock uses this age fallback and never signals a PID.
+    return Date.now() - stats.mtimeMs > HOST_SOCKET_LOCK_STALE_MS;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+function acquireHostSocketLock(lockPath: string): (() => void) | null {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      try {
+        fs.writeFileSync(fd, `${process.pid}\n`);
+      } finally {
+        fs.closeSync(fd);
+      }
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        try {
+          fs.unlinkSync(lockPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      if (!hostSocketLockIsStale(lockPath)) return null;
+      try {
+        fs.unlinkSync(lockPath);
+      } catch (unlinkError) {
+        if ((unlinkError as NodeJS.ErrnoException).code !== 'ENOENT') throw unlinkError;
+      }
+    }
+  }
+  return null;
 }
 
 function occupiedBy(probe: HostProbe): LocalCliHostLeaseResult {
@@ -350,38 +467,57 @@ export async function acquireLocalCliHostLease(
   const endpoint = options.endpoint ?? getLocalCliHostEndpoint();
   throwIfAborted(options.signal);
 
-  const observed = await probeLocalCliHost(endpoint);
-  throwIfAborted(options.signal);
-  if (observed.record || observed.accessDenied) return occupiedBy(observed);
+  const socketPath =
+    endpoint.kind !== 'tcp' && process.platform !== 'win32' ? endpoint.path : undefined;
+  let releaseSocketLock: (() => void) | null = null;
+  try {
+    if (socketPath !== undefined) {
+      ensureLocalDaemonRunDir(path.dirname(socketPath));
+      releaseSocketLock = acquireHostSocketLock(`${socketPath}.lock`);
+      if (!releaseSocketLock) {
+        return occupiedBy(await probeLocalCliHost(endpoint));
+      }
+    }
 
-  const record: LocalCliHostRecord = {
-    version: 1,
-    instanceId: options.instanceId,
-    pid: process.pid,
-    mode: options.mode,
-    startedAtMs: Date.now(),
-  };
-  const listening = await createListeningHost(endpoint, record, options.shutdownControl);
-  if (!listening) {
-    return occupiedBy(await probeLocalCliHost(endpoint));
-  }
-  if (options.signal?.aborted) {
-    await closeListeningHost(listening);
+    const observed = await probeLocalCliHost(endpoint);
     throwIfAborted(options.signal);
-  }
+    if (observed.record || observed.accessDenied) return occupiedBy(observed);
+    if (socketPath !== undefined && unixSocketExists(socketPath)) {
+      if (!observed.socketDead) return occupiedBy(observed);
+      removeStaleUnixSocket(socketPath);
+    }
 
-  let closed = false;
-  return {
-    status: 'acquired',
-    lease: {
-      record,
-      close: async () => {
-        if (closed) return;
-        closed = true;
-        await closeListeningHost(listening);
+    const record: LocalCliHostRecord = {
+      version: 1,
+      instanceId: options.instanceId,
+      pid: process.pid,
+      mode: options.mode,
+      startedAtMs: Date.now(),
+    };
+    const listening = await createListeningHost(endpoint, record, options.shutdownControl);
+    if (!listening) {
+      return occupiedBy(await probeLocalCliHost(endpoint));
+    }
+    if (options.signal?.aborted) {
+      await closeListeningHost(listening);
+      throwIfAborted(options.signal);
+    }
+
+    let closed = false;
+    return {
+      status: 'acquired',
+      lease: {
+        record,
+        close: async () => {
+          if (closed) return;
+          closed = true;
+          await closeListeningHost(listening);
+        },
       },
-    },
-  };
+    };
+  } finally {
+    releaseSocketLock?.();
+  }
 }
 
 type HostControlOptions = {

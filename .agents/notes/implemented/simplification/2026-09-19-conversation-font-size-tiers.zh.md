@@ -15,8 +15,8 @@ Translation: current
 
 ## 决策
 
-本条取代[滑块记录](../bug-fix/2026-09-15-conversation-font-size-slider.md)中的
-交互方式，并收窄[固定刻度记录](2026-09-14-conversation-font-size-scale.md)中的
+本条取代滑块记录中的
+交互方式，并收窄固定刻度记录中的
 刻度：`CONVERSATION_FONT_SIZES` 由八个像素值改为五档命名，
 `conversation-font-size-options.ts` 是唯一的标签来源，桌面和移动端不会对同一个
 存储值给出不同描述。

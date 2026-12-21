@@ -9,7 +9,7 @@ const roomKey = (entry: RepoTransportRoomEntry) => `${entry.room.kind}:${entry.r
 /** Room policy for the runtime-owned cloud retry loop; raw rejoins remain runtime-owned. */
 export function createCloudRoomRecovery(options: {
   listRooms: () => readonly RepoTransportRoomEntry[];
-  reconnect: (force: boolean) => Promise<unknown>;
+  reconnect: (force: boolean, verifyLive?: boolean) => Promise<unknown>;
   rejoin: (entry: RepoTransportRoomEntry) => Promise<void>;
   isClosing: () => boolean;
   now?: () => number;
@@ -45,13 +45,13 @@ export function createCloudRoomRecovery(options: {
       }
       return Math.max(0, earliest - now());
     },
-    async recover(force: boolean): Promise<void> {
+    async recover(force: boolean, recoverOptions?: { verifyLive?: boolean }): Promise<void> {
       const rooms = problemRooms();
       // Even resetBackoff:false reconnects every errored adapter session. Use
       // room-local repair whenever errors exist, so the sweep budget and room
       // deadlines apply to every periodic attempt, including the first one.
       if (force || !rooms.some((entry) => entry.subscription.status === 'error')) {
-        await options.reconnect(force);
+        await options.reconnect(force, recoverOptions?.verifyLive);
       }
       const retryAt = (entry: RepoTransportRoomEntry) => backoff.get(roomKey(entry))?.nextAtMs ?? 0;
       const due = problemRooms()

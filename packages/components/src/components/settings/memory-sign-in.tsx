@@ -76,6 +76,12 @@ const styles = stylex.create({
   // Layout only; the text itself takes the shared meta level so it sits at
   // the same grey as every other secondary line on the page.
   waiting: { display: 'flex', alignItems: 'center', gap: space[2] },
+  embeddedActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[2],
+  },
 });
 
 type Phase = 'idle' | 'starting' | 'waiting' | 'expired' | 'failed';
@@ -93,6 +99,7 @@ export function MemorySignInCard({
   onPendingChange,
   state,
   secondaryAction,
+  embedded = false,
 }: {
   logo?: ReactNode;
   name: string;
@@ -107,6 +114,8 @@ export function MemorySignInCard({
   state: ReturnType<typeof useMemoryProvider>;
   /** Sits beside the sign-in button, e.g. uninstalling the provider. */
   secondaryAction?: ReactNode;
+  /** Omits the standalone provider heading when hosted inside the provider dialog. */
+  embedded?: boolean;
 }) {
   const { t } = useTranslation();
   const [phase, setPhase] = useState<Phase>('idle');
@@ -189,39 +198,44 @@ export function MemorySignInCard({
   // The page is in front of the user; the code is a way back to it. Showing
   // both at once makes a one-click flow look like a form to fill in.
   const stranded = waiting && flow !== null && !flow.opened;
+  const signInAction = (
+    <Button
+      type="button"
+      size="small"
+      variant="secondary"
+      disabled={phase === 'starting'}
+      onClick={() => void (waiting && flow ? openExternalUrl(flow.page) : start())}
+    >
+      {waiting
+        ? t('settings.memory.signIn.openPage')
+        : phase === 'expired' || phase === 'failed'
+          ? t('settings.memory.signIn.retry')
+          : t('settings.memory.signIn.start', { provider: name })}
+      {phase === 'starting' ? (
+        <Spinner size="small" label={null} {...stylex.props(catalog.icon)} />
+      ) : waiting ? (
+        <ExternalLink {...stylex.props(catalog.icon)} />
+      ) : (
+        <LogIn {...stylex.props(catalog.icon)} />
+      )}
+    </Button>
+  );
   return (
     <div {...stylex.props(styles.stack)}>
-      <MemoryProviderHeading
-        logo={logo}
-        name={name}
-        providerKey={providerKey}
-        secondaryAction={secondaryAction}
-        action={
-          <Button
-            type="button"
-            size="small"
-            variant="secondary"
-            disabled={phase === 'starting'}
-            onClick={() => void (waiting && flow ? openExternalUrl(flow.page) : start())}
-          >
-            {waiting
-              ? t('settings.memory.signIn.openPage')
-              : phase === 'expired' || phase === 'failed'
-                ? t('settings.memory.signIn.retry')
-                : t('settings.memory.signIn.start', { provider: name })}
-            {/* The mark follows the label here too. The install card is the
-                screen immediately before this one, and an icon that swaps sides
-                between them is a shift the eye has to re-find every time. */}
-            {phase === 'starting' ? (
-              <Spinner size="small" label={null} {...stylex.props(catalog.icon)} />
-            ) : waiting ? (
-              <ExternalLink {...stylex.props(catalog.icon)} />
-            ) : (
-              <LogIn {...stylex.props(catalog.icon)} />
-            )}
-          </Button>
-        }
-      />
+      {embedded ? (
+        <div {...stylex.props(styles.embeddedActions)}>
+          {signInAction}
+          {secondaryAction}
+        </div>
+      ) : (
+        <MemoryProviderHeading
+          logo={logo}
+          name={name}
+          providerKey={providerKey}
+          secondaryAction={secondaryAction}
+          action={signInAction}
+        />
+      )}
       {/* A flow can go wrong in ways no poll sees — the tab closed, the wrong
           account approved. Without this the only way out is to outlast the
           code, which can be fifteen minutes. */}

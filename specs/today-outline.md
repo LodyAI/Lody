@@ -1,4 +1,4 @@
-# Today outline notes (experimental)
+# Today outline notes
 
 Status: draft
 Translation: current
@@ -10,26 +10,26 @@ Translation: current
 When users open Lody each day they need a place to jot things down: prompts they plan to send later, memos,
 and the conversations they are driving. Today is a minimal outline note, paged by day for each member. A node
 can reference a Lody conversation and show its live status, and a node holding a written prompt can be
-converted into a task in one step. It mounts as an experimental feature that can be switched on and off at
-any time; when off it changes none of the app's existing behavior.
+converted into a task in one step.
 
 ## Behavior
 
-### Switch and entry
+### Entry and surfaces
 
-- Settings → "Experimental features" has its own "Today" row, stored on this device only. When on, a "Today"
-  entry appears in the sidebar's top navigation; when off, the entry, the page and every subscription unmount
-  immediately. The switch controls only the UI: data still syncs, exports and migrates.
+- A "Today" entry appears in the sidebar's top navigation on desktop and Web without requiring an experimental
+  toggle; any legacy device-local opt-out has no effect.
 - In the Chinese UI the feature is named 每日笔记 ("daily notes"; Obsidian likewise renders its "Today" short name
   as 日记), since 今天 reads oddly as a noun and 日志 suggests logs; the current day's heading stays 今天 and the
   return button 回到今天.
 - The "Open Today" shortcut defaults to `⌘⇧D` (`Ctrl+Shift+D` on Windows/Linux; D for Daily, as Roam and Tana
-  bind their daily page), the same on desktop and Web, and can be rebound or unbound in Settings → Keyboard
-  shortcuts. It acts, and is listed in the shortcuts list and the command palette, only while the experiment is
-  on; when pinned it moves the column like the sidebar entry.
+  bind their daily page), the same on desktop and Web, and can be rebound or unbound in Settings → Preferences →
+  Keyboard shortcuts. It is listed in the shortcuts list and the command palette by default; when pinned it moves the
+  column like the sidebar entry.
   Hovering the sidebar's "New chat", "Today" and "Search" rows reveals their current binding as a pill at the row's
   end (the style of the ⌘1–9 pills shown while ⌘ is held), and holding the modifier shows them too.
-- v1 covers desktop and Web; mobile does not show it.
+- Covers desktop, Web (including mobile browsers, Capacitor and Android) and native iOS. On mobile Web,
+  Capacitor and native iOS, a shortcut button appears directly in the home top bar and pushes Today (without
+  taking a bottom tab).
 - Today can fill the main area, or be pinned with the pin button at its top as a column right of the left
   sidebar (layout: left sidebar | Today | main area). Pinned state and column width are stored on this device
   only; the width is resizable. The pinned column is a page card like the main area's (the darker
@@ -56,7 +56,7 @@ any time; when off it changes none of the app's existing behavior.
   stream, and its pin instead keeps the window above all other windows. Conversations its mentions open, by click
   or Enter, show in the primary window; Convert to task keeps Today in place. The window loads none of the workspace
   shell (sidebar, notifications, badges, command palette) and starts no background conversation prefetch: it
-  syncs only the pages, metadata and live status it shows. Turning the experiment off closes it.
+  syncs only the pages, metadata and live status it shows.
 
 ### Page stream and dates
 
@@ -80,14 +80,16 @@ any time; when off it changes none of the app's existing behavior.
 
 ### Outline editing
 
-- A node's content is plain text (no bold, links or other inline formatting in v1) and can be indented, folded
-  and reordered. Shift+Enter inserts a line break inside the node.
+- A node's content is plain text (no bold or other inline formatting in v1; web addresses show as links, see
+  [Links and embeds](#links-and-embeds)) and can be indented, folded and reordered. Shift+Enter inserts a line
+  break inside the node.
 - Keys (my call, following Logseq / BlockSuite conventions):
   - Enter splits at the caret; on an empty node that is nested and has no next sibling it outdents, otherwise it
     creates a sibling.
   - Tab indents under the previous sibling (expanding it if folded); Shift+Tab outdents directly, and the
     following siblings become its children (user decision).
-  - Backspace at line start merges into the previous visible node, re-parenting children to it.
+  - Backspace at line start merges into the previous visible node, re-parenting children to it. On a to-do (open
+    or done) it first turns the node back into plain text; the next press merges (user decision).
   - ↑/↓ cross nodes only from the first/last visual line, keep the visual column, and skip folded subtrees;
     moving past a day's first/last node enters the adjacent date.
   - `Mod+Shift+↑/↓` moves a node with its children; `Mod+↑/↓` folds/unfolds; `Esc` enters block selection
@@ -109,22 +111,84 @@ any time; when off it changes none of the app's existing behavior.
   this way returns to the original text selection (user decision). On macOS ⌥⇧↑/↓ stay with the system's
   paragraph selection; moving nodes uses `Mod+Shift+↑/↓`. Cut and paste work across dates and across members'
   Today.
-- Pasting multi-line text splits lines into sibling nodes, inferring hierarchy from indentation; a code block
-  stays one node.
+- Pasting multi-line text splits lines into sibling nodes, inferring hierarchy from indentation; Markdown keeps
+  its structure (see [Node links, code blocks, tables and images](#node-links-code-blocks-tables-and-images)).
 - To-dos (user decision): `Mod+Enter` cycles a node through plain text → to-do → done → plain text; with a block
   selection every selected row advances from its own state, as one undo step. A to-do shows a checkbox between its
   bullet and its text; clicking it swaps to-do and done, and a done node's text is struck through and dimmed. Enter in
   a to-do starts another unchecked to-do, and Enter on an empty to-do turns it back into text. Copies write Markdown
   task markers (`- [ ]`, `- [x]`), and pasting reads them back.
 - Selection bar (user decision): once the pointer is released, a block selection shows a small bar floating above
-  it (below when its top is scrolled out of view) with the to-do step, Convert to task, Copy and Delete. The bar never
-  takes focus, so the selection's keys keep working.
+  it (below when its top is scrolled out of view) with the to-do step, Convert to task, Move to today (on any other
+  day), Copy and Delete. The bar never takes focus, so the selection's keys keep working.
+- Copying blocks also writes rich text that other editors (Feishu, Google Docs, Word, Notion) keep: lists, to-dos,
+  code, tables, links and the images themselves. The text is on the clipboard at once; when images still need
+  preparing, a toast says they are being added and offers "Skip images", and "Copy without images" in the selection
+  menus writes link lines instead. Images never leave as server links. Contract: `.agents/docs/today-rich-nodes.md` §5.
 - A bullet shows a halo under the pointer, marking it as a control. A line with no text, no children and no to-do
   state hides its dot until its row is hovered, edited or selected (user decision).
 - Fold state is stored in the page document and synced with it, and a page opens with its stored folds; but a
   peer folding or unfolding a node does not change the view of someone already looking at the page until they
   fold or unfold that node themselves (user decision). Folding is not an undo step.
 - While an IME composition is active, Enter, Tab, Backspace and the `@` menu do not react.
+
+### Links and embeds
+
+User decision (2026-12-02), after Notion.
+
+- Links are recognized when a node is shown, never stored: an `http://`, `https://` or `www.` address in a node's
+  text is a link, ending at whitespace, a mention, a line break, or CJK / full-width punctuation, without trailing
+  sentence punctuation or an unmatched closing bracket. The stored text and every client that reads it stay
+  unchanged; attaching a link to other text is out of scope.
+- A link keeps no accent colour: grey text over a lighter grey underline, the same in a static row and in the
+  node being edited. A click on a static row's link opens it in the system browser instead of editing the row;
+  in the node being edited a click places the caret and `Mod`+click opens the link.
+- On desktop, a node whose whole text (ignoring surrounding spaces) is one YouTube video address or one X/Twitter
+  post address also shows the video or post under its text; the address stays a link above it. An address that
+  shares its node with other text is only a link. Embeds load once their row scrolls near the view, in every
+  workspace, from YouTube's no-cookie player and X's post frame; links inside them open in the system browser.
+  Mobile shows links only.
+
+### Node links, code blocks, tables and images
+
+User decisions (2026-12-17); the shared data and protocol contract is
+[Today rich nodes](../.agents/docs/today-rich-nodes.md).
+
+- Every node is an anchor addressed by its id. "Copy link" in the row's "⋯" menu (and the native node menu)
+  copies the node's https address in cloud workspaces (its `lody://today` link in local-only ones), together
+  with `[node text](address)` as rich text, so it pastes as the node's text elsewhere. Opening the address on
+  the Web, or the `lody://` link on desktop, opens that node. Pasted into a Today node, a Today link becomes a
+  reference that shows the target's current text and opens it on click. Agents use the same address through CLI
+  and MCP; there is no separate agent item. A node moved to another day leaves a forwarding record on its old
+  page, so its old links and references still open it (and agents act on it there).
+- A node can be a multi-line code block (monospace, language label, copy button, horizontal scroll, long code
+  folded to 20 lines) or a table (rendered as a grid with horizontal scroll inside its row; desktop and Web edit
+  cells in place and insert, delete, move and align rows and columns). Two people editing one table at once,
+  including adding columns or rows, always end with a well-formed table. Typing ` ``` ` and Enter in an empty node
+  starts a code block; a `$$` block pastes as a math code block.
+- Any text node can hold one image below its text, inserted by paste, drop or the node menu on desktop and Web.
+  Images are always uploaded, never stored in the page: to storage separate from conversation attachments that
+  is never reclaimed, or to the machine's daemon in local-only workspaces. An image may be at most 10 MB; a larger
+  still image is scaled and re-encoded before upload (screenshots stay sharp: lossless first, and long
+  screenshots keep a readable width). Before an image loads its box shows a blurred preview. Dragging a bar on either side of an
+  image changes its width with the aspect ratio locked (as in Notion); double-clicking a bar restores the natural width. Every client fits images to the column; an image taller than 480 px shows its top with a fade and
+  "Expand", and a click opens a viewer with zoom and pan. On desktop and Web a small toolbar at the image's
+  top-right (on hover or keyboard focus; after a tap on touch screens) offers View original, Download, Alt text,
+  and a menu to replace, copy, reset the width or remove the image; replacing keeps the node and its alt text.
+  Agents can change an image's alt text and width the same way.
+- While an image is added it shows at once where it will go, in its final box, with its progress (compressing,
+  uploading NN %, uploaded ✓), or "Upload failed" with Retry and Remove. Nothing is written to the page until the
+  image is stored, so collaborators never see a half-uploaded image; the whole paste, drop or pick is then one undo
+  step. Leaving or closing the window while an upload is pending asks first, and Convert to task waits until the
+  node's images are added. A stored image says where it is kept (the cloud, readable by agents, or one machine).
+- Pasting Markdown (text with a code fence, table or math block, several headings, or a heading with a list)
+  keeps its structure; a single `# comment` line stays plain text. When the clipboard has both, the Markdown
+  text wins over the rich-text copy chat apps add. Structure: each heading becomes a node
+  holding the content below it, nested by heading level; code fences and tables become their own nodes; list
+  nesting and task markers are kept; inline markers are dropped. Other multi-line text keeps the line rule above.
+- Native iOS and Android show code blocks, tables and images and keep text editing; inserting images and editing
+  table structure are desktop and Web only for now. Clients that predate these forms show the code or table
+  source as text and omit images.
 
 ### Focus view
 
@@ -149,7 +213,7 @@ any time; when off it changes none of the app's existing behavior.
   The pinned column and the Today window keep it in their own state.
 - Hovering a row shows a "⋯" button left of its fold toggle (at the row's end when the column sits at the window's
   edge, where there is no margin); it and a right-click on the bullet open the node's menu: Zoom in, the to-do step,
-  Convert to task, Copy and Delete. The node shows selected while the menu is open.
+  Convert to task, Move to today (on any other day), Copy and Delete. The node shows selected while the menu is open.
 
 ### Node drag and drop
 
@@ -159,8 +223,13 @@ any time; when off it changes none of the app's existing behavior.
   pointer's horizontal position; the node lands at the depth the line shows. A node with children, or folded,
   moves with its whole subtree; dragging a selected node carries every selected block. When the drop would make
   the node a child of a folded node, that node expands after a ~0.5s hover.
-- Dragging works only within one day; over another date it shows "Can't move to another date" and the card
-  flies back on release. Esc during a drag only cancels the drag.
+- A node can also be dragged into any other day shown in the stream, onto a line between two of its nodes with
+  the same depth rules (user decision). It leaves its own day and arrives with its subtree, folds, to-dos and
+  mentions. Where no day is under the pointer it shows "Can't drop here" and the card flies back on release. Esc
+  during a drag only cancels the drag.
+- "Move to today" (user decision) moves the node, or every selected block, to the end of today's page of the same
+  member (the member whose Today is shown), where they stay selected. It appears for nodes of any day other than
+  the viewer's today, also when today is not in the stream (the calendar jumped to an earlier day).
 - Dragging a conversation from any section of the left sidebar between two nodes creates a node holding its
   mention. Its depth follows the dragged card's left edge, not the pointer inside the card: a card aligned with
   the node above lands as its sibling.
@@ -195,7 +264,7 @@ any time; when off it changes none of the app's existing behavior.
   | Running                                   | Blue ring, right half filled (static, no motion)  |
   | Later                                     | Blue clock ring + countdown (same blue, baseline) |
   | Done (settled), archived                  | Dimmed grey check ring, same grey as struck title |
-  | Unread (not shown for agent-managed ones) | Small solid blue dot; title not bold              |
+  | Unread (not shown for agent-managed ones) | Blue ring with a solid centre dot; title not bold |
   | Idle                                      | Blue dashed ring                                  |
 
 - Clicking the status icon opens a status menu that changes the conversation's status (writing the same session
@@ -226,6 +295,13 @@ any time; when off it changes none of the app's existing behavior.
     indentation, and is editable. When the node has parents, the prompt by default nests it under them as one
     indented list (user decision); an "Include parent nodes" checkbox switches between the two forms while the
     prompt is unedited.
+  - The prompt carries everything the node and its subtree hold (owner decision): to-dos, code blocks as
+    fences, tables as GFM, and each image as the line `![alt](<node link>)` (the https link when the workspace
+    has one, else `lody://today`). The agent fetches an image through `lody_today` `getImage` with that link,
+    so nothing is uploaded again; one short note at the end of the prompt says so, only when it has images.
+  - The dialog shows the included images as a thumbnail strip with their count. When the chosen machine
+    cannot read an image (a local-only image stored on another machine), it says so and offers to pick that
+    machine; it never copies the image elsewhere.
   - Machine, project, agent config and other defaults match the new-conversation page (the last choice); nothing
     is inherited from the outline context.
   - The dialog uses its own draft and leaves the page's draft untouched. Enter sends (not during IME composition).
@@ -235,6 +311,83 @@ any time; when off it changes none of the app's existing behavior.
   at the line start without overwriting the edit. On failure the original node is unchanged. When pinned, the new conversation also opens in the main area on the
   right; otherwise Today stays.
 - The new conversation is an ordinary conversation, listed in the sidebar with no extra marking.
+
+### Mobile and native iOS
+
+Mobile clients (mobile browsers, Capacitor, Android and native iOS) retain the full outline, day stream, member
+switching, live conversation mentions and Convert to task capabilities, adapted to touch ergonomics (user decision):
+
+- **Entry, navigation stack and cold start**:
+  - Today opens from a shortcut icon in the home top bar (no bottom tab) and pushes onto the navigation stack. The
+    day stream, Focus views and opened conversation details share one linear stack (Home → Today stream → Focus
+    level(s) → Session detail); iOS edge-swipe back and Android Back pop one level at a time. Opening a conversation
+    from Today and returning preserves Today's scroll position and focus stack.
+  - Opening Today lands in clean browse mode (no automatic keyboard popup and no persistent bottom quick-add bar);
+    tapping any line's text edits at that point, and tapping empty space at the end of today starts a new node.
+- **Narrow-screen row geometry and indentation**:
+  - No horizontal row swipe gestures and no horizontal scrolling of outline prose. Mobile indents 18px per level
+    with faint vertical guide lines through each parent's tree marker; deeper reading goes through Focus view.
+  - Column 1 of every row is its tree slot, whose mark's left edge meets the date heading's: a leaf,
+    plain or to-do, shows `•` (tap = Focus view); a node with children shows `▸` folded or `▾` open in the dot's
+    place (tap = fold or unfold). Nothing else marks folding: no row-end control, count pill or ringed marker.
+  - A to-do adds column 2, its own checkbox after the tree slot, as on desktop. Mark, checkbox and text sit close
+    as one unit; the touch targets grow invisibly instead (40px tall, the tree target reaching into the indent
+    but stopping 8px short of the screen edge for the iOS edge-back swipe), and the two targets meet without
+    overlapping, so a fold tap never ticks the box. A to-do leaf that gains children only turns `•` into `▾`, and
+    its checkbox and text do not move. (User decision, superseding the trailing fold button
+    and `▸ n` pill.)
+- **Focus view and breadcrumbs**:
+  - Tapping a date heading or a leaf's `•`, choosing Zoom in (first in the node menu), or the keyboard bar's Focus
+    key pushes a Focus view onto the navigation stack: the top bar becomes a single-row
+    `< Parent` bar, while the full-width tappable breadcrumb sits in the scroll canvas right above the editable hero
+    title (scrolling away during editing instead of stacking two pinned bars). Long-pressing `< Back` on iOS jumps
+    to any ancestor.
+- **Keyboard accessory bar and editing top bar**:
+  - While editing, the top bar's trailing controls swap to Undo, Redo and Done, freeing the keyboard accessory bar's
+    primary slots for high-frequency outline actions: Indent, Outdent, to-do cycle, `@` mention, Move up and Move
+    down; scrolling horizontally reveals line break (replacing `Shift+Enter`), Focus (zoom into the node being
+    edited without dismissing the keyboard), Fold/Unfold, Convert to task and the node menu `⋯`.
+  - iOS pins a Dismiss Keyboard button at the bar's trailing edge (and native iOS supports interactive scroll-to-dismiss);
+    Android omits that button and relies on system Back / IME dismiss. Tapping toolbar buttons never steals focus.
+- **Touch drag, node menu and multi-block selection**:
+  - In browse mode, long-pressing anywhere on a row, its text or its tree slot (~300ms with light haptic) lifts it: releasing in place opens
+    the node menu (Zoom in, to-do step, Convert to task, Move to today on another day, Select, Copy, Delete), while
+    dragging past threshold enters reorder, also into other days in the stream, and dismisses the keyboard. Grabbing the row body keeps the left indent ladder uncovered by the
+    thumb; a dragged subtree collapses into an offset compact card with a child-count badge, paired with a
+    full-width insertion line, highlighted parent guide line and per-depth haptic ticks. Selecting part of a node's
+    text uses the native text selection of edit mode (tap the text first).
+  - Entering multi-block selection (from the node menu or toolbar `⋯`) immediately dismisses the keyboard so system
+    Copy/Paste callouts never collide with the bottom safe-area batch action bar (to-do step, Indent, Outdent, Move
+    up/down, Convert to task when single-selected, Move to today on another day, Copy and Delete; the buttons share
+    the width, so all of them fit a 360px screen).
+  - Multi-block selection is a mode entered only from Select in the node menu (or Select all); a long-press that
+    selects its node as the menu's target leaves the page as it is. In the mode every row shows its select control
+    and a tap on any row adds or removes it; the mode ends when the selection empties or on Cancel.
+  - Move to today and a drag into another day do not enter multi-block selection on touch: from the node menu the
+    node moves and a "Moved to today" toast confirms it (today may be off screen); from the batch bar the moved
+    nodes stay selected in today, still in the mode (user asked to fix these mobile issues; my decision). The
+    dragged card stays inside the screen.
+- **Inline mentions, calendar, member switching and Convert to task**:
+  - A conversation mention flows inline and wraps naturally across lines with surrounding prose (never forced onto
+    its own truncated line with orphaned punctuation); its leading status icon and Later countdown stay attached
+    to the start of the title, preserving atomic two-step highlight-then-delete backspace.
+  - In browse mode, tapping a conversation mention opens a compact popover/sheet (full untruncated title, 44px
+    status action row reusing the mobile Later sheet, primary "Open conversation" button and Copy link) without
+    raising the keyboard; in active edit mode, tapping it selects the pill atomically (keeping the keyboard open)
+    and surfaces contextual "Open" and "Status" buttons at the start of the keyboard bar.
+  - The `@` picker docks directly above the keyboard without dismissing it, keeping the All / People / Sessions tabs
+    with ≥44px rows.
+  - The header date/calendar button opens a half-height month calendar sheet (Yesterday / Today / Tomorrow shortcuts
+    and registered-date dots); viewing another member's Today pins a compact "Viewing <member>'s Today" strip with
+    a one-tap "My Today" button.
+  - Without a persistent sidebar, sessions enter Today via a session-list "Add to Today" action, pasting
+    `lody://session` links, or the `@` picker; Convert to task opens the mobile new-chat sheet in place (with parent
+    breadcrumb and "Include parent nodes" toggle), replaces the node on success and shows a non-blocking "Converted
+    to task · Open" toast.
+  - Native iOS reuses the `loro-crdt` WASM already bundled in `DataRuntime` together with the shared `today-outline`
+    rich-text, tree and undo logic, paired with a single active editor and generation-fenced SQLite page snapshots
+    for offline read/write; until native E2EE ships, it stays gated to verified plaintext workspaces (Web and
+    Capacitor support encrypted workspaces automatically).
 
 ## Data ownership
 
@@ -254,8 +407,10 @@ any time; when off it changes none of the app's existing behavior.
   registered registers it then, so one failure cannot leave notes local-only.
 - Page content: a `LoroTree` holds the outline structure (fractional-index ordering); each node's data holds a
   `LoroText` for its text (conversation mentions are marked characters in it); fold state and the to-do state
-  (`todo: 'todo' | 'done'`, absent for plain text) are stored alongside. A client that does not know the to-do key
-  ignores it and shows the node as text.
+  (`todo: 'todo' | 'done'`, absent for plain text) are stored alongside, as are a block form (`kind: 'code' | 'table'`,
+  `lang`, and for tables a structured `table` whose GFM copy is kept in the node's text) and one image reference
+  (`image`). A client that does not know a key ignores it and shows the node as text. The page also keeps a
+  `redirects` map from nodes moved to another day to their new links.
 - Data is workspace-shared: every member can read and write every member's Today; neither the UI nor the sync
   layer distinguishes the page owner.
 - Encrypted workspaces: document rooms are encrypted by docId automatically and the meta flock is protected too,
@@ -272,8 +427,10 @@ any time; when off it changes none of the app's existing behavior.
   `@datalayer/lexical-loro` and `@llui/lexical-loro` are not used; they are incompatible with this repository's
   Lexical 0.53.
 - One Loro `UndoManager` per page, with Lexical's own history disabled. Split, merge, multi-line paste and
-  conversion are each one undo step; undo and redo restore the node and caret. A cut and paste across dates is
-  one step on each page, with no linked undo.
+  conversion are each one undo step; undo and redo restore the node and caret. A move between dates (a drag or
+  Move to today) is one step on each page, joined: one undo or redo on either page steps both pages, as long as
+  neither page changed since (by this client or a peer); after that each page undoes on its own. A cut and paste
+  across dates stays one step on each page, with no linked undo.
 - The stream lazy-loads on scroll and releases documents far out of view; a date holding focus, a selection or a
   drag source is never released.
 - Performance target (user decision): a single day of 30,000 nodes, 7 levels deep and about a million characters
@@ -284,16 +441,27 @@ any time; when off it changes none of the app's existing behavior.
   `Today/Stress` story holds the benchmark outline.
 - The sidebar's pinned-row pointer drag bridge currently delivers only on release; it needs a hover callback to
   draw the insertion line. The change runs through pinned-section dragging and needs regression coverage there.
-- Add the deep link `lody://today/<userId>/<date>?workspace=<workspaceId>` and register it in
-  [deep links](deep-links.md); its userId accepts normalized `%XX` encoding, a deliberate exception to session links.
-- No MCP tools are exposed; agents cannot read or write Today.
+- Add the deep link `lody://today/<userId>/<date>?workspace=<workspaceId>[&focus=<encodedFocus>]` and register it in
+  [deep links](deep-links.md); its `userId` and optional `focus` (`day` or `<counter>@<peer>`) accept normalized `%XX`
+  encoding, a deliberate exception to session links. Chat Markdown renders these links as clickable chips in live
+  workspaces and inert chips in read-only shares.
+- CLI and MCP access (owner decision 2026-12-07): expose `lody today` (`[read]`, `list`, `search`, `export`, `open`,
+  `add`, `edit`, `todo`, `move`, `rm`) and two thin daemon-routed MCP tools (`lody_today` read-only and
+  `lody_today_edit` write, plus `lody_catalog` `members`) over one shared `TodayCommandService`. Members may read and
+  write any workspace member's Today subject to workspace write authorization; session mentions respect
+  `resolveSessionVisibilityState` and redact deleted or inaccessible sessions to `Unavailable`. Reads never register
+  empty pages, `export`/`search`/`rm` traverse `getAllNodes()` (including folded subtrees), `add` creates a single node
+  unless `--outline` is passed, `move` is same-page only in v1, and `lody export` includes `today/` unless `--no-today`
+  is passed.
 
 ## Out of scope
 
-- Inline formatting, images. Hiding or archiving done nodes; completing a parent does not touch its children.
-- Dragging across dates, a "move to date" action.
+- Inline formatting, several images in one node, a link on text other than its address, embeds beyond YouTube and X, and embeds
+  on mobile. Hiding or archiving done nodes; completing a parent does not touch its children.
+- Moving to tomorrow or to a chosen date in CLI/MCP (`move` is same-page only in v1); CLI `convert` to task; a backlog
+  area; rolling unfinished items over automatically.
 - Remote cursors and presence, restricting edits to the page owner.
-- Agents reading or writing Today, mobile and native clients.
+- Today in encrypted workspaces on native iOS (ships with native E2EE).
 
 ## Open question
 
@@ -307,7 +475,6 @@ any time; when off it changes none of the app's existing behavior.
 - Doc metadata registration and reads: `packages/components/src/lib/doc-meta-batch.ts`,
   `packages/shared/src/repo-doc-meta.ts`
 - Encrypted room classification: `packages/shared/src/workspace-streams-content.ts`
-- Experimental switch: `packages/components/src/components/settings/experimental-features-setting.tsx`
 - Session mention source and links: `packages/components/src/components/mentions/mention-session-source.ts`,
   `packages/shared/src/session-link.ts`
 - New-conversation defaults and selectors: `packages/components/src/lib/chat-landing-defaults.ts`,
@@ -315,3 +482,12 @@ any time; when off it changes none of the app's existing behavior.
 - Sidebar drag bridge: `packages/components/src/lib/session-mention-drag.ts`
 - Live status: `packages/shared/src/live-activity-summary.ts`; status grouping in PR #2948
 - Today window: `apps/electron/src/main/today-windows.ts`, `packages/components/src/routes/$workspaceName/today-window.tsx`
+- Moves between dates and their joined undo: `packages/shared/src/today-outline.ts` (`moveTodayNodesBetweenPages`,
+  `createTodayLinkedHistory`), `packages/components/src/components/today/editor/today-editor-controller.ts`;
+  validated by `packages/shared/tests/today-outline.test.ts` and `packages/components/tests/today-editor.test.ts`
+  ("Today move between days", "Today moves between days")
+- Links and embeds: `packages/components/src/components/today/today-links.ts` (recognition),
+  `today-links-view.tsx`, `editor/link-highlights.ts`; Electron frame policy and the YouTube referrer:
+  `apps/electron/src/main/embed-frames-core.ts`, `apps/electron/src/renderer/index.html` (`frame-src`).
+  Validated by `packages/components/tests/today-links.test.ts`, `packages/components/tests/today-editor.test.ts`
+  ("Today links and embeds") and `apps/electron/src/main/embed-frames.test.mjs`.

@@ -1,15 +1,21 @@
 import { useAtom, useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
+import { usePlatform } from '@lody/platform/react';
 import { Switch } from '@lody/ui/switch';
 import {
+  cloudMachinesBetaEnabledAtom,
   developerModeEnabledAtom,
+  internalExtensionsBetaEnabledAtom,
   e2eeWorkspaceCreationEnabledAtom,
   inboxBetaEnabledAtom,
   lodyAgentBetaEnabledAtom,
   roostHistoryExperimentEnabledAtom,
   semanticShortcutsBetaEnabledAtom,
 } from '@/atoms/settings';
-import { CompactRow, CompactSection } from './compact-layout';
+import { CloudMachinesBetaPanel } from './cloud-machines-beta-panel';
+import { CompactLinkRow, CompactRow, CompactSection } from './compact-layout';
+import { useOpenSettings } from '@/hooks/use-open-settings';
+import { useVisibleSettingsTabs } from './settings-tabs';
 
 /**
  * Unfinished features the user can opt into. The whole section is hidden unless
@@ -27,6 +33,12 @@ import { CompactRow, CompactSection } from './compact-layout';
  */
 export function BetaFeaturesSection() {
   const { t } = useTranslation();
+  const platform = usePlatform();
+  const cloudAccountAvailable = platform.capabilities.has('cloudAccount');
+  const e2eeWorkspacesAvailable = cloudAccountAvailable && Boolean(platform.e2eeWorkspaces);
+  const { openSettings } = useOpenSettings();
+  const visibleTabs = useVisibleSettingsTabs();
+  const [internalExtensions, setInternalExtensions] = useAtom(internalExtensionsBetaEnabledAtom);
   const developerModeEnabled = useAtomValue(developerModeEnabledAtom);
   const [lodyAgentEnabled, setLodyAgentEnabled] = useAtom(lodyAgentBetaEnabledAtom);
   const [inboxBetaEnabled, setInboxBetaEnabled] = useAtom(inboxBetaEnabledAtom);
@@ -36,31 +48,61 @@ export function BetaFeaturesSection() {
     semanticShortcutsBetaEnabledAtom
   );
   const [roostHistoryEnabled, setRoostHistoryEnabled] = useAtom(roostHistoryExperimentEnabledAtom);
+  const [cloudMachinesBetaEnabled, setCloudMachinesBetaEnabled] = useAtom(
+    cloudMachinesBetaEnabledAtom
+  );
 
   if (!developerModeEnabled) return null;
 
   return (
     <CompactSection title={t('settings.beta.title', 'Beta features')}>
-      <CompactRow label={t('settings.beta.lodyAgent', 'Lody Agent')}>
-        <Switch
-          checked={lodyAgentEnabled}
-          onCheckedChange={setLodyAgentEnabled}
-          aria-label={t('settings.beta.lodyAgent', 'Lody Agent')}
-        />
-      </CompactRow>
-      <CompactRow
-        label={t('settings.beta.e2eeWorkspace', 'Encrypted workspace creation')}
-        info={t(
-          'settings.beta.e2eeWorkspaceHelper',
-          'Create a workspace with a device identity and signed permission history. Existing workspaces are unchanged.'
-        )}
-      >
-        <Switch
-          checked={e2eeCreationEnabled}
-          onCheckedChange={setE2eeCreationEnabled}
-          aria-label={t('settings.beta.e2eeWorkspace', 'Encrypted workspace creation')}
-        />
-      </CompactRow>
+      <div>
+        <CompactRow label={t('settings.beta.internalExtensions', 'Internal extensions')}>
+          <Switch
+            checked={internalExtensions}
+            onCheckedChange={setInternalExtensions}
+            aria-label={t('settings.beta.internalExtensions', 'Internal extensions')}
+          />
+        </CompactRow>
+        {internalExtensions && visibleTabs.some((tab) => tab.id === 'plugins') ? (
+          <CompactLinkRow
+            to="open"
+            label={t('settings.beta.openPlugins', 'Open Plugins')}
+            onClick={() => openSettings('plugins')}
+          />
+        ) : null}
+      </div>
+      <div>
+        <CompactRow label={t('settings.beta.lodyAgent', 'Lody Agent')}>
+          <Switch
+            checked={lodyAgentEnabled}
+            onCheckedChange={setLodyAgentEnabled}
+            aria-label={t('settings.beta.lodyAgent', 'Lody Agent')}
+          />
+        </CompactRow>
+        {lodyAgentEnabled && visibleTabs.some((tab) => tab.id === 'lody-agent') ? (
+          <CompactLinkRow
+            to="open"
+            label={t('settings.beta.openLodyAgent', 'Open Lody Agent')}
+            onClick={() => openSettings('lody-agent')}
+          />
+        ) : null}
+      </div>
+      {e2eeWorkspacesAvailable ? (
+        <CompactRow
+          label={t('settings.beta.e2eeWorkspace', 'Encrypted workspace creation')}
+          info={t(
+            'settings.beta.e2eeWorkspaceHelper',
+            'Create a workspace with a device identity and signed permission history. Existing workspaces are unchanged.'
+          )}
+        >
+          <Switch
+            checked={e2eeCreationEnabled}
+            onCheckedChange={setE2eeCreationEnabled}
+            aria-label={t('settings.beta.e2eeWorkspace', 'Encrypted workspace creation')}
+          />
+        </CompactRow>
+      ) : null}
       <CompactRow
         label={t('settings.beta.inbox', 'Inbox')}
         info={t(
@@ -102,6 +144,25 @@ export function BetaFeaturesSection() {
           aria-label={t('settings.experimental.roostHistory', 'Roost history')}
         />
       </CompactRow>
+
+      {cloudAccountAvailable ? (
+        <div>
+          <CompactRow
+            label={t('settings.beta.cloudMachines', 'Lody Cloud Machines (Experimental)')}
+            info={t(
+              'settings.beta.cloudMachinesHelper',
+              'Provision and manage cloud sandboxes for this workspace.'
+            )}
+          >
+            <Switch
+              checked={cloudMachinesBetaEnabled}
+              onCheckedChange={setCloudMachinesBetaEnabled}
+              aria-label={t('settings.beta.cloudMachines', 'Lody Cloud Machines (Experimental)')}
+            />
+          </CompactRow>
+          {cloudMachinesBetaEnabled ? <CloudMachinesBetaPanel /> : null}
+        </div>
+      ) : null}
     </CompactSection>
   );
 }

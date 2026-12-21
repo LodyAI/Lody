@@ -5,6 +5,11 @@ Translation: current
 
 [中文](2026-09-30-github-personal-identity-silent-fallback.zh.md)
 
+> **Partially superseded (commit identity):** Commit author/committer resolution was later
+> decoupled from GitHub "Act as you" and moved to per-member WorkspaceFlock preferences; see
+> [specs/git-commit-identity.md](../../../../specs/git-commit-identity.md). The GitHub token
+> fallback visibility and distrust of shared `bare.git` repository config remain in effect.
+
 ## Abstract
 
 With "Act as you" enabled, sessions on a machine without local GitHub credentials

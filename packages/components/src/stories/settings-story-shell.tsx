@@ -41,9 +41,24 @@ const settingsStoryOrganization = {
       organizationId: 'settings-story-workspace',
       role: 'owner',
       createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      user: settingsStoryUser,
     },
   ],
 };
+
+/** One pending invitation, as the Members page lists it. */
+const settingsStoryInvitations = [
+  {
+    id: 'settings-story-invitation',
+    organizationId: 'settings-story-workspace',
+    email: 'new.teammate@example.com',
+    role: 'member',
+    status: 'pending',
+    inviterId: settingsStoryUser.id,
+    expiresAt: new Date('2027-01-01T00:00:00.000Z'),
+    createdAt: new Date('2026-11-20T00:00:00.000Z'),
+  },
+];
 
 const settingsStorySession = {
   user: settingsStoryUser,
@@ -93,7 +108,9 @@ function createStoryAuthClient(role: 'owner' | 'member') {
     }),
     organization: {
       setActive: async () => ({ data: organization, error: null }),
+      listInvitations: async () => ({ data: settingsStoryInvitations, error: null }),
     },
+    listAccounts: async () => ({ data: [], error: null }),
     signOut: async () => undefined,
   } as unknown as LodyAuthClient;
 }
@@ -141,6 +158,12 @@ export function SettingsStoryProviders({
               organizationId: settingsStoryOrganization.id,
               role: 'member' as const,
               createdAt: new Date('2026-01-01T00:00:00.000Z'),
+              user: {
+                id: 'settings-story-teammate',
+                name: 'Bob Smith',
+                email: 'bob@example.com',
+                image: null,
+              },
             },
           ],
         }

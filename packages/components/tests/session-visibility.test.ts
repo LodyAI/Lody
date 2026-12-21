@@ -3,8 +3,16 @@ import type { LocalProjectId, MachineId } from '@lody/shared';
 import {
   filterSessionsByVisibility,
   isSessionInMyScope,
+  isSessionInTaskMachineFilter,
+  isSessionInTaskOwnerFilter,
+  resolveTaskMachineFilter,
+  resolveTaskOwnerFilter,
+  selectSidebarFilterMachines,
+  toggleTaskMachineSelection,
+  toggleTaskOwnerSelection,
   isSessionVisibleToUser,
   isSessionEditableToUser,
+  isSessionMachineAvailable,
   getSessionOwnerAccessReason,
   isSessionReadShared,
   resolveSessionVisibilityState,
@@ -359,5 +367,216 @@ describe('imported conversations', () => {
     ).toBe('visible');
     expect(isSessionEditableToUser(imported, new Set(), new Set(), 'me')).toBe(false);
     expect(isSessionEditableToUser(imported, new Set(), new Set(), 'teammate')).toBe(false);
+  });
+});
+
+describe('task owner filter', () => {
+  const sessions = [
+    { id: 'mine', userId: 'me' },
+    { id: 'alice-1', userId: 'alice' },
+    { id: 'bob-1', userId: 'bob' },
+    { id: 'carol-1', userId: 'carol' },
+  ];
+  const shown = (filter: ReturnType<typeof resolveTaskOwnerFilter>) =>
+    sessions.filter((session) => isSessionInTaskOwnerFilter(session, filter)).map((s) => s.id);
+  const members = ['me', 'alice', 'bob', 'carol'];
+
+  it('shows only my tasks in My Tasks, every task in All Tasks, and the chosen owners otherwise', () => {
+    expect(shown(resolveTaskOwnerFilter({ scope: 'my', memberIds: [] }, 'me', members))).toEqual([
+      'mine',
+    ]);
+    expect(shown(resolveTaskOwnerFilter({ scope: 'team', memberIds: [] }, 'me', members))).toEqual([
+      'mine',
+      'alice-1',
+      'bob-1',
+      'carol-1',
+    ]);
+    expect(
+      shown(resolveTaskOwnerFilter({ scope: 'team', memberIds: ['alice', 'bob'] }, 'me', members))
+    ).toEqual(['alice-1', 'bob-1']);
+  });
+
+  it('shows nothing in My Tasks before the account is known', () => {
+    expect(shown(resolveTaskOwnerFilter({ scope: 'my', memberIds: [] }, null, members))).toEqual(
+      []
+    );
+  });
+
+  it('ignores chosen people who left the workspace, falling back to every task when none remain', () => {
+    const filter = { scope: 'team' as const, memberIds: ['alice', 'departed'] };
+    expect(shown(resolveTaskOwnerFilter(filter, 'me', members))).toEqual(['alice-1']);
+    expect(
+      shown(resolveTaskOwnerFilter({ scope: 'team', memberIds: ['departed'] }, 'me', members))
+    ).toEqual(['mine', 'alice-1', 'bob-1', 'carol-1']);
+    // An unloaded member directory keeps the choice instead of flashing every task.
+    expect(shown(resolveTaskOwnerFilter(filter, 'me', []))).toEqual(['alice-1']);
+  });
+
+  it('ticks people one by one, folding back to My Tasks or All Tasks at the edges', () => {
+    const all = { scope: 'team' as const, memberIds: [] };
+    const alice = toggleTaskOwnerSelection(all, 'alice', 'me');
+    expect(alice).toEqual({ scope: 'team', memberIds: ['alice'] });
+    const aliceBob = toggleTaskOwnerSelection(alice, 'bob', 'me');
+    expect(aliceBob).toEqual({ scope: 'team', memberIds: ['alice', 'bob'] });
+    expect(toggleTaskOwnerSelection(aliceBob, 'alice', 'me')).toEqual({
+      scope: 'team',
+      memberIds: ['bob'],
+    });
+    // Unticking the last person returns to every task.
+    expect(toggleTaskOwnerSelection(alice, 'alice', 'me')).toEqual(all);
+    // Ticking only yourself is My Tasks; adding a teammate from there keeps you.
+    const my = toggleTaskOwnerSelection(all, 'me', 'me');
+    expect(my).toEqual({ scope: 'my', memberIds: [] });
+    expect(toggleTaskOwnerSelection(my, 'alice', 'me')).toEqual({
+      scope: 'team',
+      memberIds: ['me', 'alice'],
+    });
+    expect(toggleTaskOwnerSelection(my, 'me', 'me')).toEqual(all);
+    expect(
+      toggleTaskOwnerSelection({ scope: 'team', memberIds: ['me', 'alice'] }, 'alice', 'me')
+    ).toEqual({ scope: 'my', memberIds: [] });
+  });
+});
+
+describe('task machine filter', () => {
+  const sessions = [
+    { id: 's-local', machineId: m1 },
+    { id: 's-remote', machineId: m2 },
+    { id: 's-none' },
+  ];
+  const shown = (filter: ReturnType<typeof resolveTaskMachineFilter>) =>
+    sessions.filter((session) => isSessionInTaskMachineFilter(session, filter)).map((s) => s.id);
+
+  it('admits every session when empty and narrows to the chosen machines otherwise', () => {
+    expect(shown(resolveTaskMachineFilter([], [m1, m2]))).toEqual([
+      's-local',
+      's-remote',
+      's-none',
+    ]);
+    expect(shown(resolveTaskMachineFilter([m1], [m1, m2]))).toEqual(['s-local']);
+    expect(shown(resolveTaskMachineFilter([m1, m2], [m1, m2]))).toEqual(['s-local', 's-remote']);
+  });
+
+  it('prunes machines removed from the workspace and preserves choices while loading', () => {
+    expect(shown(resolveTaskMachineFilter([m1, 'removed'], [m1, m2]))).toEqual(['s-local']);
+    expect(shown(resolveTaskMachineFilter(['removed'], [m1, m2]))).toEqual([
+      's-local',
+      's-remote',
+      's-none',
+    ]);
+    // An unloaded catalog keeps the saved selection rather than flashing unfiltered rows.
+    expect(shown(resolveTaskMachineFilter([m2, 'removed'], []))).toEqual(['s-remote']);
+  });
+
+  it('toggles machines on and off without duplicates', () => {
+    const one = toggleTaskMachineSelection([], m1);
+    expect(one).toEqual([m1]);
+    const two = toggleTaskMachineSelection(one, m2);
+    expect(two).toEqual([m1, m2]);
+    expect(toggleTaskMachineSelection(two, m1)).toEqual([m2]);
+    expect(toggleTaskMachineSelection(one, m1)).toEqual([]);
+  });
+
+  it('lists online machines first (this device first), keeps offline machines with sessions, and hides empty offline machines', () => {
+    const m3 = 'machine-3' as MachineId;
+    const m4 = 'machine-4' as MachineId;
+    const machines = new Map([
+      [m1, { name: 'Studio' }],
+      [m2, { name: 'MacBook Pro' }],
+      [m3, { name: 'Old Linux' }],
+      [m4, { name: 'Retired Box' }],
+    ]);
+    const candidates = selectSidebarFilterMachines({
+      machines,
+      onlineMachineIds: new Set([m1, m2]),
+      localMachineId: m2,
+      sessions: [{ machineId: m3 }, { machineId: 'unknown-host' }],
+    });
+    expect(candidates).toEqual([
+      { machineId: m2, name: 'MacBook Pro', online: true, isCurrentMachine: true },
+      { machineId: m1, name: 'Studio', online: true, isCurrentMachine: false },
+      { machineId: m3, name: 'Old Linux', online: false, isCurrentMachine: false },
+      { machineId: 'unknown-host', name: 'unknown-host', online: false, isCurrentMachine: false },
+    ]);
+  });
+});
+
+describe('shared workspace Cloud Machine local-project policy', () => {
+  it('allows local-project sessions on open-local-project machines without per-project visibility rows', () => {
+    const cloudMachine = 'cloud-machine-1' as MachineId;
+    const session = {
+      id: 'cloud-local-session',
+      machineId: cloudMachine,
+      userId: 'teammate',
+      project: { kind: 'local' as const, localProjectId: p1 },
+    };
+    const visibleMachines = new Set<MachineId>([cloudMachine]);
+    const emptyProjects = new Set<string>();
+    const openMachines = new Set<MachineId>([cloudMachine]);
+
+    // Without openLocalProjectMachineIds, non-owned machines stay default-deny per project.
+    expect(isSessionEditableToUser(session, visibleMachines, emptyProjects, 'me')).toBe(false);
+    expect(isSessionMachineAvailable(session, visibleMachines, emptyProjects)).toBe(false);
+
+    // With verified openLocalProjectMachineIds, local-project sessions are editable and visible.
+    expect(
+      isSessionEditableToUser(
+        session,
+        visibleMachines,
+        emptyProjects,
+        'me',
+        new Set(),
+        openMachines
+      )
+    ).toBe(true);
+    expect(isSessionMachineAvailable(session, visibleMachines, emptyProjects, openMachines)).toBe(
+      true
+    );
+    expect(
+      resolveSessionVisibilityState(session, visibleMachines, emptyProjects, {
+        currentUserId: 'me',
+        openLocalProjectMachineIds: openMachines,
+      })
+    ).toBe('visible');
+    expect(
+      filterSessionsByVisibility(
+        [session],
+        visibleMachines,
+        emptyProjects,
+        false,
+        'me',
+        false,
+        new Set(),
+        undefined,
+        undefined,
+        'ws_1',
+        openMachines
+      ).map((row) => row.id)
+    ).toEqual(['cloud-local-session']);
+
+    // Defense-in-depth: machine must still be present in visibleMachineIds.
+    expect(
+      isSessionEditableToUser(session, new Set(), emptyProjects, 'me', new Set(), openMachines)
+    ).toBe(false);
+    expect(isSessionMachineAvailable(session, new Set(), emptyProjects, openMachines)).toBe(false);
+
+    // Owner assignment accepts teammates on a shared Cloud Machine without per-project rows.
+    const machineMap = new Map([
+      [
+        cloudMachine,
+        {
+          machineId: cloudMachine,
+          ownerUserId: 'svc_ws_ws_1',
+          sharedWithTeam: true,
+          updatedAt: 100,
+        },
+      ],
+    ]);
+    expect(getSessionOwnerAccessReason(session, 'me', machineMap, new Map())).toBe(
+      'projectNotShared'
+    );
+    expect(getSessionOwnerAccessReason(session, 'me', machineMap, new Map(), openMachines)).toBe(
+      null
+    );
   });
 });

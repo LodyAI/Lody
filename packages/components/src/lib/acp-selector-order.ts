@@ -1,5 +1,6 @@
 import { isAcpPlanModeConfigOption } from '@lody/shared';
 import {
+  isBehaviorToggleSelector,
   isFastModeSelector,
   isSpeedTierSelector,
   isThoughtLevelSelector,
@@ -15,6 +16,7 @@ export type OrderedAcpConfigOptionSelectors = {
   fastModeSelectors: AcpConfigOptionSelector[];
   planModeSelectors: AcpConfigOptionSelector[];
   booleanSelectors: AcpBooleanConfigOptionSelector[];
+  toggleSelectors: AcpConfigOptionSelector[];
   interactionModeSelectors: AcpSelectConfigOptionSelector[];
   permissionModeSelectors: AcpSelectConfigOptionSelector[];
   modeSelectors: AcpSelectConfigOptionSelector[];
@@ -31,6 +33,7 @@ export const orderAcpConfigOptionSelectors = (
     fastModeSelectors: [],
     planModeSelectors: [],
     booleanSelectors: [],
+    toggleSelectors: [],
     interactionModeSelectors: [],
     permissionModeSelectors: [],
     modeSelectors: [],
@@ -75,9 +78,20 @@ export const orderAcpConfigOptionSelectors = (
     }
     if (selector.type === 'boolean') {
       ordered.booleanSelectors.push(selector);
+      ordered.toggleSelectors.push(selector);
+      continue;
+    }
+    if (isBehaviorToggleSelector(selector)) {
+      ordered.toggleSelectors.push(selector);
       continue;
     }
     ordered.otherSelectors.push(selector);
+  }
+
+  if (ordered.planModeSelectors.length > 1) {
+    ordered.planModeSelectors.sort((left, right) =>
+      left.type === right.type ? 0 : left.type === 'boolean' ? -1 : 1
+    );
   }
 
   return ordered;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,6 +37,72 @@ export function assertCompatibleCss(css, from) {
     0,
     `${from}: ${features.length} unsupported declarations/rules:\n${features.slice(0, 10).join('\n')}`
   );
+}
+
+export async function buildHtmlStylexFixture({ linkEntryCss }) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'lody-mobile-html-stylex-')));
+  try {
+    const { config } = await loadConfigFromFile(
+      { command: 'build', mode: 'prod' },
+      join(mobileRoot, 'vite.config.ts'),
+      mobileRoot,
+      'silent'
+    );
+    await writeFile(
+      join(root, 'index.css'),
+      '@layer theme, base, stylex, components, utilities;\n'
+    );
+    await writeFile(join(root, 'lazy.css'), '.lazy-pdf-viewer { color: red; }\n');
+    await writeFile(
+      join(root, 'lazy.js'),
+      `import './lazy.css';\nexport const lazyViewer = 'pdf';\n`
+    );
+    await writeFile(
+      join(root, 'app.js'),
+      `import * as stylex from '@stylexjs/stylex';
+       import { colors } from ${JSON.stringify(join(uiRoot, 'src/tokens/colors.stylex'))};
+       const styles = stylex.create({ card: { color: colors.label, display: 'flex' } });
+       globalThis.__cardClass = stylex.props(styles.card).className;
+       globalThis.__loadLazy = () => import('./lazy.js');
+      `
+    );
+    await writeFile(join(root, 'bootstrap.js'), `void import('./app.js');\n`);
+    await writeFile(
+      join(root, 'index.html'),
+      `<!doctype html>
+       <html>
+         <head>
+           ${linkEntryCss ? '<link rel="stylesheet" href="/index.css" />' : ''}
+         </head>
+         <body>
+           <div id="root"></div>
+           <script type="module" src="/bootstrap.js"></script>
+         </body>
+       </html>`
+    );
+
+    const result = await build({
+      ...config,
+      configFile: false,
+      root,
+      logLevel: 'silent',
+      resolve: {
+        ...config.resolve,
+        alias: [
+          ...config.resolve.alias,
+          { find: '@stylexjs/stylex', replacement: requireFromUi.resolve('@stylexjs/stylex') },
+        ],
+      },
+      build: {
+        ...config.build,
+        write: false,
+        rollupOptions: { input: join(root, 'index.html') },
+      },
+    });
+    return Object.fromEntries(result.output.map((item) => [item.fileName, item]));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 }
 
 // Build the installed PDF/Monaco sheets, the real app base sheet, and real

@@ -36,7 +36,7 @@ import type {
   SessionPreviewStatusResponse,
 } from './preview';
 import type { ProjectSkillsResult } from './acp/skills';
-import type { RpcSecretPublicKey } from './rpc-secret';
+import type { RpcSecretPublicKeyV2 } from './rpc-secret';
 import type { SessionHistoryContentPatch } from './session-data/history-patches';
 import type { BugReportClientLog } from './bug-report';
 import type { RequestPermissionRequest, RequestPermissionResponse } from '@agentclientprotocol/sdk';
@@ -402,10 +402,12 @@ export interface MachineAcpCapabilitiesRefreshResponse {
   }>;
   /** Complete persisted entry for immediate renderer convergence after the refresh RPC. */
   capability?: AcpCapabilityCacheEntry;
-  /** Available slash commands advertised by the agent. */
+  /** Available slash commands and agent skills advertised by the agent. */
   availableCommands?: Array<{
     name: string;
     description?: string;
+    kind?: 'command' | 'skill';
+    inputHint?: string;
   }>;
   /** True when initialize succeeded but session creation requires login. */
   authRequired?: boolean;
@@ -541,9 +543,9 @@ export interface MachineAcpAuthenticationProgressMessage {
   /** The provider may return a code that must be submitted back to the CLI. */
   acceptsAuthorizationCode?: boolean;
   /** Ephemeral target-machine key used only to encrypt the one-time browser code. */
-  authorizationCodePublicKey?: RpcSecretPublicKey;
+  authorizationCodePublicKey?: RpcSecretPublicKeyV2;
   /** Ephemeral target-machine key for generic authentication interaction input. */
-  authenticationInputPublicKey?: RpcSecretPublicKey;
+  authenticationInputPublicKey?: RpcSecretPublicKeyV2;
   /** URL-mode ACP elicitation requires an explicit user action before navigation. */
   requiresAuthorizationConsent?: boolean;
   expiresInSeconds?: number;
@@ -565,6 +567,8 @@ export interface MachineAcpBinaryStatusRequest {
   machineId: MachineId;
   workspaceId: WorkspaceId;
   agentType: string;
+  /** Opt in only on machines advertising managedRuntimeUpdates. */
+  includeRuntimeUpdate?: true;
 }
 
 export interface MachineAcpBinaryStatusResponse {
@@ -582,7 +586,14 @@ export interface MachineAcpBinaryStatusResponse {
   command?: string;
   platformArch?: string;
   installPath?: string;
+  /** Launchable version when installed, otherwise the pin for a missing runtime. */
   version?: string;
+  /** Only present when this host can install a missing or replacement runtime. */
+  runtimeUpdate?: {
+    targetVersion: string;
+    phase: 'available' | 'downloading' | 'verifying' | 'extracting' | 'publishing' | 'failed';
+    percent?: number;
+  };
   current?: string;
   required?: string;
   error?: string;
@@ -757,6 +768,18 @@ export type SessionImageResolveLocalRequest = import('zod').infer<
 export type SessionImageResolveLocalResponse = import('zod').infer<
   typeof import('./message-schemas').SessionImageResolveLocalResponseSchema
 >;
+export type TodayAssetStoreLocalRequest = import('zod').infer<
+  typeof import('./message-schemas').TodayAssetStoreLocalRequestSchema
+>;
+export type TodayAssetStoreLocalResponse = import('zod').infer<
+  typeof import('./message-schemas').TodayAssetStoreLocalResponseSchema
+>;
+export type TodayAssetResolveLocalRequest = import('zod').infer<
+  typeof import('./message-schemas').TodayAssetResolveLocalRequestSchema
+>;
+export type TodayAssetResolveLocalResponse = import('zod').infer<
+  typeof import('./message-schemas').TodayAssetResolveLocalResponseSchema
+>;
 
 export type SessionAttachmentPrepareRequest = {
   type: 'session/attachment-prepare';
@@ -820,6 +843,11 @@ export type SessionHistoryReadQuery =
   | { readonly kind: 'readAt'; readonly position: number }
   | { readonly kind: 'readTurn'; readonly turnId: string; readonly atCheckpoint?: string }
   | {
+      readonly kind: 'readTurns';
+      readonly turnIds: readonly string[];
+      readonly atCheckpoint?: string;
+    }
+  | {
       readonly kind: 'readRange';
       readonly from: number;
       readonly to: number;
@@ -838,9 +866,22 @@ export type SessionHistoryReadQuery =
       readonly transcriptVisibility?: boolean;
       readonly atCheckpoint?: string;
     }
-  | { readonly kind: 'readLatestPage'; readonly limit: number; readonly withCheckpoint?: boolean }
+  | {
+      readonly kind: 'readLatestPage';
+      readonly limit: number;
+      readonly withCheckpoint?: boolean;
+      readonly cursorAddressed?: true;
+    }
   | {
       readonly kind: 'readOlderPage';
+      readonly cursor: string;
+      readonly limit: number;
+      readonly withCheckpoint?: boolean;
+      readonly cursorAddressed?: true;
+    }
+  | { readonly kind: 'readOldestPage'; readonly limit: number; readonly withCheckpoint?: boolean }
+  | {
+      readonly kind: 'readNewerPage';
       readonly cursor: string;
       readonly limit: number;
       readonly withCheckpoint?: boolean;
@@ -849,6 +890,8 @@ export type SessionHistoryReadQuery =
       readonly kind: 'readChanges';
       readonly checkpoint: string;
       readonly includeBodiesFrom?: number;
+      readonly includeBodies?: boolean;
+      readonly latestLimit?: number;
       readonly withPatches?: true;
     }
   | { readonly kind: 'readAll' }
@@ -879,7 +922,9 @@ export type SessionHistoryChanges =
       readonly state: 'ready';
       readonly checkpoint: string;
       readonly from?: number;
+      readonly structure?: true;
       readonly ids: readonly string[];
+      readonly removedIds?: readonly string[];
       readonly patches?: {
         readonly baseCheckpoint: string;
         readonly turns: readonly {
@@ -890,7 +935,9 @@ export type SessionHistoryChanges =
       readonly bodies?: {
         readonly changed: readonly SessionHistoryInput[];
         readonly from?: number;
-        readonly suffix: readonly SessionHistoryInput[];
+        readonly suffix?: readonly SessionHistoryInput[];
+        readonly latestPage?: import('./session-data/types').SessionHistoryDirectoryPage;
+        readonly latestTurns?: readonly SessionHistoryInput[];
       };
     }
   | { readonly state: 'reset'; readonly checkpoint: string };
@@ -916,6 +963,8 @@ export type SessionHistorySubscription = {
       readonly action: 'open';
       readonly checkpoint?: string;
       readonly includeBodiesFrom?: number;
+      readonly includeBodies?: boolean;
+      readonly latestLimit?: number;
       readonly withPatches?: true;
     }
   | { readonly action: 'close' }
@@ -926,7 +975,9 @@ export interface SessionHistoryPublication {
   readonly revision: number;
   readonly delta?: {
     readonly baseCheckpoint: string;
-    readonly includeBodiesFrom: number;
+    readonly includeBodiesFrom?: number;
+    readonly includeBodies?: boolean;
+    readonly latestLimit?: number;
     readonly withPatches?: true;
     readonly response: SessionHistoryReadResponse;
   };
@@ -1007,6 +1058,8 @@ export type LocalSessionControlRequest =
   | SessionFileSendLocalRequest
   | SessionImagePrepareLocalRequest
   | SessionImageResolveLocalRequest
+  | TodayAssetStoreLocalRequest
+  | TodayAssetResolveLocalRequest
   | SessionAttachmentPrepareRequest
   | SessionHistoryReadRequest
   | SessionHistorySubscriptionRequest
@@ -1041,6 +1094,8 @@ export type LocalSessionControlResponse =
   | SessionFileSendLocalResponse
   | SessionImagePrepareLocalResponse
   | SessionImageResolveLocalResponse
+  | TodayAssetStoreLocalResponse
+  | TodayAssetResolveLocalResponse
   | SessionAttachmentPrepareResponse
   | SessionHistoryReadResponse
   | SessionHistorySubscriptionResponse
@@ -1294,6 +1349,7 @@ export type LocalProjectControlRequest =
       localProjectId: LocalProjectId;
       skillDirs: string[];
       knownFingerprint?: string;
+      includeDisplayNames?: boolean;
       requestedByUserId?: string;
     }
   | {
@@ -1302,6 +1358,7 @@ export type LocalProjectControlRequest =
       machineId: MachineId;
       workspaceId: WorkspaceId;
       knownFingerprint?: string;
+      includeDisplayNames?: boolean;
       requestedByUserId?: string;
     }
   | {
@@ -1399,6 +1456,8 @@ export type LocalProjectControlErrorCode =
   | 'workspace_required'
   | 'workspace_not_found'
   | 'daemon_unavailable'
+  /** Desktop only: **Run local agent** is off, so there is no local machine to address. */
+  | 'local_agent_disabled'
   | 'access_denied'
   | 'local_project_not_found'
   | 'path_invalid'

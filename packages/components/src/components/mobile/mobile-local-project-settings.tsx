@@ -9,6 +9,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { Switch } from '@lody/ui/switch';
 import { Tooltip } from '@lody/ui/tooltip';
 import { currentWorkspaceIdAtom } from '@/atoms';
+import { useLegacyWorkspaceQueriesEnabled } from '@/hooks/use-workspace-feature';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { useLocalProjectsAdmin } from '@/hooks/use-local-projects-admin';
 import { useRemoveLocalProject } from '@/hooks/use-remove-local-project';
@@ -24,7 +25,10 @@ import { MobileWorktreeConfigSheet } from '@/components/mobile/mobile-worktree-c
 import { MobileSettingsFoldPanels } from './mobile-settings-fold-panels';
 import { MobileProjectSkillsRow } from '@/components/mobile/mobile-project-skills-sheet';
 import { AgentIcon } from '@/components/icons/agent-icon';
-import { getHistoryProviderLabel } from '@/components/settings/project-settings';
+import {
+  CloudMachineSharedBadge,
+  getHistoryProviderLabel,
+} from '@/components/settings/project-settings';
 import { useAppCapability } from '@/lib/app-platform';
 // The theme tokens are imported by path, not by the `@/` alias: the StyleX
 // compiler links a theme file on its own and does not follow bundler aliases.
@@ -104,6 +108,7 @@ export function MobileLocalProjectSettings({
 }: MobileLocalProjectSettingsProps) {
   const { t } = useTranslation();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const legacyQueriesEnabled = useLegacyWorkspaceQueriesEnabled(workspaceId);
   const machineMeta = useAtomValue(getMachineMetaMapAtom).get(machineId as MachineId);
   // Team sharing is cloud-only; the whole sharing section hides on the local
   // (open-source) platform.
@@ -184,12 +189,35 @@ export function MobileLocalProjectSettings({
           <>
             {intro}
             {teamSharingAvailable &&
+              legacyQueriesEnabled &&
               (() => {
                 const toggleLabel = t('workspace.projects.shareToggle', 'Share project with team');
-                const machinePrivate = row.machineSharedWithTeam === false;
+                if (row.sharing.kind === 'workspace_cloud_shared') {
+                  return (
+                    <MobileSettingsSection
+                      title={t('workspace.projects.workspaceShareTitle', '工作区共享')}
+                    >
+                      <MobileSettingsRow
+                        label={toggleLabel}
+                        helper={t(
+                          'workspace.projects.shareCloudMachineAlwaysShared',
+                          'Folders on a workspace cloud machine are open to all workspace members.'
+                        )}
+                      >
+                        <div {...stylex.props(styles.shareControl)}>
+                          <CloudMachineSharedBadge />
+                        </div>
+                      </MobileSettingsRow>
+                    </MobileSettingsSection>
+                  );
+                }
+                const { sharing } = row;
+                const isToggleable = sharing.kind === 'toggleable';
+                const isUpdating = isToggleable && sharing.isUpdating;
+                const machinePrivate = !sharing.machineSharedWithTeam;
                 const blockedByPrivateMachine =
-                  row.canUpdateSharing && row.sharedWithTeam && machinePrivate;
-                const shareHelper = !row.canUpdateSharing
+                  isToggleable && sharing.sharedWithTeam && machinePrivate;
+                const shareHelper = !isToggleable
                   ? t(
                       'workspace.projects.sharePreparing',
                       'Sharing will be available when this machine finishes connecting.'
@@ -200,7 +228,7 @@ export function MobileLocalProjectSettings({
                         'Project sharing is on, but {{machine}} is private, so teammates cannot access this project yet.',
                         { machine: row.machineName }
                       )
-                    : row.sharedWithTeam
+                    : sharing.sharedWithTeam
                       ? t(
                           'workspace.projects.shareEnabledSummary',
                           'Teammates can open and continue conversations in this project.'
@@ -215,7 +243,7 @@ export function MobileLocalProjectSettings({
                             'workspace.projects.shareEnableHint',
                             'Turning this on lets teammates open and continue conversations in this project.'
                           );
-                const statusBadge = !row.canUpdateSharing ? null : blockedByPrivateMachine ? (
+                const statusBadge = !isToggleable ? null : blockedByPrivateMachine ? (
                   <Badge
                     tone="warning"
                     icon={
@@ -224,7 +252,7 @@ export function MobileLocalProjectSettings({
                   >
                     {t('workspace.projects.shareState.machinePrivate', 'Machine private')}
                   </Badge>
-                ) : row.sharedWithTeam ? (
+                ) : sharing.sharedWithTeam ? (
                   <Badge
                     tone="success"
                     icon={<Users {...stylex.props(styles.shareStatusIcon)} aria-hidden="true" />}
@@ -248,7 +276,7 @@ export function MobileLocalProjectSettings({
                   >
                     <MobileSettingsRow label={toggleLabel} helper={shareHelper}>
                       <div {...stylex.props(styles.shareControl)}>
-                        {row.isUpdating ? (
+                        {isUpdating ? (
                           <Spinner
                             diameter="calc(var(--spacing) * 4)"
                             className={stylex.props(styles.pendingSpinner).className}
@@ -256,10 +284,8 @@ export function MobileLocalProjectSettings({
                         ) : null}
                         {statusBadge}
                         <Switch
-                          checked={row.sharedWithTeam}
-                          disabled={
-                            row.isUpdating || !row.canUpdateSharing || !onSharedWithTeamChange
-                          }
+                          checked={sharing.sharedWithTeam}
+                          disabled={isUpdating || !isToggleable || !onSharedWithTeamChange}
                           aria-label={toggleLabel}
                           onCheckedChange={(checked) => {
                             void onSharedWithTeamChange?.(row, checked);

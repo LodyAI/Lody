@@ -2,6 +2,8 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { atom, Provider, createStore, type Store } from 'jotai';
+import { Toast } from '@lody/ui';
+import { toastManager } from '@/lib/toast';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GitHubCheckRunsSummary, GitHubPullRequestDetails, WorkspaceId } from '@lody/shared';
 
@@ -17,7 +19,6 @@ const mocks = vi.hoisted(() => {
     markReadyForReview: vi.fn(),
     mergePullRequest: vi.fn(),
     refresh: vi.fn(),
-    toastError: vi.fn(),
     useGitHubPrDetails: vi.fn(),
     useGitHubPrDiff: vi.fn(),
     ReadyForReviewStillDraftError,
@@ -32,12 +33,6 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (_key: string, fallback?: string) => fallback ?? _key,
   }),
-}));
-
-vi.mock('@/lib/toast', () => ({
-  toast: {
-    error: mocks.toastError,
-  },
 }));
 
 vi.mock('@/lib/github-token', () => ({
@@ -184,7 +179,6 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
     mocks.markReadyForReview.mockReset();
     mocks.mergePullRequest.mockReset();
     mocks.refresh.mockReset();
-    mocks.toastError.mockReset();
     mocks.useGitHubPrDetails.mockReset();
     mocks.useGitHubPrDiff.mockReset();
 
@@ -226,6 +220,7 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
       root?.render(
         <Provider store={store}>
           <PrTabContainer repoFullName="loro-dev/lody" prNumber={42} actionSessionId={null} />
+          <Toast.Provider manager={toastManager} />
         </Provider>
       );
     });
@@ -260,6 +255,15 @@ describe('PrTabContainer ready-for-review auth recovery', () => {
     }
     return button;
   }
+
+  it('shows the queue confirmation without switching the PR to merged', async () => {
+    mocks.useGitHubPrDetails.mockReturnValue(createPrDetailsResult(mergeablePullRequest));
+    mocks.mergePullRequest.mockResolvedValue('enqueued');
+    await renderContainer();
+    await act(async () => getMergeButton().click());
+    expect(document.body.textContent).toContain('Added to the merge queue');
+    expect(getMergeButton().disabled).toBe(false);
+  });
 
   it('shows public PR details without mutation controls or a comment composer', async () => {
     mocks.useGitHubPrDetails.mockReturnValue({

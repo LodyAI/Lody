@@ -1,5 +1,6 @@
+import { isPluginMachineRequest } from '@lody/shared/plugins/machine-rpc';
 import { daemonLossProbeEnabled } from './e2ee/client-loss-observer';
-import { e2eeFeatureTarget, isE2eeReadQuery } from '@lody/shared/e2ee-rpc';
+import { e2eeFeatureTarget, e2eeRpcPolicy, isE2eeReadQuery } from '@lody/shared/e2ee-rpc';
 import { ENCRYPTED_ORDINARY_HANDLER_WRITES } from '@lody/loro-streams-rpc';
 import type { EncryptedFeatureContext } from './e2ee/feature-rpc';
 import {
@@ -18,13 +19,15 @@ import {
 } from '@/lib/message-handler';
 import { MessageProcessor } from '@/lib/message-processor';
 import { SessionGCManager, loadGCConfig } from '@/lib/session-gc-manager';
+import { SessionChildProcessActivityTracker } from '@/lib/session-child-process-activity';
 import { SessionManager } from '@/session/session-manager';
 import { LoroDocumentManager } from '@/lib/loro/doc';
 import { Logger } from '@/utils/logger';
 import { traceAsync } from '@/utils/trace-span';
 import { CliResourceMonitor } from '@/monitor/cli-resource-monitor';
 import type { MemoryPressureSnapshotSource } from '@/monitor/memory-pressure-sampler';
-import { readLoroWasmHeapBytes } from '@/lib/loro/wasm-runtime-health';
+import { readLoroWasmMemoryStats } from '@/lib/loro/wasm-runtime-health';
+import { loroWasmMemoryRecovery } from '@/lib/loro/wasm-memory-recovery';
 
 const isEncryptedOrdinaryHandlerWrite = (method: string) =>
   (ENCRYPTED_ORDINARY_HANDLER_WRITES as readonly string[]).includes(method);
@@ -53,10 +56,17 @@ export class MachineRuntime {
     request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
     context?: EncryptedFeatureContext
   ) {
-    // Sorbet's credential and Provider stores are the owner's: every method,
-    // read or write, needs the verified signer context.
-    if (request.method.startsWith('sorbet/') && !context)
+    // Sorbet's credential/Provider stores and machine Git host stores are the
+    // owner's: every method, read or write, needs the verified signer context.
+    if (
+      (request.method.startsWith('sorbet/') || request.method === 'machine/git-host-control') &&
+      !context
+    )
       throw new Error('e2ee_feature_unavailable');
+    // Owner-only policy entries must execute as this machine's own membership. The
+    // receiver already refuses members fast; this is the last gate before side effects.
+    if (e2eeRpcPolicy(request.method)?.ownerOnly === true && context?.machineOwner !== true)
+      throw new Error('Verified machine owner required');
     const config = this.options.handlerConfig;
     if (
       !config.encryptedWorkspace ||
@@ -64,6 +74,60 @@ export class MachineRuntime {
       request.machineId !== config.machineId
     )
       throw new Error('e2ee_feature_scope');
+    if (
+      request.method === 'plugin/control' &&
+      (!context?.pluginMachineOwner ||
+        !context.requester ||
+        (request.params.action !== 'inspect' && !context.requester.personalDevice) ||
+        request.ownerSessionId ||
+        context.signal.aborted ||
+        context.requester.accountId !== config.userId ||
+        !context.authority?.isCurrent() ||
+        context.authority.signal.aborted)
+    )
+      return { ok: false as const, code: 'forbidden', error: 'Verified machine owner required' };
+    if (request.method === 'plugin/control' && request.params.action === 'manage-workflow-grant') {
+      if (
+        !context?.pluginMachineOwner ||
+        !context.grantSignature ||
+        !context.authority?.isCurrent() ||
+        !context.requester ||
+        !config.pluginRpc
+      )
+        throw Error('Verified machine owner required');
+      return {
+        ok: true as const,
+        result: await config.pluginRpc(
+          request,
+          {
+            userId: context.requester.accountId,
+            machineOwner: true,
+            declaredGrantSignature: context.grantSignature,
+          },
+          AbortSignal.any([context.signal, context.authority.signal])
+        ),
+      };
+    }
+    if (isPluginMachineRequest(request)) {
+      if (
+        !context?.requester ||
+        !context.authority?.isCurrent() ||
+        context.authority.signal.aborted
+      )
+        return {
+          ok: false as const,
+          code: 'forbidden',
+          error: 'Verified plugin requester required',
+        };
+      return this.requireHandler().handlePluginMachineRpc(
+        request,
+        context.requester.accountId,
+        context.pluginMachineOwner === true,
+        AbortSignal.any([context.signal, context.authority.signal]),
+        context.pluginScope,
+        context.authority.isCurrent
+      );
+    }
     if (request.method === 'session/fork') {
       // Owners and shared members fork; the request must name its verified signer.
       const requester = context?.requester;
@@ -73,10 +137,6 @@ export class MachineRuntime {
         request.params,
         requester.executionUserId
       );
-    }
-    if (request.method === 'session/history-write') {
-      if (!context?.authority || !context.requester) throw new Error('e2ee_feature_requester');
-      return this.requireHandler().handleLocalMachineRpc(request, context.signal, context);
     }
     const target = e2eeFeatureTarget(request).kind;
     if (target === 'session' || target === 'project') {
@@ -106,11 +166,21 @@ export class MachineRuntime {
         throw new Error('e2ee_feature_unavailable');
       return this.requireHandler().handleEncryptedAcpInteraction(request, context);
     }
+    if (request.method === 'machine/agent-config') {
+      if (!context?.authority || context.authority.signal.aborted || !context.authority.isCurrent())
+        throw new Error('e2ee_feature_unavailable');
+      return this.requireHandler().handleEncryptedAgentConfig(request, context);
+    }
     // This ingress ends in the local dispatcher but arrives from another
     // device, so account memory providers stay with the local channel.
     if (request.method === 'machine/memory' && isLocalOnlyMemoryProvider(request.params.providerId))
       throw new Error('e2ee_feature_unavailable');
     return this.dispatchLocalMachineRpc(request, context?.signal);
+  }
+  async workflowProjectExists(id: string) {
+    return !!(await this.requireSessionManager().resolveLocalProjectRootPath(
+      id as import('@lody/shared').LocalProjectId
+    ));
   }
   resolveSessionHistoryAccessTarget(sessionId: string) {
     return this.requireHandler().resolveSessionHistoryAccessTarget(sessionId as SessionId);
@@ -139,14 +209,11 @@ export class MachineRuntime {
   private sessionManager: SessionManager | null = null;
   private readonly messageProcessor: MessageProcessor;
   private gcManager: SessionGCManager | null = null;
+  private unregisterLoroMemoryEvictor: (() => void) | null = null;
   private resourceMonitor: CliResourceMonitor | null = null;
   private initialized = false;
   private remoteBridgeAttached = false;
-  private remoteServicesActivated = false;
-  // Single-writer queue for remote-bridge state transitions (mirrors
-  // `runRemoteTransportOp` in loro/doc.ts): attach/detach/revoke bodies never
-  // interleave. Attach bodies are short (no meta catch-up wait), so a queued
-  // detach/revoke stays prompt without any preemption machinery.
+  // Serialize attach, detach and revoke. Attach must not wait for meta sync and delay revocation.
   private bridgeTransitionQueue: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly options: MachineRuntimeOptions) {
@@ -202,13 +269,10 @@ export class MachineRuntime {
     await traceAsync(this.options.logger, 'startup.dispatch_watcher', undefined, async () =>
       this.handler!.startSessionDispatchWatcher()
     );
-    // Run stale-status reset AFTER bootstrapOwnedSessions (inside startSessionDispatchWatcher)
-    // has loaded session docs into the sessions map. Running before that point reads an empty
-    // list and resets nothing.
+    // Must run after bootstrapOwnedSessions loaded the sessions map; before it the reset sees an empty list.
     void this.handler.resetMachineDisconnectedSessionsToIdle();
-    // Recover desktop local-transport backfill tasks dropped by a prior CLI
-    // restart (blobs still on disk = pending). Non-blocking; must not stall init.
-    // No-ops until the remote bridge enables backfill (local-first gating).
+    // Recover backfill tasks dropped by a prior CLI restart (blobs still on disk = pending).
+    // Non-blocking; no-ops until the remote bridge enables backfill (local-first gating).
     void this.handler.scanAndBackfillLocalSessionFiles();
     this.options.logger.debug('Machine runtime initialized');
 
@@ -268,21 +332,16 @@ export class MachineRuntime {
   }
 
   private async attachRemoteBridgeInner(): Promise<void> {
-    // The fleet re-runs attachAllowedRuntimes on every workspace-list tick;
-    // once attached, skip the work instead of repeating it per tick. Checked
-    // inside the queued body so it observes every earlier transition.
+    // The fleet re-runs this on every workspace-list tick; checked inside the queued body so it observes every earlier transition.
     if (this.remoteBridgeAttached) {
       return;
     }
     const handler = this.requireHandler();
     this.activateRemoteServices(handler);
-    // Dual-author: the CLI only uploads its own authored ops, so attach does
-    // not gate on a full meta catch-up — background room recovery converges.
+    // Dual-author: the CLI only uploads its own ops, so no meta catch-up gate — room recovery converges.
     await this.options.workspaceDocument.attachRemoteStreamsTransport();
     this.remoteBridgeAttached = true;
-    // Backfill enable flips its authorization flag synchronously (inside this
-    // queued body); the scan itself is background work driven by cloud
-    // reachability, decoupled from the attach transition.
+    // The enable flag flips synchronously here; the scan is background work driven by cloud reachability.
     void handler.enableRemoteBackfillAndScan().catch((error: unknown) => {
       this.options.logger.debug(
         `Remote backfill scan failed after bridge attach: ${
@@ -294,33 +353,40 @@ export class MachineRuntime {
   }
 
   private activateRemoteServices(handler: MessageHandler): void {
-    if (this.remoteServicesActivated) {
-      return;
-    }
-    this.remoteServicesActivated = true;
-    void handler.activateRemoteServices();
+    void Promise.resolve(handler.activateRemoteServices()).catch((error: unknown) => {
+      this.options.logger.warn(
+        `Failed to activate remote services: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    });
   }
 
   async detachRemoteBridge(): Promise<void> {
     await this.runBridgeTransition(async () => {
       this.remoteBridgeAttached = false;
+      this.handler?.pauseMachineAccessRegistration?.();
       this.handler?.disableRemoteBackfill();
       await this.options.workspaceDocument.detachRemoteStreamsTransport();
     });
   }
 
   async handleRemoteAccessRevoked(): Promise<void> {
-    // Serialized behind any in-flight attach; disableRemoteBackfill bumps the
-    // backfill authorization generation, so uploads started by a preceding
-    // attach abort instead of adopting revoked output (S5 撤权不上传).
+    // Serialized behind any in-flight attach; disableRemoteBackfill bumps the authorization generation, so uploads started by a preceding attach abort instead of adopting revoked output (S5 撤权不上传).
     await this.runBridgeTransition(async () => {
       this.remoteBridgeAttached = false;
       const handler = this.requireHandler();
+      handler.pauseMachineAccessRegistration?.();
       handler.disableRemoteBackfill();
       await this.options.workspaceDocument.detachRemoteStreamsTransport();
       await handler.cancelActiveTurnsForRemoteRevocation();
       handler.recheckPendingSessionAccess('remote-access-revoked');
     });
+  }
+
+  /** Cancel every running turn, keeping pending input (the formats-v1 §4.5 halt). */
+  async cancelActiveTurns(): Promise<void> {
+    await this.handler?.cancelActiveTurnsForRemoteRevocation();
   }
 
   stopNewIdentityRestoreDispatch(): void {
@@ -336,6 +402,8 @@ export class MachineRuntime {
   async cleanup(): Promise<void> {
     this.options.workspaceDocument.clearMachineMonitorProvider();
     this.resourceMonitor = null;
+    this.unregisterLoroMemoryEvictor?.();
+    this.unregisterLoroMemoryEvictor = null;
     if (this.gcManager) {
       this.gcManager.stop();
       this.gcManager = null;
@@ -446,10 +514,22 @@ export class MachineRuntime {
     message: LocalMachineRpcRequestValidated,
     signal?: AbortSignal
   ): Promise<LocalMachineRpcResponse> {
-    if (this.options.handlerConfig.encryptedWorkspace && message.method === 'session/dispatch-turn')
+    if (
+      this.options.handlerConfig.encryptedWorkspace &&
+      (isPluginMachineRequest(message) || message.method === 'session/dispatch-turn')
+    )
       throw new Error('e2ee_feature_unavailable');
     const handler = this.requireHandler();
     return await handler.handleLocalMachineRpc(message, signal);
+  }
+
+  async dispatchRemoteMachineRpcProxy(
+    message: LocalMachineRpcRequestValidated,
+    signal?: AbortSignal,
+    deadlineAtMs?: number
+  ): Promise<LocalMachineRpcResponse> {
+    const handler = this.requireHandler();
+    return await handler.handleRemoteMachineRpcProxy(message, signal, deadlineAtMs);
   }
 
   private initializeGCManager(): void {
@@ -459,24 +539,41 @@ export class MachineRuntime {
 
     const handler = this.handler;
     const gcConfig = loadGCConfig();
+    const childProcessActivity = new SessionChildProcessActivityTracker({
+      readAccounting: async (sessionId) => {
+        const session = this.sessionManager?.getSession(sessionId);
+        if (!session || session.hasLiveAgentProcess?.() === false) return null;
+        return (await session.readResourceAccounting?.()) ?? null;
+      },
+      logger: this.options.logger,
+    });
 
     this.gcManager = new SessionGCManager(gcConfig, {
       ...handler.getGCSessionSources(),
       getNativeWork: (sessionId) => handler.getNativeWork(sessionId),
+      probeActiveChildProcesses: (targets) => childProcessActivity.probeSessions(targets),
       hasActiveTurn: (sessionId) => handler.hasActiveTurn(sessionId),
       hasActiveGoal: async (sessionId) => await handler.hasActiveGoal(sessionId),
       hasPendingUpdates: (sessionId) => handler.hasPendingUpdates(sessionId),
       hasPendingUserWork: async (sessionId) => await handler.hasPendingUserWork(sessionId),
       isArchiveInFlight: (sessionId) => handler.isArchiveInFlight(sessionId),
-      cleanSession: (sessionId) => handler.cleanSessionForGC(sessionId),
+      cleanSession: async (sessionId) => {
+        await handler.cleanSessionForGC(sessionId);
+        childProcessActivity.forgetSession(sessionId);
+      },
       memoryPressure: this.options.memoryPressure,
-      readWasmHeapBytes: readLoroWasmHeapBytes,
+      readWasmMemory: readLoroWasmMemoryStats,
+      requestWasmRecovery: (trigger) => loroWasmMemoryRecovery.recover(trigger),
       logger: this.options.logger,
     });
 
     this.gcManager.start();
+    const gcManager = this.gcManager;
+    this.unregisterLoroMemoryEvictor?.();
+    this.unregisterLoroMemoryEvictor = loroWasmMemoryRecovery.registerEvictor((trigger) =>
+      gcManager.evictIdleForWasmPressure(trigger)
+    );
 
-    // Wire up memory pressure eviction now that GC manager is ready
     handler.setEvictForMemoryPressure(async (excludeSessionId) => {
       if (this.gcManager) {
         return await this.gcManager.evictForMemoryPressure(excludeSessionId);

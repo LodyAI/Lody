@@ -13,6 +13,26 @@ export const CREATE_PR_BASE_PROMPT = `Create a PR (not a draft) for the current 
 
 export const CREATE_DRAFT_PR_BASE_PROMPT = `Create a draft PR for the current worktree. ${GH_AUTH_FACT}`;
 
+export function buildCreatePrBasePrompt(provider?: PrPromptProvider): string {
+  if (provider === 'gitlab') {
+    return 'Create a merge request (not a draft) for the current worktree.';
+  }
+  if (provider === 'other') {
+    return 'Create a pull request (not a draft) for the current worktree.';
+  }
+  return CREATE_PR_BASE_PROMPT;
+}
+
+export function buildCreateDraftPrBasePrompt(provider?: PrPromptProvider): string {
+  if (provider === 'gitlab') {
+    return 'Create a draft merge request for the current worktree.';
+  }
+  if (provider === 'other') {
+    return 'Create a draft pull request for the current worktree.';
+  }
+  return CREATE_DRAFT_PR_BASE_PROMPT;
+}
+
 /**
  * Standing instruction appended to the PR-creation prompts. Turn finalization does
  * not commit on the session's behalf, so this keeps the PR head current; the Info
@@ -59,16 +79,15 @@ export type PrPromptTarget = {
   provider?: PrPromptProvider;
 };
 
-const prLabel = (target: PrPromptTarget) =>
-  target.prNumber ? `#${target.prNumber}` : target.prUrl;
-
 const prSubject = (target: PrPromptTarget) => {
-  const kind = target.provider === 'gitlab' ? 'merge request' : 'pull request';
+  const isGitLab = target.provider === 'gitlab';
+  const kind = isGitLab ? 'merge request' : 'pull request';
   if (target.repoFullName && target.prNumber) {
-    return `${target.repoFullName} ${kind} #${target.prNumber}: ${target.prUrl}`;
+    const ref = `${isGitLab ? '!' : '#'}${target.prNumber}`;
+    return `${target.repoFullName} ${kind} ${ref}: ${target.prUrl}`;
   }
   if (target.repoFullName) {
-    return `${target.repoFullName} ${kind} ${prLabel(target)}`;
+    return `${target.repoFullName} ${kind} ${target.prUrl}`;
   }
   return `${kind} ${target.prUrl}`;
 };
@@ -87,12 +106,28 @@ const mergeMethodPhrase = (method: MergePrMethod | undefined): string => {
 };
 
 /** English text of the Fix CI request; the UI sends its localized copy. */
-export const buildFixCiRequest = (target: PrPromptTarget): string =>
-  `Fix the failing CI checks of ${prSubject(target)}`;
+export const buildFixCiRequest = (
+  target: PrPromptTarget & { mergeQueueFailure?: { commitSha?: string | null } }
+): string => {
+  if (target.mergeQueueFailure) {
+    const commitSuffix = target.mergeQueueFailure.commitSha
+      ? ` (merge queue commit ${target.mergeQueueFailure.commitSha})`
+      : '';
+    return `Fix the failing merge queue CI checks of ${prSubject(target)}${commitSuffix}`;
+  }
+  return `Fix the failing CI checks of ${prSubject(target)}`;
+};
 
 /** English text of the Resolve Conflicts request; the UI sends its localized copy. */
 export const buildResolveConflictsRequest = (target: PrPromptTarget): string =>
   `Resolve the merge conflicts of ${prSubject(target)}`;
+
+const ghAuthSuffix = (provider?: PrPromptProvider): string =>
+  !provider || provider === 'github' ? ` ${GH_AUTH_FACT}` : '';
+
+/** Auto delivery's request to convert a draft PR/MR to ready for review. */
+export const buildMarkReadyPrRequest = (target: PrPromptTarget): string =>
+  `Mark ${prSubject(target)} as ready for review.${ghAuthSuffix(target.provider)}`;
 
 /**
  * Auto delivery's merge request: the request plus the commit whose checks Lody
@@ -100,10 +135,8 @@ export const buildResolveConflictsRequest = (target: PrPromptTarget): string =>
  */
 export const buildMergePrRequest = (
   target: PrPromptTarget & { headSha: string; mergeMethod?: MergePrMethod }
-): string => {
-  const authNote = !target.provider || target.provider === 'github' ? ` ${GH_AUTH_FACT}` : '';
-  return `Merge ${prSubject(target)}${mergeMethodPhrase(target.mergeMethod)}. Its checks passed on head commit ${target.headSha}.${authNote}`;
-};
+): string =>
+  `Merge ${prSubject(target)}${mergeMethodPhrase(target.mergeMethod)}. Its checks passed on head commit ${target.headSha}.${ghAuthSuffix(target.provider)}`;
 
 /** Origin line of every request Auto delivery sends, like the Info Bar's button lines. */
 export const AUTO_DELIVERY_ORIGIN_PROMPT =

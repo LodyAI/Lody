@@ -4,7 +4,7 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space } from '@lody/ui/tokens/scales.stylex';
 import * as stylex from '@stylexjs/stylex';
 import { withClassName } from '@/lib/stylex';
-import { conversation } from './conversation.tokens.stylex';
+import { conversation } from '@lody/views/conversation/tokens.stylex';
 import { conversationTextToken } from './conversation-font-size-classes';
 import {
   type ComponentPropsWithoutRef,
@@ -13,11 +13,13 @@ import {
   type ReactNode,
   Children,
   createContext,
+  Fragment,
   lazy,
   useState,
   useContext,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useLayoutEffect,
   useRef,
@@ -25,10 +27,10 @@ import {
   Suspense,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type { SessionId } from '@lody/shared';
+import { buildTodayLink, type SessionId } from '@lody/shared';
 import { useAtomValue, useStore } from 'jotai';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
-import { parseAppSessionUrl } from '@/lib/session-app-url';
+import { parseAnyTodayLink, parseAppSessionUrl } from '@/lib/session-app-url';
 import type { StreamdownProps } from '@lobehub/streamdown';
 import Markdown, {
   defaultUrlTransform,
@@ -42,11 +44,18 @@ import rehypeSanitize from 'rehype-sanitize';
 import remarkGfm from 'remark-gfm';
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly';
 import remarkMath from 'remark-math';
-import { CalendarClock, Check, Copy, MessagesSquare, SlidersHorizontal } from 'lucide-react';
+import {
+  CalendarClock,
+  Check,
+  Copy,
+  MessagesSquare,
+  NotebookPen,
+  SlidersHorizontal,
+} from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { DEFAULT_CONVERSATION_FONT_SIZE, inlineMathEnabledAtom } from '@/atoms/settings';
 import { MonochromeFileIcon } from '@/components/icons/file-icons';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { toast } from '@/lib/toast';
 import { AgentFileLinkIndexContext, useAgentFileLinkMatch } from './agent-file-link-context';
 import { isAbsoluteFilePath } from '@/lib/session-local-file-path';
@@ -60,7 +69,7 @@ import {
   normalizeTexMathDelimiters,
   remarkSingleDollarTextMath,
 } from '@/lib/markdown-single-dollar-math';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {
   themeDuration,
@@ -76,12 +85,15 @@ import {
   parseSessionLinkHref,
   useAppActionLinkNavigator,
   useSessionLinkNavigator,
+  useTodayLinkNavigator,
 } from './session-link-context';
 import {
   buildAppActionLink,
   parseSessionLink,
+  parseTodayLink,
   type AppActionLink,
   type SessionLink,
+  type TodayLink,
 } from '@lody/shared/session-link';
 import {
   SEARCH_HIGHLIGHT_ACTIVE_MARK_CLASS_NAME,
@@ -93,8 +105,13 @@ import { findSessionSearchOccurrences } from '@/lib/session-chat-search';
 import type { ConversationFontSize } from '@/atoms/settings';
 import { MarkdownFencedCodeBlock } from './markdown-code-block';
 import { GenuiSurface } from './genui/genui-surface';
-import { GENUI_CATALOG } from './genui/genui-catalog';
-import { remarkGenuiInline } from './genui/remark-genui-inline';
+import { GenuiSurfaceScopeContext } from './genui/genui-surface-scope-context';
+import {
+  GENUI_CATALOG,
+  GENUI_INLINE_CONTAINER_SUBTREES,
+  GENUI_INLINE_LEAF_TAGS,
+} from './genui/genui-catalog';
+import { remarkGenuiInline, type InlineGenuiTree } from './genui/remark-genui-inline';
 import { MarkdownDiffBlock } from './markdown-diff-block';
 import { MarkdownMermaidBlock } from './markdown-mermaid-block';
 import {
@@ -117,6 +134,15 @@ import { getImageMimeTypeForPath } from '@/lib/image-file-preview';
 import { rehypeHeadingAnchors } from './markdown-heading-anchors';
 import { createMarkdownParseCache } from '@/lib/markdown-parse-cache';
 import { PrRemoteImage, PrRemoteImageContext } from './pr-remote-image';
+import {
+  ZoomableImageViewer,
+  useImageExportContextMenu,
+} from '@/components/shared/zoomable-image-viewer';
+import { resolveImageFileNameFromSrc } from '@/lib/image-preview-export';
+import { MessageSelectionContext } from './message-selection';
+
+/** Tracks whether a Markdown image sits inside an interactive link (e.g. a badge). */
+const MarkdownInsideLinkContext = createContext(false);
 
 /**
  * Conversation surfaces provide this capability at their boundary. Rendering
@@ -439,6 +465,22 @@ const markdownStyles = stylex.create({
     borderRadius: themeRadius.md,
     objectFit: 'contain',
   },
+  imageTrigger: {
+    display: 'inline-block',
+    marginBlock: themeSpace[2],
+    maxWidth: '100%',
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    verticalAlign: 'middle',
+    borderRadius: themeRadius.md,
+    cursor: 'zoom-in',
+  },
+  imageTriggerInSelection: { cursor: 'default' },
+  imageInsideTrigger: {
+    display: 'block',
+    marginBlock: 0,
+  },
   imageFallback: {
     marginBlock: themeSpace[2],
     display: 'block',
@@ -617,7 +659,7 @@ type MarkdownExternalLinkProps = ComponentPropsWithoutRef<'a'> & {
 
 /**
  * Renders an `<a>` for markdown output, with an escape hatch: if the href
- * names a conversation in the current workspace or matches the active PR,
+ * names a conversation in the current workspace or a GitHub pull request,
  * clicking opens the in-app destination. Falls back to the
  * default new-tab external link when no interceptor matches.
  */
@@ -651,7 +693,7 @@ function MarkdownExternalLink({
         navigateSession({ sessionId: session.sessionId as SessionId, workspaceId });
         return;
       }
-      if (!prHandler) return;
+      if (readonly || !prHandler) return;
       event.preventDefault();
       prHandler();
     },
@@ -671,6 +713,59 @@ const SESSION_LINK_CHIP_CLASS_NAME = 'markdown-reference-chip';
  * instead of sending the URI to the OS. Without navigation (read-only surfaces) the
  * chip still names the conversation but does nothing.
  */
+function MarkdownResourceChip({
+  icon: Icon,
+  title,
+  dataAttr,
+  xstyle,
+  onClick,
+}: {
+  icon: ComponentType<ComponentPropsWithoutRef<'svg'>>;
+  title: string;
+  dataAttr: Record<string, string>;
+  xstyle?: stylex.StyleXStyles;
+  onClick: (() => void) | null;
+}) {
+  const body = (
+    <>
+      <Icon {...stylex.props(markdownStyles.emLinkGlyph)} aria-hidden="true" />
+      <span {...stylex.props(markdownStyles.emText)}>{title}</span>
+    </>
+  );
+  const inlineStyle = xstyle ? stylex.props(xstyle).style : undefined;
+  if (!onClick) {
+    return (
+      <span
+        {...dataAttr}
+        style={inlineStyle}
+        title={title}
+        className={cn(
+          SESSION_LINK_CHIP_CLASS_NAME,
+          stylex.props(markdownStyles.sessionChip, xstyle).className
+        )}
+      >
+        {body}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      {...dataAttr}
+      style={inlineStyle}
+      title={title}
+      className={cn(
+        SESSION_LINK_CHIP_CLASS_NAME,
+        stylex.props(markdownStyles.sessionChip, markdownStyles.sessionChipInteractive, xstyle)
+          .className
+      )}
+      onClick={onClick}
+    >
+      {body}
+    </button>
+  );
+}
+
 function MarkdownSessionLink({
   target,
   children,
@@ -686,48 +781,23 @@ function MarkdownSessionLink({
   const sessionId = target.sessionId;
   // Composer mentions label the link `@Title`; the glyph already says "session".
   const title = markdownLinkText(children).trim().replace(/^@/u, '') || sessionId;
-  const body = (
-    <>
-      <MessagesSquare {...stylex.props(markdownStyles.emLinkGlyph)} aria-hidden="true" />
-      <span {...stylex.props(markdownStyles.emText)}>{title}</span>
-    </>
-  );
-  if (!navigate || inert) {
-    return (
-      <span
-        data-session-link={sessionId}
-        style={stylex.props(xstyle).style}
-        title={title}
-        className={cn(
-          SESSION_LINK_CHIP_CLASS_NAME,
-          stylex.props(markdownStyles.sessionChip, xstyle).className
-        )}
-      >
-        {body}
-      </span>
-    );
-  }
   return (
-    <button
-      type="button"
-      data-session-link={sessionId}
-      style={stylex.props(xstyle).style}
+    <MarkdownResourceChip
+      icon={MessagesSquare}
       title={title}
-      className={cn(
-        SESSION_LINK_CHIP_CLASS_NAME,
-        stylex.props(markdownStyles.sessionChip, markdownStyles.sessionChipInteractive, xstyle)
-          .className
-      )}
-      onClick={() =>
-        navigate({
-          ...target,
-          sessionId: sessionId as SessionId,
-          tabSessionId: target.tabSessionId as SessionId | undefined,
-        })
+      dataAttr={{ 'data-session-link': sessionId }}
+      xstyle={xstyle}
+      onClick={
+        !navigate || inert
+          ? null
+          : () =>
+              navigate({
+                ...target,
+                sessionId: sessionId as SessionId,
+                tabSessionId: target.tabSessionId as SessionId | undefined,
+              })
       }
-    >
-      {body}
-    </button>
+    />
   );
 }
 
@@ -743,40 +813,40 @@ function MarkdownActionLink({
   const navigate = useAppActionLinkNavigator();
   const canonicalHref = buildAppActionLink(target);
   const title = markdownLinkText(children).trim() || canonicalHref;
-  const Icon = target.kind === 'schedules' ? CalendarClock : SlidersHorizontal;
-  const body = (
-    <>
-      <Icon {...stylex.props(markdownStyles.emLinkGlyph)} aria-hidden="true" />
-      <span {...stylex.props(markdownStyles.emText)}>{title}</span>
-    </>
-  );
-  if (!navigate || inert) {
-    return (
-      <span
-        data-action-link={canonicalHref}
-        title={title}
-        className={cn(
-          SESSION_LINK_CHIP_CLASS_NAME,
-          stylex.props(markdownStyles.sessionChip).className
-        )}
-      >
-        {body}
-      </span>
-    );
-  }
   return (
-    <button
-      type="button"
-      data-action-link={canonicalHref}
+    <MarkdownResourceChip
+      icon={target.kind === 'schedules' ? CalendarClock : SlidersHorizontal}
       title={title}
-      className={cn(
-        SESSION_LINK_CHIP_CLASS_NAME,
-        stylex.props(markdownStyles.sessionChip, markdownStyles.sessionChipInteractive).className
-      )}
-      onClick={() => navigate(target)}
-    >
-      {body}
-    </button>
+      dataAttr={{ 'data-action-link': canonicalHref }}
+      onClick={!navigate || inert ? null : () => navigate(target)}
+    />
+  );
+}
+
+function MarkdownTodayLink({
+  target,
+  children,
+  inert,
+}: {
+  target: TodayLink;
+  children: ReactNode;
+  inert: boolean;
+}) {
+  const navigate = useTodayLinkNavigator();
+  const canonicalHref = buildTodayLink(
+    target.workspaceId,
+    target.userId,
+    target.date,
+    target.focus
+  );
+  const title = markdownLinkText(children).trim() || target.date;
+  return (
+    <MarkdownResourceChip
+      icon={NotebookPen}
+      title={title}
+      dataAttr={{ 'data-today-link': canonicalHref }}
+      onClick={!navigate || inert ? null : () => navigate(target)}
+    />
   );
 }
 
@@ -1231,9 +1301,8 @@ const STREAMING_HANDOFF_DELAY_MS = 1000;
 // left to the Markdown parser.
 const STREAMING_REMEND_OPTIONS = { htmlTags: false };
 
-// The engine is loaded only for a turn that is streaming. Its bundle carries
-// lookbehind regex literals, a parse error in Safari < 16.4, so a failed load
-// falls back to rendering the stream statically instead of breaking the turn.
+// Lookbehind regex literals in the streaming engine fail to parse in Safari < 16.4.
+// Keep the static renderer available if that chunk cannot load.
 const StreamingMarkdown = lazy<ComponentType<StreamdownProps>>(() =>
   import('@lobehub/streamdown').then(
     ({ Streamdown }) => ({ default: Streamdown }),
@@ -1264,6 +1333,7 @@ const MERMAID_FENCE_PATTERN = /^[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*mermaid\b/mu;
 const markdownUrlTransform: UrlTransform = (value) =>
   isMarkdownAgentFileHref(value) ||
   parseSessionLinkHref(value) ||
+  parseTodayLink(value) !== null ||
   parseAppActionLinkHref(value) !== null
     ? value
     : defaultUrlTransform(value);
@@ -1287,7 +1357,11 @@ const readCodeElement = (pre: HastElement | undefined) => {
   };
 };
 
-function MarkdownPre({ node, ...props }: ComponentPropsWithoutRef<'pre'> & ExtraProps) {
+function MarkdownPre({
+  node,
+  genuiScope,
+  ...props
+}: ComponentPropsWithoutRef<'pre'> & ExtraProps & { genuiScope?: string }) {
   const block = readCodeElement(node);
   if (!block) return <pre {...props} />;
   if (block.language === 'mermaid' && !block.isIncomplete) {
@@ -1296,11 +1370,13 @@ function MarkdownPre({ node, ...props }: ComponentPropsWithoutRef<'pre'> & Extra
   if (block.language === 'diff') return <MarkdownDiffBlock {...block} />;
   if (block.language === 'genui') {
     const offset = node?.position?.start.offset;
+    const localId = offset === undefined ? `code:${block.code}` : `genui@${offset}`;
+    const surfaceId = genuiScope ? `${genuiScope}/${localId}` : localId;
     return (
       <GenuiSurface
         code={block.code}
         streaming={block.isIncomplete}
-        surfaceId={offset === undefined ? undefined : `genui@${offset}`}
+        surfaceId={surfaceId}
         fallback={<MarkdownFencedCodeBlock {...block} />}
       />
     );
@@ -1332,6 +1408,7 @@ const AgentFileLink = ({
     copyPath?: string
   ) => readonly MarkdownAgentFileLinkMenuItem[];
 }) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const [didCopy, setDidCopy] = useState(false);
   useEffect(() => {
     if (!didCopy) return undefined;
@@ -1354,7 +1431,7 @@ const AgentFileLink = ({
 
     setDidCopy(true);
     toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
-  }, [copyPath, href, onFilePathClick, t]);
+  }, [writeTextToClipboard, copyPath, href, onFilePathClick, t]);
 
   const link = fileCard ? (
     <SessionFileCardLayout
@@ -1516,7 +1593,7 @@ function AgentFileLinkCandidate({
       copyPath={sourcePath ?? getMarkdownAgentFileCopyPath(href)}
       fileCard={fileCard}
     >
-      {children}
+      <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
     </AgentFileLink>
   );
   return fileCard ? link : <MarkdownFileImageLink href={href} label={children} fallback={link} />;
@@ -1543,6 +1620,7 @@ const createMarkdownComponents = ({
   compact,
   flush,
   partStyles,
+  genuiScope,
 }: {
   partStyles?: MarkdownPartStyles;
   copyAgentFileLabel: string;
@@ -1556,6 +1634,7 @@ const createMarkdownComponents = ({
   headingAnchors: boolean;
   compact: boolean;
   flush: boolean;
+  genuiScope?: string;
 }): Components => ({
   p: ({ children, className, node: _node, ...props }) => (
     <p
@@ -1681,7 +1760,7 @@ const createMarkdownComponents = ({
       )}
     />
   ),
-  pre: (props) => <MarkdownPre {...props} />,
+  pre: (props) => <MarkdownPre {...props} genuiScope={genuiScope} />,
   code: (props: MarkdownCodeProps) => {
     const { className, children, style: _style, node: _node, ...rest } = props;
     return (
@@ -1698,7 +1777,7 @@ const createMarkdownComponents = ({
     if (headingAnchors && href.startsWith('#')) {
       return (
         <a {...rest} href={href}>
-          {children}
+          <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
         </a>
       );
     }
@@ -1710,15 +1789,24 @@ const createMarkdownComponents = ({
           inert={readonly}
           xstyle={partStyles?.referenceChip}
         >
-          {children}
+          <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
         </MarkdownSessionLink>
+      );
+    }
+    // A Today node's https address (from a trusted origin) shows as the same chip.
+    const linkedToday = parseAnyTodayLink(href);
+    if (linkedToday) {
+      return (
+        <MarkdownTodayLink target={linkedToday} inert={readonly}>
+          <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
+        </MarkdownTodayLink>
       );
     }
     const linkedAction = parseAppActionLinkHref(href);
     if (linkedAction) {
       return (
         <MarkdownActionLink target={linkedAction} inert={readonly}>
-          {children}
+          <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
         </MarkdownActionLink>
       );
     }
@@ -1779,7 +1867,7 @@ const createMarkdownComponents = ({
 
     return (
       <MarkdownExternalLink href={href} rel={rel} {...rest}>
-        {children}
+        <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
       </MarkdownExternalLink>
     );
   },
@@ -1790,9 +1878,41 @@ const createMarkdownComponents = ({
   picture: (props: MarkdownPictureProps) => <>{props.children}</>,
   ...({
     'genui-inline': ({ node: hastNode }: { node?: { properties?: Record<string, unknown> } }) => {
+      const renderTree = (
+        item: InlineGenuiTree,
+        allowedDescendants: ReadonlySet<string>,
+        isRoot: boolean,
+        key?: number
+      ): ReactNode => {
+        if (!isRoot && !allowedDescendants.has(item.tag)) return null;
+        const renderer = GENUI_CATALOG[item.tag];
+        if (!renderer) return null;
+        const renderedChildren = item.children?.map((child, idx) =>
+          typeof child === 'string' ? child : renderTree(child, allowedDescendants, false, idx)
+        );
+        const element = renderer({ ...item.props, children: renderedChildren });
+        return key === undefined ? element : <Fragment key={key}>{element}</Fragment>;
+      };
+
+      const rawTree = hastNode?.properties?.['dataGenuiTree'];
+      if (typeof rawTree === 'string') {
+        try {
+          const tree = JSON.parse(rawTree) as InlineGenuiTree;
+          const allowed =
+            tree && typeof tree.tag === 'string'
+              ? GENUI_INLINE_CONTAINER_SUBTREES[tree.tag]
+              : undefined;
+          if (!allowed || typeof tree.props !== 'object' || tree.props === null) return null;
+          return <>{renderTree(tree, allowed, true)}</>;
+        } catch {
+          return null;
+        }
+      }
+
       const tag = hastNode?.properties?.['dataGenuiTag'];
       const raw = hastNode?.properties?.['dataGenuiProps'];
-      const renderer = typeof tag === 'string' ? GENUI_CATALOG[tag] : undefined;
+      const renderer =
+        typeof tag === 'string' && GENUI_INLINE_LEAF_TAGS.has(tag) ? GENUI_CATALOG[tag] : undefined;
       let props: Record<string, unknown> | undefined;
       try {
         const parsed: unknown = typeof raw === 'string' ? JSON.parse(raw) : undefined;
@@ -1812,6 +1932,7 @@ function ConversationMarkdownImage(props: MarkdownImageProps) {
   const readonly = useContext(SessionReadonlyContext);
   const resources = useContext(MarkdownFileResourcesContext);
   const prRemoteImage = useContext(PrRemoteImageContext);
+  const insideLink = useContext(MarkdownInsideLinkContext);
   // No workspace URI fetch is mounted for an anonymous publication.
   // Typed share images are handled separately through the manifest attachment reader.
   if (readonly) {
@@ -1819,7 +1940,12 @@ function ConversationMarkdownImage(props: MarkdownImageProps) {
       typeof props.src === 'string' &&
       /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\s]+$/.test(props.src);
     return inline ? (
-      <img src={props.src} alt={props.alt ?? ''} {...stylex.props(markdownStyles.image)} />
+      <SizedMarkdownImage
+        src={props.src}
+        alt={props.alt ?? ''}
+        insideLink={insideLink}
+        allowExport={false}
+      />
     ) : (
       <span
         role="img"
@@ -1835,7 +1961,7 @@ function ConversationMarkdownImage(props: MarkdownImageProps) {
     typeof props.src === 'string' &&
     resolveMarkdownImagePath(resources.documentPath, props.src) !== null
   ) {
-    return <MarkdownFileImage src={props.src} alt={props.alt} />;
+    return <MarkdownFileImage src={props.src} alt={props.alt} insideLink={insideLink} />;
   }
   if (prRemoteImage && typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true) {
     const src = typeof props.src === 'string' ? props.src : '';
@@ -1845,9 +1971,9 @@ function ConversationMarkdownImage(props: MarkdownImageProps) {
       return <PrRemoteImage key={httpsSrc} src={httpsSrc} alt={props.alt} />;
     }
     // A local/inline image cannot smuggle an external request through srcset.
-    return <SizedMarkdownImage {...props} srcSet={undefined} />;
+    return <SizedMarkdownImage {...props} srcSet={undefined} insideLink={insideLink} />;
   }
-  return <SizedMarkdownImage {...props} />;
+  return <SizedMarkdownImage {...props} insideLink={insideLink} />;
 }
 
 type ImageOutcome = { width: number; height: number } | 'failed';
@@ -1871,12 +1997,46 @@ function rememberImageOutcome(src: string, outcome: ImageOutcome): void {
   }
 }
 
-function SizedMarkdownImage(props: MarkdownImageProps) {
-  const { node: _node, src, alt, onLoad, onError, ...rest } = props;
-  const key = typeof src === 'string' ? src : undefined;
+function SizedMarkdownImage(
+  props: MarkdownImageProps & {
+    readonly insideLink?: boolean;
+    readonly allowExport?: boolean;
+  }
+) {
+  const {
+    node: _node,
+    src,
+    alt,
+    onLoad,
+    onError,
+    insideLink = false,
+    allowExport = true,
+    ...rest
+  } = props;
+  const { t } = useTranslation();
+  const inMessageSelection = useContext(MessageSelectionContext) !== null;
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const key = typeof src === 'string' && src.length > 0 ? src : undefined;
   const [outcome, setOutcome] = useState(() =>
     key === undefined ? undefined : imageOutcomes.get(key)
   );
+  const [viewerOpen, setViewerOpen] = useState(false);
+
+  useEffect(() => {
+    setViewerOpen(false);
+    setOutcome(key === undefined ? undefined : imageOutcomes.get(key));
+  }, [key]);
+
+  const fileName = useMemo(() => resolveImageFileNameFromSrc(key), [key]);
+  const viewerImages = useMemo(() => (key ? [{ key, src: key, fileName }] : []), [key, fileName]);
+  const handleCloseViewer = useCallback(() => setViewerOpen(false), []);
+  const handleContextMenu = useImageExportContextMenu({
+    src: key,
+    fileName,
+    allowExport,
+    disabled: !key || outcome === 'failed' || inMessageSelection,
+  });
+
   if (outcome === 'failed') {
     return (
       <span role="img" aria-label={alt || 'Image'} {...stylex.props(markdownStyles.imageFallback)}>
@@ -1884,7 +2044,9 @@ function SizedMarkdownImage(props: MarkdownImageProps) {
       </span>
     );
   }
-  return (
+
+  const canZoom = !insideLink && key !== undefined;
+  const imageElement = (
     <img
       {...rest}
       src={src}
@@ -1892,7 +2054,10 @@ function SizedMarkdownImage(props: MarkdownImageProps) {
       // With `height: auto`, these reserve the image's aspect ratio before it loads.
       width={outcome?.width ?? rest.width}
       height={outcome?.height ?? rest.height}
-      className={cn(stylex.props(markdownStyles.image).className, rest.className)}
+      className={cn(
+        stylex.props(markdownStyles.image, canZoom && markdownStyles.imageInsideTrigger).className,
+        rest.className
+      )}
       onLoad={(event) => {
         const image = event.currentTarget;
         if (key !== undefined && image.naturalWidth > 0) {
@@ -1907,7 +2072,43 @@ function SizedMarkdownImage(props: MarkdownImageProps) {
         }
         onError?.(event);
       }}
+      onContextMenu={canZoom ? undefined : handleContextMenu}
     />
+  );
+
+  if (!canZoom) {
+    return imageElement;
+  }
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        data-message-selection-pass={inMessageSelection ? '' : undefined}
+        aria-label={t('sessions.imagePreview.zoom', 'Open image in full screen')}
+        {...stylex.props(
+          markdownStyles.imageTrigger,
+          inMessageSelection && markdownStyles.imageTriggerInSelection
+        )}
+        onClick={(event) => {
+          if (inMessageSelection) return;
+          event.stopPropagation();
+          setViewerOpen(true);
+        }}
+        onContextMenu={handleContextMenu}
+      >
+        {imageElement}
+      </button>
+      <ZoomableImageViewer
+        open={viewerOpen}
+        onClose={handleCloseViewer}
+        images={viewerImages}
+        index={0}
+        portalAnchorRef={triggerRef}
+        allowExport={allowExport}
+      />
+    </>
   );
 }
 
@@ -1974,6 +2175,10 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   }));
   const { t } = useTranslation();
   const readonly = useContext(SessionReadonlyContext);
+  const surfaceScope = useContext(GenuiSurfaceScopeContext);
+  const instanceScopeId = useId();
+  const blockScope = searchBlockId ?? `md:${instanceScopeId}`;
+  const genuiScope = surfaceScope ? `${surfaceScope}/${blockScope}` : blockScope;
   const getAgentFileLinkContextMenuItems = useContext(AgentFileLinkContextMenuItemsContext);
   const containerRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -2023,6 +2228,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
       compact,
       flush,
       partStyles,
+      genuiScope,
     });
     return allowImages
       ? components
@@ -2038,6 +2244,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
     compact,
     flush,
     partStyles,
+    genuiScope,
   ]);
 
   const components = useSelectionStableValue(currentComponents);

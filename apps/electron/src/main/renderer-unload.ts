@@ -1,6 +1,12 @@
-import { dialog, type BrowserWindow } from 'electron'
+import { app, dialog, type BrowserWindow } from 'electron'
 import { translateAppText as t } from './menu'
-import { getMainWindow, productWindows, setAppQuitting } from './window-state'
+import {
+  getMainWindow,
+  isOwnedCompanionWindow,
+  productWindows,
+  setAppQuitting
+} from './window-state'
+import { resolveProcessMainWindowRuntimePolicy } from './window-runtime-policy'
 
 /** Windows closing for app quit; a Stay answer settles the request as kept. */
 type QuitClose = {
@@ -26,11 +32,16 @@ export function installRendererUnloadConfirmation(window: BrowserWindow): void {
     }
     if (quitClose?.confirmation) return
     if (quitClose) console.info('[Electron] Quit renderer unload veto', { windowId: window.id })
-    console.info('[Electron] Renderer unload blocked', { windowId: window.id, category: 'unknown' })
+    console.info('[Electron] Renderer unload blocked', {
+      windowId: window.id,
+      category: 'unknown'
+    })
     // A hidden or minimized parent would hide the sheet; show what is being kept.
-    if (window.isMinimized()) window.restore()
-    if (!window.isVisible()) window.show()
-    window.focus()
+    if (resolveProcessMainWindowRuntimePolicy(app.isPackaged).showWhenReady) {
+      if (window.isMinimized()) window.restore()
+      if (!window.isVisible()) window.show()
+      window.focus()
+    }
     const options = {
       type: 'warning' as const,
       message: t('desktop.unloadConfirm.title'),
@@ -97,9 +108,9 @@ export async function closeProductWindowsForQuit(
   reportUnconfirmed: () => void = () => {}
 ): Promise<boolean> {
   const main = getMainWindow()
-  const windows = [...productWindows].sort(
-    (left, right) => Number(left === main) - Number(right === main)
-  )
+  const windows = [...productWindows]
+    .filter((window) => !isOwnedCompanionWindow(window))
+    .sort((left, right) => Number(left === main) - Number(right === main))
   // Hide-on-close handlers must let quit closes through.
   setAppQuitting(true)
   for (const window of windows) {

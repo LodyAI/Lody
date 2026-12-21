@@ -8,6 +8,31 @@ import {
   type LoroTreeNode,
   type TreeID,
 } from 'loro-crdt';
+import {
+  createTodayTableStructure,
+  deleteTodayTableColumn,
+  deleteTodayTableRow,
+  hasTodayTableStructure,
+  insertTodayTableColumn,
+  insertTodayTableRow,
+  moveTodayTableColumn,
+  moveTodayTableRow,
+  readTodayTableStructure,
+  replaceTodayTableStructure,
+  setTodayTableAlign,
+  setTodayTableStructureCell,
+  TODAY_TABLE_KEY,
+} from './today-table';
+import {
+  parseTodayTable,
+  serializeTodayTable,
+  type TodayTable,
+  type TodayTableAlign,
+  readTodayImageRef,
+  readTodayNodeBlock,
+  type TodayImageRef,
+  type TodayNodeBlock,
+} from './today-rich-node';
 
 /**
  * Today outline page model over one LoroDoc.
@@ -16,7 +41,8 @@ import {
  *
  * Structure lives in the `outline` LoroTree; each node's data map holds a
  * `text` LoroText created in the same commit as the node and `collapsed: true`
- * when folded (`todo` holds a to-do's state). A conversation mention is one U+FFFC character of that text
+ * when folded (`todo` holds a to-do's state; `kind`/`lang` a code or table
+ * block and `image` one image, see .agents/docs/today-rich-nodes.md). A conversation mention is one U+FFFC character of that text
  * carrying the `mention = {kind, id}` mark (expand `none`). Unknown root
  * containers and data keys are ignored. Every structural operation validates
  * first, then mutates and commits once, because a Loro transaction cannot be
@@ -24,6 +50,8 @@ import {
  */
 export const TODAY_OUTLINE_TREE = 'outline';
 export const TODAY_OUTLINE_EDIT_ORIGIN = 'today:edit';
+/** Root map: node id moved to another day → the new node's `lody://today` link. */
+export const TODAY_REDIRECTS_MAP = 'redirects';
 /** Fold toggles: synced with the page but never undo steps. */
 export const TODAY_OUTLINE_FOLD_ORIGIN = 'sys:today-fold';
 /** Fractional-index jitter: fewer rearranges when peers insert at the same spot. */
@@ -38,8 +66,12 @@ export const TODAY_MENTION_MARK = 'mention';
  * A mention at `start` (always one character long). `kind: ''` is a bare
  * U+FFFC without a mark: shown as a placeholder, never written back as a mark.
  */
-export type TodayMention = { start: number; kind: string; id: string };
-export type TodayMentionTarget = { kind: string; id: string };
+export type TodayMention = { start: number; kind: string; id: string; label?: string };
+/**
+ * `label` is the text a `kind: 'today'` node link showed when it was pasted,
+ * shown while its page is not loaded (.agents/docs/today-rich-nodes.md §2).
+ */
+export type TodayMentionTarget = { kind: string; id: string; label?: string };
 /** Node text and the mentions inside it, ordered by `start`. */
 export type TodayRichText = { text: string; mentions: TodayMention[] };
 
@@ -63,7 +95,22 @@ export type TodayNodeView = {
   collapsed: boolean;
   hasChildren: boolean;
   todo?: TodayTodoState;
+  /** A code or table block; absent for text. */
+  block?: TodayNodeBlock;
+  image?: TodayImageRef;
 };
+
+/** Edits of a structured table (row 0 is the header; see `today-table.ts`). */
+export type TodayTableEdit =
+  | { type: 'cell'; row: number; col: number; value: string }
+  | { type: 'insertRow'; index: number }
+  | { type: 'insertColumn'; index: number }
+  | { type: 'deleteRow'; row: number }
+  | { type: 'deleteColumn'; col: number }
+  | { type: 'moveRow'; from: number; to: number }
+  | { type: 'moveColumn'; from: number; to: number }
+  | { type: 'align'; col: number; align: TodayTableAlign }
+  | { type: 'replace'; table: TodayTable };
 
 export type TodayPageSnapshot = {
   /** Nodes in document order, excluding children of folded nodes. */
@@ -82,6 +129,8 @@ export type TodayFragment = {
   mentions?: TodayMention[];
   collapsed?: boolean;
   todo?: TodayTodoState;
+  block?: TodayNodeBlock;
+  image?: TodayImageRef;
   children: TodayFragment[];
 };
 
@@ -128,6 +177,20 @@ export type TodayOutline = {
   moveTo(ids: readonly TodayNodeId[], target: TodayMoveTarget): boolean;
   cycleTodo(ids: readonly TodayNodeId[]): boolean;
   setTodo(ids: readonly TodayNodeId[], state: TodayTodoState | undefined): boolean;
+  /** Make a node a code or table block, or text again (`undefined`); its text is kept. */
+  setBlock(id: TodayNodeId, block: TodayNodeBlock | undefined): boolean;
+  /** One structured-table edit on a table node, as one commit. */
+  editTable(id: TodayNodeId, edit: TodayTableEdit): boolean;
+  /** Attach, replace or (with `undefined`) remove a node's image. */
+  setImage(id: TodayNodeId, image: TodayImageRef | undefined): boolean;
+  /** Replace one node's rich text in a single commit, keeping its children, todo and fold. */
+  replaceText(id: TodayNodeId, rich: TodayRichText): boolean;
+  /**
+   * Replace a mention-free node's text by a minimal diff, so concurrent edits to other
+   * parts of it (such as other table cells) merge. False when the node is missing or
+   * holds a mention.
+   */
+  updatePlainText(id: TodayNodeId, text: string): boolean;
   /**
    * Fold or unfold a node for this viewer and in the document. Not an undo
    * step (its commit uses a `sys:` origin).
@@ -140,7 +203,16 @@ export type TodayOutline = {
   onViewChange(listener: () => void): () => void;
   dispose(): void;
   /** Focus moves to the previous surviving row (of a zoomed root's subtree with `within`). */
-  deleteNodes(ids: readonly TodayNodeId[], options?: { within?: TodayNodeId }): FocusIntent;
+  /**
+   * `redirects`: moved-away node id → its new node's `lody://today` link, written
+   * to the page's `redirects` map in the same commit (§2 of the contract).
+   */
+  deleteNodes(
+    ids: readonly TodayNodeId[],
+    options?: { within?: TodayNodeId; redirects?: ReadonlyMap<TodayNodeId, string> }
+  ): FocusIntent;
+  /** Where a node moved to another day went: its new `lody://today` link, if recorded. */
+  redirectOf(id: TodayNodeId): string | undefined;
   /** Replace `deleteCount` characters at `offset` with one mention; the caret lands after it. */
   insertMention(
     id: TodayNodeId,
@@ -158,6 +230,8 @@ export type TodayOutline = {
   convertToMention(id: TodayNodeId, mention: TodayMentionTarget, snapshot: TodayRichText): boolean;
   extract(ids: readonly TodayNodeId[]): TodayFragment[];
   paste(position: TodayPastePosition, fragments: readonly TodayFragment[]): FocusIntent;
+  /** New subtrees from `fragments` at `target`, in order; the new roots, none when the parent is gone. */
+  insertFragments(target: TodayMoveTarget, fragments: readonly TodayFragment[]): TodayNodeId[];
 };
 
 /** Writers must configure the mention style before marking (Loro rejects unconfigured marks). */
@@ -167,8 +241,9 @@ export function configureTodayTextStyles(doc: LoroDoc): void {
 
 function readMentionMark(value: unknown): TodayMentionTarget | null {
   if (!value || typeof value !== 'object') return null;
-  const { kind, id } = value as Record<string, unknown>;
-  return typeof kind === 'string' && kind && typeof id === 'string' && id ? { kind, id } : null;
+  const { kind, id, label } = value as Record<string, unknown>;
+  if (typeof kind !== 'string' || !kind || typeof id !== 'string' || !id) return null;
+  return typeof label === 'string' && label ? { kind, id, label } : { kind, id };
 }
 
 /**
@@ -184,7 +259,7 @@ export function readTodayText(text: LoroText): TodayRichText {
     const mark = readMentionMark(span.attributes?.[TODAY_MENTION_MARK]);
     for (let index = 0; index < span.insert.length; index += 1) {
       if (span.insert[index] !== TODAY_MENTION_CHAR) continue;
-      mentions.push({ start: out.length + index, kind: mark?.kind ?? '', id: mark?.id ?? '' });
+      mentions.push({ start: out.length + index, kind: '', id: '', ...mark });
     }
     out += span.insert;
   }
@@ -235,7 +310,13 @@ export function insertTodayRich(text: LoroText, at: number, rich: TodayRichText 
     flush();
     delta.push({
       insert: TODAY_MENTION_CHAR,
-      attributes: { [TODAY_MENTION_MARK]: { kind: mention.kind, id: mention.id } },
+      attributes: {
+        [TODAY_MENTION_MARK]: {
+          kind: mention.kind,
+          id: mention.id,
+          ...(mention.label ? { label: mention.label } : {}),
+        },
+      },
     });
   }
   flush();
@@ -250,7 +331,8 @@ export const sameTodayRich = (a: TodayRichText, b: TodayRichText) =>
     (mention, index) =>
       mention.start === b.mentions[index]!.start &&
       mention.kind === b.mentions[index]!.kind &&
-      mention.id === b.mentions[index]!.id
+      mention.id === b.mentions[index]!.id &&
+      (mention.label ?? '') === (b.mentions[index]!.label ?? '')
   );
 
 const mentionRich = (mention: TodayMentionTarget, suffix = ''): TodayRichText => ({
@@ -321,6 +403,13 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
   };
   const stopCacheWatch = doc.subscribe((batch) => {
     for (const event of batch.events) {
+      // A structured table's cells and lists: its row text is their projection.
+      if (event.path[0] === TODAY_OUTLINE_TREE && event.path[2] === TODAY_TABLE_KEY) {
+        const owner = String(event.path[1]);
+        richCache.delete(owner);
+        dirtyText.add(owner);
+        continue;
+      }
       if (event.diff.type === 'tree') {
         structureDirty = true;
         if (mirrorBroken) continue;
@@ -354,7 +443,12 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
    * Fold and to-do state per node as last committed, for snapshots; dropped
    * when the node's data map changes. Operations read the document directly.
    */
-  type NodeAttrs = { collapsed: boolean; todo: TodayTodoState | undefined };
+  type NodeAttrs = {
+    collapsed: boolean;
+    todo: TodayTodoState | undefined;
+    block: TodayNodeBlock | undefined;
+    image: TodayImageRef | undefined;
+  };
   const attrCache = new Map<string, NodeAttrs>();
   const dataOwner = new Map<string, string>();
   const readAttrs = (node: Node): NodeAttrs => {
@@ -366,21 +460,29 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
     const attrs = {
       collapsed: node.data.get('collapsed') === true,
       todo: isTodayTodoState(todo) ? todo : undefined,
+      block: readTodayNodeBlock(node.data.get('kind'), node.data.get('lang')),
+      image: readTodayImageRef(node.data.get('image')),
     };
     attrCache.set(id, attrs);
     return attrs;
   };
   /**
    * Every node's fold as this viewer first sees it: an imported change then
-   * keeps this viewer's previous fold of that node.
+   * keeps this viewer's previous fold of that node. Populates `kids` in the same
+   * pass so the first `getSnapshot()` does not walk the entire WASM tree twice.
    */
-  const registerAll = (nodes: Node[]) => {
+  const registerAll = (parentKey: string, nodes: Node[]) => {
+    const childIds: string[] = [];
     for (const node of nodes) {
       readAttrs(node);
-      registerAll(node.children() ?? []);
+      const id = node.id as string;
+      childIds.push(id);
+      registerAll(id, node.children() ?? []);
     }
+    if (childIds.length > 0 || parentKey === ROOT_KEY) kids.set(parentKey, childIds);
   };
-  registerAll(tree.roots());
+  registerAll(ROOT_KEY, tree.roots());
+  mirrorBroken = false;
   const stopFoldWatch = doc.subscribe((batch) => {
     for (const event of batch.events) {
       if (event.diff.type === 'tree') {
@@ -429,7 +531,15 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
     const value = node.data.get('text');
     return value instanceof LoroText ? value : undefined;
   };
+  /** A structured table's rows read from its structure, never from the (possibly stale) projection. */
+  const tableRich = (node: Node): TodayRichText | undefined => {
+    if (node.data.get('kind') !== 'table') return undefined;
+    const table = readTodayTableStructure(node.data);
+    return table ? { text: serializeTodayTable(table), mentions: [] } : undefined;
+  };
   const readRich = (node: Node): TodayRichText => {
+    const structured = tableRich(node);
+    if (structured) return structured;
     const text = textOf(node);
     return text ? readTodayText(text) : { text: '', mentions: [] };
   };
@@ -438,8 +548,43 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
     const value = node.data.get('todo');
     return isTodayTodoState(value) ? value : undefined;
   };
+  /** Code and table blocks hold neither mentions-only semantics nor a to-do state. */
+  const writeBlock = (node: Node, block: TodayNodeBlock | undefined) => {
+    const current = readTodayNodeBlock(node.data.get('kind'), node.data.get('lang'));
+    if (JSON.stringify(current) === JSON.stringify(block)) return false;
+    if (!block) {
+      node.data.delete('kind');
+      node.data.delete('lang');
+      node.data.delete(TODAY_TABLE_KEY);
+      return true;
+    }
+    node.data.set('kind', block.kind);
+    if (block.kind === 'code') node.data.set('lang', block.lang);
+    else node.data.delete('lang');
+    node.data.delete('todo');
+    if (block.kind === 'table' && !hasTodayTableStructure(node.data)) {
+      const text = textOf(node)?.toString() ?? '';
+      createTodayTableStructure(
+        node.data,
+        parseTodayTable(text) ?? { header: [text.trim()], align: [null], rows: [] }
+      );
+    } else if (block.kind !== 'table') node.data.delete(TODAY_TABLE_KEY);
+    return true;
+  };
+  const writeImage = (node: Node, image: TodayImageRef | undefined) => {
+    const valid = image && readTodayImageRef(image);
+    if (image && !valid) throw new Error('Invalid Today image reference');
+    if (!valid) {
+      if (node.data.get('image') === undefined) return false;
+      node.data.delete('image');
+      return true;
+    }
+    node.data.set('image', { ...valid });
+    return true;
+  };
   const writeTodo = (node: Node, state: TodayTodoState | undefined) => {
     if (todoOf(node) === state) return false;
+    if (state && readTodayNodeBlock(node.data.get('kind'), undefined)) return false;
     if (state) node.data.set('todo', state);
     else node.data.delete('todo');
     return true;
@@ -455,7 +600,7 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
     if (cached) return cached;
     const text = textOf(node);
     if (text) textOwner.set(String(text.id), id);
-    const rich = text ? readTodayText(text) : { text: '', mentions: [] };
+    const rich = tableRich(node) ?? (text ? readTodayText(text) : { text: '', mentions: [] });
     richCache.set(id, rich);
     return rich;
   };
@@ -463,6 +608,7 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
   const view = (node: Node, depth: number, children = childrenOf(node)): TodayNodeView => {
     const rich = cachedRich(node);
     const todo = todoOf(node);
+    const { block, image } = readAttrs(node);
     return {
       id: node.id,
       parentId: node.parent()?.id ?? null,
@@ -472,6 +618,8 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       collapsed: isCollapsed(node),
       hasChildren: children.length > 0,
       ...(todo ? { todo } : {}),
+      ...(block ? { block } : {}),
+      ...(image ? { image } : {}),
     };
   };
 
@@ -503,6 +651,8 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       mentions?: TodayMention[];
       collapsed?: boolean;
       todo?: TodayTodoState;
+      block?: TodayNodeBlock;
+      image?: TodayImageRef;
     }
   ): Node => {
     const node = parent ? parent.createNode(index) : tree.createNode(undefined, index);
@@ -510,7 +660,9 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
     if (content.text)
       insertTodayRich(text, 0, { text: content.text, mentions: content.mentions ?? [] });
     if (content.collapsed) node.data.set('collapsed', true);
-    if (isTodayTodoState(content.todo)) node.data.set('todo', content.todo);
+    if (isTodayTodoState(content.todo) && !content.block) node.data.set('todo', content.todo);
+    if (content.block) writeBlock(node, content.block);
+    if (content.image) writeImage(node, content.image);
     return node;
   };
 
@@ -613,6 +765,12 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
     return runs?.length === 1 ? runs[0] : undefined;
   };
 
+  const blockAndImageOf = (node: Node): Pick<TodayFragment, 'block' | 'image'> => {
+    const block = readTodayNodeBlock(node.data.get('kind'), node.data.get('lang'));
+    const image = readTodayImageRef(node.data.get('image'));
+    return { ...(block ? { block } : {}), ...(image ? { image } : {}) };
+  };
+
   const toFragment = (node: Node): TodayFragment => {
     const rich = readRich(node);
     return {
@@ -620,6 +778,7 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       ...(rich.mentions.length > 0 ? { mentions: rich.mentions } : {}),
       ...(isCollapsed(node) ? { collapsed: true } : {}),
       ...(todoOf(node) ? { todo: todoOf(node) } : {}),
+      ...blockAndImageOf(node),
       children: childrenOf(node).map(toFragment),
     };
   };
@@ -702,9 +861,27 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       let isEmpty = true;
       ensureMirror();
       const visit = (key: string, depth: number, hidden: boolean, parentId: TodayNodeId | null) => {
+        if (hidden && !isEmpty) return;
         for (const raw of kids.get(key) ?? []) {
           const id = raw as TodayNodeId;
           const children = kids.get(raw);
+          if (hidden) {
+            // Inside a collapsed subtree while `isEmpty` is still unknown: only check
+            // whether any hidden descendant has non-empty text, then stop descending.
+            if (!isEmpty) return;
+            let rich = richCache.get(raw);
+            if (!rich) {
+              const node = live(id);
+              if (!node) continue;
+              rich = cachedRich(node);
+            }
+            if (rich.text.trim()) {
+              isEmpty = false;
+              return;
+            }
+            if (children && children.length > 0) visit(raw, depth + 1, true, id);
+            continue;
+          }
           let rich = richCache.get(raw);
           let attrs = attrCache.get(raw);
           if (!rich || !attrs) {
@@ -716,34 +893,36 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
           const collapsed = viewFolds.get(raw) ?? attrs.collapsed;
           const hasChildren = !!children && children.length > 0;
           if (isEmpty && rich.text.trim()) isEmpty = false;
-          if (!hidden) {
-            // Unchanged rows keep their object, so memoized rows skip rendering.
-            const old = viewById.get(raw);
-            const nodeView =
-              old &&
-              old.text === rich.text &&
-              old.mentions === rich.mentions &&
-              old.parentId === parentId &&
-              old.depth === depth &&
-              old.collapsed === collapsed &&
-              old.hasChildren === hasChildren &&
-              old.todo === attrs.todo
-                ? old
-                : {
-                    id,
-                    parentId,
-                    depth,
-                    text: rich.text,
-                    mentions: rich.mentions,
-                    collapsed,
-                    hasChildren,
-                    ...(attrs.todo ? { todo: attrs.todo } : {}),
-                  };
-            if (nodeView !== old) viewById.set(raw, nodeView);
-            nextIndex.set(raw, visible.length);
-            visible.push(nodeView);
-          }
-          visit(raw, depth + 1, hidden || collapsed, id);
+          // Unchanged rows keep their object, so memoized rows skip rendering.
+          const old = viewById.get(raw);
+          const nodeView =
+            old &&
+            old.text === rich.text &&
+            old.mentions === rich.mentions &&
+            old.parentId === parentId &&
+            old.depth === depth &&
+            old.collapsed === collapsed &&
+            old.hasChildren === hasChildren &&
+            old.todo === attrs.todo &&
+            old.block === attrs.block &&
+            old.image === attrs.image
+              ? old
+              : {
+                  id,
+                  parentId,
+                  depth,
+                  text: rich.text,
+                  mentions: rich.mentions,
+                  collapsed,
+                  hasChildren,
+                  ...(attrs.todo ? { todo: attrs.todo } : {}),
+                  ...(attrs.block ? { block: attrs.block } : {}),
+                  ...(attrs.image ? { image: attrs.image } : {}),
+                };
+          if (nodeView !== old) viewById.set(raw, nodeView);
+          nextIndex.set(raw, visible.length);
+          visible.push(nodeView);
+          if (hasChildren) visit(raw, depth + 1, collapsed, id);
         }
       };
       visit(ROOT_KEY, 0, false, null);
@@ -783,7 +962,9 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
               old.depth === depth &&
               old.collapsed === collapsed &&
               old.hasChildren === hasChildren &&
-              old.todo === attrs.todo
+              old.todo === attrs.todo &&
+              old.block === attrs.block &&
+              old.image === attrs.image
               ? old
               : {
                   id,
@@ -794,6 +975,8 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
                   collapsed,
                   hasChildren,
                   ...(attrs.todo ? { todo: attrs.todo } : {}),
+                  ...(attrs.block ? { block: attrs.block } : {}),
+                  ...(attrs.image ? { image: attrs.image } : {}),
                 }
           );
           if (!collapsed) visit(raw, depth + 1, id);
@@ -1004,6 +1187,82 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       return changed;
     },
 
+    setBlock: (id, block) => {
+      const node = live(id);
+      if (!node || !writeBlock(node, block)) return false;
+      commit();
+      return true;
+    },
+
+    editTable: (id, edit) => {
+      const node = live(id);
+      if (!node || node.data.get('kind') !== 'table') return false;
+      const data = node.data;
+      let changed: boolean;
+      switch (edit.type) {
+        case 'cell':
+          changed = setTodayTableStructureCell(data, edit.row, edit.col, edit.value);
+          break;
+        case 'insertRow':
+          changed = insertTodayTableRow(data, edit.index);
+          break;
+        case 'insertColumn':
+          changed = insertTodayTableColumn(data, edit.index);
+          break;
+        case 'deleteRow':
+          changed = deleteTodayTableRow(data, edit.row);
+          break;
+        case 'deleteColumn':
+          changed = deleteTodayTableColumn(data, edit.col);
+          break;
+        case 'moveRow':
+          changed = moveTodayTableRow(data, edit.from, edit.to);
+          break;
+        case 'moveColumn':
+          changed = moveTodayTableColumn(data, edit.from, edit.to);
+          break;
+        case 'align':
+          changed = setTodayTableAlign(data, edit.col, edit.align);
+          break;
+        case 'replace':
+          replaceTodayTableStructure(data, edit.table);
+          changed = true;
+          break;
+      }
+      if (changed) commit();
+      return changed;
+    },
+
+    setImage: (id, image) => {
+      const node = live(id);
+      if (!node || !writeImage(node, image)) return false;
+      commit();
+      return true;
+    },
+
+    replaceText: (id, rich) => {
+      const node = live(id);
+      const text = node && textOf(node);
+      if (!text) return false;
+      if (sameTodayRich(readTodayText(text), rich)) return true;
+      if (text.length > 0) text.delete(0, text.length);
+      insertTodayRich(text, 0, rich);
+      commit();
+      return true;
+    },
+
+    updatePlainText: (id, next) => {
+      const node = live(id);
+      const text = node && textOf(node);
+      if (!text) return false;
+      const current = readTodayText(text);
+      if (current.mentions.length > 0 || next.includes(TODAY_MENTION_CHAR)) return false;
+      if (current.text === next) return true;
+      text.update(next);
+      commit();
+      return true;
+    },
+
     setCollapsed: (id, collapsed) => {
       const node = live(id);
       if (!node || isCollapsed(node) === collapsed) return;
@@ -1040,8 +1299,17 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
           tree.delete(node.id);
         }
       }
+      if (options?.redirects?.size) {
+        const redirects = doc.getMap(TODAY_REDIRECTS_MAP);
+        for (const [from, to] of options.redirects) redirects.set(from, to);
+      }
       commit();
       return survivor ? { nodeId: survivor, offset: 'end' } : null;
+    },
+
+    redirectOf: (id) => {
+      const value = doc.getMap(TODAY_REDIRECTS_MAP).get(id);
+      return typeof value === 'string' ? value : undefined;
     },
 
     insertMention: (id, offset, deleteCount, mention) => {
@@ -1085,6 +1353,17 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       return nodes ? nodes.map(toFragment) : [];
     },
 
+    insertFragments: (target, fragments) => {
+      const parent = target.parentId === null ? undefined : live(target.parentId);
+      if ((target.parentId !== null && !parent) || fragments.length === 0) return [];
+      const start = Math.min(Math.max(target.index, 0), childrenOf(parent).length);
+      const roots = fragments.map(
+        (fragment, offset) => createFragment(parent, start + offset, fragment).id
+      );
+      commit();
+      return roots;
+    },
+
     paste: (position, fragments) => {
       if (fragments.length === 0) return null;
       const insertAll = (parent: Node | undefined, start: number) => {
@@ -1105,6 +1384,25 @@ export function openTodayOutline(doc: LoroDoc, options: { origin?: string } = {}
       const text = textOf(node);
       if (!text) return null;
       const [head, ...rest] = fragments as [TodayFragment, ...TodayFragment[]];
+      if (fragments.some((fragment) => fragment.block || fragment.image)) {
+        // A code block, table or image is a node of its own: it fills an empty
+        // text node, and otherwise follows the node the caret is in.
+        const current = blockAndImageOf(node);
+        const emptyText =
+          text.length === 0 && childrenOf(node).length === 0 && !current.block && !current.image;
+        if (!emptyText) return insertAll(node.parent(), indexOf(node) + 1);
+        insertTodayRich(text, 0, head);
+        if (head.block) writeBlock(node, head.block);
+        else if (isTodayTodoState(head.todo)) node.data.set('todo', head.todo);
+        if (head.image) writeImage(node, head.image);
+        head.children.forEach((child, index) => createFragment(node, index, child));
+        let last = node;
+        rest.forEach((fragment, index) => {
+          last = createFragment(node.parent(), indexOf(node) + 1 + index, fragment);
+        });
+        commit();
+        return { nodeId: last.id, offset: 'end' };
+      }
       const offset = Math.min(Math.max(position.offset, 0), text.length);
 
       if (fragments.length === 1 && head.children.length === 0) {
@@ -1208,8 +1506,13 @@ export type TodayPageUndo = {
   canRedo(): boolean;
   clear(): void;
   onRestore(listener: (intent: FocusIntent) => void): () => void;
+  /** The page's document version now: any later commit, local or a peer's, leaves it. */
+  checkpoint(): TodayUndoCheckpoint;
+  isAt(checkpoint: TodayUndoCheckpoint): boolean;
   dispose(): void;
 };
+
+export type TodayUndoCheckpoint = string & { readonly __todayUndoCheckpoint: unique symbol };
 
 /** Idle gap that closes a typing group. */
 export const TODAY_TYPING_GROUP_IDLE_MS = 1000;
@@ -1245,7 +1548,10 @@ export function createTodayPageUndo(
         if ('blockSelect' in selection) {
           return { value: { blockSelect: selection.blockSelect }, cursors: [] };
         }
-        const text = doc.getTree(TODAY_OUTLINE_TREE).getNodeByID(selection.nodeId)?.data.get('text');
+        const text = doc
+          .getTree(TODAY_OUTLINE_TREE)
+          .getNodeByID(selection.nodeId)
+          ?.data.get('text');
         const cursor = text instanceof LoroText ? text.getCursor(selection.focus) : undefined;
         return { value: { nodeId: selection.nodeId }, cursors: cursor ? [cursor] : [] };
       },
@@ -1255,6 +1561,13 @@ export function createTodayPageUndo(
       },
     });
   let manager = createManager();
+  const versionOf = () =>
+    JSON.stringify(
+      doc
+        .oplogFrontiers()
+        .map(({ peer, counter }) => `${peer}:${counter}`)
+        .sort()
+    ) as TodayUndoCheckpoint;
 
   const restoredIntent = (value: unknown, cursors: Cursor[]): FocusIntent => {
     if (!value || typeof value !== 'object') return null;
@@ -1342,6 +1655,8 @@ export function createTodayPageUndo(
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
+    checkpoint: () => versionOf(),
+    isAt: (checkpoint) => versionOf() === checkpoint,
     dispose: () => {
       endGroup();
       listeners.clear();
@@ -1349,3 +1664,140 @@ export function createTodayPageUndo(
     },
   };
 }
+
+/** A Today page as the cross-day move and its undo see it. */
+export type TodayMovablePage = {
+  outline: TodayOutline;
+  undo: TodayPageUndo;
+  /** The `lody://today` link of a node on this page; enables redirect records on moves away. */
+  nodeLink?: (id: TodayNodeId) => string;
+};
+
+/** Old id → new id for every node of the moved subtrees, matched by position. */
+function pairMovedNodes(
+  source: TodayOutline,
+  sourceIds: readonly TodayNodeId[],
+  target: TodayOutline,
+  targetIds: readonly TodayNodeId[]
+): Map<TodayNodeId, TodayNodeId> {
+  const pairs = new Map<TodayNodeId, TodayNodeId>();
+  const visit = (from: TodayNodeId, to: TodayNodeId) => {
+    pairs.set(from, to);
+    const fromKids = source.childIds(from);
+    const toKids = target.childIds(to);
+    fromKids.forEach((child, index) => {
+      if (toKids[index]) visit(child, toKids[index]);
+    });
+  };
+  sourceIds.forEach((id, index) => {
+    if (targetIds[index]) visit(id, targetIds[index]);
+  });
+  return pairs;
+}
+
+/**
+ * Move subtrees from one day's page to another's (another document): they are
+ * written at `target` and then deleted from `source`, each page's change its own
+ * undo step. `createTodayLinkedHistory` joins the two steps. Returns the new
+ * roots; nothing changes when the nodes or the target parent are gone.
+ */
+export function moveTodayNodesBetweenPages(
+  source: TodayMovablePage,
+  ids: readonly TodayNodeId[],
+  target: TodayMovablePage,
+  at: TodayMoveTarget,
+  options: { within?: TodayNodeId; expandParent?: boolean } = {}
+): TodayNodeId[] {
+  const fragments = source.outline.extract(ids);
+  if (fragments.length === 0 || fragments.length !== ids.length) return [];
+  if (at.parentId !== null && !target.outline.getNode(at.parentId)) return [];
+  // Undoing the insertion leaves nothing there to select.
+  target.undo.setSelection(null);
+  const moved = target.undo.structural(() => {
+    if (options.expandParent && at.parentId) target.outline.setCollapsed(at.parentId, false);
+    return target.outline.insertFragments(at, fragments);
+  });
+  if (moved.length === 0) return [];
+  const link = target.nodeLink;
+  const redirects = link
+    ? new Map(
+        [...pairMovedNodes(source.outline, ids, target.outline, moved)].map(
+          ([from, to]) => [from, link(to)] as const
+        )
+      )
+    : undefined;
+  source.undo.structural(() =>
+    source.outline.deleteNodes(ids, { within: options.within, ...(redirects ? { redirects } : {}) })
+  );
+  return moved;
+}
+
+/**
+ * Joins the two undo steps of the last cross-day move, so one undo (or redo)
+ * on either page steps both. It holds only while neither page has changed
+ * since (by this client or a peer); after that each page undoes on its own.
+ */
+export function createTodayLinkedHistory<P extends TodayMovablePage>() {
+  let link: {
+    source: P;
+    target: P;
+    sourceAt: TodayUndoCheckpoint;
+    targetAt: TodayUndoCheckpoint;
+    undone: boolean;
+  } | null = null;
+  return {
+    record(source: P, target: P) {
+      link = {
+        source,
+        target,
+        sourceAt: source.undo.checkpoint(),
+        targetAt: target.undo.checkpoint(),
+        undone: false,
+      };
+    },
+    /**
+     * Undo or redo the joined move from `page`. Returns the page the moved
+     * nodes are now on (where focus belongs), or null when `page` should
+     * step alone.
+     */
+    step(page: P, direction: 'undo' | 'redo'): P | null {
+      if (!link || (page !== link.source && page !== link.target)) return null;
+      if (!link.source.undo.isAt(link.sourceAt) || !link.target.undo.isAt(link.targetAt)) {
+        link = null;
+        return null;
+      }
+      if (link.undone !== (direction === 'redo')) return null;
+      const { source, target } = link;
+      // The page focus goes to steps last, so its restored selection wins.
+      if (direction === 'undo') {
+        target.undo.undo();
+        source.undo.undo();
+      } else {
+        source.undo.redo();
+        target.undo.redo();
+      }
+      link = {
+        source,
+        target,
+        sourceAt: source.undo.checkpoint(),
+        targetAt: target.undo.checkpoint(),
+        undone: direction === 'undo',
+      };
+      return direction === 'undo' ? source : target;
+    },
+    /** The other page of the joined move, while `page` is one of its two. */
+    partner(page: P): P | null {
+      if (!link) return null;
+      if (page === link.source) return link.target;
+      if (page === link.target) return link.source;
+      return null;
+    },
+    clear() {
+      link = null;
+    },
+  };
+}
+
+export type TodayLinkedHistory<P extends TodayMovablePage> = ReturnType<
+  typeof createTodayLinkedHistory<P>
+>;

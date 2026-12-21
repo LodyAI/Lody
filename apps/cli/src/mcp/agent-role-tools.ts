@@ -56,7 +56,7 @@ export function registerAgentRoleTools(
       title: 'Propose Lody Agent Roles',
       description:
         'Actions: create and update. Both only propose: they write a review card and change nothing until the user presses Save. Read Roles with lody_catalog action agent_roles.',
-      inputSchema: actionToolInputSchema(actions, 'create or update.'),
+      inputSchema: actionToolInputSchema(actions),
       actions,
     },
     (input) => runToolAction(actions, input)

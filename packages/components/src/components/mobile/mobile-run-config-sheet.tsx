@@ -2,13 +2,16 @@ import { useFoldAwareSheetHeight } from './use-vertical-division';
 import { useMemo, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
-import { ListChecks, Plus, ShieldAlert, Zap } from 'lucide-react';
+import { ListChecks, Plus, ShieldAlert, Sparkles, Zap } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { getAllAgentConfigAtom } from '@/atoms';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { getModeIcon as getPermissionModeIcon } from '@/components/chat/chat-landing-selectors';
 import { composerSurface } from '@/components/shared/composer-surface';
+import { RefreshGlyph } from '@/components/shared/refresh-glyph';
+import { formatModelOptionsProgressText } from '@/components/settings/model-options-progress';
+import { useAgentConfigRefresh } from '@/hooks/use-agent-config-refresh';
 import {
   resolveConfigOptionValue,
   resolveOnOffConfigOptionEnabled,
@@ -21,6 +24,7 @@ import {
 } from '@/components/shared/acp-selector-options';
 import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
 import type { AgentSelection } from '@/components/shared/agent-selector';
+import { resolveRunConfigAgentLock, type AgentLockMode } from '@/lib/session-agent-switch';
 import { orderAcpConfigOptionSelectors } from '@/lib/acp-selector-order';
 import { permissionModeControlLabel, resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import {
@@ -47,6 +51,15 @@ import {
 } from './mobile-inline-picker';
 
 const styles = stylex.create({
+  /** The Agent value's trailing read-out while the selected Provider refreshes. */
+  refreshStatus: {
+    display: 'inline-flex',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: space[1],
+    color: colors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+  },
   sheet: { height: 'auto' },
   header: { paddingInline: space[4], paddingTop: space[2], paddingBottom: space[1] },
   title: {
@@ -134,8 +147,8 @@ const styles = stylex.create({
  * `orderAcpConfigOptionSelectors` buckets + mode/model fallbacks the button
  * face uses, so values stay in lock-step with the collapsed control.
  *
- * - Agent: read-only when `agentLocked` (mid-session); a picker while empty
- *   or on new-chat. Options are scoped by `allowedMachineIds` when set.
+ * - Agent: read-only when `agentLockMode` is `'locked'`; a picker while `'unlocked'`
+ *   or `'switch-only'`. Options are scoped by `allowedMachineIds` when set.
  * - Model / Interaction / Reasoning / Permission: inline pickers (full names
  *   live here — the button face only shows an icon / short label).
  * - Plan / Fast: labelled switch rows.
@@ -149,8 +162,12 @@ export type MobileRunConfigSheetProps = {
    * Omit to list every cached agent config (rare).
    */
   allowedMachineIds?: MachineId[];
-  /** When true the agent row is display-only (conversation already has turns). */
-  agentLocked?: boolean;
+  agentLockMode?: AgentLockMode;
+  /**
+   * Ends the Agent list with "Refresh <Provider>", which reads the selected
+   * Provider's models and modes again on its machine (new conversations).
+   */
+  offerAgentRefresh?: boolean;
   onAgentConfigChange?: (selection: AgentSelection) => void;
   modelOptions: ReadonlyArray<AcpSessionSelectOption>;
   selectedModelId: string | null;
@@ -242,13 +259,16 @@ function permissionModeIcon(modeId: string | null): ReactNode {
    with the same entry. */
 const ROLE_NONE_VALUE = '__none__';
 const ROLE_CREATE_VALUE = '__create__';
+/** The Agent list's trailing action; never a `configId:machineId` key. */
+const AGENT_REFRESH_VALUE = '__refresh__';
 
 type MobileRunConfigSheetRowsProps = Omit<MobileRunConfigSheetProps, 'open' | 'onOpenChange'>;
 
 function MobileRunConfigSheetRows({
   agentSelection,
   allowedMachineIds,
-  agentLocked = false,
+  agentLockMode = 'unlocked',
+  offerAgentRefresh = false,
   onAgentConfigChange,
   modelOptions,
   selectedModelId,
@@ -271,6 +291,7 @@ function MobileRunConfigSheetRows({
     speedTierSelectors,
     planModeSelectors,
     fastModeSelectors,
+    toggleSelectors,
     otherSelectors,
   } = useMemo(() => orderAcpConfigOptionSelectors(configOptionSelectors), [configOptionSelectors]);
   const extraSelectSelectors = useMemo(
@@ -338,8 +359,25 @@ function MobileRunConfigSheetRows({
     ? agentRoles.items.find((item) => item.role.id === agentRoles.selectedRoleId)?.role
     : undefined;
 
-  /* ── Agent (options scoped by allowedMachineIds when provided) ── */
-  const agentOptions = useMemo<MobileInlinePickerOption<string>[]>(() => {
+  /* ── Agent (options scoped by allowedMachineIds when provided) ──
+     The list ends with "Refresh <Provider>" for the selected one; picking it
+     closes the list and the row's value then shows the read in progress, so
+     the Provider can still be changed while a long read runs. */
+  const selectedAgentKey =
+    agentSelection?.agentId && agentSelection.machineId
+      ? `${agentSelection.agentId}:${agentSelection.machineId}`
+      : null;
+  const selectedAgentConfig = useMemo(
+    () =>
+      agentSelection
+        ? executorConfigs.find(
+            (cfg) => cfg.id === agentSelection.agentId && cfg.machineId === agentSelection.machineId
+          )
+        : null,
+    [agentSelection, executorConfigs]
+  );
+  const agentRefresh = useAgentConfigRefresh(offerAgentRefresh ? selectedAgentConfig : null);
+  const agentConfigOptions = useMemo<MobileInlinePickerOption<string>[]>(() => {
     const scoped =
       allowedMachineIds === undefined
         ? executorConfigs
@@ -359,21 +397,40 @@ function MobileRunConfigSheetRows({
       ),
     }));
   }, [allowedMachineIds, executorConfigs]);
-  const selectedAgentKey =
-    agentSelection?.agentId && agentSelection.machineId
-      ? `${agentSelection.agentId}:${agentSelection.machineId}`
-      : null;
-  const selectedAgentConfig = useMemo(
-    () =>
-      agentSelection
-        ? executorConfigs.find(
-            (cfg) => cfg.id === agentSelection.agentId && cfg.machineId === agentSelection.machineId
-          )
-        : null,
-    [agentSelection, executorConfigs]
-  );
-  const agentRowLocked = agentLocked || onAgentConfigChange == null;
-  const showAgent = agentOptions.length > 0 || selectedAgentConfig != null;
+  const agentOptions = useMemo<MobileInlinePickerOption<string>[]>(() => {
+    if (!agentRefresh.available || !selectedAgentConfig) return agentConfigOptions;
+    const label = agentRefresh.refreshing
+      ? t('chat.runConfig.refreshingAgent', 'Refreshing {{name}}…', {
+          name: selectedAgentConfig.name,
+        })
+      : t('chat.runConfig.refreshAgent', 'Refresh {{name}}', { name: selectedAgentConfig.name });
+    return [
+      ...agentConfigOptions,
+      {
+        value: AGENT_REFRESH_VALUE,
+        label,
+        searchText: label,
+        icon: <RefreshGlyph spinning={agentRefresh.refreshing} xstyle={composerSurface.glyph14} />,
+        disabled: agentRefresh.refreshing,
+        ...(agentRefresh.modelProgress
+          ? { description: formatModelOptionsProgressText(t, agentRefresh.modelProgress) }
+          : {}),
+      },
+    ];
+  }, [
+    agentConfigOptions,
+    agentRefresh.available,
+    agentRefresh.refreshing,
+    agentRefresh.modelProgress,
+    selectedAgentConfig,
+    t,
+  ]);
+  const { agentLocked: agentRowLocked, presetLocked } = resolveRunConfigAgentLock({
+    agentLockMode,
+    hasChangeHandler: onAgentConfigChange != null,
+    optionCount: agentConfigOptions.length,
+  });
+  const showAgent = agentConfigOptions.length > 0 || selectedAgentConfig != null;
 
   /* ── Model (free-text modelOptions first, else the model selector) ── */
   const modelConfigSelector: AcpSelectConfigOptionSelector | undefined = modelSelectors[0];
@@ -382,7 +439,7 @@ function MobileRunConfigSheetRows({
     return source.map((opt) => ({
       value: opt.value,
       label: opt.label,
-      searchText: opt.label,
+      searchText: [opt.label, opt.description, opt.value].filter(Boolean).join(' '),
       description: opt.description,
       disabled: opt.disabled,
     }));
@@ -579,6 +636,10 @@ function MobileRunConfigSheetRows({
             id="run-config-agent"
             value={selectedAgentKey}
             onChange={(key) => {
+              if (key === AGENT_REFRESH_VALUE) {
+                void agentRefresh.refresh();
+                return;
+              }
               if (agentRowLocked) return;
               const [agentId, machineId] = key.split(':');
               if (!agentId || !machineId) return;
@@ -605,6 +666,26 @@ function MobileRunConfigSheetRows({
                 <span {...stylex.props(composerSurface.truncate)}>
                   {selectedAgentConfig?.name ?? agentLabel}
                 </span>
+                {agentRefresh.refreshing ? (
+                  <span
+                    role="status"
+                    aria-label={
+                      agentRefresh.modelProgress
+                        ? formatModelOptionsProgressText(t, agentRefresh.modelProgress)
+                        : t('chat.runConfig.refreshingAgent', 'Refreshing {{name}}…', {
+                            name: selectedAgentConfig?.name ?? agentLabel,
+                          })
+                    }
+                    {...stylex.props(styles.refreshStatus)}
+                  >
+                    <RefreshGlyph spinning xstyle={composerSurface.glyph14} />
+                    {agentRefresh.modelProgress ? (
+                      <span aria-hidden="true">
+                        {agentRefresh.modelProgress.index}/{agentRefresh.modelProgress.total}
+                      </span>
+                    ) : null}
+                  </span>
+                ) : null}
               </>
             }
           />
@@ -626,7 +707,7 @@ function MobileRunConfigSheetRows({
         );
         const selectedLabel =
           pickerOptions.find((option) => option.value === selectedValue)?.label ?? selectedValue;
-        const locked = selector.configId === 'agent_preset' && agentLocked;
+        const locked = selector.configId === 'agent_preset' && presetLocked;
         return (
           <RunConfigRow key={selector.configId} label={selector.label}>
             <MobileInlinePicker<string>
@@ -803,6 +884,34 @@ function MobileRunConfigSheetRows({
           }
         />
       ) : null}
+
+      {toggleSelectors.map((selector) => {
+        const checked = resolveOnOffConfigOptionEnabled(
+          selector,
+          configOptionValues?.[selector.configId]
+        );
+        return (
+          <ToggleRow
+            key={selector.configId}
+            icon={
+              <Sparkles
+                {...stylex.props(composerSurface.glyph16)}
+                strokeWidth={1.8}
+                aria-hidden="true"
+              />
+            }
+            label={selector.label}
+            checked={checked}
+            ariaLabel={selector.label}
+            onCheckedChange={() =>
+              onConfigOptionChange?.(
+                selector.configId,
+                toggleOnOffConfigOptionValue(selector, configOptionValues?.[selector.configId])
+              )
+            }
+          />
+        );
+      })}
     </div>
   );
 }

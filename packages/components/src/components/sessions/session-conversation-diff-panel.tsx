@@ -12,6 +12,7 @@ import {
   getSessionPullRequestLegacyFields,
   githubReplyPRReviewComment,
   lodyAnchorToGitHubParams,
+  parsePullRequestUrl,
   type CommentReferencePayload,
   type CommentUser,
   type DiffViewerCommentCallbacks,
@@ -42,6 +43,7 @@ import {
 } from './diff-pr-analytics';
 import { Button } from '@lody/ui/button';
 import { DiffBlobReadError } from '@/lib/diff-blob-client';
+import { sessionFileProviderDiffResultToFileDiffData } from '@/lib/session-file-provider-diff';
 import { getSessionDiffErrorMessage } from '@/lib/session-diff-diagnostics';
 import { DiffViewer } from '@/ui/diff-viewer/diff-viewer';
 import { ScrollArea } from '@lody/ui/scroll-area';
@@ -173,6 +175,13 @@ const styles = stylex.create({
   baseScrollFrame: { minHeight: 0, flex: '1 1 0%', paddingInlineEnd: space[1] },
   baseScrollArea: { height: '100%', overflow: 'hidden' },
   baseScrollContent: { paddingInline: space[3] },
+  pagingFooter: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: space[2],
+    paddingBlock: space[2],
+  },
   conversationScroll: {
     minHeight: 0,
     flex: '1 1 0%',
@@ -186,21 +195,42 @@ function FileDiffSkeleton({
   showBody,
   onOpenFile,
   expanded,
+  onToggleExpand,
 }: {
   filePath: string;
   showBody: boolean;
   onOpenFile?: (path: string) => void;
   expanded: boolean;
+  onToggleExpand?: () => void;
 }) {
   return (
     <div {...stylex.props(styles.diffCard)}>
-      <div {...stylex.props(styles.diffCardHeader, !expanded && styles.diffCardHeaderOnly)}>
+      <div
+        {...stylex.props(styles.diffCardHeader, !expanded && styles.diffCardHeaderOnly)}
+        role={onToggleExpand ? 'button' : undefined}
+        tabIndex={onToggleExpand ? 0 : undefined}
+        aria-expanded={onToggleExpand ? expanded : undefined}
+        style={onToggleExpand ? { cursor: 'pointer' } : undefined}
+        onClick={onToggleExpand}
+        onKeyDown={
+          onToggleExpand
+            ? (event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  onToggleExpand();
+                }
+              }
+            : undefined
+        }
+      >
         <FileIcon filePath={filePath} className={stylex.props(styles.fileIcon).className} />
         <div {...stylex.props(styles.filePathRow)}>
           <span {...stylex.props(styles.filePath)} title={filePath}>
             {filePath}
           </span>
-          <DiffFileHeaderActions path={filePath} onOpenFile={onOpenFile} />
+          <div onClick={(event) => event.stopPropagation()}>
+            <DiffFileHeaderActions path={filePath} onOpenFile={onOpenFile} />
+          </div>
         </div>
       </div>
       {expanded &&
@@ -334,6 +364,7 @@ export type SessionConversationDiffPanelProps = {
   /** Whether the target daemon advertises the scope protocol capability. */
   allChangesScopeSupported?: boolean;
   refreshToken?: number;
+  refreshTrigger?: string | number | null;
   session?: SessionMeta | null;
   workspaceSession?: SessionMeta | null;
   onSendToChat?: (reference: CommentReferencePayload) => boolean | void;
@@ -349,7 +380,8 @@ type DiffFileBlockProps = {
   onReload: (path: string) => void;
   filePath: string;
   data: FileDiffData | undefined;
-  defaultOpen: boolean;
+  open: boolean;
+  onOpenChange: (path: string, open: boolean) => void;
   /** Whether a card still loading draws a skeleton body; see {@link selectDiffSkeletonBodyPaths}. */
   showSkeletonBody: boolean;
   commentsEnabled: boolean;
@@ -379,7 +411,8 @@ const DiffFileBlock = memo(function DiffFileBlock({
   renderContent,
   filePath,
   data,
-  defaultOpen,
+  open,
+  onOpenChange,
   showSkeletonBody,
   commentsEnabled,
   currentUser,
@@ -395,15 +428,38 @@ const DiffFileBlock = memo(function DiffFileBlock({
   onReload,
 }: DiffFileBlockProps) {
   const [hydrationError, setHydrationError] = useState<string | null>(null);
-  const [open, setOpen] = useState(defaultOpen);
   const [viewerRevision, setViewerRevision] = useState(0);
-  useEffect(() => setOpen(defaultOpen), [defaultOpen]);
+  const [continuedState, setContinuedState] = useState<{
+    readonly sourceData: FileDiffData;
+    readonly value: FileDiffData;
+  } | null>(null);
+  const [loadingMorePatch, setLoadingMorePatch] = useState(false);
+  const [continuationError, setContinuationError] = useState<string | null>(null);
+  const continuationController = useRef<AbortController | null>(null);
+  const activeData =
+    data && continuedState && continuedState.sourceData === data ? continuedState.value : data;
+  const handleOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      onOpenChange(filePath, nextOpen);
+    },
+    [filePath, onOpenChange]
+  );
   const retry = useCallback(() => {
+    continuationController.current?.abort();
     setHydrationError(null);
+    setContinuationError(null);
+    setContinuedState(null);
     setViewerRevision((value) => value + 1);
     onReload(filePath);
   }, [filePath, onReload]);
-  useEffect(() => setHydrationError(null), [data]);
+  useEffect(() => {
+    setHydrationError(null);
+    setContinuationError(null);
+    setLoadingMorePatch(false);
+    return () => {
+      continuationController.current?.abort();
+    };
+  }, [data]);
   const hydration = useRef<AbortController | null>(null);
   const visible = useRef(renderContent);
   visible.current = renderContent;
@@ -412,7 +468,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
     return () => hydration.current?.abort();
   }, [data, renderContent]);
   const loadDiffFiles = useMemo(() => {
-    const load = data?.status === 'ready-parsed' ? data.loadDiffFiles : undefined;
+    const load = activeData?.status === 'ready-parsed' ? activeData.loadDiffFiles : undefined;
     if (!load) return undefined;
     return async (diff: Parameters<typeof load>[0]) => {
       if (!visible.current) throw new DOMException('Diff hidden.', 'AbortError');
@@ -433,11 +489,79 @@ const DiffFileBlock = memo(function DiffFileBlock({
         if (hydration.current === controller) hydration.current = null;
       }
     };
-  }, [data, filePath, onReload]);
+  }, [activeData, filePath, onReload]);
+  const handleLoadMorePatch = useCallback(async () => {
+    if (!data || activeData?.status !== 'ready-parsed' || !activeData.patchContinuation?.hasMore) {
+      return;
+    }
+    continuationController.current?.abort();
+    const controller = new AbortController();
+    continuationController.current = controller;
+    setLoadingMorePatch(true);
+    setContinuationError(null);
+    try {
+      const nextResult = await activeData.patchContinuation.loadMore(controller.signal);
+      if (controller.signal.aborted) return;
+      if (nextResult.status === 'unavailable') {
+        setContinuationError(
+          nextResult.message ?? `Diff continuation failed: ${nextResult.reason}`
+        );
+        return;
+      }
+      setContinuedState({
+        sourceData: data,
+        value: sessionFileProviderDiffResultToFileDiffData(nextResult),
+      });
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setContinuationError(getSessionDiffErrorMessage(error));
+      }
+    } finally {
+      if (continuationController.current === controller) {
+        continuationController.current = null;
+        setLoadingMorePatch(false);
+      }
+    }
+  }, [activeData, data]);
+  const handleLoadFullComparison = useCallback(async () => {
+    if (
+      !data ||
+      activeData?.status !== 'ready-parsed' ||
+      !activeData.patchContinuation?.loadFullComparison
+    ) {
+      return;
+    }
+    continuationController.current?.abort();
+    const controller = new AbortController();
+    continuationController.current = controller;
+    setLoadingMorePatch(true);
+    setContinuationError(null);
+    try {
+      const fullResult = await activeData.patchContinuation.loadFullComparison(controller.signal);
+      if (controller.signal.aborted) return;
+      if (fullResult.status === 'unavailable') {
+        setContinuationError(fullResult.message ?? `Full comparison failed: ${fullResult.reason}`);
+        return;
+      }
+      setContinuedState({
+        sourceData: data,
+        value: sessionFileProviderDiffResultToFileDiffData(fullResult),
+      });
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setContinuationError(getSessionDiffErrorMessage(error));
+      }
+    } finally {
+      if (continuationController.current === controller) {
+        continuationController.current = null;
+        setLoadingMorePatch(false);
+      }
+    }
+  }, [activeData, data]);
   const { t } = useTranslation();
   const diffViewerParseCacheKey =
-    (data && 'contentKey' in data && data.contentKey
-      ? `${data.contentKey}:${filePath}`
+    (activeData && 'contentKey' in activeData && activeData.contentKey
+      ? `${activeData.contentKey}:${filePath}`
       : undefined) ??
     createConversationDiffViewerParseCacheKey({
       mode,
@@ -445,22 +569,24 @@ const DiffFileBlock = memo(function DiffFileBlock({
       filePath,
     });
 
-  if (!data) {
+  if (!activeData) {
     return (
       <FileDiffSkeleton
         filePath={filePath}
         onOpenFile={onOpenFile}
-        expanded={defaultOpen}
-        showBody={showSkeletonBody}
+        expanded={open}
+        showBody={showSkeletonBody || open}
+        onToggleExpand={() => handleOpenChange(!open)}
       />
     );
   }
 
-  if (data.status === 'error') {
-    return <div {...stylex.props(styles.errorMessage)}>{data.message}</div>;
+  if (activeData.status === 'error') {
+    return <div {...stylex.props(styles.errorMessage)}>{activeData.message}</div>;
   }
 
-  if (data.status === 'ready-parsed') {
+  if (activeData.status === 'ready-parsed') {
+    const continuation = activeData.patchContinuation;
     return (
       <>
         {hydrationError && (
@@ -478,11 +604,11 @@ const DiffFileBlock = memo(function DiffFileBlock({
           path={filePath}
           oldText=""
           newText=""
-          preparsedDiff={data.fileDiff}
+          preparsedDiff={activeData.fileDiff}
           responsiveSplit
           options={loadDiffFiles ? { loadDiffFiles } : undefined}
-          preparsedOldTextLength={data.oldTextLength}
-          preparsedNewTextLength={data.newTextLength}
+          preparsedOldTextLength={activeData.oldTextLength}
+          preparsedNewTextLength={activeData.newTextLength}
           commentsEnabled={commentsEnabled}
           currentUser={currentUser}
           githubThreads={githubThreads}
@@ -493,18 +619,67 @@ const DiffFileBlock = memo(function DiffFileBlock({
           commentReferenceKeys={commentReferenceKeys}
           onCommentError={onCommentError}
           onOpenFile={onOpenFile}
-          defaultOpen={defaultOpen}
+          defaultOpen={open}
           open={open}
-          onOpenChange={setOpen}
+          onOpenChange={handleOpenChange}
           deferRenderUntilOpen
           parseCacheKey={diffViewerParseCacheKey}
           cachePrerenderedHtml={false}
         />
+        {continuationError && (
+          <div role="alert" {...stylex.props(styles.errorMessage)}>
+            <span>{continuationError}</span>
+            <Button variant="secondary" size="small" onClick={retry}>
+              {t('common.retry', 'Retry')}
+            </Button>
+            {continuation?.loadFullComparison ? (
+              <Button
+                variant="ghost"
+                size="small"
+                disabled={loadingMorePatch}
+                onClick={() => void handleLoadFullComparison()}
+              >
+                {t('sessions.diff.compareFullFile', 'Compare full file')}
+              </Button>
+            ) : null}
+          </div>
+        )}
+        {continuation?.hasMore ? (
+          <div role="status" {...stylex.props(styles.errorMessage)}>
+            <span>
+              {t(
+                'sessions.diff.partialSegmentsNotice',
+                'Showing {{loaded}} diff segment(s). Additional changes are not yet loaded.',
+                { loaded: continuation.loadedSegments }
+              )}
+            </span>
+            <Button
+              variant="secondary"
+              size="small"
+              disabled={loadingMorePatch}
+              onClick={() => void handleLoadMorePatch()}
+            >
+              {loadingMorePatch
+                ? t('sessions.diff.loadingMoreDiff', 'Loading more diff…')
+                : t('sessions.diff.loadMoreDiff', 'Load more diff')}
+            </Button>
+            {continuation.loadFullComparison ? (
+              <Button
+                variant="ghost"
+                size="small"
+                disabled={loadingMorePatch}
+                onClick={() => void handleLoadFullComparison()}
+              >
+                {t('sessions.diff.compareFullFile', 'Compare full file')}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
       </>
     );
   }
 
-  if (data.status === 'ready-text-source') {
+  if (activeData.status === 'ready-text-source') {
     return (
       <DiffViewer
         preferParseWorker
@@ -513,7 +688,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
         path={filePath}
         oldText=""
         newText=""
-        lazyTextDiffSource={data.source}
+        lazyTextDiffSource={activeData.source}
         commentsEnabled={commentsEnabled}
         currentUser={currentUser}
         githubThreads={githubThreads}
@@ -524,9 +699,9 @@ const DiffFileBlock = memo(function DiffFileBlock({
         commentReferenceKeys={commentReferenceKeys}
         onCommentError={onCommentError}
         onOpenFile={onOpenFile}
-        defaultOpen={defaultOpen}
+        defaultOpen={open}
         open={open}
-        onOpenChange={setOpen}
+        onOpenChange={handleOpenChange}
         deferRenderUntilOpen
         parseCacheKey={diffViewerParseCacheKey}
         cachePrerenderedHtml={false}
@@ -534,7 +709,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
     );
   }
 
-  if (data.oldSnapshot.kind === 'binary' || data.newSnapshot.kind === 'binary') {
+  if (activeData.oldSnapshot.kind === 'binary' || activeData.newSnapshot.kind === 'binary') {
     return (
       <SessionFileDiffNoticeCard
         filePath={filePath}
@@ -547,7 +722,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
     );
   }
 
-  if (data.newSnapshot.kind === 'large' || data.oldSnapshot.kind === 'large') {
+  if (activeData.newSnapshot.kind === 'large' || activeData.oldSnapshot.kind === 'large') {
     return (
       <SessionFileDiffNoticeCard
         filePath={filePath}
@@ -557,7 +732,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
     );
   }
 
-  if (data.newSnapshot.kind === 'filtered' || data.oldSnapshot.kind === 'filtered') {
+  if (activeData.newSnapshot.kind === 'filtered' || activeData.oldSnapshot.kind === 'filtered') {
     return (
       <SessionFileDiffNoticeCard
         filePath={filePath}
@@ -576,8 +751,8 @@ const DiffFileBlock = memo(function DiffFileBlock({
       renderContent={renderContent}
       key={`${mode}:${viewerRevision}`}
       path={filePath}
-      oldText={data.oldSnapshot.kind === 'text' ? data.oldSnapshot.text : ''}
-      newText={data.newSnapshot.kind === 'text' ? data.newSnapshot.text : ''}
+      oldText={activeData.oldSnapshot.kind === 'text' ? activeData.oldSnapshot.text : ''}
+      newText={activeData.newSnapshot.kind === 'text' ? activeData.newSnapshot.text : ''}
       commentsEnabled={commentsEnabled}
       currentUser={currentUser}
       githubThreads={githubThreads}
@@ -588,9 +763,9 @@ const DiffFileBlock = memo(function DiffFileBlock({
       commentReferenceKeys={commentReferenceKeys}
       onCommentError={onCommentError}
       onOpenFile={onOpenFile}
-      defaultOpen={defaultOpen}
+      defaultOpen={open}
       open={open}
-      onOpenChange={setOpen}
+      onOpenChange={handleOpenChange}
       deferRenderUntilOpen
       responsiveSplit
       cachePrerenderedHtml={false}
@@ -613,7 +788,8 @@ function SessionConversationDiffPanelImpl({
   focusRequestSeq,
   mode = 'conversation',
   allChangesScopeSupported = false,
-  refreshToken: _refreshToken,
+  refreshToken = 0,
+  refreshTrigger = null,
   session,
   workspaceSession,
   onSendToChat,
@@ -727,6 +903,26 @@ function SessionConversationDiffPanelImpl({
     requestScope: diffRequestScope,
   });
   const [preferredAllChangesScope, setPreferredAllChangesScope] = useAtom(allChangesDiffScopeAtom);
+  const [expandedOverrides, setExpandedOverrides] = useState<ReadonlyMap<string, boolean>>(
+    () => new Map()
+  );
+  useEffect(() => {
+    setExpandedOverrides(new Map());
+  }, [focusFilePath, mode, sessionId, turnId]);
+  const isPathExpanded = useCallback(
+    (path: string) =>
+      expandedOverrides.get(path) ??
+      shouldOpenDiffFileByDefault({ mode, filePath: path, focusFilePath }),
+    [expandedOverrides, focusFilePath, mode]
+  );
+  const handlePathExpandedChange = useCallback((path: string, nextOpen: boolean) => {
+    setExpandedOverrides((prev) => {
+      if (prev.get(path) === nextOpen) return prev;
+      const next = new Map(prev);
+      next.set(path, nextOpen);
+      return next;
+    });
+  }, []);
   const { requestScope: effectiveScope } = resolveAllChangesScopePolicy({
     session,
     workspaceSession,
@@ -741,7 +937,13 @@ function SessionConversationDiffPanelImpl({
     fileProviderPending,
     enabled: active && isBaseMode,
     scope: effectiveScope,
-    viewport: { scrollContainer: viewportNode, priorityPath: focusFilePath ?? null },
+    refreshToken,
+    refreshTrigger,
+    viewport: {
+      scrollContainer: viewportNode,
+      priorityPath: focusFilePath ?? null,
+      isPathOpen: isBaseMode ? isPathExpanded : undefined,
+    },
   });
   const { loadPaths, registerPath, anchorTarget } = isBaseMode
     ? allChangesDiffData.viewport
@@ -786,12 +988,15 @@ function SessionConversationDiffPanelImpl({
     [session, workspaceSession]
   );
   const latestPrNumber = getPullRequestNumber(latestPr);
+  const latestPrIsGitLab = latestPr?.url
+    ? parsePullRequestUrl(latestPr.url)?.provider === 'gitlab'
+    : false;
   const githubReviewComments = useGitHubReviewComments({
     sessionId: prSessionId,
     workspaceId: currentWorkspaceId,
-    repoFullName: getPullRequestRepoFullName(latestPr) ?? repoFullName,
-    prNumber: latestPrNumber,
-    enabled: active && normalizedPaths.length > 0 && Boolean(latestPrNumber),
+    repoFullName: latestPrIsGitLab ? null : (getPullRequestRepoFullName(latestPr) ?? repoFullName),
+    prNumber: latestPrIsGitLab ? null : latestPrNumber,
+    enabled: active && !latestPrIsGitLab && normalizedPaths.length > 0 && Boolean(latestPrNumber),
   });
   const {
     threads: githubReviewCommentThreads,
@@ -1120,9 +1325,7 @@ function SessionConversationDiffPanelImpl({
   const skeletonBodyPaths = selectDiffSkeletonBodyPaths({
     paths: normalizedPaths,
     isLoaded: (path) => resolvedByPath[path] !== undefined,
-    opensByDefault: (path) =>
-      visiblePaths.has(path) &&
-      shouldOpenDiffFileByDefault({ mode, filePath: path, focusFilePath }),
+    opensByDefault: (path) => visiblePaths.has(path) && isPathExpanded(path),
   });
 
   const renderFileBlock = (filePath: string) => (
@@ -1137,7 +1340,8 @@ function SessionConversationDiffPanelImpl({
         renderContent={visiblePaths.has(filePath)}
         filePath={filePath}
         data={resolvedByPath[filePath]}
-        defaultOpen={shouldOpenDiffFileByDefault({ mode, filePath, focusFilePath })}
+        open={isPathExpanded(filePath)}
+        onOpenChange={handlePathExpandedChange}
         showSkeletonBody={skeletonBodyPaths.has(filePath)}
         commentsEnabled={Boolean(latestPrNumber && repoFullName)}
         currentUser={currentUser}
@@ -1183,6 +1387,28 @@ function SessionConversationDiffPanelImpl({
         />
       )}
       {normalizedPaths.map(renderFileBlock)}
+      {isBaseMode && (allChangesDiffData.hasMore || allChangesDiffData.coverage === 'limited') ? (
+        <div {...stylex.props(styles.pagingFooter)}>
+          {allChangesDiffData.hasMore ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="small"
+              disabled={allChangesDiffData.loadingMore}
+              onClick={allChangesDiffData.loadMore}
+            >
+              {allChangesDiffData.loadingMore
+                ? t('common.loading', 'Loading…')
+                : t('localProjects.add.loadMore', 'Load more')}
+            </Button>
+          ) : null}
+          {allChangesDiffData.coverage === 'limited' ? (
+            <span {...stylex.props(styles.errorMessage)}>
+              {t('sessions.worktree.files.truncated', 'Session file list was truncated.')}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 
@@ -1264,6 +1490,7 @@ export const areSessionConversationDiffPanelPropsEqual = (
   prev.mode === next.mode &&
   prev.allChangesScopeSupported === next.allChangesScopeSupported &&
   prev.refreshToken === next.refreshToken &&
+  prev.refreshTrigger === next.refreshTrigger &&
   prev.session === next.session &&
   prev.workspaceSession === next.workspaceSession &&
   prev.onSendToChat === next.onSendToChat &&

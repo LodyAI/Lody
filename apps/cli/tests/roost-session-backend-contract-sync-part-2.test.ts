@@ -41,10 +41,10 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     const readGoal = fixture.backend.readLatestGoal;
     if (!readGoal) throw new Error('Missing Native goal query');
     const full = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranch')
+      .spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries')
       .mockRejectedValue(new Error('body unavailable'));
     const page = vi
-      .spyOn(NodeLodyHistory.prototype, 'readActiveBranchPage')
+      .spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaryPage')
       .mockRejectedValue(new Error('body unavailable'));
     try {
       const actual = await readGoal();
@@ -100,17 +100,17 @@ describe('Production Roost history semantics (projections, patches and goals)', 
       const readGoal = fixture.backend.readLatestGoal;
       if (!readGoal) throw new Error('Missing Native goal query');
       const full = vi
-        .spyOn(NodeLodyHistory.prototype, 'readActiveBranch')
+        .spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaries')
         .mockRejectedValue(new Error('whole read forbidden'));
       try {
         expect(await readGoal()).toEqual(reference);
         expect(await host.readIndex([key])).toEqual([invalid]);
         const body = new Error('old body unavailable');
         const page = vi
-          .spyOn(NodeLodyHistory.prototype, 'readActiveBranchPage')
+          .spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaryPage')
           .mockRejectedValue(body);
         const indexed = vi
-          .spyOn(NodeLodyHistory.prototype, 'readActiveBranchMessages')
+          .spyOn(NodeLodyHistory.prototype, 'readVisibleMessagesByTurnIds')
           .mockRejectedValue(body);
         try {
           expect(await readGoal()).toEqual(reference);
@@ -142,6 +142,7 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     const ports = {
       workspaceDocument: {
         peekSessionDoc: () => undefined,
+        openIdleSessionReader: async () => undefined,
         getOrCreateSessionDoc: async () => ({ getMetaState: async () => ({ latestGoal: legacy }) }),
       },
       getSessionBackend: async () => fixture.backend,
@@ -331,9 +332,9 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     );
     const reopened = await nativeFixture(id);
     await reopened.backend.flushLocalWrites();
-    const readPage = NodeLodyHistory.prototype.readActiveBranchMembers;
+    const readPage = NodeLodyHistory.prototype.readVisiblePrimaryPage;
     let switched = false;
-    vi.spyOn(NodeLodyHistory.prototype, 'readActiveBranchMembers').mockImplementation(
+    vi.spyOn(NodeLodyHistory.prototype, 'readVisiblePrimaryPage').mockImplementation(
       async function (...args) {
         const result = await readPage.apply(this, args);
         if (armed && !switched) {
@@ -436,9 +437,9 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     const fixture = await nativeFixture();
     await fixture.backend.appendHistoryTurn(nativeUser('lost-u'));
     await fixture.backend.appendHistoryTurn(nativeAssistant('lost-a'));
-    const original = RoostHistoryGeneration.prototype.replaceMembers;
+    const original = NodeLodyHistory.prototype.supersedeAndAppend;
     const spy = vi
-      .spyOn(RoostHistoryGeneration.prototype, 'replaceMembers')
+      .spyOn(NodeLodyHistory.prototype, 'supersedeAndAppend')
       .mockImplementationOnce(async function (...args) {
         await original.apply(this, args);
         throw new Error('Injected lost branch reply');
@@ -663,6 +664,71 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     });
   });
 
+  it('routes permission requests past queued user tails and onto explicit finalized continuations via Roost index', async () => {
+    const fixture = await nativeFixture();
+    await fixture.backend.appendHistoryTurn(nativeUser('u-1'));
+    await fixture.backend.appendHistoryTurn({
+      ...nativeAssistant('a-1'),
+      items: [{ type: 'tool_call', toolCallId: 'tc-shared', status: 'completed' }],
+    });
+    await fixture.backend.applyHistoryAction({
+      kind: 'finish-assistant',
+      turnId: 'a-1',
+      endedAt: 100,
+    });
+    await fixture.backend.appendHistoryTurn(nativeUser('u-2'));
+    await fixture.backend.appendHistoryTurn(nativeAssistant('a-2'));
+    await fixture.backend.appendHistoryTurn({ ...nativeUser('u-queued'), status: 'pending' });
+
+    const applyPerm = (
+      requestId: string,
+      toolCallId: string,
+      target?: { mode: 'active' | 'finalized-continuation'; assistantEntryId: string }
+    ) =>
+      fixture.backend
+        .applyHistoryAction({
+          kind: 'permission-request',
+          requestId,
+          request: {
+            sessionId: 'acp-test',
+            toolCall: { toolCallId, title: 'Bash', kind: 'execute' },
+            options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+          },
+          ...(target ? { target } : {}),
+        })
+        .then((r) => r.matched);
+
+    expect(await applyPerm('req-queued', 'tc-queued')).toBe(true);
+    await fixture.backend.applyHistoryAction({
+      kind: 'finish-assistant',
+      turnId: 'a-2',
+      endedAt: 200,
+    });
+    expect(
+      await applyPerm('req-refused', 'tc-shared', { mode: 'active', assistantEntryId: 'a-2' })
+    ).toBe(false);
+    expect(
+      await applyPerm('req-bg', 'tc-shared', {
+        mode: 'finalized-continuation',
+        assistantEntryId: 'a-2',
+      })
+    ).toBe(true);
+    expect(await fixture.backend.readTurn('a-1')).toMatchObject({
+      state: 'ready',
+      turn: { items: [{ type: 'tool_call', toolCallId: 'tc-shared', status: 'completed' }] },
+    });
+    expect(await fixture.backend.readTurn('a-2')).toMatchObject({
+      state: 'ready',
+      turn: {
+        finished: true,
+        items: [
+          { toolCallId: 'tc-queued', permissionRequest: { requestId: 'req-queued' } },
+          { toolCallId: 'tc-shared', permissionRequest: { requestId: 'req-bg' } },
+        ],
+      },
+    });
+  });
+
   it('copies a held source snapshot with a new Fork notice before target initialization', async () => {
     const source = await nativeFixture();
     const target = await nativeFixture();
@@ -714,7 +780,12 @@ describe('Production Roost history semantics (projections, patches and goals)', 
     const spy = vi
       .spyOn(RoostNativeClient.prototype, 'request')
       .mockImplementation(async function (input, options) {
-        if (input.method === 'writeBatch' && input.requireLocalInterval === true && ++stages === 2)
+        if (
+          (input.stream === `lody-session:${fixture.doc.sessionId}` ||
+            input.stream.startsWith(`lody-session:${fixture.doc.sessionId}:`)) &&
+          input.method === 'writeBatch' &&
+          ++stages === 1
+        )
           throw new Error('Injected stage failure');
         return original.call(this, input, options);
       });

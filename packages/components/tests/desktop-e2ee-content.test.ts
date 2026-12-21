@@ -104,6 +104,28 @@ describe('desktop E2EE content epoch safety', () => {
       }
     }
   );
+  it('checks each send against the host halt read alone, never the full status', async () => {
+    let halted: number | null = null;
+    const access = createDesktopE2eeContent({
+      runtime: {
+        status: async () => {
+          throw new Error('status unavailable');
+        },
+        upgradeHalt: async () => halted,
+      } as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'workspace',
+      genesisHash: '11'.repeat(32),
+      epoch: 0,
+      authToken: () => null,
+    });
+    try {
+      await expect(access.e2ee.admitSend!()).resolves.toBeUndefined();
+      halted = 3;
+      await expect(access.e2ee.admitSend!()).rejects.toThrow('e2ee_upgrade-required');
+    } finally {
+      await access.close();
+    }
+  });
   it('derives the file write role from verified ledger status and drops it on close', async () => {
     const access = createDesktopE2eeContent({
       runtime: {} as unknown as E2eeWorkspaceRuntime,
@@ -764,6 +786,457 @@ describe('shared portable content lifetime', () => {
       await provider.close();
       await access.close();
       Object.defineProperty(AbortSignal, 'any', any);
+    }
+  });
+
+  it('consumes a prefetched streams token on first request and still validates bucketId', async () => {
+    let calls = 0;
+    const runtime = {
+      contentStreamsToken: async () => {
+        calls += 1;
+        return {
+          token: 'fallback-token',
+          bucketId: 'protected-content',
+          gatewayBaseUrl: 'https://streams.example.test',
+          expiresIn: 900,
+          expiresAt: 1_900_000_000_000,
+        };
+      },
+    } as unknown as E2eeWorkspaceRuntime;
+    const access = createDesktopE2eeContent({
+      runtime,
+      workspaceId: 'prefetched-workspace',
+      genesisHash: '11'.repeat(32),
+      epoch: 0,
+      authToken: () => 'account-token',
+      prefetchedStreamsToken: Promise.resolve({
+        token: 'prefetched-token',
+        bucketId: 'protected-content',
+        gatewayBaseUrl: 'https://streams.example.test',
+        expiresIn: 600,
+        expiresAt: 1_900_000_000_000,
+      }),
+    });
+    const provider = access.e2ee.createTokenProvider(new AbortController().signal);
+    try {
+      expect(await provider.getToken()).toBe('prefetched-token');
+      expect(calls).toBe(0);
+      expect(access.e2ee.bucketId()).toBe('protected-content');
+    } finally {
+      await provider.close();
+      await access.close();
+    }
+
+    const badAccess = createDesktopE2eeContent({
+      runtime,
+      workspaceId: 'prefetched-workspace',
+      genesisHash: '11'.repeat(32),
+      epoch: 0,
+      authToken: () => 'account-token',
+      prefetchedStreamsToken: Promise.resolve({
+        token: 'bad-token',
+        bucketId: 'lody',
+        gatewayBaseUrl: 'https://streams.example.test',
+        expiresIn: 600,
+        expiresAt: 1_900_000_000_000,
+      }),
+    });
+    const badProvider = badAccess.e2ee.createTokenProvider(new AbortController().signal);
+    try {
+      await expect(badProvider.getToken()).rejects.toThrow('e2ee_content_configuration');
+    } finally {
+      await badProvider.close();
+      await badAccess.close();
+    }
+  });
+
+  it('notifies epochReady listeners when keys arrive on initial join or epoch advance', async () => {
+    const runtime = {
+      refresh: async () => ({
+        workspaceId: 'ws-epoch-ready',
+        epoch: 0,
+        rotationRequired: false,
+        hasCurrentKey: false,
+        memberRole: 'member',
+      }),
+      openContent: async () => {
+        throw new Error('e2ee_key-pending');
+      },
+    } as unknown as E2eeWorkspaceRuntime;
+    const access = createDesktopE2eeContent({
+      runtime,
+      workspaceId: 'ws-epoch-ready',
+      genesisHash: '22'.repeat(32),
+      epoch: 0,
+      authToken: () => 'account-token',
+    });
+    let readyCount = 0;
+    const unsub = access.e2ee.epochReady.subscribe(() => {
+      readyCount += 1;
+    });
+    try {
+      const roostProvider = access.e2ee.resolveRoost('sess-1' as never);
+      await expect(
+        roostProvider.open({
+          context: {
+            protocol: 'loro-streams-crdt-payload-protection',
+            version: 2,
+            kind: 'update_batch',
+          },
+          header: Uint8Array.of(3),
+          sealed: Uint8Array.of(1),
+          additionalData: new Uint8Array(),
+        })
+      ).rejects.toThrow('e2ee_key-pending');
+
+      access.updateStatus({ epoch: 0, rotationRequired: false, hasCurrentKey: true });
+      expect(readyCount).toBe(1);
+
+      access.updateStatus({ epoch: 1, rotationRequired: false, hasCurrentKey: false });
+      await access.transition({
+        install: async () => ({ epoch: 1, rotationRequired: false, hasCurrentKey: true }),
+      });
+      expect(readyCount).toBe(2);
+    } finally {
+      unsub();
+      await access.close();
+    }
+  });
+
+  it('marks content closed or lost and aborts stopped before notifying role listeners on close and removal', async () => {
+    const removalAccess = createDesktopE2eeContent({
+      runtime: {
+        contentStreamsToken: async () => {
+          throw new PersonalHostError({ code: 'revoked' });
+        },
+      } as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'ws-removal-order',
+      genesisHash: '33'.repeat(32),
+      epoch: 0,
+      authToken: () => 'account-token',
+    });
+    const removalSnapshots: Array<{
+      memberRole: unknown;
+      codeCollabRole: string;
+      canUpload: boolean;
+      attachmentRejected: Promise<string>;
+    }> = [];
+    const unsubRemoval = removalAccess.e2ee.codeCollabRole.subscribe(() => {
+      if (removalAccess.e2ee.codeCollabRole.get() !== 'read') return;
+      removalSnapshots.push({
+        memberRole: removalAccess.e2ee.memberRole.get(),
+        codeCollabRole: removalAccess.e2ee.codeCollabRole.get(),
+        canUpload:
+          removalAccess.content.mode === 'protected'
+            ? removalAccess.content.snapshotUpload.canUpload()
+            : true,
+        attachmentRejected: removalAccess.e2ee.attachmentToken().then(
+          () => 'resolved',
+          (error: unknown) => (error instanceof Error ? error.message : String(error))
+        ),
+      });
+    });
+    try {
+      removalAccess.updateStatus({
+        epoch: 0,
+        rotationRequired: false,
+        hasCurrentKey: true,
+        memberRole: 'member',
+      });
+      await expect(removalAccess.e2ee.attachmentToken()).rejects.toThrow();
+      expect(removalSnapshots).toHaveLength(1);
+      expect(removalSnapshots[0]!.memberRole).toBeNull();
+      expect(removalSnapshots[0]!.codeCollabRole).toBe('read');
+      expect(removalSnapshots[0]!.canUpload).toBe(false);
+      expect(await removalSnapshots[0]!.attachmentRejected).toBe('e2ee_closed');
+      await removalAccess.close();
+      expect(removalSnapshots).toHaveLength(1);
+    } finally {
+      unsubRemoval();
+      await removalAccess.close();
+    }
+
+    const closeAccess = createDesktopE2eeContent({
+      runtime: {
+        contentStreamsToken: async () => ({
+          token: 'tok',
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: 'https://streams.example.test',
+          expiresIn: 600,
+          expiresAt: 1_900_000_000_000,
+          attachmentToken: 'att-tok',
+        }),
+      } as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'ws-close-order',
+      genesisHash: '44'.repeat(32),
+      epoch: 0,
+      authToken: () => 'account-token',
+    });
+    const closeSnapshots: Array<{
+      memberRole: unknown;
+      codeCollabRole: string;
+      canUpload: boolean;
+      attachmentRejected: Promise<string>;
+    }> = [];
+    const unsubClose = closeAccess.e2ee.codeCollabRole.subscribe(() => {
+      if (closeAccess.e2ee.codeCollabRole.get() !== 'read') return;
+      closeSnapshots.push({
+        memberRole: closeAccess.e2ee.memberRole.get(),
+        codeCollabRole: closeAccess.e2ee.codeCollabRole.get(),
+        canUpload:
+          closeAccess.content.mode === 'protected'
+            ? closeAccess.content.snapshotUpload.canUpload()
+            : true,
+        attachmentRejected: closeAccess.e2ee.attachmentToken().then(
+          () => 'resolved',
+          (error: unknown) => (error instanceof Error ? error.message : String(error))
+        ),
+      });
+    });
+    try {
+      closeAccess.updateStatus({
+        epoch: 0,
+        rotationRequired: false,
+        hasCurrentKey: true,
+        memberRole: 'admin',
+      });
+      await closeAccess.close();
+      expect(closeSnapshots).toHaveLength(1);
+      expect(closeSnapshots[0]!.memberRole).toBeNull();
+      expect(closeSnapshots[0]!.codeCollabRole).toBe('read');
+      expect(closeSnapshots[0]!.canUpload).toBe(false);
+      expect(await closeSnapshots[0]!.attachmentRejected).toBe('e2ee_closed');
+      await closeAccess.close();
+      expect(closeSnapshots).toHaveLength(1);
+    } finally {
+      unsubClose();
+    }
+  });
+
+  it('captures refresh status in receiveKey and updates status when not closed or lost', async () => {
+    const phases: string[] = [];
+    let openAttempts = 0;
+    const access = createDesktopE2eeContent({
+      runtime: {
+        openContent: async () => {
+          openAttempts += 1;
+          if (openAttempts === 1) throw new Error('e2ee_key-pending');
+          return new Uint8Array([42]);
+        },
+        refresh: async () => ({
+          genesisHash: '11'.repeat(32),
+          epoch: 2,
+          length: 10,
+          headHash: '22'.repeat(32),
+          rotationRequired: false,
+          hasCurrentKey: true,
+          memberRole: 'admin',
+        }),
+      } as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'ws-receive-status',
+      genesisHash: '11'.repeat(32),
+      epoch: 1,
+      authToken: () => null,
+      onPhase: (phase) => phases.push(phase),
+    });
+    try {
+      const room =
+        access.content.mode === 'protected'
+          ? access.content.resolve({ kind: 'doc', docId: 'session' })
+          : undefined;
+      if (!room || room.mode !== 'protected') throw new Error('expected protected room');
+      const opened = await room.config.provider.open({
+        context,
+        header: Uint8Array.of(3),
+        sealed: Uint8Array.of(1),
+        additionalData: () => Uint8Array.of(3),
+      });
+      expect(opened).toEqual(new Uint8Array([42]));
+      expect(access.needsUpdate()).toBe(true);
+      expect(access.e2ee.memberRole.get()).toBe('admin');
+      expect(phases).toEqual([]);
+    } finally {
+      await access.close();
+    }
+  });
+
+  it('notifies onKeyUpdateRequired(seal) and refreshes even when local flags are stale', async () => {
+    const sources: Array<'seal' | 'seal-complete' | undefined> = [];
+    const refreshCalls: Array<{ keyMode?: string }> = [];
+    const access = createDesktopE2eeContent({
+      runtime: {
+        seal: async () => {
+          throw new Error('e2ee_key-update-required');
+        },
+        refresh: async (_workspaceId: string, opts?: { keyMode?: string }) => {
+          refreshCalls.push(opts ?? {});
+          return {
+            genesisHash: '11'.repeat(32),
+            epoch: 2,
+            length: 10,
+            headHash: '22'.repeat(32),
+            rotationRequired: false,
+            hasCurrentKey: false,
+          };
+        },
+      } as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'ws-stale-flags',
+      genesisHash: '11'.repeat(32),
+      epoch: 1,
+      authToken: () => null,
+      onKeyUpdateRequired: (source) => sources.push(source),
+    });
+    try {
+      const room =
+        access.content.mode === 'protected'
+          ? access.content.resolve({ kind: 'doc', docId: 'session' })
+          : undefined;
+      if (!room || room.mode !== 'protected') throw new Error('expected protected room');
+      // Local flags claim current key is present and epoch matches.
+      access.updateStatus({ epoch: 1, rotationRequired: false, hasCurrentKey: true });
+      await expect(
+        room.config.provider.seal({
+          context,
+          plaintext: Uint8Array.of(1),
+          additionalData: () => Uint8Array.of(3),
+        })
+      ).rejects.toThrow('e2ee_key-update-required');
+      expect(sources).toContain('seal');
+      await Promise.resolve();
+      expect(refreshCalls).toEqual([{ keyMode: 'receive' }]);
+      expect(access.needsUpdate()).toBe(true);
+    } finally {
+      await access.close();
+    }
+  });
+
+  it('invokes onLateInstallation when a timed-out install settles', async () => {
+    vi.useFakeTimers();
+    let resolveInstall!: (status: {
+      genesisHash: string;
+      epoch: number;
+      length: number;
+      headHash: string;
+      rotationRequired: boolean;
+      hasCurrentKey: boolean;
+    }) => void;
+    const onLateInstallation = vi.fn();
+    const phases: string[] = [];
+    const access = createDesktopE2eeContent({
+      runtime: {} as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'ws-late-install',
+      genesisHash: '11'.repeat(32),
+      epoch: 0,
+      authToken: () => null,
+      onPhase: (phase) => phases.push(phase),
+      onLateInstallation,
+    });
+    try {
+      access.updateStatus({ epoch: 1, rotationRequired: false, hasCurrentKey: false });
+      const pending = access.transition({
+        install: () =>
+          new Promise((resolve) => {
+            resolveInstall = resolve;
+          }),
+      });
+      const expectation = expect(pending).rejects.toThrow('e2ee_key_update_timeout');
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expectation;
+      expect(access.phase()).toBe('failed');
+      resolveInstall({
+        genesisHash: '11'.repeat(32),
+        epoch: 1,
+        length: 2,
+        headHash: '22'.repeat(32),
+        rotationRequired: false,
+        hasCurrentKey: true,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(onLateInstallation).toHaveBeenCalledTimes(1);
+    } finally {
+      await access.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('settles waiting-key transition and emits epochReady and seal-complete after receiveKey installs the rotated key', async () => {
+    const phases: string[] = [];
+    const sources: Array<'seal' | 'seal-complete' | undefined> = [];
+    let sealAttempts = 0;
+    let readyCount = 0;
+    const access = createDesktopE2eeContent({
+      runtime: {
+        seal: async () => {
+          sealAttempts += 1;
+          if (sealAttempts === 1) throw new Error('e2ee_key-update-required');
+          return {
+            header: Uint8Array.of(3),
+            sealed: Uint8Array.of(9),
+          };
+        },
+        refresh: async () => ({
+          genesisHash: '11'.repeat(32),
+          epoch: 1,
+          length: 4,
+          headHash: '22'.repeat(32),
+          rotationRequired: false,
+          hasCurrentKey: true,
+        }),
+      } as unknown as E2eeWorkspaceRuntime,
+      workspaceId: 'ws-waiting-key-receive',
+      genesisHash: '11'.repeat(32),
+      epoch: 0,
+      authToken: () => null,
+      onPhase: (phase) => phases.push(phase),
+      onKeyUpdateRequired: (source) => sources.push(source),
+    });
+    const unsubReady = access.e2ee.epochReady.subscribe(() => {
+      readyCount += 1;
+    });
+    try {
+      const room =
+        access.content.mode === 'protected'
+          ? access.content.resolve({ kind: 'doc', docId: 'session' })
+          : undefined;
+      if (!room || room.mode !== 'protected') throw new Error('expected protected room');
+      const request = {
+        context,
+        plaintext: Uint8Array.of(1),
+        additionalData: () => Uint8Array.of(3),
+      };
+
+      // 1. Epoch rotates -> enters waiting-key.
+      access.updateStatus({ epoch: 1, rotationRequired: false, hasCurrentKey: false });
+      const installed = await access.transition({
+        install: async () => ({ epoch: 1, rotationRequired: false, hasCurrentKey: false }),
+      });
+      expect(installed).toBe(false);
+      expect(access.phase()).toBe('waiting-key');
+      expect(access.needsUpdate()).toBe(true);
+      expect(readyCount).toBe(0);
+
+      // 2. seal() fails -> triggers receiveKey() -> receives new key -> settles waiting-key to ready.
+      await expect(room.config.provider.seal(request)).rejects.toThrow('e2ee_key-update-required');
+      expect(sources).toContain('seal');
+      await vi.waitFor(() => {
+        expect(access.phase()).toBe('ready');
+        expect(access.needsUpdate()).toBe(false);
+        expect(readyCount).toBe(1);
+      });
+      expect(phases[phases.length - 1]).toBe('ready');
+
+      // 3. Subsequent seal() succeeds and emits seal-complete to clear any save-wait notice.
+      await expect(room.config.provider.seal(request)).resolves.toEqual({
+        header: Uint8Array.of(3),
+        sealed: Uint8Array.of(9),
+      });
+      expect(sources).toContain('seal-complete');
+      expect(access.phase()).toBe('ready');
+      expect(access.needsUpdate()).toBe(false);
+    } finally {
+      unsubReady();
+      await access.close();
     }
   });
 });

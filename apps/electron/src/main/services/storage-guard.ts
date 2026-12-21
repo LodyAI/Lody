@@ -1,9 +1,9 @@
 // Stops Lody when the disk holding its data is full. A storage write failure
 // alone is not enough: IndexedDB and SQLite fail for other reasons too, so the
 // guard blocks only after a failure AND a check that finds a volume holding Lody
-// data short of space. Once blocked it stays blocked for the process lifetime;
-// the way out is a relaunch after the user frees space, or quitting. Background
-// agents keep running until the user quits. Decision:
+// data short of space. Once blocked it stays blocked until the user relaunches
+// after freeing space, quits, or ignores it for a cooldown. Background agents
+// keep running until the user quits. Decision:
 // .agents/notes/implemented/feature/2026-10-22-desktop-disk-full-guard.md
 import type {
   ElectronStorageGuardRelaunchOutcome,
@@ -13,13 +13,19 @@ import type {
 } from '@lody/shared/electron-ipc'
 
 const GIB = 1024 ** 3
-const MIN_REQUIRED_FREE_BYTES = 5 * GIB
-const MAX_REQUIRED_FREE_BYTES = 20 * GIB
-const REQUIRED_FREE_RATIO = 0.02
+/**
+ * A write failure counts as disk-full below this much free space, whatever the
+ * volume size. Chromium refuses IndexedDB writes once free space drops under
+ * min(2 GiB, 1% of the volume), so this covers its quota refusal as well as
+ * SQLite running out of room near zero.
+ */
+export const REQUIRED_FREE_BYTES = 2 * GIB
 /** Free space above the requirement needed to resume, so Lody does not reopen at the edge. */
 const RESUME_SLACK_BYTES = 1 * GIB
 /** Write failures arrive in bursts; one disk check answers a burst. */
 const MIN_CHECK_INTERVAL_MS = 10_000
+/** After the user ignores the dialog, further write failures stay silent this long. */
+export const IGNORE_COOLDOWN_MS = 30 * 60_000
 
 export type VolumeSpace = { freeBytes: number; totalBytes: number }
 type VolumeReading = VolumeSpace & { required: number }
@@ -36,19 +42,12 @@ export type StorageGuardDeps = {
   now?: () => number
 }
 
-/** 2% of the volume, kept within 5–20 GiB. */
-export function requiredFreeBytes(totalBytes: number): number {
-  return Math.min(
-    MAX_REQUIRED_FREE_BYTES,
-    Math.max(MIN_REQUIRED_FREE_BYTES, Math.round(totalBytes * REQUIRED_FREE_RATIO))
-  )
-}
-
 export function createStorageGuard(deps: StorageGuardDeps) {
   const now = deps.now ?? (() => Date.now())
   let state: ElectronStorageGuardState = { blocked: false }
   let checking: Promise<void> | null = null
   let lastCheckAtMs = Number.NEGATIVE_INFINITY
+  let ignoredUntilMs = Number.NEGATIVE_INFINITY
 
   /** The volume with the least headroom; `undefined` when no directory could be read. */
   const readMostConstrained = async (requireAll = false): Promise<VolumeReading | undefined> => {
@@ -62,7 +61,7 @@ export function createStorageGuard(deps: StorageGuardDeps) {
         if (requireAll) return undefined
         continue
       }
-      const reading = { ...space, required: requiredFreeBytes(space.totalBytes) }
+      const reading = { ...space, required: REQUIRED_FREE_BYTES }
       if (!worst || reading.freeBytes - reading.required < worst.freeBytes - worst.required) {
         worst = reading
       }
@@ -104,6 +103,7 @@ export function createStorageGuard(deps: StorageGuardDeps) {
     /** A Lody process failed a storage write; check whether the disk is the reason. */
     reportWriteFailure(source: ElectronStorageGuardSource): Promise<void> {
       if (state.blocked) return Promise.resolve()
+      if (now() < ignoredUntilMs) return Promise.resolve()
       if (checking) return checking
       if (now() - lastCheckAtMs < MIN_CHECK_INTERVAL_MS) return Promise.resolve()
       lastCheckAtMs = now()
@@ -118,6 +118,17 @@ export function createStorageGuard(deps: StorageGuardDeps) {
      * renderer whose storage already failed keeps a broken connection until it
      * reloads, and a fresh process reopens every store.
      */
+    /**
+     * The user chose to keep working on a full disk. Writes keep failing as
+     * before; the dialog closes and stays closed for a cooldown, then a later
+     * write failure can show it again.
+     */
+    ignore(): void {
+      if (!state.blocked) return
+      ignoredUntilMs = now() + IGNORE_COOLDOWN_MS
+      publish({ blocked: false })
+    },
+
     async relaunchIfSpaceFreed(): Promise<ElectronStorageGuardRelaunchOutcome> {
       const reading = await readMostConstrained(true)
       if (!reading) return 'check_failed'

@@ -5,9 +5,9 @@ import { defineConfig } from 'vite';
 import wasm from 'vite-plugin-wasm';
 import { validateNightlyBuildIdentity } from '../electron/nightly-candidate.mjs';
 import { validateNightlyVersion } from '../electron/nightly-version.mjs';
-import desktopPackage from '../electron/package.json';
 import { isLoroStreamsWebSocketEnabled } from '../../packages/shared/src/loro-streams-websocket';
 import { devinRuntimeContractPlugin } from './scripts/devin-runtime-contract.mjs';
+import { minimaxRuntimeContractPlugin } from './scripts/minimax-runtime-contract.mjs';
 import { externalWasmPlugin } from './scripts/external-wasm.mjs';
 import { inlinePackageManifestPlugin } from './scripts/inline-package-manifest.mjs';
 import { workspaceModuleSideEffects } from './scripts/workspace-module-side-effects.mjs';
@@ -39,7 +39,7 @@ function nightlyDesktopBuild() {
   const number = Number(identity.buildNumber);
   return {
     channel: 'nightly',
-    version: validateNightlyVersion(process.env.LODY_NIGHTLY_VERSION, desktopPackage.version),
+    version: validateNightlyVersion(process.env.LODY_NIGHTLY_VERSION),
     ...identity,
     nativeVersion: `${1 + Math.floor(number / 10000)}.${Math.floor(number / 100) % 100}.${number % 100}`,
   };
@@ -51,9 +51,6 @@ const desktopBuildJson = desktopBuild ? JSON.stringify(desktopBuild) : null;
 const inlineEnv = {
   // Public production builds cannot opt into the E2E clock at runtime.
   __LODY_E2E_CLOCK_BUILD__: 'false',
-  // The bundle uses loro-crdt's `bundler` entry, whose wasm memory is read
-  // through the shared wasm module (see lib/loro/wasm-runtime-health.ts).
-  __LODY_BUNDLED_LORO_WASM__: 'true',
   __LODY_E2E_DAEMON_LOSS__: JSON.stringify(
     process.env.LODY_E2E_DAEMON_LOSS_BUILD === '1' &&
       !process.env.LODY_ENV &&
@@ -67,12 +64,20 @@ const inlineEnv = {
   ),
   __LODY_DESKTOP_BUILD_JSON__: JSON.stringify(desktopBuildJson),
   ...(cloud && process.env.LODY_CLI_INLINE_DEPLOY_ENV !== '0'
-    ? Object.fromEntries(
-        ['LODY_AUTH_URL', 'LODY_AUTH_SITE_URL', 'LODY_SERVER_URL', 'SITE_URL'].map((key) => [
-          `process.env.${key}`,
-          JSON.stringify(process.env[key] ?? ''),
-        ])
-      )
+    ? {
+        ...Object.fromEntries(
+          ['LODY_AUTH_URL', 'LODY_AUTH_SITE_URL', 'LODY_SERVER_URL', 'SITE_URL'].map((key) => [
+            `process.env.${key}`,
+            JSON.stringify(process.env[key] ?? ''),
+          ])
+        ),
+        'process.env.LODY_POSTHOG_KEY': JSON.stringify(
+          process.env.LODY_POSTHOG_KEY ?? process.env.VITE_PUBLIC_POSTHOG_KEY ?? ''
+        ),
+        'process.env.POSTHOG_HOST': JSON.stringify(
+          process.env.POSTHOG_HOST ?? process.env.VITE_PUBLIC_POSTHOG_HOST ?? ''
+        ),
+      }
     : {}),
   'process.env.WS_NO_BUFFER_UTIL': JSON.stringify('true'),
   'process.env.WS_NO_UTF_8_VALIDATE': JSON.stringify('true'),
@@ -85,8 +90,9 @@ const bundledNodeBuiltins = new Set([
 
 const explicitlyExternal = new Set([
   '@loro-dev/roost-node',
-  '@napi-rs/keyring',
+  '@loro-dev/loro-repo-engine',
   'better-sqlite3',
+  'loro-crdt',
   '@lydell/node-pty',
   '@sqlite.org/sqlite-wasm',
   'broadcast-channel',
@@ -96,6 +102,7 @@ const explicitlyExternal = new Set([
   // Tinypool resolves its own entry/worker.js relative to its package dir, so it
   // cannot be inlined. Kept external and staged into the Electron app like the
   // other external runtime deps (apps/electron/scripts/cli-native-deps.mjs).
+  'esbuild',
   'tinypool',
 ]);
 
@@ -107,6 +114,7 @@ const runtimeEntries = {
   'cloudflared-worker': path.resolve(__dirname, 'src/preview/cloudflared-worker.ts'),
   'baguette-worker': path.resolve(__dirname, 'src/ios-simulator/baguette-worker.ts'),
   'diff-worker': path.resolve(__dirname, 'src/lib/code-collab/diff-worker.ts'),
+  'native-repo-host': path.resolve(__dirname, 'src/native-repo-host-entry.ts'),
   'file-index-scan-worker': path.resolve(
     __dirname,
     'src/lib/code-collab/file-index-scan-worker.ts'
@@ -126,6 +134,7 @@ const adapterEntries = {
   'deepseek-acp': path.resolve(__dirname, 'src/deepseek-acp-entry.ts'),
   'devin-acp': path.resolve(__dirname, 'src/devin-acp-entry.ts'),
   'grok-acp': path.resolve(__dirname, 'src/grok-acp-entry.ts'),
+  'minimax-acp': path.resolve(__dirname, 'src/minimax-acp-entry.ts'),
 };
 
 export default defineConfig(({ mode }) => ({
@@ -137,6 +146,7 @@ export default defineConfig(({ mode }) => ({
     externalWasmPlugin(),
     inlinePackageManifestPlugin(),
     devinRuntimeContractPlugin(),
+    minimaxRuntimeContractPlugin(),
     {
       name: 'lody-cli-desktop-provenance',
       generateBundle() {
@@ -153,20 +163,13 @@ export default defineConfig(({ mode }) => ({
   define: inlineEnv,
   resolve: {
     alias: [
-      // loro-crdt >=1.13 routes the `node` condition to its CJS nodejs entry,
-      // which locates loro_wasm_bg.wasm via __dirname + fs and cannot be inlined
-      // into this ESM bundle (rejected: externalizing — the electron-embedded CLI
-      // ships dist/ only, with no node_modules to resolve loro-crdt from).
-      // Pin the ESM bundler entry so vite-plugin-wasm embeds the wasm like 1.12.x.
-      // Exact match: `loro-crdt/bundler/*` subpaths must resolve unchanged.
-      { find: /^loro-crdt$/, replacement: 'loro-crdt/bundler' },
       { find: '@/pkg', replacement: path.resolve(__dirname, 'package.json') },
       { find: '@', replacement: path.resolve(__dirname, 'src') },
       { find: 'src', replacement: path.resolve(__dirname, 'src') },
     ],
   },
   ssr: {
-    external: ['bufferutil', 'utf-8-validate', 'typescript', '@loro-dev/roost-node'],
+    external: ['bufferutil', 'utf-8-validate', 'typescript', '@loro-dev/roost-node', 'loro-crdt'],
     noExternal: true,
   },
   build: {

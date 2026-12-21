@@ -1,8 +1,12 @@
 import { Effect } from 'effect';
-import { buildMissingEmail, isMissingEmail, type WorkspaceId } from '@lody/shared';
+import {
+  buildGitHubNoreplyEmail,
+  buildMissingEmail,
+  isMissingEmail,
+  type WorkspaceId,
+} from '@lody/shared';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
-import { buildGitHubNoreplyEmail } from './git-identity';
 import type { CloudWorkspaceUserProfile } from '@lody/platform';
 
 export type SessionUserProfile = {
@@ -15,6 +19,8 @@ export type SessionUserProfile = {
 type WorkspaceUserProfileQuery = (userId: string) => Promise<CloudWorkspaceUserProfile | null>;
 
 const USER_PROFILE_TIMEOUT_MS = 60_000;
+const USER_PROFILE_CACHE_TTL_MS = 5 * 60_000;
+const USER_PROFILE_STALE_RETRY_BACKOFF_MS = 15_000;
 
 const trimNonEmpty = (value?: string | null): string | undefined => {
   const trimmed = value?.trim();
@@ -39,8 +45,14 @@ export const sessionUserProfileFromCloud = (
   return { id: userId, name, email };
 };
 
+type CachedUserEntry = {
+  promise: Promise<SessionUserProfile>;
+  settledValue?: SessionUserProfile;
+  expiresAt: number;
+};
+
 /**
- * Resolves the requesting user's commit identity for a session turn.
+ * Resolves the requesting user's account profile for a session turn.
  *
  * Non-owner profiles must go through the CLI-token query: the daemon holds an API-key CLI
  * token rather than a Convex JWT, so the JWT-only `auth.getUserById` always
@@ -49,13 +61,14 @@ export const sessionUserProfileFromCloud = (
  */
 export class SessionUserResolver {
   private readonly queryProfile: WorkspaceUserProfileQuery;
-  private readonly cache = new Map<string, Promise<SessionUserProfile>>();
+  private readonly cache = new Map<string, CachedUserEntry>();
 
   constructor(
     private readonly logger: Logger,
     private readonly workspaceId: WorkspaceId,
     queryProfile: WorkspaceUserProfileQuery,
-    private readonly machineOwnerUserId?: string
+    private readonly machineOwnerUserId?: string,
+    private readonly now: () => number = Date.now
   ) {
     this.queryProfile = queryProfile;
   }
@@ -70,28 +83,55 @@ export class SessionUserResolver {
       };
     }
 
-    // Owner turns use the machine's Git configuration unless "Act as you" is
-    // approved; SessionManager then looks the account up itself. Do not block
-    // the local path on a cloud profile query.
+    // Owner turns resolve their machine Git configuration first without blocking
+    // dispatch on a cloud profile query; SessionManager queries on demand only
+    // when the owner's configured Lody identity is actually needed.
     if (normalizedUserId === this.machineOwnerUserId) {
       return this.fallbackUser(normalizedUserId);
     }
 
+    const currentTime = this.now();
     const existing = this.cache.get(normalizedUserId);
-    if (existing) {
-      return await existing;
+    if (existing && (existing.settledValue === undefined || currentTime < existing.expiresAt)) {
+      return await existing.promise;
     }
 
-    const request = this.fetchUser(normalizedUserId).catch((error: unknown) => {
-      if (this.cache.get(normalizedUserId) === request) {
-        this.cache.delete(normalizedUserId);
-      }
-      this.logger.debug(
-        `[session-user-resolver] Failed to resolve user ${normalizedUserId} in workspace ${this.workspaceId}: ${formatErrorMessage(error)}`
-      );
-      return this.fallbackUser(normalizedUserId);
-    });
-    this.cache.set(normalizedUserId, request);
+    const staleFallback =
+      existing?.settledValue && !isMissingEmail(existing.settledValue.email)
+        ? existing.settledValue
+        : undefined;
+    const entry: CachedUserEntry = {
+      promise: Promise.resolve(this.fallbackUser(normalizedUserId)),
+      expiresAt: currentTime + USER_PROFILE_CACHE_TTL_MS,
+    };
+    const request = this.fetchUser(normalizedUserId)
+      .then((resolved) => {
+        if (this.cache.get(normalizedUserId) === entry) {
+          if (isMissingEmail(resolved.email)) {
+            this.cache.delete(normalizedUserId);
+          } else {
+            entry.settledValue = resolved;
+            entry.expiresAt = this.now() + USER_PROFILE_CACHE_TTL_MS;
+          }
+        }
+        return resolved;
+      })
+      .catch((error: unknown) => {
+        if (this.cache.get(normalizedUserId) === entry) {
+          if (staleFallback) {
+            entry.settledValue = staleFallback;
+            entry.expiresAt = this.now() + USER_PROFILE_STALE_RETRY_BACKOFF_MS;
+          } else {
+            this.cache.delete(normalizedUserId);
+          }
+        }
+        this.logger.debug(
+          `[session-user-resolver] Failed to resolve user ${normalizedUserId} in workspace ${this.workspaceId}: ${formatErrorMessage(error)}`
+        );
+        return staleFallback ?? this.fallbackUser(normalizedUserId);
+      });
+    entry.promise = request;
+    this.cache.set(normalizedUserId, entry);
     return await request;
   }
 

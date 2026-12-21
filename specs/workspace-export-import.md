@@ -140,7 +140,7 @@ local OSS composition makes no cloud requests.
 - CLI: `lody workspace export --out <file>` and
   `lody workspace import <file> [--dry-run] [--yes]`; the dry-run report is confirmed
   unless `--yes` is given.
-- Desktop: Settings → Data, for owners and admins: export through a save dialog, import
+- Desktop: Settings → General → Import & export, for owners and admins: export through a save dialog, import
   through an open dialog, a review of the dry run, then the merge.
 - The work runs on the Node side (one-shot CLI or local daemon); the renderer sees only
   results, never the import file path.

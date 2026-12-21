@@ -61,6 +61,84 @@ export const chatScopeAtom = atomWithStorage<SidebarChatScope>(
   createRendererIsolatedJSONStorage<SidebarChatScope>()
 );
 
+/**
+ * People chosen under All Tasks, per workspace (`{ [workspaceId]: userId[] }`).
+ * Only meaningful while `chatScopeAtom` is `team`; empty means every owner.
+ */
+const chatScopeMemberIdsByWorkspaceAtom = atomWithStorage<Record<string, string[]>>(
+  'lody-sidebar-chat-scope-members-by-workspace',
+  {},
+  createRendererIsolatedJSONStorage<Record<string, string[]>>()
+);
+
+const EMPTY_MEMBER_IDS: readonly string[] = Object.freeze([]);
+
+/**
+ * The sidebar task filter for the current workspace: the shared My/All scope
+ * plus the people chosen in this workspace. Writing outside a workspace only
+ * updates the scope.
+ */
+export const taskOwnerSelectionAtom = atom<
+  { scope: SidebarChatScope; memberIds: readonly string[] },
+  [{ scope: SidebarChatScope; memberIds: readonly string[] }],
+  void
+>(
+  (get) => {
+    const scope = get(chatScopeAtom);
+    const workspaceId = get(currentWorkspaceIdAtom);
+    const memberIds =
+      scope === 'team' && workspaceId
+        ? (get(chatScopeMemberIdsByWorkspaceAtom)[workspaceId] ?? EMPTY_MEMBER_IDS)
+        : EMPTY_MEMBER_IDS;
+    return { scope, memberIds };
+  },
+  (get, set, next) => {
+    set(chatScopeAtom, next.scope);
+    const workspaceId = get(currentWorkspaceIdAtom);
+    if (!workspaceId) return;
+    const { [workspaceId]: _previous, ...rest } = get(chatScopeMemberIdsByWorkspaceAtom);
+    set(
+      chatScopeMemberIdsByWorkspaceAtom,
+      next.scope === 'team' && next.memberIds.length > 0
+        ? { ...rest, [workspaceId]: [...next.memberIds] }
+        : rest
+    );
+  }
+);
+
+/**
+ * Machines chosen in the sidebar filter, per workspace (`{ [workspaceId]: machineId[] }`).
+ * Empty means every machine.
+ */
+const chatScopeMachineIdsByWorkspaceAtom = atomWithStorage<Record<string, string[]>>(
+  'lody-sidebar-chat-scope-machines-by-workspace',
+  {},
+  createRendererIsolatedJSONStorage<Record<string, string[]>>()
+);
+
+const EMPTY_MACHINE_IDS: readonly string[] = Object.freeze([]);
+
+/**
+ * The sidebar machine filter for the current workspace. Reading outside a
+ * workspace returns an empty array; writing outside a workspace is a no-op.
+ */
+export const taskMachineSelectionAtom = atom<readonly string[], [readonly string[]], void>(
+  (get) => {
+    const workspaceId = get(currentWorkspaceIdAtom);
+    if (!workspaceId) return EMPTY_MACHINE_IDS;
+    return get(chatScopeMachineIdsByWorkspaceAtom)[workspaceId] ?? EMPTY_MACHINE_IDS;
+  },
+  (get, set, next) => {
+    const workspaceId = get(currentWorkspaceIdAtom);
+    if (!workspaceId) return;
+    const { [workspaceId]: _previous, ...rest } = get(chatScopeMachineIdsByWorkspaceAtom);
+    set(
+      chatScopeMachineIdsByWorkspaceAtom,
+      next.length > 0 ? { ...rest, [workspaceId]: [...next] } : rest
+    );
+  }
+);
+
 export type RepoCollapseState = Record<string, boolean>;
 
 /**
@@ -332,7 +410,11 @@ export const todayPinnedAtom: ReturnType<typeof atomWithStorage<boolean>> =
  * A day opened while pinned (a Today link, or the sidebar entry with `{}` for
  * today): the column shows this member/date and clears it (in memory only).
  */
-export const todayPinnedTargetAtom = atom<{ member?: string; date?: string } | null>(null);
+export const todayPinnedTargetAtom = atom<{
+  member?: string;
+  date?: string;
+  focus?: import('@lody/shared').TodayFocus;
+} | null>(null);
 
 /**
  * Today page spans the whole main area instead of the readable column

@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   LocalMachineRpcResponseSchema,
   LocalMachineRpcRequestSchema,
+  SorbetHostSettingsSchema,
+  SorbetHostSettingsUpdateSchema,
+  SorbetRemoteControlOperationSchema,
+  SorbetRemoteControlResultSchema,
+  normalizeSorbetLocale,
   safeParseLocalMachineRpcRequest,
 } from '../src/local-machine-rpc';
 import { isE2eeFeatureMethod, E2eeFeatureInputSchema, e2eeRpcPolicy } from '../src/e2ee-rpc';
@@ -220,3 +225,246 @@ it.each(['ios-simulator', 'android-emulator'] as const)(
     ).toBe(false);
   }
 );
+
+describe('Code Collab v3 RPC transport contracts', () => {
+  const hostInstance = '0123456789abcdef0123456789abcdef';
+
+  it('keeps context local and classifies signed E2EE reads and saves by scope', () => {
+    const requests = [
+      {
+        machineId: 'machine-local',
+        workspaceId: 'workspace-1',
+        ownerSessionId: 'owner-1',
+        method: 'code-collab/v3-context' as const,
+        params: { sessionId: 'session-1' },
+      },
+      {
+        machineId: 'machine-local',
+        workspaceId: 'workspace-1',
+        ownerSessionId: 'owner-1',
+        method: 'code-collab/v3-query' as const,
+        params: {
+          sessionId: 'session-1',
+          rootId: 'main',
+          hostInstance,
+          capabilityGeneration: 1,
+          kind: 'dir' as const,
+          path: 'src',
+        },
+      },
+      {
+        machineId: 'machine-local',
+        workspaceId: 'workspace-1',
+        ownerSessionId: 'owner-1',
+        method: 'code-collab/v3-diff' as const,
+        params: {
+          sessionId: 'session-1',
+          rootId: 'member:docs',
+          hostInstance,
+          capabilityGeneration: 1,
+          source: { kind: 'current' as const, scope: 'branch' as const },
+        },
+      },
+    ];
+
+    const common = {
+      sessionId: 'session-1',
+      rootId: 'main',
+      hostInstance,
+      capabilityGeneration: 1,
+    };
+    for (const request of [
+      { ...requests[1], params: { ...common, kind: 'file', path: 'src/index.ts' } },
+      { ...requests[2], params: { ...common, source: { kind: 'current' }, path: 'src/index.ts' } },
+      {
+        ...requests[2],
+        params: { ...common, source: { kind: 'current' }, focusPath: 'src/index.ts' },
+      },
+      {
+        machineId: 'machine-local',
+        workspaceId: 'workspace-1',
+        ownerSessionId: 'owner-1',
+        method: 'code-collab/v3-read' as const,
+        params: { ...common, handle: 'fh_1', offset: 0, length: 64 },
+      },
+      {
+        machineId: 'machine-local',
+        workspaceId: 'workspace-1',
+        ownerSessionId: 'owner-1',
+        method: 'code-collab/v3-diff-read' as const,
+        params: {
+          ...common,
+          comparisonId: 'cmp_1',
+          reads: [{ handle: 'dh_1', offset: 0, length: 64 }],
+        },
+      },
+    ]) {
+      expect(LocalMachineRpcRequestSchema.safeParse(request).success).toBe(true);
+      expect(E2eeFeatureInputSchema.safeParse({ requestId: 'b'.repeat(32), request }).success).toBe(
+        true
+      );
+    }
+    const saveRequest = {
+      machineId: 'machine-local',
+      workspaceId: 'workspace-1',
+      ownerSessionId: 'owner-1',
+      method: 'code-collab/v3-save' as const,
+      params: { ...common, op: 'status' as const, saveId: 'c'.repeat(32) },
+    };
+    expect(LocalMachineRpcRequestSchema.safeParse(saveRequest).success).toBe(true);
+    expect(isE2eeFeatureMethod('code-collab/v3-save')).toBe(true);
+    expect(e2eeRpcPolicy('code-collab/v3-save')).toEqual({ lane: 'write', scope: 'machine' });
+    expect(
+      E2eeFeatureInputSchema.safeParse({ requestId: 'c'.repeat(32), request: saveRequest }).success
+    ).toBe(true);
+    expect(e2eeRpcPolicy('code-collab/v3-read')).toEqual({ lane: 'read', scope: 'machine' });
+    expect(e2eeRpcPolicy('code-collab/v3-diff-read')).toEqual({
+      lane: 'read',
+      scope: 'session-read',
+    });
+    for (const request of requests) {
+      expect(LocalMachineRpcRequestSchema.parse(request)).toEqual(request);
+      if (request.method === 'code-collab/v3-context') {
+        expect(isE2eeFeatureMethod(request.method)).toBe(false);
+        expect(e2eeRpcPolicy(request.method)).toBeUndefined();
+        expect(
+          E2eeFeatureInputSchema.safeParse({
+            requestId: 'a'.repeat(32),
+            request,
+          }).success
+        ).toBe(false);
+      } else {
+        expect(isE2eeFeatureMethod(request.method)).toBe(true);
+        expect(e2eeRpcPolicy(request.method)).toEqual(
+          request.method === 'code-collab/v3-query'
+            ? { lane: 'read', scope: 'machine' }
+            : { lane: 'read', scope: 'session-read' }
+        );
+        expect(
+          E2eeFeatureInputSchema.safeParse({
+            requestId: 'a'.repeat(32),
+            request,
+          }).success
+        ).toBe(true);
+      }
+    }
+
+    expect(
+      LocalMachineRpcResponseSchema.parse({
+        ok: true,
+        result: {
+          status: 'ok',
+          hostInstance,
+          capabilityGeneration: 1,
+          capabilities: { codeCollabV3LocalBrowse: 1, codeCollabV3LocalDiffList: 1 },
+        },
+      })
+    ).toBeDefined();
+  });
+
+  it('normalizes Sorbet locales and validates hostSettings.locale + plugin control RPC contracts', () => {
+    expect(normalizeSorbetLocale(undefined)).toBe('en');
+    expect(normalizeSorbetLocale('')).toBe('en');
+    expect(normalizeSorbetLocale('zh')).toBe('zh');
+    expect(normalizeSorbetLocale('zh-CN')).toBe('zh');
+    expect(normalizeSorbetLocale('zh_Hans_CN.UTF-8')).toBe('zh');
+    expect(normalizeSorbetLocale('zh_Hant')).toBe('zh');
+    expect(normalizeSorbetLocale('en-US')).toBe('en');
+    expect(normalizeSorbetLocale('ja')).toBe('en');
+
+    expect(SorbetHostSettingsSchema.parse({ locale: 'zh-CN' })).toEqual({ locale: 'zh-CN' });
+    expect(SorbetHostSettingsSchema.safeParse({ locale: null }).success).toBe(false);
+    expect(SorbetHostSettingsSchema.safeParse({ locale: '   ' }).success).toBe(false);
+    expect(SorbetHostSettingsUpdateSchema.parse({ locale: null })).toEqual({ locale: null });
+    expect(SorbetHostSettingsUpdateSchema.parse({ locale: 'zh' })).toEqual({ locale: 'zh' });
+
+    const pluginOperations = [
+      { method: 'sorbet/plugins-scan' as const, params: {} },
+      {
+        method: 'sorbet/plugins-scan' as const,
+        params: { workspace: '/repo', skipPiPreflight: true },
+      },
+      { method: 'sorbet/plugins-config-get' as const, params: {} },
+      {
+        method: 'sorbet/plugins-config-update' as const,
+        params: { patch: { discovery: { piUser: true, piWorkspace: false } } },
+      },
+      {
+        method: 'sorbet/plugins-entry-configure' as const,
+        params: {
+          entryId: 'pi:user:my-ext',
+          enabled: true,
+          config: { timeoutMs: 5000, nested: ['a', true, null] },
+        },
+      },
+    ];
+
+    for (const op of pluginOperations) {
+      expect(SorbetRemoteControlOperationSchema.parse(op)).toEqual(op);
+      const request = { machineId: 'm1', workspaceId: 'w1', ...op };
+      expect(LocalMachineRpcRequestSchema.parse(request)).toEqual(request);
+      expect(isE2eeFeatureMethod(op.method)).toBe(true);
+      expect(e2eeRpcPolicy(op.method)).toEqual({
+        lane: 'write',
+        scope: 'machine',
+        ownerOnly: true,
+      });
+      expect(E2eeFeatureInputSchema.safeParse({ requestId: 'd'.repeat(32), request }).success).toBe(
+        true
+      );
+    }
+
+    const scanResult = {
+      type: 'sorbet/plugins-scan' as const,
+      scan: {
+        dataDirectory: '/home/user/.lody/sorbet',
+        config: { discovery: { piUser: true, piWorkspace: false } },
+        sources: [
+          {
+            id: 'pi-user',
+            kind: 'pi-user' as const,
+            ecosystem: 'pi' as const,
+            entryPrefix: 'pi:user:',
+            path: '/home/user/.pi/agent/extensions',
+            canonicalPath: '/home/user/.pi/agent/extensions',
+            enabled: true,
+            exists: true,
+          },
+        ],
+        entries: [
+          {
+            entryId: 'pi:user:helper',
+            sourceId: 'pi-user',
+            ecosystem: 'pi' as const,
+            format: 'pi-package' as const,
+            name: 'helper',
+            version: '1.2.0',
+            description: 'Pi helper extension',
+            path: '/home/user/.pi/agent/extensions/helper',
+            entrypoints: ['index.ts'],
+            skillDirectories: [],
+            hasLocalNodeModules: false,
+            configuredEnabled: true,
+            effectiveEnabled: true,
+            status: 'ready' as const,
+            diagnostics: [
+              {
+                severity: 'warning' as const,
+                code: 'dynamic_import',
+                message: 'Uses dynamic import',
+                sourceId: 'pi-user',
+                entryId: 'pi:user:helper',
+              },
+            ],
+          },
+        ],
+        diagnostics: [],
+      },
+    };
+    expect(SorbetRemoteControlResultSchema.parse(scanResult)).toEqual(scanResult);
+    expect(LocalMachineRpcResponseSchema.parse({ ok: true, result: scanResult })).toEqual({
+      ok: true,
+      result: scanResult,
+    });
+  });
+});

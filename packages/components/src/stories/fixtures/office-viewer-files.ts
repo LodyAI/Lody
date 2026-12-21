@@ -19,17 +19,117 @@ export function sampleDocx(): Uint8Array {
   });
 }
 
-export function sampleXlsx(): Uint8Array {
+interface SampleXlsxSheet {
+  readonly name: string;
+  readonly rows: readonly (readonly (string | number)[])[];
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function columnLetters(index: number): string {
+  let letters = '';
+  for (let current = index + 1; current > 0; current = Math.floor((current - 1) / 26)) {
+    letters = String.fromCharCode(65 + ((current - 1) % 26)) + letters;
+  }
+  return letters;
+}
+
+export function createSampleXlsx(sheets: readonly SampleXlsxSheet[]): Uint8Array {
+  const overrides = sheets
+    .map(
+      (_, index) =>
+        `<Override PartName="/xl/worksheets/sheet${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+    )
+    .join('');
+  const sheetEntries = sheets
+    .map(
+      (sheet, index) =>
+        `<sheet name="${escapeXml(sheet.name)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`
+    )
+    .join('');
+  const sheetRels = sheets
+    .map(
+      (_, index) =>
+        `<Relationship Id="rId${index + 1}" Type="${officeRelationships}/worksheet" Target="worksheets/sheet${index + 1}.xml"/>`
+    )
+    .join('');
+  const worksheetFiles = Object.fromEntries(
+    sheets.map((sheet, index) => {
+      const rowsXml = sheet.rows
+        .map((row, rowIndex) => {
+          const cellsXml = row
+            .map((cell, colIndex) => {
+              const ref = `${columnLetters(colIndex)}${rowIndex + 1}`;
+              return typeof cell === 'number'
+                ? `<c r="${ref}"><v>${cell}</v></c>`
+                : `<c r="${ref}" t="inlineStr"><is><t>${escapeXml(cell)}</t></is></c>`;
+            })
+            .join('');
+          return `<row r="${rowIndex + 1}">${cellsXml}</row>`;
+        })
+        .join('');
+      return [
+        `xl/worksheets/sheet${index + 1}.xml`,
+        `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rowsXml}</sheetData></worksheet>`,
+      ];
+    })
+  );
   return officeArchive({
-    '[Content_Types].xml': `<Types xmlns="${contentTypes}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`,
+    '[Content_Types].xml': `<Types xmlns="${contentTypes}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${overrides}<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`,
     '_rels/.rels': `<Relationships xmlns="${relationships}"><Relationship Id="rId1" Type="${officeRelationships}/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
-    'xl/workbook.xml': `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${officeRelationships}"><sheets><sheet name="Revenue" sheetId="1" r:id="rId1"/></sheets></workbook>`,
-    'xl/_rels/workbook.xml.rels': `<Relationships xmlns="${relationships}"><Relationship Id="rId1" Type="${officeRelationships}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+    'xl/workbook.xml': `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${officeRelationships}"><sheets>${sheetEntries}</sheets></workbook>`,
+    'xl/_rels/workbook.xml.rels': `<Relationships xmlns="${relationships}">${sheetRels}</Relationships>`,
     'xl/styles.xml':
       '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>',
-    'xl/worksheets/sheet1.xml':
-      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Region</t></is></c><c r="B1" t="inlineStr"><is><t>Revenue</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>North</t></is></c><c r="B2"><v>125000</v></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>South</t></is></c><c r="B3"><v>98000</v></c></row></sheetData></worksheet>',
+    ...worksheetFiles,
   });
+}
+
+export function sampleXlsx(): Uint8Array {
+  return createSampleXlsx([
+    {
+      name: 'Revenue',
+      rows: [
+        ['Region', 'Revenue'],
+        ['North', 125000],
+        ['South', 98000],
+      ],
+    },
+  ]);
+}
+
+export function sampleMultiSheetXlsx(): Uint8Array {
+  return createSampleXlsx([
+    {
+      name: 'Revenue',
+      rows: [
+        ['Region', 'Revenue'],
+        ['North', 125000],
+        ['South', 98000],
+      ],
+    },
+    {
+      name: 'Expenses',
+      rows: [
+        ['Category', 'Amount'],
+        ['Infrastructure', 42000],
+        ['Support', 18500],
+      ],
+    },
+    {
+      name: 'Summary',
+      rows: [
+        ['Metric', 'Value'],
+        ['Net', 162500],
+      ],
+    },
+  ]);
 }
 
 export function samplePptx(): Uint8Array {

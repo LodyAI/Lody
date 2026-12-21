@@ -6,9 +6,14 @@ draft until the dependencies below are integrated and the owner completes cutove
 It does not change the local-only default build, private web deployment, or legacy
 cross-repository publishers.
 
-`MOBILE_IOS_RELEASE_ENABLED=true` belongs in Repository Variables: the stable
-iOS job checks it before entering `cloud-production`, so an Environment-only
-value cannot enable that job.
+`MOBILE_IOS_RELEASE_ENABLED=true` and `MOBILE_ANDROID_PLAY_RELEASE_ENABLED=true`
+belong in Repository Variables: the stable iOS and Google Play jobs check them
+before entering `cloud-production`, so an Environment-only value cannot enable
+those jobs. Google Play publishing uses GitHub OIDC Workload Identity Federation
+(`GCP_PLAY_WORKLOAD_IDENTITY_PROVIDER`, `GCP_PLAY_SERVICE_ACCOUNT`, and
+`GOOGLE_PLAY_TRACK` in `cloud-production`) to upload the frozen production AAB
+artifact produced by `build-mobile-android` without long-lived service account
+keys.
 
 ## Entry points and order
 
@@ -18,7 +23,8 @@ flowchart TD
   C --> V[Validate public composition]
   V --> P[Recover metadata and reserve R2 Nightly version]
   P --> D[Six native SEA targets]
-  P --> E[Native Electron builds and signing]
+  P --> CDesktop[Linux x64 compiles shared desktop bundles]
+  CDesktop --> E[Native Electron builds and signing]
   P --> A[Android build]
   D --> G[Check both installer scripts and six exact-version manifests]
   G --> NP[CLI npm nightly]
@@ -35,9 +41,11 @@ flowchart TD
   I --> T
 ```
 
-`nightly-cloud.yml` runs at 18:00 UTC. Scheduled runs skip when the latest
+`nightly-cloud.yml` runs at 02:00 UTC. Scheduled runs skip when the latest
 `nightly-*` version tag already points to the admitted main SHA; manual main runs
-may try the same source again. Candidate timestamps come from the original Actions
+may try the same source again. When main changes workflow files during a run,
+Actions' token cannot create the tag; the published run then ends with a warning
+instead of a failure, because the changed main is a new candidate anyway. Candidate timestamps come from the original Actions
 run creation time. A retry requires its original immutable candidate artifact.
 `_nightly-version.json`, immutable build artifacts, installer checks, and the feed
 transaction journal retain the existing recovery behavior.
@@ -51,6 +59,27 @@ runner. Stable keeps the historical `validate-app-redirects` job id, now expande
 into those matrix jobs. Recovery requires complete, terminal validation results,
 at least one failed lane, and untouched publishers. Private website redirect
 validation stays with private deployment.
+
+Both workflows run `release-e2e-gate.yml`. Its `harness` job resolves the private
+self-host harness once and every gate job, the Tonbo machine and every rerun of the
+run test with that commit. A Nightly dispatch with `mode=gate-only` runs validation
+and the gate without publishing, under its own concurrency group; `harness_ref`
+selects an unmerged private harness branch so fixture changes are tried before
+they reach every channel; a publishing run rejects any `harness_ref` other than `main`.
+The gate's mobile checks run on Ubuntu (`mobile-ios-check` runs `apps/mobile/ios`
+`pnpm check`, `pnpm test`, and `pnpm bundle`; `mobile-android-check` runs
+`apps/mobile/android/runtime` `npm test` and `./gradlew :app:testDebugUnitTest :app:lintDebug`),
+avoiding `xcode-27` contention and software-GPU Android Emulator flakes while the
+native iOS publisher validates Xcode archive/signing/linkage on `xcode-27`. The
+authenticated self-host iOS smoke is not a release gate
+([decision](../.agents/notes/implemented/testing/2026-12-02-ios-auth-smoke-out-of-release-gate.md)).
+For `cloud-nightly`, the gate runs the self-host harness in `SELFHOST_MODE=cloud`
+(lockfile, fast Convex E2EE contract check, and Cloud Electron journeys) instead
+of the full 20-shard chaos/scale E2EE matrix; `cloud-staging` and `cloud-production`
+retain the full `SELFHOST_MODE=all` matrix.
+`release-runner-retry.yml` reruns a failed run's jobs, at most to attempt 3, only
+when every failed job either never reached a hosted runner and ran no step, or is a
+publisher whose only failed step was waiting for that run's gate.
 
 The five `publish-*.yml` entry points are independent, commit-pinned dispatches.
 Production dispatches run from `release`, so the environment's release-only branch
@@ -67,22 +96,35 @@ runs Release Please again and selects one client component plus its required SEA
 publication/check. Other partial releases
 use the component workflow or rerun failed jobs; ambiguous state fails closed.
 
-## Native iOS Nightly
+New Nightly runs use the published Electron Stable version from
+`STABLE_ELECTRON_VERSION_URL`. They increment its minor version, reset the patch
+to zero and reserve a sequence starting at zero for that cycle. Retries reuse
+the run’s reservation even if Stable advances.
 
-Nightly calls `publish-ios-native.yml` to build the pinned `apps/mobile/ios`
-submodule, including its nested dependencies. It installs the native client's own
+## Native mobile releases (iOS and Android)
+
+Nightly (`nightly-cloud.yml`), Stable/Next (`release-clients.yml`), and the manual
+recovery workflows (`publish-ios.yml`, `publish-android.yml`) all build and publish
+the pinned native mobile submodules (`apps/mobile/ios` and `apps/mobile/android`).
+
+### Native iOS
+
+Nightly calls `publish-ios-native.yml`; Stable (`release-clients.yml` and manual
+recovery `publish-ios.yml`) builds the same pinned `apps/mobile/ios` submodule,
+including its nested dependencies. Each workflow installs the native client's own
 pnpm workspace and lockfile, generates runtime assets and the XcodeGen project,
-then archives the `Lody` scheme for the **Lody Native** TestFlight app
-(`ai.lody.mobile`). Stable releases build Capacitor in `release-clients.yml`;
-`publish-ios.yml` provides a manual Capacitor recovery entry on `release`.
+then archives the `Lody` scheme for `ai.lody.mobile`.
 
-The native publisher keeps the reserved Nightly marketing version, App Store
-Connect build-number lookup, non-canceling iOS lock, exact-source admission and
-same-run SEA publication gate. It stamps the generated app Info.plist and passes
-the version/build to every archived target, verifies the archived versions and
-exported dynamic-library linkage, then uploads the IPA to App Store Connect.
-It uses the existing `cloud-nightly` Apple API key, distribution certificate and
-team configuration. Provisioning profiles must cover all four native targets:
+The native publishers keep the reserved Nightly marketing version or Release Please
+stable version, App Store Connect build-number lookup (or pinned build `1` with
+untouched-version checks on manual/dispatch recovery), non-canceling iOS lock,
+exact-source admission, and same-run SEA publication gate. They stamp the generated
+app Info.plist and pass the version/build to every archived target, verify the
+archived bundle IDs, versions, extensions, and `webcredentials:lody.ai` associated
+domains via `.github/scripts/verify-ios-native-archive.sh`, verify exported
+dynamic-library linkage, then upload the IPA to App Store Connect. Provisioning
+profiles must cover all four native targets in both `cloud-nightly` and
+`cloud-production`:
 
 | Secret                                                 | Bundle ID                               |
 | ------------------------------------------------------ | --------------------------------------- |
@@ -92,50 +134,72 @@ team configuration. Provisioning profiles must cover all four native targets:
 | `IOS_LIVE_ACTIVITY_WIDGET_PROVISIONING_PROFILE_BASE64` | `ai.lody.mobile.LodyLiveActivityWidget` |
 
 The share and notification-service profiles are native-specific; the Capacitor
-notification profile cannot sign the native notification bundle. Configure them
-in `cloud-nightly` before the first run. `LODY_AUTH_URL`, `LODY_AUTH_SITE_URL` and
+notification profile (`IOS_EXTENSION_PROVISIONING_PROFILE_BASE64`) cannot sign the
+native notification bundle. Configure `IOS_SHARE_PROVISIONING_PROFILE_BASE64` and
+`IOS_NOTIFICATION_SERVICE_PROVISIONING_PROFILE_BASE64` in both `cloud-nightly` and
+`cloud-production` before running. `LODY_AUTH_URL`, `LODY_AUTH_SITE_URL` and
 `LODY_SERVER_URL` (or `SERVER_URL`) supply the native `CONVEX_URL`,
 `CONVEX_SITE_URL` and `CF_WORKER_URL` HTTPS origins. `VITE_ONESIGNAL_APP_ID` (or
-`ONESIGNAL_APP_ID`) supplies `LODY_ONESIGNAL_APP_ID`. These public values apply
-identically to the generated Swift configuration and bundled cloud runtime.
-The runner needs Xcode 27.1, Metal Toolchain, CMake and XcodeGen; preparation uses
-the pinned native client's Metal setup script and installs missing build tools.
+`ONESIGNAL_APP_ID`) supplies `LODY_ONESIGNAL_APP_ID`, and PostHog variables supply
+`POSTHOG_HOST` / `POSTHOG_KEY`. These public values apply identically to the
+generated Swift configuration and bundled cloud runtime. The runner needs Xcode 27.1,
+Metal Toolchain, CMake and XcodeGen; preparation uses the pinned native client's
+Metal setup script and installs missing build tools.
+
+### Native Android
+
+Nightly (`nightly-cloud.yml`), Stable/Next (`release-clients.yml`), and manual
+recovery (`publish-android.yml`) build `apps/mobile/android` (`ai.lody.android`)
+directly with its own `runtime/package-lock.json` (`npm ci`) and Gradle wrapper
+(Java 21, Android SDK `platform-tools`). `.github/scripts/android-native-firebase-props.mjs`
+validates `PUSH_ANDROID_GOOGLE_SERVICES_JSON` (rejecting service-account keys and
+non-matching packages) and exports the four public Firebase client properties plus
+`LODY_ONESIGNAL_APP_ID` via `ORG_GRADLE_PROJECT_*`. Gradle reads
+`-PmobileVersionName`, `-PmobileVersionCode`, and the four `ANDROID_KEYSTORE_*` /
+`ANDROID_KEY_*` signing environment variables to build signed `:app:assembleRelease`
+(`app-release.apk`) and, on production, `:app:bundleRelease` (`app-release.aab`).
+Every publisher verifies the APK signature (`apksigner verify`), manifest identity
+(`ai.lody.android`, version name, version code via `apkanalyzer`), and production
+AAB signature (`jarsigner -verify`) before uploading to R2 or Google Play.
 
 ## Build duration and memory
 
-Capacitor mobile dependency installs set `LODY_SKIP_ELECTRON_POSTINSTALL=1` and select
-`{./apps/mobile-capacitor}...`, including its complete dependency closure. Track A's
-package is named `@lody/mobile-capacitor`; the directory selector includes its
-complete dependency closure independently of the package selector. `@lody/shared` brings
-`acp-extension-core` into this closure; its own prepare script still builds its
-runtime export. Android sets up Java before installation and hashes only the
-Capacitor Gradle files and wrapper properties for its dependency cache.
+Native mobile builds install only each native client's own lockfile (`apps/mobile/ios/pnpm-lock.yaml`
+or `apps/mobile/android/runtime/package-lock.json`) rather than the root pnpm workspace
+or Capacitor web bundle. Android caches Gradle using `apps/mobile/android/**/*.gradle*`,
+`apps/mobile/android/gradle/libs.versions.toml`, and `apps/mobile/android/gradle/wrapper/gradle-wrapper.properties`.
 
-Native Nightly and Capacitor stable iOS start dependency installation/archive/export after common
-validation (and Nightly version reservation), concurrently with SEA. Immediately
-before uploading, `wait-release-gate.mjs` waits up to 60 minutes for the current
-run's exact-source `verify-daemon-installation` job to succeed. Failure, cancellation,
-skip, ambiguous/wrong-source evidence or timeout prevents upload. Manual iOS checks
-the exact version's public installer at that same upload boundary. Keep the existing
-iOS lock across build and upload so concurrent builds cannot reuse an unresolved
-App Store train/build number. Stable recovery rechecks App Store admission after
-the wait, immediately before upload.
+Native Nightly iOS starts dependency installation/archive/export after common
+validation and Nightly version reservation, concurrently with SEA. Native Stable
+iOS waits for `verify-daemon-installation` via job `needs` before starting its
+`xcode-27` job so it does not compete with Electron and SEA macOS builds for
+macOS runner slots. Immediately before uploading, `wait-release-gate.mjs` verifies
+(and on Nightly waits up to 60 minutes for) the current run's exact-source
+`verify-daemon-installation` job to succeed, failing fast if an upstream gate
+fails. Failure, cancellation, skip, ambiguous/wrong-source evidence or timeout
+prevents upload. Manual iOS checks the exact version's public installer at that
+same upload boundary. Keep the existing iOS lock across build and upload so
+concurrent builds cannot reuse an unresolved App Store train/build number. Stable
+recovery rechecks App Store admission after the wait, immediately before upload.
 
-macOS Electron jobs explicitly use a 4096 MiB Node heap. The previous private
-`build-app.mjs` honors an existing `NODE_OPTIONS` heap, rather than overwriting it;
-Track B must preserve that behavior. `.github/scripts/observe-macos-build.sh` prints
-physical memory, `vm_stat`, swap snapshots and `/usr/bin/time -l` maximum RSS around
-the compile/package command, including the after snapshot on failure. No environment
-or credential dumps are included.
+Nightly's `compile-desktop` job runs after version reservation and compiles
+Electron `out/` and CLI `dist/` once on Linux x64. The desktop matrix waits for
+this job. Linux x64 and the split `mac-arm64` and `mac-x64` runners verify and
+restore its immutable same-run archive, install only the `{./apps/electron}...`
+and `{./apps/cli}...` dependency closure with `LODY_SKIP_ELECTRON_POSTINSTALL=1`,
+then stage the CLI native packages with `sync:cli` on the target runner.
+Windows and Linux arm64 compile on their own runners. Both `build` and
+`build-electron` packaging jobs set `LODY_SKIP_ELECTRON_POSTINSTALL=1` and pass
+`LODY_PASSKEY_ARCHES` matching their target architecture so unused Electron
+binaries and universal Passkey addons are not built twice; Nightly macOS jobs run
+`package:nightly:mac:arm64` / `package:nightly:mac:x64`, generate `lzfse`
+Sparkle deltas in parallel with `format: ULFO` DMGs, upload uncompressed CI
+artifacts (`compression-level: 0`), and `nightly-release.mjs publish` merges the
+verified split `nightly-mac.yml` manifests before committing feeds.
 
-Future shared compilation can replace the `build` invocation in Nightly's `build`
-job and stable/manual `build-electron` with an artifact download after an
-`ubuntu-latest` compile job. That artifact would contain platform-neutral Electron
-`out/` plus CLI `dist/`, bound to the admitted SHA, channel, version, cloud
-configuration and build identity. Keep platform-native runtime staging, native
-addons, signing/notarization and packaging on their target runner. First verify
-these outputs contain no host-specific native closure and that packaging can
-consume them without rebuilding. This PR leaves `package-electron.mjs` unchanged.
+The Nightly desktop jobs use a 6144 MiB Node heap.
+`.github/scripts/observe-macos-build.sh` reports memory and swap snapshots and
+`/usr/bin/time -l` peak RSS around the macOS packaging command.
 
 Nightly desktop publication installs only the Electron dependency closure with
 lifecycle scripts disabled, rather than installing every workspace project. All
@@ -164,7 +228,7 @@ nightly-artifacts,release-profile,sparkle-signing}.mjs`, plus the related import
   All filesystem paths must resolve the public root, not `lody-oss/` or former
   cloud directories. Electron has `build`, `build:mac:release`,
   `build:mac:staging`, `build:win`, `build:linux`, `build:linux:arm64`, and
-  `package:nightly:{mac,win,linux,linux-arm64}`. Builds honor `LODY_PLATFORM=cloud`
+  `package:nightly:{mac,mac:arm64,mac:x64,win,linux,linux-arm64}`. Builds honor `LODY_PLATFORM=cloud`
   and `VITE_LODY_PLATFORM=cloud`; local defaults remain local.
 - The candidate format remains schema 1 for reservation/feed compatibility. The
   legacy `privateSha` and `ossSha` fields both contain the single public commit.

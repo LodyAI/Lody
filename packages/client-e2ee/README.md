@@ -48,7 +48,25 @@ retire old entries. Only confirmed drain releases their Scope; a timed-out close
 retains the complete public `PersonalCloseIncomplete.owner` until actual settlement.
 `awaitRetirements` lets recovery wait for retired entries without blocking unrelated
 workspaces. Applications supply their own Effect executor and reuse their existing
-authenticated cloud client.
+authenticated cloud client. On cold load, `recordCreated` waits for session resolution
+and checks the captured account before and after recording the creation.
+An approved member can check for workspace keys using the saved join request.
+A failed read or key installation surfaces its error after releasing the reader.
+
+### Offline open
+
+While the server has neither confirmed nor refused a retained login, the platform session
+is `loading` and may carry `localAccountId`. The entry uses that account only for local
+work: opening this device's stores, reading status, sealing and opening content. The
+runtime still verifies the ledger, the installation and its keys, and refuses a device its
+ledger shows as lost. `ports` receives both answers: `localAccount` admits the stores, and
+`currentAccount` keeps waiting for the live login before any network call. That wait ends
+after 30 seconds as the retryable `unavailable`, never as access loss. Direct machine
+calls (`irohReady`, `irohCall`) wait up to 15 seconds for the live login before they dial.
+
+Only a `ready` pin opens this way. A workspace that was never paired here, is still pending
+or lost access waits up to 15 seconds for the live login, then fails as `network` without
+starting a host. Another account or a confirmed sign-out retires the entry as usual.
 
 `personalEntryPins(databaseName)` retains verified public desktop offers and routing
 progress. A ready phase never grants access; the public host rechecks approval and
@@ -73,6 +91,15 @@ Recovery files carry the signed-in site's canonical origin
 optional `serviceLocator` option. Omitted, it is the page's HTTP(S) origin, which suits the
 hosted and self-hosted Web client; the mobile wrapper passes `VITE_SITE_URL`. Without a usable
 origin every command refuses as `disabled`.
+Recovery screens receive distinct errors for service outages, local storage
+failures, concurrent backup changes and invalid recovery credentials. Web workspace
+recovery uses the same error codes as vault recovery.
+
+Pairing ports and recovery RPCs retry explicit HTTP 502, 503 or 504 at most twice,
+after 60 ms and 150 ms. Each attempt checks the original account or login before
+sending and after settlement. The delay counts against the call's 30 s pairing or
+90 s recovery timeout. Service refusals, canceled operations and HTTP 560 fail
+immediately.
 
 `makeRecoveryWorkspaces` is the shared per-workspace setup and restore engine.
 The caller passes `platform: 'web' | 'mobile'`, the passkey port, and the closed

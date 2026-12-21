@@ -38,13 +38,23 @@ describe('installation profile', () => {
   it('uses disjoint local host lease endpoints', () => {
     const cloud = getLocalCliHostEndpoint('cloud');
     const local = getLocalCliHostEndpoint('local');
+    const commonJs =
+      require('../src/node/local-cli-host-lease.cjs') as typeof import('../src/node/local-cli-host-lease');
     expect(local).not.toEqual(cloud);
+    expect(commonJs.getLocalCliHostEndpoint('cloud')).toEqual(cloud);
+    expect(commonJs.getLocalCliHostEndpoint('local')).toEqual(local);
     if (process.platform === 'win32') {
       expect(cloud).toMatchObject({ kind: 'pipe' });
       expect(local).toMatchObject({ kind: 'pipe' });
     } else {
-      expect(cloud).toEqual({ kind: 'tcp', host: '127.0.0.1', port: 17_788 });
-      expect(local).toEqual({ kind: 'tcp', host: '127.0.0.1', port: 17_789 });
+      expect(cloud).toEqual({
+        kind: 'unix',
+        path: path.join(getLocalDaemonRunDir('cloud'), 'lody-agent-host.sock'),
+      });
+      expect(local).toEqual({
+        kind: 'unix',
+        path: path.join(getLocalDaemonRunDir('local'), 'lody-oss-agent-host.sock'),
+      });
     }
   });
 
@@ -62,9 +72,8 @@ describe('installation profile', () => {
 
       vi.stubEnv('LODY_E2E', '0');
       expect(getLocalCliHostEndpoint('local')).toEqual({
-        kind: 'tcp',
-        host: '127.0.0.1',
-        port: 17_789,
+        kind: 'unix',
+        path: path.join(getLocalDaemonRunDir('local'), 'lody-oss-agent-host.sock'),
       });
     }
   );

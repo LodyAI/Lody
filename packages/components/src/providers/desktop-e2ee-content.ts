@@ -2,9 +2,16 @@ import { e2eeAccessLoss, type E2eeAccessLoss } from '../lib/e2ee-member-removal'
 import { clientLossEffects } from '../lib/e2ee-client-loss-effects';
 import { personalHostFailureCode } from '../lib/e2ee-control-failure';
 import type { PayloadProtectionProvider } from '@loro-dev/streams-crdt';
-import type { E2eeRuntimeStatus, E2eeWorkspaceRuntime } from '@lody/platform';
-import { createLoroStreamsTokenProviderLegacy, LoroStreamsTokenRequestSchema } from '@lody/shared';
+import type { E2eeContentRoom, E2eeRuntimeStatus, E2eeWorkspaceRuntime } from '@lody/platform';
 import {
+  createLoroStreamsTokenProviderLegacy,
+  getLoroSessionHistoryStreamId,
+  LoroStreamsTokenRequestSchema,
+  type SessionId,
+  type WorkspaceId,
+} from '@lody/shared';
+import {
+  encryptedRoostHistoryRoom,
   encryptedWorkspaceNamespace,
   encryptedWorkspaceResolver,
   createWorkspaceEpochTransitionLegacy,
@@ -89,11 +96,20 @@ export function createE2eeContent(input: {
   /** Credential-authenticated member removal or revocation of this device. */
   onMemberRemoved?: (reason: E2eeAccessLoss) => void;
   onPhase?: (phase: WorkspaceEpochPhase) => void;
+  /** A timed-out key installation settled; the owner runs a fresh refresh/transition. */
+  onLateInstallation?: () => void;
+  /** Optional token prefetched in parallel with native.open; still validated here after open. */
+  prefetchedStreamsToken?: Promise<Awaited<
+    ReturnType<E2eeWorkspaceRuntime['contentStreamsToken']>
+  > | null>;
 }) {
   if (!/^[0-9a-f]{64}$/.test(input.genesisHash)) throw new Error('e2ee_invalid_genesis');
+  let prefetchedToken = input.prefetchedStreamsToken;
   let bucketId: string | null = null;
   let statusEpoch = input.epoch;
+  let statusRotationRequired = Boolean(input.rotationRequired);
   let currentKeyMissing = false;
+  let pendingSealKeyUpdate = false;
   let lost: E2eeAccessLoss | null = null,
     closed = false;
   // Close and access loss abort a pending key wait; the room never outlives its owner.
@@ -111,9 +127,9 @@ export function createE2eeContent(input: {
     const reason = e2eeAccessLoss(error);
     if (!reason) return false;
     if (!lost) {
-      setMemberRole(null);
       lost = reason;
       stopped.abort(new Error('e2ee_closed'));
+      setMemberRole(null);
       try {
         input.onMemberRemoved?.(reason);
       } catch {
@@ -159,10 +175,13 @@ export function createE2eeContent(input: {
       try {
         // Both hosts receive and install only this device's key; omitted options would
         // skip the key round on a portable host.
-        await untilAborted(input.runtime.refresh(input.workspaceId, { keyMode: 'receive' }), [
-          stopped.signal,
-          deadline.signal,
-        ]);
+        const refreshed = await untilAborted(
+          input.runtime.refresh(input.workspaceId, { keyMode: 'receive' }),
+          [stopped.signal, deadline.signal]
+        );
+        if (refreshed && !closed && !lost) {
+          updateStatus(refreshed);
+        }
       } catch (error) {
         if (observeRemoval(error) || stopped.signal.aborted || deadline.signal.aborted) throw error;
         // A failed round can still have installed the key (e.g. from a staged
@@ -175,26 +194,65 @@ export function createE2eeContent(input: {
       reception = undefined;
     }));
   const tokens = new Set<ReturnType<typeof createLoroStreamsTokenProviderLegacy>>();
+  const epochReadyListeners = new Set<() => void>();
+  const notifyEpochReady = () => {
+    for (const listener of [...epochReadyListeners]) {
+      try {
+        listener();
+      } catch {
+        /* Observational only. */
+      }
+    }
+  };
+  let sawPendingOpen = false;
+  let lastPhase: WorkspaceEpochPhase | 'initial-non-ready' = input.rotationRequired
+    ? 'initial-non-ready'
+    : 'ready';
+  let lastReadyEpoch = input.epoch;
   const transition = createWorkspaceEpochTransitionLegacy({
     epoch: input.epoch,
     rotationRequired: input.rotationRequired,
     onPhase: (phase) => {
-      if (phase === 'ready') for (const token of tokens) token.invalidate();
+      const previousPhase = lastPhase;
+      lastPhase = phase;
+      const currentEpoch = transition.epoch();
+      if (phase === 'ready' && (previousPhase !== 'ready' || currentEpoch !== lastReadyEpoch)) {
+        lastReadyEpoch = currentEpoch;
+        sawPendingOpen = false;
+        for (const token of tokens) token.invalidate();
+        notifyEpochReady();
+      }
       input.onPhase?.(phase);
       if (phase !== 'ready' && phase !== 'closed') input.onKeyUpdateRequired?.();
+    },
+    onLateInstallation: () => {
+      if (closed || lost) return;
+      if (input.onLateInstallation) {
+        input.onLateInstallation();
+        return;
+      }
+      if (transition.needsUpdate() && typeof input.runtime.status === 'function') {
+        void transition
+          .transition({
+            install: () => input.runtime.status(input.workspaceId),
+          })
+          .catch(() => {});
+      }
     },
   });
   // Display gate only. Missing or unverified roles read as `read`; the receiving
   // machine still applies its own ledger check to every signed request.
   let memberRole: E2eeRuntimeStatus['memberRole'] = null;
+  let notifiedMemberRole: E2eeRuntimeStatus['memberRole'] = null;
   const roleListeners = new Set<() => void>();
   const verifiedMemberRole = () => (!closed && !lost ? (memberRole ?? null) : null);
   const codeCollabRole = (): 'read' | 'write' =>
     !closed && !lost && memberRole && memberRole !== 'guest' ? 'write' : 'read';
   const setMemberRole = (next: E2eeRuntimeStatus['memberRole']) => {
-    const before = verifiedMemberRole();
     memberRole = next;
-    if (verifiedMemberRole() === before) return;
+    const effective = verifiedMemberRole();
+    if (effective === notifiedMemberRole) return;
+    notifiedMemberRole = effective;
     for (const listener of [...roleListeners]) {
       try {
         listener();
@@ -203,6 +261,18 @@ export function createE2eeContent(input: {
       }
     }
   };
+  const settleTransition = (status: {
+    epoch: number;
+    rotationRequired: boolean;
+    hasCurrentKey: true;
+  }) => {
+    if (closed || lost || !transition.needsUpdate()) return;
+    void transition
+      .transition({
+        install: async () => status,
+      })
+      .catch(() => {});
+  };
   const updateStatus = (status: {
     epoch: number;
     rotationRequired: boolean;
@@ -210,13 +280,146 @@ export function createE2eeContent(input: {
     memberRole?: E2eeRuntimeStatus['memberRole'];
   }) => {
     if (closed) return;
+    const wasKeyMissing = currentKeyMissing;
+    const previousStatusEpoch = statusEpoch;
     if (status.epoch >= statusEpoch) {
       statusEpoch = status.epoch;
+      statusRotationRequired = status.rotationRequired;
       currentKeyMissing = status.hasCurrentKey === false;
     }
     setMemberRole(status.memberRole ?? null);
+    const epochBeforeObserve = lastReadyEpoch;
+    const phaseBeforeObserve = lastPhase;
     transition.observe({ ...status, hasCurrentKey: status.hasCurrentKey ?? false });
-    if (transition.needsUpdate()) input.onKeyUpdateRequired?.();
+    const shouldSettleTransition =
+      !lost &&
+      !currentKeyMissing &&
+      status.hasCurrentKey === true &&
+      transition.needsUpdate() &&
+      (transition.phase() === 'waiting-key' || transition.phase() === 'failed');
+    if (shouldSettleTransition) {
+      settleTransition({
+        epoch: status.epoch,
+        rotationRequired: status.rotationRequired,
+        hasCurrentKey: true,
+      });
+    } else if (transition.needsUpdate()) {
+      input.onKeyUpdateRequired?.();
+    }
+    if (
+      (wasKeyMissing || sawPendingOpen) &&
+      status.hasCurrentKey === true &&
+      status.epoch >= previousStatusEpoch &&
+      transition.phase() === 'ready' &&
+      phaseBeforeObserve === 'ready' &&
+      lastReadyEpoch === epochBeforeObserve
+    ) {
+      sawPendingOpen = false;
+      notifyEpochReady();
+    }
+  };
+  const createRoomProvider = (room: E2eeContentRoom): PayloadProtectionProvider =>
+    transition.provider(
+      (epoch) =>
+        ({
+          maxSealOverheadBytes: 4096,
+          seal: async (request) => {
+            if (lost) return Promise.reject(new Error(lost));
+            if (room.kind === 'roost' && request.context.kind === 'snapshot') {
+              return Promise.reject(new Error('e2ee_invalid-input'));
+            }
+            const header = new Uint8Array([request.context.kind === 'snapshot' ? 4 : 3]);
+            const additionalData = request.additionalData(header);
+            const seal = () =>
+              input.runtime.seal(input.workspaceId, {
+                epoch,
+                room,
+                context: request.context,
+                plaintext: request.plaintext,
+                additionalData,
+              });
+            try {
+              const value = await (effects ? effects.track('write', seal) : seal());
+              if (
+                currentKeyMissing ||
+                pendingSealKeyUpdate ||
+                transition.needsUpdate() ||
+                transition.phase() !== 'ready'
+              ) {
+                pendingSealKeyUpdate = false;
+                try {
+                  input.onKeyUpdateRequired?.('seal-complete');
+                } catch {
+                  /* A notice cannot turn a completed save into a failure. */
+                }
+              }
+              if (!closed && !lost && !currentKeyMissing && transition.needsUpdate()) {
+                settleTransition({
+                  epoch: statusEpoch,
+                  rotationRequired: statusRotationRequired,
+                  hasCurrentKey: true,
+                });
+              }
+              return value;
+            } catch (error) {
+              if (
+                !closed &&
+                !lost &&
+                !e2eeAccessLoss(error) &&
+                ((error instanceof Error &&
+                  /^(?:Error invoking remote method 'e2ee[.:]seal': Error: )?e2ee_key-update-required$/.test(
+                    error.message
+                  )) ||
+                  (typeof error === 'object' &&
+                    error !== null &&
+                    'code' in error &&
+                    error.code === 'key-update-required'))
+              ) {
+                pendingSealKeyUpdate = true;
+                try {
+                  input.onKeyUpdateRequired?.('seal');
+                } catch {
+                  /* Observation must not replace the failed save or alter its retry. */
+                }
+                if (typeof input.runtime.refresh === 'function') {
+                  void receiveKey().catch(() => {});
+                }
+              }
+              throw error;
+            }
+          },
+          open: async (request) => {
+            if (room.kind === 'roost' && request.context.kind === 'snapshot') {
+              return Promise.reject(new Error('e2ee_invalid-input'));
+            }
+            const open = () => input.runtime.openContent(input.workspaceId, { room, ...request });
+            const read = () => (effects ? effects.track('read', open) : open());
+            try {
+              return await read();
+            } catch (error) {
+              // Only verified missing-key answers wait; all other failures stay terminal.
+              if (closed || lost || !keyPending(error)) throw error;
+              await receiveKey();
+              assertOpen();
+              try {
+                return await read();
+              } catch (retryError) {
+                if (!closed && !lost && keyPending(retryError)) {
+                  sawPendingOpen = true;
+                }
+                throw retryError;
+              }
+            }
+          },
+        }) satisfies PayloadProtectionProvider
+    );
+  const resolveRoost = (sessionId: SessionId): PayloadProtectionProvider => {
+    const workspaceId = input.workspaceId as WorkspaceId;
+    encryptedRoostHistoryRoom(workspaceId, sessionId);
+    return createRoomProvider({
+      kind: 'roost',
+      streamId: getLoroSessionHistoryStreamId(workspaceId, sessionId),
+    });
   };
   const content: WorkspaceStreamsContent = {
     mode: 'protected',
@@ -229,75 +432,7 @@ export function createE2eeContent(input: {
       minBytesSinceRemoteSnapshot: 1024 * 1024,
       maxBytesSinceRemoteSnapshot: 4 * 1024 * 1024,
     },
-    resolve: encryptedWorkspaceResolver(input.workspaceId, (room) =>
-      transition.provider(
-        (epoch) =>
-          ({
-            maxSealOverheadBytes: 4096,
-            seal: async (request) => {
-              if (lost) return Promise.reject(new Error(lost));
-              const header = new Uint8Array([request.context.kind === 'snapshot' ? 4 : 3]);
-              const additionalData = request.additionalData(header);
-              const seal = () =>
-                input.runtime.seal(input.workspaceId, {
-                  epoch,
-                  room,
-                  context: request.context,
-                  plaintext: request.plaintext,
-                  additionalData,
-                });
-              try {
-                const value = await (effects ? effects.track('write', seal) : seal());
-                if (currentKeyMissing) {
-                  try {
-                    input.onKeyUpdateRequired?.('seal-complete');
-                  } catch {
-                    /* A notice cannot turn a completed save into a failure. */
-                  }
-                }
-                return value;
-              } catch (error) {
-                if (
-                  !closed &&
-                  !lost &&
-                  !e2eeAccessLoss(error) &&
-                  ((error instanceof Error &&
-                    /^(?:Error invoking remote method 'e2ee[.:]seal': Error: )?e2ee_key-update-required$/.test(
-                      error.message
-                    )) ||
-                    (typeof error === 'object' &&
-                      error !== null &&
-                      'code' in error &&
-                      error.code === 'key-update-required')) &&
-                  currentKeyMissing &&
-                  transition.needsUpdate()
-                ) {
-                  try {
-                    input.onKeyUpdateRequired?.('seal');
-                  } catch {
-                    /* Observation must not replace the failed save or alter its retry. */
-                  }
-                }
-                throw error;
-              }
-            },
-            open: async (request) => {
-              const open = () => input.runtime.openContent(input.workspaceId, { room, ...request });
-              const read = () => (effects ? effects.track('read', open) : open());
-              try {
-                return await read();
-              } catch (error) {
-                // Only the host's verified missing-key answer waits; every other
-                // failure, including access loss, keeps its terminal meaning.
-                if (closed || lost || !keyPending(error)) throw error;
-                await receiveKey();
-                assertOpen();
-                return read();
-              }
-            },
-          }) satisfies PayloadProtectionProvider
-      )
-    ),
+    resolve: encryptedWorkspaceResolver(input.workspaceId, (room) => createRoomProvider(room)),
   };
   const makeTokenProvider = (signal: AbortSignal, rpcOnly = false) => {
     assertOpen();
@@ -325,17 +460,25 @@ export function createE2eeContent(input: {
         const request = LoroStreamsTokenRequestSchema.parse(JSON.parse(String(init?.body)));
         if (request.workspaceId !== input.workspaceId)
           throw new Error('e2ee_content_configuration');
-        const response = await untilAborted(
-          (rpcOnly
-            ? input.runtime.contentStreamsToken(input.workspaceId, request.rejectedToken, true)
-            : input.runtime.contentStreamsToken(input.workspaceId, request.rejectedToken)
-          ).catch((error) => {
-            // Access loss stays observed even when this request was abandoned.
-            observeRemoval(error);
-            throw error;
-          }),
-          [signal, init?.signal]
-        );
+        const prefetched =
+          !rpcOnly && !request.rejectedToken && prefetchedToken ? prefetchedToken : undefined;
+        if (prefetched) prefetchedToken = undefined;
+        const prefetchedResponse = prefetched
+          ? await untilAborted(prefetched, [signal, init?.signal])
+          : null;
+        const response =
+          prefetchedResponse ??
+          (await untilAborted(
+            (rpcOnly
+              ? input.runtime.contentStreamsToken(input.workspaceId, request.rejectedToken, true)
+              : input.runtime.contentStreamsToken(input.workspaceId, request.rejectedToken)
+            ).catch((error) => {
+              // Access loss stays observed even when this request was abandoned.
+              observeRemoval(error);
+              throw error;
+            }),
+            [signal, init?.signal]
+          ));
         assertActive();
         if (
           !response.bucketId ||
@@ -379,9 +522,9 @@ export function createE2eeContent(input: {
     phase: transition.phase,
     needsUpdate: transition.needsUpdate,
     close: () => {
-      setMemberRole(null);
       closed = true;
       stopped.abort(new Error('e2ee_closed'));
+      setMemberRole(null);
       return transition.close();
     },
     e2ee: {
@@ -394,6 +537,12 @@ export function createE2eeContent(input: {
         input.runtime.prepareDispatch &&
         input.runtime.acceptDispatchResponse
       ),
+      admitSend: async () => {
+        const halted = input.runtime.upgradeHalt
+          ? await input.runtime.upgradeHalt(input.workspaceId)
+          : ((await input.runtime.status(input.workspaceId)).upgradeRequiredAt ?? null);
+        if (halted !== null) throw new Error('e2ee_upgrade-required');
+      },
       attachmentToken: () =>
         withinContent(async () => {
           if (lost || transition.phase() === 'closed') throw new Error('e2ee_closed');
@@ -444,6 +593,25 @@ export function createE2eeContent(input: {
           input.runtime.signScheduleDeclaration!(input.workspaceId, document, manualRunKey)
         );
       },
+      signForkClaimResolution: (args: {
+        readonly targetMachineDeviceIdHex: string;
+        readonly conflictSignerDeviceIdHex: string;
+        readonly conflictPosition: number;
+        readonly localHeadHex: string;
+        readonly claimedHeadHex: string;
+        readonly requestIdHex?: string;
+      }) => {
+        if (!input.runtime.signForkClaimResolution)
+          return Promise.reject(new Error('e2ee_rpc_unavailable'));
+        return withinContent(() => input.runtime.signForkClaimResolution!(input.workspaceId, args));
+      },
+      signPermissionResponse: (
+        args: Parameters<NonNullable<E2eeWorkspaceRuntime['signPermissionResponse']>>[1]
+      ) => {
+        if (!input.runtime.signPermissionResponse)
+          return Promise.reject(new Error('e2ee_signature_unavailable'));
+        return withinContent(() => input.runtime.signPermissionResponse!(input.workspaceId, args));
+      },
       acceptDispatchResponse: (
         machineId: string,
         args: import('@lody/shared/e2ee-rpc').E2eeDispatchInput,
@@ -493,7 +661,16 @@ export function createE2eeContent(input: {
           };
         },
       },
+      epochReady: {
+        subscribe: (listener: () => void) => {
+          epochReadyListeners.add(listener);
+          return () => {
+            epochReadyListeners.delete(listener);
+          };
+        },
+      },
       bucketId: () => bucketId,
+      resolveRoost,
       createTokenProvider: (signal: AbortSignal) => makeTokenProvider(signal),
       createRpcTokenProvider: (signal: AbortSignal) => makeTokenProvider(signal, true),
     },

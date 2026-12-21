@@ -1,6 +1,6 @@
 # 宿主身份密钥生命周期
 
-Status: draft
+Status: approved · [批准记录](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#后量子签名与带检查点账本白皮书-021)
 Translation: current
 
 [English](host-identity-keys.md)
@@ -8,8 +8,8 @@ Translation: current
 桌面关闭后，CLI 可能继续运行。两者使用独立的个人与机器身份，后台任务不能取得个人管理密钥。
 可信宿主绑定账号和设备，只开放明确用途的操作。登录成功不代表持有设备密钥。
 
-第一份接口只负责明确创建身份，或按预期 Ed25519/X25519 公钥读取已有身份。
-创建只能新增，随后重新读取并核对两份公钥。缺失时不得生成替代身份。
+第一份接口只负责明确创建身份，或按预期公钥读取已有身份。
+创建只能新增，随后重新读取并核对每一份公钥。缺失时不得生成替代身份。
 写入结果不确定时必须核对，包括写入后取消的情况。可读取已有公钥来核对，但不因此登记或授权
 设备。失败保留已有材料，不静默改存裸钥文件。
 认证失败不能唯一证明锁定、拒绝或损坏；没有更强证据时，错误原因保留未知。
@@ -24,5 +24,8 @@ Translation: current
 ## 证据和后续工作
 
 [包契约与原生验证](../packages/platform/README.md)。
-macOS 只验证隔离原生存储与软件密码学。正式 macOS 接线等待密码学契约与签名宿主验证。
+macOS 只验证隔离原生存储与软件密码学。
+接口的公钥身份（`HostPublicKeys`）仍是一对 Ed25519/X25519 公钥，早于[白皮书 0.21](e2ee/whitepaper.zh.md#2-密钥体系) 的设备密钥组：
+X-Wing 加密密钥、ECDSA-P384 设备签名密钥、ML-DSA-65 + ECDSA-P384 控制密钥和 Ed25519 传输密钥。
+正式 macOS 接线等待密码学契约与签名宿主验证。
 Windows/Linux、Web、iOS 和 Android 需要独立适配和真机证据。

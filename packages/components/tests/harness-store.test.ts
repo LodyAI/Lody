@@ -2,17 +2,16 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   harness,
-  effectiveConfig,
-  overriddenKeys,
   getHarness,
+  isDeviceSetupDone,
+  deviceSetupStep,
 } from '../src/components/harness/store';
-import { MODELS } from '../src/components/harness/catalog';
+import { applySorbetHostSettingsPatch } from '../src/queries/sorbet';
 
 /**
- * The harness config model: one shared profile, per-device overrides that fall
- * away when they match the profile, and model picks that stay valid after a
- * provider is disconnected. A device that keeps a stale override, or a model id
- * whose provider is gone, is what these cases exist to catch.
+ * The harness local preference store: active machine selection and per-device
+ * setup progress persisted in localStorage, without persisting live machine
+ * inventories or shared multi-device profile overrides.
  */
 beforeEach(() => {
   window.localStorage.clear();
@@ -20,77 +19,19 @@ beforeEach(() => {
 });
 
 describe('harness store', () => {
-  it('selects a machine and remembers which profile values were set for all devices', () => {
+  it('selects a machine and clears setup progress when a departed machine is forgotten', () => {
     harness.select('machine-a');
     expect(getHarness().activeDevice).toBe('machine-a');
-    expect(getHarness().profileKeys ?? []).toEqual([]);
-
-    harness.setProfileDefault('autonomy', 'auto');
-    harness.setProfileDefault('autonomy', 'ask');
-    // Only keys set through the profile can mark a device as differing.
-    expect(getHarness().profileKeys).toEqual(['autonomy']);
-    expect(getHarness().profile.autonomy).toBe('ask');
-  });
-
-  it('keeps a device override only while it differs from the profile', () => {
-    const id = 'machine-a';
-    harness.select(id);
-    harness.set({ device: id }, 'autonomy', 'auto');
-    expect(overriddenKeys(getHarness(), id)).toEqual(['autonomy']);
-
-    // Writing the profile's own value back is not an override.
-    harness.set({ device: id }, 'autonomy', getHarness().profile.autonomy);
-    expect(overriddenKeys(getHarness(), id)).toEqual([]);
-    expect(effectiveConfig(getHarness(), id).autonomy).toBe(getHarness().profile.autonomy);
-  });
-
-  it('applies a profile edit to a device that overrides something else', () => {
-    const id = 'machine-a';
-    harness.select(id);
-    harness.set({ device: id }, 'autonomy', 'auto');
-    harness.set('profile', 'network', 'on');
-
-    const config = effectiveConfig(getHarness(), id);
-    expect(config.network).toBe('on');
-    expect(config.autonomy).toBe('auto');
-
-    harness.resetOverride(id, ['autonomy']);
-    expect(effectiveConfig(getHarness(), id).autonomy).toBe(getHarness().profile.autonomy);
-  });
-
-  it('replaces a model whose provider leaves the machine read', () => {
-    const anthropicModel = MODELS.find((model) => model.provider === 'anthropic')!;
-    // What the machine reported last: anthropic had a key, now it is gone.
-    harness.applyRemote({
-      credentials: {
-        anthropic: {
-          provider: 'anthropic',
-          method: 'key',
-          account: 'API key',
-          addedAt: Date.now(),
-        },
-      },
-      customs: [],
-      status: 'ready',
-    });
-    harness.set('profile', 'mainModel', anthropicModel.id);
-
-    harness.applyRemote({ credentials: {}, customs: [], status: 'ready' });
-
-    const config = getHarness().profile;
-    // The machine no longer reports the provider, so the pick clears instead
-    // of pointing at a model the agent cannot serve.
-    expect(config.mainModel).toBe('');
-  });
-
-  it('drops the overrides of a departed machine and selects another', () => {
-    harness.select('machine-a');
-    harness.set({ device: 'machine-b' }, 'autonomy', 'auto');
+    harness.step(2, 'machine-b');
+    expect(deviceSetupStep(getHarness(), 'machine-b')).toBe(2);
 
     harness.forgetDevice('machine-b');
 
     expect(getHarness().activeDevice).toBe('machine-a');
-    expect(getHarness().overrides).not.toHaveProperty('machine-b');
+    expect(getHarness().deviceSetup).not.toHaveProperty('machine-b');
+
+    harness.forgetDevice('machine-a');
+    expect(getHarness().activeDevice).toBeNull();
   });
 
   it('persists the selection so a reload keeps the harness', async () => {
@@ -102,4 +43,54 @@ describe('harness store', () => {
     // Machine-owned lists are a live view, never persisted.
     expect(stored.devices).toBeUndefined();
   });
+});
+
+it('merges and clears Host settings patches identically to the daemon store', () => {
+  const initial = {
+    sandboxMode: 'workspace-write' as const,
+    network: {
+      mode: 'allowlist' as const,
+      allowedDomains: ['api.example.com'],
+      allowLocalBinding: true,
+    },
+    defaultModel: { providerId: 'anthropic', modelId: 'claude-sonnet' },
+    approvalReviewer: { providerId: 'anthropic', modelId: 'claude-haiku' },
+    defaultChildModel: { providerId: 'openai', modelId: 'gpt-5-mini' },
+    harnessFeedback: { enabled: false },
+    tools: { edit: { mode: 'exact' as const } },
+  };
+  const updated = applySorbetHostSettingsPatch(initial, {
+    sandboxMode: 'workspace-read',
+    defaultModel: null,
+    approvalReviewer: null,
+    defaultChildModel: null,
+    harnessFeedback: { enabled: true },
+    tools: { edit: { mode: 'anchored' } },
+  });
+  expect(updated.sandboxMode).toBe('workspace-read');
+  expect(updated.defaultModel).toBeUndefined();
+  expect(updated.approvalReviewer).toBeUndefined();
+  expect(updated.defaultChildModel).toBeUndefined();
+  expect(updated.harnessFeedback).toEqual({ enabled: true });
+  expect(updated.tools).toEqual({ edit: { mode: 'anchored' } });
+  expect(updated.network).toEqual(initial.network);
+});
+
+it('tracks setup wizard progress per device so adding a second machine still runs setup', () => {
+  harness.select('machine-a');
+  expect(isDeviceSetupDone(getHarness(), 'machine-a')).toBe(false);
+  expect(deviceSetupStep(getHarness(), 'machine-a')).toBe(0);
+
+  harness.step(2, 'machine-a');
+  expect(deviceSetupStep(getHarness(), 'machine-a')).toBe(2);
+  harness.finish('machine-a');
+  expect(isDeviceSetupDone(getHarness(), 'machine-a')).toBe(true);
+
+  harness.select('machine-b');
+  expect(isDeviceSetupDone(getHarness(), 'machine-b')).toBe(false);
+  expect(deviceSetupStep(getHarness(), 'machine-b')).toBe(0);
+
+  harness.step(1, 'machine-b');
+  expect(deviceSetupStep(getHarness(), 'machine-b')).toBe(1);
+  expect(isDeviceSetupDone(getHarness(), 'machine-a')).toBe(true);
 });

@@ -8,7 +8,7 @@ import { expect, it } from 'vitest';
 import vector from './hpke-vector.json';
 
 it.each(['chromium', 'webkit'] as const)(
-  'bundles without Node and runs with unavailable native curves/WASM in %s',
+  'bundles without Node, runs with unavailable native curves, and fails closed without WASM in %s',
   async (engine) => {
     const bundled = await build({
       entryPoints: [fileURLToPath(new URL('./browser/crypto-entry.ts', import.meta.url))],
@@ -29,9 +29,14 @@ it.each(['chromium', 'webkit'] as const)(
     const directory = await mkdtemp(join(tmpdir(), 'lody-browser-crypto-'));
     const browser = await (engine === 'chromium' ? chromium : webkit).launch();
     try {
-      const page = await browser.newPage();
-      await page.addInitScript(() => {
-        Object.defineProperty(globalThis, 'WebAssembly', { value: undefined });
+      const file = join(directory, 'index.html');
+      await writeFile(
+        file,
+        '<!doctype html><meta charset="utf-8"><script>' +
+          bundled.outputFiles[0]!.text.replaceAll('</script', '<\\/script') +
+          '</script>'
+      );
+      const disableNativeCurves = () => {
         const unsupported = () =>
           Promise.reject(new DOMException('unsupported', 'NotSupportedError'));
         const proto = SubtleCrypto.prototype;
@@ -54,29 +59,49 @@ it.each(['chromium', 'webkit'] as const)(
             return unsupported();
           return Reflect.apply(nativeSign, this, args);
         };
-      });
-      const file = join(directory, 'index.html');
-      await writeFile(
-        file,
-        '<!doctype html><meta charset="utf-8"><script>' +
-          bundled.outputFiles[0]!.text.replaceAll('</script', '<\\/script') +
-          '</script>'
-      );
-      await page.goto(pathToFileURL(file).href);
-      const result = await page.evaluate(() =>
+      };
+
+      const wasmPage = await browser.newPage();
+      await wasmPage.addInitScript(disableNativeCurves);
+      await wasmPage.goto(pathToFileURL(file).href);
+      const wasmResult = await wasmPage.evaluate(() =>
         (
           globalThis as unknown as {
             BrowserCryptoFixture: { runBrowserCrypto(): Promise<unknown> };
           }
         ).BrowserCryptoFixture.runBrowserCrypto()
       );
-      expect(result).toEqual({
-        wasm: false,
-        signatureValid: true,
+      expect(wasmResult).toEqual({
+        xwingWasm: true,
+        wasmCryptoAvailable: true,
+        publicKeyValid: true,
         original: vector.epoch.pt,
         roundtrip: vector.epoch.pt,
         wrongAadRejected: true,
       });
+      await wasmPage.close();
+
+      const noWasmPage = await browser.newPage();
+      await noWasmPage.addInitScript(disableNativeCurves);
+      await noWasmPage.addInitScript(() => {
+        Object.defineProperty(globalThis, 'WebAssembly', { value: undefined });
+      });
+      await noWasmPage.goto(pathToFileURL(file).href);
+      const noWasmResult = await noWasmPage.evaluate(() =>
+        (
+          globalThis as unknown as {
+            BrowserCryptoFixture: { runBrowserCryptoWithoutWasm(): Promise<unknown> };
+          }
+        ).BrowserCryptoFixture.runBrowserCryptoWithoutWasm()
+      );
+      expect(noWasmResult).toEqual({
+        xwingWasm: false,
+        wasmCryptoAvailable: false,
+        importErrorCode: 'wasm-unavailable',
+        sealErrorCode: 'native-unavailable',
+        publicKeyValid: true,
+      });
+      await noWasmPage.close();
     } finally {
       await browser.close();
       await rm(directory, { recursive: true, force: true });

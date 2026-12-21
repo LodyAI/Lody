@@ -22,6 +22,8 @@ export function McpAuthenticationView({
   client,
   onClientChange,
   onAction,
+  callback,
+  machineName,
 }: {
   status?: McpAuthenticationResult;
   disabled?: boolean;
@@ -31,9 +33,17 @@ export function McpAuthenticationView({
   client: { id: string; secret: string };
   onClientChange: (value: { id: string; secret: string }) => void;
   onAction: (action: 'authorize' | 'check' | 'cancel' | 'signout') => void;
+  callback?: {
+    value: string;
+    rejected: boolean;
+    onChange: (value: string) => void;
+    onSubmit: () => void;
+  };
+  machineName?: string;
 }) {
   const { t } = useTranslation();
   const clientField = useId();
+  const signedIn = status?.status === 'authorized' && status.hasCredentials;
   const canAuthorize =
     status?.reason === 'oauth_required' ||
     status?.reason === 'expired' ||
@@ -60,7 +70,13 @@ export function McpAuthenticationView({
                   ? 'stdio'
                   : (status?.status ?? 'unknown');
   return (
-    <Section title={t('settings.mcp.authentication.title')}>
+    <Section
+      title={
+        machineName
+          ? t('settings.mcp.authentication.titleForMachine', { machine: machineName })
+          : t('settings.mcp.authentication.title')
+      }
+    >
       <div aria-live="polite">{t(`settings.mcp.authentication.${message}`)}</div>
       <div {...stylex.props(styles.actions)}>
         {busy ? <Spinner size="small" /> : null}
@@ -81,10 +97,15 @@ export function McpAuthenticationView({
                 <Button
                   type="button"
                   size="small"
+                  variant={signedIn ? 'secondary' : undefined}
                   disabled={disabled || busy || !available}
                   onClick={() => onAction('authorize')}
                 >
-                  {t('settings.mcp.authentication.authorize')}
+                  {t(
+                    signedIn
+                      ? 'settings.mcp.authentication.reauthorize'
+                      : 'settings.mcp.authentication.authorize'
+                  )}
                 </Button>
               ) : (
                 <Button
@@ -106,12 +127,51 @@ export function McpAuthenticationView({
                 disabled={busy || disabled || !available}
                 onClick={() => onAction('signout')}
               >
-                {t('settings.mcp.authentication.signout')}
+                {machineName
+                  ? t('settings.mcp.authentication.signoutMachine', { machine: machineName })
+                  : t('settings.mcp.authentication.signout')}
               </Button>
             ) : null}
           </>
         )}
       </div>
+      {waiting && callback ? (
+        <Field
+          htmlFor={`${clientField}-callback`}
+          label={t('settings.mcp.authentication.callbackLabel')}
+          hint={t(
+            callback.rejected
+              ? 'settings.mcp.authentication.callbackRejected'
+              : 'settings.mcp.authentication.callbackHint'
+          )}
+        >
+          <div {...stylex.props(styles.actions)}>
+            <Input
+              id={`${clientField}-callback`}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="http://127.0.0.1:…/callback?code=…"
+              value={callback.value}
+              onChange={(event) => callback.onChange(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  callback.onSubmit();
+                }
+              }}
+            />
+            <Button
+              type="button"
+              size="small"
+              variant="secondary"
+              disabled={busy || !callback.value.trim()}
+              onClick={callback.onSubmit}
+            >
+              {t('settings.mcp.authentication.callbackSubmit')}
+            </Button>
+          </div>
+        </Field>
+      ) : null}
       {httpControls ? (
         <CollapsibleSection title={t('settings.mcp.authentication.client')}>
           <Field htmlFor={`${clientField}-id`} label={t('settings.mcp.authentication.clientId')}>

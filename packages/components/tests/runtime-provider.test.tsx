@@ -1,4 +1,9 @@
 // @vitest-environment jsdom
+import { atom, createStore, Provider } from 'jotai';
+import { createHash, webcrypto } from 'node:crypto';
+import { LoroStreamsMachineRpcClient } from '@lody/loro-streams-rpc';
+import type { SessionAccessPort, SessionAccessView } from '@lody/platform';
+import type { MachineId, SessionId, WorkspaceId } from '@lody/shared';
 import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
 import {
   authorizePlaintextAttachmentUpload,
@@ -6,13 +11,16 @@ import {
 } from '../src/lib/attachment-workspace-access';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import {
+  encryptedLocalInstance,
   encryptedLocalNamespace,
   retainEncryptedLocalIdentity,
   readEncryptedLocalIdentity,
 } from '../src/lib/e2ee-local-data';
 import { resumeEncryptedWorkspaceCleanup } from '../src/lib/e2ee-member-removal';
+import { encryptedRoostReplicaDbName } from '../src/lib/roost-replica/db-names';
 import { notifyE2eeLedgerChanged } from '../src/providers/e2ee-runtime-notifications';
 
+import { useWorkspaceClientPlugins } from '../src/plugins/client-host-provider';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
@@ -23,7 +31,7 @@ import {
   Outlet,
   RouterProvider,
 } from '@tanstack/react-router';
-import { atom, createStore, Provider } from 'jotai';
+import { developerModeEnabledAtom, internalExtensionsBetaEnabledAtom } from '../src/atoms/settings';
 import {
   afterEach,
   beforeAll,
@@ -54,6 +62,7 @@ const environment = vi.hoisted(() => ({
   workspace: { id: 'local:workspace', slug: 'local' } as { id: string; slug: string } | null,
   session: undefined as unknown as MutableStore<PlatformSessionState>,
   workspaces: undefined as unknown as MutableStore<WorkspacesState>,
+  sessionAccess: undefined as SessionAccessPort | undefined,
   transportFailure: undefined as Error | undefined,
 }));
 // Only the remote I/O is replaced below. The login regression mounts the real
@@ -94,6 +103,7 @@ vi.mock('../src/providers/workspace-prompt-suggestions', () => ({
 vi.mock('@lody/loro-streams-rpc', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@lody/loro-streams-rpc')>()),
   LoroStreamsRpcResponseDispatcher: class {
+    cancelPendingForOwner() {}
     async start() {}
     async stop() {}
   },
@@ -131,14 +141,20 @@ vi.mock('@/atoms', () => ({
   currentWorkspaceSlugAtom: atom<string | null>(null),
   currentWorkspaceIdAtom: atom<string | null>(null),
 }));
-vi.mock('@/atoms/runtime', () => ({
-  authTokenAtom: atom(null),
-  runtimeAtom: atom(null),
-  workspaceRuntimeInitFailureAtom: atom(null),
-  workspaceModeAdmissionRetryAtom: atom(0),
-}));
+vi.mock('@/atoms/runtime', () => {
+  const runtimeAtom = atom(null);
+  return {
+    activeWorkspaceRuntimeAtom: runtimeAtom,
+    authTokenAtom: atom(null),
+    runtimeAtom,
+    workspaceRuntimeInitFailureAtom: atom(null),
+    workspaceModeAdmissionRetryAtom: atom(0),
+  };
+});
 vi.mock('@/atoms/doc-meta', () => ({
   sessionMetaCacheAtom: atom({}),
+  machineMetaAtomFamily: () => atom(null),
+  sessionMetaAtomFamily: () => atom(null),
   docMetaCacheReadyAtom: atom(false),
   clearDocMetaCacheAtom: atom(null, () => {}),
   docMetaSubscriptionAtom: atom(null),
@@ -150,6 +166,7 @@ vi.mock('@/atoms/presence', () => ({
   setLodyPresenceSyncStateAtom: atom(null, () => {}),
 }));
 vi.mock('@/atoms/local-probe', () => ({
+  localMachineIdAtom: atom(null),
   localAgentEnabledAtom: atom(false),
   localProbeAttemptedAtom: atom(false),
   localProbeEffectAtom: atom(null),
@@ -161,6 +178,7 @@ vi.mock('@/atoms/control-connection', () => ({
   browserOnlineAtom: atom(true),
 }));
 vi.mock('@/lib', () => ({ API_BASE_URL: '' }));
+vi.mock('../src/plugins/catalog-subscriber', () => ({ PluginCatalogSubscriber: () => null }));
 vi.mock('@/lib/local-storage-cache', () => ({
   getCachedWorkspaceId: () => environment.cachedWorkspaceId,
 }));
@@ -181,7 +199,8 @@ vi.mock('@lody/platform/react', () => ({
   usePlatform: () => ({
     identity: { session: environment.session },
     sync: { mode: environment.mode },
-    capabilities: new Set(),
+    capabilities: new Set(environment.sessionAccess ? ['teamSharing'] : []),
+    sessionAccess: environment.sessionAccess,
     e2eeWorkspaces: environment.e2eeWorkspaces,
     workspaces: { state: environment.workspaces },
   }),
@@ -200,6 +219,7 @@ vi.mock('../src/components/blocking-wait-placeholder', () => ({
 vi.mock('../src/components/chat/session-pending-sends-host', () => ({
   SessionPendingSendsHost: () => null,
 }));
+vi.mock('@/hooks/use-session-workspace-path', () => ({ useSessionWorkspacePath: () => null }));
 vi.mock('@/providers/create-workspace-runtime', () => ({ createWorkspaceRuntime: vi.fn() }));
 
 import { RuntimeProvider } from '../src/providers/runtime-provider';
@@ -258,11 +278,22 @@ describe('RuntimeProvider warm workspace preparation', () => {
       typeof import('../src/providers/create-workspace-runtime')
     >('../src/providers/create-workspace-runtime');
   }, 0);
-  const render = () =>
+  let pluginOwner: ReturnType<typeof useWorkspaceClientPlugins> = null;
+  function PluginOwnerProbe() {
+    const owner = useWorkspaceClientPlugins();
+    React.useLayoutEffect(() => {
+      pluginOwner = owner;
+    }, [owner]);
+    return null;
+  }
+  const render = (children?: React.ReactNode) =>
     act(async () => {
       root.render(
         <Provider store={store}>
-          <RuntimeProvider>{null}</RuntimeProvider>
+          <RuntimeProvider>
+            <PluginOwnerProbe />
+            {children}
+          </RuntimeProvider>
         </Provider>
       );
     });
@@ -274,6 +305,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
     environment.warm = true;
     environment.electron = true;
     environment.transportFailure = undefined;
+    environment.sessionAccess = undefined;
     actualRuntime = undefined;
     realRuntimeSelected = false;
     environment.mode = 'local';
@@ -329,6 +361,332 @@ describe('RuntimeProvider warm workspace preparation', () => {
     store.set(currentWorkspaceSlugAtom, 'local');
     store.set(currentWorkspaceIdAtom, 'local:workspace');
   }
+
+  it('does not admit extensions until both beta switches are enabled and releases them when the master is off', async () => {
+    ordinaryCloud();
+    store.set(developerModeEnabledAtom, false);
+    store.set(internalExtensionsBetaEnabledAtom, false);
+    await render();
+    expect(pluginOwner).toBeNull();
+    await act(async () => store.set(developerModeEnabledAtom, true));
+    expect(pluginOwner).toBeNull();
+    await act(async () => store.set(internalExtensionsBetaEnabledAtom, true));
+    expect(pluginOwner?.workspaceId).toBe('local:workspace');
+    const prior = pluginOwner!;
+    let registered = false;
+    await act(async () =>
+      prior.update([
+        {
+          workspaceId: prior.workspaceId,
+          sourceKey: 'workspace',
+          pluginId: 'beta-test',
+          digest: 'compiled',
+          enabled: true,
+          dev: {
+            workspaceId: prior.workspaceId,
+            machineId: 'm',
+            owner: false,
+            manifest: { id: 'beta-test', title: 'Beta test', version: '1.0.0' },
+          },
+          registry: () => ({}) as never,
+          definition: {
+            kind: 'client-plugin',
+            register: () => {
+              registered = true;
+              return () => {
+                registered = false;
+              };
+            },
+          },
+        },
+      ])
+    );
+    expect(registered).toBe(true);
+    await act(async () => store.set(internalExtensionsBetaEnabledAtom, false));
+    expect(pluginOwner).toBeNull();
+    expect(registered).toBe(false);
+    await act(async () => store.set(internalExtensionsBetaEnabledAtom, true));
+    expect(pluginOwner?.workspaceId).toBe(prior.workspaceId);
+    await act(async () => store.set(developerModeEnabledAtom, false));
+    expect(pluginOwner).toBeNull();
+    expect(prior.installations()).toEqual([]);
+    expect(store.get(internalExtensionsBetaEnabledAtom)).toBe(true);
+    expect(store.get(runtimeAtom)).toBe(prepared);
+  });
+
+  it('waits for the authenticated machine list before browsing, paging and reading the ordinary remote tree', async () => {
+    realRuntimeSelected = true;
+    ordinaryCloud();
+    environment.electron = false;
+    environment.cachedWorkspaceId = 'cloud-workspace';
+    store.set(currentWorkspaceIdAtom, 'cloud-workspace' as WorkspaceId);
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    vi.stubGlobal('crypto', webcrypto);
+    vi.stubEnv('VITE_CONVEX_SITE_URL', 'https://api.example.test');
+    vi.stubGlobal('fetch', async () =>
+      Response.json({
+        token: 'streams-token',
+        expiresIn: 3600,
+        gatewayBaseUrl: 'https://streams.example.test',
+      })
+    );
+    const machineId = 'remote-machine' as MachineId;
+    const sessionId = 'remote-session' as SessionId;
+    const view = (generation: number): SessionAccessView => ({
+      machineId,
+      canManage: true,
+      readSharedSessionIds: [],
+      codeCollabV3StreamsContext: {
+        hostInstance: 'a'.repeat(32),
+        capabilityGeneration: generation,
+        capabilities: { codeCollabV3StreamsFiles: 1, codeCollabV3StreamsDiff: 1 },
+      },
+    });
+    const firstList = Promise.withResolvers<SessionAccessView[]>();
+    let rows = firstList.promise;
+    let changed = () => {};
+    environment.sessionAccess = {
+      list: () => rows,
+      subscribe: (_id, invalidate) => {
+        changed = invalidate;
+        return () => {
+          changed = () => {};
+        };
+      },
+      read: async () => {
+        throw new Error('no per-machine lookup');
+      },
+      set: async () => {
+        throw new Error('unexpected write');
+      },
+    };
+    const created = Promise.withResolvers<WorkspaceRuntime>();
+    vi.mocked(createWorkspaceRuntime).mockImplementation(async (deps) => {
+      actualRuntime = await actualRuntimeFactory.createWorkspaceRuntime(deps);
+      created.resolve(actualRuntime);
+      return actualRuntime;
+    });
+    const { useCodeCollabSessionFileProvider } =
+      await import('../src/hooks/use-code-collab-session-file-provider');
+    const { useFileWorkspaceTree } = await import('../src/hooks/use-code-session');
+    let provider: ReturnType<typeof useCodeCollabSessionFileProvider>['provider'] = null;
+    const states: string[] = [];
+    function Files() {
+      const result = useCodeCollabSessionFileProvider({
+        sessionId,
+        machineId,
+        workspaceId: 'cloud-workspace',
+        requestedRole: 'write',
+        acquireFileIndex: true,
+        acquireBrowseIndex: true,
+        acquireDiffIndex: false,
+      });
+      const tree = useFileWorkspaceTree(result.provider);
+      React.useLayoutEffect(() => {
+        provider = result.provider;
+        states.push(result.status);
+      });
+      return (
+        <div>
+          {result.status} {result.role} {tree.state.map((item) => item.path).join(',')}
+        </div>
+      );
+    }
+    const client = LoroStreamsMachineRpcClient.prototype;
+    const bytes = Buffer.from('page body');
+    const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}` as const;
+    const start = vi.spyOn(client, 'start').mockResolvedValue(undefined);
+    const query = vi
+      .spyOn(client, 'requestCodeCollabV3Query')
+      .mockImplementation(async ({ params }) => {
+        if (params.kind === 'dir' && params.path === '' && params.rootId === 'main') {
+          const more = params.cursor === 'page2';
+          return {
+            status: 'ok',
+            revision: 'rev',
+            nextCursor: more ? null : 'page2',
+            consistency: 'live',
+            coverage: more ? 'complete' : 'partial',
+            entries: [
+              { name: more ? 'z.txt' : 'a' + params.capabilityGeneration + '.ts', kind: 'file' },
+            ],
+          };
+        }
+        if (params.kind !== 'file' || params.path !== 'z.txt') return null;
+        return {
+          status: 'ok',
+          file: {
+            kind: 'text',
+            handle: 'body',
+            version: 'ver',
+            blockBytes: 65536,
+            rawBytes: bytes.length,
+            digest,
+            format: { encoding: 'utf8', eol: 'lf', bom: false },
+          },
+        };
+      });
+    const readStarted = Promise.withResolvers<void>();
+    const finishRead = Promise.withResolvers<void>();
+    let holdRead = false;
+    const read = vi
+      .spyOn(client, 'requestCodeCollabV3Read')
+      .mockImplementation(async ({ params }) => {
+        if (params.handle !== 'body' || params.offset !== 0) return null;
+        if (holdRead) {
+          readStarted.resolve();
+          await finishRead.promise;
+        }
+        return {
+          status: 'ok',
+          blocks: [
+            {
+              version: 'ver',
+              offset: 0,
+              rawLength: bytes.length,
+              totalBytes: bytes.length,
+              encoding: 'raw',
+              encodedLength: bytes.length,
+              blockDigest: digest,
+              data: bytes.toString('base64'),
+            },
+          ],
+          nextOffset: null,
+        };
+      });
+    try {
+      await render();
+      await act(async () => {
+        await created.promise;
+      });
+      await act(async () => {
+        store.set(authTokenAtom, 'login-token');
+      });
+      await act(async () => {
+        environment.session.set({ status: 'loading', localAccountId: 'local:user' });
+      });
+      await render(<Files />);
+      expect(container.textContent).toContain('checking');
+      const resume = () =>
+        act(async () => {
+          environment.session.set({ status: 'authenticated', user: { id: 'local:user' } });
+        });
+      await resume();
+      expect(states.every((status) => status === 'checking')).toBe(true);
+      const latestList = Promise.withResolvers<SessionAccessView[]>();
+      await act(async () => {
+        rows = latestList.promise;
+        changed();
+        firstList.resolve([view(4)]);
+      });
+      expect(states.every((status) => status === 'checking')).toBe(true);
+      await act(async () => {
+        latestList.resolve([view(1)]);
+      });
+      const current = () => provider!;
+      // Access can be ready while the root directory query is still in flight.
+      async function expectRootPage(path: string) {
+        const loaded = Promise.withResolvers<void>();
+        const unsubscribe = current().subscribeFiles!((files) => {
+          if (files.length > 0) loaded.resolve();
+        });
+        try {
+          await act(async () => loaded.promise);
+          expect(container.textContent).toContain(`ready read ${path}`);
+        } finally {
+          unsubscribe();
+        }
+      }
+      await expectRootPage('a1.ts');
+      const first = current();
+      expect(first.getDirectoryPagingState?.('.')).toMatchObject({ hasMore: true });
+      await act(async () => {
+        await first.loadMoreDirectory?.('.');
+      });
+      expect(container.textContent).toContain('a1.ts,z.txt');
+      expect(first.getDirectoryPagingState?.('.')).toMatchObject({ hasMore: false });
+      expect(
+        await first.openFile('z.txt', {
+          fullEdit: true,
+          previewSignal: new AbortController().signal,
+        })
+      ).toMatchObject({
+        status: 'ready',
+        snapshot: { kind: 'text', text: 'page body' },
+        entry: { readonly: true },
+      });
+      holdRead = true;
+      const obsolete = first.openFile('z.txt', {
+        fullEdit: true,
+        previewSignal: new AbortController().signal,
+      });
+      await readStarted.promise;
+      await act(async () => {
+        rows = Promise.resolve([view(2)]);
+        changed();
+      });
+      finishRead.resolve();
+      expect(await obsolete).toMatchObject({ status: 'unavailable' });
+      await expectRootPage('a2.ts');
+      expect(container.textContent).not.toContain('z.txt');
+      expect(await first.listFiles()).toEqual([]);
+      expect(await first.openFile('z.txt')).toMatchObject({
+        status: 'unavailable',
+        reason: 'metadata-only',
+      });
+      await act(async () => {
+        rows = Promise.reject(new Error('access unavailable'));
+        changed();
+      });
+      expect(container.textContent).toContain('error');
+      expect(provider).toBeNull();
+      await act(async () => {
+        rows = Promise.resolve([view(2)]);
+        changed();
+      });
+      await expectRootPage('a2.ts');
+      await act(async () => {
+        rows = Promise.resolve([]);
+        changed();
+      });
+      expect(container.textContent).toContain('error');
+      expect(provider).toBeNull();
+      await act(async () => {
+        rows = Promise.resolve([view(3)]);
+        changed();
+      });
+      await expectRootPage('a3.ts');
+      for (const revoked of [
+        { ...view(3), canManage: false },
+        { ...view(3), codeCollabV3StreamsContext: undefined },
+        { ...view(3), codeCollabV3StreamsContext: null },
+      ]) {
+        await act(async () => {
+          rows = Promise.resolve([revoked]);
+          changed();
+        });
+        expect(container.textContent).toContain('error');
+        expect(provider).toBeNull();
+        await act(async () => {
+          rows = Promise.resolve([view(3)]);
+          changed();
+        });
+        await expectRootPage('a3.ts');
+      }
+      await act(async () => {
+        environment.session.set({ status: 'loading' });
+      });
+      expect(provider).toBeNull();
+      await resume();
+      await expectRootPage('a3.ts');
+    } finally {
+      finishRead.resolve();
+      start.mockRestore();
+      query.mockRestore();
+      read.mockRestore();
+    }
+  });
 
   it.each(['success', 'transport failure', 'other AbortError', 'same-message Error'] as const)(
     'handles superseded login admission and preserves the new token outcome: %s',
@@ -612,6 +970,80 @@ describe('RuntimeProvider warm workspace preparation', () => {
     );
   });
 
+  it.each(['genesisHash', 'signingPublicKey'] as const)(
+    'retires built-in extension registrations when native %s changes under the same workspace id',
+    async (field) => {
+      store.set(developerModeEnabledAtom, true);
+      store.set(internalExtensionsBetaEnabledAtom, true);
+
+      ordinaryCloud();
+      listEncrypted();
+      const original = {
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: '22'.repeat(32),
+        epoch: 0,
+        hasCurrentKey: true,
+        rotationRequired: false,
+      };
+      let current = original;
+      const replacement = Promise.withResolvers<typeof original>();
+      let opened = false;
+      environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('local:workspace');
+      environment.e2eeWorkspaces!.runtime = {
+        open: async () => {
+          if (opened) return replacement.promise;
+          opened = true;
+          return original;
+        },
+        status: async () => current,
+        refresh: async () => current,
+        close: async () => {},
+      } as unknown as E2eeWorkspaceRuntime;
+      await render();
+      const first = pluginOwner!;
+      expect(first.workspaceId).toBe('local:workspace');
+      const entry: import('../src/plugins/client-host-provider').ClientCatalogInstallation = {
+        workspaceId: first.workspaceId,
+        sourceKey: 'machine:m',
+        pluginId: 'demo',
+        enabled: false,
+        definition: { kind: 'client-plugin', register: () => undefined },
+        digest: 'f'.repeat(64),
+        dev: {
+          workspaceId: first.workspaceId,
+          machineId: 'm',
+          owner: true,
+          devMode: true,
+          devSessionNonce: 'a'.repeat(32),
+          manifest: {
+            id: 'demo',
+            title: 'Demo',
+            sdk: '^1.0.0',
+            version: '1.0.0',
+            client: 'client.js',
+          },
+        },
+        registry: () => {
+          throw Error('disabled');
+        },
+      };
+      await act(async () => {
+        await first.update([entry]);
+      });
+      expect(first.installations()).toEqual([entry]);
+      current = { ...original, [field]: '33'.repeat(32) };
+      await act(async () => notifyE2eeLedgerChanged('local:user', 'local:workspace'));
+      expect(pluginOwner).toBeNull();
+      expect(first.installations()).toEqual([]);
+      await act(async () => replacement.resolve(current));
+      if (field === 'genesisHash') expect(pluginOwner).toBeNull();
+      else {
+        expect(pluginOwner?.workspaceId).toBe(first.workspaceId);
+        expect(pluginOwner).not.toBe(first);
+        expect(pluginOwner?.installations()).toEqual([]);
+      }
+    }
+  );
   it.each(['success', 'temporary failure'])(
     'keeps the local replica without a key warning after background refresh %s',
     async (outcome) => {
@@ -759,6 +1191,8 @@ describe('RuntimeProvider warm workspace preparation', () => {
     async (code) => {
       vi.stubGlobal('indexedDB', new IDBFactory());
       vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+      store.set(developerModeEnabledAtom, true);
+      store.set(internalExtensionsBetaEnabledAtom, true);
       ordinaryCloud();
       listEncrypted();
       const status = {
@@ -784,10 +1218,12 @@ describe('RuntimeProvider warm workspace preparation', () => {
       } as unknown as E2eeWorkspaceRuntime;
       await render();
       expect(store.get(runtimeAtom)).toBe(prepared);
+      expect(pluginOwner?.workspaceId).toBe('local:workspace');
       await act(async () =>
         rejectRefresh(new Error(`Error invoking remote method 'e2ee.refresh': Error: ${code}`))
       );
       expect(store.get(runtimeAtom)).toBeNull();
+      expect(pluginOwner).toBeNull();
       expect(prepared.disposed).toBe(true);
       expect(closed).toBe(true);
       expect(store.get(workspaceRuntimeInitFailureAtom)).toMatchObject({
@@ -865,9 +1301,14 @@ describe('RuntimeProvider warm workspace preparation', () => {
     }
   );
 
-  it.each([true, false])(
-    'cold native removal uses only a saved exact locator: %s',
-    async (saved) => {
+  it.each([
+    { boundary: 'open', saved: true, code: 'e2ee_member_removed' },
+    { boundary: 'open', saved: false, code: 'e2ee_member_removed' },
+    { boundary: 'prefetch', saved: true, code: 'e2ee_device_revoked' },
+    { boundary: 'refresh status', saved: true, code: 'e2ee_device_revoked' },
+  ])(
+    'uses the exact device locator on access loss at $boundary (saved: $saved)',
+    async ({ boundary, saved, code }) => {
       const factory = new IDBFactory();
       vi.stubGlobal('indexedDB', factory);
       vi.stubGlobal('IDBKeyRange', IDBKeyRange);
@@ -878,10 +1319,10 @@ describe('RuntimeProvider warm workspace preparation', () => {
         signingPublicKey: '22'.repeat(32),
       };
       const scope = { ...identity, windowId: 'test-window' };
-      const original = 'lody-loro-repo-db-' + encryptedLocalNamespace(scope);
-      const replacement =
-        'lody-loro-repo-db-' +
-        encryptedLocalNamespace({ ...scope, signingPublicKey: '33'.repeat(32) });
+      const original = encryptedRoostReplicaDbName(encryptedLocalInstance(scope));
+      const replacement = encryptedRoostReplicaDbName(
+        encryptedLocalInstance({ ...scope, signingPublicKey: '33'.repeat(32) })
+      );
       for (const name of [original, replacement]) {
         const db = await new Promise<IDBDatabase>((resolve, reject) => {
           const request = factory.open(name, 1);
@@ -902,16 +1343,34 @@ describe('RuntimeProvider warm workspace preparation', () => {
       ordinaryCloud();
       listEncrypted();
       environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('local:workspace');
+      const status = {
+        ...identity,
+        epoch: 0,
+        hasCurrentKey: true,
+        rotationRequired: false,
+      };
       environment.e2eeWorkspaces!.runtime = {
         open: async () => {
-          throw new Error('e2ee_member_removed');
+          if (boundary === 'open') throw new Error(code);
+          return status;
+        },
+        close: async () => {},
+        contentStreamsToken: async () => {
+          throw new Error(boundary === 'prefetch' ? code : 'temporarily unavailable');
+        },
+        refresh: async () => {
+          throw new Error('temporarily unavailable');
+        },
+        status: async () => {
+          if (boundary === 'refresh status') throw new Error(code);
+          return status;
         },
       } as unknown as E2eeWorkspaceRuntime;
       await render();
       if (saved) await deleted.promise;
       expect(store.get(runtimeAtom)).toBeNull();
       expect(store.get(workspaceRuntimeInitFailureAtom)).toMatchObject({
-        errorType: 'e2ee_member_removed',
+        errorType: code,
       });
       const names = (await factory.databases()).map((row) => row.name);
       expect(names).toContain(replacement);
@@ -1078,6 +1537,173 @@ describe('RuntimeProvider warm workspace preparation', () => {
     await act(async () => hint());
     expect(refreshes).toBe(before + 1);
   });
+
+  it('keeps an open encrypted workspace through network loss and every online edge', async () => {
+    ordinaryCloud();
+    listEncrypted();
+    const status = {
+      genesisHash: '11'.repeat(32),
+      signingPublicKey: '22'.repeat(32),
+      epoch: 0,
+      hasCurrentKey: true,
+      rotationRequired: false,
+    };
+    let reachable = true;
+    const readers = new Set<string>();
+    environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('local:workspace');
+    environment.e2eeWorkspaces!.runtime = {
+      open: async () => {
+        readers.add('window');
+        return status;
+      },
+      status: async () => status,
+      refresh: async () => {
+        if (!reachable) throw new Error('synthetic network unavailable');
+        return status;
+      },
+      close: async () => {
+        readers.clear();
+      },
+    } as unknown as E2eeWorkspaceRuntime;
+    await render();
+    expect(store.get(runtimeAtom)).toBe(prepared);
+    for (const online of [false, true]) {
+      reachable = online;
+      await act(async () => window.dispatchEvent(new Event('offline')));
+      await act(async () => window.dispatchEvent(new Event('online')));
+      expect(store.get(runtimeAtom)).toBe(prepared);
+      expect(store.get(runtimeInitializingAtom)).toBe(false);
+    }
+    expect(store.get(workspaceRuntimeInitFailureAtom)).toBeNull();
+    expect(prepared.disposed).toBe(false);
+    expect(readers).toEqual(new Set(['window']));
+  });
+
+  it('applies a revocation made during an offline open once the same account signs in again', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    ordinaryCloud();
+    retainWorkspaceModeProof(
+      localStorage,
+      'local:user',
+      'local',
+      encryptedDescriptor('local:workspace')
+    );
+    environment.session.set({ status: 'loading', localAccountId: 'local:user' });
+    const status = {
+      genesisHash: '11'.repeat(32),
+      signingPublicKey: '22'.repeat(32),
+      length: 1,
+      headHash: '33'.repeat(32),
+      epoch: 0,
+      hasCurrentKey: true,
+      rotationRequired: false,
+    };
+    let revoked = false;
+    let watching = false;
+    const signedIn = () => environment.session.get().status === 'authenticated';
+    environment.e2eeWorkspaces!.subscribeLedgerHead = () => {
+      if (!signedIn()) throw new Error('synthetic authentication required');
+      watching = true;
+      return () => {
+        watching = false;
+      };
+    };
+    environment.e2eeWorkspaces!.runtime = {
+      open: async () => status,
+      status: async () => status,
+      refresh: async () => {
+        if (!signedIn()) throw new Error('synthetic network unavailable');
+        if (revoked) throw new Error('e2ee_device_revoked');
+        return status;
+      },
+      close: async () => {},
+    } as unknown as E2eeWorkspaceRuntime;
+    await render();
+    expect(store.get(runtimeAtom)).toBe(prepared);
+    expect(watching).toBe(false);
+
+    await act(async () =>
+      environment.session.set({ status: 'authenticated', user: { id: 'local:user' } })
+    );
+    expect(watching).toBe(true);
+    expect(store.get(runtimeAtom)).toBe(prepared);
+
+    await act(async () =>
+      environment.session.set({ status: 'loading', localAccountId: 'local:user' })
+    );
+    await act(async () => window.dispatchEvent(new Event('online')));
+    expect(store.get(runtimeAtom)).toBe(prepared);
+    revoked = true;
+    await act(async () =>
+      environment.session.set({ status: 'authenticated', user: { id: 'local:user' } })
+    );
+    expect(store.get(runtimeAtom)).toBeNull();
+    expect(prepared.disposed).toBe(true);
+    expect(watching).toBe(false);
+    expect(store.get(workspaceRuntimeInitFailureAtom)).toMatchObject({
+      errorType: 'e2ee_device_revoked',
+      workspaceId: 'local:workspace',
+    });
+    await resumeEncryptedWorkspaceCleanup({
+      accountId: 'local:user',
+      workspaceId: 'local:workspace',
+      windowId: 'test-window',
+      genesisHash: '11'.repeat(32),
+      signingPublicKey: '22'.repeat(32),
+    });
+  });
+
+  it.each(['before', 'after'] as const)(
+    'retries a workspace this device could not open offline when login settles %s React observes the refusal',
+    async (order) => {
+      ordinaryCloud();
+      retainWorkspaceModeProof(
+        localStorage,
+        'local:user',
+        'local',
+        encryptedDescriptor('local:workspace')
+      );
+      environment.session.set({ status: 'loading', localAccountId: 'local:user' });
+      const status = {
+        genesisHash: '11'.repeat(32),
+        signingPublicKey: '22'.repeat(32),
+        epoch: 0,
+        hasCurrentKey: true,
+        rotationRequired: false,
+      };
+      const login = () =>
+        environment.session.set({ status: 'authenticated', user: { id: 'local:user' } });
+      const refusal = Promise.withResolvers<never>();
+      const refuse = () =>
+        refusal.reject(
+          Object.assign(new Error('offline'), { _tag: 'PersonalHostError', code: 'network' })
+        );
+      environment.e2eeWorkspaces!.runtime = {
+        open: async () =>
+          environment.session.get().status === 'authenticated' ? status : refusal.promise,
+        status: async () => status,
+        refresh: async () => status,
+        close: async () => {},
+      } as unknown as E2eeWorkspaceRuntime;
+      await render();
+      expect(store.get(runtimeAtom)).toBeNull();
+      if (order === 'after') {
+        await act(async () => refuse());
+        expect(store.get(workspaceRuntimeInitFailureAtom)).toMatchObject({ awaitingLogin: true });
+        expect(createWorkspaceRuntime).not.toHaveBeenCalled();
+        await act(async () => login());
+      } else {
+        await act(async () => {
+          refuse();
+          await vi.waitUntil(() => store.get(workspaceRuntimeInitFailureAtom) !== null);
+          login();
+        });
+      }
+      expect(store.get(runtimeAtom)).toBe(prepared);
+      expect(store.get(workspaceRuntimeInitFailureAtom)).toBeNull();
+    }
+  );
 
   it('binds the protected reader to its authenticated account and releases only that lease', async () => {
     ordinaryCloud();
@@ -1356,6 +1982,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
       try {
         await act(async () => {
           await router.load();
+          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
           root.render(
             <Provider store={store}>
               <RouterProvider router={router} />
@@ -1367,23 +1994,23 @@ describe('RuntimeProvider warm workspace preparation', () => {
         expect(router.state.location.pathname).toBe('/local/chat');
         expect(store.get(runtimeInitializingAtom)).toBe(true);
         expect(container.textContent).not.toContain('protected history');
-        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
         await act(async () => received.resolve());
         if (!installed) {
           expect(store.get(runtimeInitializingAtom)).toBe(true);
           expect(router.state.location.pathname).toBe('/local/chat');
-          await act(async () => vi.advanceTimersByTimeAsync(15_000));
+          for (const delay of [1_000, 2_000, 4_000, 13_000, 15_000])
+            await act(async () => vi.advanceTimersByTimeAsync(delay));
+          // Dedicated waiting-key view replaces BootShell so the 30s Clear cache / Hard reset prompt never fires.
+          expect(container.querySelector('[data-testid="e2ee-waiting-key-view"]')).not.toBeNull();
+          expect(container.querySelector('[role="status"]')).not.toBeNull();
+          expect(container.textContent).not.toContain('Clear cache');
         }
         vi.useRealTimers();
         expect(store.get(runtimeAtom)).toBe(installed ? prepared : null);
-        expect(store.get(runtimeInitializingAtom)).toBe(false);
+        expect(store.get(runtimeInitializingAtom)).toBe(!installed);
         expect(prepared.disposed).toBe(false);
-        expect(router.state.location.pathname).toBe(
-          installed ? '/local/chat' : '/workspace/e2ee/local%3Aworkspace'
-        );
-        expect(container.textContent).toContain(
-          installed ? 'protected history' : 'workspace control'
-        );
+        expect(router.state.location.pathname).toBe('/local/chat');
+        expect(container.textContent?.includes('protected history')).toBe(installed);
       } finally {
         await act(async () => received.resolve());
       }
@@ -1459,13 +2086,21 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(prepared.disposed).toBe(false);
   });
 
-  const lateKeyRuntime = (arrivesOnRefresh: number, fail?: (refresh: number) => Error | null) => {
+  const lateKeyRuntime = (
+    arrivesOnRefresh: number,
+    fail?: (refresh: number) => Error | null | Promise<Error | null>
+  ) => {
     ordinaryCloud();
     listEncrypted();
     let onHead: ((head: unknown) => void) | undefined;
     let headLength = 1;
+    let keyInstalled = false;
     const counter = {
+      fullRefreshes: 0,
       refreshes: 0,
+      installKey: () => {
+        keyInstalled = true;
+      },
       ledgerHint: () =>
         act(async () => {
           onHead?.({
@@ -1482,18 +2117,20 @@ describe('RuntimeProvider warm workspace preparation', () => {
       length: 1,
       headHash: 'bb'.repeat(32),
       epoch: 1,
-      hasCurrentKey: counter.refreshes >= arrivesOnRefresh,
-      writeEpoch: counter.refreshes >= arrivesOnRefresh ? 1 : null,
+      hasCurrentKey: keyInstalled,
+      writeEpoch: keyInstalled ? 1 : null,
       rotationRequired: false,
     });
     environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('local:workspace');
     environment.e2eeWorkspaces!.runtime = {
       open: async () => status(),
       status: async () => status(),
-      refresh: async () => {
+      refresh: async (_id, options) => {
         counter.refreshes++;
-        const error = fail?.(counter.refreshes);
+        if (options?.keyMode === 'full') counter.fullRefreshes++;
+        const error = await fail?.(counter.refreshes);
         if (error) throw error;
+        if (counter.fullRefreshes >= arrivesOnRefresh) keyInstalled = true;
         return status();
       },
       close: async () => {},
@@ -1502,36 +2139,101 @@ describe('RuntimeProvider warm workspace preparation', () => {
       onHead = next as (head: unknown) => void;
       return () => {};
     };
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     return counter;
   };
-  const advanceFirstKeyPolls = async () => {
-    for (const delay of [1_000, 2_000, 4_000, 8_000])
-      await act(async () => vi.advanceTimersByTimeAsync(delay));
-  };
+  const advanceFirstKeyPoll = (delay: number) =>
+    act(async () => vi.advanceTimersByTimeAsync(delay));
 
-  it('opens once a late mailbox key arrives on a backoff re-poll', async () => {
-    lateKeyRuntime(3);
+  it('opens when the key arrives on the second backoff recheck and cancels the third', async () => {
+    const counter = lateKeyRuntime(3, (refresh) =>
+      refresh === 2 ? new Error('mailbox temporarily unavailable') : null
+    );
     await render();
     expect(store.get(runtimeAtom)).toBeNull();
     expect(store.get(runtimeInitializingAtom)).toBe(true);
-    await advanceFirstKeyPolls();
+    await advanceFirstKeyPoll(1_000);
+    expect(store.get(runtimeAtom)).toBeNull();
+    await advanceFirstKeyPoll(1_499);
+    expect(counter.fullRefreshes).toBe(2);
+    await advanceFirstKeyPoll(1);
     expect(store.get(runtimeAtom)).toBe(prepared);
+    expect(store.get(runtimeInitializingAtom)).toBe(false);
+    await advanceFirstKeyPoll(60_000);
+    expect(counter.fullRefreshes).toBe(3);
   });
 
-  it('spends the bounded re-polls only on its own timer, never on external refreshes', async () => {
+  it('continues bounded backoff polling past 7s and recovers automatically when the key arrives late', async () => {
     const counter = lateKeyRuntime(Infinity);
     await render();
     for (let i = 0; i < 6; i++) await counter.ledgerHint();
-    expect(counter.refreshes).toBe(7);
-    expect(store.get(runtimeInitializingAtom)).toBe(true);
-    await advanceFirstKeyPolls();
-    expect(counter.refreshes).toBe(11);
+    expect(counter.fullRefreshes).toBe(7);
+    // Walk through the entire initial backoff ramp (20.5s total) plus one steady 10s interval.
+    for (const delay of [1_000, 1_500, 2_000, 3_000, 5_000, 8_000, 10_000]) {
+      await advanceFirstKeyPoll(delay);
+    }
+    expect(counter.fullRefreshes).toBe(14);
     expect(store.get(runtimeAtom)).toBeNull();
-    expect(store.get(runtimeInitializingAtom)).toBe(false);
-    await act(async () => vi.advanceTimersByTimeAsync(60_000));
-    expect(counter.refreshes).toBe(11);
+    expect(container.querySelector('[role="status"]')).not.toBeNull();
+    // Key arrives after >30s; the next steady 10s poll opens automatically without manual refresh.
+    counter.installKey();
+    await advanceFirstKeyPoll(10_000);
+    expect(store.get(runtimeAtom)).toBe(prepared);
+    expect(container.querySelector('[role="status"]')).toBeNull();
+    await advanceFirstKeyPoll(60_000);
+    expect(counter.fullRefreshes).toBe(15);
   });
+
+  it('tracks the real refresh promise on manual key check and surfaces transient failures inline', async () => {
+    const firstManual = Promise.withResolvers<Error>();
+    const counter = lateKeyRuntime(Infinity, (refresh) =>
+      refresh === 5 ? firstManual.promise : null
+    );
+    await render();
+    for (const delay of [1_000, 1_500, 2_000]) await advanceFirstKeyPoll(delay);
+    expect(counter.fullRefreshes).toBe(4);
+    const checkAgain = container.querySelector<HTMLButtonElement>(
+      '[data-testid="e2ee-waiting-key-check"]'
+    )!;
+    expect(checkAgain.disabled).toBe(false);
+    await act(async () => checkAgain.click());
+    // Must stay disabled across the old 600ms mark while the real refresh is still in flight.
+    await advanceFirstKeyPoll(1_000);
+    expect(checkAgain.disabled).toBe(true);
+    expect(container.querySelector('[data-testid="e2ee-waiting-key-error"]')).toBeNull();
+
+    await act(async () => firstManual.resolve(new Error('503 Service Unavailable')));
+    expect(checkAgain.disabled).toBe(false);
+    expect(container.querySelector('[data-testid="e2ee-waiting-key-error"]')?.textContent).toBe(
+      'e2ee.access.waitingKey.checkFailed'
+    );
+
+    counter.installKey();
+    await act(async () => checkAgain.click());
+    expect(store.get(runtimeAtom)).toBe(prepared);
+    expect(container.querySelector('[data-testid="e2ee-waiting-key-error"]')).toBeNull();
+  });
+
+  it.each(['leave workspace', 'unmount', 'switch account', 'sign out'] as const)(
+    'clears a pending first-key recheck on %s',
+    async (action) => {
+      const counter = lateKeyRuntime(Infinity);
+      await render();
+      expect(counter.fullRefreshes).toBe(1);
+      const timerCount = vi.getTimerCount();
+      await act(async () => {
+        if (action === 'leave workspace') store.set(currentWorkspaceSlugAtom, null);
+        else if (action === 'unmount') root.render(null);
+        else if (action === 'switch account')
+          environment.session.set({ status: 'authenticated', user: { id: 'other-user' } });
+        else environment.session.set({ status: 'unauthenticated' });
+      });
+      expect(vi.getTimerCount()).toBeLessThan(timerCount);
+      await advanceFirstKeyPoll(60_000);
+      expect(counter.fullRefreshes).toBe(1);
+      expect(store.get(runtimeAtom)).toBeNull();
+    }
+  );
 
   it('stops re-polling for the first key once the runtime retires', async () => {
     vi.stubGlobal('indexedDB', new IDBFactory());
@@ -1550,6 +2252,104 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(vi.getTimerCount()).toBe(0);
     await act(async () => vi.advanceTimersByTimeAsync(60_000));
     expect(counter.refreshes).toBe(2);
+  });
+
+  it('reopens a dropped native reader once per hint and closes the reopened reader', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    const pushes = new Map<string, (payload: unknown) => void>();
+    vi.stubGlobal('ipc', {
+      on: (channel: string, handler: (payload: unknown) => void) => {
+        pushes.set(channel, handler);
+        return () => pushes.delete(channel);
+      },
+    });
+    ordinaryCloud();
+    listEncrypted();
+    const status = {
+      genesisHash: '11'.repeat(32),
+      signingPublicKey: '22'.repeat(32),
+      epoch: 0,
+      hasCurrentKey: true,
+      rotationRequired: false,
+    };
+    const opens: string[] = [];
+    const closes: (string | undefined)[] = [];
+    let reopened = Promise.withResolvers<void>();
+    environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('local:workspace');
+    environment.e2eeWorkspaces!.runtime = {
+      open: async (workspaceId: string) => {
+        opens.push(workspaceId);
+        if (opens.length > 1) await reopened.promise;
+        return { ...status, readerOwner: `owner-${opens.length}` };
+      },
+      status: async () => status,
+      refresh: async () => status,
+      close: async (_workspaceId: string, _account: string, readerOwner?: string) => {
+        closes.push(readerOwner);
+      },
+    } as unknown as E2eeWorkspaceRuntime;
+    await render();
+    expect(store.get(runtimeAtom)).toBe(prepared);
+    expect(opens).toEqual(['local:workspace']);
+    await act(async () =>
+      pushes.get('e2ee.accessLost')?.({ workspaceId: 'local:other', reason: 'reader-dropped' })
+    );
+    expect(opens).toHaveLength(1);
+    await act(async () =>
+      pushes.get('e2ee.accessLost')?.({ workspaceId: 'local:workspace', reason: 'reader-dropped' })
+    );
+    await act(async () =>
+      pushes.get('e2ee.accessLost')?.({ workspaceId: 'local:workspace', reason: 'reader-dropped' })
+    );
+    expect(opens).toEqual(['local:workspace', 'local:workspace']);
+    await act(async () => reopened.resolve());
+    expect(store.get(runtimeAtom)).toBe(prepared);
+    expect(prepared.disposed).toBe(false);
+    reopened = Promise.withResolvers<void>();
+    reopened.resolve();
+    await act(async () =>
+      pushes.get('e2ee.accessLost')?.({ workspaceId: 'local:workspace', reason: 'reader-dropped' })
+    );
+    expect(opens).toHaveLength(3);
+    await act(async () => root.render(null));
+    expect(closes).toEqual(['owner-3']);
+  });
+
+  it('cancels the pending first-key timer as soon as native reports access loss', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    const pushes = new Map<string, (payload: unknown) => void>();
+    vi.stubGlobal('ipc', {
+      on: (channel: string, handler: (payload: unknown) => void) => {
+        pushes.set(channel, handler);
+        return () => pushes.delete(channel);
+      },
+    });
+    const confirmation = Promise.withResolvers<Error>();
+    const counter = lateKeyRuntime(Infinity, (refresh) =>
+      refresh === 2 ? confirmation.promise : null
+    );
+    const revoked = new Error(
+      "Error invoking remote method 'e2ee.refresh': Error: e2ee_device_revoked"
+    );
+    try {
+      await render();
+      const timerCount = vi.getTimerCount();
+      await act(async () => pushes.get('e2ee.accessLost')?.({ workspaceId: 'local:workspace' }));
+      expect(vi.getTimerCount()).toBeLessThan(timerCount);
+      await advanceFirstKeyPoll(7_000);
+      expect(counter.fullRefreshes).toBe(2);
+      expect(store.get(workspaceRuntimeInitFailureAtom)).toBeNull();
+    } finally {
+      await act(async () => confirmation.resolve(revoked));
+    }
+    expect(store.get(workspaceRuntimeInitFailureAtom)).toMatchObject({
+      errorType: 'e2ee_device_revoked',
+    });
+    expect(container.querySelector('[role="status"]')).toBeNull();
+    await advanceFirstKeyPoll(60_000);
+    expect(counter.fullRefreshes).toBe(2);
   });
 
   it('opens with a retained key while current-key reception fails', async () => {
@@ -1584,6 +2384,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
     if (content?.mode !== 'protected') throw new Error('expected protected content');
     const room = content.resolve({ kind: 'doc', docId: 'retry-after-grace' });
     if (room.mode !== 'protected') throw new Error('expected protected room');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     await act(async () => {
       await expect(
         room.config.provider.seal({
@@ -1602,6 +2403,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
       hasCurrentKey: true,
       writeEpoch: 1,
     });
+    await act(async () => vi.advanceTimersByTime(20_000));
     await act(async () => container.querySelector<HTMLButtonElement>('button')!.click());
     expect(store.get(runtimeAtom)).toBe(prepared);
     expect(prepared.disposed).toBe(false);
@@ -1654,22 +2456,29 @@ describe('RuntimeProvider warm workspace preparation', () => {
     await act(async () => {
       await expect(room.config.provider.seal(request)).rejects.toBe(failure);
     });
-    const retry = container.querySelector<HTMLButtonElement>('button')!;
-    expect(retry.textContent).toBe('e2ee.content.retryKeyUpdate');
+    expect(container.querySelector('button')).toBeNull();
     await act(async () => {
-      vi.advanceTimersByTime(29_999);
+      vi.advanceTimersByTime(4_999);
     });
     expect(container.textContent).not.toContain('e2ee.content.receivingNewKey');
     await act(async () => {
       await expect(room.config.provider.seal(request)).rejects.toBe(failure);
     });
     await act(async () => {
-      vi.advanceTimersByTime(2);
+      vi.advanceTimersByTime(1);
     });
     expect(container.querySelector('p[role="status"]')?.textContent).toBe(
       'e2ee.content.receivingNewKey'
     );
-    expect(container.querySelector('button')).toBe(retry);
+    expect(container.querySelector('button')).toBeNull();
+    await act(async () => {
+      vi.advanceTimersByTime(15_000);
+    });
+    expect(container.querySelector('p[role="status"]')?.textContent).toBe(
+      'e2ee.content.receivingNewKeySlow'
+    );
+    const retry = container.querySelector<HTMLButtonElement>('button')!;
+    expect(retry.textContent).toBe('e2ee.content.retryHostIdentity');
     await act(async () => retry.click());
     expect(container.querySelector('p[role="status"]')).not.toBeNull();
     expect(store.get(runtimeAtom)).toBe(prepared);
@@ -1694,6 +2503,69 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(container.querySelector('p[role="status"]')).toBeNull();
     expect(store.get(runtimeAtom)).toBe(prepared);
     expect(store.get(sessionRunConfigDraftsAtom)).toEqual(before);
+  });
+
+  it('prefetches E2EE contentStreamsToken only after native.open registers a reader with a usable key', async () => {
+    ordinaryCloud();
+    environment.cachedWorkspaceId = 'workspace-e2ee-1';
+    store.set(currentWorkspaceIdAtom, 'workspace-e2ee-1');
+    store.set(authTokenAtom, 'synthetic-token');
+    environment.workspaces.set({
+      status: 'ready',
+      activeWorkspaceId: 'workspace-e2ee-1',
+      workspaces: [
+        {
+          id: 'workspace-e2ee-1',
+          slug: 'local',
+          name: 'Local',
+          role: 'owner',
+          e2ee: true,
+        },
+      ],
+    });
+    const order: string[] = [];
+    let opened = false;
+    const status = {
+      genesisHash: '11'.repeat(32),
+      signingPublicKey: '22'.repeat(32),
+      epoch: 1,
+      writeEpoch: 1,
+      hasCurrentKey: true,
+      rotationRequired: false,
+    };
+    environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('workspace-e2ee-1');
+    environment.e2eeWorkspaces!.runtime = {
+      open: async () => {
+        order.push('open:start');
+        await Promise.resolve();
+        opened = true;
+        order.push('open:done');
+        return status;
+      },
+      status: async () => status,
+      close: async () => {},
+      refresh: async () => status,
+      contentStreamsToken: async () => {
+        order.push(opened ? 'token:after-open' : 'token:before-open');
+        if (!opened) throw new Error('e2ee_host_operation_failed');
+        return {
+          token: 'prefetched-jwt',
+          bucketId: 'lody-ec',
+          gatewayBaseUrl: 'https://streams.example.test',
+          expiresIn: 480,
+          expiresAt: Date.now() + 480_000,
+        };
+      },
+    } as unknown as E2eeWorkspaceRuntime;
+
+    await render();
+    expect(order).toEqual(['open:start', 'open:done', 'token:after-open']);
+    const passedE2ee = vi.mocked(createWorkspaceRuntime).mock.calls.at(-1)?.[0].e2ee;
+    expect(passedE2ee).toBeDefined();
+    const tokenProvider = passedE2ee!.createTokenProvider(new AbortController().signal);
+    await expect(tokenProvider.getToken()).resolves.toBe('prefetched-jwt');
+    expect(order).toEqual(['open:start', 'open:done', 'token:after-open']);
+    await tokenProvider.close();
   });
 
   it('opens an ordinary workspace before authentication, verifies it in the background and keeps it through auth refresh', async () => {
@@ -1822,4 +2694,63 @@ describe('RuntimeProvider warm workspace preparation', () => {
       setItem.call(this, key, value);
     });
   }
+
+  it('starts workspaceRuntime.dispose before encryptedAccess.close drops codeCollabRole and preserves runtime close failure stage', async () => {
+    ordinaryCloud();
+    listEncrypted();
+    const status = {
+      genesisHash: '11'.repeat(32),
+      signingPublicKey: '22'.repeat(32),
+      epoch: 0,
+      hasCurrentKey: true,
+      rotationRequired: false,
+      memberRole: 'member' as const,
+    };
+    environment.e2eeWorkspaces!.describe = async () => encryptedDescriptor('local:workspace');
+    environment.e2eeWorkspaces!.runtime = {
+      open: async () => status,
+      status: async () => status,
+      refresh: async () => status,
+      close: async () => {},
+    } as unknown as E2eeWorkspaceRuntime;
+
+    const events: string[] = [];
+    let unsubRole: (() => void) | undefined;
+    let shouldFailDispose = false;
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const reports = vi.spyOn(clientLog, 'recordClientLog');
+    vi.mocked(createWorkspaceRuntime).mockImplementation(async (deps) => {
+      unsubRole = deps.e2ee?.codeCollabRole?.subscribe(() => {
+        events.push(`role:${deps.e2ee?.codeCollabRole?.get()}`);
+      });
+      const baseDispose = prepared.dispose.bind(prepared);
+      prepared.dispose = async () => {
+        events.push('runtime.dispose');
+        if (shouldFailDispose) throw new Error('runtime dispose boom');
+        await baseDispose();
+      };
+      return prepared;
+    });
+
+    try {
+      await render();
+      expect(store.get(runtimeAtom)).toBe(prepared);
+      events.length = 0;
+
+      shouldFailDispose = true;
+      await act(async () => store.set(currentWorkspaceSlugAtom, null));
+      expect(events).toEqual(['runtime.dispose', 'role:read']);
+      expect(reports).toHaveBeenCalledWith(
+        'error',
+        'runtime.close_failed',
+        'Workspace close failed',
+        expect.objectContaining({ stage: 'runtime' })
+      );
+      shouldFailDispose = false;
+    } finally {
+      unsubRole?.();
+      errors.mockRestore();
+      reports.mockRestore();
+    }
+  });
 });

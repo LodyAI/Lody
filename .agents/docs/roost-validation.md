@@ -10,7 +10,6 @@ Open transition-timing risks stay recorded in the
 [timing review](../notes/proposed/architecture/2026-10-02-roost-lody-transition-timing-review.md).
 Run expensive measurements manually; timing is never a CI assertion.
 
-For the current coordinated release, use the [PR stack integration review](../notes/proposed/testing/2026-10-22-roost-pr-stack-integration.md) for exact heads, dependency order and release gates.
 The [append CPU report](../notes/proposed/architecture/2026-10-23-roost-append-cpu-structure.md#completed-local-optimization-acceptance--2026-10-23)
 records request reduction, paired resource results and retained read-time outliers.
 The [Native publication report](../notes/proposed/architecture/2026-10-23-roost-native-publication-boundary.md#final-local-resource-measurements)
@@ -126,7 +125,7 @@ corepack pnpm exec vitest run tests/roost-session-backend-contract.test.ts tests
 ```
 
 Use the package's `corepack pnpm typecheck` for static validation. The CLI selects
-`tsgo --noEmit -p tsconfig.typecheck.json`; a raw `tsc -p tsconfig.json` also includes
+`tsrs --noEmit --fast -p tsconfig.typecheck.json`; a raw `tsc -p tsconfig.json` also includes
 test/renderer declarations outside that configured check and is not its substitute.
 
 Run SDK history suites from Roost's `ts` after building. On a constrained host,

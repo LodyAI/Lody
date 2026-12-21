@@ -1,4 +1,5 @@
 import type { AutomationEvidence } from './reads';
+import type { AutomationCausalOrigin } from './conditions';
 import { z } from 'zod';
 
 const id = z.string().min(1).max(512);
@@ -127,7 +128,12 @@ export const automationRuleDraftSchema = z
       z
         .object({
           kind: z.literal('policy'),
-          policy: z.enum(['archive-after-merge', 'auto-deliver', 'compact-idle', 'recover-capacity']),
+          policy: z.enum([
+            'archive-after-merge',
+            'auto-deliver',
+            'compact-idle',
+            'recover-capacity',
+          ]),
           options: jsonObject,
         })
         .strict(),
@@ -200,6 +206,7 @@ export type AutomationReceipt = {
   id: string;
   deliveryId: string;
   evidence?: AutomationEvidence[];
+  causal?: AutomationCausalOrigin;
   rule: AutomationRule;
   event: AutomationEvent;
   intent: AutomationContinuation;

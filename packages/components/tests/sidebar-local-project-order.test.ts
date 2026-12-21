@@ -26,6 +26,43 @@ describe('sidebar local project order', () => {
     ).toEqual(['local', 'own-a', 'own-b', 'own-z', 'team']);
   });
 
+  it('keeps shared workspace cloud machines before personal teammate machines in plaintext and demotes them in E2EE or when unshared', () => {
+    const machines = [
+      { id: 'team-personal' as MachineId, name: 'A-Team', ownerUserId: 'user-2' },
+      { id: 'other-ws-cloud' as MachineId, name: 'A-OtherCloud', ownerUserId: 'svc_ws_ws-2' },
+      { id: 'ws-cloud' as MachineId, name: 'Z-Cloud', ownerUserId: 'svc_ws_ws-1' },
+      { id: 'own' as MachineId, name: 'M-Own', ownerUserId: 'user-1' },
+    ];
+    const sharedAccess = new Map([
+      ['ws-cloud' as MachineId, { ownerUserId: 'svc_ws_ws-1', sharedWithTeam: true, updatedAt: 1 }],
+      [
+        'other-ws-cloud' as MachineId,
+        { ownerUserId: 'svc_ws_ws-2', sharedWithTeam: true, updatedAt: 1 },
+      ],
+    ]);
+    expect(
+      [...machines]
+        .sort((left, right) =>
+          compareSidebarMachineOrder(left, right, null, 'user-1', {
+            security: { mode: 'plaintext', workspaceId: workspaceId('ws-1') },
+            accessByMachineId: sharedAccess,
+          })
+        )
+        .map((machine) => machine.id)
+    ).toEqual(['own', 'ws-cloud', 'other-ws-cloud', 'team-personal']);
+
+    expect(
+      [...machines]
+        .sort((left, right) =>
+          compareSidebarMachineOrder(left, right, null, 'user-1', {
+            security: { mode: 'e2ee' },
+            accessByMachineId: sharedAccess,
+          })
+        )
+        .map((machine) => machine.id)
+    ).toEqual(['own', 'other-ws-cloud', 'team-personal', 'ws-cloud']);
+  });
+
   it('moves visible peers while retaining temporarily hidden and other-machine entries', () => {
     expect(
       moveLocalProjectOrder(

@@ -27,10 +27,15 @@ const scopeBytes = (scope: string) => {
 export const roostCheckpointCursor = (checkpoint: string): bigint =>
   BigInt(checkpointSchema.parse(JSON.parse(checkpoint))[1]);
 
-export function roostCommitMetadata(scope: string, ids: readonly string[]) {
+export function roostCommitMetadata(scope: string, ids: readonly string[], from?: number) {
   return {
     scope: scopeBytes(scope),
-    value: encode({ nonce: randomUUID(), reset: false, ids: [...new Set(ids)] }),
+    value: encode({
+      nonce: randomUUID(),
+      reset: false,
+      ids: [...new Set(ids)],
+      ...(from !== undefined ? { from } : {}),
+    }),
   };
 }
 
@@ -74,13 +79,21 @@ export function createRoostHistoryChanges(host: () => RoostNodeStream, scope: ()
       changedIds: readonly string[] = []
     ) => {
       if (through === before) return;
+      const removedIds =
+        change?.kind === 'structure' && change.removedIds?.length
+          ? [...new Set(change.removedIds)]
+          : undefined;
       const receipt: Receipt = {
         nonce: randomUUID(),
         reset: !verified,
-        ...(change?.kind === 'structure' ? { from: change.from } : {}),
+        ...(change?.kind === 'structure' ? { from: change.from ?? 0 } : {}),
         ids: [
-          ...new Set([...changedIds, ...(change?.kind === 'changed' ? change.businessIds : [])]),
+          ...new Set([
+            ...changedIds,
+            ...(change?.kind === 'changed' ? change.businessIds : (change?.ids ?? [])),
+          ]),
         ],
+        ...(removedIds ? { removedIds } : {}),
       };
       // Verified multi-stage SDK operations use this guard. Hot patches already
       // attach their summary in the content transaction, avoiding this extra write.
@@ -117,6 +130,7 @@ export function createRoostHistoryChanges(host: () => RoostNodeStream, scope: ()
       let covered = scanned;
       let from = prefix?.from;
       const ids = new Set(prefix?.ids);
+      const removedIds = new Set(prefix?.removedIds);
       while (scanned < through) {
         const remaining = through - scanned;
         const limit =
@@ -130,7 +144,14 @@ export function createRoostHistoryChanges(host: () => RoostNodeStream, scope: ()
           const receipt = decode(row.value);
           if (receipt.reset) return reset();
           if (receipt.from !== undefined) from = Math.min(from ?? receipt.from, receipt.from);
-          for (const id of receipt.ids) ids.add(id);
+          for (const id of receipt.removedIds ?? []) {
+            removedIds.add(id);
+            ids.delete(id);
+          }
+          for (const id of receipt.ids) {
+            ids.add(id);
+            removedIds.delete(id);
+          }
           covered = row.through;
         }
         scanned = page.through;
@@ -139,8 +160,9 @@ export function createRoostHistoryChanges(host: () => RoostNodeStream, scope: ()
       return {
         state: 'ready',
         checkpoint: token(boundScope, through, current),
-        ...(from === undefined ? {} : { from }),
+        ...(from === undefined ? {} : { from, structure: true as const }),
         ids: [...ids],
+        ...(removedIds.size > 0 ? { removedIds: [...removedIds] } : {}),
       };
     },
   };

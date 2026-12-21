@@ -9,12 +9,16 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 ## Sidebar and session rows
 
 - Sidebar top-level groups (machines, GitHub Worktrees, Chats) all use
-  `SIDEBAR_GROUP_LABEL_CLASS`, with no leading icon or sticky positioning; labels scroll
-  with their rows. Project, repo and conversation rows
+  `SIDEBAR_GROUP_LABEL_CLASS`, with no leading icon. Each top-level header sticks through
+  `SIDEBAR_STICKY_SECTION_HEADER_CLASS` on a direct child of its own section container,
+  so the next section pushes it out; project folders and repos pin below it through
+  `SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS` ([Spec](../../../../specs/sidebar-section-scrolling.md)).
+  A pinned header box is exactly `sidebar.sectionHeaderHeight` tall; spacing is margin. Project, repo and conversation rows
   are 1em. A machine is identified by its Offline pill and hover card
   (`sidebar-machine-card.tsx`); never show "offline" while its status is unknown.
 
 - Sidebar rows represent Sessions, never Tasks.
+- Sidebar and hover-card repository marks resolve `{ fullName, provider }` via `resolveSessionRepoIdentity` and render through `RemoteRepoIcon` so GitLab namespaces never request GitHub avatars.
 - Desktop project grouping applies `selectVisibleLocalProjectSections`; its
   "Hide Empty Projects" switch is documented in the [README](README.md).
 - Desktop Workspace, Local Project, Updated and Pinned rows support mention drag
@@ -37,7 +41,11 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
   the synced compact state agrees; a close that never finishes is unmounted.
 - Every list uses `lib/session-opened-by-tree.ts`; keyboard navigation uses
   `sidebar-navigation-model.ts`.
-- `openedBySessionId` is the precise opener; `openedByRowSessionId` its row.
+- `openedBySessionId` and `openerRootSessionId` carry immutable creation provenance;
+  `openedByRowSessionId` carries the resolved mutable logical parent (`parentConversationId`
+  tri-state `null` vs `undefined`, resolved via `resolveSidebarLogicalParentRowId` and read
+  via `resolveSidebarRowParentId`). "Go to Opener Session" reads `resolveSidebarRowOpenerRootId`
+  (never mutable `openedByRowSessionId` when `openerRootSessionId` is populated).
   `buildSidebarOpenerRowResolver` walks `parentSessionId` to root using sidebar
   `allActiveSessions`, not visible rows. Preserve opener and child workspace;
   parent children stay out of `sessionListAtom`. Read
@@ -55,13 +63,19 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 - Desktop work/wait/unread/send status belongs only in `SessionRowStatusIndicator`
   inside `SidebarRowEndSlot`, never the leading slot; it replaces resting `Mergeable`,
   worktree, PR icon or mobile time with one 14px mark. +/- totals: hover card only.
-  Mobile: [mobile/AGENTS.md](mobile/AGENTS.md). Folded groups: only
-  `SidebarGroupActivityMark`, no counts ([why](../../../../.agents/notes/implemented/feature/2026-09-26-sidebar-folded-group-status.md)).
+  Mobile: [mobile/AGENTS.md](mobile/AGENTS.md). Folded groups and folded opener rows use
+  `summarizeSidebarGroupActivity` / `buildFoldedChildrenActivityMap` and
+  `sidebarGroupActivityToStatusFlags`, with no inline counts ([why](../../../../.agents/notes/implemented/feature/2026-09-26-sidebar-folded-group-status.md)).
+  `data-session-failed-turn` stamps only when the failed-turn mark actually renders.
+- `ParentConversationPickerHost` is mounted once in `AuthenticatedWorkspaceContent`; sidebar
+  rows, headers, mobile menus, and `SessionRelationsChip` open it through
+  `useOpenParentConversationPicker` and run inline detaches through
+  `detachSessionParentWithToast` (never mounting per-row dialogs or double-toasting).
 - Never hide a Session through nesting: missing, cross-section, cycling, or
   deeper-than-one-level openers render top-level. In Workspace mode,
   `placeWorkspaceSessionsWithOpeners` first moves a Session whose opener renders in
-  another group into that group. Before splitting desktop sections, pinned openers bring
-  their visible opened-by descendants into Pinned without changing descendant pin flags. `MAX_VISIBLE_SESSIONS` /
+  another group into that group. Partition each conversation by its own section before
+  nesting. Only default pins show a pin icon and Unpin. `MAX_VISIBLE_SESSIONS` /
   `UPDATED_BUCKET_PREVIEW_MAX` count top-level rows. Every list passes `rootRank` for
   latest-activity sorting; rank an opener by its freshest opened Session.
 - Collapse state uses `sidebarCollapsedOpenedBySessionsAtom`, default expanded. Keep
@@ -69,6 +83,8 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
   Opener Session", `SessionHeaderMenu.openedByRelations`, and conversation cards for
   successful create Operations / the precise opener. Mobile lists use the same two
   fields and per-bucket tree without disclosure, per [mobile/AGENTS.md](mobile/AGENTS.md).
+- Row idle badges subscribe per row via `sidebarIdleSessionIdsAtom` and
+  `SidebarIdleSessionsSync`, never a sidebar-wide React Context.
 - Follow the [Session relation Spec](../../../../specs/session-relations.md): archive includes
   contained Tabs; opened Sessions only via `useArchiveSessionWithConfirmation`'s explicit choice.
   Restore and permanent delete include direct child Tabs only.
@@ -116,11 +132,11 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 ## Local projects
 
 - Project rows follow visibility: shared projects navigate and offer New chat;
-  only removal is owner-only.
+  removal is restricted to the machine owner or a shared workspace cloud machine.
 - Adding folders is workspace-scoped: say "Add folder"; the picker chooses the
   machine. Settings > Projects lists every addable machine, including empty ones,
   and passes `initialMachineId`. `useAddLocalProjectMachines` owns the addable set
-  and `canAddProjects`; do not rederive them per surface. Onboarding alone uses
+  and `ownership`; do not rederive them per surface. Onboarding alone uses
   the this-machine desktop picker.
 - Local directory registration and standalone display are independent. Missing
   `standaloneVisible` means visible. Standalone lists filter hidden registrations;

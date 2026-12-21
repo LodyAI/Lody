@@ -5,11 +5,11 @@ import {
   LocalE2eePairingFailureSchema,
   type LocalE2eeResetRequest,
   type LocalE2eeResetResponse,
-  LocalE2eePrepareReplySchema,
+  LocalE2eePrepareReplyV2Schema,
   LocalE2eeActivateResponseSchema,
-  type LocalE2eePrepareRequest,
-  type LocalE2eeActivateRequest,
-  type LocalE2eePrepareReply,
+  type LocalE2eePrepareRequestV2,
+  type LocalE2eeActivateRequestV2,
+  type LocalE2eePrepareReplyV2,
   type LocalE2eeActivateResponse,
 } from '../e2ee-local-pairing';
 import {
@@ -24,6 +24,12 @@ import {
   type WorkspaceBundleControlRequest,
   type WorkspaceBundleControlResponse,
 } from '../workspace-bundle-control';
+import {
+  LOCAL_SESSION_INBOX_DELIVER_PATH,
+  SessionInboxDeliverResponseSchema,
+  type SessionInboxDeliverRequest,
+  type SessionInboxDeliverResponse,
+} from '../session-inbox-deliver';
 import crypto from 'node:crypto';
 import {
   AUTOMATION_CONTROL_PATH,
@@ -41,8 +47,12 @@ import { z } from 'zod';
 import type { CliRuntimeState } from '../electron-ipc';
 import { CliRuntimeStateSchema } from '../electron-ipc';
 import {
+  CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
   LOCAL_MACHINE_RPC_PATH,
+  LOCAL_MACHINE_RPC_PROXY_PATH,
   LocalMachineRpcResponseSchema,
+  isCodeCollabV3Method,
+  type LocalMachineRpcProxyRequest,
   type LocalMachineRpcRequest,
   type LocalMachineRpcResponse,
 } from '../local-machine-rpc';
@@ -57,7 +67,12 @@ import {
   LocalSessionControlResponseSchema,
 } from '../message-schemas';
 import { LOCAL_PROJECT_CONTROL_PATH } from './local-project-control';
-import { getInstallationProfile, getLodyDataDir } from './installation-profile';
+import {
+  getInstallationProfile,
+  getLocalDaemonRunDir,
+  ensureLocalDaemonRunDir,
+} from './installation-profile';
+export { getLocalDaemonRunDir, ensureLocalDaemonRunDir } from './installation-profile';
 import type { PlatformKind } from '../platform-kind';
 
 import { LOCAL_IPC_TOKEN_HEADER, makeWindowsLocalPipePath } from './local-ipc-auth';
@@ -140,6 +155,7 @@ const LocalDaemonRunFileSchema = z.object({
     .regex(/^[a-f0-9]{64}$/)
     .optional(),
   dataPlaneSocketPath: z.string().min(1).optional(),
+  terminalSocketPath: z.string().min(1).optional(),
 });
 
 export type LocalDaemonRunFile = z.infer<typeof LocalDaemonRunFileSchema>;
@@ -211,16 +227,20 @@ export type LocalControlClientService = {
     message: AutomationControlRequest,
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<AutomationControlResponse, IpcError>;
+  sessionInboxDeliver: (
+    message: SessionInboxDeliverRequest,
+    options?: LocalIpcRequestOptions
+  ) => Effect.Effect<SessionInboxDeliverResponse, IpcError>;
   e2eeReset: (
     message: LocalE2eeResetRequest,
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<LocalE2eeResetResponse, IpcError>;
   e2eePrepare: (
-    message: LocalE2eePrepareRequest,
+    message: LocalE2eePrepareRequestV2,
     options?: LocalIpcRequestOptions
-  ) => Effect.Effect<LocalE2eePrepareReply, IpcError>;
+  ) => Effect.Effect<LocalE2eePrepareReplyV2, IpcError>;
   e2eeActivate: (
-    message: LocalE2eeActivateRequest,
+    message: LocalE2eeActivateRequestV2,
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<LocalE2eeActivateResponse, IpcError>;
   scheduleControl: (
@@ -241,6 +261,10 @@ export type LocalControlClientService = {
   ) => Effect.Effect<LocalProjectControlResponse, IpcError>;
   machineRpc: (
     message: LocalMachineRpcRequest,
+    options?: LocalIpcRequestOptions
+  ) => Effect.Effect<LocalMachineRpcResponse, IpcError>;
+  machineRpcProxy: (
+    message: LocalMachineRpcProxyRequest,
     options?: LocalIpcRequestOptions
   ) => Effect.Effect<LocalMachineRpcResponse, IpcError>;
 };
@@ -335,35 +359,12 @@ export function getLocalLoroDataPlaneSocketPath(
   );
 }
 
-export function getLocalDaemonRunDir(platform?: PlatformKind): string {
-  return path.join(getLodyDataDir(platform), 'run');
-}
-
 export function getLocalDaemonRunFilePath(platform?: PlatformKind): string {
   return path.join(getLocalDaemonRunDir(platform), 'daemon.json');
 }
 
 export function getLocalDaemonLockFilePath(platform?: PlatformKind): string {
   return path.join(getLocalDaemonRunDir(platform), 'daemon.lock');
-}
-
-export function ensureLocalDaemonRunDir(runDir: string = getLocalDaemonRunDir()): void {
-  const existed = fs.existsSync(runDir);
-  fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32' && (!existed || runDir === getLocalDaemonRunDir())) {
-    fs.chmodSync(runDir, 0o700);
-    // The 0700 mode only isolates the run dir if WE own it. On shared/network
-    // home dirs another user could have pre-created the path — sockets and the
-    // run-file inside would then be theirs to squat/replace. Refuse to use a
-    // run dir owned by someone else rather than silently trusting it (S1).
-    if (typeof process.getuid === 'function') {
-      const stat = fs.statSync(runDir);
-      const uid = process.getuid();
-      if (stat.uid !== uid) {
-        throw new Error(`local_ipc_run_dir_not_owned:${runDir}:uid=${stat.uid}:expected=${uid}`);
-      }
-    }
-  }
 }
 
 function mapRunFileReadError(filePath: string, error: unknown): LocalDaemonRunFileError {
@@ -479,7 +480,8 @@ function requestJsonOverSocket(
     headers?: Record<string, string>;
     body?: string;
   },
-  timeoutMs: number
+  timeoutMs: number,
+  maxResponseBodyBytes = LOCAL_IPC_MAX_RESPONSE_BODY_BYTES
 ): Effect.Effect<{ response: HttpResponseLike; payload: unknown }, IpcError> {
   return Effect.tryPromise({
     try: () =>
@@ -505,11 +507,11 @@ function requestJsonOverSocket(
               if (settled) return;
               const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
               receivedBytes += buffer.length;
-              if (receivedBytes > LOCAL_IPC_MAX_RESPONSE_BODY_BYTES) {
+              if (receivedBytes > maxResponseBodyBytes) {
                 settleWith(() =>
                   reject(
                     new IpcProtocolError({
-                      message: `Local IPC response exceeded ${LOCAL_IPC_MAX_RESPONSE_BODY_BYTES} bytes`,
+                      message: `Local IPC response exceeded ${maxResponseBodyBytes} bytes`,
                       status: response.statusCode ?? 0,
                     })
                   )
@@ -615,14 +617,29 @@ function getJsonOverSocket(
   );
 }
 
+type PostJsonOptions = {
+  maxRequestBodyBytes?: number;
+  maxResponseBodyBytes?: number;
+};
+
 function postJsonOverSocket(
   socketPath: string,
   requestPath: string,
   body: unknown,
   timeoutMs: number,
-  token?: string
+  token?: string,
+  options?: PostJsonOptions
 ): Effect.Effect<{ response: HttpResponseLike; payload: unknown }, IpcError> {
   const encoded = JSON.stringify(body);
+  const contentLength = Buffer.byteLength(encoded, 'utf8');
+  if (options?.maxRequestBodyBytes !== undefined && contentLength > options.maxRequestBodyBytes) {
+    return Effect.fail(
+      new IpcProtocolError({
+        message: `Local IPC request exceeded ${options.maxRequestBodyBytes} bytes`,
+        status: 0,
+      })
+    );
+  }
   return requestJsonOverSocket(
     socketPath,
     requestPath,
@@ -630,13 +647,14 @@ function postJsonOverSocket(
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'content-length': String(Buffer.byteLength(encoded, 'utf8')),
+        'content-length': String(contentLength),
         [LOCAL_CONTROL_HEADER]: '1',
         ...(token ? { [LOCAL_IPC_TOKEN_HEADER]: token } : {}),
       },
       body: encoded,
     },
-    timeoutMs
+    timeoutMs,
+    options?.maxResponseBodyBytes
   );
 }
 
@@ -1036,10 +1054,24 @@ const parseMachineRpcResponse = parseJsonBody<LocalMachineRpcResponse>(
   (status) => `invalid_response:http_${status}`
 );
 
+const LegacyMachineRpcInvalidRequestResponseSchema = z
+  .object({
+    ok: z.literal(false),
+    error: z.literal('invalid_request'),
+    details: z
+      .object({
+        formErrors: z.tuple([]),
+        fieldErrors: z.object({ method: z.array(z.string().min(1)).min(1) }).strict(),
+      })
+      .strict(),
+  })
+  .strict();
+
 type PostJsonFn = (
   requestPath: string,
   body: unknown,
-  timeoutMs: number
+  timeoutMs: number,
+  options?: PostJsonOptions
 ) => Effect.Effect<{ response: HttpResponseLike; payload: unknown }, IpcError>;
 
 type PostSessionControlFn = (
@@ -1075,7 +1107,7 @@ function makeControlClient(
           options?.timeoutMs ?? DEFAULT_LOCAL_CONTROL_TIMEOUT_MS
         ),
         ({ response, payload }) =>
-          parseJsonBody<LocalE2eePrepareReply>(LocalE2eePrepareReplySchema, () => {
+          parseJsonBody<LocalE2eePrepareReplyV2>(LocalE2eePrepareReplyV2Schema, () => {
             const safe = LocalE2eePairingFailureSchema.safeParse(payload);
             return safe.success ? safe.data.error : 'e2ee_pairing_unavailable';
           })(response, payload)
@@ -1143,6 +1175,19 @@ function makeControlClient(
             (status) => `Invalid Automation response (HTTP ${status})`
           )(response, payload)
       ),
+    sessionInboxDeliver: (message, requestOptions) =>
+      Effect.flatMap(
+        post(
+          LOCAL_SESSION_INBOX_DELIVER_PATH,
+          message,
+          requestOptions?.timeoutMs ?? DEFAULT_LOCAL_CONTROL_TIMEOUT_MS
+        ),
+        ({ response, payload }) =>
+          parseJsonBody<SessionInboxDeliverResponse>(
+            SessionInboxDeliverResponseSchema,
+            (status) => `Invalid session inbox deliver response (HTTP ${status})`
+          )(response, payload)
+      ),
     projectControl: (message, requestOptions) =>
       Effect.flatMap(
         post(
@@ -1152,15 +1197,78 @@ function makeControlClient(
         ),
         ({ response, payload }) => parseProjectControlResponse(response, payload)
       ),
-    machineRpc: (message, requestOptions) =>
-      Effect.flatMap(
+    machineRpc: (message, requestOptions) => {
+      const v3Method = isCodeCollabV3Method(message.method);
+      const v3Limits: PostJsonOptions | undefined = v3Method
+        ? {
+            maxRequestBodyBytes: CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
+            maxResponseBodyBytes: CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
+          }
+        : undefined;
+      if (v3Limits) {
+        const encoded = JSON.stringify(message);
+        if (Buffer.byteLength(encoded, 'utf8') > CODE_COLLAB_V3_MAX_MESSAGE_BYTES) {
+          return Effect.fail(
+            new IpcProtocolError({
+              message: `Local IPC request exceeded ${CODE_COLLAB_V3_MAX_MESSAGE_BYTES} bytes`,
+              status: 0,
+            })
+          );
+        }
+      }
+      return Effect.flatMap(
         post(
           LOCAL_MACHINE_RPC_PATH,
           message,
+          requestOptions?.timeoutMs ?? DEFAULT_LOCAL_CONTROL_TIMEOUT_MS,
+          v3Limits
+        ),
+        ({ response, payload }) => {
+          if (
+            message.method === 'code-collab/v3-context' &&
+            response.status === 400 &&
+            LegacyMachineRpcInvalidRequestResponseSchema.safeParse(payload).success
+          ) {
+            return Effect.succeed<LocalMachineRpcResponse>({
+              ok: false,
+              code: 'method_unavailable',
+              error: 'invalid_request',
+            });
+          }
+          return parseMachineRpcResponse(response, payload);
+        }
+      );
+    },
+    machineRpcProxy: (message, requestOptions) => {
+      if (isCodeCollabV3Method(message.request.method)) {
+        return Effect.fail(
+          new IpcProtocolError({
+            message: `Local machine RPC proxy does not forward Code Collab v3 method '${message.request.method}'`,
+            status: 501,
+            errorCode: 'method_unavailable',
+          })
+        );
+      }
+      return Effect.flatMap(
+        post(
+          LOCAL_MACHINE_RPC_PROXY_PATH,
+          message,
           requestOptions?.timeoutMs ?? DEFAULT_LOCAL_CONTROL_TIMEOUT_MS
         ),
-        ({ response, payload }) => parseMachineRpcResponse(response, payload)
-      ),
+        ({ response, payload }) => {
+          if (response.status === 404 || response.status === 501) {
+            return Effect.fail(
+              new IpcProtocolError({
+                message: `Local daemon machine RPC proxy unavailable (HTTP ${response.status})`,
+                status: response.status,
+                responseBody: payload,
+              })
+            );
+          }
+          return parseMachineRpcResponse(response, payload);
+        }
+      );
+    },
   };
 }
 
@@ -1172,11 +1280,13 @@ function runFileToConnectError(error: unknown): IpcConnectError {
   ) {
     return new IpcConnectError({
       message: `Local daemon run-file unavailable: ${error.path}`,
+      beforeConnect: true,
       cause: error,
     });
   }
   return new IpcConnectError({
     message: formatUnknownError(error),
+    beforeConnect: true,
     cause: error,
   });
 }
@@ -1322,9 +1432,9 @@ export function makeLocalControlClientSocket(
 ): LocalControlClientService {
   const withSocketPath = makeEndpointRunner(options, 'controlSocketPath');
   return makeControlClient(
-    (requestPath, body, timeoutMs) =>
+    (requestPath, body, timeoutMs, postOptions) =>
       withSocketPath(({ socketPath, token }) =>
-        postJsonOverSocket(socketPath, requestPath, body, timeoutMs, token)
+        postJsonOverSocket(socketPath, requestPath, body, timeoutMs, token, postOptions)
       ),
     (message, requestOptions) =>
       withSocketPath(({ socketPath, token }) =>
@@ -1343,4 +1453,16 @@ export function makeLocalControlClientAuto(
   options: LocalControlClientAutoOptions = {}
 ): LocalControlClientService {
   return makeLocalControlClientSocket(options);
+}
+
+export function requestLocalPluginControl(
+  body: unknown,
+  options: LocalControlClientSocketOptions = {}
+) {
+  return makeEndpointRunner(
+    options,
+    'controlSocketPath'
+  )(({ socketPath, token }) =>
+    postJsonOverSocket(socketPath, '/plugin/control', body, 60_000, token)
+  );
 }

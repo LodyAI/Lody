@@ -3,6 +3,7 @@ import {
   isLoroRepoDocDeleted,
   isSessionDocRoomId,
   SESSION_DOC_PREFIX,
+  type GitHubRepoRef,
   type LodyPresenceStateMap,
   type MachineId,
   type PrStatus,
@@ -24,7 +25,7 @@ import {
 } from './github-credential-resolver';
 import type { AliveSessionMeta } from './pr-poll-targets';
 import type { CloudGithubTokenPort, CloudPrAssociationPort } from '@lody/platform';
-import type { PrObservation } from './github-graphql-client';
+import type { PrObservation } from './pr-poll-provider';
 
 /**
  * Per-workspace adapter between the poller scheduler and a live workspace
@@ -34,6 +35,8 @@ import type { PrObservation } from './github-graphql-client';
  */
 
 export type AssociatePullRequestArgs = {
+  /** Compile-time invariant: hosted webhook linkage is GitHub-only, never GitLab. */
+  repo: GitHubRepoRef;
   repoFullName: string;
   prNumber: number;
   prUrl: string;
@@ -62,11 +65,13 @@ export interface PrPollerWorkspaceHandle {
     gap: boolean,
     observedAt: number
   ): Promise<void>;
+  /** `members` is the owner plus its contained Tabs, sharing the owner's checkout facts. */
   recordObservations?(
     meta: SessionMeta,
     repoFullName: string,
     observations: readonly PrObservation[],
-    observedAt: number
+    observedAt: number,
+    members?: readonly SessionMeta[]
   ): Promise<void>;
   readonly workspaceId: string;
   /** Local machine identity — the pre-write ownership revalidation predicate. */
@@ -205,7 +210,12 @@ export function createLodyPrPollerWorkspace(options: {
           try {
             const associated = await Promise.race([
               prAssociation.associatePullRequest({
-                ...args,
+                repoFullName: args.repo.repoPath,
+                prNumber: args.prNumber,
+                prUrl: args.prUrl,
+                branch: args.branch,
+                status: args.status,
+                ownerSessionId: args.ownerSessionId,
                 workspaceId: workspaceId as WorkspaceId,
               }),
               new Promise<never>((_, reject) => {

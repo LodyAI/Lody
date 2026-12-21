@@ -1,153 +1,131 @@
 import { describe, expect, it } from 'vitest';
-import {
-  IOS_SIMULATOR_CAPTURE_MAX_BYTES,
-  parseIosSimulatorCaptureResult,
-  validateIosSimulatorUrl,
-} from '../src/lib/ios-simulator/ios-simulator-controls';
-import {
-  getIosSimulatorControlAvailability,
-  getIosSimulatorDeviceGeometry,
-  getIosSimulatorHardware,
-} from '../src/lib/ios-simulator/ios-simulator-hardware';
+import * as M from '../src/lib/ios-simulator/ios-simulator-model';
 
-const iphone = (deviceType: string, name = '') =>
-  getIosSimulatorHardware('iphone', `com.apple.CoreSimulator.SimDeviceType.${deviceType}`, name);
-
-describe('iOS Simulator hardware', () => {
-  it('uses the actual model rather than a user-editable device name', () => {
-    expect(getIosSimulatorHardware('iphone', 'iPhone 16', 'iPhone SE')).toMatchObject({
-      homeButton: false,
-      actionButton: true,
-    });
-    expect(getIosSimulatorHardware('iphone', 'iPhone 15', 'Project Pro').actionButton).toBe(false);
-    expect(getIosSimulatorHardware('iphone', '', 'iPhone SE').homeButton).toBe(true);
-    for (const type of [
-      'iPad 9th generation',
-      'iPad Pro 12 9 inch 2nd generation',
-      'iPad Pro (10.5-inch)',
-      'com.apple.CoreSimulator.SimDeviceType.iPad-Pro',
-    ]) {
-      expect(getIosSimulatorHardware('ipad', type, 'QA').homeButton).toBe(true);
+describe('iOS Simulator hardware controls', () => {
+  it('detects action button from deviceType and disables unsupported controls per family', () => {
+    for (const [args, want] of [
+      [['iphone', 'iPhone 16', 'iPhone SE'], true],
+      [['iphone', 'iPhone 15', 'Project Pro'], false],
+      [['iphone', 'com.apple.CoreSimulator.SimDeviceType.iPhone-15-Pro'], true],
+      [['iphone', '', 'iPhone SE'], false],
+      [['watch', 'Apple-Watch-Ultra-2-49mm'], true],
+      [['watch', 'Apple-Watch-Series-10-46mm'], false],
+    ] as const) {
+      expect(M.hasActionButton(args[0], args[1], args[2])).toBe(want);
     }
     expect(
-      getIosSimulatorHardware('ipad', 'iPad Pro (12.9-inch) (6th generation)', 'QA').homeButton
-    ).toBe(false);
-    expect(
-      getIosSimulatorHardware(
-        'ipad',
-        'com.apple.CoreSimulator.SimDeviceType.iPad-Pro-12-9-inch-2nd-generation',
-        'QA'
-      )
-    ).toEqual(getIosSimulatorHardware('ipad', 'iPad Pro 12 9 inch 2nd generation', 'Renamed'));
-  });
-
-  it('disables what a device lacks and keeps the rest', () => {
-    expect(getIosSimulatorControlAvailability(iphone('iPhone-15'))).toMatchObject({
+      M.getIosSimulatorControlAvailability({
+        family: 'iphone',
+        deviceType: 'com.apple.CoreSimulator.SimDeviceType.iPhone-15',
+      })
+    ).toMatchObject({
       action: false,
       home: true,
       'rotate-left': true,
       'volume-up': true,
       text: true,
     });
-    const watch = getIosSimulatorControlAvailability(
-      getIosSimulatorHardware('watch', 'Apple-Watch-Series-10-46mm', '')
-    );
-    expect(watch).toMatchObject({
-      'rotate-left': false,
-      shake: false,
-      'volume-up': false,
-      home: true,
+    expect(
+      M.getIosSimulatorControlAvailability({
+        family: 'watch',
+        deviceType: 'Apple-Watch-Series-10-46mm',
+      })
+    ).toMatchObject({ 'rotate-left': false, shake: false, 'volume-up': false, home: true });
+  });
+
+  it('rotates DeviceKit exterior geometry and screen insets across quarter turns', () => {
+    const ext = {
+      width: 440,
+      height: 900,
+      screen: { x: 20, y: 10, width: 390, height: 840, radius: 40 },
+      buttons: [],
+    };
+    expect(M.getIosSimulatorExteriorGeometry(ext, 0)).toEqual({
+      width: 440,
+      height: 900,
+      screen: { top: 10, right: 30, bottom: 50, left: 20 },
+      portrait: { width: 440, height: 900 },
+    });
+    expect(M.getIosSimulatorExteriorGeometry(ext, 1)).toMatchObject({
+      width: 900,
+      height: 440,
+      screen: { top: 20, right: 10, bottom: 30, left: 50 },
+    });
+    expect(M.getIosSimulatorExteriorGeometry(ext, 2)).toMatchObject({
+      width: 440,
+      height: 900,
+      screen: { top: 50, right: 20, bottom: 10, left: 30 },
+    });
+    expect(M.getIosSimulatorExteriorGeometry(ext, 3)).toMatchObject({
+      width: 900,
+      height: 440,
+      screen: { top: 30, right: 50, bottom: 20, left: 10 },
     });
   });
 });
 
-describe('iOS Simulator orientation', () => {
-  it('keeps the screen at the stream’s aspect and moves the chin with the turn', () => {
-    const se = iphone('iPhone-SE-3rd-generation', 'iPhone SE');
-    const portrait = getIosSimulatorDeviceGeometry(se, 750 / 1334, 0);
-    const screenWidth = portrait.width - portrait.screen.left - portrait.screen.right;
-    const screenHeight = portrait.height - portrait.screen.top - portrait.screen.bottom;
-    expect(screenWidth / screenHeight).toBeCloseTo(750 / 1334);
-    expect(portrait.screen.bottom).toBeCloseTo(se.rim + se.chin);
-
-    // Turned left, the Home button's chin is on the right.
-    const left = getIosSimulatorDeviceGeometry(se, 1334 / 750, 3);
-    const leftWidth = left.width - left.screen.left - left.screen.right;
-    const leftHeight = left.height - left.screen.top - left.screen.bottom;
-    expect(leftWidth / leftHeight).toBeCloseTo(1334 / 750);
-    expect(left.screen.right).toBeCloseTo(se.rim + se.chin);
-    const right = getIosSimulatorDeviceGeometry(se, 1334 / 750, 1);
-    expect(right.screen.left).toBeCloseTo(se.rim + se.chin);
-  });
-});
-
-describe('iOS Simulator input limits', () => {
+describe('iOS Simulator input limits & capture replies', () => {
   it('opens web addresses and app deep links, never executable or local schemes', () => {
-    expect(validateIosSimulatorUrl('https://example.com/a?b=c')).toBeNull();
-    expect(validateIosSimulatorUrl('  myapp://settings/profile ')).toBeNull();
-    expect(validateIosSimulatorUrl('javascript:alert(1)')).toBe('scheme');
-    expect(validateIosSimulatorUrl('data:text/html,hi')).toBe('scheme');
-    expect(validateIosSimulatorUrl('file:///etc/hosts')).toBe('scheme');
-    expect(validateIosSimulatorUrl('example.com')).toBe('invalid');
-    expect(validateIosSimulatorUrl('')).toBe('empty');
-    expect(validateIosSimulatorUrl(`https://x.test/${'a'.repeat(2048)}`)).toBe('too-long');
-  });
-});
-
-describe('iOS Simulator capture replies', () => {
-  const png = () => {
-    const bytes = new Uint8Array(16);
-    bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    return bytes.buffer;
-  };
-  const reply = (fields: Record<string, unknown>) => ({
-    type: 'lody:ios-simulator:capture-result',
-    operationId: 'op',
-    requestId: 'req',
-    ...fields,
+    for (const [url, want] of [
+      ['https://example.com/a?b=c', null],
+      ['  myapp://settings/profile ', null],
+      ['javascript:alert(1)', 'scheme'],
+      ['data:text/html,hi', 'scheme'],
+      ['file:///etc/hosts', 'scheme'],
+      ['example.com', 'invalid'],
+      ['', 'empty'],
+      [`https://x.test/${'a'.repeat(2048)}`, 'too-long'],
+    ] as const) {
+      expect(M.validateIosSimulatorUrl(url)).toBe(want);
+    }
   });
 
-  it('accepts only the PNG answer to the exact request', () => {
+  it('accepts only a valid bounded PNG answer for the exact request', () => {
+    const png = () => {
+      const b = new Uint8Array(16);
+      b.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      return b.buffer;
+    };
+    const reply = (f: Record<string, unknown>) => ({
+      type: 'lody:ios-simulator:capture-result',
+      operationId: 'op',
+      requestId: 'req',
+      ...f,
+    });
     const data = png();
     expect(
-      parseIosSimulatorCaptureResult(reply({ mimeType: 'image/png', data }), 'op', 'req')
-    ).toEqual({
-      ok: true,
-      bytes: data,
-    });
-    expect(parseIosSimulatorCaptureResult(reply({ data }), 'op', 'other-req')).toBeNull();
-    expect(parseIosSimulatorCaptureResult(reply({ data }), 'other-op', 'req')).toBeNull();
+      M.parseIosSimulatorCaptureResult(reply({ mimeType: 'image/png', data }), 'op', 'req')
+    ).toEqual({ ok: true, bytes: data });
+    expect(M.parseIosSimulatorCaptureResult(reply({ data }), 'op', 'other-req')).toBeNull();
+    expect(M.parseIosSimulatorCaptureResult(reply({ data }), 'other-op', 'req')).toBeNull();
     expect(
-      parseIosSimulatorCaptureResult({ ...reply({ data }), type: 'x' }, 'op', 'req')
+      M.parseIosSimulatorCaptureResult({ ...reply({ data }), type: 'x' }, 'op', 'req')
     ).toBeNull();
-  });
-
-  it('treats malformed, oversized or non-PNG success as a failure', () => {
     expect(
-      parseIosSimulatorCaptureResult(reply({ mimeType: 'image/jpeg', data: png() }), 'op', 'req')
+      M.parseIosSimulatorCaptureResult(reply({ mimeType: 'image/jpeg', data: png() }), 'op', 'req')
     ).toEqual({ ok: false, error: 'failed' });
     expect(
-      parseIosSimulatorCaptureResult(
+      M.parseIosSimulatorCaptureResult(
         reply({ mimeType: 'image/png', data: new ArrayBuffer(16) }),
         'op',
         'req'
       )
     ).toEqual({ ok: false, error: 'failed' });
     expect(
-      parseIosSimulatorCaptureResult(
+      M.parseIosSimulatorCaptureResult(
         reply({
           mimeType: 'image/png',
-          data: new ArrayBuffer(IOS_SIMULATOR_CAPTURE_MAX_BYTES + 1),
+          data: new ArrayBuffer(M.IOS_SIMULATOR_CAPTURE_MAX_BYTES + 1),
         }),
         'op',
         'req'
       )
     ).toEqual({ ok: false, error: 'too-large' });
-    expect(parseIosSimulatorCaptureResult(reply({ error: 'unavailable' }), 'op', 'req')).toEqual({
+    expect(M.parseIosSimulatorCaptureResult(reply({ error: 'unavailable' }), 'op', 'req')).toEqual({
       ok: false,
       error: 'unavailable',
     });
-    expect(parseIosSimulatorCaptureResult(reply({ error: 'weird' }), 'op', 'req')).toEqual({
+    expect(M.parseIosSimulatorCaptureResult(reply({ error: 'weird' }), 'op', 'req')).toEqual({
       ok: false,
       error: 'failed',
     });

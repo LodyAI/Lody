@@ -53,13 +53,18 @@ or stuck.
   signal as the Working label. A turn whose daemon died before finalizing stays
   unfinished in history forever. It shows only its start, never "running 3d" or
   a fresh-looking update.
-- **Only output received inside a live window counts.** The session page turns
-  the room sync state and browser connectivity into `live`, `syncing` or
-  `offline`. `useHistoryLiveWindow` opens a new window each time the state
-  becomes `live`: on opening, switching back and reconnecting. A stamp earlier
-  than the window's start plus `LIVE_SYNC_SETTLE_MS` (one second) is treated as
-  the catch-up batch and shown as `—`. A session viewed long after it stalled
-  therefore never looks fresh.
+- **Live window combined with daemon presence `o`.**
+  The session page turns the room sync state and browser connectivity into
+  `live`, `syncing` or `offline`. `useHistoryLiveWindow` keeps a session's
+  `since` across remounts while sync stays `live` and opens a new window when
+  re-entering `live`. A catch-up stamp inside `LIVE_SYNC_SETTLE_MS` (one second)
+  never counts as fresh output. In addition, the owning daemon records visible
+  output timestamps in memory on `SessionActivePresence` (`getServerNow()`) and
+  piggybacks a compact whole-second age (`o`, relative to `updatedAt`, ~4 bytes
+  on the wire) onto existing session presence heartbeats and phase transitions
+  (zero extra ephemeral writes), so switching windows/tabs, reconnecting after
+  catch-up, or opening a running session cold still shows its real last-update
+  time.
 - **No time means a stated reason.** The row says "Disconnected" in the warning
   tone when this device is offline, "Waiting for you" (no warning) while the
   agent waits on a permission decision, and `—` while catching up or before the
@@ -90,8 +95,10 @@ or stuck.
 - Local writes, such as answering a permission or sending a steer message, also
   move the stamp. The backend change notification does not carry its origin.
   The effect is a warning up to a minute late.
-- A device that has just entered live sync shows `—` until the next output
-  arrives, even for a turn that is genuinely streaming.
+- Older daemons that do not emit `lastOutputAt` on session presence still show
+  `—` on a cold open or after a catch-up batch until the next live output
+  arrives; against current daemons, `lastOutputAt` updates on phase transitions
+  and the 30-second presence heartbeat.
 - A turn that waited on permission still shows a high live duration until
   finalization. This gap belongs to the live-duration label: see
   [desktop live turn duration](2026-09-17-desktop-live-turn-duration.md).

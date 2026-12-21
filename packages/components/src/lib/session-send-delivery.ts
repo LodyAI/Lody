@@ -1,9 +1,18 @@
+import { requestFailureCode } from './e2ee-actionable-failure';
+import { commitSessionState } from './session-store-commit';
 import {
+  getMachineRoomId,
+  getSessionCancelRequestMarker,
+  RoostCloudHistoryRequestError,
   getSessionRoomId,
   isLoroRepoDocDeleted,
   isSessionHistoryStatusAwaitingStart,
   isSessionHistoryPendingForDispatch,
+  MACHINE_PROTOCOL_CAPABILITIES,
+  machineSupportsProtocolCapability,
+  machineSupportsSessionCancelPolicy,
   normalizeSessionTurnInputConfig,
+  OPERATION_INBOX_PROTOCOL_VERSION,
   queuedInputEvidence,
   type MachineId,
   type MessageQueueItem,
@@ -22,6 +31,7 @@ import {
   type PreparedEncryptedDispatch,
 } from './encrypted-dispatch-outcome';
 import { throwIfSendAborted } from './session-send-resources';
+import type { SessionHistoryReader } from '@lody/shared/session-data';
 
 const log = debug('lody:session-send');
 
@@ -33,8 +43,10 @@ const log = debug('lody:session-send');
 export type SessionSendDelivery =
   | { kind: 'history' }
   | { kind: 'queue' }
-  | { kind: 'dispatch' }
+  | { kind: 'dispatch'; interruptTurnId?: string }
   | { kind: 'guide'; expectedTurnId: string };
+
+export type HistorySendDelivery = Exclude<SessionSendDelivery, { kind: 'queue' }>;
 
 export type UserTurnSend = {
   sessionId: SessionId;
@@ -45,19 +57,27 @@ export type UserTurnSend = {
   creation?: SessionMeta;
   /** A message-queue row; written instead of a history turn. */
   queue?: Record<string, unknown>;
+  /**
+   * A composer edit of an existing row: `queue` replaces the fields of row
+   * `cid` under the same message id instead of appending a new row.
+   */
+  queueReplace?: { cid: string };
 };
 
 export type SessionSendRuntime = Pick<
   WorkspaceRuntime,
   'writer' | 'sendResources' | 'requestSessionDispatchTurn' | 'requestSessionSteer'
 > & {
-  // Streams hosts await writes directly. A buffered Repo supplies its flush.
-  repo: Pick<WorkspaceRuntime['repo'], 'getDocMeta'> &
-    Partial<Pick<WorkspaceRuntime['repo'], 'flush'>>;
+  repo: Pick<WorkspaceRuntime['repo'], 'getDocMeta'>;
 } & Partial<
     Pick<
       WorkspaceRuntime,
-      'isMachineRpcUnreachable' | 'contentMode' | 'prepareEncryptedDispatch' | 'attachmentToken'
+      | 'isMachineRpcUnreachable'
+      | 'isLocalControlMachine'
+      | 'contentMode'
+      | 'prepareEncryptedDispatch'
+      | 'attachmentToken'
+      | 'requestSessionCancel'
     >
   >;
 
@@ -72,15 +92,104 @@ export async function persistHumanInputReceipt(
   if (!userId) throw new Error('Human input requires an explicit user identity');
   await runtime.sendResources.withSessionStore(
     sessionId,
-    (store) => {
+    async (store) => {
       if (store.getState().humanInputReceipts?.[entry.id]?.userId === userId) return;
-      store.setState((draft: SessionDocDraft) => {
+      await commitSessionState(store, (draft: SessionDocDraft) => {
         draft.humanInputReceipts ??= {};
         draft.humanInputReceipts[entry.id] = { userId };
       });
     },
     signal
   );
+}
+
+const LATER_TURN_SCAN_PAGE = 64;
+
+/** Maximum wait for Roost Streams upload ACK before skipping the fast-path dispatch RPC. */
+export const ROOST_DISPATCH_UPLOAD_ACK_TIMEOUT_MS = 5_000;
+
+export async function awaitRoostUploadAck(
+  waitForUploadAck: (timeoutMs?: number, signal?: AbortSignal) => Promise<boolean>,
+  signal: AbortSignal | undefined,
+  logContext?: string
+): Promise<boolean> {
+  let acked = false;
+  try {
+    acked = await waitForUploadAck(ROOST_DISPATCH_UPLOAD_ACK_TIMEOUT_MS, signal);
+  } catch (error: unknown) {
+    if (error instanceof RoostCloudHistoryRequestError) throw error;
+    if (logContext) log('%s: %o', logContext, error);
+  }
+  throwIfSendAborted(signal);
+  return acked;
+}
+
+export async function compareTurnOrderByScan(
+  history: Pick<SessionHistoryReader, 'count' | 'readDirectory'>,
+  a: string,
+  b: string
+): Promise<-1 | 0 | 1 | null> {
+  if (a === b) return 0;
+  let posA: number | undefined;
+  let posB: number | undefined;
+  for (let end = await history.count(); end > 0; end -= LATER_TURN_SCAN_PAGE) {
+    const start = Math.max(0, end - LATER_TURN_SCAN_PAGE);
+    const rows = await history.readDirectory(start, end);
+    for (let index = rows.length - 1; index >= 0; index -= 1) {
+      const row = rows[index];
+      const id = row?.turnId;
+      const pos = row?.position ?? start + index;
+      if (id === a && posA === undefined) posA = pos;
+      if (id === b && posB === undefined) posB = pos;
+      if (posA !== undefined && posB !== undefined) return posA < posB ? -1 : posA > posB ? 1 : 0;
+    }
+  }
+  return null;
+}
+
+/**
+ * Whether `laterId` sits after `turnId`, scanning back from the tail: the turn
+ * met first is the later one. Activation compares a just-written turn with the
+ * current watermark, both normally at the tail, so this reads one page instead
+ * of the whole directory. When `compareTurnOrder` is available (Roost partial
+ * replica), compare physical turn order directly; an absent `laterId` (`null`)
+ * lets the new turn advance the watermark.
+ */
+async function isLaterTurn(
+  history: Pick<
+    SessionHistoryReader,
+    'count' | 'readDirectory' | 'compareTurnOrder' | 'readLatestDirectoryPage' | 'readTurn'
+  >,
+  laterId: string,
+  turnId: string
+): Promise<boolean> {
+  if (history.compareTurnOrder) {
+    const order = await history.compareTurnOrder(laterId, turnId);
+    if (order !== null) return order > 0;
+    if (history.readLatestDirectoryPage) {
+      const latestPage = await history.readLatestDirectoryPage(LATER_TURN_SCAN_PAGE);
+      for (let index = latestPage.rows.length - 1; index >= 0; index -= 1) {
+        const id = latestPage.rows[index]?.turnId;
+        if (id === laterId) return true;
+        if (id === turnId) return false;
+      }
+      return false;
+    }
+    const [laterRead, turnRead] = await Promise.all([
+      history.readTurn(laterId),
+      history.readTurn(turnId),
+    ]);
+    return laterRead.state === 'ready' && turnRead.state !== 'ready';
+  }
+  for (let end = await history.count(); end > 0; end -= LATER_TURN_SCAN_PAGE) {
+    const rows = await history.readDirectory(Math.max(0, end - LATER_TURN_SCAN_PAGE), end);
+    for (let index = rows.length - 1; index >= 0; index -= 1) {
+      const id = rows[index]?.turnId;
+      if (id === laterId) return true;
+      if (id === turnId) return false;
+    }
+  }
+  return false;
 }
 
 /**
@@ -101,19 +210,43 @@ export async function activateUserTurn(
   const latest = meta?.latestUserMsgId;
   if (latest === turnId) return;
   if (latest) {
-    const newer = await runtime.sendResources.withSessionStore(sessionId, async (store) => {
-      const rows = await store.sessionData.history.readDirectory(
-        0,
-        await store.sessionData.history.count()
-      );
-      return (
-        rows.findIndex((row) => row.turnId === latest) >
-        rows.findIndex((row) => row.turnId === turnId)
-      );
-    });
+    const newer = await runtime.sendResources.withSessionStore(sessionId, (store) =>
+      isLaterTurn(store.sessionData.history, latest, turnId)
+    );
     if (newer) return;
   }
   await runtime.writer.upsertDocMeta(roomId, { latestUserMsgId: turnId } as Partial<SessionMeta>);
+}
+
+const E2EE_SEALING_HELD_RE =
+  /^(?:e2ee_)?(?:sealing[-_]held|key[-_]pending|keys?[-_]unavailable|key[-_]update[-_]required)(?::|$)/;
+const E2EE_NOT_READY_RE =
+  /^(?:e2ee_)?(?:identity[-_]pending|waiting[-_]for[-_]key|runtime[-_]unavailable|approval[-_]required|epoch[-_]mismatch|stale[-_]epoch)(?::|$)/;
+const E2EE_REVOKED_RE = /^(?:e2ee_)?(?:revoked|unauthorized|device[-_]revoked|member[-_]removed)$/;
+const E2EE_UPGRADE_REQUIRED_RE = /^(?:e2ee_)?upgrade[-_]required$/;
+
+/** Maps E2EE key/permission/lifecycle send failures to actionable localized message keys. */
+export function e2eeSendErrorKey(error: unknown): string | undefined {
+  if (isKnownMachineWithdrawal(error)) return 'e2ee.machineSharing.issue.notShared';
+  const code =
+    requestFailureCode(error) ??
+    (error instanceof Error
+      ? /(?:^|:\s*)((?:e2ee_)?(?:sealing[-_]held|key[-_]pending|keys?[-_]unavailable|key[-_]update[-_]required)(?::[^\s]*)?)\s*$/i.exec(
+          error.message
+        )?.[1]
+      : typeof error === 'string'
+        ? error.trim()
+        : undefined);
+  if (
+    code === 'e2ee_rpc_prepare_timeout' ||
+    (error instanceof Error && error.name === 'AbortError')
+  )
+    return 'sessions.sendError.e2eeTimeout';
+  if (E2EE_SEALING_HELD_RE.test(code ?? '')) return 'sessions.sendError.e2eeSealingHeld';
+  if (E2EE_NOT_READY_RE.test(code ?? '')) return 'sessions.sendError.e2eeNotReady';
+  if (E2EE_REVOKED_RE.test(code ?? '')) return 'sessions.sendError.e2eeRevoked';
+  if (E2EE_UPGRADE_REQUIRED_RE.test(code ?? '')) return 'sessions.sendError.e2eeUpgradeRequired';
+  return undefined;
 }
 
 /**
@@ -128,35 +261,77 @@ export async function writeUserTurn(
 ): Promise<void> {
   // Encrypted machines start only content whose signed intent was written with it in
   // the same commit (owner decision 2026-11-10), so the intent is signed first.
-  const e2eeIntent =
-    runtime.contentMode === 'e2ee'
-      ? await prepareSignedIntent(runtime, send.sessionId, {
-          ...send.entry,
-          machineId: send.creation?.machineId as MachineId | undefined,
-          signal,
-        })
-      : undefined;
-  await prepareUserTurnWrite(runtime, send, signal);
-  await persistHumanInputReceipt(runtime, send.sessionId, send.entry, signal);
-  throwIfSendAborted(signal);
-  if (send.queue) {
-    try {
-      await runtime.writer.enqueueSessionMessage(
+  try {
+    const e2eeIntent =
+      runtime.contentMode === 'e2ee'
+        ? await prepareSignedIntent(runtime, send.sessionId, {
+            ...send.entry,
+            machineId: send.creation?.machineId as MachineId | undefined,
+            signal,
+          })
+        : undefined;
+    await prepareUserTurnWrite(runtime, send, signal);
+    await persistHumanInputReceipt(runtime, send.sessionId, send.entry, signal);
+    throwIfSendAborted(signal);
+    if (send.queue && send.queueReplace) {
+      await replaceEditedQueueRow(runtime, send.sessionId, send.queueReplace.cid, {
+        ...send.queue,
+        ...(e2eeIntent ? { e2eeIntent } : {}),
+      });
+    } else if (send.queue) {
+      try {
+        await runtime.writer.enqueueSessionMessage(
+          send.sessionId,
+          e2eeIntent ? { ...send.queue, e2eeIntent } : send.queue
+        );
+      } catch (error) {
+        // A committed signed row can run, so a failed signal still means the send happened.
+        if (!e2eeIntent || !(error instanceof QueueSignalError)) throw error;
+        log(
+          'queue signal failed after %s/%s was written: %o',
+          send.sessionId,
+          send.entry.id,
+          error
+        );
+      }
+    } else
+      await runtime.writer.appendSessionTurn(
         send.sessionId,
-        e2eeIntent ? { ...send.queue, e2eeIntent } : send.queue
+        e2eeIntent ? { ...send.entry, e2eeIntent } : send.entry
       );
-    } catch (error) {
-      // A committed signed row can run, so a failed signal still means the send happened.
-      if (!e2eeIntent || !(error instanceof QueueSignalError)) throw error;
-      log('queue signal failed after %s/%s was written: %o', send.sessionId, send.entry.id, error);
+    if (send.delivery.kind === 'dispatch')
+      await activateUserTurn(runtime, send.sessionId, send.entry.id);
+  } catch (error) {
+    if (runtime.contentMode === 'e2ee' && !(error instanceof SessionInputNotSentError)) {
+      const key = e2eeSendErrorKey(error);
+      if (key === 'sessions.sendError.e2eeSealingHeld') {
+        throw new SessionInputNotSentError(i18next.t(key));
+      }
     }
-  } else
-    await runtime.writer.appendSessionTurn(
-      send.sessionId,
-      e2eeIntent ? { ...send.entry, e2eeIntent } : send.entry
+    throw error;
+  }
+}
+
+/** The edited row may have been sent or deleted while its attachments prepared. */
+export class QueueEditTargetGoneError extends SessionInputNotSentError {}
+
+async function replaceEditedQueueRow(
+  runtime: SessionSendRuntime,
+  sessionId: SessionId,
+  cid: string,
+  patch: Record<string, unknown>
+): Promise<void> {
+  const present = await runtime.sendResources.withSessionStore(sessionId, (store) =>
+    ((store.getState().mq ?? []) as MessageQueueItem[]).some((item) => item.$cid === cid)
+  );
+  if (!present)
+    throw new QueueEditTargetGoneError(
+      i18next.t(
+        'sessions.messageQueue.editTargetGone',
+        'This message was already sent or removed, so the edit was not saved.'
+      )
     );
-  if (send.delivery.kind === 'dispatch')
-    await activateUserTurn(runtime, send.sessionId, send.entry.id);
+  await runtime.writer.updateSessionMessage(sessionId, cid, patch);
 }
 
 /** How long an encrypted send waits for its signed intent past the shared preparation deadline. */
@@ -221,9 +396,7 @@ export async function prepareSignedIntent(
     if (!prepared.original.e2eeIntent) throw new Error('e2ee_intent_missing');
     return prepared.original.e2eeIntent;
   } catch (error) {
-    throw notSent(
-      isKnownMachineWithdrawal(error) ? 'e2ee.machineSharing.issue.notShared' : 'sessions.sendError'
-    );
+    throw notSent(e2eeSendErrorKey(error) ?? 'sessions.sendError');
   }
 }
 
@@ -318,34 +491,65 @@ export async function dispatchUserTurn(
   sessionId: SessionId,
   userTurnId: string,
   options?: {
+    entry?: SessionHistory;
     inputConfig?: SessionTurnInputConfig;
     machineId?: MachineId | null;
+    /** Skip re-persisting the human-input receipt when `writeUserTurn` just persisted it. */
+    receiptPersisted?: boolean;
     onAccepted?: () => void;
+    /**
+     * Present for direct browser Roost writes: wait for Streams upload ACK
+     * before firing fast-path `session/dispatch-turn` RPC; if upload ACK times
+     * out or browser is offline, skip RPC and rely on `latestUserMsgId`.
+     */
+    waitForUploadAck?: (timeoutMs?: number, signal?: AbortSignal) => Promise<boolean>;
+    signal?: AbortSignal;
   }
 ): Promise<void> {
-  const entry = await readUserTurn(runtime, sessionId, userTurnId);
+  const entry = options?.entry ?? (await readUserTurn(runtime, sessionId, userTurnId));
   const inputConfig = options?.inputConfig ?? normalizeSessionTurnInputConfig(entry?.inputConfig);
   const userId = entry?.userId?.trim();
   const timestamp = entry?.timestamp;
-  if (userId) await persistHumanInputReceipt(runtime, sessionId, { id: userTurnId, userId });
-  // Local history writes are the accept boundary; nudge the room upload
-  // without holding the caller on it.
-  void runtime.sendResources
-    .withSessionStore(sessionId, (store, signal) => store.waitUntilSynced(signal))
-    .catch((error: unknown) => {
+  if (userId && !options?.receiptPersisted) {
+    await persistHumanInputReceipt(runtime, sessionId, { id: userTurnId, userId });
+  }
+  let allowPlaintextFastPath = true;
+  if (options?.waitForUploadAck) {
+    allowPlaintextFastPath = await awaitRoostUploadAck(
+      options.waitForUploadAck,
+      options.signal,
+      `roost upload ack wait failed for ${sessionId}/${userTurnId}`
+    );
+    if (!allowPlaintextFastPath) {
       log(
-        'session doc sync after dispatch request failed for %s/%s: %o',
+        'skipping fast-path dispatch RPC for %s/%s; Streams upload not yet ACKed',
         sessionId,
-        userTurnId,
-        error
+        userTurnId
       );
-    });
+    }
+  } else {
+    void runtime.sendResources
+      .withSessionStore(sessionId, (store, signal) => store.waitUntilSynced(signal))
+      .catch((error: unknown) => {
+        log(
+          'session doc sync after dispatch request failed for %s/%s: %o',
+          sessionId,
+          userTurnId,
+          error
+        );
+      });
+  }
   const machineId = options?.machineId ?? (await readMachineId(runtime, sessionId));
+  throwIfSendAborted(options?.signal);
   let rpc: Promise<boolean> = Promise.resolve(false);
+  // Local encrypted execution already consumes the signed turn and activation.
+  // A redundant remote dispatch can block the machine's feature RPC stream.
   if (
+    !options?.waitForUploadAck &&
     runtime.contentMode === 'e2ee' &&
     runtime.prepareEncryptedDispatch &&
     machineId &&
+    !runtime.isLocalControlMachine?.(machineId) &&
     inputConfig &&
     userId &&
     timestamp
@@ -388,7 +592,14 @@ export async function dispatchUserTurn(
           : Promise.resolve(unavailable());
     }
   }
-  if (runtime.contentMode !== 'e2ee' && machineId && inputConfig && userId && timestamp) {
+  if (
+    allowPlaintextFastPath &&
+    runtime.contentMode !== 'e2ee' &&
+    machineId &&
+    inputConfig &&
+    userId &&
+    timestamp
+  ) {
     const rpcArgs = { sessionId, userTurnId, userId, timestamp, inputConfig };
     // Attachments ride as references, so payloads are normally small; skip the
     // fast path for pathological sizes rather than risk an oversized append.
@@ -465,7 +676,6 @@ async function promoteGuideToFollowUp(
   // A started, terminal or removed turn is not repairable.
   if (!promoted) return;
   await dispatchUserTurn(runtime, sessionId, userTurnId, options);
-  await runtime.repo.flush?.();
 }
 
 /**
@@ -479,59 +689,200 @@ export async function steerUserTurn(
   sessionId: SessionId,
   expectedTurnId: string,
   userTurnId: string,
-  options?: { machineId?: MachineId | null; onApplied?: () => void }
+  options?: {
+    machineId?: MachineId | null;
+    onApplied?: () => void;
+    entry?: SessionHistory;
+    waitForUploadAck?: (timeoutMs?: number, signal?: AbortSignal) => Promise<boolean>;
+    signal?: AbortSignal;
+  }
 ): Promise<boolean> {
-  const entry = await readUserTurn(runtime, sessionId, userTurnId);
-  const inputConfig = normalizeSessionTurnInputConfig(entry?.inputConfig);
-  const userId = entry?.userId?.trim();
-  const machineId = options?.machineId ?? (await readMachineId(runtime, sessionId));
-  if (!entry || !inputConfig || !userId || !machineId) return false;
-  if (runtime.isMachineRpcUnreachable?.(machineId)) {
-    // The request is never sent, so it provably cannot have been applied.
-    await promoteGuideToFollowUp(runtime, sessionId, userTurnId, { inputConfig, machineId });
-    return false;
-  }
-  const response = await runtime.requestSessionSteer(machineId, {
-    sessionId,
-    expectedTurnId,
-    userTurnId,
-    userId,
-    timestamp: entry.timestamp,
-    inputConfig,
-  });
-  if (response?.applied) {
-    await runtime.sendResources.withSessionStore(sessionId, (store) =>
-      store.sessionData.commands.applyHistoryAction({
-        kind: 'user-status',
-        turnId: userTurnId,
-        status: 'processing',
-        deliveredSteer: true,
-        onlyPendingApply: true,
-      })
-    );
-    options?.onApplied?.();
-    return true;
-  }
-  if (
-    !response?.recoveryOwned &&
-    (response?.disposition === 'no-active-turn' ||
-      response?.disposition === 'promotion-failed' ||
-      response?.disposition === 'unsupported')
-  ) {
-    await promoteGuideToFollowUp(runtime, sessionId, userTurnId, { inputConfig, machineId });
-    log('steer became an ordinary follow-up for %s/%s', sessionId, userTurnId);
-    return false;
-  }
-  // `recoveryOwned`: the daemon requeues or settles the turn itself. Anything
-  // else (delivery-unknown, timeout, transport error) is uncertain: leave the
-  // turn as the daemon last wrote it.
-  if (!response?.recoveryOwned)
-    console.warn('Guide outcome is uncertain; the turn is left as written', {
+  const ackAbort = new AbortController();
+  const onParentAbort = () => ackAbort.abort();
+  if (options?.signal?.aborted) ackAbort.abort();
+  else options?.signal?.addEventListener('abort', onParentAbort, { once: true });
+  let fatalUploadError: RoostCloudHistoryRequestError | undefined;
+  const uploadAckPromise = options?.waitForUploadAck
+    ? options.waitForUploadAck(ROOST_DISPATCH_UPLOAD_ACK_TIMEOUT_MS, ackAbort.signal)
+    : undefined;
+  void uploadAckPromise?.then(
+    () => {},
+    (error) => {
+      if (error instanceof RoostCloudHistoryRequestError) {
+        fatalUploadError = error;
+      }
+    }
+  );
+  const throwSettledFatalUploadError = async (): Promise<void> => {
+    if (!uploadAckPromise) return;
+    await Promise.resolve();
+    if (fatalUploadError) throw fatalUploadError;
+  };
+  try {
+    const entry = (await readUserTurn(runtime, sessionId, userTurnId)) ?? options?.entry;
+    const inputConfig = normalizeSessionTurnInputConfig(entry?.inputConfig);
+    const userId = entry?.userId?.trim();
+    const existing = await runtime.repo.getDocMeta(getSessionRoomId(sessionId));
+    const meta = isLoroRepoDocDeleted(existing)
+      ? undefined
+      : (existing?.meta as SessionMeta | undefined);
+    const machineId = options?.machineId ?? (meta?.machineId as MachineId | undefined) ?? null;
+    const isRoost = meta?.historyBackend === 'roost';
+    throwIfSendAborted(options?.signal);
+    if (!entry || !inputConfig || !userId || !machineId) {
+      await throwSettledFatalUploadError();
+      return false;
+    }
+    if (runtime.isMachineRpcUnreachable?.(machineId)) {
+      // Roost steer turns stay `pending_apply` when undelivered; only the
+      // execution machine owns steer state transitions (never auto-promote).
+      if (isRoost) {
+        await throwSettledFatalUploadError();
+        return false;
+      }
+      // The request is never sent, so it provably cannot have been applied.
+      await promoteGuideToFollowUp(runtime, sessionId, userTurnId, { inputConfig, machineId });
+      return false;
+    }
+    const response = await runtime.requestSessionSteer(machineId, {
       sessionId,
+      expectedTurnId,
       userTurnId,
-      disposition: response?.disposition ?? 'timeout',
+      userId,
+      timestamp: entry.timestamp,
+      inputConfig,
     });
-  return false;
+    if (response?.applied) {
+      if (!isRoost) {
+        await runtime.sendResources.withSessionStore(sessionId, (store) =>
+          store.sessionData.commands.applyHistoryAction({
+            kind: 'user-status',
+            turnId: userTurnId,
+            status: 'processing',
+            deliveredSteer: true,
+            onlyPendingApply: true,
+          })
+        );
+      }
+      options?.onApplied?.();
+      return true;
+    }
+    if (isRoost) {
+      await throwSettledFatalUploadError();
+      return false;
+    }
+    if (
+      !response?.recoveryOwned &&
+      (response?.disposition === 'no-active-turn' ||
+        response?.disposition === 'promotion-failed' ||
+        response?.disposition === 'unsupported')
+    ) {
+      await promoteGuideToFollowUp(runtime, sessionId, userTurnId, { inputConfig, machineId });
+      log('steer became an ordinary follow-up for %s/%s', sessionId, userTurnId);
+      return false;
+    }
+    // `recoveryOwned`: the daemon requeues or settles the turn itself. Anything
+    // else (delivery-unknown, timeout, transport error) is uncertain: leave the
+    // turn as the daemon last wrote it.
+    if (!response?.recoveryOwned)
+      console.warn('Guide outcome is uncertain; the turn is left as written', {
+        sessionId,
+        userTurnId,
+        disposition: response?.disposition ?? 'timeout',
+      });
+    return false;
+  } finally {
+    ackAbort.abort();
+    options?.signal?.removeEventListener('abort', onParentAbort);
+  }
+}
+
+/**
+ * Cancel an active turn with explicit `stop` (pauses drafts and Inbox) or
+ * `interrupt` (leaves queued input eligible to run next) semantics.
+ *
+ * Invariants:
+ * - Never writes a raw `lastCanceledTurn` marker for `interrupt` on daemons
+ *   lacking `sessionCancelPolicy` (older daemons treat raw markers as Stop).
+ * - Awaits local commits only, never `repo.flush()`.
+ */
+export async function cancelSessionTurn(
+  runtime: SessionSendRuntime,
+  sessionId: SessionId,
+  turnId: string,
+  options: { mode: 'stop' | 'interrupt'; machineId?: MachineId | null; confirm?: boolean }
+): Promise<void> {
+  const roomId = getSessionRoomId(sessionId);
+  const existing = await runtime.repo.getDocMeta(roomId);
+  if (isLoroRepoDocDeleted(existing)) return;
+  const meta = existing?.meta as SessionMeta | undefined;
+  const resolvedMachineId = options.machineId ?? (meta?.machineId as MachineId | undefined);
+  const machine = resolvedMachineId
+    ? await runtime.repo.getDocMeta(getMachineRoomId(resolvedMachineId))
+    : undefined;
+  const isInterrupt = options.mode === 'interrupt';
+  const supportsInbox = machineSupportsProtocolCapability(
+    machine?.meta,
+    MACHINE_PROTOCOL_CAPABILITIES.operationInbox,
+    OPERATION_INBOX_PROTOCOL_VERSION
+  );
+  const cancelId = supportsInbox ? crypto.randomUUID() : undefined;
+  const persistControlRequest = Boolean(
+    cancelId && (!isInterrupt || machineSupportsSessionCancelPolicy(machine?.meta))
+  );
+
+  let acknowledgement: Promise<boolean> | undefined;
+  if (resolvedMachineId && runtime.requestSessionCancel) {
+    acknowledgement = runtime
+      .requestSessionCancel(resolvedMachineId, sessionId, turnId, {
+        timeoutMs: 2_000,
+        ...(cancelId ? { cancelId } : {}),
+        ...(isInterrupt && (supportsInbox || options.confirm) ? { pauseInbox: false } : {}),
+      })
+      .then((response) => {
+        if (response && !response.success) {
+          log(
+            'session %s rpc failed for %s/%s: %s',
+            options.mode,
+            sessionId,
+            turnId,
+            response.error
+          );
+        }
+        return response?.success === true;
+      })
+      .catch((error) => {
+        log('session %s rpc threw for %s/%s: %o', options.mode, sessionId, turnId, error);
+        return false;
+      });
+  }
+
+  if (!isInterrupt || persistControlRequest) {
+    await runtime.sendResources.withSessionStore(sessionId, (sessionStore) => {
+      sessionStore.setState((draft: SessionDocDraft) => {
+        if (!isInterrupt) {
+          for (const item of draft.mq ?? []) item.paused = true;
+        }
+        if (persistControlRequest && cancelId) {
+          draft.cancelRequest = {
+            id: cancelId,
+            turnId,
+            // Mirror keeps optional keys present as undefined, which diffed data treats as absent.
+            pauseInbox: isInterrupt ? false : undefined,
+          };
+        }
+      });
+    });
+    await runtime.writer.upsertDocMeta(roomId, {
+      lastCanceledTurn:
+        persistControlRequest && cancelId ? getSessionCancelRequestMarker(cancelId) : turnId,
+    } as Partial<SessionMeta>);
+  }
+  if (isInterrupt && options.confirm && !(await acknowledgement)) {
+    const fallback =
+      'Interrupt unconfirmed. Check the machine and retry if the message is still queued.';
+    throw new Error(i18next.t('sessions.messageQueue.interruptUnconfirmed', fallback) || fallback);
+  }
 }
 
 /** Delivery for a send that was held in memory until its attachments were ready. */
@@ -543,17 +894,37 @@ export async function deliverUserTurn(
     userTurnId: string,
     expectedTurnId: string,
     applied: boolean | undefined
-  ) => void
+  ) => void,
+  deliveryOptions?: {
+    waitForUploadAck?: (timeoutMs?: number, signal?: AbortSignal) => Promise<boolean>;
+    signal?: AbortSignal;
+  }
 ): Promise<void> {
   if (send.delivery.kind === 'dispatch') {
+    if (send.delivery.interruptTurnId) {
+      await cancelSessionTurn(runtime, send.sessionId, send.delivery.interruptTurnId, {
+        mode: 'interrupt',
+        machineId: send.targetMachineId ?? null,
+      });
+    }
     await dispatchUserTurn(runtime, send.sessionId, send.entry.id, {
+      entry: send.entry,
       machineId: send.targetMachineId ?? null,
+      ...(deliveryOptions?.waitForUploadAck
+        ? { waitForUploadAck: deliveryOptions.waitForUploadAck }
+        : {}),
+      ...(deliveryOptions?.signal ? { signal: deliveryOptions.signal } : {}),
     });
   } else if (send.delivery.kind === 'guide') {
     const { expectedTurnId } = send.delivery;
     onGuideOutcome?.(send.sessionId, send.entry.id, expectedTurnId, undefined);
     const applied = await steerUserTurn(runtime, send.sessionId, expectedTurnId, send.entry.id, {
       machineId: send.targetMachineId ?? null,
+      entry: send.entry,
+      ...(deliveryOptions?.waitForUploadAck
+        ? { waitForUploadAck: deliveryOptions.waitForUploadAck }
+        : {}),
+      ...(deliveryOptions?.signal ? { signal: deliveryOptions.signal } : {}),
     });
     onGuideOutcome?.(send.sessionId, send.entry.id, expectedTurnId, applied);
   }

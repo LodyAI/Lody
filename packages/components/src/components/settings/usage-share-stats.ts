@@ -32,6 +32,7 @@ export type UsageShareStats = {
    * another would render a token count with a dollar sign in front of it.
    */
   metric: UsageCalendarMetric;
+  costIncomplete?: boolean;
   /**
    * The range's total in the chosen metric. The card is denominated end to end —
    * headline, cells, graphic and split all read the same unit — so carrying both
@@ -89,12 +90,14 @@ export function computeUsageShareStats(
   const pick = (row: { tokens: number; costUSD: number }) =>
     metric === 'tokens' ? row.tokens : row.costUSD;
 
+  const costIncomplete = metric === 'costUSD' && Boolean(timeline?.totals.unpricedModels?.length);
   if (timeline && (range === 'day' || range === 'week')) {
     const values = timeline.buckets.map(pick);
     const { active, longest } = streaks(values);
     const total = pick(timeline.totals);
     return {
       trio: 'interval',
+      costIncomplete,
       metric,
       total,
       activeCount: active,
@@ -117,12 +120,11 @@ export function computeUsageShareStats(
   const window = inRange.length > 0 ? inRange : elapsed;
   const values = window.map(pick);
   const { active, longest } = streaks(values);
-  const total = timeline
-    ? pick(timeline.totals)
-    : values.reduce((sum, value) => sum + value, 0);
+  const total = timeline ? pick(timeline.totals) : values.reduce((sum, value) => sum + value, 0);
 
   return {
     trio: 'daily',
+    costIncomplete,
     metric,
     total,
     activeCount: active,
@@ -132,9 +134,7 @@ export function computeUsageShareStats(
     litDayStartMs:
       // `total` covers the whole calendar; lighting a window would imply the
       // rest is out of scope when it is not.
-      range === 'total' || !timeline
-        ? null
-        : { fromMs: timeline.startMs, toMs: timeline.endMs },
+      range === 'total' || !timeline ? null : { fromMs: timeline.startMs, toMs: timeline.endMs },
     periodMs: timeline
       ? { fromMs: timeline.startMs, toMs: timeline.endMs }
       : {

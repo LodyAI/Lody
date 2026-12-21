@@ -19,7 +19,13 @@ import {
 import { failure, type Transaction } from './database';
 import type { IndexedDbClientRpcStoreOptions } from './client-rpc';
 const MAX_PAGE = 2 * 1024 * 1024,
-  MAX_TOTAL = 72 * 1024 * 1024;
+  MAX_PAGES = 1024,
+  MAX_TOTAL = 1024 * 1024 * 1024;
+export const CLIENT_APPROVAL_EVIDENCE_LIMITS = {
+  maxPageBytes: MAX_PAGE,
+  maxPages: MAX_PAGES,
+  maxTotalBytes: MAX_TOTAL,
+} as const;
 const Meta = Schema.Struct({
   version: Schema.Literal(1),
   binding: BindingSchema,
@@ -79,7 +85,7 @@ export const indexedDbClientApprovalEvidence = (input: IndexedDbClientRpcStoreOp
           if (
             !sameBinding(row.binding, binding) ||
             row.session !== session ||
-            !safeInt(row.count, 1, 256) ||
+            !safeInt(row.count, 1, MAX_PAGES) ||
             !safeInt(row.size, 1, MAX_TOTAL) ||
             row.digests.length !== row.count ||
             row.digests.some((hash) => !boundedBytes(hash, 32, 32))
@@ -155,7 +161,7 @@ export const indexedDbClientApprovalEvidence = (input: IndexedDbClientRpcStoreOp
             if (
               !Array.isArray(inputPages) ||
               !inputPages.length ||
-              inputPages.length > 256 ||
+              inputPages.length > MAX_PAGES ||
               inputPages.some((body) => !boundedBytes(body, MAX_PAGE))
             )
               throw bad();

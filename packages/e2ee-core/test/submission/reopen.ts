@@ -14,7 +14,7 @@ const service = {
   ) => {
     if (mode === 'before-cas') return Effect.sync(() => process.exit(71));
     return remote.service
-      .appendCas(_anchor, expected, record)
+      .appendCas(_anchor, expected, record, null)
       .pipe(
         Effect.flatMap(() =>
           mode === 'lost-response'

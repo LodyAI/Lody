@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import {
   useCallback,
@@ -40,24 +40,47 @@ import {
 import { MessageQueueRow } from './message-queue-row';
 import { ScheduledQueueRow, type ScheduledQueueItem } from './scheduled-queue-row';
 import { PendingQueueRow } from './pending-queue-row';
-import { useMessageQueueEditing } from './use-message-queue-editing';
+import type { QueuedRunConfigSummary } from './queued-message-details';
+import type { PendingSessionSend } from '@/lib/session-pending-sends';
+import { deriveSessionSendProgress } from '@/lib/session-send-status';
+import { isNativeAppShell } from '@/lib/native-platform';
 import { queueSurface } from './surface';
-import { usePendingQueueActions, usePendingQueueRecords } from './use-pending-queue-records';
+import {
+  usePendingQueueActions,
+  usePendingQueueEdits,
+  usePendingQueueRecords,
+} from './use-pending-queue-records';
 
 export type MessageQueueDisplayProps = {
   sessionId: SessionId;
   items: MessageQueueItem[];
   onRemove: (cid: string) => void | Promise<void>;
   onReorder: (activeCid: string, overCid: string) => void | Promise<void>;
+  /** Start a composer edit of this row. */
   onEditStart: (item: MessageQueueItem) => void | Promise<void>;
-  onEditCancel: (item: MessageQueueItem) => void | Promise<void>;
-  onEditSave: (item: MessageQueueItem, task: string) => void | Promise<void>;
-  onSteer: (item: MessageQueueItem) => void | Promise<void>;
+  /** The row this device is editing in the composer, if any. */
+  editingCid?: string | null;
+  /** The held row's "Editing" label returns focus to the composer. */
+  onFocusEdit?: (item: MessageQueueItem) => void;
+  /** A held edit was discarded before it saved; release the row. */
+  onPendingEditDiscarded?: (item: MessageQueueItem) => void | Promise<void>;
+  /** Return a failed held queued-message edit back to the composer. */
+  onEditPendingEdit?: (
+    item: MessageQueueItem,
+    pendingEdit: PendingSessionSend
+  ) => void | Promise<void>;
+  /** Return a failed queue-bound pending send back to the composer. */
+  onEditPendingSend?: (record: PendingSessionSend) => void | Promise<boolean | void>;
+  onSteer: (item: MessageQueueItem, forceInterrupt?: boolean) => void | Promise<void>;
   showSteerAction?: boolean;
   /** Native acknowledged steer: lets every queued row steer, not just the first. */
   nativeSteerAvailable?: boolean;
   sendWhileIdle?: boolean;
   renderItemFooter?: (item: MessageQueueItem) => ReactNode;
+  /** A sender face per row; omitted when the queue has a single sender. */
+  renderSenderAvatar?: (item: MessageQueueItem) => ReactNode;
+  /** How each row's frozen run configuration reads, for its details and tag. */
+  describeRunConfig?: (item: MessageQueueItem) => QueuedRunConfigSummary | undefined;
   /** Dedicated reservations, kept out of the executable mq list. */
   scheduledItems?: readonly ScheduledQueueItem[];
   onOpenScheduled?: (item: ScheduledQueueItem) => void;
@@ -79,6 +102,38 @@ const LIST_MAX_HEIGHT = 'min(25vh, 240px)';
 const INLINE_ACTIONS_MIN_WIDTH = 520;
 const TOUCH = '@media (pointer: coarse), (max-width: 600px)';
 const COARSE = '@media (pointer: coarse)';
+
+function readCoarsePointer(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches
+  );
+}
+
+/**
+ * Native Capacitor shells (iOS/Android) and coarse-pointer touch devices keep
+ * touch queue interactions (40 × 36 More menu, no drag handle) even in wide
+ * landscape viewports where `useIsMobile()` or `(max-width: 600px)` is false.
+ */
+function useIsTouchQueue(): boolean {
+  const [coarsePointer, setCoarsePointer] = useState(readCoarsePointer);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+    const mql = window.matchMedia('(pointer: coarse)');
+    const update = () => setCoarsePointer(mql.matches);
+    mql.addEventListener?.('change', update);
+    update();
+    return () => {
+      mql.removeEventListener?.('change', update);
+    };
+  }, []);
+
+  return isNativeAppShell() || coarsePointer;
+}
 
 /** Move focus onto the disclosure without leaving the iOS focus ring up. */
 function focusQueueDisclosure(element: HTMLElement) {
@@ -132,6 +187,7 @@ const styles = stylex.create({
       },
     },
   },
+  touchHeader: { minHeight: 32 },
   chevron: {
     display: 'flex',
     flexShrink: 0,
@@ -164,13 +220,18 @@ export function MessageQueueDisplay({
   onRemove,
   onReorder,
   onEditStart,
-  onEditCancel,
-  onEditSave,
+  editingCid = null,
+  onFocusEdit,
+  onPendingEditDiscarded,
+  onEditPendingEdit,
+  onEditPendingSend,
   onSteer,
   showSteerAction = false,
   nativeSteerAvailable = false,
   sendWhileIdle = false,
   renderItemFooter,
+  renderSenderAvatar,
+  describeRunConfig,
   scheduledItems: dedicatedScheduledItems = [],
   onOpenScheduled,
   onEditScheduledTime,
@@ -186,6 +247,7 @@ export function MessageQueueDisplay({
   const [expanded, setExpanded] = useState(true);
   const [overflow, setOverflow] = useState(NO_SCROLL_EDGE_OVERFLOW);
   const [compact, setCompact] = useState(false);
+  const touch = useIsTouchQueue();
 
   const items = sourceItems;
   const ordinaryItems = sourceItems;
@@ -193,8 +255,8 @@ export function MessageQueueDisplay({
     () => [...dedicatedScheduledItems].sort((a, b) => a.at - b.at),
     [dedicatedScheduledItems]
   );
-  const editing = useMessageQueueEditing(items, { onEditStart, onEditCancel, onEditSave });
   const pending = usePendingQueueRecords(sessionId, items);
+  const pendingEdits = usePendingQueueEdits(sessionId);
   const pendingActions = usePendingQueueActions();
   const rowCount = items.length + pending.length + dedicatedScheduled.length;
   const failedCount = pending.filter((record) => Boolean(record.error)).length;
@@ -220,14 +282,7 @@ export function MessageQueueDisplay({
 
   useLayoutEffect(() => {
     updateOverflow();
-  }, [
-    dedicatedScheduled.length,
-    editing.editingCid,
-    expanded,
-    items,
-    pending.length,
-    updateOverflow,
-  ]);
+  }, [dedicatedScheduled.length, editingCid, expanded, items, pending.length, updateOverflow]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -258,17 +313,20 @@ export function MessageQueueDisplay({
     return null;
   }
 
+  const editBlocked = editingCid !== null;
   const renderRow = (item: MessageQueueItem, index: number) => {
-    const isEditing = editing.editingCid === item.$cid;
+    const pendingEdit = pendingEdits.get(item.$cid);
+    const pendingProgress = pendingEdit ? deriveSessionSendProgress(pendingEdit) : null;
     return (
       <MessageQueueRow
         key={item.$cid}
         sessionId={sessionId}
         item={item}
         footer={renderItemFooter?.(item)}
-        footerPosition={footerPosition}
+        footerPosition={touch ? 'inline' : footerPosition}
         roomy={roomy}
         compact={compact}
+        touch={touch}
         onMoveToTop={index > 0 ? () => onReorder(item.$cid, items[0]!.$cid) : undefined}
         index={index}
         isFirst={index === 0}
@@ -276,21 +334,41 @@ export function MessageQueueDisplay({
         nativeSteerAvailable={nativeSteerAvailable}
         sendWhileIdle={sendWhileIdle}
         canReorder={canReorder}
-        isEditing={isEditing}
-        editValue={isEditing ? editing.editValue : ''}
-        isPending={editing.pendingCid === item.$cid}
-        onEditValueChange={editing.setEditValue}
+        isEditing={editingCid === item.$cid}
+        editBlocked={editBlocked}
+        pendingEdit={
+          pendingEdit && pendingProgress
+            ? {
+                progress: pendingProgress.totalBytes > 0 ? pendingProgress.progress : null,
+                error: pendingEdit.error,
+                busy: pendingActions.busyId === pendingEdit.id,
+                onRetry: () => void pendingActions.run(pendingEdit, 'retry'),
+                onEdit:
+                  onEditPendingEdit && !editBlocked
+                    ? () => {
+                        void pendingActions.run(pendingEdit, 'cancel').then((ok) => {
+                          if (ok) return onEditPendingEdit(item, pendingEdit);
+                          return undefined;
+                        });
+                      }
+                    : undefined,
+                onCancel: () => {
+                  void pendingActions.run(pendingEdit, 'cancel').then((ok) => {
+                    if (ok) return onPendingEditDiscarded?.(item);
+                    return undefined;
+                  });
+                },
+              }
+            : undefined
+        }
         onStartEdit={(nextItem) => {
-          void editing.startEdit(nextItem);
+          void onEditStart(nextItem);
         }}
-        onCancelEdit={(nextItem) => {
-          void editing.cancelEdit(nextItem);
-        }}
-        onSaveEdit={(nextItem) => {
-          void editing.saveEdit(nextItem);
-        }}
+        onFocusEdit={onFocusEdit}
         onRemove={onRemove}
         onSteer={onSteer}
+        senderAvatar={renderSenderAvatar?.(item)}
+        runConfig={describeRunConfig?.(item)}
       />
     );
   };
@@ -312,7 +390,7 @@ export function MessageQueueDisplay({
         style={stylex.props(styles.sheet, roomy && styles.joinedSheet, xstyle).style}
       >
         <Collapsible.Trigger
-          {...stylex.props(styles.header)}
+          {...stylex.props(styles.header, touch && styles.touchHeader)}
           data-message-queue-toggle=""
           onPointerDown={(event) => {
             if (event.button === 0) focusQueueDisclosure(event.currentTarget);
@@ -403,8 +481,17 @@ export function MessageQueueDisplay({
                     key={record.id}
                     record={record}
                     index={ordinaryItems.length + index}
+                    touch={touch}
                     busy={pendingActions.busyId === record.id}
                     onRetry={() => void pendingActions.run(record, 'retry')}
+                    onEdit={
+                      onEditPendingSend
+                        ? () =>
+                            void pendingActions.runAction(record.id, () =>
+                              onEditPendingSend(record)
+                            )
+                        : undefined
+                    }
                     onCancel={() => void pendingActions.run(record, 'cancel')}
                   />
                 ))}
@@ -419,6 +506,7 @@ export function MessageQueueDisplay({
                     item={item}
                     roomy={roomy}
                     compact={compact}
+                    touch={touch}
                     onOpen={onOpenScheduled}
                     onEditTime={onEditScheduledTime}
                     onCancel={onCancelScheduled}

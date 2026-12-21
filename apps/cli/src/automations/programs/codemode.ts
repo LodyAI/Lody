@@ -38,6 +38,15 @@ export const evaluateAutomationProgram = Effect.fn('Automations.evaluate')(funct
 ): Effect.fn.Return<AutomationResult, unknown> {
   const source = yield* Effect.try(() => conditionSource(program));
   if (validateOnly) return false;
+  let observations = 0;
+  const observed = <A>(effect: Effect.Effect<A, unknown>) =>
+    effect.pipe(
+      Effect.tap(() =>
+        Effect.sync(() => {
+          observations += 1;
+        })
+      )
+    );
   const slots = Semaphore.makeUnsafe(4);
   const tool = Tool.make({
     description: 'Read an observation in the current session',
@@ -47,9 +56,17 @@ export const evaluateAutomationProgram = Effect.fn('Automations.evaluate')(funct
       Effect.try(() => {
         if (new TextEncoder().encode(JSON.stringify(input)).byteLength > 128 * 1024)
           throw new Error('AUTOMATION_TOOL_INPUT_TOO_LARGE');
-        return automationReadRequestSchema.parse(input);
+        try {
+          return automationReadRequestSchema.parse(input);
+        } catch (cause) {
+          // One frozen input shape; the retry count cannot repair it, so the engine fails fast.
+          throw new Error(
+            'AUTOMATION_CHECK_INPUT_INVALID: ' +
+              (cause instanceof Error ? cause.message : String(cause))
+          );
+        }
       }).pipe(
-        Effect.flatMap((request) => slots.withPermit(read(request))),
+        Effect.flatMap((request) => slots.withPermit(observed(read(request)))),
         Effect.flatMap((output) => Effect.try(() => automationReadResponseSchema.parse(output)))
       ),
   });
@@ -59,10 +76,12 @@ export const evaluateAutomationProgram = Effect.fn('Automations.evaluate')(funct
     output: Schema.Unknown,
     execute: (input) =>
       slots.withPermit(
-        Effect.tryPromise({
-          try: (signal) => fetchAutomationContext(input, signal),
-          catch: () => new Error('AUTOMATION_FETCH_FAILED'),
-        })
+        observed(
+          Effect.tryPromise({
+            try: (signal) => fetchAutomationContext(input, signal),
+            catch: () => new Error('AUTOMATION_FETCH_FAILED'),
+          })
+        )
       ),
   });
   const execTool = Tool.make({
@@ -70,19 +89,27 @@ export const evaluateAutomationProgram = Effect.fn('Automations.evaluate')(funct
     input: Schema.Unknown,
     output: Schema.Unknown,
     execute: (input) =>
-      Effect.try(() =>
-        z
-          .object({
-            command: z.string().min(1),
-            args: z.array(z.string()).optional(),
-            cwd: z.string().optional(),
-          })
-          .strict()
-          .parse(input)
-      ).pipe(
+      Effect.try(() => {
+        try {
+          return z
+            .object({
+              command: z.string().min(1),
+              args: z.array(z.string()).optional(),
+              cwd: z.string().optional(),
+            })
+            .strict()
+            .parse(input);
+        } catch (cause) {
+          // One frozen input shape; the retry count cannot repair it, so the engine fails fast.
+          throw new Error(
+            'AUTOMATION_CHECK_INPUT_INVALID: ' +
+              (cause instanceof Error ? cause.message : String(cause))
+          );
+        }
+      }).pipe(
         Effect.flatMap((request) =>
           slots.withPermit(
-            exec ? exec(request) : Effect.fail(new Error('AUTOMATION_EXEC_UNAVAILABLE'))
+            observed(exec ? exec(request) : Effect.fail(new Error('AUTOMATION_EXEC_UNAVAILABLE')))
           )
         )
       ),
@@ -104,5 +131,8 @@ export const evaluateAutomationProgram = Effect.fn('Automations.evaluate')(funct
   const result = yield* runtime.execute(code);
   if (!result.ok) return yield* Effect.fail(new Error(result.error.message));
   if (result.truncated) return yield* Effect.fail(new Error('AUTOMATION_RESULT_TOO_LARGE'));
-  return yield* Effect.try(() => automationResultSchema.parse(result.value));
+  const value = yield* Effect.try(() => automationResultSchema.parse(result.value));
+  if (value !== false && observations === 0)
+    return yield* Effect.fail(new Error('AUTOMATION_RESULT_WITHOUT_OBSERVATION'));
+  return value;
 });

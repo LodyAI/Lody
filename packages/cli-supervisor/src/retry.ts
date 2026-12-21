@@ -71,5 +71,7 @@ export function isAlreadyRunningOutcome(result: {
   if (result.code === 3) return true;
   if (result.code !== 1) return false;
   const combined = `${result.stdout}\n${result.stderr}`;
-  return /service is already running|already running|port is in use/i.test(combined);
+  return /service is already running|port is in use|local_ipc_(?:lock|socket)_in_use/i.test(
+    combined
+  );
 }

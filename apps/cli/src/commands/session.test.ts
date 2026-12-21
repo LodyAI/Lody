@@ -1,3 +1,6 @@
+import { ConvexHttpClient } from 'convex/browser';
+import { getFunctionName } from 'convex/server';
+import { loadEnv } from '@/utils/const';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import {
   runWithDaemonWorkspace,
@@ -26,14 +29,20 @@ import { LoroRepo } from 'loro-repo';
 import { FlockSyncTimeoutError } from '@/lib/loro/timeout-utils';
 
 import {
+  buildStatusViewLayout,
   getMachineFlockDocId,
+  isPinOrderKey,
+  machineFlockKeys,
   getWorkspaceFlockDocId,
   getProjectMcpKey,
+  statusViewSessionsFromMetas,
   writeWorkspaceMcpServerToFlock,
   workspaceFlockKeys,
   ACP_CAPABILITY_CACHE_VERSION,
   getBuiltinRuntimeOverrideSourceVersionSuffix,
+  getMachineRoomId,
   getSessionRoomId,
+  writeAgentConfigToFlock,
   isLoroRepoDocDeleted,
   type AcpCapabilityCacheEntry,
   type AgentConfigMeta,
@@ -47,7 +56,8 @@ import {
 } from '@lody/shared';
 import { createLocalProjectBranchSelector } from '@lody/shared/node/local-project';
 
-import type { MachineAccessCheckResult } from '@/lib/workspace';
+import { ensureCloudMachineAwakeForCliToken, type MachineAccessCheckResult } from '@/lib/workspace';
+import * as workspaceApi from '@/lib/workspace';
 import {
   type MachineAccessReaders,
   MachineFlockReadUnavailableError,
@@ -62,6 +72,7 @@ import {
   filterSessionMetas,
   renderAssistantTurnCompletion,
   deriveSessionLiveStatus,
+  resolveChatDeliveryMode,
   resolveEffectiveSessionCreateDispatchConfig,
   resolveCreateCurrentSessionId,
   resolveOpenedBySessionRelation,
@@ -72,8 +83,10 @@ import {
   resolveSessionRequester,
   sendSessionChatResult,
   ensureTargetMachineNotOffline,
+  type CloudMachineWakeMemo,
   MachineOfflineError,
   readSessionLiveStatusesMany,
+  validateSessionCreateOptions,
   resolveSessionCommandRequesterUserId,
   resolveTurnDispatchConfigFromInputConfig,
   resolveTurnDispatchDefaultsFromHistory,
@@ -1305,11 +1318,21 @@ describe('session command helpers', () => {
           waitUntilMetaSynced: async () => true,
           cleanSessionDoc: async () => {},
         } as unknown as Parameters<typeof runSessionOperationWithSyncedMetadata>[0];
+        const getMeta = vi.spyOn(repo, 'getMeta').mockImplementationOnce(() => {
+          throw new Error('flock query failed');
+        });
+        await expect(
+          runSessionOperationWithSyncedMetadata(manager, root.id, operation, async () => {})
+        ).rejects.toThrow('flock query failed');
+        expect((await repo.getDocMeta(getSessionRoomId(root.id)))?.meta).toEqual(root);
+
+        getMeta.mockReturnValueOnce(null as never);
         const listDoc = vi.spyOn(repo, 'listDoc').mockRejectedValueOnce(new Error('query failed'));
         await expect(
           runSessionOperationWithSyncedMetadata(manager, root.id, operation, async () => {})
         ).rejects.toThrow('query failed');
         expect((await repo.getDocMeta(getSessionRoomId(root.id)))?.meta).toEqual(root);
+        getMeta.mockRestore();
         listDoc.mockRestore();
         await repo.deleteDoc(getSessionRoomId(root.id));
         await expect(
@@ -1744,6 +1767,41 @@ describe('session command helpers', () => {
     expect(upsertDocMeta).not.toHaveBeenCalledWith(parentRoomId, expect.anything());
   });
 
+  it('preserves prior human unread state and read receipts on delegated quiet activity updates', async () => {
+    const parentId = 'parent-session' as SessionId;
+    const childId = 'child-session' as SessionId;
+    const parentRoomId = getSessionRoomId(parentId);
+    const childRoomId = getSessionRoomId(childId);
+    const metaByRoom = new Map<string, Partial<SessionMeta>>([
+      [childRoomId, { parentSessionId: parentId, lastMessageAt: 1_000, lastReadAt: 500 }],
+      [parentRoomId, { lastMessageAt: 1_000, lastReadAt: 500 }],
+    ]);
+
+    await updateSessionActivityTimestamps(
+      {
+        repo: {
+          getDocMeta: vi.fn(async (roomId: string) => ({ meta: metaByRoom.get(roomId) })),
+          upsertDocMeta: vi.fn(async (roomId: string, patch: Partial<SessionMeta>) => {
+            metaByRoom.set(roomId, { ...metaByRoom.get(roomId), ...patch });
+          }),
+        },
+      },
+      childId,
+      { skipReadReceipt: true, alertUser: false }
+    );
+
+    expect(metaByRoom.get(childRoomId)).toMatchObject({
+      unreadMessageAt: 1_000,
+      lastReadAt: 500,
+    });
+    expect(metaByRoom.get(childRoomId)?.lastMessageAt).toBeGreaterThan(1_000);
+    expect(metaByRoom.get(parentRoomId)).toMatchObject({
+      unreadMessageAt: 1_000,
+      lastReadAt: 500,
+    });
+    expect(metaByRoom.get(parentRoomId)?.lastMessageAt).toBeGreaterThan(1_000);
+  });
+
   it('builds transcript entries from visible user and assistant content only', () => {
     expect(
       toSessionTranscriptEntries([
@@ -1815,6 +1873,33 @@ describe('session command helpers', () => {
     expect(shouldWaitForSessionCompletion({ json: true })).toBe(false);
     expect(shouldWaitForSessionCompletion({ jsonl: true })).toBe(false);
     expect(shouldWaitForSessionCompletion({ wait: true, json: true })).toBe(true);
+  });
+
+  it('validates session chat delivery mode options, conflicts, and steer+wait rejections', () => {
+    expect(resolveChatDeliveryMode({})).toBe('queue');
+    expect(resolveChatDeliveryMode({ deliveryMode: 'queue' })).toBe('queue');
+    expect(resolveChatDeliveryMode({ deliveryMode: 'steer' })).toBe('steer');
+    expect(resolveChatDeliveryMode({ steer: true })).toBe('steer');
+    expect(resolveChatDeliveryMode({ steer: true, deliveryMode: 'steer' })).toBe('steer');
+    expect(resolveChatDeliveryMode({ deliveryMode: 'queue', wait: true })).toBe('queue');
+
+    expect(resolveChatDeliveryMode({ deliveryMode: 'interrupt' })).toBe('interrupt');
+    expect(resolveChatDeliveryMode({ deliveryMode: 'interrupt', wait: true })).toBe('interrupt');
+    expect(() => resolveChatDeliveryMode({ deliveryMode: 'interrupt', steer: true })).toThrow(
+      'Cannot combine --steer with --delivery-mode interrupt.'
+    );
+    expect(() => resolveChatDeliveryMode({ deliveryMode: '   ' })).toThrow(
+      'Invalid --delivery-mode value:'
+    );
+    expect(() => resolveChatDeliveryMode({ steer: true, deliveryMode: 'queue' })).toThrow(
+      'Cannot combine --steer with --delivery-mode queue.'
+    );
+    expect(() => resolveChatDeliveryMode({ steer: true, wait: true })).toThrow(
+      'Cannot combine --wait with steer delivery'
+    );
+    expect(() => resolveChatDeliveryMode({ deliveryMode: 'steer', wait: true })).toThrow(
+      'Cannot combine --wait with steer delivery'
+    );
   });
 });
 
@@ -2012,6 +2097,77 @@ describe('MCP selection at turn authoring', () => {
       await repo.destroy();
     }
   });
+
+  it('isolates per-machine MCP defaults across Mac and Windows and keeps project defaults ahead of machine defaults', async () => {
+    const repo = await LoroRepo.create({});
+    try {
+      const workspaceId = 'workspace-mcp-machines' as WorkspaceId;
+      const project = { kind: 'github' as const, repoFullName: 'Example/Repo', branch: 'main' };
+      const projectKey = getProjectMcpKey(project);
+      if (!projectKey) throw new Error('Expected a project identity');
+      const workspaceHandle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+      for (const id of ['mac', 'win', 'shared', 'project']) {
+        writeWorkspaceMcpServerToFlock(workspaceHandle.flock, {
+          id: id as import('@lody/shared').McpServerId,
+          name: id,
+          transport: 'stdio',
+          connection: { transport: 'stdio', command: `mcp-${id}` },
+          enabledByDefault: id === 'shared',
+          createdAt: 1,
+          updatedAt: 1,
+        });
+      }
+      const setMachineDefault = async (machineId: string, ids: string[]) => {
+        const handle = await repo.openFlockDoc(
+          getMachineFlockDocId(workspaceId, machineId as MachineId)
+        );
+        handle.flock.set(machineFlockKeys.mcpDefault(), { ids });
+        handle.flock.commit();
+      };
+      await setMachineDefault('mac-machine', ['mac']);
+      await setMachineDefault('win-machine', ['win']);
+
+      const manager = {
+        repo,
+        syncFlockDocOrThrow: async () => {
+          await repo.flush();
+        },
+      } as unknown as import('../lib/loro/doc').LoroDocumentManager;
+      const resolveFor = async (machineId: string) =>
+        (
+          await resolveEffectiveSessionCreateDispatchConfig({
+            manager,
+            workspaceId,
+            project,
+            agentConfig: {
+              id: `agent-${machineId}`,
+              name: 'Synthetic',
+              machineId,
+              cliType: 'custom',
+              agentType: 'claude',
+            } as AgentConfigMeta,
+            dispatchConfig: {},
+          })
+        ).mcpServerIds;
+
+      expect(await resolveFor('mac-machine')).toEqual(['mac']);
+      expect(await resolveFor('win-machine')).toEqual(['win']);
+      expect(await resolveFor('fresh-machine')).toEqual(['shared']);
+
+      // Explicit empty list on a machine disables all defaults on that machine only.
+      await setMachineDefault('win-machine', []);
+      expect(await resolveFor('win-machine')).toEqual([]);
+
+      // Project defaults still win over machine defaults when customized.
+      workspaceHandle.flock.set(workspaceFlockKeys.projectMcpDefault(projectKey), {
+        ids: ['project' as import('@lody/shared').McpServerId],
+      });
+      workspaceHandle.flock.commit();
+      expect(await resolveFor('mac-machine')).toEqual(['project']);
+    } finally {
+      await repo.destroy();
+    }
+  });
 });
 
 describe('target Machine availability from presence', () => {
@@ -2154,6 +2310,445 @@ describe('target Machine availability from presence', () => {
   });
 });
 
+describe('Cloud Machine automatic wake RPC and liveness admission', () => {
+  const originalAuthUrl = process.env.LODY_AUTH_URL;
+  const originalAgentSessionId = process.env.LODY_AGENT_SESSION_ID;
+  const auth = {
+    machineId: 'caller-machine' as MachineId,
+    userId: 'user-1',
+    token: 'cli-token',
+    userName: 'User',
+    userEmail: 'user@example.test',
+    machineName: 'Caller',
+  };
+  const workspaceId = 'workspace-1' as WorkspaceId;
+  const machineId = 'target-cloud-machine' as MachineId;
+
+  const setAuthUrl = (url: string | undefined) => {
+    if (url === undefined) delete process.env.LODY_AUTH_URL;
+    else process.env.LODY_AUTH_URL = url;
+    loadEnv();
+  };
+
+  const makeManager = (
+    online: MachineId[] | null,
+    machineMeta?: Partial<MachineMeta>,
+    synced = online !== null
+  ) => ({
+    getMachinePresenceView: async () => ({ online: new Set(online ?? []), synced }),
+    repo: {
+      getDocMeta: async (roomId: string) =>
+        roomId === getMachineRoomId(machineId) && machineMeta
+          ? { meta: { id: machineId, name: 'Target', ...machineMeta } }
+          : undefined,
+    } as never,
+  });
+
+  afterEach(() => {
+    setAuthUrl(originalAuthUrl);
+    if (originalAgentSessionId === undefined) delete process.env.LODY_AGENT_SESSION_ID;
+    else process.env.LODY_AGENT_SESSION_ID = originalAgentSessionId;
+    vi.restoreAllMocks();
+  });
+
+  it('calls cloudMachines:ensureAwakeForCli with frozen wire contract and falls back on missing function', async () => {
+    setAuthUrl('https://convex.example.test');
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const mutationSpy = vi
+      .spyOn(ConvexHttpClient.prototype, 'mutation')
+      .mockImplementation(async (ref, args) => {
+        calls.push({ name: getFunctionName(ref), args: args as Record<string, unknown> });
+        return {
+          kind: 'cloud_machine',
+          wakeable: true,
+          wakeScheduled: true,
+          lifecycleState: 'ready',
+          powerState: 'waking',
+        };
+      });
+
+    await expect(
+      ensureCloudMachineAwakeForCliToken({
+        cliToken: 'lody_svc_123',
+        workspaceId,
+        lodyMachineId: machineId,
+        callerObservedOffline: true,
+      })
+    ).resolves.toEqual({
+      kind: 'cloud_machine',
+      wakeable: true,
+      wakeScheduled: true,
+      lifecycleState: 'ready',
+      powerState: 'waking',
+    });
+    expect(calls[0]).toEqual({
+      name: 'cloudMachines:ensureAwakeForCli',
+      args: {
+        cliToken: 'lody_svc_123',
+        workspaceId,
+        lodyMachineId: machineId,
+        callerObservedOffline: true,
+      },
+    });
+    expect(Object.keys(calls[0]!.args)).not.toContain('requesterUserId');
+    expect(Object.keys(calls[0]!.args)).not.toContain('localProjectId');
+
+    mutationSpy.mockImplementationOnce(async (ref, args) => {
+      calls.push({ name: getFunctionName(ref), args: args as Record<string, unknown> });
+      return { kind: 'not_cloud_machine', wakeScheduled: false };
+    });
+    await expect(
+      ensureCloudMachineAwakeForCliToken({
+        cliToken: 'cli-token',
+        workspaceId,
+        lodyMachineId: machineId,
+        requesterUserId: 'req-1',
+        localProjectId: 'proj-1',
+        callerObservedOffline: false,
+      })
+    ).resolves.toEqual({ kind: 'not_cloud_machine', wakeScheduled: false });
+    expect(calls[1]?.args).toEqual({
+      cliToken: 'cli-token',
+      workspaceId,
+      lodyMachineId: machineId,
+      requesterUserId: 'req-1',
+      localProjectId: 'proj-1',
+      callerObservedOffline: false,
+    });
+
+    mutationSpy.mockRejectedValueOnce(
+      new Error("Could not find public function for 'cloudMachines:ensureAwakeForCli'.")
+    );
+    await expect(
+      ensureCloudMachineAwakeForCliToken({
+        cliToken: 'cli-token',
+        workspaceId,
+        lodyMachineId: machineId,
+      })
+    ).resolves.toBeNull();
+  });
+
+  it('wakes sleeping Cloud Machines, probes undefined hostType, and leaves personal offline machines blocked', async () => {
+    setAuthUrl('https://convex.example.test');
+    const wakeSpy = vi.spyOn(workspaceApi, 'ensureCloudMachineAwakeForCliToken').mockResolvedValue({
+      kind: 'cloud_machine',
+      wakeable: true,
+      wakeScheduled: true,
+      lifecycleState: 'ready',
+      powerState: 'asleep',
+    });
+
+    await expect(
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: { requesterUserId: 'req-1', localProjectId: 'proj-1' },
+      })
+    ).resolves.toBe('unknown');
+    expect(wakeSpy).toHaveBeenCalledWith({
+      cliToken: 'cli-token',
+      workspaceId,
+      lodyMachineId: machineId,
+      requesterUserId: 'req-1',
+      localProjectId: 'proj-1',
+      callerObservedOffline: true,
+    });
+
+    wakeSpy.mockClear();
+    await expect(
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], {}),
+        wakeCloudMachine: { requesterUserId: 'req-1' },
+      })
+    ).resolves.toBe('unknown');
+    expect(wakeSpy).toHaveBeenCalledTimes(1);
+
+    for (const fallback of [
+      { kind: 'not_cloud_machine', wakeScheduled: false } as const,
+      {
+        kind: 'cloud_machine',
+        wakeable: false,
+        wakeScheduled: false,
+        lifecycleState: 'error',
+        powerState: 'asleep',
+      } as const,
+      null,
+    ]) {
+      wakeSpy.mockResolvedValueOnce(fallback);
+      await expect(
+        ensureTargetMachineNotOffline({
+          auth,
+          workspaceId,
+          machineId,
+          manager: makeManager([], {}),
+          wakeCloudMachine: { requesterUserId: 'req-1' },
+        })
+      ).rejects.toBeInstanceOf(MachineOfflineError);
+    }
+
+    wakeSpy.mockClear();
+    await expect(
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'user' }),
+        wakeCloudMachine: { requesterUserId: 'req-1' },
+      })
+    ).rejects.toBeInstanceOf(MachineOfflineError);
+    expect(wakeSpy).not.toHaveBeenCalled();
+
+    await expect(
+      readSessionLiveStatusesMany({
+        auth,
+        workspaceId,
+        sessions: [{ id: 'sess-1' as SessionId, machineId }],
+        manager: makeManager([], { hostType: 'cloud' }),
+      })
+    ).resolves.toBeInstanceOf(Map);
+    expect(wakeSpy).not.toHaveBeenCalled();
+  });
+
+  it('guards 90s stale presence for online/unknown Cloud Machines and propagates wake error boundaries', async () => {
+    setAuthUrl('https://convex.example.test');
+    const wakeSpy = vi.spyOn(workspaceApi, 'ensureCloudMachineAwakeForCliToken').mockResolvedValue({
+      kind: 'cloud_machine',
+      wakeable: true,
+      wakeScheduled: false,
+      lifecycleState: 'ready',
+      powerState: 'awake',
+    });
+
+    await expect(
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([machineId], { hostType: 'cloud' }),
+        wakeCloudMachine: { requesterUserId: 'req-1' },
+      })
+    ).resolves.toBe('online');
+    expect(wakeSpy).toHaveBeenLastCalledWith({
+      cliToken: 'cli-token',
+      workspaceId,
+      lodyMachineId: machineId,
+      requesterUserId: 'req-1',
+      callerObservedOffline: false,
+    });
+
+    wakeSpy.mockRejectedValueOnce(new Error('transient convex timeout'));
+    await expect(
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager(null, { hostType: 'cloud' }),
+        wakeCloudMachine: { requesterUserId: 'req-1' },
+      })
+    ).resolves.toBe('unknown');
+
+    wakeSpy.mockRejectedValueOnce(new Error('Convex timeout'));
+    const transientErr = await ensureTargetMachineNotOffline({
+      auth,
+      workspaceId,
+      machineId,
+      manager: makeManager([], { hostType: 'cloud' }),
+      wakeCloudMachine: { requesterUserId: 'req-1' },
+    }).catch((err: unknown) => err);
+    expect(transientErr).toBeInstanceOf(MachineOfflineError);
+    expect((transientErr as MachineOfflineError).toLodyError()).toEqual({
+      code: 'MACHINE_OFFLINE',
+      message: `Target Machine is offline: ${machineId} (Cloud Machine wake failed: Convex timeout)`,
+      retryable: true,
+    });
+
+    wakeSpy.mockRejectedValueOnce(new Error('not_authorized: member lacks machine access'));
+    await expect(
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: { requesterUserId: 'req-1' },
+      })
+    ).rejects.toThrow('not_authorized');
+
+    wakeSpy.mockClear();
+    wakeSpy.mockResolvedValue({
+      kind: 'cloud_machine',
+      wakeable: true,
+      wakeScheduled: true,
+      lifecycleState: 'ready',
+      powerState: 'waking',
+    });
+    const memo: CloudMachineWakeMemo = new Map();
+    await Promise.all([
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: { requesterUserId: 'req-1', memo },
+      }),
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: { requesterUserId: 'req-1', memo },
+      }),
+    ]);
+    expect(wakeSpy).toHaveBeenCalledTimes(1);
+
+    wakeSpy.mockClear();
+    const isolatedMemo: CloudMachineWakeMemo = new Map();
+    wakeSpy.mockImplementation(async (input) => {
+      if (input.localProjectId === 'proj-denied') {
+        throw new Error('not_authorized: project not shared');
+      }
+      return {
+        kind: 'cloud_machine',
+        wakeable: true,
+        wakeScheduled: true,
+        lifecycleState: 'ready',
+        powerState: 'waking',
+      };
+    });
+    const [deniedOutcome, allowedOutcome] = await Promise.allSettled([
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: {
+          requesterUserId: 'req-1',
+          localProjectId: 'proj-denied',
+          memo: isolatedMemo,
+        },
+      }),
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: {
+          requesterUserId: 'req-1',
+          localProjectId: 'proj-allowed',
+          memo: isolatedMemo,
+        },
+      }),
+    ]);
+    expect(deniedOutcome.status).toBe('rejected');
+    expect((deniedOutcome as PromiseRejectedResult).reason).toMatchObject({
+      message: expect.stringContaining('not_authorized'),
+    });
+    expect(allowedOutcome).toEqual({ status: 'fulfilled', value: 'unknown' });
+    expect(wakeSpy).toHaveBeenCalledTimes(2);
+
+    wakeSpy.mockResolvedValueOnce({
+      kind: 'cloud_machine',
+      wakeable: true,
+      wakeScheduled: true,
+      lifecycleState: 'ready',
+      powerState: 'waking',
+    });
+    await expect(
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: {
+          requesterUserId: 'req-1',
+          localProjectId: 'proj-denied',
+          memo: isolatedMemo,
+        },
+      })
+    ).resolves.toBe('unknown');
+    expect(wakeSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('skips duplicate availability wake during validateSessionCreateOptions when cloudMachineWakeSatisfied is set', async () => {
+    setAuthUrl('https://convex.example.test');
+    delete process.env.LODY_AGENT_SESSION_ID;
+    const wakeSpy = vi.spyOn(workspaceApi, 'ensureCloudMachineAwakeForCliToken').mockResolvedValue({
+      kind: 'cloud_machine',
+      wakeable: true,
+      wakeScheduled: true,
+      lifecycleState: 'ready',
+      powerState: 'asleep',
+    });
+    const repo = await LoroRepo.create({});
+    try {
+      const workspace = { id: workspaceId, name: 'Workspace', slug: 'ws', role: 'owner' };
+      const manager = {
+        repo,
+        isEncryptedWorkspace: () => false,
+        getMachinePresenceView: async () => ({ online: new Set<MachineId>(), synced: true }),
+        syncFlockDocOrThrow: async () => {},
+        syncMetaOrThrow: async () => {},
+        hasWorkspaceCatalogReader: () => false,
+        hasPersistedCatalogRemoteState: () => true,
+      } as never;
+      await repo.upsertDocMeta(getMachineRoomId(machineId), {
+        id: machineId,
+        name: 'Cloud',
+        ownerUserId: auth.userId,
+        hostType: 'cloud',
+      });
+      const machineFlock = await repo.openFlockDoc(getMachineFlockDocId(workspaceId, machineId));
+      expect(
+        writeAgentConfigToFlock(machineFlock.flock, {
+          id: 'agent-1' as AgentConfigMeta['id'],
+          machineId,
+          name: 'Agent',
+          cliType: 'custom',
+          agentType: 'claude',
+          env: {},
+        })
+      ).toBe(true);
+      vi.spyOn(ConvexHttpClient.prototype, 'query').mockResolvedValue({
+        allowed: true,
+        requesterUserId: auth.userId,
+      });
+
+      await validateSessionCreateOptions({
+        auth,
+        workspace,
+        manager,
+        options: {
+          machine: machineId,
+          agentConfig: 'agent-1',
+          mcpServerIds: '',
+          cloudMachineWakeSatisfied: true,
+        },
+        dispatchConfig: { inheritSessionDefaults: false, mcpServerIds: [] },
+      });
+      expect(wakeSpy).not.toHaveBeenCalled();
+
+      await validateSessionCreateOptions({
+        auth,
+        workspace,
+        manager,
+        options: {
+          machine: machineId,
+          agentConfig: 'agent-1',
+          mcpServerIds: '',
+        },
+        dispatchConfig: { inheritSessionDefaults: false, mcpServerIds: [] },
+      });
+      expect(wakeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await repo.destroy();
+    }
+  });
+});
+
 describe('prepared command attachment inputs', () => {
   const auth = {
     machineId: 'machine-1' as MachineId,
@@ -2228,16 +2823,24 @@ describe('prepared command attachment inputs', () => {
     ).rejects.toThrow('missing Agent source identity');
   });
 
-  it('keeps raw input in history and preserves attachments beside composed execution text', async () => {
-    // Preparation must not write metadata/history or start execution.
-    const manager = new Proxy(
-      {},
+  const readOnlyManager = () => ({
+    repo: new Proxy(
       {
-        get: () => {
-          throw new Error('Unexpected side effect during preparation');
+        metadataMode: 'legacy' as const,
+        getMeta: () => undefined,
+      },
+      {
+        get: (target, prop, receiver) => {
+          if (prop in target) return Reflect.get(target, prop, receiver);
+          throw new Error(`Unexpected side effect during preparation: repo.${String(prop)}`);
         },
       }
-    );
+    ),
+  });
+
+  it('keeps raw input in history and preserves attachments beside composed execution text', async () => {
+    // Preparation must not write metadata/history or start execution.
+    const manager = readOnlyManager();
     const prepared = await prepareSessionInput(
       auth,
       workspace,
@@ -2305,14 +2908,7 @@ describe('prepared command attachment inputs', () => {
   });
 
   it('prepares an attachment-only first turn and rejects an empty message before publication', async () => {
-    const manager = new Proxy(
-      {},
-      {
-        get: () => {
-          throw new Error('Unexpected side effect during preparation');
-        },
-      }
-    );
+    const manager = readOnlyManager();
     const prepared = await prepareSessionInput(
       auth,
       workspace,
@@ -2848,5 +3444,334 @@ describe('paired machine billing entitlement while offline', () => {
       vi.useRealTimers();
       vi.unstubAllEnvs();
     }
+  });
+});
+
+describe('Focus orderKey placement during CLI session creation', () => {
+  const originalAuthUrl = process.env.LODY_AUTH_URL;
+  const workspaceId = 'workspace-focus-order' as WorkspaceId;
+  const workspace = { id: workspaceId, name: 'Workspace', slug: 'workspace', role: 'owner' };
+  const auth = {
+    machineId: 'machine-1' as MachineId,
+    userId: 'user-1',
+    token: '',
+    userName: 'User',
+    userEmail: 'user@example.test',
+    machineName: 'Local',
+  };
+  const baseMachine: MachineMeta = {
+    id: auth.machineId,
+    ownerUserId: auth.userId,
+    name: 'Local',
+    platform: 'darwin',
+    arch: 'arm64',
+    lastSeen: 1_800_000_000_000,
+    isOnline: true,
+    protocolCapabilities: {},
+  } as unknown as MachineMeta;
+  const baseAgent: AgentConfigMeta = {
+    id: 'agent-1' as AgentConfigMeta['id'],
+    machineId: auth.machineId,
+    cliType: 'custom',
+    agentType: 'claude',
+    name: 'Claude',
+    env: {},
+  } as unknown as AgentConfigMeta;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    if (originalAuthUrl === undefined) delete process.env.LODY_AUTH_URL;
+    else process.env.LODY_AUTH_URL = originalAuthUrl;
+    loadEnv();
+  });
+
+  async function createFocusOrderFixture(existingSessions: SessionMeta[]) {
+    vi.stubEnv('LODY_SESSION_ID', '');
+    process.env.LODY_AUTH_URL = 'https://convex.example.test';
+    loadEnv();
+    vi.spyOn(ConvexHttpClient.prototype, 'query').mockResolvedValue({
+      allowed: true,
+      requesterUserId: auth.userId,
+    });
+    const repo = await LoroRepo.create({});
+    await repo.upsertDocMeta(getMachineRoomId(auth.machineId), baseMachine);
+    const flockDoc = await repo.openFlockDoc(
+      getMachineFlockDocId(workspaceId, auth.machineId),
+      true
+    );
+    expect(writeAgentConfigToFlock(flockDoc.flock, baseAgent)).toBe(true);
+    flockDoc.flock.commit();
+    for (const session of existingSessions) {
+      await repo.upsertDocMeta(getSessionRoomId(session.id), session);
+    }
+    const manager = {
+      repo,
+      syncMetaOrThrow: async () => {},
+      syncFlockDocOrThrow: async () => {},
+      isEncryptedWorkspace: () => false,
+      getMachinePresenceView: async () => ({
+        online: new Set<MachineId>([auth.machineId]),
+        synced: true,
+      }),
+    } as unknown as Parameters<typeof prepareSessionInput>[2];
+    return { repo, manager };
+  }
+
+  const makeSessionMeta = (id: string, overrides: Partial<SessionMeta> = {}): SessionMeta =>
+    ({
+      id: id as SessionId,
+      machineId: auth.machineId,
+      userId: auth.userId,
+      createdAt: '2026-12-21T00:00:00.000Z',
+      lastMessageAt: 1_800_000_000_000,
+      status: { type: 'idle' },
+      isArchived: false,
+      cliType: 'claude',
+      agentType: 'claude',
+      historyBackend: 'loro',
+      agentConfigId: baseAgent.id,
+      ...overrides,
+    }) as SessionMeta;
+
+  it('places standalone CLI and standalone MCP sessions at the top of Status Focus', async () => {
+    const keyedTop = makeSessionMeta('22222222-0000-4000-8000-000000000001', {
+      orderKey: '7F0001',
+    });
+    const keyedSecond = makeSessionMeta('33333333-0000-4000-8000-000000000002', {
+      orderKey: '800001',
+    });
+    const unkeyedLowUuid = makeSessionMeta('00000000-0000-4000-8000-000000000000');
+    const archivedLower = makeSessionMeta('11111111-0000-4000-8000-000000000003', {
+      isArchived: true,
+      orderKey: '400001',
+    });
+    const existing = [keyedTop, keyedSecond, unkeyedLowUuid, archivedLower];
+    const { repo, manager } = await createFocusOrderFixture(existing);
+
+    // 1. External CLI standalone create (high UUID would sink without an orderKey).
+    const cliSessionId = 'ffffffff-0000-4000-8000-000000000001' as SessionId;
+    const cliPrepared = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Standalone CLI work',
+      {
+        sessionId: cliSessionId,
+        workspaceMetaPrewriteSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] },
+      { targetMachine: baseMachine, agentConfig: baseAgent }
+    );
+
+    expect(isPinOrderKey(cliPrepared.meta.orderKey)).toBe(true);
+    const layoutAfterCli = buildStatusViewLayout({
+      sessions: statusViewSessionsFromMetas([...existing, cliPrepared.meta]),
+      sections: [],
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: 1_800_000_001_000,
+    });
+    expect(layoutAfterCli.focus.map((row) => row.id)).toEqual([
+      cliSessionId,
+      keyedTop.id,
+      keyedSecond.id,
+      unkeyedLowUuid.id,
+    ]);
+
+    // Persist the CLI session so a subsequent MCP standalone session stacks above it.
+    await repo.upsertDocMeta(getSessionRoomId(cliSessionId), cliPrepared.meta);
+
+    // 2. MCP standalone=true create from inside another session (keeps openedBySessionId,
+    // sets parentConversationId: null) also lands at the top of Focus.
+    const mcpStandaloneId = 'ffffffff-0000-4000-8000-000000000002' as SessionId;
+    const mcpStandalone = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Standalone MCP work',
+      {
+        sessionId: mcpStandaloneId,
+        currentSessionId: keyedSecond.id,
+        conversationPlacement: { kind: 'standalone' },
+        workspaceMetaPrewriteSatisfied: true,
+        cloudMachineWakeSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] }
+    );
+
+    expect(mcpStandalone.meta.openedBySessionId).toBe(keyedSecond.id);
+    expect(mcpStandalone.meta.parentConversationId).toBeNull();
+    expect(isPinOrderKey(mcpStandalone.meta.orderKey)).toBe(true);
+    const layoutAfterMcp = buildStatusViewLayout({
+      sessions: statusViewSessionsFromMetas([...existing, cliPrepared.meta, mcpStandalone.meta]),
+      sections: [],
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: 1_800_000_002_000,
+    });
+    expect(layoutAfterMcp.focus.map((row) => row.id)).toEqual([
+      mcpStandaloneId,
+      cliSessionId,
+      keyedTop.id,
+      keyedSecond.id,
+      unkeyedLowUuid.id,
+    ]);
+  });
+
+  it.each([
+    ['work', 'work'],
+    [undefined, undefined],
+  ])('copies only a named section from the opener (%s)', async (section, expected) => {
+    const opener = makeSessionMeta('33333333-0000-4000-8000-000000000002', {
+      isPinned: true,
+      pinSectionId: section,
+    });
+    const { manager } = await createFocusOrderFixture([opener]);
+    const child = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Child',
+      {
+        sessionId: 'child-section' as SessionId,
+        currentSessionId: opener.id,
+        workspaceMetaPrewriteSatisfied: true,
+        cloudMachineWakeSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] }
+    );
+    expect(child.meta.pinSectionId).toBe(expected);
+    expect(Boolean(child.meta.isPinned)).toBe(Boolean(expected));
+    expect(child.meta.orderKey).toBeUndefined();
+  });
+
+  it('omits orderKey for opened-by sub-conversations, explicit parentConversationId children, and child Tabs', async () => {
+    const parentTop = makeSessionMeta('22222222-0000-4000-8000-000000000001', {
+      orderKey: '7F0001',
+    });
+    const parentSecond = makeSessionMeta('33333333-0000-4000-8000-000000000002', {
+      orderKey: '800001',
+    });
+    const existing = [parentTop, parentSecond];
+    const { manager } = await createFocusOrderFixture(existing);
+
+    const openedByChild = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Nested child',
+      {
+        sessionId: 'child-opened-by' as SessionId,
+        currentSessionId: parentSecond.id,
+        workspaceMetaPrewriteSatisfied: true,
+        cloudMachineWakeSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] }
+    );
+    expect(openedByChild.meta.openedBySessionId).toBe(parentSecond.id);
+    expect(openedByChild.meta.orderKey).toBeUndefined();
+
+    const explicitSubconv = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Explicit parent child',
+      {
+        sessionId: 'child-explicit-parent' as SessionId,
+        conversationPlacement: { kind: 'subconversation', parentConversationId: parentSecond.id },
+        workspaceMetaPrewriteSatisfied: true,
+        cloudMachineWakeSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] }
+    );
+    expect(explicitSubconv.meta.parentConversationId).toBe(parentSecond.id);
+    expect(explicitSubconv.meta.orderKey).toBeUndefined();
+
+    const childTab = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Child tab',
+      {
+        sessionId: 'child-tab' as SessionId,
+        parent: parentSecond.id,
+        workspaceMetaPrewriteSatisfied: true,
+        cloudMachineWakeSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] }
+    );
+    expect(childTab.meta.parentSessionId).toBe(parentSecond.id);
+    expect(childTab.meta.orderKey).toBeUndefined();
+
+    // Parent ordering stays untouched and nested children render indented under parentSecond.
+    const layout = buildStatusViewLayout({
+      sessions: statusViewSessionsFromMetas([
+        ...existing,
+        openedByChild.meta,
+        explicitSubconv.meta,
+        childTab.meta,
+      ]),
+      sections: [],
+      sectionsLoaded: true,
+      canManageSections: true,
+      nowMs: 1_800_000_003_000,
+    });
+    expect(layout.focus.map((row) => row.id)).toEqual([parentTop.id, parentSecond.id]);
+    expect(layout.focus[1]?.children.map((row) => row.id)).toEqual([
+      'child-explicit-parent',
+      'child-opened-by',
+    ]);
+  });
+
+  it('preserves existing orderKey state across retries for already-materialized sessions', async () => {
+    const existingKeyed = makeSessionMeta('existing-keyed', { orderKey: '7E0001' });
+    const existingLegacy = makeSessionMeta('existing-legacy');
+    const otherTop = makeSessionMeta('other-top', { orderKey: '7F0001' });
+    const { manager } = await createFocusOrderFixture([existingKeyed, existingLegacy, otherTop]);
+
+    const replayedKeyed = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Replay keyed',
+      {
+        sessionId: existingKeyed.id,
+        workspaceMetaPrewriteSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] },
+      { targetMachine: baseMachine, agentConfig: baseAgent }
+    );
+    expect(replayedKeyed.meta.orderKey).toBe('7E0001');
+
+    const replayedLegacy = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Replay legacy',
+      {
+        sessionId: existingLegacy.id,
+        workspaceMetaPrewriteSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] },
+      { targetMachine: baseMachine, agentConfig: baseAgent }
+    );
+    expect(replayedLegacy.meta.orderKey).toBeUndefined();
   });
 });

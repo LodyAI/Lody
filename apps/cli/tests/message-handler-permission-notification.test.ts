@@ -1,3 +1,8 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { Effect } from 'effect';
 import { withHistoryPort } from './history-port-fixture';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -12,6 +17,7 @@ import {
 import type { RequestPermissionRequest } from '@agentclientprotocol/sdk';
 
 import { MessageHandler } from '../src/lib/message-handler';
+import { TonboHoldManager, type TonboHoldTimers } from '../src/lib/tonbo-hold';
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
 import type { SessionManager } from '../src/session/session-manager';
 import type { Logger } from '../src/utils/logger';
@@ -851,5 +857,555 @@ describe('MessageHandler permission notifications', () => {
     expect(sessionDoc.setStatus).not.toHaveBeenCalled();
     expect(notifyPermissionRequested).not.toHaveBeenCalled();
     expect(sessionDoc.mirror.subscribe).not.toHaveBeenCalled();
+  });
+});
+
+describe('MessageHandler Live Activity summary sync', () => {
+  it('keeps presence-backed long-running tasks active past heartbeat TTL while respecting durable idle and APNs item bounds', async () => {
+    const now = getServerNow();
+    const longRunningId = 's-long' as SessionId;
+    const finishedId = 's-done' as SessionId;
+    const extraIds = ['s-extra-1', 's-extra-2', 's-extra-3', 's-extra-4'] as SessionId[];
+
+    const makeDoc = (meta: Record<string, unknown>) => ({
+      getMetaState: vi.fn(async () => meta),
+    });
+
+    const sessions = new Map<SessionId, unknown>([
+      [
+        longRunningId,
+        makeDoc({
+          id: longRunningId,
+          userId: 'u-1',
+          cliType: 'builtin',
+          agentType: 'codex',
+          title: 'Long running task',
+          createdAt: new Date(now - 600_000).toISOString(),
+          status: SessionStatusFactory.running(),
+          lastRunningSeen: now - 600_000,
+        }),
+      ],
+      [
+        finishedId,
+        makeDoc({
+          id: finishedId,
+          userId: 'u-1',
+          cliType: 'builtin',
+          agentType: 'claude',
+          title: 'Just finished task',
+          createdAt: new Date(now - 120_000).toISOString(),
+          lastMessageAt: now,
+          status: SessionStatusFactory.idle(),
+          lastRunningSeen: now - 10_000,
+        }),
+      ],
+      ...extraIds.map((id, idx) => [
+        id,
+        makeDoc({
+          id,
+          userId: 'u-1',
+          cliType: 'builtin',
+          agentType: 'codex',
+          title: `中文超长会话标题-${idx}-${'测'.repeat(90)}`,
+          createdAt: new Date(now - 30_000 - idx * 1000).toISOString(),
+          lastMessageAt: now - idx * 1000,
+          status: SessionStatusFactory.idle(),
+        }),
+      ]),
+    ]);
+
+    const workspaceDocument = {
+      sessions,
+      repo: {
+        watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
+        getDocMeta: vi.fn(async () => ({ meta: { needToArchiveSessions: {} } })),
+      },
+      isTransportConnected: vi.fn(() => true),
+      publishSessionPresence: vi.fn(),
+      clearSessionPresence: vi.fn(),
+      getPresenceStates: vi.fn((): LodyPresenceStateMap => ({
+        [`session:${longRunningId}`]: {
+          kind: 'session',
+          sessionId: longRunningId,
+          machineId: 'm-1' as never,
+          status: SessionStatusFactory.running(),
+          updatedAt: now,
+        },
+        [`session:${finishedId}`]: {
+          kind: 'session',
+          sessionId: finishedId,
+          machineId: 'm-1' as never,
+          status: SessionStatusFactory.running(),
+          updatedAt: now,
+        },
+      })),
+    };
+
+    const syncLiveActivitySummary = vi.fn(async () => ({ sent: true as const, ended: false }));
+    const handler = new MessageHandler(
+      {
+        on: vi.fn(),
+        setRequestPermissionHandler: vi.fn(),
+        hasSession: vi.fn(() => false),
+      } as unknown as SessionManager,
+      workspaceDocument as unknown as LoroDocumentManager,
+      createSilentLogger(),
+      {
+        token: 't',
+        workspaceId: 'ws-1' as WorkspaceId,
+        workspaceSlug: 'ws-slug',
+        userId: 'u-1',
+        machineId: 'm-1',
+        machineName: 'machine',
+        cliVersion: '0.0.0',
+        cloudPort: createTestCloudPort({
+          notifications: createNotificationPort({ syncLiveActivitySummary }),
+        }),
+      }
+    );
+
+    injectActivePresence(handler, longRunningId);
+    injectActivePresence(handler, finishedId);
+
+    await (
+      handler as unknown as { syncLiveActivitySummary: (userId: string) => Promise<unknown> }
+    ).syncLiveActivitySummary('u-1');
+
+    expect(syncLiveActivitySummary).toHaveBeenCalledTimes(1);
+    const payload = syncLiveActivitySummary.mock.calls[0]?.[0] as {
+      totalCount: number;
+      statusCounts: { running: number; unread: number; permission: number; question: number };
+      items: Array<{ id: string; status: string }>;
+      updatedAt: number;
+    };
+    expect(payload.statusCounts).toEqual({ permission: 0, question: 0, running: 1, unread: 5 });
+    expect(payload.totalCount).toBe(6);
+    expect(payload.items[0]).toMatchObject({ id: longRunningId, status: 'running' });
+    expect(payload.items.find((item) => item.id === finishedId)?.status).toBe('unread');
+    expect(payload.items.length).toBeLessThanOrEqual(4);
+    expect(
+      Buffer.byteLength(
+        JSON.stringify({
+          totalCount: payload.totalCount,
+          statusCounts: payload.statusCounts,
+          items: payload.items,
+          updatedAt: payload.updatedAt,
+        }),
+        'utf8'
+      )
+    ).toBeLessThanOrEqual(3200);
+  });
+});
+
+function createFakeHoldTimers(initialMs = 1_000_000): {
+  timers: TonboHoldTimers;
+  advanceBy: (ms: number) => void;
+} {
+  let nowMs = initialMs;
+  let nextId = 1;
+  const scheduled = new Map<
+    number,
+    { id: number; runAt: number; intervalMs: number | null; callback: () => void }
+  >();
+  const timers: TonboHoldTimers = {
+    now: () => nowMs,
+    setTimeout: (fn, ms) => {
+      const id = nextId++;
+      scheduled.set(id, { id, runAt: nowMs + Math.max(0, ms), intervalMs: null, callback: fn });
+      return id as unknown as ReturnType<typeof globalThis.setTimeout>;
+    },
+    clearTimeout: (handle) => {
+      scheduled.delete(handle as unknown as number);
+    },
+    setInterval: (fn, ms) => {
+      const id = nextId++;
+      const intervalMs = Math.max(1, ms);
+      scheduled.set(id, { id, runAt: nowMs + intervalMs, intervalMs, callback: fn });
+      return id as unknown as ReturnType<typeof globalThis.setInterval>;
+    },
+    clearInterval: (handle) => {
+      scheduled.delete(handle as unknown as number);
+    },
+  };
+  const advanceBy = (ms: number) => {
+    const targetMs = nowMs + ms;
+    while (true) {
+      let earliest: {
+        id: number;
+        runAt: number;
+        intervalMs: number | null;
+        callback: () => void;
+      } | null = null;
+      for (const timer of scheduled.values()) {
+        if (timer.runAt <= targetMs && (!earliest || timer.runAt < earliest.runAt)) {
+          earliest = timer;
+        }
+      }
+      if (!earliest) {
+        nowMs = targetMs;
+        return;
+      }
+      nowMs = earliest.runAt;
+      if (earliest.intervalMs !== null) {
+        earliest.runAt += earliest.intervalMs;
+      } else {
+        scheduled.delete(earliest.id);
+      }
+      earliest.callback();
+    }
+  };
+  return { timers, advanceBy };
+}
+
+describe('MessageHandler permission wait wake-hold lifecycle', () => {
+  it('releases the turn wake hold while waiting for user permission and re-acquires it on approval', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-perm-hold-'));
+    const socketPath = path.join(dir, 'hold.sock');
+    const methods: string[] = [];
+    const server = http.createServer((req, res) => {
+      req.resume();
+      methods.push(req.method ?? '');
+      res.writeHead(200);
+      res.end('ok');
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+
+    const { timers, advanceBy } = createFakeHoldTimers();
+    const tonboHold = new TonboHoldManager({
+      env: {
+        LODY_TONBO_HOLD_SOCKET: socketPath,
+        LODY_TONBO_HOLD_IDLE_MS: '300000',
+      },
+      timers,
+      logger: createSilentLogger(),
+    });
+
+    const sessionId = 's-hold-1' as SessionId;
+    const otherSessionId = 's-hold-2' as SessionId;
+    const workspaceId = 'ws-1' as WorkspaceId;
+    const subscriptionCallbacks: Array<() => void> = [];
+    let history: Array<Record<string, unknown>> = [
+      { id: 'u1', role: 'user', items: [{ type: 'text', text: 'run' }], timestamp: 't0' },
+      { id: 'a1', role: 'assistant', userTurnId: 'u1', items: [], timestamp: 't1' },
+    ];
+    const sessionDoc = withHistoryPort({
+      updateHistory: vi.fn(async (updater: (prev: typeof history) => typeof history) => {
+        history = updater(history);
+      }),
+      waitUntilSynced: vi.fn(async () => true),
+      setLastMessageAt: vi.fn(async () => {}),
+      setStatus: vi.fn(async () => {}),
+      getMetaState: vi.fn(async () => ({
+        title: 'Hold Session',
+        userId: 'u-1',
+        cliType: 'claude',
+      })),
+      getHistory: vi.fn(() => history),
+      mirror: {
+        subscribe: vi.fn((callback: () => void) => {
+          subscriptionCallbacks.push(callback);
+          return () => {
+            const idx = subscriptionCallbacks.indexOf(callback);
+            if (idx >= 0) subscriptionCallbacks.splice(idx, 1);
+          };
+        }),
+        getState: () => ({ history }),
+      },
+    });
+    withSessionData(sessionDoc);
+
+    const handler = new MessageHandler(
+      {
+        on: vi.fn(),
+        setRequestPermissionHandler: vi.fn(),
+        hasSession: vi.fn(() => false),
+        terminateSession: vi.fn(),
+        archiveSession: vi.fn(),
+        cleanUp: vi.fn(),
+        setSessionError: vi.fn(),
+      } as unknown as SessionManager,
+      {
+        sessions: new Map<SessionId, unknown>(),
+        repo: {
+          watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
+          getDocMeta: vi.fn(async () => ({ meta: { needToArchiveSessions: {} } })),
+        },
+        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+        isTransportConnected: vi.fn(() => true),
+        publishSessionPresence: vi.fn(),
+        clearSessionPresence: vi.fn(),
+        getPresenceStates: vi.fn(() => ({})),
+      } as unknown as LoroDocumentManager,
+      createSilentLogger(),
+      {
+        token: 't',
+        workspaceId,
+        userId: 'u-1',
+        machineId: 'm-1',
+        machineName: 'cloud-box',
+        cliVersion: '0.0.0',
+        tonboHold,
+        cloudPort: createTestCloudPort(),
+      }
+    );
+
+    try {
+      const internals = handler as unknown as {
+        executionService: {
+          registerTurnRuntime: (options: {
+            sessionId: SessionId;
+            turnId: string;
+            userTurnId?: string;
+          }) => { handle: { advanceTurn: (nextTurnId: string) => unknown } } | undefined;
+          releaseTurnRuntime: (runtime: unknown) => void;
+          capturePermissionWaitHandle: (sessionId: SessionId) => {
+            isCurrentTurn: () => boolean;
+            beginPermissionWait: (requestId: string) => void;
+            endPermissionWait: (requestId: string) => void;
+          } | null;
+        };
+        handleAgentPermissionRequest: (
+          sessionId: SessionId,
+          requestId: string,
+          request: RequestPermissionRequest
+        ) => Promise<unknown>;
+      };
+
+      const runtime1 = internals.executionService.registerTurnRuntime({
+        sessionId,
+        turnId: 'turn-1',
+        userTurnId: 'u1',
+      })!;
+      Effect.runSync(runtime1.handle.advanceTurn('turn-1-steered') as Effect.Effect<boolean>);
+      await tonboHold.flush();
+      expect(methods).toEqual(['PUT']);
+
+      advanceBy(360_000);
+      await tonboHold.flush();
+      expect(methods.every((m) => m === 'PUT')).toBe(true);
+      const putsBeforeWait = methods.length;
+
+      injectActivePresence(handler, sessionId);
+      const permissionPromise = internals.handleAgentPermissionRequest(sessionId, 'req-hold-1', {
+        sessionId,
+        options: [{ kind: 'allow_once', name: 'Allow', optionId: 'allow' }],
+        toolCall: {
+          toolCallId: 'tc-1',
+          title: 'Run shell',
+          status: 'in_progress',
+          kind: 'execute',
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      advanceBy(300_000);
+      await tonboHold.flush();
+      expect(methods.at(-1)).toBe('DELETE');
+      const countAtSleep = methods.length;
+      expect(countAtSleep).toBeGreaterThan(putsBeforeWait);
+
+      history = history.map((entry) => {
+        const items = entry.items as Array<Record<string, unknown>> | undefined;
+        if (!items) return entry;
+        return {
+          ...entry,
+          items: items.map((item) => {
+            const req = item.permissionRequest as Record<string, unknown> | undefined;
+            if (item.type === 'tool_call' && req?.requestId === 'req-hold-1') {
+              return {
+                ...item,
+                permissionRequest: {
+                  ...req,
+                  outcome: { outcome: 'selected', optionId: 'allow' },
+                },
+              };
+            }
+            return item;
+          }),
+        };
+      });
+      for (const cb of subscriptionCallbacks) cb();
+      await permissionPromise;
+      await tonboHold.flush();
+      expect(methods.slice(countAtSleep)).toEqual(['PUT']);
+
+      const runtime2 = internals.executionService.registerTurnRuntime({
+        sessionId: otherSessionId,
+        turnId: 'turn-2',
+      })!;
+      const holdHandle1 = internals.executionService.capturePermissionWaitHandle(sessionId)!;
+      holdHandle1.beginPermissionWait('req-hold-2');
+      holdHandle1.beginPermissionWait('req-hold-2');
+      advanceBy(360_000);
+      await tonboHold.flush();
+      expect(methods.slice(countAtSleep).every((m) => m === 'PUT')).toBe(true);
+
+      internals.executionService.releaseTurnRuntime(runtime1);
+      const runtime1Successor = internals.executionService.registerTurnRuntime({
+        sessionId,
+        turnId: 'turn-1-successor',
+        userTurnId: 'u1',
+      })!;
+      expect(holdHandle1.isCurrentTurn()).toBe(false);
+      holdHandle1.beginPermissionWait('req-stale');
+      holdHandle1.endPermissionWait('req-hold-2');
+      holdHandle1.endPermissionWait('req-stale');
+
+      internals.executionService.releaseTurnRuntime(runtime2);
+      advanceBy(360_000);
+      await tonboHold.flush();
+      expect(methods.slice(countAtSleep).every((m) => m === 'PUT')).toBe(true);
+
+      internals.executionService.releaseTurnRuntime(runtime1Successor);
+      advanceBy(300_000);
+      await tonboHold.flush();
+      expect(methods.at(-1)).toBe('DELETE');
+    } finally {
+      await handler.cleanup();
+      await tonboHold.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('cancels stale permission request without releasing successor turn hold when owner turn changes during history drain', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-perm-race-'));
+    const socketPath = path.join(dir, 'hold.sock');
+    const methods: string[] = [];
+    const server = http.createServer((req, res) => {
+      req.resume();
+      methods.push(req.method ?? '');
+      res.writeHead(200);
+      res.end('ok');
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+
+    const { timers, advanceBy } = createFakeHoldTimers();
+    const tonboHold = new TonboHoldManager({
+      env: { LODY_TONBO_HOLD_SOCKET: socketPath, LODY_TONBO_HOLD_IDLE_MS: '300000' },
+      timers,
+      logger: createSilentLogger(),
+    });
+
+    const sessionId = 's-race' as SessionId;
+    let releaseHistoryUpdate!: () => void;
+    const historyUpdateGate = new Promise<void>((resolve) => {
+      releaseHistoryUpdate = resolve;
+    });
+    let history: Array<Record<string, unknown>> = [
+      { id: 'u1', role: 'user', items: [{ type: 'text', text: 'run' }], timestamp: 't0' },
+      { id: 'a1', role: 'assistant', userTurnId: 'u1', items: [], timestamp: 't1' },
+    ];
+    const sessionDoc = withHistoryPort({
+      updateHistory: vi.fn(async (updater: (prev: typeof history) => typeof history) => {
+        await historyUpdateGate;
+        history = updater(history);
+      }),
+      waitUntilSynced: vi.fn(async () => true),
+      setLastMessageAt: vi.fn(async () => {}),
+      setStatus: vi.fn(async () => {}),
+      getMetaState: vi.fn(async () => ({
+        title: 'Race Session',
+        userId: 'u-1',
+        cliType: 'claude',
+      })),
+      getHistory: vi.fn(() => history),
+      mirror: {
+        subscribe: vi.fn(() => () => {}),
+        getState: () => ({ history }),
+      },
+    });
+    withSessionData(sessionDoc);
+
+    const handler = new MessageHandler(
+      {
+        on: vi.fn(),
+        setRequestPermissionHandler: vi.fn(),
+        hasSession: vi.fn(() => false),
+        terminateSession: vi.fn(),
+        archiveSession: vi.fn(),
+        cleanUp: vi.fn(),
+        setSessionError: vi.fn(),
+      } as unknown as SessionManager,
+      {
+        sessions: new Map<SessionId, unknown>(),
+        repo: {
+          watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
+          getDocMeta: vi.fn(async () => ({ meta: { needToArchiveSessions: {} } })),
+        },
+        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+        isTransportConnected: vi.fn(() => true),
+        publishSessionPresence: vi.fn(),
+        clearSessionPresence: vi.fn(),
+        getPresenceStates: vi.fn(() => ({})),
+      } as unknown as LoroDocumentManager,
+      createSilentLogger(),
+      {
+        token: 't',
+        workspaceId: 'ws-1' as WorkspaceId,
+        userId: 'u-1',
+        machineId: 'm-1',
+        machineName: 'cloud-box',
+        cliVersion: '0.0.0',
+        tonboHold,
+        cloudPort: createTestCloudPort(),
+      }
+    );
+
+    try {
+      const internals = handler as unknown as {
+        executionService: {
+          registerTurnRuntime: (options: {
+            sessionId: SessionId;
+            turnId: string;
+            userTurnId?: string;
+          }) => unknown;
+          releaseTurnRuntime: (runtime: unknown) => void;
+        };
+        handleAgentPermissionRequest: (
+          sessionId: SessionId,
+          requestId: string,
+          request: RequestPermissionRequest
+        ) => Promise<unknown>;
+      };
+
+      const turnA = internals.executionService.registerTurnRuntime({
+        sessionId,
+        turnId: 'turn-A',
+        userTurnId: 'u1',
+      });
+      await tonboHold.flush();
+      expect(methods).toEqual(['PUT']);
+
+      const permPromise = internals.handleAgentPermissionRequest(sessionId, 'req-turn-A', {
+        sessionId,
+        options: [{ kind: 'allow_once', name: 'Allow', optionId: 'allow' }],
+        toolCall: { toolCallId: 'tc-1', title: 'Run', status: 'in_progress', kind: 'execute' },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      internals.executionService.releaseTurnRuntime(turnA);
+      const turnB = internals.executionService.registerTurnRuntime({
+        sessionId,
+        turnId: 'turn-B',
+        userTurnId: 'u2',
+      });
+      releaseHistoryUpdate();
+
+      await expect(permPromise).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+      advanceBy(360_000);
+      await tonboHold.flush();
+      expect(methods.every((m) => m === 'PUT')).toBe(true);
+
+      internals.executionService.releaseTurnRuntime(turnB);
+      advanceBy(300_000);
+      await tonboHold.flush();
+      expect(methods.at(-1)).toBe('DELETE');
+    } finally {
+      await handler.cleanup();
+      await tonboHold.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

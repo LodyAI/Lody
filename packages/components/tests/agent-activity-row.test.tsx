@@ -5,7 +5,11 @@ import type { SessionId } from '@lody/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildChatStreamItems } from '../src/components/ai-gui/build-chat-stream-items';
-import { SessionChatStreamView } from '../src/components/ai-gui/view';
+import { SessionChatStreamView, truncateMiddleToChars } from '../src/components/ai-gui/view';
+import {
+  clearRetainedHistoryLiveWindows,
+  useHistoryLiveWindow,
+} from '../src/hooks/use-history-live-window';
 import { initI18n } from '../src/i18n';
 import { createConversationViewFromHistory } from '../src/lib/conversation-view';
 import type {
@@ -48,6 +52,32 @@ const liveTurn = (items: unknown[], assistant: Record<string, unknown> = {}) => 
   },
 ];
 
+describe('truncateMiddleToChars', () => {
+  it('keeps a value that already fits untouched', () => {
+    expect(truncateMiddleToChars('gpt-5.6-sol', 20)).toBe('gpt-5.6-sol');
+    expect(truncateMiddleToChars('gpt-5.6-sol', 11)).toBe('gpt-5.6-sol');
+  });
+
+  it('prefers separator boundaries so the provider and variant survive', () => {
+    expect(truncateMiddleToChars('magpie/deepseek/deepseek-flash', 24)).toBe(
+      'magpie/…deepseek-flash'
+    );
+  });
+
+  it('cuts the middle when there is no separator to prefer', () => {
+    expect(truncateMiddleToChars('abcdefghijklmnopqrst', 10)).toBe('abcde…qrst');
+  });
+
+  it('never exceeds the character budget', () => {
+    const text = 'magpie/deepseek/deepseek-flash';
+    for (let keep = 2; keep < text.length; keep += 1) {
+      const result = truncateMiddleToChars(text, keep);
+      expect(result.length).toBeLessThanOrEqual(keep);
+      expect(result).toContain('…');
+    }
+  });
+});
+
 describe('live agent status', () => {
   let root: Root;
   let container: HTMLDivElement;
@@ -55,6 +85,7 @@ describe('live agent status', () => {
   beforeEach(async () => {
     await initI18n('en');
     clearSavedScrollStates();
+    clearRetainedHistoryLiveWindows();
     // The live turn started at 00:00:01, so every live status reads 30s in.
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-09-19T00:00:31Z'));
@@ -86,7 +117,11 @@ describe('live agent status', () => {
       withTurnFooter?: boolean;
       scrollAway?: boolean;
       /** Presence and the live-sync window as the session page reports them. */
-      live?: { activity: LiveTurnActivity | null; window: HistoryLiveWindow };
+      live?: {
+        activity: LiveTurnActivity | null;
+        window: HistoryLiveWindow;
+        presenceLastOutputAt?: number | null;
+      };
     } = {}
   ) => {
     let current = history;
@@ -100,7 +135,10 @@ describe('live agent status', () => {
       },
     });
     const { items } = buildChatStreamItems(view, sessionId);
-    const renderWith = (window: HistoryLiveWindow | undefined) =>
+    const renderWith = (
+      window: HistoryLiveWindow | undefined,
+      presenceLastOutputAt: number | null | undefined = options.live?.presenceLastOutputAt
+    ) =>
       act(async () =>
         root.render(
           createElement(SessionChatStreamView, {
@@ -113,6 +151,7 @@ describe('live agent status', () => {
             agentActivityTone: status.tone ?? 'primary',
             liveTurnActivity: options.live?.activity ?? null,
             ...(window ? { historyLive: window } : {}),
+            ...(presenceLastOutputAt !== undefined ? { presenceLastOutputAt } : {}),
             // Copy-context makes a live turn render its footer (copy/fork actions).
             ...(options.withTurnFooter ? { onCopyContext: () => {} } : {}),
           })
@@ -125,7 +164,10 @@ describe('live agent status', () => {
         current = history.slice();
         await act(async () => notify());
       },
-      setLiveWindow: (window: HistoryLiveWindow) => renderWith(window),
+      setLiveWindow: (
+        window: HistoryLiveWindow,
+        presenceLastOutputAt?: number | null | undefined
+      ) => renderWith(window, presenceLastOutputAt),
     };
 
     if (options.scrollAway) {
@@ -184,6 +226,53 @@ describe('live agent status', () => {
     expect(statusRow()?.textContent).toBe('Working (Worked for 5m 00s)');
     await advance(219_900);
     expect(statusRow()?.textContent).toBe('Working (Worked for 8m 40s · no output for 4m)');
+  });
+
+  it('uses presence lastOutputAt across a live-window reset and catch-up instead of resetting to blank', async () => {
+    useTickingClock('2026-09-19T00:04:29Z');
+    const presenceAt = Date.now() - 180_000;
+    const { deliverUpdate, setLiveWindow } = await render(
+      liveTurn([toolCall('a'), { type: 'text', text: 'Running the lint gate.' }]),
+      { label: 'Working' },
+      { live: { activity: 'working', window: liveNow(), presenceLastOutputAt: presenceAt } }
+    );
+    await advance(300);
+    expect(statusRow()?.textContent).toBe('Working (Worked for 4m 28s · no output for 3m)');
+
+    // A catch-up batch on reconnect cannot mask the real daemon output timestamp.
+    await setLiveWindow(liveNow(), presenceAt);
+    await deliverUpdate();
+    await advance(60_000);
+    expect(statusRow()?.textContent).toBe('Working (Worked for 5m 28s · no output for 4m)');
+  });
+
+  it('keeps useHistoryLiveWindow since across remounts while the session stays live', async () => {
+    useTickingClock('2026-09-19T00:04:00Z');
+    let observed: HistoryLiveWindow | null = null;
+    const Probe = ({ sync }: { sync: HistoryLiveWindow['sync'] }) => {
+      observed = useHistoryLiveWindow(sync, sessionId);
+      return null;
+    };
+    const mount = (sync: HistoryLiveWindow['sync']) =>
+      act(async () => root.render(createElement(Probe, { sync })));
+
+    await mount('live');
+    const firstSince = observed!.since;
+    expect(firstSince).toBe(Date.now());
+
+    // Unmount and remount later while still synced: since must not reset.
+    await act(async () => root.unmount());
+    await advance(15_000);
+    root = createRoot(container);
+    await mount('live');
+    expect(observed!.since).toBe(firstSince);
+
+    // Leaving live and re-entering opens a new window.
+    await mount('syncing');
+    expect(observed!.since).toBeNull();
+    await advance(5_000);
+    await mount('live');
+    expect(observed!.since).toBe(Date.now());
   });
 
   it('measures a streaming thought and its live status as one virtual row', async () => {

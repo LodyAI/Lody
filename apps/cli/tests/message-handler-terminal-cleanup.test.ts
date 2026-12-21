@@ -212,6 +212,7 @@ function createHarness(options?: {
     clearSessionPresence: (id: SessionId) => {
       presenceEntries.delete(id);
     },
+    releaseArchivedPluginSession: vi.fn(),
     sessions: new Map<SessionId, unknown>(),
     repo,
     getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
@@ -225,6 +226,7 @@ function createHarness(options?: {
       () => childSessionIds
     ),
     hasSession: vi.fn((id: SessionId) => activeSessionIds.has(id)),
+    isWorktreeSessionBusy: vi.fn((id: SessionId) => activeSessionIds.has(id)),
     terminateSession: vi.fn(async (id: SessionId) => {
       activeSessionIds.delete(id);
     }),
@@ -257,6 +259,7 @@ function createHarness(options?: {
   };
 
   return {
+    workspaceDocument,
     sessionDoc,
     handler: internal,
     presenceEntries,
@@ -462,7 +465,8 @@ describe('MessageHandler terminal cleanup', () => {
   });
 
   it('releases the runtime when a session becomes archived, even without an active session', async () => {
-    const { handler, sessionId, closeSessionTerminals, sessionManager } = createHarness();
+    const { handler, sessionId, closeSessionTerminals, sessionManager, workspaceDocument } =
+      createHarness();
 
     await handler.handleSessionArchiveChanged(sessionId);
 
@@ -472,6 +476,47 @@ describe('MessageHandler terminal cleanup', () => {
       sessionId,
       expect.objectContaining({ releaseFailure: undefined })
     );
+    expect(workspaceDocument.getOrCreateSessionDoc).not.toHaveBeenCalled();
+    expect(handler.store.has(sessionId)).toBe(false);
+  });
+
+  it('finalizes ACP state when archiving a session that holds buffered store state', async () => {
+    const { handler, sessionId, sessionDoc, workspaceDocument } = createHarness();
+    handler.store.get(sessionId).logger = createSilentLogger();
+
+    await handler.handleSessionArchiveChanged(sessionId);
+
+    expect(workspaceDocument.getOrCreateSessionDoc).toHaveBeenCalledWith(sessionId);
+    expect(sessionDoc.updateHistory).toHaveBeenCalled();
+    expect(handler.store.get(sessionId).logger).toBeNull();
+  });
+
+  it('releases archived runtime even when plugin receipt cleanup fails', async () => {
+    const id = 'session-1' as SessionId;
+    const { handler, workspaceDocument, isSessionActive, getSessionMeta } = createHarness({
+      activeSessionIds: [id],
+      sessionMetas: [
+        {
+          id,
+          machineId: 'machine-1',
+          userId: 'user-1',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          cliType: 'codex',
+          agentType: 'codex',
+          status: SessionStatusFactory.running(),
+          isArchived: true,
+        } as SessionMeta,
+      ],
+    });
+    workspaceDocument.releaseArchivedPluginSession.mockImplementation(() => {
+      throw Error('receipt unavailable');
+    });
+    await handler.handleSessionArchiveChanged(id);
+    expect(isSessionActive(id)).toBe(false);
+    expect(getSessionMeta(id)).toMatchObject({
+      isArchived: true,
+      status: SessionStatusFactory.idle(),
+    });
   });
 
   it('releases only contained runtimes and keeps independently opened worktree owners active', async () => {

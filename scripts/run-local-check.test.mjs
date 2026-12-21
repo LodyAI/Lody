@@ -10,7 +10,7 @@ import {
   runElectronTests,
 } from '../apps/electron/scripts/run-tests.mjs';
 import path from 'node:path';
-import { REST_PACKAGES } from './vitest-rest.config.mjs';
+import { REST_PACKAGES, default as loadVitestRestConfig } from './vitest-rest.config.mjs';
 import { runLocalCheck, planLocalCheck } from './run-local-check.mjs';
 import { collectLocalScope } from './local-check-scope.mjs';
 import {
@@ -18,9 +18,11 @@ import {
   GENERATED_FILES,
 } from '../site-docs/scripts/prepare-typecheck.mjs';
 import { runTypechecks as runElectronTypechecks } from '../apps/electron/scripts/run-typecheck.mjs';
+import { runTsrsConfigs } from './run-tsrs-parallel.mjs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { prepareAdapters, ADAPTERS } from './prepare-acp-adapters.mjs';
+import { resolvePnpmInvocation } from './pnpm-runner.mjs';
 
 import { BOUNDARY_CHECK_SCRIPTS, runBoundaryChecks } from './run-boundary-checks.mjs';
 import {
@@ -173,7 +175,7 @@ test('computeLocalTestWaves bounds hybrid worker pools and scales on workstation
 });
 
 test('runBoundaryChecks preserves deterministic script order and reports non-zero exits', async () => {
-  assert.equal(BOUNDARY_CHECK_SCRIPTS.length, 11);
+  assert.equal(BOUNDARY_CHECK_SCRIPTS.length, 14);
   const passResult = await runBoundaryChecks({
     scripts: ['a.mjs', 'b.mjs', 'c.mjs'],
     concurrency: 2,
@@ -432,7 +434,7 @@ test('affected scope includes committed, staged, working and untracked paths', a
         JSON.stringify({
           name,
           dependencies,
-          scripts: { test: 'vitest run', typecheck: 'tsgo --noEmit' },
+          scripts: { test: 'vitest run', typecheck: 'tsrs --noEmit --fast' },
         })
       );
       await writeFile(path.join(root, 'packages', dir, 'src/index.ts'), 'export const value = 1;');
@@ -670,4 +672,102 @@ test('Electron typecheck joins both configurations before reporting failure', as
   assert.deepEqual(seen, ['tsconfig.node.json', 'tsconfig.web.json']);
   release(true);
   assert.equal(await result, false);
+});
+
+test('runTsrsConfigs runs tsconfig passes in parallel and settles all before reporting failure', async () => {
+  let releaseFirst;
+  const held = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  const started = [];
+  const pending = runTsrsConfigs(['tsconfig.a.json', 'tsconfig.b.json'], {
+    run: async (config) => {
+      started.push(config);
+      return config === 'tsconfig.a.json' ? held : false;
+    },
+  });
+  assert.deepEqual(started, ['tsconfig.a.json', 'tsconfig.b.json']);
+  releaseFirst(true);
+  assert.equal(await pending, false);
+  assert.equal(
+    await runTsrsConfigs(['tsconfig.a.json', 'tsconfig.b.json'], { run: async () => true }),
+    true
+  );
+});
+
+test('resolvePnpmInvocation prefers npm_execpath, then pnpm on PATH, then corepack', () => {
+  assert.deepEqual(
+    resolvePnpmInvocation({
+      platform: 'darwin',
+      execPath: '/usr/local/bin/node',
+      npmExecPath: '/opt/pnpm/pnpm.cjs',
+      hasCommand: () => false,
+    }),
+    { command: '/usr/local/bin/node', args: ['/opt/pnpm/pnpm.cjs'], shell: false }
+  );
+  assert.deepEqual(
+    resolvePnpmInvocation({
+      platform: 'linux',
+      execPath: '/usr/bin/node',
+      npmExecPath: '/usr/local/bin/pnpm',
+      hasCommand: () => false,
+    }),
+    { command: '/usr/local/bin/pnpm', args: [], shell: false }
+  );
+  assert.deepEqual(
+    resolvePnpmInvocation({
+      platform: 'darwin',
+      execPath: '/usr/local/bin/node',
+      npmExecPath: undefined,
+      hasCommand: (name) => name === 'pnpm',
+    }),
+    { command: 'pnpm', args: [], shell: false }
+  );
+  assert.deepEqual(
+    resolvePnpmInvocation({
+      platform: 'linux',
+      execPath: '/usr/bin/node',
+      npmExecPath: undefined,
+      hasCommand: () => false,
+    }),
+    { command: 'corepack', args: ['pnpm'], shell: false }
+  );
+});
+
+test('vitest-rest config keeps shared and isolated package projects disjoint instead of concatenating base include globs', async () => {
+  const config = await loadVitestRestConfig();
+  const sharedGroup = config.test.projects.find(
+    (project) => project.test?.name === 'shared:shared'
+  );
+  const isolatedGroup = config.test.projects.find(
+    (project) => project.test?.name === 'shared:isolated'
+  );
+  assert.ok(sharedGroup, 'expected shared:shared project');
+  assert.ok(isolatedGroup, 'expected shared:isolated project');
+  assert.ok(
+    !isolatedGroup.test.include.includes('tests/**/*.test.ts'),
+    'shared:isolated must not re-include the base wildcard glob and duplicate non-mocked suites'
+  );
+  assert.ok(isolatedGroup.test.include.length > 0, 'expected at least one mocked shared test file');
+  for (const mockedFile of isolatedGroup.test.include) {
+    assert.ok(
+      sharedGroup.test.exclude.includes(mockedFile),
+      `expected shared:shared to exclude mocked file ${mockedFile}`
+    );
+  }
+});
+
+test('prepareAdapters fails fast with submodule init instructions when an adapter directory is empty', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'lody-missing-adapters-'));
+  try {
+    await writeFile(path.join(root, 'pnpm-lock.yaml'), 'synthetic lock');
+    await writeFile(path.join(root, 'pnpm-workspace.yaml'), 'synthetic workspace');
+    await mkdir(path.join(root, 'packages/acp-extension-dsh'), { recursive: true });
+    await assert.rejects(
+      prepareAdapters({ root, adapters: ['dsh'], build: async () => {} }),
+      /Uninitialized ACP adapter submodules: packages\/acp-extension-dsh.*git submodule update --init/
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

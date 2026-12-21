@@ -19,55 +19,77 @@ Parent contracts apply. Before changing MCP catalog serialization, also read
   into another user's vault or claiming to erase CRDT history.
 - Keep local authentication DTOs separate from workspace catalog DTOs. Never add a
   workspace/remote RPC fallback for authentication configuration or tokens.
+- Each official MCP template is one self-contained entry (connection, sign-in, every
+  language's description, logo); surfaces derive everything from the list, so adding
+  a service never needs per-surface keys or counts.
+- Official MCP templates (`official-mcp-catalog.ts`) only seed ordinary catalog rows;
+  rows never carry a template id, and surfaces recognise them by endpoint. Machine Flock
+  `mcpReadiness` rows hold the machine owner's latest observation (state, tool count,
+  connection fingerprint, time) and nothing else: no token, header, URL, authorization
+  link or account. The only reader, `getMachineFlockMcpReadiness`, takes the entry and
+  ignores a row whose fingerprint no longer matches its connection.
 
 - MCP settings consumers save definitions before authorization and use only supported
   local-daemon authentication RPC. Private values never enter catalog writes; only an
   explicit authorization action opens the browser. Cancel owned attempts on editor
   disposal, fence late replies, and omit the scope helper line.
 
+## Sorbet store mirror rows
+
+- `machine-flock.ts` `sorbetStore` rows (`credentials`, `providers`, `models`) publish what
+  a machine's daemon read from its own Sorbet store, so a client without Machine RPC can
+  draw its Providers. Descriptors only, never a secret; the rows carry no config id because
+  one store serves every config, and the machine's own doc supplies the machine half of the
+  key. Writers replace a whole family so a deletion converges; a reader treats a missing
+  family as unpublished, never as empty, and keeps each family's `mirroredAt` honest.
+  Sorbet's control facade has no change notification, so the daemon re-reads after every
+  store RPC write, on a five-minute probe, and at start; `mirroredAt` is the honest
+  staleness bound of any row.
+
 ## Encrypted feature RPC
 
 - `e2ee-rpc.ts` `E2EE_RPC_POLICIES` is the one exhaustive table of admitted methods: its
-  lane (read, or write with an execution claim) and its scope decide who may sign and
-  which authority the receiving machine applies. Signer preparation, reply verification
-  and the receiver all derive from it; a new Machine RPC method must be classified there
-  or named local-only. `machine` work stays the machine owner's own membership.
+  lane (read, or write with an execution claim) and scope decide who may sign and which
+  authority the receiving machine applies. Signer preparation, reply verification and
+  the receiver derive from it; a new Machine RPC method must be classified there
+  or named local-only. `machine` work stays the machine owner's membership;
+  `ownerOnly` entries refuse shared members with `e2ee_machine_not_owned`.
   `session` and `project` work may come from a shared member, is authorized against what
-  it names and runs as the verified signer, passed beside the signed request, never a
+  it names and runs as the verified signer passed beside the request, never a
   requested user. `session-read` methods also accept a current, revocable Session read
-  grant ([session access](../../../specs/session-access.md)), rechecked per reply frame;
+  grant ([session access](../../../specs/session-access.md)), rechecked per frame;
   an unknown Session is a denial. Guests never sign writes or project reads.
 - `remoteControl` methods need the target's `e2eeRemoteControl` capability: the shared
   adapter refuses before signing, because an older machine drops the frame unread. A
   steer refused that way returns `unsupported`, a proven non-delivery that becomes a
-  follow-up. CLI senders of an encrypted workspace use only its signed channel and never
+  follow-up message. CLI senders of an encrypted workspace use only its signed channel and never
   the plaintext Machine RPC token.
 
-Encrypted Roost owners advertise `e2eeRoostHistory: 1`. Use signed feature requests for
-`session/history-read` and `session/history-write`. Writes admit `accept_input` and
-`accept_input_and_dispatch` with `{sessionId, operation, payload: {entry}}`; the user
-entry carries its signed `e2eeIntent`. Read grants cannot authorize either write.
+Encrypted Roost syncs directly over `lody-ec` (`LSCE v2` `roost-update`, updates only),
+gated by `e2eeRoostStreams` v1; encrypted `session/history-read` and
+`session/history-write` RPCs are removed. User entries (`entry.e2eeIntent`) and
+permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 
 ## Code Collab
 
-- `codeCollabDiffBlobs` v1 gates the additive manifest/blob methods and opaque
-  `[path, 'v']` generation siblings. Legacy file rows stay strict and unchanged;
-  content hashes travel only through owner-scoped RPC, never the shared index.
-- Encrypted manifest/blob calls are `session-read` methods without execution claims or
-  write-operation logs, so a Guest with a current read grant may view them; every
-  write-lane Code Collab method stays refused for Guests. Manifest file-read failures, including path
-  containment refusals, are per-file; request authorization and validation still reject
-  the request.
-- File-index generation siblings count toward whole-state row/byte limits and
-  every publication batch budget. Reserve their space before selecting file paths.
+- [Code Collab v3](../../../specs/code-collab-v3.md) requires per-plane negotiation.
+  Keep context local. E2EE Save requires Files, Save and journaled machine-owner writes.
+  Cap envelopes at 256 KiB. Only confirmed pre-dispatch incompatibility permits
+  fallback. Reconcile writes by save ID.
+- `codeCollabDiffBlobs` v1 gates manifest/blob RPCs and opaque `[path, 'v']` siblings.
+  Preserve strict legacy rows. Only owner-scoped RPCs carry hashes. Reserve siblings
+  against index row/byte and every publication batch budget before selecting paths.
+- Encrypted manifest/blob reads use `session-read` without execution claims or write logs.
+  Guests need current read grants and cannot write. File failures, including containment,
+  affect individual files. Authorization and validation failures reject the request.
   [Rationale](../../../.agents/notes/implemented/architecture/2026-10-31-remote-diff-transport.md).
 
 ## Workspace MCP / Roles
 
-- Catalog/defaults: workspace Flock; selections: turns. Missing project rows inherit
-  workspace defaults; `[]` disables all. Resolve defaults only at authoring; no machine
-  bindings. Preserve `mcpServerIds: []`; send the driving turn's selection to ACP,
-  never reread history.
+- Catalog/project defaults: workspace Flock; machine defaults: Machine Flock `mcpDefault`;
+  selections: turns. Defaults resolve at authoring in order project > machine > workspace,
+  where `[]` disables all; catalog connections stay unbound to machines. Preserve
+  `mcpServerIds: []`; send the driving turn's selection to ACP, never reread history.
 - MCP/Role catalog writes resolve on local Flock durability, followed by explicit
   upload. Settings neither await nor report upload; its failure never fails or rolls
   back a durable write. CLI reports its sync result. See
@@ -92,25 +114,48 @@ entry carries its signed `e2eeIntent`. Read grants cannot authorize either write
 
 ## Message schemas (message-schemas.ts)
 
+- Only machines advertising `managedRuntimeUpdates` accept `includeRuntimeUpdate`. Return `runtimeUpdate` only when requested.
 - Wire schemas are strict: unknown fields fail validation, never pass through.
   `.brand()` marks branded id types; transport-local DTOs stay separate from
   durable history shapes.
 - ACP extension dictionaries retain declared `_meta`/extension keys; closed
   execution configuration still selects declared fields.
+- `resolveSessionAcpTargetId` never returns `pendingAcpFork` (prevents resume/archive hijacking parent threads); use `resolveForkableAcpOrigin` for native fork and `resolveSessionAcpIdentity` for dispatch mode.
+- Agent-switch contracts: `isAgentIdentityDifferent` intentionally tolerates omitted `agentConfigId` on `candidate`, whereas `areConcreteAgentIdentitiesEqual` is symmetric and trims IDs; every switch-boundary check (replay, fork, edit-and-resend, UI) uses `isAgentSwitchedEntry`. Cross-provider replay stays bounded in memory (`O(1)` retained turns and collected paths), strips `thought` blocks and raw tool/terminal bodies while leaving message prose unredacted (matching conversation export), escapes leading `/command` lines, and downgrades `resume` across `agent_switched` notices. `AgentSwitchedMeta.notSubmittedAcpSessionIds` remains mutable `string[]` for Immer sharing `AgentSwitchedMetaSchema`'s 32-entry cap, and `pendingAgentSwitchHandover` parses forward-compatibly via `resolvePendingAgentSwitchHandover`.
 
-## ACP history application (acp/history-apply.ts)
+## Today headless ops (`today-outline-ops.ts`, `today-types.ts`, `session-link.ts`)
 
-- Apply tool updates as sparse per-toolCallId patches; present content/locations
-  lists replace the previous list. ACP content lists are replacements, never
-  appends; dedupe replayed notifications.
-- Terminal output arrives both in notification streams and tool results: keep
-  one canonical combined output block, merge snapshot-style updates by overlap,
-  never concatenate. In-place replacement avoids delete+reinsert CRDT churn.
-- Plan/tool status only advances monotonically; `null` means "no information",
-  never a cleared value. Keep `recordedAtMs` from the first persisted sighting.
-- Parse `<thinking>`/`<proposed_plan>` only when a tag occupies its own line;
-  inline mentions stay text. The content match must not pair a first opening
-  tag with a later closing tag.
-- rawOutput shapes are per-provider payload quirks (Codex aggregated output,
-  Claude Code string output for search tools, Pi truncated flag); treat shape
-  detection as best-effort and prefer explicit fields over guesses.
+- Traverse `outline.getAllNodes()`, never `getSnapshot().visible`, so folded subtrees stay visible and guarded by `recursive`.
+- `hydrateTodayText` skips fenced code and rejects foreign-workspace links; `editTodayOutlineNode` blocks mention drops unless `allowDropMentions` is true.
+- `buildTodayLink` and `parseTodayLink` enforce canonical `userId` and `TodayFocus` encoding.
+
+## Session relations and unread
+
+- Keep `SessionMeta.parentSessionId` (workspace containment for Tabs/Side Chats),
+  `openedBySessionId` (immutable creation provenance, never overwritten on reparent
+  or detach), and `parentConversationId` (`SessionId | null | undefined`, mutable
+  logical parent) strictly separate.
+- Preserve tri-state `null` versus `undefined` across every reader, normalizer, and
+  writer: `parentConversationId: null` means detached standalone (never falling back
+  to `openedBySessionId`), and `unreadMessageAt: null` means quiet Agent-consumed
+  session (never falling back to `lastMessageAt`); normalize through
+  `resolveSessionLogicalParentId` and `normalizeUnreadMessageAt`.
+- `session-relations.ts` is the sole authority for relation traversal and validation:
+  `resolveSessionTreeParentId` enforces containment precedence (`parentSessionId`
+  over logical parent), `validateSetParentConversation` and
+  `filterValidParentConversationCandidates` reject child Tabs, archived targets,
+  self-parenting, and cycles, and `collectSessionArchiveTargets` /
+  `collectSessionTreeTargets` drive operation-target discovery.
+- `_lodyStandaloneCreate: true` on `SessionTurnInputConfig` applies to the initial
+  created turn only and is never inherited onto follow-up turns.
+  `LodyOperationItemSchema` enforces `standalone: true` XOR `assistantTurnId`.
+- `computeActivityWatermarkPatch` in `status-view/meta.ts` is the sole monotonic
+  patch planner for `lastMessageAt`, `unreadMessageAt`, `settledAt`, and
+  `snoozedUntil`.
+
+## ACP history application
+
+Before changing ACP history application or its provider payload consumers, read
+[the ACP contracts](acp/AGENTS.md).
+
+See [agent-domain contracts](agent-domain/AGENTS.md) for the protocol-neutral subpath.

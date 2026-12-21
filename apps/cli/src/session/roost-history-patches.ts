@@ -1,5 +1,9 @@
 import { decodeBatch } from '@loro-dev/roost';
-import { toApplicationJson, type HistoryProjectedMessage } from '@loro-dev/roost/lody-history';
+import {
+  isPrimarySegmentId,
+  toApplicationJson,
+  type HistoryProjectedMessage,
+} from '@loro-dev/roost/lody-history';
 import type { RoostNodeStream } from '@loro-dev/roost-node';
 import type { SessionHistoryChanges } from '@lody/shared';
 import { SessionHistoryContentPatchSchema } from '@lody/shared/session-data';
@@ -18,11 +22,11 @@ export async function readRoostHistoryPatches(
   checkpoint: string,
   through: bigint
 ): Promise<ReadyChanges['patches']> {
-  if (changes.from !== undefined || !changes.ids.length) return undefined;
+  if (changes.from !== undefined || changes.structure || !changes.ids.length) return undefined;
   const after = roostCheckpointCursor(checkpoint);
   const length = through - after;
   if (length <= 0n || length > MAX_UPDATES) return undefined;
-  const primaries = messages.filter((row) => row.segmentId === 'primary' && !row.sealed);
+  const primaries = messages.filter((row) => isPrimarySegmentId(row.segmentId) && !row.sealed);
   if (
     changes.ids.some(
       (id) =>

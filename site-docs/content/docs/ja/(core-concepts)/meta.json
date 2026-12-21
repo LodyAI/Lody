@@ -1,0 +1,16 @@
+{
+  "title": "基本概念",
+  "pages": [
+    "concepts",
+    "session",
+    "session-tabs",
+    "local-project",
+    "cloud-machine",
+    "github",
+    "gitlab",
+    "worktrees",
+    "encrypted-workspaces",
+    "encrypted-workspaces-ledger",
+    "encrypted-workspaces-security-code"
+  ]
+}

@@ -47,6 +47,12 @@ vi.mock('../src/hooks/use-session-share-management', () => ({
     notice: null,
   }),
 }));
+vi.mock('../src/hooks/use-workspace-members', () => ({
+  useWorkspaceMembers: () => ({ members: [] }),
+}));
+vi.mock('../src/hooks/use-workspace-sender-profile', () => ({
+  useWorkspaceSenderProfile: () => undefined,
+}));
 vi.mock('../src/components/sharing/session-share-dialog', () => ({
   SessionShareDialog: () => null,
 }));

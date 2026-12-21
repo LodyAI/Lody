@@ -104,6 +104,7 @@ describe('AttachmentAddMenu', () => {
     expect(document.body.querySelector('[role="menuitem"]')).toBeNull();
     expect(document.activeElement).not.toBe(composer);
   });
+
   it.each([false, true])(
     'permits encrypted attachments and schedule send (mobile %s)',
     async (isMobile) => {
@@ -168,4 +169,86 @@ describe('AttachmentAddMenu', () => {
       );
     }
   );
+
+  // A selection nothing is known about must not read as one that failed: the
+  // machine is named once and each row carries only its own short state.
+  it.each([
+    {
+      name: 'all unknown',
+      availability: [
+        ['posthog', 'not_reported'],
+        ['linear', 'not_reported'],
+      ],
+      tally: {
+        kind: 'unknown-only',
+        text: 'Selected: 2. None can be confirmed yet.',
+      },
+    },
+    {
+      name: 'one confirmed failure',
+      availability: [
+        ['posthog', 'needs_sign_in'],
+        ['linear', 'available'],
+      ],
+      tally: { kind: 'mixed', text: 'Available 1Needs attention 1' },
+    },
+  ] as const)('tells $name apart in the MCP panel', async ({ availability, tally }) => {
+    const servers = [
+      {
+        id: 'posthog',
+        name: 'PostHog',
+        transport: 'http' as const,
+        connection: { transport: 'http' as const, url: 'https://mcp.posthog.example/mcp' },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: 'linear',
+        name: 'Linear',
+        transport: 'http' as const,
+        connection: { transport: 'http' as const, url: 'https://mcp.linear.example/mcp' },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ] as never;
+    await act(async () =>
+      root.render(
+        <AttachmentAddMenu
+          isMobile
+          mcp={{
+            servers,
+            selectedIds: ['posthog', 'linear'] as never,
+            onSelectedIdsChange: () => {},
+            target: { machineName: 'Tonbo', availability: new Map(availability) },
+          }}
+        />
+      )
+    );
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="MCP servers"]')!;
+    await act(async () => {
+      trigger.dispatchEvent(
+        new TestPointerEvent('mousedown', { bubbles: true, button: 0, pointerType: 'touch' })
+      );
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    await act(async () => {
+      document.body.querySelector<HTMLElement>('[role="menuitem"]')?.click();
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    const header = document.body.querySelector('[data-mcp-target]');
+    expect(header?.textContent?.startsWith('Runs on Tonbo')).toBe(true);
+    const counted = header?.querySelector('[data-mcp-tally]');
+    expect([counted?.getAttribute('data-mcp-tally'), counted?.textContent]).toEqual([
+      tally.kind,
+      tally.text,
+    ]);
+    const rows = [...document.body.querySelectorAll('[role="menuitemcheckbox"]')];
+    expect(
+      rows.map((row) =>
+        row.querySelector('[data-mcp-availability]')?.getAttribute('data-mcp-availability')
+      )
+    ).toEqual(availability.map(([, state]) => state));
+    // The machine is not repeated on every row.
+    for (const row of rows) expect(row.textContent).not.toContain('Tonbo');
+  });
 });

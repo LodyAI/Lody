@@ -19,7 +19,7 @@ outside the tab order. Pointer opening focuses the menu surface without
 highlighting an action, while keyboard opening and arrow navigation focus rows.
 Both the row and the switch toggle the preference without dismissing the menu.
 
-`ask-user-question-card.tsx` owns interactive and read-only question presentation,
+`ask-user-question-card.tsx` owns interactive, answered read-only, and pending read-only (`readonly_pending`) question presentation,
 including distinct short headers, independent optional notes and secret masking. Its dedicated
 `AskUserQuestionCard` stories cover editing, replay, multiple questions and legacy
 replacement answers. The [answer notes Spec](../../../../../specs/ask-question-answer-notes.md)
@@ -63,7 +63,8 @@ records the label budget, interaction trade-off, and verification limits.
 | `desktop-run-config-menu.tsx`                                   | Desktop run-config dropdown + permission-mode button                                                                                                                                                                                                    |
 | `recent-run-config-menu-group.tsx`                              | "Recently used" run-config entries                                                                                                                                                                                                                      |
 | `composer-agent-role-panel.tsx`, `agent-role-detail-pane.tsx`   | Agent Role selection and the single Role detail pane                                                                                                                                                                                                    |
-| `floating-permission-request.tsx`, `ask-user-question-card.tsx` | Permission/question queue, draft continuity, and answer recovery                                                                                                                                                                                        |
+| `pending-permission-queue.tsx`                                  | Write-free pending permission/question extraction, awaiting-status checks, and queue position navigation shared with read-only readers                                                                                                                 |
+| `floating-permission-request.tsx`, `ask-user-question-card.tsx` | Interactive permission/question composer surface, draft continuity, answer recovery, and question card presentation                                                                                                                                    |
 | `notification-permission-prompt.tsx`                            | Notification permission ask                                                                                                                                                                                                                             |
 | `session-fork-destination-menu.tsx`                             | Fork target choice (shared workspace tab vs. new worktree)                                                                                                                                                                                              |
 | `rename-session-dialog.tsx`                                     | Session rename dialog                                                                                                                                                                                                                                   |
@@ -78,7 +79,9 @@ rows; Tab navigation retains both the root and exact Tab ids.
 
 `session-machine-info.tsx` shows a monitor icon and machine name on desktop,
 or a compact icon button on mobile. Tap/click (also hover on desktop) opens its
-owner, device and connection details. A machine-only info bar has no raised
+owner, device, connection, and (when online/awake with fresh presence telemetry,
+subscribed lazily while open) CPU, memory, and available disk usage details via
+`MachineResourceSummary`. A machine-only info bar has no raised
 background. The
 [draft Spec](../../../../../specs/composer-machine-owner.md) and
 [decision note](../../../../../.agents/notes/implemented/feature/2026-10-11-composer-machine-info-card.md)
@@ -96,9 +99,9 @@ with the full access description in its accessible name/title.
 | `session-goal-banner.tsx`, `session-goal-control.ts`                         | Goal actions reused by the goal chip                                                                 |
 | `session-plan-bar.tsx`, `session-tasklist-mapping.ts`                        | Plan/tasklist presentation                                                                           |
 | `scheduled-tasks-panel.tsx`                                                  | Scheduled task list reused by the schedule chip                                                      |
-| `session-usage-popover.tsx`                                                  | Context and subscription usage ([display contract](../../../../../specs/session-usage-indicator.md)) |
+| `session-usage-popover.tsx`, `use-desktop-composer-footer-budget.ts`, `agent-quota-indicator.tsx` | Context and subscription `% used` indicators and adaptive desktop-strip footer budget ([display note](../../../../../.agents/notes/implemented/bug-fix/2026-10-01-five-hour-usage-indicator.md)) |
 | `pull-request-badge.tsx`, `pr-merge-button.tsx`, `pr-merge-method.ts`        | PR identity and merge split-button                                                                   |
-| `pr-tab-container.tsx`, `pr-tab-view.tsx`                                    | PR side-panel tab                                                                                    |
+| `pr-tab-container.tsx`, `pr-tab-view.tsx`, `pr-tab-target.ts`                | PR side-panel tab and target resolution (any GitHub PR, session-isolated)                            |
 | `create-pr-prompt.ts`, `session-pr-prompts.ts`, `session-pr-agent-action.ts` | Agent prompts behind Create PR / Fix CI / Resolve Conflicts                                          |
 | `diff-pr-analytics.ts`                                                       | Analytics for diff and PR surfaces                                                                   |
 | `use-capacity-auto-retry.ts`                                                 | Capacity-error retry behaviour                                                                       |
@@ -171,7 +174,7 @@ See the [document-selection decision](../../../../../.agents/notes/implemented/f
 and [markup workspace update](../../../../../.agents/notes/implemented/feature/2026-10-31-image-markup-workspace.md),
 and the [JPEG markup decision](../../../../../.agents/notes/implemented/bug-fix/2026-11-03-image-markup-jpeg.md).
 
-`session-file-binary-preview.tsx` renders supported images, videos, PDFs, DOCX, XLSX, and
+`session-file-binary-preview.tsx` renders supported images, audio, videos, PDFs, DOCX, XLSX, and
 PPTX, and otherwise shows a binary notice. The [PDF viewer](session-file-pdf-preview.tsx) reads local
 resources in 64 KiB byte ranges, keeps page canvases within an 8-megapixel budget,
 and provides page and thumbnail navigation, rotation, fit and percentage zoom,
@@ -189,15 +192,23 @@ with a reason-specific next step. See the
 
 Binary previews share `SessionFileNoticeCard` with unavailable-file states, including
 the same card spacing, full-width actions and Copy file path callback.
+On desktop Web, a `paid_plan_required` response and a confirmed free entitlement
+show the viewer's size limit and a link to workspace billing. Unsupported hosts,
+files over the viewer limit and mobile layouts keep the standard notice.
 
-The [video viewer](session-file-video-preview.tsx) uses the shared custom
+The [media viewer](session-file-media-preview.tsx) uses native audio controls
+for browser-supported recordings and the shared custom
 [video player](../shared/video-player.tsx) (play/pause, scrubbing progress bar,
 time, volume, playback rate, fullscreen) for browser-decodable WebM, MP4/M4V,
 MOV, and OGV. It consumes authorized bytes or resource URLs, pauses and releases
 the player when inactive, and preserves file actions on failure. Both
 conversation video attachments and the mobile project browser share this player.
 
-## Usage reset time
+## Usage display and reset time
+
+Quota windows, summary lines, and `% used` tone helpers live in `lib/session-usage.ts` (`buildAgentQuotaDisplayWindows`, `formatUsageSummaryLine`, `formatQuotaResetRelativeTime`, `resolveDesktopStripUsagePlan`); see `AGENTS.md` for the binding Used % and threshold contract.
+
+In desktop composers, `useDesktopComposerFooterBudget` measures the left run-config controls independently of `SessionUsagePopover` (so toggling pills never oscillates) and clips overflowing trigger labels. `desktop-strip` shows 5h/Weekly pills alongside Context when footer space is plentiful (`containerWidth > 280px` with breathing room) or when a window is urgent (`<15%` remaining / `>85%` used) and fits without crushing run-config controls; otherwise it collapses to Context only (or a compact `%` button in ultra-narrow panes, or hidden on new chats with non-urgent quotas), while clicking the trigger still opens the full usage popover.
 
 Each reported reset time in `SessionUsagePopover` has an `ArrowLeftRight` button
 that toggles that row between relative time (the default) and a local date/time

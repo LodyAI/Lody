@@ -8,7 +8,7 @@ const fail = (reason: LocalStoreError['reason']) =>
   new LocalStoreError({ store: 'DeliveryOutbox', reason });
 const validSlot = (slot: string) => /^[0-9a-f]{32}$/.test(slot);
 const validFrame = (frame: unknown): frame is Uint8Array =>
-  frame instanceof Uint8Array && frame.length >= 1 && frame.length <= 512;
+  frame instanceof Uint8Array && frame.length >= 1 && frame.length <= 2048;
 
 /**
  * {@link DeliveryOutbox} in a dedicated ciphertext-only SQLite file.
@@ -26,7 +26,7 @@ export const sqliteDeliveryOutbox = (options: SqliteFileOptions) =>
         error: fail,
         initialize(connection) {
           connection.exec(
-            'CREATE TABLE epoch_delivery (slot TEXT PRIMARY KEY, frame BLOB NOT NULL CHECK(length(frame) BETWEEN 1 AND 512));'
+            'CREATE TABLE epoch_delivery (slot TEXT PRIMARY KEY, frame BLOB NOT NULL CHECK(length(frame) BETWEEN 1 AND 2048));'
           );
         },
       });
@@ -41,7 +41,7 @@ export const sqliteDeliveryOutbox = (options: SqliteFileOptions) =>
       const read = (slot: string) => {
         const row = db
           .prepare(
-            'SELECT CASE WHEN length(frame) BETWEEN 1 AND 512 THEN frame ELSE NULL END AS frame FROM epoch_delivery WHERE slot=?'
+            'SELECT CASE WHEN length(frame) BETWEEN 1 AND 2048 THEN frame ELSE NULL END AS frame FROM epoch_delivery WHERE slot=?'
           )
           .get(slot) as { frame: unknown } | undefined;
         if (!row) return null;

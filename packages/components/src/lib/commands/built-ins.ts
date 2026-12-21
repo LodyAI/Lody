@@ -58,6 +58,12 @@ const UNAVAILABLE_COMMANDS: BuiltInCommandDefinition[] = [
     category: 'Session',
   },
   {
+    id: 'today.open',
+    titleKey: 'commands.today.open',
+    title: 'Open Today',
+    category: 'Navigation',
+  },
+  {
     id: 'session.archiveCurrent',
     titleKey: 'commands.session.archiveCurrent',
     title: 'Archive Current Chat',
@@ -85,6 +91,12 @@ const UNAVAILABLE_COMMANDS: BuiltInCommandDefinition[] = [
     id: 'session.focusInput',
     titleKey: 'commands.session.focusInput',
     title: 'Focus Current Input',
+    category: 'Editor',
+  },
+  {
+    id: 'session.openSlashHub',
+    titleKey: 'commands.session.openSlashHub',
+    title: 'Open Slash Command Hub',
     category: 'Editor',
   },
   {
@@ -181,6 +193,12 @@ const UNAVAILABLE_COMMANDS: BuiltInCommandDefinition[] = [
     id: 'session.cycleThinkEffort',
     titleKey: 'commands.session.cycleThinkEffort',
     title: 'Cycle Thinking Effort',
+    category: 'Session',
+  },
+  {
+    id: 'session.togglePlan',
+    titleKey: 'commands.session.togglePlan',
+    title: 'Toggle Plan Mode',
     category: 'Session',
   },
   {

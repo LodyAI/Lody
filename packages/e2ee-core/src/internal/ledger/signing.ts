@@ -1,9 +1,9 @@
 import { Effect, Result } from 'effect';
 import { decodeCbor, encodeCbor, copyBytes, bytesEqual, type CborValue } from '../foundation/cbor';
-import { signingPublicKey, type SigningPublicKey } from '../foundation/bytes';
-import { ContentError, type ValidationError } from '../foundation/errors';
-import { signVerified, type DeviceSigner } from '../foundation/signing';
-import { decodeRecord, recordSigningBytes, hashRecordBytes, fail } from './records';
+import { deviceId as parseDeviceId, type DeviceId } from '../foundation/bytes';
+import type { ContentError, ValidationError } from '../foundation/errors';
+import type { DeviceKeySigner } from '../crypto/device-signer';
+import { decodeRecord, hashRecordBody, fail, RECORD_SIGNATURE_CONTEXT } from './records';
 import { LedgerError } from './errors';
 import {
   authorizeUnsignedRecord,
@@ -16,12 +16,13 @@ declare const prepared: unique symbol;
 /** An ordinary record prepared against a genuine view, ready to sign exactly once. */
 export interface PreparedLedgerRecord {
   readonly [prepared]: true;
-  readonly signer: SigningPublicKey;
+  readonly signer: DeviceId;
+  /** Exact body bytes the composite signature covers with `ctx = "lody-e2ee/sig/v2\0"`. */
   signingBytes(): Uint8Array;
 }
 const proposals = new WeakMap<
   PreparedLedgerRecord,
-  { view: LedgerView; body: CborValue; bodyBytes: Uint8Array; signer: SigningPublicKey }
+  { view: LedgerView; body: CborValue; bodyBytes: Uint8Array; signer: DeviceId }
 >();
 /** Ordinary records only. Canonical bytes/proofs/permissions checked before any signer work. */
 export function prepareLedgerRecord(
@@ -36,7 +37,7 @@ export function prepareLedgerRecord(
       (error) => new LedgerError({ code: error.code })
     );
     const unsignedRecord = yield* Result.mapError(
-      encodeCbor([body, new Uint8Array(64)]),
+      encodeCbor([body, new Uint8Array(3405)]),
       (error) => new LedgerError({ code: error.code })
     );
     const decoded = yield* decodeRecord(unsignedRecord);
@@ -45,7 +46,7 @@ export function prepareLedgerRecord(
     const proposal = Object.freeze(
       Object.assign(Object.create(null), {
         signer: decoded.body.signer,
-        signingBytes: () => recordSigningBytes(decoded.bodyBytes),
+        signingBytes: () => copyBytes(decoded.bodyBytes),
       })
     ) as PreparedLedgerRecord;
     proposals.set(proposal, {
@@ -63,28 +64,28 @@ function authorizeView(view: LedgerView) {
 /** Each run signs once; returned original bytes go to existing durable submission. */
 export const signLedgerRecord = Effect.fnUntraced(function* (
   proposal: PreparedLedgerRecord,
-  signer: DeviceSigner
+  signer: DeviceKeySigner
 ): Effect.fn.Return<Uint8Array, LedgerError | ContentError | ValidationError> {
   const owned = proposals.get(proposal);
   if (!owned) return yield* Effect.fail(new LedgerError({ code: 'unauthorized' }));
   const key = yield* Effect.fromResult(
     Result.mapError(
-      signingPublicKey(signer.publicKey.toBytes()),
+      parseDeviceId(signer.deviceId),
       (error) => new LedgerError({ code: error.code })
     )
   );
   if (!bytesEqual(key.toBytes(), owned.signer.toBytes()))
     return yield* Effect.fail(new LedgerError({ code: 'unauthorized' }));
-  const signature = yield* signVerified(signer, recordSigningBytes(owned.bodyBytes));
+  const signature = yield* signer.signControl(RECORD_SIGNATURE_CONTEXT, owned.bodyBytes);
   const record = yield* Effect.fromResult(
     Result.mapError(
-      encodeCbor([owned.body, signature.toBytes()]),
+      encodeCbor([owned.body, signature]),
       (error) => new LedgerError({ code: error.code })
     )
   );
   yield* Effect.fromResult(
     extendLedger(owned.view, [record], {
-      head: hashRecordBytes(record),
+      head: hashRecordBody(owned.bodyBytes),
       length: owned.view.length + 1,
     })
   );

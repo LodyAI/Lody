@@ -26,11 +26,19 @@ import {
 import { Flock } from '@loro-dev/flock-wasm';
 import { LocalControlHandler } from '../src/lib/local-control-handler';
 import { LOCAL_MACHINE_RPC_PATH } from '@lody/shared/local-machine-rpc';
+import { gitCommitAll, initGitRepoWithCommit } from './code-collab-v2-service-helpers';
+import type { CodeCollabV2Service } from '../src/lib/code-collab/code-collab-v2-service';
 import { MessageHandler } from '../src/lib/message-handler';
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
 import type { ISession, SessionManager } from '../src/session/session-manager';
 import { Session, getDefaultSessionWorkdir } from '../src/session/session';
 import type { Logger } from '../src/utils/logger';
+import {
+  CodeCollabV3ContextOkSchema,
+  CodeCollabV3QueryResponseSchema,
+  CodeCollabV3ReadResponseSchema,
+} from '@lody/shared/code-collab-v3';
+import { createCloudStreamsTokenPort } from '../src/lib/cloud-cli-port';
 import { createTestCloudPort } from './test-cloud-port';
 
 const sessionId = 'preview-chat' as SessionId;
@@ -205,15 +213,42 @@ describe('MessageHandler file preview workspace lifecycle', () => {
         () => false
       );
       expect({ admitted, disk: diskSnapshot() }).toEqual({
-        // Preparing a scoped history frame is allowed; the receiver still needs
-        // the separate session grant.
-        admitted: method === 'session/history-read',
+        admitted: false,
         disk: before,
       });
     } finally {
       processRun.mockRestore();
       f.close();
     }
+  });
+
+  it('refuses a local file handoff in an encrypted workspace and copies nothing in plaintext', async () => {
+    const source = path.join(dataDir, 'notes.txt');
+    fs.writeFileSync(source, 'plaintext notes');
+    const send = async () => {
+      const replies: { success: boolean; error?: string; files?: unknown[] }[] = [];
+      await (
+        handler as unknown as {
+          handleSessionFileSendLocal(
+            message: {
+              type: 'session/file-send-local';
+              machineId: string;
+              sessionId: string;
+              paths: string[];
+            },
+            context: { send(reply: unknown): void }
+          ): Promise<void>;
+        }
+      ).handleSessionFileSendLocal(
+        { type: 'session/file-send-local', machineId, sessionId, paths: [source] },
+        { send: (reply) => replies.push(reply as (typeof replies)[number]) }
+      );
+      return replies[0]!;
+    };
+    const blobs = path.join(dataDir, 'session-files');
+    await encryptedHandler();
+    expect(await send()).toMatchObject({ success: false, error: 'encrypted_transfer_required' });
+    expect(fs.existsSync(blobs)).toBe(false);
   });
 
   it('refuses Guest Pi discovery without installing its real synthetic archive or launching its scanner', async () => {
@@ -266,9 +301,9 @@ describe('MessageHandler file preview workspace lifecycle', () => {
       const before = diskSnapshot();
       const installed = await runtime.getRuntimeStatus('pi');
       const outcome = await readFeature('machine/pi-extensions', {}).then(
-          () => 'allowed',
-          () => 'denied'
-        );
+        () => 'allowed',
+        () => 'denied'
+      );
       expect({
         outcome,
         disk: diskSnapshot(),
@@ -302,6 +337,15 @@ describe('MessageHandler file preview workspace lifecycle', () => {
     ['machine/status', {}, { success: true }],
     ['machine/ping', { requestId: 'synthetic' }, { success: true, message: 'pong' }],
     ['machine/acp-binary-status', { agentType: 'pi' }, { success: true, status: 'not-installed' }],
+    [
+      'machine/acp-binary-status',
+      { agentType: 'pi', includeRuntimeUpdate: true },
+      {
+        success: true,
+        status: 'not-installed',
+        runtimeUpdate: { targetVersion: expect.any(String), phase: 'available' },
+      },
+    ],
     ['session/live-status', { sessionId }, { success: true }],
     [
       'file/preview',
@@ -742,12 +786,14 @@ describe('MessageHandler file preview workspace lifecycle', () => {
   it('checks the Sorbet config before dispatching local credential requests', async () => {
     const internals = handler as unknown as {
       sorbetCredentials: {
+        catalog: () => Promise<{ credentials: []; authenticationMethods: [] }>;
         list: (id: string) => Promise<Array<{ providerId: string; type: string }>>;
         logout: (id: string, providerId: string) => Promise<void>;
       };
     };
     const removed: string[] = [];
     internals.sorbetCredentials = {
+      catalog: async () => ({ credentials: [], authenticationMethods: [] }),
       list: async () => [{ providerId: 'openai', type: 'oauth' }],
       logout: async (_id, providerId) => {
         removed.push(providerId);
@@ -774,6 +820,13 @@ describe('MessageHandler file preview workspace lifecycle', () => {
         requestId: 1,
       });
     const base = { machineId, workspaceId };
+    expect(await send({ ...base, method: 'sorbet/credentials-list', params: {} })).toMatchObject({
+      status: 200,
+      payload: {
+        ok: true,
+        result: { type: 'sorbet/credentials-list', credentials: [], authenticationMethods: [] },
+      },
+    });
     expect(
       await send({ ...base, method: 'sorbet/credentials-list', params: { configId: 'config' } })
     ).toMatchObject({
@@ -841,6 +894,154 @@ describe('MessageHandler file preview workspace lifecycle', () => {
     fs.writeFileSync(file, text);
     return { root, file };
   }
+
+  it('reads v3 over local IPC only with the ordinary Host enabled and rechecks the Session', async () => {
+    restoreCodeCollab();
+    await handler.cleanup();
+    restoreCodeCollab = () => {};
+    vi.stubEnv('LODY_CODE_COLLAB_V3_STREAMS_READ', '1');
+    const streamsTokens = createCloudStreamsTokenPort({
+      token: 'synthetic-token',
+      logger,
+      authBaseUrl: 'https://fixture.convex.cloud',
+    });
+    let advertised: unknown;
+    handler = new MessageHandler(manager, document, logger, {
+      token: 'synthetic-token',
+      workspaceId,
+      userId: 'user-1',
+      machineId,
+      machineName: 'fixture',
+      cliVersion: '1.0.0',
+      cloudPort: createTestCloudPort({
+        streamsTokens,
+        access: {
+          authorizeCollabRead: async () => null,
+          registerMachineAccess: async (row) => {
+            advertised = row.codeCollabV3StreamsContext;
+          },
+        },
+      }),
+    });
+    // Keep the fixture offline. Real request handling is covered by the in-memory streams pair.
+    vi.spyOn(handler, 'startMachineRpcServer').mockImplementation(() => {});
+    try {
+      await handler.activateRemoteServices();
+    } finally {
+      await streamsTokens.closeLegacy();
+    }
+    writeArtifact();
+    const control = new LocalControlHandler({
+      machineId,
+      logger,
+      dispatchSession: vi.fn(),
+      dispatchProject: vi.fn(),
+      dispatchMachineRpc: (message) => handler.handleLocalMachineRpc(message),
+    });
+    async function send(method: string, fields: object) {
+      const response = await control.handle({
+        path: LOCAL_MACHINE_RPC_PATH,
+        rawBody: JSON.stringify({
+          machineId,
+          workspaceId,
+          method,
+          params: { sessionId, ...fields },
+        }),
+        requestId: 1,
+      });
+      return response.payload;
+    }
+    const initial = diskSnapshot();
+    const context = await send('code-collab/v3-context', {});
+    expect(context).toMatchObject({
+      ok: true,
+      result: { status: 'ok', capabilities: { codeCollabV3LocalFiles: 1 } },
+    });
+    const local = CodeCollabV3ContextOkSchema.parse((context as { result: unknown }).result);
+    expect(local.capabilities.codeCollabV3LocalSave).toBeUndefined();
+    const { hostInstance, capabilityGeneration } = local;
+    expect(advertised).toEqual({
+      hostInstance,
+      capabilityGeneration,
+      capabilities: {
+        codeCollabV3StreamsBrowse: 1,
+        codeCollabV3StreamsFiles: 1,
+        codeCollabV3StreamsDiffList: 1,
+        codeCollabV3StreamsDiff: 1,
+      },
+    });
+    const route = { hostInstance, capabilityGeneration, rootId: 'main' };
+    const open = await send('code-collab/v3-query', {
+      ...route,
+      kind: 'file',
+      path: 'artifact.txt',
+    });
+    expect(open).toMatchObject({
+      ok: true,
+      result: { status: 'ok', file: { rawBytes: Buffer.byteLength(content) } },
+    });
+    const opened = CodeCollabV3QueryResponseSchema.parse((open as { result: unknown }).result);
+    if (opened.status !== 'ok' || !('file' in opened)) throw new Error('Missing local descriptor');
+    const range = { ...route, handle: opened.file.handle, offset: 0, length: 1024 };
+    const read = await send('code-collab/v3-read', range);
+    const body = CodeCollabV3ReadResponseSchema.parse((read as { result: unknown }).result);
+    if (body.status !== 'ok') throw new Error('Missing local block');
+    expect(Buffer.from(body.blocks[0]!.data, 'base64').toString()).toBe(content);
+    records.get(getSessionRoomId(sessionId))!.meta.isArchived = true;
+    expect(await send('code-collab/v3-read', range)).toMatchObject({
+      result: { code: 'permission_denied' },
+    });
+    expect(diskSnapshot()).toEqual(initial);
+    await encryptedHandler();
+    expect(await send('code-collab/v3-context', {})).toMatchObject({
+      ok: false,
+      code: 'method_unavailable',
+    });
+  });
+
+  it('serves snapshots and saves, and persists turn totals without opening FI or FIS', async () => {
+    restoreCodeCollab();
+    const { root, file } = writeArtifact();
+    await initGitRepoWithCommit(root);
+    await gitCommitAll(root, 'baseline');
+    const rooms: string[] = [];
+    const recordRoom = async (id: string) => {
+      rooms.push(id);
+      throw new Error('Unexpected room: ' + id);
+    };
+    Object.assign(document.repo, {
+      openFlockDoc: recordRoom,
+      openDetachedFlockDoc: recordRoom,
+      upsertDocMeta: async (id: string, patch: Partial<SessionMeta>) => {
+        const row = records.get(id);
+        if (row) Object.assign(row.meta, patch);
+      },
+    });
+    const { codeCollabV2Service: service } = handler as unknown as {
+      codeCollabV2Service: CodeCollabV2Service;
+    };
+    const snapshot = await service.getFileIndex({ sessionId });
+    expect(snapshot.fileIndex['artifact.txt']).toBeTruthy();
+    const opened = await service.openText({ sessionId, path: 'artifact.txt' });
+    const text = 'updated\n';
+    const saved = await service.saveText({
+      sessionId,
+      requestedByUserId: 'user-1',
+      path: 'artifact.txt',
+      baseDigest: opened.digest,
+      text: { encoding: 'plain', text, rawBytes: Buffer.byteLength(text) },
+    });
+    expect(saved.status).toBe('ok');
+    expect(fs.readFileSync(file, 'utf8')).toBe(text);
+    await service.refreshSharedStateAfterTurn({ sessionId });
+    expect(records.get(getSessionRoomId(sessionId))?.meta.diffStats?.allChange).toMatchObject({
+      files: 1,
+      add: 1,
+      del: 1,
+    });
+    expect(service.getPublishedDiffGeneration(sessionId, 'artifact.txt')).toBeTruthy();
+    expect(rooms.filter((id) => /:fis?:/.test(id))).toEqual([]);
+  });
 
   function request(
     method: 'file/preview' | 'file/resolve-local',

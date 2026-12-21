@@ -1,90 +1,61 @@
-import { DocsTocLanguageSelect } from '@site/components/docs-toc-language-select';
-import { DocsSidebarFooter } from '@site/components/docs-sidebar-footer';
-import { getMDXComponents } from '@site/components/mdx';
-import { baseOptions } from '@site/lib/layout.shared';
-import { docsFaqForPath } from '@site/lib/docs-faq';
-import { faqJsonLd } from '@site/lib/json-ld';
-import { brandTitle, pageHead } from '@site/lib/metadata';
-import type { SiteHead } from '@site/lib/metadata';
-import browserCollections from '@site/.source/browser';
-import { deserializePageTree } from 'fumadocs-core/source/client';
-import type { TOCItemType } from 'fumadocs-core/toc';
-import { DocsLayout } from 'fumadocs-ui/layouts/docs';
-import { DocsBody, DocsDescription, DocsPage, DocsTitle } from 'fumadocs-ui/layouts/docs/page';
-import { type DocsRouteData, localeCode, type SerializedTocItem, type SiteLocale } from './shared';
+import { preloadArticle } from '@site/components/article-content';
+import { articleBreadcrumbs } from '@site/lib/json-ld';
+import { brandTitle, pageHead, type SiteHead } from '@site/lib/metadata';
+import { lazyRouteComponent } from '@tanstack/react-router';
+import {
+  buildLocaleAlternates,
+  localeCode,
+  localizeSitePath,
+  switchSiteLocalePath,
+  type DocsRouteData,
+  type SiteLocale,
+} from './shared';
 
-const docsContentLoaders = {
-  en: browserCollections.docsEn.createClientLoader({
-    id: 'docsEn',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-  zh: browserCollections.docsZh.createClientLoader({
-    id: 'docsZh',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
+const docsLabels: Record<SiteLocale, string> = {
+  en: 'Lody Docs',
+  zh: 'Lody 文档',
+  'zh-hant': 'Lody 文件',
+  ja: 'Lody ドキュメント',
+  ko: 'Lody 문서',
+  es: 'Documentación de Lody',
+  fr: 'Documentation Lody',
+  ru: 'Документация Lody',
 };
 
 export function docsHead(locale: SiteLocale, data: DocsRouteData): SiteHead {
-  const enPath = locale === 'zh' ? data.path.replace(/^\/zh/u, '') || '/docs' : data.path;
-  const zhPath = enPath === '/docs' ? '/zh/docs' : `/zh${enPath}`;
+  const enPath = switchSiteLocalePath(data.path, 'en');
 
   return pageHead({
-    title: brandTitle(data.title),
+    title: brandTitle(data.searchTitle ?? data.title),
     description: data.description,
     path: data.path,
     locale: localeCode(locale),
-    alternates: [
-      { lang: 'en-US', path: enPath },
-      { lang: 'zh-CN', path: zhPath },
+    alternates: buildLocaleAlternates(enPath),
+    jsonLd: [
+      ...(data.slug?.length
+        ? [
+            articleBreadcrumbs(
+              docsLabels[locale],
+              localizeSitePath('/docs', locale),
+              data.title,
+              data.path
+            ),
+          ]
+        : []),
+      ...(data.faqJsonLd ? [data.faqJsonLd] : []),
     ],
-    jsonLd: faqJsonLd(docsFaqForPath(data.path)),
   });
 }
 
-export async function preloadDocsContent(locale: SiteLocale, docPath: string) {
-  await docsContentLoaders[locale].preload(docPath);
-}
+export const DocsRoutePage = lazyRouteComponent(
+  () => import('@site/components/docs-page'),
+  'DocsRoutePage'
+);
 
-function deserializeToc(toc: SerializedTocItem[]): TOCItemType[] {
-  return toc.map((item) => ({
-    ...item,
-    title: <span dangerouslySetInnerHTML={{ __html: item.title }} />,
-  }));
-}
-
-export function DocsRoutePage({ locale, data }: { locale: SiteLocale; data: DocsRouteData }) {
-  // MDX H1s are suppressed; retain their generated anchor on the visible title.
-  const titleAnchor = data.toc.find((item) => item.depth === 1)?.url;
-  const titleId = titleAnchor ? decodeURIComponent(titleAnchor.slice(1)) : undefined;
-
-  return (
-    <DocsLayout
-      {...baseOptions(locale)}
-      tree={deserializePageTree(data.pageTree)}
-      sidebar={{
-        defaultOpenLevel: 1,
-        footer: <DocsSidebarFooter />,
-      }}
-    >
-      <DocsPage
-        toc={deserializeToc(data.toc)}
-        tableOfContent={{
-          header: <DocsTocLanguageSelect />,
-        }}
-        tableOfContentPopover={{
-          header: <DocsTocLanguageSelect />,
-        }}
-      >
-        <DocsTitle id={titleId} className="scroll-m-28">
-          {data.title}
-        </DocsTitle>
-        <DocsDescription>{data.description}</DocsDescription>
-        <DocsBody>{docsContentLoaders[locale].useContent(data.docPath)}</DocsBody>
-      </DocsPage>
-    </DocsLayout>
-  );
+export async function preloadDocsContent(locale: SiteLocale, data: DocsRouteData) {
+  // Both the layout and the article must be ready before the router restores anchors.
+  await Promise.all([
+    DocsRoutePage.preload?.(),
+    preloadArticle('docs', locale, data.docPath, data.hasPreviews),
+  ]);
 }

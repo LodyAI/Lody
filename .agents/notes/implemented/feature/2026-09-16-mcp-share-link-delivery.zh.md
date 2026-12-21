@@ -11,6 +11,8 @@ Translation: current
 启动已有发布流程，并将完整访问 URL 返回给 agent。面向接收方加密的信箱支持换设备批准，
 控制面不保存明文凭据。每次请求创建独立分享，因此既不需要另一台设备的旧凭据，
 也不会改变旧链接读者能够访问的内容。
+[2026-12-03 提案](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.zh.md)拟在 RSA-OAEP 密钥之外，
+增加 `version: 2` 的 X-Wing HPKE 投递，保留对请求和来源的绑定，待只支持版本 1 的客户端淘汰后再去掉 RSA。
 
 ## 职责与取舍
 
@@ -47,6 +49,10 @@ CLI 在创建密钥前拒绝身份不匹配，绝不替换成机器所有者。�
 本次不部署云端，也不发布真实用户会话。公开源码和托管服务变更需要配套 PR。
 回归测试拒绝其他工作区写成员的直接 API 请求，并覆盖旧 pending、confirmed、sealed、published
 请求及其重放路径的拒绝行为。
+
+投递版本 2 用 X-Wing 密封盒取代 RSA-2048 OAEP，仍绑定同样的请求 ID 和 origin（后量子提案，[PR #3782](https://github.com/LodyAI/Lody/pull/3782)）。
+在仍有只支持版本 1 的客户端期间，更新后的 CLI 从创建请求起就同时带两把公钥；客户端只在请求提供 X-Wing
+公钥且自身有 WebAssembly 时加密版本 2。
 
 实现：[PR #762](https://github.com/LodyAI/Lody/pull/762)。
 整合保留虚拟列表外的卡片边界；测试通过显式上传信号验证滚动与确认状态更新不会中断自动发布。

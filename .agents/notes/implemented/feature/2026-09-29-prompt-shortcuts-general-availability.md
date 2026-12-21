@@ -11,9 +11,9 @@ Prompt Shortcuts required both Developer mode and an explicit Beta opt-in, hidin
 
 ## Decision and evidence
 
-This supersedes the opt-in requirement in the [mobile Beta control decision](../bug-fix/2026-09-25-mobile-prompt-shortcuts-beta.md). Keeping an always-true feature atom would leave unnecessary indirection, so callers now use their existing readiness conditions directly. The [runtime lifecycle protections](../bug-fix/2026-09-25-prompt-shortcut-runtime-lifecycle.md) remain necessary and unchanged.
+This supersedes the opt-in requirement in the mobile Beta control decision. Keeping an always-true feature atom would leave unnecessary indirection, so callers now use their existing readiness conditions directly. The [runtime lifecycle protections](../bug-fix/2026-09-25-prompt-shortcut-runtime-lifecycle.md) remain necessary and unchanged.
 
-Intent is recorded in the [availability spec](../../../../specs/prompt-shortcuts-availability.md). Developer-mode tests check settings visibility with the retired preference disabled and remove the obsolete Beta-switch expectation. Provider tests retain readiness, workspace and platform replacement coverage. Native mobile interaction is not manually verified.
+Intent is recorded in the availability spec. Developer-mode tests check settings visibility with the retired preference disabled and remove the obsolete Beta-switch expectation. Provider tests retain readiness, workspace and platform replacement coverage. Native mobile interaction is not manually verified.
 
 ## Validation
 

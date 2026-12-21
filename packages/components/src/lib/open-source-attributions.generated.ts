@@ -4,7 +4,7 @@ import type { OpenSourceAttributionBundle } from './open-source-attributions';
 // Do not edit manually.
 export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
   "schemaVersion": 1,
-  "generatedAt": "2026-11-24T13:01:10.448Z",
+  "generatedAt": "2026-12-21T06:58:50.419Z",
   "entries": [
     {
       "id": "bundled-theme-ayu",
@@ -40,19 +40,50 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "noticePath": "packages/components/src/lib/vscode-theme/bundled/themes/catppuccin/LICENSE"
     },
     {
-      "id": "compiled-curve25519-dalek",
+      "id": "vendored-mcp-marks-context7",
+      "kind": "vendored",
+      "scope": "vendored-icon-set",
+      "name": "Context7",
+      "license": "MIT",
+      "homepage": "https://github.com/upstash/context7",
+      "author": "Upstash, Inc.",
+      "description": "Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.",
+      "assets": [
+        "Official MCP catalog logos"
+      ],
+      "noticePath": "packages/shared/src/official-mcp-logo-licenses/context7-LICENSE"
+    },
+    {
+      "id": "compiled-pq-signature-dalek",
       "kind": "vendored",
       "scope": "compiled-webassembly",
-      "name": "curve25519-dalek and subtle",
+      "name": "curve25519-dalek, ed25519-dalek and subtle (PQ signature)",
       "license": "BSD-3-Clause",
       "homepage": "https://github.com/dalek-cryptography/curve25519-dalek",
       "author": "Isis Lovecruft, Henry de Valence and dalek-cryptography contributors",
-      "description": "Compiled into the strict Ed25519 WebAssembly verifier of @lody/e2ee-core.",
+      "description": "Compiled into the post-quantum signature WebAssembly module of @lody/e2ee-core.",
       "assets": [
-        "curve25519-dalek 4.1.3",
+        "curve25519-dalek 5.1.0",
+        "ed25519-dalek 3.0.0",
         "subtle 2.6.1"
       ],
-      "noticePath": "packages/e2ee-core/wasm/ed25519-strict/licenses/BSD-3-Clause.txt"
+      "noticePath": "packages/e2ee-core/wasm/pq-signature/licenses/BSD-3-Clause.txt"
+    },
+    {
+      "id": "compiled-xwing-dalek",
+      "kind": "vendored",
+      "scope": "compiled-webassembly",
+      "name": "curve25519-dalek, x25519-dalek and subtle (X-Wing HPKE)",
+      "license": "BSD-3-Clause",
+      "homepage": "https://github.com/dalek-cryptography/curve25519-dalek",
+      "author": "Isis Lovecruft, Henry de Valence, DebugSteven and dalek-cryptography contributors",
+      "description": "Compiled into the X-Wing HPKE WebAssembly module of @lody/e2ee-core.",
+      "assets": [
+        "curve25519-dalek 5.1.0",
+        "x25519-dalek 3.0.0",
+        "subtle 2.6.1"
+      ],
+      "noticePath": "packages/e2ee-core/wasm/xwing-hpke/licenses/BSD-3-Clause.txt"
     },
     {
       "id": "bundled-theme-dracula",
@@ -82,6 +113,20 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
         "GitHub Dark Default"
       ],
       "noticePath": "packages/components/src/lib/vscode-theme/bundled/themes/github/LICENSE"
+    },
+    {
+      "id": "vendored-mcp-marks-lobe-icons",
+      "kind": "vendored",
+      "scope": "vendored-icon-set",
+      "name": "Lobe Icons",
+      "license": "MIT",
+      "homepage": "https://github.com/lobehub/lobe-icons",
+      "author": "LobeHub",
+      "description": "Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.",
+      "assets": [
+        "Official MCP catalog logos"
+      ],
+      "noticePath": "packages/shared/src/official-mcp-logo-licenses/lobe-icons-LICENSE"
     },
     {
       "id": "bundled-theme-night-owl",
@@ -115,6 +160,20 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "noticePath": "packages/components/src/lib/vscode-theme/bundled/themes/one-dark-pro/LICENSE.txt"
     },
     {
+      "id": "vendored-mcp-marks-playwright",
+      "kind": "vendored",
+      "scope": "vendored-icon-set",
+      "name": "Playwright logo (playwright.dev)",
+      "license": "CC-BY-4.0",
+      "homepage": "https://github.com/microsoft/playwright.dev",
+      "author": "Microsoft Corporation",
+      "description": "Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.",
+      "assets": [
+        "Official MCP catalog logos"
+      ],
+      "noticePath": "packages/shared/src/official-mcp-logo-licenses/playwright-dev-LICENSE"
+    },
+    {
       "id": "bundled-theme-rose-pine",
       "kind": "vendored",
       "scope": "bundled-theme",
@@ -134,25 +193,109 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "noticePath": "packages/components/src/lib/vscode-theme/bundled/themes/rose-pine/LICENSE"
     },
     {
-      "id": "compiled-rustcrypto-sha2",
+      "id": "compiled-xwing-hpke-rustcrypto",
       "kind": "vendored",
       "scope": "compiled-webassembly",
-      "name": "RustCrypto SHA-2 and support crates",
+      "name": "rust-hpke, RustCrypto X-Wing / ML-KEM and support crates",
       "license": "MIT",
-      "homepage": "https://github.com/RustCrypto/hashes",
-      "author": "RustCrypto Developers and crate authors",
-      "description": "Compiled into the strict Ed25519 WebAssembly verifier of @lody/e2ee-core.",
+      "homepage": "https://github.com/rozbb/rust-hpke",
+      "author": "Michael Rosenberg, RustCrypto Developers and crate authors",
+      "description": "Compiled into the X-Wing HPKE WebAssembly module of @lody/e2ee-core.",
       "assets": [
-        "sha2 0.10.9",
-        "digest 0.10.7",
-        "block-buffer 0.10.4",
-        "crypto-common 0.1.7",
-        "cpufeatures 0.2.17",
-        "generic-array 0.14.7",
+        "hpke 0.15.2",
+        "x-wing 0.1.1",
+        "ml-kem 0.3.4",
+        "module-lattice 0.2.4",
+        "kem 0.3.0",
+        "aead 0.6.1",
+        "chacha20poly1305 0.11.0",
+        "chacha20 0.10.2",
+        "poly1305 0.9.1",
+        "universal-hash 0.6.1",
+        "cipher 0.5.2",
+        "hkdf 0.13.0",
+        "hmac 0.13.0",
+        "sha2 0.11.3",
+        "sha3 0.12.0",
+        "shake 0.1.0",
+        "turboshake 0.7.1",
+        "keccak 0.2.2",
+        "sponge-cursor 0.1.0",
+        "digest 0.11.3",
+        "block-buffer 0.12.1",
+        "crypto-common 0.2.2",
+        "hybrid-array 0.4.15",
+        "inout 0.2.6",
+        "cmov 0.5.4",
+        "ctutils 0.4.8",
+        "zeroize 1.9.2",
+        "rand_core 0.10.1",
         "typenum 1.20.1",
+        "num-traits 0.2.19",
         "cfg-if 1.0.5"
       ],
-      "noticePath": "packages/e2ee-core/wasm/ed25519-strict/licenses/MIT.txt"
+      "noticePath": "packages/e2ee-core/wasm/xwing-hpke/licenses/MIT.txt"
+    },
+    {
+      "id": "compiled-pq-signature-rustcrypto",
+      "kind": "vendored",
+      "scope": "compiled-webassembly",
+      "name": "RustCrypto ML-DSA, P-384 and support crates (PQ signature)",
+      "license": "MIT",
+      "homepage": "https://github.com/RustCrypto/signatures",
+      "author": "RustCrypto Developers and crate authors",
+      "description": "Compiled into the post-quantum signature WebAssembly module of @lody/e2ee-core.",
+      "assets": [
+        "base16ct 1.0.0",
+        "block-buffer 0.12.1",
+        "cfg-if 1.0.5",
+        "cmov 0.5.4",
+        "const-oid 0.10.3",
+        "cpubits 0.1.1",
+        "crypto-bigint 0.7.11",
+        "crypto-common 0.2.2",
+        "ctutils 0.4.8",
+        "der 0.8.3",
+        "digest 0.11.3",
+        "ed25519 3.0.0",
+        "elliptic-curve 0.14.3",
+        "ff 0.14.0",
+        "group 0.14.0",
+        "hkdf 0.13.0",
+        "hmac 0.13.0",
+        "hybrid-array 0.4.15",
+        "keccak 0.2.2",
+        "ml-dsa 0.1.2",
+        "module-lattice 0.2.4",
+        "num-traits 0.2.19",
+        "p384 0.14.0",
+        "primefield 0.14.0",
+        "primeorder 0.14.0",
+        "rand_core 0.10.1",
+        "sec1 0.8.1",
+        "sha2 0.11.3",
+        "shake 0.1.0",
+        "signature 3.0.0",
+        "sponge-cursor 0.1.0",
+        "typenum 1.20.1",
+        "wnaf 0.14.1",
+        "zeroize 1.9.2"
+      ],
+      "noticePath": "packages/e2ee-core/wasm/pq-signature/licenses/MIT.txt"
+    },
+    {
+      "id": "vendored-mcp-marks-simple-icons",
+      "kind": "vendored",
+      "scope": "vendored-icon-set",
+      "name": "Simple Icons",
+      "license": "CC0-1.0",
+      "homepage": "https://github.com/simple-icons/simple-icons",
+      "author": "Simple Icons Collaborators",
+      "description": "Official MCP catalog logos, inlined in packages/shared/src/official-mcp-catalog.ts.",
+      "assets": [
+        "Official MCP catalog logos"
+      ],
+      "noticePath": "packages/shared/src/official-mcp-logo-licenses/simple-icons-LICENSE.md"
     },
     {
       "id": "bundled-theme-tokyo-night",
@@ -276,11 +419,12 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Zed Industries",
       "description": "The Agent Client Protocol (ACP) is a protocol that standardizes communication between *code editors* (interactive programs for viewing and editing source code) and *coding agents* (programs that use generative AI to autonomously modify code).",
       "versions": [
-        "1.3.0",
         "1.4.0",
         "1.5.0",
         "1.9.0",
-        "2.5.0"
+        "2.12.0",
+        "2.12.1",
+        "2.14.0"
       ]
     },
     {
@@ -293,19 +437,32 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Anthropic",
       "description": "SDK for building AI agents with Claude Code's capabilities. Programmatically interact with Claude to build autonomous agents that can understand codebases, edit files, and execute workflows.",
       "versions": [
-        "0.3.327"
+        "0.3.341"
       ]
     },
     {
-      "id": "pkg-anthropic-ai-claude-agent-sdk-linux-arm64-unknown",
+      "id": "pkg-anthropic-ai-claude-agent-sdk-darwin-arm64-unknown",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "@anthropic-ai/claude-agent-sdk-linux-arm64",
+      "name": "@anthropic-ai/claude-agent-sdk-darwin-arm64",
       "license": "Unknown",
-      "homepage": "https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk-linux-arm64",
-      "description": "Native CLI binary for @anthropic-ai/claude-agent-sdk on linux-arm64",
+      "homepage": "https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk-darwin-arm64",
+      "description": "Native CLI binary for @anthropic-ai/claude-agent-sdk on darwin-arm64",
       "versions": [
-        "0.3.327"
+        "0.3.341"
+      ]
+    },
+    {
+      "id": "pkg-anthropic-ai-sandbox-runtime-apache-2-0",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@anthropic-ai/sandbox-runtime",
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/anthropics/sandbox-runtime#readme",
+      "author": "Anthropic PBC",
+      "description": "Anthropic Sandbox Runtime (ASRT) - A general-purpose tool for wrapping security boundaries around arbitrary processes",
+      "versions": [
+        "0.0.81"
       ]
     },
     {
@@ -318,7 +475,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Anthropic",
       "description": "The official TypeScript library for the Anthropic API",
       "versions": [
-        "1.7.0"
+        "1.15.0"
       ]
     },
     {
@@ -654,6 +811,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-azure-core-process-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@azure/core-process",
+      "license": "MIT",
+      "homepage": "https://github.com/Azure/azure-sdk-for-js/tree/main/sdk/core/core-process",
+      "author": "Microsoft Corporation",
+      "description": "Secure, cross-platform process launching for Node.js",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
       "id": "pkg-babel-code-frame-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -791,7 +961,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "versions": [
         "7.27.1",
         "7.29.7",
-        "7.29.14"
+        "7.29.14",
+        "7.29.20"
       ]
     },
     {
@@ -805,7 +976,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Validate identifier/keywords name",
       "versions": [
         "7.28.5",
-        "7.29.7"
+        "7.29.7",
+        "7.29.20"
       ]
     },
     {
@@ -846,9 +1018,9 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "The Babel Team",
       "description": "A JavaScript parser",
       "versions": [
-        "7.29.0",
         "7.29.9",
-        "7.29.14"
+        "7.29.14",
+        "7.29.20"
       ]
     },
     {
@@ -931,7 +1103,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "versions": [
         "7.29.0",
         "7.29.8",
-        "7.29.14"
+        "7.29.14",
+        "7.29.20"
       ]
     },
     {
@@ -996,7 +1169,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.better-auth.com",
       "description": "The most comprehensive authentication framework for TypeScript.",
       "versions": [
-        "1.6.33"
+        "1.7.29"
       ]
     },
     {
@@ -1008,7 +1181,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.better-auth.com/docs/adapters/drizzle",
       "description": "Drizzle adapter for Better Auth",
       "versions": [
-        "1.6.33"
+        "1.7.29"
       ]
     },
     {
@@ -1020,7 +1193,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.better-auth.com/docs/integrations/electron",
       "description": "Better Auth integration for Electron applications.",
       "versions": [
-        "1.6.33"
+        "1.7.29"
       ]
     },
     {
@@ -1032,7 +1205,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.better-auth.com/docs/adapters/kysely",
       "description": "Kysely adapter for Better Auth",
       "versions": [
-        "1.6.33"
+        "1.7.29"
       ]
     },
     {
@@ -1044,7 +1217,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.better-auth.com",
       "description": "Memory adapter for Better Auth",
       "versions": [
-        "1.6.33"
+        "1.7.29"
       ]
     },
     {
@@ -1056,7 +1229,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.better-auth.com/docs/adapters/mongodb",
       "description": "Mongo adapter for Better Auth",
       "versions": [
-        "1.6.33"
+        "1.7.29"
       ]
     },
     {
@@ -1068,7 +1241,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.better-auth.com/docs/adapters/prisma",
       "description": "Prisma adapter for Better Auth",
       "versions": [
-        "1.6.33"
+        "1.7.29"
       ]
     },
     {
@@ -1080,7 +1253,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.better-auth.com",
       "description": "Telemetry package for Better Auth",
       "versions": [
-        "1.6.33"
+        "1.7.29"
       ]
     },
     {
@@ -1093,7 +1266,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Bereket Engida",
       "description": "A collection of utilities for better-auth",
       "versions": [
-        "0.4.2"
+        "0.5.1"
       ]
     },
     {
@@ -1104,19 +1277,20 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://github.com/better-auth/better-fetch#readme",
       "versions": [
-        "1.1.21",
-        "1.3.1"
+        "1.3.3"
       ]
     },
     {
-      "id": "pkg-bokuweb-zstd-wasm-mit",
+      "id": "pkg-borewit-text-codec-mit",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "@bokuweb/zstd-wasm",
+      "name": "@borewit/text-codec",
       "license": "MIT",
-      "homepage": "https://github.com/bokuweb/zstd-wasm#readme",
+      "homepage": "https://github.com/Borewit/text-codec#readme",
+      "author": "Borewit",
+      "description": "Text Decoder",
       "versions": [
-        "0.0.27"
+        "0.2.3"
       ]
     },
     {
@@ -1168,7 +1342,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Ionic",
       "description": "The Camera API provides the ability to take a photo with the camera or choose an existing one from the photo album.",
       "versions": [
-        "8.2.6"
+        "8.2.7"
       ]
     },
     {
@@ -1194,7 +1368,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Ionic Team",
       "description": "Capacitor: Cross-platform apps with JavaScript and the web",
       "versions": [
-        "8.6.2"
+        "8.6.3"
       ]
     },
     {
@@ -1768,10 +1942,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "@convex-dev/better-auth",
       "license": "Apache-2.0",
-      "homepage": "https://github.com/get-convex/better-auth#readme",
+      "homepage": "https://github.com/convex/better-auth#readme",
       "description": "A Better Auth component for Convex.",
       "versions": [
-        "0.12.5"
+        "0.13.1"
       ]
     },
     {
@@ -2079,6 +2253,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-earendil-works-pi-agent-core-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@earendil-works/pi-agent-core",
+      "license": "MIT",
+      "homepage": "https://github.com/earendil-works/pi#readme",
+      "author": "Mario Zechner",
+      "description": "General-purpose agent with transport abstraction, state management, and attachment support",
+      "versions": [
+        "1.6.0"
+      ]
+    },
+    {
       "id": "pkg-earendil-works-pi-ai-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -2087,6 +2274,45 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/earendil-works/pi#readme",
       "author": "Mario Zechner",
       "description": "Unified LLM API with automatic model discovery and provider configuration",
+      "versions": [
+        "1.6.0"
+      ]
+    },
+    {
+      "id": "pkg-earendil-works-pi-codemode-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@earendil-works/pi-codemode",
+      "license": "MIT",
+      "homepage": "https://github.com/earendil-works/pi#readme",
+      "author": "Earendil Works",
+      "description": "Sandboxed JavaScript execution where the only capability is calling injected tools",
+      "versions": [
+        "1.6.0"
+      ]
+    },
+    {
+      "id": "pkg-earendil-works-pi-coding-agent-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@earendil-works/pi-coding-agent",
+      "license": "MIT",
+      "homepage": "https://github.com/earendil-works/pi#readme",
+      "author": "Mario Zechner",
+      "description": "Coding agent CLI with read, bash, edit, write tools and session management",
+      "versions": [
+        "1.6.0"
+      ]
+    },
+    {
+      "id": "pkg-earendil-works-pi-mcp-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@earendil-works/pi-mcp",
+      "license": "MIT",
+      "homepage": "https://github.com/earendil-works/pi#readme",
+      "author": "Earendil Works",
+      "description": "Standalone Model Context Protocol client for pi and other applications",
       "versions": [
         "1.6.0"
       ]
@@ -2113,6 +2339,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/earendil-works/pi#readme",
       "author": "Mario Zechner",
       "description": "Vendor-neutral telemetry contracts and typed schema utilities for pi",
+      "versions": [
+        "1.6.0"
+      ]
+    },
+    {
+      "id": "pkg-earendil-works-pi-tui-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@earendil-works/pi-tui",
+      "license": "MIT",
+      "homepage": "https://github.com/earendil-works/pi#readme",
+      "author": "Mario Zechner",
+      "description": "Terminal User Interface library with differential rendering for efficient text-based applications",
       "versions": [
         "1.6.0"
       ]
@@ -2231,13 +2470,13 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-esbuild-linux-arm64-mit",
+      "id": "pkg-esbuild-darwin-arm64-mit",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "@esbuild/linux-arm64",
+      "name": "@esbuild/darwin-arm64",
       "license": "MIT",
       "homepage": "https://github.com/evanw/esbuild#readme",
-      "description": "The Linux ARM 64-bit binary for esbuild, a JavaScript bundler.",
+      "description": "The macOS ARM 64-bit binary for esbuild, a JavaScript bundler.",
       "versions": [
         "0.27.0",
         "0.28.2"
@@ -2466,58 +2705,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-hpke-chacha20poly1305-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "@hpke/chacha20poly1305",
-      "license": "MIT",
-      "homepage": "https://github.com/dajiaji/hpke-js/tree/main/packages/chacha20poly1305#readme",
-      "author": "Ajitomi Daisuke",
-      "description": "A Hybrid Public Key Encryption (HPKE) module extension for ChaCha20/Poly1305",
-      "versions": [
-        "1.8.0"
-      ]
-    },
-    {
-      "id": "pkg-hpke-common-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "@hpke/common",
-      "license": "MIT",
-      "homepage": "https://github.com/dajiaji/hpke-js/tree/main/common#readme",
-      "author": "Ajitomi Daisuke",
-      "description": "A Hybrid Public Key Encryption (HPKE) internal-use common module for @hpke family modules.",
-      "versions": [
-        "1.10.1"
-      ]
-    },
-    {
-      "id": "pkg-hpke-core-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "@hpke/core",
-      "license": "MIT",
-      "homepage": "https://github.com/dajiaji/hpke-js/tree/main/core#readme",
-      "author": "Ajitomi Daisuke",
-      "description": "A Hybrid Public Key Encryption (HPKE) core module for various JavaScript runtimes",
-      "versions": [
-        "1.9.0"
-      ]
-    },
-    {
-      "id": "pkg-hpke-dhkem-x25519-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "@hpke/dhkem-x25519",
-      "license": "MIT",
-      "homepage": "https://github.com/dajiaji/hpke-js#readme",
-      "author": "Ajitomi Daisuke",
-      "description": "A Hybrid Public Key Encryption (HPKE) module extension for X25519",
-      "versions": [
-        "1.7.0"
-      ]
-    },
-    {
       "id": "pkg-ipld-dag-cbor-apache-2-0-or-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -2541,6 +2728,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "fs read and write streams based on minipass",
       "versions": [
         "4.0.1"
+      ]
+    },
+    {
+      "id": "pkg-isaacs-nonrecursive-glob-match-blueoak-1-0-0",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@isaacs/nonrecursive-glob-match",
+      "license": "BlueOak-1.0.0",
+      "homepage": "https://www.npmjs.com/package/@isaacs/nonrecursive-glob-match",
+      "description": "a single-path-portion glob matcher not subject to recursive backtracking ReDoS",
+      "versions": [
+        "1.1.0"
       ]
     },
     {
@@ -2644,6 +2843,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "JSON becomes real things. Define your catalog, register your components, let AI generate.",
       "versions": [
         "0.20.0"
+      ]
+    },
+    {
+      "id": "pkg-koromix-koffi-darwin-arm64-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@koromix/koffi-darwin-arm64",
+      "license": "MIT",
+      "homepage": "https://koffi.dev/",
+      "author": "Niels Martignène",
+      "description": "Fast and easy-to-use dynamic C FFI (foreign function interface) for Node.js (@koromix/koffi-darwin-arm64)",
+      "versions": [
+        "3.3.7"
       ]
     },
     {
@@ -3038,6 +3250,66 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-loro-dev-json-patch-unlicensed",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/json-patch",
+      "license": "UNLICENSED",
+      "homepage": "https://www.npmjs.com/package/@loro-dev/json-patch",
+      "description": "Standalone Loro JSON Patch state engine, diff/apply/compact, dual codecs, and optional LoroDoc bridge.",
+      "versions": [
+        "0.2.0-next.11"
+      ]
+    },
+    {
+      "id": "pkg-loro-dev-loro-repo-client-unlicensed",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/loro-repo-client",
+      "license": "UNLICENSED",
+      "homepage": "https://www.npmjs.com/package/@loro-dev/loro-repo-client",
+      "description": "Slim Loro Repo TypeScript client built on @loro-dev/json-patch and monotonic txId causality.",
+      "versions": [
+        "0.2.0-next.11"
+      ]
+    },
+    {
+      "id": "pkg-loro-dev-loro-repo-engine-unlicensed",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/loro-repo-engine",
+      "license": "UNLICENSED",
+      "homepage": "https://www.npmjs.com/package/@loro-dev/loro-repo-engine",
+      "description": "The loro-repo engine, prebuilt as a Node-API addon. Source is not public (D3).",
+      "versions": [
+        "0.2.0-next.11"
+      ]
+    },
+    {
+      "id": "pkg-loro-dev-loro-repo-engine-darwin-arm64-unlicensed",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/loro-repo-engine-darwin-arm64",
+      "license": "UNLICENSED",
+      "homepage": "https://www.npmjs.com/package/@loro-dev/loro-repo-engine-darwin-arm64",
+      "description": "Prebuilt loro-repo engine for darwin-arm64.",
+      "versions": [
+        "0.2.0-next.11"
+      ]
+    },
+    {
+      "id": "pkg-loro-dev-roost-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/roost",
+      "license": "MIT",
+      "homepage": "https://www.npmjs.com/package/@loro-dev/roost",
+      "description": "Browser conversation history and sync for Loro Roost",
+      "versions": [
+        "0.4.0"
+      ]
+    },
+    {
       "id": "pkg-loro-dev-roost-node-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -3046,19 +3318,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/loro-dev/roost#readme",
       "description": "Experimental worker-owned Node-API bindings for Loro Roost",
       "versions": [
-        "0.3.1"
+        "0.4.0"
       ]
     },
     {
-      "id": "pkg-loro-dev-roost-node-linux-arm64-gnu-mit",
+      "id": "pkg-loro-dev-roost-node-darwin-arm64-mit",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "@loro-dev/roost-node-linux-arm64-gnu",
+      "name": "@loro-dev/roost-node-darwin-arm64",
       "license": "MIT",
       "homepage": "https://github.com/loro-dev/roost#readme",
-      "description": "Experimental worker-owned Node-API bindings for Loro Roost (linux-arm64-gnu)",
+      "description": "Experimental worker-owned Node-API bindings for Loro Roost (darwin-arm64)",
       "versions": [
-        "0.3.1"
+        "0.4.0"
       ]
     },
     {
@@ -3071,7 +3343,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Loro Team",
       "description": "Single-node SQLite-backed Durable Streams dev server for local CRDT development.",
       "versions": [
-        "0.3.0"
+        "0.5.0"
+      ]
+    },
+    {
+      "id": "pkg-loro-dev-sqlite-riverrun-darwin-arm64-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@loro-dev/sqlite-riverrun-darwin-arm64",
+      "license": "MIT",
+      "homepage": "https://github.com/loro-dev/loro-streams#readme",
+      "description": "Native SQLite Riverrun server for macOS arm64",
+      "versions": [
+        "0.5.0"
       ]
     },
     {
@@ -3084,7 +3368,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Loro Team",
       "description": "Stream-scoped Durable Streams client for TypeScript.",
       "versions": [
-        "0.15.0"
+        "0.17.2"
       ]
     },
     {
@@ -3097,7 +3381,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Loro Team",
       "description": "Transport/runtime layer for synchronizing CRDT state over Durable Streams.",
       "versions": [
-        "0.24.0"
+        "0.26.2"
       ]
     },
     {
@@ -3114,13 +3398,13 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-lydell-node-pty-linux-arm64-mit",
+      "id": "pkg-lydell-node-pty-darwin-arm64-mit",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "@lydell/node-pty-linux-arm64",
+      "name": "@lydell/node-pty-darwin-arm64",
       "license": "MIT",
       "homepage": "https://github.com/lydell/node-pty#readme",
-      "description": "The node-pty package, stripped down only for linux-arm64.",
+      "description": "The node-pty package, stripped down only for darwin-arm64.",
       "versions": [
         "1.2.0-beta.14"
       ]
@@ -3185,6 +3469,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-modelcontextprotocol-client-apache-2-0",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@modelcontextprotocol/client",
+      "license": "Apache-2.0",
+      "homepage": "https://modelcontextprotocol.io",
+      "author": "Anthropic, PBC",
+      "description": "Model Context Protocol implementation for TypeScript - Client package",
+      "versions": [
+        "2.4.0"
+      ]
+    },
+    {
       "id": "pkg-modelcontextprotocol-client-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -3195,6 +3492,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Model Context Protocol implementation for TypeScript - Client package",
       "versions": [
         "2.0.0"
+      ]
+    },
+    {
+      "id": "pkg-modelcontextprotocol-core-apache-2-0",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@modelcontextprotocol/core",
+      "license": "Apache-2.0",
+      "homepage": "https://modelcontextprotocol.io",
+      "author": "Anthropic, PBC",
+      "description": "Model Context Protocol for TypeScript — public Zod schemas (spec + OAuth/OpenID)",
+      "versions": [
+        "2.4.0"
       ]
     },
     {
@@ -3220,7 +3530,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Anthropic, PBC",
       "description": "Model Context Protocol implementation for TypeScript",
       "versions": [
-        "1.29.0"
+        "1.29.0",
+        "1.32.2"
       ]
     },
     {
@@ -3263,6 +3574,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-msgpack-msgpack-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@msgpack/msgpack",
+      "license": "ISC",
+      "homepage": "https://msgpack.org/",
+      "author": "The MessagePack community",
+      "description": "MessagePack for ECMA-262/JavaScript/TypeScript",
+      "versions": [
+        "3.1.3"
+      ]
+    },
+    {
       "id": "pkg-napi-rs-canvas-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -3275,39 +3599,15 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-napi-rs-canvas-linux-arm64-gnu-mit",
+      "id": "pkg-napi-rs-canvas-darwin-arm64-mit",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "@napi-rs/canvas-linux-arm64-gnu",
+      "name": "@napi-rs/canvas-darwin-arm64",
       "license": "MIT",
       "homepage": "https://github.com/Brooooooklyn/canvas#readme",
       "description": "Canvas for Node.js with skia backend",
       "versions": [
         "1.0.9"
-      ]
-    },
-    {
-      "id": "pkg-napi-rs-keyring-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "@napi-rs/keyring",
-      "license": "MIT",
-      "homepage": "https://github.com/Brooooooklyn/keyring-node#readme",
-      "description": "https://github.com/hwchen/keyring-rs Node.js binding via https://napi.rs",
-      "versions": [
-        "2.1.0"
-      ]
-    },
-    {
-      "id": "pkg-napi-rs-keyring-linux-arm64-gnu-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "@napi-rs/keyring-linux-arm64-gnu",
-      "license": "MIT",
-      "homepage": "https://github.com/Brooooooklyn/keyring-node#readme",
-      "description": "https://github.com/hwchen/keyring-rs Node.js binding via https://napi.rs",
-      "versions": [
-        "2.1.0"
       ]
     },
     {
@@ -3320,20 +3620,21 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Paul Miller",
       "description": "Audited & minimal JS implementation of Salsa20, ChaCha and AES",
       "versions": [
-        "2.1.1"
+        "2.1.1",
+        "2.4.0"
       ]
     },
     {
-      "id": "pkg-noble-ed25519-mit",
+      "id": "pkg-noble-curves-mit",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "@noble/ed25519",
+      "name": "@noble/curves",
       "license": "MIT",
       "homepage": "https://paulmillr.com/noble/",
       "author": "Paul Miller",
-      "description": "Fastest 5KB JS implementation of ed25519 EDDSA signatures compliant with RFC8032, FIPS 186-5 & ZIP215",
+      "description": "Audited & minimal JS implementation of elliptic curve cryptography",
       "versions": [
-        "3.2.0"
+        "2.4.0"
       ]
     },
     {
@@ -3346,7 +3647,57 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Paul Miller",
       "description": "Audited & minimal 0-dependency JS implementation of SHA, RIPEMD, BLAKE, HMAC, HKDF, PBKDF & Scrypt",
       "versions": [
-        "2.2.0"
+        "2.2.0",
+        "2.4.0"
+      ]
+    },
+    {
+      "id": "pkg-noble-post-quantum-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@noble/post-quantum",
+      "license": "MIT",
+      "homepage": "https://paulmillr.com/noble/",
+      "author": "Paul Miller",
+      "description": "Auditable & minimal JS implementation of post-quantum cryptography: FIPS 203, 204, 205, Falcon",
+      "versions": [
+        "0.7.1"
+      ]
+    },
+    {
+      "id": "pkg-nodelib-fs-scandir-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@nodelib/fs.scandir",
+      "license": "MIT",
+      "homepage": "https://github.com/nodelib/nodelib/tree/master#readme",
+      "description": "List files and directories inside the specified directory",
+      "versions": [
+        "2.1.5"
+      ]
+    },
+    {
+      "id": "pkg-nodelib-fs-stat-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@nodelib/fs.stat",
+      "license": "MIT",
+      "homepage": "https://github.com/nodelib/nodelib/tree/master#readme",
+      "description": "Get the status of a file with some features",
+      "versions": [
+        "2.0.5"
+      ]
+    },
+    {
+      "id": "pkg-nodelib-fs-walk-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@nodelib/fs.walk",
+      "license": "MIT",
+      "homepage": "https://github.com/nodelib/nodelib/tree/master#readme",
+      "description": "A library for efficiently walking a directory recursively",
+      "versions": [
+        "1.2.8"
       ]
     },
     {
@@ -3436,8 +3787,20 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/openai/codex#readme",
       "description": "Codex CLI is a coding agent from OpenAI that runs locally on your computer.",
       "versions": [
-        "0.169.1",
-        "0.169.1-linux-arm64"
+        "0.177.3",
+        "0.177.3-darwin-arm64"
+      ]
+    },
+    {
+      "id": "pkg-opencode-codemode-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@opencode/codemode",
+      "license": "MIT",
+      "homepage": "https://github.com/anomalyco/opencode#readme",
+      "description": "Effect-native confined code execution over schema-described tools",
+      "versions": [
+        "2.3.0"
       ]
     },
     {
@@ -3451,19 +3814,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Public API for OpenTelemetry",
       "versions": [
         "1.9.0"
-      ]
-    },
-    {
-      "id": "pkg-opentelemetry-semantic-conventions-apache-2-0",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "@opentelemetry/semantic-conventions",
-      "license": "Apache-2.0",
-      "homepage": "https://github.com/open-telemetry/opentelemetry-js/tree/main/semantic-conventions",
-      "author": "OpenTelemetry Authors",
-      "description": "OpenTelemetry semantic conventions",
-      "versions": [
-        "1.43.0"
       ]
     },
     {
@@ -3562,6 +3912,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.npmjs.com/package/@pierre/theming",
       "versions": [
         "1.0.2"
+      ]
+    },
+    {
+      "id": "pkg-pondwader-socks5-server-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@pondwader/socks5-server",
+      "license": "MIT",
+      "homepage": "https://github.com/PondWader/node-socks5-server#readme",
+      "author": "PondWader",
+      "description": "A Node.js socks5 server implementation enabling fine-grained connection control.",
+      "versions": [
+        "1.0.10"
       ]
     },
     {
@@ -4390,10 +4753,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-rolldown-binding-linux-arm64-gnu-mit",
+      "id": "pkg-rolldown-binding-darwin-arm64-mit",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "@rolldown/binding-linux-arm64-gnu",
+      "name": "@rolldown/binding-darwin-arm64",
       "license": "MIT",
       "homepage": "https://rolldown.rs/",
       "description": "Fast JavaScript/TypeScript bundler in Rust with Rollup-compatible API.",
@@ -4417,16 +4780,29 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-rollup-rollup-linux-arm64-gnu-mit",
+      "id": "pkg-rollup-rollup-darwin-arm64-mit",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "@rollup/rollup-linux-arm64-gnu",
+      "name": "@rollup/rollup-darwin-arm64",
       "license": "MIT",
       "homepage": "https://rollupjs.org/",
       "author": "Lukas Taegert-Atkinson",
       "description": "Native bindings for Rollup",
       "versions": [
         "4.57.1"
+      ]
+    },
+    {
+      "id": "pkg-sec-ant-readable-stream-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@sec-ant/readable-stream",
+      "license": "MIT",
+      "homepage": "https://github.com/Sec-ant/readable-stream",
+      "author": "Ze-Zheng Wu",
+      "description": "A tiny, zero-dependency yet spec-compliant asynchronous iterator polyfill/ponyfill for ReadableStreams.",
+      "versions": [
+        "0.4.1"
       ]
     },
     {
@@ -4560,6 +4936,31 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-silvia-odwyer-photon-node-apache-2-0",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@silvia-odwyer/photon-node",
+      "license": "Apache-2.0",
+      "homepage": "https://silvia-odwyer.github.io/photon/",
+      "description": "High-performance image processing library for native use and the web",
+      "versions": [
+        "0.3.4"
+      ]
+    },
+    {
+      "id": "pkg-sindresorhus-merge-streams-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@sindresorhus/merge-streams",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/merge-streams#readme",
+      "author": "Sindre Sorhus",
+      "description": "Merge multiple streams into a unified stream",
+      "versions": [
+        "4.0.0"
+      ]
+    },
+    {
       "id": "pkg-smithy-core-apache-2-0",
       "kind": "package",
       "scope": "production-dependency",
@@ -4637,6 +5038,30 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-sorbetai-acp-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@sorbetai/acp",
+      "license": "MIT",
+      "homepage": "https://www.npmjs.com/package/@sorbetai/acp",
+      "description": "ACP protocol runtime for Sorbet",
+      "versions": [
+        "0.1.0-alpha.49"
+      ]
+    },
+    {
+      "id": "pkg-sorbetai-acp-darwin-arm64-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@sorbetai/acp-darwin-arm64",
+      "license": "MIT",
+      "homepage": "https://www.npmjs.com/package/@sorbetai/acp-darwin-arm64",
+      "description": "Prebuilt sorbet-acp-connector binary for macOS arm64",
+      "versions": [
+        "0.1.0-alpha.49"
+      ]
+    },
+    {
       "id": "pkg-sorbetai-artifacts-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -4645,7 +5070,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
       "description": "Immutable artifact storage contracts for Sorbet",
       "versions": [
-        "0.1.0-alpha.23"
+        "0.1.0-alpha.49"
       ]
     },
     {
@@ -4657,7 +5082,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
       "description": "Provider-neutral Context assembly for Sorbet",
       "versions": [
-        "0.1.0-alpha.23"
+        "0.1.0-alpha.49"
       ]
     },
     {
@@ -4669,7 +5094,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
       "description": "Headless control plane for one local Sorbet installation",
       "versions": [
-        "0.1.0-alpha.23"
+        "0.1.0-alpha.49"
       ]
     },
     {
@@ -4681,7 +5106,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
       "description": "Effect-owned Plugin composition and request borrowing for Sorbet",
       "versions": [
-        "0.1.0-alpha.23"
+        "0.1.0-alpha.49"
+      ]
+    },
+    {
+      "id": "pkg-sorbetai-providers-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@sorbetai/providers",
+      "license": "MIT",
+      "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
+      "description": "Sorbet provider runtime, authentication and model discovery",
+      "versions": [
+        "0.1.0-alpha.49"
       ]
     },
     {
@@ -4693,7 +5130,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
       "description": "Core package for Sorbet",
       "versions": [
-        "0.1.0-alpha.23"
+        "0.1.0-alpha.49"
       ]
     },
     {
@@ -4705,7 +5142,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
       "description": "Strict JSON Schema boundaries for Sorbet",
       "versions": [
-        "0.1.0-alpha.23"
+        "0.1.0-alpha.49"
       ]
     },
     {
@@ -4784,10 +5221,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-tailwindcss-oxide-linux-arm64-gnu-mit",
+      "id": "pkg-tailwindcss-oxide-darwin-arm64-mit",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "@tailwindcss/oxide-linux-arm64-gnu",
+      "name": "@tailwindcss/oxide-darwin-arm64",
       "license": "MIT",
       "homepage": "https://github.com/tailwindlabs/tailwindcss#readme",
       "versions": [
@@ -4818,6 +5255,32 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Type-safe, framework-agnostic keyboard hotkey management for the browser",
       "versions": [
         "0.8.0"
+      ]
+    },
+    {
+      "id": "pkg-tanstack-query-core-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@tanstack/query-core",
+      "license": "MIT",
+      "homepage": "https://tanstack.com/query",
+      "author": "tannerlinsley",
+      "description": "The framework agnostic core that powers TanStack Query",
+      "versions": [
+        "5.108.7"
+      ]
+    },
+    {
+      "id": "pkg-tanstack-react-query-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@tanstack/react-query",
+      "license": "MIT",
+      "homepage": "https://tanstack.com/query",
+      "author": "tannerlinsley",
+      "description": "Hooks for managing, caching and syncing asynchronous and remote data in React",
+      "versions": [
+        "5.108.7"
       ]
     },
     {
@@ -5135,6 +5598,32 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-tokenizer-inflate-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@tokenizer/inflate",
+      "license": "MIT",
+      "homepage": "https://github.com/Borewit/tokenizer-inflate#readme",
+      "author": "Borewit",
+      "description": "Tokenized zip support",
+      "versions": [
+        "0.6.1"
+      ]
+    },
+    {
+      "id": "pkg-tokenizer-token-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@tokenizer/token",
+      "license": "MIT",
+      "homepage": "https://github.com/Borewit/tokenizer-token#readme",
+      "author": "Borewit",
+      "description": "TypeScript definition for strtok3 token",
+      "versions": [
+        "0.3.0"
+      ]
+    },
+    {
       "id": "pkg-types-babel-core-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -5446,7 +5935,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "versions": [
         "24.10.12",
         "26.2.0",
-        "26.6.6"
+        "26.6.6",
+        "26.6.11"
       ]
     },
     {
@@ -5507,6 +5997,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "TypeScript definitions for retry",
       "versions": [
         "0.12.0"
+      ]
+    },
+    {
+      "id": "pkg-types-semver-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@types/semver",
+      "license": "MIT",
+      "homepage": "https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/semver",
+      "description": "TypeScript definitions for semver",
+      "versions": [
+        "7.8.0"
       ]
     },
     {
@@ -5665,11 +6167,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "@vitest/expect",
       "license": "MIT",
-      "homepage": "https://vitest.dev/api/expect",
+      "homepage": "https://github.com/vitest-dev/vitest/tree/main/packages/expect#readme",
       "description": "Jest's expect matchers as a Chai plugin",
       "versions": [
-        "3.2.4",
-        "4.1.11"
+        "3.2.4"
       ]
     },
     {
@@ -5708,8 +6209,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Vitest module mocker implementation",
       "versions": [
         "3.2.4",
-        "4.1.11",
-        "5.0.2"
+        "5.0.2",
+        "5.1.2"
       ]
     },
     {
@@ -5718,12 +6219,11 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "@vitest/pretty-format",
       "license": "MIT",
-      "homepage": "https://github.com/vitest-dev/vitest/tree/main/packages/pretty-format",
+      "homepage": "https://github.com/vitest-dev/vitest/tree/main/packages/utils#readme",
       "description": "Fork of pretty-format with support for ESM",
       "versions": [
         "3.2.4",
-        "3.2.7",
-        "4.1.11"
+        "3.2.7"
       ]
     },
     {
@@ -5732,11 +6232,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "@vitest/runner",
       "license": "MIT",
-      "homepage": "https://vitest.dev/api/advanced/runner",
+      "homepage": "https://github.com/vitest-dev/vitest/tree/main/packages/runner#readme",
       "description": "Vitest test runner",
       "versions": [
-        "3.2.4",
-        "4.1.11"
+        "3.2.4"
       ]
     },
     {
@@ -5745,11 +6244,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "@vitest/snapshot",
       "license": "MIT",
-      "homepage": "https://vitest.dev/guide/snapshot",
+      "homepage": "https://github.com/vitest-dev/vitest/tree/main/packages/snapshot#readme",
       "description": "Vitest snapshot manager",
       "versions": [
-        "3.2.4",
-        "4.1.11"
+        "3.2.4"
       ]
     },
     {
@@ -5762,8 +6260,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Lightweight Jest compatible spy implementation",
       "versions": [
         "3.2.4",
-        "4.1.11",
-        "5.0.2"
+        "5.0.2",
+        "5.1.2"
       ]
     },
     {
@@ -5772,11 +6270,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "@vitest/utils",
       "license": "MIT",
-      "homepage": "https://github.com/vitest-dev/vitest/tree/main/packages/utils",
+      "homepage": "https://github.com/vitest-dev/vitest/tree/main/packages/utils#readme",
       "description": "Shared Vitest utility functions",
       "versions": [
-        "3.2.4",
-        "4.1.11"
+        "3.2.4"
       ]
     },
     {
@@ -6332,6 +6829,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-balanced-match-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "balanced-match",
+      "license": "MIT",
+      "homepage": "https://github.com/juliangruber/balanced-match#readme",
+      "description": "Match balanced character pairs, like \"{\" and \"}\"",
+      "versions": [
+        "4.0.4"
+      ]
+    },
+    {
       "id": "pkg-base64-js-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -6390,7 +6899,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://better-auth.com",
       "description": "The most comprehensive authentication framework for TypeScript.",
       "versions": [
-        "1.6.33"
+        "1.7.29"
       ]
     },
     {
@@ -6414,7 +6923,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://github.com/better-auth/better-call#readme",
       "versions": [
-        "1.4.0"
+        "1.4.6"
       ]
     },
     {
@@ -6427,7 +6936,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Joshua Wise",
       "description": "The fastest and simplest library for SQLite in Node.js.",
       "versions": [
-        "12.10.0",
         "13.0.3"
       ]
     },
@@ -6442,19 +6950,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "A library for arbitrary-precision decimal and non-decimal arithmetic",
       "versions": [
         "9.3.1"
-      ]
-    },
-    {
-      "id": "pkg-bindings-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "bindings",
-      "license": "MIT",
-      "homepage": "https://github.com/TooTallNate/node-bindings",
-      "author": "Nathan Rajlich",
-      "description": "Helper module for loading your native module's .node file",
-      "versions": [
-        "1.5.0"
       ]
     },
     {
@@ -6492,6 +6987,31 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Lightweight browser detector",
       "versions": [
         "2.15.0"
+      ]
+    },
+    {
+      "id": "pkg-brace-expansion-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "brace-expansion",
+      "license": "MIT",
+      "homepage": "https://github.com/juliangruber/brace-expansion#readme",
+      "description": "Brace expansion as known from sh/bash",
+      "versions": [
+        "5.0.12"
+      ]
+    },
+    {
+      "id": "pkg-braces-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "braces",
+      "license": "MIT",
+      "homepage": "https://github.com/micromatch/braces",
+      "author": "Jon Schlinkert",
+      "description": "Bash-like brace expansion, implemented in JavaScript. Safer than other brace expansion libs, with complete support for the Bash 4.3 braces specification, without sacrificing speed.",
+      "versions": [
+        "3.0.3"
       ]
     },
     {
@@ -6750,6 +7270,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "versions": [
         "5.3.3",
         "6.3.0"
+      ]
+    },
+    {
+      "id": "pkg-chalk-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "chalk",
+      "license": "MIT",
+      "homepage": "https://github.com/chalk/chalk#readme",
+      "description": "Terminal string styling done right",
+      "versions": [
+        "6.0.0"
       ]
     },
     {
@@ -7137,11 +7669,11 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "scope": "production-dependency",
       "name": "convex-helpers",
       "license": "Apache-2.0",
-      "homepage": "https://github.com/get-convex/convex-helpers/tree/main/packages/convex-helpers/README.md",
+      "homepage": "https://github.com/convex/convex-helpers#readme",
       "author": "Ian Macartney",
       "description": "A collection of useful code to complement the official convex package.",
       "versions": [
-        "0.1.111"
+        "0.1.137"
       ]
     },
     {
@@ -7257,7 +7789,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "André Cruz",
       "description": "Cross platform child_process#spawn and child_process#spawnSync",
       "versions": [
-        "7.0.6"
+        "7.1.1"
       ]
     },
     {
@@ -7596,19 +8128,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-decompress-response-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "decompress-response",
-      "license": "MIT",
-      "homepage": "https://github.com/sindresorhus/decompress-response#readme",
-      "author": "Sindre Sorhus",
-      "description": "Decompress a HTTP response if needed",
-      "versions": [
-        "6.0.0"
-      ]
-    },
-    {
       "id": "pkg-deep-eql-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -7619,19 +8138,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Improved deep equality testing for Node.js and the browser.",
       "versions": [
         "5.0.2"
-      ]
-    },
-    {
-      "id": "pkg-deep-extend-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "deep-extend",
-      "license": "MIT",
-      "homepage": "https://github.com/unclechu/node-deep-extend",
-      "author": "Viacheslav Lotsmanov",
-      "description": "Recursive object extending",
-      "versions": [
-        "0.6.0"
       ]
     },
     {
@@ -7811,6 +8317,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "A JavaScript text diff implementation.",
       "versions": [
         "8.0.3",
+        "8.0.4",
         "9.0.0"
       ]
     },
@@ -7967,7 +8474,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Electron Community",
       "description": "Build cross platform desktop apps with JavaScript, HTML, and CSS",
       "versions": [
-        "44.9.3"
+        "44.12.1"
       ]
     },
     {
@@ -8214,7 +8721,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://es-toolkit.dev",
       "description": "A state-of-the-art, high-performance JavaScript utility library with a small bundle size and strong type annotations.",
       "versions": [
-        "1.53.2"
+        "1.54.0"
       ]
     },
     {
@@ -8433,7 +8940,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Arnout Kazemier",
       "description": "EventEmitter3 focuses on performance while maintaining a Node.js AND browser compatible interface.",
       "versions": [
-        "4.0.7"
+        "4.0.7",
+        "5.0.4"
       ]
     },
     {
@@ -8459,20 +8967,21 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Espen Hovlandsdal",
       "description": "Streaming, source-agnostic EventSource/Server-Sent Events parser",
       "versions": [
-        "3.0.7"
+        "3.0.7",
+        "3.1.1"
       ]
     },
     {
-      "id": "pkg-expand-template-mit-or-wtfpl",
+      "id": "pkg-execa-mit",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "expand-template",
-      "license": "(MIT OR WTFPL)",
-      "homepage": "https://github.com/ralphtheninja/expand-template",
-      "author": "LM",
-      "description": "Expand placeholders in a template string",
+      "name": "execa",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/execa#readme",
+      "author": "Sindre Sorhus",
+      "description": "Process execution for humans",
       "versions": [
-        "2.0.3"
+        "10.2.1"
       ]
     },
     {
@@ -8591,6 +9100,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-fast-glob-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "fast-glob",
+      "license": "MIT",
+      "homepage": "https://github.com/mrmlnc/fast-glob#readme",
+      "author": "Denis Malinochkin",
+      "description": "It's a very fast and efficient glob library for Node.js",
+      "versions": [
+        "3.3.3"
+      ]
+    },
+    {
       "id": "pkg-fast-png-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -8614,6 +9136,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Dependency-free RFC 3986 URI toolbox",
       "versions": [
         "3.1.0"
+      ]
+    },
+    {
+      "id": "pkg-fastq-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "fastq",
+      "license": "ISC",
+      "homepage": "https://github.com/mcollina/fastq#readme",
+      "author": "Matteo Collina",
+      "description": "Fast, in memory work queue",
+      "versions": [
+        "1.20.1"
       ]
     },
     {
@@ -8670,16 +9205,42 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-file-uri-to-path-mit",
+      "id": "pkg-figures-mit",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "file-uri-to-path",
+      "name": "figures",
       "license": "MIT",
-      "homepage": "https://github.com/TooTallNate/file-uri-to-path",
-      "author": "Nathan Rajlich",
-      "description": "Convert a file: URI to a file path",
+      "homepage": "https://github.com/sindresorhus/figures#readme",
+      "author": "Sindre Sorhus",
+      "description": "Unicode symbols with fallbacks for older terminals",
       "versions": [
-        "1.0.0"
+        "6.1.0"
+      ]
+    },
+    {
+      "id": "pkg-file-type-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "file-type",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/file-type#readme",
+      "author": "Sindre Sorhus",
+      "description": "Detect the file type of a file, stream, or data",
+      "versions": [
+        "22.3.0"
+      ]
+    },
+    {
+      "id": "pkg-fill-range-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "fill-range",
+      "license": "MIT",
+      "homepage": "https://github.com/jonschlinkert/fill-range",
+      "author": "Jon Schlinkert",
+      "description": "Fill in a range of numbers or letters, optionally passing an increment or `step` to use, or create a regex-compatible range with `options.toRegex`",
+      "versions": [
+        "7.1.1"
       ]
     },
     {
@@ -8812,6 +9373,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-fsevents-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "fsevents",
+      "license": "MIT",
+      "homepage": "https://github.com/fsevents/fsevents",
+      "description": "Native Access to MacOS FSEvents",
+      "versions": [
+        "2.3.3"
+      ]
+    },
+    {
       "id": "pkg-fumadocs-core-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -8937,7 +9510,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Sindre Sorhus",
       "description": "Determine the East Asian Width of a Unicode character",
       "versions": [
-        "1.4.0"
+        "1.6.0"
       ]
     },
     {
@@ -8992,6 +9565,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-get-stream-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "get-stream",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/get-stream#readme",
+      "author": "Sindre Sorhus",
+      "description": "Get a stream as a string, Buffer, ArrayBuffer or array",
+      "versions": [
+        "9.0.1"
+      ]
+    },
+    {
       "id": "pkg-get-tsconfig-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -9017,19 +9603,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-github-from-package-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "github-from-package",
-      "license": "MIT",
-      "homepage": "https://github.com/substack/github-from-package",
-      "author": "James Halliday",
-      "description": "return the github url from a package.json file",
-      "versions": [
-        "0.0.0"
-      ]
-    },
-    {
       "id": "pkg-github-slugger-isc",
       "kind": "package",
       "scope": "production-dependency",
@@ -9040,6 +9613,32 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Generate a slug just like GitHub does for markdown headings.",
       "versions": [
         "2.0.0"
+      ]
+    },
+    {
+      "id": "pkg-glob-parent-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "glob-parent",
+      "license": "ISC",
+      "homepage": "https://github.com/gulpjs/glob-parent#readme",
+      "author": "Gulp Team",
+      "description": "Extract the non-magic parent path from a glob string.",
+      "versions": [
+        "5.1.2"
+      ]
+    },
+    {
+      "id": "pkg-globby-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "globby",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/globby#readme",
+      "author": "Sindre Sorhus",
+      "description": "User-friendly glob matching",
+      "versions": [
+        "16.2.4"
       ]
     },
     {
@@ -9104,6 +9703,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "A drop-in replacement for fs, making various improvements.",
       "versions": [
         "4.2.11"
+      ]
+    },
+    {
+      "id": "pkg-graceful-fs-blueoak-1-0-0",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "graceful-fs",
+      "license": "BlueOak-1.0.0",
+      "homepage": "https://github.com/isaacs/node-graceful-fs#readme",
+      "description": "A drop-in replacement for fs, making various improvements.",
+      "versions": [
+        "4.2.12"
       ]
     },
     {
@@ -9453,6 +10064,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Josh Goebel",
       "description": "Syntax highlighting with language autodetection.",
       "versions": [
+        "10.7.3",
         "11.11.1"
       ]
     },
@@ -9468,6 +10080,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "versions": [
         "4.11.4",
         "4.12.14"
+      ]
+    },
+    {
+      "id": "pkg-hosted-git-info-isc",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "hosted-git-info",
+      "license": "ISC",
+      "homepage": "https://github.com/npm/hosted-git-info",
+      "author": "GitHub Inc.",
+      "description": "Provides metadata and conversions from repository urls for GitHub, Bitbucket and GitLab",
+      "versions": [
+        "9.0.3"
       ]
     },
     {
@@ -9577,6 +10202,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-human-signals-apache-2-0",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "human-signals",
+      "license": "Apache-2.0",
+      "homepage": "https://www.github.com/ehmicky/human-signals",
+      "author": "ehmicky",
+      "description": "Human-friendly process signals",
+      "versions": [
+        "8.0.1"
+      ]
+    },
+    {
       "id": "pkg-i18next-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -9627,7 +10265,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "kael",
       "description": "Ignore is a manager and filter for .gitignore rules, the one used by eslint, gitbook and many others.",
       "versions": [
-        "7.0.5"
+        "7.0.5",
+        "7.0.8"
       ]
     },
     {
@@ -9667,19 +10306,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Browser-friendly inheritance fully compatible with standard node.js inherits()",
       "versions": [
         "2.0.4"
-      ]
-    },
-    {
-      "id": "pkg-ini-isc",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "ini",
-      "license": "ISC",
-      "homepage": "https://github.com/isaacs/ini#readme",
-      "author": "Isaac Z. Schlueter",
-      "description": "An ini encoder/decoder for node",
-      "versions": [
-        "1.3.8"
       ]
     },
     {
@@ -9813,6 +10439,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-is-extglob-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "is-extglob",
+      "license": "MIT",
+      "homepage": "https://github.com/jonschlinkert/is-extglob",
+      "author": "Jon Schlinkert",
+      "description": "Returns true if a string has an extglob.",
+      "versions": [
+        "2.1.1"
+      ]
+    },
+    {
       "id": "pkg-is-fullwidth-code-point-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -9823,6 +10462,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Check if the character represented by a given Unicode code point is fullwidth",
       "versions": [
         "3.0.0"
+      ]
+    },
+    {
+      "id": "pkg-is-glob-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "is-glob",
+      "license": "MIT",
+      "homepage": "https://github.com/micromatch/is-glob",
+      "author": "Jon Schlinkert",
+      "description": "Returns `true` if the given string looks like a glob pattern or an extglob pattern. This makes it easy to create code that only uses external modules like node-glob when necessary, resulting in much faster code execution and initialization time, and a better user experience.",
+      "versions": [
+        "4.0.3"
       ]
     },
     {
@@ -9862,6 +10514,32 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Check if the process is running inside a container (Docker/Podman)",
       "versions": [
         "1.0.0"
+      ]
+    },
+    {
+      "id": "pkg-is-number-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "is-number",
+      "license": "MIT",
+      "homepage": "https://github.com/jonschlinkert/is-number",
+      "author": "Jon Schlinkert",
+      "description": "Returns true if a number or string value is a finite number. Useful for regex matches, parsing, user input, etc.",
+      "versions": [
+        "7.0.0"
+      ]
+    },
+    {
+      "id": "pkg-is-path-inside-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "is-path-inside",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/is-path-inside#readme",
+      "author": "Sindre Sorhus",
+      "description": "Check if a path is inside another path",
+      "versions": [
+        "4.0.0"
       ]
     },
     {
@@ -9914,6 +10592,32 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Tests if a JSON property can be accessed using . syntax",
       "versions": [
         "1.0.2"
+      ]
+    },
+    {
+      "id": "pkg-is-stream-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "is-stream",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/is-stream#readme",
+      "author": "Sindre Sorhus",
+      "description": "Check if something is a Node.js stream",
+      "versions": [
+        "4.0.1"
+      ]
+    },
+    {
+      "id": "pkg-is-unicode-supported-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "is-unicode-supported",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/is-unicode-supported#readme",
+      "author": "Sindre Sorhus",
+      "description": "Detect whether the terminal supports Unicode",
+      "versions": [
+        "2.1.0"
       ]
     },
     {
@@ -9991,7 +10695,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Filip Skokan",
       "description": "JWA, JWS, JWE, JWT, JWK, JWKS for Node.js, Browser, Cloudflare Workers, Deno, Bun, and other Web-interoperable runtimes",
       "versions": [
-        "6.2.2"
+        "6.2.2",
+        "6.2.18"
       ]
     },
     {
@@ -10229,6 +10934,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-koffi-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "koffi",
+      "license": "MIT",
+      "homepage": "https://koffi.dev/",
+      "author": "Niels Martignène",
+      "description": "Fast and easy-to-use dynamic C FFI (foreign function interface) for Node.js",
+      "versions": [
+        "3.3.7"
+      ]
+    },
+    {
       "id": "pkg-kysely-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -10278,10 +10996,10 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-lightningcss-linux-arm64-gnu-mpl-2-0",
+      "id": "pkg-lightningcss-darwin-arm64-mpl-2-0",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "lightningcss-linux-arm64-gnu",
+      "name": "lightningcss-darwin-arm64",
       "license": "MPL-2.0",
       "homepage": "https://github.com/parcel-bundler/lightningcss#readme",
       "description": "A CSS parser, transformer, and minifier written in Rust",
@@ -10428,7 +11146,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://loro.dev",
       "description": "Loro CRDTs is a high-performance CRDT framework that makes your app state synchronized, collaborative and maintainable effortlessly.",
       "versions": [
-        "1.19.1"
+        "1.21.1"
       ]
     },
     {
@@ -10492,7 +11210,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/loro-dev/loro-repo#readme",
       "description": "Draft TypeScript definitions for the LoroRepo orchestrator.",
       "versions": [
-        "0.29.0"
+        "0.29.2"
       ]
     },
     {
@@ -10519,6 +11237,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Inspect utility for Node.js and browsers",
       "versions": [
         "3.2.1"
+      ]
+    },
+    {
+      "id": "pkg-lovely-mermaid-apache-2-0",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "lovely-mermaid",
+      "license": "Apache-2.0",
+      "homepage": "https://github.com/xl0/lovely-mermaid#readme",
+      "author": "Alexey Zaytsev",
+      "description": "Render Mermaid diagrams as Unicode box-drawing art for terminals",
+      "versions": [
+        "0.3.3"
       ]
     },
     {
@@ -10559,6 +11290,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "versions": [
         "5.1.1",
         "10.4.3"
+      ]
+    },
+    {
+      "id": "pkg-lru-cache-blueoak-1-0-0",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "lru-cache",
+      "license": "BlueOak-1.0.0",
+      "homepage": "https://github.com/isaacs/node-lru-cache#readme",
+      "author": "Isaac Z. Schlueter",
+      "description": "A cache object that deletes the least-recently-used items.",
+      "versions": [
+        "11.2.5"
       ]
     },
     {
@@ -10653,7 +11397,21 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "A markdown parser built for speed",
       "versions": [
         "14.0.0",
+        "18.0.11",
         "18.0.13"
+      ]
+    },
+    {
+      "id": "pkg-marked-cjk-friendly-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "marked-cjk-friendly",
+      "license": "MIT",
+      "homepage": "https://github.com/tats-u/markdown-cjk-friendly#readme",
+      "author": "Tatsunori Uchino",
+      "description": "Marked.js extension to make Markdown emphasis (`**`) in CommonMark more friendly with Chinese, Japanese, and Korean (CJK)",
+      "versions": [
+        "0.1.2"
       ]
     },
     {
@@ -10939,6 +11697,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Merge objects using their property descriptors",
       "versions": [
         "2.0.0"
+      ]
+    },
+    {
+      "id": "pkg-merge2-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "merge2",
+      "license": "MIT",
+      "homepage": "https://github.com/teambition/merge2",
+      "description": "Merge multiple streams into one stream in sequence or parallel.",
+      "versions": [
+        "1.4.1"
       ]
     },
     {
@@ -11436,6 +12206,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-micromatch-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "micromatch",
+      "license": "MIT",
+      "homepage": "https://github.com/micromatch/micromatch",
+      "author": "Jon Schlinkert",
+      "description": "Glob matching for javascript/node.js. A replacement and faster alternative to minimatch and multimatch.",
+      "versions": [
+        "4.0.8"
+      ]
+    },
+    {
       "id": "pkg-mime-db-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -11473,29 +12256,16 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-mimic-response-mit",
+      "id": "pkg-minimatch-blueoak-1-0-0",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "mimic-response",
-      "license": "MIT",
-      "homepage": "https://github.com/sindresorhus/mimic-response#readme",
-      "author": "Sindre Sorhus",
-      "description": "Mimic a Node.js HTTP response stream",
+      "name": "minimatch",
+      "license": "BlueOak-1.0.0",
+      "homepage": "https://github.com/isaacs/minimatch#readme",
+      "author": "Isaac Z. Schlueter",
+      "description": "a glob matcher in javascript",
       "versions": [
-        "3.1.0"
-      ]
-    },
-    {
-      "id": "pkg-minimist-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "minimist",
-      "license": "MIT",
-      "homepage": "https://github.com/minimistjs/minimist",
-      "author": "James Halliday",
-      "description": "parse argument options",
-      "versions": [
-        "1.2.8"
+        "11.0.3"
       ]
     },
     {
@@ -11727,22 +12497,9 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "license": "MIT",
       "homepage": "https://github.com/nanostores/nanostores#readme",
       "author": "Andrey Sitnik",
-      "description": "A tiny (271 bytes) state manager for React/Preact/Vue/Svelte with many atomic tree-shakable stores",
+      "description": "A tiny (351 bytes) state manager for React/Preact/Vue/Svelte with many atomic tree-shakable stores",
       "versions": [
-        "1.2.0"
-      ]
-    },
-    {
-      "id": "pkg-napi-build-utils-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "napi-build-utils",
-      "license": "MIT",
-      "homepage": "https://github.com/inspiredware/napi-build-utils#readme",
-      "author": "Jim Schlight",
-      "description": "A set of utilities to assist developers of tools that build N-API native add-ons",
-      "versions": [
-        "2.0.0"
+        "1.5.5"
       ]
     },
     {
@@ -11766,19 +12523,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/pacocoursey/next-themes#readme",
       "versions": [
         "0.4.6"
-      ]
-    },
-    {
-      "id": "pkg-node-abi-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "node-abi",
-      "license": "MIT",
-      "homepage": "https://github.com/electron/node-abi#readme",
-      "author": "Lukas Geiger",
-      "description": "Get the Node ABI for a given target and runtime, and vice versa.",
-      "versions": [
-        "3.89.0"
       ]
     },
     {
@@ -11832,6 +12576,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-node-forge-bsd-3-clause-or-gpl-2-0",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "node-forge",
+      "license": "(BSD-3-Clause OR GPL-2.0)",
+      "homepage": "https://github.com/digitalbazaar/forge",
+      "author": "Digital Bazaar, Inc.",
+      "description": "JavaScript implementations of network transports, cryptography, ciphers, PKI, message digests, and various utilities.",
+      "versions": [
+        "1.4.4"
+      ]
+    },
+    {
       "id": "pkg-node-gyp-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -11881,6 +12638,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Structured diagnostic code library",
       "versions": [
         "1.2.0"
+      ]
+    },
+    {
+      "id": "pkg-npm-run-path-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "npm-run-path",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/npm-run-path#readme",
+      "author": "Sindre Sorhus",
+      "description": "Get your PATH prepended with locally installed binaries",
+      "versions": [
+        "6.0.0"
       ]
     },
     {
@@ -11970,7 +12740,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Kevin Deng",
       "description": "A lightweight JavaScript debugging utility, forked from debug, featuring TypeScript and ESM support.",
       "versions": [
-        "2.2.1"
+        "2.2.1",
+        "3.0.0"
       ]
     },
     {
@@ -12218,6 +12989,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-parse-ms-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "parse-ms",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/parse-ms#readme",
+      "author": "Sindre Sorhus",
+      "description": "Parse milliseconds into an object",
+      "versions": [
+        "4.0.0"
+      ]
+    },
+    {
       "id": "pkg-parse5-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -12278,7 +13062,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Sindre Sorhus",
       "description": "Get the PATH environment variable key cross-platform",
       "versions": [
-        "3.1.1"
+        "3.1.1",
+        "4.0.0"
       ]
     },
     {
@@ -12377,6 +13162,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Jon Schlinkert",
       "description": "Blazing fast and accurate glob matcher written in JavaScript, with no dependencies and full support for standard and extended Bash glob features, including braces, extglobs, POSIX brackets, and regular expressions.",
       "versions": [
+        "2.3.1",
         "4.0.5",
         "4.0.7"
       ]
@@ -12485,19 +13271,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-prebuild-install-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "prebuild-install",
-      "license": "MIT",
-      "homepage": "https://github.com/prebuild/prebuild-install",
-      "author": "Mathias Buus",
-      "description": "A command line tool to easily install prebuilt binaries for multiple version of node/iojs on a specific platform",
-      "versions": [
-        "7.1.3"
-      ]
-    },
-    {
       "id": "pkg-prettier-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -12507,7 +13280,22 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "James Long",
       "description": "Prettier is an opinionated code formatter",
       "versions": [
-        "3.9.10"
+        "3.8.1",
+        "3.9.10",
+        "3.10.1"
+      ]
+    },
+    {
+      "id": "pkg-pretty-ms-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "pretty-ms",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/pretty-ms#readme",
+      "author": "Sindre Sorhus",
+      "description": "Convert milliseconds to a human readable string: `1337000000` → `15d 11h 23m 20s`",
+      "versions": [
+        "9.3.1"
       ]
     },
     {
@@ -12951,6 +13739,31 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-queue-microtask-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "queue-microtask",
+      "license": "MIT",
+      "homepage": "https://github.com/feross/queue-microtask",
+      "author": "Feross Aboukhadijeh",
+      "description": "fast, tiny `queueMicrotask` shim for modern engines",
+      "versions": [
+        "1.2.3"
+      ]
+    },
+    {
+      "id": "pkg-quickjs-wasi-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "quickjs-wasi",
+      "license": "MIT",
+      "homepage": "https://github.com/vercel-labs/quickjs-wasi#readme",
+      "description": "Snapshotable JavaScript runtime via WebAssembly. QuickJS-NG compiled to WASM with snapshot/restore support.",
+      "versions": [
+        "3.6.2"
+      ]
+    },
+    {
       "id": "pkg-race-signal-apache-2-0-or-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -12987,19 +13800,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Get and validate the raw body of a readable stream.",
       "versions": [
         "3.0.2"
-      ]
-    },
-    {
-      "id": "pkg-rc-bsd-2-clause-or-mit-or-apache-2-0",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "rc",
-      "license": "(BSD-2-Clause OR MIT OR Apache-2.0)",
-      "homepage": "https://github.com/dominictarr/rc#readme",
-      "author": "Dominic Tarr",
-      "description": "hardwired configuration loader",
-      "versions": [
-        "1.2.8"
       ]
     },
     {
@@ -13643,8 +14443,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Łukasz Sentkiewicz",
       "description": "A utility library for JavaScript and Typescript.",
       "versions": [
-        "2.33.4",
-        "2.33.6"
+        "2.33.4"
       ]
     },
     {
@@ -13739,6 +14538,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-reusify-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "reusify",
+      "license": "MIT",
+      "homepage": "https://github.com/mcollina/reusify#readme",
+      "author": "Matteo Collina",
+      "description": "Reuse objects and functions with style",
+      "versions": [
+        "1.1.0"
+      ]
+    },
+    {
       "id": "pkg-rolldown-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -13828,6 +14640,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Run AppleScript and get the result",
       "versions": [
         "7.1.0"
+      ]
+    },
+    {
+      "id": "pkg-run-parallel-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "run-parallel",
+      "license": "MIT",
+      "homepage": "https://github.com/feross/run-parallel",
+      "author": "Feross Aboukhadijeh",
+      "description": "Run an array of functions in parallel",
+      "versions": [
+        "1.2.0"
       ]
     },
     {
@@ -14095,6 +14920,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-shell-quote-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "shell-quote",
+      "license": "MIT",
+      "homepage": "https://github.com/ljharb/shell-quote",
+      "author": "James Halliday",
+      "description": "quote and parse shell commands",
+      "versions": [
+        "1.12.0"
+      ]
+    },
+    {
       "id": "pkg-shiki-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -14189,32 +15027,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-simple-concat-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "simple-concat",
-      "license": "MIT",
-      "homepage": "https://github.com/feross/simple-concat",
-      "author": "Feross Aboukhadijeh",
-      "description": "Super-minimalist version of `concat-stream`. Less than 15 lines!",
-      "versions": [
-        "1.0.1"
-      ]
-    },
-    {
-      "id": "pkg-simple-get-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "simple-get",
-      "license": "MIT",
-      "homepage": "https://github.com/feross/simple-get",
-      "author": "Feross Aboukhadijeh",
-      "description": "Simplest way to make http get requests. Supports HTTPS, redirects, gzip/deflate, streams in < 100 lines.",
-      "versions": [
-        "4.0.1"
-      ]
-    },
-    {
       "id": "pkg-sisteransi-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -14225,6 +15037,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "ANSI escape codes for some terminal swag",
       "versions": [
         "1.0.5"
+      ]
+    },
+    {
+      "id": "pkg-slash-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "slash",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/slash#readme",
+      "author": "Sindre Sorhus",
+      "description": "Convert Windows backslash paths to slash paths",
+      "versions": [
+        "5.1.0"
       ]
     },
     {
@@ -14487,16 +15312,16 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-strip-json-comments-mit",
+      "id": "pkg-strip-final-newline-mit",
       "kind": "package",
       "scope": "production-dependency",
-      "name": "strip-json-comments",
+      "name": "strip-final-newline",
       "license": "MIT",
-      "homepage": "https://github.com/sindresorhus/strip-json-comments#readme",
+      "homepage": "https://github.com/sindresorhus/strip-final-newline#readme",
       "author": "Sindre Sorhus",
-      "description": "Strip comments from JSON. Lets you use comments in your JSON files!",
+      "description": "Strip the final newline character from a string or Uint8Array",
       "versions": [
-        "2.0.1"
+        "4.0.0"
       ]
     },
     {
@@ -14510,6 +15335,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Strip comments and string literals from JavaScript code",
       "versions": [
         "3.1.0"
+      ]
+    },
+    {
+      "id": "pkg-strtok3-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "strtok3",
+      "license": "MIT",
+      "homepage": "https://github.com/Borewit/strtok3#readme",
+      "author": "Borewit",
+      "description": "A promise based streaming tokenizer",
+      "versions": [
+        "10.8.0"
       ]
     },
     {
@@ -14757,6 +15595,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-thumbhash-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "thumbhash",
+      "license": "MIT",
+      "homepage": "https://github.com/evanw/thumbhash#readme",
+      "description": "A very compact representation of an image placeholder",
+      "versions": [
+        "0.1.1"
+      ]
+    },
+    {
       "id": "pkg-tiny-invariant-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -14887,6 +15737,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-to-regex-range-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "to-regex-range",
+      "license": "MIT",
+      "homepage": "https://github.com/micromatch/to-regex-range",
+      "author": "Jon Schlinkert",
+      "description": "Pass two numbers, get a regex-compatible source string for matching ranges. Validated against more than 2.78 million test assertions.",
+      "versions": [
+        "5.0.1"
+      ]
+    },
+    {
       "id": "pkg-toidentifier-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -14897,6 +15760,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Convert a string of words to a JavaScript identifier",
       "versions": [
         "1.0.1"
+      ]
+    },
+    {
+      "id": "pkg-token-types-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "token-types",
+      "license": "MIT",
+      "homepage": "https://github.com/Borewit/token-types#readme",
+      "author": "Borewit",
+      "description": "Common token types for decoding and encoding numeric and string values",
+      "versions": [
+        "6.2.0"
       ]
     },
     {
@@ -15007,19 +15883,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-tunnel-agent-apache-2-0",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "tunnel-agent",
-      "license": "Apache-2.0",
-      "homepage": "https://github.com/mikeal/tunnel-agent#readme",
-      "author": "Mikeal Rogers",
-      "description": "HTTP proxy tunneling agent. Formerly part of mikeal/request, now a standalone module.",
-      "versions": [
-        "0.6.0"
-      ]
-    },
-    {
       "id": "pkg-tw-animate-css-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -15058,6 +15921,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-typebox-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "typebox",
+      "license": "MIT",
+      "homepage": "https://github.com/sinclairzx81/typebox#readme",
+      "author": "sinclairzx81",
+      "description": "Json Schema Type Builder with Static Type Resolution for TypeScript",
+      "versions": [
+        "1.3.27"
+      ]
+    },
+    {
       "id": "pkg-typescript-apache-2-0",
       "kind": "package",
       "scope": "production-dependency",
@@ -15092,7 +15968,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Sindre Sorhus",
       "description": "Useful utilities for working with Uint8Array (and Buffer)",
       "versions": [
-        "1.5.0"
+        "1.5.0",
+        "1.6.0"
       ]
     },
     {
@@ -15104,10 +15981,9 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://undici.nodejs.org",
       "description": "An HTTP/1.1 client, written from scratch for Node.js",
       "versions": [
-        "6.29.1",
-        "7.30.1",
-        "8.12.2",
-        "8.12.3"
+        "6.29.2",
+        "7.30.4",
+        "8.14.1"
       ]
     },
     {
@@ -15135,6 +16011,20 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "A list of special Unicode characters",
       "versions": [
         "0.2.0"
+      ]
+    },
+    {
+      "id": "pkg-unicorn-magic-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "unicorn-magic",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/unicorn-magic#readme",
+      "author": "Sindre Sorhus",
+      "description": "Some useful utilities I often need",
+      "versions": [
+        "0.3.0",
+        "0.4.0"
       ]
     },
     {
@@ -15613,8 +16503,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Next generation testing framework powered by Vite",
       "versions": [
         "3.2.4",
-        "4.1.11",
-        "5.0.2"
+        "5.0.2",
+        "5.1.2"
       ]
     },
     {
@@ -15814,6 +16704,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-which-command-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "which-command",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/which-command#readme",
+      "author": "Sindre Sorhus",
+      "description": "Find the absolute path to a command's executable, like the Unix `which` command",
+      "versions": [
+        "0.1.0"
+      ]
+    },
+    {
       "id": "pkg-which-module-isc",
       "kind": "package",
       "scope": "production-dependency",
@@ -15837,6 +16740,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Node is running but you don't know why? why-is-node-running is here to help you.",
       "versions": [
         "2.3.0",
+        "3.2.1",
         "3.2.2"
       ]
     },
@@ -15998,7 +16902,9 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Eemeli Aro",
       "description": "JavaScript parser and stringifier for YAML",
       "versions": [
-        "2.8.2"
+        "2.8.2",
+        "2.9.0",
+        "2.9.1"
       ]
     },
     {
@@ -16026,6 +16932,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "versions": [
         "18.1.3",
         "21.1.1"
+      ]
+    },
+    {
+      "id": "pkg-yoctocolors-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "yoctocolors",
+      "license": "MIT",
+      "homepage": "https://github.com/sindresorhus/yoctocolors#readme",
+      "author": "Sindre Sorhus",
+      "description": "The smallest and fastest command-line coloring package on the internet",
+      "versions": [
+        "2.2.0"
       ]
     },
     {

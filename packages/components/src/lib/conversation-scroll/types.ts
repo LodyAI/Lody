@@ -52,9 +52,15 @@ export type ReadingAnchor =
     }
   | { kind: 'fixed-row'; fixed: FixedRowKind; offsetPx: number };
 
+export interface EntryAnchorRequest {
+  token: number;
+  rowKey: string | null;
+  synced: boolean;
+}
+
 export type Intent =
   | { kind: 'follow' }
-  | { kind: 'read'; anchor: ReadingAnchor; screenY: number }
+  | { kind: 'read'; anchor: ReadingAnchor; screenY: number; align?: 'content-top' }
   | { kind: 'sent'; rowKey: string };
 
 export type StickyMode = 'follow' | 'read' | 'sent';

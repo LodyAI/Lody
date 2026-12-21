@@ -41,10 +41,14 @@ import {
   buildCodeCollabFileIndexState,
   CODE_COLLAB_FILE_INDEX_LIMITS,
   codeCollabFileIndexStatesEqual,
+  codeCollabFileIndexValuesEqual,
+  isSafeProjectPath,
   type CodeCollabAllChangesScope,
   type CodeCollabV2AllChangesDiffEntry,
   type CodeCollabV2AllChangesState,
   type CodeCollabV2AllChangesValue,
+  type CodeCollabV2CheckPathsOk,
+  type CodeCollabV2CheckPathsRequest,
   type CodeCollabV2DiffSnapshot,
   type CodeCollabV2EncodedTextPayload,
   type CodeCollabV2Error,
@@ -57,6 +61,8 @@ import {
   type CodeCollabV2FileDigest,
   type CodeCollabV2InitDirectoryOk,
   type CodeCollabV2InitDirectoryRequest,
+  type CodeCollabV2ListDirOk,
+  type CodeCollabV2ListDirRequest,
   type CodeCollabV2LspUnsupported,
   type CodeCollabV2OpenAllChangesDiffRequest,
   type CodeCollabV2OpenAllChangesDiffResponse,
@@ -70,6 +76,8 @@ import {
   type CodeCollabV2RefreshTextResponse,
   type CodeCollabV2SaveTextRequest,
   type CodeCollabV2SaveTextResponse,
+  type CodeCollabV2SearchFilesOk,
+  type CodeCollabV2SearchFilesRequest,
   type CodeCollabV2TextFormat,
   type SessionId,
 } from '@lody/shared';
@@ -85,7 +93,6 @@ import {
   runCodeCollabTask,
   waitForCodeCollabTask,
 } from './code-collab-task';
-import { CodeCollabFileIndexChangedPublishError } from './code-collab-flock-publish';
 import type { CodeCollabV2DiffStore } from './code-collab-v2-diff-store';
 import { computeLineCountsAsync } from './diff-line-count-pool';
 import { countTextLines } from './diff-line-counts';
@@ -109,6 +116,13 @@ import {
   type WorkspaceDiffSummary,
 } from './file-index-scan-core';
 import { closeDirectoryQuietly } from './directory-handle';
+import { batchReadGitBaseBlobs, type BatchedGitTreeEntry } from './git-batch-reader';
+import {
+  checkWorkspacePathsOnDemand,
+  listWorkspaceDirectoryOnDemand,
+  WorkspaceFileQueryError,
+  WorkspaceFileSearchCache,
+} from './workspace-file-query';
 import { CODE_COLLAB_IGNORED_DIRECTORY_NAMES } from './workspace-watch-path-policy';
 import type {
   WorkspaceWatchCoordinatorApi,
@@ -167,28 +181,12 @@ export type CodeCollabV2FileIndexPublication = {
   readonly memberDiffStats?: Readonly<Record<string, WorkspaceDiffSummary | null>>;
   readonly persistAllChangesDiffStats: boolean;
   readonly updatedAtMs: number;
-  readonly reconcileRemote: boolean;
   readonly resetDiffGenerations?: boolean;
   readonly bumpDiffPaths?: readonly string[];
 };
 
-export type CodeCollabV2FileIndexPublishResult = {
-  readonly generations?: CodeCollabFileGenerations;
-  readonly changed: boolean;
-};
-
 export type CodeCollabV2FileIndexPublisher = (
   state: CodeCollabV2FileIndexPublication
-) => Promise<CodeCollabV2FileIndexPublishResult | void>;
-
-export type CodeCollabV2FileIndexSignalPublication = {
-  readonly signal?: AbortSignal;
-  readonly ownerSessionId: SessionId;
-  readonly updatedAtMs: number;
-};
-
-export type CodeCollabV2FileIndexSignalPublisher = (
-  state: CodeCollabV2FileIndexSignalPublication
 ) => Promise<void>;
 
 export class CodeCollabV2ServiceError extends Error {
@@ -330,7 +328,7 @@ type QueuedSharedStateRefresh = {
   readonly resolved: ResolvedPath;
   readonly forcePublish: boolean;
   readonly persistAllChangesDiffStats: boolean;
-  /** Local IPC snapshot reads update in-memory state without awaiting Flock I/O. */
+  /** Local IPC reads can return before the diff generations are refreshed. */
   readonly publish: boolean;
 };
 
@@ -389,13 +387,13 @@ export class CodeCollabV2Service {
     OwnerSharedStateRefreshQueue
   >();
   private readonly publishChainByOwnerSessionId = new Map<SessionId, Promise<void>>();
-  private readonly pendingFileIndexSignalByOwnerSessionId = new Set<SessionId>();
   private readonly fileIndexRepairByOwnerSessionId = new Map<
     SessionId,
     OwnerFileIndexRepairState
   >();
   private readonly publishedDiffGenerations = new Map<SessionId, CodeCollabFileGenerations>();
   private readonly diffBlobs = new DiffBlobRegistry(() => this.deps.diffBlobNow?.() ?? Date.now());
+  private searchCache: WorkspaceFileSearchCache;
   private readonly diffManifestPages = new Map<
     string,
     {
@@ -428,8 +426,8 @@ export class CodeCollabV2Service {
         readonly workspaceRoot: string;
       }) => Promise<void>;
       readonly readOnly?: boolean;
+      readonly allowManifestPath?: (relative: string) => boolean;
       readonly publishFileIndex?: CodeCollabV2FileIndexPublisher;
-      readonly publishFileIndexSignal?: CodeCollabV2FileIndexSignalPublisher;
       readonly maxRawTextBytes?: number;
       readonly maxCompressedBytes?: number;
       readonly plainTextBytes?: number;
@@ -448,8 +446,18 @@ export class CodeCollabV2Service {
         readonly perFileMaxRawBytes: number;
       };
       readonly allChangesSnapshotCacheMaxRawBytes?: number;
+      /** Optional lookup into the writer service's published diff generations (for read-only readers). */
+      readonly getPublishedDiffGeneration?: (
+        ownerSessionId: SessionId,
+        fileKey: string
+      ) => string | undefined;
+      /** Optional shared search index cache so read-only readers observe writer invalidations. */
+      readonly searchCache?: WorkspaceFileSearchCache;
     }
   ) {
+    this.searchCache =
+      deps.searchCache ??
+      new WorkspaceFileSearchCache(() => this.deps.diffBlobNow?.() ?? Date.now());
     if (!deps.rootId && deps.publishFileIndex) {
       const publish = deps.publishFileIndex;
       this.deps = {
@@ -457,6 +465,20 @@ export class CodeCollabV2Service {
         publishFileIndex: (state) => this.publishRootIndex('main', state, publish),
       };
     }
+  }
+
+  getPublishedDiffGeneration(ownerSessionId: SessionId, fileKey: string): string | undefined {
+    const target = decodeSessionFilePath(fileKey);
+    if (!target) return undefined;
+    const source =
+      target.rootId === (this.deps.rootId ?? 'main')
+        ? this
+        : this.servicesByRoot.get(target.rootId);
+    return source?.publishedDiffGenerations.get(ownerSessionId)?.[target.relativePath];
+  }
+
+  getSharedSearchCache(): WorkspaceFileSearchCache {
+    return this.searchCache;
   }
 
   private publishRootIndex(
@@ -524,6 +546,7 @@ export class CodeCollabV2Service {
     const service = new CodeCollabV2Service({
       ...this.deps,
       rootId,
+      searchCache: this.searchCache,
       observeWorkspaceGit: undefined,
       resolveWorkspace: (sessionId, options) =>
         this.deps.resolveWorkspace(sessionId, { ...options, rootId }),
@@ -622,6 +645,7 @@ export class CodeCollabV2Service {
     this.publishedDiffGenerations.clear();
     this.diffBlobs.clear();
     this.diffManifestPages.clear();
+    this.searchCache.clear();
     for (const service of this.servicesByRoot.values()) service.dispose();
     this.servicesByRoot.clear();
     this.rootIndexes.clear();
@@ -646,6 +670,9 @@ export class CodeCollabV2Service {
     this.rootIndexes.delete(ownerSessionId);
     this.cancelSharedStateRefresh(ownerSessionId);
     this.releaseWorkspaceWatch(ownerSessionId);
+    this.stateByOwnerSessionId.delete(ownerSessionId);
+    this.publishedStateByOwnerSessionId.delete(ownerSessionId);
+    this.publishedDiffGenerations.delete(ownerSessionId);
   }
 
   cancelSharedStateRefresh(ownerSessionId: SessionId): void {
@@ -695,7 +722,6 @@ export class CodeCollabV2Service {
     const resolved = await this.resolveRequestPath(request.sessionId as SessionId, request.path);
     void this.ensureWorkspaceWatch(resolved).catch(() => undefined);
     const read = await this.readSupportedTextFile(resolved);
-    void this.reconcilePathState(resolved).catch(() => undefined);
     return {
       status: 'ok',
       path: resolved.workspacePath,
@@ -703,6 +729,64 @@ export class CodeCollabV2Service {
       text: await this.encodeTextPayload(read.bytes, resolved.workspacePath),
       format: detectTextFormat(read.bytes),
     };
+  }
+
+  async searchFiles(request: CodeCollabV2SearchFilesRequest): Promise<CodeCollabV2SearchFilesOk> {
+    const route = await this.routeFileRoot(request);
+    if (route)
+      return route.service.searchFiles({
+        ...request,
+        rootId: undefined,
+      });
+    const root = await this.resolveRequestDirectoryPath(
+      request.sessionId as SessionId,
+      ROOT_DIRECTORY_REQUEST_PATH
+    );
+    return await this.searchCache.search(root.workspaceRoot, request.query, request.limit);
+  }
+
+  async listDir(request: CodeCollabV2ListDirRequest): Promise<CodeCollabV2ListDirOk> {
+    const route = await this.routeFileRoot(request);
+    if (route)
+      return route.service.listDir({
+        ...request,
+        rootId: undefined,
+        path: route.path ?? request.path,
+      });
+    const root = await this.resolveRequestDirectoryPath(
+      request.sessionId as SessionId,
+      ROOT_DIRECTORY_REQUEST_PATH
+    );
+    try {
+      return await listWorkspaceDirectoryOnDemand({
+        workspaceRoot: root.workspaceRoot,
+        relativePath: request.path,
+        cursor: request.cursor,
+        limit: request.limit,
+      });
+    } catch (error) {
+      if (error instanceof WorkspaceFileQueryError) {
+        throw new CodeCollabV2ServiceError(error.code, error.message, { path: request.path });
+      }
+      throw mapNodeReadError(error, request.path);
+    }
+  }
+
+  async checkPaths(request: CodeCollabV2CheckPathsRequest): Promise<CodeCollabV2CheckPathsOk> {
+    const route = await this.routeFileRoot(request);
+    if (route)
+      return route.service.checkPaths({
+        ...request,
+        rootId: undefined,
+      });
+    const root = await this.resolveRequestDirectoryPath(
+      request.sessionId as SessionId,
+      ROOT_DIRECTORY_REQUEST_PATH
+    );
+    return await checkWorkspacePathsOnDemand({
+      workspaceRoot: root.workspaceRoot,
+      paths: request.paths,
+    });
   }
 
   async getFileIndex(
@@ -725,13 +809,9 @@ export class CodeCollabV2Service {
         resolved,
         forcePublish: false,
         persistAllChangesDiffStats: false,
-        // This response is the local authority snapshot. Flock publication is
-        // durable replication, not a prerequisite for an Electron local view.
         publish: false,
       });
     }
-    // Keep normal watcher-driven Flock propagation alive, but do not make this
-    // local IPC read wait for subscription setup or a publication transaction.
     void this.ensureWorkspaceWatch(resolved).catch(() => undefined);
     const state = this.getOwnerState(resolved.ownerSessionId);
     const snapshot = {
@@ -745,15 +825,10 @@ export class CodeCollabV2Service {
       updatedAtMs: getServerNow(),
     };
     if (activatedLocally) {
-      // A local IPC snapshot is authoritative for first paint, but an existing
-      // durable Flock replica can be stale after the CLI was stopped. Reconcile
-      // the freshly scanned in-memory state in the background so a later local
-      // Flock join converges back to this authority instead of preserving stale
-      // rows. This intentionally does not delay the RPC response.
       void this.publishOwnerState(resolved.ownerSessionId, state, { forcePublish: true }).catch(
         (error: unknown) => {
           this.logger.debug(
-            `[code-collab] local file-index Flock repair failed ownerSessionId=${
+            `[code-collab] local diff generation refresh failed ownerSessionId=${
               resolved.ownerSessionId
             }: ${formatErrorMessage(error)}`
           );
@@ -777,7 +852,6 @@ export class CodeCollabV2Service {
     void this.ensureWorkspaceWatch(resolved).catch(() => undefined);
     const read = await this.readSupportedTextFile(resolved);
     const digest = digestBytes(read.bytes);
-    void this.reconcilePathState(resolved).catch(() => undefined);
     if (digest === request.digest) {
       return {
         status: 'up_to_date',
@@ -857,6 +931,7 @@ export class CodeCollabV2Service {
         request.format
       );
       await writeFileAtomically(resolved.absolutePath, nextBytes, resolved.workspacePath);
+      this.searchCache.invalidateRoot(resolved.workspaceRoot);
       void this.reconcilePathState(resolved).catch(() => undefined);
       return {
         status: 'ok',
@@ -1004,7 +1079,6 @@ export class CodeCollabV2Service {
         signal
       )
     );
-    void this.ensureWorkspaceWatch(resolved).catch(() => undefined);
     await this.enqueueSharedStateRefresh(resolved.ownerSessionId, {
       kind: 'turn',
       resolved,
@@ -1066,7 +1140,7 @@ export class CodeCollabV2Service {
     signal: AbortSignal
   ): Promise<void> {
     const startedAtMs = Date.now();
-    void this.ensureWorkspaceWatch(resolved).catch(() => undefined);
+    this.searchCache.invalidateRoot(resolved.workspaceRoot);
     const state = this.getOwnerState(resolved.ownerSessionId);
     const fileTreeIndex = buildFileTreePathIndex(state.fileTree);
     const workerResult = await this.computeAndPublishFullSharedStateInWorker(
@@ -1434,6 +1508,10 @@ export class CodeCollabV2Service {
             });
         }
       }
+      if (this.deps.allowManifestPath) {
+        const allow = this.deps.allowManifestPath;
+        paths = paths.filter((item) => allow(item.path));
+      }
       paths.sort((a, b) =>
         a.path === request.focusPath
           ? -1
@@ -1464,65 +1542,225 @@ export class CodeCollabV2Service {
       request.limit ?? CODE_COLLAB_DIFF_BLOB_LIMITS.manifestPaths,
       CODE_COLLAB_DIFF_BLOB_LIMITS.manifestPaths
     );
-    while (offset < page.paths.length && entries.length < limit) {
-      const file = page.paths[offset];
-      if (!file) break;
-      const parsedPath = decodeSessionFilePath(file.path);
-      const fileRoute = await this.routeFileRoot({
-        ...request,
-        path: parsedPath?.relativePath ?? file.path,
-        ...(parsedPath && parsedPath.rootId !== 'main' ? { rootId: parsedPath.rootId } : {}),
-      });
-      const service = fileRoute?.service ?? this;
-      const resolved = await service.resolveRequestPath(
-        request.sessionId as SessionId,
-        fileRoute?.path ?? file.path
-      );
-      const rootId = decodeSessionFilePath(file.path)?.rootId;
-      const pinnedBase = rootId && rootId !== 'main' ? (page.rootBases?.[rootId] ?? page) : page;
-      let entry: CodeCollabDiffManifestEntry;
-      try {
-        try {
-          entry = await service.describeDiffFile(request, resolved, pinnedBase, context);
-        } catch (error) {
-          // Retry only this file, against the same pinned base. A failed file
-          // must neither restart independent entries nor lose bounded stale recovery.
-          if (!isCodeCollabV2ServiceError(error) || error.code !== 'stale') throw error;
-          entry = await service.describeDiffFile(request, resolved, pinnedBase, context);
-        }
-      } catch (error) {
-        if (error instanceof DiffManifestUnavailableError && request.path !== undefined)
-          throw error;
-        // Session/workspace failures invalidate the comparison. A path refusal
-        // stays local to its file; containment checks still reject the unsafe read.
-        if (
-          isCodeCollabV2ServiceError(error) &&
-          ['session_not_found', 'workspace_root_unavailable'].includes(error.code)
-        )
-          throw error;
-        entry = {
-          path: file.path,
-          status: 'unavailable',
-          base: null,
-          head: null,
-          error: {
-            status: 'error',
-            code: isCodeCollabV2ServiceError(error) ? error.code : 'transient_io',
-            message:
-              error instanceof DiffManifestUnavailableError
-                ? error.reason
-                : isCodeCollabV2ServiceError(error)
-                  ? error.message
-                  : 'Could not read this file’s diff.',
-          },
+    const maxRawBytes = Math.min(
+      this.deps.maxRawTextBytes ?? CODE_COLLAB_DIFF_BLOB_LIMITS.maxRawBytes,
+      CODE_COLLAB_DIFF_BLOB_LIMITS.maxRawBytes
+    );
+    const slice = page.paths.slice(offset, Math.min(page.paths.length, offset + limit));
+
+    type ResolvedManifestSliceItem =
+      | { readonly ok: false; readonly fatalError: unknown }
+      | {
+          readonly ok: true;
+          readonly file: (typeof slice)[number];
+          readonly service: CodeCollabV2Service;
+          readonly resolved: ResolvedPath;
+          readonly pinnedBase: { base: string; memberBases?: Readonly<Record<string, string>> };
+          readonly gitTarget?: {
+            readonly repository: string;
+            readonly base: string;
+            readonly filePath: string;
+            readonly groupKey: string;
+          };
         };
+
+    const resolvedItems: ResolvedManifestSliceItem[] = await mapWithConcurrency(
+      slice,
+      8,
+      async (file): Promise<ResolvedManifestSliceItem> => {
+        try {
+          const parsedPath = decodeSessionFilePath(file.path);
+          const fileRoute = await this.routeFileRoot({
+            ...request,
+            path: parsedPath?.relativePath ?? file.path,
+            ...(parsedPath && parsedPath.rootId !== 'main' ? { rootId: parsedPath.rootId } : {}),
+          });
+          const service = fileRoute?.service ?? this;
+          const resolved = await service.resolveRequestPath(
+            request.sessionId as SessionId,
+            fileRoute?.path ?? file.path
+          );
+          const rootId = parsedPath?.rootId;
+          const pinnedBase =
+            rootId && rootId !== 'main' ? (page.rootBases?.[rootId] ?? page) : page;
+          let gitTarget:
+            | {
+                readonly repository: string;
+                readonly base: string;
+                readonly filePath: string;
+                readonly groupKey: string;
+              }
+            | undefined;
+          if (request.turnId === undefined && pinnedBase.base !== 'diff-store') {
+            if (resolved.projectRun) {
+              const match = resolveSessionFilePath(
+                Object.entries(resolved.projectRun.members).map(([id, m]) => ({
+                  id,
+                  absolutePath: path.join(resolved.workspaceRoot, m.path),
+                })),
+                resolved.absolutePath
+              );
+              const member =
+                match &&
+                resolved.projectRun.members[
+                  match.rootId as keyof typeof resolved.projectRun.members
+                ];
+              if (match && member) {
+                try {
+                  const repository = await resolveProjectGitDirectory(
+                    resolved.workspaceRoot,
+                    member.path
+                  );
+                  const base = pinnedBase.memberBases?.[member.path] ?? 'HEAD';
+                  gitTarget = {
+                    repository,
+                    base,
+                    filePath: match.relativePath,
+                    groupKey: `${repository}\0${base}`,
+                  };
+                } catch {
+                  // Isolate per-member directory failures to describeDiffFile's per-file boundary.
+                }
+              }
+            } else {
+              gitTarget = {
+                repository: resolved.workspaceRoot,
+                base: pinnedBase.base,
+                filePath: resolved.workspacePath,
+                groupKey: `${resolved.workspaceRoot}\0${pinnedBase.base}`,
+              };
+            }
+          }
+          return { ok: true, file, service, resolved, pinnedBase, gitTarget };
+        } catch (error) {
+          return { ok: false, fatalError: error };
+        }
       }
-      entry.path = file.path;
-      entry = {
-        ...entry,
-        ...(file.add === undefined ? {} : { add: file.add }),
-        ...(file.del === undefined ? {} : { del: file.del }),
-      };
+    );
+
+    const gitGroups = new Map<
+      string,
+      {
+        readonly repository: string;
+        readonly base: string;
+        readonly service: CodeCollabV2Service;
+        readonly paths: string[];
+      }
+    >();
+    for (const item of resolvedItems) {
+      if (!item.ok || !item.gitTarget) continue;
+      let group = gitGroups.get(item.gitTarget.groupKey);
+      if (!group) {
+        group = {
+          repository: item.gitTarget.repository,
+          base: item.gitTarget.base,
+          service: item.service,
+          paths: [],
+        };
+        gitGroups.set(item.gitTarget.groupKey, group);
+      }
+      group.paths.push(item.gitTarget.filePath);
+    }
+
+    const batchedGitBlobsByGroup = new Map<string, Map<string, BatchedGitTreeEntry>>();
+    if (gitGroups.size > 0) {
+      await Promise.all(
+        [...gitGroups.entries()].map(async ([groupKey, group]) => {
+          const batched = await batchReadGitBaseBlobs({
+            repository: group.repository,
+            base: group.base,
+            paths: group.paths,
+            maxRawBytes,
+            getCachedBlob: (oid) =>
+              group.service.diffBlobs.getBuffer(request.sessionId, `git:${oid}`),
+          });
+          if (batched) {
+            batchedGitBlobsByGroup.set(groupKey, batched);
+          }
+        })
+      );
+    }
+
+    type DescribedManifestItem =
+      | { readonly ok: false; readonly fatalError: unknown }
+      | { readonly ok: true; readonly entry: CodeCollabDiffManifestEntry };
+
+    const describedItems: DescribedManifestItem[] = await mapWithConcurrency(
+      resolvedItems,
+      8,
+      async (item): Promise<DescribedManifestItem> => {
+        if (!item.ok) return item;
+        const { file, service, resolved, pinnedBase, gitTarget } = item;
+        const preloadedGit = gitTarget
+          ? {
+              target: {
+                repository: gitTarget.repository,
+                base: gitTarget.base,
+                path: gitTarget.filePath,
+              },
+              entry: batchedGitBlobsByGroup.get(gitTarget.groupKey)?.get(gitTarget.filePath),
+            }
+          : undefined;
+        let entry: CodeCollabDiffManifestEntry;
+        try {
+          try {
+            entry = await service.describeDiffFile(
+              request,
+              resolved,
+              pinnedBase,
+              context,
+              preloadedGit
+            );
+          } catch (error) {
+            // Retry only this file, against the same pinned base. A failed file
+            // must neither restart independent entries nor lose bounded stale recovery.
+            if (!isCodeCollabV2ServiceError(error) || error.code !== 'stale') throw error;
+            entry = await service.describeDiffFile(request, resolved, pinnedBase, context);
+          }
+        } catch (error) {
+          if (error instanceof DiffManifestUnavailableError && request.path !== undefined) {
+            return { ok: false, fatalError: error };
+          }
+          // Session/workspace failures invalidate the comparison. A path refusal
+          // stays local to its file; containment checks still reject the unsafe read.
+          if (
+            isCodeCollabV2ServiceError(error) &&
+            ['session_not_found', 'workspace_root_unavailable'].includes(error.code)
+          ) {
+            return { ok: false, fatalError: error };
+          }
+          entry = {
+            path: file.path,
+            status: 'unavailable',
+            base: null,
+            head: null,
+            error: {
+              status: 'error',
+              code: isCodeCollabV2ServiceError(error) ? error.code : 'transient_io',
+              message:
+                error instanceof DiffManifestUnavailableError
+                  ? error.reason
+                  : isCodeCollabV2ServiceError(error)
+                    ? error.message
+                    : 'Could not read this file’s diff.',
+            },
+          };
+        }
+        entry.path = file.path;
+        entry = {
+          ...entry,
+          ...(file.add === undefined ? {} : { add: file.add }),
+          ...(file.del === undefined ? {} : { del: file.del }),
+        };
+        return { ok: true, entry };
+      }
+    );
+
+    for (const described of describedItems) {
+      if (!described.ok) {
+        throw described.fatalError;
+      }
+      let entry = described.entry;
       const nextCursor = offset + 1 < page.paths.length ? `${pageId}:${offset + 1}` : null;
       const candidate = {
         status: 'ok' as const,
@@ -1568,7 +1806,11 @@ export class CodeCollabV2Service {
     request: CodeCollabOpenDiffManifestRequest,
     resolved: ResolvedPath,
     page: { base: string; memberBases?: Readonly<Record<string, string>> },
-    context: CodeCollabDiffReadContext
+    context: CodeCollabDiffReadContext,
+    preloadedGit?: {
+      readonly target: GitDiffComparison;
+      readonly entry?: BatchedGitTreeEntry;
+    }
   ): Promise<CodeCollabDiffManifestEntry> {
     const maxRawBytes = Math.min(
       this.deps.maxRawTextBytes ?? CODE_COLLAB_DIFF_BLOB_LIMITS.maxRawBytes,
@@ -1620,10 +1862,14 @@ export class CodeCollabV2Service {
       let bytes: Buffer;
       let key: CodeCollabDiffBlobKey;
       if (side === 'old') {
-        let repository = resolved.workspaceRoot;
-        let filePath = resolved.workspacePath;
-        let base = page.base;
-        if (resolved.projectRun) {
+        let repository: string;
+        let filePath: string;
+        let base: string;
+        if (preloadedGit) {
+          repository = preloadedGit.target.repository;
+          filePath = preloadedGit.target.path;
+          base = preloadedGit.target.base;
+        } else if (resolved.projectRun) {
           const match = resolveSessionFilePath(
             Object.entries(resolved.projectRun.members).map(([id, m]) => ({
               id,
@@ -1639,36 +1885,73 @@ export class CodeCollabV2Service {
           repository = await resolveProjectGitDirectory(resolved.workspaceRoot, member.path);
           filePath = match.relativePath;
           base = page.memberBases?.[member.path] ?? 'HEAD';
+        } else {
+          repository = resolved.workspaceRoot;
+          filePath = resolved.workspacePath;
+          base = page.base;
         }
         gitComparison = { repository, base, path: filePath };
-        const tree = await runGit(repository, [
-          '--literal-pathspecs',
-          'ls-tree',
-          '-z',
-          base,
-          '--',
-          filePath,
-        ]);
-        if (!tree.ok) throw new CodeCollabV2ServiceError('stale', 'Git tree is unavailable.');
-        const row = tree.stdout.split('\0').find((row) => row.endsWith(`\t${filePath}`));
-        if (!row) return { status: 'missing', blob: null };
-        const [mode, type, oid] = row.slice(0, row.indexOf('\t')).split(' ');
-        // Gitlinks may reference commits absent from the superproject. Symlinks
-        // and trees are also unsupported snapshots, regardless of their contents.
-        if (type !== 'blob' || mode === '120000') return { status: 'binary', blob: null };
-        if (!oid || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(oid))
-          throw new CodeCollabV2ServiceError('stale', 'Git blob is unavailable.');
-        const size = await runGit(repository, ['cat-file', '-s', oid]);
-        if (!size.ok) throw new CodeCollabV2ServiceError('stale', 'Git blob disappeared.');
-        if (Number(size.stdout.trim()) > maxRawBytes) return { status: 'too_large', blob: null };
-        const result = await runGitBuffer(repository, ['cat-file', 'blob', oid], maxRawBytes + 1);
-        if (!result.ok) throw new CodeCollabV2ServiceError('stale', 'Git blob could not be read.');
-        bytes = result.stdout;
-        key = `git:${oid}`;
-        source = { kind: 'git', repository, oid };
+        const preloadedGitBase = preloadedGit?.entry;
+        if (preloadedGitBase !== undefined) {
+          if (preloadedGitBase.status === 'missing') return { status: 'missing', blob: null };
+          if (preloadedGitBase.status === 'binary') return { status: 'binary', blob: null };
+          if (preloadedGitBase.status === 'too_large') return { status: 'too_large', blob: null };
+          if (preloadedGitBase.status === 'blob') {
+            bytes = preloadedGitBase.bytes;
+          } else {
+            const result = await runGitBuffer(
+              repository,
+              ['cat-file', 'blob', preloadedGitBase.oid],
+              maxRawBytes + 1
+            );
+            if (!result.ok)
+              throw new CodeCollabV2ServiceError('stale', 'Git blob could not be read.');
+            bytes = result.stdout;
+          }
+          key = `git:${preloadedGitBase.oid}`;
+          source = { kind: 'git', repository, oid: preloadedGitBase.oid };
+        } else {
+          const tree = await runGit(repository, [
+            '--literal-pathspecs',
+            'ls-tree',
+            '-z',
+            base,
+            '--',
+            filePath,
+          ]);
+          if (!tree.ok) throw new CodeCollabV2ServiceError('stale', 'Git tree is unavailable.');
+          const row = tree.stdout.split('\0').find((row) => row.endsWith(`\t${filePath}`));
+          if (!row) return { status: 'missing', blob: null };
+          const [mode, type, oid] = row.slice(0, row.indexOf('\t')).split(' ');
+          // Gitlinks may reference commits absent from the superproject. Symlinks
+          // and trees are also unsupported snapshots, regardless of their contents.
+          if (type !== 'blob' || mode === '120000') return { status: 'binary', blob: null };
+          if (!oid || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(oid))
+            throw new CodeCollabV2ServiceError('stale', 'Git blob is unavailable.');
+          const cached = this.diffBlobs.getBuffer(request.sessionId, `git:${oid}`);
+          if (cached !== undefined) {
+            bytes = cached;
+          } else {
+            const size = await runGit(repository, ['cat-file', '-s', oid]);
+            if (!size.ok) throw new CodeCollabV2ServiceError('stale', 'Git blob disappeared.');
+            if (Number(size.stdout.trim()) > maxRawBytes)
+              return { status: 'too_large', blob: null };
+            const result = await runGitBuffer(
+              repository,
+              ['cat-file', 'blob', oid],
+              maxRawBytes + 1
+            );
+            if (!result.ok)
+              throw new CodeCollabV2ServiceError('stale', 'Git blob could not be read.');
+            bytes = result.stdout;
+          }
+          key = `git:${oid}`;
+          source = { kind: 'git', repository, oid };
+        }
       } else {
         try {
-          bytes = Buffer.from((await stableReadFile(resolved, maxRawBytes)).bytes);
+          const read = await stableReadFile(resolved, maxRawBytes);
+          bytes = Buffer.from(read.bytes.buffer, read.bytes.byteOffset, read.bytes.byteLength);
         } catch (error) {
           if (
             errorCode(error) === 'ENOENT' ||
@@ -1706,13 +1989,12 @@ export class CodeCollabV2Service {
       if (source.kind !== 'disk') this.diffBlobs.putBuffer(request.sessionId, key, bytes);
       return {
         status: 'ok',
-        digest: digestBytes(bytes),
+        digest: side === 'new' ? key : digestBytes(bytes),
         bytes,
         blob: { key, rawBytes: bytes.length, format },
       };
     };
-    const base = await describe('old');
-    const head = await describe('new');
+    const [base, head] = await Promise.all([describe('old'), describe('new')]);
     let status: CodeCollabDiffManifestEntry['status'] =
       base.status === 'too_large' || head.status === 'too_large'
         ? 'too_large'
@@ -1737,14 +2019,15 @@ export class CodeCollabV2Service {
       }
       if (comparison === 'changed') status = 'ok';
     }
+    const fileKey = this.fileKey(resolved.workspacePath);
     const entry: CodeCollabDiffManifestEntry = {
       path: resolved.workspacePath,
       status,
       base: base.blob,
       head: head.blob,
-      version: this.publishedDiffGenerations.get(resolved.ownerSessionId)?.[
-        this.fileKey(resolved.workspacePath)
-      ],
+      version:
+        this.deps.getPublishedDiffGeneration?.(resolved.ownerSessionId, fileKey) ??
+        this.getPublishedDiffGeneration(resolved.ownerSessionId, fileKey),
     };
     if (status !== 'ok') {
       if (status !== 'not_changed') {
@@ -1767,22 +2050,25 @@ export class CodeCollabV2Service {
                 (await this.readDiffBlobBytes(request.sessionId, side.blob.key, resolved))
             )
           : '';
-      const patch = createTwoFilesPatch(
-        resolved.workspacePath,
-        resolved.workspacePath,
-        await load(base),
-        await load(head),
-        undefined,
-        undefined,
-        { context: 3, maxEditLength: 600 }
-      );
-      // Bound computation as well as wire bytes for large wholesale rewrites.
-      // A hunk budget limits this representation, not availability of valid blobs.
-      if (
-        patch !== undefined &&
-        Buffer.byteLength(patch) <= CODE_COLLAB_DIFF_BLOB_LIMITS.maxPatchBytes
-      )
-        entry.hunks = patch;
+      const [oldText, newText] = await Promise.all([load(base), load(head)]);
+      if (countTextLines(oldText) + countTextLines(newText) <= 200_000) {
+        const patch = createTwoFilesPatch(
+          resolved.workspacePath,
+          resolved.workspacePath,
+          oldText,
+          newText,
+          undefined,
+          undefined,
+          { context: 3, maxEditLength: 600 }
+        );
+        // Bound computation as well as wire bytes for large wholesale rewrites.
+        // A hunk budget limits this representation, not availability of valid blobs.
+        if (
+          patch !== undefined &&
+          Buffer.byteLength(patch) <= CODE_COLLAB_DIFF_BLOB_LIMITS.maxPatchBytes
+        )
+          entry.hunks = patch;
+      }
     }
     return entry;
   }
@@ -1849,6 +2135,14 @@ export class CodeCollabV2Service {
       );
     }
     return handle;
+  }
+
+  /** Only the internal v3 adapter supplies keys from its isolated manifest registry. */
+  async readManifestSide(sessionId: string, key: CodeCollabDiffBlobKey) {
+    if (!this.deps.readOnly || !this.deps.allowManifestPath)
+      throw new Error('Read-only manifest required');
+    const root = await this.resolveRequestDirectoryPath(sessionId as SessionId, '.');
+    return this.readDiffBlobBytes(sessionId, key, root);
   }
 
   private async readDiffBlobBytes(
@@ -2067,9 +2361,25 @@ export class CodeCollabV2Service {
     const entries: CodeCollabV2AllChangesDiffEntry[] = [];
     let truncated = false;
     let usedBudget = 0;
+    let budgetExhausted = false;
+
+    const batchedGitBase =
+      resolvedBase.kind === 'git' && orderedPaths.length > 1
+        ? await batchReadGitBaseBlobs({
+            repository: root.workspaceRoot,
+            base: resolvedBase.commit,
+            paths: orderedPaths.slice(0, 64),
+            maxRawBytes: maxRawTextBytes,
+          })
+        : null;
 
     for (const workspacePath of orderedPaths) {
       const stats = allChangesValueStats(allChanges[workspacePath]);
+      if (budgetExhausted) {
+        entries.push({ status: 'deferred', path: workspacePath, ...stats });
+        truncated = true;
+        continue;
+      }
       const fileResolved: ResolvedPath = {
         ownerSessionId: root.ownerSessionId,
         projectRun: root.projectRun,
@@ -2085,15 +2395,25 @@ export class CodeCollabV2Service {
         truncated = true;
         continue;
       }
+      const preloadedBase =
+        resolvedBase.kind === 'git' ? batchedGitBase?.get(workspacePath) : undefined;
       const [oldSnapshot, newSnapshot] = cachedSnapshots
         ? ([
             { status: 'ready', snapshot: cachedSnapshots.oldSnapshot },
             { status: 'ready', snapshot: cachedSnapshots.newSnapshot },
           ] as const)
         : await Promise.all([
-            this.resolveCurrentDiffBaseSnapshot(fileResolved, resolvedBase, {
-              allowDiffStoreFallback: request.scope !== 'uncommitted',
-            }),
+            preloadedBase !== undefined && resolvedBase.kind === 'git'
+              ? batchedGitEntryToDiffSnapshot(
+                  root.workspaceRoot,
+                  resolvedBase.commit,
+                  workspacePath,
+                  preloadedBase,
+                  maxRawTextBytes
+                )
+              : this.resolveCurrentDiffBaseSnapshot(fileResolved, resolvedBase, {
+                  allowDiffStoreFallback: request.scope !== 'uncommitted',
+                }),
             readCurrentDiffSnapshot(fileResolved, maxRawTextBytes),
           ]);
       if (oldSnapshot.status === 'unavailable' || newSnapshot.status === 'unavailable') {
@@ -2133,15 +2453,23 @@ export class CodeCollabV2Service {
       const newEncoded = await this.encodeDiffSnapshot(newSnapshot.snapshot, workspacePath);
       const entryBytes =
         encodedDiffSnapshotWireBytes(oldEncoded) + encodedDiffSnapshotWireBytes(newEncoded);
-      if (
-        entryBytes > limits.perFileMaxCompressedBytes ||
-        usedBudget + entryBytes > limits.responseBudgetCompressedBytes
-      ) {
+      if (entryBytes > limits.perFileMaxCompressedBytes) {
         entries.push({ status: 'deferred', path: workspacePath, ...stats });
         truncated = true;
         continue;
       }
+      if (usedBudget + entryBytes > limits.responseBudgetCompressedBytes) {
+        entries.push({ status: 'deferred', path: workspacePath, ...stats });
+        truncated = true;
+        if (workspacePath !== focusPath) {
+          budgetExhausted = true;
+        }
+        continue;
+      }
       usedBudget += entryBytes;
+      if (usedBudget >= limits.responseBudgetCompressedBytes) {
+        budgetExhausted = true;
+      }
       entries.push({
         status: 'ok',
         path: workspacePath,
@@ -2979,6 +3307,7 @@ export class CodeCollabV2Service {
         return;
       }
     }
+    this.searchCache.invalidateRoot(watchRoot);
     const resolved = await this.resolveRequestDirectoryPath(
       ownerSessionId,
       ROOT_DIRECTORY_REQUEST_PATH
@@ -3311,16 +3640,36 @@ export class CodeCollabV2Service {
     const paths = Object.entries(fileIndex)
       .filter(([, value]) => value !== true && 'change' in value && value.change !== undefined)
       .map(([filePath]) => filePath);
+    if (paths.length === 0) return {};
+    const workspace = await this.deps.resolveWorkspace(ownerSessionId);
+    if (!workspace.ok) {
+      return Object.fromEntries(paths.map((filePath) => [filePath, workspace.code]));
+    }
+    const canonicalRoot = await realpath(path.resolve(workspace.workspaceRoot)).catch(() => null);
+    if (!canonicalRoot) {
+      return Object.fromEntries(paths.map((filePath) => [filePath, 'unavailable']));
+    }
+    const canonicalPrefix = canonicalRoot.endsWith(path.sep)
+      ? canonicalRoot
+      : `${canonicalRoot}${path.sep}`;
     return Object.fromEntries(
-      await mapWithConcurrency(paths, 4, async (filePath) => {
+      await mapWithConcurrency(paths, 16, async (filePath) => {
         try {
-          const resolved = await this.resolveRequestPath(ownerSessionId, filePath);
           let disk: string;
-          try {
-            const info = await lstat(resolved.absolutePath, { bigint: true });
-            disk = [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
-          } catch (error) {
-            disk = errorCode(error) ?? 'unavailable';
+          if (!isSafeProjectPath(filePath)) {
+            disk = 'invalid_path';
+          } else {
+            const absolutePath = path.resolve(canonicalRoot, filePath);
+            if (absolutePath !== canonicalRoot && !absolutePath.startsWith(canonicalPrefix)) {
+              disk = 'invalid_path';
+            } else {
+              try {
+                const info = await lstat(absolutePath, { bigint: true });
+                disk = [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+              } catch (error) {
+                disk = errorCode(error) ?? 'unavailable';
+              }
+            }
           }
           // Retention can move a non-Git earliest-old base while disk and line counts stay equal.
           const stored = nonGit
@@ -3331,7 +3680,7 @@ export class CodeCollabV2Service {
                 maxRawBytes: CODE_COLLAB_DIFF_BLOB_LIMITS.maxRawBytes,
               })
             : undefined;
-          // Metadata is deliberately private; only opaque generations enter Flock.
+          // Only opaque generations leave the daemon in Diff manifests.
           const base =
             stored?.status === 'ready'
               ? (stored.snapshot?.hash ?? 'missing')
@@ -3360,7 +3709,6 @@ export class CodeCollabV2Service {
   ): Promise<void> {
     const startedAtMs = metrics.startedAtMs ?? Date.now();
     const publishFileIndex = this.deps.publishFileIndex;
-    const publishFileIndexSignal = this.deps.publishFileIndexSignal;
     if (!publishFileIndex) {
       return;
     }
@@ -3407,49 +3755,36 @@ export class CodeCollabV2Service {
     this.publishedStateByOwnerSessionId.set(ownerSessionId, nextPublishedState);
     const publishStartedAtMs = Date.now();
     try {
-      let publishResult: CodeCollabV2FileIndexPublishResult | void;
-      try {
-        options.signal?.throwIfAborted();
-        publishResult = await waitForCodeCollabTask(
-          publishFileIndex({
-            signal: options.signal,
-            ownerSessionId,
-            fileIndex,
-            resetDiffGenerations,
-            bumpDiffPaths,
-            ...stats,
-            persistAllChangesDiffStats: options.persistAllChangesDiffStats === true,
-            updatedAtMs,
-            reconcileRemote: options.forcePublish === true || previous === undefined,
-          }),
-          options.signal
-        );
-        if (publishResult?.generations)
-          this.publishedDiffGenerations.set(ownerSessionId, publishResult.generations);
-      } catch (error) {
-        if (error instanceof CodeCollabFileIndexChangedPublishError || options.signal?.aborted) {
-          this.pendingFileIndexSignalByOwnerSessionId.add(ownerSessionId);
-        }
-        throw error;
-      }
       options.signal?.throwIfAborted();
-      const shouldPublishSignal =
-        publishResult?.changed !== false ||
-        sameFileIndex !== true ||
-        this.pendingFileIndexSignalByOwnerSessionId.has(ownerSessionId);
-      if (publishFileIndexSignal && shouldPublishSignal) {
-        this.pendingFileIndexSignalByOwnerSessionId.add(ownerSessionId);
-        await waitForCodeCollabTask(
-          publishFileIndexSignal({
-            ownerSessionId,
-            updatedAtMs,
-            signal: options.signal,
-          }),
-          options.signal
-        );
-        options.signal?.throwIfAborted();
-        this.pendingFileIndexSignalByOwnerSessionId.delete(ownerSessionId);
+      await waitForCodeCollabTask(
+        publishFileIndex({
+          signal: options.signal,
+          ownerSessionId,
+          fileIndex,
+          resetDiffGenerations,
+          bumpDiffPaths,
+          ...stats,
+          persistAllChangesDiffStats: options.persistAllChangesDiffStats === true,
+          updatedAtMs,
+        }),
+        options.signal
+      );
+      options.signal?.throwIfAborted();
+      const prior = this.publishedDiffGenerations.get(ownerSessionId);
+      const bumped = new Set(bumpDiffPaths);
+      const generations: Record<string, string> = Object.create(null);
+      for (const [path, row] of Object.entries(fileIndex)) {
+        if (row === true || !('change' in row) || row.change === undefined) continue;
+        generations[path] =
+          previous &&
+          !resetDiffGenerations &&
+          !bumped.has(path) &&
+          prior?.[path] &&
+          codeCollabFileIndexValuesEqual(previous.fileIndex[path], row)
+            ? prior[path]
+            : randomUUID();
       }
+      this.publishedDiffGenerations.set(ownerSessionId, generations);
       const publishMs = Date.now() - publishStartedAtMs;
       this.logger.info(
         `[code-collab] file-index publish completed ownerSessionId=${ownerSessionId} paths=${pathCount} durationMs=${
@@ -3863,7 +4198,7 @@ function decodeUtf8(bytes: Uint8Array): string {
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
 }
 
-function detectTextFormat(bytes: Uint8Array): CodeCollabV2TextFormat {
+export function detectTextFormat(bytes: Uint8Array): CodeCollabV2TextFormat {
   return {
     encoding: 'utf8',
     bom: bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf,
@@ -3872,13 +4207,25 @@ function detectTextFormat(bytes: Uint8Array): CodeCollabV2TextFormat {
 }
 
 function detectEol(text: string): CodeCollabV2TextFormat['eol'] {
-  const crlfCount = text.match(/\r\n/gu)?.length ?? 0;
-  const withoutCrlf = text.replace(/\r\n/gu, '');
-  const lfCount = withoutCrlf.match(/\n/gu)?.length ?? 0;
-  const crCount = withoutCrlf.match(/\r/gu)?.length ?? 0;
-  if (crCount > 0 || (crlfCount > 0 && lfCount > 0)) return 'mixed';
-  if (crlfCount > 0) return 'crlf';
-  if (lfCount > 0) return 'lf';
+  let hasCrlf = false;
+  let hasLf = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 13) {
+      if (index + 1 < text.length && text.charCodeAt(index + 1) === 10) {
+        hasCrlf = true;
+        index += 1;
+        if (hasLf) return 'mixed';
+      } else {
+        return 'mixed';
+      }
+    } else if (code === 10) {
+      hasLf = true;
+      if (hasCrlf) return 'mixed';
+    }
+  }
+  if (hasCrlf) return 'crlf';
+  if (hasLf) return 'lf';
   return 'unknown';
 }
 
@@ -4396,6 +4743,45 @@ function toDiffManifestBase(resolvedBase: ResolvedWorkspaceDiffBase): DiffManife
     memberBases: undefined,
     unavailableReason: undefined,
   };
+}
+
+async function batchedGitEntryToDiffSnapshot(
+  workspaceRoot: string,
+  baseCommit: string,
+  workspacePath: string,
+  entry: BatchedGitTreeEntry,
+  maxBytes: number
+): Promise<
+  | {
+      readonly status: 'ready';
+      readonly snapshot: InternalDiffSnapshot;
+      readonly gitComparison: GitDiffComparison;
+    }
+  | { readonly status: 'unavailable' }
+> {
+  const ready = (snapshot: InternalDiffSnapshot) => ({
+    status: 'ready' as const,
+    snapshot,
+    gitComparison: { repository: workspaceRoot, base: baseCommit, path: workspacePath },
+  });
+  if (entry.status === 'missing') return ready({ kind: 'missing' });
+  if (entry.status === 'binary') return ready({ kind: 'binary' });
+  if (entry.status === 'too_large') return ready({ kind: 'too_large' });
+  let bytes: Buffer;
+  if (entry.status === 'blob') {
+    bytes = entry.bytes;
+  } else {
+    const result = await runGitBuffer(workspaceRoot, ['cat-file', 'blob', entry.oid], maxBytes + 1);
+    if (!result.ok) return { status: 'unavailable' };
+    bytes = result.stdout;
+  }
+  if (bytes.byteLength > maxBytes) return ready({ kind: 'too_large' });
+  if (hasBinaryNul(bytes)) return ready({ kind: 'binary' });
+  try {
+    return ready({ kind: 'text', text: decodeUtf8(bytes) });
+  } catch {
+    return ready({ kind: 'binary' });
+  }
 }
 
 async function readGitBaseDiffSnapshot(

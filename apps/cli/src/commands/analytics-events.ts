@@ -10,7 +10,8 @@
  * The upload boundary retains registered names and a process-scoped identifier.
  */
 
-import { captureCli } from '@/lib/analytics/posthog';
+import { captureCli, isCliAnalyticsEnabled } from '@/lib/analytics/posthog';
+import { getServerNow } from '@lody/shared';
 
 type Props = Record<string, unknown> | undefined;
 
@@ -53,6 +54,30 @@ export function captureCliActiveUser(properties?: Props, opts?: { distinctId?: s
     { active_context: 'cli_agent_service', ...properties },
     { tier: 'A', distinctId: opts?.distinctId }
   );
+}
+
+export function utcDayKey(timestampMs: number): string {
+  return new Date(timestampMs).toISOString().slice(0, 10);
+}
+
+/**
+ * Emits at most one `app/active` event per UTC day while CLI analytics is enabled.
+ * Long-running daemons invoke this on startup and when active sessions cross midnight.
+ */
+export function createCliDailyActiveTracker(now: () => number = getServerNow): {
+  recordIfNewDay: (properties?: Props) => boolean;
+} {
+  let lastRecordedUtcDay: string | null = null;
+  return {
+    recordIfNewDay(properties?: Props): boolean {
+      if (!isCliAnalyticsEnabled()) return false;
+      const day = utcDayKey(now());
+      if (day === lastRecordedUtcDay) return false;
+      lastRecordedUtcDay = day;
+      captureCliActiveUser(properties);
+      return true;
+    },
+  };
 }
 
 /**

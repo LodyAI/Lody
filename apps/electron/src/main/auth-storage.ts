@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { copyFileSync, renameSync } from 'node:fs'
+import { classifySafeStorageFailure } from './safe-storage-classification'
 
 // The desktop auth store (`userData/config.json`) only caches Better Auth
 // credentials; the durable identity lives on the server. A value in it that can
@@ -56,9 +57,16 @@ export function createRecoveringAuthStorage(
         verified.set(key, value)
         return value
       } catch (error) {
-        // The OS key that encrypted this value is gone (for example a replaced
-        // Windows `Local State` key or a profile moved to another machine).
-        // Every request would otherwise throw before reaching the network.
+        // A temporarily locked OS keychain or user-denied prompt must not destroy
+        // stored credentials; only definite ciphertext corruption drops the entry.
+        if (
+          classifySafeStorageFailure({
+            error,
+            available: () => cipher.isEncryptionAvailable(),
+            value
+          }) !== 'corrupt'
+        )
+          return null
         const backupPath = backup(backend.path)
         backend.delete(key)
         verified.delete(key)
@@ -105,19 +113,21 @@ const OFFLINE_IDENTITY_KEY = 'lody-e2ee.offline-identity'
 export type OfflineAuthIdentityStore = Pick<AuthStorageBackend, 'get' | 'set' | 'delete'>
 export function makeOfflineAuthIdentityCache(store: OfflineAuthIdentityStore) {
   const tokenHash = (token: string) => createHash('sha256').update(token).digest('hex')
+  const rawToken = (token: string) =>
+    token.includes('.') ? token.slice(0, token.lastIndexOf('.')) : token
   return {
     remember(token: string, userId: string): void {
       if (!token || !userId) return
-      store.set(OFFLINE_IDENTITY_KEY, { tokenHash: tokenHash(token), userId })
+      store.set(OFFLINE_IDENTITY_KEY, { tokenHash: tokenHash(rawToken(token)), userId })
     },
     read(token: string | null): string | null {
       if (!token) return null
       const value = store.get(OFFLINE_IDENTITY_KEY)
       if (typeof value !== 'object' || value === null) return null
       const record = value as { tokenHash?: unknown; userId?: unknown }
-      return record.tokenHash === tokenHash(token) &&
-        typeof record.userId === 'string' &&
-        record.userId.length > 0
+      const matches =
+        record.tokenHash === tokenHash(rawToken(token)) || record.tokenHash === tokenHash(token)
+      return matches && typeof record.userId === 'string' && record.userId.length > 0
         ? record.userId
         : null
     },

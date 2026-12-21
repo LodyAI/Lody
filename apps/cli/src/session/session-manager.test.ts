@@ -34,6 +34,10 @@ import {
 } from './worktree/worktree-manager';
 import { createLocalCloudPort } from '@lody/platform';
 import * as codexProfiles from '../agent/codex-profile-store';
+import * as agentProfiles from '../agent/agent-profile-store';
+import * as agentSetting from '../agent/setting';
+import { sessionMcpAuthRevisionsChanged } from '../agent/session-mcp-resolver';
+import { useTestDataDirectory } from '../../tests/temporary-installation';
 
 vi.mock('./worktree/worktree-setup-runner', () => ({
   runWorktreeSetup: vi.fn(async () => undefined),
@@ -106,8 +110,24 @@ describe('SessionManager agent archive (#1537)', () => {
       workspace,
       { cloudPort: createTestCloudPort(), syncAgentSessionArchive: sync }
     );
-    return { manager, meta, provider, cleaned: () => clean };
+    return { manager, meta, provider, workspace, cleaned: () => clean };
   }
+
+  it('does not archive the parent native session when archiving an unmaterialized deferred fork', async () => {
+    const sync = vi.fn(async () => 'native' as const);
+    const state = fixture(sync);
+    state.meta.acpSessionId = undefined;
+    state.meta.pendingAcpFork = {
+      sourceAcpSessionId: 'parent-native-thread' as ACPSessionId,
+      forkSessionTurnId: 'turn-1',
+    };
+    state.meta.isArchived = true;
+
+    const warning = await state.manager.syncNativeSessionArchive(sessionId, true);
+
+    expect(warning).toBeUndefined();
+    expect(sync).not.toHaveBeenCalled();
+  });
 
   it('keeps an independently archived native conversation archived on ordinary cold resume', async () => {
     let nativeArchived = true;
@@ -357,6 +377,186 @@ describe('SessionManager agent archive (#1537)', () => {
       ).resolves.toBeUndefined();
     }
   );
+
+  it('bounds concurrent native archive syncs, prioritizes restores, and aborts queued jobs on shutdown', async () => {
+    const metas = new Map<SessionId, SessionMeta>();
+    const makeMeta = (id: SessionId, isArchived: boolean): SessionMeta => ({
+      id,
+      machineId: 'machine-1' as MachineId,
+      userId: 'user-1',
+      agentConfigId: 'codex-provider' as AgentConfigId,
+      acpSessionId: `native-${id}` as ACPSessionId,
+      isArchived,
+      createdAt: '2026-07-21T00:00:00.000Z',
+    });
+    for (let i = 0; i < 8; i++) {
+      const id = `bulk-${i}` as SessionId;
+      metas.set(id, makeMeta(id, true));
+    }
+    const restoreId = 'restore-priority' as SessionId;
+    metas.set(restoreId, makeMeta(restoreId, false));
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const startedOrder: string[] = [];
+    const gates = new Map<string, ReturnType<typeof deferred<void>>>();
+
+    const state = fixture(async (input) => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      startedOrder.push(`${input.archived ? 'archive' : 'restore'}:${input.nativeSessionId}`);
+      const gate = deferred<void>();
+      gates.set(input.nativeSessionId, gate);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          if (input.signal?.aborted) {
+            reject(input.signal.reason ?? new Error('aborted'));
+            return;
+          }
+          const onAbort = () => reject(input.signal?.reason ?? new Error('aborted'));
+          input.signal?.addEventListener('abort', onAbort, { once: true });
+          void gate.promise.then(() => {
+            input.signal?.removeEventListener('abort', onAbort);
+            resolve();
+          });
+        });
+        return 'native';
+      } finally {
+        inFlight -= 1;
+      }
+    });
+
+    const restoreRead = deferred<void>();
+    vi.spyOn(state.workspace.repo, 'getDocMeta').mockImplementation(async (roomId) => {
+      const id = roomId.replace(/^session-/, '') as SessionId;
+      if (id === restoreId) restoreRead.resolve();
+      const meta = metas.get(id);
+      return meta ? { meta, deleted: false } : undefined;
+    });
+
+    // Launch 6 bulk archives simultaneously: only 4 should enter syncAgentSessionArchive.
+    const archives = Array.from({ length: 6 }, (_, i) =>
+      state.manager.archiveSession(`bulk-${i}` as SessionId)
+    );
+    await vi.waitFor(() => {
+      expect(startedOrder).toHaveLength(4);
+    });
+    expect(peakInFlight).toBe(4);
+
+    // Queue a restore behind the 2 waiting bulk archives; wait until it has entered the queue.
+    const restore = state.manager.syncNativeSessionArchive(restoreId, false);
+    await restoreRead.promise;
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    gates.get('native-bulk-0')!.resolve();
+    await vi.waitFor(() => {
+      expect(startedOrder).toHaveLength(5);
+    });
+    expect(startedOrder[4]).toBe(`restore:native-${restoreId}`);
+    expect(peakInFlight).toBe(4);
+
+    // Release the remaining active syncs, and verify shutdown aborts queued archives without starting them.
+    gates.get(`native-${restoreId}`)!.resolve();
+    await restore;
+    // Queue 2 more archives, then trigger shutdown while slots are full.
+    const extraArchives = [
+      state.manager.archiveSession('bulk-6' as SessionId),
+      state.manager.archiveSession('bulk-7' as SessionId),
+    ];
+    await state.manager.cleanUp({ keepWorkspaceDocumentOpen: true });
+    await Promise.all([...archives, ...extraArchives]);
+    // Queued bulk-6 and bulk-7 were aborted before ever spawning a native sync.
+    expect(startedOrder).not.toContain('archive:native-bulk-6');
+    expect(startedOrder).not.toContain('archive:native-bulk-7');
+  });
+
+  it('supersedes a queued archive for the same session when a restore arrives via observeArchiveChange', async () => {
+    const metas = new Map<SessionId, SessionMeta>();
+    for (let i = 0; i < 7; i++) {
+      const id = `same-${i}` as SessionId;
+      metas.set(id, {
+        id,
+        machineId: 'machine-1' as MachineId,
+        userId: 'user-1',
+        agentConfigId: 'codex-provider' as AgentConfigId,
+        acpSessionId: `native-${id}` as ACPSessionId,
+        isArchived: true,
+        createdAt: '2026-07-21T00:00:00.000Z',
+      });
+    }
+
+    const startedOrder: string[] = [];
+    const gates = new Map<string, ReturnType<typeof deferred<void>>>();
+
+    const state = fixture(async (input) => {
+      const key = `${input.archived ? 'archive' : 'restore'}:${input.nativeSessionId}`;
+      startedOrder.push(key);
+      const gate = deferred<void>();
+      gates.set(key, gate);
+      await new Promise<void>((resolve, reject) => {
+        if (input.signal?.aborted) {
+          reject(input.signal.reason ?? new Error('aborted'));
+          return;
+        }
+        const onAbort = () => reject(input.signal?.reason ?? new Error('aborted'));
+        input.signal?.addEventListener('abort', onAbort, { once: true });
+        void gate.promise.then(() => {
+          input.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        });
+      });
+      return 'native';
+    });
+
+    let restoreMetaReads = 0;
+    const restoreEnteringSync = deferred<void>();
+    vi.spyOn(state.workspace.repo, 'getDocMeta').mockImplementation(async (roomId) => {
+      const id = roomId.replace(/^session-/, '') as SessionId;
+      const meta = metas.get(id);
+      if (id === 'same-6' && meta && !meta.isArchived) {
+        restoreMetaReads += 1;
+        // 1st read: cleanArchivedSessionDoc; 2nd read: applyNativeSessionArchive(same-6, false).
+        if (restoreMetaReads >= 2) restoreEnteringSync.resolve();
+      }
+      return meta ? { meta, deleted: false } : undefined;
+    });
+
+    const reconcile = (id: SessionId) => async () => {
+      const meta = metas.get(id);
+      if (!meta) return;
+      if (meta.isArchived) await state.manager.archiveSession(id);
+      else await state.manager.syncNativeSessionArchive(id, false);
+    };
+
+    // Enqueue 7 archives via observeArchiveChange: 0..3 start, 4..6 queue.
+    const observations = Array.from({ length: 7 }, (_, i) => {
+      const id = `same-${i}` as SessionId;
+      return state.manager.observeArchiveChange(id, reconcile(id));
+    });
+    await vi.waitFor(() => {
+      expect(startedOrder).toHaveLength(4);
+    });
+
+    // Immediately restore same-6 while its archive is still queued at the back.
+    const targetId = 'same-6' as SessionId;
+    metas.get(targetId)!.isArchived = false;
+    const restoreObservation = state.manager.observeArchiveChange(targetId, reconcile(targetId));
+    await restoreEnteringSync.promise;
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+
+    // Free one slot: restore of same-6 must jump ahead of same-4 and same-5,
+    // and same-6's superseded archive must never spawn.
+    gates.get('archive:native-same-0')!.resolve();
+    await vi.waitFor(() => {
+      expect(startedOrder).toHaveLength(5);
+    });
+    expect(startedOrder[4]).toBe('restore:native-same-6');
+    expect(startedOrder).not.toContain('archive:native-same-6');
+
+    gates.get('restore:native-same-6')!.resolve();
+    await restoreObservation;
+    await state.manager.cleanUp({ keepWorkspaceDocumentOpen: true });
+    await Promise.allSettled(observations);
+  });
 });
 
 type FakeSessionDoc = {
@@ -657,8 +857,8 @@ describe('SessionManager Codex provider binding', () => {
       );
       const freezeProfile = async (config: SessionConfig) =>
         await (
-          manager as unknown as { freezeCodexProfile(config: SessionConfig): Promise<void> }
-        ).freezeCodexProfile(config);
+          manager as unknown as { freezeProfile(config: SessionConfig): Promise<void> }
+        ).freezeProfile(config);
       const restoredConfig = () =>
         createSessionConfig({
           sessionId: 'codex-restore' as SessionId,
@@ -679,9 +879,12 @@ describe('SessionManager Codex provider binding', () => {
       getProvider.mockResolvedValue(provider);
       const validConfig = restoredConfig();
       await freezeProfile(validConfig);
-      expect(validConfig.codexProfile).toMatchObject({
-        configId: provider.id,
-        profile: provider.codexAuth,
+      expect(validConfig.managedProfile).toMatchObject({
+        kind: 'codex-api-key',
+        profile: {
+          configId: provider.id,
+          profile: provider.codexAuth,
+        },
       });
       const profileFile = path.join(root, readyProfile.profile.profileId, 'profile.json');
       const original = readFileSync(profileFile, 'utf8');
@@ -701,6 +904,81 @@ describe('SessionManager Codex provider binding', () => {
       await expect(freezeProfile(restoredConfig())).rejects.toThrow('metadata could not be read');
       writeFileSync(profileFile, original);
       await expect(freezeProfile(restoredConfig())).resolves.toBeUndefined();
+    } finally {
+      storeSpy.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('freezes managed non-Codex agent profiles and fails closed when the account reference is missing', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'lody-agent-freeze-test-'));
+    const store = new agentProfiles.AgentProfileStore(root, async () => {});
+    const storeSpy = vi.spyOn(agentProfiles, 'getAgentProfileStore').mockReturnValue(store);
+    try {
+      const provider: AgentConfigMeta = {
+        id: 'claude-provider' as AgentConfigId,
+        machineId: 'machine-1' as MachineId,
+        name: 'Work Claude',
+        description: undefined,
+        cliType: 'builtin',
+        agentType: 'claude',
+        env: {},
+        accountProfile: {
+          mode: 'oauth',
+          profileId: '31f7f0f4-7491-4582-b8b8-4382ef379619',
+        },
+        profileSharedAssets: true,
+      };
+      const readyProfile = await store.resolve('workspace-1', provider, true);
+      if (!readyProfile) throw new Error('Expected a managed agent profile');
+      await store.markReady(readyProfile);
+
+      const workspaceDocument = createWorkspaceDocument(new Map());
+      const getProvider = vi.mocked(workspaceDocument.getAgentConfigById);
+      const manager = new SessionManager(
+        createLogger(),
+        'test-token',
+        'machine-1' as MachineId,
+        'workspace-1' as WorkspaceId,
+        workspaceDocument,
+        {
+          sessionSandboxFactory: async () => createNoopSessionSandbox(),
+          cloudPort: createTestCloudPort(),
+        }
+      );
+      const freezeProfile = async (config: SessionConfig) =>
+        await (
+          manager as unknown as { freezeProfile(config: SessionConfig): Promise<void> }
+        ).freezeProfile(config);
+      const restoredConfig = () =>
+        createSessionConfig({
+          sessionId: 'claude-restore' as SessionId,
+          agentCliType: 'builtin',
+          agentType: 'claude',
+          agentConfigId: provider.id,
+          accountProfile: provider.accountProfile,
+        });
+
+      getProvider.mockResolvedValue(provider);
+      const validConfig = restoredConfig();
+      await freezeProfile(validConfig);
+      expect(validConfig.managedProfile).toMatchObject({
+        kind: 'agent-oauth',
+        profile: {
+          configId: provider.id,
+          agentType: 'claude',
+          profile: provider.accountProfile,
+          shareHostAssets: true,
+        },
+      });
+
+      getProvider.mockResolvedValue({ ...provider, accountProfile: undefined });
+      await expect(
+        freezeProfile({ ...restoredConfig(), accountProfile: undefined })
+      ).rejects.toThrow('This provider account reference is missing');
+      await expect(freezeProfile(restoredConfig())).rejects.toThrow(
+        'This provider account is no longer available'
+      );
     } finally {
       storeSpy.mockRestore();
       rmSync(root, { recursive: true, force: true });
@@ -759,12 +1037,46 @@ describe('SessionManager cleanup phases', () => {
   });
 });
 
+describe('SessionManager MCP credential revisions', () => {
+  it('lets only the CLI account observe local credential changes', () => {
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    let revision = 1;
+    Object.assign(manager, { mcpAuthentication: { getAuthRevision: () => revision } });
+    const ids = ['server-a' as McpServerId];
+    const mountFor = (userId: string) => ({
+      fingerprint: 'same-config',
+      authRevisions: manager.readMcpAuthRevisions(ids, userId),
+    });
+    const owner = mountFor('user-1');
+    const member = mountFor('member-1');
+    expect(owner.authRevisions).toEqual({ 'server-a': 1 });
+    revision = 2;
+    expect(sessionMcpAuthRevisionsChanged(owner, manager.readMcpAuthRevisions(ids, 'user-1'))).toBe(
+      true
+    );
+    expect(
+      sessionMcpAuthRevisionsChanged(member, manager.readMcpAuthRevisions(ids, 'member-1'))
+    ).toBe(false);
+  });
+});
+
 describe('SessionManager child session workdir resolution', () => {
   let tempHome: string;
 
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
   });
 
   afterEach(() => {
@@ -775,7 +1087,6 @@ describe('SessionManager child session workdir resolution', () => {
   it.each(['cold', 'parent'] as const)(
     'keeps requester auth through %s GitHub worktree creation',
     async (mode) => {
-      vi.stubEnv('LODY_DATA_DIR', tempHome);
       const sourceDir = createLocalRepo(tempHome);
       const repoId = `github---fixture---${mode}` as RepoId;
       const repoUrl = pathToFileURL(sourceDir).href;
@@ -824,7 +1135,10 @@ describe('SessionManager child session workdir resolution', () => {
       const createSpy = vi
         .spyOn(worktrees, 'createWorktree')
         .mockImplementation(async (...args) => {
-          if (args[4] !== auth) throw new Error('requester auth was lost at the creation boundary');
+          const gitAuth = args[4];
+          if (gitAuth?.kind !== 'github-broker' || gitAuth.broker !== auth) {
+            throw new Error('requester auth was lost at the creation boundary');
+          }
           return realCreate(...args);
         });
       try {
@@ -1109,6 +1423,7 @@ describe('SessionManager worktree setup', () => {
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
     vi.stubEnv('LODY_LOCKS_DIR', path.join(tempHome, 'locks'));
     vi.mocked(runWorktreeSetup).mockClear();
   });
@@ -1176,8 +1491,18 @@ describe('SessionManager worktree setup', () => {
     expect(withScript.stages).toEqual(['workdir', 'worktree', 'worktree-setup']);
   });
 
-  it('does not rerun setup or switch branches when restoring an existing local worktree', async () => {
+  it('cuts a local worktree from the fetched remote once and restores it without fetching', async () => {
     const sourceDir = createLocalRepo(tempHome);
+    const remoteDir = path.join(tempHome, 'remote.git');
+    const teammateDir = path.join(tempHome, 'teammate');
+    runGit(tempHome, ['init', '--bare', '-b', 'main', remoteDir]);
+    runGit(sourceDir, ['remote', 'add', 'origin', remoteDir]);
+    runGit(sourceDir, ['push', '-u', 'origin', 'main']);
+    runGit(tempHome, ['clone', remoteDir, teammateDir]);
+    const commit = ['-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit'];
+    runGit(teammateDir, [...commit, '--allow-empty', '-m', 'teammate']);
+    runGit(teammateDir, ['push', 'origin', 'main']);
+    const pushed = runGit(teammateDir, ['rev-parse', 'HEAD']);
     const sessionId = 'setup-resume-session' as SessionId;
     const localProjectId = 'local-project-1' as LocalProjectId;
     const docs = new Map<SessionId, FakeSessionDoc>();
@@ -1205,9 +1530,24 @@ describe('SessionManager worktree setup', () => {
       },
     });
 
+    const warnings: Array<{ message: string; source?: string; branch?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+
     const createdSession = await createSessionInner(manager, config);
     expect(runWorktreeSetup).toHaveBeenCalledTimes(1);
     const workdir = createdSession.getWorkdir();
+    expect(runGit(workdir, ['rev-parse', 'HEAD'])).toBe(pushed);
+    expect(docs.get(sessionId)!.setBaseBranch).toHaveBeenLastCalledWith('refs/remotes/origin/main');
+    expect(warnings).toEqual([
+      {
+        message: 'Local main is 1 commit behind origin/main. The worktree starts from origin/main.',
+        source: 'localWorktreeBaseFromRemote',
+        branch: 'refs/remotes/origin/main',
+      },
+    ]);
+    docs.get(sessionId)!.setBaseBranch.mockClear();
+    runGit(teammateDir, [...commit, '--allow-empty', '-m', 'teammate again']);
+    runGit(teammateDir, ['push', 'origin', 'main']);
     runGit(workdir, ['switch', '-c', 'user/switched-worktree']);
     writeFileSync(path.join(workdir, 'dirty.txt'), 'keep me\n', 'utf8');
 
@@ -1218,6 +1558,9 @@ describe('SessionManager worktree setup', () => {
 
     expect(runWorktreeSetup).toHaveBeenCalledTimes(1);
     expect(resumedSession.getWorkdir()).toBe(workdir);
+    expect(runGit(sourceDir, ['rev-parse', 'refs/remotes/origin/main'])).toBe(pushed);
+    expect(docs.get(sessionId)!.setBaseBranch).not.toHaveBeenCalled();
+    expect(warnings).toHaveLength(1);
     expect(runGit(workdir, ['symbolic-ref', '--short', 'HEAD'])).toBe('user/switched-worktree');
     expect(runGit(workdir, ['status', '--porcelain'])).toContain('?? dirty.txt');
   });
@@ -1229,6 +1572,7 @@ describe('SessionManager.requestSessionTerminate', () => {
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
   });
 
   afterEach(() => {
@@ -1471,6 +1815,58 @@ describe('SessionManager durable create ownership', () => {
     expect(managerTerminated).toEqual([]);
   });
 
+  it('does not let an abandoned create overwrite or remove a replacement session during createSessionInner', async () => {
+    const firstSandboxEntered = deferred<void>();
+    const firstSandboxRelease = deferred<void>();
+    const firstSandboxTerminate = vi.fn(async () => undefined);
+    let sandboxCalls = 0;
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map()),
+      {
+        sessionSandboxFactory: async () => {
+          sandboxCalls += 1;
+          const base = createNoopSessionSandbox();
+          if (sandboxCalls === 1) {
+            firstSandboxEntered.resolve();
+            await firstSandboxRelease.promise;
+            return {
+              ...base,
+              terminate: firstSandboxTerminate,
+            };
+          }
+          return base;
+        },
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const sessionId = 'abandoned-during-inner-session' as SessionId;
+    const config = createSessionConfig({ sessionId });
+    const managerTerminated: SessionId[] = [];
+    manager.on('terminated', (event: { sessionId: SessionId }) => {
+      managerTerminated.push(event.sessionId);
+    });
+
+    const abandonedCreate = manager.createSession(config);
+    await firstSandboxEntered.promise;
+    expect(manager.abandonPendingSessionCreate(sessionId, 'session-stop')).toBe(true);
+
+    // A replacement create finishes and registers before the abandoned create
+    // unwinds out of `createSessionInner`.
+    const replacement = await createSessionInner(manager, config);
+    expect(manager.getSession(sessionId)).toBe(replacement);
+
+    firstSandboxRelease.resolve();
+    await expect(abandonedCreate).rejects.toThrow('session-stop');
+
+    expect(firstSandboxTerminate).toHaveBeenCalledWith(true);
+    expect(manager.getSession(sessionId)).toBe(replacement);
+    expect(managerTerminated).toEqual([]);
+  });
+
   it('does not forward an old runtime exit as the replacement runtime death', async () => {
     const manager = buildOwnershipManager();
     const sessionId = 'runtime-generation-events' as SessionId;
@@ -1549,6 +1945,7 @@ describe('SessionManager failed agent creation', () => {
   beforeEach(() => {
     tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-session-manager-'));
     vi.stubEnv('HOME', tempHome);
+    useTestDataDirectory(tempHome);
     vi.stubEnv('LODY_LOCKS_DIR', path.join(tempHome, 'locks'));
   });
 
@@ -1719,5 +2116,378 @@ describe('SessionManager failed agent creation', () => {
     expect(terminated).toHaveBeenCalledTimes(1);
     expect(terminated).toHaveBeenCalledWith(expect.objectContaining({ sessionId }));
     expect(manager.getSession(sessionId)).toBeNull();
+  });
+
+  it('publishes resuming presence step when reviving a session vs creating a fresh ACP session', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+
+    vi.spyOn(Session.prototype, 'createAgent').mockImplementation(async (agentConfig) => {
+      agentConfig.onStartupStage?.({ type: 'initialize_start' });
+      agentConfig.onStartupStage?.({ type: 'new_session_start' });
+      return (agentConfig.resumeSessionId ?? 'acp-fresh') as ACPSessionId;
+    });
+
+    const resumePhases: Array<{ phase: string; detail?: string }> = [];
+    const resumeId = 'resume-stage-session' as SessionId;
+    docs.set(resumeId, {
+      getMetaState: async () => ({}),
+      setACPSessionId: async () => undefined,
+    } as unknown as FakeSessionDoc);
+    await manager.createSession(
+      createSessionConfig({
+        sessionId: resumeId,
+        agentCliType: 'custom',
+        agentType: 'custom-agent',
+        customAcp: { command: 'agent', args: [] },
+        workdir: sourceDir,
+        onPresencePhase: (phase, detail) => resumePhases.push({ phase, detail }),
+      }),
+      { resumeSessionId: 'acp-old' as ACPSessionId }
+    );
+    expect(resumePhases).toEqual(
+      expect.arrayContaining([
+        { phase: 'acp', detail: 'Starting agent process' },
+        { phase: 'acp', detail: 'Negotiating ACP capabilities' },
+        { phase: 'resuming', detail: 'Resuming agent session' },
+      ])
+    );
+    expect(resumePhases).not.toContainEqual({ phase: 'acp', detail: 'Creating ACP session' });
+
+    const freshPhases: Array<{ phase: string; detail?: string }> = [];
+    const freshId = 'fresh-stage-session' as SessionId;
+    docs.set(freshId, {
+      getMetaState: async () => ({}),
+      setACPSessionId: async () => undefined,
+    } as unknown as FakeSessionDoc);
+    await manager.createSession(
+      createSessionConfig({
+        sessionId: freshId,
+        agentCliType: 'custom',
+        agentType: 'custom-agent',
+        customAcp: { command: 'agent', args: [] },
+        workdir: sourceDir,
+        onPresencePhase: (phase, detail) => freshPhases.push({ phase, detail }),
+      })
+    );
+    expect(freshPhases).toContainEqual({ phase: 'acp', detail: 'Creating ACP session' });
+  });
+
+  it('aborts overlapped runtime resolution and silences late progress events when startup fails early', async () => {
+    const tempHome = mkdtempSync(path.join(os.tmpdir(), 'lody-sm-abort-'));
+    try {
+      const docs = new Map<SessionId, FakeSessionDoc>();
+      const manager = new SessionManager(
+        createLogger(),
+        'token',
+        'machine-1' as MachineId,
+        'workspace-1' as WorkspaceId,
+        createWorkspaceDocument(docs),
+        {
+          sessionSandboxFactory: async () => createNoopSessionSandbox(),
+          cloudPort: createTestCloudPort(),
+        }
+      );
+
+      let capturedSignal: AbortSignal | undefined;
+      let emitProgress:
+        | ((event: {
+            runtimeName: 'claude' | 'codex' | 'kimi' | 'pi';
+            phase: 'downloading' | 'extracting' | 'complete';
+            percent?: number;
+          }) => void)
+        | undefined;
+      vi.spyOn(agentSetting, 'resolveACPProcessLaunchAsync').mockImplementation(async (options) => {
+        capturedSignal = options.signal;
+        emitProgress = options.onManagedRuntimeProgress;
+        return await new Promise((_resolve, reject) => {
+          options.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true }
+          );
+        });
+      });
+
+      const worktreeError = new Error('synthetic worktree failure');
+      vi.spyOn(
+        manager as unknown as { createSessionInner: () => Promise<never> },
+        'createSessionInner'
+      ).mockRejectedValueOnce(worktreeError);
+
+      const phases: Array<{ phase: string; detail?: string }> = [];
+      const sessionId = 'abort-prestart-session' as SessionId;
+      docs.set(sessionId, {
+        getMetaState: async () => ({}),
+        setACPSessionId: async () => undefined,
+      } as unknown as FakeSessionDoc);
+
+      await expect(
+        manager.createSession(
+          createSessionConfig({
+            sessionId,
+            agentCliType: 'builtin',
+            agentType: 'claude',
+            workdir: tempHome,
+            onPresencePhase: (phase, detail) => phases.push({ phase, detail }),
+          })
+        )
+      ).rejects.toBe(worktreeError);
+
+      expect(capturedSignal?.aborted).toBe(true);
+      emitProgress?.({ runtimeName: 'claude', phase: 'downloading', percent: 50 });
+      emitProgress?.({ runtimeName: 'claude', phase: 'complete' });
+      expect(phases.some((entry) => entry.phase === 'managed-runtime')).toBe(false);
+    } finally {
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('SessionManager GitHub shim enrollment', () => {
+  const createHostedCloudPort = () => ({
+    ...createTestCloudPort(),
+    githubTokens: {
+      createTokenManager: () =>
+        ({
+          getWriteTokenForRepo: vi.fn(),
+          getCredentialCandidate: vi.fn(),
+          invalidate: vi.fn(),
+          stopAutoRefresh: vi.fn(),
+          shutdown: vi.fn(async () => undefined),
+        }) as never,
+    },
+  });
+
+  const prepareCredentials = async (
+    manager: SessionManager,
+    config: SessionConfig
+  ): Promise<import('./session-credentials').SessionCredentials> =>
+    await (
+      manager as unknown as {
+        prepareGitHubRepoSessionConfig(
+          config: SessionConfig
+        ): Promise<import('./session-credentials').SessionCredentials>;
+      }
+    ).prepareGitHubRepoSessionConfig(config);
+
+  it('uses native local gh without installing the managed shim for owner non-GitHub chat sessions on non-cloud hosts', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-native-chat-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    try {
+      const config = createSessionConfig({
+        sessionId: 'chat-owner' as SessionId,
+        requesterUserId: 'user-1',
+      });
+      const credentials = await prepareCredentials(manager, config);
+      expect(credentials.mode).toBe('native');
+      if (credentials.mode === 'native') {
+        expect(credentials.ownerUserId).toBe('user-1');
+      }
+      expect(config.env?.LODY_GIT_CRED_CONTEXT_TOKEN).toBeUndefined();
+      expect(config.env?.GIT_EXEC_PATH).toBeUndefined();
+    } finally {
+      await manager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('retires an owner-native non-GitHub chat session on ownership transfer so the new owner restarts isolated', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-native-transfer-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const sessionId = 'chat-transfer' as SessionId;
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const workspaceDocument = createWorkspaceDocument(docs);
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      workspaceDocument,
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    try {
+      const config = createSessionConfig({
+        sessionId,
+        requesterUserId: 'user-1',
+        workdir: temp,
+      });
+      const credentials = await prepareCredentials(manager, config);
+      expect(credentials.mode).toBe('native');
+      const terminate = vi.fn(async () => undefined);
+      const fakeSession = {
+        sessionId,
+        getGitHubCredentials: () => credentials,
+        terminate,
+      } as unknown as ISession;
+      (manager as unknown as { sessions: Map<SessionId, ISession> }).sessions.set(
+        sessionId,
+        fakeSession
+      );
+
+      vi.mocked(workspaceDocument.repo.getDocMeta).mockResolvedValue({
+        meta: { userId: 'user-2' },
+      } as never);
+
+      await expect(
+        manager.validateSessionCredentials(fakeSession, 'user-2', 'replace-before-prompt')
+      ).resolves.toBe('retired');
+      expect(terminate).toHaveBeenCalledWith(true);
+      expect(manager.getSession(sessionId)).toBeNull();
+
+      const replacement = await prepareCredentials(manager, { ...config, resume: true });
+      expect(replacement.mode).toBe('managed');
+      if (replacement.mode === 'managed') {
+        expect(replacement.lease.allowLocalAuth).toBe(false);
+        expect(replacement.lease.context.requesterUserId).toBe('user-2');
+        await replacement.release();
+      }
+
+      // Without replace-before-prompt (e.g. live steer), ownership change terminates and throws.
+      terminate.mockClear();
+      await expect(manager.validateSessionCredentials(fakeSession, 'user-2')).rejects.toMatchObject(
+        { message: 'github_owner_changed' }
+      );
+      expect(terminate).toHaveBeenCalledWith(true);
+    } finally {
+      await manager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps managed isolation for non-owners and Cloud Machines in non-GitHub chat sessions', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-managed-chat-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const docs = new Map<SessionId, FakeSessionDoc>();
+    const nonOwnerManager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    const cloudManager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+        cloudMachine: true,
+      }
+    );
+    try {
+      const nonOwnerConfig = createSessionConfig({
+        sessionId: 'chat-non-owner' as SessionId,
+        requesterUserId: 'user-2',
+      });
+      const nonOwnerCreds = await prepareCredentials(nonOwnerManager, nonOwnerConfig);
+      expect(nonOwnerCreds.mode).toBe('managed');
+      if (nonOwnerCreds.mode === 'managed') {
+        expect(nonOwnerCreds.lease.allowLocalAuth).toBe(false);
+        await nonOwnerCreds.release();
+      }
+
+      const cloudConfig = createSessionConfig({
+        sessionId: 'chat-cloud-owner' as SessionId,
+        requesterUserId: 'user-1',
+      });
+      const cloudCreds = await prepareCredentials(cloudManager, cloudConfig);
+      expect(cloudCreds.mode).toBe('managed');
+      if (cloudCreds.mode === 'managed') {
+        expect(cloudCreds.lease.allowLocalAuth).toBe(true);
+        await cloudCreds.release();
+      }
+    } finally {
+      await nonOwnerManager.cleanUp();
+      await cloudManager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps managed credentials for GitHub project sessions and child tabs of GitHub sessions', async () => {
+    const temp = mkdtempSync(path.join(os.tmpdir(), 'lody-gh-repo-session-'));
+    vi.stubEnv('LODY_DATA_DIR', temp);
+    const parentId = 'gh-parent' as SessionId;
+    const docs = new Map<SessionId, FakeSessionDoc>([
+      [
+        parentId,
+        {
+          getMetaState: async () => ({
+            project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+          }),
+          setACPSessionId: async () => undefined,
+        } as unknown as FakeSessionDoc,
+      ],
+    ]);
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(docs),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createHostedCloudPort(),
+      }
+    );
+    try {
+      const repoConfig = createSessionConfig({
+        sessionId: parentId,
+        requesterUserId: 'user-1',
+        project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+      });
+      const repoCreds = await prepareCredentials(manager, repoConfig);
+      expect(repoCreds.mode).toBe('managed');
+      await repoCreds.release();
+
+      const childConfig = createSessionConfig({
+        sessionId: 'gh-child' as SessionId,
+        parentSessionId: parentId,
+        requesterUserId: 'user-1',
+      });
+      const childCreds = await prepareCredentials(manager, childConfig);
+      expect(childCreds.mode).toBe('managed');
+      await childCreds.release();
+    } finally {
+      await manager.cleanUp();
+      vi.unstubAllEnvs();
+      rmSync(temp, { recursive: true, force: true });
+    }
   });
 });

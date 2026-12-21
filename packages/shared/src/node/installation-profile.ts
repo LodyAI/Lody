@@ -38,20 +38,53 @@ const LOCAL_PROFILE: InstallationProfile = {
  * Invalid values fail before any state path or IPC endpoint is used.
  */
 export function getInstallationProfile(
-  platform: PlatformKind = resolvePlatformKind(process.env.LODY_PLATFORM),
+  platform: PlatformKind = resolvePlatformKind(process.env.LODY_PLATFORM)
 ): InstallationProfile {
   return platform === 'local' ? LOCAL_PROFILE : CLOUD_PROFILE;
 }
 
+export const isNativeWorkspaceMetaEnabled = (env: NodeJS.ProcessEnv = process.env) =>
+  env.LODY_NATIVE_WORKSPACE_META === '1';
+
+/**
+ * Phase 1 of specs/native-engine-cloud-e2ee.md: encrypted workspaces on the
+ * native engine. Read together with {@link isNativeWorkspaceMetaEnabled}.
+ */
+export const isNativeEncryptedWorkspaceEnabled = (env: NodeJS.ProcessEnv = process.env) =>
+  env.LODY_NATIVE_E2EE === '1';
+
 /** Root for process-owned durable state. Callers may inject a home in tests. */
-export function getLodyDataDir(
-  platform?: PlatformKind,
-  homeDir: string = os.homedir(),
-): string {
+export function getLodyDataDir(platform?: PlatformKind, homeDir: string = os.homedir()): string {
   const override = process.env.LODY_DATA_DIR?.trim();
   if (override) return path.resolve(override);
   return path.join(homeDir, getInstallationProfile(platform).dataDirectoryName);
 }
+
+export function getLocalDaemonRunDir(platform?: PlatformKind): string {
+  return path.join(getLodyDataDir(platform), 'run');
+}
+
+export function ensureLocalDaemonRunDir(runDir: string = getLocalDaemonRunDir()): void {
+  const existed = fs.existsSync(runDir);
+  fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32' && (!existed || runDir === getLocalDaemonRunDir())) {
+    fs.chmodSync(runDir, 0o700);
+    // The 0700 mode only isolates the run dir if WE own it. On shared/network
+    // home dirs another user could have pre-created the path — sockets and the
+    // run-file inside would then be theirs to squat/replace. Refuse to use a
+    // run dir owned by someone else rather than silently trusting it (S1).
+    if (typeof process.getuid === 'function') {
+      const stat = fs.statSync(runDir);
+      const uid = process.getuid();
+      if (stat.uid !== uid) {
+        throw new Error(`local_ipc_run_dir_not_owned:${runDir}:uid=${stat.uid}:expected=${uid}`);
+      }
+    }
+  }
+}
+
+export const getLoroRepoStorageBaseDir = (workspaceId: string, platform?: PlatformKind) =>
+  path.join(getLodyDataDir(platform), 'loro-repo', workspaceId);
 
 export const LODY_DATA_DIR_UNAVAILABLE_CODE = 'lody_data_dir_unavailable' as const;
 
@@ -70,12 +103,12 @@ export class LodyDataDirUnavailableError extends Error {
 
   constructor(
     readonly dataDir: string,
-    cause: unknown,
+    cause: unknown
   ) {
     super(
       `Lody's data directory is unavailable: ${dataDir}. ` +
         'Create it, or point LODY_DATA_DIR at a writable directory, then restart the daemon.',
-      { cause },
+      { cause }
     );
     this.name = 'LodyDataDirUnavailableError';
   }
