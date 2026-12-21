@@ -904,9 +904,7 @@ impl HostControlPort for DefaultHostControlPort {
             if guard.profile.is_none() {
                 guard.profile = Some(profile);
             }
-            if !already_running_same_config {
-                guard.active_workspace_id = params.workspace_id.clone();
-            } else if params.workspace_id.is_some() {
+            if !already_running_same_config || params.workspace_id.is_some() {
                 guard.active_workspace_id = params.workspace_id.clone();
             }
             (

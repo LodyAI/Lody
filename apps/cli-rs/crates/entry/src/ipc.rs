@@ -38,8 +38,6 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
-#[cfg(unix)]
-use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -1795,123 +1793,9 @@ pub async fn serve_local_daemon_with_data_plane(
     .await
 }
 
-struct DaemonDataDirLock {
-    release_tx: Option<std::sync::mpsc::Sender<()>>,
-    holder: Option<std::thread::JoinHandle<()>>,
-}
-
-impl DaemonDataDirLock {
-    fn acquire(data_dir: &Path) -> PortResult<Self> {
-        use std::fs::OpenOptions;
-
-        fs::create_dir_all(data_dir).map_err(|e| {
-            PortError::new(
-                PortErrorKind::Unavailable,
-                format!("failed to create data_dir {}: {e}", data_dir.display()),
-            )
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-                PortError::new(
-                    PortErrorKind::Unavailable,
-                    format!("failed to chmod 0700 {}: {e}", data_dir.display()),
-                )
-            })?;
-        }
-
-        let lock_path = data_dir.join("app-server.lock");
-        let path_owned = lock_path.clone();
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<bool, String>>(1);
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-
-        let holder = std::thread::spawn(move || {
-            let mut open_opts = OpenOptions::new();
-            open_opts
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                open_opts.mode(0o600);
-            }
-            let file = match open_opts.open(&path_owned) {
-                Ok(f) => f,
-                Err(e) => {
-                    if let Err(send_err) = ready_tx.send(Err(e.to_string())) {
-                        lody_telemetry::tracing::debug!(error = %send_err, "daemon lock ready send failed");
-                    }
-                    return;
-                }
-            };
-            let mut lock = fd_lock::RwLock::new(file);
-            match lock.try_write() {
-                Ok(_guard) => {
-                    if ready_tx.send(Ok(true)).is_ok()
-                        && let Err(recv_err) = release_rx.recv()
-                    {
-                        lody_telemetry::tracing::debug!(error = %recv_err, "daemon data_dir lock released");
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    if let Err(send_err) = ready_tx.send(Ok(false)) {
-                        lody_telemetry::tracing::debug!(error = %send_err, "daemon lock busy send failed");
-                    }
-                }
-                Err(err) => {
-                    if let Err(send_err) = ready_tx.send(Err(err.to_string())) {
-                        lody_telemetry::tracing::debug!(error = %send_err, "daemon lock err send failed");
-                    }
-                }
-            }
-        });
-
-        match ready_rx.recv() {
-            Ok(Ok(true)) => Ok(Self {
-                release_tx: Some(release_tx),
-                holder: Some(holder),
-            }),
-            Ok(Ok(false)) => {
-                if holder.join().is_err() {
-                    lody_telemetry::tracing::warn!("daemon lock holder thread panicked");
-                }
-                Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    format!(
-                        "refusing to start lody daemon: data_dir lock {} is already held by another active instance",
-                        lock_path.display()
-                    ),
-                ))
-            }
-            Ok(Err(msg)) => {
-                if holder.join().is_err() {
-                    lody_telemetry::tracing::warn!("daemon lock holder thread panicked");
-                }
-                Err(PortError::new(PortErrorKind::Internal, msg))
-            }
-            Err(err) => {
-                if holder.join().is_err() {
-                    lody_telemetry::tracing::warn!("daemon lock holder thread panicked");
-                }
-                Err(PortError::new(PortErrorKind::Internal, err.to_string()))
-            }
-        }
-    }
-}
-
-impl Drop for DaemonDataDirLock {
-    fn drop(&mut self) {
-        drop(self.release_tx.take());
-        if let Some(handle) = self.holder.take()
-            && handle.join().is_err()
-        {
-            lody_telemetry::tracing::warn!("daemon lock holder thread panicked during drop");
-        }
-    }
-}
+#[path = "ipc_lock.rs"]
+mod ipc_lock;
+use ipc_lock::DaemonDataDirLock;
 
 #[cfg(unix)]
 struct PeerCredUnixListener {
@@ -2485,7 +2369,7 @@ async fn serve_local_daemon_inner(
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 if let Some(ref tx) = cloud_sync_settled_tx {
-                    let _ = tx.send_replace(true);
+                    tx.send_replace(true);
                 }
                 spawn_remote_catalog_refresh(
                     RemoteCatalogRefreshContext {
@@ -2565,7 +2449,7 @@ async fn serve_local_daemon_inner(
         (Some(path), Some(broadcaster))
     } else {
         if let Some(ref tx) = cloud_sync_settled_tx {
-            let _ = tx.send_replace(true);
+            tx.send_replace(true);
         }
         drop(
             crate::startup_workspaces::bootstrap_cold_start_supervisors(
@@ -2602,7 +2486,7 @@ async fn serve_local_daemon_inner(
     cleanup.run_file = Some(run_file);
     cleanup.run_file_written = true;
     if let Some(tx) = ready_tx {
-        let _ = tx.send_replace(true);
+        tx.send_replace(true);
     }
 
     if let Some((resolver, broadcaster, sync_port_bg, host_type, default_mname_bg)) =
@@ -2624,7 +2508,7 @@ async fn serve_local_daemon_inner(
         drop(entry_scope.tracker.spawn(async move {
             let settle = |tx: &Option<tokio::sync::watch::Sender<bool>>| {
                 if let Some(tx) = tx {
-                    let _ = tx.send_replace(true);
+                    tx.send_replace(true);
                 }
             };
             let resolved = tokio::select! {
@@ -3032,290 +2916,11 @@ fn build_control_router(shared: Arc<ServerState>) -> Router {
         .with_state(shared)
 }
 
-fn build_local_http_request(
-    method: &str,
-    path: &str,
-    token: Option<&str>,
-    extra_headers: &[(String, String)],
-    body: Option<&Value>,
-) -> io::Result<(Vec<u8>, Vec<u8>)> {
-    let payload = match body {
-        Some(v) => serde_json::to_vec(v)?,
-        None => Vec::new(),
-    };
-
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{LOCAL_CONTROL_HEADER}: 1\r\n"
-    );
-    if let Some(tok) = token {
-        req.push_str(&format!("{IPC_TOKEN_HEADER}: {tok}\r\n"));
-    }
-    for (hk, hv) in extra_headers {
-        req.push_str(&format!("{hk}: {hv}\r\n"));
-    }
-    if body.is_some() {
-        req.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            payload.len()
-        ));
-    }
-    req.push_str("\r\n");
-
-    Ok((req.into_bytes(), payload))
-}
-
-fn parse_http_status_line(status_line: &str) -> u16 {
-    status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(500)
-}
-
-fn apply_http_header_line(trimmed: &str, chunked: &mut bool, content_len: &mut Option<usize>) {
-    if let Some((k, v)) = trimmed.split_once(':') {
-        if k.trim().eq_ignore_ascii_case("transfer-encoding")
-            && v.to_ascii_lowercase().contains("chunked")
-        {
-            *chunked = true;
-        } else if k.trim().eq_ignore_ascii_case("content-length") {
-            *content_len = v.trim().parse::<usize>().ok();
-        }
-    }
-}
-
-pub fn send_unix_http(
-    socket_path: &Path,
-    method: &str,
-    path: &str,
-    token: Option<&str>,
-    body: Option<&Value>,
-) -> io::Result<(u16, String)> {
-    send_unix_http_with_headers(socket_path, method, path, token, &[], body)
-}
-
-#[cfg(unix)]
-pub fn send_unix_http_with_headers(
-    socket_path: &Path,
-    method: &str,
-    path: &str,
-    token: Option<&str>,
-    extra_headers: &[(String, String)],
-    body: Option<&Value>,
-) -> io::Result<(u16, String)> {
-    use std::os::unix::net::UnixStream;
-
-    let mut stream = UnixStream::connect(socket_path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-
-    let (req_bytes, payload) = build_local_http_request(method, path, token, extra_headers, body)?;
-    stream.write_all(&req_bytes)?;
-    if !payload.is_empty() {
-        stream.write_all(&payload)?;
-    }
-    stream.flush()?;
-
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line)?;
-    let status = parse_http_status_line(&status_line);
-
-    let mut chunked = false;
-    let mut content_len: Option<usize> = None;
-    loop {
-        let mut h = String::new();
-        reader.read_line(&mut h)?;
-        let trimmed = h.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        apply_http_header_line(trimmed, &mut chunked, &mut content_len);
-    }
-
-    let bytes = if chunked {
-        let mut acc = Vec::new();
-        loop {
-            let mut sz_line = String::new();
-            reader.read_line(&mut sz_line)?;
-            let hex = sz_line.trim().split(';').next().unwrap_or("0");
-            let n = usize::from_str_radix(hex, 16).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            let mut buf = vec![0u8; n];
-            reader.read_exact(&mut buf)?;
-            acc.extend_from_slice(&buf);
-            let mut crlf = [0u8; 2];
-            reader
-                .read_exact(&mut crlf)
-                .log_trace_if_err("ipc.chunked_crlf");
-        }
-        acc
-    } else if let Some(n) = content_len {
-        let mut buf = vec![0u8; n];
-        reader.read_exact(&mut buf)?;
-        buf
-    } else {
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf)?;
-        buf
-    };
-
-    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
-}
-
-#[cfg(windows)]
-async fn send_named_pipe_http_async(
-    pipe_name: String,
-    req_bytes: Vec<u8>,
-    payload: Vec<u8>,
-) -> io::Result<(u16, String)> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
-    let stream = crate::named_pipe::connect_named_pipe_client(&pipe_name).await?;
-    let (read_half, mut write_half) = tokio::io::split(stream);
-    write_half.write_all(&req_bytes).await?;
-    if !payload.is_empty() {
-        write_half.write_all(&payload).await?;
-    }
-    write_half.flush().await?;
-
-    let mut reader = BufReader::new(read_half);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line).await?;
-    let status = parse_http_status_line(&status_line);
-
-    let mut chunked = false;
-    let mut content_len: Option<usize> = None;
-    loop {
-        let mut h = String::new();
-        reader.read_line(&mut h).await?;
-        let trimmed = h.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        apply_http_header_line(trimmed, &mut chunked, &mut content_len);
-    }
-
-    let bytes = if chunked {
-        let mut acc = Vec::new();
-        loop {
-            let mut sz_line = String::new();
-            reader.read_line(&mut sz_line).await?;
-            let hex = sz_line.trim().split(';').next().unwrap_or("0");
-            let n = usize::from_str_radix(hex, 16).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            let mut buf = vec![0u8; n];
-            reader.read_exact(&mut buf).await?;
-            acc.extend_from_slice(&buf);
-            let mut crlf = [0u8; 2];
-            reader
-                .read_exact(&mut crlf)
-                .await
-                .log_trace_if_err("ipc.chunked_crlf");
-        }
-        acc
-    } else if let Some(n) = content_len {
-        let mut buf = vec![0u8; n];
-        reader.read_exact(&mut buf).await?;
-        buf
-    } else {
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).await?;
-        buf
-    };
-
-    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
-}
-
-#[cfg(windows)]
-pub fn send_unix_http_with_headers(
-    socket_path: &Path,
-    method: &str,
-    path: &str,
-    token: Option<&str>,
-    extra_headers: &[(String, String)],
-    body: Option<&Value>,
-) -> io::Result<(u16, String)> {
-    let pipe_name =
-        crate::named_pipe::normalize_pipe_name(&socket_path.to_string_lossy()).to_string();
-    let (req_bytes, payload) = build_local_http_request(method, path, token, extra_headers, body)?;
-
-    let run_op = move || -> io::Result<(u16, String)> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()?;
-        rt.block_on(async move {
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                send_named_pipe_http_async(pipe_name, req_bytes, payload),
-            )
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "named pipe HTTP request timed out")
-            })?
-        })
-    };
-
-    if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::spawn(run_op)
-            .join()
-            .map_err(|_| io::Error::other("named pipe HTTP worker thread panicked"))?
-    } else {
-        run_op()
-    }
-}
-
-#[cfg(all(not(unix), not(windows)))]
-pub fn send_unix_http_with_headers(
-    _socket_path: &Path,
-    _method: &str,
-    _path: &str,
-    _token: Option<&str>,
-    _extra_headers: &[(String, String)],
-    _body: Option<&Value>,
-) -> io::Result<(u16, String)> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "local IPC transport unavailable on this platform",
-    ))
-}
-
-pub fn probe_live_daemon(data_dir: &Path) -> Option<DaemonRunMetadata> {
-    let meta = DaemonRunMetadata::read(data_dir)?;
-    let (status, _) = send_unix_http(
-        Path::new(&meta.socket_path),
-        "GET",
-        "/state",
-        meta.token.as_deref(),
-        None,
-    )
-    .ok()?;
-    (status == 200).then_some(meta)
-}
-
-pub fn query_live_daemon_machine_id(meta: &DaemonRunMetadata) -> Option<String> {
-    let (status, body) = send_unix_http(
-        Path::new(&meta.socket_path),
-        "GET",
-        "/state",
-        meta.token.as_deref(),
-        None,
-    )
-    .ok()?;
-    if status != 200 {
-        return None;
-    }
-    let parsed: Value = serde_json::from_str(&body).ok()?;
-    parsed
-        .get("machineId")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-}
+#[path = "ipc_client.rs"]
+mod ipc_client;
+pub use ipc_client::{
+    probe_live_daemon, query_live_daemon_machine_id, send_unix_http, send_unix_http_with_headers,
+};
 
 #[derive(Serialize)]
 struct SteerResponsePayload {

@@ -15,19 +15,17 @@ use tokio_util::task::TaskTracker;
 /// Electron's `CLI_QUIT_GRACE_MS` (10s).
 pub const DEFAULT_DAEMON_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 
+/// Resolved cloud sync bridge and optional confirmed account user id.
+pub type DeferredRemoteSyncResult = Option<(Arc<dyn lody_app::RemoteSyncBridge>, Option<String>)>;
+
+/// Boxed future returned by [`DeferredRemoteSyncResolver::resolve`].
+pub type DeferredRemoteSyncFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = DeferredRemoteSyncResult> + Send + 'a>>;
+
 /// Resolves an embedded daemon's cloud sync bridge and confirmed account user id asynchronously
 /// after local IPC is already serving so slow/hanging cloud endpoints never block local startup.
 pub trait DeferredRemoteSyncResolver: Send + Sync {
-    fn resolve(
-        &self,
-        machine_id: String,
-    ) -> std::pin::Pin<
-        Box<
-            dyn Future<Output = Option<(Arc<dyn lody_app::RemoteSyncBridge>, Option<String>)>>
-                + Send
-                + '_,
-        >,
-    >;
+    fn resolve(&self, machine_id: String) -> DeferredRemoteSyncFuture<'_>;
 }
 
 /// Lifecycle options for a foreground local daemon instance.

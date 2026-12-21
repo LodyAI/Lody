@@ -1081,7 +1081,7 @@ async fn embedded_agent_subsystem_connected_cloud_sync_drops_old_runtime_after_d
                             body.len(),
                             body
                         );
-                        let _ = stream.write_all(resp.as_bytes()).await;
+                        drop(stream.write_all(resp.as_bytes()).await);
                     });
                 }
             }
@@ -1199,7 +1199,7 @@ async fn embedded_agent_subsystem_connected_cloud_sync_drops_old_runtime_after_d
     drop(state);
     drop(data_dir_lock);
     server_cancel.cancel();
-    let _ = server_task.await;
+    drop(server_task.await);
 }
 
 #[cfg(all(unix, feature = "connected"))]
@@ -1245,7 +1245,7 @@ async fn desktop_host_managed_mode_ignores_disk_credentials_and_uses_target_boun
                             body.len(),
                             body
                         );
-                        let _ = stream.write_all(resp.as_bytes()).await;
+                        drop(stream.write_all(resp.as_bytes()).await);
                     });
                 }
             }
@@ -1391,7 +1391,7 @@ async fn desktop_host_managed_mode_ignores_disk_credentials_and_uses_target_boun
     drop(state);
     drop(data_dir_lock);
     server_cancel.cancel();
-    let _ = server_task.await;
+    drop(server_task.await);
 }
 
 #[cfg(all(unix, feature = "connected"))]
@@ -1425,10 +1425,10 @@ async fn desktop_host_managed_mode_ignores_persisted_profile_foreign_control_and
                     let hits = Arc::clone(&foreign_hits_clone);
                     tokio::spawn(async move {
                         let mut buf = vec![0u8; 4096];
-                        let _ = stream.read(&mut buf).await;
+                        drop(stream.read(&mut buf).await);
                         hits.fetch_add(1, Ordering::SeqCst);
                         let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-                        let _ = stream.write_all(resp.as_bytes()).await;
+                        drop(stream.write_all(resp.as_bytes()).await);
                     });
                 }
             }
@@ -1466,7 +1466,7 @@ async fn desktop_host_managed_mode_ignores_persisted_profile_foreign_control_and
                             body.len(),
                             body
                         );
-                        let _ = stream.write_all(resp.as_bytes()).await;
+                        drop(stream.write_all(resp.as_bytes()).await);
                     });
                 }
             }
@@ -1759,8 +1759,8 @@ async fn desktop_host_managed_mode_ignores_persisted_profile_foreign_control_and
     drop(state);
     drop(data_dir_lock);
     server_cancel.cancel();
-    let _ = foreign_task.await;
-    let _ = trusted_task.await;
+    drop(foreign_task.await);
+    drop(trusted_task.await);
 }
 
 #[cfg(feature = "connected")]
@@ -1769,8 +1769,7 @@ async fn hanging_cloud_keeps_local_daemon_running_and_attaches_cloud_sync_in_bac
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    let unblock_cloud = Arc::new(tokio::sync::Notify::new());
-    let unblock_clone = Arc::clone(&unblock_cloud);
+    let (unblock_tx, unblock_rx) = tokio::sync::watch::channel(false);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cloud_url = format!("http://{}", listener.local_addr().unwrap());
 
@@ -1782,7 +1781,7 @@ async fn hanging_cloud_keeps_local_daemon_running_and_attaches_cloud_sync_in_bac
                 _ = cancel_t.cancelled() => break,
                 accepted = listener.accept() => {
                     let Ok((mut stream, _)) = accepted else { break };
-                    let gate = Arc::clone(&unblock_clone);
+                    let mut gate = unblock_rx.clone();
                     let cancel_req = cancel_t.clone();
                     tokio::spawn(async move {
                         let mut buf = vec![0u8; 8192];
@@ -1791,7 +1790,7 @@ async fn hanging_cloud_keeps_local_daemon_running_and_attaches_cloud_sync_in_bac
                         let (status, body) = if req.contains("validateCliToken") {
                             tokio::select! {
                                 _ = cancel_req.cancelled() => return,
-                                _ = gate.notified() => {}
+                                _ = gate.wait_for(|ready| *ready) => {}
                             }
                             ("200 OK", r#"{"status":"success","value":{"valid":true,"userId":"user-slow-cloud","user":{"id":"user-slow-cloud","email":"slow@test.local","name":"Slow"}}}"#)
                         } else if req.contains("listMyWorkspacesForCliToken") {
@@ -1804,7 +1803,7 @@ async fn hanging_cloud_keeps_local_daemon_running_and_attaches_cloud_sync_in_bac
                             body.len(),
                             body
                         );
-                        let _ = stream.write_all(resp.as_bytes()).await;
+                        drop(stream.write_all(resp.as_bytes()).await);
                     });
                 }
             }
@@ -1969,7 +1968,7 @@ async fn hanging_cloud_keeps_local_daemon_running_and_attaches_cloud_sync_in_bac
     // 2. Unblock cloud token validation (catalog still returns 503) -> background cloud attach
     //    finishes, status() transitions cloud_sync_active -> true, AND `ws-slow-join`'s Meta
     //    machine record MUST be actively re-registered under `user-slow-cloud`!
-    unblock_cloud.notify_waiters();
+    unblock_tx.send(true).expect("unblock cloud");
     let mut recovered = false;
     for _ in 0..40 {
         let st = state.agent_subsystem.status(1).await.expect("status");
@@ -1987,20 +1986,23 @@ async fn hanging_cloud_keeps_local_daemon_running_and_attaches_cloud_sync_in_bac
     // Without sending any new join, the ALREADY-OPEN `slow-peer-1` subscription MUST receive
     // the actively re-registered Meta update carrying `user-slow-cloud`!
     let mut pushed_update = String::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        let mut line = String::new();
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(remaining, dp_lines.read_line(&mut line)).await {
-            Ok(Ok(n)) if n > 0 => {
-                pushed_update.push_str(&line);
-                if pushed_update.contains("user-slow-cloud") {
-                    break;
+    drop(
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let mut line = String::new();
+                match dp_lines.read_line(&mut line).await {
+                    Ok(n) if n > 0 => {
+                        pushed_update.push_str(&line);
+                        if pushed_update.contains("user-slow-cloud") {
+                            break;
+                        }
+                    }
+                    _ => break,
                 }
             }
-            _ => break,
-        }
-    }
+        })
+        .await,
+    );
     assert!(
         pushed_update.contains("user-slow-cloud"),
         "ws-slow-join joined during slow start MUST be actively re-registered under real user-slow-cloud without a second join, got: {pushed_update}"
@@ -2011,7 +2013,7 @@ async fn hanging_cloud_keeps_local_daemon_running_and_attaches_cloud_sync_in_bac
     drop(state);
     drop(data_dir_lock);
     server_cancel.cancel();
-    let _ = server_task.await;
+    drop(server_task.await);
 }
 
 #[tokio::test]

@@ -513,7 +513,7 @@ async fn resolve_embedded_remote_sync(
 
     let mut force_refresh = false;
     let creds = loop {
-        let Some((api_key, expected_user_id)) = (match host_bridge
+        let (api_key, expected_user_id) = (match host_bridge
             .current_daemon_cli_credential(&server_id, &site_origin, force_refresh)
             .await
         {
@@ -526,9 +526,7 @@ async fn resolve_embedded_remote_sync(
                 );
                 return None;
             }
-        }) else {
-            return None;
-        };
+        })?;
 
         let ep = endpoints.clone();
         let mid = machine_id.to_string();
@@ -833,11 +831,17 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                     // Local IPC is already up; give fast cloud attach a short bounded grace so
                     // healthy startups report online immediately without letting a hanging cloud
                     // stall enable().
-                    let _ = tokio::time::timeout(
+                    if tokio::time::timeout(
                         EMBEDDED_CLOUD_STARTUP_GRACE,
                         cloud_settled_rx.wait_for(|settled| *settled),
                     )
-                    .await;
+                    .await
+                    .is_err()
+                    {
+                        lody_telemetry::tracing::debug!(
+                            "embedded daemon cloud sync still attaching in background after startup grace"
+                        );
+                    }
                 }
                 ReadyOutcome::ExitedEarly(err) => {
                     ipc_shutdown.cancel();

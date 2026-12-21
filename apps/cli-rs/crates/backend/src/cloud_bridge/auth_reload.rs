@@ -73,6 +73,7 @@ impl CloudSessionRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn from_shared(
         convex: Arc<RwLock<Arc<ConvexAsyncClient>>>,
         cfg: Arc<RwLock<CloudSessionConfig>>,

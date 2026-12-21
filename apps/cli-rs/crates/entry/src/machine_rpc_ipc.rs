@@ -248,7 +248,7 @@ pub(crate) async fn handle_machine_rpc(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| UserId(s.to_string()))
-            .or_else(|| Some(UserId(local_uid)));
+            .or(Some(UserId(local_uid)));
         VerifiedPrincipal::LocalHost {
             caller_pid: None,
             account_id: user_id,

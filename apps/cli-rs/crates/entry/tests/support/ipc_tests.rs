@@ -2075,10 +2075,11 @@ mod moved_tests {
                 ctx: lody_app::RemoteSyncContext,
             ) -> PortResult<Arc<dyn lody_app::RemoteSyncHandle>> {
                 if let Some(tx) = self.start_entered_tx.lock().take() {
-                    let _ = tx.send(());
+                    tx.send(()).expect("notify bridge.start entered");
                 }
                 if let Some(rx) = self.start_release_rx.lock().take() {
-                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("release bridge.start barrier");
                 }
                 let cancel = CancellationToken::new();
                 let cancel_loop = cancel.clone();
@@ -2182,7 +2183,7 @@ mod moved_tests {
         // while `bridge.start()` is still blocked on spawn_blocking.
         external_shutdown.cancel();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let _ = release_tx.send(());
+        release_tx.send(()).expect("send bridge.start release");
 
         tokio::time::timeout(Duration::from_secs(4), serve_task)
             .await
