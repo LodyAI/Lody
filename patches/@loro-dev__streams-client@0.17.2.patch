@@ -34,7 +34,7 @@ diff --git a/dist/lody-pilot.js b/dist/lody-pilot.js
 new file mode 100644
 --- /dev/null
 +++ b/dist/lody-pilot.js
-@@ -0,0 +1,910 @@
+@@ -0,0 +1,925 @@
 +// One instance per network generation. ACKs are evidence about writes on a
 +// specific connection, not end-to-end replication or the other peer's state.
 +export class StreamsQuality {
@@ -234,6 +234,8 @@ new file mode 100644
 +    network;
 +    settleTimer;
 +    reportedHttp = false;
++    // A kept socket adopts the new selection on a soft reset, so its failures
++    // and new writes are judged by the offer it now serves.
 +    proxiedSockets = new Map();
 +    measure;
 +    report;
@@ -253,7 +255,7 @@ new file mode 100644
 +        this.settleTimer = undefined;
 +        this.reportedHttp = false;
 +        // Never renew credentials on a socket after the offer is withdrawn.
-+        for (const [socket, route] of this.proxiedSockets) {
++        for (const [socket, { route }] of this.proxiedSockets) {
 +            if (keep(route))
 +                continue;
 +            socket.close(1000);
@@ -320,6 +322,9 @@ new file mode 100644
 +                next: 0,
 +            };
 +        }
++        if (scope)
++            for (const { adopt } of this.proxiedSockets.values())
++                adopt(this.state);
 +        this.state.origins = new Set([direct, ...shardOrigins].filter((origin) => /^https:\/\/[a-z0-9.-]+\.loro\.dev$/u.test(origin)));
 +        this.state.expires = expires;
 +        return this.refresh();
@@ -711,31 +716,41 @@ new file mode 100644
 +        try {
 +            const socket = factory(proxied ? target.href : url, init);
 +            if (state) {
-+                if (proxied)
-+                    this.proxiedSockets.set(socket, route);
 +                // The SDK can signal a timeout, then the browser sends error + close.
 +                // Count one transport failure for the entire socket.
 +                let ended = false;
 +                const transport = this.network?.transport;
 +                let owner = state;
++                if (proxied)
++                    this.proxiedSockets.set(socket, {
++                        route,
++                        adopt: (next) => (owner = next),
++                    });
 +                const end = (signal) => {
 +                    if (ended)
 +                        return;
 +                    ended = true;
-+                    if (state.three)
-+                        this.observe(owner, route, signal);
-+                    else if (state.selected === route)
-+                        this.fail(state);
++                    // A race or failure replaces the selection but keeps its scope and
++                    // quality; a new network or account does not. Judge by the live one.
++                    const current = this.state;
++                    const live = current?.scope === owner.scope && current.quality === owner.quality
++                        ? current
++                        : owner;
++                    if (live.three)
++                        this.observe(live, route, signal);
++                    else if (live.selected === route)
++                        this.fail(live);
 +                };
-+                if (state.three) {
++                {
 +                    const measured = socket;
 +                    measured.lodySyncSample = end;
 +                    // A retained socket may outlive a foreground transition. Capture
 +                    // each write's generation at send, not at open or ACK delivery.
++                    // Only the three-route mode observes writes.
 +                    measured.lodyWriteObserver = () => {
 +                        const sent = this.state;
 +                        if (ended ||
-+                            !sent ||
++                            !sent?.three ||
 +                            sent.scope !== state.scope ||
 +                            !this.canProbe() ||
 +                            transport !== this.network?.transport ||

@@ -214,7 +214,7 @@ patchedDependencies:
     hash: 8612b888268c5005fef076aaaf07e990520f59477a48a755d63a93eb4a58cda1
     path: patches/@lobehub__streamdown@1.4.0.patch
   '@loro-dev/streams-client@0.17.2':
-    hash: 3b9b081da426f04c4752dc9039f576f945bd91bfac4978313bd17bcb5629ac5c
+    hash: 63721003272a5e97fb213ec3a1562e84f4d6909976d460452bfe7831bc6a43ae
     path: patches/@loro-dev__streams-client@0.17.2.patch
   '@loro-dev/streams-crdt@0.26.2':
     hash: a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777
@@ -398,7 +398,7 @@ importers:
         version: 0.5.0
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=3b9b081da426f04c4752dc9039f576f945bd91bfac4978313bd17bcb5629ac5c)(effect@4.0.2)
+        version: 0.17.2(patch_hash=63721003272a5e97fb213ec3a1562e84f4d6909976d460452bfe7831bc6a43ae)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
         version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
@@ -1529,7 +1529,7 @@ importers:
         version: 0.4.0(effect@4.0.2)
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=3b9b081da426f04c4752dc9039f576f945bd91bfac4978313bd17bcb5629ac5c)(effect@4.0.2)
+        version: 0.17.2(patch_hash=63721003272a5e97fb213ec3a1562e84f4d6909976d460452bfe7831bc6a43ae)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
         version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
@@ -2008,7 +2008,7 @@ importers:
         version: 0.2.0-next.11
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=3b9b081da426f04c4752dc9039f576f945bd91bfac4978313bd17bcb5629ac5c)(effect@4.0.2)
+        version: 0.17.2(patch_hash=63721003272a5e97fb213ec3a1562e84f4d6909976d460452bfe7831bc6a43ae)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
         version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
@@ -2053,7 +2053,7 @@ importers:
         version: 0.5.0
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=3b9b081da426f04c4752dc9039f576f945bd91bfac4978313bd17bcb5629ac5c)(effect@4.0.2)
+        version: 0.17.2(patch_hash=63721003272a5e97fb213ec3a1562e84f4d6909976d460452bfe7831bc6a43ae)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
         version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
@@ -2180,7 +2180,7 @@ importers:
         version: link:../shared
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=3b9b081da426f04c4752dc9039f576f945bd91bfac4978313bd17bcb5629ac5c)(effect@4.0.2)
+        version: 0.17.2(patch_hash=63721003272a5e97fb213ec3a1562e84f4d6909976d460452bfe7831bc6a43ae)(effect@4.0.2)
       '@noble/hashes':
         specifier: 2.2.0
         version: 2.2.0
@@ -2269,7 +2269,7 @@ importers:
         version: 0.4.0(effect@4.0.2)
       '@loro-dev/streams-client':
         specifier: 'catalog:'
-        version: 0.17.2(patch_hash=3b9b081da426f04c4752dc9039f576f945bd91bfac4978313bd17bcb5629ac5c)(effect@4.0.2)
+        version: 0.17.2(patch_hash=63721003272a5e97fb213ec3a1562e84f4d6909976d460452bfe7831bc6a43ae)(effect@4.0.2)
       '@loro-dev/streams-crdt':
         specifier: 'catalog:'
         version: 0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)
@@ -18120,7 +18120,7 @@ snapshots:
 
   '@loro-dev/roost@0.4.0(effect@4.0.2)':
     dependencies:
-      '@loro-dev/streams-client': 0.17.2(patch_hash=3b9b081da426f04c4752dc9039f576f945bd91bfac4978313bd17bcb5629ac5c)(effect@4.0.2)
+      '@loro-dev/streams-client': 0.17.2(patch_hash=63721003272a5e97fb213ec3a1562e84f4d6909976d460452bfe7831bc6a43ae)(effect@4.0.2)
       '@noble/curves': 2.4.0
       '@noble/hashes': 2.4.0
     transitivePeerDependencies:
@@ -18149,7 +18149,7 @@ snapshots:
       '@loro-dev/sqlite-riverrun-linux-x64-gnu': 0.5.0
       '@loro-dev/sqlite-riverrun-win32-x64': 0.5.0
 
-  '@loro-dev/streams-client@0.17.2(patch_hash=3b9b081da426f04c4752dc9039f576f945bd91bfac4978313bd17bcb5629ac5c)(effect@4.0.2)':
+  '@loro-dev/streams-client@0.17.2(patch_hash=63721003272a5e97fb213ec3a1562e84f4d6909976d460452bfe7831bc6a43ae)(effect@4.0.2)':
     optionalDependencies:
       effect: 4.0.2
 
@@ -18157,7 +18157,7 @@ snapshots:
 
   '@loro-dev/streams-crdt@0.26.2(patch_hash=a019e3e184e7350c85b78adda50aa8d1b88074368ad216ec1c75c943e507a777)(@loro-dev/flock-wasm@0.5.0)(effect@4.0.2)(loro-crdt@1.21.1)':
     dependencies:
-      '@loro-dev/streams-client': 0.17.2(patch_hash=3b9b081da426f04c4752dc9039f576f945bd91bfac4978313bd17bcb5629ac5c)(effect@4.0.2)
+      '@loro-dev/streams-client': 0.17.2(patch_hash=63721003272a5e97fb213ec3a1562e84f4d6909976d460452bfe7831bc6a43ae)(effect@4.0.2)
       effect: 4.0.2
     optionalDependencies:
       '@loro-dev/flock-wasm': 0.5.0
