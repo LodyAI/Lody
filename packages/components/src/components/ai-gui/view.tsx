@@ -2275,21 +2275,28 @@ const getModelProvider = (modelInfo?: { modelId?: string; name?: string }): Mode
 const formatAssistantModelBaseName = (modelInfo: { name?: string }): string =>
   stripRecommended(modelInfo.name ?? '');
 
-const humanizeConfigKey = (key: string): string => {
-  const known: Record<string, string> = {
-    reasoning_effort: 'Reasoning',
-    effort: 'Reasoning',
-    thought_level: 'Reasoning',
-    'fast-mode': 'Fast mode',
-    fast: 'Fast mode',
-    collaboration_mode: 'Plan mode',
-    plan_mode: 'Plan mode',
-    'behavior:plan': 'Plan mode',
-    'behavior:prompt_suggestion': 'Prompt suggestions',
-    permission_mode: 'Permission',
-    mode: 'Mode',
+type ConfigRowTranslate = (key: string, defaultValue: string) => string;
+
+const humanizeConfigKey = (key: string, t: ConfigRowTranslate): string => {
+  const reasoning = () => t('chat.runConfig.reasoningLabel', 'Reasoning');
+  const fastMode = () => t('chat.runConfig.config.fastMode.label', 'Fast mode');
+  const planMode = () => t('chat.runConfig.config.planMode.label', 'Plan mode');
+  const known: Record<string, () => string> = {
+    reasoning_effort: reasoning,
+    effort: reasoning,
+    thought_level: reasoning,
+    'fast-mode': fastMode,
+    fast: fastMode,
+    collaboration_mode: planMode,
+    plan_mode: planMode,
+    'behavior:plan': planMode,
+    'behavior:prompt_suggestion': () =>
+      t('chat.runConfig.config.promptSuggestions.label', 'Prompt suggestions'),
+    permission_mode: () => t('chat.runConfig.permissionLabel', 'Permission'),
+    mode: () => t('chat.runConfig.modeLabel', 'Mode'),
   };
-  if (known[key]) return known[key];
+  const knownLabel = known[key];
+  if (knownLabel) return knownLabel();
   return key
     .replace(/^[a-z0-9_-]+:/i, '')
     .replace(/[-_]/g, ' ')
@@ -2297,39 +2304,65 @@ const humanizeConfigKey = (key: string): string => {
     .replace(/\b\w/g, (c) => c.toUpperCase());
 };
 
-const formatReasoningValue = (raw: string): string => {
+const formatReasoningValue = (raw: string, t: ConfigRowTranslate): string => {
   const s = raw.trim();
   const lower = s.toLowerCase();
-  if (lower === 'xhigh') return 'X-High';
-  if (/^(minimal|low|medium|high|max|ultra)$/.test(lower) && s === lower) {
-    return lower.charAt(0).toUpperCase() + lower.slice(1);
+  if (lower === 'xhigh') return t('chat.runConfig.effort.xhigh', 'X-High');
+  if (s !== lower) return s;
+  switch (lower) {
+    case 'minimal':
+      return t('chat.runConfig.effort.minimal', 'Minimal');
+    case 'low':
+      return t('chat.runConfig.effort.low', 'Low');
+    case 'medium':
+      return t('chat.runConfig.effort.medium', 'Medium');
+    case 'high':
+      return t('chat.runConfig.effort.high', 'High');
+    case 'max':
+      return t('chat.runConfig.effort.max', 'Max');
+    case 'ultra':
+      return t('chat.runConfig.effort.ultra', 'Ultra');
+    default:
+      return s;
   }
-  return s;
 };
 
-const formatConfigValue = (value: AcpConfigOptionValue, configId?: string): string => {
-  if (typeof value === 'boolean') return value ? 'On' : 'Off';
+const formatConfigValue = (
+  value: AcpConfigOptionValue,
+  t: ConfigRowTranslate,
+  configId?: string
+): string => {
+  const on = () => t('chat.runConfig.value.on', 'On');
+  const off = () => t('chat.runConfig.value.off', 'Off');
+  const fullAccess = () => t('chat.runConfig.permissionMode.fullAccess.label', 'Full access');
+  if (typeof value === 'boolean') return value ? on() : off();
   const s = String(value).trim();
   if (!s) return '—';
   const lower = s.toLowerCase();
-  if (lower === 'on' || lower === 'true') return 'On';
-  if (lower === 'off' || lower === 'false') return 'Off';
+  if (lower === 'on' || lower === 'true') return on();
+  if (lower === 'off' || lower === 'false') return off();
   if (configId === 'permission_mode') {
-    if (s === 'agent-full-access' || s === 'full-access') return 'Full access';
-    if (s === 'agent-auto-review' || s === 'auto') return 'Automatic review';
-    if (s === 'ask') return 'Ask first';
+    if (s === 'agent-full-access' || s === 'full-access') return fullAccess();
+    if (s === 'agent-auto-review' || s === 'auto') {
+      return t('chat.runConfig.permissionMode.automaticReview.label', 'Automatic review');
+    }
+    if (s === 'ask') return t('chat.runConfig.permissionMode.askFirst.label', 'Ask first');
   }
-  if (s === 'agent-full-access') return 'Full access';
-  if (s === 'agent-auto-review') return 'Auto review';
+  if (s === 'agent-full-access') return fullAccess();
+  if (s === 'agent-auto-review') {
+    return t('chat.runConfig.permissionMode.autoReview.label', 'Auto review');
+  }
   return s;
 };
 
-const humanizeModeId = (modeId: string): string => {
+const humanizeModeId = (modeId: string, t: ConfigRowTranslate): string => {
   const normalized = normalizePermissionModeId(modeId);
-  if (normalized === 'default') return 'Default';
-  if (normalized === 'plan') return 'Plan';
-  if (normalized === 'accept-edits') return 'Accept edits';
-  return humanizeConfigKey(modeId);
+  if (normalized === 'default') return t('chat.runConfig.value.default', 'Default');
+  if (normalized === 'plan') return t('chat.runConfig.config.plan.label', 'Plan');
+  if (normalized === 'accept-edits') {
+    return t('chat.runConfig.permissionMode.acceptEdits.label', 'Accept edits');
+  }
+  return humanizeConfigKey(modeId, t);
 };
 
 export type AssistantTurnConfigRow = { label: string; value: string };
@@ -2340,12 +2373,16 @@ export type AssistantTurnConfigRow = { label: string; value: string };
  * user turn — plus model + thought level recorded on modelInfo.
  */
 export const buildAssistantTurnConfigRows = (
-  modelInfo?: {
-    name?: string;
-    modelId?: string;
-    _meta?: Record<string, unknown> | null;
-  } | null,
-  inputConfig?: SessionTurnInputConfig | null
+  modelInfo:
+    | {
+        name?: string;
+        modelId?: string;
+        _meta?: Record<string, unknown> | null;
+      }
+    | null
+    | undefined,
+  inputConfig: SessionTurnInputConfig | null | undefined,
+  t: ConfigRowTranslate
 ): AssistantTurnConfigRow[] => {
   const rows: AssistantTurnConfigRow[] = [];
   const seen = new Set<string>();
@@ -2357,17 +2394,19 @@ export const buildAssistantTurnConfigRows = (
     seen.add(key);
     rows.push({ label, value: v });
   };
+  const reasoningLabel = t('chat.runConfig.reasoningLabel', 'Reasoning');
+  const planModeLabel = t('chat.runConfig.config.planMode.label', 'Plan mode');
 
   const modelName = modelInfo ? formatAssistantModelBaseName(modelInfo) : '';
-  push('Model', modelName || undefined);
+  push(t('chat.runConfig.modelLabel', 'Model'), modelName || undefined);
 
   if (inputConfig?.modeId) {
-    push('Mode', humanizeModeId(inputConfig.modeId));
+    push(t('chat.runConfig.modeLabel', 'Mode'), humanizeModeId(inputConfig.modeId, t));
   }
 
   const thoughtMeta = modelInfo?._meta?.[MODEL_THOUGHT_LEVEL_META_KEY];
   if (typeof thoughtMeta === 'string') {
-    push('Reasoning', formatReasoningValue(thoughtMeta));
+    push(reasoningLabel, formatReasoningValue(thoughtMeta, t));
   }
 
   const cov = inputConfig?.configOptionValues;
@@ -2379,26 +2418,35 @@ export const buildAssistantTurnConfigRows = (
         configId === 'effort' ||
         configId === 'thought_level'
       ) {
-        push('Reasoning', formatReasoningValue(formatConfigValue(raw as AcpConfigOptionValue)));
+        push(
+          reasoningLabel,
+          formatReasoningValue(formatConfigValue(raw as AcpConfigOptionValue, t), t)
+        );
         continue;
       }
       if (isAcpFastModeConfigId(configId)) {
-        push('Fast mode', formatConfigValue(raw as AcpConfigOptionValue, configId));
+        push(
+          t('chat.runConfig.config.fastMode.label', 'Fast mode'),
+          formatConfigValue(raw as AcpConfigOptionValue, t, configId)
+        );
         continue;
       }
       if (isAcpPlanModeConfigOption({ id: configId, category: configId })) {
-        push('Plan mode', formatConfigValue(raw as AcpConfigOptionValue, configId));
+        push(planModeLabel, formatConfigValue(raw as AcpConfigOptionValue, t, configId));
         continue;
       }
       // Surface every other config so the popover is complete.
       if (configId === 'model' || configId.endsWith('/model')) continue;
-      push(humanizeConfigKey(configId), formatConfigValue(raw as AcpConfigOptionValue, configId));
+      push(
+        humanizeConfigKey(configId, t),
+        formatConfigValue(raw as AcpConfigOptionValue, t, configId)
+      );
     }
   }
 
   // Plan expressed only as permission mode.
   if (inputConfig?.modeId === 'plan') {
-    push('Plan mode', 'On');
+    push(planModeLabel, t('chat.runConfig.value.on', 'On'));
   }
 
   return rows;
@@ -7759,8 +7807,8 @@ const AssistantTurnConfigInfoButton = ({
     getAgentMetaByIdAtomFamily(sessionAvatarMeta.agentConfigId)
   );
   const configRows = useMemo(
-    () => buildAssistantTurnConfigRows(message.modelInfo, message.inputConfig),
-    [message.modelInfo, message.inputConfig]
+    () => buildAssistantTurnConfigRows(message.modelInfo, message.inputConfig, t),
+    [message.modelInfo, message.inputConfig, t]
   );
   const modelBaseName = message.modelInfo ? formatAssistantModelBaseName(message.modelInfo) : '';
   const tokenUsage = useMemo(

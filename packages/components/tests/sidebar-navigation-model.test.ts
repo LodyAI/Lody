@@ -81,6 +81,33 @@ const baseOptions = {
 };
 
 describe('sidebar navigation model', () => {
+  it("walks a machine group's repositories before the Repositories section", () => {
+    const items = buildSidebarNavigationItems({
+      ...baseOptions,
+      workspace: {
+        ...baseOptions.workspace,
+        localSections: [
+          {
+            collapsed: false,
+            projects: [],
+            repos: [{ repoFullName: 'fe/ai-canvas', collapsed: false }],
+            repoSessions: [sessionRow('cloud-repo', '2026-07-16T09:00:00Z', 'fe/ai-canvas')],
+          },
+          {
+            collapsed: true,
+            projects: [],
+            repos: [{ repoFullName: 'fe/folded', collapsed: false }],
+            repoSessions: [sessionRow('folded-repo', '2026-07-16T09:00:00Z', 'fe/folded')],
+          },
+        ],
+        repoSessions: [sessionRow('laptop-repo', '2026-07-16T10:00:00Z', 'loro-dev/lody')],
+        repos: [{ repoFullName: 'loro-dev/lody', collapsed: false }],
+      },
+    });
+
+    expect(sessionIds(items)).toEqual(['cloud-repo', 'laptop-repo']);
+  });
+
   it('follows the rendered Workspace order with Chats last', () => {
     const items = buildSidebarNavigationItems({
       ...baseOptions,

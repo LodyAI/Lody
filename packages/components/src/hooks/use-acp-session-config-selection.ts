@@ -1,5 +1,6 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { atom, useAtomValue, useStore } from 'jotai';
+import { useTranslation } from 'react-i18next';
 import type { AcpConfigOptionValue } from '@lody/shared';
 import {
   applyAcpSessionUserConfigEdit,
@@ -23,6 +24,7 @@ import {
   type ResolvedAcpSessionConfigSelection,
 } from '@/lib/acp-session-config-selection';
 import type { AcpSelectorTarget } from '@/components/shared/acp-selector-options';
+import { localizeAcpConfigOptionSelectors } from '@/lib/acp-selector-i18n';
 import {
   chatLandingRunConfigDraftsAtom,
   readChatLandingRunConfigEdits,
@@ -409,10 +411,21 @@ export function useResolvedAcpSessionConfigSelection(
 ): ResolvedAcpSessionConfigSelection {
   const cliType = target?.cliType ?? null;
   const agentType = target?.agentType ?? null;
-  const resolved = useMemo(
-    () => resolveAcpSessionConfigSelection(selection, selectorOptions, { cliType, agentType }),
-    [agentType, cliType, selection, selectorOptions]
-  );
+  const { t } = useTranslation();
+  const resolved = useMemo(() => {
+    const target = { cliType, agentType };
+    const selected = resolveAcpSessionConfigSelection(selection, selectorOptions, target);
+    // Per-model normalization rebuilds effort and speed controls with Lody's
+    // English defaults; localize after it, by id.
+    return {
+      ...selected,
+      configOptionSelectors: localizeAcpConfigOptionSelectors(
+        selected.configOptionSelectors,
+        t,
+        target
+      ),
+    };
+  }, [agentType, cliType, selection, selectorOptions, t]);
   const hintSlot = resolvedHintBySelection.get(selection);
   if (hintSlot) {
     const genericModel = findGenericModelSelector(

@@ -43,6 +43,7 @@ import {
 } from './diff-pr-analytics';
 import { Button } from '@lody/ui/button';
 import { DiffBlobReadError } from '@/lib/diff-blob-client';
+import { formatSessionFileMessage } from '@/lib/session-file-messages';
 import { sessionFileProviderDiffResultToFileDiffData } from '@/lib/session-file-provider-diff';
 import { getSessionDiffErrorMessage } from '@/lib/session-diff-diagnostics';
 import { DiffViewer } from '@/ui/diff-viewer/diff-viewer';
@@ -427,6 +428,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
   onOpenFile,
   onReload,
 }: DiffFileBlockProps) {
+  const { t } = useTranslation();
   const [hydrationError, setHydrationError] = useState<string | null>(null);
   const [viewerRevision, setViewerRevision] = useState(0);
   const [continuedState, setContinuedState] = useState<{
@@ -504,7 +506,8 @@ const DiffFileBlock = memo(function DiffFileBlock({
       if (controller.signal.aborted) return;
       if (nextResult.status === 'unavailable') {
         setContinuationError(
-          nextResult.message ?? `Diff continuation failed: ${nextResult.reason}`
+          formatSessionFileMessage(nextResult, t) ??
+            t('sessions.fileDiff.error.continuationFailed', 'Could not load more of this diff.')
         );
         return;
       }
@@ -522,7 +525,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
         setLoadingMorePatch(false);
       }
     }
-  }, [activeData, data]);
+  }, [activeData, data, t]);
   const handleLoadFullComparison = useCallback(async () => {
     if (
       !data ||
@@ -540,7 +543,10 @@ const DiffFileBlock = memo(function DiffFileBlock({
       const fullResult = await activeData.patchContinuation.loadFullComparison(controller.signal);
       if (controller.signal.aborted) return;
       if (fullResult.status === 'unavailable') {
-        setContinuationError(fullResult.message ?? `Full comparison failed: ${fullResult.reason}`);
+        setContinuationError(
+          formatSessionFileMessage(fullResult, t) ??
+            t('sessions.fileDiff.error.fullComparisonFailed', 'Could not load the full comparison.')
+        );
         return;
       }
       setContinuedState({
@@ -557,8 +563,7 @@ const DiffFileBlock = memo(function DiffFileBlock({
         setLoadingMorePatch(false);
       }
     }
-  }, [activeData, data]);
-  const { t } = useTranslation();
+  }, [activeData, data, t]);
   const diffViewerParseCacheKey =
     (activeData && 'contentKey' in activeData && activeData.contentKey
       ? `${activeData.contentKey}:${filePath}`
@@ -582,7 +587,11 @@ const DiffFileBlock = memo(function DiffFileBlock({
   }
 
   if (activeData.status === 'error') {
-    return <div {...stylex.props(styles.errorMessage)}>{activeData.message}</div>;
+    return (
+      <div {...stylex.props(styles.errorMessage)}>
+        {formatSessionFileMessage(activeData, t) ?? activeData.message}
+      </div>
+    );
   }
 
   if (activeData.status === 'ready-parsed') {
@@ -977,7 +986,15 @@ function SessionConversationDiffPanelImpl({
   const allChangesUnavailableScopeReason = isBaseMode
     ? allChangesDiffData.unavailableScopeReason
     : null;
-  const allChangesUnavailableMessage = isBaseMode ? allChangesDiffData.unavailableMessage : null;
+  const allChangesUnavailableMessage = isBaseMode
+    ? (formatSessionFileMessage(
+        {
+          message: allChangesDiffData.unavailableMessage ?? undefined,
+          messageCode: allChangesDiffData.unavailableMessageCode ?? undefined,
+        },
+        t
+      ) ?? null)
+    : null;
   const allChangesBatchReady = isBaseMode ? allChangesDiffData.batchReady : false;
   const {
     sourceSessionId: prSessionId,

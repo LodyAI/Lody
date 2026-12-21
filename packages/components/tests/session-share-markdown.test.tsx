@@ -395,7 +395,7 @@ describe('file Markdown images', () => {
             }),
     });
     await click();
-    expect(container.textContent).toContain('Machine offline');
+    expect(container.textContent).toContain('File is temporarily unavailable');
     expect(container.textContent).toContain('Retry');
     available = true;
     await click();
