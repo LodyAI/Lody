@@ -3,7 +3,9 @@ use crate::acp_ipc::{
     format_acp_binary_install_response, format_acp_binary_progress_response,
     format_acp_capabilities_refresh_response,
 };
-pub use crate::daemon_lifecycle::{DEFAULT_DAEMON_SHUTDOWN_BUDGET, LocalDaemonOptions};
+pub use crate::daemon_lifecycle::{
+    DEFAULT_DAEMON_SHUTDOWN_BUDGET, DeferredRemoteSyncResolver, LocalDaemonOptions,
+};
 use crate::daemon_lifecycle::{
     DaemonCleanupState, EntryTaskScope, run_http_servers_with_bounded_shutdown,
     spawn_parent_stdin_eof_watcher,
@@ -252,7 +254,7 @@ pub(crate) struct ServerState {
     pub(crate) mcp_dispatcher: Arc<crate::mcp_http::McpDispatcher>,
     data_plane: Option<crate::data_plane::DataPlaneBroadcaster>,
     pub(crate) machine_id: String,
-    pub(crate) local_user_id: String,
+    pub(crate) local_user_id: Arc<parking_lot::RwLock<String>>,
     pub(crate) data_dir: PathBuf,
     pub(crate) home_dir: String,
     pub(crate) version: String,
@@ -260,6 +262,12 @@ pub(crate) struct ServerState {
     pub(crate) supervisor: Option<lody_env::RuntimeSupervisorIdentity>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) task_tracker: TaskTracker,
+}
+
+impl ServerState {
+    pub(crate) fn current_local_user_id(&self) -> String {
+        self.local_user_id.read().clone()
+    }
 }
 
 pub(crate) fn check_token(
@@ -549,7 +557,7 @@ async fn handle_session_control(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(|s| UserId(s.to_string()))
-        .or_else(|| Some(UserId(st.local_user_id.clone())));
+        .or_else(|| Some(UserId(st.current_local_user_id())));
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
         account_id: user_id,
@@ -1641,62 +1649,84 @@ fn read_local_machine_data_plane_config(
     cli_version: &str,
     default_user_id: &str,
     default_machine_name: &str,
+    verified_bootstrap: Option<&lody_app::RemoteCatalogBootstrap>,
+    desktop_host_managed: bool,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdGeneratorPort>,
 ) -> crate::data_plane::LocalMachineDataPlaneConfig {
-    let mut owner_user_id = default_user_id.to_string();
-    let mut machine_name = default_machine_name.to_string();
+    let mut owner_user_id = verified_bootstrap
+        .map(|boot| boot.user_id.clone())
+        .unwrap_or_else(|| default_user_id.to_string());
+    let mut machine_name = verified_bootstrap
+        .and_then(|boot| boot.machine_name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_machine_name.to_string());
     let mut workspace_owners = BTreeMap::new();
 
     if let Ok(raw) = fs::read_to_string(catalog_path)
         && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
     {
-        if let Some(uid) = parsed
+        let cached_uid = parsed
             .pointer("/identity/userId")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            owner_user_id = uid.to_string();
-        }
-        if let Some(mname) = parsed
-            .pointer("/machine/machineName")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            machine_name = mname.to_string();
-        }
-        if let Some(workspaces) = parsed.get("workspaces").and_then(Value::as_array) {
-            for ws in workspaces {
-                let state = ws.get("state").and_then(Value::as_str).unwrap_or("active");
-                if state != "active" {
-                    continue;
+            .filter(|s| !s.is_empty());
+        // When we have a verified bootstrap (e.g. offline start after switching accounts) or are in
+        // DesktopHost-managed mode, ignore any cached catalog file whose identity does not match
+        // the current account so a previous account's ownerUserId/workspace_owners can never leak
+        // into data-plane machine registration.
+        let expected_uid = verified_bootstrap
+            .map(|boot| boot.user_id.as_str())
+            .or_else(|| desktop_host_managed.then_some(default_user_id));
+        let catalog_matches_account = match expected_uid {
+            Some(expected) => cached_uid == Some(expected),
+            None => true,
+        };
+        if catalog_matches_account {
+            if verified_bootstrap.is_none()
+                && let Some(uid) = cached_uid
+            {
+                owner_user_id = uid.to_string();
+            }
+            if let Some(mname) = parsed
+                .pointer("/machine/machineName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                machine_name = mname.to_string();
+            }
+            if let Some(workspaces) = parsed.get("workspaces").and_then(Value::as_array) {
+                for ws in workspaces {
+                    let state = ws.get("state").and_then(Value::as_str).unwrap_or("active");
+                    if state != "active" {
+                        continue;
+                    }
+                    let Some(ws_id) = ws
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let is_local_workspace = ws_id.starts_with("lw_")
+                        || ws.get("slug").and_then(Value::as_str) == Some("local");
+                    if crate::data_plane::has_e2ee_evidence(ws)
+                        || (!is_local_workspace
+                            && ws.get("contentMode").and_then(Value::as_str) != Some("plaintext"))
+                    {
+                        continue;
+                    }
+                    let ws_owner = ws
+                        .pointer("/accessSnapshot/ownerUserId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&owner_user_id)
+                        .to_string();
+                    workspace_owners.insert(ws_id.to_string(), ws_owner);
                 }
-                let Some(ws_id) = ws
-                    .get("workspaceId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let is_local_workspace = ws_id.starts_with("lw_")
-                    || ws.get("slug").and_then(Value::as_str) == Some("local");
-                if crate::data_plane::has_e2ee_evidence(ws)
-                    || (!is_local_workspace
-                        && ws.get("contentMode").and_then(Value::as_str) != Some("plaintext"))
-                {
-                    continue;
-                }
-                let ws_owner = ws
-                    .pointer("/accessSnapshot/ownerUserId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&owner_user_id)
-                    .to_string();
-                workspace_owners.insert(ws_id.to_string(), ws_owner);
             }
         }
     }
@@ -2009,6 +2039,9 @@ pub async fn serve_local_daemon_with_options(
         options.ready_tx,
         options.desktop_host_managed,
         options.authenticated_user_id,
+        options.deferred_remote_sync,
+        options.cloud_sync_active_flag,
+        options.cloud_sync_settled_tx,
         &entry_scope,
         &mut cleanup,
     )
@@ -2035,6 +2068,9 @@ async fn serve_local_daemon_inner(
     ready_tx: Option<tokio::sync::watch::Sender<bool>>,
     desktop_host_managed: bool,
     authenticated_user_id: Option<String>,
+    deferred_remote_sync: Option<Arc<dyn crate::daemon_lifecycle::DeferredRemoteSyncResolver>>,
+    cloud_sync_active_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    cloud_sync_settled_tx: Option<tokio::sync::watch::Sender<bool>>,
     entry_scope: &EntryTaskScope,
     cleanup: &mut DaemonCleanupState,
 ) -> PortResult<()> {
@@ -2280,6 +2316,8 @@ async fn serve_local_daemon_inner(
         version,
         &default_user_id,
         &default_machine_name,
+        remote_bootstrap.as_ref(),
+        desktop_host_managed,
         service.clock(),
         service.ids(),
     );
@@ -2301,11 +2339,15 @@ async fn serve_local_daemon_inner(
     } else {
         local_machine_cfg.registration.owner_user_id.clone()
     };
+    let local_user_id_slot = Arc::new(parking_lot::RwLock::new(local_user_id.clone()));
     local_machine_cfg.machine_monitor_sampler = service.machine_monitor_sampler();
-    local_machine_cfg.defer_initial_registration = remote_bootstrap
-        .as_ref()
-        .is_some_and(|bootstrap| !bootstrap.user_id.starts_with("local:"));
+    local_machine_cfg.defer_initial_registration = deferred_remote_sync.is_some()
+        || remote_bootstrap
+            .as_ref()
+            .is_some_and(|bootstrap| !bootstrap.user_id.starts_with("local:"));
 
+    let remote_handle_slot = Arc::clone(&cleanup.remote_handle);
+    let mut deferred_cloud_ctx = None;
     let (dp_path, dp_broadcaster) = if let Some(sync_port) = data_plane {
         let initial_workspaces: Vec<String> =
             local_machine_cfg.workspace_owners.keys().cloned().collect();
@@ -2313,6 +2355,7 @@ async fn serve_local_daemon_inner(
         let effective_machine_name = local_machine_cfg.registration.machine_name.clone();
         let sync_port_for_push_sink = Arc::clone(&sync_port);
         let sync_port_for_remote = Arc::clone(&sync_port);
+        let sync_port_for_deferred = Arc::clone(&sync_port);
         let (path, broadcaster, task) =
             crate::data_plane::start_local_loro_data_plane_server_with_broadcaster(
                 data_dir,
@@ -2437,14 +2480,20 @@ async fn serve_local_daemon_inner(
                 })
                 .await
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-                cleanup.remote_handle = Some(Arc::clone(&handle));
+                *remote_handle_slot.lock() = Some(Arc::clone(&handle));
+                if let Some(ref flag) = cloud_sync_active_flag {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if let Some(ref tx) = cloud_sync_settled_tx {
+                    let _ = tx.send_replace(true);
+                }
                 spawn_remote_catalog_refresh(
                     RemoteCatalogRefreshContext {
                         bridge: Arc::clone(&bridge),
                         data_dir: data_dir.to_path_buf(),
                         catalog_path: catalog_path.clone(),
                         machine_id: machine_id.clone(),
-                        machine_name: effective_machine_name,
+                        machine_name: effective_machine_name.clone(),
                         service: Arc::clone(&service),
                     },
                     entry_scope.cancel.clone(),
@@ -2471,18 +2520,18 @@ async fn serve_local_daemon_inner(
             service.set_remote_sync_handle(Arc::clone(rh));
         }
         let svc_for_dp = Arc::downgrade(&service);
-        let remote_for_dp = started_remote.clone();
-        let remote_for_obs = started_remote.clone();
+        let remote_for_dp = Arc::clone(&remote_handle_slot);
+        let remote_for_obs = Arc::clone(&remote_handle_slot);
         broadcaster.set_room_changed_callback(Arc::new(move |ws, room| {
             if let Some(svc) = svc_for_dp.upgrade() {
                 svc.notify_data_plane_room_changed(ws, room);
             }
-            if let Some(ref rh) = remote_for_dp {
+            if let Some(rh) = remote_for_dp.lock().as_ref() {
                 rh.notify_room_updated(&ws.0, room.clone());
             }
         }));
         broadcaster.set_room_observer_callback(Arc::new(move |ws, room, observed| {
-            if let Some(ref rh) = remote_for_obs {
+            if let Some(rh) = remote_for_obs.lock().as_ref() {
                 if observed {
                     rh.retain_room_observer(ws, room.clone());
                 } else {
@@ -2490,6 +2539,17 @@ async fn serve_local_daemon_inner(
                 }
             }
         }));
+        if started_remote.is_none()
+            && let Some(resolver) = deferred_remote_sync
+        {
+            deferred_cloud_ctx = Some((
+                resolver,
+                broadcaster.clone(),
+                sync_port_for_deferred,
+                host_type,
+                effective_machine_name,
+            ));
+        }
         let supervisor_started = crate::startup_workspaces::bootstrap_cold_start_supervisors(
             &service,
             &catalog_path,
@@ -2504,6 +2564,9 @@ async fn serve_local_daemon_inner(
         }
         (Some(path), Some(broadcaster))
     } else {
+        if let Some(ref tx) = cloud_sync_settled_tx {
+            let _ = tx.send_replace(true);
+        }
         drop(
             crate::startup_workspaces::bootstrap_cold_start_supervisors(
                 &service,
@@ -2541,6 +2604,277 @@ async fn serve_local_daemon_inner(
     if let Some(tx) = ready_tx {
         let _ = tx.send_replace(true);
     }
+
+    if let Some((resolver, broadcaster, sync_port_bg, host_type, default_mname_bg)) =
+        deferred_cloud_ctx
+    {
+        let cancel_bg = entry_scope.cancel.clone();
+        let tracker_bg = entry_scope.tracker.clone();
+        let service_weak = Arc::downgrade(&service);
+        let data_dir_bg = data_dir.to_path_buf();
+        let home_dir_bg = home_dir.to_path_buf();
+        let catalog_path_bg = catalog_path.clone();
+        let machine_id_bg = machine_id.clone();
+        let version_bg = version.to_string();
+        let local_user_id_bg = Arc::clone(&local_user_id_slot);
+        let remote_handle_bg = Arc::clone(&remote_handle_slot);
+        let cloud_active_bg = cloud_sync_active_flag.clone();
+        let cloud_settled_bg = cloud_sync_settled_tx.clone();
+        let default_user_bg = default_user_id.clone();
+        drop(entry_scope.tracker.spawn(async move {
+            let settle = |tx: &Option<tokio::sync::watch::Sender<bool>>| {
+                if let Some(tx) = tx {
+                    let _ = tx.send_replace(true);
+                }
+            };
+            let resolved = tokio::select! {
+                _ = cancel_bg.cancelled() => {
+                    settle(&cloud_settled_bg);
+                    return;
+                }
+                res = resolver.resolve(machine_id_bg.clone()) => res,
+            };
+            let Some((bridge, auth_uid)) = resolved else {
+                settle(&cloud_settled_bg);
+                return;
+            };
+            let bridge_boot = Arc::clone(&bridge);
+            let dd_boot = data_dir_bg.clone();
+            let mid_boot = machine_id_bg.clone();
+            let boot_res = tokio::select! {
+                _ = cancel_bg.cancelled() => {
+                    settle(&cloud_settled_bg);
+                    return;
+                }
+                res = tokio::task::spawn_blocking(move || bridge_boot.bootstrap_catalog(&dd_boot, &mid_boot)) => {
+                    match res {
+                        Ok(inner) => inner,
+                        Err(_) => {
+                            settle(&cloud_settled_bg);
+                            return;
+                        }
+                    }
+                }
+            };
+            let mut failed_offline = false;
+            let remote_boot = match boot_res {
+                Ok(Some(boot)) => boot,
+                Ok(None) => {
+                    settle(&cloud_settled_bg);
+                    return;
+                }
+                Err(err) if is_transient_catalog_error(&err) => {
+                    failed_offline = true;
+                    lody_telemetry::tracing::warn!(
+                        error_code = err.code.as_str(),
+                        error = %err,
+                        "cloud catalog unavailable during background attach; continuing with verified account identity"
+                    );
+                    let cached =
+                        crate::data_plane::read_cached_remote_workspace_catalog(&catalog_path_bg);
+                    match (cached, auth_uid.clone()) {
+                        (Some(mut boot), Some(cred_uid)) if boot.user_id != cred_uid => {
+                            boot.user_id = cred_uid;
+                            boot.workspaces.clear();
+                            boot
+                        }
+                        (Some(boot), Some(_)) => boot,
+                        (None, Some(cred_uid)) => lody_app::RemoteCatalogBootstrap {
+                            user_id: cred_uid,
+                            machine_name: None,
+                            workspaces: Vec::new(),
+                        },
+                        _ => {
+                            settle(&cloud_settled_bg);
+                            return;
+                        }
+                    }
+                }
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        error = %err,
+                        "background cloud catalog bootstrap failed; continuing local-only"
+                    );
+                    settle(&cloud_settled_bg);
+                    return;
+                }
+            };
+            let Some(svc) = service_weak.upgrade() else {
+                settle(&cloud_settled_bg);
+                return;
+            };
+            if !failed_offline {
+                let now_ms_bg = svc.clock().now_epoch_ms().as_u64();
+                crate::data_plane::write_remote_workspace_catalog(
+                    &catalog_path_bg,
+                    &machine_id_bg,
+                    &default_mname_bg,
+                    &remote_boot,
+                    now_ms_bg,
+                );
+            }
+            let verified_cfg = read_local_machine_data_plane_config(
+                &catalog_path_bg,
+                &machine_id_bg,
+                &version_bg,
+                &default_user_bg,
+                &default_mname_bg,
+                Some(&remote_boot),
+                desktop_host_managed,
+                svc.clock(),
+                svc.ids(),
+            );
+            let effective_mname = verified_cfg.registration.machine_name.clone();
+            let resolved_uid = remote_boot.user_id.clone();
+            *local_user_id_bg.write() = resolved_uid.clone();
+            broadcaster.update_local_machine_identity(
+                verified_cfg.registration.owner_user_id,
+                effective_mname.clone(),
+                verified_cfg.workspace_owners,
+            );
+
+            let local_sink: Arc<dyn DataPlanePushSink> = Arc::new(broadcaster.clone());
+            let svc_for_remote = Arc::downgrade(&svc);
+            let host = lody_env::HostEnv::from_process()
+                .map(|env| env.agent_spawn_env(Path::new("npx"), None))
+                .unwrap_or_default();
+            let preview_service = Arc::downgrade(&svc);
+            let preview_owner = resolved_uid.clone();
+            let controls = Arc::downgrade(&svc);
+            let provider_check = crate::machine_rpc_ops::build_remote_provider_check(
+                tokio::runtime::Handle::current(),
+                Arc::downgrade(&svc),
+                data_dir_bg.clone(),
+                home_dir_bg.to_string_lossy().into_owned(),
+                machine_id_bg.clone(),
+                resolved_uid.clone(),
+                host,
+            );
+            let ctx = RemoteSyncContext {
+                host_type,
+                session_control: Some(Arc::new(move |ws, user, method, params| {
+                    let caller = VerifiedPrincipal::ConnectedMember {
+                        profile_id: lody_app::ProfileId("cloud".into()),
+                        user_id: UserId(user.to_owned()),
+                    };
+                    controls
+                        .upgrade()
+                        .ok_or_else(|| {
+                            PortError::new(PortErrorKind::Unavailable, "daemon stopping")
+                        })?
+                        .verified_session_control(&caller, ws, method, params)
+                })),
+                preview_control: if svc.has_web_preview() {
+                    Some(Arc::new(move |ws, method, params| {
+                        let caller_user_id = if method == "machine/preview-control" {
+                            preview_owner.clone()
+                        } else {
+                            params["requestedByUserId"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    PortError::new(
+                                        PortErrorKind::InvalidInput,
+                                        "missing requestedByUserId",
+                                    )
+                                })?
+                                .to_owned()
+                        };
+                        let caller = VerifiedPrincipal::ConnectedMember {
+                            profile_id: lody_app::ProfileId("cloud".into()),
+                            user_id: UserId(caller_user_id),
+                        };
+                        preview_service
+                            .upgrade()
+                            .ok_or_else(|| {
+                                PortError::new(PortErrorKind::Unavailable, "daemon stopping")
+                            })?
+                            .web_preview(&caller, ws, method, params)
+                    }))
+                } else {
+                    None
+                },
+                data_dir: data_dir_bg.clone(),
+                code_collab_rpc: svc.code_collab_rpc(),
+                code_collab_streams_auth: if lody_env::code_collab_v3_streams_read_enabled() {
+                    let allow_save = lody_env::code_collab_v3_streams_save_enabled();
+                    bridge.code_collab_streams_auth(allow_save)
+                } else {
+                    None
+                },
+                provider_check: Some(provider_check),
+                machine_id: machine_id_bg.clone(),
+                default_machine_name: effective_mname.clone(),
+                cli_version: version_bg.clone(),
+                os: resolve_host_os_name(),
+                bootstrap: remote_boot,
+                sync_port: Arc::clone(&sync_port_bg),
+                local_push_sink: Arc::clone(&local_sink),
+                room_changed_notifier: Arc::new(move |ws, room| {
+                    if let Some(svc) = svc_for_remote.upgrade() {
+                        svc.notify_data_plane_room_changed(ws, room);
+                    }
+                }),
+                machine_monitor_sampler: svc.machine_monitor_sampler(),
+                clock: svc.clock(),
+                ids: svc.ids(),
+            };
+            let rt_handle = tokio::runtime::Handle::current();
+            let bridge_for_start = Arc::clone(&bridge);
+            // Drop strong `svc` before blocking start so cancellation never holds DaemonRuntime.
+            drop(svc);
+            let start_res = tokio::select! {
+                _ = cancel_bg.cancelled() => {
+                    settle(&cloud_settled_bg);
+                    return;
+                }
+                res = tokio::task::spawn_blocking(move || {
+                    let _guard = rt_handle.enter();
+                    bridge_for_start.start(ctx)
+                }) => res,
+            };
+            let Ok(Ok(handle)) = start_res else {
+                settle(&cloud_settled_bg);
+                return;
+            };
+            if cancel_bg.is_cancelled() {
+                handle.shutdown();
+                settle(&cloud_settled_bg);
+                return;
+            }
+            let Some(svc) = service_weak.upgrade() else {
+                handle.shutdown();
+                settle(&cloud_settled_bg);
+                return;
+            };
+            *remote_handle_bg.lock() = Some(Arc::clone(&handle));
+            let composite: Arc<dyn DataPlanePushSink> =
+                Arc::new(crate::data_plane::CompositePushSink::new(
+                    local_sink,
+                    Arc::clone(&handle) as Arc<dyn DataPlanePushSink>,
+                ));
+            svc.set_data_plane_push_sink(Arc::clone(&composite));
+            sync_port_bg.set_push_sink(composite);
+            svc.set_remote_sync_handle(Arc::clone(&handle));
+            spawn_remote_catalog_refresh(
+                RemoteCatalogRefreshContext {
+                    bridge: Arc::clone(&bridge),
+                    data_dir: data_dir_bg,
+                    catalog_path: catalog_path_bg,
+                    machine_id: machine_id_bg,
+                    machine_name: effective_mname,
+                    service: svc,
+                },
+                cancel_bg,
+                &tracker_bg,
+            );
+            if let Some(ref flag) = cloud_active_bg {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            settle(&cloud_settled_bg);
+        }));
+    }
     ipc_span("daemon_started", &machine_id).in_scope(|| {
         emit_parity_event(&ParityTraceEvent::DaemonStarted {
             machine_id: machine_id.clone(),
@@ -2562,7 +2896,7 @@ async fn serve_local_daemon_inner(
         mcp_dispatcher,
         data_plane: dp_broadcaster,
         machine_id,
-        local_user_id,
+        local_user_id: local_user_id_slot,
         data_dir: data_dir.to_path_buf(),
         home_dir: home_dir.to_string_lossy().into_owned(),
         version: version.to_string(),

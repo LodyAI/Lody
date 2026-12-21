@@ -121,6 +121,7 @@ export interface AppServerRuntimeOptions {
   readonly waitForServerReady?: (timeoutMs: number) => Promise<AppServerDesktopDiscoveryResult>
   readonly shutdownHandoffTimeoutMs?: number
   readonly spawnReadyTimeoutMs?: number
+  readonly agentSubsystemStatusPollMs?: number
   readonly selfhostOrigin?: string
   readonly authSiteOrigin?: string
   readonly controlApiOrigin?: string
@@ -238,6 +239,7 @@ export class AppServerRuntime {
   ) => Promise<AppServerDesktopDiscoveryResult>
   private readonly shutdownHandoffTimeoutMs: number
   private readonly spawnReadyTimeoutMs: number
+  private readonly agentSubsystemStatusPollMs: number
   private readonly selfhostOrigin?: string
   private readonly authSiteOrigin?: string
   private readonly controlApiOrigin?: string
@@ -298,6 +300,8 @@ export class AppServerRuntime {
   private agentSubsystemUpdatedAtMs = Date.now()
   private agentControlGeneration = 0
   private agentControlQueue: Promise<void> = Promise.resolve()
+  private agentSubsystemPollTimer: ReturnType<typeof setTimeout> | null = null
+  private agentSubsystemPollGen = 0
   private readonly daemonCredentialStore = createDesktopDaemonCredentialStore()
   private activeDataDir: string | null = null
   private activeAgentTurns: number | null = null
@@ -376,6 +380,7 @@ export class AppServerRuntime {
     this.waitForServerReadyFn = options.waitForServerReady
     this.shutdownHandoffTimeoutMs = options.shutdownHandoffTimeoutMs ?? 5_000
     this.spawnReadyTimeoutMs = options.spawnReadyTimeoutMs ?? 10_000
+    this.agentSubsystemStatusPollMs = options.agentSubsystemStatusPollMs ?? 1_000
     this.selfhostOrigin = options.selfhostOrigin
     this.authSiteOrigin = options.authSiteOrigin
     this.controlApiOrigin = options.controlApiOrigin
@@ -550,6 +555,7 @@ export class AppServerRuntime {
   }
 
   private markAgentSubsystemOffline(reason: string): void {
+    this.clearAgentSubsystemStatusPoll()
     this.agentSubsystemPhase = 'offline'
     this.agentSubsystemCloudSyncActive = false
     this.agentSubsystemMachineId = null
@@ -983,6 +989,102 @@ export class AppServerRuntime {
     return base
   }
 
+  private clearAgentSubsystemStatusPoll(): void {
+    this.agentSubsystemPollGen += 1
+    if (this.agentSubsystemPollTimer !== null) {
+      clearTimeout(this.agentSubsystemPollTimer)
+      this.agentSubsystemPollTimer = null
+    }
+  }
+
+  private scheduleAgentSubsystemStatusPoll(
+    owner: HostControlLike,
+    pollGen: number,
+    remainingAttempts = 60
+  ): void {
+    if (
+      remainingAttempts <= 0 ||
+      pollGen !== this.agentSubsystemPollGen ||
+      owner !== this.hostControl ||
+      owner.isConnected === false ||
+      this.checkLocalPlatform()
+    ) {
+      return
+    }
+    if (this.agentSubsystemPollTimer !== null) {
+      clearTimeout(this.agentSubsystemPollTimer)
+    }
+    const timer = setTimeout(() => {
+      if (this.agentSubsystemPollTimer === timer) {
+        this.agentSubsystemPollTimer = null
+      }
+      if (
+        pollGen !== this.agentSubsystemPollGen ||
+        owner !== this.hostControl ||
+        owner.isConnected === false
+      ) {
+        return
+      }
+      void owner.agentSubsystem
+        .status()
+        .then((status) => {
+          if (
+            pollGen !== this.agentSubsystemPollGen ||
+            owner !== this.hostControl ||
+            owner.isConnected === false
+          ) {
+            return
+          }
+          if (status.running) {
+            const nextPid = status.pid ?? this.spawnedServer?.pid ?? this.daemonPid
+            const nextMachineId =
+              typeof status.machineId === 'string' && status.machineId.length > 0
+                ? status.machineId
+                : this.agentSubsystemMachineId
+            const nextCloudActive =
+              typeof status.cloudSyncActive === 'boolean'
+                ? status.cloudSyncActive
+                : this.agentSubsystemCloudSyncActive
+            const changed =
+              this.agentSubsystemPhase !== 'running' ||
+              this.agentSubsystemCloudSyncActive !== nextCloudActive ||
+              this.daemonPid !== nextPid ||
+              this.agentSubsystemMachineId !== nextMachineId ||
+              this.agentSubsystemMessage !== undefined
+            this.daemonPid = nextPid
+            this.agentSubsystemMachineId = nextMachineId
+            this.agentSubsystemCloudSyncActive = nextCloudActive
+            this.agentSubsystemPhase = 'running'
+            this.agentSubsystemMessage = undefined
+            if (changed) {
+              this.agentSubsystemUpdatedAtMs = Date.now()
+              this.onAgentSubsystemStateChanged?.()
+            }
+            if (!nextCloudActive) {
+              this.scheduleAgentSubsystemStatusPoll(owner, pollGen, remainingAttempts - 1)
+            }
+            return
+          }
+          if (this.agentSubsystemPhase === 'offline') {
+            this.scheduleAgentSubsystemStatusPoll(owner, pollGen, remainingAttempts - 1)
+          }
+        })
+        .catch(() => {
+          if (
+            pollGen === this.agentSubsystemPollGen &&
+            owner === this.hostControl &&
+            owner.isConnected !== false &&
+            (this.agentSubsystemPhase === 'offline' ||
+              (this.agentSubsystemPhase === 'running' && !this.agentSubsystemCloudSyncActive))
+          ) {
+            this.scheduleAgentSubsystemStatusPoll(owner, pollGen, remainingAttempts - 1)
+          }
+        })
+    }, this.agentSubsystemStatusPollMs)
+    timer.unref?.()
+    this.agentSubsystemPollTimer = timer
+  }
+
   private async runAgentSubsystemToggle(
     enabled: boolean,
     options?: DaemonStartParams & DaemonStopParams
@@ -991,6 +1093,7 @@ export class AppServerRuntime {
       return null
     }
     const owner = this.hostControl
+    this.clearAgentSubsystemStatusPoll()
     this.agentSubsystemPhase = enabled ? 'starting' : 'stopping'
     this.agentSubsystemMessage = undefined
     this.agentSubsystemUpdatedAtMs = Date.now()
@@ -1009,6 +1112,9 @@ export class AppServerRuntime {
               ? result.cloudSyncActive
               : this.checkLocalPlatform()
           this.agentSubsystemPhase = 'running'
+          if (!this.checkLocalPlatform() && !this.agentSubsystemCloudSyncActive) {
+            this.scheduleAgentSubsystemStatusPoll(owner, this.agentSubsystemPollGen)
+          }
         } else {
           this.daemonPid = null
           this.agentSubsystemMachineId = null
@@ -1026,6 +1132,9 @@ export class AppServerRuntime {
         this.agentSubsystemMessage = error instanceof Error ? error.message : String(error)
         this.agentSubsystemUpdatedAtMs = Date.now()
         this.onAgentSubsystemStateChanged?.()
+        if (enabled && owner.isConnected !== false && !this.checkLocalPlatform()) {
+          this.scheduleAgentSubsystemStatusPoll(owner, this.agentSubsystemPollGen)
+        }
       }
       throw error
     }
@@ -1076,6 +1185,7 @@ export class AppServerRuntime {
   async shutdown(reason = 'runtime_shutdown'): Promise<void> {
     this.startGeneration += 1
     this.agentControlGeneration += 1
+    this.clearAgentSubsystemStatusPoll()
     this.startPromise = null
     const wasActive =
       this.active ||

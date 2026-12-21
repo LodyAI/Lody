@@ -453,7 +453,7 @@ type RoomPushLockMap = BTreeMap<(String, DataPlaneRoom), Arc<tokio::sync::Mutex<
 
 struct DataPlaneHub {
     sync_port: Arc<dyn DataPlaneSyncPort>,
-    local_machine: Option<LocalMachineDataPlaneConfig>,
+    local_machine: Mutex<Option<LocalMachineDataPlaneConfig>>,
     limits: DataPlaneLimits,
     clock: Arc<dyn ClockPort>,
     presence_instance_id: Option<String>,
@@ -493,7 +493,7 @@ impl DataPlaneHub {
         });
         let hub = Arc::new(Self {
             sync_port,
-            local_machine,
+            local_machine: Mutex::new(local_machine),
             limits,
             clock: Arc::clone(&clock),
             presence_instance_id,
@@ -557,8 +557,12 @@ impl DataPlaneHub {
     }
 
     fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>) {
-        let (Some(cfg), Some(instance_id)) = (&self.local_machine, &self.presence_instance_id)
-        else {
+        let machine_id = self
+            .local_machine
+            .lock()
+            .as_ref()
+            .map(|cfg| cfg.registration.machine_id.clone());
+        let (Some(machine_id), Some(instance_id)) = (machine_id, &self.presence_instance_id) else {
             return;
         };
         {
@@ -574,7 +578,7 @@ impl DataPlaneHub {
             }
         }
         let Ok(Some(data_b64)) = self.sync_port.encode_session_presence(
-            &cfg.registration.machine_id,
+            &machine_id,
             instance_id,
             session_id,
             status.as_ref(),
@@ -607,7 +611,8 @@ impl DataPlaneHub {
     }
 
     fn registration_for_workspace(&self, workspace_id: &str) -> Option<LocalMachineRegistration> {
-        let cfg = self.local_machine.as_ref()?;
+        let guard = self.local_machine.lock();
+        let cfg = guard.as_ref()?;
         let mut reg = cfg.registration.clone();
         if let Some(owner) = cfg.workspace_owners.get(workspace_id) {
             reg.owner_user_id = owner.clone();
@@ -646,12 +651,16 @@ impl DataPlaneHub {
     }
 
     fn send_presence_now(&self, workspace_id: &str, tx: &ConnectionSender) {
-        let (Some(cfg), Some(instance_id)) = (&self.local_machine, &self.presence_instance_id)
-        else {
+        let machine_id = self
+            .local_machine
+            .lock()
+            .as_ref()
+            .map(|cfg| cfg.registration.machine_id.clone());
+        let (Some(machine_id), Some(instance_id)) = (machine_id, &self.presence_instance_id) else {
             return;
         };
         if let Ok(Some(data_b64)) = self.sync_port.encode_local_machine_presence(
-            &cfg.registration.machine_id,
+            &machine_id,
             instance_id,
             self.clock.now_epoch_ms().as_u64(),
         ) {
@@ -668,7 +677,7 @@ impl DataPlaneHub {
             if outcome == SendOutcome::Enqueued {
                 emit_parity_event(&ParityTraceEvent::PresencePublished {
                     workspace_id: workspace_id.to_string(),
-                    machine_id: cfg.registration.machine_id.clone(),
+                    machine_id,
                     online: true,
                 });
             }
@@ -682,7 +691,7 @@ impl DataPlaneHub {
         tx: &ConnectionSender,
         force_push: bool,
     ) {
-        if self.local_machine.is_none() || self.presence_instance_id.is_none() {
+        if self.local_machine.lock().is_none() || self.presence_instance_id.is_none() {
             return;
         }
         let key = (conn_id, workspace_id.to_string());
@@ -701,8 +710,12 @@ impl DataPlaneHub {
     }
 
     fn broadcast_presence_heartbeat(&self) {
-        let (Some(cfg), Some(instance_id)) = (&self.local_machine, &self.presence_instance_id)
-        else {
+        let machine_id = self
+            .local_machine
+            .lock()
+            .as_ref()
+            .map(|cfg| cfg.registration.machine_id.clone());
+        let (Some(machine_id), Some(instance_id)) = (machine_id, &self.presence_instance_id) else {
             return;
         };
         let targets: Vec<(u64, String, ConnectionSender)> = {
@@ -715,7 +728,7 @@ impl DataPlaneHub {
             return;
         }
         let Ok(Some(data_b64)) = self.sync_port.encode_local_machine_presence(
-            &cfg.registration.machine_id,
+            &machine_id,
             instance_id,
             self.clock.now_epoch_ms().as_u64(),
         ) else {
@@ -747,7 +760,7 @@ impl DataPlaneHub {
         let now_ms = self.clock.now_epoch_ms().as_u64();
         for (ws_id, sid, st) in active_sessions {
             if let Ok(Some(sess_b64)) = self.sync_port.encode_session_presence(
-                &cfg.registration.machine_id,
+                &machine_id,
                 instance_id,
                 &sid,
                 Some(&st),
@@ -980,6 +993,20 @@ impl DataPlaneBroadcaster {
     pub fn clear_callbacks(&self) {
         *self.hub.on_room_changed.lock() = None;
         *self.hub.on_observer_changed.lock() = None;
+    }
+
+    pub fn update_local_machine_identity(
+        &self,
+        owner_user_id: String,
+        machine_name: String,
+        workspace_owners: BTreeMap<String, String>,
+    ) {
+        if let Some(cfg) = self.hub.local_machine.lock().as_mut() {
+            cfg.registration.owner_user_id = owner_user_id;
+            cfg.registration.machine_name = machine_name;
+            cfg.workspace_owners = workspace_owners;
+        }
+        self.hub.registered_workspaces.lock().clear();
     }
 
     #[cfg(test)]

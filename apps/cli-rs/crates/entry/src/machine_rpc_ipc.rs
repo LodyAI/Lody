@@ -233,13 +233,13 @@ pub(crate) async fn handle_machine_rpc(
             .unwrap_or("local")
             .to_string(),
     );
+    let local_uid = st.current_local_user_id();
     let caller = if method == "session/get-active-invocation-context"
         || method.starts_with("code-collab/v3-")
     {
         VerifiedPrincipal::LocalHost {
             caller_pid: None,
-            account_id: (!st.local_user_id.trim().is_empty())
-                .then(|| UserId(st.local_user_id.clone())),
+            account_id: (!local_uid.trim().is_empty()).then_some(UserId(local_uid)),
         }
     } else {
         let user_id = params
@@ -248,7 +248,7 @@ pub(crate) async fn handle_machine_rpc(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| UserId(s.to_string()))
-            .or_else(|| Some(UserId(st.local_user_id.clone())));
+            .or_else(|| Some(UserId(local_uid)));
         VerifiedPrincipal::LocalHost {
             caller_pid: None,
             account_id: user_id,

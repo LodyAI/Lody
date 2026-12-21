@@ -1409,6 +1409,8 @@ async fn desktop_host_managed_mode_ignores_persisted_profile_foreign_control_and
 
     let catalog_fail_503 = Arc::new(AtomicBool::new(false));
     let catalog_fail_clone = Arc::clone(&catalog_fail_503);
+    let catalog_503_hits = Arc::new(AtomicUsize::new(0));
+    let catalog_503_hits_clone = Arc::clone(&catalog_503_hits);
     let trusted_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let trusted_url = format!("http://{}", trusted_listener.local_addr().unwrap());
 
@@ -1441,17 +1443,20 @@ async fn desktop_host_managed_mode_ignores_persisted_profile_foreign_control_and
                 accepted = trusted_listener.accept() => {
                     let Ok((mut stream, _)) = accepted else { break };
                     let fail_503 = Arc::clone(&catalog_fail_clone);
+                    let hits_503 = Arc::clone(&catalog_503_hits_clone);
                     tokio::spawn(async move {
                         let mut buf = vec![0u8; 8192];
                         let n = stream.read(&mut buf).await.unwrap_or(0);
                         let req = String::from_utf8_lossy(&buf[..n]);
+                        let is_catalog_query = req.contains("listMyWorkspacesForCliToken")
+                            || req.contains("listWorkspaces")
+                            || req.contains("listForCli");
                         let (status, body) = if req.contains("validateCliToken") {
                             ("200 OK", r#"{"status":"success","value":{"valid":true,"userId":"user-desktop-trusted","user":{"id":"user-desktop-trusted","email":"trusted@test.local","name":"Trusted"}}}"#)
-                        } else if (req.contains("listWorkspaces") || req.contains("listForCli"))
-                            && fail_503.load(Ordering::SeqCst)
-                        {
+                        } else if is_catalog_query && fail_503.load(Ordering::SeqCst) {
+                            hits_503.fetch_add(1, Ordering::SeqCst);
                             ("503 Service Unavailable", r#"{"error":"temporary outage"}"#)
-                        } else if req.contains("listWorkspaces") || req.contains("listForCli") {
+                        } else if is_catalog_query {
                             ("200 OK", r#"{"status":"success","value":{"valid":true,"userId":"user-desktop-trusted","workspaces":[]}}"#)
                         } else {
                             ("200 OK", r#"{"status":"success","value":{"valid":true,"ok":true,"workspaces":[]}}"#)
@@ -1593,14 +1598,37 @@ async fn desktop_host_managed_mode_ignores_persisted_profile_foreign_control_and
         "DesktopHost mode must never send requests to foreign controlApiUrl/authIssuerUrl from persisted server-profile.json"
     );
 
-    // Case B: Cloud catalog temporarily unavailable (503) at startup -> MUST use DesktopHost's
-    // confirmed user_id (`user-desktop-trusted`), NOT disk `user-foreign-v3`!
+    // Case B: Offline start (real HTTP 503 on `listMyWorkspacesForCliToken`) AFTER switching
+    // from Account A to Account B (`user-desktop-trusted`), with Account A's cached
+    // `workspace-catalog.json` STILL PRESENT on disk!
+    // The data plane MUST ignore Account A's cached catalog and register under Account B
+    // (`user-desktop-trusted`), never `user-account-a` or `user-foreign-v3`.
     state
         .agent_subsystem
         .disable(AgentSubsystemDisableParams::default(), 2)
         .await
         .expect("disable");
-    let _ = std::fs::remove_file(data_dir.join("workspace-catalog.json"));
+    std::fs::write(
+        data_dir.join("workspace-catalog.json"),
+        serde_json::json!({
+            "version": 1,
+            "identity": { "userId": "user-account-a" },
+            "machine": { "machineId": "m-prev", "machineName": "prev-host" },
+            "workspaces": [
+                {
+                    "workspaceId": "ws-account-a",
+                    "name": "Account A Workspace",
+                    "slug": "account-a",
+                    "role": "owner",
+                    "contentMode": "plaintext",
+                    "state": "active",
+                    "accessSnapshot": { "ownerUserId": "user-account-a" }
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
     catalog_fail_503.store(true, Ordering::SeqCst);
     let offline_catalog = state
         .agent_subsystem
@@ -1610,8 +1638,11 @@ async fn desktop_host_managed_mode_ignores_persisted_profile_foreign_control_and
     assert!(offline_catalog.enabled);
     assert!(offline_catalog.cloud_sync_active);
     assert_eq!(foreign_hits.load(Ordering::SeqCst), 0);
+    assert!(
+        catalog_503_hits.load(Ordering::SeqCst) >= 1,
+        "mock must actually receive listMyWorkspacesForCliToken and return 503"
+    );
 
-    // Inspect local daemon /healthz or data_plane owner to verify user-foreign-v3 was NOT used.
     let run_file = data_dir.join("run").join("daemon.json");
     let raw_meta = std::fs::read_to_string(&run_file).expect("read daemon.json");
     let meta: serde_json::Value = serde_json::from_str(&raw_meta).expect("parse daemon.json");
@@ -1621,7 +1652,7 @@ async fn desktop_host_managed_mode_ignores_persisted_profile_foreign_control_and
         .await
         .expect("connect probe");
     let probe_req = format!(
-        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}: 1\r\n{}: {token}\r\n\r\n",
+        "GET /state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}: 1\r\n{}: {token}\r\n\r\n",
         lody_entry::ipc::LOCAL_CONTROL_HEADER,
         lody_entry::ipc::IPC_TOKEN_HEADER
     );
@@ -1629,16 +1660,99 @@ async fn desktop_host_managed_mode_ignores_persisted_profile_foreign_control_and
     let mut probe_resp = String::new();
     probe.read_to_string(&mut probe_resp).await.unwrap();
     assert!(
-        !probe_resp.contains("user-foreign-v3"),
-        "offline catalog startup must never leak foreign disk user into daemon: {probe_resp}"
+        probe_resp.contains("\"userId\":\"user-desktop-trusted\"")
+            || probe_resp.contains("\"userId\": \"user-desktop-trusted\""),
+        "GET /state must report Account B userId: {probe_resp}"
     );
-    // Also check no cached catalog was written with user-foreign-v3.
-    let catalog_raw =
-        std::fs::read_to_string(data_dir.join("workspace-catalog.json")).unwrap_or_default();
     assert!(
-        !catalog_raw.contains("user-foreign-v3"),
-        "offline catalog must not contain user-foreign-v3: {catalog_raw}"
+        !probe_resp.contains("user-account-a") && !probe_resp.contains("user-foreign-v3"),
+        "offline catalog startup must never leak Account A or disk user into /state: {probe_resp}"
     );
+
+    // Connect directly to the local data-plane socket and join both a new workspace
+    // (`ws-account-b`) and Account A's cached workspace (`ws-account-a`) to verify the
+    // actual machine registration written by DataPlaneHub uses `user-desktop-trusted`
+    // and NEVER Account A's cached `ownerUserId` or `workspace_owners`!
+    let dp_sock = meta["dataPlaneSocketPath"]
+        .as_str()
+        .expect("dataPlaneSocketPath");
+    let dp_stream = tokio::net::UnixStream::connect(dp_sock)
+        .await
+        .expect("connect data plane");
+    let (dp_read, mut dp_write) = tokio::io::split(dp_stream);
+    let mut dp_lines = tokio::io::BufReader::new(dp_read);
+    use tokio::io::AsyncBufReadExt;
+    dp_write
+        .write_all(
+            format!(
+                "{}\n",
+                serde_json::json!({ "type": "authenticate", "token": token })
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut auth_ack = String::new();
+    dp_lines.read_line(&mut auth_ack).await.unwrap();
+    assert!(
+        auth_ack.contains("\"authenticated\""),
+        "dp auth: {auth_ack}"
+    );
+
+    for ws_id in ["ws-account-b", "ws-account-a"] {
+        dp_write
+            .write_all(
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "type": "join",
+                        "protocolVersion": lody_entry::data_plane::LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                        "workspaceId": ws_id,
+                        "peerId": "test-peer",
+                        "requestId": format!("req-{ws_id}"),
+                        "room": { "scope": "meta" }
+                    })
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut saw_joined = false;
+        let mut collected_frames = String::new();
+        for _ in 0..10 {
+            let mut line = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(3), dp_lines.read_line(&mut line))
+                .await
+                .expect("dp reply timeout")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            collected_frames.push_str(&line);
+            let frame: serde_json::Value = serde_json::from_str(&line).expect("dp json");
+            if frame["type"] == "room-status"
+                && frame["workspaceId"] == ws_id
+                && frame["status"] == "joined"
+            {
+                saw_joined = true;
+                break;
+            }
+        }
+        assert!(saw_joined, "expected joined room-status for {ws_id}");
+        assert!(
+            collected_frames.contains("ownerUserId"),
+            "expected machine registration with ownerUserId in data-plane meta reply for {ws_id}, got: {collected_frames}"
+        );
+        assert!(
+            collected_frames.contains("user-desktop-trusted"),
+            "data plane must register {ws_id} under Account B (user-desktop-trusted), got: {collected_frames}"
+        );
+        assert!(
+            !collected_frames.contains("user-account-a")
+                && !collected_frames.contains("user-foreign-v3"),
+            "data plane must NEVER register {ws_id} under Account A or disk user, got: {collected_frames}"
+        );
+    }
 
     state.agent_subsystem.shutdown().await;
     state.shutdown_storage().await;
@@ -1647,6 +1761,160 @@ async fn desktop_host_managed_mode_ignores_persisted_profile_foreign_control_and
     server_cancel.cancel();
     let _ = foreign_task.await;
     let _ = trusted_task.await;
+}
+
+#[cfg(feature = "connected")]
+#[tokio::test]
+async fn hanging_cloud_keeps_local_daemon_running_and_attaches_cloud_sync_in_background() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let unblock_cloud = Arc::new(tokio::sync::Notify::new());
+    let unblock_clone = Arc::clone(&unblock_cloud);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cloud_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let server_cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_t = server_cancel.clone();
+    let server_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel_t.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break };
+                    let gate = Arc::clone(&unblock_clone);
+                    let cancel_req = cancel_t.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 8192];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let (status, body) = if req.contains("validateCliToken") {
+                            tokio::select! {
+                                _ = cancel_req.cancelled() => return,
+                                _ = gate.notified() => {}
+                            }
+                            ("200 OK", r#"{"status":"success","value":{"valid":true,"userId":"user-slow-cloud","user":{"id":"user-slow-cloud","email":"slow@test.local","name":"Slow"}}}"#)
+                        } else if req.contains("listMyWorkspacesForCliToken") {
+                            ("503 Service Unavailable", r#"{"error":"catalog outage"}"#)
+                        } else {
+                            ("200 OK", r#"{"status":"success","value":{"valid":true,"ok":true,"workspaces":[]}}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        }
+    });
+
+    struct SlowCloudHostBridge;
+    #[async_trait::async_trait]
+    impl ClientHostBridge for SlowCloudHostBridge {
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            Ok(Some("sess-slow".to_string()))
+        }
+
+        async fn current_daemon_cli_credential(
+            &self,
+            _server_id: &ServerId,
+            _target_origin: &str,
+            _force_refresh: bool,
+        ) -> PortResult<Option<(String, Option<String>)>> {
+            Ok(Some((
+                "lody_cli_slow_key".to_string(),
+                Some("user-slow-cloud".to_string()),
+            )))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let locks_dir = data_dir.join("locks");
+    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+        &data_dir,
+        &locks_dir,
+        crate::APP_SERVER_VERSION,
+        lody_app_protocol::APP_PROTOCOL_VERSION,
+    )
+    .expect("app-server lock");
+
+    let host_env = lody_env::HostEnv::from_lookup(|key| match key {
+        "LODY_DATA_DIR" => Some(data_dir.to_string_lossy().into_owned()),
+        "HOME" => Some(tmp.path().to_string_lossy().into_owned()),
+        "LODY_PLATFORM" => Some("cloud".to_string()),
+        "LODY_MCP_HTTP_DISABLED" => Some("1".to_string()),
+        "LODY_AUTH_URL" => Some(cloud_url.clone()),
+        "LODY_AUTH_SITE_URL" => Some(cloud_url.clone()),
+        "LODY_SERVER_URL" => Some(cloud_url.clone()),
+        _ => None,
+    })
+    .expect("host env");
+
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let mut cfg = AppServerAssemblyConfig::new(
+        data_dir.clone(),
+        "host-hanging-cloud-test".to_string(),
+        None,
+        Arc::clone(&clock),
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = false;
+    cfg.desktop_host_managed = true;
+    cfg.daemon_config.desktop_host_managed = true;
+    cfg.daemon_config.use_storage_lease = true;
+    cfg.daemon_config.storage_lease_mode = StorageLeaseMode::OnlineHost;
+    cfg.daemon_config.host_env = Some(host_env);
+    cfg.daemon_config.host_bridge = Some(Arc::new(SlowCloudHostBridge));
+
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("assembled server state");
+
+    // 1. Even while validateCliToken is completely hanging, enable() MUST bring up local IPC
+    //    quickly (well below Electron's 15s control timeout) with enabled=true, cloud_sync_active=false!
+    let enabled = tokio::time::timeout(
+        Duration::from_secs(4),
+        state
+            .agent_subsystem
+            .enable(AgentSubsystemEnableParams::default(), 1),
+    )
+    .await
+    .expect("enable must not block on hanging cloud")
+    .expect("enable ok");
+    assert!(enabled.enabled);
+    assert_eq!(enabled.state, "running");
+    assert!(!enabled.cloud_sync_active);
+    assert!(data_dir.join("run").join("daemon.json").exists());
+
+    // 2. Unblock cloud token validation (catalog still returns 503) -> background cloud attach
+    //    finishes and status() transitions cloud_sync_active -> true!
+    unblock_cloud.notify_waiters();
+    let mut recovered = false;
+    for _ in 0..40 {
+        let st = state.agent_subsystem.status(1).await.expect("status");
+        if st.cloud_sync_active {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        recovered,
+        "cloud_sync_active must transition to true in background after hanging cloud unblocks"
+    );
+
+    state.agent_subsystem.shutdown().await;
+    state.shutdown_storage().await;
+    drop(state);
+    drop(data_dir_lock);
+    server_cancel.cancel();
+    let _ = server_task.await;
 }
 
 #[test]

@@ -12,7 +12,6 @@ import {
   JSONRPC_ERROR_CODES,
   METHOD_DAEMON_START,
   METHOD_DAEMON_STATUS,
-  METHOD_DAEMON_STOP,
   METHOD_PROFILE_SWITCH,
   METHOD_SERVER_SHUTDOWN,
   METHOD_UI_MINT_TOKEN,
@@ -175,8 +174,16 @@ export class AppServerHostControl {
           : {})
       }
     },
-    disable: (params: DaemonStopParams = {}): Promise<DaemonStopResult> =>
-      this.request<DaemonStopResult>(METHOD_DAEMON_STOP, params),
+    disable: async (params: DaemonStopParams = {}): Promise<DaemonStopResult> => {
+      const res = await this.request<{ enabled?: boolean; state?: string }>(
+        'agentSubsystem/disable',
+        params
+      )
+      return {
+        stopped: res.enabled === false || res.state === 'stopped',
+        ...(typeof res.state === 'string' ? { message: res.state } : {})
+      }
+    },
     status: async (): Promise<DaemonStatusResult> => {
       const daemon = await this.request<DaemonStatusResult>(METHOD_DAEMON_STATUS, {})
       try {

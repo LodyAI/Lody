@@ -1709,3 +1709,284 @@ void test('Round 2 #3: sign-out blocks further minting and revokes an in-flight 
     []
   )
 })
+
+void test('Round 3 #2: sign-out racing a seal-write failure revokes the key and never stores or returns it in memory', async (t) => {
+  const {
+    createHostRequestHandlers,
+    createDesktopDaemonCredentialStore,
+    revokeDesktopDaemonCredential
+  } = await import('./app-server-host-handlers.ts')
+
+  const dataDir = await mkdtemp(join(tmpdir(), 'lody-seal-race-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  const calls = []
+  let notifySealStarted
+  const sealStarted = new Promise((resolve) => {
+    notifySealStarted = resolve
+  })
+  let rejectSeal
+  const pendingSeal = new Promise((_, reject) => {
+    rejectSeal = reject
+  })
+
+  const fakeFetch = async (url, init) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : {}
+    calls.push({ url: String(url), body })
+    if (String(url).endsWith('/api/cli/api-key/create')) {
+      return new Response(
+        JSON.stringify({ apiKey: 'lody_cli_seal_raced', apiKeyId: 'key-seal-raced-1' }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    }
+    if (String(url).endsWith('/api/cli/api-key/revoke')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    return new Response('not found', { status: 404 })
+  }
+
+  const credentialStore = createDesktopDaemonCredentialStore()
+  const identity = { userId: 'user-seal-race', generation: 1 }
+  const options = {
+    dataDir,
+    packaged: true,
+    devCustody: false,
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      isAsyncEncryptionAvailable: async () => true,
+      encryptStringAsync: async () => {
+        notifySealStarted()
+        return await pendingSeal
+      },
+      decryptStringAsync: async () => {
+        throw new Error('unexpected decrypt')
+      }
+    },
+    authSiteOrigin: 'https://auth.lody.example',
+    controlApiOrigin: 'https://convex.lody.example',
+    fetchFn: fakeFetch,
+    credentialStore,
+    authService: {
+      getCachedSessionIdentity: () => identity,
+      getSessionToken: async () => 'sess-seal-race'
+    }
+  }
+
+  const authToken = createHostRequestHandlers(options)['host/auth-token']
+  const inFlight = authToken({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+
+  // Mint finished and seal write (master key encryption) is now in flight
+  await sealStarted
+
+  // Sign-out runs before seal write rejects
+  await revokeDesktopDaemonCredential(options)
+
+  // Now seal write fails -> catch path MUST NOT cache in memory or return the minted key!
+  rejectSeal(new Error('keychain locked during sign-out'))
+  assert.deepEqual(await inFlight, {})
+  assert.equal(credentialStore.inMemory.size, 0)
+  assert.deepEqual(
+    calls.filter((c) => c.url.endsWith('/api/cli/api-key/revoke')).map((c) => c.body),
+    [{ keyId: 'key-seal-raced-1' }]
+  )
+})
+
+void test('Round 3 #3: hanging cloud keeps local daemon running and recovers from timeout via status polling', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let cloudReady = false
+  let statusCalls = 0
+  let stateChanges = 0
+
+  const cutoverOn = () => ({
+    enabled: true,
+    source: 'environment',
+    modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+  })
+
+  // Case A: enable returns running with cloudSyncActive=false while cloud connects in background;
+  // background status polling upgrades connectivity offline -> online once cloud catches up.
+  const rtA = new runtime.AppServerRuntime({
+    getCutoverSwitch: cutoverOn,
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-hanging-cloud-a.sock',
+      ipcPath: '/tmp/lody-hanging-cloud-a.sock',
+      dataDir: '/tmp/lody-hanging-cloud-a',
+      hostSecret: 'secret-a',
+      uiToken: 'ui-a',
+      metadata: { version: '0.1.0', pid: process.pid }
+    }),
+    isLocalPlatform: () => false,
+    agentSubsystemStatusPollMs: 15,
+    onAgentSubsystemStateChanged: () => {
+      stateChanges += 1
+    },
+    createHostControl: () => ({
+      isConnected: true,
+      isPreempted: false,
+      connect: async () => ({
+        serverInstanceId: 'srv-hang-a',
+        assignedConnectionId: 'conn-hang-a',
+        connectionEpoch: 1
+      }),
+      agentSubsystem: {
+        status: async () => {
+          statusCalls += 1
+          return {
+            running: true,
+            state: 'running',
+            connectionEpoch: 1,
+            pid: 5151,
+            machineId: 'm-hang-a',
+            cloudSyncActive: cloudReady
+          }
+        },
+        setEnabled: async (enabled) =>
+          enabled
+            ? {
+                running: true,
+                state: 'running',
+                connectionEpoch: 1,
+                pid: 5151,
+                machineId: 'm-hang-a',
+                cloudSyncActive: false
+              }
+            : { stopped: true }
+      },
+      mintUiToken: async () => ({ uiToken: 'mint-hang-a' }),
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rtA.start(), true)
+  await rtA.setAgentSubsystemEnabled(true)
+  const initialState = rtA.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: true
+  })
+  assert.equal(initialState.phase, 'running')
+  assert.equal(initialState.connectivity, 'offline')
+
+  cloudReady = true
+  const deadlineA = Date.now() + 1_000
+  while (
+    Date.now() < deadlineA &&
+    rtA.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true })
+      .connectivity !== 'online'
+  ) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  const recoveredA = rtA.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: true
+  })
+  assert.equal(recoveredA.phase, 'running')
+  assert.equal(recoveredA.connectivity, 'online')
+  assert.ok(statusCalls >= 1)
+  assert.ok(stateChanges >= 2)
+  await rtA.shutdown('test_done')
+
+  // Case B: enable times out at Electron's control timeout while Rust finishes late ->
+  // status recovery polling heals phase offline -> running + online!
+  let lateDaemonUp = false
+  let statusCallsB = 0
+  const rtB = new runtime.AppServerRuntime({
+    getCutoverSwitch: cutoverOn,
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-hanging-cloud-b.sock',
+      ipcPath: '/tmp/lody-hanging-cloud-b.sock',
+      dataDir: '/tmp/lody-hanging-cloud-b',
+      hostSecret: 'secret-b',
+      uiToken: 'ui-b',
+      metadata: { version: '0.1.0', pid: process.pid }
+    }),
+    isLocalPlatform: () => false,
+    agentSubsystemStatusPollMs: 15,
+    createHostControl: () => ({
+      isConnected: true,
+      isPreempted: false,
+      connect: async () => ({
+        serverInstanceId: 'srv-hang-b',
+        assignedConnectionId: 'conn-hang-b',
+        connectionEpoch: 1
+      }),
+      agentSubsystem: {
+        status: async () => {
+          statusCallsB += 1
+          return lateDaemonUp
+            ? {
+                running: true,
+                state: 'running',
+                connectionEpoch: 1,
+                pid: 6262,
+                machineId: 'm-hang-b',
+                cloudSyncActive: true
+              }
+            : {
+                running: false,
+                state: 'stopped',
+                connectionEpoch: 1,
+                cloudSyncActive: false
+              }
+        },
+        setEnabled: async (enabled) => {
+          if (enabled) throw new Error('HostControl RPC timeout after 15000ms')
+          return { stopped: true }
+        }
+      },
+      mintUiToken: async () => ({ uiToken: 'mint-hang-b' }),
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rtB.start(), true)
+  await assert.rejects(() => rtB.setAgentSubsystemEnabled(true), /timeout/i)
+  assert.equal(
+    rtB.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'offline'
+  )
+
+  lateDaemonUp = true
+  const deadlineB = Date.now() + 1_000
+  while (
+    Date.now() < deadlineB &&
+    rtB.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase !==
+      'running'
+  ) {
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  const recoveredB = rtB.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: true
+  })
+  assert.equal(recoveredB.phase, 'running')
+  assert.equal(recoveredB.connectivity, 'online')
+  assert.equal(recoveredB.runtime?.machineId, 'm-hang-b')
+  assert.ok(statusCallsB >= 1)
+  await rtB.shutdown('test_done')
+})

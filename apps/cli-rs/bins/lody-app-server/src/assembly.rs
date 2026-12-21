@@ -154,7 +154,7 @@ impl EmbeddedDaemonIpcHandle {
 pub struct StartedDaemonSubsystem {
     pub runtime: Arc<DaemonRuntime>,
     pub sorbet_mirror_active: bool,
-    pub cloud_sync_active: bool,
+    pub cloud_sync_active: Arc<AtomicBool>,
     pub ipc_handle: Option<EmbeddedDaemonIpcHandle>,
 }
 
@@ -162,7 +162,7 @@ struct EnabledDaemon {
     runtime: Option<Arc<DaemonRuntime>>,
     ipc_handle: Option<EmbeddedDaemonIpcHandle>,
     sorbet_mirror_active: bool,
-    cloud_sync_active: bool,
+    cloud_sync_active: Arc<AtomicBool>,
     machine_id: Option<String>,
     mcp_dispatcher: Option<Arc<lody_entry::McpDispatcher>>,
 }
@@ -626,6 +626,58 @@ async fn resolve_embedded_remote_sync(
     None
 }
 
+/// Bounded grace window after local IPC is ready to let fast cloud bootstrap settle
+/// before returning from `agentSubsystem/enable`. Stays far below Electron's 15s control timeout
+/// so a hanging cloud never stalls local daemon availability.
+const EMBEDDED_CLOUD_STARTUP_GRACE: Duration = Duration::from_millis(1_500);
+
+struct EmbeddedDeferredRemoteSyncResolver {
+    data_dir: PathBuf,
+    host_env: Option<HostEnv>,
+    server_profile: Option<ServerProfile>,
+    host_bridge: Option<Arc<dyn ClientHostBridge>>,
+    desktop_host_managed: bool,
+}
+
+impl lody_entry::DeferredRemoteSyncResolver for EmbeddedDeferredRemoteSyncResolver {
+    fn resolve(
+        &self,
+        machine_id: String,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Option<(Arc<dyn lody_ports::RemoteSyncBridge>, Option<String>)>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let cfg = DaemonSubsystemConfig {
+                data_dir: self.data_dir.clone(),
+                host_env: self.host_env.clone(),
+                has_isolated_backend_profile: false,
+                clock: Arc::new(lody_runtime::SystemClock::new()),
+                ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+                backend: None,
+                server_profile: self.server_profile.clone(),
+                host_bridge: self.host_bridge.clone(),
+                desktop_host_managed: self.desktop_host_managed,
+                storage_lease_mode: StorageLeaseMode::OnlineHost,
+                use_storage_lease: false,
+                preacquired_storage_lease: None,
+                in_memory_hub: None,
+                sorbet_control: None,
+                e2ee_trust: None,
+                e2ee_remote_control_enabled: false,
+                mirror_workspaces: Vec::new(),
+                enable_local_ipc: true,
+                remote_sync: None,
+            };
+            resolve_embedded_remote_sync(&cfg, &machine_id).await
+        })
+    }
+}
+
 /// Default [`DaemonSubsystemFactory`] assembling real `DaemonRuntime`, `LoroEngineHub`,
 /// SQLite stores, `E2eeRemoteRpcGateway`, `sorbet/*` bridge, local daemon IPC, and
 /// `DaemonStoreMirrorSink`.
@@ -665,7 +717,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
             e2ee_trust: self.config.e2ee_trust.clone(),
             e2ee_remote_control_enabled: self.config.e2ee_remote_control_enabled,
         )?;
-        let (machine_id, runtime, _service, engine_hub) = host.into_parts();
+        let (_machine_id, runtime, _service, engine_hub) = host.into_parts();
 
         for ws in &self.config.mirror_workspaces {
             runtime.store_mirror_sink().register_workspace(ws.clone());
@@ -680,7 +732,8 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
             }
         };
 
-        let (ipc_handle, cloud_sync_active) = if self.config.enable_local_ipc {
+        let cloud_sync_active = Arc::new(AtomicBool::new(false));
+        let ipc_handle = if self.config.enable_local_ipc {
             let data_dir = self.config.data_dir.clone();
             let home_dir = self
                 .config
@@ -701,16 +754,23 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                 .is_none_or(|env| !env.mcp_http_disabled);
             let service = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
             let data_plane = Some(Arc::clone(&engine_hub) as Arc<dyn lody_app::DataPlaneSyncPort>);
-            let (remote_sync, authenticated_user_id) = match self.config.remote_sync.clone() {
+            let (remote_sync, deferred_remote_sync) = match self.config.remote_sync.clone() {
                 Some(bridge) => (Some(bridge), None),
-                None => match resolve_embedded_remote_sync(&self.config, &machine_id).await {
-                    Some((bridge, uid)) => (Some(bridge), uid),
-                    None => (None, None),
-                },
+                None => {
+                    let resolver: Arc<dyn lody_entry::DeferredRemoteSyncResolver> =
+                        Arc::new(EmbeddedDeferredRemoteSyncResolver {
+                            data_dir: self.config.data_dir.clone(),
+                            host_env: self.config.host_env.clone(),
+                            server_profile: self.config.server_profile.clone(),
+                            host_bridge: self.config.host_bridge.clone(),
+                            desktop_host_managed: self.config.desktop_host_managed,
+                        });
+                    (None, Some(resolver))
+                }
             };
-            let cloud_sync_active = remote_sync.is_some();
             let ipc_shutdown = tokio_util::sync::CancellationToken::new();
             let (ready_tx, mut ready_rx) = tokio::sync::watch::channel(false);
+            let (cloud_settled_tx, mut cloud_settled_rx) = tokio::sync::watch::channel(false);
             let options = lody_entry::LocalDaemonOptions {
                 exit_on_stdin_eof: false,
                 shutdown_budget: Some(Duration::from_secs(3)),
@@ -719,7 +779,10 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                 skip_signal_handlers: true,
                 ready_tx: Some(ready_tx),
                 desktop_host_managed: self.config.desktop_host_managed,
-                authenticated_user_id,
+                authenticated_user_id: None,
+                deferred_remote_sync,
+                cloud_sync_active_flag: Some(Arc::clone(&cloud_sync_active)),
+                cloud_sync_settled_tx: Some(cloud_settled_tx),
             };
             runtime.tonbo_hold().mark_activity("daemon-start");
             let mut task = tokio::spawn(async move {
@@ -766,7 +829,16 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                 }
             };
             match outcome {
-                ReadyOutcome::Ready => {}
+                ReadyOutcome::Ready => {
+                    // Local IPC is already up; give fast cloud attach a short bounded grace so
+                    // healthy startups report online immediately without letting a hanging cloud
+                    // stall enable().
+                    let _ = tokio::time::timeout(
+                        EMBEDDED_CLOUD_STARTUP_GRACE,
+                        cloud_settled_rx.wait_for(|settled| *settled),
+                    )
+                    .await;
+                }
                 ReadyOutcome::ExitedEarly(err) => {
                     ipc_shutdown.cancel();
                     runtime.shutdown().await;
@@ -789,15 +861,12 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                     return Err(err);
                 }
             }
-            (
-                Some(EmbeddedDaemonIpcHandle {
-                    shutdown: ipc_shutdown,
-                    task,
-                }),
-                cloud_sync_active,
-            )
+            Some(EmbeddedDaemonIpcHandle {
+                shutdown: ipc_shutdown,
+                task,
+            })
         } else {
-            (None, false)
+            None
         };
 
         Ok(StartedDaemonSubsystem {
@@ -827,7 +896,7 @@ impl AgentSubsystemController {
                 runtime: None,
                 ipc_handle: None,
                 sorbet_mirror_active: false,
-                cloud_sync_active: false,
+                cloud_sync_active: Arc::new(AtomicBool::new(false)),
                 machine_id: None,
                 mcp_dispatcher: None,
             })
@@ -985,7 +1054,7 @@ impl AgentSubsystemController {
                 runtime: None,
                 ipc_handle: None,
                 sorbet_mirror_active: false,
-                cloud_sync_active: false,
+                cloud_sync_active: Arc::new(AtomicBool::new(false)),
                 machine_id: None,
                 mcp_dispatcher: None,
             },
@@ -1079,7 +1148,7 @@ impl AgentSubsystemController {
                 entry.machine_id.clone(),
                 entry.sorbet_mirror_active,
                 entry.runtime.is_some(),
-                entry.cloud_sync_active,
+                entry.cloud_sync_active.load(Ordering::SeqCst),
             ),
             SubsystemState::Draining => (false, "draining".to_string(), None, false, false, false),
             SubsystemState::Disabled { .. } => {

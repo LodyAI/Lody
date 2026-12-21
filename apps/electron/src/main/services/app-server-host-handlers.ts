@@ -596,7 +596,17 @@ export function createHostRequestHandlers(
       if (existingInFlight) return await existingInFlight
 
       const work = (async (): Promise<Record<string, unknown>> => {
-        if (store.isBlocked(userId, before.generation)) return {}
+        const signOutEpochBefore = store.signOutEpoch
+        const hasSignOutRaced = (): boolean => {
+          const current = source.getCachedSessionIdentity()
+          return (
+            store.signOutEpoch !== signOutEpochBefore ||
+            store.isBlocked(userId, before.generation) ||
+            current.generation !== before.generation ||
+            current.userId !== userId
+          )
+        }
+        if (hasSignOutRaced()) return {}
         const memRecheck = store.inMemory.get(slotKey)
         if (
           memRecheck &&
@@ -604,7 +614,7 @@ export function createHostRequestHandlers(
           memRecheck.serverId === expectedServerId &&
           memRecheck.authSiteOrigin === authSiteOrigin
         ) {
-          return { token: memRecheck.apiKey, userId }
+          return hasSignOutRaced() ? {} : { token: memRecheck.apiKey, userId }
         }
 
         // Check safeStorage availability BEFORE minting so we know whether we are on the
@@ -624,26 +634,20 @@ export function createHostRequestHandlers(
             cached.serverId === expectedServerId &&
             cached.authSiteOrigin === authSiteOrigin
           ) {
-            return { token: cached.apiKey, userId }
+            return hasSignOutRaced() ? {} : { token: cached.apiKey, userId }
           }
         }
 
-        const signOutEpochBefore = store.signOutEpoch
-        if (store.isBlocked(userId, before.generation)) return {}
+        if (hasSignOutRaced()) return {}
         const fetchImpl = await resolveDefaultFetch(options)
         if (p.forceRefresh && canSeal && cached?.apiKeyId) {
           await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, cached.apiKeyId)
         }
+        if (hasSignOutRaced()) return {}
         const minted = await mintCliApiKey(fetchImpl, authSiteOrigin, token)
         if (!minted || !minted.apiKey) return {}
 
-        const postMint = source.getCachedSessionIdentity()
-        const signOutRaced =
-          store.signOutEpoch !== signOutEpochBefore ||
-          store.isBlocked(userId, before.generation) ||
-          postMint.generation !== before.generation ||
-          postMint.userId !== userId
-        if (signOutRaced) {
+        if (hasSignOutRaced()) {
           if (minted.apiKeyId) {
             await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, minted.apiKeyId)
           }
@@ -661,13 +665,7 @@ export function createHostRequestHandlers(
         if (canSeal) {
           try {
             await writeSealedDaemonCredential(dir, options, aad, record)
-            const afterWrite = source.getCachedSessionIdentity()
-            if (
-              store.signOutEpoch !== signOutEpochBefore ||
-              store.isBlocked(userId, before.generation) ||
-              afterWrite.generation !== before.generation ||
-              afterWrite.userId !== userId
-            ) {
+            if (hasSignOutRaced()) {
               await unlink(daemonCredentialPath(dir, aad)).catch(() => {})
               if (record.apiKeyId) {
                 await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, record.apiKeyId)
@@ -675,12 +673,35 @@ export function createHostRequestHandlers(
               return {}
             }
           } catch {
+            if (hasSignOutRaced()) {
+              await unlink(daemonCredentialPath(dir, aad)).catch(() => {})
+              if (record.apiKeyId) {
+                await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, record.apiKeyId)
+              }
+              return {}
+            }
             // Sealing failed after mint: retain this single key in memory for the run so
             // restarts never mint additional permanent keys, and revoke it on sign-out/quit.
             store.inMemory.set(slotKey, record)
           }
         } else {
+          if (hasSignOutRaced()) {
+            if (record.apiKeyId) {
+              await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, record.apiKeyId)
+            }
+            return {}
+          }
           store.inMemory.set(slotKey, record)
+        }
+        if (hasSignOutRaced()) {
+          store.inMemory.delete(slotKey)
+          if (canSeal) {
+            await unlink(daemonCredentialPath(dir, aad)).catch(() => {})
+          }
+          if (record.apiKeyId) {
+            await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, record.apiKeyId)
+          }
+          return {}
         }
         return { token: minted.apiKey, userId }
       })()
