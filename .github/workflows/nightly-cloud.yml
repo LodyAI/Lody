@@ -481,7 +481,7 @@ jobs:
           node apps/electron/scripts/app-server-packaging.mjs build-stage \
             --target "${{ matrix.target }}" \
             --stage-dir "${LODY_APP_SERVER_STAGE_DIR}"
-      - name: Report the lody-app-server build result
+      - name: Keep lody-app-server staged only from a successful build
         if: ${{ !cancelled() && steps.appserver.outputs.supported == 'true' }}
         env:
           TARGET: ${{ matrix.target }}
@@ -491,11 +491,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -n "$(find "${LODY_APP_SERVER_STAGE_DIR}" -type f -name 'lody-app-server*' -size +0 2>/dev/null)" ]; then
-            echo "lody-app-server staged for ${TARGET}"
-          else
+          # A failed or killed build can leave a partial binary, which would fail afterPack and
+          # block this platform's release. Only a build that succeeded keeps its staged file; the
+          # script clears the stage and warns otherwise. If it cannot run, clear the stage here.
+          if ! node apps/electron/scripts/app-server-packaging.mjs finalize \
+            --target "${TARGET}" \
+            --stage-dir "${LODY_APP_SERVER_STAGE_DIR}" \
+            --toolchain "${TOOLCHAIN}" \
+            --fetch "${FETCH}" \
+            --build "${BUILD}"; then
             rm -rf -- "${LODY_APP_SERVER_STAGE_DIR}"
-            echo "::warning title=lody-app-server not built::${TARGET} ships without lody-app-server and its Lody Rust Engine switch (toolchain: ${TOOLCHAIN}, fetch: ${FETCH}, build: ${BUILD})"
+            echo "::warning title=lody-app-server not built::${TARGET} ships without lody-app-server and its Lody Rust Engine switch (the stage check could not run)"
           fi
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: steps.cached.outputs.id == '0' && (matrix.target == 'linux' || startsWith(matrix.target, 'mac'))

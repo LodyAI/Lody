@@ -18,6 +18,7 @@ import {
   appServerMissingNotice,
   assertPackagedAppServerBinary,
   buildAndStageAppServerForMatrix,
+  finalizeAppServerStage,
   isAppServerPackaged,
   isAppServerPackagingRequired,
   resolveBuilderReleaseChannel,
@@ -249,6 +250,70 @@ void test('a Nightly whose lody-app-server did not build still packages, without
       appServerMissingNotice({ platform: 'linux', arch: 'x64', env: {} }),
       /^::warning/u
     )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+void test('only a binary from a successful build stays staged; any other outcome clears the stage and warns', () => {
+  const root = makeTempDir('lody-app-server-finalize-')
+  try {
+    const stageDir = path.join(root, 'stage')
+    const binary = path.join(stageDir, 'linux-x64', 'lody-app-server')
+    const done = { toolchain: 'success', fetch: 'success', build: 'success' }
+
+    // A finished build keeps its binary and says nothing.
+    writeBinaryFile(binary)
+    const kept = finalizeAppServerStage({ stageDir, target: 'linux', outcomes: done })
+    assert.equal(kept.staged, true)
+    assert.equal(kept.notice, null)
+    assert.equal(existsSync(binary), true)
+
+    // A build that failed, timed out or was cancelled can leave a partial file behind. Packaging
+    // it would fail afterPack and block the whole platform's release, so it is cleared instead.
+    for (const build of ['failure', 'cancelled', 'skipped']) {
+      writeBinaryFile(binary, 'partial')
+      const result = finalizeAppServerStage({
+        stageDir,
+        target: 'linux',
+        outcomes: { ...done, build }
+      })
+      assert.equal(result.staged, false, build)
+      assert.equal(existsSync(stageDir), false, build)
+      assert.match(
+        result.notice,
+        new RegExp(`^::warning title=lody-app-server not built::linux .*build: ${build}\\)`, 'u')
+      )
+      // Packaging then proceeds without it, rather than picking the partial file up.
+      assert.equal(
+        stageAppServerBinaryForTarget({
+          platform: 'linux',
+          arch: 'x64',
+          channel: 'nightly',
+          destDir: path.join(root, 'resources-cli'),
+          env: { LODY_APP_SERVER_STAGE_DIR: stageDir },
+          repoRoot: root
+        }).missing,
+        true,
+        build
+      )
+    }
+
+    // A successful build must still have produced a non-empty binary.
+    writeBinaryFile(binary, '')
+    assert.equal(
+      finalizeAppServerStage({ stageDir, target: 'linux', outcomes: done }).staged,
+      false
+    )
+
+    // An earlier step failed and nothing was staged at all: no stage directory is not an error.
+    const early = finalizeAppServerStage({
+      stageDir,
+      target: 'mac-arm64',
+      outcomes: { toolchain: 'success', fetch: 'failure', build: 'skipped' }
+    })
+    assert.equal(early.staged, false)
+    assert.match(early.notice, /mac-arm64 ships without lody-app-server.*fetch: failure/u)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

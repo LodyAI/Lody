@@ -47,6 +47,43 @@ export function appServerMissingNotice({ platform, arch, env = process.env }) {
     : `[app-server] WARNING: ${message}`
 }
 
+/** The first non-empty `lody-app-server` under the stage directory (`<platform>-<arch>/`). */
+function findStagedAppServerBinary(stageDir, fsImpl = fs) {
+  if (!fsImpl.existsSync(stageDir)) return null
+  for (const entry of fsImpl.readdirSync(stageDir, { withFileTypes: true })) {
+    const candidate = path.join(stageDir, entry.name)
+    if (entry.isDirectory()) {
+      const nested = findStagedAppServerBinary(candidate, fsImpl)
+      if (nested) return nested
+    } else if (
+      (entry.name === 'lody-app-server' || entry.name === 'lody-app-server.exe') &&
+      isNonEmptyRegularFile(candidate, fsImpl)
+    ) {
+      return candidate
+    }
+  }
+  return null
+}
+
+/**
+ * Decides what CI leaves staged for packaging once the build steps have finished. Only a
+ * binary from a build step that succeeded stays: a build that failed, timed out or was
+ * cancelled can leave a partial file, and packaging that would fail afterPack and block the
+ * whole platform's release. Anything else clears the stage so the platform ships without it.
+ */
+export function finalizeAppServerStage({ stageDir, target, outcomes, fsImpl = fs }) {
+  if (outcomes.build === 'success' && findStagedAppServerBinary(stageDir, fsImpl)) {
+    return { staged: true, notice: null }
+  }
+  fsImpl.rmSync(stageDir, { recursive: true, force: true })
+  return {
+    staged: false,
+    notice:
+      `::warning title=lody-app-server not built::${target} ships without lody-app-server and its ` +
+      `Lody Rust Engine switch (toolchain: ${outcomes.toolchain}, fetch: ${outcomes.fetch}, build: ${outcomes.build})`
+  }
+}
+
 /**
  * Only an explicit `LODY_REQUIRE_APP_SERVER` makes a missing binary fatal (local and manual
  * packs that want the guarantee). CI deliberately leaves it unset: the Rust build must never
@@ -432,14 +469,29 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const idx = args.indexOf(flag)
     return idx !== -1 ? args[idx + 1] : undefined
   }
-  if (args[0] !== 'build-stage') {
+  if (args[0] === 'build-stage') {
+    buildAndStageAppServerForMatrix({
+      target: getArg('--target'),
+      buildScript: getArg('--build-script'),
+      stageDir: getArg('--stage-dir') ?? process.env.LODY_APP_SERVER_STAGE_DIR
+    })
+  } else if (args[0] === 'finalize') {
+    const stageDir = getArg('--stage-dir') ?? process.env.LODY_APP_SERVER_STAGE_DIR
+    if (!stageDir?.trim()) throw new Error('[app-server] --stage-dir is required')
+    const result = finalizeAppServerStage({
+      stageDir,
+      target: getArg('--target') ?? 'this platform',
+      outcomes: {
+        toolchain: getArg('--toolchain') ?? 'unknown',
+        fetch: getArg('--fetch') ?? 'unknown',
+        build: getArg('--build') ?? 'unknown'
+      }
+    })
+    console.log(result.notice ?? `[app-server] lody-app-server staged for ${getArg('--target')}`)
+  } else {
     throw new Error(
-      'Usage: node app-server-packaging.mjs build-stage --target <target> --build-script <script> --stage-dir <dir>'
+      'Usage: node app-server-packaging.mjs build-stage --target <target> --build-script <script> --stage-dir <dir>\n' +
+        '       node app-server-packaging.mjs finalize --target <target> --stage-dir <dir> --toolchain <outcome> --fetch <outcome> --build <outcome>'
     )
   }
-  buildAndStageAppServerForMatrix({
-    target: getArg('--target'),
-    buildScript: getArg('--build-script'),
-    stageDir: getArg('--stage-dir') ?? process.env.LODY_APP_SERVER_STAGE_DIR
-  })
 }
