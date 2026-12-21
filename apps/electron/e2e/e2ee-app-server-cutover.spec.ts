@@ -387,7 +387,11 @@ test('Step 3 creates, syncs and reopens an encrypted Today page through the rend
           expect(walBytes).toBeGreaterThan(0)
           console.log({ bytes, walBytes, liveFiles: live.length })
         }
-        expect(await invoke('cli.getState')).toMatchObject({ phase: 'stopped' })
+        expect(await invoke('cli.getState')).toMatchObject({
+          phase: 'running',
+          runtimeOwnership: 'owned',
+          runtime: { pid }
+        })
         expect(await status()).toMatchObject({ hostControlActive: true, daemonPid: pid })
       } finally {
         const daemon = await readDaemonInfo(dataDir).catch(() => null)

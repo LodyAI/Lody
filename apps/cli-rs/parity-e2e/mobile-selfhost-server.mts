@@ -3309,6 +3309,19 @@ export async function startMobileSelfhostServer(
           return;
         }
 
+        if (pathname === '/api/cli/api-key/create' && method === 'POST') {
+          fakeE2eeCloud.scanHttp(req, url);
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { error: 'Unauthorized' });
+            return;
+          }
+          const apiKey = `lody_cli_${randomBytes(24).toString('hex')}`;
+          cliTokens.set(apiKey, { userId: resolved.user.id });
+          sendJson(res, 200, { apiKey });
+          return;
+        }
+
         if (pathname === '/api/cli/machine-pairing/exchange' && method === 'POST') {
           const body = JSON.parse((await readScannedBody()).toString('utf8') || '{}') as {
             token?: string;

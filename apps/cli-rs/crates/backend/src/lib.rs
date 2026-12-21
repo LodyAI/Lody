@@ -33,8 +33,9 @@ pub use cloud_auth::{
 };
 pub use cloud_bridge::CloudSyncBridge;
 pub use cloud_config::{
-    CloudEnvConfig, ElectronSessionBootstrap, bootstrap_credentials_from_electron_session_blocking,
-    read_cloud_credentials,
+    CloudCredentials, CloudEnvConfig, CloudSessionConfig, ElectronSessionBootstrap,
+    bootstrap_credentials_from_electron_session_blocking,
+    mint_in_memory_credentials_from_electron_session_blocking, read_cloud_credentials,
 };
 pub use cloud_link::{
     AuthCell, AuthState, E2eeWorkspaceAccessProvider, SecretString, StreamBackoff, TokenSnapshot,

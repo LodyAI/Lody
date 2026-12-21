@@ -1438,6 +1438,10 @@ pub trait DataPlaneSyncPort: Send + Sync {
     /// still wake local and remote data-plane listeners.
     fn set_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
 
+    /// Detaches any previously installed push sink during daemon shutdown so
+    /// long-lived hosts sharing the hub do not retain an `Arc` cycle.
+    fn clear_push_sink(&self) {}
+
     /// Optionally reuse a replica across appends within a single plaintext Loro turn.
     /// Writes must be durable on return, even if the writer is never called again.
     fn session_doc_writer(

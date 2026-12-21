@@ -1966,14 +1966,17 @@ pub async fn serve_local_daemon_with_options(
     remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
     options: LocalDaemonOptions,
 ) -> PortResult<()> {
-    if probe_live_daemon(data_dir).is_some() {
-        return Err(PortError::new(
-            PortErrorKind::Conflict,
-            "a live lody daemon already owns this data directory",
-        ));
-    }
-
-    let _data_dir_lock = DaemonDataDirLock::acquire(data_dir)?;
+    let _data_dir_lock = if options.skip_data_dir_lock {
+        None
+    } else {
+        if probe_live_daemon(data_dir).is_some() {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "a live lody daemon already owns this data directory",
+            ));
+        }
+        Some(DaemonDataDirLock::acquire(data_dir)?)
+    };
     let my_pid = std::process::id();
     let entry_scope = match options.external_shutdown {
         Some(parent) => EntryTaskScope::with_token(parent.child_token()),
@@ -2002,6 +2005,8 @@ pub async fn serve_local_daemon_with_options(
         remote_sync,
         my_pid,
         http_grace,
+        options.skip_signal_handlers,
+        options.ready_tx,
         &entry_scope,
         &mut cleanup,
     )
@@ -2024,6 +2029,8 @@ async fn serve_local_daemon_inner(
     remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
     my_pid: u32,
     http_grace: Duration,
+    skip_signal_handlers: bool,
+    ready_tx: Option<tokio::sync::watch::Sender<bool>>,
     entry_scope: &EntryTaskScope,
     cleanup: &mut DaemonCleanupState,
 ) -> PortResult<()> {
@@ -2439,14 +2446,18 @@ async fn serve_local_daemon_inner(
         };
         service.set_data_plane_push_sink(Arc::clone(&push_sink));
         sync_port_for_push_sink.set_push_sink(push_sink);
+        cleanup.data_plane_sync = Some(sync_port_for_push_sink);
+        cleanup.dp_broadcaster = Some(broadcaster.clone());
         if let Some(ref rh) = started_remote {
             service.set_remote_sync_handle(Arc::clone(rh));
         }
-        let svc_for_dp = Arc::clone(&service);
+        let svc_for_dp = Arc::downgrade(&service);
         let remote_for_dp = started_remote.clone();
         let remote_for_obs = started_remote.clone();
         broadcaster.set_room_changed_callback(Arc::new(move |ws, room| {
-            svc_for_dp.notify_data_plane_room_changed(ws, room);
+            if let Some(svc) = svc_for_dp.upgrade() {
+                svc.notify_data_plane_room_changed(ws, room);
+            }
             if let Some(ref rh) = remote_for_dp {
                 rh.notify_room_updated(&ws.0, room.clone());
             }
@@ -2508,6 +2519,9 @@ async fn serve_local_daemon_inner(
     })?;
     cleanup.run_file = Some(run_file);
     cleanup.run_file_written = true;
+    if let Some(tx) = ready_tx {
+        let _ = tx.send_replace(true);
+    }
     ipc_span("daemon_started", &machine_id).in_scope(|| {
         emit_parity_event(&ParityTraceEvent::DaemonStarted {
             machine_id: machine_id.clone(),
@@ -2551,43 +2565,45 @@ async fn serve_local_daemon_inner(
 
     let probe_shutdown = entry_scope.cancel.clone();
     let control_shutdown = entry_scope.cancel.clone();
-    let signal_shutdown = entry_scope.cancel.clone();
-    let signal_cancel = entry_scope.cancel.clone();
 
-    drop(entry_scope.tracker.spawn(async move {
-        #[cfg(unix)]
-        {
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-            tokio::select! {
-                _ = signal_cancel.cancelled() => {}
-                _ = tokio::signal::ctrl_c() => {
-                    lody_telemetry::tracing::info!("received SIGINT; shutting down daemon");
-                    signal_shutdown.cancel();
-                }
-                _ = async {
-                    if let Some(ref mut s) = sigterm {
-                        s.recv().await;
-                    } else {
-                        std::future::pending::<()>().await;
+    if !skip_signal_handlers {
+        let signal_shutdown = entry_scope.cancel.clone();
+        let signal_cancel = entry_scope.cancel.clone();
+        drop(entry_scope.tracker.spawn(async move {
+            #[cfg(unix)]
+            {
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = signal_cancel.cancelled() => {}
+                    _ = tokio::signal::ctrl_c() => {
+                        lody_telemetry::tracing::info!("received SIGINT; shutting down daemon");
+                        signal_shutdown.cancel();
                     }
-                } => {
-                    lody_telemetry::tracing::info!("received SIGTERM; shutting down daemon");
-                    signal_shutdown.cancel();
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        lody_telemetry::tracing::info!("received SIGTERM; shutting down daemon");
+                        signal_shutdown.cancel();
+                    }
                 }
             }
-        }
-        #[cfg(not(unix))]
-        {
-            tokio::select! {
-                _ = signal_cancel.cancelled() => {}
-                _ = tokio::signal::ctrl_c() => {
-                    lody_telemetry::tracing::info!("received Ctrl-C; shutting down daemon");
-                    signal_shutdown.cancel();
+            #[cfg(not(unix))]
+            {
+                tokio::select! {
+                    _ = signal_cancel.cancelled() => {}
+                    _ = tokio::signal::ctrl_c() => {
+                        lody_telemetry::tracing::info!("received Ctrl-C; shutting down daemon");
+                        signal_shutdown.cancel();
+                    }
                 }
             }
-        }
-    }));
+        }));
+    }
 
     if let Some(env) = host_env
         && env.e2ee_dev_custody

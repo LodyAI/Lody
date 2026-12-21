@@ -1292,6 +1292,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
         LoroEngineHub::set_push_sink(self, sink);
     }
 
+    fn clear_push_sink(&self) {
+        LoroEngineHub::clear_push_sink(self);
+    }
+
     fn stream_room_delta_wire_chunks(
         &self,
         workspace_id: &WorkspaceId,

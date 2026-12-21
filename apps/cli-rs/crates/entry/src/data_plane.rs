@@ -977,6 +977,11 @@ impl DataPlaneBroadcaster {
         *self.hub.on_observer_changed.lock() = Some(cb);
     }
 
+    pub fn clear_callbacks(&self) {
+        *self.hub.on_room_changed.lock() = None;
+        *self.hub.on_observer_changed.lock() = None;
+    }
+
     #[cfg(test)]
     pub(crate) fn active_connection_count(&self) -> usize {
         self.hub.connections.lock().len()

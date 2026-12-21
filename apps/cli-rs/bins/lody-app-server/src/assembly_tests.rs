@@ -13,7 +13,7 @@ struct BarrierDaemonFactory {
 
 #[async_trait]
 impl DaemonSubsystemFactory for BarrierDaemonFactory {
-    async fn start_daemon(&self) -> PortResult<(Arc<DaemonRuntime>, bool)> {
+    async fn start_daemon(&self) -> PortResult<StartedDaemonSubsystem> {
         self.start_calls.fetch_add(1, Ordering::SeqCst);
         self.entered_tx.send_replace(true);
         let mut rx = self.release_rx.clone();
@@ -885,4 +885,164 @@ async fn assembled_server_fails_closed_on_contended_storage_lease_before_opening
     );
 
     drop(external_lease);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn embedded_agent_subsystem_publishes_daemon_json_control_terminal_and_data_plane_sockets_and_cleans_up_on_disable()
+ {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("d");
+    let locks_dir = dir.path().join("locks");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+    std::fs::create_dir_all(&locks_dir).expect("mkdir locks");
+
+    // Hold `app-server.lock` just like `lody-app-server serve` does so the embedded daemon IPC
+    // server proves it never self-deadlocks against the outer `DataDirLock`.
+    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+        &data_dir,
+        &locks_dir,
+        crate::APP_SERVER_VERSION,
+        lody_app_protocol::APP_PROTOCOL_VERSION,
+    )
+    .expect("outer app-server DataDirLock");
+
+    let host_env = HostEnv::from_lookup(|key| match key {
+        lody_env::keys::LODY_DATA_DIR => Some(data_dir.to_string_lossy().into_owned()),
+        lody_env::keys::LODY_LOCKS_DIR => Some(locks_dir.to_string_lossy().into_owned()),
+        lody_env::keys::HOME => Some(dir.path().to_string_lossy().into_owned()),
+        lody_env::keys::USER => Some("tester".to_string()),
+        lody_env::keys::LODY_MCP_HTTP_DISABLED => Some("1".to_string()),
+        _ => None,
+    })
+    .expect("host env");
+
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let mut cfg = AppServerAssemblyConfig::new(
+        data_dir.clone(),
+        "host-embedded-ipc-test".to_string(),
+        None,
+        Arc::clone(&clock),
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = true;
+    cfg.daemon_config.use_storage_lease = true;
+    cfg.daemon_config.storage_lease_mode = StorageLeaseMode::OnlineHost;
+    cfg.daemon_config.host_env = Some(host_env);
+
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("assembled server state with embedded local IPC");
+
+    let run_file = data_dir.join("run").join("daemon.json");
+    assert!(
+        run_file.exists(),
+        "enabled embedded agent subsystem must publish run/daemon.json"
+    );
+    let raw_meta = std::fs::read_to_string(&run_file).expect("read daemon.json");
+    let meta: serde_json::Value = serde_json::from_str(&raw_meta).expect("parse daemon.json");
+    let token = meta["token"].as_str().expect("daemon.json token");
+    let probe_sock = meta["socketPath"].as_str().expect("daemon.json socketPath");
+    let control_sock = meta["controlSocketPath"]
+        .as_str()
+        .expect("daemon.json controlSocketPath");
+    let data_plane_sock = meta["dataPlaneSocketPath"]
+        .as_str()
+        .expect("daemon.json dataPlaneSocketPath");
+    let terminal_sock = meta["terminalSocketPath"]
+        .as_str()
+        .expect("daemon.json terminalSocketPath");
+    assert_eq!(meta["pid"].as_u64(), Some(u64::from(std::process::id())));
+
+    // 1. Probe socket (/healthz) responds 200 OK with machineId
+    let mut probe = UnixStream::connect(probe_sock)
+        .await
+        .expect("connect probe socket");
+    let probe_req = format!(
+        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}: 1\r\n{}: {token}\r\n\r\n",
+        lody_entry::ipc::LOCAL_CONTROL_HEADER,
+        lody_entry::ipc::IPC_TOKEN_HEADER
+    );
+    probe.write_all(probe_req.as_bytes()).await.unwrap();
+    let mut probe_resp = String::new();
+    probe.read_to_string(&mut probe_resp).await.unwrap();
+    assert!(
+        probe_resp.starts_with("HTTP/1.1 200"),
+        "probe /healthz must return 200, got: {probe_resp}"
+    );
+    assert!(
+        probe_resp.contains("\"machineId\""),
+        "probe /healthz must include machineId, got: {probe_resp}"
+    );
+
+    // 2. Control socket (/project-control) accepts local control requests
+    let mut ctrl = UnixStream::connect(control_sock)
+        .await
+        .expect("connect control socket");
+    let ctrl_body = r#"{"action":"list","workspaceId":"ws-nonexistent"}"#;
+    let ctrl_req = format!(
+        "POST /project-control HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}: 1\r\n{}: {token}\r\n\r\n{ctrl_body}",
+        ctrl_body.len(),
+        lody_entry::ipc::LOCAL_CONTROL_HEADER,
+        lody_entry::ipc::IPC_TOKEN_HEADER
+    );
+    ctrl.write_all(ctrl_req.as_bytes()).await.unwrap();
+    let mut ctrl_resp = String::new();
+    ctrl.read_to_string(&mut ctrl_resp).await.unwrap();
+    assert!(
+        ctrl_resp.starts_with("HTTP/1.1 "),
+        "control socket must speak HTTP, got: {ctrl_resp}"
+    );
+    assert!(
+        !ctrl_resp.starts_with("HTTP/1.1 401") && !ctrl_resp.starts_with("HTTP/1.1 403"),
+        "control socket must accept valid daemon.json token, got: {ctrl_resp}"
+    );
+
+    // 3. Loro data-plane socket and terminal socket both accept connections
+    let dp_stream = UnixStream::connect(data_plane_sock)
+        .await
+        .expect("connect loro data-plane socket");
+    drop(dp_stream);
+    let term_stream = UnixStream::connect(terminal_sock)
+        .await
+        .expect("connect terminal socket");
+    drop(term_stream);
+
+    // 4. Disabling agentSubsystem removes daemon.json and cleans up sockets
+    let disabled = state
+        .agent_subsystem
+        .disable(AgentSubsystemDisableParams::default(), 1)
+        .await
+        .expect("disable agent subsystem");
+    assert!(!disabled.enabled);
+    assert!(
+        !run_file.exists(),
+        "run/daemon.json must be removed when agentSubsystem is disabled"
+    );
+
+    // 5. Re-enabling agentSubsystem republishes run/daemon.json cleanly
+    let reenabled = state
+        .agent_subsystem
+        .enable(AgentSubsystemEnableParams::default(), 2)
+        .await
+        .expect("re-enable agent subsystem");
+    assert!(reenabled.enabled);
+    assert!(
+        run_file.exists(),
+        "run/daemon.json must be republished when agentSubsystem is re-enabled"
+    );
+
+    // 6. Final shutdown removes run/daemon.json cleanly
+    state.agent_subsystem.shutdown().await;
+    assert!(
+        !run_file.exists(),
+        "run/daemon.json must be removed on agentSubsystem shutdown"
+    );
+    state.shutdown_storage().await;
+    drop(state);
+    drop(data_dir_lock);
 }

@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, safeStorage, type IpcMainEvent } from 'electron'
+import type { CliRuntimeState, ElectronCliState } from '@lody/shared'
 import { nodeProcessLive, startProcessLegacy } from '@lody/shared/node/process'
 import type { AppServerWindowScope, InitializeResult } from '../../shared/app-server-wire'
 import {
@@ -115,6 +116,7 @@ export interface AppServerRuntimeOptions {
   readonly shutdownHandoffTimeoutMs?: number
   readonly spawnReadyTimeoutMs?: number
   readonly selfhostOrigin?: string
+  readonly spawnEnvOverrides?: NodeJS.ProcessEnv
   readonly authService?: AuthIdentitySource
   readonly isLocalPlatform?: () => boolean
   readonly readLocalAccountScope?: () => Promise<{ accountId: string; workspaceIds: string[] }>
@@ -136,6 +138,7 @@ export interface AppServerRuntimeOptions {
   ) => () => void
   readonly devRendererUrl?: string
   readonly onRecoveryRequired?: (event: BridgeRecoveryEvent) => void
+  readonly onAgentSubsystemStateChanged?: () => void
   readonly logWarn?: (message: string, detail?: unknown) => void
   readonly logInfo?: (message: string, detail?: unknown) => void
 }
@@ -226,6 +229,7 @@ export class AppServerRuntime {
   private readonly shutdownHandoffTimeoutMs: number
   private readonly spawnReadyTimeoutMs: number
   private readonly selfhostOrigin?: string
+  private readonly spawnEnvOverrides?: NodeJS.ProcessEnv
   private readonly authService?: AuthIdentitySource
   private readonly checkLocalPlatform: () => boolean
   private readonly readLocalAccountScope: () => Promise<{
@@ -252,6 +256,7 @@ export class AppServerRuntime {
   ) => () => void
   private readonly devRendererUrl?: string
   private readonly onRecoveryRequired?: (event: BridgeRecoveryEvent) => void
+  private readonly onAgentSubsystemStateChanged?: () => void
   private readonly logWarn: (message: string, detail?: unknown) => void
   private readonly logInfo: (message: string, detail?: unknown) => void
 
@@ -272,6 +277,10 @@ export class AppServerRuntime {
   private upgradeState: AppServerUpgradeState = 'idle'
   private upgradeMessage: string | null = null
   private daemonPid: number | null = null
+  private agentSubsystemPhase: ElectronCliState['phase'] = 'stopped'
+  private agentSubsystemMachineId: string | null = null
+  private agentSubsystemMessage: string | undefined = undefined
+  private agentSubsystemUpdatedAtMs = Date.now()
   private activeAgentTurns: number | null = null
   private runningServerVersion: string | null = null
   private targetServerVersion: string | null = null
@@ -286,11 +295,22 @@ export class AppServerRuntime {
       options.spawnAppServer ??
       (async ({ binaryPath, dataDir }) => {
         const hostSecret = randomBytes(32).toString('hex')
+        const spawnEnv: NodeJS.ProcessEnv = { ...process.env }
+        if (this.spawnEnvOverrides) {
+          for (const [key, value] of Object.entries(this.spawnEnvOverrides)) {
+            if (!spawnEnv[key] && value !== undefined) {
+              spawnEnv[key] = value
+            }
+          }
+        }
+        if (!spawnEnv.LODY_PLATFORM) {
+          spawnEnv.LODY_PLATFORM = this.checkLocalPlatform() ? 'local' : 'cloud'
+        }
         const handle = startProcessLegacy({
           command: binaryPath,
           args: ['serve', '--host-secret-stdin', ...(dataDir ? ['--data-dir', dataDir] : [])],
           options: {
-            env: process.env,
+            env: spawnEnv,
             stdio: ['pipe', 'ignore', 'ignore'],
             windowsHide: true
           },
@@ -315,6 +335,7 @@ export class AppServerRuntime {
     this.shutdownHandoffTimeoutMs = options.shutdownHandoffTimeoutMs ?? 5_000
     this.spawnReadyTimeoutMs = options.spawnReadyTimeoutMs ?? 10_000
     this.selfhostOrigin = options.selfhostOrigin
+    this.spawnEnvOverrides = options.spawnEnvOverrides
     this.authService = options.authService
     this.checkLocalPlatform = options.isLocalPlatform ?? isLocalPlatform
     this.readLocalAccountScope =
@@ -338,6 +359,7 @@ export class AppServerRuntime {
     this.subscribeNativeEpoch = options.subscribeNativeEpoch ?? onNativeBridgeEpochEvent
     this.devRendererUrl = options.devRendererUrl ?? process.env['ELECTRON_RENDERER_URL']
     this.onRecoveryRequired = options.onRecoveryRequired
+    this.onAgentSubsystemStateChanged = options.onAgentSubsystemStateChanged
     this.logWarn = options.logWarn ?? ((msg, detail) => console.warn(msg, detail ?? ''))
     this.logInfo = options.logInfo ?? ((msg, detail) => console.info(msg, detail ?? ''))
   }
@@ -400,13 +422,24 @@ export class AppServerRuntime {
     return await this.startPromise
   }
 
-  /** Join pending discovery. An active host fetches the current bearer on demand. */
+  /** Join pending discovery. An active host restarts a running embedded daemon so it can pick up the fresh auth session via `host/auth-token`. */
   async onAuthenticated(cli: { restartAutoStart(): Promise<unknown> }): Promise<void> {
     if (this.getCutoverSwitch().enabled) {
       const generation = this.startGeneration
       if (this.startPromise) await this.startPromise.catch(() => false)
       if (generation !== this.startGeneration) return
-      if (this.isHostControlActive) return
+      if (this.isHostControlActive) {
+        if (this.agentSubsystemPhase === 'running' || this.agentSubsystemPhase === 'starting') {
+          await this.setAgentSubsystemEnabled(false).catch((error) => {
+            this.logWarn('[app-server-runtime] failed to stop embedded agent on auth', error)
+          })
+          if (generation !== this.startGeneration || !this.isHostControlActive) return
+          await this.setAgentSubsystemEnabled(true).catch((error) => {
+            this.logWarn('[app-server-runtime] failed to restart embedded agent on auth', error)
+          })
+        }
+        return
+      }
     }
     await cli.restartAutoStart()
   }
@@ -434,6 +467,12 @@ export class AppServerRuntime {
         this.hostPreempted = true
         this.upgradeState = 'preempted'
         this.upgradeMessage = `DesktopHost preempted: ${notice.reason}`
+        this.agentSubsystemPhase = 'stopped'
+        this.agentSubsystemMachineId = null
+        this.agentSubsystemMessage = this.upgradeMessage
+        this.agentSubsystemUpdatedAtMs = Date.now()
+        this.daemonPid = null
+        this.onAgentSubsystemStateChanged?.()
         this.logWarn('[app-server-runtime] DesktopHost preempted', notice)
         this.bumpAccessFence('account', `host_preempted:${notice.reason}`)
       }
@@ -738,6 +777,59 @@ export class AppServerRuntime {
     this.manager?.updateAccessFence(this.accountEpoch, this.workspaceEpoch, reason)
   }
 
+  getAgentSubsystemCliState(options: {
+    readonly localAgentEnabled: boolean
+    readonly preventSleepEnabled: boolean
+  }): ElectronCliState {
+    const phase = this.isHostControlActive ? this.agentSubsystemPhase : 'stopped'
+    const desiredState: 'running' | 'stopped' = options.localAgentEnabled ? 'running' : 'stopped'
+    const base: ElectronCliState = {
+      phase,
+      desiredState,
+      localAgentEnabled: options.localAgentEnabled,
+      updatedAtMs: this.agentSubsystemUpdatedAtMs,
+      preventSleepEnabled: options.preventSleepEnabled,
+      ...(this.agentSubsystemMessage ? { message: this.agentSubsystemMessage } : {})
+    }
+    if (phase === 'starting') {
+      return {
+        ...base,
+        startupStage: 'bootstrap',
+        runtimeOwnership: 'owned'
+      }
+    }
+    if (phase === 'running') {
+      const pid = this.daemonPid ?? this.spawnedServer?.pid ?? process.pid
+      const runtime: CliRuntimeState = {
+        schemaVersion: 1,
+        phase: 'running',
+        startupStage: 'ready',
+        connectivity: 'online',
+        ...(this.agentSubsystemMachineId ? { machineId: this.agentSubsystemMachineId } : {}),
+        pid,
+        updatedAtMs: this.agentSubsystemUpdatedAtMs,
+        issues: [],
+        ...(this.serverInstanceId
+          ? {
+              supervisor: {
+                instanceId: this.serverInstanceId,
+                pid,
+                launchMode: 'electron' as const
+              }
+            }
+          : {})
+      }
+      return {
+        ...base,
+        startupStage: 'ready',
+        connectivity: 'online',
+        runtimeOwnership: 'owned',
+        runtime
+      }
+    }
+    return base
+  }
+
   /**
    * Toggles the `lody-daemon` subsystem inside `lody-app-server` via Main-only
    * `AppServerHostControl`. Returns `null` when `DesktopHost` control is not
@@ -751,11 +843,38 @@ export class AppServerRuntime {
       return null
     }
     const owner = this.hostControl
-    const result = await owner.agentSubsystem.setEnabled(enabled, options)
-    if (owner === this.hostControl) {
-      this.daemonPid = 'running' in result && result.running ? (result.pid ?? null) : null
+    this.agentSubsystemPhase = enabled ? 'starting' : 'stopping'
+    this.agentSubsystemMessage = undefined
+    this.agentSubsystemUpdatedAtMs = Date.now()
+    this.onAgentSubsystemStateChanged?.()
+    try {
+      const result = await owner.agentSubsystem.setEnabled(enabled, options)
+      if (owner === this.hostControl) {
+        if (enabled && 'running' in result && result.running) {
+          this.daemonPid = result.pid ?? this.spawnedServer?.pid ?? this.daemonPid
+          this.agentSubsystemMachineId =
+            typeof result.machineId === 'string' && result.machineId.length > 0
+              ? result.machineId
+              : this.agentSubsystemMachineId
+          this.agentSubsystemPhase = 'running'
+        } else {
+          this.daemonPid = null
+          this.agentSubsystemMachineId = null
+          this.agentSubsystemPhase = 'stopped'
+        }
+        this.agentSubsystemUpdatedAtMs = Date.now()
+        this.onAgentSubsystemStateChanged?.()
+      }
+      return result
+    } catch (error) {
+      if (owner === this.hostControl) {
+        this.agentSubsystemPhase = enabled ? 'offline' : 'stopped'
+        this.agentSubsystemMessage = error instanceof Error ? error.message : String(error)
+        this.agentSubsystemUpdatedAtMs = Date.now()
+        this.onAgentSubsystemStateChanged?.()
+      }
+      throw error
     }
-    return result
   }
 
   createShutdownResource(): { name: string; close: () => Promise<void> } {
@@ -797,6 +916,11 @@ export class AppServerRuntime {
     const hostControl = this.hostControl
     this.hostControl = null
     this.daemonPid = null
+    this.agentSubsystemPhase = 'stopped'
+    this.agentSubsystemMachineId = null
+    this.agentSubsystemMessage = undefined
+    this.agentSubsystemUpdatedAtMs = Date.now()
+    this.onAgentSubsystemStateChanged?.()
     const spawned = this.spawnedServer
     this.spawnedServer = null
     const wasSpawnedOwner = this.ownership === 'spawned'

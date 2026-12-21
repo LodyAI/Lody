@@ -25,6 +25,13 @@ pub struct LocalDaemonOptions {
     pub shutdown_budget: Option<Duration>,
     /// Optional external cancellation token (used by embedded callers and tests).
     pub external_shutdown: Option<CancellationToken>,
+    /// Skip acquiring `app-server.lock` when an embedding host (`lody-app-server`) already owns it.
+    pub skip_data_dir_lock: bool,
+    /// Skip installing process-wide SIGINT/SIGTERM signal handlers when embedded;
+    /// the host drives shutdown via `external_shutdown`.
+    pub skip_signal_handlers: bool,
+    /// Optional watch channel updated to `true` once sockets are bound and `run/daemon.json` is written.
+    pub ready_tx: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 pub(crate) struct EntryTaskScope {
@@ -227,6 +234,8 @@ pub(crate) struct DaemonCleanupState {
     pub(crate) mcp_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) term_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) dp_task: Option<tokio::task::JoinHandle<()>>,
+    pub(crate) data_plane_sync: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
+    pub(crate) dp_broadcaster: Option<crate::data_plane::DataPlaneBroadcaster>,
     pub(crate) remote_handle: Option<Arc<dyn lody_app::RemoteSyncHandle>>,
 }
 
@@ -246,12 +255,20 @@ impl DaemonCleanupState {
             mcp_task: None,
             term_task: None,
             dp_task: None,
+            data_plane_sync: None,
+            dp_broadcaster: None,
             remote_handle: None,
         }
     }
 
     pub(crate) async fn shutdown(mut self, entry_scope: EntryTaskScope, budget: Duration) {
         entry_scope.cancel.cancel();
+        if let Some(dp) = self.data_plane_sync.take() {
+            dp.clear_push_sink();
+        }
+        if let Some(broadcaster) = self.dp_broadcaster.take() {
+            broadcaster.clear_callbacks();
+        }
         if let Some(rh) = self.remote_handle.take() {
             rh.shutdown();
         }

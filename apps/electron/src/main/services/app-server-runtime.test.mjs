@@ -933,3 +933,189 @@ void test('a session change during bearer resolution cannot release the prior to
   })['host/auth-token']
   assert.deepEqual(await resolve({ serverId: 'lody-cloud', forceRefresh: true }), {})
 })
+
+void test('AppServerRuntime exposes live embedded agentSubsystem ElectronCliState and notifies state changes', async () => {
+  const { runtime } = await loadRuntimeModules()
+  const observedPhases = []
+  let rt
+  rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-cli-state.sock',
+      ipcPath: '/tmp/lody-cli-state.sock',
+      hostSecret: 'secret-cli-state',
+      uiToken: 'ui-cli-state',
+      dataDir: '/tmp/lody-cli-state',
+      metadata: { version: '0.1.0', pid: 4242 }
+    }),
+    createHostControl: () => ({
+      connect: async () => ({
+        serverInstanceId: 'srv-cli-state',
+        connectionEpoch: 2,
+        assignedConnectionId: 'c-cli',
+        serverVersion: '0.1.0'
+      }),
+      agentSubsystem: {
+        status: async () => ({
+          running: true,
+          state: 'running',
+          connectionEpoch: 2,
+          pid: 4242,
+          machineId: 'm-embedded-1'
+        }),
+        setEnabled: async (enabled) =>
+          enabled
+            ? {
+                running: true,
+                state: 'running',
+                connectionEpoch: 2,
+                pid: 4242,
+                machineId: 'm-embedded-1'
+              }
+            : { stopped: true }
+      },
+      mintUiToken: async () => ({ uiToken: 'mint-cli-state' }),
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {},
+    onAgentSubsystemStateChanged: () => {
+      observedPhases.push(
+        rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase
+      )
+    }
+  })
+
+  assert.equal(await rt.start(), true)
+  assert.equal(rt.isHostControlActive, true)
+
+  // Before enable: stopped
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'stopped'
+  )
+
+  // Enable embedded agent subsystem -> transitions starting -> running with machineId & pid
+  await rt.setAgentSubsystemEnabled(true)
+  const runningState = rt.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: true
+  })
+  assert.equal(runningState.phase, 'running')
+  assert.equal(runningState.desiredState, 'running')
+  assert.equal(runningState.localAgentEnabled, true)
+  assert.equal(runningState.startupStage, 'ready')
+  assert.equal(runningState.runtimeOwnership, 'owned')
+  assert.equal(runningState.runtime?.machineId, 'm-embedded-1')
+  assert.equal(runningState.runtime?.pid, 4242)
+  assert.equal(runningState.runtime?.phase, 'running')
+  assert.equal(runningState.runtime?.startupStage, 'ready')
+
+  // Disable -> transitions stopping -> stopped
+  await rt.setAgentSubsystemEnabled(false)
+  const stoppedState = rt.getAgentSubsystemCliState({
+    localAgentEnabled: false,
+    preventSleepEnabled: true
+  })
+  assert.equal(stoppedState.phase, 'stopped')
+  assert.equal(stoppedState.desiredState, 'stopped')
+  assert.equal(stoppedState.localAgentEnabled, false)
+  assert.equal(stoppedState.runtime, undefined)
+
+  assert.deepEqual(observedPhases, ['starting', 'running', 'stopping', 'stopped'])
+
+  // Re-enable then onAuthenticated -> restarts running embedded agentSubsystem without standalone CLI
+  let setEnabledCalls = []
+  await rt.setAgentSubsystemEnabled(true)
+  let standaloneRestarted = false
+  const restartRt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-cli-auth.sock',
+      ipcPath: '/tmp/lody-cli-auth.sock',
+      hostSecret: 'secret-cli-auth',
+      uiToken: 'ui-cli-auth',
+      dataDir: '/tmp/lody-cli-auth',
+      metadata: { version: '0.1.0', pid: 4343 }
+    }),
+    createHostControl: () => ({
+      connect: async () => ({
+        serverInstanceId: 'srv-cli-auth',
+        connectionEpoch: 3,
+        assignedConnectionId: 'c-auth',
+        serverVersion: '0.1.0'
+      }),
+      agentSubsystem: {
+        status: async () => ({
+          running: true,
+          state: 'running',
+          connectionEpoch: 3,
+          pid: 4343,
+          machineId: 'm-embedded-2'
+        }),
+        setEnabled: async (enabled) => {
+          setEnabledCalls.push(enabled)
+          return enabled
+            ? {
+                running: true,
+                state: 'running',
+                connectionEpoch: 3,
+                pid: 4343,
+                machineId: 'm-embedded-2'
+              }
+            : { stopped: true }
+        }
+      },
+      mintUiToken: async () => ({ uiToken: 'mint-cli-auth' }),
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+  assert.equal(await restartRt.start(), true)
+  await restartRt.setAgentSubsystemEnabled(true)
+  setEnabledCalls.length = 0
+  await restartRt.onAuthenticated({
+    async restartAutoStart() {
+      standaloneRestarted = true
+    }
+  })
+  assert.equal(standaloneRestarted, false)
+  assert.deepEqual(setEnabledCalls, [false, true])
+  assert.equal(
+    restartRt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true })
+      .phase,
+    'running'
+  )
+  await restartRt.shutdown('test_done')
+
+  await rt.shutdown('test_done')
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'stopped'
+  )
+})

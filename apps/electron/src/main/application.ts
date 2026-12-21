@@ -315,8 +315,41 @@ export function startApplication(
     const appServerRuntime = new AppServerRuntime({
       authService,
       selfhostOrigin: selfhost?.VITE_CONVEX_DEPLOY_URL,
-      getCutoverSwitch: () => appServerCutover
+      spawnEnvOverrides:
+        isLocalPlatform() || selfhost
+          ? { LODY_PLATFORM: mainPlatformKind }
+          : {
+              LODY_PLATFORM: mainPlatformKind,
+              ...(import.meta.env.VITE_CONVEX_DEPLOY_URL
+                ? { LODY_AUTH_URL: import.meta.env.VITE_CONVEX_DEPLOY_URL }
+                : {}),
+              ...(import.meta.env.VITE_CONVEX_SITE_URL
+                ? { LODY_AUTH_SITE_URL: import.meta.env.VITE_CONVEX_SITE_URL }
+                : {}),
+              ...(import.meta.env.VITE_SERVER_URL
+                ? { LODY_SERVER_URL: import.meta.env.VITE_SERVER_URL }
+                : {}),
+              LODY_LORO_STREAMS_WS_ENABLED: import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
+            },
+      getCutoverSwitch: () => appServerCutover,
+      onAgentSubsystemStateChanged: () => {
+        cliService.syncExternalCliState()
+        if (
+          appServerRuntime.isHostControlActive &&
+          appServerRuntime.getAgentSubsystemCliState({
+            localAgentEnabled: cliService.getCliAutoStartEnabled(),
+            preventSleepEnabled: cliService.getCliState().preventSleepEnabled
+          }).phase === 'running'
+        ) {
+          loroDataPlaneRelay?.wake()
+        }
+      }
     })
+    cliService.setExternalCliStateProvider((options) =>
+      appServerRuntime.isHostControlActive
+        ? appServerRuntime.getAgentSubsystemCliState(options)
+        : null
+    )
     const notificationService = new NotificationService(() => getMainWindow())
     const windowsTrayService = new WindowsTrayService({
       iconPath: trayIcon,

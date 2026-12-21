@@ -59,6 +59,7 @@ export interface DaemonStatusResult {
   activeServerId?: string
   activeWorkspaceId?: string
   pid?: number
+  machineId?: string
 }
 
 export interface ServerShutdownParams {
@@ -154,9 +155,17 @@ export class AppServerHostControl {
   readonly agentSubsystem = {
     enable: async (params: DaemonStartParams = {}): Promise<DaemonStatusResult> => {
       const daemon = await this.request<DaemonStatusResult>(METHOD_DAEMON_START, params)
-      const agent = await this.request<{ enabled: boolean }>('agentSubsystem/enable', params)
+      const agent = await this.request<{ enabled: boolean; machineId?: string; state?: string }>(
+        'agentSubsystem/enable',
+        params
+      )
       if (!agent.enabled) throw new Error('app_server_agent_subsystem_disabled')
-      return daemon
+      return {
+        ...daemon,
+        ...(typeof agent.machineId === 'string' && agent.machineId.length > 0
+          ? { machineId: agent.machineId }
+          : {})
+      }
     },
     disable: (params: DaemonStopParams = {}): Promise<DaemonStopResult> =>
       this.request<DaemonStopResult>(METHOD_DAEMON_STOP, params),

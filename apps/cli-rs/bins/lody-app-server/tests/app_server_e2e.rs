@@ -1615,7 +1615,10 @@ async fn reverse_rpc_timeout_and_host_secret_stdin_uds_subprocess() {
     }
     let meta_json = fs::read_to_string(&meta_path).expect("read app-server.json");
     assert!(!meta_json.contains("stdin-secret-42"));
-    assert!(!dir.path().join("run").join("daemon.json").exists());
+    let daemon_meta_path = dir.path().join("run").join("daemon.json");
+    assert!(daemon_meta_path.exists());
+    let daemon_meta_json = fs::read_to_string(&daemon_meta_path).expect("read daemon.json");
+    assert!(!daemon_meta_json.contains("stdin-secret-42"));
 
     child.kill().expect("kill child");
     child.wait().expect("wait child");
