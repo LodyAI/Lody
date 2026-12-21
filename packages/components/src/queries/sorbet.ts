@@ -97,6 +97,11 @@ export function applySorbetHostSettingsPatch(
       ...patch.network,
     };
   }
+  if (patch.defaultModel === null) {
+    delete next.defaultModel;
+  } else if (patch.defaultModel !== undefined) {
+    next.defaultModel = patch.defaultModel;
+  }
   if (patch.approvalReviewer === null) {
     delete next.approvalReviewer;
   } else if (patch.approvalReviewer !== undefined) {
@@ -112,6 +117,9 @@ export function applySorbetHostSettingsPatch(
       ...base.harnessFeedback,
       ...patch.harnessFeedback,
     };
+  }
+  if (patch.tools !== undefined) {
+    next.tools = patch.tools;
   }
   return next;
 }
@@ -377,8 +385,16 @@ export function useSorbetHostSettingsQuery(args: {
       });
       return result.settings;
     },
-    onSuccess: (settings) => {
-      queryClient.setQueryData(queryKey, settings);
+    onSuccess: (settings, patch) => {
+      queryClient.setQueryData<SorbetHostSettings>(queryKey, (previous) =>
+        // Older v2-v5 daemons omit harnessFeedback on non-feedback writes; preserve
+        // the previously read value so Support does not falsely report an outdated daemon.
+        settings.harnessFeedback === undefined &&
+        patch.harnessFeedback === undefined &&
+        previous?.harnessFeedback !== undefined
+          ? { ...settings, harnessFeedback: previous.harnessFeedback }
+          : settings
+      );
     },
     onError: () => {
       // An interrupted write may still have landed on the machine; once no newer
