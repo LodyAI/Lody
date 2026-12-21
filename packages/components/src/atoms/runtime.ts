@@ -1,6 +1,21 @@
 import { previewVisualCommentDocSchema } from '@lody/shared/preview-comment-schema';
 import { sessionDocSchema } from '@lody/shared/session-doc-schemas';
 import type {
+  CodeCollabV3ContextRequest,
+  CodeCollabV3ContextResponse,
+  CodeCollabV3DiffReadRequest,
+  CodeCollabV3DiffReadResponse,
+  CodeCollabV3DiffRequest,
+  CodeCollabV3DiffResponse,
+  CodeCollabV3QueryRequest,
+  CodeCollabV3QueryResponse,
+  CodeCollabV3ReadRequest,
+  CodeCollabV3ReadResponse,
+  CodeCollabV3SaveRequest,
+  CodeCollabV3SaveResponse,
+} from '@lody/shared/code-collab-v3';
+import type { CodeCollabV3Plane } from '@lody/shared';
+import type {
   CodeCollabOpenDiffManifestRequest,
   CodeCollabOpenDiffManifestResponse,
   CodeCollabReadBlobRequest,
@@ -44,6 +59,7 @@ import type {
   SessionId,
   SessionMeta,
   SessionHistoryBackendKind,
+  SessionArchiveTargetIndex,
   SessionOperation,
   MachineId,
   AgentConfigId,
@@ -261,6 +277,11 @@ export type WorkspaceRuntime = {
     subscribe(listener: () => void): () => void;
   };
   readonly attachmentToken?: () => Promise<string>;
+  readonly streamsCodeCollabAccess?: {
+    getEpoch(machineId: MachineId): number;
+    isPending?(): boolean;
+    subscribe(listener: () => void): () => void;
+  };
   readonly streamsContent?: import('@lody/shared/workspace-streams-content').WorkspaceStreamsContent;
   readonly localDataScope?: import('../lib/e2ee-local-data').E2eeLocalDataScope;
   readonly shortcutRole?: { get(): 'read' | 'write'; subscribe(listener: () => void): () => void };
@@ -303,6 +324,13 @@ export type WorkspaceRuntime = {
     sessionId: SessionId,
     operation: SessionOperation
   ) => Promise<[SessionMeta, ...SessionMeta[]]>;
+  /**
+   * Opens a live containment-target index over the ready metadata source for
+   * chunked bulk archiving (`O(N)` scan once + `O(B)` fresh reads per chunk).
+   */
+  openSessionArchiveTargetIndex?: (options?: {
+    yieldSlice?: () => Promise<void>;
+  }) => Promise<SessionArchiveTargetIndex>;
   /** Workspace-owned, scoped LRU for owner-session file-index Flock resources. */
   readonly codeCollabFileIndexCache: CodeCollabFileIndexCache;
   /**
@@ -584,6 +612,72 @@ export type WorkspaceRuntime = {
     request: CodeCollabV2FileIndexRequest,
     options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
   ) => Promise<CodeCollabV2FileIndexSnapshot | CodeCollabV2Error | null>;
+  requestLocalCodeCollabV3Context: (
+    machineId: MachineId,
+    params: CodeCollabV3ContextRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3ContextResponse | null>;
+  requestLocalCodeCollabV3Query: (
+    machineId: MachineId,
+    params: CodeCollabV3QueryRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3QueryResponse | null>;
+  requestLocalCodeCollabV3Read?: (
+    machineId: MachineId,
+    params: CodeCollabV3ReadRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3ReadResponse | null>;
+  requestLocalCodeCollabV3Diff: (
+    machineId: MachineId,
+    params: CodeCollabV3DiffRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3DiffResponse | null>;
+  requestLocalCodeCollabV3DiffRead?: (
+    machineId: MachineId,
+    params: CodeCollabV3DiffReadRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3DiffReadResponse | null>;
+  requestLocalCodeCollabV3Save?: (
+    machineId: MachineId,
+    params: CodeCollabV3SaveRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3SaveResponse | null>;
+  requestCodeCollabV3Context?: (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3ContextRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3ContextResponse | null>;
+  requestCodeCollabV3Query?: (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3QueryRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3QueryResponse | null>;
+  requestCodeCollabV3Read?: (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3ReadRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3ReadResponse | null>;
+  requestCodeCollabV3Diff?: (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3DiffRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3DiffResponse | null>;
+  requestCodeCollabV3DiffRead?: (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3DiffReadRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3DiffReadResponse | null>;
+  requestCodeCollabV3Save?: (
+    plane: CodeCollabV3Plane,
+    machineId: MachineId,
+    params: CodeCollabV3SaveRequest,
+    options?: { timeoutMs?: number; ownerSessionId?: SessionId | string }
+  ) => Promise<CodeCollabV3SaveResponse | null>;
   requestCodeCollabOpenText: (
     machineId: MachineId,
     request: CodeCollabV2OpenTextRequest,
@@ -787,6 +881,36 @@ export type WorkspaceRuntime = {
           'method' | 'params'
         >
   ) => Promise<import('@lody/shared/local-machine-rpc').SorbetHostSettingsResult>;
+  /** Machine-wide Sorbet/Pi plugin discovery and `plugins.json` configuration. */
+  requestLocalSorbetPlugins?: (
+    machineId: MachineId,
+    request:
+      | Pick<
+          Extract<import('@lody/shared').LocalMachineRpcRequest, { method: 'sorbet/plugins-scan' }>,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/plugins-config-get' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/plugins-config-update' }
+          >,
+          'method' | 'params'
+        >
+      | Pick<
+          Extract<
+            import('@lody/shared').LocalMachineRpcRequest,
+            { method: 'sorbet/plugins-entry-configure' }
+          >,
+          'method' | 'params'
+        >
+  ) => Promise<import('@lody/shared/local-machine-rpc').SorbetPluginsResult>;
   requestLocalMcpAuthentication: (
     machineId: MachineId,
     params: Extract<

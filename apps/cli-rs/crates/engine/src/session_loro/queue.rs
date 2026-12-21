@@ -805,6 +805,45 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_only_arms_for_the_exact_ready_input_and_unchanged_control() {
+        use lody_ports::DataPlaneSyncPort as _;
+        let hub = LoroEngineHub::in_memory(MachineId("machine".into()));
+        let ws = WorkspaceId("workspace".into());
+        let sid = "session";
+        write_session_meta_entry(&hub, &ws, sid, true, &BTreeMap::new()).unwrap();
+        for (turn, paused, editing) in [
+            ("first", false, false),
+            ("draft", true, false),
+            ("editing", false, true),
+        ] {
+            push_mq_item(
+                &hub,
+                &ws,
+                sid,
+                &[
+                    ("task", json!("message")),
+                    ("userTurnId", json!(turn)),
+                    ("paused", json!(paused)),
+                    ("isEditing", json!(editing)),
+                ],
+            );
+        }
+        let arm = |id, request| {
+            hub.interrupt_queued_turn(&ws, sid, id, "assistant-old", None, request)
+                .unwrap()
+        };
+        for id in ["missing", "draft", "editing"] {
+            assert!(!arm(id, "stale"));
+        }
+        assert!(arm("first", "current"));
+        assert!(!arm("first", "stale"));
+        let ctrl = hub.read_loro_session_control(&ws, sid).unwrap();
+        assert_eq!(ctrl.cancel_request_id.as_deref(), Some("current"));
+        assert_eq!(ctrl.cancel_pause_inbox, Some(false));
+        assert_eq!(ctrl.queued_count, 1);
+    }
+
+    #[test]
     fn uses_trimmed_user_turn_id_or_stable_container_cid_across_loro_and_roost() {
         for is_roost in [false, true] {
             let hub = LoroEngineHub::in_memory(MachineId("m_cid".to_string()));

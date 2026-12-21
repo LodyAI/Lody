@@ -9,9 +9,20 @@ const nativeFlags = [
   './scripts/node-test-ts-resolve.mjs'
 ]
 
-// Each group shares transforms and module state. The two large runtime suites
-// retain separate processes so their actual test work can still overlap.
+// Each group shares transforms and module state. The large runtime suites retain
+// separate processes and start first (longest-processing-time order) so a 4-worker
+// runner avoids tailing on a slow suite started late.
 export const ELECTRON_TEST_GROUPS = [
+  {
+    id: 'e2ee-runtime',
+    flags: nativeFlags,
+    files: ['src/main/services/e2ee-runtime.test.mjs']
+  },
+  {
+    id: 'e2ee-account-runtime-part-3',
+    flags: nativeFlags,
+    files: ['src/main/services/e2ee-account-runtime-part-3.test.mjs']
+  },
   {
     id: 'desktop',
     flags: [
@@ -34,6 +45,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/embed-frames.test.mjs',
       'src/main/context-menu-template.test.mjs',
       'src/main/window-persistence-core.test.mjs',
+      'src/main/onboarding-launch-policy.test.mjs',
       'src/main/window-runtime-policy.test.mjs',
       'src/main/window-theme.test.mjs',
       'src/main/desktop-channel.test.mjs',
@@ -70,22 +82,10 @@ export const ELECTRON_TEST_GROUPS = [
     ]
   },
   {
-    id: 'native-packaging',
-    flags: [
-      '--disable-warning=MODULE_TYPELESS_PACKAGE_JSON',
-      '--experimental-strip-types',
-      '--import',
-      './scripts/node-test-ts-resolve.mjs'
-    ],
-    files: ['scripts/cli-native-deps.test.mjs', 'scripts/rust-cli-packaging.test.mjs']
+    id: 'e2ee-runtime-part-3',
+    flags: nativeFlags,
+    files: ['src/main/services/e2ee-runtime-part-3.test.mjs']
   },
-  ...['e2ee-runtime', 'e2ee-account-runtime'].flatMap((name) =>
-    ['', '-part-2', '-part-3'].map((suffix) => ({
-      id: `${name}${suffix}`,
-      flags: nativeFlags,
-      files: [`src/main/services/${name}${suffix}.test.mjs`]
-    }))
-  ),
   {
     id: 'e2ee-adapters',
     flags: nativeFlags,
@@ -97,6 +97,31 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/services/e2ee-recovery-vault.test.mjs',
       'src/main/services/e2ee-passkey-macos.test.mjs'
     ]
+  },
+  {
+    id: 'e2ee-runtime-part-2',
+    flags: nativeFlags,
+    files: ['src/main/services/e2ee-runtime-part-2.test.mjs']
+  },
+  {
+    id: 'e2ee-account-runtime-part-2',
+    flags: nativeFlags,
+    files: ['src/main/services/e2ee-account-runtime-part-2.test.mjs']
+  },
+  {
+    id: 'native-packaging',
+    flags: [
+      '--disable-warning=MODULE_TYPELESS_PACKAGE_JSON',
+      '--experimental-strip-types',
+      '--import',
+      './scripts/node-test-ts-resolve.mjs'
+    ],
+    files: ['scripts/cli-native-deps.test.mjs', 'scripts/rust-cli-packaging.test.mjs']
+  },
+  {
+    id: 'e2ee-account-runtime',
+    flags: nativeFlags,
+    files: ['src/main/services/e2ee-account-runtime.test.mjs']
   },
   {
     id: 'vite-config',

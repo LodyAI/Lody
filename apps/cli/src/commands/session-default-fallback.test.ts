@@ -2621,7 +2621,7 @@ describe('MCP chat steering', () => {
           : { deliveries: [{ index: 0, delivery: 'interrupt_requested' }] }
       );
       expect(observed).toEqual(['Change direction']);
-      expect(cancel).toHaveBeenCalledWith(sessionId, 'assistant:earlier-turn');
+      expect(cancel).toHaveBeenCalledWith(sessionId, 'assistant:earlier-turn', 'interrupt');
       fixture.setActiveTurn('assistant:successor');
       const retry = await send();
       expect(retry).not.toHaveProperty('delivery');

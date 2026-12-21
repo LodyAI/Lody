@@ -366,18 +366,26 @@ Renderer side: [packages/components/src/components/ai-gui/AGENTS.md](../../../..
 
 ### Dead turns
 
-Whether the last assistant entry is finished is what clients use to choose Stop and
-queue-versus-send, so an entry that no execution will ever finish keeps a session busy
-forever. Only the owning daemon executes a session; with no live runtime there
-(`SessionExecutionService.closeDeadAssistantTurn` checks the active, current and runtime
-turn under the rewrite lease), the entry is dead:
+The latest unfinished assistant keeps Stop and queue controls available even after
+live presence expires. The owning daemon checks for an execution under the rewrite
+lease in `SessionExecutionService.closeDeadAssistantTurn` before closing that entry.
 
 - Stop on that turn closes it: it cancels a still-unsettled user input, then force-finishes
   the entry. Stop still does not run the queue.
 - A dispatch that settles its input before the prompt (interrupted Inbox input already ended)
   closes the entry a crashed run left open, at that failure point. A `processing` input is
   never closed this way: it still owes its crash-recovery run on the same entry. Dispatch
-  checks do not sweep for dead turns; that would read history on every trigger.
+  checks skip idle scans. A promoted queue row triggers one bounded tail check for an
+  orphaned assistant whose input has already settled.
+- Interrupt & Send targets the observed assistant with `pauseInbox: false`. An
+  ownerless interrupt rechecks the queue immediately. A live owner rechecks on
+  release even if the queue signal arrived while busy. The ACP cancellation and
+  termination waits each use their own five-second budget. Termination success
+  unwinds the owner even if the original prompt never returns. On failure the
+  [availability rule](../../../../.agents/notes/implemented/bug-fix/2026-10-29-inbox-no-durable-block.md)
+  detaches the failed instance before the next run. Cleanup uses only the old handles.
+  CLI callers can use `lody session chat <id> <prompt> --delivery-mode interrupt`.
+  The `interrupt_requested` receipt acknowledges the request only.
 - A process end (crash, kill, or shutdown during a running prompt) leaves the input's
   `processingUserMsgId` claim in Session metadata; shutdown keeps it only when the prompt
   was still in flight and the user had not stopped it. When restart dispatch finds that

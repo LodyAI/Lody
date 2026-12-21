@@ -39,6 +39,11 @@ pub trait ConvexAuthProvider: Send + Sync {
     /// Returns the bearer for the next Convex request, or `None` when signed out.
     async fn convex_bearer(&self) -> PortResult<Option<String>>;
 
+    /// Returns a locally cached Convex bearer token without issuing network I/O.
+    fn cached_convex_bearer(&self) -> Option<String> {
+        None
+    }
+
     /// Drops `rejected` from any cache after a Convex `401`; returns `true` only when a
     /// fresh [`Self::convex_bearer`] call can yield a different token worth one retry.
     fn invalidate(&self, rejected: &str) -> bool;
@@ -72,6 +77,10 @@ impl ConvexAuthProvider for BrokeredConvexAuth {
             Some(credential) => Ok(Some(self.broker.resolve_convex_token(&credential).await?)),
             None => Ok(None),
         }
+    }
+
+    fn cached_convex_bearer(&self) -> Option<String> {
+        self.broker.cached_jwt()
     }
 
     fn invalidate(&self, rejected: &str) -> bool {
@@ -268,6 +277,19 @@ impl ConvexJwtBroker {
     /// HTTP client honoring the profile's CA bundle and proxy policy.
     pub fn http_client(&self) -> &reqwest::Client {
         &self.http
+    }
+
+    /// Returns any locally cached JWT without issuing network I/O.
+    pub fn cached_jwt(&self) -> Option<String> {
+        self.cache
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|entry| entry.jwt.clone()))
+    }
+
+    /// Returns the `sub` claim from any locally cached JWT without issuing network I/O.
+    pub fn cached_jwt_sub(&self) -> Option<String> {
+        self.cached_jwt().as_deref().and_then(parse_jwt_sub)
     }
 
     fn cached_valid_token(&self, credential: &str) -> PortResult<Option<String>> {

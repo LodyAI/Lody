@@ -48,7 +48,10 @@ import {
 } from '@lody/shared/node/local-cli-host-lease'
 import { isLocalCliWorkerAlive } from '@lody/shared/node/local-cli-worker-lease'
 import {
+  CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
   LocalMachineRpcRequestSchema,
+  isCodeCollabV3Method,
+  measureCodeCollabV3MessageBytes,
   type LocalMachineRpcRequest
 } from '@lody/shared/local-machine-rpc'
 import {
@@ -1228,6 +1231,7 @@ function buildCliRuntimeEnvOverrides(dataDir: string = LODY_DATA_DIR): NodeJS.Pr
   assignEnvIfPresent(env, 'LODY_LORO_STREAMS_BASE_URL', import.meta.env.VITE_LORO_STREAMS_BASE_URL)
   assignEnvIfPresent(env, 'LODY_POSTHOG_KEY', import.meta.env.VITE_PUBLIC_POSTHOG_KEY)
   assignEnvIfPresent(env, 'POSTHOG_HOST', import.meta.env.VITE_PUBLIC_POSTHOG_HOST)
+  env.LODY_STREAMS_PILOT = import.meta.env.VITE_LODY_STREAMS_PILOT === '1' ? '1' : '0'
   env.LODY_LORO_STREAMS_WS_ENABLED = import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
   // The embedded CLI serves encrypted RPC over iroh only with the same relays and
   // a native module that exists on this host; otherwise it keeps Streams RPC.
@@ -1970,6 +1974,15 @@ export class CliService {
     if (!LocalMachineRpcRequestSchema.safeParse(message).success) {
       return { ok: false, error: 'invalid_request' }
     }
+    const isCodeCollabV3 = isCodeCollabV3Method(message.method)
+    if (isCodeCollabV3) {
+      if (!this.cliAutoStartEnabled) {
+        return { ok: false, error: 'local_agent_disabled' }
+      }
+      if (measureCodeCollabV3MessageBytes(message) > CODE_COLLAB_V3_MAX_MESSAGE_BYTES) {
+        return { ok: false, error: 'invalid_request' }
+      }
+    }
 
     try {
       const result = await Effect.runPromise(
@@ -1987,6 +2000,12 @@ export class CliService {
 
       if (!result.ok && result.error === 'machine_mismatch') {
         this.clearMachineIdCache()
+      }
+      if (
+        isCodeCollabV3 &&
+        measureCodeCollabV3MessageBytes(result) > CODE_COLLAB_V3_MAX_MESSAGE_BYTES
+      ) {
+        return { ok: false, error: 'response_too_large' }
       }
 
       return result

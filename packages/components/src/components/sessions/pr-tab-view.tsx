@@ -1,6 +1,6 @@
 'use client';
 
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -68,7 +68,12 @@ import { Menu } from '@/ui/menu';
 import { PR_MERGE_METHODS } from './pr-merge-button';
 import { PrChangesView } from './pr-changes-view';
 import type { UseGitHubPrDiffResult } from '@/hooks/use-github-pr-diff';
-import type { PrCommitSelection } from '@/lib/github-pr-diff';
+import {
+  resolvePrLineStats,
+  sumPrFileStats,
+  type PrCommitSelection,
+  type PrLineStats,
+} from '@/lib/github-pr-diff';
 import { useWindowClipboard } from '@/lib/popup-window-context';
 import { usePrLinkInterceptor } from '@/components/ai-gui/pr-link-context';
 
@@ -811,7 +816,13 @@ function PrStateLine({
   );
 }
 
-function PrMetaLine({ pr }: { pr: GitHubPullRequestDetails }) {
+function PrMetaLine({
+  pr,
+  lineStats,
+}: {
+  pr: GitHubPullRequestDetails;
+  lineStats: PrLineStats | null;
+}) {
   const { t } = useTranslation();
   const dot = (
     <span aria-hidden {...stylex.props(styles.metaDot)}>
@@ -837,9 +848,13 @@ function PrMetaLine({ pr }: { pr: GitHubPullRequestDetails }) {
           count: pr.commits,
         })}
       </span>
-      {dot}
-      <span {...stylex.props(styles.additions)}>+{pr.additions}</span>
-      <span {...stylex.props(styles.deletions)}>−{pr.deletions}</span>
+      {lineStats && (
+        <>
+          {dot}
+          <span {...stylex.props(styles.additions)}>+{lineStats.additions}</span>
+          <span {...stylex.props(styles.deletions)}>−{lineStats.deletions}</span>
+        </>
+      )}
       {dot}
       <span>
         {t('sessions.prTab.filesChanged', '{{count}} files', {
@@ -2313,6 +2328,44 @@ export const PrTabView = memo(function PrTabView({
       />
     ) : null;
 
+  const statsScopeKey = `${provider}|${repoFullName}|${pr?.number ?? prNumber}|${pr?.headSha ?? ''}`;
+  const [cachedAllStats, setCachedAllStats] = useState<{
+    key: string;
+    stats: PrLineStats;
+  } | null>(null);
+  const changesState = changes?.state;
+  const changesSelectionType = changes?.selection.type;
+  const changesFiles = changes?.files;
+
+  useEffect(() => {
+    if (provider !== 'gitlab' || changesState !== 'ready' || changesSelectionType !== 'all') return;
+    if (!changesFiles) return;
+    const stats = sumPrFileStats(changesFiles);
+    setCachedAllStats((prev) =>
+      prev &&
+      prev.key === statsScopeKey &&
+      prev.stats.additions === stats.additions &&
+      prev.stats.deletions === stats.deletions
+        ? prev
+        : { key: statsScopeKey, stats }
+    );
+  }, [provider, statsScopeKey, changesState, changesSelectionType, changesFiles]);
+
+  const scopedCachedAllStats = cachedAllStats?.key === statsScopeKey ? cachedAllStats.stats : null;
+  const lineStats = useMemo(
+    () =>
+      resolvePrLineStats({
+        provider,
+        pr,
+        changes:
+          changesState && changesSelectionType && changesFiles
+            ? { state: changesState, selectionType: changesSelectionType, files: changesFiles }
+            : null,
+        cachedAllChangesStats: scopedCachedAllStats,
+      }),
+    [provider, pr, changesState, changesSelectionType, changesFiles, scopedCachedAllStats]
+  );
+
   const summaryBody = (
     <div {...stylex.props(styles.gutter, embedded && styles.gutterEmbedded)}>
       <div {...stylex.props(styles.column, styles.body, embedded && styles.bodyEmbedded)}>
@@ -2338,7 +2391,7 @@ export const PrTabView = memo(function PrTabView({
             >
               <h2 {...stylex.props(styles.title, embedded && styles.titleEmbedded)}>{pr.title}</h2>
               <PrStateLine pr={pr} provider={provider} />
-              <PrMetaLine pr={pr} />
+              <PrMetaLine pr={pr} lineStats={lineStats} />
               {pr.stack && (
                 <section
                   aria-label={t('sessions.prTab.stack', 'Pull request stack')}
@@ -2541,11 +2594,11 @@ export const PrTabView = memo(function PrTabView({
             <Tabs.Tab value="summary">{t('sessions.prTab.summary', 'Summary')}</Tabs.Tab>
             <Tabs.Tab value="changes" disabled={!changes}>
               {t('sessions.prTab.changes', 'Changes')}
-              {pr && (
+              {lineStats && (
                 <>
                   {' '}
-                  <span {...stylex.props(styles.additions)}>+{pr.additions}</span>{' '}
-                  <span {...stylex.props(styles.deletions)}>−{pr.deletions}</span>
+                  <span {...stylex.props(styles.additions)}>+{lineStats.additions}</span>{' '}
+                  <span {...stylex.props(styles.deletions)}>−{lineStats.deletions}</span>
                 </>
               )}
             </Tabs.Tab>

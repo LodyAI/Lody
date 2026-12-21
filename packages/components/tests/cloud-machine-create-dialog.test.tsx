@@ -8,6 +8,17 @@ import type {
   CloudMachineWorkspaceAccess,
 } from '@lody/cloud-api';
 import type { MachineId } from '@lody/shared';
+import { Provider, createStore } from 'jotai';
+import { PlatformContext } from '@lody/platform/react';
+import type { PlatformProvider } from '@lody/platform';
+import type { WorkspaceId } from '@lody/shared';
+import { userAtom } from '../src/atoms';
+import { setWorkspaceContextAtom } from '../src/atoms/workspace-context';
+import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
+import { AuthenticatedConvexContext } from '../src/hooks/use-authenticated-convex';
+import { useCloudMachineDeveloperAccess } from '../src/hooks/use-workspace-cloud-machines';
+import { cloudOperations } from '../src/lib/cloud-api-operations';
+import { TEST_CLOUD_PLATFORM } from './test-platform';
 import { initI18n } from '../src/i18n';
 import {
   CloudMachineCreateDialog,
@@ -256,5 +267,114 @@ describe('useCloudMachineProvision', () => {
       api.submit(args);
     });
     expect(calls).toBe(1);
+  });
+});
+
+describe('useCloudMachineDeveloperAccess', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  afterEach(async () => {
+    if (root) await act(async () => root?.unmount());
+    container?.remove();
+    root = undefined;
+    container = undefined;
+  });
+
+  it('skips getWorkspaceAccess during pending admission and in E2EE workspaces, and queries once plaintext is admitted', async () => {
+    const calls: Array<{ op: unknown; args: unknown }> = [];
+    const platform: PlatformProvider = {
+      ...TEST_CLOUD_PLATFORM,
+      cloudApi: {
+        ...TEST_CLOUD_PLATFORM.cloudApi!,
+        useQueryState: (op, args) => {
+          calls.push({ op, args });
+          return { data: undefined, error: null, retry: () => {} };
+        },
+      },
+    };
+    const store = createStore();
+    store.set(userAtom, { id: 'user-1' } as never);
+    store.set(setWorkspaceContextAtom, {
+      workspaceId: 'ws-1' as WorkspaceId,
+      slug: 'team',
+    });
+
+    function Probe() {
+      useCloudMachineDeveloperAccess({ enabled: true, workspaceId: 'ws-1' });
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    const renderProbe = () =>
+      act(async () => {
+        root?.render(
+          <PlatformContext.Provider value={platform}>
+            <Provider store={store}>
+              <AuthenticatedConvexContext.Provider
+                value={{
+                  isAuthenticated: true,
+                  isLoading: false,
+                  authSessionId: 'sess-1',
+                  confirmedUnauthenticated: false,
+                  isRecovering: false,
+                  claimAutomaticCommand: () => false,
+                  requestAuthRecovery: () => {},
+                }}
+              >
+                <Probe />
+              </AuthenticatedConvexContext.Provider>
+            </Provider>
+          </PlatformContext.Provider>
+        );
+      });
+
+    // Pending admission: descriptor not yet published.
+    await renderProbe();
+    expect(calls.at(-1)).toEqual({
+      op: cloudOperations.cloudMachines.getWorkspaceAccess,
+      args: 'skip',
+    });
+
+    // E2EE workspace: must remain skipped.
+    await act(async () => {
+      store.set(workspaceContentModeAtom, {
+        accountId: 'user-1',
+        workspaceId: 'ws-1',
+        workspaceSlug: 'team',
+        descriptor: {
+          workspaceId: 'ws-1',
+          contentMode: 'e2ee',
+          contentModeVersion: 1,
+          genesisHash: 'a'.repeat(64),
+          cryptoOrgId: 'org-1',
+          activation: 'control-only',
+        },
+      } as never);
+    });
+    expect(calls.at(-1)).toEqual({
+      op: cloudOperations.cloudMachines.getWorkspaceAccess,
+      args: 'skip',
+    });
+
+    // Admitted plaintext workspace: query runs.
+    await act(async () => {
+      store.set(workspaceContentModeAtom, {
+        accountId: 'user-1',
+        workspaceId: 'ws-1',
+        workspaceSlug: 'team',
+        descriptor: {
+          workspaceId: 'ws-1',
+          contentMode: 'plaintext',
+          contentModeVersion: 1,
+        },
+      } as never);
+    });
+    expect(calls.at(-1)).toEqual({
+      op: cloudOperations.cloudMachines.getWorkspaceAccess,
+      args: { workspaceId: 'ws-1' },
+    });
   });
 });

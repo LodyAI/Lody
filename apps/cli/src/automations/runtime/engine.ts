@@ -358,7 +358,11 @@ export class Automations extends Context.Service<
                   Effect.tap(() =>
                     Effect.sync(() => {
                       const after = ledger.receipt(receipt.id);
-                      if (after && after.state !== receipt.state) receiptTransitioned = true;
+                      if (
+                        after &&
+                        (after.state !== receipt.state || after.reason !== receipt.reason)
+                      )
+                        receiptTransitioned = true;
                     })
                   ),
                   Effect.catchCause((cause) =>

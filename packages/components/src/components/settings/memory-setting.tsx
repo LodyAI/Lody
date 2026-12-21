@@ -42,6 +42,7 @@ import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
 import { useAppCapability } from '@/lib/app-platform';
+import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import type { MemoryConnectedAgent } from '@/lib/memory-agent-rows';
 import { openExternalUrl } from '@/lib/native-browser';
 import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
@@ -915,7 +916,7 @@ function MachineMemories({
   uninstallSupported: boolean;
   memoryReposSupported: boolean;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const localId = useAtomValue(localMachineIdAtom);
   const associations = useMemoryAssociations(machineId);
   const { repos: lodyRepos } = useMemoryRepos();
@@ -961,6 +962,11 @@ function MachineMemories({
   const canCreateLodyMemory = online && memoryReposSupported;
   const hasLodyRepos = lodyRepos.length > 0;
   const openCreateLodyMemory = () => setCreateLodyTrigger((value) => value + 1);
+  const localOnlyProviders = canOpenDialog
+    ? controllers
+        .filter((controller) => controller.stage.kind === 'local_only')
+        .map((controller) => controller.provider.name)
+    : [];
 
   const addButton = (
     <Button
@@ -1055,6 +1061,17 @@ function MachineMemories({
           {externalList}
         </>
       )}
+
+      {localOnlyProviders.length > 0 ? (
+        <p {...stylex.props(catalog.meta)}>
+          {t('settings.memory.remoteLocalOnlyHint', {
+            providers: new Intl.ListFormat(
+              toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language),
+              { type: 'conjunction' }
+            ).format(localOnlyProviders),
+          })}
+        </p>
+      ) : null}
 
       {dialog ? (
         <MemoryProviderDialog

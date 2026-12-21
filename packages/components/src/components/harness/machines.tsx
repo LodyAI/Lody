@@ -1,9 +1,9 @@
 /*
  * The bridge between real machine data and the drawn harness. The store keeps
- * only what the surface owns — which machine is active and its config
- * overrides — so these hooks project the live machine index into the `Device`
- * rows every panel renders. `Device.id` is the machine's own `MachineId`:
- * pairing surfaces a real machine, it never mints a fake row.
+ * only what the surface owns — which machine is active and its setup progress
+ * — so these hooks project the live machine index into the `Device` rows every
+ * panel renders. `Device.id` is the machine's own `MachineId`: pairing surfaces
+ * a real machine, it never mints a fake row.
  *
  * Liveness is presence-derived and three-state: a machine whose status is
  * 'unknown' draws the neutral 'idle' dot, never 'offline' — the same rule the
@@ -88,7 +88,7 @@ export type HarnessDevices = {
   devices: Device[];
   /** The metas behind `devices`, keyed by the same `MachineId`. */
   machines: ReadonlyMap<MachineId, MachineViewMeta>;
-  /** MachineIds the store's per-device overrides are keyed by. */
+  /** The active machine's `MachineId`. */
   activeDevice: string | null;
   select: (machineId: MachineId) => void;
   /** 'unknown' until the machine index has answered — not 'no devices'. */
@@ -96,8 +96,8 @@ export type HarnessDevices = {
 };
 
 /**
- * The device list every harness panel reads. Selection and overrides stay in
- * the harness store keyed by `MachineId`; the rows themselves are a live view
+ * The device list every harness panel reads. Selection and setup progress stay
+ * in the harness store keyed by `MachineId`; the rows themselves are a live view
  * of the machine index, so a machine that joins mid-session simply appears.
  */
 export function useHarnessDevices(): HarnessDevices {

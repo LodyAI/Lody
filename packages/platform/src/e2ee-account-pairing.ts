@@ -178,6 +178,9 @@ export type E2eeAutomaticPairingReview = Omit<E2eeAutomaticPairingState, 'pairin
   /** Requested workspaces this device can approve, the request's own `workspaceId`
    * first. Present only after `verifyAutomaticPairingCode` accepted the entered code. */
   workspaces?: readonly E2eeAccountPairingApprovableWorkspace[];
+  /** Requested workspaces this device cannot sign for; they stay pending for another device.
+   * Present only after `verifyAutomaticPairingCode` accepted the entered code. */
+  unavailable?: readonly E2eeAccountPairingWorkspace[];
 };
 /** Optional real runtime capability. Discovery alone never grants access. */
 export interface E2eeAutomaticPairingRuntime {

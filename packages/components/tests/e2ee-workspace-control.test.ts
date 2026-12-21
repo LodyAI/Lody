@@ -839,7 +839,9 @@ it('shows a portable continuity conflict as stopped verification rather than a n
 it.each([
   ['invalid-input', 'server', 'invalid-input'],
   ['corrupt', 'local-identity', 'e2ee_corrupt'],
-  ['storage', 'local-identity', 'e2ee_storage'],
+  ['storage', 'storage', 'e2ee_storage'],
+  ['protection-unavailable', 'protection-unavailable', 'e2ee_protection-unavailable'],
+  ['restart-required', 'restart-required', 'e2ee_restart-required'],
   ['unsupported', 'upgrade', 'unsupported'],
   ['unauthorized', 'auth', 'unauthorized'],
   ['revoked', 'approval-required', 'revoked'],
@@ -859,8 +861,33 @@ it.each([
 
 it('round-trips structured E2EE IPC errors and classifies desktop storage/custody-locked failures', async () => {
   expect(classifyE2eeControlFailure(new Error('e2ee_storage'))).toEqual({
-    kind: 'local-identity',
+    kind: 'storage',
     code: 'e2ee_storage',
+  });
+  expect(classifyE2eeControlFailure(new Error('e2ee_identity-busy'))).toEqual({
+    kind: 'identity-busy',
+    code: 'e2ee_identity-busy',
+  });
+  expect(classifyE2eeControlFailure(new Error('e2ee_permissions'))).toEqual({
+    kind: 'permissions',
+    code: 'e2ee_permissions',
+  });
+  expect(classifyE2eeControlFailure(new Error('e2ee_protection-unavailable'))).toEqual({
+    kind: 'protection-unavailable',
+    code: 'e2ee_protection-unavailable',
+  });
+  expect(classifyE2eeControlFailure(new Error('e2ee_restart-required'))).toEqual({
+    kind: 'restart-required',
+    code: 'e2ee_restart-required',
+  });
+  const quotaErr = Object.assign(new Error('disk quota exceeded'), { name: 'QuotaExceededError' });
+  expect(classifyE2eeControlFailure(quotaErr)).toEqual({
+    kind: 'storage',
+    code: 'QuotaExceededError',
+  });
+  expect(classifyE2eeControlFailure({ _tag: 'LocalStoreError', message: 'io failed' })).toEqual({
+    kind: 'storage',
+    code: 'storage',
   });
   expect(
     classifyE2eeControlFailure(

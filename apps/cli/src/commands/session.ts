@@ -634,22 +634,27 @@ export function resolveChatDeliveryMode(options: {
   deliveryMode?: string;
   steer?: boolean;
   wait?: boolean;
-}): Exclude<SessionChatDeliveryMode, 'interrupt'> {
+}): SessionChatDeliveryMode {
   const normalizedDeliveryMode = normalizeCliValue(options.deliveryMode);
   if (
     options.deliveryMode !== undefined &&
     normalizedDeliveryMode !== 'queue' &&
-    normalizedDeliveryMode !== 'steer'
+    normalizedDeliveryMode !== 'steer' &&
+    normalizedDeliveryMode !== 'interrupt'
   ) {
     throw new Error(
-      `Invalid --delivery-mode value: ${normalizedDeliveryMode ?? JSON.stringify(options.deliveryMode)}. Expected "queue" or "steer".`
+      `Invalid --delivery-mode value: ${normalizedDeliveryMode ?? JSON.stringify(options.deliveryMode)}. Expected "queue", "steer" or "interrupt".`
     );
   }
-  if (options.steer && normalizedDeliveryMode === 'queue') {
-    throw new Error('Cannot combine --steer with --delivery-mode queue.');
+  if (options.steer && normalizedDeliveryMode && normalizedDeliveryMode !== 'steer') {
+    throw new Error(`Cannot combine --steer with --delivery-mode ${normalizedDeliveryMode}.`);
   }
-  const deliveryMode: Exclude<SessionChatDeliveryMode, 'interrupt'> =
-    options.steer || normalizedDeliveryMode === 'steer' ? 'steer' : 'queue';
+  const deliveryMode: SessionChatDeliveryMode =
+    normalizedDeliveryMode === 'interrupt'
+      ? 'interrupt'
+      : options.steer || normalizedDeliveryMode === 'steer'
+        ? 'steer'
+        : 'queue';
   if (deliveryMode === 'steer' && options.wait) {
     throw new Error(
       'Cannot combine --wait with steer delivery (--steer or --delivery-mode steer). ' +
@@ -5551,7 +5556,7 @@ export async function sendSessionChatResult(
       delegatedRequester?.author?.sessionId !== sessionId
     ) {
       try {
-        const stopped = remoteMachine
+        const stopped = !localHost
           ? await requestRemoteChatInterrupt(
               auth,
               workspace.id as WorkspaceId,
@@ -5560,8 +5565,8 @@ export async function sendSessionChatResult(
               sessionId,
               activeTurnId
             )
-          : localHost?.readActiveTurnId(sessionId) === activeTurnId &&
-            (await localHost.cancelSession?.(sessionId, activeTurnId))?.success;
+          : localHost.readActiveTurnId(sessionId) === activeTurnId &&
+            (await localHost.cancelSession?.(sessionId, activeTurnId, 'interrupt'))?.success;
         if (stopped) ordinaryDelivery = 'interrupt_requested';
       } catch {
         // A missing stop reply does not undo the accepted chat.
@@ -6238,7 +6243,10 @@ const sessionChatCommand = new Command('chat')
     []
   )
   .option('--attach <path>', 'Attach a file from this machine; repeatable', collectListOption, [])
-  .option('--delivery-mode <mode>', 'Delivery mode for a busy target session: queue or steer')
+  .option(
+    '--delivery-mode <mode>',
+    'Delivery mode for a busy target session: queue, steer or interrupt (stop the current turn and send)'
+  )
   .option(
     '--steer',
     'Steer an active turn instead of queueing (shorthand for --delivery-mode steer)'
@@ -6302,7 +6310,7 @@ const sessionChatCommand = new Command('chat')
           });
           const shouldWaitForCompletion = shouldWaitForSessionCompletion(options);
           const result =
-            shouldWaitForCompletion && deliveryMode === 'queue'
+            shouldWaitForCompletion && deliveryMode !== 'steer'
               ? await sendSessionChatResult(
                   auth,
                   workspace,

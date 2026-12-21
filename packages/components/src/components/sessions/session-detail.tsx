@@ -65,6 +65,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { PluginRoute } from '../../plugins/plugin-route';
 import { MobilePluginContainer } from '../../plugins/mobile-container';
+import { buildPluginPanelCloseNavigation } from '../../plugins/routed-navigation';
 import { useRouter, useRouterState } from '@tanstack/react-router';
 import { useComposerNavigationFocus } from '../chat/submission/use-composer-navigation-focus';
 import { usePostHog } from '@/lib/posthog-context';
@@ -1732,9 +1733,14 @@ const SessionDetail = ({
       ),
     [activeViewerTabId, isMobile, viewerTabs]
   );
-  const hasDiffViewerTabs = useMemo(
+  const hasLiveDiffViewerTabs = useMemo(
     () =>
-      viewerTabs.some((tab) => tab.type === 'diff' && (!isMobile || tab.id === activeViewerTabId)),
+      viewerTabs.some(
+        (tab) =>
+          tab.type === 'diff' &&
+          (tab.mode === 'base' || tab.turnId === 'all-changes') &&
+          (!isMobile || tab.id === activeViewerTabId)
+      ),
     [activeViewerTabId, isMobile, viewerTabs]
   );
   const isChangesDetached = detachedPanels.detachedTabIds.has('changes');
@@ -1760,12 +1766,20 @@ const SessionDetail = ({
       isFileProviderSidebarActive ||
       fileProviderRequestedByInteraction)
   );
-  const activeSessionNeedsFileIndex = Boolean(
-    isFileProviderSidebarActive ||
-    mobileDiffState !== null ||
-    mobileFilesBrowserOpen ||
-    hasDiffViewerTabs
+  const activeSessionNeedsFilesBrowse = Boolean(
+    isFilesDetached ||
+    (isSidebarVisible && activeSidebarTabKind === 'files') ||
+    mobileFilesBrowserOpen
   );
+  const activeSessionNeedsChangesDiff = Boolean(
+    isChangesSidebarActive ||
+    mobileDiffState?.mode === 'base' ||
+    mobileDiffState?.turnId === 'all-changes' ||
+    mobileDiffState?.view === 'files' ||
+    hasLiveDiffViewerTabs
+  );
+  const activeSessionNeedsFileIndex =
+    activeSessionNeedsFilesBrowse || activeSessionNeedsChangesDiff;
   const activeSessionFileProviderEnabled = Boolean(
     activeSessionFileProviderRequested && effectiveCodeCollabWorkspaceId
   );
@@ -1774,6 +1788,8 @@ const SessionDetail = ({
     sessionId: activeSession?.id ?? sessionId,
     enabled: activeSessionFileProviderEnabled,
     acquireFileIndex: activeSessionNeedsFileIndex,
+    acquireBrowseIndex: activeSessionNeedsFilesBrowse || isFileQuickOpenOpen,
+    acquireDiffIndex: activeSessionNeedsChangesDiff,
     requestedRole: codeCollabRequestedRole,
     machineId: activeSession?.machineId,
     requestedByUserId: user?.id ?? activeSession?.userId,
@@ -1793,6 +1809,8 @@ const SessionDetail = ({
     (activeSessionFileProviderBootstrapPending ||
       activeSessionCodeCollabFiles.status === 'checking' ||
       activeSessionCodeCollabFiles.status === 'loading');
+  const activeSessionDiffOrTreePending =
+    activeSessionFileProviderPending || Boolean(activeSessionCodeCollabFiles.handshakePending);
   const activeSessionFileProviderMessage = activeSessionFileProviderBootstrapPending
     ? CODE_COLLAB_CHECKING_MESSAGE
     : activeSessionCodeCollabFiles.message;
@@ -2248,6 +2266,7 @@ const SessionDetail = ({
   }, [activeSession?.project, sessionMachineLocalProjects]);
 
   // The session displayed in the active tab
+  const visibleFileRefreshTrigger = `${activeSession?.status?.type ?? ''}:${activeSession?.lastMessageAt ?? ''}:${activeTabSessionMachineOnlineStatus ?? ''}`;
   const {
     ready: sessionDiffReady,
     synced: sessionDiffSynced,
@@ -2255,6 +2274,11 @@ const SessionDetail = ({
     changesReady = sessionDiffReady,
     changesSynced = sessionDiffSynced,
     changesUnavailableMessage = sessionDiffUnavailableMessage,
+    changesHasMore = false,
+    changesLoadingMore = false,
+    changesIncomplete = false,
+    loadMoreChanges,
+    refreshChangesNow,
     revision: allChangesRefreshToken,
     liveDiffStat,
     summary: {
@@ -2267,8 +2291,9 @@ const SessionDetail = ({
   } = useSessionDiffSummary(activeSessionTabId ?? sessionId, {
     enabled: activeSessionTabId !== null || isEmptyConversation,
     fileProvider: activeSessionFileProvider,
-    fileProviderPending: activeSessionFileProviderPending,
+    fileProviderPending: activeSessionDiffOrTreePending,
     refreshChanges: isChangesSidebarActive || mobileDiffState?.view === 'files',
+    refreshTrigger: visibleFileRefreshTrigger,
   });
   const messageFileDiffEntriesByTurn = useMemo(
     () => (Object.keys(diffEntriesByTurn).length > 0 ? diffEntriesByTurn : undefined),
@@ -5886,6 +5911,26 @@ const SessionDetail = ({
     run: handleFocusActiveInput,
   });
 
+  useCommand(
+    {
+      id: 'session.openSlashHub',
+      title: t('commands.session.openSlashHub', 'Open Slash Command Hub'),
+      category: 'Editor',
+      keybindings: getCommandKeybindings('session.openSlashHub'),
+      when: () => {
+        const handle = chatRefsMap.current.get(activeTabSessionId);
+        return Boolean(handle && 'canOpenSlashHub' in handle && handle.canOpenSlashHub());
+      },
+      run: () => {
+        const handle = chatRefsMap.current.get(activeTabSessionId);
+        if (handle && 'openSlashHub' in handle) {
+          handle.openSlashHub();
+        }
+      },
+    },
+    !isMobile
+  );
+
   useCommand({
     id: 'session.saveCurrentFile',
     title: t('commands.session.saveCurrentFile', 'Save Current File'),
@@ -6212,13 +6257,17 @@ const SessionDetail = ({
   const sessionWindowContextTitle =
     activeSession?.title?.trim() || t('sessions.untitled', 'Untitled session');
   const sessionWindowRepoName =
-    (resolveProjectGitHubRepo(activeSession?.project) ?? activeSession?.repoFullName)?.trim() ||
-    null;
+    resolveProjectRepoLabel(activeSession?.project, activeSession?.repoFullName) ?? null;
 
   const resolveDetachedWindowTitle = useCallback(
     (kind: SidePanelKind, panelTitle: string, detail?: string | null): string => {
       const resolvedDetail =
-        detail ?? (kind === 'pr' && activePrTab ? `#${activePrTab.prNumber}` : null);
+        detail ??
+        (kind === 'pr' && activePrTab
+          ? activePrTab.provider === 'gitlab'
+            ? `!${activePrTab.prNumber}`
+            : `#${activePrTab.prNumber}`
+          : null);
       const resolvedRepo =
         kind === 'pr' && activePrTab ? activePrTab.repoFullName : sessionWindowRepoName;
       return formatDetachedPanelWindowTitle({
@@ -7004,7 +7053,7 @@ const SessionDetail = ({
       open={isFileQuickOpenOpen}
       onOpenChange={handleFileQuickOpenChange}
       provider={activeSessionFileProvider}
-      providerPending={activeSessionFileProviderPending}
+      providerPending={activeSessionDiffOrTreePending}
       providerMessage={activeSessionFileProviderMessage}
       fallbackPaths={changeFilePaths}
       onOpenFile={handleOpenIndexedFile}
@@ -7100,6 +7149,9 @@ const SessionDetail = ({
         mode={tab.mode ?? 'conversation'}
         allChangesScopeSupported={allChangesScopeSupported}
         refreshToken={(tab.mode ?? 'conversation') === 'base' ? allChangesRefreshToken : undefined}
+        refreshTrigger={
+          (tab.mode ?? 'conversation') === 'base' ? visibleFileRefreshTrigger : undefined
+        }
         fileDiffs={(tab.mode ?? 'conversation') === 'base' ? [] : resolveTurnFileDiffs(tab.turnId)}
         fileDiffsPending={!sessionDiffReady}
         session={activeSession}
@@ -7117,7 +7169,7 @@ const SessionDetail = ({
           (tab.mode ?? 'conversation') === 'base' ||
           canOpenHistoricalDiffs ||
           activeSessionFileProviderRequested
-            ? activeSessionFileProviderPending
+            ? activeSessionDiffOrTreePending
             : false
         }
         onOpenFile={
@@ -7139,7 +7191,9 @@ const SessionDetail = ({
   const [pluginId, panelId] = panelKey?.split(':') ?? [];
   panelParams.delete('panel');
   const closePanel = () =>
-    void router.navigate({ href: router.state.location.pathname + '?' + panelParams });
+    void router.navigate(
+      buildPluginPanelCloseNavigation(router.state.location.pathname, panelParams)
+    );
   const pluginPanel =
     workspaceSlug && currentWorkspaceId && pluginId && panelId ? (
       <PluginRoute
@@ -7704,6 +7758,11 @@ const SessionDetail = ({
               ready: changesReady,
               synced: changesSynced,
               unavailableMessage: changesUnavailableMessage,
+              hasMoreChanges: changesHasMore,
+              loadingMoreChanges: changesLoadingMore,
+              incompleteChanges: changesIncomplete,
+              onLoadMoreChanges: loadMoreChanges,
+              onRefreshChanges: refreshChangesNow,
               changeEntries,
               changeFilePaths,
               onOpenChangesDiff: handleSelectMobileChange,
@@ -7723,6 +7782,11 @@ const SessionDetail = ({
                 refreshToken={
                   (mobileDiffState.mode ?? 'conversation') === 'base'
                     ? allChangesRefreshToken
+                    : undefined
+                }
+                refreshTrigger={
+                  (mobileDiffState.mode ?? 'conversation') === 'base'
+                    ? visibleFileRefreshTrigger
                     : undefined
                 }
                 fileDiffs={
@@ -7746,7 +7810,7 @@ const SessionDetail = ({
                   (mobileDiffState.mode ?? 'conversation') === 'base' ||
                   canOpenHistoricalDiffs ||
                   activeSessionFileProviderRequested
-                    ? activeSessionFileProviderPending
+                    ? activeSessionDiffOrTreePending
                     : false
                 }
                 onOpenFile={handleOpenFileFromDiff}
@@ -7856,7 +7920,7 @@ const SessionDetail = ({
                     <MobileProjectFileBrowser
                       ref={mobileFilesBrowserRef}
                       provider={activeSessionFileProvider}
-                      pending={activeSessionFileProviderPending}
+                      pending={activeSessionDiffOrTreePending}
                       message={activeSessionFileProviderMessage}
                       onOpenFile={(filePath) => {
                         setMobileFilesBrowserOpen(false);
@@ -8161,11 +8225,13 @@ const SessionDetail = ({
           session={activeSession}
           handleOpenFile={overrides?.onOpenFile ?? handleOpenIndexedFile}
           fileProvider={activeSessionFileProvider}
-          fileProviderPending={activeSessionFileProviderPending}
+          fileProviderPending={activeSessionDiffOrTreePending}
           fileProviderMessage={activeSessionFileProviderMessage}
           autoCodeCollab={false}
           fileMenuItems={activeSessionFileActions.menuItems}
           changedFilePaths={changeFilePaths}
+          isVisible={visible}
+          refreshTrigger={visibleFileRefreshTrigger}
           // Opening a file selects its viewer tab, which unmounts this tree. Key
           // its expanded folders per session so returning to Files restores them.
           viewStateKey={`session-files:${activeSession.id}`}
@@ -8197,6 +8263,11 @@ const SessionDetail = ({
           ready={changesReady}
           synced={changesSynced}
           unavailableMessage={changesUnavailableMessage}
+          hasMoreChanges={changesHasMore}
+          loadingMoreChanges={changesLoadingMore}
+          incompleteChanges={changesIncomplete}
+          onLoadMoreChanges={loadMoreChanges}
+          onRefreshChanges={refreshChangesNow}
           changeEntries={changeEntries}
           changeFilePaths={changeFilePaths}
           onOpenChangesDiff={overrides?.onOpenChangesDiff ?? handleOpenChangesDiff}
@@ -8708,10 +8779,11 @@ const SessionDetail = ({
           workspaceOwnerSession,
           allChangesScopeSupported,
           isBaseDiff ? allChangesRefreshToken : resolveTurnFileDiffs(displayedViewerTab.turnId),
+          isBaseDiff ? visibleFileRefreshTrigger : undefined,
           sessionDiffReady,
           activeCommentReferenceKeys,
           needsFileProvider ? activeSessionFileProvider : null,
-          needsFileProvider ? activeSessionFileProviderPending : false,
+          needsFileProvider ? activeSessionDiffOrTreePending : false,
         ];
       }
     } else {
@@ -8720,10 +8792,11 @@ const SessionDetail = ({
           contentDeps = [
             activeSession,
             activeSessionFileProvider,
-            activeSessionFileProviderPending,
+            activeSessionDiffOrTreePending,
             activeSessionFileProviderMessage,
             activeSessionFileActions.menuItems,
             changeFilePaths,
+            visibleFileRefreshTrigger,
           ];
           break;
         case 'changes':
@@ -8731,6 +8804,11 @@ const SessionDetail = ({
             changesReady,
             changesSynced,
             changesUnavailableMessage,
+            changesHasMore,
+            changesLoadingMore,
+            changesIncomplete,
+            loadMoreChanges,
+            refreshChangesNow,
             changeEntries,
             changeFilePaths,
           ];

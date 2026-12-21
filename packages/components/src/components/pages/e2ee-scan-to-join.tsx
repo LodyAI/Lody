@@ -18,7 +18,12 @@ import { requestFailureCode } from '@/lib/e2ee-actionable-failure';
 import { Dialog } from '@/ui/dialog';
 import { failureKey, localCodeError, pairingLookupId } from './e2ee-account-pairing';
 import { useQrCamera } from './e2ee-ledger-verification';
-import { clock, PrivatePairingSurface, useSecondsLeft } from './e2ee-pairing-shared';
+import {
+  clock,
+  isWebE2eeShell,
+  PrivatePairingSurface,
+  useSecondsLeft,
+} from './e2ee-pairing-shared';
 
 export type ScanToJoinRuntime = Pick<
   E2eeWorkspaceRuntime,
@@ -42,7 +47,7 @@ type Phase =
   /** The computer has the request, or approved it and this phone is installing access. */
   | { kind: 'waiting'; state: E2eeAccountPairingRequestState }
   | { kind: 'joined'; state: E2eeAccountPairingRequestState }
-  | { kind: 'ended'; title: string; help: string }
+  | { kind: 'ended'; title: string; help: string; upgradeRequired?: boolean }
   /** The request may not have left this phone; `code` sends the same original again. */
   | { kind: 'failed'; help: string; code: string };
 
@@ -169,8 +174,9 @@ function useScanToJoin(props: E2eeScanToJoinDialogProps) {
     else if (state.status === 'upgrade-required')
       setPhase({
         kind: 'ended',
-        title: 'e2ee.team.updateClient',
-        help: 'e2ee.scanJoin.upgrade.help',
+        title: isWebE2eeShell() ? 'e2ee.web.refreshTitle' : 'e2ee.team.updateClient',
+        help: isWebE2eeShell() ? 'e2ee.accountPair.upgrade.web' : 'e2ee.scanJoin.upgrade.help',
+        upgradeRequired: true,
       });
     else setPhase({ kind: 'waiting', state });
   };
@@ -501,16 +507,23 @@ function ScanToJoinContent(props: E2eeScanToJoinDialogProps) {
           <p role="status" data-testid="e2ee-scan-join-unfinished" {...stylex.props(styles.note)}>
             {t(
               stopped.some((item) => item.upgradeRequired)
-                ? 'e2ee.scanJoin.upgrade.help'
+                ? isWebE2eeShell()
+                  ? 'e2ee.accountPair.upgrade.web'
+                  : 'e2ee.scanJoin.upgrade.help'
                 : 'e2ee.scanJoin.unfinished.help'
             )}
           </p>
         )}
-        {phase.kind !== 'scan' && phase.kind !== 'submitting' && !approved && (
+        {phase.kind !== 'scan' && (
           <Dialog.Footer>
-            {phase.kind === 'waiting' && (
+            {(phase.kind === 'submitting' || (phase.kind === 'waiting' && !approved)) && (
               <Button variant="secondary" data-testid="e2ee-scan-join-cancel" onClick={close}>
                 {t('e2ee.auto.cancel')}
+              </Button>
+            )}
+            {approved && (
+              <Button variant="secondary" data-testid="e2ee-scan-join-close" onClick={close}>
+                {t('common.close')}
               </Button>
             )}
             {phase.kind === 'failed' && (
@@ -518,11 +531,14 @@ function ScanToJoinContent(props: E2eeScanToJoinDialogProps) {
                 {t('common.retry')}
               </Button>
             )}
-            {phase.kind === 'ended' && (
-              <Button data-testid="e2ee-scan-join-again" onClick={scanAgain}>
-                {t('e2ee.scanJoin.again')}
-              </Button>
-            )}
+            {phase.kind === 'ended' &&
+              (phase.upgradeRequired && isWebE2eeShell() ? (
+                <Button onClick={() => window.location.reload()}>{t('common.refresh')}</Button>
+              ) : (
+                <Button data-testid="e2ee-scan-join-again" onClick={scanAgain}>
+                  {t('e2ee.scanJoin.again')}
+                </Button>
+              ))}
             {phase.kind === 'joined' && (
               <Button data-testid="e2ee-scan-join-finish" onClick={close}>
                 {t('common.done')}

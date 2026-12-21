@@ -1808,6 +1808,74 @@ describe('SessionChatInputArea submission feedback', () => {
       expect(submissions).toHaveLength(1);
       expect(submissions[0][2]?.mcpServerIds).toEqual(['files']);
     });
+
+    it('asks before sending when the execution machine reports a selected server cannot load', async () => {
+      const submissions: Parameters<SessionChatInputAreaProps['onSendMessage']>[] = [];
+      const onSendMessage: SessionChatInputAreaProps['onSendMessage'] = async (...args) => {
+        submissions.push(args);
+        return false; // Keep the draft so each choice is observed on its own.
+      };
+      const openSettings = vi.fn();
+      const mcpAttention = {
+        machineName: 'Tonbo',
+        remote: true,
+        issuesFor: (ids: readonly McpServerId[]) =>
+          ids.includes('search' as McpServerId)
+            ? [{ serverId: 'search', serverName: 'PostHog', state: 'needs_sign_in' as const }]
+            : [],
+        openSettings,
+      };
+      const sessionId = `mcp-attention-${++nextSession}`;
+      await renderComposer({
+        sessionId,
+        onSendMessage,
+        overrides: { mcp: mcp(['files', 'search']), mcpAttention },
+      });
+      const choose = async (label: string) => {
+        const button = [...document.querySelectorAll('button')].find(
+          (candidate) => candidate.textContent === label
+        );
+        if (!button) throw new Error(`Missing ${label}`);
+        await act(async () => button.click());
+      };
+
+      await submit('keyboard');
+      expect(submissions).toEqual([]);
+      expect(document.body.textContent).toContain(
+        'PostHog is selected, but Tonbo is not signed in.'
+      );
+      // Tonbo is another machine: a sign-in on this one would not reach it.
+      expect(document.querySelector('[data-mcp-remote-hint]')?.textContent).toBe(
+        'Sign-in has to happen on Tonbo; signing in on this machine does not make it available there.'
+      );
+      await choose('Cancel');
+      expect(submissions).toEqual([]);
+      expect(composerIn(container!).value).toBe('focus regression draft');
+
+      await submit('keyboard');
+      await choose('Send without them');
+      expect(submissions).toHaveLength(1);
+      expect(submissions[0][2]?.mcpServerIds).toEqual(['files']);
+
+      await submit('keyboard');
+      await choose('Send anyway');
+      expect(submissions).toHaveLength(2);
+      expect(submissions[1][2]?.mcpServerIds).toEqual(['files', 'search']);
+
+      await submit('keyboard');
+      await choose('Open MCP settings');
+      expect(openSettings).toHaveBeenCalledWith('search');
+      expect(submissions).toHaveLength(2);
+
+      // Unknown states never pretend to be failures: a selection without issues sends at once.
+      await renderComposer({
+        sessionId,
+        onSendMessage,
+        overrides: { mcp: mcp(['files']), mcpAttention },
+      });
+      await submit('keyboard');
+      expect(submissions).toHaveLength(3);
+    });
   });
 
   it('retains all drafts after failed admission and retries the same bytes', async () => {

@@ -38,6 +38,11 @@ import {
   verifyLedger,
   type LedgerView,
 } from '../../../packages/e2ee-core/src/protocol/index.ts';
+import {
+  createTodayAssetStore,
+  handleTodayAssetChunk,
+  parseTodayAssetRoute,
+} from './today-asset-routes.mts';
 
 const { WebSocket, WebSocketServer } = createRequire(import.meta.url)(
   '../../cli/node_modules/ws'
@@ -265,6 +270,7 @@ export async function startFakeE2eeCloud(options: {
     { workspaceId: string; device: string; expiresAt: number }
   >();
   const attachments = new Map<string, Buffer>();
+  const todayAssets = createTodayAssetStore();
   const encryptedAttachmentStats = {
     imagesUploaded: 0,
     imagesDownloaded: 0,
@@ -568,6 +574,7 @@ export async function startFakeE2eeCloud(options: {
     tokens.clear();
     attachmentTokens.clear();
     attachments.clear();
+    todayAssets.clear();
     encryptedAttachmentStats.imagesUploaded = 0;
     encryptedAttachmentStats.imagesDownloaded = 0;
     encryptedAttachmentStats.filesUploaded = 0;
@@ -765,6 +772,18 @@ export async function startFakeE2eeCloud(options: {
           )
             return json(409, { code: 'e2ee_conflict' });
           return json(200, session.state);
+        }
+        const todayRoute = parseTodayAssetRoute(url.pathname);
+        if (todayRoute?.kind === 'chunk') {
+          const grant = attachmentTokens.get(
+            req.headers.authorization?.replace(/^Bearer /i, '') ?? ''
+          );
+          if (grant === undefined || now() >= grant.expiresAt)
+            return json(401, { error: 'Encrypted attachment access unavailable' });
+          if (!authorizeToken(attachmentTokens, req.headers.authorization, todayRoute.workspaceId))
+            return json(403, { error: 'Encrypted attachment access unavailable' });
+          handleTodayAssetChunk(todayAssets, todayRoute, req, res, body);
+          return null;
         }
         if (/\/session-encrypted-(files|images)\//.test(url.pathname)) {
           const encKindMatch = url.pathname.match(
@@ -1258,6 +1277,7 @@ export async function startFakeE2eeCloud(options: {
       encryptedAttachmentStats.filesUploaded = 0;
       encryptedAttachmentStats.filesDownloaded = 0;
     },
+    todayAssets,
     listAttachments: () => [...attachments.keys()],
     getAttachmentBytes: (fileId: string) => attachments.get(fileId),
     getEncryptedAttachmentStats: () => ({ ...encryptedAttachmentStats }),
@@ -1537,18 +1557,22 @@ async function startStreamsGateway(
           if (!authorizeAny(token)) {
             return close();
           }
+          const resolveStreamBucket = (stream: string): 'lody' | 'lody-ec' | undefined => {
+            if (stream.startsWith(`${bucketId}/`)) return 'lody-ec';
+            if (stream.startsWith('lody/')) return 'lody';
+            return undefined;
+          };
+          const authorizeBucket = (bucket: 'lody' | 'lody-ec') =>
+            bucket === 'lody-ec' ? options.authorizeE2ee(token) : options.authorizePlaintext(token);
           if (frame.type === 'join' || frame.type === 'eph_join') {
             let bucket: 'lody' | 'lody-ec' | undefined;
             if ('stream' in frame && frame.stream) {
-              if (frame.stream.startsWith(`${bucketId}/`)) bucket = 'lody-ec';
-              else if (frame.stream.startsWith('lody/')) bucket = 'lody';
-              else return close();
+              bucket = resolveStreamBucket(frame.stream);
+              if (!bucket) return close();
             } else if ('baseAlias' in frame && frame.baseAlias !== undefined) {
               bucket = aliasBuckets.get(frame.baseAlias);
             }
-            if (!bucket) return close();
-            if (bucket === 'lody-ec' && !options.authorizeE2ee(token)) return close();
-            if (bucket === 'lody' && !options.authorizePlaintext(token)) return close();
+            if (!bucket || !authorizeBucket(bucket)) return close();
             aliasBuckets.set(frame.alias, bucket);
           } else if (frame.type === 'leave') {
             aliasBuckets.delete(frame.alias);
@@ -1556,8 +1580,10 @@ async function startStreamsGateway(
           const frameBucket =
             'alias' in frame && frame.alias !== undefined
               ? aliasBuckets.get(frame.alias)
-              : undefined;
-          if (frame.type === 'append' && !frameBucket) {
+              : 'stream' in frame && frame.stream
+                ? resolveStreamBucket(frame.stream)
+                : undefined;
+          if (frame.type === 'append' && (!frameBucket || !authorizeBucket(frameBucket))) {
             return close();
           }
           let wire = bytes;

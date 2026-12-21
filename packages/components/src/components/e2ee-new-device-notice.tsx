@@ -8,6 +8,7 @@ import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { E2eeManagementState } from '@lody/platform';
 import { shortE2eeDeviceId } from '@lody/shared/e2ee-device-notes';
 import { useE2eeDeviceNotes } from '@/hooks/use-e2ee-device-notes';
+import { safeStorage } from '@/lib/e2ee-actionable-failure';
 import {
   dismissE2eeDeviceAlerts,
   newE2eeDeviceAlerts,
@@ -52,20 +53,22 @@ export function E2eeNewDeviceNotice({
     };
   }, [read, runtime, accountId, workspaceId]);
   const [alerts, setAlerts] = useState<NewDeviceAlert[]>([]);
+  const [dismissedIds, setDismissedIds] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    setDismissedIds(new Set());
+  }, [accountId, workspaceId]);
   // The first look writes the baseline, so this is an effect rather than a render read.
   useEffect(() => {
-    setAlerts(devices ? newE2eeDeviceAlerts(localStorage, accountId, workspaceId, devices) : []);
+    setAlerts(devices ? newE2eeDeviceAlerts(safeStorage(), accountId, workspaceId, devices) : []);
   }, [devices, accountId, workspaceId, revision]);
+  const visibleAlerts = alerts.filter((alert) => !dismissedIds.has(alert.deviceId));
   const dismiss = useCallback(() => {
-    dismissE2eeDeviceAlerts(
-      localStorage,
-      accountId,
-      workspaceId,
-      alerts.map((alert) => alert.deviceId)
-    );
+    const ids = visibleAlerts.map((alert) => alert.deviceId);
+    dismissE2eeDeviceAlerts(safeStorage(), accountId, workspaceId, ids);
+    setDismissedIds((prev) => new Set([...prev, ...ids]));
     setRevision((n) => n + 1);
-  }, [alerts, accountId, workspaceId]);
-  const first = alerts[0];
+  }, [visibleAlerts, accountId, workspaceId]);
+  const first = visibleAlerts[0];
   if (!first) return null;
   const note = notes.get(first.deviceId);
   const time = note?.approvedAt
@@ -92,7 +95,9 @@ export function E2eeNewDeviceNotice({
           </p>
           <p {...stylex.props(styles.message)}>
             {detail}
-            {alerts.length > 1 ? ` · ${t('e2ee.newDevice.more', { count: alerts.length - 1 })}` : ''}
+            {visibleAlerts.length > 1
+              ? ` · ${t('e2ee.newDevice.more', { count: visibleAlerts.length - 1 })}`
+              : ''}
           </p>
         </div>
         <Button

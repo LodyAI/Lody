@@ -2596,3 +2596,153 @@ fn cloud_machine_schedule_mutations_enforce_capabilities_and_allow_human_target(
         .unwrap_err();
     assert_eq!(err_foreign.code(), ErrorCode::MachineIdMismatch);
 }
+
+#[test]
+fn ts_schedule_agent_role_requires_v5_persists_summary_and_stays_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let mid = MachineId("m_role_v5".to_string());
+    let ws = WorkspaceId("ws_role_v5".to_string());
+    let owner = UserId("u_owner".to_string());
+    std::fs::write(
+        dir.path().join("credentials.json"),
+        json!({
+            "token": "tok_role_test",
+            "user": { "id": owner.0 },
+            "machine": { "machineId": mid.0 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("local-identity.json"),
+        json!({ "userId": owner.0 }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("workspace-catalog.json"),
+        json!({
+            "identity": { "userId": owner.0 },
+            "machine": { "machineId": mid.0 },
+            "workspaces": [{ "workspaceId": ws.0, "slug": "role-ws", "role": "owner", "state": "active" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let hub = Arc::new(LoroEngineHub::open_dir(dir.path(), mid.clone()).unwrap());
+
+    let meta_room = RoomKey::meta();
+    let m_doc = format!("machine-{}", mid.0);
+    hub.flock_put(&ws, &meta_room, &["e", &m_doc], &json!(true))
+        .unwrap();
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["m", &m_doc, "ownerUserId"],
+        &json!(owner.0),
+    )
+    .unwrap();
+    hub.flock_put(&ws, &meta_room, &["m", &m_doc, "hostType"], &json!("user"))
+        .unwrap();
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["m", &m_doc, "protocolCapabilities"],
+        &json!({ "schedules": 4 }),
+    )
+    .unwrap();
+    let mf_room = RoomKey::flock(format!("{}:mf:{}", ws.0, mid.0));
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["agentConfig", "agent_codex"],
+        &json!({
+            "id": "agent_codex",
+            "machineId": mid.0,
+            "name": "Codex",
+            "cliType": "codex",
+            "agentType": "codex",
+            "env": {}
+        }),
+    )
+    .unwrap();
+
+    let clock = Arc::new(lody_ports::VirtualClock::new(1_776_000_000_000));
+    let repo = EngineScheduleRepo::new(Arc::clone(&hub)).with_clock(Arc::clone(&clock) as _);
+
+    let snapshot = json!({
+        "id": "role_reviewer",
+        "revision": 3,
+        "name": "Reviewer",
+        "emoji": "🔍"
+    });
+    let role_draft = json!({
+        "title": "Nightly Role Check",
+        "trigger": {
+            "kind": "interval",
+            "everyMs": 300_000,
+            "anchorAt": "2026-04-12T00:00:00.000Z"
+        },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "destination": { "kind": "new_session" },
+        "machineId": mid.0,
+        "agent": {
+            "agentConfigId": "agent_codex",
+            "modeId": "plan",
+            "agentRole": {
+                "id": " role_reviewer ",
+                "revision": 3,
+                "snapshot": {
+                    "id": " role_reviewer ",
+                    "revision": 3,
+                    "name": " Reviewer ",
+                    "emoji": "🔍"
+                },
+                "promptPrefix": "Review carefully."
+            }
+        },
+        "prompt": "Check today's PRs"
+    });
+
+    // Machines on schedules v4 reject Role-bound schedules.
+    let err_v4 = repo
+        .create_schedule(&ws, &owner, "sched_role_1", "req_role_v4", &role_draft)
+        .unwrap_err();
+    assert_eq!(err_v4.kind, PortErrorKind::Unavailable);
+
+    // Upgrade target machine to v5 and verify snapshot mismatch is rejected.
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["m", &m_doc, "protocolCapabilities"],
+        &json!({ "schedules": 5 }),
+    )
+    .unwrap();
+    let mut mismatched = role_draft.clone();
+    mismatched["agent"]["agentRole"]["snapshot"]["id"] = json!("role_other");
+    let err_mismatch = repo
+        .create_schedule(&ws, &owner, "sched_role_bad", "req_role_bad", &mismatched)
+        .unwrap_err();
+    assert_eq!(err_mismatch.kind, PortErrorKind::InvalidInput);
+
+    // Valid nested agentRole trims id/snapshot fields, persists summary, and stays executable.
+    repo.create_schedule(&ws, &owner, "sched_role_1", "req_role_v5", &role_draft)
+        .unwrap();
+
+    let listed = repo.list_schedule_page(&ws, None, 10, 0).unwrap();
+    assert_eq!(listed.schedules.len(), 1);
+    assert_eq!(
+        listed.schedules[0].agent_role_id.as_deref(),
+        Some("role_reviewer")
+    );
+    assert_eq!(listed.schedules[0].agent_role_snapshot, Some(snapshot));
+
+    let exec = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
+    assert_eq!(exec.len(), 1);
+    assert_eq!(exec[0].record.schedule_id, "sched_role_1");
+    assert_eq!(
+        exec[0].raw_definition["agent"]["agentRole"]["snapshot"]["name"],
+        json!("Reviewer")
+    );
+}

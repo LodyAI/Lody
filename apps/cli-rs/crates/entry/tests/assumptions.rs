@@ -3064,6 +3064,13 @@ fn live_daemon_code_collab_machine_rpc_reads_session_workspace_and_enforces_boun
 }
 
 #[cfg(unix)]
+#[path = "assumptions/code_collab_v3.rs"]
+mod code_collab_v3;
+#[cfg(unix)]
+#[path = "assumptions/code_collab_v3_files.rs"]
+mod code_collab_v3_files;
+
+#[cfg(unix)]
 #[test]
 fn non_local_session_archive_online_offline_and_cold_start_history_resolve_owning_workspace() {
     let lody_bin = build_workspace_binary("lody", "lody");

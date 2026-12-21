@@ -209,12 +209,14 @@ function loadSync(relative, dependencies, console = globalThis.console, env = {}
                 detachNativeAccountsExcept() {},
                 detachNativeWorkspace() {},
                 emitNativeAccessLost() {},
+                emitNativeSealingHeld() {},
                 emitNativeSenderWorkspaceClosed() {},
                 isNativeWorkspaceWiping: () => false,
                 onNativeSenderWorkspaceClosed: () => () => {},
                 refreshNativeWorkspace() {},
                 setNativeWorkspaceHalted() {},
                 setNativeCatchUp() {},
+                setNativeSealingHeldListener() {},
                 ...dependencies[id]
               }
             : id === '@lody/shared/e2ee-ipc-error'
@@ -1601,7 +1603,7 @@ async function twoDeviceMemberJoin(
   const memberCloudFor = (accountId, mailboxPort) => ({
     accountId,
     client: {
-      memberSubmit: ({ token, keyPackageHex }) =>
+      memberSubmit: ({ token, keyPackageHex, requestMac }) =>
         relayed('member', 'memberSubmit', () => {
           const proof = memberJoining.decodeMemberKeyPackage(keyPackageHex)
           const requestId = hexOf(proof.request.requestId.toBytes())
@@ -1615,7 +1617,8 @@ async function twoDeviceMemberJoin(
             source: 'email',
             state: 'pending',
             expiresAt: 9_000_000_000_000,
-            offer: offers.get(token)
+            offer: offers.get(token),
+            ...(requestMac === undefined ? {} : { requestMac })
           }
           requests.set(requestId, request)
           return { ...request }

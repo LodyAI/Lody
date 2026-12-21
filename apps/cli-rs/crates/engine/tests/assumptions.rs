@@ -588,7 +588,7 @@ fn data_plane_registers_local_machine_meta_and_presence_snapshot() {
             serde_json::json!("protocolCapabilities"),
         ])
         .expect("advertised machine capabilities");
-    assert_eq!(capabilities.get("schedules"), Some(&serde_json::json!(3)));
+    assert_eq!(capabilities.get("schedules"), Some(&serde_json::json!(5)));
     assert_eq!(
         capabilities.get("managedCloudSchedules"),
         Some(&serde_json::json!(1))
@@ -2513,4 +2513,522 @@ fn write_acp_auth_methods_succeeds_for_pending_provider_setup_config() {
     assert_eq!(row["cliType"], json!("builtin"));
     assert_eq!(row["agentType"], json!("claude"));
     assert_eq!(row["authMethods"], methods);
+}
+
+#[test]
+fn flock_incremental_sync_cache_converges_across_local_writes_remote_deltas_and_snapshot_rebootstrap()
+ {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use flock::{ChangeReport, ExportBundle, ExportRecord, Flock, FormatConfig};
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let _guard = rt.enter();
+
+    let mut seed = Flock::create(FormatConfig::v1(), "peer-seed").unwrap();
+    for i in 0..200 {
+        let sid = format!("session-s{i:03}");
+        let ts = 1_700_000_000_000i64 + i as i64 * 10;
+        seed.put(vec![json!("e"), json!(&sid)], json!(true), Some(ts))
+            .unwrap();
+        seed.put(
+            vec![json!("m"), json!(&sid), json!("title")],
+            json!(format!("Seed {i:03}")),
+            Some(ts),
+        )
+        .unwrap();
+    }
+    let flk2_bytes = seed.export_file_v2_bytes().unwrap();
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = WorkspaceId("ws-inc-cache".to_string());
+    let mid = MachineId("m-inc-cache".to_string());
+    let hub = LoroEngineHub::open_dir(tmp.path(), mid).unwrap();
+    let meta = DataPlaneRoom::Meta;
+
+    // 1) Bootstrap from FLK2 snapshot: must not echo on subsequent export.
+    let mut have_ver = hub
+        .import_room_delta_and_merge_version(
+            &ws,
+            &meta,
+            None,
+            DataPlaneDelta::FlockBinary {
+                data_base64: STANDARD.encode(&flk2_bytes),
+            },
+        )
+        .unwrap();
+    let post_boot = hub
+        .export_room_delta(&ws, &meta, have_ver.as_deref())
+        .unwrap();
+    assert!(
+        post_boot.payload.is_none(),
+        "post-bootstrap export must not echo imported FLK2 snapshot"
+    );
+    have_ver = post_boot.server_version.or(have_ver);
+
+    // 2) Local put + delete must export ONLY the changed keys (incremental watcher path).
+    let title_val = json!("Local Updated 007");
+    let status_val = json!({ "type": "running" });
+    hub.flock_put_batch(
+        &ws,
+        &meta,
+        &[
+            (&["m", "session-s007", "title"][..], &title_val),
+            (&["m", "session-s007", "status"][..], &status_val),
+        ],
+    )
+    .unwrap();
+    hub.flock_delete_key(&ws, &meta, &["m", "session-s008", "title"])
+        .unwrap();
+
+    let local_delta = hub
+        .export_room_delta(&ws, &meta, have_ver.as_deref())
+        .unwrap();
+    let Some(DataPlaneDelta::FlockJson { bundle }) = local_delta.payload else {
+        panic!("expected incremental FlockJson delta after local writes");
+    };
+    let parsed: ExportBundle = serde_json::from_value(bundle).unwrap();
+    assert_eq!(
+        parsed.entries.len(),
+        3,
+        "incremental export must emit only the 3 modified/deleted keys"
+    );
+    assert_eq!(
+        parsed
+            .entries
+            .get("[\"m\",\"session-s007\",\"title\"]")
+            .and_then(|r| r.d.as_ref()),
+        Some(&json!("Local Updated 007"))
+    );
+    assert_eq!(
+        parsed
+            .entries
+            .get("[\"m\",\"session-s008\",\"title\"]")
+            .map(|r| r.d.is_none()),
+        Some(true)
+    );
+    seed.import_json(parsed).unwrap();
+    have_ver = local_delta.server_version;
+
+    // 3) No-op export right after push must return payload: None.
+    assert!(
+        hub.export_room_delta(&ws, &meta, have_ver.as_deref())
+            .unwrap()
+            .payload
+            .is_none()
+    );
+
+    // 4) Remote FLKD import must not echo on subsequent export.
+    let mut remote_entries = BTreeMap::new();
+    remote_entries.insert(
+        "[\"m\",\"session-s010\",\"title\"]".to_string(),
+        ExportRecord {
+            d: Some(json!("Remote FLKD 010")),
+            c: "1700500000000,0,peer-remote".to_string(),
+            m: None,
+        },
+    );
+    let flkd = ChangeReport::from_export_bundle(ExportBundle {
+        version: 0,
+        entries: remote_entries,
+    })
+    .unwrap()
+    .to_compact_delta()
+    .unwrap();
+    have_ver = hub
+        .import_room_delta_and_merge_version(
+            &ws,
+            &meta,
+            have_ver.as_deref(),
+            DataPlaneDelta::FlockBinary {
+                data_base64: STANDARD.encode(&flkd),
+            },
+        )
+        .unwrap();
+    assert!(
+        hub.export_room_delta(&ws, &meta, have_ver.as_deref())
+            .unwrap()
+            .payload
+            .is_none(),
+        "remote FLKD import must not echo"
+    );
+
+    // 5) 410-style full FLK2 snapshot re-import while watcher is active must detach cleanly,
+    // not echo, and keep subsequent local writes incremental.
+    seed.put(
+        vec![json!("m"), json!("session-s011"), json!("title")],
+        json!("Rebootstrap 011"),
+        Some(1_700_600_000_000),
+    )
+    .unwrap();
+    let reboot_flk2 = seed.export_file_v2_bytes().unwrap();
+    have_ver = hub
+        .import_room_delta_and_merge_version(
+            &ws,
+            &meta,
+            have_ver.as_deref(),
+            DataPlaneDelta::FlockBinary {
+                data_base64: STANDARD.encode(&reboot_flk2),
+            },
+        )
+        .unwrap();
+    assert!(
+        hub.export_room_delta(&ws, &meta, have_ver.as_deref())
+            .unwrap()
+            .payload
+            .is_none(),
+        "re-bootstrapped FLK2 snapshot must not echo"
+    );
+
+    let after_reboot_val = json!("Post-Reboot Local 012");
+    hub.flock_put_batch(
+        &ws,
+        &meta,
+        &[(&["m", "session-s012", "title"][..], &after_reboot_val)],
+    )
+    .unwrap();
+    let post_reboot_delta = hub
+        .export_room_delta(&ws, &meta, have_ver.as_deref())
+        .unwrap();
+    let Some(DataPlaneDelta::FlockJson { bundle }) = post_reboot_delta.payload else {
+        panic!("expected incremental delta after post-reboot local write");
+    };
+    let entries_len = bundle
+        .get("entries")
+        .and_then(Value::as_object)
+        .map(serde_json::Map::len)
+        .unwrap_or(0);
+    assert_eq!(entries_len, 1);
+    assert_eq!(
+        hub.flock_get_value(&ws, &meta, &["m", "session-s011", "title"])
+            .unwrap(),
+        Some(json!("Rebootstrap 011"))
+    );
+    let engine = std::sync::Arc::downgrade(hub.engine());
+    drop(hub);
+    rt.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while engine.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Flock watcher must release the engine before runtime teardown");
+    });
+}
+
+#[test]
+fn flock_wire_chunk_export_splits_large_room_and_converges_on_fresh_replica() {
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort};
+    use serde_json::{Value, json};
+
+    let tmp_src = tempfile::TempDir::new().unwrap();
+    let tmp_dst = tempfile::TempDir::new().unwrap();
+    let ws = WorkspaceId("ws-wire-chunks".to_string());
+    let src = LoroEngineHub::open_dir(tmp_src.path(), MachineId("m-src".into())).unwrap();
+    let dst = LoroEngineHub::open_dir(tmp_dst.path(), MachineId("m-dst".into())).unwrap();
+    let meta = DataPlaneRoom::Meta;
+
+    // Seed enough entries to exceed a 16 KiB chunk boundary across multiple chunks.
+    let mut owned_entries: Vec<(Vec<String>, Value)> = Vec::new();
+    for i in 0..160 {
+        let room_id = format!("session-chunk-{i:04}");
+        owned_entries.push((vec!["e".into(), room_id.clone()], json!(true)));
+        owned_entries.push((
+            vec!["m".into(), room_id, "title".into()],
+            json!(format!(
+                "Chunked outbound export payload entry #{i:04} with padding"
+            )),
+        ));
+    }
+    let key_refs: Vec<Vec<&str>> = owned_entries
+        .iter()
+        .map(|(k, _)| k.iter().map(String::as_str).collect())
+        .collect();
+    let batch: Vec<(&[&str], &Value)> = key_refs
+        .iter()
+        .zip(&owned_entries)
+        .map(|(k, (_, v))| (k.as_slice(), v))
+        .collect();
+    src.flock_put_batch(&ws, &meta, &batch).unwrap();
+
+    // Also test tombstone deletion, same-key overwrite, and explicit metadata/clock preservation.
+    let mut meta_entries = std::collections::BTreeMap::new();
+    let mut record_meta = std::collections::BTreeMap::new();
+    record_meta.insert("source".to_string(), json!("chunk-test"));
+    meta_entries.insert(
+        "[\"m\",\"session-chunk-0005\",\"metaField\"]".to_string(),
+        flock::ExportRecord {
+            c: "1700900000000,7,peer-meta".to_string(),
+            d: Some(json!("with-metadata")),
+            m: Some(record_meta.clone()),
+        },
+    );
+    drop(
+        src.import_room_delta(
+            &ws,
+            &meta,
+            DataPlaneDelta::FlockJson {
+                bundle: serde_json::to_value(flock::ExportBundle {
+                    version: 0,
+                    entries: meta_entries,
+                })
+                .unwrap(),
+            },
+        )
+        .unwrap(),
+    );
+    // Pre-seed dst with an older live value for session-chunk-0003 so tombstone propagation is verified.
+    let mut stale_dst = std::collections::BTreeMap::new();
+    stale_dst.insert(
+        "[\"m\",\"session-chunk-0003\",\"title\"]".to_string(),
+        flock::ExportRecord {
+            c: "1000,0,peer-old".to_string(),
+            d: Some(json!("stale-before-delete")),
+            m: None,
+        },
+    );
+    drop(
+        dst.import_room_delta(
+            &ws,
+            &meta,
+            DataPlaneDelta::FlockJson {
+                bundle: serde_json::to_value(flock::ExportBundle {
+                    version: 0,
+                    entries: stale_dst,
+                })
+                .unwrap(),
+            },
+        )
+        .unwrap(),
+    );
+    src.flock_delete_key(&ws, &meta, &["m", "session-chunk-0003", "title"])
+        .unwrap();
+    let overwritten = json!("overwritten-title-0004");
+    let oversized_value = json!("X".repeat(24 * 1024));
+    src.flock_put_batch(
+        &ws,
+        &meta,
+        &[
+            (&["m", "session-chunk-0004", "title"][..], &overwritten),
+            (
+                &["m", "session-chunk-0006", "bigPayload"][..],
+                &oversized_value,
+            ),
+        ],
+    )
+    .unwrap();
+
+    let mut chunks = Vec::new();
+    let outcome = src
+        .stream_room_delta_wire_chunks(&ws, &meta, None, 16 * 1024, &mut |chunk| {
+            chunks.push(chunk);
+            Ok(())
+        })
+        .unwrap();
+    let lody_ports::WireChunkExportOutcome::Streamed {
+        server_version,
+        chunk_count,
+    } = outcome
+    else {
+        panic!("Flock room supports direct wire chunk streaming");
+    };
+    assert_eq!(chunk_count, chunks.len());
+    assert!(
+        chunks.len() >= 2,
+        "expected multiple chunks, got {}",
+        chunks.len()
+    );
+    assert!(server_version.is_some());
+
+    let mut saw_metadata_record = false;
+    let mut saw_tombstone_record = false;
+    for chunk in &chunks {
+        let bundle: Value = serde_json::from_slice(chunk).expect("valid Flock JSON chunk");
+        if let Some(rec) = bundle
+            .get("entries")
+            .and_then(|e| e.get("[\"m\",\"session-chunk-0005\",\"metaField\"]"))
+        {
+            assert_eq!(rec["c"], json!("1700900000000,7,peer-meta"));
+            assert_eq!(rec["d"], json!("with-metadata"));
+            assert_eq!(rec["m"], json!({ "source": "chunk-test" }));
+            saw_metadata_record = true;
+        }
+        if let Some(rec) = bundle
+            .get("entries")
+            .and_then(|e| e.get("[\"m\",\"session-chunk-0003\",\"title\"]"))
+        {
+            assert!(
+                rec.get("d").is_none(),
+                "tombstone must omit `d` in wire JSON"
+            );
+            saw_tombstone_record = true;
+        }
+        drop(
+            dst.import_room_delta(&ws, &meta, DataPlaneDelta::FlockJson { bundle })
+                .unwrap(),
+        );
+    }
+    assert!(
+        saw_metadata_record,
+        "metadata + clock record must be exported"
+    );
+    assert!(saw_tombstone_record, "tombstone record must be exported");
+
+    assert_eq!(
+        dst.flock_get_value(&ws, &meta, &["m", "session-chunk-0003", "title"])
+            .unwrap(),
+        None,
+        "tombstone must delete stale live value on peer"
+    );
+    assert_eq!(
+        dst.flock_get_value(&ws, &meta, &["m", "session-chunk-0004", "title"])
+            .unwrap(),
+        Some(json!("overwritten-title-0004")),
+        "same-key overwrite must converge to newest value"
+    );
+    assert_eq!(
+        dst.flock_get_value(&ws, &meta, &["m", "session-chunk-0005", "metaField"])
+            .unwrap(),
+        Some(json!("with-metadata"))
+    );
+    assert_eq!(
+        dst.flock_get_value(&ws, &meta, &["m", "session-chunk-0006", "bigPayload"])
+            .unwrap(),
+        Some(oversized_value),
+        "single record larger than soft chunk target must be emitted intact without truncation"
+    );
+    let oversized_chunk_entries = chunks
+        .iter()
+        .filter_map(|chunk| serde_json::from_slice::<Value>(chunk).ok())
+        .find_map(|bundle| {
+            let entries = bundle.get("entries")?.as_object()?;
+            entries
+                .contains_key("[\"m\",\"session-chunk-0006\",\"bigPayload\"]")
+                .then_some(entries.len())
+        });
+    assert_eq!(
+        oversized_chunk_entries,
+        Some(1),
+        "oversized record must flush preceding entries and emit in its own 1-entry chunk"
+    );
+
+    for i in [0, 79, 159] {
+        let room_id = format!("session-chunk-{i:04}");
+        assert_eq!(
+            dst.flock_get_value(&ws, &meta, &["m", &room_id, "title"])
+                .unwrap(),
+            Some(json!(format!(
+                "Chunked outbound export payload entry #{i:04} with padding"
+            )))
+        );
+    }
+
+    // Re-exporting with the returned server_version must be an O(1) empty cache hit.
+    let mut noop_chunks = 0usize;
+    let noop = src
+        .stream_room_delta_wire_chunks(
+            &ws,
+            &meta,
+            server_version.as_deref(),
+            16 * 1024,
+            &mut |_| {
+                noop_chunks += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        noop,
+        lody_ports::WireChunkExportOutcome::Streamed { chunk_count: 0, .. }
+    ));
+    assert_eq!(noop_chunks, 0);
+
+    // Mid-stream consumer failure must propagate Err and stop exporting immediately.
+    let mut seen_before_fail = 0usize;
+    let err = src
+        .stream_room_delta_wire_chunks(&ws, &meta, None, 16 * 1024, &mut |_| {
+            seen_before_fail += 1;
+            Err(lody_ports::PortError::retryable(
+                "simulated upload error",
+                None,
+            ))
+        })
+        .expect_err("mid-stream chunk error must fail export");
+    assert_eq!(seen_before_fail, 1);
+    assert!(err.message.contains("simulated upload error"));
+}
+
+#[test]
+fn stalled_workspace_chunk_stream_does_not_block_sibling_workspace_cold_export() {
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, WireChunkExportOutcome};
+    use serde_json::json;
+    use std::sync::{Arc, mpsc};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let hub = LoroEngineHub::open_dir(tmp.path(), MachineId("m-iso".into())).unwrap();
+    let ws_a = WorkspaceId("ws-stalled-a".into());
+    let ws_b = WorkspaceId("ws-healthy-b".into());
+    let meta = DataPlaneRoom::Meta;
+
+    let val_a = json!("payload-a");
+    let val_b = json!("payload-b");
+    hub.flock_put_batch(&ws_a, &meta, &[(&["m", "s1", "title"][..], &val_a)])
+        .unwrap();
+    hub.flock_put_batch(&ws_b, &meta, &[(&["m", "s2", "title"][..], &val_b)])
+        .unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    let hub_a = Arc::clone(&hub);
+    let ws_a_thread = ws_a.clone();
+    let handle_a = std::thread::spawn(move || {
+        hub_a
+            .stream_room_delta_wire_chunks(
+                &ws_a_thread,
+                &DataPlaneRoom::Meta,
+                None,
+                16 * 1024,
+                &mut |_| {
+                    entered_tx.send(()).expect("signal entered");
+                    release_rx.recv().expect("wait for release");
+                    Ok(())
+                },
+            )
+            .expect("ws_a stream completes after release")
+    });
+
+    // Wait until workspace A is actively blocked inside `on_chunk` (simulating network backpressure).
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("ws_a must enter on_chunk");
+
+    // Workspace B must complete its cold export without waiting for workspace A.
+    let mut b_chunks = 0usize;
+    let b_outcome = hub
+        .stream_room_delta_wire_chunks(&ws_b, &meta, None, 16 * 1024, &mut |_| {
+            b_chunks += 1;
+            Ok(())
+        })
+        .expect("ws_b must not be blocked by ws_a");
+    assert!(matches!(
+        b_outcome,
+        WireChunkExportOutcome::Streamed { chunk_count: 1, .. }
+    ));
+    assert_eq!(b_chunks, 1);
+
+    release_tx.send(()).expect("release ws_a");
+    let a_outcome = handle_a.join().expect("ws_a thread join");
+    assert!(matches!(
+        a_outcome,
+        WireChunkExportOutcome::Streamed { chunk_count: 1, .. }
+    ));
 }

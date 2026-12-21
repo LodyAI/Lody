@@ -215,7 +215,20 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
     const native = options.passkey;
     const guarded = async <A>(work: () => Promise<A>) => {
       check();
-      const result = await work();
+      let result: A;
+      try {
+        result = await work();
+      } catch (error) {
+        if (
+          error instanceof Error ||
+          (typeof DOMException !== 'undefined' && error instanceof DOMException)
+        ) {
+          if (error.name === 'InvalidStateError') throw new Error('e2ee_recovery_exists');
+          if (error.name === 'SecurityError' || error.name === 'NotSupportedError')
+            throw new Error('e2ee_recovery_prf-unavailable');
+        }
+        throw error;
+      }
       if (
         typeof result === 'object' &&
         result !== null &&
@@ -241,6 +254,7 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
       available: () => guarded(() => native.available()),
       register: (input) => guarded(() => native.register(input)),
       authenticate: (input) => guarded(() => native.authenticate(input)),
+      ...(native.signalUnknown ? { signalUnknown: (input) => native.signalUnknown!(input) } : {}),
     };
   };
   const ciphertext = (value: unknown) =>

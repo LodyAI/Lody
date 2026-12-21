@@ -30,11 +30,85 @@ impl fmt::Debug for PairArgs {
     }
 }
 
+fn classify_pairing_error_code(message: &str) -> &str {
+    let prefix = message
+        .split([':', ' ', '\t', '\r', '\n'])
+        .next()
+        .unwrap_or("");
+    match prefix {
+        code @ ("e2ee_waiting_for_key"
+        | "e2ee_pairing_claimed_by_another_machine"
+        | "e2ee_pairing_expired_create_new_command"
+        | "e2ee_pairing_cancelled_create_new_command"
+        | "e2ee_pairing_conflict_create_new_command"
+        | "e2ee_pairing_conflict"
+        | "e2ee_pairing_superseded_create_new_command"
+        | "e2ee_pairing_invalid_command"
+        | "e2ee_binding_conflict"
+        | "e2ee_member_removed"
+        | "e2ee_identity_lost"
+        | "e2ee_pairing_unavailable_retry_same_command") => code,
+        _ => UNAVAILABLE,
+    }
+}
+
+fn format_human_pairing_error(code: &str) -> &'static str {
+    match code {
+        "e2ee_waiting_for_key" => {
+            "Waiting for the workspace key from an approving device. Keep this machine online and try again (e2ee_waiting_for_key)."
+        }
+        "e2ee_pairing_claimed_by_another_machine" => {
+            "This pairing command was already claimed by another machine. Create a new machine pairing command in the desktop app (e2ee_pairing_claimed_by_another_machine)."
+        }
+        "e2ee_pairing_expired_create_new_command" => {
+            "This pairing command has expired. Create a new machine pairing command in the desktop app and run it again (e2ee_pairing_expired_create_new_command)."
+        }
+        "e2ee_pairing_cancelled_create_new_command" => {
+            "This pairing command was cancelled. Create a new machine pairing command in the desktop app and run it again (e2ee_pairing_cancelled_create_new_command)."
+        }
+        "e2ee_pairing_conflict_create_new_command" => {
+            "This pairing command conflicts with another pairing attempt. Create a new machine pairing command in the desktop app and run it again (e2ee_pairing_conflict_create_new_command)."
+        }
+        "e2ee_pairing_conflict" => {
+            "A pairing conflict occurred. Check the approving device and create a new machine pairing command if needed (e2ee_pairing_conflict)."
+        }
+        "e2ee_pairing_superseded_create_new_command" => {
+            "This pairing command was replaced by a newer command. Run the latest command from the desktop app (e2ee_pairing_superseded_create_new_command)."
+        }
+        "e2ee_pairing_invalid_command" => {
+            "The pairing offer is invalid. Copy a fresh command from the desktop app and run it again (e2ee_pairing_invalid_command)."
+        }
+        "e2ee_binding_conflict" => {
+            "This machine is already bound to a different encrypted identity. Remove or reset the existing binding before pairing again (e2ee_binding_conflict)."
+        }
+        "e2ee_member_removed" => {
+            "This account or machine no longer has access to the workspace. Ask a workspace admin to invite you again (e2ee_member_removed)."
+        }
+        "e2ee_identity_lost" => {
+            "This machine's local E2EE identity was lost or cannot be reopened. Reset this machine's E2EE identity and pair again (e2ee_identity_lost)."
+        }
+        "e2ee_pairing_unavailable_retry_same_command" => {
+            "Pairing service is temporarily unavailable or timed out. Retry with the same command (e2ee_pairing_unavailable_retry_same_command)."
+        }
+        _ => {
+            "Pairing failed or is currently unavailable. Check your connection and retry (e2ee_pairing_unavailable)."
+        }
+    }
+}
+
 pub(crate) fn invalid_offer_input() -> PortError {
     PortError::new(
         PortErrorKind::InvalidInput,
-        "e2ee_pairing_invalid_command (usage: lody machine pair --offer <TOKEN|-> [--json])",
+        "e2ee_pairing_invalid_command (usage: lody pair --offer <TOKEN|-> [--json])",
     )
+}
+
+fn invalid_offer_input_for(json: bool) -> PortError {
+    if json {
+        PortError::new(PortErrorKind::InvalidInput, "e2ee_pairing_invalid_command")
+    } else {
+        invalid_offer_input()
+    }
 }
 
 impl PairArgs {
@@ -73,7 +147,7 @@ impl PairArgs {
                 .lock()
                 .take((MAX_OFFER_BYTES + 3) as u64)
                 .read_to_string(&mut input)
-                .map_err(|_| invalid_offer_input())?;
+                .map_err(|_| invalid_offer_input_for(self.json))?;
             input.truncate(input.trim_end_matches(['\r', '\n']).len());
             input
         } else {
@@ -85,31 +159,30 @@ impl PairArgs {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
         {
-            return Err(invalid_offer_input());
+            return Err(invalid_offer_input_for(self.json));
         }
         let receipt = service
             .pair_remote_machine_offer(&offer, self.json)
             .map_err(|error| {
-                let code = match error.message() {
-                    code @ ("e2ee_waiting_for_key"
-                    | "e2ee_pairing_claimed_by_another_machine"
-                    | "e2ee_pairing_expired_create_new_command"
-                    | "e2ee_pairing_cancelled_create_new_command"
-                    | "e2ee_pairing_conflict_create_new_command"
-                    | "e2ee_pairing_conflict"
-                    | "e2ee_pairing_superseded_create_new_command"
-                    | "e2ee_pairing_invalid_command"
-                    | "e2ee_binding_conflict"
-                    | "e2ee_member_removed"
-                    | "e2ee_pairing_unavailable_retry_same_command") => code,
-                    _ => UNAVAILABLE,
+                let code = classify_pairing_error_code(error.message());
+                let message = if self.json {
+                    code
+                } else {
+                    format_human_pairing_error(code)
                 };
-                PortError::with_code(error.code(), code)
+                PortError::with_code(error.code(), message)
             })?;
         if self.json {
             return Ok(receipt.to_string());
         }
-        let mut output = "Paired. Current workspace key installed.".to_owned();
+        let key_installed = receipt["keyInstalled"]
+            .as_bool()
+            .unwrap_or_else(|| receipt["activeEpoch"].is_number());
+        let mut output = if key_installed {
+            "Paired. Current workspace key installed.".to_owned()
+        } else {
+            "Paired. Waiting for the current workspace key from an approving device.".to_owned()
+        };
         if let Some(reference) = receipt["reference"].as_str()
             && let Some((account, workspace)) = reference.split_once('/')
             && [account, workspace].iter().all(|part| {
@@ -248,5 +321,94 @@ mod tests {
             "acct_a"
         );
         assert!(resolve_paired_workspace(data_dir, "acct_evil/ws_2").is_err());
+    }
+
+    #[test]
+    fn preserves_identity_lost_and_formats_human_vs_json_pairing_errors() {
+        let detail = "e2ee_identity_lost: /private/path/protection missing";
+        assert_eq!(classify_pairing_error_code(detail), "e2ee_identity_lost");
+        assert_eq!(
+            classify_pairing_error_code("unexpected secret detail"),
+            UNAVAILABLE
+        );
+        let human = format_human_pairing_error("e2ee_identity_lost");
+        assert!(human.contains("e2ee_identity_lost"));
+        assert!(human.contains("Reset"));
+        assert!(!human.contains("/private/path"));
+        let retry = format_human_pairing_error("e2ee_pairing_unavailable_retry_same_command");
+        assert!(retry.contains("e2ee_pairing_unavailable_retry_same_command"));
+        assert!(retry.contains("same command"));
+
+        // Specific codes with appended details are preserved without leaking details.
+        assert_eq!(
+            classify_pairing_error_code("e2ee_pairing_claimed_by_another_machine: extra detail"),
+            "e2ee_pairing_claimed_by_another_machine"
+        );
+        assert_eq!(
+            classify_pairing_error_code("e2ee_pairing_conflict: corrupt prepared material"),
+            "e2ee_pairing_conflict"
+        );
+        assert!(
+            invalid_offer_input()
+                .message()
+                .contains("lody pair --offer")
+        );
+        assert_eq!(
+            invalid_offer_input_for(true).message(),
+            "e2ee_pairing_invalid_command"
+        );
+    }
+
+    #[test]
+    fn awaiting_key_install_receipt_does_not_claim_key_is_installed() {
+        struct ReceiptService(Value);
+        impl ApplicationService for ReceiptService {
+            fn query(
+                &self,
+                _caller: &lody_app::VerifiedPrincipal,
+                _query: lody_app::AppQuery,
+            ) -> PortResult<lody_app::AppResponse> {
+                unreachable!()
+            }
+
+            fn execute(
+                &self,
+                _caller: &lody_app::VerifiedPrincipal,
+                _command: lody_app::AppCommand,
+            ) -> PortResult<lody_app::AppResponse> {
+                unreachable!()
+            }
+
+            fn pair_remote_machine_offer(&self, _offer: &str, _json: bool) -> PortResult<Value> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let awaiting = PairArgs {
+            offer: "valid_offer_token".to_owned(),
+            json: false,
+        }
+        .execute(&ReceiptService(json!({
+            "ok": true,
+            "reference": "acct_a/ws_1",
+            "activeEpoch": null,
+            "keyInstalled": false,
+        })))
+        .unwrap();
+        assert!(awaiting.contains("Waiting for the current workspace key"));
+        assert!(!awaiting.contains("Current workspace key installed"));
+
+        let unlocked = PairArgs {
+            offer: "valid_offer_token".to_owned(),
+            json: false,
+        }
+        .execute(&ReceiptService(json!({
+            "ok": true,
+            "reference": "acct_a/ws_1",
+            "activeEpoch": 1,
+            "keyInstalled": true,
+        })))
+        .unwrap();
+        assert!(unlocked.contains("Current workspace key installed"));
     }
 }

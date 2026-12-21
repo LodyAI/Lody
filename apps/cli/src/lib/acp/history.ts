@@ -39,6 +39,7 @@ import type {
   SessionHistoryWritePort,
 } from '@/session/session-backend';
 import type { SessionPlanEntry } from '@lody/shared';
+import type { PermissionRequestTarget } from '@lody/shared/session-data';
 import { deriveLocationsFromToolCallContent } from './tool-call-history';
 import { buildMessageContentFromNotification } from './history-apply';
 
@@ -2008,15 +2009,18 @@ export const ensurePermissionRequestOnToolCall = async (
   doc: SessionDocument,
   requestId: string,
   request: RequestPermissionRequest,
-  _model?: ModelInfo,
-  backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>
+  options: {
+    readonly backend?: Pick<SessionHistoryWritePort, 'applyHistoryAction'>;
+    readonly target?: PermissionRequestTarget;
+  } = {}
 ): Promise<boolean> => {
   const action = {
     kind: 'permission-request',
     requestId,
     request,
+    ...(options.target ? { target: options.target } : {}),
   } as const;
-  const boundBackend = resolveBoundHistoryBackend(doc, backend);
+  const boundBackend = resolveBoundHistoryBackend(doc, options.backend);
   const result = boundBackend
     ? await boundBackend.applyHistoryAction(action)
     : await doc.sessionData.commands.applyHistoryAction(action);

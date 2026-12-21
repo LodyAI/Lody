@@ -133,7 +133,7 @@ export function registerScheduleTool(server: LodyToolServer, deps: Dependencies)
         '{days: 1-31, hour, minute}; once {at: RFC3339}. Times are in the user’s own time zone',
         'unless they named one. The Agent, permission mode, machine and project default to this',
         'conversation’s; set `target` only when the user explicitly named a different Agent Role,',
-        'Agent, machine or project (resolve names to ids with lody_session_create_options).',
+        'Agent, machine or project (resolve names to ids with lody_catalog or lody_session_create_options).',
         'Destination: new_session (a fresh chat per run, default), own_session (one chat this task',
         'keeps continuing), or existing_session {sessionId}. Reuse requestId when retrying.',
       ].join(' '),

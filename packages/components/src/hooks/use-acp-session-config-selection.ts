@@ -5,6 +5,7 @@ import {
   applyAcpSessionUserConfigEdit,
   areAcpSessionConfigPreferencesEqual,
   buildAcpSessionConfigCandidates,
+  EMPTY_ACP_SESSION_CONFIG_PREFERENCES,
   EMPTY_ACP_SESSION_USER_CONFIG_EDITS,
   fenceAcpSessionUserEdits,
   findGenericModelSelector,
@@ -71,7 +72,6 @@ type ResolvedSelectorHint = {
 };
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
-const EMPTY_PREFERENCES: AcpSessionConfigPreferences = {};
 const EMPTY_ATOM = atom<undefined>(undefined);
 
 const resolvedHintBySelection = new WeakMap<
@@ -237,7 +237,9 @@ export function useAcpSessionConfigSelectionState({
     stableRuntimePreferencesRef.current = runtimePreferences ?? null;
   }
 
-  const effectivePreferences = enabled ? stablePreferencesRef.current : EMPTY_PREFERENCES;
+  const effectivePreferences = enabled
+    ? stablePreferencesRef.current
+    : EMPTY_ACP_SESSION_CONFIG_PREFERENCES;
   const effectiveRuntimePreferences = enabled ? stableRuntimePreferencesRef.current : null;
 
   const resolvedHintRef = useRef<ResolvedSelectorHint>({

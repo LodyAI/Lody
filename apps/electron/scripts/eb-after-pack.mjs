@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
+import { buildNotificationPermission } from './build-notification-permission.mjs'
 
 import {
   stagedRoostBindingPath,
@@ -115,6 +116,8 @@ export default async function afterPack(context) {
     const appDir = path.join(context.appOutDir, `${productFilename}.app`)
     binaryPath = path.join(appDir, 'Contents', 'MacOS', productFilename)
     resourcesDir = path.join(appDir, 'Contents', 'Resources')
+    // Compile for this target before the app and its nested binaries are signed.
+    buildNotificationPermission(resourcesDir, archName)
   } else {
     const executableName =
       context.packager.platformSpecificBuildOptions?.executableName ?? productFilename
@@ -504,6 +507,47 @@ export default async function afterPack(context) {
   }
   console.log(`[sorbet] packaged bundled runtime --version OK (${sorbetSmoke.stdout.trim()})`)
 
+  if (platform === 'win32' && archName !== 'ia32') {
+    const koffiProbe = [
+      `const { createRequire } = require('node:module');`,
+      `const { pathToFileURL } = require('node:url');`,
+      `const path = require('node:path');`,
+      `const sorbetRoot = ${JSON.stringify(path.resolve(packedSorbetDir))};`,
+      `const cjsKoffi = createRequire(path.join(sorbetRoot, 'dist', 'index.js'))('koffi');`,
+      `if (typeof cjsKoffi.load !== 'function') throw new Error('koffi CJS load missing');`,
+      `import(pathToFileURL(path.join(sorbetRoot, 'node_modules', 'koffi', 'index.js')).href).then(({ default: esmKoffi }) => {`,
+      `  if (typeof esmKoffi?.load !== 'function') throw new Error('koffi ESM load missing');`,
+      `  esmKoffi.load('kernel32.dll');`,
+      `  console.log('sorbet-koffi-ok');`,
+      `}, (error) => { console.error(error); process.exitCode = 1; });`
+    ].join('')
+    const koffiProbeResult = spawnSync(cliRuntimePath, ['-e', koffiProbe], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_PATH: '' },
+      encoding: 'utf8',
+      timeout: SMOKE_TIMEOUT_MS,
+      windowsHide: true
+    })
+    if (
+      koffiProbeResult.error ||
+      koffiProbeResult.status !== 0 ||
+      !koffiProbeResult.stdout.includes('sorbet-koffi-ok')
+    ) {
+      const detail = [
+        koffiProbeResult.error?.message,
+        koffiProbeResult.stderr,
+        koffiProbeResult.stdout
+      ]
+        .filter(Boolean)
+        .join('\n')
+        .slice(-4000)
+      throw new Error(
+        `[embedded-cli-smoke] bundled Sorbet koffi binding failed to load kernel32.dll in the packed app ` +
+          `(exit ${String(koffiProbeResult.status)}).\n${detail}`
+      )
+    }
+    console.log('[sorbet] packaged bundled runtime Windows koffi probe OK')
+  }
+
   await probePackagedSorbetProxyStartup({
     cliRuntimePath,
     packedSorbetDir,
@@ -718,6 +762,41 @@ function assertPackagedSorbetRuntime(packedSorbetDir, { platform, arch }) {
     if (hasSeccomp || !fs.existsSync(path.join(srtVendorDir, 'srt-win', arch, 'srt-win.exe'))) {
       throw new Error(`[sorbet] win32-${arch} package missing srt-win.exe or includes seccomp`)
     }
+  }
+  const koffiDir = path.join(packedSorbetDir, 'node_modules', 'koffi')
+  const koromixScopeDir = path.join(packedSorbetDir, 'node_modules', '@koromix')
+  if (platform === 'win32') {
+    const requiredKoffiPaths = [
+      'package.json',
+      'index.js',
+      'index.cjs',
+      path.join('src', 'koffi', 'index.js'),
+      path.join('src', 'koffi', 'src', 'static.js')
+    ]
+    for (const relPath of requiredKoffiPaths) {
+      if (!fs.existsSync(path.join(koffiDir, relPath))) {
+        throw new Error(`[sorbet] win32-${arch} package missing node_modules/koffi/${relPath}`)
+      }
+    }
+    const koromixDirs = fs.existsSync(koromixScopeDir)
+      ? fs
+          .readdirSync(koromixScopeDir, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => entry.name)
+      : []
+    const expectedKoromixDir = `koffi-win32-${arch}`
+    if (
+      koromixDirs.length !== 1 ||
+      koromixDirs[0] !== expectedKoromixDir ||
+      !fs.existsSync(path.join(koromixScopeDir, expectedKoromixDir, 'index.js')) ||
+      !fs.existsSync(path.join(koromixScopeDir, expectedKoromixDir, `win32_${arch}`, 'koffi.node'))
+    ) {
+      throw new Error(
+        `[sorbet] win32-${arch} package koffi binding mismatch: found [${koromixDirs.join(', ')}]`
+      )
+    }
+  } else if (fs.existsSync(koffiDir) || fs.existsSync(koromixScopeDir)) {
+    throw new Error(`[sorbet] ${platform}-${arch} package must not include Windows koffi runtime`)
   }
 }
 

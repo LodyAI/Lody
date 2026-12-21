@@ -23,6 +23,7 @@ export function McpAuthenticationView({
   onClientChange,
   onAction,
   callback,
+  machineName,
 }: {
   status?: McpAuthenticationResult;
   disabled?: boolean;
@@ -38,6 +39,7 @@ export function McpAuthenticationView({
     onChange: (value: string) => void;
     onSubmit: () => void;
   };
+  machineName?: string;
 }) {
   const { t } = useTranslation();
   const clientField = useId();
@@ -68,7 +70,13 @@ export function McpAuthenticationView({
                   ? 'stdio'
                   : (status?.status ?? 'unknown');
   return (
-    <Section title={t('settings.mcp.authentication.title')}>
+    <Section
+      title={
+        machineName
+          ? t('settings.mcp.authentication.titleForMachine', { machine: machineName })
+          : t('settings.mcp.authentication.title')
+      }
+    >
       <div aria-live="polite">{t(`settings.mcp.authentication.${message}`)}</div>
       <div {...stylex.props(styles.actions)}>
         {busy ? <Spinner size="small" /> : null}
@@ -119,7 +127,9 @@ export function McpAuthenticationView({
                 disabled={busy || disabled || !available}
                 onClick={() => onAction('signout')}
               >
-                {t('settings.mcp.authentication.signout')}
+                {machineName
+                  ? t('settings.mcp.authentication.signoutMachine', { machine: machineName })
+                  : t('settings.mcp.authentication.signout')}
               </Button>
             ) : null}
           </>

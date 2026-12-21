@@ -370,7 +370,7 @@ fn rpc_parity_journey() {
     });
     let mut checks = Checks::default();
 
-    // 1. commands.rs session.resolve_permission on a Roost session seals its answer.
+    // 1. Legacy commands.rs session.resolve_permission rejects Roost sessions (REQ-CONS-10).
     let sid_perm = "7c3a7d2f-2e5b-4f1c-8b62-1d2e3f4a5b01";
     let from = events.len();
     let created = must(
@@ -400,9 +400,13 @@ fn rpc_parity_journey() {
                         "writerSeedB64": seed, "ownerHex": "ab".repeat(32),
                         "assistantId": "assistant-roost-seal" } }),
         );
+        let rejected = matches!(
+            &resolved,
+            Err(err) if err.contains("CapabilityUnavailable") && err.contains("use unified runtime_call")
+        );
         checks.check(
-            "session.resolve_permission seals its Roost answer at the next sequence",
-            resolved.is_ok(),
+            "legacy session.resolve_permission rejects Roost sessions with CapabilityUnavailable",
+            rejected,
             format!("{resolved:?}"),
         );
     }

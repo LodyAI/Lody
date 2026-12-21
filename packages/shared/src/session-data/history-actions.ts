@@ -9,6 +9,9 @@ import type { RequestPermissionRequest } from '@agentclientprotocol/sdk';
 import {
   mergeToolCallWithPermission,
   buildToolCallFromPermissionRequest,
+  canAttachPermissionToEntry,
+  findFallbackPermissionTargetIndex,
+  type PermissionRequestTarget,
 } from './permission-request';
 import type { MessageContent } from '../ai';
 import type { SessionEntry, SessionTurnStatus } from './domain';
@@ -44,7 +47,12 @@ export type HistoryAction =
       fallback: SessionEntry;
     }
   | { kind: 'clear-goal'; threadId: string; updatedAt: number }
-  | { kind: 'permission-request'; requestId: string; request: RequestPermissionRequest }
+  | {
+      kind: 'permission-request';
+      requestId: string;
+      request: RequestPermissionRequest;
+      target?: PermissionRequestTarget;
+    }
   | { kind: 'assistant-items'; turnId: string; mode: 'append' | 'replace'; items: MessageContent[] }
   | {
       kind: 'user-status';
@@ -285,7 +293,7 @@ export function applyHistoryAction(
       let ownerFound = false;
       let matched = false;
       for (const entry of history) {
-        if (entry.finished === true || typeof entry.endedAt === 'number') continue;
+        if (!canAttachPermissionToEntry(entry, action.target)) continue;
         entry.items = entry.items?.map((item) => {
           if (item.type !== 'tool_call' || item.toolCallId !== action.request.toolCall.toolCallId)
             return item;
@@ -294,18 +302,16 @@ export function applyHistoryAction(
           return mergeToolCallWithPermission(item, action.requestId, action.request);
         });
       }
-      const last = history.at(-1);
-      if (
-        !ownerFound &&
-        last?.role === 'assistant' &&
-        last.finished !== true &&
-        typeof last.endedAt !== 'number'
-      ) {
-        last.items = [
-          ...(last.items ?? []),
-          buildToolCallFromPermissionRequest(action.requestId, action.request),
-        ];
-        matched = true;
+      if (!ownerFound) {
+        const targetIndex = findFallbackPermissionTargetIndex(history, action.target);
+        const target = targetIndex >= 0 ? history[targetIndex] : undefined;
+        if (target) {
+          target.items = [
+            ...(target.items ?? []),
+            buildToolCallFromPermissionRequest(action.requestId, action.request),
+          ];
+          matched = true;
+        }
       }
       return { turns: history, matched };
     }

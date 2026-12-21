@@ -30,10 +30,16 @@ use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, Wor
 use loro_repo_client::ReadMode;
 use serde_json::{Value, json};
 
+use super::roost_access::{
+    check_workspace_e2ee_read_pregate, is_doc_soft_deleted, is_roost_session,
+    pregate_workspace_write, read_full_roost_history, read_session_doc_root_strict,
+    roost_read_sync,
+};
+use super::roost_ops::map_roost_read_error;
 use super::{
     S3_S4_CAS_RETRIES, batch_session_meta_cas, load_session_meta_fields_cas,
-    read_machine_acp_capability, read_mode, read_session_doc_root, require_writable,
-    resolve_s1_ctx, resolve_s2_ctx, session::load_merged_history, validate_non_empty_session_id,
+    load_session_meta_fields_strict, read_machine_acp_capability, read_mode, read_session_doc_root,
+    resolve_s1_ctx, resolve_s2_ctx, validate_non_empty_session_id,
 };
 use super::{decode_params, encode_result};
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
@@ -622,6 +628,9 @@ pub(super) async fn handle_prompt_shortcuts(
             effective_workspace.unwrap_or_else(|| WorkspaceId(workspace_id.clone()))
         }
     };
+    if matches!(p, PromptShortcutsParams::Save { .. }) {
+        pregate_workspace_write(runtime, &ws).await?;
+    }
     let ns = runtime.open_namespace(&ws).await?;
 
     match p {
@@ -663,7 +672,6 @@ pub(super) async fn handle_prompt_shortcuts(
             body_doc_id,
             ..
         } => {
-            require_writable(runtime)?;
             let user_id = super::require_user_id(runtime, Some(&user_id)).await?;
             save_prompt_shortcut(runtime, &ns, &ws, &user_id, base, *value, &body_doc_id).await
         }
@@ -815,27 +823,55 @@ pub(super) async fn handle_conversation_markdown(
     params: Value,
 ) -> PortResult<Value> {
     let p: ConversationMarkdownParams = decode_params("conversationMarkdown", params)?;
-    let (ws, ns, coord) = resolve_s2_ctx(
-        runtime,
-        Some(effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()))),
-    )
-    .await?;
     let sid = validate_non_empty_session_id(&p.session_id)?;
-    let (_tx_id, meta_fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
-    let doc = session_doc(&ns, &sid);
-    let (_doc_tx, root_val) = read_session_doc_root(&doc, read_mode(runtime)).await?;
-    let history = load_merged_history(&coord, &sid, &root_val).unwrap_or_default();
-
-    let mut sliced = Vec::new();
-    for entry in history {
-        let eid = entry.get("id").and_then(Value::as_str);
-        sliced.push(entry.clone());
-        if let Some(ref target) = p.through_message_id
-            && eid == Some(target.as_str())
-        {
-            break;
+    let ws_for_gate = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+    check_workspace_e2ee_read_pregate(runtime, &ws_for_gate).await?;
+    let (ws, ns, coord) = resolve_s2_ctx(runtime, Some(ws_for_gate)).await?;
+    let (_tx_id, meta_fields) = load_session_meta_fields_strict(runtime, &ws, &sid).await?;
+    let mut history = if is_roost_session(&meta_fields) {
+        let encrypted = matches!(
+            runtime.e2ee_engine().workspace_security_mode(&ws),
+            lody_ports::WorkspaceSecurityMode::Encrypted { .. }
+        );
+        if encrypted {
+            coord.ensure_local_owner_hex().await;
         }
+        let local_owner_hex = coord.roost_projection_options().local_owner_hex;
+        match read_full_roost_history(
+            &ns,
+            &ws,
+            &sid,
+            roost_read_sync(runtime, &ws),
+            encrypted,
+            local_owner_hex,
+        )
+        .await
+        {
+            Ok(entries) => entries,
+            Err(err) => return Err(map_roost_read_error(runtime, &ws, err).await),
+        }
+    } else {
+        let (_doc_tx, root_val) = read_session_doc_root_strict(runtime, &ns, &ws, &sid).await?;
+        root_val
+            .get("history")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    if let Some(ref target) = p.through_message_id {
+        let Some(end_idx) = history
+            .iter()
+            .position(|entry| entry.get("id").and_then(Value::as_str) == Some(target.as_str()))
+        else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "copy_boundary_missing",
+            ));
+        };
+        history.truncate(end_idx.saturating_add(1));
     }
+    let sliced = history;
     if sliced.is_empty() {
         return encode_result("conversationMarkdown", ConversationMarkdownResult::Empty {});
     }
@@ -865,12 +901,20 @@ pub(super) async fn handle_conversation_markdown(
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
             .or_else(|| {
-                content_items.map(|arr| {
-                    arr.iter()
-                        .filter_map(|it| it.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
+                content_items
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|it| it.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                entry
+                    .pointer("/inputConfig/prompt")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
             })
             .unwrap_or_default();
         let (cleaned, _refs, _err) = present_message_text(&text, None);
@@ -926,16 +970,46 @@ pub(super) async fn handle_conversation_share_messages(
     params: Value,
 ) -> PortResult<Value> {
     let p: ConversationShareMessagesParams = decode_params("conversationShareMessages", params)?;
-    let (ws, ns, coord) = resolve_s2_ctx(
-        runtime,
-        Some(effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()))),
-    )
-    .await?;
     let sid = validate_non_empty_session_id(&p.session_id)?;
-    let (_tx_id, meta_fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
-    let doc = session_doc(&ns, &sid);
-    let (_doc_tx, root_val) = read_session_doc_root(&doc, read_mode(runtime)).await?;
-    let history = load_merged_history(&coord, &sid, &root_val).unwrap_or_default();
+    let ws_for_gate = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+    check_workspace_e2ee_read_pregate(runtime, &ws_for_gate).await?;
+    let (ws, ns, coord) = resolve_s2_ctx(runtime, Some(ws_for_gate)).await?;
+    let (_tx_id, meta_fields) = load_session_meta_fields_strict(runtime, &ws, &sid).await?;
+    let is_roost = is_roost_session(&meta_fields);
+    let root_val = match read_session_doc_root_strict(runtime, &ns, &ws, &sid).await {
+        Ok((_, root)) => root,
+        Err(err) if is_roost && err.kind == PortErrorKind::NotFound => Value::Null,
+        Err(err) => return Err(err),
+    };
+    let history = if is_roost {
+        let encrypted = matches!(
+            runtime.e2ee_engine().workspace_security_mode(&ws),
+            lody_ports::WorkspaceSecurityMode::Encrypted { .. }
+        );
+        if encrypted {
+            coord.ensure_local_owner_hex().await;
+        }
+        let local_owner_hex = coord.roost_projection_options().local_owner_hex;
+        match read_full_roost_history(
+            &ns,
+            &ws,
+            &sid,
+            roost_read_sync(runtime, &ws),
+            encrypted,
+            local_owner_hex,
+        )
+        .await
+        {
+            Ok(entries) => entries,
+            Err(err) => return Err(map_roost_read_error(runtime, &ws, err).await),
+        }
+    } else {
+        root_val
+            .get("history")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
 
     // Inputs still waiting in the queue have not happened in the conversation yet.
     let queued: std::collections::HashSet<&str> = root_val
@@ -1021,7 +1095,16 @@ pub(super) async fn handle_session_sharing(
 ) -> PortResult<Value> {
     let p: SessionSharingParams = decode_params("sessionSharing", params)?;
     let ws = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
-    if runtime.is_workspace_e2ee(&ws) {
+    if matches!(
+        p.action,
+        SessionSharingAction::Publish | SessionSharingAction::Revoke
+    ) {
+        pregate_workspace_write(runtime, &ws).await?;
+    }
+    if !matches!(
+        runtime.e2ee_engine().workspace_security_mode(&ws),
+        lody_ports::WorkspaceSecurityMode::Plaintext
+    ) {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             "e2ee_sharing_disabled",
@@ -1159,11 +1242,19 @@ pub(super) async fn handle_session_sharing(
 }
 
 pub(super) async fn handle_session_automation(
-    _runtime: &LodyClientRuntime,
-    _effective_workspace: Option<WorkspaceId>,
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
     params: Value,
 ) -> PortResult<Value> {
-    let _: SessionAutomationParams = decode_params("sessionAutomation", params)?;
+    let p: SessionAutomationParams = decode_params("sessionAutomation", params)?;
+    if matches!(
+        p.command,
+        lody_mobile_projection::SessionAutomationCommand::Configure { .. }
+            | lody_mobile_projection::SessionAutomationCommand::Cancel { .. }
+    ) {
+        let ws = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+        pregate_workspace_write(runtime, &ws).await?;
+    }
     // session/automation-control requires a target-verified operation proof and response key.
     Err(PortError::new(
         PortErrorKind::CapabilityUnavailable,
@@ -1270,11 +1361,9 @@ pub(super) async fn handle_unlink_pull_request(
     params: Value,
 ) -> PortResult<Value> {
     let p: UnlinkPullRequestParams = decode_params("unlinkPullRequest", params)?;
-    let (ws, ns, coord) = resolve_s1_ctx(
-        runtime,
-        Some(effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()))),
-    )
-    .await?;
+    let ws_for_gate = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+    pregate_workspace_write(runtime, &ws_for_gate).await?;
+    let (ws, ns, coord) = resolve_s1_ctx(runtime, Some(ws_for_gate)).await?;
     let sid = validate_non_empty_session_id(&p.session_id)?;
     let target_url = p.url.trim();
     if target_url.is_empty() {
@@ -1385,10 +1474,27 @@ fn github_pull_request_key(raw: &str) -> Option<String> {
         .then(|| format!("https://github.com/{owner}/{repo}/pull/{number}").to_ascii_lowercase())
 }
 
+mod files;
+mod manifest;
+mod paging;
+mod v3_diff;
+use paging::{
+    MobileDiff, V3Context, check_response, decode_cursor, decode_v3_block, encode_cursor, invalid,
+    root_path, stale,
+};
+
 const READ_FILE_MAX_BYTES: usize = 5 * 1024 * 1024;
 const LIST_DIR_LIMIT: usize = 2000;
 
 struct ResolvedFileTarget {
+    plain_read: Option<crate::streams_remote_rpc::plain_reads::ReadTarget>,
+    encrypted: bool,
+    v3: Option<V3Context>,
+    roots: Vec<String>,
+    mounts: paging::Mounts,
+    user_id: Option<String>,
+    diff_blobs: bool,
+    on_demand: bool,
     workspace_id: WorkspaceId,
     machine_id: String,
     owner_session_id: String,
@@ -1411,7 +1517,19 @@ async fn resolve_file_target(
         ));
     }
     let sid = SessionId(trimmed_sid.to_string());
-    let (_tx_id, fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+    // Resolve the Session and machine advertisement against the same Meta snapshot.
+    let scan = scan_flock_room_all(
+        runtime.repo_client(),
+        &ws,
+        loro_repo_client::loro_repo_types::RoomKey::meta(),
+    )
+    .await?;
+    let rows = map_to_flock_rows(&scan.rows);
+    let room = session_doc_id(&sid);
+    if !lody_mobile_projection::session_present(&rows, &room) {
+        return Err(PortError::new(PortErrorKind::NotFound, "session_not_found"));
+    }
+    let fields = lody_mobile_projection::doc_fields_from_meta(&rows, &room);
     let machine_id = fields
         .get("machineId")
         .and_then(Value::as_str)
@@ -1454,7 +1572,68 @@ async fn resolve_file_target(
         ));
     }
 
+    let encrypted = runtime.is_workspace_e2ee(&ws);
+
+    let machine_room = format!("machine-{machine_id}");
+    let meta = if is_doc_soft_deleted(&rows, &machine_room) {
+        Value::Object(serde_json::Map::new())
+    } else {
+        Value::Object(lody_mobile_projection::doc_fields_from_meta(
+            &rows,
+            &machine_room,
+        ))
+    };
+    let caps = &meta["protocolCapabilities"];
+    let user_id = runtime.resolved_user_id().await;
+    let plain_reads = runtime.plain_reads.lock().clone();
+    let plain_read = match (plain_reads.as_ref(), encrypted) {
+        (Some(reads), false) => {
+            reads
+                .target(
+                    runtime,
+                    &ws,
+                    &machine_id,
+                    user_id.as_deref().ok_or_else(|| {
+                        PortError::new(PortErrorKind::Unauthorized, "missing_user")
+                    })?,
+                )
+                .await?
+        }
+        _ => None,
+    };
+    let v3 = if let Some(target) = &plain_read {
+        let snapshot = &target.snapshot;
+        let caps = &snapshot.capabilities;
+        Some(V3Context {
+            host_instance: snapshot.host_instance.clone(),
+            capability_generation: snapshot.capability_generation,
+            browse: caps.code_collab_v3_streams_browse == Some(1),
+            files: caps.code_collab_v3_streams_files == Some(1),
+            diff: caps.code_collab_v3_streams_diff == Some(1),
+            diff_list: caps.code_collab_v3_streams_diff_list == Some(1),
+        })
+    } else {
+        V3Context::parse(&meta, encrypted)?
+    };
+    let owner = if owner_session_id == trimmed_sid {
+        fields
+    } else {
+        lody_mobile_projection::doc_fields_from_meta(
+            &rows,
+            &session_doc_id(&SessionId(owner_session_id.clone())),
+        )
+    };
+    let roots = paging::project_roots(owner.get("projectRun"), &machine_id);
+    let mounts = paging::Mounts::from_run(owner.get("projectRun"), &roots)?;
     Ok(ResolvedFileTarget {
+        encrypted,
+        roots,
+        mounts,
+        user_id,
+        plain_read,
+        v3,
+        diff_blobs: caps["codeCollabDiffBlobs"].as_u64() == Some(1),
+        on_demand: caps["codeCollabOnDemandQueries"].as_u64() == Some(1),
         workspace_id: ws,
         machine_id,
         owner_session_id,
@@ -1468,6 +1647,14 @@ async fn forward_file_rpc(
     rpc_method: &str,
     payload: Value,
 ) -> PortResult<Value> {
+    if let Some(target_read) = &target.plain_read {
+        return target_read
+            .send(runtime, rpc_method, payload, &target.owner_session_id)
+            .await;
+    }
+    if runtime.is_workspace_e2ee(&target.workspace_id) != target.encrypted {
+        return Err(stale());
+    }
     let Some(rpc) = runtime.host_bridge_ref().remote_machine_rpc() else {
         return Err(PortError::new(
             PortErrorKind::Unavailable,
@@ -1540,6 +1727,9 @@ async fn meta_protocol_capability(
     {
         let rows = map_to_flock_rows(&scan.rows);
         let room = format!("machine-{machine_id}");
+        if is_doc_soft_deleted(&rows, &room) {
+            return 0;
+        }
         let fields = lody_mobile_projection::doc_fields_from_meta(&rows, &room);
         if let Some(v) = fields
             .get("protocolCapabilities")
@@ -1550,19 +1740,6 @@ async fn meta_protocol_capability(
         }
     }
     read_machine_protocol_capability(runtime, ws, machine_id, cap_name).await
-}
-
-fn split_request_path(path: &str) -> Value {
-    if let Some(rest) = path.strip_prefix('@')
-        && let Some((root_id, sub)) = rest.split_once('/')
-        && !root_id.is_empty()
-    {
-        return json!({
-            "path": format!("/{sub}"),
-            "rootId": root_id,
-        });
-    }
-    json!({ "path": path })
 }
 
 fn decode_encoded_text(val: &Value) -> PortResult<String> {
@@ -1677,6 +1854,9 @@ pub(super) async fn handle_list_dir(
     })?;
     let ws = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
     let target = resolve_file_target(runtime, Some(ws.clone()), &p.session_id).await?;
+    if let Some(page) = files::directory(runtime, &target, &p, &rel).await? {
+        return Ok(page);
+    }
 
     let supports_session_dir =
         meta_protocol_capability(runtime, &ws, &target.machine_id, "sessionDirectoryListing").await
@@ -1700,6 +1880,8 @@ pub(super) async fn handle_list_dir(
             return encode_result(
                 "listDir",
                 DirectoryListing {
+                    next_cursor: None,
+                    coverage: None,
                     entries: parse_sorted_entries(&resp["entries"]),
                     truncated: resp["truncated"].as_bool().unwrap_or(false),
                 },
@@ -1737,6 +1919,8 @@ pub(super) async fn handle_list_dir(
         return encode_result(
             "listDir",
             DirectoryListing {
+                next_cursor: None,
+                coverage: None,
                 entries: parse_sorted_entries(&resp["entries"]),
                 truncated: resp["truncated"].as_bool().unwrap_or(false),
             },
@@ -1761,6 +1945,8 @@ pub(super) async fn handle_list_dir(
         encode_result(
             "listDir",
             DirectoryListing {
+                next_cursor: None,
+                coverage: None,
                 entries: parse_sorted_entries(&resp["entries"]),
                 truncated: resp["truncated"].as_bool().unwrap_or(false),
             },
@@ -1789,7 +1975,11 @@ pub(super) async fn handle_read_file(
         )
     })?;
     let target = resolve_file_target(runtime, effective_workspace, &p.session_id).await?;
-    let mut rpc_params = split_request_path(&validated_path);
+    if let Some(context) = target.v3.as_ref().filter(|ctx| ctx.files) {
+        return files::preview(runtime, &target, &p.session_id, &validated_path, context).await;
+    }
+
+    let mut rpc_params = target.mounts.request(&validated_path);
     if let Some(obj) = rpc_params.as_object_mut() {
         obj.insert("v".to_string(), json!(3));
         obj.insert("sessionId".to_string(), json!(p.session_id));
@@ -1798,11 +1988,7 @@ pub(super) async fn handle_read_file(
     }
     let resp = forward_file_rpc(runtime, &target, "file/preview", rpc_params).await?;
     let status = resp.get("status").and_then(Value::as_str).unwrap_or("");
-    let resp_path = resp
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or(&validated_path)
-        .to_string();
+    let resp_path = validated_path;
 
     if status != "ok" {
         return encode_result(
@@ -1857,6 +2043,13 @@ pub(super) async fn handle_read_file_chunk(
         )
     })?;
     let target = resolve_file_target(runtime, effective_workspace, &p.session_id).await?;
+    if let Some(context) = target.v3.as_ref().filter(|ctx| ctx.files) {
+        return files::chunk(runtime, &target, &p, &validated_path, context).await;
+    }
+    if p.revision.as_deref().is_some_and(|v| v.starts_with("cc3.")) {
+        return Err(stale());
+    }
+
     let file_dl = meta_protocol_capability(
         runtime,
         &target.workspace_id,
@@ -1874,7 +2067,7 @@ pub(super) async fn handle_read_file_chunk(
         );
     }
 
-    let mut rpc_params = split_request_path(&validated_path);
+    let mut rpc_params = target.mounts.request(&validated_path);
     if let Some(obj) = rpc_params.as_object_mut() {
         obj.insert("sessionId".to_string(), json!(p.session_id));
         obj.insert("ownerSessionId".to_string(), json!(target.owner_session_id));
@@ -1896,7 +2089,7 @@ pub(super) async fn handle_read_file_chunk(
     encode_result(
         "readFileChunk",
         FileChunk::Ok {
-            path: resp["path"].as_str().unwrap_or(&validated_path).to_string(),
+            path: validated_path,
             revision: resp["revision"].as_str().unwrap_or("").to_string(),
             size_bytes: resp["sizeBytes"].as_u64().unwrap_or(0),
             offset: resp["offset"].as_u64().unwrap_or(p.offset),
@@ -1918,7 +2111,21 @@ pub(super) async fn handle_file_diff(
         )
     })?;
     let target = resolve_file_target(runtime, effective_workspace, &p.session_id).await?;
-    let mut rpc_params = split_request_path(&validated_path);
+    let diff = MobileDiff {
+        runtime,
+        target: &target,
+        session_id: &p.session_id,
+        path: Some(&validated_path),
+        scope: p.scope,
+        turn_id: None,
+        cursor: p.cursor.as_deref(),
+        limit: 1,
+    };
+    if let Some(page) = diff.page().await? {
+        return Ok(page);
+    }
+
+    let mut rpc_params = target.mounts.request(&validated_path);
     if let Some(obj) = rpc_params.as_object_mut() {
         obj.insert("sessionId".to_string(), json!(p.session_id));
         obj.insert("ownerSessionId".to_string(), json!(target.owner_session_id));
@@ -1949,7 +2156,21 @@ pub(super) async fn handle_turn_diff(
         )
     })?;
     let target = resolve_file_target(runtime, effective_workspace, &p.session_id).await?;
-    let mut rpc_params = split_request_path(&validated_path);
+    let diff = MobileDiff {
+        runtime,
+        target: &target,
+        session_id: &p.session_id,
+        path: Some(&validated_path),
+        scope: None,
+        turn_id: Some(&p.entry_id),
+        cursor: p.cursor.as_deref(),
+        limit: 1,
+    };
+    if let Some(page) = diff.page().await? {
+        return Ok(page);
+    }
+
+    let mut rpc_params = target.mounts.request(&validated_path);
     if let Some(obj) = rpc_params.as_object_mut() {
         obj.insert("sessionId".to_string(), json!(p.session_id));
         obj.insert("turnId".to_string(), json!(p.entry_id));
@@ -1960,11 +2181,7 @@ pub(super) async fn handle_turn_diff(
 }
 
 fn to_diff_result(resp: &Value, base: DiffBase, fallback_path: &str) -> PortResult<Value> {
-    let path = resp
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or(fallback_path)
-        .to_string();
+    let path = fallback_path.to_owned();
     if resp.get("status").and_then(Value::as_str) != Some("ok") {
         return encode_result(
             "diffResult",
@@ -1979,6 +2196,8 @@ fn to_diff_result(resp: &Value, base: DiffBase, fallback_path: &str) -> PortResu
     encode_result(
         "diffResult",
         DiffResult::Ok {
+            next_cursor: None,
+            coverage: None,
             base,
             path,
             old: decode_diff_side(&resp["oldSnapshot"])?,
@@ -1996,6 +2215,20 @@ pub(super) async fn handle_workspace_changes(
 ) -> PortResult<Value> {
     let p: WorkspaceChangesParams = decode_params("workspaceChanges", params)?;
     let target = resolve_file_target(runtime, effective_workspace, &p.session_id).await?;
+    let diff = MobileDiff {
+        runtime,
+        target: &target,
+        session_id: &p.session_id,
+        path: None,
+        scope: p.scope,
+        turn_id: None,
+        cursor: p.cursor.as_deref(),
+        limit: paging::page_limit(p.limit)?,
+    };
+    if let Some(page) = diff.page().await? {
+        return Ok(page);
+    }
+
     let mut rpc_params = json!({
         "sessionId": p.session_id,
         "ownerSessionId": target.owner_session_id,
@@ -2028,7 +2261,8 @@ pub(super) async fn handle_workspace_changes(
             arr.iter()
                 .filter(|e| e.get("status").and_then(Value::as_str) != Some("unavailable"))
                 .filter_map(|e| {
-                    let path = e.get("path").and_then(Value::as_str)?.to_string();
+                    let raw = manifest::display_path(e.get("path")?.as_str()?)?;
+                    let path = target.mounts.display(&raw);
                     let kind = if e.get("status").and_then(Value::as_str) == Some("ok") {
                         if e["oldSnapshot"]["kind"].as_str() == Some("missing") {
                             Some(WorkspaceChangesFileKind::Added)
@@ -2051,7 +2285,15 @@ pub(super) async fn handle_workspace_changes(
         })
         .unwrap_or_default();
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    encode_result("workspaceChanges", WorkspaceChanges::Ok { base, files })
+    encode_result(
+        "workspaceChanges",
+        WorkspaceChanges::Ok {
+            base,
+            files,
+            next_cursor: None,
+            coverage: None,
+        },
+    )
 }
 
 /// Expands composer references before a user turn is written, as the WebView
@@ -2361,45 +2603,49 @@ fn skill_prompt(item: &SkillMention) -> String {
 
 /// `sessionMcpSelection` in `runtime/mcp.ts`: an explicit list wins; otherwise the
 /// session's previous selection, the project's default, then servers enabled by
-/// default. A session that already ran without a selection keeps none.
+/// default. A session that already ran a user turn without a selection keeps none (`REQ-CONS-01`).
 pub(super) async fn session_mcp_selection(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     session_meta: &std::collections::BTreeMap<String, Value>,
-    session_root: &Value,
+    mq: &[Value],
+    latest_user_turn: Option<&Value>,
     explicit: Option<Vec<String>>,
 ) -> PortResult<Option<Vec<String>>> {
-    if explicit.is_some() {
-        return Ok(explicit);
-    }
-    let history = session_root["history"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    let mq = session_root["mq"].as_array().map_or(&[][..], Vec::as_slice);
-    let persisted = mq
-        .iter()
-        .rev()
-        .map(|item| &item["acpSessionConfig"]["mcpServerIds"])
-        .chain(
-            history
+    let persisted: Option<Vec<String>> = match explicit {
+        Some(ids) => {
+            if ids.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            Some(ids)
+        }
+        None => {
+            let from_session = mq
                 .iter()
                 .rev()
-                .filter(|e| e["role"] == "user")
-                .map(|e| &e["inputConfig"]["mcpServerIds"]),
-        )
-        .find(|ids| ids.is_array())
-        .cloned();
-    let persisted = match persisted {
-        Some(ids) => Some(ids),
-        None if !history.is_empty() || !mq.is_empty() => Some(json!([])),
-        None => None,
+                .map(|item| &item["acpSessionConfig"]["mcpServerIds"])
+                .chain(
+                    latest_user_turn
+                        .into_iter()
+                        .map(|entry| &entry["inputConfig"]["mcpServerIds"]),
+                )
+                .find_map(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect::<Vec<_>>()
+                });
+            match from_session {
+                Some(ids) if ids.is_empty() => return Ok(Some(Vec::new())),
+                Some(ids) => Some(ids),
+                None if latest_user_turn.is_some() || !mq.is_empty() => {
+                    return Ok(Some(Vec::new()));
+                }
+                None => None,
+            }
+        }
     };
-    if persisted
-        .as_ref()
-        .is_some_and(|ids| ids.as_array().is_some_and(Vec::is_empty))
-    {
-        return Ok(Some(Vec::new()));
-    }
     let (_ws, _ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
     let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
     let catalog =
@@ -2422,14 +2668,8 @@ pub(super) async fn session_mcp_selection(
         }
         _ => None,
     };
-    let selected: Vec<String> = match (&persisted, &project_key) {
-        (Some(ids), _) => ids
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(ToOwned::to_owned)
-            .collect(),
+    let selected: Vec<String> = match (persisted, &project_key) {
+        (Some(ids), _) => ids,
         (None, Some(key)) if catalog.project_defaults.contains_key(key) => {
             catalog.project_defaults[key].clone()
         }

@@ -491,6 +491,10 @@ pub struct ScheduleSummary {
     pub trigger: Value,
     pub destination: ScheduleDestination,
     pub agent_config_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_role_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_role_snapshot: Option<Value>,
     pub definition_fingerprint: String,
     pub elevated_permissions: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -893,6 +897,19 @@ pub struct DataPlaneSyncResult {
     pub payload: Option<DataPlaneDelta>,
 }
 
+/// Result of [`DataPlaneSyncPort::stream_room_delta_wire_chunks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireChunkExportOutcome {
+    /// Implementation does not support direct wire chunk streaming; callers fall back to
+    /// [`DataPlaneSyncPort::export_room_delta`].
+    Unsupported,
+    /// Streamed `chunk_count` wire items (0 when already up-to-date) via the callback.
+    Streamed {
+        server_version: Option<String>,
+        chunk_count: usize,
+    },
+}
+
 /// Deployment type published in machine metadata. It does not confer permissions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -953,6 +970,23 @@ pub struct LoroMetaSessionInfo {
     pub is_archived: bool,
     #[serde(default)]
     pub is_deleted: bool,
+}
+
+/// Active and tombstoned machine-owned sessions collected from a single Meta scan.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MachineSessionLifecycleScan {
+    pub active: Vec<LoroMetaSessionInfo>,
+    pub tombstoned: Vec<LoroMetaSessionInfo>,
+}
+
+/// Slim PR-polling projection for one active, non-archived, machine-owned session in Meta.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachinePrPollSessionMeta {
+    pub session_id: SessionId,
+    pub owner_user_id: UserId,
+    pub linked_pull_requests: Vec<SessionPullRequestLink>,
+    pub unlinked_pr_keys: std::collections::BTreeSet<String>,
+    pub pr_link_raw_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1382,6 +1416,25 @@ pub trait DataPlaneSyncPort: Send + Sync {
         have_version: Option<&str>,
     ) -> PortResult<DataPlaneSyncResult>;
 
+    /// Optional low-memory path that streams outbound wire items directly as bounded
+    /// raw JSON/binary chunks to `on_chunk` without materializing a `serde_json::Value`
+    /// tree or holding all chunks in memory simultaneously.
+    ///
+    /// `max_chunk_bytes` is a soft chunking target rather than a hard ceiling: a chunk
+    /// is flushed before appending an entry that would push it over `max_chunk_bytes`,
+    /// while any single valid record larger than `max_chunk_bytes` is emitted intact in
+    /// its own 1-entry chunk and is never truncated or dropped.
+    fn stream_room_delta_wire_chunks(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _have_version: Option<&str>,
+        _max_chunk_bytes: usize,
+        _on_chunk: &mut dyn FnMut(Vec<u8>) -> PortResult<()>,
+    ) -> PortResult<WireChunkExportOutcome> {
+        Ok(WireChunkExportOutcome::Unsupported)
+    }
+
     fn import_room_delta(
         &self,
         workspace_id: &WorkspaceId,
@@ -1396,6 +1449,23 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _payloads: &[DataPlaneDelta],
     ) -> PortResult<Option<String>> {
         Ok(have_version.map(str::to_string))
+    }
+
+    /// Imports one remote delta and merges its version vector into `have_version`
+    /// in a single pass so large snapshots are neither cloned nor decoded twice.
+    fn import_room_delta_and_merge_version(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        have_version: Option<&str>,
+        payload: DataPlaneDelta,
+    ) -> PortResult<Option<String>> {
+        let delta_for_merge = payload.clone();
+        drop(self.import_room_delta(workspace_id, room, payload)?);
+        Ok(self
+            .merge_imported_delta_versions(room, have_version, &[delta_for_merge])
+            .ok()
+            .flatten())
     }
 
     fn flock_get_value(
@@ -1660,6 +1730,32 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(LoroSessionControlSnapshot::default())
     }
 
+    /// Publish a targeted, non-pausing cancellation only while the admitted
+    /// input is still ready and the observed control has not been superseded.
+    fn interrupt_queued_turn(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _user_turn_id: &str,
+        _assistant_turn_id: &str,
+        _previous_request_id: Option<&str>,
+        _request_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    /// Atomically publish a diff summary only while the owner metadata still matches.
+    /// Unsupported writers must skip the refresh instead of replacing a stale projectRun.
+    fn compare_and_update_diff_stats(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _expected: &serde_json::Map<String, Value>,
+        _fields: &std::collections::BTreeMap<String, Value>,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
     fn update_loro_session_meta_fields(
         &self,
         _workspace_id: &WorkspaceId,
@@ -1745,6 +1841,29 @@ pub trait DataPlaneSyncPort: Send + Sync {
             .into_iter()
             .rev()
             .find(|entry| entry["id"] == turn_id))
+    }
+
+    /// Try a single live scan. False means the caller must discard every
+    /// provisional row and switch to an immutable snapshot.
+    fn try_visit_live_sessions(
+        &self,
+        workspace_id: &WorkspaceId,
+        visit: &mut dyn FnMut(&str, &serde_json::Map<String, Value>),
+    ) -> PortResult<bool> {
+        self.visit_workspace_session_meta_fields(workspace_id, visit)?;
+        Ok(true)
+    }
+
+    /// Visit active sessions from one read snapshot. Discard collected results on error.
+    fn visit_workspace_session_meta_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+        visit: &mut dyn FnMut(&str, &serde_json::Map<String, Value>),
+    ) -> PortResult<()> {
+        for (id, fields) in self.list_workspace_session_meta_fields(workspace_id)? {
+            visit(&id, &fields);
+        }
+        Ok(())
     }
 
     fn list_workspace_session_meta_fields(
@@ -2073,6 +2192,35 @@ pub trait DataPlaneSyncPort: Send + Sync {
             is_roost,
         })
     }
+
+    /// Scans active and tombstoned sessions owned by `machine_id` in one pass when supported.
+    fn scan_machine_session_lifecycle(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Option<MachineSessionLifecycleScan>> {
+        Ok(None)
+    }
+
+    /// Non-deleted, active direct children owned by the specified machine, including archives.
+    /// None means this adapter requires the full metadata fallback for diff aggregation.
+    fn list_diff_children(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+        _owner: &str,
+    ) -> PortResult<Option<Vec<SessionId>>> {
+        Ok(None)
+    }
+
+    /// Lists slim PR-polling metadata for active, non-archived sessions owned by `machine_id`.
+    fn list_machine_pr_poll_sessions(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Option<Vec<MachinePrPollSessionMeta>>> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2119,6 +2267,8 @@ pub struct RemoteSyncContext {
     pub session_control: Option<SessionControl>,
     pub preview_control: Option<PreviewControl>,
     pub provider_check: Option<ProviderCheck>,
+    pub code_collab_rpc: Option<Arc<dyn crate::CodeCollabRpcPort>>,
+    pub code_collab_streams_auth: Option<Arc<dyn crate::CodeCollabV3StreamsAuthPort>>,
     pub data_dir: std::path::PathBuf,
     pub machine_id: String,
     pub default_machine_name: String,
@@ -2244,6 +2394,14 @@ pub trait RemoteSyncHandle: DataPlanePushSink {
 }
 
 pub trait RemoteSyncBridge: Send + Sync {
+    /// Connected bridges may verify Session access. Writes require explicit Host opt-in.
+    fn code_collab_streams_auth(
+        &self,
+        _writes_enabled: bool,
+    ) -> Option<Arc<dyn crate::CodeCollabV3StreamsAuthPort>> {
+        None
+    }
+
     fn bootstrap_catalog(
         &self,
         data_dir: &Path,

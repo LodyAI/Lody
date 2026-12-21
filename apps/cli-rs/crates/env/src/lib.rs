@@ -32,7 +32,10 @@ pub mod keys {
     pub const LODY_ELECTRON_SESSION_TOKEN: &str = "LODY_ELECTRON_SESSION_TOKEN";
     pub const LODY_AUTH_SITE_URL: &str = "LODY_AUTH_SITE_URL";
     pub const LODY_SERVER_URL: &str = "LODY_SERVER_URL";
+    pub const LODY_CODE_COLLAB_V3_STREAMS_SAVE: &str = "LODY_CODE_COLLAB_V3_STREAMS_SAVE";
+    pub const LODY_CODE_COLLAB_V3_STREAMS_READ: &str = "LODY_CODE_COLLAB_V3_STREAMS_READ";
     pub const LODY_LORO_STREAMS_WS_ENABLED: &str = "LODY_LORO_STREAMS_WS_ENABLED";
+    pub const LODY_LORO_WASM_MAX_HEAP_MB: &str = "LODY_LORO_WASM_MAX_HEAP_MB";
     pub const LODY_MCP_HTTP_DISABLED: &str = "LODY_MCP_HTTP_DISABLED";
     pub const LODY_MCP_SOCKET_PATH: &str = "LODY_MCP_SOCKET_PATH";
     pub const LODY_MCP_SESSION_ID: &str = "LODY_MCP_SESSION_ID";
@@ -238,6 +241,29 @@ pub fn electron_session_token() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Explicit data directory and credential locations excluded from remote file listings.
+pub fn remote_sensitive_paths() -> (Option<PathBuf>, Vec<PathBuf>) {
+    const VARS: &[&str] = &[
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONFIG_FILE",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "KUBECONFIG",
+        "DOCKER_CONFIG",
+        "GNUPGHOME",
+        "SOPS_AGE_KEY_FILE",
+        "GH_CONFIG_DIR",
+        "PI_CODING_AGENT_DIR",
+    ];
+    let data_dir = std::env::var_os(keys::LODY_DATA_DIR)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut paths = Vec::new();
+    for value in VARS.iter().filter_map(std::env::var_os) {
+        paths.extend(std::env::split_paths(&value).filter(|p| !p.as_os_str().is_empty()));
+    }
+    (data_dir, paths)
+}
+
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var(keys::HOME)
         .or_else(|_| std::env::var(keys::USERPROFILE))
@@ -267,6 +293,7 @@ pub struct HostEnv {
     pub auth_site_url: Option<String>,
     pub server_url: Option<String>,
     pub loro_streams_ws_enabled: bool,
+    pub loro_max_heap_mb: Option<u64>,
     pub https_proxy: Option<String>,
     pub no_proxy: Vec<String>,
     pub e2ee_dev_custody: bool,
@@ -309,6 +336,7 @@ impl std::fmt::Debug for HostEnv {
             .field("auth_site_url", &self.auth_site_url)
             .field("server_url", &self.server_url)
             .field("loro_streams_ws_enabled", &self.loro_streams_ws_enabled)
+            .field("loro_max_heap_mb", &self.loro_max_heap_mb)
             .field("https_proxy", &self.https_proxy)
             .field("no_proxy", &self.no_proxy)
             .field("e2ee_dev_custody", &self.e2ee_dev_custody)
@@ -398,6 +426,8 @@ impl HostEnv {
         let loro_streams_ws_enabled = trimmed(keys::LODY_LORO_STREAMS_WS_ENABLED)
             .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
             .unwrap_or(true);
+        let loro_max_heap_mb =
+            trimmed(keys::LODY_LORO_WASM_MAX_HEAP_MB).and_then(|v| v.parse::<u64>().ok());
         let e2ee_dev_custody = trimmed(keys::LODY_E2EE_DEV_CUSTODY)
             .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
         let e2ee_offer_env = trimmed(keys::LODY_E2EE_OFFER);
@@ -467,6 +497,7 @@ impl HostEnv {
             auth_site_url,
             server_url,
             loro_streams_ws_enabled,
+            loro_max_heap_mb,
             https_proxy,
             no_proxy,
             e2ee_dev_custody,
@@ -787,6 +818,48 @@ impl RuntimeTestEnv {
     }
 }
 
+/// Opt-in settings for the connected daemon Meta pressure benchmark.
+pub struct MetaPressureEnv {
+    pub sessions: usize,
+    pub updates: usize,
+    pub daemon_bin: Option<PathBuf>,
+    pub scripted_acp_bin: Option<PathBuf>,
+    pub enforce: bool,
+    pub max_cpu_ms: Option<u64>,
+}
+
+impl MetaPressureEnv {
+    pub fn from_process() -> Self {
+        let number = |key: &str| {
+            std::env::var_os(key).map(|raw| {
+                raw.to_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or_else(|| panic!("invalid {key}"))
+            })
+        };
+        let sessions = number("BENCH_SESSIONS").unwrap_or(4000);
+        let updates = number("BENCH_UPDATES").unwrap_or(12);
+        assert!(
+            (1..=50_000).contains(&sessions),
+            "BENCH_SESSIONS must be in 1..=50000"
+        );
+        assert!(
+            (1..=sessions).contains(&updates),
+            "BENCH_UPDATES must be in 1..=BENCH_SESSIONS"
+        );
+        let enforce = number("BENCH_ENFORCE").unwrap_or(0);
+        assert!(enforce <= 1, "BENCH_ENFORCE must be 0 or 1");
+        Self {
+            sessions: sessions as usize,
+            updates: updates as usize,
+            daemon_bin: std::env::var_os("BENCH_DAEMON_BIN").map(PathBuf::from),
+            scripted_acp_bin: std::env::var_os("BENCH_SCRIPTED_ACP_BIN").map(PathBuf::from),
+            enforce: enforce == 1,
+            max_cpu_ms: number("BENCH_MAX_CPU_MS"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConformanceEnv {
     pub single_bin: Option<String>,
@@ -891,6 +964,22 @@ impl TonboHoldEnv {
     }
 }
 
+/// Ordinary remote reads default on. An explicit value other than 1 disables them.
+pub fn code_collab_v3_streams_read_enabled() -> bool {
+    streams_read_enabled(std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_READ).as_deref())
+}
+
+fn streams_read_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v == "1")
+}
+
+/// Saves additionally require an explicit opt-in on a read-enabled host.
+pub fn code_collab_v3_streams_save_enabled() -> bool {
+    code_collab_v3_streams_read_enabled()
+        && std::env::var_os(keys::LODY_CODE_COLLAB_V3_STREAMS_SAVE).as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+}
+
 /// Managed hosts opt in explicitly. A cloud account or a Tonbo socket alone is insufficient.
 pub fn is_managed_cloud_host() -> bool {
     managed_cloud_host(std::env::var(keys::LODY_MACHINE_HOST_TYPE).ok().as_deref())
@@ -944,6 +1033,15 @@ pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_streams_reads_default_on_but_respect_explicit_disable() {
+        assert!(streams_read_enabled(None));
+        assert!(streams_read_enabled(Some("1".as_ref())));
+        for value in ["0", "", " 1", "true", "invalid"] {
+            assert!(!streams_read_enabled(Some(value.as_ref())));
+        }
+    }
 
     #[test]
     fn managed_cloud_host_requires_explicit_ts_compatible_opt_in() {

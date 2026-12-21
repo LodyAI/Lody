@@ -29,7 +29,16 @@ use std::time::Duration;
 
 impl LoroSessionRunner {
     pub(crate) fn with_data_dir(mut self, data_dir: Option<PathBuf>) -> Self {
+        self.diff_stats.set_data_dir(data_dir.clone());
         self.data_dir = data_dir;
+        self
+    }
+
+    pub(crate) fn with_diff_stats(
+        mut self,
+        diff_stats: Arc<crate::turn_diff_stats::DiffStatsCoordinator>,
+    ) -> Self {
+        self.diff_stats = diff_stats;
         self
     }
 
@@ -454,6 +463,7 @@ impl LoroSessionRunner {
 
     pub(crate) async fn shutdown(&self) {
         self.shutdown_token.cancel();
+        self.diff_stats.cancel_all();
         *self.settlement_hook.write() = None;
         let slots: Vec<(WorkspaceId, String, Arc<Mutex<SessionSlot>>)> = {
             let map = self.slots.lock();

@@ -1602,6 +1602,8 @@ export class LodyFleet {
           resolveStandalonePluginOperation: this.resolveStandalonePluginOperation,
           logger: workspaceLogger,
           localPlugin: workspace.id === this.pluginWorkspaceId ? () => this.plugins : undefined,
+          enableLocalPlugin:
+            workspace.contentMode !== 'e2ee' && workspace.id !== this.pluginWorkspaceId,
           onEncryptedAuthorityConfirmed: (startedAt) =>
             this.confirmEncryptedAuthority(workspace.id, startedAt),
           onEncryptedWindowNotice: (active, window) => {

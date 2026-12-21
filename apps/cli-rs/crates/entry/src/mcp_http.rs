@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -439,7 +439,7 @@ fn builtin_mcp_tool_definitions() -> Value {
             "annotations": {"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false},
             "inputSchema": {
                 "type": "object",
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "required": [],
                 "additionalProperties": false,
                 "properties": {
                     "command": {"description":"Command name; omit for the command index.","type":"string","minLength":1,"maxLength":100},
@@ -545,6 +545,7 @@ fn builtin_mcp_tool_definitions() -> Value {
             "description": "Discover this Session/worktree mode and available machine, project and agent configuration choices.",
             "inputSchema": {
                 "type": "object",
+                "required": [],
                 "additionalProperties": false,
                 "properties": {
                     "machineId": {"description":"Optional machine id to filter local projects and agent configs.","type":"string","minLength":1},
@@ -560,6 +561,7 @@ fn builtin_mcp_tool_definitions() -> Value {
             "description": "Delegate work to a new conversation with a chosen machine and shared or isolated code directory.",
             "inputSchema": {
                 "type": "object",
+                "required": [],
                 "additionalProperties": false,
                 "properties": {
                     "attachments": {"description":"Caller-machine files; absolute or session-workspace-relative paths. Uploaded as target input.","maxItems":8,"type":"array","items":{"type":"string","minLength":1}},
@@ -592,21 +594,22 @@ fn builtin_mcp_tool_definitions() -> Value {
         {
             "name": "lody_session_chat",
             "title": "Send a prompt to a Lody session",
-            "description": "Send work to an existing conversation; queues behind active turns by default, or steers with deliveryMode=\"steer\".",
+            "description": "Send work to an existing conversation. Queue by default, steer, or explicitly interrupt the active turn.",
             "inputSchema": {
                 "type": "object",
+                "required": [],
                 "additionalProperties": false,
                 "properties": {
                     "mcpServerIds": {"description":"Workspace MCP ids for this turn. Omit for project defaults on create or the target conversation selection on chat; [] selects none.","maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},
-                    "deliveryMode": {"description":"queue (default): safely wait behind any active turn without interrupting it. steer: redirect a busy target active turn immediately when supported.","type":"string","enum":["queue","steer"]},
+                    "deliveryMode": {"description":"queue (default) waits. steer redirects a supported active turn. interrupt queues first and explicitly requests a stop of the observed turn.","type":"string","enum":["queue","steer","interrupt"]},
                     "operationId": {"description":"Caller-chosen durable Operation id. Required unless using the temporary wait=true compatibility adapter.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9._-]+$"},
                     "deadlineSeconds": {"type":"integer","minimum":60,"maximum":604800},
                     "sessionId": {"description":"Target session ID, @mention, lody:// link, or ID prefix (single mode).","type":"string","minLength":1},
                     "prompt": {"description":"User prompt; optional with attachments.","type":"string"},
                     "quotes": {"description":"Messages to quote verbatim, e.g. the human instruction you are relaying. Lody appends each original text with its recorded author; sessionId defaults to the current Session. An unreadable message is marked unverified instead of failing the chat.","maxItems":3,"type":"array","items":{"type":"object","properties":{"sessionId":{"type":"string","minLength":1},"messageId":{"type":"string","minLength":1}},"required":["messageId"],"additionalProperties":false}},
                     "attachments": {"description":"Caller-machine files; absolute or session-workspace-relative paths. Uploaded as target input.","maxItems":8,"type":"array","items":{"type":"string","minLength":1}},
-                    "defaults": {"description":"Batch mode: item defaults; items override fields shallowly.","type":"object","properties":{"mcpServerIds":{"maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},"deliveryMode":{"type":"string","enum":["queue","steer"]},"sessionId":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},"label":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false},
-                    "items": {"description":"Batch mode: 1-20 chats in one Operation; only operationId, deadlineSeconds and defaults may accompany it. Keep per-item prompts concise; send long custom prompts one call each or in small batches.","maxItems":20,"type":"array","items":{"type":"object","properties":{"mcpServerIds":{"maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},"deliveryMode":{"type":"string","enum":["queue","steer"]},"sessionId":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},"label":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false}}
+                    "defaults": {"description":"Batch mode: item defaults; items override fields shallowly.","type":"object","properties":{"mcpServerIds":{"maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},"deliveryMode":{"type":"string","enum":["queue","steer","interrupt"]},"sessionId":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},"label":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false},
+                    "items": {"description":"Batch mode: 1-20 chats in one Operation; only operationId, deadlineSeconds and defaults may accompany it. Keep per-item prompts concise; send long custom prompts one call each or in small batches.","maxItems":20,"type":"array","items":{"type":"object","properties":{"mcpServerIds":{"maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},"deliveryMode":{"type":"string","enum":["queue","steer","interrupt"]},"sessionId":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},"label":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false}}
                 }
             }
         },
@@ -689,6 +692,7 @@ fn builtin_mcp_tool_definitions() -> Value {
             "annotations": {"readOnlyHint":true},
             "inputSchema": {
                 "type": "object",
+                "required": [],
                 "additionalProperties": false,
                 "properties": {
                     "query": {"type":"string","minLength":1,"maxLength":200},
@@ -730,6 +734,7 @@ fn builtin_mcp_tool_definitions() -> Value {
             "annotations": {"readOnlyHint":true},
             "inputSchema": {
                 "type": "object",
+                "required": [],
                 "additionalProperties": false,
                 "properties": {
                     "sessionId": {"description":"Target session ID, @mention, ID prefix, or current. Defaults to current. Also accepts a full lody://session/<sessionId>?workspace=<workspaceId> link (workspace must match this tool context), or a legacy session:// URI.","type":"string","minLength":1},
@@ -911,6 +916,135 @@ fn validate_schedule_target(raw: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+static BUILTIN_TOOL_SCHEMAS: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
+    builtin_mcp_tool_definitions()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| {
+            let name = tool.get("name").and_then(Value::as_str)?.to_owned();
+            let schema = tool.get("inputSchema")?.clone();
+            Some((name, schema))
+        })
+        .collect()
+});
+
+fn schema_allows_null(schema: &Value) -> bool {
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    if obj.get("type").is_some_and(|t| {
+        t.as_str() == Some("null")
+            || t.as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("null")))
+    }) {
+        return true;
+    }
+    if obj.get("const").is_some_and(Value::is_null)
+        || obj
+            .get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(Value::is_null))
+    {
+        return true;
+    }
+    ["anyOf", "oneOf"].iter().any(|key| {
+        obj.get(*key)
+            .and_then(Value::as_array)
+            .is_some_and(|branches| branches.iter().any(schema_allows_null))
+    })
+}
+
+fn matching_union_branch<'a>(
+    schema: &'a serde_json::Map<String, Value>,
+    value: &serde_json::Map<String, Value>,
+) -> Option<&'a Value> {
+    let branches = schema
+        .get("oneOf")
+        .or_else(|| schema.get("anyOf"))
+        .and_then(Value::as_array)?;
+    let mut matched = branches.iter().filter(|branch| {
+        let Some(props) = branch.get("properties").and_then(Value::as_object) else {
+            return false;
+        };
+        let mut has_const = false;
+        for (key, prop) in props {
+            if let Some(expected) = prop.get("const") {
+                has_const = true;
+                if value.get(key) != Some(expected) {
+                    return false;
+                }
+            }
+        }
+        has_const
+    });
+    let first = matched.next()?;
+    if matched.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+fn strip_optional_nulls_by_schema(schema: &Value, value: &Value) -> Value {
+    match value {
+        Value::Array(items) => {
+            let Some(item_schema) = schema.get("items").filter(|s| s.is_object()) else {
+                return value.clone();
+            };
+            Value::Array(
+                items
+                    .iter()
+                    .map(|item| strip_optional_nulls_by_schema(item_schema, item))
+                    .collect(),
+            )
+        }
+        Value::Object(map) => {
+            let Some(schema_obj) = schema.as_object() else {
+                return value.clone();
+            };
+            if let Some(branch) = matching_union_branch(schema_obj, map) {
+                return strip_optional_nulls_by_schema(branch, value);
+            }
+            let Some(props) = schema_obj.get("properties").and_then(Value::as_object) else {
+                return value.clone();
+            };
+            let required: HashSet<&str> = schema_obj
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (key, entry) in map {
+                let Some(prop_schema) = props.get(key) else {
+                    out.insert(key.clone(), entry.clone());
+                    continue;
+                };
+                if entry.is_null()
+                    && !required.contains(key.as_str())
+                    && !schema_allows_null(prop_schema)
+                {
+                    continue;
+                }
+                out.insert(
+                    key.clone(),
+                    strip_optional_nulls_by_schema(prop_schema, entry),
+                );
+            }
+            Value::Object(out)
+        }
+        _ => value.clone(),
+    }
+}
+
+fn normalize_tool_args(tool_name: &str, args: &Value) -> Value {
+    match BUILTIN_TOOL_SCHEMAS.get(tool_name) {
+        Some(schema) => strip_optional_nulls_by_schema(schema, args),
+        None => args.clone(),
+    }
+}
+
 async fn execute_tool_call(
     st: &McpDispatcher,
     ctx: &McpRequestContext,
@@ -918,6 +1052,8 @@ async fn execute_tool_call(
     tool_name: &str,
     args: &Value,
 ) -> Value {
+    let normalized = normalize_tool_args(tool_name, args);
+    let args = &normalized;
     if let VerifiedPrincipal::AgentSession {
         workspace_id: p_ws,
         session_id: p_sid,
@@ -2082,6 +2218,25 @@ mod tests {
     use lody_app::{ClockPort, SequentialIdGenerator, VirtualClock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn chat_discovery_offers_interrupt_in_single_and_batch_requests() {
+        let chat = builtin_tool_definitions()
+            .iter()
+            .find(|tool| tool["name"] == "lody_session_chat")
+            .unwrap();
+        let properties = &chat["inputSchema"]["properties"];
+        for scope in [
+            properties,
+            &properties["defaults"]["properties"],
+            &properties["items"]["items"]["properties"],
+        ] {
+            assert_eq!(
+                scope["deliveryMode"]["enum"],
+                json!(["queue", "steer", "interrupt"])
+            );
+        }
+    }
+
     struct RecordingMcpAppService {
         ids: Arc<SequentialIdGenerator>,
         clock: Arc<VirtualClock>,
@@ -2669,5 +2824,169 @@ mod tests {
 
         shutdown.cancel();
         task.await.expect("mcp task join");
+    }
+
+    #[test]
+    fn builtin_tools_publish_explicit_required_without_dollar_schema_and_include_chat_interrupt() {
+        let tools = builtin_mcp_tool_definitions();
+        let list = tools.as_array().expect("builtin_tools array");
+        for tool in list {
+            let name = tool["name"].as_str().expect("tool name");
+            let schema = &tool["inputSchema"];
+            assert!(
+                schema.get("required").and_then(Value::as_array).is_some(),
+                "{name}.inputSchema must declare an explicit required array"
+            );
+            assert!(
+                schema.get("$schema").is_none(),
+                "{name}.inputSchema must not expose $schema"
+            );
+        }
+        for all_optional in [
+            "lody_help",
+            "lody_session_create_options",
+            "lody_session_create",
+            "lody_session_chat",
+            "lody_session_list",
+            "lody_session_history",
+        ] {
+            let tool = list
+                .iter()
+                .find(|t| t["name"] == all_optional)
+                .unwrap_or_else(|| panic!("missing tool {all_optional}"));
+            assert_eq!(tool["inputSchema"]["required"], json!([]));
+        }
+        let chat = list
+            .iter()
+            .find(|t| t["name"] == "lody_session_chat")
+            .expect("lody_session_chat");
+        let expected_modes = json!(["queue", "steer", "interrupt"]);
+        assert_eq!(
+            chat["inputSchema"]["properties"]["deliveryMode"]["enum"],
+            expected_modes
+        );
+        assert_eq!(
+            chat["inputSchema"]["properties"]["defaults"]["properties"]["deliveryMode"]["enum"],
+            expected_modes
+        );
+        assert_eq!(
+            chat["inputSchema"]["properties"]["items"]["items"]["properties"]["deliveryMode"]["enum"],
+            expected_modes
+        );
+    }
+
+    #[test]
+    fn optional_null_normalization_unblocks_strict_clients_without_dropping_nullable_or_strict_checks()
+     {
+        // lody_help accepts explicit null on optional fields while keeping mutual-exclusion and unknown-key errors.
+        let index = crate::mcp_skills::handle_lody_help_enhanced(&json!({
+            "command": null,
+            "action": null,
+            "detail": null,
+            "section": null
+        }));
+        assert_ne!(index["isError"], true);
+        let full = crate::mcp_skills::handle_lody_help_enhanced(&json!({
+            "command": "lody_session_chat",
+            "action": null,
+            "detail": "full",
+            "section": null
+        }));
+        assert_ne!(full["isError"], true);
+        let batch = crate::mcp_skills::handle_lody_help_enhanced(&json!({
+            "command": "lody_session_chat",
+            "action": null,
+            "detail": null,
+            "section": "batch"
+        }));
+        assert_ne!(batch["isError"], true);
+        let conflict = crate::mcp_skills::handle_lody_help_enhanced(&json!({
+            "command": "lody_session_chat",
+            "detail": "full",
+            "section": "batch"
+        }));
+        assert_eq!(conflict["isError"], true);
+        assert_eq!(
+            conflict["content"][0]["text"],
+            "Pass detail or section, not both."
+        );
+        let unknown = crate::mcp_skills::handle_lody_help_enhanced(&json!({
+            "command": "lody_session_chat",
+            "extra": null
+        }));
+        assert_eq!(unknown["isError"], true);
+
+        // lody_session_chat strips optional nulls across top-level and nested item objects, preserving unknown keys.
+        let chat_single = normalize_tool_args(
+            "lody_session_chat",
+            &json!({
+                "operationId": "op-1",
+                "sessionId": "sess-1",
+                "prompt": "hi",
+                "deliveryMode": null,
+                "items": null,
+                "defaults": null,
+                "quotes": null,
+                "attachments": null,
+                "unknownKey": null
+            }),
+        );
+        assert_eq!(
+            chat_single,
+            json!({
+                "operationId": "op-1",
+                "sessionId": "sess-1",
+                "prompt": "hi",
+                "unknownKey": null
+            })
+        );
+
+        let chat_batch = normalize_tool_args(
+            "lody_session_chat",
+            &json!({
+                "operationId": "op-2",
+                "sessionId": null,
+                "prompt": null,
+                "defaults": null,
+                "items": [{ "sessionId": "sess-1", "prompt": "hi", "label": null, "deliveryMode": null }]
+            }),
+        );
+        assert_eq!(
+            chat_batch,
+            json!({
+                "operationId": "op-2",
+                "items": [{ "sessionId": "sess-1", "prompt": "hi" }]
+            })
+        );
+
+        // Explicitly nullable fields (`cursor: null`) and required non-nullable fields (`sessionId: null`) stay intact.
+        let list_args = normalize_tool_args(
+            "lody_session_list",
+            &json!({ "cursor": null, "query": null }),
+        );
+        assert_eq!(list_args, json!({ "cursor": null }));
+
+        let cancel_args = normalize_tool_args("lody_session_cancel", &json!({ "sessionId": null }));
+        assert_eq!(cancel_args, json!({ "sessionId": null }));
+
+        // Discriminated union branches strip optional nulls on the matched branch (`workContext.branch: null`).
+        let create_args = normalize_tool_args(
+            "lody_session_create",
+            &json!({
+                "operationId": "op-3",
+                "prompt": "hi",
+                "workContext": { "kind": "github", "repo": "owner/repo", "branch": null },
+                "items": null,
+                "defaults": null
+            }),
+        );
+        assert_eq!(
+            create_args,
+            json!({
+                "operationId": "op-3",
+                "prompt": "hi",
+                "workContext": { "kind": "github", "repo": "owner/repo" }
+            })
+        );
     }
 }

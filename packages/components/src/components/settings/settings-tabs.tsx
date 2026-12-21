@@ -355,6 +355,7 @@ export function useVisibleSettingsTabs(): SettingsTabConfig[] {
       (!tab.botMode || botModeEnabled) &&
       (!tab.workspaceBundleHost || Boolean(getIpcServices()?.workspaceBundle)) &&
       (!tab.encryptedWorkspace || encrypted) &&
+      (tab.id !== 'data' || !encrypted) &&
       (tab.id !== 'prompt-shortcuts' || shortcutsAllowed) &&
       (tab.id !== 'shares' || sharingAllowed)
   );

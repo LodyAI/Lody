@@ -1,3 +1,4 @@
+import { leaseMetaPeer, destroyWorkspaceRepo } from '@lody/shared/meta-peer-lease';
 import { cliStreamsHost } from '@/utils/streams-attribution';
 import { streamsClientHeader } from '@lody/shared/streams-attribution';
 import type { PluginRuntime } from '../../plugins/plugin-runtime';
@@ -202,6 +203,7 @@ import type { RateLimit } from 'acp-extension-core';
 import type { RemoteCursorStore } from '@loro-dev/streams-crdt';
 import {
   createCliSqliteRepoStore,
+  cliMetaPeers,
   getLoroRepoStorageBaseDir,
   hasPersistedCatalogRemoteState,
   createDocumentRemoteCursorStore,
@@ -2437,6 +2439,7 @@ export class LoroDocumentManager {
       nativeMeta = native?.meta ?? null;
       const repoOptions = {
         storageAdapter: cliSqliteRepoStore.storageAdapter,
+        metaPeerPool: nativeMeta ? undefined : cliMetaPeers(cliSqliteRepoStore.dbPath),
         metaDebounceCommitMs: 0,
         // Session metadata (what lists a Session) must reach disk with its history;
         // loro-repo's default 5 s trailing debounce let a crash drop new Sessions.
@@ -2459,6 +2462,7 @@ export class LoroDocumentManager {
           )
       );
       const createdRepo = repo;
+      if (repoOptions.metaPeerPool) await leaseMetaPeer(createdRepo, repoOptions.metaPeerPool);
       // Cloud replicas catch up through their own Streams cursors. During the
       // rollout pause leave the native outbox and markers intact for recovery.
       // Only local-only workspaces depend on write-back for their latest data.
@@ -2576,7 +2580,7 @@ export class LoroDocumentManager {
       }
       try {
         if (repo) {
-          await repo.destroy();
+          await destroyWorkspaceRepo(repo);
           await nativeMeta?.close();
         } else {
           await nativeMeta?.close();
@@ -3445,7 +3449,7 @@ export class LoroDocumentManager {
 
   private async destroyRepo(options: { fast?: boolean }): Promise<void> {
     const nativeMeta = this.nativeMeta;
-    const repoDestroyPromise = this.repo.destroy().finally(() =>
+    const repoDestroyPromise = destroyWorkspaceRepo(this.repo).finally(() =>
       nativeMeta?.close().catch((error: unknown) => {
         this.logger.debug(
           `[${this.workspaceId}] Native Meta observation release failed: ${formatErrorMessage(error)}`

@@ -158,7 +158,99 @@ export function eagerInputJsonSchema(schema: JsonSchemaNode): JsonSchemaNode {
       eager[key] = value.filter((name) => typeof name !== 'string' || !legacy.has(name));
     } else eager[key] = withoutDescriptions(withoutLodyKeywords(value));
   }
+  if (eager.type === 'object' && !Array.isArray(eager.required)) {
+    eager.required = [];
+  }
   return eager;
+}
+
+const schemaAllowsNull = (node: unknown): boolean => {
+  if (!isJsonSchemaNode(node)) return false;
+  if (node.type === 'null' || (Array.isArray(node.type) && node.type.includes('null'))) return true;
+  if (node.const === null || (Array.isArray(node.enum) && node.enum.includes(null))) return true;
+  return (
+    (Array.isArray(node.anyOf) && node.anyOf.some(schemaAllowsNull)) ||
+    (Array.isArray(node.oneOf) && node.oneOf.some(schemaAllowsNull))
+  );
+};
+
+const matchingUnionBranch = (
+  node: JsonSchemaNode,
+  value: JsonSchemaNode
+): JsonSchemaNode | undefined => {
+  const branches = Array.isArray(node.oneOf)
+    ? node.oneOf
+    : Array.isArray(node.anyOf)
+      ? node.anyOf
+      : undefined;
+  if (!branches) return undefined;
+  const matched = branches.filter((branch): branch is JsonSchemaNode => {
+    if (!isJsonSchemaNode(branch) || !isJsonSchemaNode(branch.properties)) return false;
+    const constFields = Object.entries(branch.properties).filter(
+      ([, prop]) => isJsonSchemaNode(prop) && prop.const !== undefined
+    );
+    return (
+      constFields.length > 0 &&
+      constFields.every(([key, prop]) => value[key] === (prop as JsonSchemaNode).const)
+    );
+  });
+  return matched.length === 1 ? matched[0] : undefined;
+};
+
+function stripNullsBySchema(schema: unknown, value: unknown): unknown {
+  if (Array.isArray(value)) {
+    if (!isJsonSchemaNode(schema) || !isJsonSchemaNode(schema.items)) return value;
+    return value.map((item) => stripNullsBySchema(schema.items, item));
+  }
+  if (!isJsonSchemaNode(value) || !isJsonSchemaNode(schema)) return value;
+  const branch = matchingUnionBranch(schema, value);
+  if (branch) return stripNullsBySchema(branch, value);
+  if (!isJsonSchemaNode(schema.properties)) return value;
+  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+  const normalized: JsonSchemaNode = {};
+  for (const [key, entry] of Object.entries(value)) {
+    const property = Object.hasOwn(schema.properties, key) ? schema.properties[key] : undefined;
+    if (property === undefined) {
+      normalized[key] = entry;
+      continue;
+    }
+    if (entry === null && !required.has(key) && !schemaAllowsNull(property)) continue;
+    normalized[key] = stripNullsBySchema(property, entry);
+  }
+  return normalized;
+}
+
+const cachedInputJsonSchemas = new WeakMap<z.ZodObject, JsonSchemaNode>();
+const inputJsonSchemaOf = (schema: z.ZodObject): JsonSchemaNode => {
+  let cached = cachedInputJsonSchemas.get(schema);
+  if (!cached) {
+    cached = z.toJSONSchema(schema, { io: 'input' }) as JsonSchemaNode;
+    cachedInputJsonSchemas.set(schema, cached);
+  }
+  return cached;
+};
+
+/**
+ * Strip explicit `null` values from declared optional, non-nullable fields so clients
+ * that emit every schema property (e.g. strict-mode tool adapters) still succeed without
+ * relaxing unknown-key, required-field, or explicitly nullable (`cursor`, `displayWidth`,
+ * `parentConversationId`) validation.
+ */
+export function normalizeToolInput(
+  schema: z.ZodObject,
+  value: unknown,
+  actions?: Record<string, LodyToolAction>
+): unknown {
+  const stripped = stripNullsBySchema(inputJsonSchemaOf(schema), value);
+  if (!actions || !isJsonSchemaNode(stripped)) return stripped;
+  const actionName = actionOfCall(actions, stripped);
+  if (!actionName || !isJsonSchemaNode(stripped.arguments)) return stripped;
+  const actionEntry = actions[actionName];
+  if (!actionEntry) return stripped;
+  return {
+    ...stripped,
+    arguments: stripNullsBySchema(inputJsonSchemaOf(actionEntry.inputSchema), stripped.arguments),
+  };
 }
 
 /** The SDK validates before callbacks; preserve the validator and append a recovery hint to issues. */
@@ -166,29 +258,32 @@ function inputWithHelp<T extends z.ZodObject>(
   schema: T,
   name: string,
   actions: Record<string, LodyToolAction> | undefined,
-  exemptFromHelp?: boolean
+  options?: { exemptFromHelp?: boolean; includeHelpReminder?: boolean }
 ): StandardSchemaWithJSON<
   StandardSchemaWithJSON.InferInput<T>,
   StandardSchemaWithJSON.InferOutput<T>
 > {
+  const exemptFromHelp = options?.exemptFromHelp ?? false;
+  const includeHelpReminder = !exemptFromHelp && (options?.includeHelpReminder ?? true);
   const standard = schema['~standard'];
   return {
     '~standard': {
       ...standard,
       jsonSchema: {
-        input: (options) =>
+        input: (jsonOptions) =>
           exemptFromHelp
-            ? standard.jsonSchema.input(options)
-            : eagerInputJsonSchema(standard.jsonSchema.input(options)),
-        output: (options) => standard.jsonSchema.output(options),
+            ? standard.jsonSchema.input(jsonOptions)
+            : eagerInputJsonSchema(standard.jsonSchema.input(jsonOptions)),
+        output: (jsonOptions) => standard.jsonSchema.output(jsonOptions),
       },
-      validate: async (value, options) => {
-        const result = await standard.validate(value, options);
-        return result.issues && !exemptFromHelp
+      validate: async (value, validateOptions) => {
+        const normalized = normalizeToolInput(schema, value, actions);
+        const result = await standard.validate(normalized, validateOptions);
+        return result.issues && includeHelpReminder
           ? {
               issues: [
                 ...result.issues,
-                { message: commandHelpReminder(name, actionOfCall(actions, value)) },
+                { message: commandHelpReminder(name, actionOfCall(actions, normalized)) },
               ],
             }
           : result;
@@ -413,32 +508,36 @@ export function createToolHelpServer(server: McpServer): LodyToolServer {
   const commands = new Map<string, HelpEntry>();
   registrations.set(server, commands);
 
+  const helpInputSchema = z
+    .object({
+      command: z
+        .string()
+        .trim()
+        .min(1)
+        .max(100)
+        .optional()
+        .describe('Command name; omit for the command index.'),
+      action: z
+        .string()
+        .trim()
+        .min(1)
+        .max(100)
+        .optional()
+        .describe('One action of an action tool.'),
+      detail: z.enum(['full']).optional(),
+      section: z.enum(HELP_SECTIONS).optional(),
+    })
+    .strict();
+
   server.registerTool(
     'lody_help',
     {
       title: 'Read Lody command help',
       description:
         'Command semantics on demand; detail:"full" adds the complete signature; section:"batch"/"legacy" read those parts.',
-      inputSchema: z
-        .object({
-          command: z
-            .string()
-            .trim()
-            .min(1)
-            .max(100)
-            .optional()
-            .describe('Command name; omit for the command index.'),
-          action: z
-            .string()
-            .trim()
-            .min(1)
-            .max(100)
-            .optional()
-            .describe('One action of an action tool.'),
-          detail: z.enum(['full']).optional(),
-          section: z.enum(HELP_SECTIONS).optional(),
-        })
-        .strict(),
+      inputSchema: inputWithHelp(helpInputSchema, 'lody_help', undefined, {
+        includeHelpReminder: false,
+      }),
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
     async ({ command, action, detail, section }) => {
@@ -474,7 +573,7 @@ export function createToolHelpServer(server: McpServer): LodyToolServer {
 
   return {
     registerTool(name, { summary, actions, sections, exemptFromHelp, ...config }, callback) {
-      const inputSchema = inputWithHelp(config.inputSchema, name, actions, exemptFromHelp);
+      const inputSchema = inputWithHelp(config.inputSchema, name, actions, { exemptFromHelp });
       const execute: ToolCallback<typeof inputSchema> = async (args, context) => {
         const result = await callback(args, context);
         return !exemptFromHelp && isFailedToolResult(result)

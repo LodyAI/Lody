@@ -26,7 +26,8 @@ import { TODAY_INDENT_PX, type TodayEditorController } from './editor/today-edit
 import { offsetFromPoint } from './editor/caret-geometry';
 import { TodayMention, todayMentionGaps } from './today-session-mention';
 import { findTodayLinks, todayEmbedFor } from './today-links';
-import { TodayImageView } from './today-image-view';
+import { TodayImageView, TodayPendingImageView } from './today-image-view';
+import type { TodayPendingUpload } from './editor/today-image-uploads';
 import {
   TodayCodeBlock,
   TodayTableView,
@@ -521,18 +522,20 @@ function TodayStaticOutline(props: {
     return (
       <div {...stylex.props(styles.outline)}>
         <TodayRow node={null} store={store} active={false} selected={false} />
+        <TodayPendingImages store={store} anchor={null} />
       </div>
     );
   }
+  const writable = !!controller && !controller.readOnly;
   const appendZone =
-    mobile && isTop ? (
+    mobile && isTop && writable ? (
       <button
         type="button"
         aria-label={t('today.empty', 'Write something…')}
         data-today-mobile-append=""
         {...stylex.props(styles.mobileAppendZone)}
         onClick={() => {
-          if (!controller) return;
+          if (!controller || controller.readOnly) return;
           const lastRoot = store.outline.childIds(null).at(-1);
           const lastNode = lastRoot ? store.outline.getNode(lastRoot) : undefined;
           if (lastNode && !lastNode.text && !lastNode.hasChildren && !lastNode.todo) {
@@ -551,7 +554,7 @@ function TodayStaticOutline(props: {
   const last = snapshot.visible.at(-1)!;
   // Desktop: a "+" where the next node would go, once the last node holds something.
   const appendRow =
-    !mobile && controller && (last.text || last.block || last.image || last.todo) ? (
+    !mobile && writable && (last.text || last.block || last.image || last.todo) ? (
       <TodayAddRow
         label={t('today.addNode', 'Add a node')}
         onAdd={() => controller.appendNode(store)}
@@ -561,6 +564,7 @@ function TodayStaticOutline(props: {
     return (
       <>
         <TodayVirtualOutline store={store} />
+        <TodayPendingImages store={store} anchor={null} />
         {appendRow}
         {appendZone}
       </>
@@ -575,6 +579,7 @@ function TodayStaticOutline(props: {
           {...rowState(controller, store, snapshot.visible, index)}
         />
       ))}
+      <TodayPendingImages store={store} anchor={null} />
       {appendRow}
       {appendZone}
     </div>
@@ -833,7 +838,7 @@ const TodayRow = memo(function TodayRow(props: {
   const nodeId = node?.id;
   const tableEditing = useMemo<TodayTableEditing | undefined>(
     () =>
-      controller && nodeId && block?.kind === 'table' && !mobile
+      controller && !controller.readOnly && nodeId && block?.kind === 'table' && !mobile
         ? {
             begin: () => controller.beginTableCell(),
             commit: (cell, value, move) =>
@@ -844,17 +849,18 @@ const TodayRow = memo(function TodayRow(props: {
             takePendingCell: () => controller.takePendingTableCell(store, nodeId),
           }
         : undefined,
-    [controller, nodeId, block?.kind, mobile, store]
+    [controller, controller?.readOnly, nodeId, block?.kind, mobile, store]
   );
   const onLangChange = useMemo(
     () =>
-      controller && nodeId && block?.kind === 'code' && !mobile
+      controller && !controller.readOnly && nodeId && block?.kind === 'code' && !mobile
         ? (lang: string) => controller.setCodeLang(store, nodeId, lang)
         : undefined,
-    [controller, nodeId, block?.kind, mobile, store]
+    [controller, controller?.readOnly, nodeId, block?.kind, mobile, store]
   );
   const image = title ? undefined : node?.image;
   const imageEnv = controller?.imageEnv ?? null;
+  const imageController = controller && !controller.readOnly ? controller : null;
   const imageView =
     node && image ? (
       <TodayImageView
@@ -862,25 +868,33 @@ const TodayRow = memo(function TodayRow(props: {
         env={imageEnv}
         touch={mobile}
         onResize={
-          controller ? (width) => controller.setNodeImageWidth(store, node.id, width) : undefined
-        }
-        onAltChange={
-          controller ? (alt) => controller.setNodeImageAlt(store, node.id, alt) : undefined
-        }
-        onReplace={
-          controller?.imageEnv
-            ? (file) => void controller.replaceNodeImage(store, node.id, file)
+          imageController
+            ? (width) => imageController.setNodeImageWidth(store, node.id, width)
             : undefined
         }
-        onRemove={controller ? () => controller.removeNodeImage(store, node.id) : undefined}
+        onAltChange={
+          imageController
+            ? (alt) => imageController.setNodeImageAlt(store, node.id, alt)
+            : undefined
+        }
+        onReplace={
+          imageController?.imageEnv
+            ? (file) => void imageController.replaceNodeImage(store, node.id, file)
+            : undefined
+        }
+        onRemove={
+          imageController ? () => imageController.removeNodeImage(store, node.id) : undefined
+        }
       />
     ) : null;
+  const pendingView = node && !title ? <TodayPendingImages store={store} anchor={node.id} /> : null;
   // Mobile rows put the text beside the gutter; an image needs a column under it.
   const wrapMobileImage = (content: ReactNode) =>
-    imageView ? (
+    imageView || pendingView ? (
       <div {...stylex.props(styles.body)}>
         {content}
         {imageView}
+        {pendingView}
       </div>
     ) : (
       content
@@ -1101,6 +1115,7 @@ const TodayRow = memo(function TodayRow(props: {
             data-today-mobile-todo-gutter=""
             onClick={(event) => {
               event.stopPropagation();
+              if (controller?.readOnly) return;
               controller?.toggleDone(store, node.id);
             }}
           >
@@ -1111,7 +1126,7 @@ const TodayRow = memo(function TodayRow(props: {
         ) : null}
 
         {wrapMobileImage(
-          active && controller ? (
+          active && controller && !controller.readOnly ? (
             <>
               {block?.kind === 'code' ? (
                 <div {...stylex.props(styles.text, styles.mobileText)}>
@@ -1192,7 +1207,7 @@ const TodayRow = memo(function TodayRow(props: {
   }
 
   const editorElement =
-    active && controller ? (
+    active && controller && !controller.readOnly ? (
       <div
         key="editor"
         ref={controller.attachRoot}
@@ -1321,7 +1336,9 @@ const TodayRow = memo(function TodayRow(props: {
           aria-checked={done}
           aria-label={t('today.todo.done', 'Done')}
           onPointerDown={(event) => event.preventDefault()}
-          onClick={() => controller?.toggleDone(store, node.id)}
+          onClick={() => {
+            if (!controller?.readOnly) controller?.toggleDone(store, node.id);
+          }}
         >
           <span {...stylex.props(styles.checkBox, done && styles.checkBoxDone)}>
             {done ? <Check size={10} strokeWidth={3.5} /> : null}
@@ -1329,7 +1346,7 @@ const TodayRow = memo(function TodayRow(props: {
         </span>
       ) : null}
       <div {...stylex.props(styles.body)}>
-        {active && controller ? (
+        {active && controller && !controller.readOnly ? (
           <>
             {block?.kind === 'code' ? (
               // The static row's box, so focusing moves nothing.
@@ -1393,11 +1410,45 @@ const TodayRow = memo(function TodayRow(props: {
           </div>
         )}
         {imageView}
+        {pendingView}
         {embed ? <TodayEmbedView embed={embed} /> : null}
       </div>
     </div>
   );
 });
+
+const NO_UPLOADS = () => () => {};
+const NO_PENDING: readonly TodayPendingUpload[] = [];
+
+/**
+ * The images on their way to `anchor` (a node, or the page end with `null`):
+ * subscribed per row, so a progress tick re-renders only the rows it concerns.
+ */
+function TodayPendingImages(props: { store: TodayPageStore; anchor: TodayNodeId | null }) {
+  const controller = useContext(TodayEditorContext);
+  const uploads = controller?.uploads;
+  const { store, anchor } = props;
+  const list = useSyncExternalStore(
+    uploads?.subscribe ?? NO_UPLOADS,
+    useCallback(
+      () => (uploads ? uploads.list(store, anchor) : NO_PENDING),
+      [uploads, store, anchor]
+    )
+  );
+  if (!uploads || list.length === 0) return null;
+  return (
+    <>
+      {list.map((upload) => (
+        <TodayPendingImageView
+          key={upload.id}
+          upload={upload}
+          onRetry={() => void uploads.retry(upload.id)}
+          onRemove={() => uploads.remove(upload.id)}
+        />
+      ))}
+    </>
+  );
+}
 
 /** A node's text as the editor would show it: text runs and mentions. */
 function TodayStaticText(props: { node: TodayNodeView }) {

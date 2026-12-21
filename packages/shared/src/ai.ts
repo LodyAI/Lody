@@ -1613,7 +1613,7 @@ export type ChatFailedReason =
   | 'acp_parse_error' // -32700: Parse error (invalid JSON)
   | 'acp_unknown_error'; // Other ACP errors not in the predefined list
 
-export type ChatFailedCode = 'git_executable_not_found';
+export type ChatFailedCode = 'git_executable_not_found' | 'antigravity_verification_required';
 
 /**
  * Metadata for the chat_failed system notice

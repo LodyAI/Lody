@@ -8,6 +8,7 @@ import {
   MobileHomeOnboarding,
   MobileHomeScreen,
 } from '../src/components/mobile/mobile-home-screen';
+import { MobileWorkspaceSwitcherSheet } from '../src/components/mobile/mobile-workspace-switcher-sheet';
 import { initI18n } from '../src/i18n';
 import { buildDaemonInstallCommands } from '../src/lib/daemon-installation';
 
@@ -291,5 +292,218 @@ describe('mobile-session-list-scroll-layer', () => {
         vi.useRealTimers();
       }
     });
+  });
+});
+
+describe('mobile-home-header-layout', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  beforeEach(async () => {
+    await initI18n('en');
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+    vi.stubGlobal(
+      'ResizeObserver',
+      class ResizeObserver {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      }
+    );
+  });
+
+  afterEach(() => {
+    if (root) {
+      flushSync(() => root?.unmount());
+    }
+    root = undefined;
+    container?.remove();
+    container = undefined;
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  function render(node: ReactNode) {
+    if (!container) {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+    }
+    flushSync(() => root?.render(node));
+  }
+
+  it('caps header trailing buttons to Today and Settings and bounds status pill inside the middle slot', () => {
+    vi.useFakeTimers();
+    const baseProps = {
+      workspace: { id: 'ws-1', name: 'Lody' },
+      machines: [],
+      selectedTab: 'chat' as const,
+      localProjects: [],
+      githubRepositories: [],
+      chats: [{ id: 'c1', title: 'First chat' }],
+      onWorkspaceMenuOpen: vi.fn(),
+      onTodayOpen: vi.fn(),
+      onSettingsOpen: vi.fn(),
+      onShowArchivedToggle: vi.fn(),
+      onAddLocalProject: vi.fn(),
+      onAddGitHubRepository: vi.fn(),
+      labels: {
+        todayEntry: 'Today',
+        settingsTab: 'Settings',
+        archiveToggleLabel: 'Archived',
+        filterBarToggleLabel: 'Filters',
+        addProjectMenu: 'Add project',
+        connectionBanner: { reconnecting: 'Reconnecting…' },
+      },
+    };
+
+    render(<MobileHomeScreen {...baseProps} connectionUiState="online" />);
+
+    const trailing = container!.querySelector('[data-mobile-home-header-trailing]')!;
+    const trailingButtons = Array.from(trailing.querySelectorAll('button')).map((b) =>
+      b.getAttribute('aria-label')
+    );
+    expect(trailingButtons).toEqual(['Today', 'Settings']);
+    expect(container!.querySelector('[data-mobile-home-status-overlay]')).toBeNull();
+
+    render(<MobileHomeScreen {...baseProps} connectionUiState="reconnecting" />);
+    // Search fades out first; status pill waits for HEADER_SEARCH_EXIT_MS before mounting.
+    expect(container!.querySelector('[data-mobile-home-status-overlay]')).toBeNull();
+    flushSync(() => {
+      vi.advanceTimersByTime(150);
+    });
+
+    const center = container!.querySelector('[data-mobile-home-header-center]')!;
+    const statusOverlay = center.querySelector('[data-mobile-home-status-overlay]');
+    expect(statusOverlay).not.toBeNull();
+    expect(statusOverlay?.textContent).toContain('Reconnecting…');
+    expect(trailing.contains(statusOverlay)).toBe(false);
+  });
+
+  it('moves Archive into the Chat filter bar and shows a one-tap exit chip when archived is active', () => {
+    const onShowArchivedToggle = vi.fn();
+    const baseProps = {
+      workspace: { id: 'ws-1', name: 'Lody' },
+      machines: [],
+      selectedTab: 'chat' as const,
+      localProjects: [],
+      githubRepositories: [],
+      chats: [{ id: 'c1', title: 'First chat' }],
+      onShowArchivedToggle,
+      labels: {
+        archiveToggleLabel: 'Archived',
+        filterBarToggleLabel: 'Filters',
+      },
+    };
+
+    render(<MobileHomeScreen {...baseProps} showArchived={false} />);
+
+    // Archive is not in the top header.
+    const header = container!.querySelector('header')!;
+    expect(header.querySelector('button[aria-label="Archived"]')).toBeNull();
+
+    // Opening the Chat filter bar reveals the Archived toggle pill.
+    const filterToggle = container!.querySelector<HTMLButtonElement>(
+      'button[aria-label="Filters"]'
+    )!;
+    expect(filterToggle).not.toBeNull();
+    flushSync(() => filterToggle.click());
+
+    const archivePill = Array.from(container!.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Archived'
+    )!;
+    expect(archivePill).not.toBeNull();
+    expect(archivePill.getAttribute('aria-pressed')).toBe('false');
+    flushSync(() => archivePill.click());
+    expect(onShowArchivedToggle).toHaveBeenCalledTimes(1);
+
+    // Close the filter bar and switch to archived mode: a one-tap active Archive chip stays reachable.
+    flushSync(() => filterToggle.click());
+    render(<MobileHomeScreen {...baseProps} showArchived />);
+    const activeExit = container!.querySelector<HTMLButtonElement>(
+      'button[aria-label="Archived"][aria-pressed="true"]'
+    )!;
+    expect(activeExit).not.toBeNull();
+    expect(header.contains(activeExit)).toBe(false);
+    flushSync(() => activeExit.click());
+    expect(onShowArchivedToggle).toHaveBeenCalledTimes(2);
+  });
+
+  it('places Add project on the Projects sub-tab row instead of the top header', () => {
+    render(
+      <MobileHomeScreen
+        workspace={{ id: 'ws-1', name: 'Lody' }}
+        machines={[]}
+        selectedTab="projects"
+        selectedProjectsSubTab="local"
+        localProjects={[]}
+        githubRepositories={[]}
+        chats={[]}
+        onTodayOpen={vi.fn()}
+        onSettingsOpen={vi.fn()}
+        onAddLocalProject={vi.fn()}
+        onAddGitHubRepository={vi.fn()}
+        labels={{
+          todayEntry: 'Today',
+          settingsTab: 'Settings',
+          addProjectMenu: 'Add project',
+        }}
+      />
+    );
+
+    const header = container!.querySelector('header')!;
+    expect(header.querySelector('button[aria-label="Add project"]')).toBeNull();
+    const addProjectButton = container!.querySelector<HTMLButtonElement>(
+      'button[aria-label="Add project"]'
+    );
+    expect(addProjectButton).not.toBeNull();
+    expect(header.contains(addProjectButton)).toBe(false);
+  });
+
+  it('renders Scan to join inside MobileWorkspaceSwitcherSheet above Create Workspace', () => {
+    const onOpenChange = vi.fn();
+    const onScanToJoin = vi.fn();
+    render(
+      <MobileWorkspaceSwitcherSheet
+        open
+        onOpenChange={onOpenChange}
+        workspaces={[{ id: 'ws-1', name: 'Cipher', isActive: true, encrypted: true }]}
+        onSelect={vi.fn()}
+        onScanToJoin={onScanToJoin}
+        onCreateWorkspace={vi.fn()}
+        labels={{
+          scanToJoin: 'Scan to join',
+          createWorkspace: 'Create Workspace',
+        }}
+      />
+    );
+
+    const buttons = Array.from(document.body.querySelectorAll('button')).map((b) =>
+      b.textContent?.trim()
+    );
+    const scanIdx = buttons.indexOf('Scan to join');
+    const createIdx = buttons.indexOf('Create Workspace');
+    expect(scanIdx).toBeGreaterThanOrEqual(0);
+    expect(createIdx).toBeGreaterThan(scanIdx);
+
+    const scanButton = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Scan to join'
+    )!;
+    flushSync(() => scanButton.click());
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(onScanToJoin).toHaveBeenCalledTimes(1);
   });
 });

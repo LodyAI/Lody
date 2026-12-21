@@ -39,8 +39,8 @@ context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stre
   `newSession`/`loadSession` share `acp-session-start-gate.ts`.
 - `acp-session-start-gate.ts` — process-wide start semaphore used by
   `Session.createAgent`, `startLocalAcpAgent`, and history-catalog ACP spawn.
-- `setting.ts` — launch resolution for every agent kind. Sorbet runs the installed
-  `@sorbetai/acp@0.1.0-alpha.44` Node stdio entry with Lody's packaged Node runtime.
+- `setting.ts` — launch resolution for every agent kind. Sorbet runs the pinned
+  `@sorbetai/acp` (`apps/cli/package.json`) Node stdio entry with Lody's packaged Node runtime.
   Missing artifacts fail with reinstall guidance; launch never downloads a substitute.
   Desktop and SEA staging include its isolated production and peer dependency closure.
   Desktop packaging stages the target esbuild executable at its declared exact version;
@@ -57,7 +57,8 @@ context/message-flow.md "Upstream". V2-native domain core, 1-RTT Detachable Stre
   contracts ([decision and ablations](../../../../.agents/notes/implemented/feature/2026-09-30-builtin-devin.md)).
   [Sorbet authentication and control](../../../../.agents/notes/implemented/feature/2026-11-02-sorbet-acp-authentication.md)
   sends interactive sign-in, credential metadata, logout, Provider reads, model refresh,
-  and model catalog reads directly through `@sorbetai/control@0.1.0-alpha.44` against the same
+  model catalog reads, Host settings (including `locale`), and external/Pi plugin scanning and
+  `plugins.json` configuration directly through the pinned `@sorbetai/control` package against the same
   `<LodyDataDir>/sorbet` directory. Creates, edits and removals use the shared service’s advertised
   custom Provider extension so its live registry and stored definitions change together. Closing
   the management connection does not stop the service. Authentication prompts and progress use
@@ -297,6 +298,15 @@ the Google authorization link and forwards the returned code or callback URL to
 that command through the existing encrypted remote authentication-input channel.
 The command uses the selected managed runtime or `antigravityPath`, keeps its
 normal credential store, and disables auto-update.
+
+agy reports some upstream failures as assistant text (`\n⚠ <title>\n`) and ends
+the turn normally. AgentClient intercepts its account-verification banner
+(`⚠ Verification Required`) during an active prompt and rejects the prompt as an
+auth-required error carrying `ChatFailedCode` `antigravity_verification_required`;
+the UI shows dedicated verification guidance without the sign-in panel, since
+re-authenticating does not clear Google's account requirement. Lody does not
+read or persist provider verification URLs/tokens: the failure notice is
+code-only, never saved as assistant text, and never used as the session title.
 
 New Provider discovery omits `registry/antigravity-acp`. Persisted Providers retain
 the old fixed binary launch definition and show a Legacy label; neither Provider

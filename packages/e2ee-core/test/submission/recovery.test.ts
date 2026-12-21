@@ -336,6 +336,7 @@ describe('durable submission', () => {
               yield* Effect.addFinalizer(() => Effect.sync(() => installed.dispose()));
               let conflict = true;
               let compactView: LedgerView | undefined;
+              let cachedView: LedgerView | undefined;
               const input = {
                 vault,
                 local,
@@ -344,17 +345,24 @@ describe('durable submission', () => {
                 personalSigner: owner.ledgerSigner,
                 installed,
                 ledger: () =>
-                  Effect.sync(() =>
-                    ok(
-                      compactView
-                        ? Result.succeed(compactView)
-                        : verifyLedger({
-                            anchor,
-                            records: f.remote.read(),
-                            checkpoint: checkpoint(f.remote.read()),
-                          })
-                    )
-                  ),
+                  Effect.sync(() => {
+                    if (compactView) return compactView;
+                    const records = f.remote.read();
+                    const tip = checkpoint(records);
+                    if (
+                      cachedView &&
+                      records.length >= cachedView.length &&
+                      hashRecordBytes(records[cachedView.length - 1]!).equals(cachedView.head)
+                    ) {
+                      cachedView =
+                        records.length === cachedView.length
+                          ? cachedView
+                          : ok(extendLedger(cachedView, records.slice(cachedView.length), tip));
+                      return cachedView;
+                    }
+                    cachedView = ok(verifyLedger({ anchor, records, checkpoint: tip }));
+                    return cachedView;
+                  }),
                 trust: {
                   source: 'synthetic',
                   genesisRecord: genesis,

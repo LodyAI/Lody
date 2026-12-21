@@ -458,10 +458,14 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
   };
   const cancelWhere = async (match: (send: PendingSessionSend) => boolean) => {
     const local = sends.filter(match);
-    for (const send of local) canceled.add(send.id);
-    publish(sends.filter((send) => !canceled.has(send.id)));
+    if (local.length > 0) {
+      for (const send of local) canceled.add(send.id);
+      publish(sends.filter((send) => !canceled.has(send.id)));
+    }
     await initialized;
-    await Promise.all(local.map((send) => saving.get(send.id)));
+    if (local.length > 0) {
+      await Promise.all(local.map((send) => saving.get(send.id)));
+    }
     const selected = await ports.resources.run(async () => {
       // A window's projection can lag BroadcastChannel delivery. Cancellation
       // must discover shared durable work independently of its visible rows.
@@ -477,6 +481,7 @@ export function createAcceptedSessionInputs(ports: InputPorts) {
       }
       return all;
     });
+    if (selected.length === 0) return;
     publish(sends.filter((send) => !canceled.has(send.id)));
     for (const sessionId of new Set(selected.map((send) => send.sessionId)))
       controllers.get(sessionId)?.abort();

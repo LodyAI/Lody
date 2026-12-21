@@ -560,8 +560,6 @@ struct PreparedSessionRecord {
     latest_pending_session: Option<[u8; 16]>,
 }
 
-type RpcSecretSeedMap = BTreeMap<(String, String), Zeroizing<[u8; 32]>>;
-
 /// Lifecycle controller coordinating local/remote machine pairing, identity reset,
 /// verified ledger + keyring synchronization, and fail-closed revocation erasure.
 pub struct E2eeMachineLifecycleController {
@@ -573,7 +571,7 @@ pub struct E2eeMachineLifecycleController {
     incompatible_workspaces: RwLock<BTreeMap<String, IncompatibleWorkspaceRecord>>,
     catalog_downgrade_conflicts: RwLock<BTreeSet<String>>,
     pub(super) authenticated_server_time_ms: Arc<AtomicU64>,
-    rpc_secret_seeds: Mutex<RpcSecretSeedMap>,
+    rpc_secret_seeds: Mutex<recovery::RpcSecretSeedCache>,
     prepared: Mutex<BTreeMap<String, PreparedSessionRecord>>,
     reset_cache: Mutex<BTreeMap<String, LocalE2eeResetResponse>>,
     ws_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
@@ -620,7 +618,7 @@ impl E2eeMachineLifecycleController {
             incompatible_workspaces: RwLock::new(BTreeMap::new()),
             catalog_downgrade_conflicts: RwLock::new(BTreeSet::new()),
             authenticated_server_time_ms: Arc::new(AtomicU64::new(0)),
-            rpc_secret_seeds: Mutex::new(BTreeMap::new()),
+            rpc_secret_seeds: Mutex::new(recovery::RpcSecretSeedCache::default()),
             prepared: Mutex::new(BTreeMap::new()),
             reset_cache: Mutex::new(BTreeMap::new()),
             ws_locks: Mutex::new(BTreeMap::new()),
@@ -1591,8 +1589,9 @@ impl E2eeMachineLifecycleController {
             membership_id: offer.membership_id,
             pairing_session_id: offer.pairing_session_id,
         };
-        let (secrets, device_credential, _cred_hash, material) =
-            generate_prepare_material(&prep_req, &self.cfg.machine_id, protection)?;
+        let (secrets, device_credential, material) = self
+            .load_or_prepare_remote_material(&prep_req, &custody, protection)
+            .await?;
 
         let claim_req = E2eeMachinePairingClaimRequest::from_command(&command, material)?;
         let material = &claim_req.material;
@@ -1610,7 +1609,7 @@ impl E2eeMachineLifecycleController {
             .machine_backend
             .pairing_complete(&access, offer.pairing_session_id, true)
             .await
-            .map_err(map_remote_pairing_error)?;
+            .map_err(|err| pairing::map_remote_pairing_error(err, true))?;
         let _boot_ws = complete_reply.verify_complete_authorized(
             &offer.account_id,
             &offer.workspace_id,
@@ -1701,6 +1700,11 @@ impl E2eeMachineLifecycleController {
             material.device_id,
             true,
         )?;
+        self.remove_prepared_sealed(
+            &offer.account_id,
+            &offer.workspace_id,
+            offer.pairing_session_id,
+        );
         self.bump_state_watch();
 
         let active_epoch = match mount_state {
@@ -1718,6 +1722,7 @@ impl E2eeMachineLifecycleController {
             "deviceId": hex::encode(material.device_id),
             "genesisHash": hex::encode(offer.genesis_hash),
             "activeEpoch": active_epoch,
+            "keyInstalled": active_epoch.is_some(),
         }))
     }
 
@@ -2912,16 +2917,6 @@ async fn fetch_and_verify_ledger_for_join(
     }
     let genesis_record_hex = hex::encode(refs[0]);
     Ok((view, genesis_record_hex))
-}
-
-fn map_remote_pairing_error(err: PortError) -> PortError {
-    match err.code {
-        ErrorCode::Timeout => PortError::new(err.kind, "e2ee_pairing_expired_create_new_command"),
-        ErrorCode::Conflict => PortError::new(err.kind, "e2ee_pairing_conflict"),
-        ErrorCode::InvalidInput => PortError::new(err.kind, "e2ee_pairing_invalid_command"),
-        ErrorCode::Forbidden => PortError::new(err.kind, "e2ee_member_removed"),
-        _ => err,
-    }
 }
 
 fn hash_account_id(account_id: &str) -> [u8; 32] {

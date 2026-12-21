@@ -717,6 +717,7 @@ export function ChatLandingView({
         onFileRetry={submissionPending ? undefined : onFileRetry}
         mcp={mcp}
         slashHub={isMobile ? undefined : slashHub}
+        commandsEnabled={!isDialogLayout}
         topSelector={topSelector}
         footerSelector={footerSelector}
         bottomBar={bottomBar}

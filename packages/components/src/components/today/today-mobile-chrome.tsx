@@ -1087,8 +1087,7 @@ export function TodayMobileBatchBar(props: {
           type="button"
           {...stylex.props(styles.batchBtn)}
           onClick={() => {
-            controller.copySelection();
-            toast.success(t('common.copied', 'Copied'));
+            if (controller.copySelection() === 0) toast.success(t('common.copied', 'Copied'));
             controller.clearBlockSelection();
           }}
         >
@@ -1322,7 +1321,7 @@ export function TodayMobileNodeMenuSheet(props: {
           },
         ]
       : []),
-    ...(node.block
+    ...(node.block || controller.readOnly
       ? []
       : [
           {
@@ -1330,7 +1329,7 @@ export function TodayMobileNodeMenuSheet(props: {
             icon: todo.icon,
             label: todo.label,
             onClick: () => {
-              store.undo.structural(() => store.outline.cycleTodo([nodeId]));
+              controller.cycleNodeTodo(store, nodeId);
               close(false);
             },
           },
@@ -1416,11 +1415,23 @@ export function TodayMobileNodeMenuSheet(props: {
       icon: <Copy size={16} />,
       label: t('common.copy', 'Copy'),
       onClick: () => {
-        controller.copySelection();
-        toast.success(t('common.copied', 'Copied'));
+        if (controller.copySelection() === 0) toast.success(t('common.copied', 'Copied'));
         close(false);
       },
     },
+    ...(controller.selectionHasImages()
+      ? [
+          {
+            id: 'copy-without-images',
+            icon: <ImageOff size={16} />,
+            label: t('today.copy.withoutImages', 'Copy without images'),
+            onClick: () => {
+              controller.copySelection({ images: false });
+              close(false);
+            },
+          },
+        ]
+      : []),
     ...(!isZoomRoot
       ? [
           {

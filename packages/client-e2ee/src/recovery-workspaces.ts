@@ -1,4 +1,4 @@
-import { Deferred, Effect, Exit, Option, Result } from 'effect';
+import { Cause, Deferred, Effect, Exit, Option, Result } from 'effect';
 import { readWorkspaceRecoveryProgress, type RecoveryVault } from '@lody/e2ee-core';
 import type { RecoveryVaultLocalStore } from '@lody/e2ee-core/services';
 import { api, type E2eeAppendRecordRequest, type E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
@@ -506,7 +506,10 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
                                 name: workspace.name,
                                 ...(Exit.isSuccess(result)
                                   ? result.value
-                                  : { outcome: 'Failed' as const }),
+                                  : {
+                                      outcome: 'Failed' as const,
+                                      code: recoveryFailure(Cause.squash(result.cause)).message,
+                                    }),
                               };
                               yield* Deferred.succeed(owned.done, settled);
                             }).pipe(
@@ -599,14 +602,13 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
         const covered: RecoveryWorkspacePlan['covered'][number][] = [];
         const uncovered: { id: string; name: string }[] = [];
         const listed = yield* Effect.exit(pins.listAccountPins(options.accountId));
-        const readyIds = Exit.isSuccess(listed)
-          ? new Set(listed.value.ready.map((pin) => pin.offer.workspaceId))
-          : null;
-        const corruptIds = Exit.isSuccess(listed) ? listed.value.corruptWorkspaceIds : null;
+        if (Exit.isFailure(listed)) return yield* Effect.fail(new Error('e2ee_recovery_storage'));
+        const readyIds = new Set(listed.value.ready.map((pin) => pin.offer.workspaceId));
+        const corruptIds = listed.value.corruptWorkspaceIds;
         for (const workspace of visible) {
           const row = { id: workspace.id, name: workspace.name };
-          if (readyIds === null || corruptIds?.has(workspace.id)) {
-            // A pin store or workspace pin that cannot be read leaves it unknown rather than acting on it.
+          if (corruptIds.has(workspace.id)) {
+            // A workspace pin that cannot be read leaves it unknown rather than acting on it.
             covered.push({ ...row, status: { kind: 'unknown' } });
             continue;
           }

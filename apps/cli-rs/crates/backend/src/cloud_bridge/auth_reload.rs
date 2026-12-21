@@ -2,7 +2,8 @@ use super::CloudCoordinator;
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::StreamBackoff;
 use crate::convex_client::{
-    ConvexAsyncClient, LoroStreamsAuthToken, discover_cloud_catalog_with_e2ee_blocking,
+    ConvexAsyncClient, LoroStreamsAuthToken, RegistrationCompatibility,
+    discover_cloud_catalog_with_e2ee_blocking,
 };
 use lody_core::ServerProfile;
 use lody_ports::{ErrorDisposition, MachineAccessDecision, PortError, PortErrorKind, PortResult};
@@ -235,19 +236,70 @@ impl CloudCoordinator {
         }
     }
 
+    async fn register_machine_with_context(
+        &self,
+        convex: &ConvexAsyncClient,
+        workspace_id: &str,
+    ) -> PortResult<()> {
+        self.registration
+            .streams_read_contexts
+            .lock()
+            .remove(workspace_id);
+        if let Some(snapshot) = self.code_collab_v3_streams_context(workspace_id) {
+            let mut candidate = snapshot.clone();
+            loop {
+                match convex
+                    .register_machine(workspace_id, &self.ctx.machine_id, Some(&candidate))
+                    .await
+                {
+                    Ok(()) => {
+                        if self.code_collab_v3_streams_context(workspace_id).as_ref()
+                            == Some(&snapshot)
+                        {
+                            self.registration
+                                .streams_read_contexts
+                                .lock()
+                                .insert(workspace_id.to_owned(), candidate);
+                        }
+                        return Ok(());
+                    }
+                    // Legacy workspaces have no descriptor and cannot register
+                    // either snapshot. Only an old validator may still accept reads.
+                    Err(err)
+                        if RegistrationCompatibility::from_error(&err)
+                            == Some(RegistrationCompatibility::UnclassifiedWorkspace) =>
+                    {
+                        break;
+                    }
+                    Err(err)
+                        if RegistrationCompatibility::from_error(&err)
+                            == Some(RegistrationCompatibility::OlderValidator) =>
+                    {
+                        if candidate
+                            .capabilities
+                            .code_collab_v3_streams_save
+                            .take()
+                            .is_none()
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        convex
+            .register_machine(workspace_id, &self.ctx.machine_id, None)
+            .await
+    }
+
     pub(super) async fn upsert_machine_registration_with_reload(
         &self,
         workspace_id: &str,
     ) -> PortResult<()> {
         let convex = self.current_convex();
-        match convex
-            .upsert_machine_registration(
-                workspace_id,
-                &self.ctx.machine_id,
-                &self.ctx.default_machine_name,
-                &self.ctx.os,
-                &self.ctx.cli_version,
-            )
+        match self
+            .register_machine_with_context(&convex, workspace_id)
             .await
         {
             Ok(()) => Ok(()),
@@ -255,14 +307,8 @@ impl CloudCoordinator {
                 let is_unauth = err.kind == PortErrorKind::Unauthorized;
                 match self.try_reload_bound_credentials(Some(workspace_id)) {
                     CredentialReloadOutcome::Updated(_, new_convex) => {
-                        match new_convex
-                            .upsert_machine_registration(
-                                workspace_id,
-                                &self.ctx.machine_id,
-                                &self.ctx.default_machine_name,
-                                &self.ctx.os,
-                                &self.ctx.cli_version,
-                            )
+                        match self
+                            .register_machine_with_context(&new_convex, workspace_id)
                             .await
                         {
                             Ok(()) => Ok(()),

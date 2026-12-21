@@ -1,3 +1,4 @@
+import { McpSendAttentionDialog, type McpSendAttentionRequest } from './mcp-send-attention';
 import { v4 as uuidv4 } from 'uuid';
 import {
   useWorkspaceNotificationQuery,
@@ -63,7 +64,6 @@ import {
   InFlightDedupe,
   normalizeSessionInputBlocks,
   type AgentConfigMeta,
-  type AgentRole,
   type AgentRoleId,
   type LocalProjectId,
   type LocalProjectMeta,
@@ -79,6 +79,7 @@ import {
   buildSessionProjectRun,
   type WorkspaceId,
   deriveDraftSessionTitle,
+  type McpServerId,
 } from '@lody/shared';
 import { useCloudQuery, usePlatform } from '@lody/platform/react';
 import { usePostHog } from '@/lib/posthog-context';
@@ -175,6 +176,10 @@ import {
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import {
+  buildSlashHubCloudMachinePower,
+  useCloudMachinePowerActions,
+} from '@/hooks/use-cloud-machine-power';
+import {
   buildDesktopMachineOptions,
   buildMobileProjectMachines,
   formatCloudMachineDisplayStateLabel,
@@ -204,17 +209,11 @@ import {
 } from '@/lib/recent-run-configs';
 import {
   buildComposerAgentRoleItems,
-  doesAgentRolePinPermissionMode,
   isComposerAgentRoleApplied,
-  resolvePendingAgentRoleSelection,
+  isPermissionModePinnedByRole,
 } from '@/lib/composer-agent-roles';
-import { buildAgentRoleFormValueFromRunConfig } from '@/lib/agent-role-form';
-import {
-  AgentRoleEditorDialog,
-  openAgentRoleEditorForCreate,
-  openAgentRoleEditorForEdit,
-  type AgentRoleEditorState,
-} from '@/components/settings/agent-role-editor-dialog';
+import { AgentRoleEditorDialog } from '@/components/settings/agent-role-editor-dialog';
+import { useComposerAgentRoleEditor } from '@/hooks/use-composer-agent-role-editor';
 import { useAcpSelectorOptions } from '@/hooks/use-acp-selector-options';
 import {
   useAgentRoleAvailability,
@@ -385,7 +384,25 @@ const landingStyles = stylex.create({
   },
   topSelectorRowEmbedded: { display: 'contents' },
   footerSlot: { display: 'contents' },
-  desktopUsagePushEnd: { marginInlineStart: 'auto' },
+  footerDesktopRow: {
+    display: 'flex',
+    width: '100%',
+    minWidth: 0,
+    flex: '1 1 auto',
+    flexWrap: 'nowrap',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1.5)',
+    overflow: 'hidden',
+  },
+  footerDesktopControls: {
+    display: 'flex',
+    minWidth: 0,
+    flex: '1 1 0%',
+    flexWrap: 'nowrap',
+    alignItems: 'center',
+    gap: 'calc(var(--spacing) * 1.5)',
+    overflow: 'hidden',
+  },
   glyph14: { width: themeSpace[3.5], height: themeSpace[3.5] },
   glyph14Muted: {
     width: themeSpace[3.5],
@@ -584,8 +601,12 @@ import {
   DesktopPermissionModeButton,
   DesktopRunConfigMenu,
 } from '@/components/sessions/desktop-run-config-menu';
-import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import { SessionUsagePopover } from '@/components/sessions/session-usage-popover';
+import { useDesktopComposerFooterBudget } from '@/components/sessions/use-desktop-composer-footer-budget';
+import {
+  canOpenDesktopSlashHubForElement,
+  openDesktopSlashHubForElement,
+} from '@/components/mentions/desktop-slash-command-hub';
 import {
   buildMachineAgentQuotaSummaryText,
   buildSlashHubAgentOptions,
@@ -785,6 +806,10 @@ export type ChatLandingEmbedding = {
   title?: string;
   accessory?: ReactNode;
   onPresented?: () => void;
+  /** Told the machine the new conversation would run on, whenever it changes. */
+  onMachineChange?: (machineId: MachineId | null) => void;
+  /** Filled with the landing's own machine switch, so the host can offer "use that machine". */
+  machineControl?: { current: ((machineId: MachineId) => void) | null };
 };
 
 /** Everything an embedded landing does differently, derived in one place. */
@@ -1639,6 +1664,19 @@ function WorkspaceChatLanding({
       el.focus();
     },
   });
+  useCommand(
+    {
+      id: 'session.openSlashHub',
+      title: t('commands.session.openSlashHub', 'Open Slash Command Hub'),
+      category: 'Editor',
+      keybindings: getCommandKeybindings('session.openSlashHub'),
+      when: () => canOpenDesktopSlashHubForElement(promptTextareaRef.current),
+      run: () => {
+        openDesktopSlashHubForElement(promptTextareaRef.current);
+      },
+    },
+    !isMobile && !isEmbedded
+  );
   const landingLoadStartMsRef = useRef(getPerformanceNowMs());
   const fireLandingViewedOnce = useFireOncePerKey();
   const firePaywallShownOnce = useFireOncePerKey();
@@ -1666,6 +1704,9 @@ function WorkspaceChatLanding({
       : (selectedMachineId ?? selectedAgent?.machineId ?? null);
   // A new conversation starts from its target project's or machine's defaults.
   // Branch and worktree are not part of the project's identity, so they are left out.
+  const [mcpAttentionRequest, setMcpAttentionRequest] = useState<
+    (McpSendAttentionRequest & { ids: McpServerId[] }) | null
+  >(null);
   const mcpSelection = useSessionMcpSelection(undefined, {
     agent: selectedConfig,
     disabled: submitting,
@@ -2208,10 +2249,6 @@ function WorkspaceChatLanding({
   /* Whether the stored Role has been resolved yet. Until it has, the composer
      has no opinion to persist — see `selectedAgentRoleId` on the defaults hook. */
   const [agentRoleRestored, setAgentRoleRestored] = useState(false);
-  /* The Role editor is a Dialog, so it is hosted OUT here rather than inside the
-     run-config dropdown: a Dialog rendered in menu content unmounts with the
-     menu the moment it opens. */
-  const [agentRoleEditor, setAgentRoleEditor] = useState<AgentRoleEditorState | null>(null);
   const { resolve: resolveAgentRoleAvailability } = useAgentRoleAvailability(workspaceAgentRoles);
   useEffect(() => {
     setAgentRoleRestored(false);
@@ -2703,6 +2740,17 @@ function WorkspaceChatLanding({
     [machines]
   );
   usePairedMachineAutoSelect(machinePairing, isPairedMachineSelectable, handleMachineChange);
+  useEffect(() => {
+    embeddingRef.current?.onMachineChange?.(defaultMcpMachineId);
+  }, [defaultMcpMachineId, embeddingRef]);
+  const machineControl = embedding?.machineControl;
+  useEffect(() => {
+    if (!machineControl) return undefined;
+    machineControl.current = handleMachineChange;
+    return () => {
+      if (machineControl.current === handleMachineChange) machineControl.current = null;
+    };
+  }, [handleMachineChange, machineControl]);
 
   useEffect(() => {
     const pendingId = pendingCloudMachineSelectRef.current;
@@ -3654,7 +3702,10 @@ function WorkspaceChatLanding({
     ]
   );
 
-  const handleSubmit = async (withoutMcp = false) => {
+  const handleSubmit = async (
+    withoutMcp = false,
+    mcpChoice: { acknowledged?: boolean; ids?: readonly McpServerId[] } = {}
+  ) => {
     if (submitting || preparingPrompt.current) return;
     const submitStartedAtMs = getPerformanceNowMs();
     if (hasBlockingImages || hasBlockingFiles) {
@@ -3731,6 +3782,19 @@ function WorkspaceChatLanding({
       captureSessionInputBlocked('missing_machine');
       setComposerError(t('chat.validation.missingMachine'));
       return;
+    }
+    if (!withoutMcp && !mcpChoice.acknowledged && mcpSelection.attention) {
+      const ids = [...(mcpChoice.ids ?? mcpSelection.selectedIds)];
+      const issues = mcpSelection.attention.issuesFor(ids);
+      if (issues.length > 0) {
+        setMcpAttentionRequest({
+          machineName: mcpSelection.attention.machineName,
+          remote: mcpSelection.attention.remote,
+          issues,
+          ids,
+        });
+        return;
+      }
     }
     if (!machineSupportsInlineAttachments(machine)) {
       inputBlocks = stripInlineAttachmentSpansFromInputBlocks(inputBlocks);
@@ -3919,7 +3983,7 @@ function WorkspaceChatLanding({
         modelId: modelOptions.length > 0 ? (selectedModelId ?? undefined) : undefined,
         configOptionValues: dispatchConfigOptionValues,
         issuePRMentions,
-        mcpServerIds: withoutMcp ? [] : mcpSelection.selectedIds,
+        mcpServerIds: withoutMcp ? [] : [...(mcpChoice.ids ?? mcpSelection.selectedIds)],
         agentRoleId: activeAgentRole?.id ?? null,
         agentRoleRevision: activeAgentRole?.revision,
         memory: activeAgentRole?.runConfig.memory,
@@ -4858,61 +4922,33 @@ function WorkspaceChatLanding({
     handleAgentRoleSelect,
     setPrompt,
   ]);
-  const handleAgentRoleCreate = useCallback(() => {
-    setAgentRoleEditor(
-      openAgentRoleEditorForCreate(
-        buildAgentRoleFormValueFromRunConfig({
-          machineId: selectedAgent?.machineId ?? scopedMachineId,
-          agentConfigId: selectedAgent?.agentId ?? null,
-          modeId: selectedModeId,
-          modelId: modelOptions.length > 0 ? selectedModelId : null,
-          configOptionValues: sanitizeConfigOptionValues(dispatchConfigOptionValues),
-        })
-      )
-    );
-  }, [
-    dispatchConfigOptionValues,
-    modelOptions.length,
-    scopedMachineId,
-    selectedAgent,
-    selectedModeId,
-    selectedModelId,
-  ]);
-  const handleAgentRoleEdit = useCallback(
-    (roleId: AgentRoleId) => {
-      // The item is bound to this machine; edit the catalog row, opened on it.
-      const bound = composerAgentRoleItems.find((entry) => entry.role.id === roleId)?.role;
-      const role = workspaceAgentRoles.find((entry) => entry.id === roleId);
-      if (bound && role) setAgentRoleEditor(openAgentRoleEditorForEdit(role, bound.machineId));
-    },
-    [composerAgentRoleItems, workspaceAgentRoles]
+  const getAgentRoleCreateSeed = useCallback(
+    () => ({
+      machineId: selectedAgent?.machineId ?? scopedMachineId,
+      agentConfigId: selectedAgent?.agentId ?? null,
+      modeId: selectedModeId,
+      modelId: modelOptions.length > 0 ? selectedModelId : null,
+      configOptionValues: sanitizeConfigOptionValues(dispatchConfigOptionValues),
+    }),
+    [
+      dispatchConfigOptionValues,
+      modelOptions.length,
+      scopedMachineId,
+      selectedAgent,
+      selectedModeId,
+      selectedModelId,
+    ]
   );
-  /* Creating a Role from the composer means "use this now", so the new Role is
-     selected as soon as the composer can offer it. Deferred rather than
-     immediate: the write resolves on durability while the catalog snapshot
-     arrives on its own tick, so the Role is not in the list yet at that moment. */
-  const [pendingAgentRoleSelection, setPendingAgentRoleSelection] = useState<AgentRoleId | null>(
-    null
-  );
-  const handleAgentRoleSaved = useCallback((role: AgentRole, { created }: { created: boolean }) => {
-    if (created) setPendingAgentRoleSelection(role.id);
-  }, []);
-  useEffect(() => {
-    if (!pendingAgentRoleSelection) return;
-    const outcome = resolvePendingAgentRoleSelection({
-      roleId: pendingAgentRoleSelection,
-      items: composerAgentRoleItems,
-      isInCatalog: workspaceAgentRoles.some((role) => role.id === pendingAgentRoleSelection),
-    });
-    if (outcome === 'wait') return;
-    setPendingAgentRoleSelection(null);
-    if (outcome === 'select') handleAgentRoleSelect(pendingAgentRoleSelection);
-  }, [
-    composerAgentRoleItems,
-    handleAgentRoleSelect,
-    pendingAgentRoleSelection,
-    workspaceAgentRoles,
-  ]);
+  const {
+    openCreate: handleAgentRoleCreate,
+    openEdit: handleAgentRoleEdit,
+    dialogProps: agentRoleEditorDialogProps,
+  } = useComposerAgentRoleEditor({
+    roles: workspaceAgentRoles,
+    items: composerAgentRoleItems,
+    getCreateSeed: getAgentRoleCreateSeed,
+    onSelect: handleAgentRoleSelect,
+  });
 
   /* Restore the last-used Role once, and only once the catalog can answer.
      Until the workspace document has synced, "not in the list" means "not
@@ -4955,16 +4991,16 @@ function WorkspaceChatLanding({
     storedAgentRoleDraft,
     workspaceId,
   ]);
-  const agentRolePinsPermissionMode = useMemo(() => {
-    if (!activeAgentRole) return false;
-    const { source } = resolvePermissionModeFace({
-      modeOptions,
-      selectedModeId,
-      configOptionSelectors,
-      configOptionValues,
-    });
-    return doesAgentRolePinPermissionMode(activeAgentRole, source);
-  }, [activeAgentRole, configOptionSelectors, configOptionValues, modeOptions, selectedModeId]);
+  const agentRolePinsPermissionMode = useMemo(
+    () =>
+      isPermissionModePinnedByRole(activeAgentRole, {
+        modeOptions,
+        selectedModeId,
+        configOptionSelectors,
+        configOptionValues,
+      }),
+    [activeAgentRole, configOptionSelectors, configOptionValues, modeOptions, selectedModeId]
+  );
 
   /* Recent entries are offered only for agents the menu itself can select: one
      recorded on another machine must not silently move the chat off the
@@ -5165,6 +5201,64 @@ function WorkspaceChatLanding({
     </ErrorBoundary>
   );
 
+  const desktopFooterBudget = useDesktopComposerFooterBudget(!isMobile && !isEmbedded);
+  const footerRunConfigControls = (
+    <>
+      <DesktopRunConfigMenu
+        agentSelection={selectedAgent}
+        allowedMachineIds={desktopAgentMachineIds}
+        disabledReason={
+          scopedMachineId
+            ? undefined
+            : selectedMachineState === 'offline'
+              ? t('chat.machineSelector.offline', 'Offline')
+              : t('chat.machineSelector.selectFirst', 'Select a machine first')
+        }
+        fallbackAgent={{
+          cliType: selectedConfig?.cliType,
+          agentType: selectedConfig?.agentType,
+        }}
+        onAgentConfigChange={setSelectedAgent}
+        offerAgentRefresh
+        modelOptions={modelOptions}
+        selectedModelId={selectedModelId}
+        onModelChange={setSelectedModelName}
+        configOptionSelectors={configOptionSelectors}
+        configOptionValues={configOptionValues}
+        onConfigOptionChange={handleConfigOptionChange}
+        recentRunConfigs={recentRunConfigItems}
+        onRecentRunConfigSelect={handleRecentRunConfigSelect}
+        modeOptions={modeOptions}
+        selectedModeId={selectedModeId}
+        agentRoles={{
+          items: composerAgentRoleItems,
+          selectedRoleId: activeAgentRole?.id ?? null,
+          onSelect: handleAgentRoleSelect,
+          onCreate: handleAgentRoleCreate,
+          onEdit: handleAgentRoleEdit,
+          machine: scopedMachineId ? (machines.get(scopedMachineId) ?? null) : null,
+        }}
+        menuSide={isEmbedded ? 'top' : undefined}
+      />
+      {/* Permission is part of what a Role pins, so behind one it stops being
+          a separate control and is stated in the Role's own face instead. It
+          stays a button when the Role pins nothing there — an agent with no
+          permission control leaves a Role nothing to own, and hiding the knob
+          then would take away one the Role never had. */}
+      {agentRolePinsPermissionMode ? null : (
+        <DesktopPermissionModeButton
+          modeOptions={modeOptions}
+          selectedModeId={selectedModeId}
+          onModeChange={setSelectedModeId}
+          configOptionSelectors={configOptionSelectors}
+          configOptionValues={configOptionValues}
+          onConfigOptionChange={handleConfigOptionChange}
+          menuSide={isEmbedded ? 'top' : undefined}
+          permissionDefault={permissionDefault}
+        />
+      )}
+    </>
+  );
   const footerSelectorNode = (
     <ErrorBoundary
       name="ChatLandingFooterSelector"
@@ -5172,73 +5266,69 @@ function WorkspaceChatLanding({
       resetKeys={[workspaceId, selectedAgent?.agentId]}
       fallback={null}
     >
-      <div {...stylex.props(landingStyles.footerSlot)}>
-        <DesktopRunConfigMenu
-          agentSelection={selectedAgent}
-          allowedMachineIds={desktopAgentMachineIds}
-          disabledReason={
-            scopedMachineId
-              ? undefined
-              : selectedMachineState === 'offline'
-                ? t('chat.machineSelector.offline', 'Offline')
-                : t('chat.machineSelector.selectFirst', 'Select a machine first')
-          }
-          fallbackAgent={{
-            cliType: selectedConfig?.cliType,
-            agentType: selectedConfig?.agentType,
-          }}
-          onAgentConfigChange={setSelectedAgent}
-          offerAgentRefresh
-          modelOptions={modelOptions}
-          selectedModelId={selectedModelId}
-          onModelChange={setSelectedModelName}
-          configOptionSelectors={configOptionSelectors}
-          configOptionValues={configOptionValues}
-          onConfigOptionChange={handleConfigOptionChange}
-          recentRunConfigs={recentRunConfigItems}
-          onRecentRunConfigSelect={handleRecentRunConfigSelect}
-          modeOptions={modeOptions}
-          selectedModeId={selectedModeId}
-          agentRoles={{
-            items: composerAgentRoleItems,
-            selectedRoleId: activeAgentRole?.id ?? null,
-            onSelect: handleAgentRoleSelect,
-            onCreate: handleAgentRoleCreate,
-            onEdit: handleAgentRoleEdit,
-            machine: scopedMachineId ? (machines.get(scopedMachineId) ?? null) : null,
-          }}
-          menuSide={isEmbedded ? 'top' : undefined}
-        />
-        {/* Permission is part of what a Role pins, so behind one it stops being
-            a separate control and is stated in the Role's own face instead. It
-            stays a button when the Role pins nothing there — an agent with no
-            permission control leaves a Role nothing to own, and hiding the knob
-            then would take away one the Role never had. */}
-        {agentRolePinsPermissionMode ? null : (
-          <DesktopPermissionModeButton
-            modeOptions={modeOptions}
-            selectedModeId={selectedModeId}
-            onModeChange={setSelectedModeId}
-            configOptionSelectors={configOptionSelectors}
-            configOptionValues={configOptionValues}
-            onConfigOptionChange={handleConfigOptionChange}
-            menuSide={isEmbedded ? 'top' : undefined}
-            permissionDefault={permissionDefault}
+      {isEmbedded ? (
+        <div {...stylex.props(landingStyles.footerSlot)}>
+          {footerRunConfigControls}
+          <SessionUsagePopover
+            onRefreshQuota={refreshQuota}
+            rateLimits={selectedRateLimits}
+            agentType={selectedConfig?.agentType ?? ''}
+            agentConfigId={selectedConfig?.id}
+            modelId={selectedModelId}
+            modelLabel={selectedModelLabel}
+            showRateLimitWithoutContext
+            displayMode="compact"
           />
-        )}
-        <SessionUsagePopover
-          onRefreshQuota={refreshQuota}
-          rateLimits={selectedRateLimits}
-          agentType={selectedConfig?.agentType ?? ''}
-          agentConfigId={selectedConfig?.id}
-          modelId={selectedModelId}
-          modelLabel={selectedModelLabel}
-          showRateLimitWithoutContext
-          displayMode={isEmbedded ? 'compact' : 'desktop-strip'}
-          xstyle={!isEmbedded && landingStyles.desktopUsagePushEnd}
-        />
-      </div>
+        </div>
+      ) : (
+        <div ref={desktopFooterBudget.rowRef} {...stylex.props(landingStyles.footerDesktopRow)}>
+          <div
+            ref={desktopFooterBudget.controlsRef}
+            {...stylex.props(landingStyles.footerDesktopControls)}
+          >
+            {footerRunConfigControls}
+          </div>
+          <SessionUsagePopover
+            onRefreshQuota={refreshQuota}
+            rateLimits={selectedRateLimits}
+            agentType={selectedConfig?.agentType ?? ''}
+            agentConfigId={selectedConfig?.id}
+            modelId={selectedModelId}
+            modelLabel={selectedModelLabel}
+            showRateLimitWithoutContext
+            displayMode="desktop-strip"
+            stripLayoutBudget={desktopFooterBudget.budget}
+          />
+        </div>
+      )}
     </ErrorBoundary>
+  );
+
+  const cloudMachinePowerActions = useCloudMachinePowerActions();
+  const slashHubCloudMachine = useMemo(
+    () =>
+      buildSlashHubCloudMachinePower({
+        machineId: desktopSelectedMachineId,
+        machineName: desktopSelectedMachineLabel,
+        cloudMachine: desktopSelectedCloudMachine,
+        isRealOnline: desktopSelectedMachineId
+          ? realOnlineMachineIds.has(desktopSelectedMachineId)
+          : false,
+        isWaking: desktopSelectedMachineId
+          ? wakingCloudMachineIds.has(desktopSelectedMachineId)
+          : false,
+        workspaceRole,
+        powerActions: cloudMachinePowerActions,
+      }),
+    [
+      cloudMachinePowerActions,
+      desktopSelectedCloudMachine,
+      desktopSelectedMachineId,
+      desktopSelectedMachineLabel,
+      realOnlineMachineIds,
+      wakingCloudMachineIds,
+      workspaceRole,
+    ]
   );
 
   const desktopSlashHubController = useMemo<SlashHubController | undefined>(() => {
@@ -5442,6 +5532,7 @@ function WorkspaceChatLanding({
       currentMachineResources: desktopSelectedMachineId
         ? (onlineMachineResources.get(desktopSelectedMachineId) ?? null)
         : null,
+      cloudMachine: slashHubCloudMachine,
       machines: {
         options: machineOptions,
         onSelect: handleMachineChange,
@@ -5581,6 +5672,7 @@ function WorkspaceChatLanding({
     setSelectedAgent,
     setSelectedModeId,
     setSelectedModelName,
+    slashHubCloudMachine,
     submitting,
     t,
     updateLandingRunConfigDraft,
@@ -7968,6 +8060,32 @@ function WorkspaceChatLanding({
       </>
     ) : null;
 
+  const mcpAttentionDialogNode = mcpSelection.attention ? (
+    <McpSendAttentionDialog
+      request={mcpAttentionRequest}
+      onCancel={() => setMcpAttentionRequest(null)}
+      onOpenSettings={(serverId) => {
+        setMcpAttentionRequest(null);
+        mcpSelection.attention?.openSettings(serverId as McpServerId);
+      }}
+      onWithout={() => {
+        const request = mcpAttentionRequest;
+        setMcpAttentionRequest(null);
+        if (!request) return;
+        const blocked = new Set(request.issues.map((issue) => issue.serverId));
+        void handleSubmit(false, {
+          acknowledged: true,
+          ids: request.ids.filter((id) => !blocked.has(id)),
+        });
+      }}
+      onContinue={() => {
+        const request = mcpAttentionRequest;
+        setMcpAttentionRequest(null);
+        if (request) void handleSubmit(false, { acknowledged: true, ids: request.ids });
+      }}
+    />
+  ) : null;
+
   const mobileNewChatSheetContentProps: MobileNewChatSheetContentProps | null = viewportIsMobile
     ? (() => {
         const mobileProjectChoices = getMobileProjectOptions({
@@ -8450,7 +8568,6 @@ function WorkspaceChatLanding({
       <>
         {scanToJoin.dialog}
         <MobileHomeScreen
-          onScanToJoin={scanToJoin.open}
           workspace={mobileHomeWorkspace}
           workspaceOptions={mobileHomeWorkspaceOptions}
           machines={mobileHomeMachines}
@@ -8478,7 +8595,6 @@ function WorkspaceChatLanding({
           onClearChatFilters={handleClearChatFilters}
           labels={{
             switchWorkspace: t('organization.switchWorkspace', 'Switch workspace'),
-            scanToJoin: t('e2ee.scanJoin.action'),
             connectionBanner: {
               loading: t('chat.mobileHome.connectionBanner.loading', '连接中…'),
               reconnecting: t('chat.mobileHome.connectionBanner.reconnecting', '正在重连…'),
@@ -8773,6 +8889,7 @@ function WorkspaceChatLanding({
               userEmail={currentUser?.email ?? null}
               workspaces={mobileHomeWorkspaceOptions}
               onSelect={handleMobileHomeWorkspaceSelect}
+              onScanToJoin={scanToJoin.open}
               /* "Create Workspace" pops the dedicated mobile create sheet
                  below — it's a 2-field form (name + slug), so a focused
                  bottom-sheet beats a full-screen settings detour. The
@@ -8792,6 +8909,7 @@ function WorkspaceChatLanding({
               labels={{
                 title: t('organization.switchWorkspace', '切换工作空间'),
                 workspacesHeading: t('organization.workspaces', 'Workspaces'),
+                scanToJoin: t('e2ee.scanJoin.action'),
                 createWorkspace: t('organization.createNew', 'Create Workspace'),
                 inviteMembers: t('organization.inviteMembers', 'Invite members'),
               }}
@@ -8809,6 +8927,7 @@ function WorkspaceChatLanding({
           </>
         ) : null}
         {mobileNewChatSheetNode}
+        {mcpAttentionDialogNode}
         <AddLocalProjectDialogContainer
           open={addProjectOpen}
           onOpenChange={handleAddProjectOpenChange}
@@ -8956,6 +9075,7 @@ function WorkspaceChatLanding({
           />
         </>
       )}
+      {mcpAttentionDialogNode}
       <AddLocalProjectDialogContainer
         open={addProjectOpen}
         onOpenChange={handleAddProjectOpenChange}
@@ -8963,14 +9083,7 @@ function WorkspaceChatLanding({
         onAdded={handleLocalProjectAdded}
         onLocated={handleLocalProjectAdded}
       />
-      <AgentRoleEditorDialog
-        editor={agentRoleEditor}
-        accessibleRoles={workspaceAgentRoles}
-        onChange={setAgentRoleEditor}
-        onClose={() => setAgentRoleEditor(null)}
-        onSaved={handleAgentRoleSaved}
-        source="chat_landing"
-      />
+      <AgentRoleEditorDialog {...agentRoleEditorDialogProps} source="chat_landing" />
     </>
   );
 }

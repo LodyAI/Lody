@@ -33,7 +33,11 @@ export type PrPollBatchQuery = {
 
 export const DEFAULT_MAX_ALIASES = 20;
 
-/** Shared PR observation fields: lifecycle + head CI rollup + mergeability. */
+/**
+ * Shared PR observation fields: lifecycle + head CI rollup + mergeability + merge queue state.
+ * `timelineItems(last: 1)` queries all four itemTypes together so any newer commit, force push,
+ * or re-enqueue automatically supersedes an earlier `RemovedFromMergeQueueEvent`.
+ */
 const PR_FIELDS = `      number
       url
       state
@@ -45,12 +49,43 @@ const PR_FIELDS = `      number
       mergeable
       mergeStateStatus
       isInMergeQueue
-      mergeQueueEntry { id }
+      mergeQueueEntry {
+        id
+        state
+        headCommit {
+          oid
+          statusCheckRollup {
+            state
+          }
+        }
+      }
       commits(last: 1) {
         nodes {
           commit {
             statusCheckRollup {
               state
+            }
+          }
+        }
+      }
+      timelineItems(
+        last: 1
+        itemTypes: [
+          PULL_REQUEST_COMMIT
+          HEAD_REF_FORCE_PUSHED_EVENT
+          ADDED_TO_MERGE_QUEUE_EVENT
+          REMOVED_FROM_MERGE_QUEUE_EVENT
+        ]
+      ) {
+        nodes {
+          __typename
+          ... on RemovedFromMergeQueueEvent {
+            reason
+            beforeCommit {
+              oid
+              statusCheckRollup {
+                state
+              }
             }
           }
         }

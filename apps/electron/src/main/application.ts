@@ -26,7 +26,7 @@ import { handleDeepLink, initializeAuthDeepLinks } from './deep-link'
 import type { DesktopLaunchEvent } from './services/desktop-launch-buffer'
 import { registerLodyProtocolClient } from './protocol-client'
 import { getDesktopCallbackProtocol } from './desktop-channel'
-import { registerIpcServices } from './ipc/register-services'
+import { disposeIpcServices, registerIpcServices } from './ipc/register-services'
 import { appServerCutoverDaemonEnv, initAppServerCutoverSwitch } from './app-server-cutover-switch'
 import { initNativeEngineSwitch } from './native-engine-switch'
 import {
@@ -342,7 +342,10 @@ export function startApplication(
     electronApp.setAppUserModelId(desktopInstallationProfile.desktopAppId)
     const globalShortcutsService = createGlobalShortcutsService(icon)
     globalShortcutsService.registerAll()
-    app.once('will-quit', () => globalShortcutsService.dispose())
+    app.once('will-quit', () => {
+      disposeIpcServices()
+      globalShortcutsService.dispose()
+    })
     windowShortcuts.install(app, {
       getFocusedWindow: () => BrowserWindow.getFocusedWindow(),
       isDev: is.dev,

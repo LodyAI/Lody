@@ -305,7 +305,7 @@ describe('MessageHandler machine registration', () => {
         antigravitySkipPermissions: 1,
         subagentCancellation: 1,
         subagentEvents: 1,
-        schedules: 4,
+        schedules: 5,
         managedCloudSchedules: 1,
         sessionAutomations: 1,
         preparedSessionInput: 1,

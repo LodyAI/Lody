@@ -162,7 +162,12 @@ fn classify_e2ee_structured_code(
             Some(PortError::with_code(ErrorCode::Conflict, msg))
         }
         "e2ee_pairing_expired_create_new_command" => {
-            Some(PortError::with_code(ErrorCode::Timeout, msg))
+            let message = if msg.contains(code) { msg } else { code };
+            Some(PortError::from_source(
+                PortErrorKind::InvalidInput,
+                message,
+                RemotePairingExpired,
+            ))
         }
         "e2ee_pairing_cancelled_create_new_command"
         | "e2ee_pairing_superseded_create_new_command"
@@ -180,6 +185,74 @@ fn classify_e2ee_structured_code(
         }
         _ if code.ends_with("_conflict") => Some(PortError::with_code(ErrorCode::Conflict, msg)),
         _ => None,
+    }
+}
+
+/// Typed marker distinguishing explicit server pairing expiry from transport
+/// timeouts or generic `InvalidInput` errors without matching error prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RemotePairingExpired;
+
+impl std::fmt::Display for RemotePairingExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("e2ee_pairing_expired_create_new_command")
+    }
+}
+
+impl std::error::Error for RemotePairingExpired {}
+
+impl RemotePairingExpired {
+    pub(crate) fn is_error(err: &PortError) -> bool {
+        err.source
+            .as_deref()
+            .is_some_and(|source| source.is::<Self>())
+    }
+}
+
+// Registration is the only mutation allowed to retry without the optional
+// discovery snapshot. Preserve the typed refusal before normal HTTP 560
+// classification discards its Convex errorData.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegistrationCompatibility {
+    UnclassifiedWorkspace,
+    OlderValidator,
+}
+
+impl std::fmt::Display for RegistrationCompatibility {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for RegistrationCompatibility {}
+
+impl RegistrationCompatibility {
+    pub(crate) fn from_error(err: &PortError) -> Option<Self> {
+        err.source.as_deref()?.downcast_ref::<Self>().copied()
+    }
+
+    fn classify(env: &ConvexEnvelope, status: Option<u16>, reason: &str) -> Option<Self> {
+        if env.status != "error"
+            || !matches!(status, None | Some(200 | 400 | 422 | 560))
+            || extract_convex_http_status(env).is_some_and(|s| !matches!(s, 200 | 400 | 422 | 560))
+        {
+            return None;
+        }
+        match extract_convex_error_code(env) {
+            // The legacy route still checks the token, member and machine
+            // binding and rejects encrypted workspaces or residual E2EE data.
+            Some("workspace_mode_unclassified") if matches!(status, None | Some(200 | 560)) => {
+                Some(Self::UnclassifiedWorkspace)
+            }
+            None | Some("INVALID_INPUT")
+                if reason.contains("ArgumentValidationError")
+                    && (reason.contains("codeCollabV3StreamsContext")
+                        || reason.contains("codeCollabV3StreamsSave")) =>
+            {
+                Some(Self::OlderValidator)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -210,6 +283,11 @@ pub(crate) fn classify_convex_envelope_error(
                 format!("{context} rejected")
             }
         });
+    if context == "convex mutation machines:upsertMachineRegistrationFromCliToken"
+        && let Some(refusal) = RegistrationCompatibility::classify(env, status, &reason)
+    {
+        return PortError::from_source(PortErrorKind::InvalidInput, msg, refusal);
+    }
     if let Some(code) = extract_convex_error_code(env) {
         let code_msg = if msg.contains(code) {
             msg.clone()
@@ -1003,15 +1081,28 @@ impl ConvexAsyncClient {
         _os: &str,
         _cli_version: &str,
     ) -> PortResult<()> {
+        self.register_machine(workspace_id, machine_id, None).await
+    }
+
+    pub(crate) async fn register_machine(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+        context: Option<&lody_ports::CodeCollabV3StreamsContextSnapshot>,
+    ) -> PortResult<()> {
+        let mut args = json!({
+            "cliToken": self.cfg.credentials.token,
+            "workspaceId": workspace_id,
+            "machineId": machine_id,
+        });
+        if let Some(snapshot) = context {
+            args["codeCollabV3StreamsContext"] = json!(snapshot);
+        }
         let value = self
             .call_convex(
                 "mutation",
                 "machines:upsertMachineRegistrationFromCliToken",
-                json!({
-                    "cliToken": self.cfg.credentials.token,
-                    "workspaceId": workspace_id,
-                    "machineId": machine_id,
-                }),
+                args,
             )
             .await?;
         let response: MachineRegistrationResponse = serde_json::from_value(value).map_err(|e| {
@@ -1639,5 +1730,19 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
 
         target_task.abort();
         proxy_task.abort();
+    }
+
+    #[test]
+    fn pairing_expiry_is_classified_as_non_retryable_invalid_input_with_code() {
+        let err = classify_e2ee_structured_code(
+            "e2ee_pairing_expired_create_new_command",
+            "offer expired",
+            None,
+        )
+        .expect("expiry code should classify");
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert_eq!(err.disposition(), ErrorDisposition::ClientInvalid);
+        assert_eq!(err.message(), "e2ee_pairing_expired_create_new_command");
+        assert!(RemotePairingExpired::is_error(&err));
     }
 }

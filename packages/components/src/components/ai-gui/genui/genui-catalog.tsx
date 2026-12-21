@@ -3,12 +3,41 @@
  * renderer built from @lody/ui primitives and design tokens. Anything not
  * registered here does not exist for the model — the catalog is the contract.
  */
-import stylex from '@stylexjs/stylex';
-import { Badge, Button, Card, Checkbox, Input, Select, Separator, Switch } from '@lody/ui';
+import * as stylex from '@stylexjs/stylex';
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  Checkbox,
+  Input,
+  Progress,
+  Select,
+  Separator,
+  Switch,
+  Tabs,
+} from '@lody/ui';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { icons } from 'lucide-react';
-import { createElement, Fragment, useId, type ReactNode, type SVGProps } from 'react';
+import {
+  createElement,
+  Fragment,
+  isValidElement,
+  useId,
+  type CSSProperties,
+  type ReactNode,
+  type SVGProps,
+} from 'react';
+import {
+  GenuiBarChart,
+  GenuiFlow,
+  GenuiFlowArrow,
+  GenuiFlowNode,
+  GenuiFlowSplit,
+  GenuiStat,
+  GenuiTimeline,
+} from './genui-visuals';
 
 export type GenuiProps = Record<string, unknown> & { children?: ReactNode };
 export type GenuiRenderer = (props: GenuiProps) => ReactNode;
@@ -22,16 +51,106 @@ const fn =
     typeof v === 'function' ? (v as (...a: unknown[]) => unknown)(...args) : undefined;
 
 const styles = stylex.create({
-  column: { display: 'flex', flexDirection: 'column', gap: space[2] },
+  column: { display: 'flex', flexDirection: 'column', gap: space[2], minWidth: 0 },
   row: {
     display: 'flex',
     flexDirection: 'row',
     gap: space[2],
     alignItems: 'center',
     flexWrap: 'wrap',
+    minWidth: 0,
+  },
+  grid: {
+    display: 'grid',
+    gap: space[3],
+    alignItems: 'stretch',
+    width: '100%',
+  },
+  box: {
+    boxSizing: 'border-box',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    padding: space[3],
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    minWidth: 0,
+  },
+  boxSubtle: {
+    backgroundColor: `color-mix(in oklab, ${colors.label} 4%, transparent)`,
+  },
+  boxOutlined: {
+    backgroundColor: colors.elevatedBackground,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+  },
+  boxOutlinedSuccess: {
+    borderColor: `color-mix(in oklab, ${colors.success} 55%, transparent)`,
+  },
+  boxOutlinedWarning: {
+    borderColor: `color-mix(in oklab, ${colors.warning} 55%, transparent)`,
+  },
+  boxOutlinedDanger: {
+    borderColor: `color-mix(in oklab, ${colors.destructive} 60%, transparent)`,
+  },
+  boxOutlinedAccent: {
+    borderColor: `color-mix(in oklab, ${colors.accent} 55%, transparent)`,
+  },
+  boxTintedNeutral: {
+    backgroundColor: `color-mix(in oklab, ${colors.label} 5%, transparent)`,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+  },
+  boxTintedSuccess: {
+    backgroundColor: `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.success} 9%)`,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: `color-mix(in oklab, ${colors.success} 45%, transparent)`,
+  },
+  boxTintedWarning: {
+    backgroundColor: `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.warning} 10%)`,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: `color-mix(in oklab, ${colors.warning} 48%, transparent)`,
+  },
+  boxTintedDanger: {
+    backgroundColor: `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.destructive} 8%)`,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: `color-mix(in oklab, ${colors.destructive} 48%, transparent)`,
+  },
+  boxTintedAccent: {
+    backgroundColor: `color-mix(in oklab, ${colors.elevatedBackground}, ${colors.accent} 9%)`,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: `color-mix(in oklab, ${colors.accent} 45%, transparent)`,
+  },
+  cardCaption: {
+    margin: 0,
+    color: colors.secondaryLabel,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
   },
   text: { color: colors.label, margin: 0, whiteSpace: 'pre-wrap', lineHeight: text.bodyLeading },
   textMuted: { color: colors.secondaryLabel },
+  textSuccess: { color: colors.success },
+  textWarning: { color: colors.warning },
+  textDanger: { color: colors.destructive },
+  textAccent: { color: colors.accent },
+  textTabular: { fontVariantNumeric: 'tabular-nums' },
+  code: {
+    display: 'inline-block',
+    borderRadius: radius.mini,
+    backgroundColor: `color-mix(in oklab, ${colors.label} 6%, transparent)`,
+    paddingInline: '5px',
+    paddingBlock: '1px',
+    fontFamily: 'var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
+    fontSize: '0.9em',
+    lineHeight: text.subheadlineLeading,
+    color: colors.label,
+  },
   iconDanger: { color: colors.destructive },
   iconSuccess: { color: colors.success },
   iconWarning: { color: colors.warning },
@@ -47,7 +166,9 @@ const styles = stylex.create({
     flexShrink: 0,
     verticalAlign: '-0.125em',
   },
-  svg: { display: 'block', maxWidth: '100%' },
+  svg: { display: 'block', maxWidth: '100%', height: 'auto' },
+  svgFixed: { flexShrink: 0 },
+  progress: { minWidth: '80px', width: '100%' },
 });
 
 type IconName = keyof typeof icons;
@@ -305,10 +426,10 @@ function GenuiMock({ children, w, h, pad, gap, 'aria-label': ariaLabel }: GenuiP
   return (
     <svg
       viewBox={`0 0 ${W} ${H}`}
-      width="100%"
+      width={typeof w === 'number' ? W : '100%'}
       fill="currentColor"
       fontFamily="-apple-system, system-ui, sans-serif"
-      {...stylex.props(styles.svg)}
+      {...stylex.props(styles.svg, typeof w === 'number' && styles.svgFixed)}
       role="img"
       aria-label={str(ariaLabel, 'wireframe')}
     >
@@ -510,40 +631,329 @@ const svgLine = new Set([...SVG_PAINT, 'x1', 'y1', 'x2', 'y2']);
 const svgPoints = new Set([...SVG_PAINT, 'points']);
 const svgPath = new Set([...SVG_PAINT, 'd']);
 
+function flexAlign(value: unknown): CSSProperties['alignItems'] {
+  switch (value) {
+    case 'start':
+      return 'flex-start';
+    case 'end':
+      return 'flex-end';
+    case 'center':
+    case 'stretch':
+    case 'baseline':
+      return value;
+    default:
+      return undefined;
+  }
+}
+
+function flexJustify(value: unknown): CSSProperties['justifyContent'] {
+  switch (value) {
+    case 'start':
+      return 'flex-start';
+    case 'end':
+      return 'flex-end';
+    case 'center':
+      return 'center';
+    case 'between':
+      return 'space-between';
+    default:
+      return undefined;
+  }
+}
+
+function textWeight(value: unknown): CSSProperties['fontWeight'] {
+  switch (value) {
+    case 'normal':
+      return 400;
+    case 'medium':
+      return 500;
+    case 'semibold':
+      return 600;
+    case 'bold':
+      return 700;
+    default:
+      return typeof value === 'number' ? value : undefined;
+  }
+}
+
+function textAlignValue(value: unknown): CSSProperties['textAlign'] {
+  return value === 'start' || value === 'center' || value === 'end' ? value : undefined;
+}
+
+function gridSpanStyle(span: unknown): string | undefined {
+  return typeof span === 'number' && Number.isFinite(span) && span > 1
+    ? `span ${Math.round(span)}`
+    : undefined;
+}
+
+const BOX_OUTLINED_TONE = {
+  neutral: undefined,
+  success: styles.boxOutlinedSuccess,
+  warning: styles.boxOutlinedWarning,
+  danger: styles.boxOutlinedDanger,
+  accent: styles.boxOutlinedAccent,
+} as const;
+
+const BOX_TINTED_TONE = {
+  neutral: styles.boxTintedNeutral,
+  success: styles.boxTintedSuccess,
+  warning: styles.boxTintedWarning,
+  danger: styles.boxTintedDanger,
+  accent: styles.boxTintedAccent,
+} as const;
+
+function GenuiBox({ variant, tone, padding, align, flex, span, children }: GenuiProps) {
+  const resolvedVariant =
+    variant === 'outlined' || variant === 'tinted' || variant === 'subtle' ? variant : 'subtle';
+  const resolvedTone =
+    tone === 'success' || tone === 'warning' || tone === 'danger' || tone === 'accent'
+      ? tone
+      : tone === 'destructive'
+        ? 'danger'
+        : tone === 'running'
+          ? 'accent'
+          : 'neutral';
+  const surfaceStyle =
+    resolvedVariant === 'outlined'
+      ? [styles.boxOutlined, BOX_OUTLINED_TONE[resolvedTone]]
+      : resolvedVariant === 'tinted'
+        ? BOX_TINTED_TONE[resolvedTone]
+        : styles.boxSubtle;
+  const inlineStyle: CSSProperties = {
+    padding: typeof padding === 'number' ? padding : undefined,
+    alignItems: flexAlign(align),
+    textAlign: textAlignValue(align),
+    flex: typeof flex === 'number' ? flex : undefined,
+    gridColumn: gridSpanStyle(span),
+  };
+  return (
+    <div {...stylex.props(styles.box, surfaceStyle)} style={inlineStyle}>
+      {children}
+    </div>
+  );
+}
+
+const tabsPanelTag = (props: GenuiProps) => createElement('t:panel' as 'div', props);
+(tabsPanelTag as { genuiTabsPanel?: boolean }).genuiTabsPanel = true;
+
+interface TabPanelDef {
+  value: string;
+  label: string;
+  children?: ReactNode;
+}
+
+function collectTabPanels(input: unknown): TabPanelDef[] {
+  if (!input || typeof input !== 'object') return [];
+  if (Array.isArray(input)) return input.flatMap(collectTabPanels);
+  if (!isValidElement<Record<string, unknown>>(input)) return [];
+  if (input.type === Fragment) return collectTabPanels(input.props?.children);
+  const isPanel =
+    (typeof input.type === 'function' &&
+      Boolean((input.type as { genuiTabsPanel?: boolean }).genuiTabsPanel)) ||
+    input.type === 't:panel';
+  if (!isPanel) return [];
+  const rawValue = str(input.props.value);
+  const rawLabel = str(input.props.label, rawValue);
+  if (!rawValue && !rawLabel) return [];
+  return [
+    {
+      value: rawValue || rawLabel,
+      label: rawLabel || rawValue,
+      children: input.props.children as ReactNode,
+    },
+  ];
+}
+
+function GenuiTabs({ value, defaultValue, onValueChange, size, stretch, children }: GenuiProps) {
+  const panels = collectTabPanels(children);
+  if (panels.length === 0) return null;
+  const controlled = typeof value === 'string' && value.length > 0;
+  const initial =
+    typeof defaultValue === 'string' && defaultValue.length > 0 ? defaultValue : panels[0].value;
+  const tabSize =
+    size === 'small' || size === 'medium' || size === 'large' ? size : ('small' as const);
+  return (
+    <Tabs.Root
+      value={controlled ? value : undefined}
+      defaultValue={controlled ? undefined : initial}
+      onValueChange={(next: string) => fn(onValueChange)(next)}
+    >
+      <Tabs.List size={tabSize} stretch={bool(stretch)}>
+        {panels.map((panel) => (
+          <Tabs.Tab key={panel.value} value={panel.value}>
+            {panel.label}
+          </Tabs.Tab>
+        ))}
+      </Tabs.List>
+      {panels.map((panel) => (
+        <Tabs.Panel key={panel.value} value={panel.value}>
+          {panel.children}
+        </Tabs.Panel>
+      ))}
+    </Tabs.Root>
+  );
+}
+
 export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
-  Card: ({ children }) => <Card.Root>{children}</Card.Root>,
-  Row: ({ children, gap }) => (
-    <div {...stylex.props(styles.row)} style={{ gap: typeof gap === 'number' ? gap : undefined }}>
+  Card: ({ children, title, subtitle, caption, padding, span }) => {
+    const titleText = str(title);
+    const subtitleText = str(subtitle);
+    const captionText = str(caption);
+    const cardStyle: CSSProperties | undefined =
+      typeof padding === 'number' || gridSpanStyle(span)
+        ? {
+            padding: typeof padding === 'number' ? padding : undefined,
+            gridColumn: gridSpanStyle(span),
+          }
+        : undefined;
+    return (
+      <Card.Root style={cardStyle}>
+        {titleText || subtitleText ? (
+          <Card.Header>
+            {titleText ? <Card.Title as="h4">{titleText}</Card.Title> : null}
+            {subtitleText ? <Card.Description>{subtitleText}</Card.Description> : null}
+          </Card.Header>
+        ) : null}
+        {children}
+        {captionText ? <p {...stylex.props(styles.cardCaption)}>{captionText}</p> : null}
+      </Card.Root>
+    );
+  },
+  Grid: ({ children, cols, gap, align }) => {
+    const count = Math.max(1, Math.min(6, Math.round(num(cols, 2))));
+    return (
+      <div
+        {...stylex.props(styles.grid)}
+        style={{
+          gridTemplateColumns: `repeat(${count}, minmax(0, 1fr))`,
+          gap: typeof gap === 'number' ? gap : undefined,
+          alignItems: flexAlign(align),
+        }}
+      >
+        {children}
+      </div>
+    );
+  },
+  Box: (props) => <GenuiBox {...props} />,
+  Row: ({ children, gap, align, justify, wrap, flex, span }) => (
+    <div
+      {...stylex.props(styles.row)}
+      style={{
+        gap: typeof gap === 'number' ? gap : undefined,
+        alignItems: flexAlign(align),
+        justifyContent: flexJustify(justify),
+        flexWrap: wrap === false ? 'nowrap' : undefined,
+        flex: typeof flex === 'number' ? flex : undefined,
+        gridColumn: gridSpanStyle(span),
+      }}
+    >
       {children}
     </div>
   ),
-  Column: ({ children, gap }) => (
+  Column: ({ children, gap, align, justify, flex, span }) => (
     <div
       {...stylex.props(styles.column)}
-      style={{ gap: typeof gap === 'number' ? gap : undefined }}
+      style={{
+        gap: typeof gap === 'number' ? gap : undefined,
+        alignItems: flexAlign(align),
+        justifyContent: flexJustify(justify),
+        flex: typeof flex === 'number' ? flex : undefined,
+        gridColumn: gridSpanStyle(span),
+      }}
     >
       {children}
     </div>
   ),
   Divider: () => <Separator />,
   Spacer: ({ size }) => <span style={{ flex: 1, minWidth: num(size), minHeight: num(size) }} />,
-  Text: ({ children, muted, size }) => (
-    <p
-      {...stylex.props(styles.text, bool(muted) && styles.textMuted)}
-      style={{ fontSize: size === undefined ? undefined : num(size) }}
-    >
-      {children}
-    </p>
-  ),
-  Heading: ({ children, level }) => {
+  Text: ({ children, muted, size, weight, tone, align, tabular }) => {
+    const toneVal = str(tone);
+    return (
+      <p
+        {...stylex.props(
+          styles.text,
+          (bool(muted) || toneVal === 'muted') && styles.textMuted,
+          toneVal === 'success' && styles.textSuccess,
+          toneVal === 'warning' && styles.textWarning,
+          (toneVal === 'danger' || toneVal === 'destructive') && styles.textDanger,
+          (toneVal === 'accent' || toneVal === 'running') && styles.textAccent,
+          bool(tabular) && styles.textTabular
+        )}
+        style={{
+          fontSize: size === undefined ? undefined : num(size),
+          fontWeight: textWeight(weight),
+          textAlign: textAlignValue(align),
+        }}
+      >
+        {children}
+      </p>
+    );
+  },
+  Code: ({ children }) => <code {...stylex.props(styles.code)}>{children}</code>,
+  Heading: ({ children, level, align }) => {
     const Tag = `h${Math.min(Math.max(num(level, 3), 1), 6)}` as 'h3';
-    return <Tag {...stylex.props(styles.heading)}>{children}</Tag>;
+    return (
+      <Tag {...stylex.props(styles.heading)} style={{ textAlign: textAlignValue(align) }}>
+        {children}
+      </Tag>
+    );
   },
   Badge: ({ children, tone }) => (
     <Badge tone={str(tone, 'neutral') as 'neutral' | 'success' | 'warning' | 'danger' | 'running'}>
       {children}
     </Badge>
   ),
+  Progress: ({ value, max, label, showValue, tone }) => {
+    const rawTone = str(tone, 'running');
+    const resolvedTone = (
+      rawTone === 'neutral' ||
+      rawTone === 'success' ||
+      rawTone === 'warning' ||
+      rawTone === 'danger' ||
+      rawTone === 'running'
+        ? rawTone
+        : rawTone === 'accent'
+          ? 'running'
+          : 'running'
+    ) as 'running' | 'neutral' | 'success' | 'warning' | 'danger';
+    const maxVal = Math.max(1, num(max, 100));
+    const current =
+      value === null || value === undefined
+        ? null
+        : Math.max(0, Math.min(maxVal, num(value, 0)));
+    return (
+      <Progress
+        value={current}
+        max={maxVal}
+        label={str(label) || undefined}
+        showValue={bool(showValue)}
+        tone={resolvedTone}
+        xstyle={styles.progress}
+      />
+    );
+  },
+  Alert: ({ tone, title, children }) => {
+    const rawTone = str(tone, 'neutral');
+    const resolvedTone = (
+      rawTone === 'success' || rawTone === 'warning' || rawTone === 'danger' ? rawTone : 'neutral'
+    ) as 'neutral' | 'success' | 'warning' | 'danger';
+    const titleText = str(title);
+    return (
+      <Alert.Root tone={resolvedTone}>
+        {titleText ? <Alert.Title>{titleText}</Alert.Title> : null}
+        {children ? <Alert.Description>{children}</Alert.Description> : null}
+      </Alert.Root>
+    );
+  },
+  Tabs: (props) => <GenuiTabs {...props} />,
+  'Tabs:Panel': tabsPanelTag,
+  Stat: (props) => <GenuiStat {...props} />,
+  BarChart: (props) => <GenuiBarChart {...props} />,
+  Timeline: (props) => <GenuiTimeline {...props} />,
+  Flow: (props) => <GenuiFlow {...props} />,
+  'Flow:Node': (props) => <GenuiFlowNode {...props} />,
+  'Flow:Arrow': (props) => <GenuiFlowArrow {...props} />,
+  'Flow:Split': (props) => <GenuiFlowSplit {...props} />,
   Icon: ({ name, size, color }) => {
     const Icon = resolveIcon(str(name));
     const px = num(size, 14);
@@ -604,16 +1014,20 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
   'Mock:Cell': mockTag('cell'),
   'Mock:Box': mockTag('box'),
   'Mock:Lines': mockTag('lines'),
-  svg: ({ children, ...rest }) => (
-    <svg
-      fill="currentColor"
-      fontFamily="-apple-system, system-ui, sans-serif"
-      {...(pickSvgProps(rest, SVG_ROOT) as SVGProps<SVGSVGElement>)}
-      {...stylex.props(styles.svg)}
-    >
-      {children}
-    </svg>
-  ),
+  svg: ({ children, ...rest }) => {
+    const picked = pickSvgProps(rest, SVG_ROOT) as SVGProps<SVGSVGElement>;
+    const fixedWidth = picked.width !== undefined;
+    return (
+      <svg
+        fill="currentColor"
+        fontFamily="-apple-system, system-ui, sans-serif"
+        {...picked}
+        {...stylex.props(styles.svg, fixedWidth && styles.svgFixed)}
+      >
+        {children}
+      </svg>
+    );
+  },
   g: svgElement('g', SVG_PAINT),
   rect: svgElement('rect', svgRect),
   circle: svgElement('circle', svgCircle),
@@ -627,7 +1041,36 @@ export const GENUI_CATALOG: Record<string, GenuiRenderer> = {
 };
 
 /**
- * Tags allowed outside a `genui` fence as inline markdown elements. They are
- * leaf, presentational, and take literal props only — no state, no events.
+ * Leaf tags allowed outside a `genui` fence as inline markdown elements
+ * (self-closing or wrapping plain text, literal props only).
  */
-export const GENUI_INLINE_TAGS: ReadonlySet<string> = new Set(['Icon', 'Badge']);
+export const GENUI_INLINE_LEAF_TAGS: ReadonlySet<string> = new Set(['Icon', 'Badge', 'Progress']);
+
+/**
+ * Container visual tags allowed inline in markdown prose and GFM table cells,
+ * mapped to the static descendant tags permitted inside each subtree.
+ */
+export const GENUI_INLINE_CONTAINER_SUBTREES: Readonly<Record<string, ReadonlySet<string>>> = {
+  Mock: new Set(['Mock:Col', 'Mock:Row', 'Mock:Box', 'Mock:Cell', 'Mock:Lines']),
+  svg: new Set([
+    'g',
+    'rect',
+    'circle',
+    'ellipse',
+    'line',
+    'polyline',
+    'polygon',
+    'path',
+    'svg:text',
+    'svg:tspan',
+  ]),
+};
+
+/**
+ * Tags allowed outside a `genui` fence as inline markdown elements. They are
+ * presentational and take literal props only — no state, no expressions, no events.
+ */
+export const GENUI_INLINE_TAGS: ReadonlySet<string> = new Set([
+  ...GENUI_INLINE_LEAF_TAGS,
+  ...Object.keys(GENUI_INLINE_CONTAINER_SUBTREES),
+]);

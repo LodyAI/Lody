@@ -3,6 +3,7 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import {
   actionOfCall,
   commandHelpReminder,
+  normalizeToolInput,
   type LodyToolConfig,
   type LodyToolExtra,
   type LodyToolServer,
@@ -45,7 +46,8 @@ export function createSessionToolRegistrar(
       return afterExecute ? afterExecute(name, result) : result;
     };
     handlers?.set(name, async (args) => {
-      const parsed = await config.inputSchema.safeParseAsync(args);
+      const normalized = normalizeToolInput(config.inputSchema, args, config.actions);
+      const parsed = await config.inputSchema.safeParseAsync(normalized);
       if (!parsed.success) {
         throw new z.ZodError(
           config.exemptFromHelp
@@ -55,7 +57,7 @@ export function createSessionToolRegistrar(
                 {
                   code: 'custom',
                   path: [],
-                  message: commandHelpReminder(name, actionOfCall(config.actions, args)),
+                  message: commandHelpReminder(name, actionOfCall(config.actions, normalized)),
                 },
               ]
         );

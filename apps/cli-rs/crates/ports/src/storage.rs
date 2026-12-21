@@ -437,6 +437,66 @@ pub enum TurnFileTexts {
     Unavailable,
 }
 
+/// Earliest recorded pre-change snapshot text for a path in the local diff store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffStoreOldSnapshot {
+    /// File did not exist before its earliest recorded turn change.
+    Missing,
+    /// Pre-change UTF-8 text recorded before the earliest turn touching the path.
+    Text(String),
+    /// Stored pre-change snapshot exceeds the caller's raw-byte budget.
+    TooLarge,
+    /// No non-evicted, unexpired record exists or the backend cannot read it.
+    Unavailable,
+}
+
+/// Raw verified bytes for one path recorded in a turn (pure-read, retention-checked).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnFileRawBytes {
+    Ready {
+        old_bytes: Option<Vec<u8>>,
+        new_bytes: Option<Vec<u8>>,
+    },
+    TooLarge,
+    Unavailable,
+}
+
+/// Earliest recorded pre-change raw bytes for a path in the local diff store (pure-read).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffStoreOldRawBytes {
+    Missing,
+    Bytes(Vec<u8>),
+    TooLarge,
+    Unavailable,
+}
+
+/// Bounded metadata for one owner. A truncated scan cannot establish completeness for any root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffDescriptorList<T> {
+    pub entries: Vec<T>,
+    pub truncated: bool,
+}
+
+/// Metadata-only turn file descriptor read from SQLite without chunk decompression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnDiffFileDescriptor {
+    pub relative_path: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub old_raw_bytes: Option<u64>,
+    pub new_raw_bytes: Option<u64>,
+    pub old_hash_hex: Option<String>,
+    pub new_hash_hex: Option<String>,
+}
+
+/// Metadata-only non-Git earliest baseline descriptor read from SQLite without chunk decompression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonGitCurrentDiffDescriptor {
+    pub relative_path: String,
+    pub old_raw_bytes: Option<u64>,
+    pub old_hash_hex: Option<String>,
+}
+
 pub trait DiffStorePort: Send + Sync {
     /// Reads the stored texts of `path` in a turn; `Unavailable` when not recorded.
     fn read_turn_file_texts(
@@ -449,6 +509,91 @@ pub trait DiffStorePort: Send + Sync {
         _max_raw_bytes: usize,
     ) -> PortResult<TurnFileTexts> {
         Ok(TurnFileTexts::Unavailable)
+    }
+    /// Pure-read verified raw bytes for `path` in a retained turn (never initializes/migrates DB).
+    fn read_turn_file_raw_bytes(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        path: &str,
+        now_ms: i64,
+        max_raw_bytes: usize,
+    ) -> PortResult<TurnFileRawBytes> {
+        match self.read_turn_file_texts(
+            workspace_id,
+            session_id,
+            turn_id,
+            path,
+            now_ms,
+            max_raw_bytes,
+        )? {
+            TurnFileTexts::Ready { old_text, new_text } => Ok(TurnFileRawBytes::Ready {
+                old_bytes: old_text.map(String::into_bytes),
+                new_bytes: new_text.map(String::into_bytes),
+            }),
+            TurnFileTexts::TooLarge => Ok(TurnFileRawBytes::TooLarge),
+            TurnFileTexts::Unavailable => Ok(TurnFileRawBytes::Unavailable),
+        }
+    }
+    /// Pure-read earliest pre-change baseline raw bytes for `path` (never initializes/migrates DB).
+    fn read_earliest_old_raw_bytes(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_ids: &[SessionId],
+        path: &str,
+        now_ms: i64,
+        max_raw_bytes: usize,
+    ) -> PortResult<DiffStoreOldRawBytes> {
+        match self.read_earliest_old_snapshot(
+            workspace_id,
+            session_ids,
+            path,
+            now_ms,
+            max_raw_bytes,
+        )? {
+            DiffStoreOldSnapshot::Missing => Ok(DiffStoreOldRawBytes::Missing),
+            DiffStoreOldSnapshot::Text(text) => Ok(DiffStoreOldRawBytes::Bytes(text.into_bytes())),
+            DiffStoreOldSnapshot::TooLarge => Ok(DiffStoreOldRawBytes::TooLarge),
+            DiffStoreOldSnapshot::Unavailable => Ok(DiffStoreOldRawBytes::Unavailable),
+        }
+    }
+    /// Checks whether a non-evicted, non-expired turn exists without loading file rows.
+    fn turn_exists(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        now_ms: i64,
+    ) -> PortResult<bool> {
+        Ok(self
+            .list_turn_file_descriptors(workspace_id, session_id, turn_id, now_ms)?
+            .is_some())
+    }
+    /// Returns None for an unavailable turn and an empty list for a retained empty turn.
+    fn list_turn_file_descriptors(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _turn_id: &TurnId,
+        _now_ms: i64,
+    ) -> PortResult<Option<DiffDescriptorList<TurnDiffFileDescriptor>>> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Turn metadata is not supported.",
+        ))
+    }
+    /// Lists earliest retained baseline descriptors per path without decompressing snapshots.
+    fn list_non_git_diff_descriptors(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _now_ms: i64,
+    ) -> PortResult<DiffDescriptorList<NonGitCurrentDiffDescriptor>> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Diff metadata is not supported.",
+        ))
     }
     fn capture_turn_snapshot(
         &self,
@@ -479,6 +624,28 @@ pub trait DiffStorePort: Send + Sync {
             turn_id,
             now_ms,
         )
+    }
+    /// Lists up to `limit` distinct non-evicted, unexpired changed paths across `session_ids`.
+    /// Returns `Ok(None)` when the backend does not support path enumeration.
+    fn list_changed_paths(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_ids: &[SessionId],
+        _now_ms: i64,
+        _limit: usize,
+    ) -> PortResult<Option<Vec<String>>> {
+        Ok(None)
+    }
+    /// Reads the pre-change baseline text from the earliest recorded turn touching `path`.
+    fn read_earliest_old_snapshot(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_ids: &[SessionId],
+        _path: &str,
+        _now_ms: i64,
+        _max_raw_bytes: usize,
+    ) -> PortResult<DiffStoreOldSnapshot> {
+        Ok(DiffStoreOldSnapshot::Unavailable)
     }
     fn erase_workspace_diffs(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
         Ok(())
@@ -1234,6 +1401,31 @@ pub trait AutomationStorePort: Send + Sync {
         _now_ms: i64,
     ) -> PortResult<usize> {
         Ok(0)
+    }
+    fn list_enabled_policy_rules(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _policy: &str,
+    ) -> PortResult<Vec<Value>> {
+        Ok(Vec::new())
+    }
+    fn find_event_receipts(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _event_source: &str,
+        _event_id: &str,
+    ) -> PortResult<Vec<AutomationReceiptRecord>> {
+        Ok(Vec::new())
+    }
+    fn publish_delivery_step_receipt(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _rule: &Value,
+        _event: &Value,
+        _prompt: &str,
+        _now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        Ok(None)
     }
     fn has_pending_supervisor_work(
         &self,

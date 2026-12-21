@@ -68,6 +68,87 @@ export function PrMergeMethodLabel({
   return <>{t('sessions.prTab.mergeAction', 'Merge pull request')}</>;
 }
 
+/** Merge method radio list shared between `PrMergeButton` and the Info Bar's unified overflow menu. */
+export function PrMergeMethodRadioGroup({
+  method,
+  onSelectMethod,
+  labeled = false,
+}: {
+  method: GitHubMergeMethod;
+  onSelectMethod?: (method: GitHubMergeMethod) => void;
+  labeled?: boolean;
+}) {
+  const { t } = useTranslation();
+  const radios = (
+    <Menu.RadioGroup
+      value={method}
+      onValueChange={(value) => onSelectMethod?.(value as GitHubMergeMethod)}
+    >
+      {PR_MERGE_METHODS.map((candidate) => (
+        <Menu.RadioItem key={candidate.value} value={candidate.value} indicator="check">
+          {t(candidate.labelKey, candidate.labelFallback)}
+        </Menu.RadioItem>
+      ))}
+    </Menu.RadioGroup>
+  );
+  if (!labeled) return radios;
+  return (
+    <Menu.Group>
+      <Menu.GroupLabel>
+        {t('sessions.prTab.chooseMergeMethod', 'Choose merge method')}
+      </Menu.GroupLabel>
+      {radios}
+    </Menu.Group>
+  );
+}
+
+/** Primary half of the merge split button; exported so `ContextChipActions` can attach its own overflow menu. */
+export function PrMergeMainButton({
+  method,
+  mode = 'merge',
+  isMerging = false,
+  disabled = false,
+  compact = false,
+  tone = 'ready',
+  standalone = false,
+  onMerge,
+}: {
+  method: GitHubMergeMethod;
+  mode?: PrMergeButtonMode;
+  isMerging?: boolean;
+  disabled?: boolean;
+  compact?: boolean;
+  tone?: 'ready' | 'conflict' | 'neutral';
+  standalone?: boolean;
+  onMerge?: (method: GitHubMergeMethod) => void | Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const buttonVariant = tone === 'ready' && !compact ? 'primary' : 'secondary';
+  return (
+    <Button
+      data-pr-merge-control={standalone ? '' : undefined}
+      type="button"
+      size={compact ? 'mini' : 'small'}
+      height={compact ? themeSpace[5] : themeSpace[8]}
+      variant={buttonVariant}
+      disabled={disabled || isMerging || !onMerge}
+      onClick={() => void onMerge?.(method)}
+      xstyle={compact ? styles.compactMain : styles.fullMainGap}
+    >
+      {isMerging ? (
+        <Spinner diameter="calc(var(--spacing) * 3.5)" />
+      ) : (
+        <GitMerge {...stylex.props(styles.icon)} />
+      )}
+      {isMerging ? (
+        t('sessions.prTab.merging', 'Merging…')
+      ) : (
+        <PrMergeMethodLabel method={method} mode={mode} />
+      )}
+    </Button>
+  );
+}
+
 export function PrMergeButton({
   method,
   mode = 'merge',
@@ -88,31 +169,18 @@ export function PrMergeButton({
   onSelectMethod?: (method: GitHubMergeMethod) => void;
 }) {
   const { t } = useTranslation();
-  const isDisabled = disabled || isMerging || !onMerge;
-  // A compact action is secondary in the info bar; a standalone ready action is primary.
   const buttonVariant = tone === 'ready' && !compact ? 'primary' : 'secondary';
   const mainButton = (
-    <Button
-      data-pr-merge-control={mode === 'merge-queue' ? '' : undefined}
-      type="button"
-      size={compact ? 'mini' : 'small'}
-      height={compact ? themeSpace[5] : themeSpace[8]}
-      variant={buttonVariant}
-      disabled={isDisabled}
-      onClick={() => void onMerge?.(method)}
-      xstyle={compact ? styles.compactMain : styles.fullMainGap}
-    >
-      {isMerging ? (
-        <Spinner diameter="calc(var(--spacing) * 3.5)" />
-      ) : (
-        <GitMerge {...stylex.props(styles.icon)} />
-      )}
-      {isMerging ? (
-        t('sessions.prTab.merging', 'Merging…')
-      ) : (
-        <PrMergeMethodLabel method={method} mode={mode} />
-      )}
-    </Button>
+    <PrMergeMainButton
+      method={method}
+      mode={mode}
+      isMerging={isMerging}
+      disabled={disabled}
+      compact={compact}
+      tone={tone}
+      standalone={mode === 'merge-queue'}
+      onMerge={onMerge}
+    />
   );
 
   if (mode === 'merge-queue') return mainButton;
@@ -138,16 +206,7 @@ export function PrMergeButton({
           }
         />
         <Menu.Content align="end" side={compact ? 'top' : 'bottom'}>
-          <Menu.RadioGroup
-            value={method}
-            onValueChange={(value) => onSelectMethod?.(value as GitHubMergeMethod)}
-          >
-            {PR_MERGE_METHODS.map((candidate) => (
-              <Menu.RadioItem key={candidate.value} value={candidate.value} indicator="check">
-                {t(candidate.labelKey, candidate.labelFallback)}
-              </Menu.RadioItem>
-            ))}
-          </Menu.RadioGroup>
+          <PrMergeMethodRadioGroup method={method} onSelectMethod={onSelectMethod} />
         </Menu.Content>
       </Menu.Root>
     </ButtonGroup>

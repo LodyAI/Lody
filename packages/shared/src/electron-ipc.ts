@@ -665,6 +665,8 @@ export type GetNotificationPermissionStatusResult = {
   supported: boolean;
   permission: NotificationPermissionState;
   source?: 'system' | 'renderer';
+  /** The application to select in system settings, e.g. Lody Nightly. */
+  appName?: string;
   error?: string;
 };
 

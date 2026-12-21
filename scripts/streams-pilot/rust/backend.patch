@@ -1,0 +1,171 @@
+--- a/crates/backend/Cargo.toml
++++ b/crates/backend/Cargo.toml
+@@ -10,6 +10,7 @@
+ dev-custody = ["lody-core/dev-custody"]
+ 
+ [dependencies]
++loro-streams-client = { git = "https://github.com/loro-dev/loro-streams", rev = "be0be5c5b617d0f4f1be2eb32ea389d81c95ded3", default-features = false, features = ["rustls", "ws"] }
+ aes-gcm.workspace = true
+ async-trait.workspace = true
+ base64.workspace = true
+--- a/crates/backend/src/lib.rs
++++ b/crates/backend/src/lib.rs
+@@ -16,6 +16,7 @@
+ mod e2ee_streams_crypto;
+ pub mod e2ee_streams_rpc;
+ mod github_catalog;
++mod streams_pilot;
+ pub mod loro_streams;
+ pub mod roost_transport;
+ pub mod sync_fsm;
+--- a/crates/backend/src/loro_streams.rs
++++ b/crates/backend/src/loro_streams.rs
+@@ -1,4 +1,5 @@
+-use crate::convex_client::build_async_http_client;
++use crate::streams_pilot::SendStream;
++use crate::convex_client::build_async_http_client_with_redirect;
+ use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
+ use base64::Engine as _;
+ use base64::engine::general_purpose::STANDARD;
+@@ -509,8 +510,8 @@
+ 
+ impl StreamsHttpClient {
+     pub fn new(network: &BackendNetworkPolicy) -> PortResult<Self> {
+-        let short_http = build_async_http_client(network, Some(Duration::from_secs(20)))?;
+-        let sse_http = build_async_http_client(network, None)?;
++        let short_http = build_async_http_client_with_redirect(network, Some(Duration::from_secs(20)), false)?;
++        let sse_http = build_async_http_client_with_redirect(network, None, false)?;
+         let connect_ms = network
+             .connect_timeout_ms
+             .unwrap_or(10_000)
+@@ -554,7 +555,7 @@
+             .bearer_auth(token)
+             .header(reqwest::header::CONTENT_TYPE, BINARY_CONTENT_TYPE)
+             .body(Vec::<u8>::new())
+-            .send()
++            .send_stream()
+             .await
+             .map_err(|e| classify_transport_error("stream PUT failed", e))?;
+         if resp.status().is_success() || resp.status() == StatusCode::CONFLICT {
+@@ -579,7 +580,7 @@
+             .short_http
+             .get(&boot_url)
+             .bearer_auth(token)
+-            .send()
++            .send_stream()
+             .await
+             .map_err(|e| classify_transport_error("stream bootstrap failed", e))?;
+         if resp.status() == StatusCode::NOT_FOUND {
+@@ -680,7 +681,7 @@
+             .bearer_auth(token)
+             .header(reqwest::header::CONTENT_TYPE, BINARY_CONTENT_TYPE)
+             .body(framed.clone())
+-            .send()
++            .send_stream()
+             .await
+             .map_err(|e| classify_transport_error("stream POST failed", e))?;
+         if resp.status() == StatusCode::NOT_FOUND {
+@@ -691,7 +692,7 @@
+                 .bearer_auth(token)
+                 .header(reqwest::header::CONTENT_TYPE, BINARY_CONTENT_TYPE)
+                 .body(framed)
+-                .send()
++                .send_stream()
+                 .await
+                 .map_err(|e| classify_transport_error("stream POST retry failed", e))?;
+             if retry.status().is_success() {
+@@ -727,7 +728,7 @@
+             .bearer_auth(token)
+             .header(reqwest::header::CONTENT_TYPE, BINARY_CONTENT_TYPE)
+             .body(bytes)
+-            .send()
++            .send_stream()
+             .await
+             .map_err(|e| classify_transport_error("ephemeral POST failed", e))?;
+         if resp.status().is_success() {
+@@ -807,7 +808,7 @@
+         let mut resp = tokio::select! {
+             biased;
+             _ = cancel.cancelled() => return Ok(SseOutcome::Closed),
+-            res = req.send() => res.map_err(|e| classify_transport_error("sse connect failed", e))?,
++            res = req.send_stream() => res.map_err(|e| classify_transport_error("sse connect failed", e))?,
+             _ = tokio::time::sleep(self.sse_header_timeout) => {
+                 lody_telemetry::tracing::warn!(
+                     elapsed_ms = self.sse_header_timeout.as_millis() as u64,
+--- a/crates/backend/src/e2ee_streams_rpc.rs
++++ b/crates/backend/src/e2ee_streams_rpc.rs
+@@ -8,6 +8,7 @@
+ 
+ #![forbid(unsafe_code)]
+ 
++use crate::streams_pilot::SendStream;
+ use crate::cloud_link::{E2eeWorkspaceAccessProvider, StreamBackoff, WorkspaceStreamMode};
+ use crate::convex_client::LoroStreamsAuthToken;
+ use crate::loro_streams::{
+@@ -519,7 +520,7 @@
+             .bearer_auth(token)
+             .header(reqwest::header::CONTENT_TYPE, JSON_CONTENT_TYPE)
+             .header("Stream-TTL", E2EE_RPC_STREAM_TTL_SECS.to_string())
+-            .send()
++            .send_stream()
+             .await
+             .map_err(|e| classify_transport_error("e2ee-rpc ensure JSON stream PUT", e))?;
+ 
+@@ -534,7 +535,7 @@
+                 .short_http_client()
+                 .head(stream_url)
+                 .bearer_auth(token)
+-                .send()
++                .send_stream()
+                 .await
+                 .map_err(|e| classify_transport_error("e2ee-rpc ensure JSON stream HEAD", e))?;
+             if head.status().is_success() {
+@@ -596,7 +597,7 @@
+                 .bearer_auth(&tok.token)
+                 .header(reqwest::header::CONTENT_TYPE, JSON_CONTENT_TYPE)
+                 .body(body.clone())
+-                .send()
++                .send_stream()
+                 .await
+                 .map_err(|e| classify_transport_error("e2ee-rpc POST envelope", e))?;
+             let status = resp.status();
+@@ -719,7 +720,7 @@
+                 .get(&live_url)
+                 .bearer_auth(&tok.token)
+                 .header(reqwest::header::ACCEPT, JSON_CONTENT_TYPE)
+-                .send()
++                .send_stream()
+                 .await
+                 .map_err(|e| classify_transport_error("e2ee-rpc long-poll GET", e))?;
+             let status = resp.status();
+--- a/crates/backend/src/roost_transport.rs
++++ b/crates/backend/src/roost_transport.rs
+@@ -1,8 +1,9 @@
++use crate::streams_pilot::SendStream;
+ use crate::cloud_link::{
+     E2eeStreamsPayloadKind, E2eeStreamsTarget, E2eeWorkspaceAccessProvider, StreamBackoff,
+     WorkspaceCloudLink, WorkspaceStreamMode, WorkspaceTokenRefresher,
+ };
+-use crate::convex_client::{ConvexAsyncClient, LoroStreamsAuthToken, build_async_http_client};
++use crate::convex_client::{ConvexAsyncClient, LoroStreamsAuthToken, build_async_http_client_with_redirect};
+ use crate::loro_streams::{
+     LORO_STREAMS_BUCKET_ID, LORO_STREAMS_E2EE_BUCKET_ID, SseOutcome, StreamsHttpClient,
+     decode_items, durable_stream_url_in_bucket, parse_multipart_parts,
+@@ -431,7 +432,7 @@
+         max_resident_rooms: usize,
+         max_concurrent_joins: usize,
+     ) -> PortResult<Self> {
+-        let catchup_http = build_async_http_client(network, Some(Duration::from_secs(20)))?;
++        let catchup_http = build_async_http_client_with_redirect(network, Some(Duration::from_secs(20)), false)?;
+         let refresher: Arc<dyn WorkspaceTokenRefresher> = Arc::new(ConvexTokenRefresher {
+             convex,
+             machine_id: machine_id.clone(),
+@@ -929,7 +930,7 @@
+                 .catchup_http
+                 .get(&url)
+                 .bearer_auth(snap.token.expose_secret())
+-                .send()
++                .send_stream()
+                 .await
+                 .map_err(|err| classify_transport_error("roost stream GET failed", err))?;
+             let status = resp.status();

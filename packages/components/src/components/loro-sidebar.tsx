@@ -102,6 +102,7 @@ import {
   type SidebarPinnedSection,
 } from './sidebar-pinned-sections';
 import { SidebarFilterMenu, type SidebarFilterLabels } from './sidebar-filter-menu';
+import type { ArchiveSettled, MarkSectionRead } from './sidebar-section-menu';
 import { WorkspaceAvatar } from './workspace-avatar';
 import { AuthRecoveryEntrySlot } from './auth-recovery-entry';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
@@ -738,8 +739,10 @@ export interface LoroSidebarProps {
   organizeMode?: LoroSidebarOrganizeMode;
   /** Current chat scope (My Tasks / All Tasks). Surfaced in the footer filter popover. */
   chatScope?: LoroSidebarChatScope;
-  /** All Tasks narrowed to chosen people; the empty state then offers to show every task. */
+  /** All Tasks narrowed to chosen people or machines; the empty state then offers to show every task. */
   chatScopeNarrowed?: boolean;
+  /** Clears every active task filter (owner and machine) from the empty-state action. */
+  onClearNarrowedFilters?: () => void;
   /**
    * Items rendered when {@link organizeMode} is 'updated' or 'status', and the
    * source of the Settled section every organize mode ends with.
@@ -800,6 +803,8 @@ export interface LoroSidebarProps {
   onHideEmptyProjectsChange?: (next: boolean) => void;
   /** Sweep every unread row in the current task scope into a read receipt. */
   onMarkAllRead?: () => void;
+  onMarkSectionRead?: MarkSectionRead;
+  onArchiveSettled?: ArchiveSettled;
   hasUnreadItems?: boolean;
   onOrganizeModeChange?: (mode: LoroSidebarOrganizeMode) => void;
   onChatScopeChange?: (scope: LoroSidebarChatScope) => void;
@@ -1008,6 +1013,10 @@ const defaultLabels: LoroSidebarLabels = {
     showMyTasks: 'My Tasks',
     showAllTasks: 'All Tasks',
     memberYou: 'You',
+    machinesLabel: 'Machine',
+    allMachines: 'All Machines',
+    machineOffline: 'Offline',
+    machineThisDevice: 'This device',
     emptyMyTasks: 'No tasks match this view',
     emptyMyTasksHint: 'Try showing every task in this workspace.',
     emptyAllTasks: 'No tasks yet',
@@ -1375,6 +1384,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   organizeMode = 'workspace',
   chatScope = 'my',
   chatScopeNarrowed = false,
+  onClearNarrowedFilters,
   updatedItems,
   statusTiers,
   pinnedItems,
@@ -1397,6 +1407,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   hideEmptyProjects = true,
   onHideEmptyProjectsChange,
   onMarkAllRead,
+  onMarkSectionRead,
+  onArchiveSettled,
   hasUnreadItems = false,
   onOrganizeModeChange,
   onChatScopeChange,
@@ -1610,6 +1622,7 @@ export const LoroSidebar = memo(function LoroSidebar({
       showProjectContext: organizeMode !== 'workspace' && showUpdatedProjectNames,
       selectedItemId: updatedSelectedItemId ?? null,
       onSelectItem: onSelectUpdatedItem,
+      onMarkSectionRead,
       onArchiveItem: onArchiveUpdatedItem,
       onMarkItemUnread: onMarkUpdatedItemUnread,
       onRenameItem: onRenameUpdatedItem,
@@ -1627,6 +1640,7 @@ export const LoroSidebar = memo(function LoroSidebar({
       showUpdatedProjectNames,
       updatedSelectedItemId,
       onSelectUpdatedItem,
+      onMarkSectionRead,
       onArchiveUpdatedItem,
       onMarkUpdatedItemUnread,
       onRenameUpdatedItem,
@@ -1710,7 +1724,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           ? mergedLabels.filter.emptyMyTasksHint
           : mergedLabels.filter.emptyAllTasksHint}
       </p>
-      {chatScopeIsFiltered && onChatScopeChange ? (
+      {chatScopeIsFiltered && (onClearNarrowedFilters || onChatScopeChange) ? (
         <Button
           type="button"
           variant="secondary"
@@ -1719,7 +1733,10 @@ export const LoroSidebar = memo(function LoroSidebar({
           fontWeight="var(--font-weight-medium)"
           xstyle={shellStyles.recovery}
           className={SIDEBAR_HELPER_TEXT_CLASS}
-          onClick={() => onChatScopeChange('team')}
+          onClick={() => {
+            if (onClearNarrowedFilters) onClearNarrowedFilters();
+            else onChatScopeChange?.('team');
+          }}
         >
           <Users
             {...stylex.props(shellStyles.glyph14Spaced)}
@@ -2289,6 +2306,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                       onToggleBucket={onToggleUpdatedBucket}
                       onShowMore={onShowMoreUpdatedRows}
                       onShowLess={onShowLessUpdatedRows}
+                      onMarkSectionRead={onMarkSectionRead}
+                      onArchiveSettled={onArchiveSettled}
                       onArchiveItem={onArchiveUpdatedItem}
                       onMarkItemUnread={onMarkUpdatedItemUnread}
                       onRenameItem={onRenameUpdatedItem}
@@ -2327,6 +2346,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                   {sessionListProps ? (
                     <SessionList
                       {...sessionListProps}
+                      onMarkSectionRead={onMarkSectionRead}
                       className={sessionListClassName}
                       emptyState={workspaceEmptyState}
                       headerAction={
@@ -2355,6 +2375,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                       onToggleBucket={onToggleUpdatedBucket}
                       onShowMore={onShowMoreUpdatedRows}
                       onShowLess={onShowLessUpdatedRows}
+                      onMarkSectionRead={onMarkSectionRead}
+                      onArchiveSettled={onArchiveSettled}
                       onArchiveItem={onArchiveUpdatedItem}
                       onMarkItemUnread={onMarkUpdatedItemUnread}
                       onRenameItem={onRenameUpdatedItem}

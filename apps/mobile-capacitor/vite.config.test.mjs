@@ -80,6 +80,24 @@ void test('every supported mobile build mode injects the cloud platform', async 
   }
 });
 
+void test('Streams pilot requires explicit opt-in on the production mobile build', async (t) => {
+  const previous = { ...process.env };
+  t.after(() => {
+    process.env = previous;
+  });
+  delete process.env.VITE_LODY_PLATFORM;
+  const flag = async (mode) =>
+    (await loadMobileConfig(mode)).define?.['import.meta.env.VITE_LODY_STREAMS_PILOT'];
+  process.env.LODY_ENV = 'production';
+  process.env.LODY_STREAMS_PILOT = '0';
+  assert.equal(await flag('prod'), '"0"');
+  process.env.LODY_STREAMS_PILOT = '1';
+  for (const mode of ['prod', 'production']) assert.equal(await flag(mode), '"1"');
+  for (const mode of ['dev', 'staging']) assert.equal(await flag(mode), '"0"');
+  process.env.LODY_ENV = 'staging';
+  assert.equal(await flag('prod'), '"0"');
+});
+
 void test('mobile serves and builds the bundled emoji picker dataset', async () => {
   delete process.env.VITE_LODY_PLATFORM;
 
@@ -90,6 +108,33 @@ void test('mobile serves and builds the bundled emoji picker dataset', async () 
       pluginNames.includes('lody-emojibase-assets'),
       `expected the mobile ${command} config to register lody-emojibase-assets`
     );
+  }
+});
+
+void test('mobile worker pipeline resolves shared @/ aliases from @lody/components', async () => {
+  delete process.env.VITE_LODY_PLATFORM;
+
+  const config = await loadMobileConfig('prod');
+  const workerPlugins = config.worker?.plugins?.() ?? [];
+  const server = await createServer({
+    configFile: false,
+    root: fileURLToPath(new URL('./src', import.meta.url)),
+    resolve: config.resolve,
+    plugins: workerPlugins,
+    server: { middlewareMode: true, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const importer = fileURLToPath(
+      new URL('../../packages/components/src/providers/eager-sync-worker-task.ts', import.meta.url)
+    );
+    const resolved = await server.pluginContainer.resolveId('@/lib/streams-host', importer);
+    assert.equal(
+      resolved?.id,
+      fileURLToPath(new URL('../../packages/components/src/lib/streams-host.ts', import.meta.url))
+    );
+  } finally {
+    await server.close();
   }
 });
 

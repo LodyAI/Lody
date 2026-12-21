@@ -7,23 +7,34 @@ import { Provider, createStore, type Store } from 'jotai';
 import {
   currentWorkspaceSlugAtom as workspaceSlugForTest,
   settingsActiveTabAtom,
+  settingsPluginTargetAtom,
 } from '../src/atoms';
+import { developerModeEnabledAtom } from '../src/atoms/settings';
+import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
+import { BetaFeaturesSection } from '../src/components/settings/beta-features-setting';
 import {
+  DesktopSettingsModal,
   SettingsModalNav,
   SettingsPaneTitle,
 } from '../src/components/settings/desktop-settings-modal';
 import { SettingsSubpageRow } from '../src/components/settings/settings-subpage-row';
 import { ProjectSettingsView } from '../src/components/settings/project-settings';
+import { AuthenticatedConvexContext } from '../src/hooks/use-authenticated-convex';
 import { ForceDesktopLayoutProvider } from '../src/hooks/use-mobile';
+import { StableSessionContext } from '../src/hooks/useStableSession';
 import { settingsDialogOpenAtom } from '../src/atoms';
 import {
   useVisibleSettingsTabs,
   type SettingsTabId,
 } from '../src/components/settings/settings-tabs';
 import { initI18n } from '../src/i18n';
-import { TestCloudPlatformProvider } from './test-platform';
+import { PlatformContext } from '@lody/platform/react';
+import { LOCAL_PLATFORM_CAPABILITIES, type PlatformProvider } from '@lody/platform';
+import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
 
 vi.mock('@tanstack/react-router', () => ({
+  useNavigate: () => vi.fn(),
+  useParams: () => ({}),
   useRouter: () => ({ navigate: vi.fn() }),
 }));
 
@@ -217,5 +228,135 @@ describe('desktop settings navigation', () => {
     );
     expect(container!.querySelector('[data-settings-subpage="github"]')).toBeNull();
     expect(container!.textContent).toContain('Manage GitHub connection');
+  });
+
+  it('closes DesktopSettingsModal on browser popstate while staying open across initial mount', async () => {
+    store.set(settingsDialogOpenAtom, true);
+    store.set(settingsPluginTargetAtom, { pluginId: 'demo-plugin' });
+    const testPlatform = {
+      ...TEST_CLOUD_PLATFORM,
+      cloudApi: {
+        ...TEST_CLOUD_PLATFORM.cloudApi!,
+        useQuery: () => undefined as never,
+      },
+    };
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <PlatformContext.Provider value={testPlatform}>
+          <Provider store={store}>
+            <AuthenticatedConvexContext.Provider
+              value={{
+                isAuthenticated: false,
+                isLoading: false,
+                authSessionId: null,
+                confirmedUnauthenticated: false,
+                isRecovering: false,
+                claimAutomaticCommand: () => false,
+                requestAuthRecovery: () => {},
+              }}
+            >
+              <StableSessionContext.Provider
+                value={{
+                  data: null,
+                  isPending: false,
+                  error: null,
+                  isOffline: false,
+                  refetch: async () => ({ data: null, error: null }),
+                }}
+              >
+                <ForceDesktopLayoutProvider>
+                  <DesktopSettingsModal />
+                </ForceDesktopLayoutProvider>
+              </StableSessionContext.Provider>
+            </AuthenticatedConvexContext.Provider>
+          </Provider>
+        </PlatformContext.Provider>
+      );
+    });
+
+    expect(store.get(settingsDialogOpenAtom)).toBe(true);
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    expect(store.get(settingsDialogOpenAtom)).toBe(false);
+    expect(store.get(settingsPluginTargetAtom)).toBeNull();
+  });
+
+  it('hides E2EE-only and cloud-only beta toggles on local-only builds', async () => {
+    store.set(developerModeEnabledAtom, true);
+    const localPlatform: PlatformProvider = {
+      ...TEST_CLOUD_PLATFORM,
+      kind: 'local',
+      capabilities: LOCAL_PLATFORM_CAPABILITIES,
+      cloudApi: undefined,
+      e2eeWorkspaces: undefined,
+      sync: { mode: 'local' },
+    };
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <PlatformContext.Provider value={localPlatform}>
+          <Provider store={store}>
+            <BetaFeaturesSection />
+          </Provider>
+        </PlatformContext.Provider>
+      );
+    });
+    expect(container.textContent).not.toContain('Encrypted workspace creation');
+    expect(container.textContent).not.toContain('Lody Cloud Machines');
+
+    const cloudWithE2ee: PlatformProvider = {
+      ...TEST_CLOUD_PLATFORM,
+      e2eeWorkspaces: {} as PlatformProvider['e2eeWorkspaces'],
+    };
+    await act(async () => {
+      root?.render(
+        <PlatformContext.Provider value={cloudWithE2ee}>
+          <Provider store={store}>
+            <BetaFeaturesSection />
+          </Provider>
+        </PlatformContext.Provider>
+      );
+    });
+    expect(container.textContent).toContain('Encrypted workspace creation');
+    expect(container.textContent).toContain('Lody Cloud Machines');
+  });
+
+  it('hides the workspace data tab in encrypted workspaces', async () => {
+    const prevElectron = (window as { electron?: unknown }).electron;
+    (window as { electron?: unknown }).electron = {
+      services: { workspaceBundle: {} },
+    };
+    try {
+      store.set(workspaceContentModeAtom, {
+        accountId: 'user-1',
+        workspaceId: 'ws-e2ee',
+        workspaceSlug: 'ws-e2ee',
+        descriptor: {
+          workspaceId: 'ws-e2ee',
+          contentMode: 'e2ee',
+          contentModeVersion: 1,
+          genesisHash: 'a'.repeat(64),
+          cryptoOrgId: 'org-1',
+          activation: 'control-only',
+        },
+      } as never);
+      function Probe() {
+        const tabs = useVisibleSettingsTabs();
+        return <div data-testid="tabs">{tabs.map((tab) => tab.id).join(',')}</div>;
+      }
+      await renderInPlatform(<Probe />);
+      expect(container!.querySelector('[data-testid="tabs"]')?.textContent).not.toContain('data');
+    } finally {
+      (window as { electron?: unknown }).electron = prevElectron;
+    }
   });
 });

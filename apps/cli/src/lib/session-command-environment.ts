@@ -47,7 +47,8 @@ export interface SessionCommandHost {
   }): Promise<SessionSteerResponse>;
   cancelSession(
     sessionId: SessionId,
-    turnId?: string
+    turnId?: string,
+    mode?: 'interrupt'
   ): Promise<{ success: boolean; error?: string }>;
   dispatchSession(
     sessionId: SessionId,

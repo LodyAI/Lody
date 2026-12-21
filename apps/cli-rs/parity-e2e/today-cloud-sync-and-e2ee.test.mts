@@ -55,6 +55,7 @@ import { startFakeCloudServer } from './fake-cloud.mts';
 import { startFakeE2eeCloud } from './fake-e2ee-cloud.mts';
 import {
   Flock,
+  createTinyPngBuffer,
   LoroDoc,
   getParityTarget,
   resolveRustBinary,
@@ -63,6 +64,7 @@ import {
   type DaemonHandle,
 } from './harness.mts';
 import { createIsolatedE2eeSandbox, spawnRustDaemon, type DaemonRunInfo } from './e2ee-e2e-lib.mts';
+import { jsonShape, startNodeTodayMcp } from './today-rich-parity-lib.mts';
 
 const cliReq = createRequire(
   path.join(path.dirname(fileURLToPath(import.meta.url)), '../../cli/package.json')
@@ -1156,6 +1158,77 @@ test('Today fake E2EE cloud sync, mentions, ciphertext opacity, and reconnect', 
       );
     } finally {
       await reconnectPeerCrdt.close().catch(() => {});
+    }
+
+    // Today images in an encrypted workspace: the Rust daemon and the Node CLI both seal
+    // the image into chunks behind the attachment grant, read it back, and reply alike.
+    const imagePath = path.join(sandbox.root, 'e2ee-diagram.png');
+    fs.writeFileSync(imagePath, createTinyPngBuffer());
+    const nodeToday = await startNodeTodayMcp({
+      root: path.join(sandbox.root, 'node-today'),
+      workspaceId: wsId,
+      userId: accountId,
+      contentMode: 'e2ee',
+      // This workspace is seeded without a catalog slug, so neither surface writes webUrl.
+      workspaceSlug: '',
+      webOrigin: 'https://lody.ai',
+      apiBaseUrl: cloud.baseUrl,
+      plaintextToken: cliToken,
+      attachmentToken: async () =>
+        String(
+          (
+            await convex('action', 'e2eeContent:contentStreamsToken', {
+              workspaceId: wsId,
+              credential: ownerCredential,
+            })
+          ).attachmentToken
+        ),
+    });
+    try {
+      const imageJourney = async (
+        call: (
+          tool: 'lody_today' | 'lody_today_edit',
+          action: string,
+          args: object
+        ) => Promise<any>,
+        date: string
+      ) => {
+        const added = await call('lody_today_edit', 'add', { date, text: 'sealed diagram' });
+        assert.equal(added.ok, true, JSON.stringify(added));
+        const target = added.createdLinks[0] as string;
+        const uploadImage = await call('lody_today_edit', 'uploadImage', {
+          target,
+          path: imagePath,
+          alt: 'sealed',
+        });
+        assert.equal(uploadImage.ok, true, JSON.stringify(uploadImage));
+        const getImage = await call('lody_today', 'getImage', { target });
+        assert.equal(getImage.ok, true, JSON.stringify(getImage));
+        assert.deepEqual(fs.readFileSync(getImage.path), createTinyPngBuffer());
+        const sealed = [...cloud.todayAssets.chunks.entries()].filter(([key]) =>
+          key.includes(String(uploadImage.node.image.assetId))
+        );
+        assert.ok(sealed.length > 0, 'the image is stored as encrypted chunks');
+        for (const [, chunk] of sealed) {
+          assert.equal(chunk.includes(createTinyPngBuffer().subarray(0, 16)), false);
+        }
+        const editImage = await call('lody_today_edit', 'editImage', { target, alt: '' });
+        assert.equal(editImage.ok, true, JSON.stringify(editImage));
+        assert.equal(editImage.node.image.assetId, uploadImage.node.image.assetId);
+        assert.equal(editImage.node.image.alt, undefined, 'an empty alt removes it');
+        return { uploadImage, getImage, editImage };
+      };
+      const rustImage = await imageJourney(callToday, '2026-12-18');
+      const nodeImage = await imageJourney(nodeToday.call, '2026-12-19');
+      for (const name of ['uploadImage', 'getImage', 'editImage'] as const) {
+        assert.deepEqual(
+          jsonShape(rustImage[name]),
+          jsonShape(nodeImage[name]),
+          `${name}: rust ${JSON.stringify(rustImage[name])} node ${JSON.stringify(nodeImage[name])}`
+        );
+      }
+    } finally {
+      await nodeToday.close();
     }
 
     assert.deepEqual(

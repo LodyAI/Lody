@@ -21,6 +21,83 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 - `crates/scripted-acp` (`lody-scripted-acp`) — Pure-Rust deterministic `ACP over stdio` agent double with explicit file barriers.
 - `crates/conformance` (`lody-conformance`) — Black-box business behavior harness for single-target runs, A/B baseline-vs-candidate comparison, and shared-directory handoff (`Node -> Rust -> Node`).
 
+## Code Collab v3
+
+Electron probes `code-collab/v3-context` over authenticated local IPC. The Rust
+daemon advertises Browse and DiffList independently. `v3-query` pages directory
+entries, search hits and path checks. `v3-diff` pages current or retained Turn
+metadata. Both cap the complete request and response at 262,144 bytes each.
+Continuation and replay recheck access to the session and registered root.
+An expired Turn cannot substitute a comparison with current disk contents.
+
+Local Files and Diff use verified references, optional inline content and
+independently encoded blocks of up to 64 KiB. A completed range ends even if
+the file continues. An omitted inline range requests the first block.
+Local Save requires a working receipt store. Small edits use a single conditional
+write. Larger edits stage blocks under a save ID before committing. A lost reply
+is resolved by querying that ID. Conflicts return metadata and an optional read
+handle while the client keeps its draft.
+
+These requests do not start watches or publish FI or FIS. Turn settlement
+refreshes owner and member statistics with a conditional Meta write. The
+ordinary Streams read adapter is enabled by default on connected Rust hosts.
+Set `LODY_CODE_COLLAB_V3_STREAMS_READ=0` to disable it. Only an unset value
+or an explicit `1` enables it. It requires an HTTPS grant
+verifier and successful registration of the current capability
+snapshot. Older backends can still register the machine without v3.
+The host verifies each signed RPC locally and checks the target and parent
+Sessions. Concurrent reads share the backend decision for the same identity
+and Session. Authorization expires at the backend deadline, within two minutes.
+The response uses a secret shared by the broker with the requesting device
+and target host over HTTPS. AES-GCM binds the result to the exact signed
+request. The public Session-derived key wraps read requests. Ordinary workspace
+stream readers can observe read parameters.
+No revocation subscription is required. Known local revocation and archival
+still stop delivery immediately.
+
+Ordinary remote saves require `LODY_CODE_COLLAB_V3_STREAMS_SAVE=1`, enabled
+reads, a working receipt ledger and successful registration of the Save
+capability. Hosts retry read-only registration when a backend rejects Save.
+Only a non-guest machine owner with a separate write grant can save. The
+client encrypts each save payload with a machine key derived for this request
+and signs the ciphertext. The Host caches read and write grants separately,
+checks the device proof for every operation and rechecks access before
+replacement. On a lost reply, query the original save ID before retrying.
+If the outcome is unknown, preserve the draft.
+
+An active encrypted RPC worker advertises Browse, Files, DiffList and Diff
+in encrypted machine metadata. These hints select a protocol. The host verifies the signed
+request, current device and grants on every call. Browse and Files require machine
+owner access. Session read access covers retained turn diffs and current diffs on
+session-exclusive roots. Shared roots also require machine read access for
+current diffs. Each request and reply fits one frame, including the hex-encoded
+JSON envelope within 256 KiB. A continuation rechecks the caller, root and
+underlying comparison before returning blocks. E2EE v3 Save remains disabled. See the [protocol proposal](../../specs/code-collab-v3.md) for rollout requirements.
+
+### Native mobile reads
+
+For ordinary workspaces, the Rust mobile client checks the authenticated
+machine directory for a unique owner entry with read capabilities. It shares
+that result across machines and pages for up to two minutes within one
+workspace and login. It signs each request with an ephemeral device key and
+accepts only a reply bound to the signature and target machine. Switching
+workspaces or accounts discards the cached directory and credentials.
+
+The client uses the signed E2EE read methods when both the
+machine and the active encrypted worker advertise the matching version.
+`listDir` and `workspaceChanges` accept a limit of 1–128 entries. Follow
+`nextCursor` even on an empty page. A `limited` result cannot establish a
+complete total. A stale cursor requires reopening the first page.
+
+`fileDiff` and `turnDiff` return appendable UTF-8 windows for each side.
+The client verifies v3 block digests and checks each completed side.
+`readFile` never reports a prefix as a complete file. Larger previews use
+`readFileChunk` with the same revision. For hosts with only DiffBlobs v1,
+the client reads the selected file in 64 KiB ranges and verifies a whole
+side before display, with a 1 MiB limit per side. Legacy methods remain
+available on older hosts. Verification failures never select a weaker
+protocol. These reads do not subscribe to file-index streams.
+
 ## Single-file CLI and Web preview
 
 After installing the workspace dependencies and initializing the ACP submodules,
@@ -143,6 +220,59 @@ cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody --features connected
 cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server
 cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server --features connected
 ```
+
+### Connected daemon memory benchmark (Linux and macOS)
+
+Run the ignored test explicitly. It starts a real Rust daemon with isolated
+credentials and a loopback fake cloud. No provider account or remote service is
+needed. The default workload seeds 4,000 sessions (15 keys each), then sends
+12 one-session Meta changes from another Flock replica. The first 12 sessions
+and any additional updated sessions belong to the daemon. The harness waits for
+the stream to resume at the final offset, then reopens the store after shutdown
+to verify every change. A separate replica imports the uploaded Meta log and
+checks session IDs at the start, middle and end.
+
+```text
+seed catalog → start daemon → receive updates → resume stream → sample idle RSS
+               └─────────── measure CPU and peak RSS ────────────────┘
+verify saved updates and uploaded records in separate stores
+```
+
+```sh
+BENCH_SESSIONS=4000 BENCH_UPDATES=12 cargo test --manifest-path apps/cli-rs/Cargo.toml \
+  --locked --release -j2 -p lody --features connected --test cloud_session_cli_e2e \
+  -- meta_sync_pressure --ignored --nocapture
+```
+
+Use `mixed_meta_pressure` in place of `meta_sync_pressure` to update both status
+and timestamp on every event. Both fields are verified after reopening the store.
+
+Compare the `META_PRESSURE` JSON for identical workloads, build flags, and host
+limits. `BENCH_DAEMON_BIN` selects an existing connected binary. Set
+`BENCH_ENFORCE=1` to fail at **100,000,000 bytes** or more. This gate requires Linux.
+Set `BENCH_MAX_CPU_MS` for a host-specific total CPU time budget.
+Linux reads the daemon PID's `VmHWM` (kernel RSS high-water mark, including startup).
+macOS samples RSS with `ps` and can miss short peaks. CPU milliseconds are user plus
+system time for that PID. Fixture generation and fake-cloud memory are excluded.
+The first stream request separates startup from replay. Settled RSS is a snapshot
+after the acknowledgement and 500 ms without a CPU counter increase. This
+benchmark isolates metadata synchronization by default.
+
+To follow sync with 24 sequential chat turns, build the scripted ACP adapter and
+set its absolute path before running the command above:
+
+```sh
+cargo build --manifest-path apps/cli-rs/Cargo.toml --locked --release -p lody-scripted-acp
+export BENCH_SCRIPTED_ACP_BIN="$PWD/apps/cli-rs/target/release/lody-scripted-acp"
+```
+
+The test uses one session through daemon IPC, checking each handled user turn
+and its unique assistant reply in history before sending the next prompt.
+`CHAT_POINT` samples the daemon after each reply. `CHAT_RESULT` compares the
+pre-chat and post-chat samples. The total CPU and peak RSS limits include
+chat and history reads, while `sync_cpu_ms` stops before chat. The adapter is
+a separate process. Real providers, streaming output and long-running leaks
+require separate measurements.
 
 ## Running conformance checks
 

@@ -88,7 +88,7 @@ const styles = stylex.create({
   },
 });
 
-const ROWS = [
+export const SESSION_CONTINUATION_TWEAK_ROWS = [
   {
     key: 'recoverCapacity',
     icon: BatteryCharging,
@@ -160,7 +160,7 @@ export function SessionContinuationTweaks({
         </span>
       </div>
 
-      {ROWS.map((row) => {
+      {SESSION_CONTINUATION_TWEAK_ROWS.map((row) => {
         const availability = capabilities?.[row.key];
         const supported = availability?.supported ?? true;
         const Icon = row.icon;

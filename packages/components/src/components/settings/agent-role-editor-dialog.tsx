@@ -101,7 +101,7 @@ export function AgentRoleEditorDialog({
    */
   onSaved?: (role: AgentRole, meta: { created: boolean }) => void;
   /** Entry point that opened the editor; used only for product analytics. */
-  source: 'settings' | 'chat_landing' | 'session_composer';
+  source: 'settings' | 'chat_landing' | 'session_composer' | 'schedule_editor';
 }) {
   const { t } = useTranslation();
   const { openSettings } = useOpenSettings();

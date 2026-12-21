@@ -98,11 +98,16 @@ export const MarkdownFileResourcesContext = createContext<Resources | null>(null
 /** Only live file surfaces grant this capability. Chat and public shares do not. */
 export function MarkdownFileResources({
   children,
-  ...resources
-}: Resources & { children: ReactNode }) {
-  const { provider, documentPath, automatic, active } = resources;
-  const value = useMemo(
-    () => ({ provider, documentPath, automatic, active }),
+  provider,
+  documentPath,
+  automatic,
+  active,
+}: Omit<Resources, 'provider'> & {
+  provider: Resources['provider'] | null;
+  children: ReactNode;
+}) {
+  const value = useMemo<Resources | null>(
+    () => (provider ? { provider, documentPath, automatic, active } : null),
     [provider, documentPath, automatic, active]
   );
   return (

@@ -32,10 +32,16 @@ import type {
 } from './session-comment-types';
 import type { SessionPullRequestMeta, SessionPullRequestLegacyMetaFields } from './schema';
 import {
+  SKILLS_LOCK_FILE,
   applyProjectSkillsResultBudget,
   buildProjectSkill,
+  extractProjectSkillMetadata,
+  getSkillMarkdownBody,
+  parseSkillsLockFile,
+  type ParsedSkillsLockEntry,
   type ProjectSkill,
   type ProjectSkillGroup,
+  type ProjectSkillLockfileMeta,
   type ProjectSkillsResult,
 } from './acp/skills';
 
@@ -839,6 +845,7 @@ async function addGitHubTreeSkillFromDirectory(args: {
   realSkillDir: string;
   inheritedSymlink: boolean;
   skills: ProjectSkill[];
+  fetchRepoText: (pathValue: string) => Promise<string>;
 }): Promise<'added' | 'missing' | 'external-symlink'> {
   const skillMd = await resolveGitHubTreeFile({
     token: args.token,
@@ -853,13 +860,7 @@ async function addGitHubTreeSkillFromDirectory(args: {
     return 'external-symlink';
   }
 
-  const markdown = await githubFetchFileAtCommit(
-    args.token,
-    args.repoFullName,
-    skillMd.path,
-    args.commitHash,
-    { maxBytes: DEFAULT_GITHUB_SKILL_MD_MAX_BYTES }
-  );
+  const markdown = await args.fetchRepoText(skillMd.path);
   const isSymlink = args.inheritedSymlink || skillMd.isSymlink;
   args.skills.push(
     buildProjectSkill({
@@ -880,6 +881,7 @@ async function scanGitHubTreeProjectSkillGroup(args: {
   commitHash: string;
   treeByPath: ReadonlyMap<string, GitHubTreeEntry>;
   skillDir: string;
+  fetchRepoText: (pathValue: string) => Promise<string>;
 }): Promise<ProjectSkillGroup | null> {
   const groupDir = normalizeGitHubSkillDir(args.skillDir);
   const resolvedGroup = await resolveGitHubTreeDirectory({
@@ -916,6 +918,7 @@ async function scanGitHubTreeProjectSkillGroup(args: {
     realSkillDir: resolvedGroup.path,
     inheritedSymlink: resolvedGroup.isSymlink,
     skills,
+    fetchRepoText: args.fetchRepoText,
   });
   if (rootSkillResult === 'external-symlink') {
     skippedExternalSymlinks += 1;
@@ -954,6 +957,7 @@ async function scanGitHubTreeProjectSkillGroup(args: {
       realSkillDir: resolvedChild.path,
       inheritedSymlink: resolvedGroup.isSymlink || resolvedChild.isSymlink,
       skills,
+      fetchRepoText: args.fetchRepoText,
     });
     if (addResult === 'external-symlink') {
       skippedExternalSymlinks += 1;
@@ -1119,6 +1123,7 @@ async function addGitHubContentsSkillFromDirectory(args: {
   realSkillDir: string;
   inheritedSymlink: boolean;
   skills: ProjectSkill[];
+  fetchRepoText: (pathValue: string) => Promise<string>;
 }): Promise<'added' | 'missing' | 'external-symlink'> {
   const skillMd = await resolveGitHubContentsFile({
     token: args.token,
@@ -1133,13 +1138,7 @@ async function addGitHubContentsSkillFromDirectory(args: {
     return 'external-symlink';
   }
 
-  const markdown = await githubFetchFileAtCommit(
-    args.token,
-    args.repoFullName,
-    skillMd.path,
-    args.commitHash,
-    { maxBytes: DEFAULT_GITHUB_SKILL_MD_MAX_BYTES }
-  );
+  const markdown = await args.fetchRepoText(skillMd.path);
   const isSymlink = args.inheritedSymlink || skillMd.isSymlink;
   args.skills.push(
     buildProjectSkill({
@@ -1159,6 +1158,7 @@ async function scanGitHubContentsProjectSkillGroup(args: {
   repoFullName: string;
   commitHash: string;
   skillDir: string;
+  fetchRepoText: (pathValue: string) => Promise<string>;
 }): Promise<ProjectSkillGroup | null> {
   const groupDir = normalizeGitHubSkillDir(args.skillDir);
   const resolvedGroup = await resolveGitHubContentsDirectory({
@@ -1193,6 +1193,7 @@ async function scanGitHubContentsProjectSkillGroup(args: {
     realSkillDir: resolvedGroup.path,
     inheritedSymlink: resolvedGroup.isSymlink,
     skills,
+    fetchRepoText: args.fetchRepoText,
   });
   if (rootSkillResult === 'external-symlink') {
     skippedExternalSymlinks += 1;
@@ -1229,6 +1230,7 @@ async function scanGitHubContentsProjectSkillGroup(args: {
       realSkillDir,
       inheritedSymlink: resolvedGroup.isSymlink || entryIsSymlink,
       skills,
+      fetchRepoText: args.fetchRepoText,
     });
     if (addResult === 'external-symlink') {
       skippedExternalSymlinks += 1;
@@ -1249,6 +1251,194 @@ async function scanGitHubContentsProjectSkillGroup(args: {
     skills,
     truncated: false,
     ...(skippedExternalSymlinks > 0 ? { skippedExternalSymlinks } : {}),
+  };
+}
+
+function normalizeGitHubLocalLockSource(source: string): string | null {
+  const trimmed = source.trim().replace(/\\/g, '/');
+  if (!trimmed || trimmed.includes('\0') || trimmed.startsWith('/')) {
+    return null;
+  }
+  const parts: string[] = [];
+  for (const rawPart of trimmed.split('/')) {
+    if (!rawPart || rawPart === '.') {
+      continue;
+    }
+    if (rawPart === '..') {
+      if (parts.length === 0) {
+        return null;
+      }
+      parts.pop();
+      continue;
+    }
+    parts.push(rawPart);
+  }
+  return parts.join('/');
+}
+
+function ensureSkillMdPath(rawPath: string): string {
+  const trimmed = rawPath.replace(/\/+$/, '');
+  const lower = trimmed.toLowerCase();
+  if (lower === 'skill.md' || lower.endsWith('/skill.md')) {
+    return trimmed;
+  }
+  return `${trimmed}/SKILL.md`;
+}
+
+function getLocalLockSkillCandidatePaths(entry: ParsedSkillsLockEntry): string[] {
+  const normalizedSource = normalizeGitHubLocalLockSource(entry.source);
+  if (normalizedSource === null) {
+    return [];
+  }
+  const candidates: string[] = [];
+  const addCandidate = (rawPath: string) => {
+    const normalized = normalizeGitHubRepoPath(rawPath);
+    if (normalized && !candidates.includes(normalized)) {
+      candidates.push(normalized);
+    }
+  };
+
+  if (entry.skillPath) {
+    addCandidate(ensureSkillMdPath(entry.skillPath));
+    if (normalizedSource) {
+      addCandidate(ensureSkillMdPath(`${normalizedSource}/${entry.skillPath}`));
+    }
+  }
+
+  const isSafeKeySegment =
+    !entry.key.includes('/') &&
+    !entry.key.includes('\\') &&
+    entry.key !== '.' &&
+    entry.key !== '..';
+  if (normalizedSource) {
+    if (isSafeKeySegment) {
+      addCandidate(`${normalizedSource}/${entry.key}/SKILL.md`);
+    }
+    addCandidate(`${normalizedSource}/SKILL.md`);
+  } else if (isSafeKeySegment) {
+    addCandidate(`${entry.key}/SKILL.md`);
+  }
+
+  return candidates;
+}
+
+function buildLockfileProjectSkill(args: {
+  entry: ParsedSkillsLockEntry;
+  resolved?: { path: string; isSymlink: boolean };
+  markdown?: string;
+}): ProjectSkill {
+  const { entry, resolved, markdown } = args;
+  const lockfile: ProjectSkillLockfileMeta = {
+    source: entry.source,
+    sourceType: entry.sourceType,
+    ...(entry.ref ? { ref: entry.ref } : {}),
+    ...(entry.commit ? { commit: entry.commit } : {}),
+    ...(entry.skillPath ? { skillPath: entry.skillPath } : {}),
+  };
+
+  if (resolved && markdown !== undefined) {
+    let metadata: ReturnType<typeof extractProjectSkillMetadata>;
+    try {
+      metadata = extractProjectSkillMetadata(markdown, entry.key);
+    } catch {
+      metadata = { name: entry.key };
+    }
+    const content = getSkillMarkdownBody(markdown);
+    return {
+      id: `${SKILLS_LOCK_FILE}/${entry.key}`,
+      relativePath: resolved.path,
+      isSymlink: resolved.isSymlink,
+      ...(resolved.isSymlink
+        ? { symlinkTarget: resolved.path.split('/').slice(0, -1).join('/') }
+        : {}),
+      ...(content ? { content } : {}),
+      ...metadata,
+      lockfile,
+    };
+  }
+
+  return {
+    id: `${SKILLS_LOCK_FILE}/${entry.key}`,
+    name: entry.key,
+    relativePath: entry.skillPath ?? entry.source,
+    isSymlink: false,
+    lockfile,
+  };
+}
+
+async function scanGitHubLockfileProjectSkillGroup(args: {
+  resolveFile: (
+    pathValue: string
+  ) => Promise<{ kind: 'file'; path: string; isSymlink: boolean } | 'external-symlink' | null>;
+  fetchRepoText: (pathValue: string) => Promise<string>;
+}): Promise<ProjectSkillGroup | null> {
+  const lockFile = await args.resolveFile(SKILLS_LOCK_FILE);
+  if (!lockFile || lockFile === 'external-symlink') {
+    return null;
+  }
+
+  let rawLockJson: string;
+  try {
+    rawLockJson = await args.fetchRepoText(lockFile.path);
+  } catch (error) {
+    if (error instanceof GitHubAuthError) {
+      throw error;
+    }
+    return null;
+  }
+
+  const entries = parseSkillsLockFile(rawLockJson);
+  if (entries.length === 0) {
+    return null;
+  }
+
+  const skills: ProjectSkill[] = [];
+  for (const entry of entries) {
+    if (entry.sourceType === 'local') {
+      let resolved: { path: string; isSymlink: boolean } | undefined;
+      let markdown: string | undefined;
+      for (const candidatePath of getLocalLockSkillCandidatePaths(entry)) {
+        let match: { kind: 'file'; path: string; isSymlink: boolean } | 'external-symlink' | null;
+        try {
+          match = await args.resolveFile(candidatePath);
+        } catch (error) {
+          if (error instanceof GitHubAuthError) {
+            throw error;
+          }
+          continue;
+        }
+        if (!match || match === 'external-symlink') {
+          continue;
+        }
+        try {
+          markdown = await args.fetchRepoText(match.path);
+          resolved = { path: match.path, isSymlink: match.isSymlink };
+          break;
+        } catch (error) {
+          if (error instanceof GitHubAuthError) {
+            throw error;
+          }
+        }
+      }
+      skills.push(buildLockfileProjectSkill({ entry, resolved, markdown }));
+      continue;
+    }
+
+    // External locked entries stay read-only metadata without cross-repo API fetches.
+    skills.push(buildLockfileProjectSkill({ entry }));
+  }
+
+  skills.sort((left, right) => {
+    const nameCompare = left.name.localeCompare(right.name);
+    return nameCompare === 0 ? left.id.localeCompare(right.id) : nameCompare;
+  });
+
+  return {
+    scope: 'project',
+    dir: SKILLS_LOCK_FILE,
+    sourceKind: 'lockfile',
+    skills,
+    truncated: false,
   };
 }
 
@@ -1690,6 +1880,18 @@ export async function githubFetchProjectSkillsAtCommit(
     GithubTreeSchema
   );
 
+  const fileTextCache = new Map<string, Promise<string>>();
+  const fetchRepoText = (pathValue: string): Promise<string> => {
+    let pending = fileTextCache.get(pathValue);
+    if (!pending) {
+      pending = githubFetchFileAtCommit(token, repoFullName, pathValue, commitHash, {
+        maxBytes: DEFAULT_GITHUB_SKILL_MD_MAX_BYTES,
+      });
+      fileTextCache.set(pathValue, pending);
+    }
+    return pending;
+  };
+
   const groups: ProjectSkillGroup[] = [];
   if (tree.truncated === true) {
     for (const skillDir of normalizedSkillDirs) {
@@ -1699,6 +1901,7 @@ export async function githubFetchProjectSkillsAtCommit(
           repoFullName,
           commitHash,
           skillDir,
+          fetchRepoText,
         });
         if (group) {
           groups.push(group);
@@ -1711,6 +1914,21 @@ export async function githubFetchProjectSkillsAtCommit(
           truncated: false,
           error: error instanceof Error ? error.message : String(error),
         });
+      }
+    }
+
+    try {
+      const lockfileGroup = await scanGitHubLockfileProjectSkillGroup({
+        resolveFile: (pathValue) =>
+          resolveGitHubContentsFile({ token, repoFullName, commitHash, pathValue }),
+        fetchRepoText,
+      });
+      if (lockfileGroup) {
+        groups.push(lockfileGroup);
+      }
+    } catch (error) {
+      if (error instanceof GitHubAuthError) {
+        throw error;
       }
     }
   } else {
@@ -1731,6 +1949,7 @@ export async function githubFetchProjectSkillsAtCommit(
           commitHash,
           treeByPath,
           skillDir,
+          fetchRepoText,
         });
         if (group) {
           groups.push(group);
@@ -1743,6 +1962,21 @@ export async function githubFetchProjectSkillsAtCommit(
           truncated: false,
           error: error instanceof Error ? error.message : String(error),
         });
+      }
+    }
+
+    try {
+      const lockfileGroup = await scanGitHubLockfileProjectSkillGroup({
+        resolveFile: (pathValue) =>
+          resolveGitHubTreeFile({ token, repoFullName, treeByPath, pathValue }),
+        fetchRepoText,
+      });
+      if (lockfileGroup) {
+        groups.push(lockfileGroup);
+      }
+    } catch (error) {
+      if (error instanceof GitHubAuthError) {
+        throw error;
       }
     }
   }

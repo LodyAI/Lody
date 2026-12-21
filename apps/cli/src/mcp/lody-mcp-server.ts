@@ -56,7 +56,8 @@ import { getLogger } from '@/utils/logger';
 import {
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
-  parseGitHubPullRequestUrl,
+  knownGitHostInstancesFromSession,
+  parsePullRequestUrl,
 } from '@lody/shared';
 import {
   resolveOrPrepareSessionAttachments,
@@ -142,6 +143,7 @@ import {
   normalizeSessionPullRequestMeta,
   resolveActiveAssistantTurnId,
   resolveProjectGitHubRepo,
+  resolveProjectRemoteRepo,
   type LodyOperationItemResult,
   type LodyOperationSnapshot,
   type SessionTurnInputConfig,
@@ -1196,7 +1198,11 @@ const delegateModeValidation =
     }
   };
 
-const isBatchModeInput = (value: object) => 'items' in value || 'defaults' in value;
+const hasDefinedField = (value: Record<string, unknown>, key: string): boolean =>
+  value[key] !== undefined && value[key] !== null;
+
+const isBatchModeInput = (value: Record<string, unknown>) =>
+  hasDefinedField(value, 'items') || hasDefinedField(value, 'defaults');
 
 const BATCH_FIELD = { [HELP_SECTION_KEY]: 'batch' } as const;
 /**
@@ -1432,7 +1438,9 @@ const SessionRenameCombinedToolInputSchema = z
   .strict()
   .superRefine(
     delegateModeValidation((value) =>
-      'items' in value ? SessionRenameManyToolInputSchema : SessionRenameToolInputSchema
+      hasDefinedField(value, 'items')
+        ? SessionRenameManyToolInputSchema
+        : SessionRenameToolInputSchema
     )
   );
 
@@ -2797,17 +2805,20 @@ const matchesSessionListFilters = (
       .filter((item): item is NonNullable<typeof item> => item !== null);
     if (prFilter.exists === false) return prs.length === 0;
     if (prFilter.url !== undefined || prFilter.number !== undefined) {
+      const knownInstances = knownGitHostInstancesFromSession(session);
       const wanted =
-        prFilter.url === undefined ? undefined : parseGitHubPullRequestUrl(prFilter.url);
+        prFilter.url === undefined ? undefined : parsePullRequestUrl(prFilter.url, knownInstances);
       if (prFilter.url !== undefined && !wanted) return false;
       const matches = prs.some((pr) => {
-        const parsed = parseGitHubPullRequestUrl(pr.url);
+        const parsed = parsePullRequestUrl(pr.url, knownInstances);
         return (
           parsed !== null &&
           (wanted == null ||
-            (parsed.prNumber === wanted.prNumber &&
+            (parsed.provider === wanted.provider &&
+              parsed.baseUrl.toLowerCase() === wanted.baseUrl.toLowerCase() &&
+              parsed.number === wanted.number &&
               parsed.repoFullName.toLowerCase() === wanted.repoFullName.toLowerCase())) &&
-          (prFilter.number === undefined || parsed.prNumber === prFilter.number)
+          (prFilter.number === undefined || parsed.number === prFilter.number)
         );
       });
       if (!matches) return false;
@@ -4131,12 +4142,15 @@ const buildSessionWorkContext = async (
 ): Promise<
   | { kind: 'chat' }
   | { kind: 'github'; repo: string }
+  | { kind: 'gitlab'; repo: string; baseUrl: string }
   | {
       kind: 'local';
       projectId: string;
       localProjectName?: string;
       rootPath?: string;
       githubRepo?: string;
+      gitlabRepo?: string;
+      gitlabBaseUrl?: string;
       worktree?: boolean;
     }
 > => {
@@ -4162,18 +4176,27 @@ const buildSessionWorkContext = async (
       );
     }
     const githubRepo = resolveProjectGitHubRepo(project);
+    const remoteRepo = resolveProjectRemoteRepo(project);
+    const gitlabRepo = remoteRepo?.provider === 'gitlab' ? remoteRepo : undefined;
     return {
       kind: 'local',
       projectId: project.localProjectId,
       ...(localProject?.name ? { localProjectName: localProject.name } : {}),
       ...(localProject?.rootPath ? { rootPath: localProject.rootPath } : {}),
-      // Reported so an Agent can tell a local Session that carries an authorized
-      // GitHub identity (PR actions available) from a purely local one. It is
+      // Reported so an Agent can tell a local Session that carries a GitHub or
+      // GitLab identity (PR/MR actions available) from a purely local one. It is
       // deliberately absent from `summarizeProjectRefForMcp`, whose output must
       // stay a valid `workContext` create input.
       ...(githubRepo ? { githubRepo } : {}),
+      ...(gitlabRepo ? { gitlabRepo: gitlabRepo.repoPath, gitlabBaseUrl: gitlabRepo.baseUrl } : {}),
       ...(project.useWorktree === true || session.isWorktree === true ? { worktree: true } : {}),
     };
+  }
+  if (project?.kind === 'gitlab') {
+    const gitlabRepo = resolveProjectRemoteRepo(project);
+    if (gitlabRepo?.provider === 'gitlab') {
+      return { kind: 'gitlab', repo: gitlabRepo.repoPath, baseUrl: gitlabRepo.baseUrl };
+    }
   }
   const repo =
     project?.kind === 'github' ? project.repoFullName : normalizeCliValue(session.repoFullName);
@@ -6943,7 +6966,7 @@ export function buildSessionToolServer(
       summary: 'Read, list, or search workspace Today outline notes (read-only).',
       title: 'Read Lody Today notes',
       description:
-        'Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit), list (registered dates), and search (optional query and/or todo filter).',
+        "Read-only access to workspace Today outline notes across members: read (one page, bounded by depth/limit), list (registered dates), search (optional query and/or todo filter), and getImage (a node's original image). An image appears in read output and in tasks made from Today as the line ![alt](link); getImage with target set to that link returns it.",
       inputSchema: actionToolInputSchema(todayReadActions, ['read', 'search']),
       actions: todayReadActions,
       annotations: { readOnlyHint: true },
@@ -7840,7 +7863,7 @@ export function buildSessionToolServer(
     inputSchema: SessionRenameCombinedToolInputSchema,
     run: async (input) => {
       try {
-        if ('items' in input) {
+        if (hasDefinedField(input, 'items')) {
           const batch: SessionRenameManyToolInput = SessionRenameManyToolInputSchema.parse(input);
           return jsonTextResult({ items: await renameSessionItems(batch) });
         }

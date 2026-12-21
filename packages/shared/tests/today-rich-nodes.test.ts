@@ -28,6 +28,16 @@ import {
   type TodayImageRef,
 } from '../src';
 import { buildTodayWebUrl, parseTodayLink, parseTodayWebUrl } from '../src/session-link';
+import { stripTodayInlineMarkdown } from '../src/today-markdown';
+
+it('strips inline emphasis without swallowing whitespace or identifier underscores', () => {
+  expect(stripTodayInlineMarkdown('**a** __two words__ ~~x~~ *中* _italics_')).toBe(
+    'a two words x 中 italics'
+  );
+  expect(stripTodayInlineMarkdown('** trailing ** ~~space ~~ * pad* _bad _ snake_case_id')).toBe(
+    '** trailing ** ~~space ~~ * pad* _bad _ snake_case_id'
+  );
+});
 
 const FIXTURES = join(__dirname, 'fixtures/today-markdown');
 const image = (overrides: Partial<TodayImageRef> = {}): TodayImageRef => ({
@@ -495,6 +505,48 @@ describe('Today image asset transfer', () => {
     const ref = { assetId, mime: 'image/png' as const, bytes: bytes.length, encryption };
     const read = await downloadTodayAsset({ transport, workspaceId, image: ref });
     expect(Buffer.from(read).equals(Buffer.from(bytes))).toBe(true);
+  });
+
+  it('reports upload progress in bytes: request bytes when plaintext, whole chunks when encrypted', async () => {
+    const { transport } = memoryTransport();
+    const sends: number[][] = [];
+    const plainTransport: TodayAssetTransport = {
+      ...transport,
+      upload: async (args) => {
+        args.onProgress?.(10);
+        args.onProgress?.(args.bytes.length + 300); // multipart framing overshoots
+        await transport.upload(args);
+      },
+    };
+    await uploadTodayAsset({
+      transport: plainTransport,
+      workspaceId,
+      assetId: createTodayAssetId(4),
+      mime: 'image/png',
+      bytes: source(100),
+      encrypted: false,
+      onProgress: (sent, total) => sends.push([sent, total]),
+    });
+    expect(sends).toEqual([
+      [10, 100],
+      [100, 100],
+      [100, 100],
+    ]);
+    const chunked: number[][] = [];
+    const size = 4 * 1024 * 1024 + 9;
+    await uploadTodayAsset({
+      transport,
+      workspaceId,
+      assetId: createTodayAssetId(5),
+      mime: 'image/png',
+      bytes: source(size),
+      encrypted: true,
+      onProgress: (sent, total) => chunked.push([sent, total]),
+    });
+    expect(chunked).toEqual([
+      [4 * 1024 * 1024, size],
+      [size, size],
+    ]);
   });
 
   it('binds encrypted chunks to the workspace and asset id', async () => {

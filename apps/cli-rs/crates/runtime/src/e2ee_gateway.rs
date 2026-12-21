@@ -32,7 +32,7 @@ use lody_core::{
     MachineSharingHead, MachineSharingHostState, MachineSharingPin, MachineSharingPolicyBody,
     MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4, OriginalFetchPlan,
     authorize_remote_e2ee_rpc, canonical_intent_digest, e2ee_feature_target, e2ee_rpc_policy,
-    is_e2ee_local_only_method, open_machine_sharing_frame_v1,
+    is_code_collab_v3_e2ee_method, is_e2ee_local_only_method, open_machine_sharing_frame_v1,
 };
 use lody_ports::{
     ClockPort, DataPlaneSyncPort, EnginePort, LocalProjectId, MachineId, PortError, PortErrorKind,
@@ -54,6 +54,18 @@ pub mod e2ee_gateway_dispatch;
 
 pub use e2ee_gateway_dispatch::DaemonE2eeBusinessRpcExecutor;
 
+impl crate::DaemonRuntime {
+    pub async fn execute_remote_e2ee_rpc_async(
+        &self,
+        request: RemoteE2eeRpcEnvelope,
+    ) -> PortResult<Value> {
+        let _hold = self
+            .tonbo_hold
+            .enter_work(format!("e2ee-rpc:{}", request.method));
+        self.e2ee_gateway.authorize_and_execute_async(request).await
+    }
+}
+
 /// Verified workspace-level E2EE cryptographic trust anchor sourced from the ledger.
 #[derive(Debug, Clone)]
 pub struct E2eeWorkspaceTrustState {
@@ -65,7 +77,7 @@ pub struct E2eeWorkspaceTrustState {
 }
 
 /// Verified device entry from the workspace E2EE ledger.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct E2eeLedgerDeviceRecord {
     pub device_id: [u8; 32],
     pub membership_id: String,
@@ -413,9 +425,19 @@ enum RpcAdmission {
     JournaledFeature,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodeCollabV3Admission {
+    workspace_id: WorkspaceId,
+    genesis: [u8; 32],
+    generation: String,
+    owner_membership_id: String,
+    device: E2eeLedgerDeviceRecord,
+}
+
 /// Verified identity and policy context produced by [`E2eeRemoteRpcGateway`].
 #[derive(Debug, Clone)]
 pub struct AuthorizedRemoteE2eeRequest {
+    code_collab_v3: Option<Box<CodeCollabV3Admission>>,
     pub principal: VerifiedPrincipal,
     pub policy: E2eeRpcPolicy,
     pub target: E2eeFeatureTarget,
@@ -438,6 +460,19 @@ pub trait E2eeBusinessRpcExecutor: Send + Sync {
         method: &str,
         params: &Value,
     ) -> PortResult<Value>;
+
+    /// Executes an admitted method with full gateway authorization context (including owner vs
+    /// session-read distinction). Defaults to [`Self::execute`].
+    async fn execute_authorized(
+        &self,
+        authorized: &AuthorizedRemoteE2eeRequest,
+        workspace_id: &WorkspaceId,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        self.execute(&authorized.principal, workspace_id, method, params)
+            .await
+    }
 }
 
 fn decode_hex_32(raw: &str, field: &str) -> PortResult<[u8; 32]> {
@@ -810,14 +845,23 @@ impl E2eeRemoteRpcGateway {
                         MachineExecutionDenialReason::MachineNotShared
                             | MachineExecutionDenialReason::ProjectNotShared
                     )
-                    && let Some(ref verified) = latest_verified_policy
-                    && session_read_grant_allows(
-                        verified,
-                        &SessionId(session_id.clone()),
-                        &device.user_id,
-                    )
                 {
-                    return Ok(MachineExecutionAllowReason::Team);
+                    let verified_policy = match latest_verified_policy {
+                        Some(policy_body) => Some(policy_body),
+                        None => self
+                            .machine_sharing
+                            .lock()
+                            .cached_policy(effective_clock, ms_scope)?,
+                    };
+                    if let Some(ref verified) = verified_policy
+                        && session_read_grant_allows(
+                            verified,
+                            &SessionId(session_id.clone()),
+                            &device.user_id,
+                        )
+                    {
+                        return Ok(MachineExecutionAllowReason::Team);
+                    }
                 }
                 Err(PortError::new(
                     PortErrorKind::Forbidden,
@@ -837,6 +881,18 @@ impl E2eeRemoteRpcGateway {
             trust.workspace_trust(workspace_id),
             Ok(Some(state)) if hex::encode(state.genesis) == genesis_hash_hex
         )
+    }
+
+    pub(crate) fn resolve_verified_device(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &[u8; 32],
+    ) -> Option<E2eeLedgerDeviceRecord> {
+        let trust = Arc::clone(&self.trust.read());
+        match trust.resolve_device(workspace_id, device_id) {
+            Ok(Some(dev)) if !dev.revoked && !dev.is_recovery => Some(dev),
+            _ => None,
+        }
     }
 
     /// Configures whether the daemon advertises `e2eeRemoteControl` capability.
@@ -1102,6 +1158,16 @@ impl E2eeRemoteRpcGateway {
         request: &RemoteE2eeRpcEnvelope,
     ) -> PortResult<AuthorizedRemoteE2eeRequest> {
         self.authorize_request_with_replay_async(request, RpcAdmission::Direct)
+            .await
+    }
+
+    /// Runs the fail-closed E2EE Feature RPC authorization gate for read-only feature calls
+    /// (such as Code Collab v3 reads) that do not claim a `RealtimeJournal` entry.
+    pub async fn authorize_feature_request_async(
+        &self,
+        request: &RemoteE2eeRpcEnvelope,
+    ) -> PortResult<AuthorizedRemoteE2eeRequest> {
+        self.authorize_request_with_replay_async(request, RpcAdmission::JournaledFeature)
             .await
     }
 
@@ -1396,6 +1462,18 @@ impl E2eeRemoteRpcGateway {
             ));
         }
 
+        // Spec §3: E2EE Code Collab v3 `machineRead` / `machineWrite` methods (`v3-query`,
+        // `v3-read`, `v3-save`) strictly require machine owner authority, never team sharing.
+        if is_code_collab_v3_e2ee_method(&request.method)
+            && policy.scope == E2eeRpcScope::Machine
+            && (!caller_is_owner || sharing_reason != MachineExecutionAllowReason::Owner)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_machine_not_owned",
+            ));
+        }
+
         // Machine owner-only administrative surfaces (10 sorbet/* commands and machine/agent-config)
         // must never be admitted via SharingV4::Team even when shared_with_team is enabled.
         if (request.method.starts_with("sorbet/") || request.method == "machine/agent-config")
@@ -1421,6 +1499,15 @@ impl E2eeRemoteRpcGateway {
             )?;
         }
 
+        let code_collab_v3 = is_code_collab_v3_e2ee_method(&request.method).then(|| {
+            Box::new(CodeCollabV3Admission {
+                workspace_id: request.workspace_id.clone(),
+                genesis: trust_state.genesis,
+                generation: trust_state.generation,
+                owner_membership_id: trust_state.owner_membership_id,
+                device: device.clone(),
+            })
+        });
         let principal = VerifiedPrincipal::EncryptedMember {
             profile_id: ProfileId::local_default(),
             account_id: device.user_id.clone(),
@@ -1429,6 +1516,7 @@ impl E2eeRemoteRpcGateway {
         };
 
         Ok(AuthorizedRemoteE2eeRequest {
+            code_collab_v3,
             principal,
             policy,
             target,
@@ -1553,31 +1641,31 @@ impl E2eeRemoteRpcGateway {
             && let Some(quota) = self.member_derivation_quota()
             && let Some(requester) = authorized.principal.effective_user_id()
         {
-            let session_id = match &authorized.target {
+            let (target_session_id, local_project_id) = match &authorized.target {
                 E2eeFeatureTarget::Session { session_id }
-                | E2eeFeatureTarget::SessionRead { session_id } => session_id.clone(),
-                E2eeFeatureTarget::Project { local_project_id } => local_project_id.clone(),
-                E2eeFeatureTarget::Machine => "machine".to_string(),
+                | E2eeFeatureTarget::SessionRead { session_id } => (session_id.clone(), None),
+                E2eeFeatureTarget::Project { local_project_id } => {
+                    (local_project_id.clone(), Some(local_project_id.as_str()))
+                }
+                E2eeFeatureTarget::Machine => ("machine".to_string(), None),
             };
-            let turn_id = request
-                .params
-                .get("rootTurnId")
-                .or_else(|| request.params.get("turnId"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&session_id)
-                .to_string();
-            let root = HumanExecutionRoot {
-                workspace_id: request.workspace_id.clone(),
-                genesis: trust_state.genesis,
-                session_id,
-                turn_id,
-                requester: requester.clone(),
-                target_machine_id: self.machine_id.clone(),
-                owner: false,
-            };
-            quota.reserve(&root, &request.request_id, &self.machine_id)?
+            let derived_claim = extract_derived_root_claim(&request.params, &target_session_id)?;
+            if let Some((source_session_id, source_turn_id)) = derived_claim {
+                let root = quota.resolve_verified_root(
+                    &request.workspace_id,
+                    trust_state.genesis,
+                    requester,
+                    &source_session_id,
+                    &source_turn_id,
+                    local_project_id,
+                )?;
+                quota.reserve(&root, &request.request_id, &self.machine_id)?
+            } else {
+                // Direct human-signed operations (e.g. `session/cancel` or direct member turns
+                // without `rootTurnId`/`derivedFrom`) are authorized directly by ExecutionIntentV2
+                // and do not consume the 20-derivation continuation quota.
+                None
+            }
         } else {
             None
         };
@@ -1626,10 +1714,11 @@ impl E2eeRemoteRpcGateway {
                                 params.remove("e2eeIntent");
                                 params.remove("e2ee_intent");
                                 params.remove("rootTurnId");
+                                params.remove("derivedFrom");
                             }
                             executor
-                                .execute(
-                                    &authorized.principal,
+                                .execute_authorized(
+                                    authorized,
                                     &request.workspace_id,
                                     other,
                                     &params,
@@ -1649,8 +1738,68 @@ impl E2eeRemoteRpcGateway {
         {
             lody_telemetry::tracing::warn!(error = %release_err, "failed to release e2ee derivation quota reservation");
         }
+
+        if result.is_ok() && is_code_collab_v3_e2ee_method(&request.method) {
+            let current = self.authorize_feature_request_async(&request).await?;
+            if current.code_collab_v3 != authorized.code_collab_v3 {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "encrypted workspace or requester identity changed before delivery",
+                ));
+            }
+        }
         result
     }
+}
+
+fn extract_derived_root_claim(
+    params: &Value,
+    target_session_id: &str,
+) -> PortResult<Option<(String, String)>> {
+    if let Some(root_val) = params.get("rootTurnId").filter(|v| !v.is_null()) {
+        let Some(turn_id) = root_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_derivation_root_unverified: rootTurnId must be a non-empty string",
+            ));
+        };
+        let session_id = params
+            .get("derivedFrom")
+            .and_then(|v| v.get("sessionId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(target_session_id);
+        return Ok(Some((session_id.to_string(), turn_id.to_string())));
+    }
+    if let Some(derived_val) = params.get("derivedFrom").filter(|v| !v.is_null()) {
+        let Some(obj) = derived_val.as_object() else {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_derivation_root_unverified: derivedFrom must be an object",
+            ));
+        };
+        let Some(turn_id) = obj
+            .get("userTurnId")
+            .or_else(|| obj.get("turnId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_derivation_root_unverified: derivedFrom requires userTurnId or turnId",
+            ));
+        };
+        let session_id = obj
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(target_session_id);
+        return Ok(Some((session_id.to_string(), turn_id.to_string())));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

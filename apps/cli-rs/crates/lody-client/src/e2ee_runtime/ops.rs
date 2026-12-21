@@ -35,8 +35,8 @@ use lody_mobile_projection::{
     E2eeMachineSharingUpdateParams, E2eeMachineSharingUpdateResult, E2eeMailboxDeliverySummary,
     E2eeManageActionKind, E2eeManageActionParams, E2eeManageActionResult, E2eeManageListParams,
     E2eeManageListResult, E2eeMemberRetireParams, E2eeMemberRetireResult, E2eeMemberRole,
-    E2eeMemberSummary, E2eePendingJoinRequest, E2eePendingJoinRequestMacStatus, E2eeStateEvent,
-    E2eeStatusParams, E2eeWorkspaceStateKind,
+    E2eeMemberSummary, E2eePendingJoinRequest, E2eePendingJoinRequestMacStatus,
+    E2eeSeatInvitePreview, E2eeStateEvent, E2eeStatusParams, E2eeWorkspaceStateKind,
 };
 use lody_ports::{
     MachineId, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
@@ -140,9 +140,12 @@ impl LoroE2eeRuntimeEngine {
             .auth_and_access()
             .current_user_id()
             .await?;
-        user.map(|u| u.0)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| PortError::new(PortErrorKind::Unauthorized, "unauthenticated"))
+        let account_id = user
+            .map(|u| u.0.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| PortError::new(PortErrorKind::Unauthorized, "unauthenticated"))?;
+        *self.last_bound_account_id.write() = Some(account_id.clone());
+        Ok(account_id)
     }
 
     pub(super) fn account_user_id_bytes(account_id: &str) -> UserId {
@@ -207,12 +210,33 @@ impl LoroE2eeRuntimeEngine {
                 self.workspace_security_mode(&ws),
                 WorkspaceSecurityMode::Encrypted { .. }
             )
-            && try_claim_and_unlock_pending_join(self, &ws)
-                .await?
-                .is_some()
         {
-            let ev = sample_state_event(self, &ws).await?;
-            return encode_s5("e2eeRefresh", ev);
+            match try_claim_and_unlock_pending_join(self, &ws).await? {
+                PendingJoinClaimOutcome::Committed(_) => {
+                    let ev = sample_state_event(self, &ws).await?;
+                    return encode_s5("e2eeRefresh", ev);
+                }
+                PendingJoinClaimOutcome::StillPending {
+                    safety_number,
+                    state,
+                    ..
+                } => {
+                    let pending = load_pending_join_for_workspace(self, &ws.0).await?;
+                    let ev = E2eeStateEvent {
+                        workspace_id: ws.0.clone(),
+                        state: E2eeWorkspaceStateKind::AwaitingApproval,
+                        genesis_hash: pending.as_ref().map(|rec| rec.genesis_hash.clone()),
+                        epoch: None,
+                        device_id: pending.as_ref().map(|rec| rec.device_id_hex.clone()),
+                        safety_number: Some(safety_number),
+                        reason: Some(format!("member_join_{state}")),
+                        requires_recovery: None,
+                    };
+                    self.emit_runtime_state_event(ev.clone());
+                    return encode_s5("e2eeRefresh", ev);
+                }
+                PendingJoinClaimOutcome::NoPending => {}
+            }
         }
         if matches!(
             self.workspace_security_mode(&ws),
@@ -746,6 +770,32 @@ async fn load_pending_join_for_workspace(
     Ok(None)
 }
 
+async fn find_pending_join_by_token(
+    engine: &LoroE2eeRuntimeEngine,
+    token: &str,
+) -> PortResult<Option<PersistedPendingJoin>> {
+    if let Some(mem) = engine
+        .pending_member_joins
+        .lock()
+        .await
+        .values()
+        .find(|rec| rec.token == token)
+        .cloned()
+    {
+        return Ok(Some(mem));
+    }
+    let disk = load_pending_joins(engine).await?;
+    if let Some(found) = disk.values().find(|rec| rec.token == token).cloned() {
+        engine
+            .pending_member_joins
+            .lock()
+            .await
+            .insert(found.workspace_id.clone(), found.clone());
+        return Ok(Some(found));
+    }
+    Ok(None)
+}
+
 async fn save_pending_join_for_workspace(
     engine: &LoroE2eeRuntimeEngine,
     record: PersistedPendingJoin,
@@ -777,12 +827,22 @@ async fn remove_pending_join_for_workspace(
     Ok(())
 }
 
+pub(super) enum PendingJoinClaimOutcome {
+    NoPending,
+    StillPending {
+        request_id: String,
+        state: String,
+        safety_number: String,
+    },
+    Committed(E2eeInviteJoinResult),
+}
+
 pub(super) async fn try_claim_and_unlock_pending_join(
     engine: &LoroE2eeRuntimeEngine,
     ws: &WorkspaceId,
-) -> PortResult<Option<E2eeInviteJoinResult>> {
+) -> PortResult<PendingJoinClaimOutcome> {
     let Some(pending) = load_pending_join_for_workspace(engine, &ws.0).await? else {
-        return Ok(None);
+        return Ok(PendingJoinClaimOutcome::NoPending);
     };
     let cloud = engine.require_cloud_rpc()?;
     let claim_req_id = pending
@@ -810,6 +870,17 @@ pub(super) async fn try_claim_and_unlock_pending_join(
             PortErrorKind::Forbidden,
             format!("member join request was {claim_state}"),
         ));
+    }
+    if claim_state != "committed" {
+        return Ok(PendingJoinClaimOutcome::StillPending {
+            request_id: claim_req_id.to_string(),
+            state: if claim_state.is_empty() {
+                "pending".to_string()
+            } else {
+                claim_state.to_string()
+            },
+            safety_number: pending.safety_number,
+        });
     }
 
     let gid = decode_hex_32(&pending.genesis_hash, "genesisHash")?;
@@ -896,11 +967,15 @@ pub(super) async fn try_claim_and_unlock_pending_join(
         try_install_custody_from_mailbox(engine, &cloud, ws, &scope, &view, &secrets, &cred_bytes)
             .await?;
     if !installed {
-        return Ok(None);
+        return Ok(PendingJoinClaimOutcome::StillPending {
+            request_id: claim_req_id.to_string(),
+            state: "committed".to_string(),
+            safety_number: pending.safety_number,
+        });
     }
 
     remove_pending_join_for_workspace(engine, &ws.0).await?;
-    Ok(Some(E2eeInviteJoinResult {
+    Ok(PendingJoinClaimOutcome::Committed(E2eeInviteJoinResult {
         request_id: claim_req_id.to_string(),
         workspace_id: ws.0.clone(),
         status: "claimed".to_string(),
@@ -1085,7 +1160,6 @@ async fn submit_and_finalize_pending_join(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     ws: &WorkspaceId,
     genesis_bytes: [u8; 32],
-    offer_genesis_rec_hex: Option<&str>,
     mut pending_rec: PersistedPendingJoin,
 ) -> PortResult<Value> {
     let submitted = cloud
@@ -1102,22 +1176,6 @@ async fn submit_and_finalize_pending_join(
             PortErrorKind::Forbidden,
             "e2eeMembers:submit workspaceId mismatch against invite offer",
         ));
-    }
-
-    if offer_genesis_rec_hex.is_none() {
-        let (_recs, view) = fetch_and_verify_ledger_from_cloud(
-            engine,
-            cloud,
-            &pending_rec.workspace_id,
-            genesis_bytes,
-        )
-        .await?;
-        if view.inspect_state().genesis != genesis_bytes {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "server ledger genesis does not match invite genesisHash",
-            ));
-        }
     }
 
     let request_id = submitted["requestId"]
@@ -1161,24 +1219,80 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
     let p: E2eeInviteJoinParams = decode_s5("e2eeInviteJoin", params)?;
     let (token_opt, offer_opt, share_secret_opt) = parse_invite_join_input(&p);
 
-    if let Some(ref explicit_ws) = p.workspace_id {
-        let ws = WorkspaceId(explicit_ws.clone());
-        if let Some(saved) = load_pending_join_for_workspace(engine, explicit_ws).await?
-            && saved.server_request_id.is_some()
-            && token_opt.as_deref().is_none_or(|t| t == saved.token)
-        {
-            if let Some(claimed) = Box::pin(try_claim_and_unlock_pending_join(engine, &ws)).await? {
+    let candidate_ws_id = p.workspace_id.as_deref().or_else(|| {
+        offer_opt
+            .as_ref()
+            .and_then(|v| v.get("workspaceId").and_then(Value::as_str))
+    });
+    let existing_pending = if let Some(ws_id) = candidate_ws_id {
+        load_pending_join_for_workspace(engine, ws_id).await?
+    } else if let Some(ref tok) = token_opt {
+        find_pending_join_by_token(engine, tok).await?
+    } else {
+        None
+    };
+    if let Some(mut saved) = existing_pending
+        && token_opt.as_deref().is_none_or(|t| t == saved.token)
+    {
+        let ws = WorkspaceId(saved.workspace_id.clone());
+        if saved.server_request_id.is_none() {
+            let cloud = engine.require_cloud_rpc()?;
+            let genesis_bytes = GenesisHash::parse_lowercase_hex(&saved.genesis_hash)
+                .map_err(|_| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "saved pending join contains invalid genesisHash",
+                    )
+                })?
+                .into_bytes();
+            if saved.request_mac.is_none()
+                && let Some(secret) = share_secret_opt.as_deref()
+            {
+                saved.request_mac = Some(compute_join_request_mac(
+                    secret,
+                    &saved.workspace_id,
+                    &saved.genesis_hash,
+                    &saved.token,
+                    &saved.key_package_json,
+                )?);
+                save_pending_join_for_workspace(engine, saved.clone()).await?;
+            }
+            let submitted_val = Box::pin(submit_and_finalize_pending_join(
+                engine,
+                &cloud,
+                &ws,
+                genesis_bytes,
+                saved,
+            ))
+            .await?;
+            if submitted_val["status"].as_str() == Some("committed")
+                && let PendingJoinClaimOutcome::Committed(claimed) =
+                    Box::pin(try_claim_and_unlock_pending_join(engine, &ws)).await?
+            {
                 return encode_s5("e2eeInviteJoin", claimed);
             }
-            return encode_s5(
-                "e2eeInviteJoin",
-                E2eeInviteJoinResult {
-                    request_id: saved.server_request_id.unwrap_or(saved.request_id_hex),
-                    workspace_id: explicit_ws.clone(),
-                    status: "pending".to_string(),
-                    safety_number: Some(saved.safety_number),
-                },
-            );
+            return Ok(submitted_val);
+        }
+        match Box::pin(try_claim_and_unlock_pending_join(engine, &ws)).await? {
+            PendingJoinClaimOutcome::Committed(claimed) => {
+                return encode_s5("e2eeInviteJoin", claimed);
+            }
+            PendingJoinClaimOutcome::StillPending {
+                request_id,
+                state,
+                safety_number,
+            } => {
+                return encode_s5(
+                    "e2eeInviteJoin",
+                    E2eeInviteJoinResult {
+                        request_id,
+                        workspace_id: saved.workspace_id,
+                        status: state,
+                        safety_number: Some(safety_number),
+                    },
+                );
+            }
+            PendingJoinClaimOutcome::NoPending => {}
         }
     }
 
@@ -1193,7 +1307,58 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
 
     let mut preview_genesis_rec_hex: Option<String> = None;
     let mut offer = match offer_opt {
-        Some(v) if v.get("workspaceId").is_some() && v.get("genesisHash").is_some() => v,
+        Some(v) if v.get("workspaceId").is_some() && v.get("genesisHash").is_some() => {
+            if v.get("genesisRecordHex").and_then(Value::as_str).is_none() {
+                let preview = cloud
+                    .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersPreview {
+                        workspace_id: p.workspace_id.clone().or_else(|| {
+                            v.get("workspaceId")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                        }),
+                        token: token.clone(),
+                    })
+                    .await?;
+                if preview["status"].as_str() != Some("available") {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        "e2ee_invite_unavailable",
+                    ));
+                }
+                let preview_offer = &preview["offer"];
+                for pin in [
+                    "workspaceId",
+                    "genesisHash",
+                    "token",
+                    "mode",
+                    "expiresAt",
+                    "checkpointPosition",
+                    "checkpointHash",
+                    "endorser",
+                ] {
+                    if let Some(expected) = v.get(pin)
+                        && preview_offer.get(pin) != Some(expected)
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "e2ee_invite_pin_mismatch",
+                        ));
+                    }
+                }
+                let rec_hex = preview
+                    .get("genesisRecordHex")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::Forbidden,
+                            "e2ee_invite_preview_missing_genesis",
+                        )
+                    })?;
+                preview_genesis_rec_hex = Some(rec_hex.to_string());
+            }
+            v
+        }
         _ => {
             let preview = cloud
                 .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersPreview {
@@ -1207,10 +1372,17 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
                     "e2ee_invite_unavailable",
                 ));
             }
-            preview_genesis_rec_hex = preview
+            let rec_hex = preview
                 .get("genesisRecordHex")
                 .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_invite_preview_missing_genesis",
+                    )
+                })?;
+            preview_genesis_rec_hex = Some(rec_hex.to_string());
             preview["offer"].clone()
         }
     };
@@ -1286,18 +1458,27 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
         && saved.token == token
     {
         if saved.server_request_id.is_some() {
-            if let Some(claimed) = Box::pin(try_claim_and_unlock_pending_join(engine, &ws)).await? {
-                return encode_s5("e2eeInviteJoin", claimed);
+            match Box::pin(try_claim_and_unlock_pending_join(engine, &ws)).await? {
+                PendingJoinClaimOutcome::Committed(claimed) => {
+                    return encode_s5("e2eeInviteJoin", claimed);
+                }
+                PendingJoinClaimOutcome::StillPending {
+                    request_id,
+                    state,
+                    safety_number,
+                } => {
+                    return encode_s5(
+                        "e2eeInviteJoin",
+                        E2eeInviteJoinResult {
+                            request_id,
+                            workspace_id,
+                            status: state,
+                            safety_number: Some(safety_number),
+                        },
+                    );
+                }
+                PendingJoinClaimOutcome::NoPending => {}
             }
-            return encode_s5(
-                "e2eeInviteJoin",
-                E2eeInviteJoinResult {
-                    request_id: saved.server_request_id.unwrap_or(saved.request_id_hex),
-                    workspace_id,
-                    status: "pending".to_string(),
-                    safety_number: Some(saved.safety_number),
-                },
-            );
         }
         if saved.request_mac.is_none()
             && let Some(secret) = share_secret_opt.as_deref()
@@ -1311,16 +1492,11 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
             )?);
             save_pending_join_for_workspace(engine, saved.clone()).await?;
         }
-        let rec_hex_effective = offer_genesis_rec_hex
-            .as_deref()
-            .or(saved.genesis_record_hex.as_deref())
-            .map(ToOwned::to_owned);
         return Box::pin(submit_and_finalize_pending_join(
             engine,
             &cloud,
             &ws,
             genesis_bytes,
-            rec_hex_effective.as_deref(),
             saved,
         ))
         .await;
@@ -1446,7 +1622,6 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
         &cloud,
         &ws,
         genesis_bytes,
-        offer_genesis_rec_hex.as_deref(),
         pending_rec,
     ))
     .await
@@ -1511,12 +1686,28 @@ async fn s5_invite_list_pending(
             safety_number,
             created_at: item["createdAt"].as_i64().unwrap_or(0),
             expires_at: item["expiresAt"].as_i64().unwrap_or(0),
+            member_limit_reached: item["memberLimitReached"].as_bool(),
         });
     }
 
+    let seat_preview = match reply.get("seatPreview") {
+        Some(v) if !v.is_null() => Some(
+            serde_json::from_value::<E2eeSeatInvitePreview>(v.clone()).map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("invalid seatPreview in e2eeMembers:pending: {e}"),
+                )
+            })?,
+        ),
+        _ => None,
+    };
+
     encode_s5(
         "e2eeInviteListPending",
-        E2eeInviteListPendingResult { requests },
+        E2eeInviteListPendingResult {
+            requests,
+            seat_preview,
+        },
     )
 }
 
@@ -2413,580 +2604,5 @@ async fn s5_member_retire(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::pairing::MachineOfferLifecycle;
-    use super::*;
-    use crate::host_bridge::{ClientHostBridge, KekCustodyPort};
-    use async_trait::async_trait;
-    use lody_core::e2ee::machine_pairing::{
-        LocalE2eePrepareResponseV2, MachineKeyProtection, remote_machine_claim_mac_v1,
-    };
-    use lody_core::{
-        AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
-        ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
-    };
-    use lody_ports::{
-        MachineAccessCheck, MachineAccessDecision, StreamsSyncToken, UserId as PortUserId,
-        VirtualClock,
-    };
-    use loro_e2ee::MemE2eeStore;
-    use loro_repo_client::loro_repo_types::{
-        ClientEnvelope, ClientRequest, FlockReadPage, KEYRING_SECRET_FRAME_TAG, RpcResult,
-        ServerMessage, TxId, decode_json_body, decode_keyring_secret_frame, encode_length_prefixed,
-    };
-    use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
-    use parking_lot::Mutex as SyncMutex;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-    use tokio::sync::Notify;
-
-    struct OfferTestBackend(ServerProfile);
-
-    #[async_trait]
-    impl AuthAndAccessPort for OfferTestBackend {
-        async fn verify_machine_access(
-            &self,
-            _check: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        async fn verify_delegated_machine_access(
-            &self,
-            _check: &MachineAccessCheck,
-        ) -> PortResult<MachineAccessDecision> {
-            Ok(MachineAccessDecision::Allowed)
-        }
-        async fn register_machine(&self, _w: &WorkspaceId, _m: &MachineId) -> PortResult<()> {
-            Ok(())
-        }
-        async fn current_user_id(&self) -> PortResult<Option<PortUserId>> {
-            Ok(Some(PortUserId("user-race-owner".to_string())))
-        }
-    }
-
-    #[async_trait]
-    impl StreamsTokenPort for OfferTestBackend {
-        async fn mint_streams_sync_token(&self, _w: &WorkspaceId) -> PortResult<StreamsSyncToken> {
-            Err(PortError::capability_unavailable("offline"))
-        }
-        async fn mint_streams_sync_token_with_host_auth(
-            &self,
-            _w: &WorkspaceId,
-            _tok: &str,
-        ) -> PortResult<StreamsSyncToken> {
-            Err(PortError::capability_unavailable("offline"))
-        }
-    }
-
-    impl LodyControlBackend for OfferTestBackend {
-        fn profile(&self) -> &ServerProfile {
-            &self.0
-        }
-        fn auth_and_access(&self) -> &dyn AuthAndAccessPort {
-            self
-        }
-        fn streams_tokens(&self) -> &dyn StreamsTokenPort {
-            self
-        }
-    }
-
-    #[derive(Default)]
-    struct TestKekPort {
-        wrapped: SyncMutex<BTreeMap<(String, String), Vec<u8>>>,
-        unwrap_calls: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl KekCustodyPort for TestKekPort {
-        async fn load_kek(&self, namespace: &str, key_id: &str) -> PortResult<Option<Vec<u8>>> {
-            Ok(self
-                .wrapped
-                .lock()
-                .get(&(namespace.to_string(), key_id.to_string()))
-                .cloned())
-        }
-
-        async fn store_kek(
-            &self,
-            namespace: &str,
-            key_id: &str,
-            wrapped_kek: &[u8],
-        ) -> PortResult<()> {
-            self.wrapped.lock().insert(
-                (namespace.to_string(), key_id.to_string()),
-                wrapped_kek.to_vec(),
-            );
-            Ok(())
-        }
-
-        async fn delete_kek(&self, namespace: &str, key_id: &str) -> PortResult<()> {
-            self.wrapped
-                .lock()
-                .remove(&(namespace.to_string(), key_id.to_string()));
-            Ok(())
-        }
-
-        async fn wrap_kek(
-            &self,
-            namespace: &str,
-            key_id: &str,
-            plaintext_kek: &[u8],
-        ) -> PortResult<Option<Vec<u8>>> {
-            let mut out = vec![0x5Au8];
-            out.extend_from_slice(plaintext_kek);
-            self.wrapped
-                .lock()
-                .insert((namespace.to_string(), key_id.to_string()), out.clone());
-            Ok(Some(out))
-        }
-
-        async fn unwrap_kek(
-            &self,
-            namespace: &str,
-            key_id: &str,
-            wrapped_kek: &[u8],
-        ) -> PortResult<Option<Vec<u8>>> {
-            self.unwrap_calls.fetch_add(1, Ordering::SeqCst);
-            let key = (namespace.to_string(), key_id.to_string());
-            if self.wrapped.lock().get(&key).map(Vec::as_slice) != Some(wrapped_kek)
-                || wrapped_kek.first() != Some(&0x5Au8)
-            {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "wrapped kek mismatch",
-                ));
-            }
-            Ok(Some(wrapped_kek[1..].to_vec()))
-        }
-    }
-
-    struct OfferTestBridge {
-        kek: Arc<TestKekPort>,
-    }
-
-    #[async_trait]
-    impl ClientHostBridge for OfferTestBridge {
-        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
-            Ok(Some("host-tok".to_string()))
-        }
-        fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
-            Some(self.kek.as_ref())
-        }
-    }
-
-    struct RaceCloudRpc {
-        cloud: Arc<SimControlCloud>,
-        gid: SyncMutex<Option<[u8; 32]>>,
-        expected_offer_id: SyncMutex<Option<String>>,
-        fail_next_append_retryable: AtomicBool,
-        admit_calls: AtomicUsize,
-        admit_started: Arc<Notify>,
-        admit_release: Arc<Notify>,
-        claimed_reply: SyncMutex<Option<Value>>,
-    }
-
-    #[async_trait]
-    impl E2eeCloudRpcPort for RaceCloudRpc {
-        async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
-            match endpoint {
-                E2eeConvexEndpoint::E2eeMachinePairingBegin { offer, .. } => {
-                    *self.expected_offer_id.lock() = Some(hex::encode(offer.pairing_session_id));
-                    Ok(json!({ "ok": true }))
-                }
-                E2eeConvexEndpoint::E2eeMachinePairingInspect {
-                    pairing_session_id, ..
-                } => {
-                    assert_eq!(
-                        self.expected_offer_id.lock().as_deref(),
-                        Some(pairing_session_id.as_str())
-                    );
-                    Ok(self
-                        .claimed_reply
-                        .lock()
-                        .clone()
-                        .unwrap_or_else(|| json!({ "status": "pending" })))
-                }
-                E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
-                    request_id,
-                    record_hex,
-                    ..
-                } => {
-                    if self
-                        .fail_next_append_retryable
-                        .swap(false, Ordering::SeqCst)
-                    {
-                        return Err(PortError::retryable("transient network failure", None));
-                    }
-                    self.admit_calls.fetch_add(1, Ordering::SeqCst);
-                    self.admit_started.notify_one();
-                    self.admit_release.notified().await;
-                    let gid = self
-                        .gid
-                        .lock()
-                        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "missing gid"))?;
-                    let page = self
-                        .cloud
-                        .fetch_ledger_events(&gid, 0, 128)
-                        .await
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                    let head_seq = page.events.last().map_or(0, |e| e.seq);
-                    let raw = hex::decode(&record_hex)
-                        .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()))?;
-                    let _receipt = self
-                        .cloud
-                        .append_ledger_event(&gid, head_seq, raw)
-                        .await
-                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                    Ok(json!({ "status": "committed", "recordHash": request_id }))
-                }
-                E2eeConvexEndpoint::E2eeMailboxPut { frame_hex, .. } => {
-                    Ok(json!({ "frameHex": frame_hex }))
-                }
-                other => Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    format!("unexpected endpoint in RaceCloudRpc: {}", other.path()),
-                )),
-            }
-        }
-    }
-
-    fn test_profile() -> ServerProfile {
-        ServerProfile {
-            server_id: ServerId::official_cloud(),
-            server_origin: "https://api.lody.ai".to_string(),
-            discovery: WellKnownDiscoveryDoc {
-                schema_version: 1,
-                instance_id: "inst-race".to_string(),
-                control_api_url: "https://api.lody.ai/api".to_string(),
-                auth_issuer_url: "https://api.lody.ai".to_string(),
-                site_origin: None,
-                auth_methods: Vec::new(),
-                streams_sync_url: None,
-                blob_service_url: None,
-                artifact_mirror_url: None,
-                preview_tunnel_url: None,
-                iroh_relays: None,
-                capabilities: BackendCapabilities::local_only(),
-            },
-            network: BackendNetworkPolicy::default(),
-        }
-    }
-
-    fn spawn_dummy_wire() -> (Arc<RepoClient>, tokio::task::JoinHandle<()>) {
-        let (client_io, server_io) = duplex(64 * 1024);
-        let wire_srv = tokio::spawn(async move {
-            let (mut reader, mut writer) = tokio::io::split(server_io);
-            let mut len_buf = [0u8; 4];
-            while reader.read_exact(&mut len_buf).await.is_ok() {
-                let len = u32::from_be_bytes(len_buf) as usize;
-                let mut payload = vec![0u8; len];
-                if reader.read_exact(&mut payload).await.is_err() {
-                    break;
-                }
-                if payload.first() == Some(&KEYRING_SECRET_FRAME_TAG) {
-                    if let Ok((k_env, _secret)) = decode_keyring_secret_frame(&payload) {
-                        let reply = ServerMessage::Ok {
-                            req_id: k_env.req_id,
-                            data: RpcResult::Ack {
-                                tx_id: TxId(0),
-                                room_tx_id: TxId(0),
-                            },
-                        };
-                        if let Ok(frame) = encode_length_prefixed(&reply)
-                            && (writer.write_all(&frame).await.is_err()
-                                || writer.flush().await.is_err())
-                        {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
-                    continue;
-                };
-                let data = match env.request {
-                    ClientRequest::SyncRooms { .. } | ClientRequest::SyncNamespace { .. } => {
-                        RpcResult::SyncReport {
-                            tx_id: TxId(0),
-                            pushed_frames: 0,
-                            pulled_frames: 0,
-                            blocked_rooms: 0,
-                        }
-                    }
-                    ClientRequest::FlockScan { .. } | ClientRequest::FlockReadMany { .. } => {
-                        RpcResult::FlockEntries {
-                            tx_id: TxId(0),
-                            room_tx_id: TxId(0),
-                            entries: Vec::new(),
-                        }
-                    }
-                    ClientRequest::FlockScanPage { .. } => RpcResult::FlockPage {
-                        tx_id: TxId(0),
-                        room_tx_id: TxId(0),
-                        page: FlockReadPage {
-                            entries: Vec::new(),
-                            cursor: None,
-                            eof: true,
-                            examined_rows: 0,
-                            examined_bytes: 0,
-                        },
-                    },
-                    _ => RpcResult::Ack {
-                        tx_id: TxId(0),
-                        room_tx_id: TxId(0),
-                    },
-                };
-                let msg = ServerMessage::Ok {
-                    req_id: env.req_id,
-                    data,
-                };
-                if let Ok(frame) = encode_length_prefixed(&msg)
-                    && (writer.write_all(&frame).await.is_err() || writer.flush().await.is_err())
-                {
-                    break;
-                }
-            }
-        });
-        let repo_client = RepoClient::new(
-            Box::new(FramedStreamTransport::new(client_io)),
-            ClientOptions::default(),
-        );
-        (repo_client, wire_srv)
-    }
-
-    #[tokio::test]
-    async fn recovery_export_unseals_custody_once() {
-        let (repo_client, wire_srv) = spawn_dummy_wire();
-        let cloud = Arc::new(SimControlCloud::default());
-        let kek = Arc::new(TestKekPort::default());
-        let ws = WorkspaceId("ws-export-once".to_string());
-        let membership_id = [0x44u8; 16];
-        let engine = LoroE2eeRuntimeEngine::new(
-            repo_client,
-            Arc::new(OfferTestBackend(test_profile())),
-            Arc::new(OfferTestBridge {
-                kek: Arc::clone(&kek),
-            }),
-            Arc::new(MemE2eeStore::new()),
-            Arc::new(VirtualClock::new(1_760_000_000_000)),
-        )
-        .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>);
-
-        drop(
-            engine
-                .handle_create_group(
-                    &ws,
-                    &json!({
-                        "userId": "user-race-owner",
-                        "membershipId": hex::encode(membership_id)
-                    }),
-                )
-                .await
-                .expect("create group"),
-        );
-
-        kek.unwrap_calls.store(0, Ordering::SeqCst);
-        let exported = engine
-            .handle_s5_rpc(
-                "e2eeRecovery",
-                json!({
-                    "operation": "export",
-                    "workspaceId": ws.0,
-                    "password": "correct horse battery staple"
-                }),
-            )
-            .await
-            .expect("export bundle");
-        assert_eq!(exported["ok"], true);
-        assert_eq!(
-            kek.unwrap_calls.load(Ordering::SeqCst),
-            1,
-            "recovery export must unseal Keychain KEK strictly once"
-        );
-        wire_srv.abort();
-    }
-
-    #[tokio::test]
-    async fn e2ee_machine_offer_concurrent_double_approve_allows_only_one_after_retryable_rollback()
-    {
-        let (repo_client, wire_srv) = spawn_dummy_wire();
-        let cloud = Arc::new(SimControlCloud::default());
-        let race_cloud = Arc::new(RaceCloudRpc {
-            cloud: Arc::clone(&cloud),
-            gid: SyncMutex::new(None),
-            expected_offer_id: SyncMutex::new(None),
-            fail_next_append_retryable: AtomicBool::new(true),
-            admit_calls: AtomicUsize::new(0),
-            admit_started: Arc::new(Notify::new()),
-            admit_release: Arc::new(Notify::new()),
-            claimed_reply: SyncMutex::new(None),
-        });
-        let ws = WorkspaceId("ws-offer-race".to_string());
-        let membership_id = [0x33u8; 16];
-        let engine = Arc::new(
-            LoroE2eeRuntimeEngine::new(
-                repo_client,
-                Arc::new(OfferTestBackend(test_profile())),
-                Arc::new(OfferTestBridge {
-                    kek: Arc::new(TestKekPort::default()),
-                }),
-                Arc::new(MemE2eeStore::new()),
-                Arc::new(VirtualClock::new(1_760_000_000_000)),
-            )
-            .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>)
-            .with_cloud_rpc(Arc::clone(&race_cloud) as Arc<dyn E2eeCloudRpcPort>),
-        );
-
-        let created_group = engine
-            .handle_create_group(
-                &ws,
-                &json!({
-                    "userId": "user-race-owner",
-                    "membershipId": hex::encode(membership_id)
-                }),
-            )
-            .await
-            .expect("create group");
-        let gid_hex = created_group["genesisHash"].as_str().expect("genesisHash");
-        let gid: [u8; 32] = hex::decode(gid_hex)
-            .expect("hex")
-            .try_into()
-            .expect("32B gid");
-        *race_cloud.gid.lock() = Some(gid);
-
-        let created = engine
-            .handle_s5_rpc(
-                "e2eeMachineOffer",
-                json!({
-                    "operation": "create",
-                    "workspaceId": ws.0,
-                    "machineId": "m-race"
-                }),
-            )
-            .await
-            .expect("create offer");
-        let offer_id = created["offerId"].as_str().expect("offerId").to_string();
-        let claim_secret_hex = created["claimSecret"].as_str().expect("claimSecret");
-        let claim_secret: [u8; 32] = hex::decode(claim_secret_hex)
-            .expect("secret hex")
-            .try_into()
-            .expect("32B claim secret");
-        let psid: [u8; 16] = hex::decode(&offer_id)
-            .expect("offer hex")
-            .try_into()
-            .expect("16B psid");
-
-        let machine_secrets = NodeDeviceSecrets {
-            transport_seed: [0x11; 32],
-            encryption_seed: [0x22; 32],
-            signature_seed: [0x33; 32],
-        };
-        let machine_profile = ProtocolProfile::LODY_V1;
-        let machine_identity = machine_secrets
-            .derive_identity(&machine_profile)
-            .expect("derive identity");
-        let material = LocalE2eePrepareResponseV2::build_signed(
-            "m-race".to_string(),
-            gid,
-            membership_id,
-            psid,
-            lody_core::e2ee::machine_pairing::KeyBundle {
-                control_public_key: machine_identity.control_public_key,
-                signing_public_key: machine_identity.signing_public_key,
-                encryption_public_key: machine_identity.encryption_public_key,
-                transport_public_key: machine_identity.transport_public_key,
-            },
-            [0x42u8; 32],
-            MachineKeyProtection::OsKeystore,
-            &SignatureSeed::from_bytes(machine_secrets.signature_seed),
-            &machine_profile,
-        )
-        .expect("build signed prepare material");
-        let claim_mac =
-            remote_machine_claim_mac_v1(&claim_secret, &psid, &gid, &material).expect("claim mac");
-        *race_cloud.claimed_reply.lock() = Some(json!({
-            "status": "claimed",
-            "machineId": "m-race",
-            "claimMac": hex::encode(claim_mac),
-            "material": material,
-            "expiresAt": 1_760_000_600_000u64,
-        }));
-
-        let polled = engine
-            .handle_s5_rpc(
-                "e2eeMachineOffer",
-                json!({
-                    "operation": "poll",
-                    "workspaceId": ws.0,
-                    "offerId": offer_id
-                }),
-            )
-            .await
-            .expect("poll offer");
-        assert_eq!(polled["status"], "claimed");
-        assert_eq!(polled["autoApproved"], false);
-        let summary = polled["confirmationSummary"]
-            .as_str()
-            .expect("confirmationSummary")
-            .to_string();
-
-        let retry_err = engine
-            .handle_s5_rpc(
-                "e2eeMachineOffer",
-                json!({
-                    "operation": "approve",
-                    "workspaceId": ws.0,
-                    "offerId": offer_id,
-                    "machineId": "m-race",
-                    "confirmationSummary": summary
-                }),
-            )
-            .await
-            .expect_err("transient append error should fail first approve");
-        assert_eq!(retry_err.kind, PortErrorKind::Unavailable);
-        {
-            let offers = engine.pending_machine_offers.lock().await;
-            let state = offers
-                .get(&offer_id)
-                .expect("offer kept after retryable error");
-            assert!(matches!(
-                state.lifecycle,
-                MachineOfferLifecycle::ClaimVerified { .. }
-            ));
-        }
-
-        let engine1 = Arc::clone(&engine);
-        let approve_params = json!({
-            "operation": "approve",
-            "workspaceId": ws.0,
-            "offerId": offer_id,
-            "machineId": "m-race",
-            "confirmationSummary": summary
-        });
-        let p1 = approve_params.clone();
-        let mut t1 =
-            tokio::spawn(async move { engine1.handle_s5_rpc("e2eeMachineOffer", p1).await });
-        tokio::select! {
-            () = race_cloud.admit_started.notified() => {}
-            res = &mut t1 => panic!("first approve exited before reaching admit stage: {res:?}"),
-        }
-
-        let second_err = engine
-            .handle_s5_rpc("e2eeMachineOffer", approve_params)
-            .await
-            .expect_err("second concurrent approve must fail closed");
-        assert_eq!(second_err.kind, PortErrorKind::Conflict);
-        assert!(second_err.message.contains("already in progress"));
-
-        race_cloud.admit_release.notify_one();
-        let first_ok = t1
-            .await
-            .expect("join approve task 1")
-            .expect("first approve should succeed");
-        assert_eq!(first_ok["status"], "approved");
-        assert_eq!(first_ok["autoApproved"], false);
-        assert_eq!(race_cloud.admit_calls.load(Ordering::SeqCst), 1);
-        assert!(engine.pending_machine_offers.lock().await.is_empty());
-        wire_srv.abort();
-    }
-}
+#[path = "ops_tests.rs"]
+mod tests;

@@ -25,6 +25,7 @@ import {
   lazy,
   Suspense,
   useCallback,
+  useEffect,
   useId,
   useLayoutEffect,
   useMemo,
@@ -293,6 +294,22 @@ export function DesktopSettingsModal() {
   const isMobile = useIsMobile();
   const resetTarget = useSetAtom(settingsPluginTargetAtom);
   const [open, setOpen] = useAtom(settingsDialogOpenAtom);
+
+  // Close the overlay on real browser back/forward (`popstate`) so it never
+  // stays stranded over the newly navigated page. Programmatic `navigate` /
+  // `replaceState` (such as `settings.tsx`'s deep-link redirect) does not
+  // dispatch `popstate`, so deep-link handoff stays intact.
+  useEffect(() => {
+    if (isMobile || !open) return;
+    const handlePopState = () => {
+      resetTarget(null);
+      setOpen(false);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+    };
+  }, [isMobile, open, resetTarget, setOpen]);
 
   // Never mount the modal tree on mobile — that path uses the route-based page.
   if (isMobile) {

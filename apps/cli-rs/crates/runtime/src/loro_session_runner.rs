@@ -121,6 +121,7 @@ pub(crate) struct LoroSessionRunner {
     rpc_offer_seq: Arc<AtomicU64>,
     background_tasks: Arc<Mutex<BTreeMap<u64, tokio::task::JoinHandle<()>>>>,
     next_background_task_id: Arc<AtomicU64>,
+    pub(crate) diff_stats: Arc<crate::turn_diff_stats::DiffStatsCoordinator>,
     shutdown_token: CancellationToken,
 }
 
@@ -139,11 +140,20 @@ impl LoroSessionRunner {
         let default_hold = Arc::new(crate::tonbo_hold::TonboHoldManager::noop(Arc::clone(
             &deps.clock,
         )));
+        let push_sink = Arc::new(RwLock::new(None));
+        let shutdown_token = CancellationToken::new();
+        let diff_stats = Arc::new(crate::turn_diff_stats::DiffStatsCoordinator::new(
+            Arc::clone(&deps),
+            Arc::new(RwLock::new(Some(Arc::clone(&data_plane)))),
+            Arc::clone(&push_sink),
+            None,
+            shutdown_token.clone(),
+        ));
         Self {
             deps,
             data_plane,
             attachments,
-            push_sink: Arc::new(RwLock::new(None)),
+            push_sink,
             roost_mutated: Arc::new(RwLock::new(None)),
             settlement_hook: Arc::new(RwLock::new(None)),
             supervisor_wake: Arc::new(RwLock::new(None)),
@@ -174,7 +184,8 @@ impl LoroSessionRunner {
             rpc_offer_seq: Arc::new(AtomicU64::new(0)),
             background_tasks: Arc::new(Mutex::new(BTreeMap::new())),
             next_background_task_id: Arc::new(AtomicU64::new(1)),
-            shutdown_token: CancellationToken::new(),
+            diff_stats,
+            shutdown_token,
         }
     }
 
@@ -250,7 +261,7 @@ impl LoroSessionRunner {
         }
     }
 
-    fn history_sink_for(
+    pub(crate) fn history_sink_for(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
@@ -332,14 +343,57 @@ impl LoroSessionRunner {
         if self.shutdown_token.is_cancelled() {
             return;
         }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         let runner = self.clone();
         let ws = workspace_id.clone();
-        let room_owned = room.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if matches!(room, DataPlaneRoom::Meta) {
+            if !self.meta_lifecycle.try_begin_meta_scan(&workspace_id.0) {
+                return;
+            }
+            struct MetaScanGateGuard {
+                state: Arc<WorkspaceMetaLifecycleState>,
+                workspace_id: String,
+                completed: bool,
+            }
+            impl MetaScanGateGuard {
+                fn finish(mut self) {
+                    self.completed = true;
+                }
+            }
+            impl Drop for MetaScanGateGuard {
+                fn drop(&mut self) {
+                    if !self.completed {
+                        self.state.abort_meta_scan(&self.workspace_id);
+                    }
+                }
+            }
+            let gate_guard = MetaScanGateGuard {
+                state: Arc::clone(&self.meta_lifecycle),
+                workspace_id: workspace_id.0.clone(),
+                completed: false,
+            };
             self.spawn_tracked_task(&handle, async move {
-                runner.handle_room_changed(ws, room_owned).await;
+                let guard = gate_guard;
+                loop {
+                    runner
+                        .handle_room_changed(ws.clone(), DataPlaneRoom::Meta)
+                        .await;
+                    if runner.shutdown_token.is_cancelled()
+                        || !runner.meta_lifecycle.finish_or_continue_meta_scan(&ws.0)
+                    {
+                        guard.finish();
+                        break;
+                    }
+                }
             });
+            return;
         }
+        let room_owned = room.clone();
+        self.spawn_tracked_task(&handle, async move {
+            runner.handle_room_changed(ws, room_owned).await;
+        });
     }
 
     pub(crate) async fn cancel_session_targeted(
@@ -722,6 +776,24 @@ impl LoroSessionRunner {
         session_id: &str,
         include_activity: bool,
     ) -> SessionLiveStatus {
+        self.live_status_inner(workspace_id, session_id, include_activity, false)
+    }
+
+    pub(crate) fn cached_live_status(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> SessionLiveStatus {
+        self.live_status_inner(workspace_id, session_id, true, true)
+    }
+
+    fn live_status_inner(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        include_activity: bool,
+        cached_only: bool,
+    ) -> SessionLiveStatus {
         let now = self.deps.clock.now_epoch_ms().as_u64();
         let slot_opt = {
             let map = self.slots.lock();
@@ -734,6 +806,7 @@ impl LoroSessionRunner {
                     .map(|s| (workspace_id.clone(), Arc::clone(s)))
             }
         };
+        let include_activity = include_activity && (!cached_only || slot_opt.is_some());
         build_live_status_from_slot(
             slot_opt,
             workspace_id,
@@ -2445,7 +2518,7 @@ impl LoroSessionRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_settling(
+    pub(crate) async fn run_settling(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
@@ -2627,6 +2700,10 @@ impl LoroSessionRunner {
             hooks,
         )
         .await;
+        if !slot.lock().ownership_lost {
+            self.diff_stats
+                .schedule_for_session_turn(workspace_id, session_id);
+        }
         if report.history_persist_failed {
             let persist_err = sink.unconfirmed_write_error().unwrap_or_else(|| {
                 "history persistence failed during turn finalization".to_string()

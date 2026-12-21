@@ -312,6 +312,11 @@ pub trait ClientE2eeEngine: Send + Sync {
     /// Registers a callback invoked on every E2EE state transition for unified `e2eeStateChanged` events.
     fn attach_runtime_event_sink(&self, _sink: Arc<dyn Fn(E2eeStateEvent) + Send + Sync>) {}
 
+    /// Registers a synchronous pre-logout hook invoked during `logout`/`sign_out` strictly
+    /// before broadcasting `E2eeState::Locked` / `E2eeStateV2::Locked` / `E2eeStateEvent`
+    /// (used by `LodyClientRuntime` to halt session observers and purge decrypted caches).
+    fn attach_pre_logout_hook(&self, _hook: Arc<dyn Fn() + Send + Sync>) {}
+
     /// Returns the current strongly typed V2 E2EE state snapshot for `workspace_id`, if known.
     async fn state_v2(&self, _workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
         Ok(None)
@@ -417,9 +422,26 @@ pub trait ClientE2eeEngine: Send + Sync {
 /// Enforces fail-closed anti-downgrade pinning: once a workspace is observed or
 /// pinned as `Encrypted`, both downgrades to `Plaintext`/`Unknown` and any
 /// encrypted payload I/O are explicitly rejected.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct PlaintextStubE2eeEngine {
     pins: RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
+    roost_writer_seed_b64: std::sync::Mutex<Option<String>>,
+}
+
+impl std::fmt::Debug for PlaintextStubE2eeEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaintextStubE2eeEngine")
+            .field("pins", &self.pins)
+            .field(
+                "roost_writer_seed_b64",
+                &self
+                    .roost_writer_seed_b64
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|_| "<redacted>")),
+            )
+            .finish()
+    }
 }
 
 impl PlaintextStubE2eeEngine {
@@ -566,6 +588,24 @@ impl ClientE2eeEngine for PlaintextStubE2eeEngine {
                         format!("serialize e2ee state: {e}"),
                     )
                 })
+            }
+            crate::e2ee_runtime::ROOST_WRITER_SEED => {
+                use base64::Engine as _;
+                use base64::engine::general_purpose::STANDARD;
+
+                let mut guard = self.roost_writer_seed_b64.lock().map_err(|_| {
+                    PortError::new(PortErrorKind::Internal, "roost writer seed lock poisoned")
+                })?;
+                let seed_b64 = match guard.as_ref() {
+                    Some(existing) => existing.clone(),
+                    None => {
+                        let raw = crate::util::random_bytes::<32>()?;
+                        let encoded = STANDARD.encode(raw);
+                        *guard = Some(encoded.clone());
+                        encoded
+                    }
+                };
+                Ok(serde_json::json!({ "seedB64": seed_b64 }))
             }
             _ => Err(PortError::capability_unavailable("e2ee_engine")),
         }

@@ -103,7 +103,7 @@ describe('checkpoint snapshot archive (formats-v1 §7.2)', () => {
     }
     expect(download.retained()).toBe(bytes.length);
     expect(download.consumed()).toBe(bytes.length);
-    expect(Result.getOrThrow(download.complete())).toEqual(bytes);
+    expect(Buffer.compare(Result.getOrThrow(download.complete()), bytes)).toBe(0);
     expect(code(download.accept(3, last!))).toBe('canonical');
   });
 
@@ -123,7 +123,7 @@ describe('checkpoint snapshot archive (formats-v1 §7.2)', () => {
       Result.getOrThrow(download.charge(chunk.length));
       Result.getOrThrow(download.accept(index, chunk));
     }
-    expect(Result.getOrThrow(download.complete())).toEqual(bytes);
+    expect(Buffer.compare(Result.getOrThrow(download.complete()), bytes)).toBe(0);
   });
 
   it('refuses further bytes once repeated rejected retries exhaust the transfer cap', () => {

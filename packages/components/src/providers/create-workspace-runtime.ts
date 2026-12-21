@@ -1,3 +1,8 @@
+import {
+  leaseMetaPeer,
+  rendererMetaPeers,
+  destroyWorkspaceRepo,
+} from '@lody/shared/meta-peer-lease';
 import { createStreamsAttribution } from '@lody/shared/streams-attribution';
 import { rendererStreamsHost } from '@/lib/streams-host';
 import { streamsSnapshotCodec } from '@lody/shared/streams-snapshot-codec';
@@ -129,6 +134,7 @@ import {
   resolveSessionHistoryBackendKind,
   isSessionDocRoomId,
   isLoroRepoDocDeleted,
+  openSessionArchiveTargetIndex,
   readSessionOperationTargets,
   MACHINE_DOC_PREFIX,
   readMachineFlockRowsFromFlock,
@@ -239,6 +245,11 @@ import { META_REMOTE_CURSOR_BYPASS_STORAGE_KEY_PREFIX } from '@/lib/clear-local-
 import { runStartupAcpCapabilitiesRefresh } from './startup-acp-capabilities-refresh';
 import { createLocalLoroDataPlaneConnection } from './local-loro-data-plane-connection';
 import { createWorkspaceMachineRpcFacade } from './workspace-machine-rpc-facade';
+import {
+  createStreamsCodeCollabV3ReadAdapter,
+  type StreamsReadAccess,
+} from './streams-code-collab-v3-adapter';
+import { createE2eeCodeCollabV3ReadAdapter } from './e2ee-code-collab-v3-adapter';
 import {
   applyRefreshedCapability,
   hasActiveJoinedMachineFlockRoom,
@@ -387,6 +398,7 @@ type RuntimeDeps = {
    */
   workspaceId: WorkspaceId;
   apiBaseUrl: string;
+  streamsReadAccess?: StreamsReadAccess;
   token?: string | null;
   /**
    * Per-room transport policy (specs/platform-providers.md). Defaults to the
@@ -818,6 +830,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     })) === true;
   const ownsNativeDoc = (docId: string) =>
     isNativeDocId(docId) && (nativeOwnsToday || !isNativeTodayDocId(docId));
+  const legacyOptions = {
+    ...repoOptions,
+    metaPeerPool: rendererMetaPeers(JSON.stringify([deps.accountId, cacheIdentity.repoDbName])),
+  };
   const repo =
     nativeMeta && nativeFlockDocs
       ? await LoroRepo.createWithExternalMetadata(
@@ -833,7 +849,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           },
           nativeMeta
         )
-      : await LoroRepo.create(repoOptions);
+      : await LoroRepo.create(legacyOptions);
+  if (!nativeMeta) await leaseMetaPeer(repo, legacyOptions.metaPeerPool);
   const machineFlockRuntime = {
     repo,
     workspaceId: deps.workspaceId,
@@ -1570,6 +1587,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     Promise<MachineProtocolCapabilities | undefined>
   >();
   const machineProtocolCapabilitiesEpoch = new Map<MachineId, number>();
+  let e2eeCodeCollabV3ReadAdapter: ReturnType<typeof createE2eeCodeCollabV3ReadAdapter> | undefined;
 
   const invalidateMachineProtocolCapabilities = (machineId: MachineId): void => {
     machineProtocolCapabilitiesCache.delete(machineId);
@@ -1578,6 +1596,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       machineId,
       (machineProtocolCapabilitiesEpoch.get(machineId) ?? 0) + 1
     );
+    e2eeCodeCollabV3ReadAdapter?.invalidateMachine(machineId);
   };
 
   const invalidateMachineProtocolCapabilitiesForDoc = (docId: string): void => {
@@ -2659,6 +2678,52 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     }
   };
 
+  const requestEncryptedFeatureViaRuntime = protectedRpcAvailable
+    ? async (
+        request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
+        options?: import('./workspace-machine-rpc-facade').EncryptedFeatureRequestOptions
+      ) => (await ensureEncryptedRpc()).requestFeature(request, options)
+    : undefined;
+
+  const streamsV3 =
+    cloudPlaneEnabled &&
+    deps.content.mode === 'plaintext' &&
+    deps.accountId &&
+    deps.streamsReadAccess &&
+    import.meta.env.VITE_CONVEX_SITE_URL?.startsWith('https://') &&
+    globalThis.crypto?.subtle &&
+    typeof globalThis.crypto.randomUUID === 'function'
+      ? createStreamsCodeCollabV3ReadAdapter({
+          ...deps.streamsReadAccess,
+          accountId: deps.accountId,
+          workspaceId,
+          tokenEndpoint: buildLoroStreamsTokenEndpoint(import.meta.env.VITE_CONVEX_SITE_URL),
+          signal: egressAbort.signal,
+          getClient: getMachineRpcClient,
+          now: getServerNow,
+        })
+      : undefined;
+  e2eeCodeCollabV3ReadAdapter =
+    protectedRpcAvailable && requestEncryptedFeatureViaRuntime
+      ? createE2eeCodeCollabV3ReadAdapter({
+          workspaceId,
+          getMemberRole: () => deps.e2ee?.memberRole?.get() ?? null,
+          requestEncryptedFeature: requestEncryptedFeatureViaRuntime,
+          readMachineMeta: async (machineId) => {
+            const entry = await repo.getDocMeta(getMachineRoomId(machineId));
+            return entry?.meta as Partial<MachineMeta> | undefined;
+          },
+        })
+      : undefined;
+
+  if (e2eeCodeCollabV3ReadAdapter && deps.e2ee?.memberRole) {
+    watchHandles.push({
+      unsubscribe: deps.e2ee.memberRole.subscribe(() => {
+        e2eeCodeCollabV3ReadAdapter.clear();
+      }),
+    });
+  }
+
   const {
     requestSessionAutomationControl,
     requestSessionLiveStatus,
@@ -2673,6 +2738,18 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestFilePreview,
     requestFileDownloadChunk,
     requestLocalCodeCollabFileIndex,
+    requestLocalCodeCollabV3Context,
+    requestLocalCodeCollabV3Query,
+    requestLocalCodeCollabV3Read,
+    requestLocalCodeCollabV3Diff,
+    requestLocalCodeCollabV3DiffRead,
+    requestLocalCodeCollabV3Save,
+    requestCodeCollabV3Context,
+    requestCodeCollabV3Query,
+    requestCodeCollabV3Read,
+    requestCodeCollabV3Diff,
+    requestCodeCollabV3DiffRead,
+    requestCodeCollabV3Save,
     requestCodeCollabOpenText,
     requestCodeCollabRefreshText,
     requestCodeCollabSaveText,
@@ -2705,6 +2782,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestLocalSorbetCredentials,
     requestLocalSorbetProviders,
     requestLocalSorbetHostSettings,
+    requestLocalSorbetPlugins,
     requestMemoryProvider,
     requestMemoryRepo,
     requestMachineGitHostControl,
@@ -2729,12 +2807,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           protectedCodeCollabRole: () => deps.e2ee?.codeCollabRole?.get() ?? 'read',
         }
       : {}),
-    ...(protectedRpcAvailable
+    ...(streamsV3 ? { codeCollabV3Remote: { streams: streamsV3.adapter } } : {}),
+    ...(protectedRpcAvailable && requestEncryptedFeatureViaRuntime
       ? {
-          requestEncryptedFeature: async (
-            request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
-            options?: import('./workspace-machine-rpc-facade').EncryptedFeatureRequestOptions
-          ) => (await ensureEncryptedRpc()).requestFeature(request, options),
+          requestEncryptedFeature: requestEncryptedFeatureViaRuntime,
+          ...(e2eeCodeCollabV3ReadAdapter
+            ? { codeCollabV3Remote: { e2ee: e2eeCodeCollabV3ReadAdapter } }
+            : {}),
         }
       : {}),
   });
@@ -4087,6 +4166,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
               applyRefreshedCapability(machineFlockRuntime, machineId, {
                 configId: response.configId,
                 value: response.capability,
+                runtimeOverrides: config.runtimeOverrides,
               });
             } else {
               await resyncMachineFlockRows(
@@ -4097,6 +4177,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
                       refreshedCapability: {
                         configId: response.configId,
                         value: response.capability,
+                        runtimeOverrides: config.runtimeOverrides,
                       },
                     }
                   : undefined
@@ -5153,6 +5234,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let authAdmissionGeneration = 0;
   let authAdmissionAbort: AbortController | null = null;
   const setAuthToken = async (token: string | null) => {
+    if (token !== authToken) streamsV3?.setToken(null);
     const generation = ++authAdmissionGeneration;
     authAdmissionAbort?.abort(new DOMException('Authentication superseded', 'AbortError'));
     authAdmissionAbort = null;
@@ -5174,6 +5256,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       if (generation !== authAdmissionGeneration || disposePromise) return;
     }
     const nextAuthToken = token && token !== '' ? token : null;
+    streamsV3?.setToken(nextAuthToken);
     const previousAuthToken = authToken;
     authTokenResolved = true;
     if (previousAuthToken === nextAuthToken) {
@@ -7282,6 +7365,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
         }
         machineProtocolCapabilitiesCache.clear();
         machineProtocolCapabilitiesReads.clear();
+        e2eeCodeCollabV3ReadAdapter?.clear();
 
         for (const handle of watchHandles) {
           try {
@@ -7342,7 +7426,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       }
       await closeStep('repo', async () => {
         try {
-          await repo.destroy();
+          await destroyWorkspaceRepo(repo);
         } catch (error) {
           uncertainRepoClose = repo.destroyed;
           throw error;
@@ -7590,6 +7674,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       : {}),
     attachmentToken: protectedContent ? deps.e2ee?.attachmentToken : undefined,
     streamsContent: deps.content,
+    ...(streamsV3 ? { streamsCodeCollabAccess: streamsV3.access } : {}),
     ...(protectedContent
       ? {
           localDataScope: { ...deps.e2eeLocalIdentity!, windowId: desktopWindowId() },
@@ -7636,6 +7721,29 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       if (disposePromise) throw new Error('Runtime disposed');
       if (!initialMetaSyncCompleted) throw new Error('Session metadata is still loading');
       return targets;
+    },
+    openSessionArchiveTargetIndex: async (options) => {
+      const assertReady = () => {
+        if (disposePromise) throw new Error('Runtime disposed');
+        if (!initialMetaSyncCompleted) throw new Error('Session metadata is still loading');
+      };
+      assertReady();
+      const index = await openSessionArchiveTargetIndex(repo, options);
+      try {
+        assertReady();
+      } catch (error) {
+        index.close();
+        throw error;
+      }
+      return {
+        readTargetsForRoots: async (rootIds) => {
+          assertReady();
+          const result = await index.readTargetsForRoots(rootIds);
+          assertReady();
+          return result;
+        },
+        close: () => index.close(),
+      };
     },
     prepareSessionTarget: (sessionId, machineId) =>
       targetRouter.prepareSessionTarget(sessionId, machineId),
@@ -7739,6 +7847,18 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestFilePreview,
     requestFileDownloadChunk,
     requestLocalCodeCollabFileIndex,
+    requestLocalCodeCollabV3Context,
+    requestLocalCodeCollabV3Query,
+    requestLocalCodeCollabV3Read,
+    requestLocalCodeCollabV3Diff,
+    requestLocalCodeCollabV3DiffRead,
+    requestLocalCodeCollabV3Save,
+    requestCodeCollabV3Context,
+    requestCodeCollabV3Query,
+    requestCodeCollabV3Read,
+    requestCodeCollabV3Diff,
+    requestCodeCollabV3DiffRead,
+    requestCodeCollabV3Save,
     requestCodeCollabOpenText,
     requestCodeCollabRefreshText,
     requestCodeCollabSaveText,
@@ -7771,6 +7891,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestLocalSorbetCredentials,
     requestLocalSorbetProviders,
     requestLocalSorbetHostSettings,
+    requestLocalSorbetPlugins,
     requestMemoryProvider,
     requestMemoryRepo,
     requestMachineGitHostControl,

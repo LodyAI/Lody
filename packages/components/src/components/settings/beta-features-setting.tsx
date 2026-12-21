@@ -1,5 +1,6 @@
 import { useAtom, useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
+import { usePlatform } from '@lody/platform/react';
 import { Switch } from '@lody/ui/switch';
 import {
   botModeBetaEnabledAtom,
@@ -33,6 +34,9 @@ import { useVisibleSettingsTabs } from './settings-tabs';
  */
 export function BetaFeaturesSection() {
   const { t } = useTranslation();
+  const platform = usePlatform();
+  const cloudAccountAvailable = platform.capabilities.has('cloudAccount');
+  const e2eeWorkspacesAvailable = cloudAccountAvailable && Boolean(platform.e2eeWorkspaces);
   const { openSettings } = useOpenSettings();
   const visibleTabs = useVisibleSettingsTabs();
   const [internalExtensions, setInternalExtensions] = useAtom(internalExtensionsBetaEnabledAtom);
@@ -100,19 +104,21 @@ export function BetaFeaturesSection() {
           aria-label={t('settings.beta.bot', 'Bot')}
         />
       </CompactRow>
-      <CompactRow
-        label={t('settings.beta.e2eeWorkspace', 'Encrypted workspace creation')}
-        info={t(
-          'settings.beta.e2eeWorkspaceHelper',
-          'Create a workspace with a device identity and signed permission history. Existing workspaces are unchanged.'
-        )}
-      >
-        <Switch
-          checked={e2eeCreationEnabled}
-          onCheckedChange={setE2eeCreationEnabled}
-          aria-label={t('settings.beta.e2eeWorkspace', 'Encrypted workspace creation')}
-        />
-      </CompactRow>
+      {e2eeWorkspacesAvailable ? (
+        <CompactRow
+          label={t('settings.beta.e2eeWorkspace', 'Encrypted workspace creation')}
+          info={t(
+            'settings.beta.e2eeWorkspaceHelper',
+            'Create a workspace with a device identity and signed permission history. Existing workspaces are unchanged.'
+          )}
+        >
+          <Switch
+            checked={e2eeCreationEnabled}
+            onCheckedChange={setE2eeCreationEnabled}
+            aria-label={t('settings.beta.e2eeWorkspace', 'Encrypted workspace creation')}
+          />
+        </CompactRow>
+      ) : null}
       <CompactRow
         label={t('settings.beta.inbox', 'Inbox')}
         info={t(
@@ -155,22 +161,24 @@ export function BetaFeaturesSection() {
         />
       </CompactRow>
 
-      <div>
-        <CompactRow
-          label={t('settings.beta.cloudMachines', 'Lody Cloud Machines (Experimental)')}
-          info={t(
-            'settings.beta.cloudMachinesHelper',
-            'Provision and manage cloud sandboxes for this workspace.'
-          )}
-        >
-          <Switch
-            checked={cloudMachinesBetaEnabled}
-            onCheckedChange={setCloudMachinesBetaEnabled}
-            aria-label={t('settings.beta.cloudMachines', 'Lody Cloud Machines (Experimental)')}
-          />
-        </CompactRow>
-        {cloudMachinesBetaEnabled ? <CloudMachinesBetaPanel /> : null}
-      </div>
+      {cloudAccountAvailable ? (
+        <div>
+          <CompactRow
+            label={t('settings.beta.cloudMachines', 'Lody Cloud Machines (Experimental)')}
+            info={t(
+              'settings.beta.cloudMachinesHelper',
+              'Provision and manage cloud sandboxes for this workspace.'
+            )}
+          >
+            <Switch
+              checked={cloudMachinesBetaEnabled}
+              onCheckedChange={setCloudMachinesBetaEnabled}
+              aria-label={t('settings.beta.cloudMachines', 'Lody Cloud Machines (Experimental)')}
+            />
+          </CompactRow>
+          {cloudMachinesBetaEnabled ? <CloudMachinesBetaPanel /> : null}
+        </div>
+      ) : null}
     </CompactSection>
   );
 }

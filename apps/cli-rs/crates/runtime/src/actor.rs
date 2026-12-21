@@ -569,6 +569,7 @@ struct SessionActor {
     next_agent_seq: u64,
     tonbo_hold: Arc<TonboHoldManager>,
     active_work_hold_id: Option<String>,
+    diff_stats: Option<Arc<crate::turn_diff_stats::DiffStatsCoordinator>>,
 }
 
 pub fn spawn_session_actor(
@@ -589,6 +590,7 @@ pub fn spawn_session_actor(
         acp_start_semaphore,
         data_plane,
         None,
+        None,
     )
 }
 
@@ -602,6 +604,7 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
     acp_start_semaphore: Arc<Semaphore>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     mcp_workspace_trust: Option<McpWorkspaceTrust>,
+    diff_stats: Option<Arc<crate::turn_diff_stats::DiffStatsCoordinator>>,
 ) -> SessionHandle {
     let (control_tx, control_rx) = mpsc::channel(64);
     let (event_tx, event_rx) = mpsc::channel(512);
@@ -657,6 +660,7 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
         next_agent_seq: 0,
         tonbo_hold,
         active_work_hold_id: None,
+        diff_stats,
     };
 
     drop(spawner.spawn_cooperative(move |cancel| actor.run(cancel)));
@@ -2410,6 +2414,14 @@ impl SessionActor {
                     )
                     .await,
                 );
+                if !self.state.is_archived()
+                    && let Some(diff_stats) = &self.diff_stats
+                {
+                    diff_stats.schedule_for_session_turn(
+                        &self.opts.workspace_id,
+                        &self.opts.session_id.0,
+                    );
+                }
                 if has_native_bg && outcome == TurnOutcome::Completed {
                     self.pending_native_work = true;
                 }

@@ -38,7 +38,15 @@
   or speculative schedule source variants. Add contracts when real callers need them.
 - Desktop and mobile are independent, best effort, no retry/replay/handoff. Runtime
   authentication/settings/source visibility and native target resolution stay in
-  their existing host adapters. No notification activity heartbeat or OS arbitration.
+  their existing host adapters. Desktop terminal consumption (`@lody/components`
+  `lib/terminal-notification-consumer.ts` and `components/electron-session-completion-notifier.tsx`)
+  follows `DocMeta.notificationId` and session control docs independently of cloud
+  presence sync state, keeps its lifecycle bound only to window ownership/runtime/user
+  (pausing observation during `isLoading`), holds `store.acquireSync()` while waiting
+  boundedly on `store.subscribe` for cross-doc sync, tolerates small negative clock
+  skew between independent `/api/time` calibrations, and lazily imports
+  `@lody/shared/notifications` via `showDesktopSessionNotification` to keep the boot
+  chunk free of `loro-mirror`. No notification activity heartbeat or OS arbitration.
 - Behavioral coverage: `../../tests/notifications.test.ts`, CLI terminal/provenance
   and schedule preparation suites, desktop consumer and legacy observer suites.
 - Broader design remains [proposed](../../../../.agents/notes/proposed/architecture/2026-10-13-agent-native-attention.md).

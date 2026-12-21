@@ -507,6 +507,77 @@ describe('history actions loro', () => {
     });
     data.dispose();
   });
+  it('routes fallback permissions past queued user tail and only targets finalized entries with finalized-continuation', async () => {
+    const data = create();
+    const applyPerm = (
+      requestId: string,
+      toolCallId: string,
+      target?: { mode: 'active' | 'finalized-continuation'; assistantEntryId: string }
+    ) =>
+      data.commands
+        .applyHistoryAction({
+          kind: 'permission-request',
+          requestId,
+          request: {
+            sessionId: 'acp',
+            toolCall: { toolCallId, title: 'Bash', kind: 'execute' },
+            options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+          },
+          ...(target ? { target } : {}),
+        })
+        .then((r) => r.matched);
+
+    await data.commands.appendTurn({
+      ...row('earlier-finished'),
+      finished: true,
+      endedAt: 50,
+      items: [{ type: 'tool_call', toolCallId: 'tc-bg', status: 'completed' }],
+    });
+    await data.commands.appendTurn(row('u1', 'user'));
+    await data.commands.appendTurn({
+      ...row('current-assistant'),
+      items: [{ type: 'tool_call', toolCallId: 'tc-bg', status: 'pending' }],
+    });
+    await data.commands.appendTurn({ ...row('u2-queued', 'user'), status: 'pending' });
+
+    // Walks past queued user turn while latest assistant is active.
+    expect(await applyPerm('req-queued', 'tc-queued')).toBe(true);
+
+    // Once finalized: unaddressed fallback and active mode refuse; finalized-continuation attaches
+    // both to existing tool_call and missing-tool fallback without touching earlier finished entries.
+    await data.commands.applyHistoryAction({
+      kind: 'finish-assistant',
+      turnId: 'current-assistant',
+      endedAt: 100,
+    });
+    expect(await applyPerm('req-late', 'tc-late')).toBe(false);
+    expect(
+      await applyPerm('req-active-mode', 'tc-bg', {
+        mode: 'active',
+        assistantEntryId: 'current-assistant',
+      })
+    ).toBe(false);
+
+    const target = {
+      mode: 'finalized-continuation',
+      assistantEntryId: 'current-assistant',
+    } as const;
+    expect(await applyPerm('req-bg', 'tc-bg', target)).toBe(true);
+    expect(await applyPerm('req-bg-new', 'tc-bg-new', target)).toBe(true);
+
+    const turns = await data.history.readAll();
+    expect(turns[0]?.items?.[0]).toEqual({
+      type: 'tool_call',
+      toolCallId: 'tc-bg',
+      status: 'completed',
+    });
+    expect(turns[2]?.items).toMatchObject([
+      { toolCallId: 'tc-bg', permissionRequest: { requestId: 'req-bg' } },
+      { toolCallId: 'tc-queued', permissionRequest: { requestId: 'req-queued' } },
+      { toolCallId: 'tc-bg-new', permissionRequest: { requestId: 'req-bg-new' } },
+    ]);
+    data.dispose();
+  });
   it('finishes only the requested assistant and preserves its original end time', async () => {
     const data = create();
     await seed(data);

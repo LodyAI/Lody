@@ -79,7 +79,8 @@
   monotonic status. Keep only displayed switch-mode plans and scheduling raw fields,
   not generic raw or provider metadata copies. Permission enrichment preserves stored
   content except unanswered switch-mode reviews, whose supplied review content replaces
-  streamed argument previews; malformed new retained values reach writer validation. CLI edit evidence
+  streamed argument previews; malformed new retained values reach writer validation.
+  Permission targeting shares `permission-request.ts` predicates; finished entries require `finalized-continuation`. CLI edit evidence
   consumes enriched notifications with the original owning turn, not stored diff bodies.
 
 - Submissions append on the live doc as local commits; transports upload only

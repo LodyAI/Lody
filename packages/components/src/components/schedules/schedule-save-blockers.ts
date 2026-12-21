@@ -2,6 +2,7 @@ import type { AgentRunRef } from '@/components/shared/agent-run-ref';
 import { machineSupportsManagedCloudSchedules } from '@/lib/cloud-machines';
 import type { TFunction } from 'i18next';
 import {
+  machineSupportsScheduleAgentRoleProtocol,
   machineSupportsScheduleMcpProtocol,
   machineSupportsSchedulesProtocol,
   type AgentConfigMeta,
@@ -151,6 +152,21 @@ export function collectScheduleSaveIssues(
     );
   if (
     !context.disabledReason &&
+    agent?.agentRole &&
+    machine &&
+    machineSupportsSchedulesProtocol(machine) &&
+    !machineSupportsScheduleAgentRoleProtocol(machine)
+  )
+    push(
+      'agent',
+      'invalid',
+      t(
+        'schedules.agentRole.upgrade',
+        'Update the target machine’s CLI to use Agent Roles in schedules.'
+      )
+    );
+  if (
+    !context.disabledReason &&
     context.mcpServerIds !== undefined &&
     machine &&
     machineSupportsSchedulesProtocol(machine) &&
@@ -159,9 +175,15 @@ export function collectScheduleSaveIssues(
     push(
       'mcp',
       'invalid',
+      // `[]` ("none") is as explicit as a list of servers; only "follow default"
+      // (undefined) saves on a machine below schedules v4.
       t(
         'schedules.mcp.upgrade',
-        'Update the target machine’s CLI to choose MCP servers for schedules.'
+        'This machine cannot set MCP servers for a single schedule. Choosing servers or “{{disableAll}}” both count as a per-schedule choice. To save, pick “{{followDefault}}” in the MCP menu, or run the schedule on a machine that supports per-schedule MCP selection.',
+        {
+          followDefault: t('schedules.mcp.followDefault', 'Follow default'),
+          disableAll: t('schedules.mcp.disableAll', 'None (disable external MCP)'),
+        }
       )
     );
   return issues;

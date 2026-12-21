@@ -28,8 +28,25 @@ test('E1 cloud sign-in, native encrypted workspace, vault and Rust pairing', asy
   const workspaceId = await d.setup()
   const path = join(d.box.root, 'backup.lodyrecovery')
   await d.app.evaluate(({ dialog }, filePath) => {
-    dialog.showSaveDialog = async () => ({ canceled: false, filePath })
-    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [filePath] })
+    const record = (
+      kind: string,
+      options: Electron.SaveDialogOptions | Electron.OpenDialogOptions
+    ) => {
+      const list = ((globalThis as { __dialogCalls?: unknown[] }).__dialogCalls ??= [])
+      list.push({
+        kind,
+        defaultPath: 'defaultPath' in options ? options.defaultPath : undefined,
+        filters: options.filters
+      })
+    }
+    dialog.showSaveDialog = async (...args: unknown[]) => {
+      record('save', (args.length > 1 ? args[1] : args[0]) as Electron.SaveDialogOptions)
+      return { canceled: false, filePath }
+    }
+    dialog.showOpenDialog = async (...args: unknown[]) => {
+      record('open', (args.length > 1 ? args[1] : args[0]) as Electron.OpenDialogOptions)
+      return { canceled: false, filePaths: [filePath] }
+    }
   }, path)
   const vault = await d.invoke<{ outcome: string; vaultId: string }>('e2ee.createRecoveryVault', {
     method: 'file'
@@ -45,6 +62,19 @@ test('E1 cloud sign-in, native encrypted workspace, vault and Rust pairing', asy
     outcome: 'opened',
     vaultId: vault.vaultId,
     workspaces: 1
+  })
+  const dialogCalls = await d.app.evaluate(
+    () => (globalThis as { __dialogCalls?: unknown[] }).__dialogCalls ?? []
+  )
+  expect(dialogCalls).toContainEqual({
+    kind: 'save',
+    defaultPath: 'lody-recovery.lodyrecovery',
+    filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
+  })
+  expect(dialogCalls).toContainEqual({
+    kind: 'open',
+    defaultPath: undefined,
+    filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery', 'lodykey', 'json'] }]
   })
 })
 
@@ -145,19 +175,20 @@ test('E3 encrypted attachment, remote file preview and Today persistence', async
   const { e2eeRpcRequestStream } =
     await import('../../../packages/loro-streams-rpc/src/e2ee-resource.ts')
   const requestStream = e2eeRpcRequestStream(workspaceId, d.server.readyInfo.machineId)
-  const sent = d.page.waitForRequest(
-    (req) =>
-      req.method() === 'POST' &&
-      decodeURIComponent(new URL(req.url()).pathname) === '/ds/lody-ec/' + requestStream,
-    { timeout: 20000 }
+  const requestStreamUrl =
+    d.server.riverrunOrigin + '/ds/lody-ec/' + encodeURIComponent(requestStream)
+  const streamBytes = async () => {
+    const res = await fetch(requestStreamUrl + '?offset=-1')
+    return res.ok ? (await res.arrayBuffer()).byteLength : 0
+  }
+  const beforeBytes = await streamBytes()
+  const response = await d.page.evaluate(
+    (id) => Reflect.get(window, '__LODY_E2E_BRIDGE__').openRemoteText(id, 'preview.txt'),
+    sessionId
   )
-  const [response] = await Promise.all([
-    d.page.evaluate(
-      (id) => Reflect.get(window, '__LODY_E2E_BRIDGE__').openRemoteText(id, 'preview.txt'),
-      sessionId
-    ),
-    sent
-  ])
+  await expect
+    .poll(streamBytes, { timeout: 20000, message: requestStream })
+    .toBeGreaterThan(beforeBytes)
   expect(response).toMatchObject({
     status: 'ok',
     path: 'preview.txt',

@@ -767,6 +767,11 @@ const createdPullRequestUrl = (stdout) => {
 };
 const isIntegrationPermissionDenied = (stderr) =>
   /Resource not accessible by integration|Integration must have\\b/i.test(String(stderr || ''));
+// Failures another GitHub identity could plausibly avoid: missing access,
+// invisible resources, or a per-identity rate limit. Usage errors, absent
+// results and network faults fail identically under every identity.
+const isIdentityScopedFailure = (stderr) =>
+  /HTTP (401|403|404)\\b|Bad credentials|Resource not accessible|Could not resolve to a (Repository|PullRequest|Issue)\\b|rate limit|SAML/i.test(String(stderr || ''));
 const isIntegrationDeniedRestBody = (stdout) => {
   const trimmed = String(stdout || '').trim();
   if (!trimmed) return true;
@@ -823,6 +828,7 @@ const main = async () => {
   const args = process.argv.slice(2);
   let pendingIntegrationFailure = null;
   let lastFailureCode = null;
+  const failedSources = [];
   try {
     for await (const attempt of ghEnvironments(ghCommand, args)) {
       if (pendingIntegrationFailure && attempt.source !== 'local') {
@@ -894,9 +900,15 @@ const main = async () => {
         label: ['list'],
       };
       const safeRead = (args[0] === 'api' && !args.some(arg => /^(?:-X|-f|-F|--method|--field|--raw-field|--input)/.test(arg)) && !args.includes('graphql')) || readCommands[normalized[0]]?.includes(normalized[1]);
-      if (!result.output && (safeRead || (singleApi && rejected))) {
+      if (!result.output && ((safeRead && isIdentityScopedFailure(result.stderr)) || (singleApi && rejected))) {
         diagnostic(attempt.source, 'execute', credentialError(rejected ? 'access_denied' : 'command_failed'));
+        failedSources.push(attempt.source);
         continue;
+      }
+      if (safeRead) {
+        // gh's own stderr already explains the failure; keep its exit status.
+        process.exitCode = lastFailureCode;
+        return;
       }
       if (
         !result.output &&
@@ -921,6 +933,13 @@ const main = async () => {
     if (pendingIntegrationFailure && error?.code === 'credentials_exhausted') {
       printFailureGuidance(pendingIntegrationFailure.attempt, pendingIntegrationFailure.stderr);
       process.exitCode = pendingIntegrationFailure.code;
+      return;
+    }
+    // Every identity ran the command and GitHub refused each one: this is a gh
+    // failure shown above, not a lack of credentials.
+    if (lastFailureCode !== null && error?.code === 'credentials_exhausted') {
+      console.error('[Lody GitHub] The command failed with every GitHub identity available to this session (' + failedSources.join(', ') + '); the gh errors above are the cause.');
+      process.exitCode = lastFailureCode;
       return;
     }
     throw error;

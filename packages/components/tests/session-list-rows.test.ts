@@ -596,3 +596,65 @@ describe('planSidebarMarkAllRead', () => {
     ]);
   });
 });
+
+describe('buildSessionListRows machine filter', () => {
+  test('filters by machineIds in both my and team scopes, including cross-machine opened sessions', () => {
+    const parentOnA = makeSession({
+      id: 'parent-a',
+      userId: 'user-1',
+      machineId: 'machine-a' as SessionMeta['machineId'],
+    });
+    const childOnB = makeSession({
+      id: 'child-b',
+      userId: 'user-1',
+      machineId: 'machine-b' as SessionMeta['machineId'],
+      openedBySessionId: 'parent-a' as SessionId,
+    });
+    const teammateOnB = makeSession({
+      id: 'teammate-b',
+      userId: 'user-2',
+      machineId: 'machine-b' as SessionMeta['machineId'],
+    });
+    const all = [parentOnA, childOnB, teammateOnB];
+
+    expect(
+      buildSessionListRows(
+        all,
+        {
+          scope: 'my',
+          machineIds: new Set(['machine-b']),
+          currentUserId: 'user-1',
+          defaultTitle: 'Untitled',
+        },
+        all
+      ).map((row) => row.sessionId)
+    ).toEqual(['child-b']);
+
+    expect(
+      buildSessionListRows(
+        all,
+        {
+          scope: 'team',
+          ownerIds: new Set(['user-2']),
+          machineIds: new Set(['machine-b']),
+          currentUserId: 'user-1',
+          defaultTitle: 'Untitled',
+        },
+        all
+      ).map((row) => row.sessionId)
+    ).toEqual(['teammate-b']);
+
+    expect(
+      buildSessionListRows(
+        all,
+        {
+          scope: 'team',
+          machineIds: new Set(['machine-a']),
+          currentUserId: 'user-1',
+          defaultTitle: 'Untitled',
+        },
+        all
+      ).map((row) => row.sessionId)
+    ).toEqual(['parent-a']);
+  });
+});

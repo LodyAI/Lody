@@ -216,7 +216,7 @@ await test('generated sitemap index and 8 locale sitemaps use canonical director
   }
 });
 
-await test('generated docs-search.json emits canonical trailing-slash URLs for all 8 locales', async () => {
+await test('Each locale search index contains all its canonical documentation URLs and no other languages', async () => {
   const { execFileSync } = await import('node:child_process');
   const { pageHref } = await import('../lib/site-url.mjs');
 
@@ -226,6 +226,15 @@ await test('generated docs-search.json emits canonical trailing-slash URLs for a
   );
   assert.ok(Array.isArray(entries) && entries.length > 0);
 
+  for (const locale of SITE_LOCALES) {
+    const localized = JSON.parse(
+      readFileSync(path.join(packageRoot, 'public', 'docs-search-' + locale + '.json'), 'utf8')
+    );
+    assert.deepEqual(
+      localized,
+      entries.filter((entry) => entry.locale === locale)
+    );
+  }
   const localesSeen = new Set();
   for (const entry of entries) {
     localesSeen.add(entry.locale);

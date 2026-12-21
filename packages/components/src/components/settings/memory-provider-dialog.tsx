@@ -839,12 +839,11 @@ function MemoryProviderPane({
         ) : stage.kind === 'local_only' || stage.kind === 'outdated' ? (
           <div {...stylex.props(styles.statusBox)}>
             <span {...stylex.props(catalog.meta)}>
-              {t(
-                stage.kind === 'local_only'
-                  ? 'settings.memory.everme.otherMachine'
-                  : 'settings.memory.everme.updateLody',
-                { provider: provider.name }
-              )}
+              {stage.kind === 'local_only'
+                ? provider.signsIn
+                  ? t('settings.memory.everme.otherMachine', { provider: provider.name })
+                  : t('settings.memory.remoteLocalOnlyHint', { providers: provider.name })
+                : t('settings.memory.everme.updateLody', { provider: provider.name })}
             </span>
             <MachineSettingsLink machineId={machineId} />
           </div>

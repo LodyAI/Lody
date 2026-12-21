@@ -14,9 +14,13 @@ directory index. Stories: `src/stories/Mobile*.stories.tsx`.
   See [app icon contract](../../../../../specs/app-icon-selection.md).
 
 - `mobile-home-screen.tsx` — workspace home. `workspaceTabSpecs` builds the
-  Inbox / Chat / Projects dock tabs. The header's connection/pull pill is
-  absolutely centred on the h-9 chrome row, and the pill bar expands above the
-  scroll region. Its Add project and private-resource Help sheets opt into
+  Inbox / Chat / Schedules / Projects dock tabs. The header keeps trailing
+  actions to Today and Settings; the connection/pull pill mounts inside the
+  middle flex slot (never overlapping leading or trailing discs), and the Chat
+  filter pill bar (including the Archived toggle) expands above the scroll
+  region. Scan-to-join lives in `mobile-workspace-switcher-sheet.tsx`, Add
+  project sits on the Projects sub-tab row, and Schedules creation reuses the
+  bottom compose button. Its Add project and private-resource Help sheets opt into
   [DrawerContent](../../ui/drawer.tsx)'s `bottomPadding="safeArea"`; the sheet owns
   that local bottom clearance.
 - `mobile-project-screen.tsx`, `mobile-chat-landing-screen.tsx`,

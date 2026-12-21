@@ -442,6 +442,21 @@ export type SessionContextWindowUsage = {
   used: number;
 };
 
+/**
+ * Provider prompt-cache facts reported by the agent (Sorbet publishes them in
+ * usage metadata). Millisecond units use the machine-local epoch, so hosts can
+ * schedule directly against them. `expiresAtUnixMs` is absent for 'none'
+ * retention or when the agent cannot compute a deadline.
+ */
+export type SessionPromptCacheObservation = {
+  retention?: 'none' | 'short' | 'long';
+  ttlMs?: number;
+  warm: boolean;
+  lastSettledAtUnixMs?: number;
+  expiresAtUnixMs?: number;
+  compactedSince: boolean;
+};
+
 export type SessionTitleSource = 'user' | 'generated' | 'draft';
 
 const DRAFT_SESSION_TITLE_MAX_CHARS = 50;
@@ -1164,6 +1179,12 @@ export type MachineMeta = {
   supportsLocalProjectHistoryRpc?: boolean;
   /** Versioned daemon protocols available to remote and local clients. */
   protocolCapabilities?: MachineProtocolCapabilities;
+  /**
+   * Encrypted Workspace Meta hint for E2EE Code Collab v3 (`hostInstance`,
+   * `capabilityGeneration`, `capabilities`). Never an authorization credential:
+   * every E2EE v3 RPC is authenticated via the signed E2EE Feature RPC chain.
+   */
+  codeCollabV3E2eeContext?: import('./e2ee-rpc').E2eeCodeCollabV3ContextSnapshot;
   /**
    * IANA zone of the machine's clock, e.g. `Asia/Shanghai` (under 50 bytes,
    * rewritten only at registration). Schedules owned by this machine are

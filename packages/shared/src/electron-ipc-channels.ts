@@ -57,6 +57,8 @@ export type IpcPushMap = {
   /** Re-read hint only: the renderer learns the exact reason from its own refresh.
    * `reader-dropped`: the window's reader closed with its account owner; open it again. */
   'e2ee.accessLost': { workspaceId: string; reason?: 'reader-dropped' };
+  /** Native engine keyring transitioned into or out of sealing held due to a missing current key. */
+  'e2ee.sealingHeld': { workspaceId: string; held: boolean };
   /** OS sleep/lock transitions; lock events exist on macOS and Windows only. */
   'app.powerState': ElectronPowerState;
   /** Only the requesting document receives these adopted, non-secret outcomes. */
@@ -111,6 +113,7 @@ export const IPC_PUSH_CHANNELS = {
   appActivatePreparedWindow: 'app.activatePreparedWindow',
   appTodayWindowTarget: 'app.todayWindowTarget',
   e2eeAccessLost: 'e2ee.accessLost',
+  e2eeSealingHeld: 'e2ee.sealingHeld',
   appPowerState: 'app.powerState',
   e2eeRecoveryProgress: 'e2ee.recoveryProgress',
 } as const satisfies { [K: string]: keyof IpcPushMap };

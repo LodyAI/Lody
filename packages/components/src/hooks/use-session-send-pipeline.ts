@@ -24,7 +24,7 @@ import {
   ownDisplayName,
   type SessionAttachmentDraft,
 } from '@/lib/session-attachment-draft';
-import type { HistorySendDelivery } from '@/lib/session-send-delivery';
+import { e2eeSendErrorKey, type HistorySendDelivery } from '@/lib/session-send-delivery';
 import { toast } from '@/lib/toast';
 
 const getErrorMessage = (error: unknown): string =>
@@ -305,7 +305,10 @@ export function useSessionSendPipeline({
           }).catch((err: unknown) => {
             currentObserver?.onDispatchError?.(err);
             clearDispatching(true);
-            toast.error(t('sessions.sendError'), { description: getErrorMessage(err) });
+            const sendErrorKey = e2eeSendErrorKey(err);
+            toast.error(t('sessions.sendError'), {
+              description: sendErrorKey ? t(sendErrorKey) : getErrorMessage(err),
+            });
           });
         } else if (delivery.kind === 'guide') {
           void requestSessionSteer(sessionId, delivery.expectedTurnId, userTurnId, {
@@ -316,7 +319,10 @@ export function useSessionSendPipeline({
             })
             .catch((error: unknown) => {
               currentObserver?.onGuideError?.(error);
-              toast.error(t('sessions.sendError'), { description: getErrorMessage(error) });
+              const sendErrorKey = e2eeSendErrorKey(error);
+              toast.error(t('sessions.sendError'), {
+                description: sendErrorKey ? t(sendErrorKey) : getErrorMessage(error),
+              });
             });
         }
 
@@ -326,7 +332,10 @@ export function useSessionSendPipeline({
         return true;
       } catch (err) {
         currentObserver?.onEnqueueError?.('direct_dispatch', err);
-        toast.error(t('sessions.sendError'), { description: getErrorMessage(err) });
+        const sendErrorKey = e2eeSendErrorKey(err);
+        toast.error(t('sessions.sendError'), {
+          description: sendErrorKey ? t(sendErrorKey) : getErrorMessage(err),
+        });
         return false;
       }
     },
@@ -375,8 +384,9 @@ export function useSessionSendPipeline({
         return true;
       } catch (err) {
         currentObserver?.onEnqueueError?.('queue', err);
+        const sendErrorKey = e2eeSendErrorKey(err);
         toast.error(t('sessions.queueError', 'Failed to queue message'), {
-          description: getErrorMessage(err),
+          description: sendErrorKey ? t(sendErrorKey) : getErrorMessage(err),
         });
         return false;
       }

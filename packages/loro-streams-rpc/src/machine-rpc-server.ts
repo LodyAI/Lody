@@ -1,3 +1,9 @@
+import {
+  CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
+  isCodeCollabV3RemoteMethod,
+  measureCodeCollabV3MessageBytes,
+  type CodeCollabV3RemoteMethod,
+} from '@lody/shared/code-collab-v3';
 import type {
   ManagedDaemonUpgradeOptions,
   SessionHistoryPublication,
@@ -641,6 +647,10 @@ type RpcServerDeps = {
     sessionId: SessionId,
     options: { signal: AbortSignal }
   ) => Promise<SessionId>;
+  serveCollabRead?: (
+    request: Extract<LoroStreamsRpcRequest, { method: CodeCollabV3RemoteMethod }>,
+    signal: AbortSignal
+  ) => Promise<{ result: unknown; beforeSend: () => Promise<void> } | null>;
   openCodeCollabText?: (args: CodeCollabV2OpenTextRequest) => Promise<CodeCollabV2OpenTextOk>;
   resolveCodeCollabOwnerSessionId?: (sessionId: SessionId) => Promise<SessionId>;
   /** File Preview v3 — a plain read; must not activate Code Collab. */
@@ -1075,6 +1085,7 @@ export class LoroStreamsMachineRpcServer {
   }
 
   private async handleRequestBatch(batch: {
+    messageByteLengths?: readonly number[];
     messages: unknown[];
     nextOffset?: string;
     cursor?: string;
@@ -1105,7 +1116,19 @@ export class LoroStreamsMachineRpcServer {
       this.deps.maxConcurrentRequests ?? DEFAULT_MAX_CONCURRENT_REQUESTS,
       this.deps.maxPendingRequests ?? 128
     );
-    for (const { raw, priority } of ordered) {
+    for (const { raw, priority, index } of ordered) {
+      if (
+        raw &&
+        typeof raw === 'object' &&
+        'method' in raw &&
+        typeof raw.method === 'string' &&
+        isCodeCollabV3RemoteMethod(raw.method) &&
+        (raw.method === 'code-collab/v3-save' ||
+          !this.deps.serveCollabRead ||
+          (batch.messageByteLengths?.[index] ?? measureCodeCollabV3MessageBytes(raw)) >
+            CODE_COLLAB_V3_MAX_MESSAGE_BYTES)
+      )
+        continue;
       if (this.stopped) return;
       const tasks =
         priority === 0
@@ -1170,6 +1193,7 @@ export class LoroStreamsMachineRpcServer {
       const parsed = LoroStreamsRpcRequestSchema.safeParse(raw);
       if (!parsed.success) return;
       const request = parsed.data;
+      if (isCodeCollabV3RemoteMethod(request.method)) return;
       if (
         request.workspaceId !== this.deps.workspaceId ||
         request.machineId !== this.deps.machineId ||
@@ -1242,6 +1266,14 @@ export class LoroStreamsMachineRpcServer {
   private async handleRawRequest(raw: unknown): Promise<void> {
     const parsed = LoroStreamsRpcRequestSchema.safeParse(raw);
     if (!parsed.success) {
+      if (
+        raw &&
+        typeof raw === 'object' &&
+        'method' in raw &&
+        typeof raw.method === 'string' &&
+        isCodeCollabV3RemoteMethod(raw.method)
+      )
+        return;
       this.deps.logger.warn(
         `[rpc-server:${this.deps.machineId}] ignored invalid RPC request: issues=${JSON.stringify(
           parsed.error.issues
@@ -1264,6 +1296,7 @@ export class LoroStreamsMachineRpcServer {
     }
 
     if (request.rpcVersion !== (this.deps.rpcVersion ?? LORO_STREAMS_RPC_VERSION)) {
+      if (isCodeCollabV3RemoteMethod(request.method)) return;
       await this.appendErrorResponse(request.replyTo, request.id, request.method, {
         code: LORO_STREAMS_RPC_ERROR_CODES.rpcVersionMismatch,
         message: `Expected rpcVersion=${this.deps.rpcVersion ?? LORO_STREAMS_RPC_VERSION}, got ${request.rpcVersion}`,
@@ -1271,6 +1304,32 @@ export class LoroStreamsMachineRpcServer {
       return;
     }
 
+    // Ordinary stream ingress only. Never send a bootstrap-key response or an unsigned error.
+    if (request.method === 'code-collab/v3-save') return;
+    if (
+      request.method === 'code-collab/v3-read' ||
+      request.method === 'code-collab/v3-query' ||
+      request.method === 'code-collab/v3-diff' ||
+      request.method === 'code-collab/v3-diff-read'
+    ) {
+      try {
+        const response = await this.deps.serveCollabRead?.(request, this.stopController.signal);
+        if (!response) return;
+        const payload = {
+          jsonrpc: JSON_RPC_VERSION,
+          id: request.id,
+          method: request.method,
+          rpcVersion: request.rpcVersion,
+          machineId: request.machineId,
+          result: response.result,
+        };
+        if (measureCodeCollabV3MessageBytes(payload) <= CODE_COLLAB_V3_MAX_MESSAGE_BYTES)
+          await this.appendResponse(request.replyTo, payload, response.beforeSend);
+      } catch {
+        /* Unauthenticated, expired and failed reads have no safe error channel. */
+      }
+      return;
+    }
     if (!isHistoryRequest(request)) return await this.handleRequest(request);
     const identity = JSON.stringify(request);
     const existing = this.historyRequests.get(request.id);
