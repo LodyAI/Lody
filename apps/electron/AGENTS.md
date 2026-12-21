@@ -86,10 +86,11 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
   and target `@sorbetai/acp-<platform>-<arch>` kept external,
   and `installSorbetTargetBinaries` swaps target binaries across `--arm64 --x64` passes
   while stripping `koffi` on non-Windows targets.
-- Linux packages ship a stripped Rust `lody`: an unstripped release ELF is about 340 MiB,
-  most of it DWARF. `stageRustCliBinaryForTarget` strips the packed copy only, never the
-  stage directory, and afterPack rejects any `.debug_*` section. Mach-O and MSVC keep
-  debug info outside the binary.
+- Linux packages ship a stripped Rust `lody` (unstripped it is about 340 MiB of mostly DWARF):
+  `stageRustCliBinaryForTarget` strips the packed copy only, never the stage directory.
+  Stripping is best-effort: a missing or failing `strip`, or a `.debug_*` section found in
+  afterPack, warns (`::warning::` in CI) and never blocks a release; the `--version` smoke
+  test stays fatal.
 - `@lydell/node-pty` and `better-sqlite3 >= 13.0.2` use N-API prebuilds. Stage the
   target platform/arch; never run `install-app-deps` or rebuild these by Electron ABI.
 - Every embedded-CLI descendant launched through `process.execPath` must inherit

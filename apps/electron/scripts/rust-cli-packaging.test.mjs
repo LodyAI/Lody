@@ -21,7 +21,8 @@ import {
   defaultInheritEntitlementsPath,
   resolveRustBuildTargets,
   signMacPackagedRustCliBinary,
-  stageRustCliBinaryForTarget
+  stageRustCliBinaryForTarget,
+  warnRustCliPackaging
 } from './rust-cli-packaging.mjs'
 import { syncCliDist } from './sync-cli-dist.mjs'
 
@@ -253,12 +254,14 @@ void test(
   }
 )
 
-void test('Linux desktop packages ship a stripped lody: afterPack rejects a packed lody that still has DWARF', () => {
+void test('Linux desktop packages ship a stripped lody: afterPack warns, and still packs, when a packed lody has DWARF', () => {
   const root = makeTempDir('lody-assert-stripped-')
   try {
     const resourcesDir = path.join(root, 'resources')
     const packedCliDir = path.join(resourcesDir, 'app.asar.unpacked', 'resources', 'cli')
     const packedBin = writeElf(path.join(packedCliDir, 'lody'), { debugBytes: 4096 })
+    const warnings = []
+    const warn = (message) => warnings.push(message)
 
     for (const verify of [
       () =>
@@ -267,7 +270,8 @@ void test('Linux desktop packages ship a stripped lody: afterPack rejects a pack
           resourcesDir,
           platform: 'linux',
           arch: 'x64',
-          required: true
+          required: true,
+          warn
         }),
       () =>
         prepareAndVerifyPackagedRustCli({
@@ -276,60 +280,137 @@ void test('Linux desktop packages ship a stripped lody: afterPack rejects a pack
           platform: 'linux',
           archName: 'x64',
           hasSigningCredentials: false,
-          env: {}
+          env: {},
+          warn
         })
     ]) {
-      assert.throws(verify, /still carries debug sections \(\.debug_info\)/)
+      warnings.length = 0
+      const checked = verify()
+      // The package is still produced (and still goes on to the --version smoke test).
+      assert.equal(checked.present, true)
+      assert.equal(checked.binaryPath, packedBin)
+      assert.equal(warnings.length, 1)
+      assert.match(warnings[0], /still carries debug sections \(\.debug_info\)/)
     }
 
+    // A stripped lody, and one that is not a readable ELF at all, pack without a fatal error.
+    warnings.length = 0
     writeElf(packedBin, {})
-    const ok = assertPackagedRustCliBinary({
-      packedCliDir,
-      resourcesDir,
-      platform: 'linux',
-      arch: 'x64',
-      required: true
-    })
-    assert.equal(ok.present, true)
-    assert.equal(ok.binaryPath, packedBin)
+    assert.equal(
+      assertPackagedRustCliBinary({
+        packedCliDir,
+        resourcesDir,
+        platform: 'linux',
+        arch: 'x64',
+        required: true,
+        warn
+      }).present,
+      true
+    )
+    assert.deepEqual(warnings, [])
+    writeBinaryFile(packedBin, 'not-an-elf')
+    assert.equal(
+      assertPackagedRustCliBinary({
+        packedCliDir,
+        resourcesDir,
+        platform: 'linux',
+        arch: 'x64',
+        required: true,
+        warn
+      }).present,
+      true
+    )
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0], /not a readable ELF64 little-endian binary/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-void test('Linux lody staging fails closed unless the packed copy really ends up stripped', () => {
-  const root = makeTempDir('lody-rust-strip-closed-')
+void test('a failing strip never blocks a package: staging ships the unstripped lody and warns', () => {
+  const root = makeTempDir('lody-rust-strip-best-effort-')
   try {
     const stageDir = path.join(root, 'stage')
     const destDir = path.join(root, 'resources-cli')
     const env = { LODY_RUST_CLI_STAGE_DIR: stageDir, LODY_REQUIRE_RUST_CLI: '1' }
-    const stage = (spawn) =>
-      stageRustCliBinaryForTarget({ platform: 'linux', arch: 'x64', destDir, env, spawn })
+    const warnings = []
+    const stage = (spawn) => {
+      warnings.length = 0
+      return stageRustCliBinaryForTarget({
+        platform: 'linux',
+        arch: 'x64',
+        destDir,
+        env,
+        spawn,
+        warn: (message) => warnings.push(message)
+      })
+    }
 
-    writeElf(path.join(stageDir, 'linux-x64', 'lody'), { debugBytes: 4096 })
-    assert.throws(
-      () => stage(() => ({ status: 1, stdout: '', stderr: 'strip: format not recognized' })),
+    const source = writeElf(path.join(stageDir, 'linux-x64', 'lody'), { debugBytes: 4096 })
+    const unstripped = readFileSync(source)
+    const expectUnstrippedPack = (staged, expectedWarning) => {
+      assert.equal(staged.staged, true)
+      assert.equal(staged.strip.stripped, false)
+      assert.deepEqual(readFileSync(staged.destPath), unstripped)
+      assert.equal(statSync(staged.destPath).mode & 0o777, 0o755)
+      assert.equal(warnings.length, 1)
+      assert.match(warnings[0], expectedWarning)
+    }
+
+    expectUnstrippedPack(
+      stage(() => ({ status: 1, stdout: '', stderr: 'strip: format not recognized' })),
       /strip failed for .*format not recognized/
     )
-    assert.throws(
-      () => stage(() => ({ status: 0, stdout: '', stderr: '' })),
+    expectUnstrippedPack(
+      stage(() => ({ status: null, error: new Error('spawnSync strip ENOENT') })),
+      /strip failed for .*ENOENT/
+    )
+    // A strip that reports success but leaves DWARF behind is reported, not trusted.
+    expectUnstrippedPack(
+      stage(() => ({ status: 0, stdout: '', stderr: '' })),
       /still carries debug sections \(\.debug_info\)/
     )
+    // A Linux lody that is not an ELF64 binary is staged as is; the --version smoke test judges it.
+    writeBinaryFile(source, 'not-an-elf')
+    const placeholder = stage(() => ({ status: 0 }))
+    assert.equal(placeholder.staged, true)
+    assert.equal(readFileSync(placeholder.destPath, 'utf8'), 'not-an-elf')
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0], /not a readable ELF64 little-endian binary/)
 
-    // A binary that is already stripped is staged as is, without needing binutils.
-    writeElf(path.join(stageDir, 'linux-x64', 'lody'), {})
+    // A binary that is already stripped is staged as is, without needing binutils or a warning.
+    writeElf(source, {})
     const staged = stage(() => {
       throw new Error('strip must not run on an already stripped binary')
     })
     assert.deepEqual(staged.strip, { stripped: false })
     assert.deepEqual(readFileSync(staged.destPath), makeElf64())
-
-    // A Linux lody that is not an ELF64 binary is never shipped on trust.
-    writeBinaryFile(path.join(stageDir, 'linux-x64', 'lody'), 'not-an-elf')
-    assert.throws(() => stage(() => ({ status: 0 })), /not a readable ELF64 little-endian binary/)
+    assert.deepEqual(warnings, [])
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+void test('a strip warning is loud in the log and an annotation on the CI run', () => {
+  const emit = (env) => {
+    const stderr = []
+    const stdout = []
+    warnRustCliPackaging('strip failed\nfor 100% of it', {
+      env,
+      stderr: (line) => stderr.push(line),
+      stdout: (line) => stdout.push(line)
+    })
+    return { stderr, stdout }
+  }
+  const local = emit({})
+  assert.deepEqual(local.stderr, ['[rust-cli] WARNING: strip failed\nfor 100% of it'])
+  assert.deepEqual(local.stdout, [])
+
+  const ci = emit({ GITHUB_ACTIONS: 'true' })
+  assert.equal(ci.stderr.length, 1)
+  assert.deepEqual(ci.stdout, [
+    '::warning title=Linux lody is not stripped::strip failed%0Afor 100%25 of it'
+  ])
 })
 
 void test('stripping is Linux-only: macOS and Windows lody are staged and verified byte for byte', () => {

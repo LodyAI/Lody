@@ -159,7 +159,7 @@ function listElfDebugSections(binaryPath, fsImpl = fs) {
   try {
     const fileSize = fsImpl.fstatSync(fd).size
     const notElf = (why) =>
-      new Error(`[rust-cli] ${binaryPath} is not a readable ELF64 little-endian binary (${why})`)
+      new Error(`${binaryPath} is not a readable ELF64 little-endian binary (${why})`)
     const readAt = (position, length, what) => {
       if (length > ELF_TABLE_LIMIT_BYTES || position + length > fileSize) throw notElf(what)
       const buffer = Buffer.alloc(length)
@@ -212,39 +212,99 @@ function listElfDebugSections(binaryPath, fsImpl = fs) {
   }
 }
 
+function escapeWorkflowCommand(message) {
+  return message.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A')
+}
+
 /**
- * Linux `lody` ships without DWARF: an unstripped release binary is ~340 MiB, ~270 MiB of it
- * debug info. Mach-O keeps DWARF in object files (dSYM is separate) and MSVC in PDBs, so only
- * the Linux ELF needs this. Symbol names stay (`.symtab`), as in the macOS binary and the
- * remote daemon build, so `RUST_BACKTRACE` output still names functions.
+ * Stripping is a size optimization, so a problem with it is reported loudly and the pack goes
+ * on: it must never block a release. Under GitHub Actions the message is also a `::warning::`
+ * annotation on the run.
  */
-export function assertRustCliBinaryStripped({ platform, binaryPath, fsImpl = fs }) {
-  if (normalizeTargetPlatform(platform) !== 'linux') return
-  const debugSections = listElfDebugSections(binaryPath, fsImpl)
-  if (debugSections.length > 0) {
-    throw new Error(
-      `[rust-cli] ${binaryPath} still carries debug sections (${[...new Set(debugSections)].join(', ')}). ` +
-        'Linux desktop packages ship a stripped lody (strip --strip-debug).'
-    )
+export function warnRustCliPackaging(
+  message,
+  { env = process.env, stderr = console.warn, stdout = console.log } = {}
+) {
+  stderr(`[rust-cli] WARNING: ${message}`)
+  if (isTruthyFlag(env.GITHUB_ACTIONS)) {
+    stdout(`::warning title=Linux lody is not stripped::${escapeWorkflowCommand(message)}`)
+  }
+}
+
+/** Whether a Linux `lody` is stripped, carries DWARF, or cannot be read as ELF64. */
+function inspectRustCliDebugInfo(binaryPath, fsImpl) {
+  try {
+    const debugSections = listElfDebugSections(binaryPath, fsImpl)
+    if (debugSections.length === 0) return { status: 'stripped' }
+    return {
+      status: 'debug',
+      message:
+        `${binaryPath} still carries debug sections (${[...new Set(debugSections)].join(', ')}); ` +
+        'the Linux package ships hundreds of MiB heavier than a stripped lody'
+    }
+  } catch (error) {
+    return {
+      status: 'unreadable',
+      message: `${error.message}; cannot confirm the Linux lody is stripped`
+    }
   }
 }
 
 /**
- * Removes DWARF from a Linux `lody` in place and verifies the result. Other platforms and an
- * already stripped binary are left untouched. Run it only on the packaged copy, never on the
- * CI stage directory or a developer's cargo target.
+ * Linux `lody` ships without DWARF: an unstripped release binary is ~340 MiB, ~270 MiB of it
+ * debug info. Mach-O keeps DWARF in object files (dSYM is separate) and MSVC in PDBs, so only
+ * the Linux ELF needs this. Symbol names stay (`.symtab`), as in the macOS binary and the
+ * remote daemon build, so `RUST_BACKTRACE` output still names functions. A binary that is not
+ * (or cannot be shown to be) stripped is a warning, not a failure; the `--version` smoke test
+ * is what decides whether the binary is usable.
  */
-export function stripRustCliBinary({ platform, binaryPath, spawn = spawnSync, fsImpl = fs }) {
+export function warnIfRustCliBinaryUnstripped({
+  platform,
+  binaryPath,
+  fsImpl = fs,
+  warn = warnRustCliPackaging
+}) {
+  if (normalizeTargetPlatform(platform) !== 'linux') return { stripped: true }
+  const inspected = inspectRustCliDebugInfo(binaryPath, fsImpl)
+  if (inspected.status !== 'stripped') warn(inspected.message)
+  return { stripped: inspected.status === 'stripped' }
+}
+
+/**
+ * Removes DWARF from a Linux `lody` in place and verifies the result. Other platforms and an
+ * already stripped binary are left untouched. When `strip` is missing, fails or leaves DWARF
+ * behind, it warns and the binary ships as it is. Run it only on the packaged copy, never on
+ * the CI stage directory or a developer's cargo target.
+ */
+export function stripRustCliBinary({
+  platform,
+  binaryPath,
+  spawn = spawnSync,
+  fsImpl = fs,
+  warn = warnRustCliPackaging
+}) {
   if (normalizeTargetPlatform(platform) !== 'linux') return { stripped: false }
-  if (listElfDebugSections(binaryPath, fsImpl).length === 0) return { stripped: false }
+  const before = inspectRustCliDebugInfo(binaryPath, fsImpl)
+  if (before.status === 'stripped') return { stripped: false }
+  if (before.status === 'unreadable') {
+    warn(before.message)
+    return { stripped: false }
+  }
   const bytesBefore = fsImpl.statSync(binaryPath).size
   const res = spawn('strip', ['--strip-debug', binaryPath], { encoding: 'utf8' })
   if (res.error || res.status !== 0) {
-    throw new Error(
-      `[rust-cli] strip failed for ${binaryPath}: ${res.error?.message ?? (res.stderr?.trim() || `exit ${String(res.status)}`)}`
+    const reason = res.error?.message ?? (res.stderr?.trim() || `exit ${String(res.status)}`)
+    warn(
+      `strip failed for ${binaryPath}: ${reason}. Shipping the unstripped lody; ` +
+        'the Linux packing host needs binutils `strip` for the target architecture'
     )
+    return { stripped: false }
   }
-  assertRustCliBinaryStripped({ platform, binaryPath, fsImpl })
+  const after = inspectRustCliDebugInfo(binaryPath, fsImpl)
+  if (after.status !== 'stripped') {
+    warn(after.message)
+    return { stripped: false }
+  }
   return { stripped: true, bytesBefore, bytesAfter: fsImpl.statSync(binaryPath).size }
 }
 
@@ -313,6 +373,7 @@ export function stageRustCliBinaryForTarget({
   allowDebugFallback = false,
   stripDebug = true,
   spawn = spawnSync,
+  warn = warnRustCliPackaging,
   fsImpl = fs
 }) {
   const normalized = normalizeTargetPlatform(platform)
@@ -358,7 +419,7 @@ export function stageRustCliBinaryForTarget({
     fsImpl.chmodSync(destPath, 0o755)
   }
   const strip = stripDebug
-    ? stripRustCliBinary({ platform: normalized, binaryPath: destPath, spawn, fsImpl })
+    ? stripRustCliBinary({ platform: normalized, binaryPath: destPath, spawn, fsImpl, warn })
     : { stripped: false }
 
   return {
@@ -382,7 +443,8 @@ export function assertPackagedRustCliBinary({
   required = isRustCliPackagingRequired(process.env),
   hostPlatform = process.platform,
   fsImpl = fs,
-  spawn = spawnSync
+  spawn = spawnSync,
+  warn = warnRustCliPackaging
 }) {
   const normalized = normalizeTargetPlatform(platform)
   const binName = rustCliBinaryName(normalized)
@@ -432,7 +494,7 @@ export function assertPackagedRustCliBinary({
     }
   }
 
-  assertRustCliBinaryStripped({ platform: normalized, binaryPath: packedBinPath, fsImpl })
+  warnIfRustCliBinaryUnstripped({ platform: normalized, binaryPath: packedBinPath, fsImpl, warn })
 
   if (
     normalized === 'darwin' &&
