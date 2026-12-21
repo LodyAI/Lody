@@ -151,5 +151,5 @@ Parent instructions apply. Background: [README.md](README.md).
   Role auto-Tab default when `standalone: true` or `parentConversationId` is set.
   `lody_session_manage` `set_parent` and `settle` run under `withMcpSessionManagementContext`,
   authorize target and parent/root before writing, and deduplicate batch ids after selector
-  resolution. Standing guidance stays limited to the two owner-approved sentences in
-  `lody-mcp-server.ts` ([details](README.md#hierarchy-standalone-creates-and-proactive-settle)).
+  resolution. Keep the native subagent guidance in `SESSION_CREATE_EFFECTS_GUIDANCE`.
+  Do not prompt Agents to settle finished sub-conversations ([details](README.md#hierarchy-standalone-creates-and-explicit-settle)).
