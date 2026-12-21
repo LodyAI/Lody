@@ -3448,6 +3448,7 @@ describe('paired machine billing entitlement while offline', () => {
 });
 
 describe('Focus orderKey placement during CLI session creation', () => {
+  const originalAuthUrl = process.env.LODY_AUTH_URL;
   const workspaceId = 'workspace-focus-order' as WorkspaceId;
   const workspace = { id: workspaceId, name: 'Workspace', slug: 'workspace', role: 'owner' };
   const auth = {
@@ -3480,10 +3481,15 @@ describe('Focus orderKey placement during CLI session creation', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    if (originalAuthUrl === undefined) delete process.env.LODY_AUTH_URL;
+    else process.env.LODY_AUTH_URL = originalAuthUrl;
+    loadEnv();
   });
 
   async function createFocusOrderFixture(existingSessions: SessionMeta[]) {
     vi.stubEnv('LODY_SESSION_ID', '');
+    process.env.LODY_AUTH_URL = 'https://convex.example.test';
+    loadEnv();
     vi.spyOn(ConvexHttpClient.prototype, 'query').mockResolvedValue({
       allowed: true,
       requesterUserId: auth.userId,
