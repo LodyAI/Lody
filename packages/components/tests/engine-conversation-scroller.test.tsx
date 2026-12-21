@@ -252,26 +252,29 @@ function mount(
     return (
       <EngineConversationScroller
         sessionId={sessionId}
-        rows={shown.map((key): ReactElement => (
-          <div key={key} data-row-key={key}>
-            {disclosure?.key === key ? (
-              <>
-                <button
-                  data-conversation-disclosure="inline"
-                  aria-expanded={expanded}
-                  onClick={() => {
-                    if (!deferDisclosure) publishDisclosure();
-                  }}
-                >
-                  Synthetic command
-                </button>
-                {expanded ? <div data-disclosure-detail="">Synthetic detail</div> : null}
-              </>
-            ) : (
-              key
-            )}
-          </div>
-        ))}
+        renderRow={(index): ReactElement => {
+          const key = shown[index]!;
+          return (
+            <div key={key} data-row-key={key}>
+              {disclosure?.key === key ? (
+                <>
+                  <button
+                    data-conversation-disclosure="inline"
+                    aria-expanded={expanded}
+                    onClick={() => {
+                      if (!deferDisclosure) publishDisclosure();
+                    }}
+                  >
+                    Synthetic command
+                  </button>
+                  {expanded ? <div data-disclosure-detail="">Synthetic detail</div> : null}
+                </>
+              ) : (
+                key
+              )}
+            </div>
+          );
+        }}
         rowMeta={shown.map((key, index) => meta(key, index))}
         item={Row}
         initialWindowReady
@@ -1462,8 +1465,10 @@ it('aligns an unread entry anchor below contentTop on initial mount (including S
     expect(ctx.state.current?.isSticky).toBe(false);
     expect(screenTopOf(ctx, 'r28')).toBe(0);
     expect(
-      ctx.viewport().querySelector<HTMLElement>('[data-row-key="r28"]')!.parentElement!
-        .getBoundingClientRect().top
+      ctx
+        .viewport()
+        .querySelector<HTMLElement>('[data-row-key="r28"]')!
+        .parentElement!.getBoundingClientRect().top
     ).toBe(72);
   } finally {
     unmount(ctx);
@@ -1495,8 +1500,10 @@ it('re-anchors a hidden tab to the latest user row when reshown with a new unrea
     expect(ctx.state.current?.isSticky).toBe(false);
     expect(screenTopOf(ctx, 'r30')).toBe(0);
     expect(
-      ctx.viewport().querySelector<HTMLElement>('[data-row-key="r30"]')!.parentElement!
-        .getBoundingClientRect().top
+      ctx
+        .viewport()
+        .querySelector<HTMLElement>('[data-row-key="r30"]')!
+        .parentElement!.getBoundingClientRect().top
     ).toBe(24);
   } finally {
     unmount(ctx);

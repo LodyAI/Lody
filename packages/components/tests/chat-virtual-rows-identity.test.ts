@@ -152,6 +152,20 @@ describe('Thought visibility', () => {
       if (result.state !== 'ready') throw new Error('missing streamed turn');
       const items = result.turn.items as MessageContent[];
       const reopened = stored.toJSON() as MessageContent[];
+      const render = (content: MessageContent[]) =>
+        buildChatVirtualRows({
+          items: [
+            {
+              type: 'message',
+              sessionId,
+              turnIndex: 0,
+              message: makeMessage(id, 'assistant', content, finished),
+            },
+          ],
+          lastAssistantMessageId: id,
+          expansionVersion: 0,
+        });
+      expect(render(items)).toEqual(render(reopened));
       expect(summarizeTurn({ items })).toEqual(summarizeTurn({ items: reopened }));
       expect(buildAssistantTurnRenderLayout(id, items, finished)).toEqual(
         buildAssistantTurnRenderLayout(id, reopened, finished)
@@ -180,6 +194,12 @@ describe('Thought visibility', () => {
       tail.set('messagePhase', 'commentary');
       await check();
       prose.insert(prose.length, ' more');
+      await check();
+      tail.delete('messagePhase');
+      await check();
+      prose.insert(prose.length, ' answer');
+      await check();
+      stored.push({ type: 'text', text: 'new last paragraph' });
       await check();
       (stored.get(0) as LoroMap).set('text', 'corrected');
       await check();

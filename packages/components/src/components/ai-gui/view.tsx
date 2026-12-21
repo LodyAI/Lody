@@ -6,6 +6,7 @@ import { saveBytesAsFile } from '@/lib/download-file';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
+  displayRevision,
   isAgentSwitchedEntry,
   isHumanOrLegacyMessageAuthor,
   normalizePermissionModeId,
@@ -1820,7 +1821,7 @@ type AssistantVirtualContent =
       showThoughtLabel: boolean;
       isThinking: boolean;
     }
-  | { kind: 'subagent_tasks' }
+  | { kind: 'subagent_tasks'; tasks: ReturnType<typeof collectSubagentTasks> }
   | {
       kind: 'footer';
       showDuration: boolean;
@@ -1834,7 +1835,10 @@ type AssistantChatVirtualRow = {
   key: string;
   messageIndex: number;
   itemIndex?: number;
-  item: SessionMessageItem;
+  // Shared rows must not pin a historical 20k-item message per append.
+  item: Omit<SessionMessageItem, 'message'> & {
+    message: Pick<SessionHistoryParsed, 'id' | 'finished' | 'acpTurnId'>;
+  };
   content: AssistantVirtualContent;
   isWorkedDetail?: boolean;
   isLastRowForMessage: boolean;
@@ -2621,6 +2625,22 @@ type AssistantTurnRowsCacheEntry = {
 };
 const assistantTurnRowsCache = new WeakMap<SessionMessageItem, AssistantTurnRowsCacheEntry>();
 
+// Only resume at an ordinary text block. It cannot change the preceding
+// activity group or the position of the worked header. Rebuild that last
+// block too, since it may lose its last-row spacing on append.
+type LiveTextRows = {
+  rows: AssistantChatVirtualRow[];
+  tailRow: number;
+  tailBlock: number;
+  preceding: AssistantTurnRenderBlock;
+  expansion?: BubbleExpandState;
+};
+const liveTextRows = new WeakMap<readonly unknown[], LiveTextRows>();
+const ordinaryProse = (block: AssistantTurnRenderBlock | undefined) =>
+  block?.kind === 'content' &&
+  block.entry.content.type === 'text' &&
+  block.entry.content.messagePhase !== 'commentary';
+
 // Exported for tests only (chat-virtual-rows-identity.test.ts).
 export const buildChatVirtualRows = ({
   items,
@@ -2757,14 +2777,55 @@ export const buildChatVirtualRows = ({
     const isTurnFinished = selectionLayout?.finished ?? message.finished === true;
     // Subagent tasks are message-scoped, so they ride the LAST segment.
     const lastSegmentIndex = segments.length - 1;
-    const assistantRows: AssistantChatVirtualRow[] = [];
+    const revision =
+      isLastAssistantMessage &&
+      !isTurnFinished &&
+      !selectionLayout &&
+      !selectionSearchBlockId &&
+      !message.plan?.length &&
+      !subagentTasks.length &&
+      segments.length === 1 &&
+      !assistantItemIndex(message.items)?.hasPlanSurface &&
+      blocks.length > 1 &&
+      ordinaryProse(blocks.at(-1))
+        ? displayRevision(message.items)
+        : undefined;
+    const previous = revision?.previous?.deref();
+    const prior = previous && liveTextRows.get(previous);
+    const expansion = expandStateCache.get(message.id);
+    let resume: LiveTextRows | undefined;
+    if (
+      prior &&
+      previous &&
+      revision &&
+      revision.unchanged >= previous.length - 1 &&
+      prior.expansion === expansion &&
+      prior.rows[0]?.messageIndex === messageIndex &&
+      prior.rows[0].item.sessionId === item.sessionId &&
+      prior.rows[0].item.message.acpTurnId === message.acpTurnId &&
+      prior.rows[0].item.message.finished === message.finished &&
+      blocks[prior.tailBlock - 1] === prior.preceding &&
+      blocks.length > prior.tailBlock &&
+      blocks.slice(prior.tailBlock).every(ordinaryProse)
+    )
+      resume = prior;
+    const rowItem = cachedRows?.rows[0]?.item ??
+      resume?.rows[0]?.item ?? {
+        type: item.type,
+        sessionId: item.sessionId,
+        turnIndex: item.turnIndex,
+        message: { id: message.id, finished: message.finished, acpTurnId: message.acpTurnId },
+      };
+    const assistantRows: AssistantChatVirtualRow[] = resume
+      ? resume.rows.slice(0, resume.tailRow)
+      : [];
 
     if ((message.plan?.length ?? 0) > 0) {
       assistantRows.push({
         type: 'assistant',
         key: `assistant:${message.id}:plan`,
         messageIndex,
-        item,
+        item: rowItem,
         content: { kind: 'plan' },
         isLastRowForMessage: false,
       });
@@ -2783,7 +2844,7 @@ export const buildChatVirtualRows = ({
           key: `assistant:${message.id}:${block.key}`,
           messageIndex,
           itemIndex: block.entry.itemIndex,
-          item,
+          item: rowItem,
           content: { kind: 'content', block },
           isWorkedDetail,
           isLastRowForMessage: false,
@@ -2812,7 +2873,7 @@ export const buildChatVirtualRows = ({
         type: 'assistant',
         key: `assistant:${message.id}:${block.key}:header`,
         messageIndex,
-        item,
+        item: rowItem,
         content: { kind: 'activity_group_header', block, segmentKey, expanded, isThinking },
         isWorkedDetail,
         isLastRowForMessage: false,
@@ -2827,7 +2888,7 @@ export const buildChatVirtualRows = ({
             key: `assistant:${message.id}:${block.key}:item:${entry.itemIndex}:${entrySuffix}`,
             messageIndex,
             itemIndex: entry.itemIndex,
-            item,
+            item: rowItem,
             content: {
               kind: 'activity_detail',
               entry,
@@ -2847,15 +2908,19 @@ export const buildChatVirtualRows = ({
         type: 'assistant',
         key: `assistant:${message.id}:subagent-tasks`,
         messageIndex,
-        item,
-        content: { kind: 'subagent_tasks' },
+        item: rowItem,
+        content: { kind: 'subagent_tasks', tasks: subagentTasks },
         isWorkedDetail,
         isLastRowForMessage: false,
       });
     };
 
     let anySegmentUsesWorkedGroup = false;
-    for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex += 1) {
+    if (resume) {
+      for (let i = resume.tailBlock; i < blocks.length; i++)
+        appendBlockRows(assistantRows, blocks[i]!, i, false, segments[0]!.key);
+    }
+    for (let segmentIndex = 0; !resume && segmentIndex < segments.length; segmentIndex += 1) {
       const segment = segments[segmentIndex];
       if (!segment) continue;
       const [segmentStart, segmentEnd] = segment.blockRange;
@@ -2928,7 +2993,7 @@ export const buildChatVirtualRows = ({
           type: 'assistant',
           key: `assistant:${message.id}:${segment.key}:worked-header`,
           messageIndex,
-          item,
+          item: rowItem,
           content: {
             kind: 'worked_group_header',
             segmentKey: segment.key,
@@ -2975,6 +3040,15 @@ export const buildChatVirtualRows = ({
       }
     }
 
+    if (revision) {
+      liveTextRows.set(message.items, {
+        rows: assistantRows,
+        tailRow: assistantRows.length - 1,
+        tailBlock: blocks.length - 1,
+        preceding: blocks[blocks.length - 2]!,
+        expansion,
+      });
+    }
     const showDurationInFooter = !anySegmentUsesWorkedGroup;
     if (
       copyContextAvailable ||
@@ -2990,7 +3064,7 @@ export const buildChatVirtualRows = ({
         type: 'assistant',
         key: `assistant:${message.id}:footer`,
         messageIndex,
-        item,
+        item: rowItem,
         content: {
           kind: 'footer',
           showDuration: showDurationInFooter,
@@ -3001,7 +3075,8 @@ export const buildChatVirtualRows = ({
     }
 
     const lastRow = assistantRows[assistantRows.length - 1];
-    if (assistantRows[0]) assistantRows[0].isFirstRowForMessage = true;
+    if (assistantRows[0] && !assistantRows[0].isFirstRowForMessage)
+      assistantRows[0].isFirstRowForMessage = true;
     if (lastRow) {
       lastRow.isLastRowForMessage = true;
       lastRow.endsRound = nextIsUser;
@@ -3120,6 +3195,39 @@ const engineRowOf = (row: ChatVirtualRow): EngineRow => {
   }
   return { ...base, turnId, estimate: ENGINE_ROW_ESTIMATE_PX.content };
 };
+
+// Row identity covers the turn, item position, key and size estimate.
+// Share both projections up to the first changed row without mutating
+// snapshots still used by an in-progress scroll or text selection.
+function useRowMetadata(rows: readonly ChatVirtualRow[]) {
+  const cache = useRef<{
+    rows: readonly ChatVirtualRow[];
+    engineRows: EngineRow[];
+    selectableRows: SelectableConversationRow[];
+  } | null>(null);
+  return useMemo(() => {
+    const prior = cache.current;
+    let i = 0;
+    if (prior) while (i < rows.length && rows[i] === prior.rows[i]) i++;
+    const engineRows = prior?.engineRows.slice(0, i) ?? [];
+    const selectableRows = prior?.selectableRows.slice(0, i) ?? [];
+    for (; i < rows.length; i++) {
+      const row = rows[i]!;
+      const meta = engineRowOf(row);
+      engineRows.push(meta);
+      selectableRows.push({
+        key: row.key,
+        turnId: meta.turnId ?? row.key,
+        turnIndex: row.messageIndex,
+        ready: row.type !== 'placeholder',
+        local: row.type === 'local-user',
+      });
+    }
+    const result = { rows, engineRows, selectableRows };
+    cache.current = result;
+    return result;
+  }, [rows]);
+}
 
 const LEADING_ENGINE_ROW: EngineRow = {
   key: LEADING_ROW_KEY,
@@ -3374,6 +3482,13 @@ export const SessionChatStreamView = forwardRef<
 
     const copyContextAvailable = onCopyContext !== undefined;
     const selectionLayouts = selectionLayoutsRef.current;
+    const assistantMessages = useMemo(() => {
+      const messages = new Map<string, SessionHistoryParsed>();
+      for (const item of items)
+        if (item.type === 'message' && item.message.role === 'assistant')
+          messages.set(item.message.id, item.message);
+      return messages;
+    }, [items]);
     const virtualRows = useMemo(() => {
       // Expansion lives in the module cache so virtualized child rows retain
       // their state after unmounting; this counter is its React invalidation
@@ -3607,8 +3722,15 @@ export const SessionChatStreamView = forwardRef<
       (index: number) => listRef.current?.retargetAnchor(index),
       []
     );
+    const { engineRows, selectableRows } = useRowMetadata(virtualRows);
     const engineRowMeta = useMemo(() => {
-      const meta = virtualRows.map(engineRowOf);
+      if (
+        leadingContent == null &&
+        !(shouldShowAgentActivityRow && agentActivityLabel) &&
+        trailingContent == null
+      )
+        return engineRows;
+      const meta = engineRows.slice();
       if (leadingContent != null) meta.unshift(LEADING_ENGINE_ROW);
       if (shouldShowAgentActivityRow && agentActivityLabel) meta.push(AGENT_ACTIVITY_ENGINE_ROW);
       if (trailingContent != null) meta.push(TRAILING_ENGINE_ROW);
@@ -3618,7 +3740,7 @@ export const SessionChatStreamView = forwardRef<
       leadingContent,
       shouldShowAgentActivityRow,
       trailingContent,
-      virtualRows,
+      engineRows,
     ]);
 
     /**
@@ -3674,24 +3796,6 @@ export const SessionChatStreamView = forwardRef<
       anchoredMessageIdRef.current = null;
       scrollStreamToBottom();
     }, [scrollStreamToBottom]);
-    const selectableRows = useMemo(
-      () =>
-        virtualRows.map((row) => ({
-          key: row.key,
-          turnId:
-            row.type === 'local-user'
-              ? row.key
-              : row.type === 'placeholder'
-                ? row.item.row.id
-                : row.item.type === 'message'
-                  ? row.item.message.id
-                  : row.key,
-          turnIndex: row.messageIndex,
-          ready: row.type !== 'placeholder',
-          local: row.type === 'local-user',
-        })),
-      [virtualRows]
-    );
     const nativeTextSelection = useConversationTextSelection({
       sessionId,
       view: conversationView,
@@ -4570,15 +4674,17 @@ export const SessionChatStreamView = forwardRef<
       );
     }
 
-    // Keyed rows in list order: the leading row, the conversation, the activity
-    // row, and attachment preparation/action errors.
-    const listRows = [
-      leadingContent == null ? null : (
-        <div key={LEADING_ROW_KEY} data-conversation-leading-content="">
-          {leadingContent}
-        </div>
-      ),
-      ...virtualRows.map((row, rowIndex) => {
+    // The engine requests only its viewport, overscan and selected rows.
+    const renderRow = (index: number): ReactElement | null => {
+      if (leadingContent != null && index === 0)
+        return (
+          <div key={LEADING_ROW_KEY} data-conversation-leading-content="">
+            {leadingContent}
+          </div>
+        );
+      const rowIndex = index - leadingRowCount;
+      const row = virtualRows[rowIndex];
+      if (row) {
         if (row.type === 'local-user') {
           return <div key={row.key}>{row.content}</div>;
         }
@@ -4636,6 +4742,7 @@ export const SessionChatStreamView = forwardRef<
             first={virtualRows[rowIndex - 1]?.messageIndex !== row.messageIndex}
           >
             <AssistantChatItem
+              message={assistantMessages.get(row.item.message.id)!}
               row={row}
               fileDiffOverride={fileDiffOverride}
               assistantActions={resolveAssistantMessageActions(
@@ -4668,28 +4775,29 @@ export const SessionChatStreamView = forwardRef<
             />
           </MessageSelectionRow>
         );
-      }),
-      shouldShowAgentActivityRow && agentActivityLabel ? (
-        <div
-          key={AGENT_ACTIVITY_ROW_KEY}
-          {...stylex.props(viewStyles.shrink0Pt1)}
-          data-agent-activity-row-spacer=""
-        >
-          <AgentActivityRow
-            label={agentActivityLabel}
-            tone={agentActivityTone}
-            shimmer={agentActivityShimmer}
-            message={liveAgentActivityMessage}
-            conversationFontSize={conversationFontSize}
-          />
-        </div>
-      ) : null,
-      trailingContent == null ? null : (
+      }
+      if (rowIndex === virtualRows.length && shouldShowAgentActivityRow && agentActivityLabel)
+        return (
+          <div
+            key={AGENT_ACTIVITY_ROW_KEY}
+            {...stylex.props(viewStyles.shrink0Pt1)}
+            data-agent-activity-row-spacer=""
+          >
+            <AgentActivityRow
+              label={agentActivityLabel}
+              tone={agentActivityTone}
+              shimmer={agentActivityShimmer}
+              message={liveAgentActivityMessage}
+              conversationFontSize={conversationFontSize}
+            />
+          </div>
+        );
+      return trailingContent == null ? null : (
         <div key={TRAILING_ROW_KEY} data-conversation-trailing-content="">
           {trailingContent}
         </div>
-      ),
-    ].filter((row): row is ReactElement => row != null);
+      );
+    };
 
     return (
       <GenuiSurfaceScopeContext.Provider value={genuiSurfaceScope}>
@@ -4708,7 +4816,7 @@ export const SessionChatStreamView = forwardRef<
                     <NativeSelectionRowsContext.Provider value={nativeSelectionRows}>
                       <EngineConversationScroller
                         sessionId={sessionId}
-                        rows={listRows}
+                        renderRow={renderRow}
                         rowMeta={engineRowMeta}
                         item={ConversationVirtualRow}
                         keepMounted={nativeTextSelection.keepMounted}
@@ -8075,17 +8183,18 @@ export const SubagentRunHistory = ({
 };
 
 const AssistantSubagentTasksRow = ({
+  tasks,
   message,
   sessionId,
   fontSize,
   onFilePathClick,
 }: {
+  tasks: ReturnType<typeof collectSubagentTasks>;
   message: SessionHistoryParsed;
   sessionId: SessionId;
   fontSize: ConversationFontSize;
   onFilePathClick?: (filePath: string) => void;
 }) => {
-  const tasks = useMemo(() => collectSubagentTasks(message.items), [message.items]);
   const renderHistory = useCallback(
     (task: SubagentTask) => (
       <SubagentRunHistory task={task} fontSize={fontSize} onFilePathClick={onFilePathClick} />
@@ -8678,6 +8787,7 @@ const AssistantPlanVirtualRow = ({
 };
 
 interface AssistantChatItemProps {
+  message: SessionHistoryParsed;
   row: AssistantChatVirtualRow;
   fileDiffOverride?: readonly AssistantEditedFileEntry[];
   assistantActions?: AssistantMessageAction[];
@@ -8783,6 +8893,9 @@ const areAssistantChatItemPropsEqual = (
   next: AssistantChatItemProps
 ): boolean =>
   areAssistantChatVirtualRowsEqual(prev.row, next.row) &&
+  // Only a proven unchanged prefix can share row identity across messages.
+  (prev.message === next.message ||
+    (prev.row === next.row && !next.liveStatus && !next.shimmerGroupHeader)) &&
   prev.fileDiffOverride === next.fileDiffOverride &&
   prev.assistantActions === next.assistantActions &&
   prev.onFileDiffClick === next.onFileDiffClick &&
@@ -8804,6 +8917,7 @@ const areAssistantChatItemPropsEqual = (
   prev.liveStatus?.shimmer === next.liveStatus?.shimmer;
 
 const AssistantChatItem = memo(function AssistantChatItem({
+  message,
   row,
   fileDiffOverride,
   assistantActions,
@@ -8823,7 +8937,6 @@ const AssistantChatItem = memo(function AssistantChatItem({
   liveStatus = null,
   liveStatusFollowsSurface = false,
 }: AssistantChatItemProps) {
-  const message = row.item.message;
   const { content } = row;
   const isMobile = useIsMobile();
   const handleMouseLeave = (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -8921,6 +9034,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
               </div>
             ) : null}
             <AssistantSubagentTasksRow
+              tasks={content.tasks}
               message={message}
               sessionId={row.item.sessionId}
               fontSize={conversationFontSize}
