@@ -22,7 +22,9 @@ Windows 安装器、开机自启和任何 PATH 修改都不在这条发布流里
   所以拒绝 `--uninstall`、`--replace` 和 `--no-modify-path`。没有任何自启动，重启后需要运行
   `<binary> daemon start`。重新运行安装器时，新二进制校验通过后、替换旧文件之前，先用旧二进制执行 `daemon stop`：
   否则运行中的 daemon 仍用旧代码并占着存储租约，`daemon start` 发现它已在运行就什么也不做。没有 daemon
-  在运行时 `daemon stop` 也成功；其他失败会中止并保持已安装的二进制不变。`--no-start` 不会停止任何进程。
+  在运行时 `daemon stop` 也成功；崩溃或断电只留下过期的 `run/daemon.json` 时同样成功：记录的进程已不存在，
+  运行中的 daemon 持有的锁也都没被持有，于是删除该记录。进程仍存活、锁被持有或锁无法探测时保留记录；
+  daemon 停不下来会使安装失败，并保持已安装的二进制不变。`--no-start` 不会停止任何进程。
 - **`pair --start`。** 库路径会拒绝该参数，只有 `lody` 二进制处理它，并且先释放持有存储租约的一次性运行时，
   因为 daemon 需要这个租约。即使回执显示密钥尚未安装，它也会启动 daemon：已批准的机器记录已经存在，
   密钥由 daemon 周期性的加密工作区同步在桌面端投递时收到，停着的 daemon 永远不会就绪。如果配对成功但
@@ -34,7 +36,12 @@ Windows 安装器、开机自启和任何 PATH 修改都不在这条发布流里
 - **发布流。** `rust-daemon-release.mjs build` 编译时拿不到任何签名凭据；`package` 在 macOS 上用
   从 `sea-signing.mjs` 共享出来的函数签名并公证，在 Linux 上检查 glibc 下限，并冻结严格的 manifest。
   `sea-publish.mjs --runtime rust` 复用同样的不可变上传和条件指针移动。`publish-daemon-rs.yml` 由 nightly
-  流水线调用，没有任何任务等待它，所有任务都设置 `continue-on-error`，所以它不会拖住或搞坏发布。
+  流水线调用，没有任何任务等待它，所有任务都设置 `continue-on-error`，所以它不会拖住或搞坏发布。它没有手动触发：
+  渠道指针只会前进，手敲错的版本号会让指针停在所有真实 nightly 之前。loro-dev 的 git token 只在拉取 Rust
+  依赖的那一步写入 git 配置，之后的构建脚本读不到。
+- **只改带凭据的命令。** 开发者模式开关只在安装命令带 `--auth` 或加密工作区 offer 时才改变它。Rust daemon
+  不会交互式登录（不带凭据的 `daemon start` 运行时没有云端连接），所以承诺给出登录链接的首次引导命令，
+  以及已有机器的重装命令，都保持使用标准 daemon。
 
 ## 备选方案
 
@@ -46,4 +53,6 @@ Windows 安装器、开机自启和任何 PATH 修改都不在这条发布流里
 
 - manifest 的版本是 nightly 版本，二进制自报的仍是 Cargo 包版本。同一数据目录下已有 Rust daemon 运行时，
   `lody pair` 仍会因存储租约冲突失败。
+- 已知局限：构建时内嵌的云端地址会在环境未设置对应变量时生效，包括同一台机器通过 `lody login --server`
+  保存了自托管服务器的情况。这条发布流的测试者使用托管云，所以这种组合既不处理也没有验证。
 - 验证局限：合入前没有运行真实的发布工作流、macOS 签名与公证、PowerShell 脚本，也没有对真实后端做过配对工作区的运行。

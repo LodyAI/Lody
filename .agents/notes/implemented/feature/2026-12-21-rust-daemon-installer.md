@@ -26,8 +26,11 @@ the Windows installer, autostart, nor any PATH change is part of this stream.
   needs `<binary> daemon start`, because nothing autostarts it. Rerunning the installer first runs
   `daemon stop` with the previous binary, once the new one is verified and before it replaces the old:
   a running daemon would otherwise keep its old code and hold the storage lease, and `daemon start`
-  would find it and do nothing. `daemon stop` succeeds when nothing runs; any other failure aborts
-  with the installed binary untouched. `--no-start` stops nothing.
+  would find it and do nothing. `daemon stop` succeeds when nothing runs, and also when a crash or
+  power loss left only a stale `run/daemon.json`: the recorded process is gone and none of the
+  locks a running daemon holds is held, so it removes the record. A live process, a held lock or
+  a lock it cannot probe keeps the record, and a daemon that does not stop fails the install with
+  the installed binary untouched. `--no-start` stops nothing.
 - **`pair --start`.** The library path rejects the flag; only the `lody` binary honors it, after
   dropping the one-shot runtime that holds the storage lease the daemon needs. It starts the
   daemon even when the receipt says the key is not installed: the approved machine record
@@ -46,7 +49,15 @@ the Windows installer, autostart, nor any PATH change is part of this stream.
   checks the glibc floor on Linux, and freezes the strict manifest. `sea-publish.mjs --runtime rust`
   publishes it through the same immutable upload and conditional pointer move.
   `publish-daemon-rs.yml` is called by the nightly pipeline, nothing waits for it, and all its
-  jobs set `continue-on-error`, so it cannot hold back or fail the release.
+  jobs set `continue-on-error`, so it cannot hold back or fail the release. It has no manual
+  dispatch: the channel pointer only moves forward, so a mistyped version would park it ahead of
+  every real nightly. The loro-dev git token is written to git config only inside the step that
+  fetches the Rust dependencies, so later build scripts cannot read it.
+- **Credentialed commands only.** The Developer-mode switch changes an install command only
+  when it carries `--auth` or an encrypted-workspace offer. The Rust daemon never signs in
+  interactively (`daemon start` without a credential runs with no cloud connection), so the
+  first-run onboarding command, which promises a sign-in link, and the reinstall command for
+  existing machines stay on the standard daemon.
 
 ## Alternatives
 
@@ -61,6 +72,9 @@ the Windows installer, autostart, nor any PATH change is part of this stream.
 - The manifest version is the nightly version; the binary still reports the Cargo package
   version. `lody pair` still fails with a storage-lease conflict while a Rust daemon already
   runs on the same data directory.
+- Known limitation: the baked cloud endpoints apply wherever the environment leaves the variables
+  unset, including on a machine that also saved a self-host server with `lody login --server`.
+  Testers of this stream use the hosted cloud, so that combination is not handled or exercised.
 - Verification limits: the real release workflow, macOS signing and notarization, the
   PowerShell script, and a paired-workspace run against a live backend were not exercised before
   merge.
