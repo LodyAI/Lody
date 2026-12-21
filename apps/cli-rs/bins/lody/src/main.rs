@@ -684,9 +684,28 @@ fn compose_runtime(
     Ok(((*runtime).clone(), engine_hub))
 }
 
-/// Starts the background daemon the way `lody daemon start` does: unless the caller supplied a
-/// credential or skipped the check, a stored cloud credential is validated first so a rejected
-/// login surfaces as a start failure instead of a daemon that cannot connect.
+/// Validates a stored cloud credential before a background start, unless the caller supplied a
+/// credential or skipped the check, so a rejected login surfaces as a start failure instead of a
+/// daemon that cannot connect.
+#[cfg(feature = "connected")]
+fn preflight_background_start(
+    host_env: &HostEnv,
+    skip_auth_check: bool,
+    credential_supplied: bool,
+) -> Result<(), String> {
+    if skip_auth_check || credential_supplied {
+        return Ok(());
+    }
+    run_daemon_start_preflight(host_env)
+}
+
+/// Local-only builds link no cloud backend, so there is no credential to validate.
+#[cfg(not(feature = "connected"))]
+fn preflight_background_start(_: &HostEnv, _: bool, _: bool) -> Result<(), String> {
+    Ok(())
+}
+
+/// Starts the background daemon the way `lody daemon start` does.
 fn start_background_daemon(
     host_env: &HostEnv,
     data_dir: &Path,
@@ -694,12 +713,7 @@ fn start_background_daemon(
     skip_auth_check: bool,
     credential_supplied: bool,
 ) -> Result<(), String> {
-    #[cfg(feature = "connected")]
-    if !skip_auth_check && !credential_supplied {
-        run_daemon_start_preflight(host_env)?;
-    }
-    #[cfg(not(feature = "connected"))]
-    let _ = (host_env, skip_auth_check, credential_supplied);
+    preflight_background_start(host_env, skip_auth_check, credential_supplied)?;
     start_daemon_detached(data_dir, clock)
 }
 
