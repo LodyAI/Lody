@@ -1414,6 +1414,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       config,
       (id) => this.workspaceDocument.getAgentConfigById(id, this.machineId)
     );
+    config.onProviderLaunchFrozen?.();
   }
 
   /**

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect, Result } from 'effect';
 import { Flock } from '@loro-dev/flock-wasm';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it } from 'vitest';
 import { makeRealtimeContentBinding } from '@lody/e2ee-core/adapters/loro-streams';
 import { makeNodeE2eeCustody } from '@lody/e2ee-core/adapters/node-custody';
 import { Bytes, extendLedger, hashRecordBytes } from '@lody/e2ee-core/protocol';
@@ -120,25 +120,12 @@ const harness = Effect.gen(function* () {
   bindMachineAgentStore(repo, store);
   let kicks = 0;
   let handled = 0;
-  const clearedCapabilities: Array<{ machineId: string; configId: string }> = [];
-  const invalidatedLaunchConfigs: string[] = [];
   const handler = Object.create(MessageHandler.prototype) as MessageHandler;
   Object.assign(handler, {
     encryptedAttachments: true,
     workspaceId: 'workspace',
     machineId,
-    workspaceDocument: {
-      repo,
-      clearAcpCapabilities: vi.fn(async (targetMachineId: string, configId: string) => {
-        clearedCapabilities.push({ machineId: targetMachineId, configId });
-      }),
-    },
-    executionService: {
-      noteProviderLaunchConfigChanged: vi.fn((configId: string) => {
-        invalidatedLaunchConfigs.push(configId);
-      }),
-    },
-    logger: { warn: vi.fn() },
+    workspaceDocument: { repo },
     providerSetupManager: { kick: async () => void kicks++ },
   });
   const machine = Object.create(MachineRuntime.prototype) as MachineRuntime;
@@ -287,8 +274,6 @@ const harness = Effect.gen(function* () {
     channel,
     store,
     machine,
-    clearedCapabilities,
-    invalidatedLaunchConfigs,
     kicks: () => kicks,
     handled: () => handled,
   };
@@ -297,8 +282,7 @@ const harness = Effect.gen(function* () {
 it("saves the owner's Agent without exposing its key to the channel, the journal or a reader", () =>
   execute(
     Effect.gen(function* () {
-      const { owner, channel, store, kicks, clearedCapabilities, invalidatedLaunchConfigs } =
-        yield* harness;
+      const { owner, channel, store, kicks } = yield* harness;
       const sent: unknown[] = [];
       expect(yield* owner.control(save('work', 1), sent)).toEqual({
         ok: true,
@@ -306,8 +290,6 @@ it("saves the owner's Agent without exposing its key to the channel, the journal
         revision: 1,
       });
       expect(kicks()).toBe(1);
-      expect(clearedCapabilities).toEqual([{ machineId, configId: 'work' }]);
-      expect(invalidatedLaunchConfigs).toEqual(['work']);
       expect(yield* owner.control(save('work', 1))).toMatchObject({ ok: true, revision: 1 });
       const listed = yield* owner.control({ action: 'list' });
       expect(listed).toMatchObject({

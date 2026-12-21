@@ -1504,6 +1504,7 @@ describe('SessionExecutionService', () => {
     const createHarness = (
       options: {
         env?: Record<string, string>;
+        sourceVersion?: string;
         expectedSourceVersion?: () => string | undefined;
         getAcpCapabilities?: () => Promise<AcpCapabilityCacheEntry | undefined>;
         probeConfigOptions?: () => AcpConfigOptionSummary[] | undefined;
@@ -1578,12 +1579,14 @@ describe('SessionExecutionService', () => {
             availableCommands: probeCommands,
             sessionFork: false,
             acknowledgedSteer: true,
-            capabilitySourceVersion: sourceVersion,
+            capabilitySourceVersion: options.sourceVersion ?? sourceVersion,
             ...(authMethods ? { authMethods } : {}),
           };
         },
         resolveAcpCapabilitySourceVersion: async () =>
-          options.expectedSourceVersion ? options.expectedSourceVersion() : sourceVersion,
+          options.expectedSourceVersion
+            ? options.expectedSourceVersion()
+            : (options.sourceVersion ?? sourceVersion),
       });
       const service = new SessionExecutionService(deps);
       return {
@@ -1776,6 +1779,20 @@ describe('SessionExecutionService', () => {
             expect(persisted).not.toContain(derived.slice(0, 12));
           }
         }
+      }));
+
+    it('does not log launch source details when serving from cache', () =>
+      withClock(async () => {
+        const sensitiveVersion = `custom:{"command":"agent","args":["--token=${secretToken}"]}`;
+        const harness = createHarness({ sourceVersion: sensitiveVersion });
+        await harness.service.refreshMachineAcpCapabilities(request);
+        const debug = vi.spyOn(harness.deps.logger, 'debug');
+        const cached = await harness.service.refreshMachineAcpCapabilities(request);
+        expect(cached.success).toBe(true);
+        expect(harness.probes()).toBe(1);
+        const logs = JSON.stringify(debug.mock.calls);
+        expect(logs).not.toContain(secretToken);
+        expect(logs).not.toContain('sourceVersion');
       }));
 
     it('starts the agent when the launch inputs no longer produce the stored source version', () =>
@@ -2025,7 +2042,7 @@ describe('SessionExecutionService', () => {
         );
       }));
 
-    it('accepts a provider edit invalidation after restart without a remembered fingerprint', () =>
+    it('accepts a legitimate minimal empty catalog after config-edit cleanup and restart', () =>
       withClock(async () => {
         const original = createHarness();
         await original.service.refreshMachineAcpCapabilities(request);
@@ -2034,10 +2051,12 @@ describe('SessionExecutionService', () => {
           probeModes: () => [],
         });
         for (const [key, row] of original.flock.rows) restarted.flock.rows.set(key, row);
+        // Provider edits clear the private capability rows transactionally; a
+        // daemon restart sees no prior entry and must accept the new catalog.
+        restarted.flock.rows.delete(
+          JSON.stringify(machineFlockKeys.acpCapability(capabilityConfigId))
+        );
 
-        // A daemon restart has no in-memory launch fingerprint; the config
-        // edit invalidation makes the next source switch a legitimate update.
-        restarted.service.noteProviderLaunchConfigChanged(capabilityConfigId);
         const result = await restarted.service.refreshMachineAcpCapabilities({
           ...request,
           force: true,
@@ -2214,6 +2233,112 @@ describe('SessionExecutionService', () => {
           })
         );
         expect(probes).toBe(2);
+      }));
+
+    it('does not revive a superseded in-flight probe when a newer matching request arrives', () =>
+      withClock(async () => {
+        const flock = new InMemoryMachineFlock();
+        const machine = new MachineDocument(
+          {
+            openFlockDoc: vi.fn(async () => ({ flock, syncOnce: vi.fn(async () => undefined) })),
+            flush: vi.fn(async () => undefined),
+          } as unknown as LoroRepo,
+          'workspace-1' as WorkspaceId,
+          'machine-1' as MachineId,
+          () => {}
+        );
+        const launchConfig = createLaunchConfig({
+          cliType: 'registry',
+          agentType: 'opencode',
+          env: { OPENCODE_API_KEY: secretToken },
+        });
+        const probeStarted = createDeferred<void>();
+        const releaseProbe = createDeferred<void>();
+        let probes = 0;
+        const deps = createBaseDeps({
+          workspaceDocument: {
+            repo: {
+              upsertDocMeta: vi.fn(async () => {}),
+              getDocMeta: vi.fn(async () => undefined),
+            },
+            getOrCreateSessionDoc: vi.fn(),
+            getAcpCapabilities: async (_machineId, configId) =>
+              await machine.getAcpCapabilities(configId),
+            updateAcpCapabilities: async (
+              _machineId: MachineId,
+              ...rest: Parameters<MachineDocument['updateAcpCapabilities']>
+            ) => await machine.updateAcpCapabilities(...rest),
+            getAgentConfigForMachineLaunch: vi.fn(async () => launchConfig),
+          } as unknown as LoroDocumentManager,
+          fetchAcpCapabilities: async () => {
+            probes += 1;
+            const call = probes;
+            if (call === 1) {
+              probeStarted.resolve();
+              await releaseProbe.promise;
+            }
+            const modelId = call === 1 ? 'model-a-old' : call === 2 ? 'model-b' : 'model-a-new';
+            return {
+              modes: [],
+              models: [{ modelId, name: modelId }],
+              configOptions: [
+                {
+                  id: 'model',
+                  name: 'Model',
+                  category: 'model',
+                  type: 'select',
+                  currentValue: modelId,
+                  options: [{ value: modelId, name: modelId }],
+                },
+              ],
+              sessionFork: false,
+              acknowledgedSteer: true,
+              capabilitySourceVersion: sourceVersion,
+            };
+          },
+          resolveAcpCapabilitySourceVersion: async () => sourceVersion,
+        });
+        const service = new SessionExecutionService(deps);
+        const first = service.refreshMachineAcpCapabilities({ ...request, force: true });
+        await probeStarted.promise;
+
+        const second = await service.refreshMachineAcpCapabilities({
+          ...request,
+          force: true,
+          readModelOptions: true,
+        });
+        expect(second.success).toBe(true);
+        expect(await machine.getAcpCapabilities(capabilityConfigId)).toEqual(
+          expect.objectContaining({
+            models: [expect.objectContaining({ modelId: 'model-b' })],
+          })
+        );
+
+        const newerSameInputs = await service.refreshMachineAcpCapabilities({
+          ...request,
+          force: true,
+        });
+        expect(newerSameInputs.success).toBe(true);
+        expect(await machine.getAcpCapabilities(capabilityConfigId)).toEqual(
+          expect.objectContaining({
+            models: [expect.objectContaining({ modelId: 'model-a-new' })],
+          })
+        );
+
+        releaseProbe.resolve();
+        const superseded = await first;
+        expect(superseded).toEqual(
+          expect.objectContaining({
+            success: false,
+            error: expect.stringContaining('Provider changed during verification'),
+          })
+        );
+        expect(await machine.getAcpCapabilities(capabilityConfigId)).toEqual(
+          expect.objectContaining({
+            models: [expect.objectContaining({ modelId: 'model-a-new' })],
+          })
+        );
+        expect(probes).toBe(3);
       }));
 
     it('ignores a created-session capability update whose Provider launch changed', () =>

@@ -1,6 +1,40 @@
 //! Built-in provider management for ordinary workspace RPC.
 use super::*;
 use lody_ports::{AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress};
+use std::collections::HashMap;
+
+type AcpProbeCommitLock = Arc<parking_lot::Mutex<()>>;
+type AcpProbeCommitLocks =
+    Arc<parking_lot::Mutex<HashMap<(WorkspaceId, String), AcpProbeCommitLock>>>;
+type AcpProbeRequestOrders = Arc<parking_lot::Mutex<HashMap<(WorkspaceId, String), u64>>>;
+
+#[derive(Clone, Default)]
+pub(super) struct AcpProbeFence {
+    request_orders: AcpProbeRequestOrders,
+    commit_locks: AcpProbeCommitLocks,
+}
+
+impl AcpProbeFence {
+    fn begin(&self, key: &(WorkspaceId, String)) -> u64 {
+        let mut orders = self.request_orders.lock();
+        let next = orders.get(key).copied().unwrap_or(0) + 1;
+        orders.insert(key.clone(), next);
+        next
+    }
+
+    fn is_latest(&self, key: &(WorkspaceId, String), generation: u64) -> bool {
+        self.request_orders.lock().get(key).copied() == Some(generation)
+    }
+
+    fn commit_lock(&self, key: &(WorkspaceId, String)) -> AcpProbeCommitLock {
+        Arc::clone(
+            self.commit_locks
+                .lock()
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(parking_lot::Mutex::new(()))),
+        )
+    }
+}
 
 // Remote configuration cannot supply a binary, loader, shell, home or plugin path.
 fn provider_variable(agent: &str, key: &str) -> bool {
@@ -88,124 +122,130 @@ impl DaemonRuntime {
         saved: Option<AgentConfigRecord>,
         saved_from_provider_config: bool,
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
+        let fingerprint_key = (request.workspace_id.clone(), request.config_id.clone());
+        let request_generation = self.acp_probe_fence.begin(&fingerprint_key);
         let mut outcome = self.deps.artifacts.probe_acp_capabilities(
             &cfg,
             request.read_model_options,
             on_progress,
         )?;
-        if let Some(saved) = saved {
-            let data_plane = self
-                .data_plane
-                .as_ref()
-                .ok_or_else(|| PortError::capability_unavailable("provider"))?;
-            let current = if saved_from_provider_config {
-                data_plane.read_provider_config(
-                    &request.workspace_id,
-                    &self.deps.machine_id.0,
-                    &request.config_id,
-                )?
-            } else {
-                data_plane.read_agent_config(
-                    &request.workspace_id,
-                    &self.deps.machine_id.0,
-                    &request.config_id,
-                )?
-            }
-            .map(|v| parse_agent_config_record(&request.config_id, &v));
-            if current.as_ref() != Some(&saved) {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "Provider changed during verification",
-                ));
-            }
+        let Some(dp) = &self.data_plane else {
+            return Ok(outcome);
+        };
+        let commit_lock = self.acp_probe_fence.commit_lock(&fingerprint_key);
+        let _commit_guard = commit_lock.lock();
+        if !self
+            .acp_probe_fence
+            .is_latest(&fingerprint_key, request_generation)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "Provider changed during verification",
+            ));
+        }
+        let expected = saved.as_ref().unwrap_or(&cfg);
+        let current = if saved_from_provider_config {
+            dp.read_provider_config(
+                &request.workspace_id,
+                &self.deps.machine_id.0,
+                &request.config_id,
+            )?
+        } else {
+            dp.read_agent_config(
+                &request.workspace_id,
+                &self.deps.machine_id.0,
+                &request.config_id,
+            )?
+        }
+        .map(|v| parse_agent_config_record(&request.config_id, &v));
+        if current.as_ref() != Some(expected) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "Provider changed during verification",
+            ));
         }
         let launch_fingerprint = acp_launch_input_fingerprint(&cfg);
-        let fingerprint_key = (request.workspace_id.clone(), request.config_id.clone());
-        if let Some(dp) = &self.data_plane {
-            if outcome.success {
-                let entry = build_acp_capability_cache_entry(
-                    &outcome,
-                    self.deps.clock.now_epoch_ms().as_u64(),
-                );
-                let recorded = self
-                    .acp_probe_launch_fingerprints
-                    .lock()
-                    .get(&fingerprint_key)
-                    .copied();
-                let launch_inputs_changed =
-                    recorded.is_some_and(|previous| previous != launch_fingerprint);
-                let write_result = dp.write_acp_capabilities(
-                    &request.workspace_id,
-                    &self.deps.machine_id.0,
-                    &request.config_id,
-                    &entry,
-                    lody_ports::AcpCapabilityWriteContext {
-                        launch_inputs_changed,
-                    },
-                );
-                match write_result {
-                    Ok(lody_ports::AcpCapabilityWriteOutcome::Accepted { .. }) => {
-                        self.acp_probe_launch_fingerprints
-                            .lock()
-                            .insert(fingerprint_key, launch_fingerprint);
-                        if !outcome.observed_model_config_options.is_empty() {
-                            let per_model: BTreeMap<String, Value> = outcome
-                                .observed_model_config_options
-                                .iter()
-                                .map(|(m, opts)| (m.clone(), json!(opts)))
-                                .collect();
-                            dp.write_acp_model_config_options(
-                                &request.workspace_id,
-                                &self.deps.machine_id.0,
-                                &request.config_id,
-                                &outcome.source_version,
-                                &per_model,
-                            )
-                            .log_warn_if_err("runtime.write_acp_model_config_options");
-                        }
-                    }
-                    Ok(lody_ports::AcpCapabilityWriteOutcome::Rejected { reason }) => {
-                        lody_telemetry::tracing::warn!(
-                            config_id = %request.config_id,
-                            reason = %reason,
-                            "rejected degraded ACP capability probe; keeping the previous entry"
-                        );
-                        outcome.success = false;
-                        outcome.error = Some(format!(
-                            "Provider returned an empty or degraded capability catalog ({reason}). The previous capabilities were kept."
-                        ));
-                        if !outcome.auth_methods.is_empty() {
-                            let methods =
-                                Value::Array(normalize_auth_methods_json(&outcome.auth_methods));
-                            dp.write_acp_auth_methods(
-                                &request.workspace_id,
-                                &self.deps.machine_id.0,
-                                &request.config_id,
-                                &methods,
-                            )
-                            .log_warn_if_err("runtime.write_acp_auth_methods");
-                        }
-                    }
-                    Err(err) => {
-                        lody_telemetry::tracing::warn!(
-                            config_id = %request.config_id,
-                            error = %err.message(),
-                            "failed to write ACP capability probe"
-                        );
-                        outcome.success = false;
-                        outcome.error = Some(err.message().to_string());
+        if outcome.success {
+            let entry =
+                build_acp_capability_cache_entry(&outcome, self.deps.clock.now_epoch_ms().as_u64());
+            let recorded = self
+                .acp_probe_launch_fingerprints
+                .lock()
+                .get(&fingerprint_key)
+                .copied();
+            let launch_inputs_changed =
+                recorded.is_some_and(|previous| previous != launch_fingerprint);
+            let write_result = dp.write_acp_capabilities(
+                &request.workspace_id,
+                &self.deps.machine_id.0,
+                &request.config_id,
+                &entry,
+                lody_ports::AcpCapabilityWriteContext {
+                    launch_inputs_changed,
+                },
+            );
+            match write_result {
+                Ok(lody_ports::AcpCapabilityWriteOutcome::Accepted { .. }) => {
+                    self.acp_probe_launch_fingerprints
+                        .lock()
+                        .insert(fingerprint_key, launch_fingerprint);
+                    if !outcome.observed_model_config_options.is_empty() {
+                        let per_model: BTreeMap<String, Value> = outcome
+                            .observed_model_config_options
+                            .iter()
+                            .map(|(m, opts)| (m.clone(), json!(opts)))
+                            .collect();
+                        dp.write_acp_model_config_options(
+                            &request.workspace_id,
+                            &self.deps.machine_id.0,
+                            &request.config_id,
+                            &outcome.source_version,
+                            &per_model,
+                        )
+                        .log_warn_if_err("runtime.write_acp_model_config_options");
                     }
                 }
-            } else if outcome.auth_required && !outcome.auth_methods.is_empty() {
-                let methods = Value::Array(normalize_auth_methods_json(&outcome.auth_methods));
-                dp.write_acp_auth_methods(
-                    &request.workspace_id,
-                    &self.deps.machine_id.0,
-                    &request.config_id,
-                    &methods,
-                )
-                .log_warn_if_err("runtime.write_acp_auth_methods");
+                Ok(lody_ports::AcpCapabilityWriteOutcome::Rejected { reason }) => {
+                    lody_telemetry::tracing::warn!(
+                        config_id = %request.config_id,
+                        reason = %reason,
+                        "rejected degraded ACP capability probe; keeping the previous entry"
+                    );
+                    outcome.success = false;
+                    outcome.error = Some(format!(
+                        "Provider returned an empty or degraded capability catalog ({reason}). The previous capabilities were kept."
+                    ));
+                    if !outcome.auth_methods.is_empty() {
+                        let methods =
+                            Value::Array(normalize_auth_methods_json(&outcome.auth_methods));
+                        dp.write_acp_auth_methods(
+                            &request.workspace_id,
+                            &self.deps.machine_id.0,
+                            &request.config_id,
+                            &methods,
+                        )
+                        .log_warn_if_err("runtime.write_acp_auth_methods");
+                    }
+                }
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        config_id = %request.config_id,
+                        error = %err.message(),
+                        "failed to write ACP capability probe"
+                    );
+                    outcome.success = false;
+                    outcome.error = Some(err.message().to_string());
+                }
             }
+        } else if outcome.auth_required && !outcome.auth_methods.is_empty() {
+            let methods = Value::Array(normalize_auth_methods_json(&outcome.auth_methods));
+            dp.write_acp_auth_methods(
+                &request.workspace_id,
+                &self.deps.machine_id.0,
+                &request.config_id,
+                &methods,
+            )
+            .log_warn_if_err("runtime.write_acp_auth_methods");
         }
         Ok(outcome)
     }

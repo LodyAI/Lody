@@ -537,13 +537,14 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
         return false;
     }
     let mid = &deps.machine_id.0;
-    // A session created before the Provider was edited must not write its old
-    // launch identity back over the newer configuration.
-    if let Ok(Some(current_raw)) = data_plane.read_agent_config(workspace_id, mid, &cfg.id) {
-        let current = parse_agent_config_record(&cfg.id, &current_raw);
-        if current != *cfg {
-            return false;
-        }
+    let live_config_current = || match data_plane.read_agent_config(workspace_id, mid, &cfg.id) {
+        Ok(Some(current_raw)) => parse_agent_config_record(&cfg.id, &current_raw) == *cfg,
+        _ => false,
+    };
+    // A session created before the Provider was edited or deleted must not
+    // write its old launch identity back over the newer configuration.
+    if !live_config_current() {
+        return false;
     }
     let mf_room = DataPlaneRoom::FlockDoc {
         flock_doc_id: format!("{}:mf:{mid}", workspace_id.0),
@@ -576,6 +577,9 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
         }
     }
 
+    if !live_config_current() {
+        return false;
+    }
     match data_plane.write_acp_capabilities(
         workspace_id,
         mid,
@@ -603,7 +607,7 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
             return false;
         }
     }
-    if !outcome.observed_model_config_options.is_empty() {
+    if !outcome.observed_model_config_options.is_empty() && live_config_current() {
         let per_model: BTreeMap<String, Value> = outcome
             .observed_model_config_options
             .iter()

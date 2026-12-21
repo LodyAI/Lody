@@ -131,6 +131,44 @@ fn display(config: &Value) -> Value {
     result
 }
 
+const ACP_LAUNCH_IDENTITY_FIELDS: [&str; 10] = [
+    "cliType",
+    "agentType",
+    "customAcp",
+    "runtimeOverrides",
+    "magpieGatewayUrl",
+    "env",
+    "codexAuth",
+    "accountProfile",
+    "profileSharedAssets",
+    "sessionDefaults",
+];
+
+fn acp_launch_identity(config: &Value) -> Value {
+    let mut identity = serde_json::Map::new();
+    for key in ACP_LAUNCH_IDENTITY_FIELDS {
+        if let Some(value) = config.get(key) {
+            identity.insert(key.to_string(), value.clone());
+        }
+    }
+    Value::Object(identity)
+}
+
+fn acp_launch_identity_changed(before: Option<&Value>, after: Option<&Value>) -> bool {
+    match (before, after) {
+        (None, None) => false,
+        (Some(before), Some(after)) => acp_launch_identity(before) != acp_launch_identity(after),
+        _ => true,
+    }
+}
+
+const CAPABILITY_CACHE_FAMILIES: [&str; 4] = [
+    "acpCapability",
+    "acpModelCapability",
+    "acpModelConfigOptions",
+    "acpModelConfigOptionsShape",
+];
+
 impl AgentStore {
     fn load(root: &Path, ws: &WorkspaceId, mid: &str, path: &Path) -> PortResult<Self> {
         let store: Self = match fs::read(path) {
@@ -276,6 +314,13 @@ impl AgentStore {
             .collect();
         json!({"ok":true,"configs":configs,"preparing":preparing,"pendingReview":pending})
     }
+    fn clear_capability_rows(&mut self, id: &str) {
+        self.rows.retain(|r| {
+            r["key"][1] != id
+                || !CAPABILITY_CACHE_FAMILIES.contains(&r["key"][0].as_str().unwrap_or_default())
+        });
+    }
+
     fn publish(&mut self, id: &str, c: Value, setup: bool) -> Value {
         self.sequence += 1;
         self.revisions.insert(id.into(), self.sequence);
@@ -355,6 +400,7 @@ impl AgentStore {
                     return invalid();
                 }
                 let c = self.pending_review.remove(i)["value"].take();
+                self.clear_capability_rows(id);
                 if op["decision"] == "keep" {
                     return self.publish(id, c, false);
                 }
@@ -413,11 +459,16 @@ impl AgentStore {
                         .as_ref()
                         .and_then(|x| x["createdAt"].as_u64())
                         .unwrap_or(now);
+                    self.clear_capability_rows(id);
                     self.put("providerSetup",id,json!({"v":1,"id":id,"machineId":mid,"status":"queued","config":c,"attempt":attempt,"createdAt":created,"updatedAt":now}));
                     return json!({"ok":true,"id":id});
                 }
                 if self.get("agentConfig", id) == Some(&c) {
                     return json!({"ok":true,"id":id,"revision":current});
+                }
+                let previous = self.get("agentConfig", id).cloned();
+                if acp_launch_identity_changed(previous.as_ref(), Some(&c)) {
+                    self.clear_capability_rows(id);
                 }
                 return self.publish(id, c, false);
             }
@@ -434,6 +485,7 @@ impl AgentStore {
                         "agentConfig"
                             | "providerSetup"
                             | "acpCapability"
+                            | "acpModelCapability"
                             | "acpModelConfigOptions"
                             | "acpModelConfigOptionsShape"
                             | "rateLimit"
@@ -726,6 +778,16 @@ impl LoroEngineHub {
         }
         let store = stores.get_mut(ws).ok_or_else(unavailable)?;
         let now = op["_now"].as_u64().unwrap_or(0);
+        let target_config_id = match op["action"].as_str() {
+            Some("save") => op["config"]["id"].as_str(),
+            Some("delete" | "review") => op["id"].as_str(),
+            _ => None,
+        }
+        .map(str::to_owned);
+        let before_launch_identity = target_config_id
+            .as_deref()
+            .and_then(|id| store.get("agentConfig", id))
+            .map(acp_launch_identity);
         let result = match op["action"].as_str() {
             Some("list") => store.list(),
             Some("approvals") => {
@@ -828,6 +890,10 @@ impl LoroEngineHub {
                 }
             }
         };
+        let after_launch_identity = target_config_id
+            .as_deref()
+            .and_then(|id| store.get("agentConfig", id))
+            .map(acp_launch_identity);
         for family in ["agentConfig", "providerSetup"] {
             let mut desired = Rows::new();
             for r in &store.rows {
@@ -857,6 +923,28 @@ impl LoroEngineHub {
             }
             for (id, v) in desired {
                 self.flock_put(ws, &room, &[family, &id], &v)?;
+            }
+        }
+        if result.get("ok").and_then(Value::as_bool) == Some(true)
+            && target_config_id.is_some()
+            && acp_launch_identity_changed(
+                before_launch_identity.as_ref(),
+                after_launch_identity.as_ref(),
+            )
+            && let Some(id) = target_config_id.as_deref()
+        {
+            for family in CAPABILITY_CACHE_FAMILIES {
+                let prefix = [family, id];
+                let keys = self
+                    .flock_scan_prefix(ws, &room, &prefix)?
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .collect::<Vec<_>>();
+                for key in keys {
+                    if key.len() >= 2 {
+                        self.flock_delete(ws, &room, &[family, &key[1]])?;
+                    }
+                }
             }
         }
         if !published_capabilities.is_empty() {

@@ -128,20 +128,25 @@ eligibility while preserving the last valid entry's launch identity, and record 
 
 A second review round found seven edge paths around the first write gate:
 
-- Rejection logs included raw `sourceVersion`; custom commands can put credentials in it. Logs now
-  carry only config id, agent type and reason.
-- A created session's Git credential env injection made its Provider launch look stale. The
-  capability launch snapshot is now captured before session creation mutates the config.
+- Rejection and cache-hit logs included raw `sourceVersion`; custom commands can put credentials
+  in it. Logs now carry only config id and agent type.
+- A created session's Git credential env injection made its Provider launch look stale, and the
+  first snapshot predated private Agent launch injection. `SessionManager` now fires the snapshot
+  hook after `applyMachineAgentLaunch`/profile freezing and before Git credential env injection;
+  the write-back re-checks that launch identity at its final boundary.
 - Request generations were allocated after the cache read, commits did not re-check the Provider's
   launch identity, and auth-method writes happened outside the commit fence. Request order is now
-  assigned before cache reads; per-config commit serialization checks both the latest probe order
-  and current launch identity for the main row, `authMethods` and fingerprint updates. The Rust
-  local refresh entry now passes the saved config so its own probe re-checks config changes.
+  assigned before cache reads; the dedupe key is the full launch identity; a superseded in-flight
+  probe is never revived by a newer matching request; and per-config commit serialization checks
+  both the latest probe order and current launch identity at the final write boundary for the main
+  row, `authMethods` and fingerprint updates. The Rust local refresh entry passes the saved config
+  so its own probe re-checks config changes.
 - Degraded rejection deleted the memory-only fingerprint, so a later legitimate minimal catalog
   with the same source version could never pass relative-overwrite protection. The last valid
   entry's launch identity and reuse eligibility are separate now: degradation revokes only reuse.
-  A successful machine-owned Agent edit (the one control path for this machine's configs) also
-  clears that Agent's stale capability/per-model rows and marks its old identity invalid, which
+  Actual machine-owned Agent launch edits clear that Agent's stale capability/per-model rows inside
+  the private-store transaction (and publishing removes the shared projection); no-op saves,
+  renames and replayed operations leave them intact, and the deletion survives restart. This
   covers edits after a daemon restart without persisting env details or derivatives.
 - Old daemons could still return `success: true` with a degraded catalog, and UI row preference
   protected only absolute degradation. UI snapshots/overlays/events now apply the same same-source
@@ -153,9 +158,12 @@ A second review round found seven edge paths around the first write gate:
   an empty selector. The raw switched snapshot is now validated (model selector, choices and
   target model id, plus empty core selects) before stripping; the engine still accepts legally
   empty stripped shapes.
-- A rejected Rust probe now persists advertised login methods independently while leaving the old
-  catalog, per-model rows and `fetchedAt` unchanged, and still reports directory degradation
-  separately from `authRequired`.
+- A rejected Rust probe persists projected login methods (without command args) independently
+  while leaving the old catalog, per-model rows and `fetchedAt` unchanged, and still reports
+  directory degradation separately from `authRequired`. Rust shared-row writes drop auth-method
+  `args` uniformly. Rust probes are serialized per workspace/config with a generation fence and
+  final identity re-read; stale-session writeback skips when config reading fails or the config is
+  gone, and Rust private-store config edits use the same launch-change cleanup as TS.
 
 Resolving "the version a probe would stamp" is the non-obvious part. The stored version is the one
 the *launcher* produced, and for managed builtins that includes the installed runtime version

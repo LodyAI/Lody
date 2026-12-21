@@ -84,6 +84,27 @@ pub(crate) fn get_acp_capability_degradation_reason(entry: &Value) -> Option<&'s
     None
 }
 
+/// Shared Machine Flock rows never carry login command arguments; they stay on
+/// the machine-private side (or the direct RPC response), matching TS projection.
+pub(crate) fn project_auth_methods_for_shared(auth_methods: &Value) -> Value {
+    let Some(items) = auth_methods.as_array() else {
+        return auth_methods.clone();
+    };
+    Value::Array(
+        items
+            .iter()
+            .map(|item| {
+                let Some(object) = item.as_object() else {
+                    return item.clone();
+                };
+                let mut projected = object.clone();
+                projected.remove("args");
+                Value::Object(projected)
+            })
+            .collect(),
+    )
+}
+
 /// Mirrors the shared TypeScript overwrite assessment at the engine's actual
 /// read-modify-write transaction boundary.
 pub(crate) fn assess_acp_capability_overwrite(

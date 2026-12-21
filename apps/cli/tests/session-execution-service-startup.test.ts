@@ -2198,15 +2198,25 @@ describe('SessionExecutionService', () => {
       const sessionManager = {
         getSession: vi.fn(() => (sessionStarted ? createdSession : null)),
         getPendingSession: vi.fn(() => null),
-        createSession: vi.fn(async (sessionConfig: { env?: Record<string, string> }) => {
-          sessionConfig.env = {
-            ...sessionConfig.env,
-            GIT_CONFIG_COUNT: '1',
-            LODY_GIT_CRED_BROKER_STATE_FILE: 'synthetic-session-git-env',
-          };
-          sessionStarted = true;
-          return createdSession as unknown;
-        }),
+        createSession: vi.fn(
+          async (sessionConfig: {
+            env?: Record<string, string>;
+            onProviderLaunchFrozen?: () => void;
+          }) => {
+            sessionConfig.env = {
+              ...sessionConfig.env,
+              FROZEN_PROVIDER_LAUNCH_TOKEN: 'synthetic-provider-token',
+            };
+            sessionConfig.onProviderLaunchFrozen?.();
+            sessionConfig.env = {
+              ...sessionConfig.env,
+              GIT_CONFIG_COUNT: '1',
+              LODY_GIT_CRED_BROKER_STATE_FILE: 'synthetic-session-git-env',
+            };
+            sessionStarted = true;
+            return createdSession as unknown;
+          }
+        ),
         setSessionError: vi.fn(),
         terminateSession: vi.fn(),
         validateSessionCredentials: vi.fn(async () => {}),
@@ -2251,7 +2261,7 @@ describe('SessionExecutionService', () => {
             description: undefined,
             cliType: 'builtin' as const,
             agentType: titleAgentType,
-            env: {},
+            env: { FROZEN_PROVIDER_LAUNCH_TOKEN: 'synthetic-provider-token' },
           })),
           updateAcpCapabilities,
         } as unknown as LoroDocumentManager,
@@ -2327,7 +2337,7 @@ describe('SessionExecutionService', () => {
           true,
           // Goal actions: the fixture client advertises no goal extension.
           undefined,
-          { sessionTitle }
+          { sessionTitle, beforeWrite: expect.any(Function) }
         )
       );
       if (rename) {

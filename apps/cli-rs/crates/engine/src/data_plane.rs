@@ -1,5 +1,6 @@
 use crate::acp_capabilities::{
     assess_acp_capability_overwrite, is_usable_observed_model_config_options_summary,
+    project_auth_methods_for_shared,
 };
 use crate::hub::{
     LoroEngineHub, flock_key, flock_key_strings, map_v2_err, value_to_wire, wire_to_value,
@@ -1940,6 +1941,9 @@ impl DataPlaneSyncPort for LoroEngineHub {
             {
                 next["authMethods"] = methods.clone();
             }
+            if let Some(methods) = next.get("authMethods").cloned() {
+                next["authMethods"] = project_auth_methods_for_shared(&methods);
+            }
             if let Err(reason) = assess_acp_capability_overwrite(
                 previous.as_ref(),
                 &next,
@@ -2025,7 +2029,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 // readable as sign-in metadata without implying a fresh full probe.
                 next["fetchedAt"] = json!(0);
             }
-            next["authMethods"] = auth_methods.clone();
+            next["authMethods"] = project_auth_methods_for_shared(auth_methods);
             let op = acp_flock_put(&[ACP_CAPABILITY, config_id], &next)?;
             Ok((tx, vec![op], ()))
         })

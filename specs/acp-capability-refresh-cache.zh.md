@@ -38,18 +38,22 @@ Translation: current
 这份启动输入记录有意只保存在应答机器的内存里。条目本身存在 Machine Flock 文档中，而该文档会
 同步上云；环境变量值及其任何派生值都不得写入那里——低熵 token 的哈希可以被穷举还原。代价是：
 机器重启后无法把已有条目归属到当前输入，因此每个 config 会先探测一次，之后才再次信任缓存。
-作为受控的配置变更路径，一次成功的本机 Agent 编辑会清除该 Agent 过期的能力行与每模型行并标记
-旧身份失效，因此 daemon 重启前发生的合法极简目录变更不会被锁死。请求顺序在读取缓存前分配，
-主行、`authMethods` 与启动指纹写入按 config 串行并同时复核最新探测代次与当前启动身份；新建
-会话的能力回写使用在会话创建注入 Git 环境变量之前冻结的启动快照。拒绝写入的日志只包含 config、
-Agent 类型与原因，绝不含带命令行的原始 sourceVersion。
+作为受控的配置变更路径，只有启动身份真正变化的机器自有 Agent 编辑才会在同一私有存储事务中
+清除该 Agent 过期的能力行与每模型行（并在发布时移除共享投影）；无变化保存、改名与重放操作都保留
+它们，因此 daemon 重启前发生的合法极简目录变更不会被锁死。请求顺序在读取缓存前分配；去重键覆盖
+完整启动身份；已被取代的在途探测不会被更新的同输入请求复活；主行、`authMethods` 与启动指纹写入
+按 config 串行，并在最终写入边界同时复核最新代次与当前启动身份。新建会话的能力回写使用在私有
+Agent 启动字段冻结之后、Git 凭据注入之前捕获的启动快照，并在写时再次校验。拒绝写入与缓存命中
+日志都不含带命令行的原始 sourceVersion。
 
 仍返回退化目录但 `success: true` 的旧 daemon 会由客户端在 onboarding、配置弹窗、Provider 刷新
 hook 与启动刷新中用完整退化谓词拒绝（启动刷新保持可重试）。UI 快照、overlay 与增量行执行同一
 同源相对空目录保护，同时允许更新的跨来源行替换旧来源；公开投影后的 `custom:` 来源不能证明
 custom 启动，编辑校验要求精确命令匹配或重新测试。Rust 的每模型探测会先在原始结果上校验 model
-选择器、有效 choices 与切换后的 modelId 再剥离选择器；拒绝退化探测时独立持久化声明的登录方式，
-保持旧目录、每模型行与 `fetchedAt` 不变。
+选择器、有效 choices 与切换后的 modelId 再剥离选择器；Rust 共享行投影登录方式时去掉登录命令
+参数；拒绝退化探测时独立持久化该投影后的登录方式，保持旧目录、每模型行与 `fetchedAt` 不变。
+Rust 探测按 workspace/config 串行提交并带代次围栏与最终配置复核；配置读取失败或已删除时跳过
+旧会话回写；Rust 也使用同样的私有存储启动身份变更清理。
 
 机器无法为之算出键的条目永不复用。若期望版本取决于机器在未被要求时拒绝做的工作——比如某个
 managed runtime 尚未安装——机器会去探测，而不是猜一个它将会安装的版本。超过有限寿命的条目会被
@@ -105,10 +109,10 @@ commands 与能力条目，客户端按同样的方式写入自己的 Machine Fl
 每模型过滤）、`apps/cli/tests/agent-setting.test.ts`（期望版本等于启动会打上的
 版本，且 managed runtime 缺失时不可得）、
 `apps/cli/tests/session-execution-service-turns-part-2.test.ts`（退化探测失败、强制刷新失败
-保留旧条目、请求代次与启动身份约束、启动输入或配置变更后的合法极简目录、受约束的 authMethods
-记录与历史行自愈）、`apps/cli/tests/machine-agent-config-rpc.test.ts` 与
-`apps/cli/src/lib/loro/machine-document-capabilities.test.ts`（配置编辑清理过期行；拒绝写入
-日志不泄露原始来源细节）、`packages/components/tests/use-machine-flock-rows.test.tsx`（同源
+保留旧条目、请求代次与启动身份约束、陈旧探针去重、启动输入或配置变更后的合法极简目录、受约束的
+authMethods 记录与历史行自愈）、`apps/cli/src/lib/machine-agent-store.test.ts`（私有存储配置
+编辑只在启动身份变化时清理能力行，跨重放、重启与发布保持）与
+`apps/cli/src/lib/loro/machine-document-capabilities.test.ts`（拒绝写入日志不泄露原始来源细节）、`packages/components/tests/use-machine-flock-rows.test.tsx`（同源
 相对空目录与跨来源行；退化快照与增量事件保留健康行，显式删除仍生效）、
 `packages/components/tests/startup-network-behavior.test.ts`（退化 `success: true` 不会被视为
 已结算）、`packages/components/tests/agent-config-dialog.test.tsx`（投影后的 `custom:` 来源

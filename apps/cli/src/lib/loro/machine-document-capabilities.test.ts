@@ -423,34 +423,6 @@ describe('MachineDocument ACP capabilities', () => {
     expect(logged).not.toContain('sourceVersion');
   });
 
-  it('clears capability and per-model rows for a changed provider only', async () => {
-    const flock = new FakeMachineFlock();
-    const document = new MachineDocument(
-      {
-        openFlockDoc: async () => ({ flock, syncOnce: async () => undefined }),
-        flush: async () => {},
-      } as unknown as LoroRepo,
-      'workspace-1' as WorkspaceId,
-      'machine-1' as MachineId
-    );
-    const configId = 'config-1' as AgentConfigId;
-    const otherId = 'config-other' as AgentConfigId;
-    flock.set(machineFlockKeys.acpCapability(configId), { models: [] });
-    flock.set(machineFlockKeys.acpModelCapability(configId), { models: [] });
-    flock.set(machineFlockKeys.acpModelConfigOptions(configId, 'model-a'), { configOptions: [] });
-    flock.set(machineFlockKeys.acpModelConfigOptionsShape(configId, 'shape-a'), {
-      configOptions: [],
-    });
-    flock.set(machineFlockKeys.acpCapability(otherId), { models: [] });
-
-    await document.clearAcpCapabilities(configId);
-
-    expect([...flock.rows.values()].map((row) => row.key)).toEqual([
-      machineFlockKeys.acpCapability(otherId),
-    ]);
-    expect(flock.commits).toBeGreaterThan(0);
-  });
-
   it('preserves a model’s prior options when a per-model observation is degraded', async () => {
     const flock = new FakeMachineFlock();
     const document = new MachineDocument(

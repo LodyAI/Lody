@@ -115,6 +115,36 @@ const failure = (
 const sameJson = (left: unknown, right: unknown): boolean =>
   isDeepStrictEqual(JSON.parse(JSON.stringify(left)), JSON.parse(JSON.stringify(right)));
 
+const CAPABILITY_CACHE_FAMILIES = new Set([
+  'acpCapability',
+  'acpModelCapability',
+  'acpModelConfigOptions',
+  'acpModelConfigOptionsShape',
+]);
+
+const ACP_LAUNCH_IDENTITY_FIELDS = [
+  'cliType',
+  'agentType',
+  'customAcp',
+  'runtimeOverrides',
+  'magpieGatewayUrl',
+  'env',
+  'codexAuth',
+  'accountProfile',
+  'profileSharedAssets',
+  'sessionDefaults',
+] as const;
+
+const acpLaunchIdentity = (config: AgentConfigMeta | undefined): Record<string, unknown> | null => {
+  if (!config) return null;
+  return Object.fromEntries(ACP_LAUNCH_IDENTITY_FIELDS.map((field) => [field, config[field]]));
+};
+
+const sameAcpLaunchIdentity = (
+  previous: AgentConfigMeta | undefined,
+  next: AgentConfigMeta | undefined
+): boolean => sameJson(acpLaunchIdentity(previous), acpLaunchIdentity(next));
+
 const isPlainLocalAgent = (config: AgentConfigMeta, localAgentTypes: readonly string[]) =>
   config.cliType === 'builtin' &&
   localAgentTypes.includes(config.agentType) &&
@@ -204,6 +234,14 @@ export class MachineAgentStore {
     },
     commit: () => this.commit({}),
   };
+
+  /** Clears capability/model rows in the same private-store transaction as a Provider change. */
+  private clearCapabilityRows(id: AgentConfigId, now: number): void {
+    for (const row of [...this.staging.scan()]) {
+      if (!CAPABILITY_CACHE_FAMILIES.has(String(row.key[0])) || row.key[1] !== id) continue;
+      this.staging.delete(row.key as MachineFlockKey, now);
+    }
+  }
 
   /** True when `id` waits for the owner's review and therefore cannot run. */
   needsReview(id: string): boolean {
@@ -425,6 +463,7 @@ export class MachineAgentStore {
       const config = applyAgentConfigDraft(operation.config, current);
       if (!config) return failure('invalid', 'The Agent configuration is not valid.');
       if (!operation.setup || current) {
+        if (!sameAcpLaunchIdentity(current, config)) this.clearCapabilityRows(id, now);
         writeAgentConfigToFlock(this.staging, config, now);
         if (setup) this.staging.delete(machineFlockKeys.providerSetup(id), now);
         const revision = this.nextRevision(id, current, config);
@@ -436,6 +475,7 @@ export class MachineAgentStore {
         hasBuiltinRuntimeOverrideValues(config.runtimeOverrides)
       )
         return failure('invalid', 'This Agent cannot be prepared automatically.');
+      this.clearCapabilityRows(id, now);
       writeMachineFlockRowToFlock(this.staging, {
         key: machineFlockKeys.providerSetup(id),
         value: {
@@ -458,6 +498,7 @@ export class MachineAgentStore {
         if (!current) return failure('not-found', 'This Agent no longer exists.');
         if (!this.isCurrent(id, operation.expectedRevision))
           return failure('conflict', 'This Agent was changed on another device.');
+        this.clearCapabilityRows(id, now);
         deleteAgentConfigFromFlock(this.staging, current, now);
         return { ok: true, id };
       }
@@ -485,6 +526,7 @@ export class MachineAgentStore {
         if (!this.isCurrent(id, operation.expectedRevision))
           return failure('conflict', 'This Agent was changed on another device.');
         this.reviewed = id;
+        this.clearCapabilityRows(id, now);
         if (operation.decision === 'remove') return { ok: true, id };
         writeAgentConfigToFlock(this.staging, config, now);
         return { ok: true, id, revision: this.nextRevision(id, undefined, config) };

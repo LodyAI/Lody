@@ -4843,24 +4843,6 @@ export class LoroDocumentManager {
     await this.machineFlockSync.markDirtyAndWait(machineId, awaitSync);
   }
 
-  async clearAcpCapabilities(
-    machineId: MachineId,
-    configId: AgentConfigId,
-    options?: { readonly awaitSync?: { readonly reason: string; readonly timeoutMs: number } }
-  ): Promise<void> {
-    if (!this.machine) {
-      this.machine = this.createMachineDocument(machineId);
-      await this.machine.init();
-    }
-    const awaitSync = options?.awaitSync;
-    const changed = await this.machine.clearAcpCapabilities(
-      configId,
-      awaitSync ? { sync: 'none' } : undefined
-    );
-    if (!changed || !awaitSync) return;
-    await this.machineFlockSync.markDirtyAndWait(machineId, awaitSync);
-  }
-
   async updateAcpCapabilities(
     machineId: MachineId,
     configId: AgentConfigId,
@@ -7476,37 +7458,6 @@ export class MachineDocument implements LoroDocument<{}, MachineMeta> {
       }
       return changed;
     });
-  }
-
-  async clearAcpCapabilities(
-    configId: AgentConfigId,
-    options?: { readonly sync?: 'background' | 'none' }
-  ): Promise<boolean> {
-    const handle = await this.openMachineFlockDoc();
-    const families = new Set([
-      'acpCapability',
-      'acpModelCapability',
-      'acpModelConfigOptions',
-      'acpModelConfigOptionsShape',
-    ]);
-    const nowMs = getServerNow();
-    let changed = false;
-    for (const row of handle.flock.scan()) {
-      if (!families.has(String(row.key[0])) || row.key[1] !== configId) continue;
-      handle.flock.delete(row.key, nowMs);
-      changed = true;
-    }
-    if (!changed) return false;
-    handle.flock.commit();
-    await this.repo.flush();
-    if (options?.sync !== 'none') {
-      if (this.markMachineFlockDirty) {
-        this.markMachineFlockDirty('acp-capability-clear');
-      } else {
-        await handle.syncOnce().catch(() => undefined);
-      }
-    }
-    return true;
   }
 
   async updateAcpCapabilities(

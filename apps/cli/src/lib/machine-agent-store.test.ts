@@ -493,4 +493,95 @@ describe('configurations of an ordinary workspace from before the machine owned 
     migrate(store, shared);
     expect(store.control(save(draft('a'))).ok).toBe(true);
   });
+
+  it('clears private capability rows only on real launch changes and keeps the deletion across restart and publish', () => {
+    const shared = sharedFlock();
+    const keyed = row('keyed', { env: { OPENAI_API_KEY: SECRET } });
+    const other = row('other', { env: { OTHER_KEY: SECRET } });
+    writeShared(shared, keyed);
+    writeShared(shared, other);
+    const capability = (id: string) => ({
+      cliType: 'builtin' as const,
+      agentType: 'codex',
+      modes: [],
+      models: [{ modelId: 'model-1', name: 'Model 1' }],
+      fetchedAt: 1,
+    });
+    for (const id of ['keyed', 'other'] as const) {
+      shared.set(machineFlockKeys.acpCapability(id as AgentConfigId), capability(id));
+      shared.set(machineFlockKeys.acpModelCapability(id as AgentConfigId), {
+        version: 1,
+        sourceVersion: 'runtime-1',
+        models: { 'model-1': {} },
+      });
+      shared.set(machineFlockKeys.acpModelConfigOptions(id as AgentConfigId, 'model-1'), {
+        version: 1,
+        sourceVersion: 'runtime-1',
+        shape: 'shape-1',
+      });
+      shared.set(machineFlockKeys.acpModelConfigOptionsShape(id as AgentConfigId, 'shape-1'), {
+        version: 1,
+        configOptions: [],
+      });
+    }
+    shared.commit();
+
+    const store = ordinary();
+    migrate(store, shared);
+    const capabilityKeys = (flock: MachineFlockWritableFlock, id: string) =>
+      [...flock.scan()].filter(
+        (entry) =>
+          entry.value !== undefined &&
+          [
+            'acpCapability',
+            'acpModelCapability',
+            'acpModelConfigOptions',
+            'acpModelConfigOptionsShape',
+          ].includes(String(entry.key[0])) &&
+          entry.key[1] === id
+      );
+    expect(capabilityKeys(store.flock, 'keyed')).toHaveLength(4);
+    expect(capabilityKeys(store.flock, 'other')).toHaveLength(4);
+
+    const listed = store.control({ action: 'list' });
+    if (!listed.ok) throw new Error(listed.error);
+    const revision = listed.configs?.find((entry) => entry.id === 'keyed')?.revision ?? 1;
+    const baseDraft = draft('keyed', {
+      agentType: 'codex',
+      env: { OPENAI_API_KEY: SECRET },
+    });
+    const renameOperation = save({ ...baseDraft, name: 'Renamed' }, revision);
+    const renamed = store.control(renameOperation);
+    expect(renamed).toMatchObject({ ok: true });
+    expect(capabilityKeys(store.flock, 'keyed')).toHaveLength(4);
+    // Replaying the same operationId and saving the same launch identity are no-ops.
+    expect(store.control(renameOperation)).toMatchObject({ ok: true });
+    const revisionAfterRename =
+      renamed.ok && 'revision' in renamed && typeof renamed.revision === 'number'
+        ? renamed.revision
+        : revision + 1;
+    const noOpOperation = save({ ...baseDraft, name: 'Renamed' }, revisionAfterRename);
+    const noOp = store.control(noOpOperation);
+    expect(noOp).toMatchObject({ ok: true });
+    expect(capabilityKeys(store.flock, 'keyed')).toHaveLength(4);
+    const revisionAfterNoOp =
+      noOp.ok && 'revision' in noOp && typeof noOp.revision === 'number'
+        ? noOp.revision
+        : revisionAfterRename;
+    const changeOperation = save(
+      { ...baseDraft, name: 'Renamed', env: { OPENAI_API_KEY: SECRET, EXTRA: 'new' } },
+      revisionAfterNoOp
+    );
+    expect(store.control(changeOperation)).toMatchObject({ ok: true });
+    expect(capabilityKeys(store.flock, 'keyed')).toEqual([]);
+    expect(capabilityKeys(store.flock, 'other')).toHaveLength(4);
+
+    // A fresh process reads the cleared private rows, and publishing removes the
+    // stale shared projection instead of resurrecting it.
+    const reopened = ordinary();
+    expect(capabilityKeys(reopened.flock, 'keyed')).toEqual([]);
+    reopened.publish(shared);
+    expect(capabilityKeys(shared, 'keyed')).toEqual([]);
+    expect(capabilityKeys(shared, 'other')).toHaveLength(4);
+  });
 });

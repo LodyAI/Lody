@@ -48,14 +48,17 @@ lives in the Machine Flock document, which syncs to the cloud, and neither an en
 nor any derivative of one — a hash of a low-entropy token can be recovered by enumeration — may be
 written there. The cost is that a machine that restarts cannot attribute an existing entry to its
 current inputs, so it probes each config once before trusting the cache again. As a controlled
-config-change path, a successful machine-owned Agent edit clears that Agent's stale capability
-and per-model rows and marks its previous identity invalid, so a legitimate minimal catalog
-cannot be locked out by an edit made before a daemon restart. Request order is allocated before
-the cache read, and every main-row, `authMethods`, and fingerprint write is serialized per config
-and re-checks both the latest probe generation and the current launch identity; a session-created
-capability write uses a launch snapshot captured before session creation injects Git credentials.
-Rejected-write logs name only config, agent type, and reason — never raw command-bearing source
-versions.
+config-change path, a machine-owned Agent edit whose launch identity actually changes clears that
+Agent's stale capability and per-model rows inside the same private-store transaction (and removes
+the shared projection on publish); no-op saves, renames, and replayed operations keep them, so a
+legitimate minimal catalog cannot be locked out by an edit before a daemon restart. Request order
+is allocated before the cache read; deduplication keys the full launch identity; a superseded
+in-flight probe is never revived by a newer matching request; and every main-row, `authMethods`,
+and fingerprint write is serialized per config and re-checks the latest generation and current
+launch identity at the final write boundary. A session-created capability write uses a launch
+snapshot captured after the private Agent launch is frozen and before Git credentials are
+injected, and re-checks it at write time. Rejected-write and cache-hit logs never include raw
+command-bearing source versions.
 
 Older daemons that still answer `success: true` with a degraded catalog are rejected by the
 client's full degradation predicate in onboarding, the config dialog, provider refresh hooks and
@@ -63,9 +66,12 @@ startup refresh (which leaves the config retryable). UI snapshots, overlays and 
 apply the same same-source relative-empty protection while letting a newer cross-source row
 replace an old source; projected `custom:` source versions never prove a custom launch, so edit
 verification requires an exact command match or a fresh test. Rust per-model probing validates the
-raw model selector, its choices and the switched model id before stripping the selector, and a
-rejected degraded probe persists advertised sign-in methods independently while leaving the old
-catalog, per-model rows and `fetchedAt` untouched.
+raw model selector, its choices and the switched model id before stripping the selector; shared
+Rust rows project advertised sign-in methods without login command arguments; and a rejected
+degraded probe persists those projected methods independently while leaving the old catalog,
+per-model rows and `fetchedAt` untouched. Rust probes are serialized per workspace/config with a
+generation fence and final config re-read, skip stale-session writeback when config reading fails
+or the config disappeared, and use the same private-store launch-change cleanup as TS.
 
 An entry the machine cannot key on is never reused. If the expected version depends on work the
 machine refuses to do without being asked — a managed runtime that is not installed yet — the
@@ -131,11 +137,12 @@ rewritten; no environment value or digest prefix reaches the persisted rows),
 degraded overwrites and per-model filtering), `apps/cli/tests/agent-setting.test.ts` (the expected version equals
 what a launch stamps, and is unavailable while a managed runtime is missing),
 `apps/cli/tests/session-execution-service-turns-part-2.test.ts` (degraded probe failure, retained
-entry across a failed forced refresh, request-order and launch-identity fencing, legitimate
-minimal catalogs after launch-input/config-edit changes, guarded auth methods, and historical row
-healing), `apps/cli/tests/machine-agent-config-rpc.test.ts` and
-`apps/cli/src/lib/loro/machine-document-capabilities.test.ts` (config-edit invalidation clears
-stale rows; rejected writes never log raw source details),
+entry across a failed forced refresh, request-order and launch-identity fencing, stale-probe
+dedupe, legitimate minimal catalogs after launch-input/config-edit changes, guarded auth methods,
+and historical row healing), `apps/cli/src/lib/machine-agent-store.test.ts` (private-store
+config edits clear stale capability rows only for launch changes, across replay, restart and
+publish) and `apps/cli/src/lib/loro/machine-document-capabilities.test.ts` (rejected writes never
+log raw source details),
 `packages/components/tests/use-machine-flock-rows.test.tsx` (same-source relative emptiness and
 cross-source rows, degraded snapshots and incremental events preserve a healthy row while explicit
 deletion still wins), `packages/components/tests/startup-network-behavior.test.ts` (degraded

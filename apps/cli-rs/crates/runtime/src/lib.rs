@@ -209,6 +209,7 @@ pub struct DaemonRuntime {
     acp_start_semaphore: Arc<Semaphore>,
     acp_probe_launch_fingerprints:
         Arc<parking_lot::Mutex<std::collections::HashMap<(WorkspaceId, String), u64>>>,
+    acp_probe_fence: cloud_provider::AcpProbeFence,
     root_scope: Arc<parking_lot::Mutex<Option<TaskScope>>>,
     root_cancel: CancellationToken,
     workspaces: Arc<RwLock<FleetWorkspaceTable>>,
@@ -335,6 +336,7 @@ impl DaemonRuntime {
             acp_probe_launch_fingerprints: Arc::new(parking_lot::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            acp_probe_fence: cloud_provider::AcpProbeFence::default(),
             root_scope: Arc::new(parking_lot::Mutex::new(Some(root_scope))),
             root_cancel,
             workspaces,

@@ -368,6 +368,167 @@ fn rejects_degraded_capability_overwrites_and_filters_degraded_per_model_options
 }
 
 #[test]
+fn shared_rows_drop_auth_method_command_args() {
+    let hub = LoroEngineHub::in_memory(MachineId(MACHINE.into()));
+    let (workspace, room) = machine_flock();
+    hub.flock_put(
+        &workspace,
+        &room,
+        &["agentConfig", CONFIG],
+        &json!({
+            "id": CONFIG, "machineId": MACHINE, "name": "Test provider",
+            "cliType": "registry", "agentType": "test-agent"
+        }),
+    )
+    .unwrap();
+    hub.write_acp_auth_methods(
+        &workspace,
+        MACHINE,
+        CONFIG,
+        &json!([{
+            "type": "agent", "id": "login", "name": "Login",
+            "args": ["--token=secret"]
+        }]),
+    )
+    .unwrap();
+    let stored = hub
+        .flock_get_optional(&workspace, &room, &["acpCapability", CONFIG])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored["authMethods"],
+        json!([{"type": "agent", "id": "login", "name": "Login"}])
+    );
+
+    let entry = json!({
+        "cliType": "registry", "agentType": "test-agent", "sourceVersion": "runtime-1",
+        "models": [{"modelId": "alpha", "name": "Alpha"}], "modes": [], "fetchedAt": 42,
+        "authMethods": [{
+            "type": "agent", "id": "login", "name": "Login",
+            "args": ["--token=secret"]
+        }]
+    });
+    assert!(matches!(
+        hub.write_acp_capabilities(
+            &workspace,
+            MACHINE,
+            CONFIG,
+            &entry,
+            AcpCapabilityWriteContext::default()
+        )
+        .unwrap(),
+        AcpCapabilityWriteOutcome::Accepted { changed: true }
+    ));
+    let stored = hub
+        .flock_get_optional(&workspace, &room, &["acpCapability", CONFIG])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored["authMethods"],
+        json!([{"type": "agent", "id": "login", "name": "Login"}])
+    );
+}
+
+#[test]
+fn config_launch_edit_clears_shared_capability_rows_idempotently_and_after_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let open = || LoroEngineHub::open_dir(temp.path(), MachineId(MACHINE.into())).unwrap();
+    let hub = open();
+    let (workspace, room) = machine_flock();
+    let save = |operation_id: &str, name: &str, env: Value, expected_revision: Value| {
+        json!({
+            "action": "save",
+            "operationId": operation_id,
+            "expectedRevision": expected_revision,
+            "config": {
+                "id": CONFIG,
+                "machineId": MACHINE,
+                "name": name,
+                "cliType": "registry",
+                "agentType": "test-agent",
+                "env": env,
+            },
+            "_now": 10,
+        })
+    };
+    let saved = hub
+        .control_machine_agents(
+            &workspace,
+            save(
+                "00000000-0000-4000-8000-000000000001",
+                "Provider",
+                json!({"TOKEN": "first"}),
+                Value::Null,
+            ),
+        )
+        .unwrap();
+    assert_eq!(saved["ok"], true);
+    let revision = saved["revision"].clone();
+    assert_eq!(revision, 1);
+
+    for family in [
+        "acpCapability",
+        "acpModelCapability",
+        "acpModelConfigOptions",
+        "acpModelConfigOptionsShape",
+    ] {
+        hub.flock_put(&workspace, &room, &[family, CONFIG], &json!({"models": []}))
+            .unwrap();
+    }
+    let count_capability_rows = |hub: &LoroEngineHub| {
+        [
+            "acpCapability",
+            "acpModelCapability",
+            "acpModelConfigOptions",
+            "acpModelConfigOptionsShape",
+        ]
+        .iter()
+        .map(|family| {
+            hub.flock_scan_prefix(&workspace, &room, &[family, CONFIG])
+                .unwrap()
+                .len()
+        })
+        .sum::<usize>()
+    };
+    assert_eq!(count_capability_rows(&hub), 4);
+
+    let rename = save(
+        "00000000-0000-4000-8000-000000000002",
+        "Renamed",
+        json!({"TOKEN": "first"}),
+        revision.clone(),
+    );
+    let renamed = hub
+        .control_machine_agents(&workspace, rename.clone())
+        .unwrap();
+    assert_eq!(renamed["ok"], true);
+    assert_eq!(count_capability_rows(&hub), 4);
+    assert_eq!(
+        hub.control_machine_agents(&workspace, rename).unwrap()["ok"],
+        true
+    );
+    assert_eq!(count_capability_rows(&hub), 4);
+
+    let changed_env = hub
+        .control_machine_agents(
+            &workspace,
+            save(
+                "00000000-0000-4000-8000-000000000003",
+                "Renamed",
+                json!({"TOKEN": "second"}),
+                renamed["revision"].clone(),
+            ),
+        )
+        .unwrap();
+    assert_eq!(changed_env["ok"], true);
+    assert_eq!(count_capability_rows(&hub), 0);
+    drop(hub);
+
+    let reopened = open();
+    assert_eq!(count_capability_rows(&reopened), 0);
+}
+
+#[test]
 fn an_occupied_hash_and_a_legacy_reference_survive_until_their_models_are_reprobed() {
     let hub = LoroEngineHub::in_memory(MachineId(MACHINE.into()));
     let (workspace, room) = machine_flock();
