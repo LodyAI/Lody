@@ -33,12 +33,70 @@ export interface RendererExternalDocBridgePort {
   commit(docId: string, updates: readonly Uint8Array[]): Promise<void>
 }
 
-export interface AppServerClientCommand {
-  readonly domain: string
-  readonly action: string
-  readonly workspaceId?: string
-  readonly [key: string]: unknown
-}
+export type AppServerClientCommand =
+  | { readonly domain: 'auth'; readonly action: string; readonly payload?: unknown }
+  | {
+      readonly domain: 'workspace'
+      readonly action: string
+      readonly workspace_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'session'
+      readonly action: string
+      readonly workspace_id: string
+      readonly session_id?: string
+      readonly turn_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'history'
+      readonly action: string
+      readonly workspace_id: string
+      readonly session_id: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'project'
+      readonly action: string
+      readonly workspace_id: string
+      readonly local_project_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'schedule'
+      readonly action: string
+      readonly workspace_id: string
+      readonly schedule_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'automation'
+      readonly action: string
+      readonly workspace_id: string
+      readonly automation_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'machine'
+      readonly action: string
+      readonly workspace_id?: string
+      readonly machine_id?: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'e2ee'
+      readonly action: string
+      readonly workspace_id: string
+      readonly payload?: unknown
+    }
+  | {
+      readonly domain: 'extended'
+      readonly namespace: string
+      readonly action: string
+      readonly schema_version: number
+      readonly payload: unknown
+    }
 
 export interface AppServerCutoverRoutingState {
   readonly enabled: boolean
@@ -190,8 +248,7 @@ export class AppServerDocBridgeAdapter {
     const receipt = await this.client.request<unknown>(METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, {
       docId: params.docId,
       ...(params.workspaceId ? { workspaceId: params.workspaceId } : {}),
-      updateCount: list.length,
-      byteLength: totalBytes
+      expectedBytes: totalBytes
     })
     if (receipt && typeof receipt === 'object' && !Array.isArray(receipt)) {
       const record = receipt as Record<string, unknown>
@@ -209,9 +266,15 @@ export class AppServerDocBridgeAdapter {
           `doc_bridge_commit_count_mismatch: expected ${list.length}, got ${record.updateCount}`
         )
       }
-      if (typeof record.byteLength === 'number' && record.byteLength !== totalBytes) {
+      const reportedBytes =
+        typeof record.appliedBytes === 'number'
+          ? record.appliedBytes
+          : typeof record.byteLength === 'number'
+            ? record.byteLength
+            : undefined
+      if (reportedBytes !== undefined && reportedBytes !== totalBytes) {
         throw new Error(
-          `doc_bridge_commit_bytes_mismatch: expected ${totalBytes}, got ${record.byteLength}`
+          `doc_bridge_commit_bytes_mismatch: expected ${totalBytes}, got ${reportedBytes}`
         )
       }
     }
@@ -334,10 +397,28 @@ export function resolveCutoverModuleForIpcChannel(channel: string): AppServerCut
   return null
 }
 
+function extractWorkspaceIdArg(arg: unknown): string | undefined {
+  if (typeof arg === 'string') {
+    const trimmed = arg.trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  }
+  if (arg && typeof arg === 'object' && !Array.isArray(arg)) {
+    const record = arg as Record<string, unknown>
+    const raw = record.workspaceId ?? record.workspace_id
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim()
+      return trimmed.length > 0 ? trimmed : undefined
+    }
+  }
+  return undefined
+}
+
 /**
- * Module-gated Renderer router: sends enabled Step 1–3 channels over the
- * Mojo `MessagePort` (`AppServerBridgeClient`) when `app-server` mode is active,
- * and falls back transparently to existing Main IPC otherwise.
+ * Module-gated Renderer router: sends enabled Step 1–3 channels that have a
+ * compatible `lody-app-server` wire handler over the Mojo `MessagePort`
+ * (`AppServerBridgeClient`), and keeps channels lacking a Rust handler on
+ * Electron Main IPC fallback so unknown `ClientCommandDto` domains or missing
+ * required fields are never emitted.
  */
 export function createAppServerIpcRouter(options: {
   readonly docBridge: AppServerDocBridgeAdapter
@@ -370,49 +451,47 @@ export function createAppServerIpcRouter(options: {
         return await options.fallbackIpc.invoke(channel, ...args)
       }
 
-      // A UI-only attachment can coexist with Main's native reader. The Rust
-      // client has no document lease for an inactive workspace. Choose the owner
-      // at admission and keep its Flock, Roost and Today operations together.
-      if (channel.startsWith('nativeWorkspaceMeta.') && options.fallbackIpc.nativeWorkspaceMeta) {
-        const input = args[0] as { workspaceId?: string } | undefined
-        const workspaceId = input?.workspaceId
-        if (workspaceId && channel === 'nativeWorkspaceMeta.available') {
-          const status = (await options.fallbackIpc.invoke('app.getAppServerBridgeStatus')) as {
-            ownership: string
-            hostControlActive: boolean
-          }
-          mainWorkspaces.delete(workspaceId)
-          if (status.ownership === 'attached' && !status.hostControlActive) {
-            const { reply } = await options.docBridge.executeCommand<{
-              reply: { data: { workspaceId: string; activeWorkspace: string | null } }
-            }>({ domain: 'workspace', action: 'status', workspace_id: workspaceId })
-            if (reply.data.workspaceId !== workspaceId)
-              throw new Error('app_server_workspace_mismatch')
-            if (reply.data.activeWorkspace !== workspaceId) {
-              const available = await options.fallbackIpc.invoke(channel, ...args)
-              if (available === true) mainWorkspaces.add(workspaceId)
-              return available
-            }
-          }
-        }
-        if (workspaceId && mainWorkspaces.has(workspaceId)) {
+      if (channel === 'nativeWorkspaceMeta.available') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) {
           return await options.fallbackIpc.invoke(channel, ...args)
         }
+        mainWorkspaces.delete(workspaceId)
+        const { reply } = await options.docBridge.executeCommand<{
+          reply: { data: { workspaceId: string; activeWorkspace: string | null } }
+        }>({ domain: 'workspace', action: 'status', workspace_id: workspaceId })
+        if (reply.data.workspaceId !== workspaceId) {
+          throw new Error('app_server_workspace_mismatch')
+        }
+        const available = await options.fallbackIpc.invoke(channel, ...args)
+        if (
+          options.fallbackIpc.nativeWorkspaceMeta &&
+          reply.data.activeWorkspace !== workspaceId &&
+          available === true
+        ) {
+          mainWorkspaces.add(workspaceId)
+        }
+        return available
       }
 
       if (channel === 'nativeWorkspaceMeta.openDoc') {
         const input = (args[0] ?? {}) as {
           workspaceId?: string
-          docId: string
+          docId?: string
           observationId?: string
           since?: Record<string, number>
+        }
+        const workspaceId = extractWorkspaceIdArg(input)
+        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
+        if (!workspaceId || !docId || mainWorkspaces.has(workspaceId)) {
+          return await options.fallbackIpc.invoke(channel, ...args)
         }
         const queuedUpdates: Uint8Array[] = []
         let snapshotEmitted = false
         const handle = await options.docBridge.openDoc(
           {
-            workspaceId: input.workspaceId,
-            docId: input.docId,
+            workspaceId,
+            docId,
             since: input.since
           },
           (update) => {
@@ -448,13 +527,15 @@ export function createAppServerIpcRouter(options: {
       if (channel === 'nativeWorkspaceMeta.commitDoc') {
         const input = (args[0] ?? {}) as {
           workspaceId?: string
-          docId: string
-          updates: readonly Uint8Array[]
+          docId?: string
+          updates?: readonly Uint8Array[]
         }
-        await options.docBridge.applyLocalUpdate(
-          { workspaceId: input.workspaceId, docId: input.docId },
-          input.updates
-        )
+        const workspaceId = extractWorkspaceIdArg(input)
+        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
+        if (!workspaceId || !docId || !input.updates || mainWorkspaces.has(workspaceId)) {
+          return await options.fallbackIpc.invoke(channel, ...args)
+        }
+        await options.docBridge.applyLocalUpdate({ workspaceId, docId }, input.updates)
         return { ok: true }
       }
 
@@ -469,17 +550,14 @@ export function createAppServerIpcRouter(options: {
         return await options.fallbackIpc.invoke(channel, ...args)
       }
 
-      const [domainRaw, action] = channel.split('.')
-      const payload =
-        args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])
-          ? (args[0] as Record<string, unknown>)
-          : { args }
-      const domain = domainRaw === 'nativeWorkspaceMeta' ? mod : domainRaw!
-      return await options.docBridge.executeCommand({
-        domain,
-        action: action ?? '',
-        ...payload
-      })
+      // All remaining `nativeWorkspaceMeta.*` observation/Flock/Roost/Today helper
+      // channels and the five `e2ee.*` read channels stay on Electron Main IPC
+      // fallback rather than emitting unsupported domains/actions or mismatched
+      // DTOs (`lody-app-server` lacks handlers for `refresh`, `ledgerView`,
+      // `managementState`, and `recentAccountSecurityEvents`, and its
+      // `e2ee/status` returns app-server projection JSON rather than Desktop
+      // `E2eeRuntimeStatus` against a separate custody store).
+      return await options.fallbackIpc.invoke(channel, ...args)
     },
     on: (channel, listener) => {
       if (channel === NATIVE_DOC_IPC_CHANNEL) {
