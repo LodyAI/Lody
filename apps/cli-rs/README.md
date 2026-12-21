@@ -72,7 +72,13 @@ owner access. Session read access covers retained turn diffs and current diffs o
 session-exclusive roots. Shared roots also require machine read access for
 current diffs. Each request and reply fits one frame, including the hex-encoded
 JSON envelope within 256 KiB. A continuation rechecks the caller, root and
-underlying comparison before returning blocks. E2EE v3 Save remains disabled. See the [protocol proposal](../../specs/code-collab-v3.md) for rollout requirements.
+underlying comparison before returning blocks.
+
+The worker advertises Save when the execution journal and receipt ledger are ready. Each
+owner-only save operation uses a signed, encrypted Feature RPC with its own
+execution claim. Upload blocks stay in memory until commit or expiry. The
+daemon rechecks access and the target under the replacement lock. If a reply
+is lost, query the original save ID. See the [protocol](../../specs/code-collab-v3.md).
 
 ### Native mobile reads
 

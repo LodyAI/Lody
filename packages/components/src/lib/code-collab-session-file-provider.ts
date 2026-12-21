@@ -481,7 +481,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     const client = this.v3Runtime?.client;
     return Boolean(
       client?.hasFeature('save') &&
-      (client.getPlane() !== 'streams' || this.role === 'write' || this.role === 'host')
+      (client.getPlane() === 'local' || this.role === 'write' || this.role === 'host')
     );
   }
   get supportsOnDemandQueries(): boolean {
@@ -2360,7 +2360,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     });
     if (
       this.v3Runtime !== startV3 ||
-      (startV3.client.getPlane() === 'streams' &&
+      (startV3.client.getPlane() !== 'local' &&
         (startEpoch !== startV3.client.getContextEpoch() || !this.supportsV3Save))
     ) {
       return unavailable(entry, 'transient-io', 'Code Collab context changed.');
@@ -2667,7 +2667,7 @@ export class CodeCollabSessionFileProvider implements SessionFileProvider {
     });
     if (
       this.v3Runtime !== startV3 ||
-      (startV3.client.getPlane() === 'streams' &&
+      (startV3.client.getPlane() !== 'local' &&
         (startEpoch !== startV3.client.getContextEpoch() || !this.supportsV3Save))
     ) {
       throw new Error('Code Collab context changed.');
