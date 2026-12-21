@@ -96,10 +96,7 @@ import { getDesktopLog } from '../desktop-log'
 import { nativeEngineDaemonEnv } from '../native-engine-switch'
 import { desktopIrohConfig } from './e2ee-iroh-config'
 import { createCliProbeTrace } from '../desktop-log-core'
-import {
-  DESKTOP_HOST_ACCESS_DENIED_MESSAGE,
-  type DesktopExecutionHost
-} from './desktop-execution-host'
+import { desktopHostAccessDeniedMessage, type DesktopExecutionHost } from './desktop-execution-host'
 import { getUserShellEnvCachedLegacy, shouldUseWindowsShell } from './shell-env'
 import { applyProxyEnvFallback, hasProxyEnv, resolveSystemProxyEnvCached } from './system-proxy-env'
 import type { CliOutputEvent, CliRunResult } from '../types'
@@ -1450,7 +1447,7 @@ export class CliService {
           if (this.hostAccessDenied) {
             return {
               status: 'inaccessible' as const,
-              description: DESKTOP_HOST_ACCESS_DENIED_MESSAGE
+              description: desktopHostAccessDeniedMessage()
             }
           }
           if (result.status === 'occupied') {

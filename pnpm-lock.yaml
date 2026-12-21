@@ -778,6 +778,9 @@ importers:
       prettier:
         specifier: ^3.7.4
         version: 3.8.1
+      react-i18next:
+        specifier: ^15.6.0
+        version: 15.7.4(i18next@25.8.4(typescript@5.9.3))(react-dom@19.2.0(react@19.2.0))(react@19.2.0)(typescript@5.9.3)
       semver:
         specifier: ^7.7.4
         version: 7.8.5
