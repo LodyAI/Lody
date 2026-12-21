@@ -3,7 +3,6 @@ import {
   buildAssistantMessageRenderItems,
   type AssistantMessageRenderItem,
 } from './assistant-message-render-items';
-import { shouldCollapseAssistantMessageItem } from './message-copy';
 
 type ToolCallMessage = Extract<MessageContent, { type: 'tool_call' }>;
 type ThoughtMessage = Extract<MessageContent, { type: 'thought' }>;
@@ -130,29 +129,33 @@ export const summarizeAssistantActivity = (
       continue;
     }
     const toolCall = content;
-    const paths = getToolFilePaths(toolCall);
+
     switch (toolCall.kind) {
       case 'execute':
       case 'bash':
         commandCount += 1;
         break;
-      case 'read':
+      case 'read': {
+        const paths = getToolFilePaths(toolCall);
         if (paths.length === 0) {
           readCallsWithoutPaths += 1;
         } else {
           for (const path of paths) readPaths.add(path);
         }
         break;
+      }
       case 'edit':
       case 'write':
       case 'delete':
-      case 'move':
+      case 'move': {
+        const paths = getToolFilePaths(toolCall);
         if (paths.length === 0) {
           editCallsWithoutPaths += 1;
         } else {
           for (const path of paths) editPaths.add(path);
         }
         break;
+      }
       case 'search':
         searchCount += 1;
         break;
@@ -276,21 +279,50 @@ const buildSegmentBlockRanges = (
   return ranges.length > 0 ? ranges : [[0, blocks.length]];
 };
 
-const collectSegmentEntries = (
+/**
+ * Items that are never folded into a turn's work region: attachments the agent
+ * produced, the plan surfaces, the goal marker, and the "Exited Plan Mode"
+ * switch that closes a plan turn.
+ *
+ * ONE list, used for both questions it answers — "does this item fold?" and
+ * "is this item part of the tail that trails the answer?". They were two lists
+ * (the tail one held only `image_group` and `switch_mode`), so a turn ending in
+ * a `file` or a `proposed_plan` found no trailing tail, reported no visible
+ * answer text, and folded the answer itself into "Worked for …". Attachments
+ * now sort BELOW the plan, which puts a `file` last far more often, so the two
+ * lists have to agree.
+ */
+const isNeverCollapsedAssistantItem = (content: MessageContent | undefined): boolean =>
+  content?.type === 'image_group' ||
+  content?.type === 'image' ||
+  content?.type === 'file' ||
+  content?.type === 'plan' ||
+  content?.type === 'goal' ||
+  content?.type === 'proposed_plan' ||
+  // A warning/failure the stream folded back onto its emitting turn trails the
+  // answer the same way an attachment does. Left out, a turn that ends in one
+  // reports no visible answer and folds its own reply into "Worked for …".
+  content?.type === 'system_notice' ||
+  (content?.type === 'tool_call' && content.kind === 'switch_mode');
+
+// Find the final contiguous answer once per segment. An activity group
+// always interrupts text, so its individual entries never need flattening.
+const answerStart = (
   blocks: readonly AssistantTurnRenderBlock[],
   [start, end]: readonly [number, number]
-): AssistantMessageRenderItem[] => {
-  const entries: AssistantMessageRenderItem[] = [];
-  for (let index = start; index < end; index += 1) {
-    const block = blocks[index];
-    if (!block) continue;
-    if (block.kind === 'content') {
-      entries.push(block.entry);
-    } else {
-      entries.push(...block.entries);
-    }
+) => {
+  let index = end;
+  while (index > start) {
+    const block = blocks[index - 1];
+    if (block?.kind !== 'content' || !isNeverCollapsedAssistantItem(block.entry.content)) break;
+    index--;
   }
-  return entries;
+  while (index > start) {
+    const block = blocks[index - 1];
+    if (block?.kind !== 'content' || block.entry.content.type !== 'text') break;
+    index--;
+  }
+  return index;
 };
 
 export const buildAssistantTurnRenderLayout = (
@@ -305,22 +337,10 @@ export const buildAssistantTurnRenderLayout = (
   const segments: AssistantTurnRenderSegment[] = ranges.map((blockRange, segmentIndex) => {
     const key = `segment:${messageId}:${segmentIndex}`;
 
-    const collapsibleItemIndexes = new Set<number>();
-    if (isTurnFinished) {
-      const segmentEntries = collectSegmentEntries(blocks, blockRange);
-      const segmentContents = segmentEntries.map((entry) => entry.content);
-      segmentEntries.forEach((entry, index) => {
-        if (
-          shouldCollapseAssistantMessageItem({
-            content: entry.content,
-            index,
-            items: segmentContents,
-            isTurnFinished,
-          })
-        )
-          collapsibleItemIndexes.add(entry.itemIndex);
-      });
-    }
+    // Keep the last content block visible even when the reply has no final prose.
+    const visibleFrom = isTurnFinished
+      ? Math.min(answerStart(blocks, blockRange), blockRange[1] - 1)
+      : blockRange[0];
     const segmentWorkBlockKeys = new Set<string>();
     let firstWorkBlockIndex = -1;
     for (let index = blockRange[0]; index < blockRange[1]; index += 1) {
@@ -334,7 +354,7 @@ export const buildAssistantTurnRenderLayout = (
       if (
         block.kind !== 'activity_group' &&
         !isLiveCommentary &&
-        !collapsibleItemIndexes.has(block.entry.itemIndex)
+        (index >= visibleFrom || isNeverCollapsedAssistantItem(block.entry.content))
       )
         continue;
       segmentWorkBlockKeys.add(block.key);
@@ -345,6 +365,16 @@ export const buildAssistantTurnRenderLayout = (
     return { key, blockRange, workBlockKeys: segmentWorkBlockKeys, firstWorkBlockIndex };
   });
 
+  const first = segments[0];
+  if (segments.length === 1 && first) {
+    return {
+      blocks,
+      segments,
+      workBlockKeys: first.workBlockKeys,
+      firstWorkBlockIndex: first.firstWorkBlockIndex,
+      entries,
+    };
+  }
   const workBlockKeys = new Set<string>();
   for (const segment of segments) {
     for (const key of segment.workBlockKeys) {

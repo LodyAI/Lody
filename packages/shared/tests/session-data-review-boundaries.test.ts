@@ -59,6 +59,71 @@ it('yields inside a long reply without publishing partial items or losing stream
   }
 });
 
+it('opens one finished command without reading its neighbors and refreshes edited output', async () => {
+  const doc = new LoroDoc();
+  const writer = createHistoryWriter(doc);
+  const command = (toolCallId: string) => ({
+    type: 'tool_call' as const,
+    kind: 'execute' as const,
+    status: 'completed' as const,
+    toolCallId,
+    title: 'Synthetic command',
+    content: [{ type: 'content' as const, content: { type: 'text' as const, text: toolCallId } }],
+  });
+  writer.append({
+    id: 'done',
+    role: 'assistant',
+    timestamp: 'synthetic',
+    finished: true,
+    items: [
+      command('one'),
+      command('two'),
+      ...Array.from({ length: 128 }, () => ({ type: 'text' as const, text: 'answer' })),
+    ],
+  });
+  doc.commit();
+  const data = createLoroSessionData({ doc, sessionId, writer });
+  const turn = doc.getList('history').get(0) as LoroMap;
+  const items = turn.get('items') as LoroList;
+  const first = (items.get(0) as LoroMap).get('content') as LoroList;
+  const second = (items.get(1) as LoroMap).get('content') as LoroList;
+  const reads: string[] = [];
+  const range = LoroList.prototype.getRangeValue;
+  const spy = vi
+    .spyOn(LoroList.prototype, 'getRangeValue')
+    .mockImplementation(function (this: LoroList, from, to) {
+      if ((this.id === items.id && from < 2) || this.id === first.id || this.id === second.id)
+        reads.push(this.id);
+      return range.call(this, from, to);
+    });
+  try {
+    const result = await data.history.readTurnForDisplay('done');
+    if (result.state !== 'ready') throw new Error('missing reply');
+    expect(result.turn.items?.at(-1)).toEqual({ type: 'text', text: 'answer' });
+    expect(reads).toEqual([]);
+    const item = result.turn.items?.[0];
+    if (item?.type !== 'tool_call') throw new Error('missing command');
+    expect(item.content).toEqual(command('one').content);
+    expect(reads).toEqual([first.id]);
+    const before = doc.frontiers();
+    const block = first.get(0) as LoroMap;
+    (block.get('content') as LoroMap).set('text', 'updated');
+    doc.commit();
+    expect(await data.history.readTurnForDisplay('done')).toEqual(data.history.readTurn('done'));
+    expect(item.content).toEqual(command('one').content);
+    doc.checkout(before);
+    expect(await data.history.readTurnForDisplay('done')).toEqual(data.history.readTurn('done'));
+    doc.checkoutToLatest();
+    turn.set('finished', false);
+    doc.commit();
+    expect(await data.history.readTurnForDisplay('done')).toEqual(data.history.readTurn('done'));
+  } finally {
+    spy.mockRestore();
+    data.dispose();
+    doc.free();
+  }
+});
+
 it('keeps unchanged display tool output through streaming and refreshes nested, pending and checkout edits', () => {
   const doc = new LoroDoc();
   const writer = createHistoryWriter(doc);

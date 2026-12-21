@@ -2865,28 +2865,31 @@ export const buildChatVirtualRows = ({
         (segment.workBlockKeys.size > 0 || (isTurnFinished && segmentSubagentTasks.length > 0)) &&
         (!isTurnFinished || hasVisibleFinalContent);
 
-      const workedSearchEntries: { itemIndex: number }[] = [];
-      for (let blockIndex = segmentStart; blockIndex < segmentEnd; blockIndex += 1) {
-        const block = blocks[blockIndex];
-        if (!block || !segment.workBlockKeys.has(block.key)) continue;
-        if (block.kind === 'content') {
-          workedSearchEntries.push(block.entry);
-        } else {
-          workedSearchEntries.push(...block.entries);
-        }
-      }
-      if (isLastSegment) {
-        for (let itemIndex = 0; itemIndex < message.items.length; itemIndex += 1) {
-          if (message.items[itemIndex]?.type === 'subagent_task') {
-            workedSearchEntries.push({ itemIndex });
+      let isWorkedSearchExpanded = false;
+      if (selectionSearchBlockId) {
+        const workedSearchEntries: { itemIndex: number }[] = [];
+        for (let blockIndex = segmentStart; blockIndex < segmentEnd; blockIndex += 1) {
+          const block = blocks[blockIndex];
+          if (!block || !segment.workBlockKeys.has(block.key)) continue;
+          if (block.kind === 'content') {
+            workedSearchEntries.push(block.entry);
+          } else {
+            workedSearchEntries.push(...block.entries);
           }
         }
+        if (isLastSegment) {
+          for (let itemIndex = 0; itemIndex < message.items.length; itemIndex += 1) {
+            if (message.items[itemIndex]?.type === 'subagent_task') {
+              workedSearchEntries.push({ itemIndex });
+            }
+          }
+        }
+        isWorkedSearchExpanded = assistantGroupHasActiveSearch(
+          message.id,
+          workedSearchEntries,
+          selectionSearchBlockId
+        );
       }
-      const isWorkedSearchExpanded = assistantGroupHasActiveSearch(
-        message.id,
-        workedSearchEntries,
-        selectionSearchBlockId
-      );
       const isWorkedGroupExpanded =
         shouldUseWorkedGroup &&
         (isWorkedSearchExpanded ||

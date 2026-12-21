@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { MessageContent, SessionHistoryParsed, SessionId } from '@lody/shared';
-import { getMessageItemPrefix } from '../src/lib/session-chat-search';
+import { getTextContentFromMessageItems } from '../src/components/ai-gui/message-copy';
+import {
+  extractSearchBlocksForMessage,
+  getMessageItemPrefix,
+} from '../src/lib/session-chat-search';
 import { buildChatVirtualRows, type ChatStreamItem } from '../src/components/ai-gui/view';
 import {
   collectStickyWorkGroups,
@@ -118,6 +122,38 @@ describe('Thought visibility', () => {
         },
       ],
     ]);
+
+  it('keeps folded prose searchable and copyable without opening command output', () => {
+    const id = 'deferred';
+    const command: MessageContent = {
+      type: 'tool_call',
+      kind: 'execute',
+      status: 'completed',
+      toolCallId: 'shell',
+      title: 'command',
+    };
+    Object.defineProperty(command, 'content', {
+      enumerable: true,
+      get() {
+        throw new Error('read hidden output');
+      },
+    });
+    const items = [text('Progress'), command, text('Answer'), text('More')];
+    const args = fixture(id, items, true);
+    expect(visibleContents(buildChatVirtualRows(args))).toEqual(items.slice(2));
+    const expanded = buildChatVirtualRows({
+      ...args,
+      selectionLayouts: expansion(id, {}, { [`segment:${id}:0`]: true }),
+    });
+    expect(visibleContents(expanded)).toEqual([items[0], ...items.slice(2)]);
+    expect(
+      extractSearchBlocksForMessage(
+        { id, role: 'assistant', items, timestamp: 'synthetic' },
+        0
+      ).map((b) => b.itemIndex)
+    ).toEqual([0, 2, 3]);
+    expect(getTextContentFromMessageItems(items)).toBe('Progress\n\nAnswer\n\nMore');
+  });
 
   it('keeps one collapsed group and its key when tools and thoughts stream into the turn', () => {
     const id = 'dsh-streaming';

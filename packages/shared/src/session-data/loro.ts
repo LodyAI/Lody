@@ -205,20 +205,73 @@ const displayTurn = (value: unknown, items: unknown[]): SessionTurn | undefined 
   return turn as unknown as SessionTurn;
 };
 
+type DisplaySource = { doc?: LoroDoc };
+
+// Command headers need the kind and status, never the terminal output. Keep the
+// display shape (including enumerable content for explicit copies) and resolve
+// that one field on first use. A cached row must not retain a live document or
+// follow a position to a different tool after a history edit.
+function deferredCommand(source: WeakRef<DisplaySource>, value: unknown) {
+  if (!isContainer(value) || value.kind() !== 'Map') return;
+  const item = value as LoroMap;
+  const fields = item.getShallowValue();
+  if (
+    (fields.kind !== 'execute' && fields.kind !== 'bash') ||
+    fields.status !== 'completed' ||
+    typeof fields.toolCallId !== 'string' ||
+    fields.activityKind !== undefined ||
+    fields.permissionRequest !== undefined ||
+    typeof fields.content !== 'string'
+  )
+    return;
+  const content = item.get('content');
+  if (!isContainer(content) || content.kind() !== 'List') return;
+  // A shallow map represents nested containers by id. Let the regular reader
+  // project commands with other structured fields rather than leaking ids.
+  for (const key of Object.keys(fields)) {
+    const field = fields[key];
+    if (key !== 'content' && typeof field === 'string' && field.startsWith('cid:')) return;
+  }
+  return attachCommandOutput(fields, source, content.id);
+}
+
+function attachCommandOutput(
+  fields: Record<string, unknown>,
+  source: WeakRef<DisplaySource>,
+  contentId: LoroList['id']
+) {
+  let output: unknown;
+  return Object.defineProperty(fields, 'content', {
+    enumerable: true,
+    get() {
+      if (output !== undefined) return output;
+      const container = source.deref()?.doc?.getContainerById(contentId);
+      const list = container as LoroList | undefined;
+      if (list?.kind() !== 'List' || list.isDeleted()) return undefined;
+      const owner = list.parent();
+      if (readField(owner, 'toolCallId') !== fields.toolCallId) return undefined;
+      output = list.getRangeValue(0, list.length);
+      return output;
+    },
+  });
+}
+
 export function createLoroSessionData(options: LoroSessionDataOptions) {
   const { sessionId, doc } = options;
   const writer = options.writer ?? createHistoryWriter(doc);
   const list = doc.getList(HISTORY_ROOT_KEY);
   // Weak, bounded projections reuse unchanged output without retaining evicted bodies.
+  const displaySource: DisplaySource = { doc };
+  const weakSource = new WeakRef(displaySource);
   const displayItems = new Map<string, WeakRef<object>>();
   type DisplayList = {
     value: WeakRef<unknown[]>;
     dirty: Set<number>;
     appended: number;
     loading?: Promise<void>;
+    deferCommands: boolean;
   };
   const displayLists = new Map<string, DisplayList>();
-  let disposed = false;
   const trimDisplayLists = (current: DisplayList) => {
     // Only retain 64 finished projections. In-flight reads own their slots
     // until settled so concurrent readers cannot keep evicting each other.
@@ -238,8 +291,13 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
     displayLists.clear();
   };
   let displayOpCount = doc.opCount();
-  const readDisplayItem = (item: unknown): unknown => {
-    if (readString(readField(item, 'type')) === 'subagent_task')
+  const readDisplayItem = (item: unknown, deferCommands = false): unknown => {
+    const type = readString(readField(item, 'type'));
+    if (deferCommands && type === 'tool_call') {
+      const command = deferredCommand(weakSource, item);
+      if (command) return command;
+    }
+    if (type === 'subagent_task')
       return projectMap(item, {
         run: (run) => (run == null ? run : projectMap(run, { items: latestRunStep })),
       });
@@ -272,9 +330,14 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       };
       for (let i = from; i < end; i++) {
         const item = items.get(i);
-        if (readString(readField(item, 'type')) !== 'subagent_task') continue;
+        const type = readString(readField(item, 'type'));
+        const command =
+          entry.deferCommands && type === 'tool_call'
+            ? deferredCommand(weakSource, item)
+            : undefined;
+        if (!command && type !== 'subagent_task') continue;
         copy(i);
-        next[i] = readDisplayItem(item);
+        next[i] = command ?? readDisplayItem(item);
         start = i + 1;
       }
       copy(end);
@@ -289,27 +352,41 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       }
     }
   };
-  const readDisplayItems = (items: unknown): unknown[] | Promise<void> => {
+  const readDisplayItems = (items: unknown, finished: boolean): unknown[] | Promise<void> => {
     const key = isContainer(items) && items.kind() === 'List' ? items.id : undefined;
+    const length = readLength(items);
+    const large = key !== undefined && length > 128;
+    // A finished turn ending in tool activity may be interrupted and open.
+    const deferCommands =
+      large && finished && readField(listValueAt(items, length - 1), 'type') === 'text';
     const entry = key === undefined ? undefined : displayLists.get(key);
     if (entry?.loading) return entry.loading;
     const previous = entry?.value.deref();
-    if (previous && entry && previous.length + entry.appended === readLength(items)) {
+    if (
+      previous &&
+      entry &&
+      entry.deferCommands === deferCommands &&
+      previous.length + entry.appended === length
+    ) {
       if (entry.dirty.size === 0 && entry.appended === 0) return previous;
       const next = previous.slice();
-      for (const index of entry.dirty) next[index] = readDisplayItem(listValueAt(items, index));
+      for (const index of entry.dirty)
+        next[index] = readDisplayItem(listValueAt(items, index), deferCommands);
       entry.dirty.clear();
       entry.appended = 0;
       entry.value = new WeakRef(next);
       return next;
     }
-    const length = readLength(items);
-    const large = key !== undefined && length > 128;
     const next = large
       ? new Array<unknown>(length)
       : Array.from({ length }, (_, index) => readDisplayItem(listValueAt(items, index)));
     if (key !== undefined) {
-      const fresh: DisplayList = { value: new WeakRef(next), dirty: new Set(), appended: 0 };
+      const fresh: DisplayList = {
+        deferCommands,
+        value: new WeakRef(next),
+        dirty: new Set(),
+        appended: 0,
+      };
       displayLists.set(key, fresh);
       if (large) {
         // Register before yielding so streaming edits use the same dirty-index
@@ -800,7 +877,7 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       return position === undefined ? { state: 'missing' } : readSlot(list, position);
     },
     readTurnForDisplay(turnId: string): SessionTurnRead | Promise<SessionTurnRead> {
-      if (disposed) return { state: 'missing' };
+      if (!displaySource.doc) return { state: 'missing' };
       // Pending writes must invalidate without committing the caller's transaction.
       const opCount = doc.opCount();
       if (opCount !== displayOpCount) {
@@ -810,7 +887,10 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       const position = locate(turnId);
       if (position === undefined) return { state: 'missing' };
       const value = list.get(position);
-      const items = readDisplayItems(readField(value, 'items'));
+      const items = readDisplayItems(
+        readField(value, 'items'),
+        readField(value, 'role') === 'assistant' && readField(value, 'finished') === true
+      );
       // Re-resolve identity, metadata and pending edits after every async read.
       if (items instanceof Promise) return items.then(() => history.readTurnForDisplay(turnId));
       const turn = displayTurn(value, items);
@@ -1045,7 +1125,7 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
   };
 
   const dispose = () => {
-    disposed = true;
+    displaySource.doc = undefined;
     unsubscribeIdentity();
     unsubscribeDirectoryRows();
     clearDisplayCache();

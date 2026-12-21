@@ -68,16 +68,23 @@ export const isRunning = (task: SubagentTask): boolean => {
  */
 export const collectSubagentTasks = (items: readonly MessageContent[]): SubagentTask[] => {
   const byId = new Map<string, SubagentTask>();
-  const commands = new Map<string, string>();
   for (const item of items) {
-    if (item.type === 'tool_call' && item.kind === 'execute') {
-      const block = item.content?.find((content) => content.type === 'terminal_command');
-      if (block) commands.set(item.toolCallId, formatToolCommand(block));
-    }
     if (item.type !== 'subagent_task' || item.skipTranscript) continue;
     byId.set(item.taskId, item);
   }
-  return [...byId.values()].map((task) => {
+  const tasks = [...byId.values()];
+  // Only linked Bash tasks need a command label. Reading every tool's
+  // content here would eagerly open unrelated terminal output.
+  const linked = new Set(tasks.flatMap(task => isBashTask(task) && task.toolUseId ? [task.toolUseId] : []));
+  if (!linked.size) return tasks;
+  const commands = new Map<string, string>();
+  for (const item of items) {
+    if (item.type === 'tool_call' && item.kind === 'execute' && linked.has(item.toolCallId)) {
+      const block = item.content?.find((content) => content.type === 'terminal_command');
+      if (block) commands.set(item.toolCallId, formatToolCommand(block));
+    }
+  }
+  return tasks.map((task) => {
     const command = isBashTask(task) && task.toolUseId ? commands.get(task.toolUseId) : undefined;
     return command ? { ...task, command, history: task.history } : task;
   });

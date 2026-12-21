@@ -303,6 +303,11 @@ states, and the "no output" status).
 
 ## Manual disclosures
 
+Compute the visible answer boundary once per finished segment. Keep prose
+available for search and copy. The local display reader can defer completed
+command output in long replies, so count commands from their headers and
+inspect file paths only for operations whose summaries need them.
+
 Opening or closing a work group, tool group, command detail or terminal detail
 switches the conversation to reading mode and holds the clicked header at its
 screen position. Expanding an inner activity group also records its segment's
