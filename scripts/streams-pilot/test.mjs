@@ -104,3 +104,57 @@ test('a tokyo grant routes physical I/O, never replays an ambiguous write, and r
   assert.equal(calls.at(-1)[0], url);
   selector.reset();
 });
+test('the newest grant decides: a stale cached grant restored later cannot re-enable tokyo', async (t) => {
+  const now = Date.UTC(2027, 0, 1);
+  t.mock.method(Date, 'now', () => now);
+  const selector = routes.streamsRoutes;
+  selector.measure = async (base) => (base === tokyo ? 40 : 400);
+  const calls = [];
+  const client = new StreamsClient({
+    url,
+    fetch: async (target) => {
+      calls.push(String(target));
+      return new Response('ok');
+    },
+  });
+  // Workspace A fetched after the switch went off; workspace B restores a grant
+  // issued earlier, while tokyo was still on.
+  await routes.configureLodyStreamsRoutes({ ...grant(undefined), issuedAtMs: now - 1_000 });
+  await routes.configureLodyStreamsRoutes({ ...grant(['tokyo']), issuedAtMs: now - 60_000 });
+  await selector.refresh();
+  await client.rawFetch(url, { method: 'GET' });
+  assert.equal(calls.at(-1), url);
+  // A newer grant turning the switch on applies to every workspace in the process.
+  await routes.configureLodyStreamsRoutes({ ...grant(['tokyo']), issuedAtMs: now });
+  await selector.refresh();
+  await client.rawFetch(url, { method: 'GET' });
+  assert.equal(calls.at(-1), url.replace(direct, tokyo));
+  selector.reset();
+});
+test('the capability probe and the first socket share one 900 ms startup budget', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2027, 1, 1) });
+  const selector = routes.streamsRoutes;
+  selector.reset();
+  // Tokyo never answers: the race cannot settle before the budget runs out.
+  selector.measure = (base) => (base === tokyo ? new Promise(() => {}) : Promise.resolve(30));
+  // Not awaited: the race itself never settles.
+  void routes.configureLodyStreamsRoutes({
+    ...grant(['tokyo']),
+    expiresAtMs: Date.UTC(2027, 1, 1) + 600_000,
+    issuedAtMs: Date.UTC(2027, 1, 1),
+  });
+  let probed = false;
+  const probe = routes
+    .pilotProbe(async () => new Response(null, { status: 426 }), direct + '/ds/ws')
+    .then(() => (probed = true));
+  t.mock.timers.tick(450);
+  let socketReady = false;
+  const startup = Promise.resolve(routes.pilotStartup(socketUrl)).then(() => (socketReady = true));
+  t.mock.timers.tick(450);
+  await probe;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(probed, true);
+  assert.equal(socketReady, true);
+  await startup;
+  selector.reset();
+});

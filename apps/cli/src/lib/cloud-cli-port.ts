@@ -432,6 +432,7 @@ export function createCloudE2eePort(
     bucketId: z.string().min(1),
     gatewayBaseUrl: z.string().url(),
     shardHostSuffix: z.string().min(1).max(253).optional(),
+    routeCandidates: z.array(z.string().max(32)).max(8).optional(),
     expiresIn: z.number().int().positive().max(900),
     expiresAt: z.number().int().positive(),
   });

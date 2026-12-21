@@ -351,6 +351,7 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
         gatewayBaseUrl: parsed.data.gatewayBaseUrl,
         shardHostSuffix: parsed.data.shardHostSuffix,
         ...(parsed.data.routeCandidates ? { routeCandidates: parsed.data.routeCandidates } : {}),
+        issuedAtMs: started,
       } satisfies CachedLoroStreamsToken;
     });
     if (hydrate) {

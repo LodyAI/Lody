@@ -1595,6 +1595,19 @@ it('accepts https and loopback http content gateway URLs while rejecting remote 
   }
 });
 
+it('keeps the server route switch on an encrypted content grant', async () => {
+  const { network } = fixture(async () => ({
+    token: 'ordinary',
+    bucketId: 'ws-bucket-1',
+    gatewayBaseUrl: 'https://streams.example.test',
+    routeCandidates: ['tokyo'],
+    expiresAt: 1000,
+    expiresIn: 900,
+  }));
+  const grant = await Effect.runPromise(network.contentToken('ab'.repeat(32), {}));
+  expect(grant.routeCandidates).toEqual(['tokyo']);
+});
+
 it('after workspace creation, appendCas then readAfter(-1) consumes inline record 1 with pinned genesis without a history action', async () => {
   const f = await appendOriginal();
   const calls: string[] = [];

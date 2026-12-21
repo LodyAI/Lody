@@ -158,6 +158,7 @@ try {
       '  readonly gatewayBaseUrl?: string;\n' +
       '  readonly routeCandidates?: readonly string[];\n' +
       '  readonly expiresAtMs: number;\n' +
+      '  readonly issuedAtMs?: number;\n' +
       '}): void;\n' +
       marker
   );

@@ -1702,6 +1702,7 @@ it('createCloudE2eePort.createContentTokenProvider parses shardHostSuffix and ne
           bucketId: 'lody-ec',
           gatewayBaseUrl: 'https://streams.example.test',
           shardHostSuffix: 'streams.example.test',
+          routeCandidates: ['tokyo'],
           expiresIn: 480,
           expiresAt: Date.now() + 480_000,
         },
@@ -1743,6 +1744,9 @@ it('createCloudE2eePort.createContentTokenProvider parses shardHostSuffix and ne
     });
     expect(requestedScopes).toEqual([true, undefined]);
     expect(storageMap.size).toBe(0);
+    // The server route switch survives the CLI's content grant parser.
+    const grant = await e2eePort.getContentToken!({ workspaceId: 'ws-e2ee', credential: 'cred-1' });
+    expect(grant.routeCandidates).toEqual(['tokyo']);
   } finally {
     globalThis.fetch = originalFetch;
     if (hadLocalStorage && previousDescriptor) {

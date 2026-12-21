@@ -35,6 +35,10 @@ function watchNetwork() {
 
 // The grant decides, as on iOS: route only while the latest grant for the
 // managed gateway lists `tokyo`. A grant without it withdraws the offer.
+// Every provider in the process shares this selector, and the backend switch
+// is global, so the most recently issued grant wins: a stale grant restored
+// from another workspace's cache must not undo a newer decision.
+let applied;
 export function configureLodyStreamsRoutes(grant) {
   let origin;
   try {
@@ -43,6 +47,9 @@ export function configureLodyStreamsRoutes(grant) {
     return;
   }
   if (managedGatewayFor(origin) !== origin) return;
+  const issued = Number.isFinite(grant.issuedAtMs) ? grant.issuedAtMs : 0;
+  if (applied && issued < applied.issued && Date.now() < applied.expires) return;
+  applied = { issued, expires: grant.expiresAtMs };
   const candidates = Array.isArray(grant.routeCandidates) ? grant.routeCandidates : undefined;
   if (candidates?.includes('tokyo') && !installed) {
     installed = true;
@@ -78,10 +85,19 @@ export function pilotFetch(original, stream) {
   };
 }
 
+// The capability probe and the first socket wait on the same race: share one
+// 900 ms budget instead of granting each stage its own.
+const startupWaits = new WeakMap();
+function waitForStartup(route, decision) {
+  let wait = startupWaits.get(decision);
+  if (!wait) startupWaits.set(decision, (wait = route.waitForStartup(decision)));
+  return wait;
+}
+
 export function pilotStartup(url) {
   const route = pilot(new URL(url));
   const decision = route?.refresh();
-  return decision && route.waitForStartup(decision);
+  return decision && waitForStartup(route, decision);
 }
 
 export function pilotSocket(url, original) {
@@ -100,6 +116,6 @@ export async function pilotProbe(original, input, init) {
   const route = pilot(socket);
   if (!route) return original(input, init);
   const decision = route.refresh();
-  if (decision) await route.waitForStartup(decision);
+  if (decision) await waitForStartup(route, decision);
   return route.fetch(original, target, input, init);
 }

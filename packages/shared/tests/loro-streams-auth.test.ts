@@ -135,6 +135,78 @@ describe('loro streams auth helpers', () => {
     }
   });
 
+  it('a stale grant restored from another workspace cache cannot re-enable a withdrawn route', async () => {
+    const pilot = (await import(
+      /* @vite-ignore */ new URL(
+        '../node_modules/@loro-dev/streams-client/dist/lody-pilot.js',
+        import.meta.url
+      ).href
+    )) as {
+      streamsRoutes: {
+        measure: (base: string) => Promise<number>;
+        refresh(): Promise<void> | undefined;
+        reset(): void;
+      };
+      managedGatewayFor: (origin: string) => string;
+    };
+    const { StreamsClient } = await import('@loro-dev/streams-client');
+    const gateway = pilot.managedGatewayFor('https://write-a.streams-api-x.loro.dev');
+    const tokyo = 'https://tokyo-streams.lody.ai';
+    pilot.streamsRoutes.measure = async (base) => (base === tokyo ? 40 : 400);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.UTC(2027, 0, 1));
+    let routeCandidates: string[] | undefined = ['tokyo'];
+    const fetched: string[] = [];
+    const provider = (workspaceId: string) =>
+      createLoroStreamsTokenProviderLegacy({
+        endpoint: 'https://convex.example.com/api/loro-streams/token',
+        workspaceId,
+        authToken: 'auth',
+        fetchImpl: async () => {
+          fetched.push(workspaceId);
+          return new Response(
+            JSON.stringify({
+              token: workspaceId,
+              expiresIn: 900,
+              gatewayBaseUrl: gateway,
+              routeCandidates,
+            })
+          );
+        },
+      });
+    const sent: string[] = [];
+    const client = new StreamsClient({
+      url: gateway + '/ds/lody/workspace-a:meta',
+      fetch: async (target) => {
+        sent.push(String(target));
+        return new Response('ok');
+      },
+    });
+    const b = provider('workspace-b');
+    try {
+      // B caches a grant while the switch is on; then the switch goes off and A fetches.
+      await b.getToken();
+      b.close?.();
+      vi.setSystemTime(Date.UTC(2027, 0, 1, 0, 1));
+      routeCandidates = undefined;
+      const a = provider('workspace-a');
+      await a.getToken();
+      // A later B process restores its unexpired cached grant (still listing tokyo).
+      const restored = provider('workspace-b');
+      await restored.getToken();
+      expect(fetched).toEqual(['workspace-b', 'workspace-a']);
+      // Let any race the restored grant started finish before sending.
+      await pilot.streamsRoutes.refresh();
+      await client.rawFetch(gateway + '/ds/lody/workspace-a:meta', { method: 'GET' });
+      expect(sent).toEqual([gateway + '/ds/lody/workspace-a:meta']);
+      a.close?.();
+      restored.close?.();
+    } finally {
+      vi.useRealTimers();
+      pilot.streamsRoutes.reset();
+    }
+  });
+
   it('manual invalidate clears a permanent auth rejection so callers can retry', async () => {
     const fetchImpl = vi
       .fn()
