@@ -98,7 +98,13 @@ conversations; off, every registered project under each machine stays listed.
 The selection lives in `selectVisibleLocalProjectSections`
 (`lib/project-group-placement.ts`); multi-repository projects that run anywhere
 sit with the GitHub repositories and stay listed only while they have
-conversations, whatever the switch says. Under `Actions`, `Mark all as read`
+conversations, whatever the switch says. A machine with no registered folder still
+gets a section when repository conversations run on it (a Cloud Machine usually
+does), listing those repositories under its name; `partitionRepoSessionsByMachine`
+files each opener tree by the machine its top row runs on. A machine that has
+registered folders keeps its repository conversations in the shared repository
+section, so the switch never moves a conversation between sections. Under
+`Actions`, `Mark all as read`
 closes the menu, writes a read receipt for every unread row in the current task
 scope across all organize modes (including local projects, woken snoozes, open
 child Tabs, and collapsed groups), and stays disabled while nothing is unread.
