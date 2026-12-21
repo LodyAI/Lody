@@ -1046,3 +1046,373 @@ async fn embedded_agent_subsystem_publishes_daemon_json_control_terminal_and_dat
     drop(state);
     drop(data_dir_lock);
 }
+
+#[cfg(all(unix, feature = "connected"))]
+#[tokio::test]
+async fn embedded_agent_subsystem_connected_cloud_sync_drops_old_runtime_after_disable_and_relogin()
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Minimal mock Convex HTTP server so a real CloudSyncBridge starts and registers.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_cancel = tokio_util::sync::CancellationToken::new();
+    let server_cancel_clone = server_cancel.clone();
+    let server_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = server_cancel_clone.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break };
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 8192];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.contains("validateCliToken") {
+                            r#"{"status":"success","value":{"valid":true,"userId":"user-arc-test","user":{"id":"user-arc-test","email":"arc@test.local","name":"Arc Test"}}}"#
+                        } else if req.contains("listWorkspaces") || req.contains("listForCli") {
+                            r#"{"status":"success","value":{"valid":true,"userId":"user-arc-test","workspaces":[]}}"#
+                        } else {
+                            r#"{"status":"success","value":{"valid":true,"ok":true,"workspaces":[]}}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let locks_dir = data_dir.join("locks");
+    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+        &data_dir,
+        &locks_dir,
+        crate::APP_SERVER_VERSION,
+        lody_app_protocol::APP_PROTOCOL_VERSION,
+    )
+    .expect("app-server lock");
+
+    let host_env = lody_env::HostEnv::from_lookup(|key| match key {
+        "LODY_DATA_DIR" => Some(data_dir.to_string_lossy().into_owned()),
+        "HOME" => Some(tmp.path().to_string_lossy().into_owned()),
+        "LODY_PLATFORM" => Some("cloud".to_string()),
+        "LODY_MCP_HTTP_DISABLED" => Some("1".to_string()),
+        "LODY_AUTH_URL" => Some(base_url.clone()),
+        "LODY_AUTH_SITE_URL" => Some(base_url.clone()),
+        "LODY_SERVER_URL" => Some(base_url.clone()),
+        _ => None,
+    })
+    .expect("host env");
+
+    let cloud_env = lody_backend::CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(base_url.clone()),
+        auth_site_url: Some(base_url.clone()),
+        server_url: Some(base_url.clone()),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let creds = lody_backend::CloudCredentials {
+        token: "lody_cli_arc_cycle_test_token".to_string(),
+        user_id: Some("user-arc-test".to_string()),
+        machine_id: None,
+        machine_name: Some("arc-test-host".to_string()),
+    };
+    let session_cfg =
+        lody_backend::CloudSessionConfig::from_env_and_credentials(&cloud_env, creds, None)
+            .expect("cloud session cfg");
+    let bridge = lody_backend::CloudSyncBridge::from_in_memory_session(
+        cloud_env,
+        session_cfg,
+        None,
+        &data_dir,
+    )
+    .expect("in-memory cloud sync bridge");
+
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let mut cfg = AppServerAssemblyConfig::new(
+        data_dir.clone(),
+        "host-arc-cycle-test".to_string(),
+        None,
+        Arc::clone(&clock),
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = true;
+    cfg.daemon_config.use_storage_lease = true;
+    cfg.daemon_config.storage_lease_mode = StorageLeaseMode::OnlineHost;
+    cfg.daemon_config.host_env = Some(host_env);
+    cfg.daemon_config.remote_sync = Some(bridge);
+
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("assembled server state with connected cloud sync");
+
+    // First daemon runtime: capture a Weak ref and disable.
+    let weak_rt1 = Arc::downgrade(
+        &state
+            .agent_subsystem
+            .active_runtime()
+            .expect("first runtime must be active"),
+    );
+    state
+        .agent_subsystem
+        .disable(AgentSubsystemDisableParams::default(), 1)
+        .await
+        .expect("disable first runtime");
+    // Allow any background runtime tasks to unwind after shutdown.
+    tokio::task::yield_now().await;
+    assert!(
+        weak_rt1.upgrade().is_none(),
+        "old DaemonRuntime must be dropped after disable (Arc cycle leak detected)"
+    );
+
+    // Re-enable (simulating re-login), capture Weak ref, disable and shut down.
+    state
+        .agent_subsystem
+        .enable(AgentSubsystemEnableParams::default(), 2)
+        .await
+        .expect("re-enable runtime");
+    let weak_rt2 = Arc::downgrade(
+        &state
+            .agent_subsystem
+            .active_runtime()
+            .expect("second runtime must be active"),
+    );
+    state.agent_subsystem.shutdown().await;
+    tokio::task::yield_now().await;
+    assert!(
+        weak_rt2.upgrade().is_none(),
+        "second DaemonRuntime must be dropped after shutdown (Arc cycle leak detected)"
+    );
+
+    state.shutdown_storage().await;
+    drop(state);
+    drop(data_dir_lock);
+    server_cancel.cancel();
+    let _ = server_task.await;
+}
+
+#[cfg(all(unix, feature = "connected"))]
+#[tokio::test]
+async fn desktop_host_managed_mode_ignores_disk_credentials_and_uses_target_bound_host_cli_key() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let api_key_create_hits = Arc::new(AtomicUsize::new(0));
+    let create_hits_clone = Arc::clone(&api_key_create_hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server_cancel = tokio_util::sync::CancellationToken::new();
+    let server_cancel_clone = server_cancel.clone();
+    let server_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = server_cancel_clone.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break };
+                    let hits = Arc::clone(&create_hits_clone);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 8192];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let (status, body) = if req.contains("/api/cli/api-key/create") {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            ("500 Internal Server Error", r#"{"error":"rust must not mint permanent keys"}"#)
+                        } else if req.contains("validateCliToken") {
+                            if req.contains("lody_cli_desktop_good") {
+                                ("200 OK", r#"{"status":"success","value":{"valid":true,"userId":"user-desktop","user":{"id":"user-desktop","email":"desktop@test.local","name":"Desktop User"}}}"#)
+                            } else {
+                                ("200 OK", r#"{"status":"success","value":{"valid":false,"reason":"revoked"}}"#)
+                            }
+                        } else if req.contains("listWorkspaces") || req.contains("listForCli") {
+                            ("200 OK", r#"{"status":"success","value":{"valid":true,"userId":"user-desktop","workspaces":[]}}"#)
+                        } else {
+                            ("200 OK", r#"{"status":"success","value":{"valid":true,"ok":true,"workspaces":[]}}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        }
+    });
+
+    struct RecordingHostBridge {
+        requests: Mutex<Vec<(String, String, bool)>>,
+        reply: Mutex<Option<(String, Option<String>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ClientHostBridge for RecordingHostBridge {
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+
+        async fn current_daemon_cli_credential(
+            &self,
+            server_id: &ServerId,
+            target_origin: &str,
+            force_refresh: bool,
+        ) -> PortResult<Option<(String, Option<String>)>> {
+            self.requests.lock().push((
+                server_id.as_str().to_string(),
+                target_origin.to_string(),
+                force_refresh,
+            ));
+            Ok(self.reply.lock().clone())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    // Seed an on-disk credentials.json belonging to ANOTHER account.
+    std::fs::write(
+        data_dir.join("credentials.json"),
+        serde_json::json!({
+            "version": 3,
+            "accessToken": "lody_cli_foreign_disk_key",
+            "user": { "id": "user-foreign-on-disk", "email": "foreign@test.local" },
+            "machine": { "machineId": "m-foreign", "machineName": "foreign" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let locks_dir = data_dir.join("locks");
+    let data_dir_lock = crate::lock::DataDirLock::try_acquire_with_locks_dir(
+        &data_dir,
+        &locks_dir,
+        crate::APP_SERVER_VERSION,
+        lody_app_protocol::APP_PROTOCOL_VERSION,
+    )
+    .expect("app-server lock");
+
+    let host_env = lody_env::HostEnv::from_lookup(|key| match key {
+        "LODY_DATA_DIR" => Some(data_dir.to_string_lossy().into_owned()),
+        "HOME" => Some(tmp.path().to_string_lossy().into_owned()),
+        "LODY_PLATFORM" => Some("cloud".to_string()),
+        "LODY_MCP_HTTP_DISABLED" => Some("1".to_string()),
+        "LODY_AUTH_URL" => Some(base_url.clone()),
+        "LODY_AUTH_SITE_URL" => Some(base_url.clone()),
+        "LODY_SERVER_URL" => Some(base_url.clone()),
+        _ => None,
+    })
+    .expect("host env");
+
+    let recording_host = Arc::new(RecordingHostBridge {
+        requests: Mutex::new(Vec::new()),
+        reply: Mutex::new(None),
+    });
+
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let mut cfg = AppServerAssemblyConfig::new(
+        data_dir.clone(),
+        "host-desktop-managed-test".to_string(),
+        None,
+        Arc::clone(&clock),
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = false;
+    cfg.desktop_host_managed = true;
+    cfg.daemon_config.desktop_host_managed = true;
+    cfg.daemon_config.use_storage_lease = true;
+    cfg.daemon_config.storage_lease_mode = StorageLeaseMode::OnlineHost;
+    cfg.daemon_config.host_env = Some(host_env);
+    cfg.daemon_config.host_bridge = Some(Arc::clone(&recording_host) as Arc<dyn ClientHostBridge>);
+
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("assembled server state");
+
+    // 1. Deferred startup: agentSubsystem must NOT be enabled before DesktopHost calls enable.
+    assert!(!state.agent_subsystem.is_enabled());
+    assert!(!data_dir.join("run").join("daemon.json").exists());
+
+    // 2. DesktopHost denies token (e.g. target mismatch or signed out):
+    //    MUST NOT load foreign credentials.json from disk; cloud_sync_active=false, local IPC still works.
+    let local_only = state
+        .agent_subsystem
+        .enable(AgentSubsystemEnableParams::default(), 1)
+        .await
+        .expect("enable local-only");
+    assert!(local_only.enabled);
+    assert!(!local_only.cloud_sync_active);
+    assert!(data_dir.join("run").join("daemon.json").exists());
+    assert_eq!(
+        recording_host.requests.lock().as_slice(),
+        &[("lody-cloud".to_string(), base_url.clone(), false)]
+    );
+
+    // 3. DesktopHost supplies its target-bound CLI key -> cloud_sync_active=true, zero /api/cli/api-key/create calls from Rust.
+    state
+        .agent_subsystem
+        .disable(AgentSubsystemDisableParams::default(), 2)
+        .await
+        .expect("disable");
+    *recording_host.reply.lock() = Some((
+        "lody_cli_desktop_good".to_string(),
+        Some("user-desktop".to_string()),
+    ));
+    let connected = state
+        .agent_subsystem
+        .enable(AgentSubsystemEnableParams::default(), 3)
+        .await
+        .expect("enable connected");
+    assert!(connected.enabled);
+    assert!(connected.cloud_sync_active);
+    assert_eq!(api_key_create_hits.load(Ordering::SeqCst), 0);
+
+    state.agent_subsystem.shutdown().await;
+    state.shutdown_storage().await;
+    drop(state);
+    drop(data_dir_lock);
+    server_cancel.cancel();
+    let _ = server_task.await;
+}
+
+#[test]
+fn cli_defer_agent_subsystem_flag_defaults_false_for_standalone_and_parses_for_electron() {
+    use clap::Parser;
+    let standalone = crate::cli::AppServerCli::parse_from(["lody-app-server", "serve"]);
+    match standalone.command {
+        crate::cli::AppServerCommand::Serve {
+            defer_agent_subsystem,
+            ..
+        } => assert!(!defer_agent_subsystem),
+        _ => panic!("expected Serve"),
+    }
+    let electron = crate::cli::AppServerCli::parse_from([
+        "lody-app-server",
+        "serve",
+        "--host-secret-stdin",
+        "--defer-agent-subsystem",
+    ]);
+    match electron.command {
+        crate::cli::AppServerCommand::Serve {
+            host_secret_stdin,
+            defer_agent_subsystem,
+            ..
+        } => {
+            assert!(host_secret_stdin);
+            assert!(defer_agent_subsystem);
+        }
+        _ => panic!("expected Serve"),
+    }
+}

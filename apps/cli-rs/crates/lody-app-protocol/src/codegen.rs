@@ -689,10 +689,13 @@ export interface HostPasskeyAssertResult {{
 export interface HostAuthTokenParams {{
   serverId: string;
   forceRefresh?: boolean;
+  targetOrigin?: string;
+  credentialKind?: string;
 }}
 
 export interface HostAuthTokenResult {{
   token?: string;
+  userId?: string;
   expiresAtEpochMs?: number;
 }}
 

@@ -312,25 +312,30 @@ export function startApplication(
         forceEnable: process.env.LODY_ELECTRON_ENABLE_UPDATER === '1'
       })
     })
+    const trustedAuthUrl =
+      selfhost?.VITE_CONVEX_DEPLOY_URL ?? import.meta.env.VITE_CONVEX_DEPLOY_URL
+    const trustedAuthSiteUrl =
+      selfhost?.VITE_CONVEX_SITE_URL ?? import.meta.env.VITE_CONVEX_SITE_URL ?? trustedAuthUrl
+    const trustedServerUrl = selfhost?.VITE_SERVER_URL ?? import.meta.env.VITE_SERVER_URL
     const appServerRuntime = new AppServerRuntime({
       authService,
       selfhostOrigin: selfhost?.VITE_CONVEX_DEPLOY_URL,
-      spawnEnvOverrides:
-        isLocalPlatform() || selfhost
-          ? { LODY_PLATFORM: mainPlatformKind }
-          : {
-              LODY_PLATFORM: mainPlatformKind,
-              ...(import.meta.env.VITE_CONVEX_DEPLOY_URL
-                ? { LODY_AUTH_URL: import.meta.env.VITE_CONVEX_DEPLOY_URL }
-                : {}),
-              ...(import.meta.env.VITE_CONVEX_SITE_URL
-                ? { LODY_AUTH_SITE_URL: import.meta.env.VITE_CONVEX_SITE_URL }
-                : {}),
-              ...(import.meta.env.VITE_SERVER_URL
-                ? { LODY_SERVER_URL: import.meta.env.VITE_SERVER_URL }
-                : {}),
-              LODY_LORO_STREAMS_WS_ENABLED: import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
-            },
+      ...(isLocalPlatform()
+        ? {}
+        : {
+            authSiteOrigin: trustedAuthSiteUrl,
+            controlApiOrigin: trustedAuthUrl
+          }),
+      getLocalAgentAutoStartEnabled: () => cliService.getCliAutoStartEnabled(),
+      spawnEnvOverrides: isLocalPlatform()
+        ? { LODY_PLATFORM: mainPlatformKind }
+        : {
+            LODY_PLATFORM: mainPlatformKind,
+            ...(trustedAuthUrl ? { LODY_AUTH_URL: trustedAuthUrl } : {}),
+            ...(trustedAuthSiteUrl ? { LODY_AUTH_SITE_URL: trustedAuthSiteUrl } : {}),
+            ...(trustedServerUrl ? { LODY_SERVER_URL: trustedServerUrl } : {}),
+            LODY_LORO_STREAMS_WS_ENABLED: import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
+          },
       getCutoverSwitch: () => appServerCutover,
       onAgentSubsystemStateChanged: () => {
         cliService.syncExternalCliState()

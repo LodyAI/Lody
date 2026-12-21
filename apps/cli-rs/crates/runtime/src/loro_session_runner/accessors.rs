@@ -390,6 +390,10 @@ impl LoroSessionRunner {
         *self.push_sink.write() = Some(sink);
     }
 
+    pub(crate) fn clear_push_sink(&self) {
+        *self.push_sink.write() = None;
+    }
+
     pub(crate) fn set_roost_mutated_callback(&self, cb: RoostMutatedCallback) {
         *self.roost_mutated.write() = Some(cb);
     }

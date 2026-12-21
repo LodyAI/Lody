@@ -2326,7 +2326,7 @@ async fn serve_local_daemon_inner(
         let started_remote =
             if let (Some(bridge), Some(boot)) = (remote_sync, remote_start_bootstrap) {
                 let local_sink: Arc<dyn DataPlanePushSink> = Arc::new(broadcaster.clone());
-                let svc_for_remote = Arc::clone(&service);
+                let svc_for_remote = Arc::downgrade(&service);
                 let host = lody_env::HostEnv::from_process()
                     .map(|env| env.agent_spawn_env(Path::new("npx"), None))
                     .unwrap_or_default();
@@ -2335,7 +2335,7 @@ async fn serve_local_daemon_inner(
                 let controls = Arc::downgrade(&service);
                 let provider_check = crate::machine_rpc_ops::build_remote_provider_check(
                     tokio::runtime::Handle::current(),
-                    Arc::clone(&service),
+                    Arc::downgrade(&service),
                     data_dir.to_path_buf(),
                     home_dir.to_string_lossy().into_owned(),
                     machine_id.clone(),
@@ -2404,7 +2404,9 @@ async fn serve_local_daemon_inner(
                     sync_port: sync_port_for_remote,
                     local_push_sink: local_sink,
                     room_changed_notifier: Arc::new(move |ws, room| {
-                        svc_for_remote.notify_data_plane_room_changed(ws, room);
+                        if let Some(svc) = svc_for_remote.upgrade() {
+                            svc.notify_data_plane_room_changed(ws, room);
+                        }
                     }),
                     machine_monitor_sampler: service.machine_monitor_sampler(),
                     clock: service.clock(),

@@ -561,6 +561,7 @@ async fn desktop_host_single_master_epoch_preemption_and_reverse_kek_passkey_aut
             .auth_token(HostAuthTokenParams {
                 server_id: "lody-cloud".to_string(),
                 force_refresh: false,
+                ..Default::default()
             })
             .await
             .expect("auth_token");
@@ -1534,6 +1535,7 @@ async fn reverse_rpc_timeout_and_host_secret_stdin_uds_subprocess() {
         .auth_token(HostAuthTokenParams {
             server_id: "lody-cloud".to_string(),
             force_refresh: true,
+            ..Default::default()
         })
         .await
         .expect_err("expected reverse RPC timeout");

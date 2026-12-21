@@ -60,6 +60,7 @@ export interface DaemonStatusResult {
   activeWorkspaceId?: string
   pid?: number
   machineId?: string
+  cloudSyncActive?: boolean
 }
 
 export interface ServerShutdownParams {
@@ -103,6 +104,7 @@ export interface AppServerHostControlOptions {
   requestTimeoutMs?: number
   createSocket?: (endpoint: string) => BridgeSocket
   onPreempted?: (notice: HostPreemptedNotification) => void
+  onDisconnected?: (reason: string) => void
   onRequest?: HostControlFallbackRequestHandler
   requestHandlers?: Readonly<Record<string, HostControlRequestHandler>>
 }
@@ -144,6 +146,7 @@ export class AppServerHostControl {
   private readonly requestTimeoutMs: number
   private readonly createSocket?: (endpoint: string) => BridgeSocket
   private readonly onPreempted?: (notice: HostPreemptedNotification) => void
+  private readonly onDisconnected?: (reason: string) => void
   private readonly requestHandlers = new Map<string, HostControlRequestHandler>()
   private fallbackRequestHandler: HostControlFallbackRequestHandler | null
 
@@ -155,22 +158,46 @@ export class AppServerHostControl {
   readonly agentSubsystem = {
     enable: async (params: DaemonStartParams = {}): Promise<DaemonStatusResult> => {
       const daemon = await this.request<DaemonStatusResult>(METHOD_DAEMON_START, params)
-      const agent = await this.request<{ enabled: boolean; machineId?: string; state?: string }>(
-        'agentSubsystem/enable',
-        params
-      )
+      const agent = await this.request<{
+        enabled: boolean
+        machineId?: string
+        state?: string
+        cloudSyncActive?: boolean
+      }>('agentSubsystem/enable', params)
       if (!agent.enabled) throw new Error('app_server_agent_subsystem_disabled')
       return {
         ...daemon,
         ...(typeof agent.machineId === 'string' && agent.machineId.length > 0
           ? { machineId: agent.machineId }
+          : {}),
+        ...(typeof agent.cloudSyncActive === 'boolean'
+          ? { cloudSyncActive: agent.cloudSyncActive }
           : {})
       }
     },
     disable: (params: DaemonStopParams = {}): Promise<DaemonStopResult> =>
       this.request<DaemonStopResult>(METHOD_DAEMON_STOP, params),
-    status: (): Promise<DaemonStatusResult> =>
-      this.request<DaemonStatusResult>(METHOD_DAEMON_STATUS, {}),
+    status: async (): Promise<DaemonStatusResult> => {
+      const daemon = await this.request<DaemonStatusResult>(METHOD_DAEMON_STATUS, {})
+      try {
+        const agent = await this.request<{
+          enabled: boolean
+          machineId?: string
+          cloudSyncActive?: boolean
+        }>('agentSubsystem/status', {})
+        return {
+          ...daemon,
+          ...(typeof agent.machineId === 'string' && agent.machineId.length > 0
+            ? { machineId: agent.machineId }
+            : {}),
+          ...(typeof agent.cloudSyncActive === 'boolean'
+            ? { cloudSyncActive: agent.cloudSyncActive }
+            : {})
+        }
+      } catch {
+        return daemon
+      }
+    },
     setEnabled: (
       enabled: boolean,
       options?: DaemonStartParams & DaemonStopParams
@@ -198,6 +225,7 @@ export class AppServerHostControl {
     this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000
     this.createSocket = options.createSocket
     this.onPreempted = options.onPreempted
+    this.onDisconnected = options.onDisconnected
     this.fallbackRequestHandler = options.onRequest ?? null
     if (options.requestHandlers) {
       for (const [method, handler] of Object.entries(options.requestHandlers)) {
@@ -208,6 +236,12 @@ export class AppServerHostControl {
 
   get isPreempted(): boolean {
     return this.preemptedNotice !== null
+  }
+
+  get isConnected(): boolean {
+    return Boolean(
+      this.connection && !this.connection.closed && !this.closed && !this.preemptedNotice
+    )
   }
 
   get preemptedInfo(): HostPreemptedNotification | null {
@@ -294,6 +328,9 @@ export class AppServerHostControl {
           if (this.connection === conn) {
             this.connection = null
             this.connectPromise = null
+            if (!this.closed && !this.preemptedNotice) {
+              this.onDisconnected?.('host_control_disconnected')
+            }
           }
         })
         this.connection = conn

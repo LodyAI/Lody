@@ -35,7 +35,10 @@ import {
   type ServerShutdownParams,
   type ServerShutdownResult
 } from './app-server-host-control'
-import { createHostRequestHandlers } from './app-server-host-handlers'
+import {
+  createHostRequestHandlers,
+  revokeDesktopDaemonCredential
+} from './app-server-host-handlers'
 import { onNativeBridgeEpochEvent } from './native-encrypted-workspaces'
 
 export type AppServerOwnership = 'none' | 'spawned' | 'attached'
@@ -82,6 +85,7 @@ export interface BridgeManagerLike {
 
 export interface HostControlLike {
   readonly isPreempted?: boolean
+  readonly isConnected?: boolean
   readonly agentSubsystem: {
     setEnabled(
       enabled: boolean,
@@ -116,7 +120,11 @@ export interface AppServerRuntimeOptions {
   readonly shutdownHandoffTimeoutMs?: number
   readonly spawnReadyTimeoutMs?: number
   readonly selfhostOrigin?: string
+  readonly authSiteOrigin?: string
+  readonly controlApiOrigin?: string
+  readonly fetchFn?: typeof fetch
   readonly spawnEnvOverrides?: NodeJS.ProcessEnv
+  readonly getLocalAgentAutoStartEnabled?: () => boolean
   readonly authService?: AuthIdentitySource
   readonly isLocalPlatform?: () => boolean
   readonly readLocalAccountScope?: () => Promise<{ accountId: string; workspaceIds: string[] }>
@@ -229,7 +237,11 @@ export class AppServerRuntime {
   private readonly shutdownHandoffTimeoutMs: number
   private readonly spawnReadyTimeoutMs: number
   private readonly selfhostOrigin?: string
+  private readonly authSiteOrigin?: string
+  private readonly controlApiOrigin?: string
+  private readonly fetchFn?: typeof fetch
   private readonly spawnEnvOverrides?: NodeJS.ProcessEnv
+  private readonly getLocalAgentAutoStartEnabled: () => boolean
   private readonly authService?: AuthIdentitySource
   private readonly checkLocalPlatform: () => boolean
   private readonly readLocalAccountScope: () => Promise<{
@@ -279,8 +291,12 @@ export class AppServerRuntime {
   private daemonPid: number | null = null
   private agentSubsystemPhase: ElectronCliState['phase'] = 'stopped'
   private agentSubsystemMachineId: string | null = null
+  private agentSubsystemCloudSyncActive = false
   private agentSubsystemMessage: string | undefined = undefined
   private agentSubsystemUpdatedAtMs = Date.now()
+  private agentControlGeneration = 0
+  private agentControlQueue: Promise<void> = Promise.resolve()
+  private activeDataDir: string | null = null
   private activeAgentTurns: number | null = null
   private runningServerVersion: string | null = null
   private targetServerVersion: string | null = null
@@ -296,9 +312,21 @@ export class AppServerRuntime {
       (async ({ binaryPath, dataDir }) => {
         const hostSecret = randomBytes(32).toString('hex')
         const spawnEnv: NodeJS.ProcessEnv = { ...process.env }
+        // Strip inherited platform/endpoint overrides so untrusted shell vars cannot
+        // redirect lody-app-server away from Electron's logged-in target.
+        for (const key of [
+          'LODY_PLATFORM',
+          'LODY_AUTH_URL',
+          'LODY_AUTH_SITE_URL',
+          'LODY_SERVER_URL',
+          'SITE_URL',
+          'LODY_LORO_STREAMS_BASE_URL'
+        ]) {
+          delete spawnEnv[key]
+        }
         if (this.spawnEnvOverrides) {
           for (const [key, value] of Object.entries(this.spawnEnvOverrides)) {
-            if (!spawnEnv[key] && value !== undefined) {
+            if (value !== undefined) {
               spawnEnv[key] = value
             }
           }
@@ -308,7 +336,12 @@ export class AppServerRuntime {
         }
         const handle = startProcessLegacy({
           command: binaryPath,
-          args: ['serve', '--host-secret-stdin', ...(dataDir ? ['--data-dir', dataDir] : [])],
+          args: [
+            'serve',
+            '--host-secret-stdin',
+            '--defer-agent-subsystem',
+            ...(dataDir ? ['--data-dir', dataDir] : [])
+          ],
           options: {
             env: spawnEnv,
             stdio: ['pipe', 'ignore', 'ignore'],
@@ -316,10 +349,7 @@ export class AppServerRuntime {
           },
           processGroup: true
         })
-        // A competing owner may close stdin before discovery completes.
-        handle.child.stdin!.on('error', () => {})
-        handle.child.stdin!.end(hostSecret + '\n')
-        return {
+        const spawnedHandle: SpawnedAppServerHandle = {
           hostSecret,
           pid: handle.child.pid,
           stop: async () => {
@@ -328,6 +358,14 @@ export class AppServerRuntime {
               .catch(() => {})
           }
         }
+        handle.child.once('exit', (code, signal) => {
+          if (this.spawnedServer !== spawnedHandle || !this.active) return
+          this.markAgentSubsystemOffline(`app_server_exited:${signal ?? code ?? 'unknown'}`)
+        })
+        // A competing owner may close stdin before discovery completes.
+        handle.child.stdin!.on('error', () => {})
+        handle.child.stdin!.end(hostSecret + '\n')
+        return spawnedHandle
       })
     this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive
     this.waitForServerExitFn = options.waitForServerExit
@@ -335,7 +373,11 @@ export class AppServerRuntime {
     this.shutdownHandoffTimeoutMs = options.shutdownHandoffTimeoutMs ?? 5_000
     this.spawnReadyTimeoutMs = options.spawnReadyTimeoutMs ?? 10_000
     this.selfhostOrigin = options.selfhostOrigin
+    this.authSiteOrigin = options.authSiteOrigin
+    this.controlApiOrigin = options.controlApiOrigin
+    this.fetchFn = options.fetchFn
     this.spawnEnvOverrides = options.spawnEnvOverrides
+    this.getLocalAgentAutoStartEnabled = options.getLocalAgentAutoStartEnabled ?? (() => true)
     this.authService = options.authService
     this.checkLocalPlatform = options.isLocalPlatform ?? isLocalPlatform
     this.readLocalAccountScope =
@@ -422,52 +464,141 @@ export class AppServerRuntime {
     return await this.startPromise
   }
 
-  /** Join pending discovery. An active host restarts a running embedded daemon so it can pick up the fresh auth session via `host/auth-token`. */
-  async onAuthenticated(cli: { restartAutoStart(): Promise<unknown> }): Promise<void> {
+  /**
+   * Join pending discovery. An active host follows the latest auto-start setting:
+   * refreshes auth if running, starts if stopped, and cancels if a newer user
+   * toggle supersedes it.
+   */
+  async onAuthenticated(cli: {
+    restartAutoStart(): Promise<unknown>
+    getCliAutoStartEnabled?(): boolean
+  }): Promise<void> {
     if (this.getCutoverSwitch().enabled) {
       const generation = this.startGeneration
       if (this.startPromise) await this.startPromise.catch(() => false)
       if (generation !== this.startGeneration) return
       if (this.isHostControlActive) {
-        if (this.agentSubsystemPhase === 'running' || this.agentSubsystemPhase === 'starting') {
-          await this.setAgentSubsystemEnabled(false).catch((error) => {
-            this.logWarn('[app-server-runtime] failed to stop embedded agent on auth', error)
+        const readAutoStart = () =>
+          cli.getCliAutoStartEnabled
+            ? cli.getCliAutoStartEnabled()
+            : this.getLocalAgentAutoStartEnabled()
+        const opGen = ++this.agentControlGeneration
+        await this.enqueueAgentControl(async () => {
+          if (
+            opGen !== this.agentControlGeneration ||
+            generation !== this.startGeneration ||
+            !this.isHostControlActive
+          ) {
+            return
+          }
+          if (!readAutoStart()) return
+          if (this.agentSubsystemPhase === 'running' || this.agentSubsystemPhase === 'starting') {
+            await this.runAgentSubsystemToggle(false).catch((error) => {
+              this.logWarn('[app-server-runtime] failed to stop embedded agent on auth', error)
+            })
+          }
+          if (
+            opGen !== this.agentControlGeneration ||
+            generation !== this.startGeneration ||
+            !this.isHostControlActive ||
+            !readAutoStart()
+          ) {
+            return
+          }
+          await this.runAgentSubsystemToggle(true).catch((error) => {
+            this.logWarn('[app-server-runtime] failed to start embedded agent on auth', error)
           })
-          if (generation !== this.startGeneration || !this.isHostControlActive) return
-          await this.setAgentSubsystemEnabled(true).catch((error) => {
-            this.logWarn('[app-server-runtime] failed to restart embedded agent on auth', error)
-          })
-        }
+        })
         return
       }
     }
     await cli.restartAutoStart()
   }
 
+  /**
+   * Revokes any safeStorage-sealed daemon CLI credential for the active account
+   * (while the session token is still valid) and stops the embedded agent
+   * subsystem so the signed-out account's cloud sync halts immediately.
+   */
+  async prepareSignOut(): Promise<void> {
+    const dataDir = this.activeDataDir ?? this.discoverEndpoint().dataDir
+    if (dataDir && !this.checkLocalPlatform() && this.authService) {
+      await revokeDesktopDaemonCredential({
+        dataDir,
+        packaged: app.isPackaged,
+        devCustody: process.env.LODY_E2E === '1' && process.env.LODY_E2EE_DEV_CUSTODY === '1',
+        safeStorage,
+        authService: this.authService,
+        selfhostOrigin: this.selfhostOrigin,
+        authSiteOrigin: this.authSiteOrigin,
+        controlApiOrigin: this.controlApiOrigin,
+        ...(this.fetchFn ? { fetchFn: this.fetchFn } : {})
+      }).catch((error) => {
+        this.logWarn('[app-server-runtime] failed to revoke daemon credential on sign-out', error)
+      })
+    }
+    if (this.isHostControlActive) {
+      await this.setAgentSubsystemEnabled(false).catch((error) => {
+        this.logWarn('[app-server-runtime] failed to stop embedded agent on sign-out', error)
+      })
+    }
+  }
+
+  private markAgentSubsystemOffline(reason: string): void {
+    this.agentSubsystemPhase = 'offline'
+    this.agentSubsystemCloudSyncActive = false
+    this.agentSubsystemMachineId = null
+    this.daemonPid = null
+    this.agentSubsystemMessage = reason
+    this.agentSubsystemUpdatedAtMs = Date.now()
+    this.onAgentSubsystemStateChanged?.()
+  }
+
+  private enqueueAgentControl<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.agentControlQueue.then(task, task)
+    this.agentControlQueue = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
+  }
+
   private buildHostControlInstance(
     discovery: Extract<AppServerDesktopDiscoveryResult, { status: 'ready' }>
   ): HostControlLike | null {
     if (!discovery.hostSecret) return null
-    return this.createHostControl({
+    this.activeDataDir = discovery.dataDir
+    const hostOptions = {
+      dataDir: discovery.dataDir,
+      packaged: app.isPackaged,
+      devCustody: process.env.LODY_E2E === '1' && process.env.LODY_E2EE_DEV_CUSTODY === '1',
+      safeStorage,
+      authService: this.checkLocalPlatform() ? undefined : this.authService,
+      selfhostOrigin: this.selfhostOrigin,
+      authSiteOrigin: this.authSiteOrigin,
+      controlApiOrigin: this.controlApiOrigin,
+      ...(this.fetchFn ? { fetchFn: this.fetchFn } : {})
+    }
+    let createdHost: HostControlLike | null = null
+    createdHost = this.createHostControl({
       endpoint: discovery.ipcPath,
       hostSecret: discovery.hostSecret,
       ...(this.onHostRequest ? { onRequest: this.onHostRequest } : {}),
       requestHandlers: {
-        ...createHostRequestHandlers({
-          dataDir: discovery.dataDir,
-          packaged: app.isPackaged,
-          devCustody: process.env.LODY_E2E === '1' && process.env.LODY_E2EE_DEV_CUSTODY === '1',
-          safeStorage,
-          authService: this.checkLocalPlatform() ? undefined : this.authService,
-          selfhostOrigin: this.selfhostOrigin
-        }),
+        ...createHostRequestHandlers(hostOptions),
         ...this.hostRequestHandlers
+      },
+      onDisconnected: (reason) => {
+        if (this.hostControl !== createdHost || !this.active) return
+        this.logWarn('[app-server-runtime] DesktopHost disconnected', { reason })
+        this.markAgentSubsystemOffline(reason)
       },
       onPreempted: (notice) => {
         this.hostPreempted = true
         this.upgradeState = 'preempted'
         this.upgradeMessage = `DesktopHost preempted: ${notice.reason}`
         this.agentSubsystemPhase = 'stopped'
+        this.agentSubsystemCloudSyncActive = false
         this.agentSubsystemMachineId = null
         this.agentSubsystemMessage = this.upgradeMessage
         this.agentSubsystemUpdatedAtMs = Date.now()
@@ -477,6 +608,7 @@ export class AppServerRuntime {
         this.bumpAccessFence('account', `host_preempted:${notice.reason}`)
       }
     })
+    return createdHost
   }
 
   private async waitForOldServerExit(pid: number | undefined, timeoutMs: number): Promise<boolean> {
@@ -781,7 +913,13 @@ export class AppServerRuntime {
     readonly localAgentEnabled: boolean
     readonly preventSleepEnabled: boolean
   }): ElectronCliState {
-    const phase = this.isHostControlActive ? this.agentSubsystemPhase : 'stopped'
+    const hostDisconnected = this.hostControl?.isConnected === false
+    let phase: ElectronCliState['phase'] = this.isHostControlActive
+      ? this.agentSubsystemPhase
+      : 'stopped'
+    if (hostDisconnected && (phase === 'running' || phase === 'starting')) {
+      phase = 'offline'
+    }
     const desiredState: 'running' | 'stopped' = options.localAgentEnabled ? 'running' : 'stopped'
     const base: ElectronCliState = {
       phase,
@@ -798,13 +936,22 @@ export class AppServerRuntime {
         runtimeOwnership: 'owned'
       }
     }
+    if (phase === 'offline') {
+      return {
+        ...base,
+        connectivity: 'offline',
+        runtimeOwnership: 'owned'
+      }
+    }
     if (phase === 'running') {
       const pid = this.daemonPid ?? this.spawnedServer?.pid ?? process.pid
+      const connectivity =
+        this.checkLocalPlatform() || this.agentSubsystemCloudSyncActive ? 'online' : 'offline'
       const runtime: CliRuntimeState = {
         schemaVersion: 1,
         phase: 'running',
         startupStage: 'ready',
-        connectivity: 'online',
+        connectivity,
         ...(this.agentSubsystemMachineId ? { machineId: this.agentSubsystemMachineId } : {}),
         pid,
         updatedAtMs: this.agentSubsystemUpdatedAtMs,
@@ -822,7 +969,7 @@ export class AppServerRuntime {
       return {
         ...base,
         startupStage: 'ready',
-        connectivity: 'online',
+        connectivity,
         runtimeOwnership: 'owned',
         runtime
       }
@@ -830,12 +977,7 @@ export class AppServerRuntime {
     return base
   }
 
-  /**
-   * Toggles the `lody-daemon` subsystem inside `lody-app-server` via Main-only
-   * `AppServerHostControl`. Returns `null` when `DesktopHost` control is not
-   * active so callers fall back to legacy `CliService`.
-   */
-  async setAgentSubsystemEnabled(
+  private async runAgentSubsystemToggle(
     enabled: boolean,
     options?: DaemonStartParams & DaemonStopParams
   ): Promise<DaemonStatusResult | DaemonStopResult | null> {
@@ -856,10 +998,15 @@ export class AppServerRuntime {
             typeof result.machineId === 'string' && result.machineId.length > 0
               ? result.machineId
               : this.agentSubsystemMachineId
+          this.agentSubsystemCloudSyncActive =
+            typeof result.cloudSyncActive === 'boolean'
+              ? result.cloudSyncActive
+              : this.checkLocalPlatform()
           this.agentSubsystemPhase = 'running'
         } else {
           this.daemonPid = null
           this.agentSubsystemMachineId = null
+          this.agentSubsystemCloudSyncActive = false
           this.agentSubsystemPhase = 'stopped'
         }
         this.agentSubsystemUpdatedAtMs = Date.now()
@@ -869,12 +1016,48 @@ export class AppServerRuntime {
     } catch (error) {
       if (owner === this.hostControl) {
         this.agentSubsystemPhase = enabled ? 'offline' : 'stopped'
+        this.agentSubsystemCloudSyncActive = false
         this.agentSubsystemMessage = error instanceof Error ? error.message : String(error)
         this.agentSubsystemUpdatedAtMs = Date.now()
         this.onAgentSubsystemStateChanged?.()
       }
       throw error
     }
+  }
+
+  /**
+   * Toggles the `lody-daemon` subsystem inside `lody-app-server` via Main-only
+   * `AppServerHostControl`. Serializes concurrent transitions and supersedes
+   * any older pending login restart. Returns `null` when `DesktopHost` control
+   * is not active so callers fall back to legacy `CliService`.
+   */
+  async setAgentSubsystemEnabled(
+    enabled: boolean,
+    options?: DaemonStartParams & DaemonStopParams
+  ): Promise<DaemonStatusResult | DaemonStopResult | null> {
+    if (!this.isHostControlActive || !this.hostControl) {
+      return null
+    }
+    const opGen = ++this.agentControlGeneration
+    return await this.enqueueAgentControl(async () => {
+      if (opGen !== this.agentControlGeneration || !this.isHostControlActive) {
+        return null
+      }
+      return await this.runAgentSubsystemToggle(enabled, options)
+    })
+  }
+
+  async restartAgentSubsystem(shouldEnable: () => boolean): Promise<void> {
+    if (!this.isHostControlActive || !this.hostControl) return
+    const opGen = ++this.agentControlGeneration
+    await this.enqueueAgentControl(async () => {
+      if (opGen !== this.agentControlGeneration || !this.isHostControlActive) return
+      await this.runAgentSubsystemToggle(false)
+      if (opGen !== this.agentControlGeneration || !this.isHostControlActive || !shouldEnable()) {
+        return
+      }
+      await this.runAgentSubsystemToggle(true)
+    })
   }
 
   createShutdownResource(): { name: string; close: () => Promise<void> } {
@@ -886,6 +1069,7 @@ export class AppServerRuntime {
 
   async shutdown(reason = 'runtime_shutdown'): Promise<void> {
     this.startGeneration += 1
+    this.agentControlGeneration += 1
     this.startPromise = null
     const wasActive =
       this.active ||
@@ -917,8 +1101,10 @@ export class AppServerRuntime {
     this.hostControl = null
     this.daemonPid = null
     this.agentSubsystemPhase = 'stopped'
+    this.agentSubsystemCloudSyncActive = false
     this.agentSubsystemMachineId = null
     this.agentSubsystemMessage = undefined
+    this.activeDataDir = null
     this.agentSubsystemUpdatedAtMs = Date.now()
     this.onAgentSubsystemStateChanged?.()
     const spawned = this.spawnedServer

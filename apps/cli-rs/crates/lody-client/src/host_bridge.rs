@@ -146,6 +146,26 @@ pub trait ClientHostBridge: Send + Sync {
     /// Returns the active bearer/session token for `server_id`, if authenticated.
     async fn current_auth_token(&self, server_id: &ServerId) -> PortResult<Option<String>>;
 
+    /// Optional target-origin-bound session token lookup. Defaults to `current_auth_token`.
+    async fn current_auth_token_for_origin(
+        &self,
+        server_id: &ServerId,
+        _target_origin: Option<&str>,
+    ) -> PortResult<Option<String>> {
+        self.current_auth_token(server_id).await
+    }
+
+    /// Optional DesktopHost-bound CLI API key for the embedded daemon, scoped to `server_id`
+    /// and `target_origin`. Returns `(api_key, optional_user_id)` without writing `credentials.json`.
+    async fn current_daemon_cli_credential(
+        &self,
+        _server_id: &ServerId,
+        _target_origin: &str,
+        _force_refresh: bool,
+    ) -> PortResult<Option<(String, Option<String>)>> {
+        Ok(None)
+    }
+
     /// Optional native KEK custody storage.
     fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
         None

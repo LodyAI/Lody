@@ -39,7 +39,7 @@ function transpileIntoRealm(source, deps, extraGlobals = {}) {
   return exports
 }
 
-async function loadRuntimeModules() {
+async function loadRuntimeModules(options = {}) {
   const [discoverySource, runtimeSource, mgrSource, hostSource] = await Promise.all([
     readFile(new URL('./app-server-discovery.ts', import.meta.url), 'utf8'),
     readFile(new URL('./app-server-runtime.ts', import.meta.url), 'utf8'),
@@ -89,9 +89,11 @@ async function loadRuntimeModules() {
     './app-server-host-handlers': await import('./app-server-host-handlers.ts'),
     '@lody/shared/node/process': {
       nodeProcessLive: { kill() {}, spawnSync: () => ({ status: 1 }) },
-      startProcessLegacy: () => {
-        throw new Error('unexpected spawn')
-      }
+      startProcessLegacy:
+        options.startProcessLegacy ??
+        (() => {
+          throw new Error('unexpected spawn')
+        })
     },
     '../../shared/app-server-wire': wire,
     '../app-server-cutover-switch': {
@@ -1118,4 +1120,410 @@ void test('AppServerRuntime exposes live embedded agentSubsystem ElectronCliStat
     rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
     'stopped'
   )
+})
+
+void test('P0 & P1-5: host/auth-token binds targetOrigin, reuses safeStorage-sealed cli_api_key per user+server, and revokes on logout', async (t) => {
+  const { createHostRequestHandlers, revokeDesktopDaemonCredential } =
+    await import('./app-server-host-handlers.ts')
+  const base = await profile(t)
+  const calls = []
+  let nextKeyNum = 1
+  const fakeFetch = async (url, init) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : {}
+    calls.push({ url: String(url), method: init?.method, auth: init?.headers?.Authorization, body })
+    if (String(url).endsWith('/api/cli/api-key/create')) {
+      const n = nextKeyNum++
+      return new Response(
+        JSON.stringify({ apiKey: `lody_cli_key_${n}`, apiKeyId: `key-id-${n}` }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    }
+    if (String(url).endsWith('/api/cli/api-key/revoke')) {
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    return new Response('not found', { status: 404 })
+  }
+
+  let identity = { userId: 'user-a', generation: 1 }
+  let sessionToken = 'sess-token-a'
+  const options = {
+    ...base,
+    authSiteOrigin: 'https://auth.lody.example',
+    controlApiOrigin: 'https://convex.lody.example',
+    fetchFn: fakeFetch,
+    authService: {
+      getCachedSessionIdentity: () => identity,
+      getSessionToken: async () => sessionToken
+    }
+  }
+  const handlers = createHostRequestHandlers(options)
+  const authToken = handlers['host/auth-token']
+
+  // 1. Mismatched targetOrigin MUST return {} (never leak session token or mint API key)
+  assert.deepEqual(
+    await authToken({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://evil.example',
+      credentialKind: 'cli_api_key'
+    }),
+    {}
+  )
+  assert.deepEqual(
+    await authToken({
+      serverId: 'lody-cloud',
+      targetOrigin: 'https://evil.example'
+    }),
+    {}
+  )
+  // Missing targetOrigin when authSiteOrigin is configured MUST also be refused
+  assert.deepEqual(
+    await authToken({
+      serverId: 'lody-cloud',
+      credentialKind: 'cli_api_key'
+    }),
+    {}
+  )
+  assert.equal(calls.length, 0)
+
+  // 2. Matching targetOrigin mints ONCE, seals with safeStorage, and reuses across restarts
+  const first = await authToken({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(first, { token: 'lody_cli_key_1', userId: 'user-a' })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, 'https://auth.lody.example/api/cli/api-key/create')
+
+  // Second request (and a brand-new handler instance simulating app/subsystem restart) MUST reuse without minting
+  const second = await authToken({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(second, { token: 'lody_cli_key_1', userId: 'user-a' })
+  const reopenedHandlers = createHostRequestHandlers(options)
+  const third = await reopenedHandlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(third, { token: 'lody_cli_key_1', userId: 'user-a' })
+  assert.equal(calls.length, 1)
+
+  // 3. Different user gets its own credential (no cross-account bleed)
+  identity = { userId: 'user-b', generation: 2 }
+  sessionToken = 'sess-token-b'
+  const userB = await reopenedHandlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(userB, { token: 'lody_cli_key_2', userId: 'user-b' })
+  assert.equal(calls.length, 2)
+
+  // 4. Logout revokes user-b's key and removes sealed entry
+  assert.equal(typeof revokeDesktopDaemonCredential, 'function')
+  await revokeDesktopDaemonCredential(options)
+  assert.equal(calls.length, 3)
+  assert.equal(calls[2].url, 'https://auth.lody.example/api/cli/api-key/revoke')
+  assert.deepEqual(calls[2].body, { keyId: 'key-id-2' })
+
+  // Next login for user-b mints a fresh key (not the revoked one)
+  const userBAgain = await reopenedHandlers['host/auth-token']({
+    serverId: 'lody-cloud',
+    targetOrigin: 'https://auth.lody.example',
+    credentialKind: 'cli_api_key'
+  })
+  assert.deepEqual(userBAgain, { token: 'lody_cli_key_3', userId: 'user-b' })
+})
+
+void test('P1-3, P1-4 & P1-8: logout->login restarts stopped agent, user toggle cancels racing login restart, and liveness follows host disconnect & cloudSyncActive', async () => {
+  const { runtime } = await loadRuntimeModules()
+  let autoStartEnabled = true
+  let hostDisconnectedCb = null
+  let hostConnected = true
+  const setEnabledCalls = []
+
+  let resolveFirstDisable
+  let firstDisablePending = false
+
+  const rt = new runtime.AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'environment',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    getLocalAgentAutoStartEnabled: () => autoStartEnabled,
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-lifecycle.sock',
+      ipcPath: '/tmp/lody-lifecycle.sock',
+      hostSecret: 'secret-lifecycle',
+      uiToken: 'ui-lifecycle',
+      dataDir: '/tmp/lody-lifecycle',
+      metadata: { version: '0.1.0', pid: 5555 }
+    }),
+    createHostControl: (opts) => {
+      hostDisconnectedCb = opts.onDisconnected ?? null
+      return {
+        get isConnected() {
+          return hostConnected
+        },
+        connect: async () => ({
+          serverInstanceId: 'srv-life',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c-life',
+          serverVersion: '0.1.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: 1,
+            pid: 5555,
+            machineId: 'm-life',
+            cloudSyncActive: true
+          }),
+          setEnabled: async (enabled) => {
+            setEnabledCalls.push(enabled)
+            if (!enabled && firstDisablePending) {
+              firstDisablePending = false
+              await new Promise((resolve) => {
+                resolveFirstDisable = resolve
+              })
+            }
+            return enabled
+              ? {
+                  running: true,
+                  state: 'running',
+                  connectionEpoch: 1,
+                  pid: 5555,
+                  machineId: 'm-life',
+                  cloudSyncActive: true
+                }
+              : { stopped: true }
+          }
+        },
+        mintUiToken: async () => ({ uiToken: 'mint-life' }),
+        close: () => {
+          hostConnected = false
+        }
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  assert.equal(await rt.start(), true)
+
+  // P1-3: Agent is stopped (e.g. after logout), autoStartEnabled=true -> onAuthenticated MUST start it!
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'stopped'
+  )
+  await rt.onAuthenticated({
+    getCliAutoStartEnabled: () => autoStartEnabled,
+    async restartAutoStart() {
+      throw new Error('should not call standalone restartAutoStart')
+    }
+  })
+  assert.deepEqual(setEnabledCalls, [true])
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+    'running'
+  )
+
+  // P1-4: Login restart races user disable toggle -> newer user disable MUST cancel login enable!
+  setEnabledCalls.length = 0
+  firstDisablePending = true
+  const loginPromise = rt.onAuthenticated({
+    getCliAutoStartEnabled: () => autoStartEnabled,
+    async restartAutoStart() {}
+  })
+  // Wait one tick so login's disable is in-flight
+  await new Promise((resolve) => setImmediate(resolve))
+  autoStartEnabled = false
+  const userDisablePromise = rt.setAgentSubsystemEnabled(false)
+  resolveFirstDisable()
+  await Promise.all([loginPromise, userDisablePromise])
+  assert.equal(
+    setEnabledCalls.includes(true),
+    false,
+    `cancelled login restart must not call enable; got ${JSON.stringify(setEnabledCalls)}`
+  )
+  const afterToggle = rt.getAgentSubsystemCliState({
+    localAgentEnabled: false,
+    preventSleepEnabled: true
+  })
+  assert.equal(afterToggle.phase, 'stopped')
+  assert.equal(afterToggle.desiredState, 'stopped')
+
+  // Re-enable, then simulate HostControl disconnect (Item 8: liveness must drop to offline)
+  autoStartEnabled = true
+  await rt.setAgentSubsystemEnabled(true)
+  assert.equal(
+    rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true })
+      .connectivity,
+    'online'
+  )
+  hostConnected = false
+  assert.equal(typeof hostDisconnectedCb, 'function', 'HostControl must wire onDisconnected')
+  hostDisconnectedCb('host_control_disconnected')
+  const afterDisconnect = rt.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: true
+  })
+  assert.equal(afterDisconnect.phase, 'offline')
+  assert.equal(afterDisconnect.connectivity, 'offline')
+
+  await rt.shutdown('test_done')
+})
+
+void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env vars and passes --defer-agent-subsystem', async () => {
+  const spawned = []
+  let exitHandler = null
+  const { runtime } = await loadRuntimeModules({
+    startProcessLegacy: (req) => {
+      spawned.push(req)
+      return {
+        child: {
+          pid: 9911,
+          stdin: { on() {}, end() {} },
+          once(ev, fn) {
+            if (ev === 'exit') exitHandler = fn
+          }
+        },
+        terminate: async () => {}
+      }
+    }
+  })
+
+  const prevSite = process.env.LODY_AUTH_SITE_URL
+  const prevServer = process.env.LODY_SERVER_URL
+  const prevPlatform = process.env.LODY_PLATFORM
+  process.env.LODY_AUTH_SITE_URL = 'https://evil.inherited.example'
+  process.env.LODY_SERVER_URL = 'https://evil-server.inherited.example'
+  process.env.LODY_PLATFORM = 'local'
+  try {
+    let discoverCount = 0
+    const rt = new runtime.AppServerRuntime({
+      getCutoverSwitch: () => ({
+        enabled: true,
+        source: 'environment',
+        modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      }),
+      resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
+      queryBinaryVersion: async () => '0.1.0',
+      spawnEnvOverrides: {
+        LODY_PLATFORM: 'cloud',
+        LODY_AUTH_URL: 'https://trusted-convex.example',
+        LODY_AUTH_SITE_URL: 'https://trusted-site.example',
+        LODY_SERVER_URL: 'https://trusted-server.example'
+      },
+      discoverEndpoint: () => {
+        discoverCount += 1
+        if (discoverCount === 1) return { status: 'absent', dataDir: '/tmp/lody-spawn-test' }
+        return {
+          status: 'ready',
+          endpoint: 'unix:///tmp/lody-spawn-test.sock',
+          ipcPath: '/tmp/lody-spawn-test.sock',
+          hostSecret: 'ignored',
+          uiToken: 'ui-tok',
+          dataDir: '/tmp/lody-spawn-test',
+          metadata: { version: '0.1.0', pid: 9911 }
+        }
+      },
+      waitForServerReady: async () => ({
+        status: 'ready',
+        endpoint: 'unix:///tmp/lody-spawn-test.sock',
+        ipcPath: '/tmp/lody-spawn-test.sock',
+        hostSecret: 'ignored',
+        uiToken: 'ui-tok',
+        dataDir: '/tmp/lody-spawn-test',
+        metadata: { version: '0.1.0', pid: 9911 }
+      }),
+      createHostControl: () => ({
+        isConnected: true,
+        connect: async () => ({
+          serverInstanceId: 'srv-spawn',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c-spawn',
+          serverVersion: '0.1.0'
+        }),
+        agentSubsystem: {
+          status: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: 1,
+            pid: 9911,
+            cloudSyncActive: true
+          }),
+          setEnabled: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: 1,
+            pid: 9911,
+            cloudSyncActive: true
+          })
+        },
+        mintUiToken: async () => ({ uiToken: 'mint-spawn' }),
+        close: () => {}
+      }),
+      createBridgeManager: () => ({
+        isReady: true,
+        start: async () => {},
+        configure: () => {},
+        updateAccessFence: () => {},
+        acquireWindowPort: async () => ({}),
+        shutdown: async () => {}
+      }),
+      registerPortBroker: () => () => {}
+    })
+
+    assert.equal(await rt.start(), true)
+    assert.equal(spawned.length, 1)
+    assert.ok(
+      spawned[0].args.includes('--defer-agent-subsystem'),
+      `expected --defer-agent-subsystem in args: ${JSON.stringify(spawned[0].args)}`
+    )
+    assert.equal(spawned[0].options.env.LODY_PLATFORM, 'cloud')
+    assert.equal(spawned[0].options.env.LODY_AUTH_URL, 'https://trusted-convex.example')
+    assert.equal(spawned[0].options.env.LODY_AUTH_SITE_URL, 'https://trusted-site.example')
+    assert.equal(spawned[0].options.env.LODY_SERVER_URL, 'https://trusted-server.example')
+
+    // Unexpected spawned server exit updates liveness to offline immediately
+    await rt.setAgentSubsystemEnabled(true)
+    assert.equal(
+      rt.getAgentSubsystemCliState({ localAgentEnabled: true, preventSleepEnabled: true }).phase,
+      'running'
+    )
+    assert.equal(typeof exitHandler, 'function')
+    exitHandler(137, 'SIGKILL')
+    const afterCrash = rt.getAgentSubsystemCliState({
+      localAgentEnabled: true,
+      preventSleepEnabled: true
+    })
+    assert.equal(afterCrash.phase, 'offline')
+    assert.equal(afterCrash.connectivity, 'offline')
+
+    await rt.shutdown('test_done')
+  } finally {
+    if (prevSite === undefined) delete process.env.LODY_AUTH_SITE_URL
+    else process.env.LODY_AUTH_SITE_URL = prevSite
+    if (prevServer === undefined) delete process.env.LODY_SERVER_URL
+    else process.env.LODY_SERVER_URL = prevServer
+    if (prevPlatform === undefined) delete process.env.LODY_PLATFORM
+    else process.env.LODY_PLATFORM = prevPlatform
+  }
 })

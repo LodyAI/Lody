@@ -25,7 +25,7 @@ use lody_core::{
     WellKnownDiscoveryDoc,
 };
 use lody_ports::{ClockPort, IdGeneratorPort, PortError, PortErrorKind, PortResult, WorkspaceId};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -39,12 +39,28 @@ use zeroize::Zeroizing;
 /// backed by reverse JSON-RPC requests to the active `DesktopHost` connection.
 pub struct RemoteDesktopHostBridge {
     coordinator: Arc<DesktopHostCoordinator>,
+    default_target_origin: RwLock<Option<String>>,
 }
 
 impl RemoteDesktopHostBridge {
     /// Constructs a host bridge routing custody/passkey/auth requests to `coordinator`.
     pub fn new(coordinator: Arc<DesktopHostCoordinator>) -> Self {
-        Self { coordinator }
+        Self {
+            coordinator,
+            default_target_origin: RwLock::new(None),
+        }
+    }
+
+    /// Sets the default canonical origin attached to `host/auth-token` requests that do not pass
+    /// an explicit `target_origin`.
+    pub fn with_default_target_origin(self, origin: Option<String>) -> Self {
+        *self.default_target_origin.write() = origin;
+        self
+    }
+
+    /// Updates the default target origin (e.g. after `profile/switch`).
+    pub fn set_default_target_origin(&self, origin: Option<String>) {
+        *self.default_target_origin.write() = origin;
     }
 
     /// Sends a direct `host/kek-wrap` reverse request to `DesktopHost`.
@@ -249,13 +265,49 @@ impl PasskeyAssertionPort for RemoteDesktopHostBridge {
 #[async_trait]
 impl ClientHostBridge for RemoteDesktopHostBridge {
     async fn current_auth_token(&self, server_id: &ServerId) -> PortResult<Option<String>> {
+        let fallback_origin = self.default_target_origin.read().clone();
+        self.current_auth_token_for_origin(server_id, fallback_origin.as_deref())
+            .await
+    }
+
+    async fn current_auth_token_for_origin(
+        &self,
+        server_id: &ServerId,
+        target_origin: Option<&str>,
+    ) -> PortResult<Option<String>> {
+        let resolved_origin = target_origin
+            .map(str::to_string)
+            .or_else(|| self.default_target_origin.read().clone());
         let res = self
             .auth_token(HostAuthTokenParams {
                 server_id: server_id.as_str().to_string(),
                 force_refresh: false,
+                target_origin: resolved_origin,
+                credential_kind: None,
             })
             .await?;
         Ok(res.token)
+    }
+
+    async fn current_daemon_cli_credential(
+        &self,
+        server_id: &ServerId,
+        target_origin: &str,
+        force_refresh: bool,
+    ) -> PortResult<Option<(String, Option<String>)>> {
+        let res = self
+            .auth_token(HostAuthTokenParams {
+                server_id: server_id.as_str().to_string(),
+                force_refresh,
+                target_origin: Some(target_origin.to_string()),
+                credential_kind: Some("cli_api_key".to_string()),
+            })
+            .await?;
+        Ok(res
+            .token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .map(|token| (token, res.user_id)))
     }
 
     fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {

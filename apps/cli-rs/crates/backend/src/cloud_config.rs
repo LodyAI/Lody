@@ -767,6 +767,78 @@ pub fn mint_in_memory_credentials_from_electron_session_blocking(
     })
 }
 
+/// Parses `raw` as an `http://` or `https://` URL and returns its canonical `scheme://host[:port]` origin.
+pub fn canonical_http_origin(raw: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    match parsed.scheme() {
+        "http" | "https" => Some(parsed.origin().ascii_serialization()),
+        _ => None,
+    }
+}
+
+/// Validates a DesktopHost-supplied CLI API key against the configured cloud endpoints without
+/// writing `credentials.json` to disk. Rejects account mismatches or revoked keys (`Unauthorized`)
+/// so the caller can trigger a single `force_refresh` retry; when the backend is transiently
+/// unreachable and DesktopHost supplied a verified `expected_user_id`, allows offline bootstrap so
+/// `CloudSyncBridge` can reconnect once network returns.
+pub fn validate_in_memory_cli_api_key_blocking(
+    endpoints: &crate::cloud_auth::CloudAuthEndpoints,
+    api_key: &str,
+    expected_user_id: Option<&str>,
+    machine_id: &str,
+    machine_name: &str,
+) -> PortResult<CloudCredentials> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::Unauthorized,
+            "empty CLI API key",
+        ));
+    }
+    match crate::cloud_auth::validate_cli_token_blocking(endpoints, key) {
+        crate::cloud_auth::ValidateCliTokenOutcome::Valid { user_id, .. } => {
+            if let Some(expected) = expected_user_id.map(str::trim).filter(|s| !s.is_empty())
+                && expected != user_id
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "CLI API key account mismatch with DesktopHost identity",
+                ));
+            }
+            Ok(CloudCredentials {
+                token: key.to_string(),
+                user_id: Some(user_id),
+                machine_id: Some(machine_id.to_string()),
+                machine_name: Some(machine_name.to_string()),
+            })
+        }
+        crate::cloud_auth::ValidateCliTokenOutcome::Invalid { reason } => Err(PortError::new(
+            PortErrorKind::Unauthorized,
+            format!(
+                "DesktopHost CLI API key rejected: {}",
+                redact_secrets(&reason, &[key])
+            ),
+        )),
+        crate::cloud_auth::ValidateCliTokenOutcome::Unreachable { error_code, reason } => {
+            if let Some(expected) = expected_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+                return Ok(CloudCredentials {
+                    token: key.to_string(),
+                    user_id: Some(expected.to_string()),
+                    machine_id: Some(machine_id.to_string()),
+                    machine_name: Some(machine_name.to_string()),
+                });
+            }
+            Err(PortError::with_code(
+                error_code,
+                format!(
+                    "cannot reach Lody backend to validate CLI API key: {}",
+                    redact_secrets(&reason, &[key])
+                ),
+            ))
+        }
+    }
+}
+
 fn exchange_and_validate_electron_session_blocking(
     endpoints: &crate::cloud_auth::CloudAuthEndpoints,
     session_token: &str,

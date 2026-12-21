@@ -868,30 +868,36 @@ type ProviderCheckFn = Arc<
 
 pub(crate) fn build_remote_provider_check(
     rt_handle: tokio::runtime::Handle,
-    service: Arc<dyn lody_app::ApplicationService>,
+    service: std::sync::Weak<dyn lody_app::ApplicationService>,
     data_dir: std::path::PathBuf,
     home_dir: String,
     machine_id: String,
     local_user_id: String,
     host: std::collections::BTreeMap<String, String>,
 ) -> ProviderCheckFn {
-    let project_host = crate::project_ipc::ProjectControlHost {
-        service: Arc::clone(&service),
-        data_dir,
-        home_dir,
-        machine_id: machine_id.clone(),
-    };
-    let rpc_host = MachineRpcHost {
-        service: Arc::clone(&service),
-        machine_id: machine_id.clone(),
-        local_user_id,
-    };
     Arc::new(move |ws, method, params, emit| {
+        let Some(service) = service.upgrade() else {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "daemon stopping",
+            ));
+        };
         if is_plaintext_streams_machine_rpc(method) {
+            let project_host = crate::project_ipc::ProjectControlHost {
+                service: Arc::clone(&service),
+                data_dir: data_dir.clone(),
+                home_dir: home_dir.clone(),
+                machine_id: machine_id.clone(),
+            };
+            let rpc_host = MachineRpcHost {
+                service,
+                machine_id: machine_id.clone(),
+                local_user_id: local_user_id.clone(),
+            };
             return dispatch_plaintext_streams_rpc(
                 &rt_handle,
-                project_host.clone(),
-                rpc_host.clone(),
+                project_host,
+                rpc_host,
                 ws,
                 method,
                 params,

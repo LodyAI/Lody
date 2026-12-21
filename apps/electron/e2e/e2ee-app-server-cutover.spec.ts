@@ -508,8 +508,12 @@ test('Step 3 Electron DesktopHost serves KEKs and the current Better Auth sessio
       .poll(() => d.invoke('app.getAppServerBridgeStatus'), { timeout: 25000 })
       .toMatchObject({ hostControlActive: true, bridgeReady: true, ownership: 'attached' })
     const serverId = selfhostServerId(d.server.readyInfo.convexUrl)
-    const bearer = async () => {
-      const reply = await peer.request('host/auth-token', { serverId, forceRefresh: true })
+    const bearer = async (targetOrigin = d.server.readyInfo.convexUrl) => {
+      const reply = await peer.request('host/auth-token', {
+        serverId,
+        targetOrigin,
+        forceRefresh: true
+      })
       expect(reply.error === undefined).toBe(true)
       return reply.result.token
     }
@@ -521,6 +525,7 @@ test('Step 3 Electron DesktopHost serves KEKs and the current Better Auth sessio
       rememberMe: true
     })
     expect(Boolean(login.data.token) && (await bearer()) === login.data.token).toBe(true)
+    expect((await bearer('https://evil.example')) === undefined).toBe(true)
     await d.invoke('auth.signOut')
     expect((await bearer()) === undefined).toBe(true)
     const scope = { namespace: randomUUID(), keyId: 'host-kek' }
