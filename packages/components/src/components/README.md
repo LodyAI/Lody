@@ -71,7 +71,7 @@ navigation must still return to the precise creating Tab.
 Updated organize mode is a flat mixed-recency list; Status uses the same rows
 split into status groups. Unlike Workspace mode, neither includes per-repository
 collapse/reorder groups, project headers with rename/remove, per-group new-session
-buttons, or GitHub Worktrees / Local Projects section headers. Users who need
+buttons, or Repositories / Local Projects section headers. Users who need
 that structure select Workspace through the sidebar filter popover;
 `sidebar-state.sidebarOrganizeModeAtom` persists the choice. Individual session
 actions remain available in every mode: rename, pin, archive, copy URL, copy
