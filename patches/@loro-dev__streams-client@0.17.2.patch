@@ -34,7 +34,7 @@ diff --git a/dist/lody-pilot.js b/dist/lody-pilot.js
 new file mode 100644
 --- /dev/null
 +++ b/dist/lody-pilot.js
-@@ -0,0 +1,1013 @@
+@@ -0,0 +1,1032 @@
 +// One instance per network generation. ACKs are evidence about writes on a
 +// specific connection, not end-to-end replication or the other peer's state.
 +export class StreamsQuality {
@@ -343,7 +343,7 @@ new file mode 100644
 +                origins: new Set(),
 +                samples: [],
 +                quality: new StreamsQuality(),
-+                selected: warm ?? 'direct',
++                selected: 'direct',
 +                tokyo: offersTokyo,
 +                three,
 +                next: 0,
@@ -361,14 +361,30 @@ new file mode 100644
 +        const state = this.state;
 +        if (!state || state.next || state.pending !== decision)
 +            return;
-+        // A remembered route starts at once; the race continues in the background.
-+        if (state.warm) {
-+            if (localTrial)
-+                this.report('startup_wait_0_memory');
-+            return;
-+        }
 +        const budget = 900;
 +        const waitStart = performance.now();
++        // A remembered route only needs its own probe; the race goes on behind it.
++        if (state.warm) {
++            const { warm, verify } = state;
++            let timer;
++            const ok = warm !== 'direct' &&
++                verify !== undefined &&
++                (await Promise.race([
++                    verify.then(Number.isFinite),
++                    new Promise((resolve) => {
++                        timer = setTimeout(() => resolve(false), budget);
++                    }),
++                ]));
++            clearTimeout(timer);
++            if (ok &&
++                state === this.state &&
++                Date.now() < state.expires &&
++                !state.next)
++                state.selected = warm;
++            if (localTrial)
++                this.report(`startup_wait_${Math.round(performance.now() - waitStart)}_memory`);
++            return;
++        }
 +        let timer;
 +        try {
 +            await Promise.race([
@@ -455,6 +471,8 @@ new file mode 100644
 +            startup: undefined,
 +            cancel: undefined,
 +            quality: new StreamsQuality(),
++            warm: undefined,
++            verify: undefined,
 +        };
 +    }
 +    // Back in the foreground on the same network: keep using the selection and
@@ -509,6 +527,8 @@ new file mode 100644
 +            selected: 'direct',
 +            samples: [],
 +            quality: new StreamsQuality(),
++            warm: undefined,
++            verify: undefined,
 +        };
 +    }
 +    pathChanged() {
@@ -550,15 +570,14 @@ new file mode 100644
 +            return scores[route];
 +        };
 +        const coldTrial = state.three && !state.next;
-+        const warm = !state.next ? state.warm : undefined;
-+        const primary = Promise.all([
-+            score('direct', state.direct),
-+            state.tokyo ? score('tokyo', tokyo) : Infinity,
-+        ]);
-+        const pending = Promise.all([
-+            primary,
-+            state.three ? score('gcp', gcp) : Infinity,
-+        ])
++        const before = state.selected;
++        const viaDirect = score('direct', state.direct);
++        const viaTokyo = state.tokyo ? score('tokyo', tokyo) : Infinity;
++        const viaGcp = state.three ? score('gcp', gcp) : Infinity;
++        if (!state.next && state.warm && state.warm !== 'direct')
++            state.verify = Promise.resolve(state.warm === 'tokyo' ? viaTokyo : viaGcp);
++        const primary = Promise.all([viaDirect, viaTokyo]);
++        const pending = Promise.all([primary, viaGcp])
 +            .then(([[direct, via], hk]) => {
 +            if (state !== this.state || Date.now() >= state.expires)
 +                return;
@@ -589,9 +608,9 @@ new file mode 100644
 +                    cancel: undefined,
 +                };
 +            this.remember();
-+            // A remembered route that is down now must not hold the first
-+            // connection until the SDK's own connect timeout.
-+            if (warm && warm !== 'direct' && !Number.isFinite(raw[warm]))
++            // A kept route found down (e.g. after resume) must not hold sockets
++            // still connecting to it until the SDK's own connect timeout.
++            if (before !== 'direct' && !Number.isFinite(raw[before]))
 +                for (const socket of this.proxiedSockets)
 +                    if (socket.readyState === 0 /* CONNECTING */)
 +                        socket.close();
