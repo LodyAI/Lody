@@ -8059,6 +8059,8 @@
   "schedules.mcp.menuDefaultChat": "MCP：預設（沿用對話）",
   "settings.beta.cloudMachines": "Lody 雲端機器（實驗性）",
   "settings.beta.cloudMachinesHelper": "為此工作區建立並管理雲端沙箱機器。",
+  "settings.beta.rustDaemon": "新機器使用 Rust 常駐程式（實驗性）",
+  "settings.beta.rustDaemonHelper": "新 macOS 和 Linux 機器的安裝指令會使用 nightly 頻道的實驗性 Rust 常駐程式。Windows 指令維持不變。",
   "cloudMachines.wakingIndicator": "正在喚醒雲端機器…",
   "cloudMachines.shapes.m4": "4 vCPU · 8 GB",
   "cloudMachines.shapes.m8": "8 vCPU · 16 GB",

@@ -8059,6 +8059,8 @@
   "settings.categories.plugins.description": "Inspecciona los plugins instalados y administra su confianza y configuración.",
   "settings.beta.cloudMachines": "Máquinas en la nube de Lody (Experimental)",
   "settings.beta.cloudMachinesHelper": "Crea y administra entornos cloud para este espacio de trabajo.",
+  "settings.beta.rustDaemon": "Demonio de Rust para máquinas nuevas (experimental)",
+  "settings.beta.rustDaemonHelper": "Los comandos de instalación para máquinas nuevas con macOS y Linux usan el demonio experimental de Rust del canal nightly. Los comandos de Windows no cambian.",
   "cloudMachines.wakingIndicator": "Activando máquina en la nube…",
   "cloudMachines.shapes.m4": "4 vCPU · 8 GB",
   "cloudMachines.shapes.m8": "8 vCPU · 16 GB",
