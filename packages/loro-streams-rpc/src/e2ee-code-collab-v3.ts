@@ -18,11 +18,13 @@ import {
   CodeCollabV3DiffRequestSchema,
   CodeCollabV3QueryRequestSchema,
   CodeCollabV3ReadRequestSchema,
+  CodeCollabV3SaveRequestSchema,
   codeCollabV3Utf8ByteLength,
   safeParseCodeCollabV3DiffReadResponseForRequest,
   safeParseCodeCollabV3DiffResponseForRequest,
   safeParseCodeCollabV3QueryResponseForRequest,
   safeParseCodeCollabV3ReadResponseForRequest,
+  safeParseCodeCollabV3SaveResponseForRequest,
   type CodeCollabV3DiffReadRequest,
   type CodeCollabV3DiffReadResponse,
   type CodeCollabV3DiffRequest,
@@ -31,7 +33,9 @@ import {
   type CodeCollabV3QueryRequest,
   type CodeCollabV3QueryResponse,
   type CodeCollabV3ReadRequest,
+  type CodeCollabV3SaveRequest,
   type CodeCollabV3ReadResponse,
+  type CodeCollabV3SaveResponse,
 } from '@lody/shared/code-collab-v3';
 import {
   LocalMachineRpcRequestSchema,
@@ -190,7 +194,12 @@ export function createE2eeCodeCollabV3Client(deps: E2eeCodeCollabV3ClientDeps) {
     if (!isCodeCollabV3E2eeMethod(spec.method) || !isE2eeFeatureMethod(spec.method)) {
       return { status: 'error', code: 'invalid_request', retryable: false };
     }
-    const resolved = await resolveTrustedContext(machineId, spec.requiredCapability);
+    const resolved = await resolveTrustedContext(
+      machineId,
+      spec.method === 'code-collab/v3-save'
+        ? CODE_COLLAB_V3_E2EE_CAPABILITIES.save
+        : spec.requiredCapability
+    );
     if (!resolved.ok) {
       return null;
     }
@@ -331,6 +340,29 @@ export function createE2eeCodeCollabV3Client(deps: E2eeCodeCollabV3ClientDeps) {
       options
     );
 
+  const save = (
+    machineId: string,
+    params: CodeCollabV3SaveRequest,
+    options?: E2eeCodeCollabV3CallOptions
+  ): Promise<CodeCollabV3SaveResponse | null> =>
+    callMethod(
+      machineId,
+      {
+        method: 'code-collab/v3-save',
+        requiredCapability: CODE_COLLAB_V3_E2EE_CAPABILITIES.save,
+        parseParams: (raw) => {
+          const parsed = CodeCollabV3SaveRequestSchema.safeParse(raw);
+          return parsed.success ? parsed.data : null;
+        },
+        parseResponse: (raw, parsedParams) => {
+          const parsed = safeParseCodeCollabV3SaveResponseForRequest(parsedParams, raw);
+          return parsed.success ? parsed.data : null;
+        },
+      },
+      params,
+      options
+    );
+
   const diff = (
     machineId: string,
     params: CodeCollabV3DiffRequest,
@@ -386,6 +418,7 @@ export function createE2eeCodeCollabV3Client(deps: E2eeCodeCollabV3ClientDeps) {
     callMethod,
     query,
     read,
+    save,
     diff,
     diffRead,
   };

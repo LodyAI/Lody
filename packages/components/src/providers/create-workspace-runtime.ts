@@ -2706,6 +2706,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   e2eeCodeCollabV3ReadAdapter =
     protectedRpcAvailable && requestEncryptedFeatureViaRuntime
       ? createE2eeCodeCollabV3ReadAdapter({
+          canWrite: () => deps.e2ee?.codeCollabRole?.get() === 'write',
           workspaceId,
           getMemberRole: () => deps.e2ee?.memberRole?.get() ?? null,
           requestEncryptedFeature: requestEncryptedFeatureViaRuntime,

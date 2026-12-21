@@ -587,7 +587,7 @@ impl RuntimeCodeCollabRpc {
         }
     }
 
-    fn make_v3_error_for_caller(
+    pub(super) fn make_v3_error_for_caller(
         &self,
         caller: &VerifiedPrincipal,
         code: CodeCollabV3ErrorCode,
@@ -596,7 +596,9 @@ impl RuntimeCodeCollabRpc {
             let caps = match caller {
                 VerifiedPrincipal::LocalHost { .. } => self.v3_local_capabilities(),
                 VerifiedPrincipal::EncryptedMember { .. } => {
-                    CodeCollabV3Capabilities::e2ee_body_read_plane()
+                    self.runtime
+                        .e2ee_code_collab_v3_context_snapshot()
+                        .capabilities
                 }
                 _ => return CodeCollabV3RichErrorResponse::new(code),
             };

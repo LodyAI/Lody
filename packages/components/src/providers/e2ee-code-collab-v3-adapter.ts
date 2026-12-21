@@ -17,6 +17,7 @@ import type {
   CodeCollabV3ErrorResponse,
   CodeCollabV3QueryRequest,
   CodeCollabV3ReadRequest,
+  CodeCollabV3SaveRequest,
 } from '@lody/shared/code-collab-v3';
 import type { CodeCollabV3RemotePlaneAdapter } from './workspace-machine-rpc-facade';
 
@@ -26,10 +27,11 @@ export type E2eeCodeCollabV3ReadAdapterDeps = {
   readonly workspaceId: string;
   /**
    * Host-verified ledger member role for this account in this workspace.
-   * - `owner`: eligible for `Browse`, `Files` (`machineRead`), `DiffList`, and `Diff` (`sessionRead`).
+   * - `owner`: eligible for machine reads, session diffs and authorized saves.
    * - `admin` | `member` | `guest`: eligible for `DiffList` and `Diff` (`sessionRead`) ONLY (`Browse`/`Files` filtered out).
    * - `null` (unknown): E2EE v3 disabled so existing paths remain intact.
    */
+  readonly canWrite: () => boolean;
   readonly getMemberRole: () => VerifiedE2eeMemberRole;
   readonly requestEncryptedFeature: (
     request: LocalMachineRpcRequest,
@@ -52,11 +54,12 @@ export type E2eeCodeCollabV3ReadAdapter = CodeCollabV3RemotePlaneAdapter & {
   readonly clear: () => void;
 };
 
-const E2EE_READ_CAPABILITY_KEYS = [
+const E2EE_CAPABILITY_KEYS = [
   CODE_COLLAB_V3_E2EE_CAPABILITIES.browse,
   CODE_COLLAB_V3_E2EE_CAPABILITIES.files,
   CODE_COLLAB_V3_E2EE_CAPABILITIES.diffList,
   CODE_COLLAB_V3_E2EE_CAPABILITIES.diff,
+  CODE_COLLAB_V3_E2EE_CAPABILITIES.save,
 ] as const;
 
 function filterSnapshotByVerifiedRole(
@@ -75,6 +78,7 @@ function filterSnapshotByVerifiedRole(
     }
     if (readOnly.capabilities[CODE_COLLAB_V3_E2EE_CAPABILITIES.files] === 1) {
       filteredCaps[CODE_COLLAB_V3_E2EE_CAPABILITIES.files] = 1;
+      if (snapshot?.capabilities.codeCollabV3E2eeSave === 1) filteredCaps.codeCollabV3E2eeSave = 1;
     }
   }
   if (readOnly.capabilities[CODE_COLLAB_V3_E2EE_CAPABILITIES.diffList] === 1) {
@@ -96,7 +100,7 @@ function intersectSnapshots(
   fromMeta: E2eeCodeCollabV3ContextSnapshot
 ): E2eeCodeCollabV3ContextSnapshot | null {
   const intersected: Record<string, number> = {};
-  for (const key of E2EE_READ_CAPABILITY_KEYS) {
+  for (const key of E2EE_CAPABILITY_KEYS) {
     if (verified.capabilities[key] === 1 && fromMeta.capabilities[key] === 1) {
       intersected[key] = 1;
     }
@@ -206,7 +210,9 @@ export function createE2eeCodeCollabV3ReadAdapter(
     }
 
     const fromMeta = filterSnapshotByVerifiedRole(
-      parseTrustedE2eeCodeCollabV3SnapshotFromMachineMeta(meta, { saveExecutionReady: false }),
+      parseTrustedE2eeCodeCollabV3SnapshotFromMachineMeta(meta, {
+        saveExecutionReady: deps.canWrite(),
+      }),
       currentRole
     );
     if (!fromMeta) {
@@ -239,6 +245,7 @@ export function createE2eeCodeCollabV3ReadAdapter(
   const client = createE2eeCodeCollabV3Client({
     workspaceId: deps.workspaceId,
     requestEncryptedFeature: deps.requestEncryptedFeature,
+    isSaveReady: async () => syncRoleEpoch() === 'owner' && deps.canWrite(),
     getTrustedContext: (machineId) => resolveReadContext(machineId as MachineId),
   });
 
@@ -291,7 +298,9 @@ export function createE2eeCodeCollabV3ReadAdapter(
         return null;
       }
       if (
-        (method === 'code-collab/v3-query' || method === 'code-collab/v3-read') &&
+        (method === 'code-collab/v3-query' ||
+          method === 'code-collab/v3-read' ||
+          method === 'code-collab/v3-save') &&
         reqRole !== 'owner'
       ) {
         return null;
@@ -304,6 +313,11 @@ export function createE2eeCodeCollabV3ReadAdapter(
 
       if (method === 'code-collab/v3-query') {
         const res = await client.query(machineId, params as CodeCollabV3QueryRequest, callOptions);
+        return settleResponse(machineId, res, reqGlobalEpoch, reqMachineEpoch, reqRole);
+      }
+      if (method === 'code-collab/v3-save') {
+        const res = await client.save(machineId, params as CodeCollabV3SaveRequest, callOptions);
+        if (!deps.canWrite()) return { status: 'error', code: 'permission_denied' };
         return settleResponse(machineId, res, reqGlobalEpoch, reqMachineEpoch, reqRole);
       }
       if (method === 'code-collab/v3-read') {

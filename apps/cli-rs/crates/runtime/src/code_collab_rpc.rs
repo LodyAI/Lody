@@ -32,7 +32,13 @@ impl DaemonRuntime {
         lody_ports::E2eeCodeCollabV3ContextSnapshot {
             host_instance: self.code_collab_v3_host_instance.clone(),
             capability_generation: CODE_COLLAB_V3_CAPABILITY_GENERATION,
-            capabilities: lody_ports::CodeCollabV3Capabilities::e2ee_body_read_plane(),
+            capabilities: if self.realtime_journal().is_some()
+                && RuntimeCodeCollabRpc::new(self.clone()).is_v3_local_save_ready()
+            {
+                lody_ports::CodeCollabV3Capabilities::e2ee_save_plane()
+            } else {
+                lody_ports::CodeCollabV3Capabilities::e2ee_body_read_plane()
+            },
         }
     }
 }
@@ -270,7 +276,9 @@ impl RuntimeCodeCollabRpc {
             lody_app::CodeCollabV3ErrorResponse::context_mismatch(
                 self.host_instance(),
                 CODE_COLLAB_V3_CAPABILITY_GENERATION,
-                lody_app::CodeCollabV3Capabilities::e2ee_body_read_plane(),
+                self.runtime
+                    .e2ee_code_collab_v3_context_snapshot()
+                    .capabilities,
             )
         } else {
             lody_app::CodeCollabV3ErrorResponse::new(code)
@@ -1551,6 +1559,65 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
         budget: CodeCollabV3MessageBudget,
     ) -> PortResult<CodeCollabV3ReadResponse> {
         self.v3_streams_read_impl(caller, req, budget)
+    }
+
+    fn v3_e2ee_save(
+        &self,
+        ctx: CodeCollabCallContext<'_>,
+        req: &CodeCollabV3SaveRequest,
+        genesis: &[u8; 32],
+        generation: &str,
+    ) -> PortResult<CodeCollabV3SaveResponse> {
+        use CodeCollabV3ErrorCode::{InvalidRequest, PermissionDenied};
+        if !lody_ports::validate_v3_save_request(req) {
+            return Ok(CodeCollabV3SaveResponse::error(InvalidRequest));
+        }
+        let VerifiedPrincipal::EncryptedMember {
+            account_id,
+            device_pubkey_hex,
+            ..
+        } = ctx.caller
+        else {
+            return Ok(CodeCollabV3SaveResponse::error(PermissionDenied));
+        };
+        let mut device_id = [0; 32];
+        if hex::decode_to_slice(device_pubkey_hex, &mut device_id).is_err() {
+            return Ok(CodeCollabV3SaveResponse::error(PermissionDenied));
+        }
+        let authorized = || {
+            let trust = self.runtime.e2ee_gateway().trust_port();
+            let Ok(Some(state)) = trust.workspace_trust(ctx.workspace_id) else {
+                return false;
+            };
+            state.genesis == *genesis
+                && state.generation == generation
+                && matches!(trust.resolve_device(ctx.workspace_id, &device_id), Ok(Some(device))
+                    if device.is_owner && !device.revoked && !device.is_recovery &&
+                       device.membership_id == state.owner_membership_id && device.user_id == *account_id)
+        };
+        if !authorized() {
+            return Ok(CodeCollabV3SaveResponse::error(PermissionDenied));
+        }
+        let (session, root, host, capability, _) = req.routing();
+        let mut resolved =
+            match self.authorize_and_resolve_v3(ctx, session, root, host, capability)? {
+                Ok(value) => value,
+                Err(code) => {
+                    return Ok(CodeCollabV3SaveResponse::Error(
+                        self.make_v3_error_for_caller(ctx.caller, code),
+                    ));
+                }
+            };
+        // A later admission of the same device cannot resume an old upload or read its receipt.
+        resolved
+            .principal_key
+            .push_str(&format!(":{}:{}", hex::encode(genesis), generation));
+        self.execute_remote_save(
+            resolved,
+            req,
+            CodeCollabV3MessageBudget::E2EE_FEATURE_RPC,
+            &authorized,
+        )
     }
 
     fn v3_save(

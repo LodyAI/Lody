@@ -1167,6 +1167,12 @@ impl E2eeRemoteRpcGateway {
         &self,
         request: &RemoteE2eeRpcEnvelope,
     ) -> PortResult<AuthorizedRemoteE2eeRequest> {
+        if request.method == "code-collab/v3-save" {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "encrypted save requires a journal claim",
+            ));
+        }
         self.authorize_request_with_replay_async(request, RpcAdmission::JournaledFeature)
             .await
     }
@@ -1195,6 +1201,12 @@ impl E2eeRemoteRpcGateway {
             ));
         }
 
+        if request.method == "code-collab/v3-save" && admission != RpcAdmission::JournaledFeature {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "encrypted save requires Feature RPC",
+            ));
+        }
         let is_journaled_dispatch =
             request.method == "session/dispatch-turn" && admission == RpcAdmission::JournaledDirect;
 
@@ -1600,14 +1612,29 @@ impl E2eeRemoteRpcGateway {
                 "e2ee_realtime_request_mismatch: journal original does not match the authorized RPC envelope",
             ));
         }
-        journal
+        // A cached reply skips business dispatch. Recheck the signer before publishing it too.
+        let save = (request.method == "code-collab/v3-save")
+            .then(|| (request.clone(), authorized.code_collab_v3.clone()));
+        let reply = journal
             .execute_async(
                 journal_request,
                 local_now_ms,
                 authenticated_now_ms,
                 move || execute(authorized, request),
             )
-            .await
+            .await?;
+        if let Some((request, original)) = save {
+            let current = self
+                .authorize_request_with_replay_async(&request, RpcAdmission::JournaledFeature)
+                .await?;
+            if current.code_collab_v3 != original {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "encrypted save admission changed before delivery",
+                ));
+            }
+        }
+        Ok(reply)
     }
 
     /// Authorizes `request` and executes `sorbet/*` or supported remote E2EE RPCs.
@@ -1739,7 +1766,10 @@ impl E2eeRemoteRpcGateway {
             lody_telemetry::tracing::warn!(error = %release_err, "failed to release e2ee derivation quota reservation");
         }
 
-        if result.is_ok() && is_code_collab_v3_e2ee_method(&request.method) {
+        if result.is_ok()
+            && authorized.policy.lane == E2eeRpcLane::Read
+            && is_code_collab_v3_e2ee_method(&request.method)
+        {
             let current = self.authorize_feature_request_async(&request).await?;
             if current.code_collab_v3 != authorized.code_collab_v3 {
                 return Err(PortError::new(

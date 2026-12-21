@@ -79,6 +79,48 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         method: &str,
         params: &Value,
     ) -> PortResult<Value> {
+        if method == "code-collab/v3-save" {
+            let admission = authorized
+                .code_collab_v3
+                .as_deref()
+                .filter(|a| {
+                    authorized.caller_is_owner
+                        && authorized.policy.lane == lody_core::E2eeRpcLane::Write
+                        && authorized.policy.scope == lody_core::E2eeRpcScope::Machine
+                        && &a.workspace_id == workspace_id
+                })
+                .ok_or_else(|| {
+                    PortError::new(PortErrorKind::Forbidden, "e2ee_machine_not_owned")
+                })?;
+            let Ok(req) = lody_ports::CodeCollabV3SaveRequest::deserialize(params) else {
+                return json_value(lody_ports::CodeCollabV3SaveResponse::error(
+                    CodeCollabV3ErrorCode::InvalidRequest,
+                ));
+            };
+            let rpc = self
+                .code_collab
+                .clone()
+                .ok_or_else(|| PortError::capability_unavailable("codeCollabRpc"))?;
+            let caller = authorized.principal.clone();
+            let admission = admission.clone();
+            return tokio::task::spawn_blocking(move || {
+                let ctx = CodeCollabCallContext {
+                    caller: &caller,
+                    workspace_id: &admission.workspace_id,
+                    owner_session_id_hint: None,
+                };
+                json_value(rpc.v3_e2ee_save(
+                    ctx,
+                    &req,
+                    &admission.genesis,
+                    &admission.generation,
+                )?)
+            })
+            .await
+            .map_err(|err| {
+                PortError::from_source(PortErrorKind::Internal, "encrypted save task failed", err)
+            })?;
+        }
         self.execute_inner(
             &authorized.principal,
             authorized.caller_is_owner,

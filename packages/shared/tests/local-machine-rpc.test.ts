@@ -229,7 +229,7 @@ it.each(['ios-simulator', 'android-emulator'] as const)(
 describe('Code Collab v3 RPC transport contracts', () => {
   const hostInstance = '0123456789abcdef0123456789abcdef';
 
-  it('keeps context local and classifies signed E2EE list requests by scope', () => {
+  it('keeps context local and classifies signed E2EE reads and saves by scope', () => {
     const requests = [
       {
         machineId: 'machine-local',
@@ -312,11 +312,11 @@ describe('Code Collab v3 RPC transport contracts', () => {
       params: { ...common, op: 'status' as const, saveId: 'c'.repeat(32) },
     };
     expect(LocalMachineRpcRequestSchema.safeParse(saveRequest).success).toBe(true);
-    expect(isE2eeFeatureMethod('code-collab/v3-save')).toBe(false);
-    expect(e2eeRpcPolicy('code-collab/v3-save')).toBeUndefined();
+    expect(isE2eeFeatureMethod('code-collab/v3-save')).toBe(true);
+    expect(e2eeRpcPolicy('code-collab/v3-save')).toEqual({ lane: 'write', scope: 'machine' });
     expect(
       E2eeFeatureInputSchema.safeParse({ requestId: 'c'.repeat(32), request: saveRequest }).success
-    ).toBe(false);
+    ).toBe(true);
     expect(e2eeRpcPolicy('code-collab/v3-read')).toEqual({ lane: 'read', scope: 'machine' });
     expect(e2eeRpcPolicy('code-collab/v3-diff-read')).toEqual({
       lane: 'read',

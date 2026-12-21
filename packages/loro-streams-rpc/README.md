@@ -22,7 +22,10 @@ to the Browse and DiffList capabilities. E2EE uses one signed frame. Ordinary
 Streams requires a verified target, a session grant and a device signature that
 also binds the reply stream. The owner-session content key alone cannot
 authenticate a caller. The public daemon leaves the ordinary adapter off
-without a trusted grant verifier. E2EE v3 Save stays disabled.
+without a trusted grant verifier. Encrypted saves require both Files and Save
+on the encrypted plane. The owner signs each operation, including status, and
+the daemon journals each original. A lost commit reply is reconciled by save ID
+on that same plane.
 
 An opt-in Node Host injects its own read handler at the ordinary Streams boundary.
 It checks the signed device identity and requires HTTPS authorization scoped to

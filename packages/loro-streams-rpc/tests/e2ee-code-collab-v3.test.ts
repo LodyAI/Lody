@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Effect, Result } from 'effect';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Bytes } from '@lody/e2ee-core/protocol';
@@ -46,8 +47,8 @@ describe('E2EE Feature RPC Code Collab v3', () => {
     expect(isE2eeFeatureMethod('code-collab/v3-context')).toBe(false);
     expect(e2eeRpcPolicy('code-collab/v3-context')).toBeUndefined();
     expect(isCodeCollabV3E2eeMethod('code-collab/v3-context')).toBe(false);
-    expect(isE2eeFeatureMethod('code-collab/v3-save')).toBe(false);
-    expect(e2eeRpcPolicy('code-collab/v3-save')).toBeUndefined();
+    expect(isE2eeFeatureMethod('code-collab/v3-save')).toBe(true);
+    expect(e2eeRpcPolicy('code-collab/v3-save')).toEqual({ lane: 'write', scope: 'machine' });
 
     expect(e2eeRpcPolicy('code-collab/v3-query')).toEqual({ lane: 'read', scope: 'machine' });
     expect(e2eeRpcPolicy('code-collab/v3-read')).toEqual({ lane: 'read', scope: 'machine' });
@@ -152,6 +153,59 @@ describe('E2EE Feature RPC Code Collab v3', () => {
       fixture.sender.acceptFeatureResponse(input, responseHex)
     );
     expect(accepted).toEqual(resultPayload);
+  });
+
+  it('seals a full save block once and rejects both changed originals and teammate writes', async () => {
+    const fixture = withFixture({ teammate: true });
+    const block = Buffer.alloc(65536, 120);
+    const input: E2eeFeatureInput = {
+      requestId: '8'.repeat(32),
+      request: {
+        workspaceId: fixture.workspaceId,
+        machineId: fixture.machineId,
+        method: 'code-collab/v3-save',
+        params: {
+          sessionId: 'sess-1',
+          rootId: 'main',
+          hostInstance: HOST_INSTANCE,
+          capabilityGeneration: 1,
+          op: 'put',
+          saveId: 'a'.repeat(32),
+          uploadId: 'upload-1',
+          index: 0,
+          data: block.toString('base64'),
+          blockDigest: `sha256:${createHash('sha256').update(block).digest('hex')}`,
+        },
+      },
+    };
+    const sealed = await Effect.runPromise(fixture.sender.prepareFeature(input));
+    expect(sealed.frames).toHaveLength(1);
+    expect(e2eeCodeCollabV3SealedEnvelopeBytes(sealed.frameHex.length / 2)).toBeLessThanOrEqual(
+      E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES
+    );
+    const opened = await Effect.runPromise(
+      fixture.receiver.openFeature(fixture.machineId, sealed.frameHex)
+    );
+    expect(opened?.input).toEqual(input);
+    expect((await Effect.runPromise(fixture.sender.prepareFeature(input))).frameHex).toBe(
+      sealed.frameHex
+    );
+    await expect(
+      Effect.runPromise(
+        fixture.native('teammate').prepareFeature({ ...input, requestId: '9'.repeat(32) })
+      )
+    ).rejects.toThrow('e2ee_machine_not_owned');
+    await expect(
+      Effect.runPromise(
+        fixture.sender.prepareFeature({
+          ...input,
+          request: {
+            ...input.request,
+            params: { ...input.request.params, index: 1 },
+          } as LocalMachineRpcRequest,
+        })
+      )
+    ).rejects.toThrow('e2ee_rpc_intent_conflict');
   });
 
   it('rejects oversized v3 requests before sealing, bounds oversized v3 responses, and intercepts multi-part v3 frames before reassembly', async () => {
@@ -534,7 +588,7 @@ describe('E2EE Feature RPC Code Collab v3', () => {
     expect(sent).toEqual([]);
   });
 
-  it('supports query(file), read, diff(detail), and diffRead when Files/Diff capabilities are trusted, while forbidding v3-save and deltaFrom', async () => {
+  it('supports query(file), read, diff(detail), and diffRead when Files/Diff capabilities are trusted, while rejecting unadvertised saves and deltaFrom', async () => {
     const sent: LocalMachineRpcRequest[] = [];
     const digest = `sha256:${'a'.repeat(64)}`;
     const client = createE2eeCodeCollabV3Client({
@@ -718,11 +772,7 @@ describe('E2EE Feature RPC Code Collab v3', () => {
       },
       { hostInstance: HOST_INSTANCE, capabilityGeneration: 1 }
     );
-    expect(saveRes).toEqual({
-      status: 'error',
-      code: 'invalid_request',
-      retryable: false,
-    });
+    expect(saveRes).toBeNull();
     expect(sent).toHaveLength(4);
   });
 

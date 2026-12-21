@@ -2012,7 +2012,7 @@ async fn e2ee_code_collab_v3_production_streams_and_trusted_snapshot_e2e() {
     assert_eq!(caps["codeCollabV3E2eeDiffList"], 1);
     assert_eq!(caps["codeCollabV3E2eeFiles"], 1);
     assert_eq!(caps["codeCollabV3E2eeDiff"], 1);
-    assert!(caps.get("codeCollabV3E2eeSave").is_none());
+    assert_eq!(caps["codeCollabV3E2eeSave"], 1);
 
     // Register local project & session in the daemon's real Flock project store.
     use lody_ports::ProjectStorePort as _;
@@ -2269,7 +2269,7 @@ async fn e2ee_code_collab_v3_production_streams_and_trusted_snapshot_e2e() {
         );
     }
 
-    // 3. LocalOnly `code-collab/v3-context` and forbidden `code-collab/v3-save` are both dropped
+    // 3. LocalOnly `code-collab/v3-context` is dropped
     // with no response on E2EE Streams.
     let v3_context_id = hex::encode([0x54_u8; 16]);
     let _ = encrypted_rpc_call(
@@ -2281,8 +2281,9 @@ async fn e2ee_code_collab_v3_production_streams_and_trusted_snapshot_e2e() {
         false,
     )
     .await;
-    let v3_save_id = hex::encode([0x5B_u8; 16]);
-    let _ = encrypted_rpc_call(
+    let draft = b"saved\n";
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(draft)));
+    let (ok, saved) = encrypted_rpc_call(
         &rpc_ctx,
         0x5B,
         "code-collab/v3-save",
@@ -2291,13 +2292,40 @@ async fn e2ee_code_collab_v3_production_streams_and_trusted_snapshot_e2e() {
             "rootId": "main",
             "hostInstance": snapshot.host_instance,
             "capabilityGeneration": 1,
-            "op": "status",
+            "op": "single",
+            "path": "README.md",
+            "baseVersion": file_res["file"]["version"],
+            "baseDigest": file_res["file"]["digest"],
+            "newDigest": digest,
+            "rawBytes": draft.len(),
+            "data": "c2F2ZWQK",
             "saveId": "0123456789abcdef0123456789abcdef",
         }),
         None,
-        false,
+        true,
     )
     .await;
+    assert!(ok, "{saved}");
+    assert_eq!(saved["status"], "ok", "{saved}");
+    assert_eq!(saved["digest"], digest);
+    assert_eq!(std::fs::read(repo_dir.join("README.md")).unwrap(), draft);
+    let save_key = lody_sqlite::RealtimeJournalKey::from_genesis_bytes(
+        ws.clone(),
+        &owner.genesis_hash,
+        machine_id.clone(),
+        hex::encode([0x5B_u8; 16]),
+    );
+    let record = journal_db
+        .load(&save_key)
+        .unwrap()
+        .expect("durable write claim");
+    assert!(record.sealed_response_bytes.is_some());
+    assert!(
+        !record
+            .sealed_request_bytes
+            .windows(8)
+            .any(|b| b == b"c2F2ZWQK")
+    );
 
     // 4. Raw inbound envelope padded with whitespace > 262,144 bytes (compact < 1 KiB) AND
     // multi-chunk (`part_count = 2`) v3 request are both intercepted before execution.
@@ -2429,10 +2457,6 @@ async fn e2ee_code_collab_v3_production_streams_and_trusted_snapshot_e2e() {
             assert_ne!(
                 id, v3_context_id,
                 "LocalOnly v3-context must be rejected with no response"
-            );
-            assert_ne!(
-                id, v3_save_id,
-                "Forbidden v3-save must be rejected with no response"
             );
             assert_ne!(
                 id, padded_id,

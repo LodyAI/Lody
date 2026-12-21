@@ -39,9 +39,10 @@ subsequent loss of ownership or v3 access hides the tree and blocks legacy RPC. 
 On encrypted workspaces the client checks the target's advertised read capabilities
 and the current role. Owners can request file pages. Eligible members can read
 retained Turn comparisons and current diffs on session-exclusive roots. The host
-rechecks the signed identity and access before returning data. Remote v3 Save is
-disabled. A complete editable file can still use an authorized legacy conditional
-save. Neither daemon writes FI or FIS. Full changes statistics remain in Session
+rechecks the signed identity and access before returning data. A writable owner uses signed v3 Save when
+the encrypted worker advertises both Files and Save. Lost replies are resolved
+by save ID. An unknown outcome preserves the draft until refresh. Only a host
+without initial Save support can use the legacy encrypted conditional save. Neither daemon writes FI or FIS. Full changes statistics remain in Session
 Meta and opaque per-path Diff generations stay in memory.
 
 Conversation Markdown treats relative paths as candidates until the owning Session

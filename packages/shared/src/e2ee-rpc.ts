@@ -48,8 +48,7 @@ type E2eeLocalOnlyMethod =
   | 'session/dispatch-turn'
   | 'session/preview-endpoint-acquire'
   | 'session/preview-endpoint-release'
-  | 'code-collab/v3-context'
-  | 'code-collab/v3-save';
+  | 'code-collab/v3-context';
 export type E2eeAdmittedMethod = Exclude<LocalMachineRpcRequest['method'], E2eeLocalOnlyMethod>;
 /**
  * `read` needs no execution journal; `write` claims one. Scope decides who may sign
@@ -136,6 +135,7 @@ export const E2EE_RPC_POLICIES = {
   'sorbet/plugins-entry-configure': { ...machineWrite, ownerOnly: true },
   'code-collab/get-file-index': machineWrite,
   'code-collab/save-text': machineWrite,
+  'code-collab/v3-save': machineWrite,
   'code-collab/open-current-diff': machineWrite,
   'code-collab/open-all-changes-diff': machineWrite,
   'code-collab/open-turn-diff': machineWrite,
@@ -248,8 +248,7 @@ export function isE2eeReadQuery(method: string, _params: unknown): method is E2e
 
 /**
  * Closed set of Code Collab v3 methods carried over E2EE Feature RPC (spec §2, §3, §6).
- * Includes the reserved body/content and save methods so framing, metering, and
- * single-chunk/single-frame guards cover them before business handlers are wired.
+ * Reads and saves share the single-frame budget.
  * `code-collab/v3-context` is strictly local-only and never appears here.
  */
 export const CODE_COLLAB_V3_E2EE_METHODS = [
@@ -265,7 +264,7 @@ export function isCodeCollabV3E2eeMethod(method: string): method is CodeCollabV3
   return (CODE_COLLAB_V3_E2EE_METHODS as readonly string[]).includes(method);
 }
 
-/** Planned E2EE authorization table for all 5 Code Collab v3 remote methods (spec §3). */
+/** E2EE authorization table for all 5 Code Collab v3 remote methods (spec §3). */
 export const CODE_COLLAB_V3_E2EE_METHOD_POLICIES: Readonly<
   Record<CodeCollabV3E2eeMethod, E2eeRpcPolicy>
 > = {

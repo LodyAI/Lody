@@ -21,7 +21,8 @@ use lody_ports::{
 };
 use lody_runtime::e2ee_gateway::{
     DaemonE2eeBusinessRpcExecutor, E2eeLedgerDeviceRecord, E2eeWorkspaceTrustState,
-    InMemoryE2eeWorkspaceTrust,
+    InMemoryE2eeWorkspaceTrust, InMemoryRealtimeJournalStore, JournaledRpc, RealtimeJournal,
+    RealtimeJournalRequest, RealtimeRequestKey,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use lody_worktree::GitWorktreeManager;
@@ -597,6 +598,42 @@ impl TestHarness {
             requester_device_id_hex: hex::encode(caller.device_id),
             e2ee_intent: None,
         };
+        if method == "code-collab/v3-save" {
+            let gateway = self.runtime.e2ee_gateway();
+            let journal = self.runtime.realtime_journal().unwrap();
+            let request = RealtimeJournalRequest {
+                key: RealtimeRequestKey {
+                    genesis: [0x42; 32],
+                    workspace_id: self.ws.clone(),
+                    target_machine_id: self.machine_id.clone(),
+                    request_id: env.request_id.clone(),
+                },
+                requester_device_id: caller.device_id,
+                expires_at_ms: 900_001,
+                encrypted_frame: seq.to_be_bytes().to_vec(),
+            };
+            // The daemon wiring test exercises the actual ciphertext. Keep this journal opaque.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            gateway
+                .authorize_and_execute_idempotent_async(
+                    JournaledRpc::Feature(env),
+                    &journal,
+                    request,
+                    1,
+                    Some(1),
+                    |auth, req| async move {
+                        let result = self
+                            .runtime
+                            .e2ee_gateway()
+                            .execute_authorized_async(&auth, req)
+                            .await?;
+                        tx.send(result).unwrap();
+                        Ok(vec![1])
+                    },
+                )
+                .await?;
+            return Ok(rx.await.unwrap());
+        }
         let authorized = self
             .runtime
             .e2ee_gateway()
@@ -749,7 +786,7 @@ async fn e2ee_v3_query_and_diff_auth_allowlist_and_context_mismatch() {
     );
 
     // 5. Invalid schema fields (`inlineBudgetBytes` on `dir`, `deltaFrom`, `paths` + `inlineBudgetBytes`)
-    // are strictly rejected, and `code-collab/v3-save` remains forbidden on E2EE.
+    // are strictly rejected, and members cannot save.
     let bad_dir_res = h
         .call_feature(
             &h.owner,
@@ -796,9 +833,13 @@ async fn e2ee_v3_query_and_diff_auth_allowlist_and_context_mismatch() {
         assert_eq!(res["code"], "invalid_request");
     }
 
+    h.runtime
+        .set_realtime_journal(Arc::new(RealtimeJournal::new(Arc::new(
+            InMemoryRealtimeJournalStore::new(),
+        ))));
     let save_err = h
         .call_feature(
-            &h.owner,
+            &h.member,
             "code-collab/v3-save",
             json!({
                 "sessionId": h.exclusive_session.0,
@@ -810,8 +851,86 @@ async fn e2ee_v3_query_and_diff_auth_allowlist_and_context_mismatch() {
             }),
         )
         .await
-        .expect_err("code-collab/v3-save must remain forbidden on E2EE");
+        .expect_err("member cannot look up an owner save");
     assert_eq!(save_err.kind, PortErrorKind::Forbidden);
+}
+
+#[tokio::test]
+async fn encrypted_save_stages_bounded_blocks_and_reconciles_without_overwriting_external_edits() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut h = TestHarness::new();
+    h.runtime = h.runtime.clone().with_data_dir(h._tmp.path().join("data"));
+    assert_eq!(
+        h.runtime
+            .e2ee_code_collab_v3_context_snapshot()
+            .capabilities
+            .code_collab_v3_e2ee_save,
+        None
+    );
+    h.runtime
+        .set_realtime_journal(Arc::new(RealtimeJournal::new(Arc::new(
+            InMemoryRealtimeJournalStore::new(),
+        ))));
+    let snap = h.runtime.e2ee_code_collab_v3_context_snapshot();
+    assert_eq!(snap.capabilities.code_collab_v3_e2ee_save, Some(1));
+    let path = h
+        ._tmp
+        .path()
+        .join("repos/local-project-shared/worktrees/sess-exclusive/README.md");
+    let digest = |bytes: &[u8]| format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+    let route = |mut body: Value| {
+        body["hostInstance"] = json!(snap.host_instance);
+        body["capabilityGeneration"] = json!(1);
+        body["sessionId"] = json!(h.exclusive_session.0);
+        body["rootId"] = json!("main");
+        body
+    };
+    let file = h
+        .call_feature(
+            &h.owner,
+            "code-collab/v3-query",
+            route(json!({
+                "kind":"file", "path":"README.md", "requireDigest":true
+            })),
+        )
+        .await
+        .unwrap();
+    let save = |mut body: Value| {
+        body["saveId"] = json!("a".repeat(32));
+        h.call_feature(&h.owner, "code-collab/v3-save", route(body))
+    };
+    let denied = save(json!({
+        "op":"begin", "path":".ssh/config", "baseVersion":file["file"]["version"],
+        "baseDigest":file["file"]["digest"], "newDigest":digest(b"x"),
+        "rawBytes":1, "maxBlockBytes":65536
+    }))
+    .await
+    .unwrap();
+    assert_eq!(denied["code"], "permission_denied", "{denied}");
+    // Maximum text size at the smallest block size that fits the 640-block bitmap.
+    let draft = vec![b'x'; 10 * 1024 * 1024];
+    let begin = save(json!({
+        "op":"begin", "path":"README.md", "baseVersion":file["file"]["version"],
+        "baseDigest":file["file"]["digest"], "newDigest":digest(&draft),
+        "rawBytes":draft.len(), "maxBlockBytes":16384
+    }))
+    .await
+    .unwrap();
+    assert_eq!(begin["blockBytes"], 16384, "{begin}");
+    let upload = &begin["uploadId"];
+    for (index, block) in draft.chunks(16384).enumerate() {
+        let put = save(json!({"op":"put","uploadId":upload,"index":index,"data":STANDARD.encode(block),"blockDigest":digest(block)})).await.unwrap();
+        assert_eq!(put["status"], "ok", "{put}");
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"# initial\n");
+    fs::write(&path, b"external edit").unwrap();
+    let conflict = save(json!({"op":"commit","uploadId":upload}))
+        .await
+        .unwrap();
+    assert_eq!(conflict["status"], "conflict", "{conflict}");
+    let receipt = save(json!({"op":"status"})).await.unwrap();
+    assert_eq!(receipt["status"], "conflict", "{receipt}");
+    assert_eq!(fs::read(&path).unwrap(), b"external edit");
 }
 
 #[tokio::test]
