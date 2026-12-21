@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   statSync,
   writeFileSync
@@ -35,6 +37,82 @@ function writeBinaryFile(filePath, content = 'synthetic-rust-cli-binary', mode =
   }
   return filePath
 }
+
+/**
+ * A minimal ELF64 little-endian file with `.text`, Rust's allocated `.debug_gdb_scripts` marker
+ * (which `strip` keeps), an optional `.debug_info`, and `.shstrtab`. `debugBytes` stands in for
+ * the DWARF that makes an unstripped Linux release `lody` ~340 MiB.
+ */
+function makeElf64({ debugBytes = 0, machine = 0x3e } = {}) {
+  const text = Buffer.alloc(16, 0x90)
+  const debug = Buffer.alloc(debugBytes, 0xd1)
+  const names = [
+    '',
+    '.text',
+    '.debug_gdb_scripts',
+    ...(debugBytes ? ['.debug_info'] : []),
+    '.shstrtab'
+  ]
+  const nameOffsets = []
+  let strtab = Buffer.alloc(0)
+  for (const name of names) {
+    nameOffsets.push(strtab.length)
+    strtab = Buffer.concat([strtab, Buffer.from(`${name}\0`)])
+  }
+  const sections = [{ nameIndex: 0, type: 0, offset: 0, size: 0, flags: 0 }]
+  let offset = 64
+  const body = []
+  const addSection = (nameIndex, type, flags, data) => {
+    sections.push({ nameIndex, type, flags, offset, size: data.length })
+    body.push(data)
+    offset += data.length
+  }
+  addSection(1, 1, 6, text)
+  addSection(2, 1, 0x32, Buffer.from('\x01gdb_load_rust_pretty_printers.py\0'))
+  if (debugBytes) addSection(3, 1, 0, debug)
+  addSection(names.length - 1, 3, 0, strtab)
+  const shoff = Math.ceil(offset / 8) * 8
+  const header = Buffer.alloc(64)
+  header.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0)
+  header.writeUInt16LE(3, 16)
+  header.writeUInt16LE(machine, 18)
+  header.writeUInt32LE(1, 20)
+  header.writeBigUInt64LE(BigInt(shoff), 40)
+  header.writeUInt16LE(64, 52)
+  header.writeUInt16LE(64, 58)
+  header.writeUInt16LE(sections.length, 60)
+  header.writeUInt16LE(sections.length - 1, 62)
+  const table = Buffer.alloc(sections.length * 64)
+  sections.forEach((section, index) => {
+    const at = index * 64
+    table.writeUInt32LE(index === 0 ? 0 : nameOffsets[section.nameIndex], at)
+    table.writeUInt32LE(section.type, at + 4)
+    table.writeBigUInt64LE(BigInt(section.flags), at + 8)
+    table.writeBigUInt64LE(BigInt(section.offset), at + 24)
+    table.writeBigUInt64LE(BigInt(section.size), at + 32)
+    table.writeBigUInt64LE(1n, at + 48)
+  })
+  return Buffer.concat([header, ...body, Buffer.alloc(shoff - offset), table])
+}
+
+function writeElf(filePath, options) {
+  mkdirSync(path.dirname(filePath), { recursive: true })
+  writeFileSync(filePath, makeElf64(options))
+  chmodSync(filePath, 0o755)
+  return filePath
+}
+
+/** Section names as GNU readelf reports them: the independent view of what a package ships. */
+function elfSectionNames(filePath) {
+  const res = spawnSync('readelf', ['--section-headers', '--wide', filePath], { encoding: 'utf8' })
+  assert.equal(res.status, 0, `readelf failed: ${res.stderr}`)
+  return [...res.stdout.matchAll(/\]\s+(\S+)\s+\w+\s+[0-9a-f]+/g)].map((match) => match[1])
+}
+
+const hasGnuStrip =
+  process.platform === 'linux' &&
+  spawnSync('strip', ['--version']).status === 0 &&
+  spawnSync('readelf', ['--version']).status === 0
 
 void test('resolveRustBuildTargets maps all CI Electron matrix targets and fails closed on unknown ones', () => {
   assert.deepEqual(resolveRustBuildTargets({ target: 'mac', buildScript: 'build:mac:release' }), [
@@ -132,6 +210,164 @@ void test('stageRustCliBinaryForTarget cleans stale binaries, enforces 0o755, an
         }),
       /Missing Rust CLI binary \(lody\.exe\) for win32-x64/
     )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+void test(
+  'Linux desktop packages ship a stripped lody: staging removes DWARF from the packed copy only',
+  { skip: !hasGnuStrip },
+  () => {
+    const root = makeTempDir('lody-rust-strip-')
+    try {
+      const stageDir = path.join(root, 'stage')
+      const destDir = path.join(root, 'resources-cli')
+      const source = writeElf(path.join(stageDir, 'linux-x64', 'lody'), {
+        debugBytes: 2 * 1024 * 1024
+      })
+      const sourceBytes = readFileSync(source)
+
+      const result = stageRustCliBinaryForTarget({
+        platform: 'linux',
+        arch: 'x64',
+        destDir,
+        env: { LODY_RUST_CLI_STAGE_DIR: stageDir, LODY_REQUIRE_RUST_CLI: '1' }
+      })
+
+      assert.equal(result.staged, true)
+      const stagedSections = elfSectionNames(result.destPath)
+      assert.deepEqual(
+        stagedSections.filter((name) => /^\.z?debug_/.test(name)),
+        // Rust's 34-byte gdb marker is allocated, so GNU strip keeps it in real binaries too.
+        ['.debug_gdb_scripts'],
+        'the staged Linux lody still carries DWARF sections'
+      )
+      assert.ok(statSync(result.destPath).size < sourceBytes.length / 2)
+      assert.equal(statSync(result.destPath).mode & 0o777, 0o755)
+      // The CI stage directory (and a developer's cargo target) keep their original bytes.
+      assert.deepEqual(readFileSync(source), sourceBytes)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+)
+
+void test('Linux desktop packages ship a stripped lody: afterPack rejects a packed lody that still has DWARF', () => {
+  const root = makeTempDir('lody-assert-stripped-')
+  try {
+    const resourcesDir = path.join(root, 'resources')
+    const packedCliDir = path.join(resourcesDir, 'app.asar.unpacked', 'resources', 'cli')
+    const packedBin = writeElf(path.join(packedCliDir, 'lody'), { debugBytes: 4096 })
+
+    for (const verify of [
+      () =>
+        assertPackagedRustCliBinary({
+          packedCliDir,
+          resourcesDir,
+          platform: 'linux',
+          arch: 'x64',
+          required: true
+        }),
+      () =>
+        prepareAndVerifyPackagedRustCli({
+          packedCliDir,
+          resourcesDir,
+          platform: 'linux',
+          archName: 'x64',
+          hasSigningCredentials: false,
+          env: {}
+        })
+    ]) {
+      assert.throws(verify, /still carries debug sections \(\.debug_info\)/)
+    }
+
+    writeElf(packedBin, {})
+    const ok = assertPackagedRustCliBinary({
+      packedCliDir,
+      resourcesDir,
+      platform: 'linux',
+      arch: 'x64',
+      required: true
+    })
+    assert.equal(ok.present, true)
+    assert.equal(ok.binaryPath, packedBin)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+void test('Linux lody staging fails closed unless the packed copy really ends up stripped', () => {
+  const root = makeTempDir('lody-rust-strip-closed-')
+  try {
+    const stageDir = path.join(root, 'stage')
+    const destDir = path.join(root, 'resources-cli')
+    const env = { LODY_RUST_CLI_STAGE_DIR: stageDir, LODY_REQUIRE_RUST_CLI: '1' }
+    const stage = (spawn) =>
+      stageRustCliBinaryForTarget({ platform: 'linux', arch: 'x64', destDir, env, spawn })
+
+    writeElf(path.join(stageDir, 'linux-x64', 'lody'), { debugBytes: 4096 })
+    assert.throws(
+      () => stage(() => ({ status: 1, stdout: '', stderr: 'strip: format not recognized' })),
+      /strip failed for .*format not recognized/
+    )
+    assert.throws(
+      () => stage(() => ({ status: 0, stdout: '', stderr: '' })),
+      /still carries debug sections \(\.debug_info\)/
+    )
+
+    // A binary that is already stripped is staged as is, without needing binutils.
+    writeElf(path.join(stageDir, 'linux-x64', 'lody'), {})
+    const staged = stage(() => {
+      throw new Error('strip must not run on an already stripped binary')
+    })
+    assert.deepEqual(staged.strip, { stripped: false })
+    assert.deepEqual(readFileSync(staged.destPath), makeElf64())
+
+    // A Linux lody that is not an ELF64 binary is never shipped on trust.
+    writeBinaryFile(path.join(stageDir, 'linux-x64', 'lody'), 'not-an-elf')
+    assert.throws(() => stage(() => ({ status: 0 })), /not a readable ELF64 little-endian binary/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+void test('stripping is Linux-only: macOS and Windows lody are staged and verified byte for byte', () => {
+  const root = makeTempDir('lody-rust-strip-other-')
+  try {
+    for (const [platform, arch, name] of [
+      ['darwin', 'arm64', 'lody'],
+      ['win32', 'x64', 'lody.exe']
+    ]) {
+      const stageDir = path.join(root, platform, 'stage')
+      const destDir = path.join(root, platform, 'resources-cli')
+      writeBinaryFile(path.join(stageDir, `${platform}-${arch}`, name), `${platform}-binary`)
+      const staged = stageRustCliBinaryForTarget({
+        platform,
+        arch,
+        destDir,
+        env: { LODY_RUST_CLI_STAGE_DIR: stageDir, LODY_REQUIRE_RUST_CLI: '1' },
+        spawn: () => {
+          throw new Error(`strip must not run for ${platform}`)
+        }
+      })
+      assert.equal(readFileSync(staged.destPath, 'utf8'), `${platform}-binary`)
+
+      const resourcesDir = path.join(root, platform, 'resources')
+      const packedCliDir = path.join(resourcesDir, 'app.asar.unpacked', 'resources', 'cli')
+      writeBinaryFile(path.join(packedCliDir, name), `${platform}-binary`)
+      assert.equal(
+        assertPackagedRustCliBinary({
+          packedCliDir,
+          resourcesDir,
+          platform,
+          arch,
+          required: true,
+          hostPlatform: 'linux'
+        }).present,
+        true
+      )
+    }
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

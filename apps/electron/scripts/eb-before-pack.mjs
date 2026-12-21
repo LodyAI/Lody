@@ -72,5 +72,12 @@ export default async function beforePack(context) {
   const rustStage = stageRustCliBinaryForTarget({ platform, arch: archName })
   if (rustStage.staged) {
     console.log(`[rust-cli] staged ${rustStage.binaryName} (${platform}-${archName})`)
+    if (rustStage.strip.stripped) {
+      const mib = (bytes) => (bytes / 1024 / 1024).toFixed(1)
+      console.log(
+        `[rust-cli] stripped debug info from the packed ${rustStage.binaryName}: ` +
+          `${mib(rustStage.strip.bytesBefore)} MiB -> ${mib(rustStage.strip.bytesAfter)} MiB`
+      )
+    }
   }
 }
