@@ -33,30 +33,58 @@ function watchNetwork() {
   timer.unref?.();
 }
 
-// The grant decides, as on iOS: route only while the latest grant for the
-// managed gateway lists `tokyo`. A grant without it withdraws the offer.
-// Every provider in the process shares this selector, and the backend switch
-// is global, so the most recently issued grant wins: a stale grant restored
-// from another workspace's cache must not undo a newer decision, even after
-// that newer grant (or a shorter one after it) has expired.
-let newest = -Infinity;
-export function configureLodyStreamsRoutes(grant) {
+// The grant decides, as on iOS. One selector serves the whole process, which
+// may hold grants for several workspaces or accounts, and per-user overrides
+// can differ. Route only through what EVERY live grant for the managed gateway
+// offers; one grant without a route keeps the whole process on the gateway.
+// `owner` identifies the grant holder (one token provider); release it on close.
+const offers = new Map();
+const anyOwner = {};
+export function configureLodyStreamsRoutes(grant, owner = anyOwner) {
   let origin;
   try {
     origin = new URL(grant?.gatewayBaseUrl).origin;
   } catch {
-    return;
+    origin = undefined;
   }
-  if (managedGatewayFor(origin) !== origin) return;
-  const issued = Number.isFinite(grant.issuedAtMs) ? grant.issuedAtMs : 0;
-  if (issued < newest) return;
-  newest = issued;
-  const candidates = Array.isArray(grant.routeCandidates) ? grant.routeCandidates : undefined;
-  if ((candidates?.includes('tokyo') || candidates?.includes('gcp')) && !installed) {
+  if (origin && managedGatewayFor(origin) === origin)
+    offers.set(owner, {
+      origin,
+      candidates: Array.isArray(grant.routeCandidates) ? grant.routeCandidates : [],
+      expires: grant.expiresAtMs,
+    });
+  else offers.delete(owner);
+  return apply();
+}
+
+export function releaseLodyStreamsRoutes(owner) {
+  if (offers.delete(owner)) apply();
+}
+
+function apply() {
+  const now = Date.now();
+  let origin;
+  let common;
+  let expires = Infinity;
+  for (const [owner, offer] of offers) {
+    if (!(offer.expires > now)) {
+      offers.delete(owner);
+      continue;
+    }
+    if (origin !== undefined && origin !== offer.origin) common = [];
+    origin ??= offer.origin;
+    common =
+      common === undefined
+        ? [...offer.candidates]
+        : common.filter((route) => offer.candidates.includes(route));
+    expires = Math.min(expires, offer.expires);
+  }
+  if (origin === undefined) return streamsRoutes.reset();
+  if ((common.includes('tokyo') || common.includes('gcp')) && !installed) {
     installed = true;
     watchNetwork();
   }
-  return streamsRoutes.configure(origin, candidates, grant.expiresAtMs, shards, null);
+  return streamsRoutes.configure(origin, common, expires, shards, null);
 }
 
 // Inert until a grant configures the selector: every call then takes the original path.

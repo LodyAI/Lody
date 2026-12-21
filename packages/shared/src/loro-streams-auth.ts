@@ -37,8 +37,6 @@ export type CachedLoroStreamsToken = {
   gatewayBaseUrl?: string;
   shardHostSuffix?: string;
   routeCandidates?: readonly string[];
-  /** Local fetch start. Orders grants: the newest one carries the backend's current route switch. */
-  issuedAtMs?: number;
 };
 
 export const LORO_STREAMS_TOKEN_REFRESH_SKEW_MS = 30_000;
@@ -56,7 +54,6 @@ const CachedLoroStreamsTokenSchema = z.object({
   gatewayBaseUrl: z.string().url().optional(),
   shardHostSuffix: z.string().min(1).max(253).optional(),
   routeCandidates: z.array(z.string().max(32)).max(8).optional(),
-  issuedAtMs: z.number().finite().optional(),
 });
 
 const EncryptedLoroStreamsTokenStorageSchema = z.object({

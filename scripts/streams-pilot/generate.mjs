@@ -65,7 +65,7 @@ try {
     http,
     'var StreamsClient = class {',
     // One line: the catchup anchors below count it as the only added line.
-    'import { pilotFetch } from "./lody-pilot.js"; export { configureLodyStreamsRoutes } from "./lody-pilot.js";\nvar StreamsClient = class {'
+    'import { pilotFetch } from "./lody-pilot.js"; export { configureLodyStreamsRoutes, releaseLodyStreamsRoutes } from "./lody-pilot.js";\nvar StreamsClient = class {'
   );
   let socket =
     'import { pilotSocket, pilotStartup, pilotProbe } from "./lody-pilot.js";\n' +
@@ -153,13 +153,14 @@ try {
   const typed = replace(
     declared,
     marker,
-    '/** Lody: route Streams I/O only while the latest grant lists `tokyo`. */\n' +
+    '/** Lody: route Streams I/O only through routes every live grant offers (`tokyo`, `gcp`). */\n' +
       'export declare function configureLodyStreamsRoutes(grant: {\n' +
       '  readonly gatewayBaseUrl?: string;\n' +
       '  readonly routeCandidates?: readonly string[];\n' +
       '  readonly expiresAtMs: number;\n' +
-      '  readonly issuedAtMs?: number;\n' +
-      '}): void;\n' +
+      '}, owner?: object): void;\n' +
+      '/** Lody: forget the grant `owner` held, e.g. when its token provider closes. */\n' +
+      'export declare function releaseLodyStreamsRoutes(owner: object): void;\n' +
       marker
   );
   const next = idx + diff(types, declared, typed) + pilot + diff(mux, before(mux), socket);

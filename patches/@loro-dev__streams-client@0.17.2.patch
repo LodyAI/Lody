@@ -4,7 +4,7 @@ diff --git a/dist/index.js b/dist/index.js
 @@ -527 +527,2 @@
 -//#region src/client.ts
 +//#region src/client.ts
-+import { pilotFetch } from "./lody-pilot.js"; export { configureLodyStreamsRoutes } from "./lody-pilot.js";
++import { pilotFetch } from "./lody-pilot.js"; export { configureLodyStreamsRoutes, releaseLodyStreamsRoutes } from "./lody-pilot.js";
 @@ -542 +543 @@
 -		const fetchImpl = options.fetch ?? globalThis.fetch?.bind(globalThis);
 +		const fetchImpl = pilotFetch(options.fetch ?? globalThis.fetch?.bind(globalThis), this.streamUrl);
@@ -19,21 +19,22 @@ diff --git a/dist/index.js b/dist/index.js
 diff --git a/dist/index.d.ts b/dist/index.d.ts
 --- a/dist/index.d.ts
 +++ b/dist/index.d.ts
-@@ -108 +108,8 @@
+@@ -108 +108,9 @@
 -export { type AppendCasInput, type AppendCasResult, type AppendInput, type AppendOutput, type BackwardFrame, type BackwardMessagesInput, type BackwardMessagesOutput, type BackwardReadInput, type BackwardReadOutput, type BootstrapOutput, type BucketMetadataOutput, type CloseInput, type CloseOutput, type ConflictDetail, type CreateStreamInput, type CreateStreamOutput, DEFAULT_BACKWARD_MAX_MESSAGE_BYTES, DEFAULT_BACKWARD_PAGE_BYTES, DEFAULT_RETRY_CONFIG, DEFAULT_TIMEOUT_CONFIG, DS_WS_DEFAULT_LIVENESS_TIMEOUT_MS, DS_WS_MAX_FRAME_BYTES, DS_WS_MAX_PREAUTH_FRAME_BYTES, DS_WS_MAX_PRODUCER_INT, DS_WS_SUBPROTOCOL, DS_WS_SUBPROTOCOL_V1_1, type DeleteSnapshotOutput, type DeleteStreamOutput, type DsWebSocketFactory, type DsWebSocketLike, type DsWsAckEvent, type DsWsAppendOptions, type DsWsAppendResult, type DsWsAuthReason, type DsWsCheckpointEvent, type DsWsConnectionEvent, type DsWsDataEvent, DsWsError, type DsWsErrorCode, type DsWsErrorContext, type DsWsFallbackEvent, type DsWsFallbackReason, type DsWsHttpAppendRequest, type DsWsHttpEphemeralPublishRequest, type DsWsJoinDurableOptions, type DsWsJoinEphemeralOptions, type DsWsJoinedInfo, type DsWsPublishEphemeralOptions, type DsWsReconnectOptions, type DurableWsHandlers, DurableWsMultiplexer, type DurableWsMultiplexerOptions, type DurableWsSubscription, type EphemeralWsHandlers, type EphemeralWsSubscription, type HeadStreamOutput, type LiveAutoCreateOptions, type LiveEvent, type LiveInput, type LiveJoinedInfo, type LiveMode, type LiveSubscription, type LiveTransportMode, type MaybePromise, type NetworkErrorCode, type OpenSseSessionInput, type ProducerSession, type PutSnapshotInput, type PutSnapshotOutput, type ReadInput, type ReadOnceInput, type ReadOnceOutput, type ReadOutput, type Result, type RetryConfig, STREAM_ERROR_CODES, type SnapshotReadOutput, type SseControlData, type SseEvent, type SseSession, type StreamBodyInit, type StreamError, type StreamErrorCode, type StreamErrorContext, type StreamFailurePhase, type StreamOperation, type StreamOperationError, type StreamOperationMeta, type StreamPart, type StreamPartLike, type StreamRequestDiagnostic, type StreamRequestDiagnosticCallback, type StreamRequestMeta, type StreamRequestOperation, type StreamRequestOptions, type StreamResponseMeta, type StreamRetryCallback, type StreamsAuthContext, type StreamsAuthProvider, StreamsClient, type StreamsClientOptions, type StreamsClientWebSocketOptions, type TimeoutConfig, type TimeoutPhase, type UploadProgress, type UploadStage, type UploadTransport, WS_LEFT_REASON, WS_META_KEY, type WsAppendFrame, type WsClientFrame, type WsErrorFrame, type WsErrorMeta, type WsErrorTargetKind, type WsJoinOffset, type WsOffsetMode, type WsOnlyErrorCode, type WsProducer, WsProtocolError, type WsServerFrame, type WsTokenProvider, type WsWireStreamErrorCode, acquireDurableWsMultiplexer, classifyStreamErrorPhase, computeRetryDelay, createDiagnosticId, createStreamPart, decodeClientFrame, decodeServerFrame, decodeSsePayload, deriveWsAuthPoolKey, dsWsEndpoints, encodeClientFrame, encodeServerFrame, encodeUvarU64, formatWsOffset, isAbortError, isNoAuthRefreshErrorCode, isRetryableStreamError, isSseUnsupportedErrorText, isValidWsStreamFullId, networkErrorCode, normalizeStreamBody, parseSseControlData, parseStreamErrorCode, parseWsOffset, probeDsWebSocket, readSseEvents, safeRequestId, sha256Utf8Hex, thrownToStreamError, toStreamOperationError, wsAuthFromProvider, wsErrorMetaString, wsErrorMetaU64, wsStreamErrorCode };
 +export { type AppendCasInput, type AppendCasResult, type AppendInput, type AppendOutput, type BackwardFrame, type BackwardMessagesInput, type BackwardMessagesOutput, type BackwardReadInput, type BackwardReadOutput, type BootstrapOutput, type BucketMetadataOutput, type CloseInput, type CloseOutput, type ConflictDetail, type CreateStreamInput, type CreateStreamOutput, DEFAULT_BACKWARD_MAX_MESSAGE_BYTES, DEFAULT_BACKWARD_PAGE_BYTES, DEFAULT_RETRY_CONFIG, DEFAULT_TIMEOUT_CONFIG, DS_WS_DEFAULT_LIVENESS_TIMEOUT_MS, DS_WS_MAX_FRAME_BYTES, DS_WS_MAX_PREAUTH_FRAME_BYTES, DS_WS_MAX_PRODUCER_INT, DS_WS_SUBPROTOCOL, DS_WS_SUBPROTOCOL_V1_1, type DeleteSnapshotOutput, type DeleteStreamOutput, type DsWebSocketFactory, type DsWebSocketLike, type DsWsAckEvent, type DsWsAppendOptions, type DsWsAppendResult, type DsWsAuthReason, type DsWsCheckpointEvent, type DsWsConnectionEvent, type DsWsDataEvent, DsWsError, type DsWsErrorCode, type DsWsErrorContext, type DsWsFallbackEvent, type DsWsFallbackReason, type DsWsHttpAppendRequest, type DsWsHttpEphemeralPublishRequest, type DsWsJoinDurableOptions, type DsWsJoinEphemeralOptions, type DsWsJoinedInfo, type DsWsPublishEphemeralOptions, type DsWsReconnectOptions, type DurableWsHandlers, DurableWsMultiplexer, type DurableWsMultiplexerOptions, type DurableWsSubscription, type EphemeralWsHandlers, type EphemeralWsSubscription, type HeadStreamOutput, type LiveAutoCreateOptions, type LiveEvent, type LiveInput, type LiveJoinedInfo, type LiveMode, type LiveSubscription, type LiveTransportMode, type MaybePromise, type NetworkErrorCode, type OpenSseSessionInput, type ProducerSession, type PutSnapshotInput, type PutSnapshotOutput, type ReadInput, type ReadOnceInput, type ReadOnceOutput, type ReadOutput, type Result, type RetryConfig, STREAM_ERROR_CODES, type SnapshotReadOutput, type SseControlData, type SseEvent, type SseSession, type StreamBodyInit, type StreamError, type StreamErrorCode, type StreamErrorContext, type StreamFailurePhase, type StreamOperation, type StreamOperationError, type StreamOperationMeta, type StreamPart, type StreamPartLike, type StreamRequestDiagnostic, type StreamRequestDiagnosticCallback, type StreamRequestMeta, type StreamRequestOperation, type StreamRequestOptions, type StreamResponseMeta, type StreamRetryCallback, type StreamsAuthContext, type StreamsAuthProvider, StreamsClient, type StreamsClientOptions, type StreamsClientWebSocketOptions, type TimeoutConfig, type TimeoutPhase, type UploadProgress, type UploadStage, type UploadTransport, WS_LEFT_REASON, WS_META_KEY, type WsAppendFrame, type WsClientFrame, type WsErrorFrame, type WsErrorMeta, type WsErrorTargetKind, type WsJoinOffset, type WsOffsetMode, type WsOnlyErrorCode, type WsProducer, WsProtocolError, type WsServerFrame, type WsTokenProvider, type WsWireStreamErrorCode, acquireDurableWsMultiplexer, classifyStreamErrorPhase, computeRetryDelay, createDiagnosticId, createStreamPart, decodeClientFrame, decodeServerFrame, decodeSsePayload, deriveWsAuthPoolKey, dsWsEndpoints, encodeClientFrame, encodeServerFrame, encodeUvarU64, formatWsOffset, isAbortError, isNoAuthRefreshErrorCode, isRetryableStreamError, isSseUnsupportedErrorText, isValidWsStreamFullId, networkErrorCode, normalizeStreamBody, parseSseControlData, parseStreamErrorCode, parseWsOffset, probeDsWebSocket, readSseEvents, safeRequestId, sha256Utf8Hex, thrownToStreamError, toStreamOperationError, wsAuthFromProvider, wsErrorMetaString, wsErrorMetaU64, wsStreamErrorCode };
-+/** Lody: route Streams I/O only while the latest grant lists `tokyo`. */
++/** Lody: route Streams I/O only through routes every live grant offers (`tokyo`, `gcp`). */
 +export declare function configureLodyStreamsRoutes(grant: {
 +  readonly gatewayBaseUrl?: string;
 +  readonly routeCandidates?: readonly string[];
 +  readonly expiresAtMs: number;
-+  readonly issuedAtMs?: number;
-+}): void;
++}, owner?: object): void;
++/** Lody: forget the grant `owner` held, e.g. when its token provider closes. */
++export declare function releaseLodyStreamsRoutes(owner: object): void;
 diff --git a/dist/lody-pilot.js b/dist/lody-pilot.js
 new file mode 100644
 --- /dev/null
 +++ b/dist/lody-pilot.js
-@@ -0,0 +1,839 @@
+@@ -0,0 +1,876 @@
 +// One instance per network generation. ACKs are evidence about writes on a
 +// specific connection, not end-to-end replication or the other peer's state.
 +export class StreamsQuality {
@@ -324,11 +325,16 @@ new file mode 100644
 +                state.startup ?? decision,
 +                new Promise((resolve) => {
 +                    timer = setTimeout(() => {
++                        // Any alternative already verified on both protocols may win.
++                        const scores = state.scores ?? {};
++                        const alternative = (scores.gcp ?? Infinity) < (scores.tokyo ?? Infinity)
++                            ? 'gcp'
++                            : 'tokyo';
 +                        if (state === this.state &&
 +                            Date.now() < state.expires &&
 +                            state.pending === decision &&
-+                            faster(state.scores?.tokyo ?? Infinity, Math.min(budget, state.scores?.direct ?? Infinity)))
-+                            state.selected = 'tokyo';
++                            faster(scores[alternative] ?? Infinity, Math.min(budget, scores.direct ?? Infinity)))
++                            state.selected = alternative;
 +                        resolve();
 +                    }, budget);
 +                }),
@@ -496,9 +502,16 @@ new file mode 100644
 +            state.startup = primary.then(([direct, via]) => {
 +                if (state !== this.state || Date.now() >= state.expires)
 +                    return;
-+                if (!Number.isFinite(Math.min(direct, via)))
++                // GCP counts only if it has already finished; never wait for it here.
++                const hk = scores.gcp ?? Infinity;
++                if (!Number.isFinite(Math.min(direct, via, hk)))
 +                    return pending;
-+                state.selected = via < direct ? 'tokyo' : 'direct';
++                state.selected =
++                    hk < Math.min(direct, via)
++                        ? 'gcp'
++                        : via < direct
++                            ? 'tokyo'
++                            : 'direct';
 +            });
 +        }
 +        state.pending = pending;
@@ -786,30 +799,55 @@ new file mode 100644
 +  timer.unref?.();
 +}
 +
-+// The grant decides, as on iOS: route only while the latest grant for the
-+// managed gateway lists `tokyo`. A grant without it withdraws the offer.
-+// Every provider in the process shares this selector, and the backend switch
-+// is global, so the most recently issued grant wins: a stale grant restored
-+// from another workspace's cache must not undo a newer decision, even after
-+// that newer grant (or a shorter one after it) has expired.
-+let newest = -Infinity;
-+export function configureLodyStreamsRoutes(grant) {
++// The grant decides, as on iOS. One selector serves the whole process, which
++// may hold grants for several workspaces or accounts, and per-user overrides
++// can differ. Route only through what EVERY live grant for the managed gateway
++// offers; one grant without a route keeps the whole process on the gateway.
++// `owner` identifies the grant holder (one token provider); release it on close.
++const offers = new Map();
++const anyOwner = {};
++export function configureLodyStreamsRoutes(grant, owner = anyOwner) {
 +  let origin;
 +  try {
 +    origin = new URL(grant?.gatewayBaseUrl).origin;
 +  } catch {
-+    return;
++    origin = undefined;
 +  }
-+  if (managedGatewayFor(origin) !== origin) return;
-+  const issued = Number.isFinite(grant.issuedAtMs) ? grant.issuedAtMs : 0;
-+  if (issued < newest) return;
-+  newest = issued;
-+  const candidates = Array.isArray(grant.routeCandidates) ? grant.routeCandidates : undefined;
-+  if ((candidates?.includes('tokyo') || candidates?.includes('gcp')) && !installed) {
++  if (origin && managedGatewayFor(origin) === origin)
++    offers.set(owner, {
++      origin,
++      candidates: Array.isArray(grant.routeCandidates) ? grant.routeCandidates : [],
++      expires: grant.expiresAtMs,
++    });
++  else offers.delete(owner);
++  return apply();
++}
++
++export function releaseLodyStreamsRoutes(owner) {
++  if (offers.delete(owner)) apply();
++}
++
++function apply() {
++  const now = Date.now();
++  let origin;
++  let common;
++  let expires = Infinity;
++  for (const [owner, offer] of offers) {
++    if (!(offer.expires > now)) {
++      offers.delete(owner);
++      continue;
++    }
++    if (origin !== undefined && origin !== offer.origin) common = [];
++    origin ??= offer.origin;
++    common = common === undefined ? [...offer.candidates] : common.filter((route) => offer.candidates.includes(route));
++    expires = Math.min(expires, offer.expires);
++  }
++  if (origin === undefined) return streamsRoutes.reset();
++  if ((common.includes('tokyo') || common.includes('gcp')) && !installed) {
 +    installed = true;
 +    watchNetwork();
 +  }
-+  return streamsRoutes.configure(origin, candidates, grant.expiresAtMs, shards, null);
++  return streamsRoutes.configure(origin, common, expires, shards, null);
 +}
 +
 +// Inert until a grant configures the selector: every call then takes the original path.

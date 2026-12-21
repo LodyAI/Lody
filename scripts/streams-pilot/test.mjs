@@ -104,11 +104,13 @@ test('a tokyo grant routes physical I/O, never replays an ambiguous write, and r
   assert.equal(calls.at(-1)[0], url);
   selector.reset();
 });
-test('the newest grant decides: a stale cached grant restored later cannot re-enable tokyo', async (t) => {
-  let now = Date.UTC(2027, 0, 1);
+test('routes only through what every live grant offers, across accounts sharing the process', async (t) => {
+  // After the earlier tests' grants expired: an expired grant no longer constrains.
+  const now = Date.UTC(2027, 0, 2);
   t.mock.method(Date, 'now', () => now);
+  const gcp = 'https://streams-api.loro.dev';
   const selector = routes.streamsRoutes;
-  selector.measure = async (base) => (base === tokyo ? 40 : 400);
+  selector.measure = async (base) => (base === tokyo ? 40 : base === gcp ? 20 : 400);
   const calls = [];
   const client = new StreamsClient({
     url,
@@ -117,29 +119,30 @@ test('the newest grant decides: a stale cached grant restored later cannot re-en
       return new Response('ok');
     },
   });
-  // Workspace A fetched after the switch went off; workspace B restores a grant
-  // issued earlier, while tokyo was still on.
-  await routes.configureLodyStreamsRoutes({ ...grant(undefined), issuedAtMs: now - 1_000 });
-  await routes.configureLodyStreamsRoutes({ ...grant(['tokyo']), issuedAtMs: now - 60_000 });
-  await selector.refresh();
-  await client.rawFetch(url, { method: 'GET' });
-  assert.equal(calls.at(-1), url);
-  // A shorter grant issued later expires; the stale cache still cannot win.
-  await routes.configureLodyStreamsRoutes({
-    ...grant(undefined),
-    issuedAtMs: now - 500,
-    expiresAtMs: now + 1,
-  });
-  now += 2;
-  await routes.configureLodyStreamsRoutes({ ...grant(['tokyo']), issuedAtMs: now - 60_002 });
-  await selector.refresh();
-  await client.rawFetch(url, { method: 'GET' });
-  assert.equal(calls.at(-1), url);
-  // A newer grant turning the switch on applies to every workspace in the process.
-  await routes.configureLodyStreamsRoutes({ ...grant(['tokyo']), issuedAtMs: now });
-  await selector.refresh();
-  await client.rawFetch(url, { method: 'GET' });
-  assert.equal(calls.at(-1), url.replace(direct, tokyo));
+  const send = async () => {
+    await selector.refresh();
+    await client.rawFetch(url, { method: 'GET' });
+    return calls.at(-1);
+  };
+  const a = {};
+  const b = {};
+  const live = (candidates) => ({ ...grant(candidates), expiresAtMs: now + 3_600_000 });
+  // Account A is not offered any route; account B is. A's requests must not leave the gateway.
+  await routes.configureLodyStreamsRoutes(live(undefined), a);
+  await routes.configureLodyStreamsRoutes(live(['tokyo']), b);
+  assert.equal(await send(), url);
+  // B renewing its grant does not override A.
+  await routes.configureLodyStreamsRoutes(live(['tokyo', 'gcp']), b);
+  assert.equal(await send(), url);
+  // Once A's provider closes, B's offer applies.
+  routes.releaseLodyStreamsRoutes(a);
+  assert.equal(await send(), url.replace(direct, gcp));
+  // Both offered: only the routes they share race.
+  await routes.configureLodyStreamsRoutes(live(['tokyo']), a);
+  assert.equal(await send(), url.replace(direct, tokyo));
+  routes.releaseLodyStreamsRoutes(a);
+  routes.releaseLodyStreamsRoutes(b);
+  assert.equal(await send(), url);
   selector.reset();
 });
 test('the capability probe and the first socket share one 900 ms startup budget', async (t) => {
@@ -152,7 +155,6 @@ test('the capability probe and the first socket share one 900 ms startup budget'
   void routes.configureLodyStreamsRoutes({
     ...grant(['tokyo']),
     expiresAtMs: Date.UTC(2027, 1, 1) + 600_000,
-    issuedAtMs: Date.UTC(2027, 1, 1),
   });
   let probed = false;
   const probe = routes
@@ -188,7 +190,7 @@ test('a grant listing gcp races the GCP endpoint too and can route to it', async
       return new Response('ok');
     },
   });
-  const offer = { ...grant(['gcp']), expiresAtMs: now + 3_600_000, issuedAtMs: now };
+  const offer = { ...grant(['gcp']), expiresAtMs: now + 3_600_000 };
   await routes.configureLodyStreamsRoutes(offer);
   assert.deepEqual([...measured].sort(), [direct, gcp].sort());
   // The faster GCP wins the first race.

@@ -135,7 +135,7 @@ describe('loro streams auth helpers', () => {
     }
   });
 
-  it('a stale grant restored from another workspace cache cannot re-enable a withdrawn route', async () => {
+  it('a live grant without a route keeps every workspace in the process on the gateway until its provider closes', async () => {
     const pilot = (await import(
       /* @vite-ignore */ new URL(
         '../node_modules/@loro-dev/streams-client/dist/lody-pilot.js',
@@ -199,7 +199,11 @@ describe('loro streams auth helpers', () => {
       await pilot.streamsRoutes.refresh();
       await client.rawFetch(gateway + '/ds/lody/workspace-a:meta', { method: 'GET' });
       expect(sent).toEqual([gateway + '/ds/lody/workspace-a:meta']);
+      // Once A's provider closes, B's grant alone decides.
       a.close?.();
+      await pilot.streamsRoutes.refresh();
+      await client.rawFetch(gateway + '/ds/lody/workspace-a:meta', { method: 'GET' });
+      expect(sent.at(-1)).toBe(tokyo + '/ds/lody/workspace-a:meta');
       restored.close?.();
     } finally {
       vi.useRealTimers();

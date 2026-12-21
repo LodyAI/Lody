@@ -10,7 +10,7 @@ import {
   Scope,
   Semaphore,
 } from 'effect';
-import { configureLodyStreamsRoutes } from '@loro-dev/streams-client';
+import { configureLodyStreamsRoutes, releaseLodyStreamsRoutes } from '@loro-dev/streams-client';
 import {
   LORO_STREAMS_TOKEN_REFRESH_SKEW_MS,
   LoroStreamsTokenAuthError,
@@ -170,6 +170,8 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
   const producerScope = yield* Scope.make();
   const serial = yield* Semaphore.make(1);
   const namespace = JSON.stringify([options.endpoint, options.workspaceId]);
+  // This provider's live grant in the process-wide Streams route selector.
+  const routeOwner = {};
   const skew = options.refreshSkewMs ?? LORO_STREAMS_TOKEN_REFRESH_SKEW_MS;
   let credential: string | null | undefined;
   let initialized = false;
@@ -351,7 +353,6 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
         gatewayBaseUrl: parsed.data.gatewayBaseUrl,
         shardHostSuffix: parsed.data.shardHostSuffix,
         ...(parsed.data.routeCandidates ? { routeCandidates: parsed.data.routeCandidates } : {}),
-        issuedAtMs: started,
       } satisfies CachedLoroStreamsToken;
     });
     if (hydrate) {
@@ -374,7 +375,7 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
           // No asynchronous step between this fence and memory publication.
           if (!current()) return yield* Effect.fail(superseded());
           cached = stored;
-          configureLodyStreamsRoutes(stored);
+          configureLodyStreamsRoutes(stored, routeOwner);
           return stored;
         }
       }
@@ -407,7 +408,7 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
     if (!current()) return yield* Effect.fail(superseded());
     cached = next;
     // The grant, not a build flag, offers alternative routes (as on iOS).
-    configureLodyStreamsRoutes(next);
+    configureLodyStreamsRoutes(next, routeOwner);
     if (next.token !== rejectedToken) rejectedToken = undefined;
     emit({
       type: 'fetch-success',
@@ -602,6 +603,7 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
       closed = true;
       generation++;
       cached = null;
+      releaseLodyStreamsRoutes(routeOwner);
       // Record the owner intent before interrupting readers: their last-lease
       // finalizer can stop the shared producer before closeWork acquires serial.
       if (task) task.cancellation.reason ??= 'owner_released';
