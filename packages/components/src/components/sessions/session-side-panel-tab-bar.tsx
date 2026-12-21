@@ -746,6 +746,15 @@ function SidePanelTab({
       onClick={() => {
         if (!busy) onSelect(tab.id);
       }}
+      onMouseDown={(event) => {
+        // Prevent native autoscroll before the middle-button auxclick fires.
+        if (event.button === 1 && tab.closeable && !busy) event.preventDefault();
+      }}
+      onAuxClick={(event) => {
+        if (event.button !== 1 || !tab.closeable || busy) return;
+        event.preventDefault();
+        onClose(tab.id);
+      }}
       onKeyDown={(event) => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
