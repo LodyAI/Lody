@@ -126,7 +126,7 @@ describe('sidebar machine group', () => {
     const activity = { waiting: 1, working: 3, unread: 0 };
     await render(
       <SidebarSectionHeader
-        label="GitHub Worktrees"
+        label="Repositories"
         collapsed={false}
         activity={activity}
         onToggleCollapsed={() => undefined}
@@ -137,7 +137,7 @@ describe('sidebar machine group', () => {
 
     await render(
       <SidebarSectionHeader
-        label="GitHub Worktrees"
+        label="Repositories"
         collapsed
         activity={activity}
         onToggleCollapsed={() => undefined}
@@ -152,14 +152,14 @@ describe('sidebar machine group', () => {
     // Folded while everything is read: nothing to say.
     await render(
       <SidebarSectionHeader
-        label="GitHub Worktrees"
+        label="Repositories"
         collapsed={false}
         onToggleCollapsed={() => undefined}
       />
     );
     await render(
       <SidebarSectionHeader
-        label="GitHub Worktrees"
+        label="Repositories"
         collapsed
         activity={{ waiting: 0, working: 0, unread: 0 }}
         onToggleCollapsed={() => undefined}

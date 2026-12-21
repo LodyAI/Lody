@@ -14,7 +14,6 @@ import {
   planSidebarMarkAllRead,
   selectSidebarTaskSessions,
   getEffectiveSessionActivitySummary,
-  resolveRepoSectionKind,
 } from '../src/components/sessions/session-list-rows';
 
 const machineId = 'machine-1' as MachineId;
@@ -657,19 +656,5 @@ describe('buildSessionListRows machine filter', () => {
         all
       ).map((row) => row.sessionId)
     ).toEqual(['parent-a']);
-  });
-});
-
-describe('resolveRepoSectionKind', () => {
-  test('names the repository section after the hosts its rows come from', () => {
-    expect(resolveRepoSectionKind([{ repoProvider: 'github' }, { repoProvider: null }])).toBe(
-      'github'
-    );
-    // A workspace with only GitLab worktrees must not be labelled GitHub.
-    expect(resolveRepoSectionKind([{ repoProvider: 'gitlab' }])).toBe('gitlab');
-    expect(resolveRepoSectionKind([{ repoProvider: 'gitlab' }, { repoProvider: 'github' }])).toBe(
-      'mixed'
-    );
-    expect(resolveRepoSectionKind([])).toBe('github');
   });
 });

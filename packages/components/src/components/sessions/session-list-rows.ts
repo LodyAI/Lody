@@ -293,7 +293,7 @@ function resolveSessionReadWatermark(session: SessionMeta, nowMs: number): numbe
 
 /**
  * Builds per-row read-receipt chains for "Mark all as read" across every
- * sidebar organize mode (Chats, GitHub Worktrees, Project groups, Local
+ * sidebar organize mode (Chats, Repositories, Project groups, Local
  * Projects, Pinned, Updated, and Status).
  *
  * Each returned chain belongs to one unread sidebar row, ordering any unread
@@ -363,23 +363,6 @@ export type LatestPullRequestInfo = {
 // agent updates its meta constantly). Session metas keep their identity while
 // unchanged, and this is a pure function of one, so memoize per object.
 const latestPullRequestInfoBySession = new WeakMap<SessionMeta, LatestPullRequestInfo>();
-
-/**
- * Which hosts the workspace repository section holds, for its label. A row without a
- * resolved provider is a GitHub repository, as everywhere else in the sidebar.
- */
-export function resolveRepoSectionKind(
-  rows: ReadonlyArray<{ repoProvider?: string | null }>
-): 'github' | 'gitlab' | 'mixed' {
-  let github = false;
-  let gitlab = false;
-  for (const row of rows) {
-    if (row.repoProvider === 'gitlab') gitlab = true;
-    else github = true;
-  }
-  if (gitlab) return github ? 'mixed' : 'gitlab';
-  return 'github';
-}
 
 export function getLatestPullRequestInfo(session: SessionMeta): LatestPullRequestInfo {
   let info = latestPullRequestInfoBySession.get(session);
