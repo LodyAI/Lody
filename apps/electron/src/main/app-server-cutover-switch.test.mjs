@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
@@ -31,6 +31,7 @@ async function loadCutoverModule(options = {}) {
   }
   const fakeProcess = {
     pid: process.pid,
+    platform: options.processPlatform ?? process.platform,
     env: { ...(options.env ?? {}) }
   }
   runInNewContext(
@@ -162,6 +163,51 @@ void test('channel isolation keeps Stable locked off while Nightly/Canary persis
     const cutoverFile = JSON.parse(readFileSync(join(sharedDir, 'app-server-cutover.json'), 'utf8'))
     assert.equal(cutoverFile.setting, true)
     assert.equal(cutoverFile.killSwitch, undefined)
+  } finally {
+    rmSync(sharedDir, { recursive: true, force: true })
+  }
+})
+
+void test('the Rust Engine setting is only offered where the app-server ships: Nightly/Canary on macOS and Linux', async () => {
+  const sharedDir = mkdtempSync(join(tmpdir(), 'lody-cutover-platforms-'))
+  try {
+    for (const processPlatform of ['darwin', 'linux']) {
+      for (const releaseChannel of ['nightly', 'canary']) {
+        const mod = await loadCutoverModule({ dataDir: sharedDir, releaseChannel, processPlatform })
+        assert.equal(
+          mod.appServerCutoverSwitchView().settingAvailable,
+          true,
+          `${releaseChannel} on ${processPlatform}`
+        )
+      }
+    }
+
+    const windows = await loadCutoverModule({
+      dataDir: sharedDir,
+      releaseChannel: 'nightly',
+      processPlatform: 'win32'
+    })
+    assert.equal(windows.appServerCutoverSwitchView().settingAvailable, false)
+    // A write the UI cannot make is refused, not stored for a later launch.
+    assert.equal(windows.setAppServerCutoverSetting(true).nextEnabled, false)
+    assert.equal(existsSync(join(sharedDir, 'app-server-cutover.json')), false)
+    // An explicit environment override still decides on any platform.
+    assert.equal(
+      windows.resolveAppServerCutoverSwitch(
+        { LODY_DESKTOP_APP_SERVER: '1' },
+        {},
+        { channel: 'nightly', platform: 'win32' }
+      ).enabled,
+      true
+    )
+    assert.equal(
+      windows.resolveAppServerCutoverSwitch(
+        {},
+        { setting: true },
+        { channel: 'nightly', platform: 'win32' }
+      ).enabled,
+      false
+    )
   } finally {
     rmSync(sharedDir, { recursive: true, force: true })
   }

@@ -116,7 +116,11 @@ export const ELECTRON_TEST_GROUPS = [
       '--import',
       './scripts/node-test-ts-resolve.mjs'
     ],
-    files: ['scripts/cli-native-deps.test.mjs', 'scripts/rust-cli-packaging.test.mjs']
+    files: [
+      'scripts/app-server-packaging.test.mjs',
+      'scripts/cli-native-deps.test.mjs',
+      'scripts/rust-cli-packaging.test.mjs'
+    ]
   },
   {
     id: 'e2ee-account-runtime',

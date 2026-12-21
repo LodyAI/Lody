@@ -197,6 +197,12 @@ Sparkle deltas in parallel with `format: ULFO` DMGs, upload uncompressed CI
 artifacts (`compression-level: 0`), and `nightly-release.mjs publish` merges the
 verified split `nightly-mac.yml` manifests before committing feeds.
 
+Nightly macOS and Linux desktop jobs also build and stage `lody-app-server`
+(`--features connected`, stripped) with `apps/electron/scripts/app-server-packaging.mjs`
+so the Lody Rust Engine switch works; `beforePack` copies it beside `lody`, and Stable,
+Next and Windows builds neither build nor package it. These jobs need the same read-only
+loro-dev git credentials as the Stable Rust CLI build.
+
 The Nightly desktop jobs use a 6144 MiB Node heap.
 `.github/scripts/observe-macos-build.sh` reports memory and swap snapshots and
 `/usr/bin/time -l` peak RSS around the macOS packaging command.

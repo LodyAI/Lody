@@ -42,6 +42,7 @@ export interface AppServerCutoverSwitch {
 
 export interface AppServerCutoverOptions {
   readonly channel?: AppServerCutoverChannel
+  readonly platform?: NodeJS.Platform
   readonly settingEnables?: boolean
   readonly defaultEnabled?: boolean
   readonly defaultModules?: Partial<AppServerCutoverModuleMap>
@@ -94,11 +95,24 @@ export const appServerCutoverSwitchPath = (platform: PlatformKind = mainPlatform
   join(getLodyDataDir(platform), APP_SERVER_CUTOVER_SWITCH_FILE)
 
 /**
- * Returns whether local desktop cutover settings are exposed and honored for
- * the given release channel (`nightly` and `canary` only; `stable` stays locked).
+ * Platforms where Nightly/Canary packages `lody-app-server`
+ * (`scripts/app-server-packaging.mjs` ships the same set). Windows has no
+ * binary, so the setting is neither offered nor honored there.
  */
-export function isCutoverSettingAvailable(channel: AppServerCutoverChannel): boolean {
-  return channel === 'nightly' || channel === 'canary'
+const CUTOVER_SETTING_PLATFORMS: readonly NodeJS.Platform[] = ['darwin', 'linux']
+
+/**
+ * Returns whether local desktop cutover settings are exposed and honored for
+ * the given release channel (`nightly` and `canary` only; `stable` stays locked)
+ * on a platform that ships the app-server.
+ */
+export function isCutoverSettingAvailable(
+  channel: AppServerCutoverChannel,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  return (
+    (channel === 'nightly' || channel === 'canary') && CUTOVER_SETTING_PLATFORMS.includes(platform)
+  )
 }
 
 /**
@@ -209,7 +223,8 @@ export function resolveAppServerCutoverSwitch(
   options: AppServerCutoverOptions = {}
 ): AppServerCutoverSwitch {
   const channel = options.channel ?? 'stable'
-  const settingEnables = options.settingEnables ?? isCutoverSettingAvailable(channel)
+  const settingEnables =
+    options.settingEnables ?? isCutoverSettingAvailable(channel, options.platform)
   const defaultEnabled = channel === 'stable' ? false : (options.defaultEnabled ?? false)
 
   const envFlag = env[APP_SERVER_DESKTOP_ENV]?.trim()
@@ -260,7 +275,9 @@ function resolvedChannelOptions(): Required<
 > &
   Pick<AppServerCutoverOptions, 'defaultModules'> {
   const channel = channelOverride?.channel ?? desktopInstallationProfile.releaseChannel
-  const settingEnables = channelOverride?.settingEnables ?? isCutoverSettingAvailable(channel)
+  const settingEnables =
+    channelOverride?.settingEnables ??
+    isCutoverSettingAvailable(channel, channelOverride?.platform ?? process.platform)
   const defaultEnabled = channel === 'stable' ? false : (channelOverride?.defaultEnabled ?? false)
   return {
     channel,

@@ -15,6 +15,7 @@ import {
 } from '@/atoms/settings';
 import { CloudMachinesBetaPanel } from './cloud-machines-beta-panel';
 import { CompactLinkRow, CompactRow, CompactSection } from './compact-layout';
+import { RustEngineSettingRow } from './rust-engine-setting-row';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useVisibleSettingsTabs } from './settings-tabs';
 
@@ -160,6 +161,8 @@ export function BetaFeaturesSection() {
           aria-label={t('settings.beta.rustDaemon', 'Rust daemon for new machines (experimental)')}
         />
       </CompactRow>
+
+      <RustEngineSettingRow />
 
       {cloudAccountAvailable ? (
         <div>

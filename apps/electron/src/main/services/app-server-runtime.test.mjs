@@ -112,6 +112,7 @@ async function loadRuntimeModules() {
       readLocalPlatformSnapshot: async () => null
     },
     '../window-state': { productWindows: new Set() },
+    './app-server-binary': await import('./app-server-binary.ts'),
     './app-server-bridge-manager': mgrExports,
     './app-server-discovery': discoveryExports,
     './app-server-host-control': hostExports,
@@ -122,6 +123,44 @@ async function loadRuntimeModules() {
 
   return { discovery: discoveryExports, runtime: runtimeExports, mgr: mgrExports }
 }
+
+void test('the packaged app finds lody-app-server where the packager unpacks it, beside the bundled lody', async () => {
+  const { resolveBundledAppServerBinary } = await import('./app-server-binary.ts')
+  const resourcesPath = mkdtempSync(join(tmpdir(), 'lody-app-server-packaged-'))
+  try {
+    const unpackedCli = join(resourcesPath, 'app.asar.unpacked', 'resources', 'cli')
+    mkdirSync(unpackedCli, { recursive: true })
+    writeFileSync(join(unpackedCli, 'lody'), 'bundled lody')
+    assert.equal(resolveBundledAppServerBinary({ env: {}, resourcesPath }), null)
+
+    const binary = join(unpackedCli, 'lody-app-server')
+    writeFileSync(binary, 'bundled app-server', { mode: 0o755 })
+    assert.equal(resolveBundledAppServerBinary({ env: {}, resourcesPath }), binary)
+
+    // Windows resolves the .exe name from the same directory.
+    const exe = join(unpackedCli, 'lody-app-server.exe')
+    writeFileSync(exe, 'bundled app-server')
+    assert.equal(resolveBundledAppServerBinary({ env: {}, resourcesPath, platform: 'win32' }), exe)
+
+    // An explicit override still wins over the packaged copy.
+    const override = join(resourcesPath, 'dev-app-server')
+    writeFileSync(override, 'dev build', { mode: 0o755 })
+    assert.equal(
+      resolveBundledAppServerBinary({ env: { LODY_APP_SERVER_BIN: override }, resourcesPath }),
+      override
+    )
+    // An override that does not exist is ignored rather than trusted.
+    assert.equal(
+      resolveBundledAppServerBinary({
+        env: { LODY_APP_SERVER_BIN: join(resourcesPath, 'missing') },
+        resourcesPath
+      }),
+      binary
+    )
+  } finally {
+    rmSync(resourcesPath, { recursive: true, force: true })
+  }
+})
 
 void test('discoverAppServerForDesktop validates permissions, rejects secrets in metadata, and forbids TCP/127.0.0.1/WS', async () => {
   const { discovery } = await loadRuntimeModules()
