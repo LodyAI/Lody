@@ -1818,7 +1818,6 @@ pub(crate) async fn load_suppressed_turn_ids(
 }
 
 /// Inserts or updates one unconfirmed-upload suppression record in `lody_mc_supp_v1`.
-#[allow(dead_code)]
 pub(crate) async fn upsert_unconfirmed_upload(
     roost: &RoostHandle,
     record: &UnconfirmedUploadRecord,

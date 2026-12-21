@@ -877,7 +877,16 @@ pub(crate) async fn pull_room_strict_bounded(
     timeout_ms: u64,
     timeout_reason: &'static str,
 ) -> PortResult<()> {
-    match pull_room_strict_bounded_raw(runtime, ns, ws, sid, room, timeout_ms, timeout_reason).await
+    match Box::pin(pull_room_strict_bounded_raw(
+        runtime,
+        ns,
+        ws,
+        sid,
+        room,
+        timeout_ms,
+        timeout_reason,
+    ))
+    .await
     {
         Ok(()) => Ok(()),
         Err(err) => Err(map_roost_read_error(runtime, ws, err).await),

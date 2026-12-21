@@ -17,19 +17,23 @@ use lody_mobile_projection::{
 use lody_ports::{
     PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
 };
+use loro_repo_client::loro_repo_types::RoomKey;
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use serde_json::{Map, Value, json};
 
 use super::roost_access::{
     count_roost_billable_user_turns, read_session_doc_root_strict, roost_read_sync,
 };
-use super::roost_ops::map_roost_read_error;
+use super::roost_ops::{
+    ROOST_RECOVERY_PULL_TIMEOUT_MS, map_roost_read_error, pull_room_strict_bounded,
+};
+use super::steer::push_map_entry_set_op;
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, load_session_meta_fields_cas,
     read_session_doc_root, trimmed_str,
 };
 use crate::e2ee_runtime::SIGN_MEMBER_TURN;
-use crate::rooms::{session_doc_id, wire_value_from_json};
+use crate::rooms::{session_doc, session_doc_id, wire_value_from_json};
 use crate::runtime::LodyClientRuntime;
 use crate::session_sync::WorkspaceSessionCoordinator;
 
@@ -267,6 +271,40 @@ fn apply_full_run_config(
     }
 }
 
+fn is_linked_user_turn_canceled(entries: &[Value], assistant_entry: &Value) -> bool {
+    let Some(user_turn_id) = trimmed_str(assistant_entry.get("userTurnId")) else {
+        return false;
+    };
+    entries
+        .iter()
+        .rev()
+        .find(|entry| {
+            entry.get("role").and_then(Value::as_str) == Some("user")
+                && entry.get("id").and_then(Value::as_str) == Some(user_turn_id.as_str())
+        })
+        .is_some_and(|user| {
+            matches!(
+                user.get("status").and_then(Value::as_str),
+                Some("canceled" | "cancelled")
+            )
+        })
+}
+
+pub(super) fn entries_have_in_flight(entries: &[Value], exclude_turn_id: Option<&str>) -> bool {
+    entries.iter().any(|entry| {
+        if let Some(excl) = exclude_turn_id
+            && entry.get("id").and_then(Value::as_str) == Some(excl)
+        {
+            return false;
+        }
+        if !history_entry_in_flight(entry) {
+            return false;
+        }
+        !(entry.get("role").and_then(Value::as_str) == Some("assistant")
+            && is_linked_user_turn_canceled(entries, entry))
+    })
+}
+
 pub(super) fn find_active_assistant_turn_id(
     doc: Option<&Value>,
     roost_turns: &[RawRoostTurn],
@@ -288,21 +326,32 @@ pub(super) fn find_active_assistant_turn_id(
         );
         merged.as_slice()
     };
-    // A terminal newer assistant supersedes any older abandoned entry.
+    // A terminal newer assistant supersedes any older abandoned entry, and an assistant
+    // whose linked user turn (`U1`) was marked `canceled` is no longer active.
     entries
         .iter()
         .rev()
         .find(|entry| entry["role"] == "assistant")
-        .filter(|entry| history_entry_in_flight(entry))
+        .filter(|entry| {
+            history_entry_in_flight(entry) && !is_linked_user_turn_canceled(entries, entry)
+        })
         .and_then(|entry| trimmed_str(entry.get("id")))
 }
 
-/// A user turn the agent has not finished with, or an assistant turn still running.
+/// A user turn the agent has not finished with (excluding applied `_lodyDeliveryKind: "steer"`
+/// entries, which share their parent turn's lifecycle), or an assistant turn still running.
 pub(super) fn history_entry_in_flight(entry: &Value) -> bool {
     let role = entry.get("role").and_then(Value::as_str);
     let st = entry.get("status").and_then(Value::as_str);
-    (role == Some("user") && matches!(st, Some("pending" | "processing" | "seen")))
+    (role == Some("user")
+        && entry
+            .get("inputConfig")
+            .and_then(|ic| ic.get("_lodyDeliveryKind"))
+            .and_then(Value::as_str)
+            != Some("steer")
+        && matches!(st, Some("pending" | "processing" | "seen")))
         || (role == Some("assistant")
+            && !matches!(st, Some("canceled" | "cancelled"))
             && entry.get("finished").and_then(Value::as_bool) != Some(true)
             && entry.get("endedAt").is_none_or(Value::is_null))
 }
@@ -392,8 +441,9 @@ pub(super) async fn append_mq_turn_doc_cas(
     doc: &loro_repo_client::DocHandle,
     mode: loro_repo_client::ReadMode,
     turn_id: &str,
+    user_id: &str,
     mq_item: &Value,
-) -> PortResult<(Value, bool, bool)> {
+) -> PortResult<(Value, bool, bool, bool)> {
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
         let mq = root_val
@@ -406,49 +456,326 @@ pub(super) async fn append_mq_turn_doc_cas(
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let had_pending = history.iter().any(history_entry_in_flight);
+        let had_pending = entries_have_in_flight(history, Some(turn_id));
+        let has_receipt = root_val
+            .get("humanInputReceipts")
+            .and_then(|m| m.get(turn_id))
+            .is_some();
 
-        if mq
+        let existing_mq_idx = mq
             .iter()
             .enumerate()
-            .any(|(idx, entry)| mq_item_matches_id(entry, idx, turn_id))
+            .find_map(|(idx, entry)| mq_item_matches_id(entry, idx, turn_id).then_some(idx));
+        let already_in_mq = existing_mq_idx.is_some();
+        let already_in_history = history.iter().any(|entry| {
+            entry.get("role").and_then(Value::as_str) == Some("user")
+                && entry.get("id").and_then(Value::as_str) == Some(turn_id)
+        });
+        // Never resurrect a turn that has already been promoted/settled in `history` back into `mq`.
+        if !already_in_mq && already_in_history {
+            return Ok((root_val, !mq.is_empty(), had_pending, true));
+        }
+        if let Some(idx) = existing_mq_idx
+            && has_receipt
         {
-            return Ok((root_val, mq.len() > 1, had_pending));
+            return Ok((root_val, idx > 0, had_pending, false));
         }
 
-        let had_items_ahead = !mq.is_empty();
+        let had_items_ahead = match existing_mq_idx {
+            Some(idx) => idx > 0,
+            None => !mq.is_empty(),
+        };
         let mut ops = Vec::new();
-        if root_val.get("meta").and_then(Value::as_object).is_none() {
-            ops.push(json!({
-                "op": "set",
-                "path": ["meta"],
-                "value": { "queuePaused": false },
-            }));
+        if !already_in_mq {
+            if root_val.get("meta").and_then(Value::as_object).is_none() {
+                ops.push(json!({
+                    "op": "set",
+                    "path": ["meta"],
+                    "value": { "queuePaused": false },
+                }));
+            }
+            if root_val.get("mq").and_then(Value::as_array).is_some() {
+                ops.push(json!({
+                    "op": "arr_splice",
+                    "path": ["mq"],
+                    "at": mq.len(),
+                    "del": 0,
+                    "items": [mq_item.clone()],
+                }));
+            } else {
+                ops.push(json!({
+                    "op": "set",
+                    "path": ["mq"],
+                    "value": [mq_item.clone()],
+                }));
+            }
         }
-        if root_val.get("mq").and_then(Value::as_array).is_some() {
-            ops.push(json!({
-                "op": "arr_splice",
-                "path": ["mq"],
-                "at": mq.len(),
-                "del": 0,
-                "items": [mq_item.clone()],
-            }));
-        } else {
-            ops.push(json!({
-                "op": "set",
-                "path": ["mq"],
-                "value": [mq_item.clone()],
-            }));
+        if !has_receipt {
+            push_map_entry_set_op(
+                &mut ops,
+                &root_val,
+                "humanInputReceipts",
+                turn_id,
+                json!({ "userId": user_id }),
+            );
         }
         if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
             let (_, fresh) = read_session_doc_root(doc, mode).await?;
-            return Ok((fresh, had_items_ahead, had_pending));
+            return Ok((fresh, had_items_ahead, had_pending, false));
         }
     }
     Err(PortError::new(
         PortErrorKind::Conflict,
         "mq append conflicted after CAS retries",
     ))
+}
+
+/// Conditionally transitions a Loro `history` user turn from `pending_apply` to `processing`
+/// (`read = true`, `inputConfig._lodyDeliveryKind = "steer"`) under CAS after `session/steer`
+/// returns `applied: true` (`INV-6`, aligned with TS `session-send-delivery.ts:756-766` and
+/// `history-actions.ts:140-166`).
+///
+/// Mirrors `onlyPendingApply: true`: no-ops without mutating if any copy already progressed past
+/// `pending`/`seen`/`pending_apply` or the canonical copy is no longer `pending_apply`.
+pub(super) async fn mark_loro_pending_apply_applied_doc_cas(
+    doc: &loro_repo_client::DocHandle,
+    mode: loro_repo_client::ReadMode,
+    turn_id: &str,
+) -> PortResult<(bool, Value)> {
+    for _attempt in 0..S3_S4_CAS_RETRIES {
+        let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
+        let history = root_val
+            .get("history")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let copies: Vec<(usize, &Value)> = history
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.get("role").and_then(Value::as_str) == Some("user")
+                    && entry.get("id").and_then(Value::as_str) == Some(turn_id)
+            })
+            .collect();
+        let Some(&(_, canonical)) = copies.last() else {
+            return Ok((false, root_val));
+        };
+        if copies.iter().any(|(_, c)| {
+            !matches!(
+                c.get("status").and_then(Value::as_str),
+                Some("pending" | "seen" | "pending_apply")
+            )
+        }) {
+            return Ok((false, root_val));
+        }
+        if canonical.get("status").and_then(Value::as_str) != Some("pending_apply") {
+            return Ok((false, root_val));
+        }
+        let mut ops = Vec::new();
+        for &(idx, copy) in &copies {
+            if copy.get("status").and_then(Value::as_str) != Some("pending_apply") {
+                continue;
+            }
+            ops.push(json!({
+                "op": "set",
+                "path": ["history", idx, "status"],
+                "value": "processing",
+            }));
+            ops.push(json!({
+                "op": "set",
+                "path": ["history", idx, "read"],
+                "value": true,
+            }));
+            if copy.get("inputConfig").and_then(Value::as_object).is_some() {
+                ops.push(json!({
+                    "op": "set",
+                    "path": ["history", idx, "inputConfig", "_lodyDeliveryKind"],
+                    "value": "steer",
+                }));
+            } else {
+                ops.push(json!({
+                    "op": "set",
+                    "path": ["history", idx, "inputConfig"],
+                    "value": { "_lodyDeliveryKind": "steer" },
+                }));
+            }
+        }
+        if ops.is_empty() {
+            return Ok((false, root_val));
+        }
+        if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
+            let (_, fresh) = read_session_doc_root(doc, mode).await?;
+            return Ok((true, fresh));
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "loro mark pending_apply applied conflicted after CAS retries",
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum LoroPromotePendingApplyOutcome {
+    Promoted,
+    AlreadyPending,
+    AlreadyProgressed(String),
+    DeliveryUnknown,
+    NotFound,
+}
+
+/// Conditionally promotes a Loro `history` user turn from `pending_apply` to `pending`
+/// (`read = false`) under CAS, obeying any remote daemon progression or assistant reply.
+pub(super) async fn promote_loro_pending_apply_doc_cas(
+    doc: &loro_repo_client::DocHandle,
+    mode: loro_repo_client::ReadMode,
+    turn_id: &str,
+) -> PortResult<(LoroPromotePendingApplyOutcome, Value)> {
+    for _attempt in 0..S3_S4_CAS_RETRIES {
+        let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
+        let history = root_val
+            .get("history")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let copies: Vec<(usize, &Value)> = history
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.get("role").and_then(Value::as_str) == Some("user")
+                    && entry.get("id").and_then(Value::as_str) == Some(turn_id)
+            })
+            .collect();
+        // Evaluate explicit user-row outcomes (`delivery_unknown`, `canceled`, `cancelled`,
+        // `failed`, `processing`, `handled`) strictly BEFORE assistant replies: the real Rust
+        // daemon finalizes assistant `A1` (`finished: true`) even when `U1` is canceled/failed!
+        if copies
+            .iter()
+            .any(|(_, c)| c.get("status").and_then(Value::as_str) == Some("delivery_unknown"))
+        {
+            return Ok((LoroPromotePendingApplyOutcome::DeliveryUnknown, root_val));
+        }
+        if let Some(progressed) = copies.iter().find_map(|(_, c)| {
+            let st = c.get("status").and_then(Value::as_str).unwrap_or("");
+            (!matches!(st, "pending_apply" | "pending" | "seen")).then(|| st.to_string())
+        }) {
+            return Ok((
+                LoroPromotePendingApplyOutcome::AlreadyProgressed(progressed),
+                root_val,
+            ));
+        }
+        let has_reply = history.iter().any(|entry| {
+            entry.get("role").and_then(Value::as_str) == Some("assistant")
+                && entry.get("userTurnId").and_then(Value::as_str) == Some(turn_id)
+        });
+        if has_reply {
+            return Ok((
+                LoroPromotePendingApplyOutcome::AlreadyProgressed("handled".to_string()),
+                root_val,
+            ));
+        }
+        let Some(&(idx, canonical)) = copies.last() else {
+            return Ok((LoroPromotePendingApplyOutcome::NotFound, root_val));
+        };
+        let cur_status = canonical
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(cur_status, "pending" | "seen") {
+            return Ok((LoroPromotePendingApplyOutcome::AlreadyPending, root_val));
+        }
+        if cur_status != "pending_apply" {
+            return Ok((
+                LoroPromotePendingApplyOutcome::AlreadyProgressed(cur_status.to_string()),
+                root_val,
+            ));
+        }
+        let ops = vec![
+            json!({
+                "op": "set",
+                "path": ["history", idx, "status"],
+                "value": "pending",
+            }),
+            json!({
+                "op": "set",
+                "path": ["history", idx, "read"],
+                "value": false,
+            }),
+        ];
+        if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
+            let (_, fresh) = read_session_doc_root(doc, mode).await?;
+            return Ok((LoroPromotePendingApplyOutcome::Promoted, fresh));
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "loro promote pending_apply conflicted after CAS retries",
+    ))
+}
+
+/// Policy controlling `:meta.latestUserMsgId` updates inside `publish_send_meta_cas_with_policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LatestUserMsgPolicy {
+    /// Never modify `latestUserMsgId` (e.g., queued sends behind an active turn).
+    Preserve,
+    /// Monotonically advance `latestUserMsgId` without regressing behind a newer active turn.
+    Monotonic,
+    /// Monotonic advancement for freshly promoted Loro guide turns (`history` band 0): advances
+    /// over older/equal-timestamp or paused `mq` items while still preserving strictly newer
+    /// concurrent `history` or `mq` turns.
+    MonotonicGuidePromote,
+    /// Unconditionally point `latestUserMsgId` to `turn_id` (explicit `manageMessageQueue(send)`
+    /// reordering `item_id` to `mq[0]`).
+    ForceActivate,
+}
+
+struct LoroDocTurnInfo<'a> {
+    band: u8,
+    idx: usize,
+    status: Option<&'a str>,
+    paused: bool,
+    timestamp_iso: Option<String>,
+}
+
+/// Inspects `target_id` inside `:s:<sid>` (`history` user rows in band 0, `mq` items in band 1)
+/// so monotonic Loro `:meta.latestUserMsgId` CAS never regresses from a newer turn `u2` back to
+/// an older `u1` (`INV-6`, `REQ-WRITE-20`).
+fn loro_doc_turn_info<'a>(doc_root: &'a Value, target_id: &str) -> Option<LoroDocTurnInfo<'a>> {
+    if let Some(history) = doc_root.get("history").and_then(Value::as_array)
+        && let Some((idx, row)) = history.iter().enumerate().rev().find(|(_, entry)| {
+            entry.get("role").and_then(Value::as_str) == Some("user")
+                && entry.get("id").and_then(Value::as_str) == Some(target_id)
+        })
+    {
+        return Some(LoroDocTurnInfo {
+            band: 0,
+            idx,
+            status: row.get("status").and_then(Value::as_str),
+            paused: false,
+            timestamp_iso: trimmed_str(row.get("timestamp")),
+        });
+    }
+    if let Some(mq) = doc_root.get("mq").and_then(Value::as_array)
+        && let Some((idx, item)) = mq
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(i, item)| mq_item_matches_id(item, *i, target_id))
+    {
+        let queue_paused = doc_root
+            .get("meta")
+            .and_then(|m| m.get("queuePaused"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let item_paused = item.get("paused").and_then(Value::as_bool) == Some(true);
+        return Some(LoroDocTurnInfo {
+            band: 1,
+            idx,
+            status: None,
+            paused: queue_paused || item_paused,
+            timestamp_iso: trimmed_str(item.get("timestamp")),
+        });
+    }
+    None
 }
 
 pub(super) async fn publish_send_meta_cas(
@@ -460,19 +787,173 @@ pub(super) async fn publish_send_meta_cas(
     now_ms: u64,
     set_latest_pointer: bool,
 ) -> PortResult<()> {
+    let policy = if set_latest_pointer {
+        LatestUserMsgPolicy::Monotonic
+    } else {
+        LatestUserMsgPolicy::Preserve
+    };
+    publish_send_meta_cas_with_policy(runtime, ws, ns, sid, turn_id, now_ms, policy).await
+}
+
+pub(super) async fn publish_send_meta_cas_with_policy(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    ns: &loro_repo_client::Namespace,
+    sid: &SessionId,
+    turn_id: &str,
+    now_ms: u64,
+    policy: LatestUserMsgPolicy,
+) -> PortResult<()> {
     let doc_id = session_doc_id(sid);
+    let doc = session_doc(ns, sid);
+    let remote_configured = runtime.namespace_has_remote(ws) || runtime.remote_streams_configured();
+    let encrypted = is_encrypted_workspace(runtime, ws);
+    let mut pulled_doc_once = false;
+    let mut pulled_for_biz: Option<String> = None;
+    let mut pull_failed = false;
+
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
         let prev_updated = fields
             .get("messageQueueUpdatedAt")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let next_updated = prev_updated.max(now_ms);
+        let next_updated = if prev_updated > 0 {
+            now_ms.max(prev_updated.saturating_add(1))
+        } else {
+            now_ms
+        };
         let prev_activity = fields
             .get("lastUserActivityAt")
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let next_activity = prev_activity.max(now_ms);
+
+        let should_set_latest = match policy {
+            LatestUserMsgPolicy::Preserve => false,
+            LatestUserMsgPolicy::ForceActivate => true,
+            LatestUserMsgPolicy::Monotonic | LatestUserMsgPolicy::MonotonicGuidePromote => {
+                match trimmed_str(fields.get("latestUserMsgId")) {
+                    None => true,
+                    Some(ref cur) if cur == turn_id => false,
+                    Some(other_biz) => {
+                        let other_settled_in_meta = trimmed_str(fields.get("lastHandledUserMsgId"))
+                            .as_deref()
+                            == Some(other_biz.as_str())
+                            || trimmed_str(fields.get("settledActivationUserMsgId")).as_deref()
+                                == Some(other_biz.as_str())
+                            || trimmed_str(fields.get("lastCanceledTurn")).as_deref()
+                                == Some(other_biz.as_str())
+                            || super::roost_ops::meta_marks_missing_history(&fields, &other_biz);
+                        if other_settled_in_meta {
+                            true
+                        } else {
+                            let mut doc_root = match read_session_doc_root(
+                                &doc,
+                                loro_repo_client::ReadMode::LocalOnly,
+                            )
+                            .await
+                            {
+                                Ok((_, root)) => root,
+                                Err(err) if err.kind == PortErrorKind::NotFound => Value::Null,
+                                Err(err) => return Err(err),
+                            };
+                            let mut unverified_missing = false;
+                            if loro_doc_turn_info(&doc_root, &other_biz).is_none()
+                                && remote_configured
+                            {
+                                if runtime.read_only_offline() {
+                                    unverified_missing = true;
+                                } else if !pulled_doc_once {
+                                    pulled_doc_once = true;
+                                    pulled_for_biz = Some(other_biz.clone());
+                                    match Box::pin(pull_room_strict_bounded(
+                                        runtime,
+                                        ns,
+                                        ws,
+                                        sid,
+                                        RoomKey::doc(doc_id.clone()),
+                                        encrypted,
+                                        ROOST_RECOVERY_PULL_TIMEOUT_MS,
+                                        "loro_meta_cas_pull_timeout",
+                                    ))
+                                    .await
+                                    {
+                                        Ok(()) => {
+                                            doc_root = match read_session_doc_root(
+                                                &doc,
+                                                loro_repo_client::ReadMode::LocalOnly,
+                                            )
+                                            .await
+                                            {
+                                                Ok((_, root)) => root,
+                                                Err(err) if err.kind == PortErrorKind::NotFound => {
+                                                    Value::Null
+                                                }
+                                                Err(err) => return Err(err),
+                                            };
+                                        }
+                                        Err(err) if err.kind == PortErrorKind::Forbidden => {
+                                            return Err(err);
+                                        }
+                                        Err(_) => {
+                                            pull_failed = true;
+                                            unverified_missing = true;
+                                        }
+                                    }
+                                } else if pull_failed
+                                    || pulled_for_biz.as_deref() != Some(other_biz.as_str())
+                                {
+                                    unverified_missing = true;
+                                }
+                            }
+
+                            match loro_doc_turn_info(&doc_root, &other_biz) {
+                                Some(cur) => {
+                                    if (cur.band == 0
+                                        && matches!(
+                                            cur.status,
+                                            Some("canceled" | "cancelled" | "failed" | "handled")
+                                        ))
+                                        || (cur.band == 1 && cur.paused)
+                                    {
+                                        true
+                                    } else if let Some(new) = loro_doc_turn_info(&doc_root, turn_id)
+                                    {
+                                        if cur.band == new.band {
+                                            new.idx >= cur.idx
+                                        } else if cur.band == 0 && new.band == 1 {
+                                            true
+                                        } else {
+                                            // `cur` is an unpaused `mq` item (band 1) while `new`
+                                            // is in `history` (band 0): compare timestamps; fresh
+                                            // Branch (c2) promotion also advances when `cur` is
+                                            // older-or-equal (or untimestamped).
+                                            match (&new.timestamp_iso, &cur.timestamp_iso) {
+                                                (Some(new_ts), Some(cur_ts)) => {
+                                                    if policy
+                                                        == LatestUserMsgPolicy::MonotonicGuidePromote
+                                                    {
+                                                        new_ts >= cur_ts
+                                                    } else {
+                                                        new_ts > cur_ts
+                                                    }
+                                                }
+                                                _ => policy
+                                                    == LatestUserMsgPolicy::MonotonicGuidePromote,
+                                            }
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
+                                None => !unverified_missing && prev_activity <= now_ms,
+                            }
+                        }
+                    }
+                }
+            }
+        };
 
         let mut ops = vec![
             set_doc_meta_field(
@@ -486,7 +967,7 @@ pub(super) async fn publish_send_meta_cas(
                 wire_value_from_json(&json!(next_activity))?,
             ),
         ];
-        if set_latest_pointer {
+        if should_set_latest {
             ops.push(set_doc_meta_field(
                 &doc_id,
                 "latestUserMsgId",
@@ -944,6 +1425,7 @@ pub(super) async fn init_new_session_doc_cas(
     sid: &SessionId,
     parent_session_id: Option<&str>,
     initial_mq_item: Option<&Value>,
+    initial_receipt: Option<(&str, &str)>,
 ) -> PortResult<()> {
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let (room_tx_id, root_val) = read_session_doc_root(doc, mode).await?;
@@ -973,22 +1455,46 @@ pub(super) async fn init_new_session_doc_cas(
         }
         if let Some(item) = initial_mq_item {
             let existing_mq = root_val.get("mq").and_then(Value::as_array);
-            match existing_mq {
-                Some(arr) => ops.push(json!({
-                    "op": "arr_splice",
-                    "path": ["mq"],
-                    "at": arr.len(),
-                    "del": 0,
-                    "items": [item.clone()],
-                })),
-                None => ops.push(json!({
-                    "op": "set",
-                    "path": ["mq"],
-                    "value": [item.clone()],
-                })),
+            let turn_id = mq_item_turn_id(item);
+            let already_in_mq = turn_id.is_some_and(|tid| {
+                existing_mq.is_some_and(|arr| {
+                    arr.iter()
+                        .enumerate()
+                        .any(|(i, existing)| mq_item_matches_id(existing, i, tid))
+                })
+            });
+            if !already_in_mq {
+                match existing_mq {
+                    Some(arr) => ops.push(json!({
+                        "op": "arr_splice",
+                        "path": ["mq"],
+                        "at": arr.len(),
+                        "del": 0,
+                        "items": [item.clone()],
+                    })),
+                    None => ops.push(json!({
+                        "op": "set",
+                        "path": ["mq"],
+                        "value": [item.clone()],
+                    })),
+                }
             }
         } else if root_val.get("mq").and_then(Value::as_array).is_none() {
             ops.push(json!({ "op": "set", "path": ["mq"], "value": [] }));
+        }
+        if let Some((turn_id, user_id)) = initial_receipt
+            && root_val
+                .get("humanInputReceipts")
+                .and_then(|m| m.get(turn_id))
+                .is_none()
+        {
+            push_map_entry_set_op(
+                &mut ops,
+                &root_val,
+                "humanInputReceipts",
+                turn_id,
+                json!({ "userId": user_id }),
+            );
         }
 
         if (apply_doc_patch_cas(doc, ops, room_tx_id).await?).is_ok() {
@@ -1009,12 +1515,9 @@ pub(super) fn resolve_active_turn_id_for_cancel(
 ) -> Option<String> {
     if let Some(history) = root_val.get("history").and_then(Value::as_array) {
         for entry in history.iter().rev() {
-            let role = entry.get("role").and_then(Value::as_str);
-            let finished = entry.get("finished").and_then(Value::as_bool) == Some(true);
-            let has_ended = entry.get("endedAt").is_some_and(Value::is_number);
-            if role == Some("assistant")
-                && !finished
-                && !has_ended
+            if entry.get("role").and_then(Value::as_str) == Some("assistant")
+                && history_entry_in_flight(entry)
+                && !is_linked_user_turn_canceled(history, entry)
                 && let Some(id) = trimmed_str(entry.get("id"))
             {
                 return Some(id);
@@ -1025,8 +1528,8 @@ pub(super) fn resolve_active_turn_id_for_cancel(
         let entries = reconstruct_roost_entries_with_options(roost_turns, roost_opts);
         for payload in entries.iter().rev() {
             if payload.get("role").and_then(Value::as_str) == Some("assistant")
-                && payload.get("finished").and_then(Value::as_bool) != Some(true)
-                && !payload.get("endedAt").is_some_and(Value::is_number)
+                && history_entry_in_flight(payload)
+                && !is_linked_user_turn_canceled(&entries, payload)
                 && let Some(id) = trimmed_str(payload.get("id"))
             {
                 return Some(id);
