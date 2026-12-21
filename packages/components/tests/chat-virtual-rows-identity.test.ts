@@ -1,4 +1,5 @@
-import { LoroDoc, LoroText, type LoroList, type LoroMap } from 'loro-crdt';
+import { buildAssistantTurnRenderLayout } from '../src/components/ai-gui/assistant-turn-render-blocks';
+import { LoroDoc, LoroText, type LoroList, LoroMap } from 'loro-crdt';
 import { createLoroSessionData } from '@lody/shared/session-data';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import { summarizeTurn } from '../src/lib/conversation-view/turn-summary';
@@ -130,6 +131,66 @@ describe('Thought visibility', () => {
         },
       ],
     ]);
+
+  it('keeps streamed groups, item positions and outline identical to reopening after edits and completion', async () => {
+    const doc = new LoroDoc();
+    const writer = createHistoryWriter(doc);
+    const id = 'streamed';
+    writer.append({
+      id,
+      role: 'assistant',
+      timestamp: 'synthetic',
+      finished: false,
+      items: Array.from({ length: 150 }, (_, i) => text('step ' + i)),
+    });
+    doc.commit();
+    const data = createLoroSessionData({ doc, sessionId, writer });
+    const stored = (doc.getList('history').get(0) as LoroMap).get('items') as LoroList;
+    const check = async (finished = false) => {
+      doc.commit();
+      const result = await data.history.readTurnForDisplay(id);
+      if (result.state !== 'ready') throw new Error('missing streamed turn');
+      const items = result.turn.items as MessageContent[];
+      const reopened = stored.toJSON() as MessageContent[];
+      expect(summarizeTurn({ items })).toEqual(summarizeTurn({ items: reopened }));
+      expect(buildAssistantTurnRenderLayout(id, items, finished)).toEqual(
+        buildAssistantTurnRenderLayout(id, reopened, finished)
+      );
+    };
+    try {
+      await check();
+      const command = {
+        type: 'tool_call',
+        kind: 'execute',
+        status: 'completed',
+        toolCallId: 'one',
+      };
+      stored.push(command);
+      await check();
+      stored.push({ type: 'available_commands', commands: [] });
+      stored.push({ ...command, toolCallId: 'two' });
+      await check();
+      const tail = stored.pushContainer(new LoroMap());
+      tail.set('type', 'thought');
+      const prose = tail.setContainer('text', new LoroText());
+      await check();
+      prose.insert(0, 'thinking');
+      await check();
+      tail.set('type', 'text');
+      tail.set('messagePhase', 'commentary');
+      await check();
+      prose.insert(prose.length, ' more');
+      await check();
+      (stored.get(0) as LoroMap).set('text', 'corrected');
+      await check();
+      stored.delete(2, 1);
+      await check();
+      await check(true);
+    } finally {
+      data.dispose();
+      doc.free();
+    }
+  });
 
   it('loads offscreen prose only on demand and keeps search, copy and fence ids aligned after scrolling and edits', async () => {
     const doc = new LoroDoc();

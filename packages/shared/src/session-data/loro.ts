@@ -1,4 +1,4 @@
-import { displayHints, type DisplayItemHints } from './display-item';
+import { displayHints, displayRevisions, type DisplayItemHints } from './display-item';
 import { SESSION_DIRECTORY_INPUT_CONFIG_KEYS } from './domain';
 import { selectHistoryActionRows } from './history-selection';
 import type { SubagentRunItem } from '../ai';
@@ -473,8 +473,12 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
     ) {
       if (entry.dirty.size === 0 && entry.appended === 0) return previous;
       const next = previous.slice();
-      for (const index of entry.dirty)
+      let unchanged = previous.length;
+      for (const index of entry.dirty) {
+        unchanged = Math.min(unchanged, index);
         next[index] = readDisplayItem(listValueAt(items, index), virtual);
+      }
+      if (virtual) displayRevisions.set(next, { previous: entry.value, unchanged });
       entry.dirty.clear();
       entry.appended = 0;
       entry.value = new WeakRef(next);
@@ -484,6 +488,7 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       ? new Array<unknown>(length)
       : Array.from({ length }, (_, index) => readDisplayItem(listValueAt(items, index)));
     if (key !== undefined) {
+      if (virtual) displayRevisions.set(next, { unchanged: 0 });
       const fresh: DisplayList = {
         virtual,
         value: new WeakRef(next),

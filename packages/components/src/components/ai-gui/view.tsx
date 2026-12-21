@@ -1,3 +1,4 @@
+import { assistantItemIndex } from '@/lib/assistant-item-index';
 import { cn } from '@lody/views/lib/cn';
 import { SessionFileImagePreview } from '../sessions/session-file-image-preview';
 import { collectFileDownload } from '@/lib/file-download';
@@ -230,6 +231,7 @@ import {
 import {
   buildAssistantTurnRenderLayout,
   isCommandToolCall,
+  isVisibleActivity,
   type AssistantActivityRenderItem,
   type AssistantActivitySummary,
   type AssistantToolCallRenderItem,
@@ -2589,7 +2591,10 @@ const getAssistantTurnLayout = (message: SessionHistoryParsed): AssistantTurnLay
   if (cached) return cached;
   const layout: AssistantTurnLayout = {
     ...buildAssistantTurnRenderLayout(message.id, message.items, message.finished === true),
-    subagentTasks: collectSubagentTasks(message.items),
+    subagentTasks:
+      assistantItemIndex(message.items)?.hasTasks === false
+        ? EMPTY_SUBAGENT_TASKS
+        : collectSubagentTasks(message.items),
   };
   assistantTurnLayoutCache.set(message, layout);
   return layout;
@@ -2801,10 +2806,7 @@ export const buildChatVirtualRows = ({
         (lastEntry.content.type === 'thought' || lastEntry.content.kind === 'think')
       );
 
-      const visibleEntries = block.entries.filter(
-        (entry) => entry.content.type === 'thought' || entry.content.kind !== 'think'
-      );
-      if (visibleEntries.length === 0) return;
+      if (!block.hasVisibleEntries) return;
 
       target.push({
         type: 'assistant',
@@ -2816,7 +2818,8 @@ export const buildChatVirtualRows = ({
         isLastRowForMessage: false,
       });
       if (expanded) {
-        for (const entry of visibleEntries) {
+        for (const entry of block.entries) {
+          if (!isVisibleActivity(entry)) continue;
           const entrySuffix =
             entry.content.type === 'tool_call' ? entry.content.toolCallId : 'thought';
           target.push({
@@ -2861,7 +2864,11 @@ export const buildChatVirtualRows = ({
       const hasRunningSubagentTasks = segmentSubagentTasks.some(isSubagentTaskRunning);
 
       let hasVisibleFinalContent = false;
-      for (let blockIndex = segmentStart; blockIndex < segmentEnd; blockIndex += 1) {
+      for (
+        let blockIndex = segmentStart;
+        isTurnFinished && blockIndex < segmentEnd;
+        blockIndex += 1
+      ) {
         const block = blocks[blockIndex];
         if (block && !segment.workBlockKeys.has(block.key)) {
           hasVisibleFinalContent = true;
@@ -8854,6 +8861,7 @@ const AssistantChatItem = memo(function AssistantChatItem({
         );
       case 'content': {
         const { entry } = content.block;
+        const checkPlan = assistantItemIndex(message.items)?.hasPlanSurface !== false;
         return renderAssistantContent(entry.content, row.item.sessionId, {
           messageId: message.id,
           ordinal: () => fenceOrdinal(message.items, entry.itemIndex),
@@ -8861,8 +8869,8 @@ const AssistantChatItem = memo(function AssistantChatItem({
           isStreaming: message.finished !== true,
           onFilePathClick,
           conversationFontSize,
-          planAwaitingDecision: hasUnansweredPlanApproval(message.items),
-          planRenderedSeparately: hasSeparatePlanItem(message.items),
+          planAwaitingDecision: checkPlan && hasUnansweredPlanApproval(message.items),
+          planRenderedSeparately: checkPlan && hasSeparatePlanItem(message.items),
         });
       }
       case 'activity_group_header':

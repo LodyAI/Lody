@@ -10,3 +10,14 @@ export const displayHints = new WeakMap<object, DisplayItemHints>();
 export function displayItemHints(item: object) {
   return displayHints.get(item);
 }
+
+// Only reader-owned arrays carry this proof of an unchanged prefix. A
+// consumer may miss intermediate snapshots, so it must match the exact array.
+type DisplayRevision = {
+  readonly previous?: WeakRef<readonly unknown[]>;
+  readonly unchanged: number;
+};
+export const displayRevisions = new WeakMap<readonly unknown[], DisplayRevision>();
+export function displayRevision(items: readonly unknown[]) {
+  return displayRevisions.get(items);
+}

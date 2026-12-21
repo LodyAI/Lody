@@ -1,3 +1,4 @@
+import { assistantItemIndex } from '../assistant-item-index';
 import { readSessionHistoryMetadata } from '@lody/shared/session-data';
 import {
   SESSION_HISTORY_READ_MAX_PAGE,
@@ -270,7 +271,7 @@ export function createConversationViewFromReader(
     displayReader ? displayReader.readTurn(id) : reader.readTurn(id);
   const displayBody = (read: Extract<SessionTurnRead, { state: 'ready' }>): SessionHistory => {
     const turn = read.turn as unknown as SessionHistory;
-    if (!displayReader) return turn;
+    if (!displayReader || assistantItemIndex(turn.items)?.hasTasks === false) return turn;
     if (!(turn.items ?? []).some((item) => item?.type === 'subagent_task' && item.run)) return turn;
     const items = (turn.items ?? []).map((item) => {
       if (!item || typeof item !== 'object' || !('type' in item) || item.type !== 'subagent_task')
