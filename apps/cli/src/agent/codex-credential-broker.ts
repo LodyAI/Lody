@@ -3,12 +3,54 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { normalizeCodexEndpoint } from '@lody/shared';
+import { getGlobalDispatcher } from 'undici';
+import { fetchWithUndiciDispatcher } from '@/utils/undici-fetch-compat';
 
 export type CodexCredentialBroker = {
   baseUrl: string;
   capability: string;
   close(): Promise<void>;
 };
+
+const ALLOWED_FORWARDED_REQUEST_HEADERS = [
+  'accept',
+  'content-encoding',
+  'openai-beta',
+  'originator',
+  'session-id',
+  'thread-id',
+  'user-agent',
+  'x-client-request-id',
+  'x-codex-beta-features',
+  'x-codex-turn-state',
+  'x-codex-window-id',
+] as const;
+
+const MODELS_CLIENT_VERSION_QUERY_RE = /^\/models\?client_version=([0-9A-Za-z._-]{1,64})$/;
+
+function isAllowedBrokerRequest(method: string | undefined, rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  if (method === 'POST') {
+    return rawUrl === '/responses' || rawUrl === '/responses/compact';
+  }
+  if (method === 'GET') {
+    return rawUrl === '/models' || MODELS_CLIENT_VERSION_QUERY_RE.test(rawUrl);
+  }
+  return false;
+}
+
+function isRedirectError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current; depth++) {
+    if (current instanceof Error) {
+      if (/redirect/i.test(current.message)) return true;
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
 
 /** The native client's redirect policy must never receive the upstream credential. */
 export async function startCodexCredentialBroker(options: {
@@ -21,18 +63,18 @@ export async function startCodexCredentialBroker(options: {
   const capability = randomBytes(32).toString('base64url');
   const expected = Buffer.from(`Bearer ${capability}`);
   const controller = new AbortController();
-  const forward = options.fetch ?? fetch;
+  // Use the active undici dispatcher directly so proxy settings still apply while
+  // preserving Codex's User-Agent instead of overwriting it via globalThis.fetch.
+  const forward: typeof fetch =
+    options.fetch ??
+    ((input, init) => fetchWithUndiciDispatcher(input, init, getGlobalDispatcher()));
   const handleRequest = async (request: IncomingMessage, response: ServerResponse) => {
     const supplied = Buffer.from(request.headers.authorization ?? '');
     if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
       response.writeHead(401).end();
       return;
     }
-    const allowed =
-      (request.method === 'POST' &&
-        (request.url === '/responses' || request.url === '/responses/compact')) ||
-      (request.method === 'GET' && request.url === '/models');
-    if (!allowed) {
+    if (!isAllowedBrokerRequest(request.method, request.url)) {
       response.writeHead(404).end();
       return;
     }
@@ -43,9 +85,11 @@ export async function startCodexCredentialBroker(options: {
     try {
       const headers: Record<string, string> = {
         authorization: `Bearer ${options.apiKey}`,
-        'content-type': 'application/json',
       };
-      for (const name of ['accept', 'content-encoding', 'openai-beta', 'x-codex-turn-state']) {
+      if (request.method === 'POST') {
+        headers['content-type'] = 'application/json';
+      }
+      for (const name of ALLOWED_FORWARDED_REQUEST_HEADERS) {
         const value = request.headers[name];
         if (typeof value === 'string' && value.length <= 4096) headers[name] = value;
       }
@@ -60,11 +104,21 @@ export async function startCodexCredentialBroker(options: {
       } as RequestInit);
       if (!result.ok) {
         await result.body?.cancel();
+        if (result.status >= 300 && result.status < 400) {
+          response
+            .writeHead(502, { 'content-type': 'application/json' })
+            .end(
+              '{"error":{"code":"redirect_not_allowed","message":"Codex endpoint redirected the request"}}'
+            );
+          return;
+        }
         response
           .writeHead(result.status >= 400 && result.status < 600 ? result.status : 502, {
             'content-type': 'application/json',
           })
-          .end('{"error":{"message":"Codex endpoint rejected the request"}}');
+          .end(
+            '{"error":{"code":"upstream_rejected","message":"Codex endpoint rejected the request"}}'
+          );
         return;
       }
       const responseHeaders: Record<string, string> = {
@@ -78,9 +132,13 @@ export async function startCodexCredentialBroker(options: {
       response.writeHead(result.status, responseHeaders);
       if (result.body) await pipeline(Readable.fromWeb(result.body as never), response);
       else response.end();
-    } catch {
+    } catch (error) {
       if (!response.headersSent) response.writeHead(502, { 'content-type': 'application/json' });
-      response.end('{"error":{"message":"Codex endpoint request failed"}}');
+      response.end(
+        isRedirectError(error)
+          ? '{"error":{"code":"redirect_not_allowed","message":"Codex endpoint redirected the request"}}'
+          : '{"error":{"code":"upstream_request_failed","message":"Codex endpoint request failed"}}'
+      );
     } finally {
       controller.signal.removeEventListener('abort', abort);
       response.removeListener('close', abort);
