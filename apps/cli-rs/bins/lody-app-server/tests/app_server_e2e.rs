@@ -2557,11 +2557,13 @@ async fn lody_client_runtime_integrates_into_app_server_ports_smoke() {
                         pushed_frames: 0,
                         pulled_frames: 0,
                         blocked_rooms: 0,
+                        receiving_held: false,
                     }
                 }
                 _ => RpcResult::Ack {
                     tx_id: TxId(tx),
                     room_tx_id: TxId(1),
+                    receiving_held: false,
                 },
             };
             let msg = ServerMessage::Ok {
@@ -2935,11 +2937,13 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
                         pushed_frames: 0,
                         pulled_frames: 0,
                         blocked_rooms: 0,
+                        receiving_held: false,
                     }
                 }
                 _ => RpcResult::Ack {
                     tx_id: TxId(tx),
                     room_tx_id: TxId(1),
+                    receiving_held: false,
                 },
             };
             let msg = ServerMessage::Ok {
@@ -3719,6 +3723,7 @@ async fn ui_client_18b_pipe_drives_real_loro_e2ee_runtime_with_reverse_kek_rpc()
                     data: RpcResult::Ack {
                         tx_id: TxId(tx),
                         room_tx_id: TxId(tx),
+                        receiving_held: false,
                     },
                 };
                 if let Ok(frame) = encode_length_prefixed(&reply)
@@ -3767,11 +3772,13 @@ async fn ui_client_18b_pipe_drives_real_loro_e2ee_runtime_with_reverse_kek_rpc()
                         pushed_frames: 0,
                         pulled_frames: 0,
                         blocked_rooms: 0,
+                        receiving_held: false,
                     }
                 }
                 _ => RpcResult::Ack {
                     tx_id: TxId(tx),
                     room_tx_id: TxId(tx),
+                    receiving_held: false,
                 },
             };
             let msg = ServerMessage::Ok {
