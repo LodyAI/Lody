@@ -16,7 +16,7 @@ Keep the logical Cloudflare gateway supplied by the grant. Grant-driven clients 
 
 - Anonymous GET /readyz and WSS /ds/ws probes run concurrently. Check the body and negotiated protocol. A route must be clearly faster (candidate + 50 ms < current × 80%) to switch.
 - Demand-driven routine re-race every 10 minutes (30 minutes on a constrained network), with a 3.5 s probe timeout; after a transport failure the next race comes one minute later. A transport failure on the selected route falls back to the gateway. Unknown writes are never replayed by this layer.
-- JS uses the iOS selector. Wait up to 900 ms in total on cold WS startup, shared by the capability probe and the first socket. Keep healthy sockets, use the new choice on new requests and reconnects. Online and connection changes trigger a fresh race where supported. Node checks interfaces locally every five seconds. No address is sent to diagnostics.
+- JS uses the iOS selector. Wait up to 900 ms in total on cold WS startup, shared by the capability probe and the first socket. Keep healthy sockets, use the new choice on new requests and reconnects. Online and connection changes trigger a fresh race where the platform reports them; the JS adapter has no foreground or constrained-network signal, so the desktop and CLI re-race on the 10-minute routine and on network changes only. Node checks interfaces locally every five seconds. No address is sent to diagnostics.
 - Disable by setting the backend switch to no routes; clients stop routing at their next grant renewal. Account for installed clients that still probe the node. Remove stale DNS and wait for cached answers to expire before releasing the IP.
 
 ## Verification from the Lody root

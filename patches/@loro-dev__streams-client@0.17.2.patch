@@ -33,7 +33,7 @@ diff --git a/dist/lody-pilot.js b/dist/lody-pilot.js
 new file mode 100644
 --- /dev/null
 +++ b/dist/lody-pilot.js
-@@ -0,0 +1,838 @@
+@@ -0,0 +1,839 @@
 +// One instance per network generation. ACKs are evidence about writes on a
 +// specific connection, not end-to-end replication or the other peer's state.
 +export class StreamsQuality {
@@ -563,7 +563,8 @@ new file mode 100644
 +            selected: fallback,
 +            cancel: undefined,
 +            scores,
-+            next: fresh ? state.next : Date.now() + retry,
++            // Re-measure within a minute even when the last race is still recent.
++            next: Math.min(fresh ? state.next : Infinity, Date.now() + retry),
 +        };
 +        if (state.three)
 +            this.record(fallback, 'fallback');
