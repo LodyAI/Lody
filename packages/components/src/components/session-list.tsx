@@ -767,7 +767,7 @@ export type SessionListProps = {
   /** Content rendered below the standalone header action when no groups remain. */
   emptyState?: ReactNode;
   /**
-   * Header of the top-level section this list forms (GitHub Worktrees). The
+   * Header of the top-level section this list forms (Repositories). The
    * list renders it first in every state, inside its own root, so it pins while
    * the groups scroll beneath it and leaves with the list's last row.
    */
@@ -2402,7 +2402,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   const resolvedTrailingContent = trailingContent ?? (group.collapsed ? null : dragHandle);
   // A repo ("loro-dev/loro") is a second-level row like a project: 14px
   // regular in the sidebar row color with a 16px avatar and a hover fill.
-  // "Chats" is a top-level group label like a machine or GitHub Worktrees:
+  // "Chats" is a top-level group label like a machine or Repositories:
   // the shared group label type (small, bold, faint, no icon), no hover fill,
   // and it sticks over its conversations while they scroll.
   const isGroupLabel = group.kind === 'chat';
@@ -2650,7 +2650,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
             <button
               type="button"
               {...stylex.props(rowStyles.groupNewButton, rowStyles.groupControlReveal)}
-              aria-label="New session"
+              aria-label={t('sessions.sidebar.newSessionInGroup', 'New session')}
               onClick={() => onNew?.(group.repoFullName ?? undefined)}
             >
               <Plus {...stylex.props(rowStyles.smallGlyph)} />
@@ -2845,6 +2845,7 @@ const SortableRepoGroupSection = memo(function SortableRepoGroupSection({
   group: SessionRowGroup & { kind: 'repo'; repoFullName: string };
   canReorderRepos: boolean;
 }) {
+  const { t } = useTranslation();
   const {
     attributes,
     listeners,
@@ -2874,7 +2875,7 @@ const SortableRepoGroupSection = memo(function SortableRepoGroupSection({
       type="button"
       ref={setActivatorNodeRef}
       {...stylex.props(rowStyles.dragHandle, rowStyles.groupControlReveal)}
-      aria-label="Reorder repo"
+      aria-label={t('sessions.sidebar.reorderRepo', 'Reorder repo')}
       {...attributes}
       {...listeners}
     >

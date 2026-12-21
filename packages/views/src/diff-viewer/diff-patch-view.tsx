@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight, Columns2, FileCode2, Rows3 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
+import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
@@ -263,6 +264,7 @@ export function DiffPatchView({
 }: DiffPatchViewProps) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [splitMode, setSplitMode] = useState(false);
+  const { t } = useTranslation();
 
   const lines = parseUnifiedPatchLines(patch);
   const computedAdditions = additions ?? lines.filter((line) => line.type === 'addition').length;
@@ -284,7 +286,11 @@ export function DiffPatchView({
             size="mini"
             icon
             onClick={() => setCollapsed((prev) => !prev)}
-            aria-label={collapsed ? 'Expand diff' : 'Collapse diff'}
+            aria-label={
+              collapsed
+                ? t('sessions.fileDiff.expandDiff', 'Expand diff')
+                : t('sessions.fileDiff.collapseDiff', 'Collapse diff')
+            }
           >
             {collapsed ? (
               <ChevronRight {...stylex.props(styles.glyph14)} />
@@ -312,8 +318,16 @@ export function DiffPatchView({
               size="mini"
               icon
               onClick={() => setSplitMode((prev) => !prev)}
-              aria-label={splitMode ? 'Switch to unified diff' : 'Switch to split diff'}
-              title={splitMode ? 'Unified' : 'Split'}
+              aria-label={
+                splitMode
+                  ? t('sessions.fileDiff.switchToUnified', 'Switch to unified diff')
+                  : t('sessions.fileDiff.switchToSplit', 'Switch to split diff')
+              }
+              title={
+                splitMode
+                  ? t('sessions.fileDiff.unifiedMode', 'Unified')
+                  : t('sessions.fileDiff.splitMode', 'Split')
+              }
             >
               {splitMode ? (
                 <Rows3 {...stylex.props(styles.glyph14)} />

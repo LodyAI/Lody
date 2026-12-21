@@ -136,3 +136,20 @@ hardening until the release owner provisions the trust chain:
 
 No detached-signature verification or new signing secret is enabled by the Worker
 security PR; existing native platform signing remains unchanged.
+
+## Experimental Rust daemon
+
+`publish-daemon-rs.yml` publishes the single-file Rust `lody` for darwin and linux on arm64
+and x64 as distribution `lody-rs-daemon` (`runtimes/lody-rs-daemon/<version>/<platform>/lody.gz`),
+nightly only. `rust-daemon-release.mjs build` compiles with no signing credential,
+`package` signs and notarizes on macOS (the helpers in `sea-signing.mjs` that the SEA build also
+uses) or checks the glibc floor on Linux, then freezes `lody.gz` and the strict `manifest.json`;
+`sea-publish.mjs --runtime rust` uploads it with the same immutability and pointer rules.
+`install.sh --runtime rust --channel nightly` installs it under `$LODY_DATA_DIR/rust/bin/lody`
+without a service, autostart or PATH change.
+
+The nightly pipeline calls this workflow, but no job waits for it and every job sets
+`continue-on-error`, so a failure never blocks or fails a release. It has no manual dispatch,
+because the channel pointer only moves forward. The manifest version is the nightly version; the
+binary still reports its Cargo version. Rationale and limits:
+[the decision](../../.agents/notes/implemented/feature/2026-12-21-rust-daemon-installer.md).

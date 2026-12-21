@@ -5,6 +5,7 @@ Edit `AGENTS.md` only. [Background](README.md).
 ## Cloud Machine wake
 
 - [Wake observations](README.md#cloud-machine-wake-observations) expire with their host and never delay sends.
+- Requests needing the daemon now go through `usePrepareCloudMachineForRequest` ([why](README.md#cloud-machine-request-readiness)).
 
 ## Conversation scrolling
 

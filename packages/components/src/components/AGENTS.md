@@ -8,7 +8,7 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 
 ## Sidebar and session rows
 
-- Sidebar top-level groups (machines, GitHub Worktrees, Chats) all use
+- Sidebar top-level groups (machines, Repositories, Chats) all use
   `SIDEBAR_GROUP_LABEL_CLASS`, with no leading icon. Each top-level header sticks through
   `SIDEBAR_STICKY_SECTION_HEADER_CLASS` on a direct child of its own section container,
   so the next section pushes it out; project folders and repos pin below it through

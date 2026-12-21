@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useLayoutEffect, useRef } from 'react';
+import { useTranslation } from 'react-i18next';
 import { Fade } from '@/ui/blur-fade/blur-fade';
 import { cn } from '@lody/views/lib/cn';
 
@@ -159,6 +160,7 @@ const CollapsibleCardHeader: React.FC<CollapsibleCardHeaderProps> = ({
   position,
   ...props
 }) => {
+  const { t } = useTranslation();
   const headerPosition = position ?? (sticky ? 'sticky' : 'absolute');
   const sx = stylex.props(styles.header, styles[headerPosition], xstyle);
 
@@ -169,7 +171,12 @@ const CollapsibleCardHeader: React.FC<CollapsibleCardHeaderProps> = ({
         className={cn(sx.className, className)}
         style={sx.style ? { ...sx.style, ...props.style } : props.style}
       >
-        <Button variant="ghost" aria-label="Toggle section" size="mini" icon>
+        <Button
+          variant="ghost"
+          aria-label={t('common.toggleSection', 'Toggle section')}
+          size="mini"
+          icon
+        >
           <ChevronDown {...stylex.props(styles.glyph)} aria-hidden="true" />
         </Button>
         {children}

@@ -1,5 +1,6 @@
 import { cn } from '@lody/views/lib/cn';
 import type { TFunction } from 'i18next';
+import { useTranslation } from 'react-i18next';
 import { ChevronDown, MoreHorizontal } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { text } from '@lody/ui/tokens/scales.stylex';
@@ -197,7 +198,7 @@ export function buildSessionRowOpenedByTreeSlot(
 export function SessionRowLeadingSlot({
   openedByTree,
   showMenuButton = false,
-  menuLabel = 'More actions',
+  menuLabel,
   /** Fade the rest state while hovering (e.g. 'group-hover/row:opacity-0' for named groups). */
   fadeClassName = stylex.props(tree.groupFade).className,
   /** Disable an opener disclosure while its ⋯ replacement is active. */
@@ -212,6 +213,7 @@ export function SessionRowLeadingSlot({
   restPointerClassName?: string;
   revealClassName?: string;
 }) {
+  const { t } = useTranslation();
   const childTree = openedByTree?.kind === 'child' ? openedByTree : null;
   const openerTree = openedByTree?.kind === 'opener' ? openedByTree : null;
   const restClassName = showMenuButton ? fadeClassName : undefined;
@@ -279,7 +281,7 @@ export function SessionRowLeadingSlot({
       {showMenuButton ? (
         <button
           type="button"
-          aria-label={menuLabel}
+          aria-label={menuLabel ?? t('sessions.moreActions', 'More actions')}
           onClick={(event) => {
             // Open the row's existing right-click menu from a left click on ⋯.
             event.preventDefault();

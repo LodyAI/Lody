@@ -358,6 +358,7 @@ import { Popover, Tooltip } from '@/ui/armed-overlays';
 import { UserAvatar } from '../user-avatar';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
+import { isToolTitleVerb, toolVerbLabel, type ToolVerbStatus } from './tool-verb';
 import { toast } from '@/lib/toast';
 import { SessionPlanBar } from '@/components/sessions/session-plan-bar';
 import { ContainerQueryProvider } from './container-query-provider';
@@ -6931,7 +6932,13 @@ const UserMessageRowView = ({
               {!isMobile ? t('sessions.messageStatus.steered', 'Steered') : null}
             </span>
           ) : (
-            <span title={isDelivered ? 'Delivered' : 'Sending'}>
+            <span
+              title={
+                isDelivered
+                  ? t('sessions.sendStatus.delivered', 'Delivered')
+                  : t('sessions.sendStatus.sendingWithoutSize', 'Sending')
+              }
+            >
               {isDelivered ? (
                 <CheckCircle2
                   {...stylex.props(viewStyles.iconSmPlain, viewStyles.primary)}
@@ -7144,7 +7151,7 @@ const UserMessageRowView = ({
                       onClick={() => {
                         void handleCopy();
                       }}
-                      aria-label="Copy message"
+                      aria-label={t('sessions.copyMessage', 'Copy message')}
                     >
                       {didCopy ? (
                         <Check {...stylex.props(viewStyles.iconSmPlain)} />
@@ -7154,7 +7161,11 @@ const UserMessageRowView = ({
                     </Button>
                   }
                 />
-                <Tooltip.Content>{didCopy ? 'Copied' : 'Copy message'}</Tooltip.Content>
+                <Tooltip.Content>
+                  {didCopy
+                    ? t('common.copied', 'Copied')
+                    : t('sessions.copyMessage', 'Copy message')}
+                </Tooltip.Content>
               </Tooltip.Root>
             </Tooltip.Provider>
           </div>
@@ -9388,6 +9399,7 @@ export const UserChatBubble = ({
   conversationFontSize: ConversationFontSize;
   variant?: 'full' | 'attachments';
 }) => {
+  const { t } = useTranslation();
   const stableItems = useSelectionStableValue(message.items);
   message = { ...message, items: stableItems };
   const sessionImagePreview = useContext(SessionImagePreviewContext);
@@ -9497,7 +9509,7 @@ export const UserChatBubble = ({
   if (!message.items.length) {
     return variant === 'attachments' ? null : (
       <span {...stylex.props(activityTypography.footnote, viewStyles.mutedForeground)}>
-        No Message
+        {t('sessions.noMessage', 'No Message')}
       </span>
     );
   }
@@ -10806,47 +10818,25 @@ const extractFilePathFromTitle = (title: string, label: string) => {
   return path.trim() || null;
 };
 
-/**
- * The action a tool title opens with, as a verb with tense: in progress while
- * the tool runs ("Searching"), done once it has ("Searched"). The verb is the
- * one word that changes as the step happens, so it is the brightened word, and
- * it shimmers while it is still going.
- */
-const TOOL_VERB_FORMS: Record<string, { running: string; done: string }> = {
-  Read: { running: 'Reading', done: 'Read' },
-  Edit: { running: 'Editing', done: 'Edited' },
-  Write: { running: 'Writing', done: 'Wrote' },
-  Delete: { running: 'Deleting', done: 'Deleted' },
-  Move: { running: 'Moving', done: 'Moved' },
-  Search: { running: 'Searching', done: 'Searched' },
-  Grep: { running: 'Searching', done: 'Searched' },
-  Find: { running: 'Finding', done: 'Found' },
-  Glob: { running: 'Finding', done: 'Found' },
-  List: { running: 'Listing', done: 'Listed' },
-  Fetch: { running: 'Fetching', done: 'Fetched' },
-  Run: { running: 'Running', done: 'Ran' },
-  Execute: { running: 'Running', done: 'Ran' },
-  Bash: { running: 'Running', done: 'Ran' },
-};
-
 const TOOL_TITLE_LEADING_WORD = /^([A-Z][a-z]+)(?=[\s:(])/;
-
-type ToolVerbStatus = 'running' | 'done';
 
 const toolVerbStatus = (status: ToolCallMessage['status']): ToolVerbStatus =>
   status === 'pending' || status === 'in_progress' ? 'running' : 'done';
 
 /** The verb, brightened, shimmering while the step runs. */
-const ToolVerb = ({ word, status }: { word: string; status: ToolVerbStatus }) => (
-  <span
-    {...withClassName(
-      stylex.props(viewStyles.toolVerb),
-      status === 'running' ? 'agent-shimmer' : undefined
-    )}
-  >
-    {TOOL_VERB_FORMS[word]?.[status] ?? word}
-  </span>
-);
+const ToolVerb = ({ word, status }: { word: string; status: ToolVerbStatus }) => {
+  const { t } = useTranslation();
+  return (
+    <span
+      {...withClassName(
+        stylex.props(viewStyles.toolVerb),
+        status === 'running' ? 'agent-shimmer' : undefined
+      )}
+    >
+      {toolVerbLabel(t, word, status)}
+    </span>
+  );
+};
 
 /**
  * A tool title whose opening verb, when it has one, follows the step's tense.
@@ -10867,7 +10857,7 @@ const ToolTitleWithHighlight = ({
   verb?: string;
 }) => {
   const match = TOOL_TITLE_LEADING_WORD.exec(title);
-  if (match && TOOL_VERB_FORMS[match[1]!]) {
+  if (match && isToolTitleVerb(match[1])) {
     const word = match[1]!;
     return (
       <span className={className} title={title}>
@@ -10876,7 +10866,7 @@ const ToolTitleWithHighlight = ({
       </span>
     );
   }
-  if (verb && TOOL_VERB_FORMS[verb] && !match) {
+  if (isToolTitleVerb(verb) && !match) {
     return (
       <span className={className} title={title}>
         <ToolVerb word={verb} status={status} /> {title}
@@ -10941,6 +10931,7 @@ const UserPlainTextBlock = ({
   inlineAttachments?: readonly MessageInlineAttachmentChipItem[];
   inlineAttachmentChipDetail?: ComposerInlineAttachmentChipDetail;
 }) => {
+  const { t } = useTranslation();
   const renderSlice = useMemo(() => getUserTextRenderSlice(text, spans), [spans, text]);
   const isLong = renderSlice.isTruncated;
   const [isExpanded, setIsExpanded] = useState(false);
@@ -11017,7 +11008,9 @@ const UserPlainTextBlock = ({
               xstyle={[viewStyles.userTextToggleInk, viewStyles.togglePadding]}
               onClick={() => setIsExpanded((prev) => !prev)}
             >
-              {isExpanded ? 'Show less' : 'Show more'}
+              {isExpanded
+                ? t('sessions.showLess', 'Show less')
+                : t('sessions.showMore', 'Show more')}
             </Button>
           </div>
         ) : null}
@@ -11150,6 +11143,7 @@ const ThoughtCard = ({
   searchBlockId?: string;
   isStreaming?: boolean;
 }) => {
+  const { t } = useTranslation();
   const searchState = useSessionSearchBlockPrefix(searchBlockId ?? '');
   return (
     <CollapsibleCard
@@ -11165,7 +11159,7 @@ const ThoughtCard = ({
         <Fragment>
           <Sparkles {...stylex.props(viewStyles.iconSmFlexNone, viewStyles.mutedForeground)} />
           <span {...stylex.props(activityTypography.control, viewStyles.thoughtLabel)}>
-            Agent thinking
+            {t('sessions.agentThinking', 'Agent thinking')}
           </span>
         </Fragment>
       }
@@ -11189,19 +11183,22 @@ const PlanBlock = ({
 }: {
   entries: PlanEntryItem[];
   fontSize: ConversationFontSize;
-}) => (
-  <div {...stylex.props(viewStyles.planCard)}>
-    <div {...stylex.props(activityTypography.footnote, viewStyles.planHeading)}>
-      <ListChecks {...stylex.props(viewStyles.iconMdPlain)} />
-      Plan
+}) => {
+  const { t } = useTranslation();
+  return (
+    <div {...stylex.props(viewStyles.planCard)}>
+      <div {...stylex.props(activityTypography.footnote, viewStyles.planHeading)}>
+        <ListChecks {...stylex.props(viewStyles.iconMdPlain)} />
+        {t('sessions.plan.title', 'Plan')}
+      </div>
+      <div>
+        {entries.map((entry, index) => (
+          <PlanEntryRow key={`${entry.content}-${index}`} entry={entry} fontSize={fontSize} />
+        ))}
+      </div>
     </div>
-    <div>
-      {entries.map((entry, index) => (
-        <PlanEntryRow key={`${entry.content}-${index}`} entry={entry} fontSize={fontSize} />
-      ))}
-    </div>
-  </div>
-);
+  );
+};
 
 /**
  * The ONE plan surface. Every agent's plan reaches it, whatever carrier the
@@ -11235,6 +11232,7 @@ const PlanPanel = ({
   /** The plan is still being written. */
   isStreaming?: boolean;
 }) => {
+  const { t } = useTranslation();
   const { writeTextToClipboard } = useWindowClipboard();
   const plan = { markdown, status: isStreaming ? ('delta' as const) : ('completed' as const) };
   const copyWorkspaceId = useSessionCopyWorkspaceId();
@@ -11341,7 +11339,9 @@ const PlanPanel = ({
           ) : (
             <FileText {...stylex.props(viewStyles.iconSm, viewStyles.mutedForeground)} />
           )}
-          <span {...stylex.props(conversationPanelStyles.title)}>Proposed Plan</span>
+          <span {...stylex.props(conversationPanelStyles.title)}>
+            {t('sessions.plan.proposed', 'Proposed Plan')}
+          </span>
         </button>
         <Tooltip.Provider>
           <Tooltip.Root>
@@ -11361,7 +11361,7 @@ const PlanPanel = ({
                   onClick={() => {
                     void handleCopy();
                   }}
-                  aria-label="Copy plan"
+                  aria-label={t('sessions.plan.copy', 'Copy plan')}
                 >
                   {didCopy ? (
                     <Check {...stylex.props(viewStyles.iconSmPlain)} />
@@ -11371,7 +11371,9 @@ const PlanPanel = ({
                 </Button>
               }
             />
-            <Tooltip.Content>{didCopy ? 'Copied' : 'Copy plan'}</Tooltip.Content>
+            <Tooltip.Content>
+              {didCopy ? t('common.copied', 'Copied') : t('sessions.plan.copy', 'Copy plan')}
+            </Tooltip.Content>
           </Tooltip.Root>
         </Tooltip.Provider>
       </div>
@@ -11458,23 +11460,19 @@ const GoalBlock = ({ goal }: { goal: GoalMessage }) => {
 const PLAN_STATUS_META: Record<
   PlanEntryItem['status'],
   {
-    label: string;
     icon: ComponentType<{ className?: string }>;
     style: stylex.StyleXStyles;
   }
 > = {
   pending: {
-    label: 'Pending',
     icon: Circle,
     style: viewStyles.planStatusPending,
   },
   in_progress: {
-    label: 'In progress',
     icon: CarbonInProgress,
     style: viewStyles.planStatusInProgress,
   },
   completed: {
-    label: 'Completed',
     icon: CheckCircle2,
     style: viewStyles.planStatusCompleted,
   },
@@ -11484,10 +11482,13 @@ const PLAN_STATUS_META: Record<
  * How urgent a plan entry is, as one of the tones the Badge already has: the
  * three colours this table used to name by hand are those three outcomes.
  */
-const PRIORITY_META: Record<PlanEntryItem['priority'], { label: string; tone: BadgeTone }> = {
-  high: { label: 'High', tone: 'danger' },
-  medium: { label: 'Medium', tone: 'warning' },
-  low: { label: 'Low', tone: 'success' },
+const PRIORITY_META: Record<
+  PlanEntryItem['priority'],
+  { label: (t: TFunction) => string; tone: BadgeTone }
+> = {
+  high: { label: (t) => t('sessions.plan.priority.high', 'High'), tone: 'danger' },
+  medium: { label: (t) => t('sessions.plan.priority.medium', 'Medium'), tone: 'warning' },
+  low: { label: (t) => t('sessions.plan.priority.low', 'Low'), tone: 'success' },
 };
 
 const PlanEntryRow = ({
@@ -11497,6 +11498,7 @@ const PlanEntryRow = ({
   entry: PlanEntryItem;
   fontSize: ConversationFontSize;
 }) => {
+  const { t } = useTranslation();
   const statusMeta =
     PLAN_STATUS_META[String(entry.status) as keyof typeof PLAN_STATUS_META] ??
     PLAN_STATUS_META.pending;
@@ -11514,7 +11516,7 @@ const PlanEntryRow = ({
           <StatusIcon {...stylex.props(viewStyles.iconMdPlain, statusMeta.style)} />
           <span {...stylex.props(viewStyles.planEntryText)}>{entry.content}</span>
         </div>
-        <Badge tone={priorityMeta.tone}>{priorityMeta.label}</Badge>
+        <Badge tone={priorityMeta.tone}>{priorityMeta.label(t)}</Badge>
       </div>
     </div>
   );
@@ -11592,9 +11594,15 @@ const ToolCallCard = memo(function ToolCallCard({
   );
   const isShellCommand = isCommandToolCall(toolCall);
 
+  /* A kind whose label is a title verb stays English here so the title reads
+     as that verb, in the step's tense and the product language. */
   const title = toolCall.title
     ? sanitizeToolTitle(toolCall.title)
-    : (kindMeta?.label ?? 'Tool call');
+    : kindMeta
+      ? isToolTitleVerb(kindMeta.label)
+        ? kindMeta.label
+        : kindMeta.displayLabel(t)
+      : t('sessions.toolCall.fallbackTitle', 'Tool call');
 
   const isFailed = toolCall.status === 'failed';
   const isRunning = toolCall.status === 'in_progress';
@@ -11663,7 +11671,7 @@ const ToolCallCard = memo(function ToolCallCard({
       ? kindMeta?.label
       : (TOOL_TITLE_LEADING_WORD.exec(displayTitle)?.[1] ?? commandVerb);
   const runningIndicator =
-    isRunning && !(stepVerb && TOOL_VERB_FORMS[stepVerb]) ? (
+    isRunning && !isToolTitleVerb(stepVerb) ? (
       <Spinner {...stylex.props(viewStyles.iconMdPlain, viewStyles.mutedForeground)} />
     ) : null;
 
@@ -11729,7 +11737,7 @@ const ToolCallCard = memo(function ToolCallCard({
         if (hasTerminalContent) continue;
         sections.push(
           <ToolCaptionSection key={`terminal-${index}`}>
-            Terminal output is streaming in your CLI
+            {t('sessions.toolCall.terminalStreaming', 'Terminal output is streaming in your CLI')}
           </ToolCaptionSection>
         );
         continue;
@@ -11843,10 +11851,12 @@ const ToolCallCard = memo(function ToolCallCard({
                   isActivityRow ? viewStyles.toolCallFileVerbActivity : viewStyles.fontSemibold
                 )}
               >
-                {kindMeta?.label && TOOL_VERB_FORMS[kindMeta.label] ? (
+                {kindMeta && isToolTitleVerb(kindMeta.label) ? (
                   <ToolVerb word={kindMeta.label} status={toolVerbStatus(toolCall.status)} />
+                ) : kindMeta ? (
+                  kindMeta.displayLabel(t)
                 ) : (
-                  (kindMeta?.label ?? title)
+                  title
                 )}
               </span>
               <Tooltip.Provider>
@@ -11920,24 +11930,72 @@ const ToolCallCard = memo(function ToolCallCard({
   );
 });
 
+/**
+ * `label` is the English word agents open matching titles with (it finds the
+ * file path and the tense verb); `displayLabel` is what the reader sees.
+ */
 const TOOL_KIND_META: Record<
   NonNullable<ToolCallMessage['kind']>,
-  { label: string; icon: ComponentType<{ className?: string }> }
+  {
+    label: string;
+    displayLabel: (t: TFunction) => string;
+    icon: ComponentType<{ className?: string }>;
+  }
 > = {
-  read: { label: 'Read', icon: BookOpen },
-  edit: { label: 'Edit', icon: PencilLine },
-  delete: { label: 'Delete', icon: Trash2 },
-  move: { label: 'Move', icon: MoveRight },
-  search: { label: 'Search', icon: Search },
-  execute: { label: 'Execute', icon: Terminal },
-  bash: { label: 'Bash', icon: Terminal },
-  computer: { label: 'Computer', icon: Info },
-  write: { label: 'Write', icon: FileText },
-  mcp: { label: 'MCP', icon: Wrench },
-  think: { label: 'Think', icon: Brain },
-  fetch: { label: 'Fetch', icon: Globe },
-  switch_mode: { label: 'Switch mode', icon: Workflow },
-  other: { label: 'Tool', icon: Wrench },
+  read: { label: 'Read', displayLabel: (t) => t('sessions.toolKind.read', 'Read'), icon: BookOpen },
+  edit: {
+    label: 'Edit',
+    displayLabel: (t) => t('sessions.toolKind.edit', 'Edit'),
+    icon: PencilLine,
+  },
+  delete: {
+    label: 'Delete',
+    displayLabel: (t) => t('sessions.toolKind.delete', 'Delete'),
+    icon: Trash2,
+  },
+  move: {
+    label: 'Move',
+    displayLabel: (t) => t('sessions.toolKind.move', 'Move'),
+    icon: MoveRight,
+  },
+  search: {
+    label: 'Search',
+    displayLabel: (t) => t('sessions.toolKind.search', 'Search'),
+    icon: Search,
+  },
+  execute: {
+    label: 'Execute',
+    displayLabel: (t) => t('sessions.toolKind.execute', 'Execute'),
+    icon: Terminal,
+  },
+  bash: { label: 'Bash', displayLabel: () => 'Bash', icon: Terminal },
+  computer: {
+    label: 'Computer',
+    displayLabel: (t) => t('sessions.toolKind.computer', 'Computer'),
+    icon: Info,
+  },
+  write: {
+    label: 'Write',
+    displayLabel: (t) => t('sessions.toolKind.write', 'Write'),
+    icon: FileText,
+  },
+  mcp: { label: 'MCP', displayLabel: () => 'MCP', icon: Wrench },
+  think: {
+    label: 'Think',
+    displayLabel: (t) => t('sessions.toolKind.think', 'Think'),
+    icon: Brain,
+  },
+  fetch: {
+    label: 'Fetch',
+    displayLabel: (t) => t('sessions.toolKind.fetch', 'Fetch'),
+    icon: Globe,
+  },
+  switch_mode: {
+    label: 'Switch mode',
+    displayLabel: (t) => t('sessions.toolKind.switchMode', 'Switch mode'),
+    icon: Workflow,
+  },
+  other: { label: 'Tool', displayLabel: (t) => t('sessions.toolKind.other', 'Tool'), icon: Wrench },
 };
 
 type DiffBlockType = Extract<ToolCallContentBlock, { type: 'diff' }>;
@@ -12028,7 +12086,9 @@ const ToolContentImage = ({
 
   return (
     <div ref={containerRef}>
-      <div {...stylex.props(activityTypography.footnote, viewStyles.toolContentLabel)}>Image</div>
+      <div {...stylex.props(activityTypography.footnote, viewStyles.toolContentLabel)}>
+        {t('sessions.toolContent.image', 'Image')}
+      </div>
       <button
         type="button"
         data-message-selection-pass={inMessageSelection ? '' : undefined}
@@ -12067,6 +12127,7 @@ const StandardToolContentBlock = ({
   onFilePathClick?: (filePath: string) => void;
   fontSize: ConversationFontSize;
 }) => {
+  const { t } = useTranslation();
   const readonly = useContext(SessionReadonlyContext);
   switch (content.type) {
     // Text is laid out by `ToolCallCard`, which owns the verbatim/Markdown split.
@@ -12079,7 +12140,11 @@ const StandardToolContentBlock = ({
       return (
         <ToolContentImage
           src={src}
-          alt={content.annotations?.audience ? 'Shared image' : 'Generated image'}
+          alt={
+            content.annotations?.audience
+              ? t('sessions.toolContent.sharedImage', 'Shared image')
+              : t('sessions.toolContent.generatedImage', 'Generated image')
+          }
           allowExport={!readonly}
         />
       );
@@ -12090,7 +12155,7 @@ const StandardToolContentBlock = ({
       return (
         <div>
           <div {...stylex.props(activityTypography.footnote, viewStyles.toolContentLabel)}>
-            Audio
+            {t('sessions.toolContent.audio', 'Audio')}
           </div>
           <audio controls {...stylex.props(viewStyles.toolAudio)}>
             <source src={src} />
@@ -12139,7 +12204,7 @@ const StandardToolContentBlock = ({
       return (
         <div>
           <div {...stylex.props(activityTypography.footnote, viewStyles.toolContentLabel)}>
-            Resource
+            {t('sessions.toolContent.resource', 'Resource')}
           </div>
           <a
             href={href}
@@ -12148,7 +12213,7 @@ const StandardToolContentBlock = ({
             {...stylex.props(viewStyles.toolResourceDownload)}
             style={conversationTextFontSizeStyle(fontSize)}
           >
-            Download blob
+            {t('sessions.toolContent.downloadBlob', 'Download blob')}
           </a>
         </div>
       );

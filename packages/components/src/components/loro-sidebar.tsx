@@ -687,7 +687,7 @@ export interface LoroSidebarProps {
   /**
    * In-flow content rendered after {@link sessionListProps} inside the scroll
    * viewport (workspace mode only). LoroAppSidebar uses this to place the Chats
-   * section below the GitHub Worktrees list so Chats reads as the last section.
+   * section below the Repositories list so Chats reads as the last section.
    * When present without top or pinned content, that section owns the desktop
    * filter action; the preceding list must not mount a second fallback action.
    */
@@ -700,7 +700,7 @@ export interface LoroSidebarProps {
 
   /**
    * How sidebar contents are grouped. 'workspace' (default) keeps the existing Chats /
-   * Local Projects / GitHub Worktrees layout. 'updated' renders {@link updatedItems} as
+   * Local Projects / Repositories layout. 'updated' renders {@link updatedItems} as
    * a single flat recency-sorted "Chats" list; 'status' renders the same items split
    * into status groups. In either, {@link topContent} and {@link sessionListProps}
    * are not rendered.
@@ -2285,7 +2285,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                 ) : null
               ) : (
                 <>
-                  {/* pb-1 (not pb-3): the GitHub Worktrees section, header and
+                  {/* pb-1 (not pb-3): the Repositories section, header and
                   repo list, renders just below as the sibling SessionList. */}
                   {topContent ? (
                     <div

@@ -98,6 +98,7 @@ import type {
   LoroStreamsMachineRpcClient,
   LocalProjectGitStateRpcResponse,
   LocalProjectListBranchesRpcResponse,
+  SealedControlRpcFailure,
 } from '@lody/loro-streams-rpc';
 import {
   McpToolListResultSchema,
@@ -306,6 +307,21 @@ const toCodeCollabTransportError = (error: unknown): CodeCollabV2Error => ({
 
 const getPlatformLocalMachineRpcSender = (): LocalMachineRpcSender | undefined =>
   getIpcServices()?.machineRpc.send;
+
+const isSealedControlFailure = (response: object): response is SealedControlRpcFailure =>
+  'success' in response && response.success === false;
+
+/** Why a sealed control request (Sorbet, Git host) did not reach a working machine handler. */
+function sealedControlFailureMessage(
+  label: string,
+  failure: SealedControlRpcFailure | null
+): string {
+  if (!failure) return `${label}: the machine did not respond in time.`;
+  if (failure.error === 'machine_rpc_unavailable') {
+    return `${label}: the machine is not accepting requests. A cloud machine may be asleep; wake it and try again.`;
+  }
+  return `${label} request failed on the machine: ${failure.message}`;
+}
 
 export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeDeps) {
   /** Refuses with an update message when the machine cannot take part in `rpc-secret`. */
@@ -3244,6 +3260,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
             Awaited<ReturnType<typeof createRpcSecretRecipient>>['decrypt']
           >[0];
         }
+      | SealedControlRpcFailure
       | null
     >;
     parseResult: (raw: unknown) => TResult;
@@ -3261,7 +3278,10 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       requestId,
       rpcSecretVersion: 2 as const,
     });
-    if (!prepared || prepared.action !== 'prepare' || prepared.machineId !== args.machineId) {
+    if (!prepared || isSealedControlFailure(prepared)) {
+      throw new Error(sealedControlFailureMessage(args.label, prepared));
+    }
+    if (prepared.action !== 'prepare' || prepared.machineId !== args.machineId) {
       throw new Error(`${args.label} remote request could not be prepared.`);
     }
     const responseRecipient = await createRpcSecretRecipient();
@@ -3286,8 +3306,10 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
         operationEnvelope,
         responseKey: responseRecipient.publicKey,
       });
+      if (!executed || isSealedControlFailure(executed)) {
+        throw new Error(sealedControlFailureMessage(args.label, executed));
+      }
       if (
-        !executed ||
         executed.action !== 'execute' ||
         executed.machineId !== args.machineId ||
         executed.requestId !== requestId
