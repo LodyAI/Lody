@@ -59,6 +59,7 @@ import {
   type AgentConfigId,
   type AgentConfigMeta,
   type AgentType,
+  type AcpCapabilityCacheEntry,
   type ManagedBuiltinAgentType,
   type BuiltinRuntimeOverrides,
   type CustomAcpLaunchSpec,
@@ -1884,6 +1885,12 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   const [modelProgress, setModelProgress] = useState<AcpModelOptionsRefreshProgress | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [manuallyTested, setManuallyTested] = useState(false);
+  // The probe response can arrive before the Machine Flock overlay re-renders
+  // this dialog. Keep it local so readiness never derives selectors from the
+  // previous capability row during that handoff.
+  const [refreshedCapability, setRefreshedCapability] = useState<
+    AcpCapabilityCacheEntry | undefined
+  >();
   const [authRequired, setAuthRequired] = useState(false);
   const [probeTick, setProbeTick] = useState(0);
   const [piExtensionsEdited, setPiExtensionsEdited] = useState(false);
@@ -1928,6 +1935,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       setAuthRequired(false);
       setProbeError(null);
       setProbeTick(0);
+      setRefreshedCapability(undefined);
       setPiExtensionsEdited(false);
       setBuiltinVerificationRevision((revision) => revision + 1);
       setVerifiedBuiltinContext(null);
@@ -2053,10 +2061,25 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
 
   const cacheKey = getAcpCapabilityCacheKey(agentConfigId);
   const configCapability = machine.acpCapabilities?.[cacheKey];
+  const capabilityForForm =
+    refreshedCapability?.cliType === formData.cliType &&
+    refreshedCapability.agentType === formData.agentType
+      ? refreshedCapability
+      : configCapability;
+  const selectorMachine = useMemo<MachineViewMeta>(() => {
+    if (!capabilityForForm || capabilityForForm === configCapability) return machine;
+    return {
+      ...machine,
+      acpCapabilities: {
+        ...machine.acpCapabilities,
+        [cacheKey]: capabilityForForm,
+      },
+    };
+  }, [cacheKey, capabilityForForm, configCapability, machine]);
   const cachedCapabilityAuthority = getAcpCapabilityCacheEntryAuthority(
-    configCapability?.cliType === formData.cliType &&
-      configCapability.agentType === formData.agentType
-      ? configCapability
+    capabilityForForm?.cliType === formData.cliType &&
+      capabilityForForm.agentType === formData.agentType
+      ? capabilityForForm
       : undefined,
     effectiveRuntimeOverrides
   );
@@ -2067,11 +2090,11 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     cachedCapabilityAuthority !== 'unavailable' &&
       (!isCustom ||
         (!!parsedCustomAcp &&
-          (configCapability?.sourceVersion ===
+          (capabilityForForm?.sourceVersion ===
             `custom:${serializeCustomAcpLaunchSpec(parsedCustomAcp)}` ||
-            (configCapability?.sourceVersion === PUBLISHED_CUSTOM_SOURCE_VERSION &&
+            (capabilityForForm?.sourceVersion === PUBLISHED_CUSTOM_SOURCE_VERSION &&
               testedCustomKey === customAcpKey)))) &&
-      configCapability?.sessionTitle === true
+      capabilityForForm?.sessionTitle === true
   );
   const hasCachedCaps =
     formData.cliType === 'builtin' && formData.agentType === 'kimi'
@@ -2277,10 +2300,10 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       agentType: formData.agentType,
       selectedModelId: selectedTitleModelId,
       runtimeOverrides: formData.runtimeOverrides,
-      machine,
+      machine: selectorMachine,
     });
   }, [
-    machine,
+    selectorMachine,
     agentConfigId,
     formData.cliType,
     formData.agentType,
@@ -2297,7 +2320,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
       cliType: formData.cliType,
       agentType: formData.agentType,
       runtimeOverrides: formData.runtimeOverrides,
-      machine,
+      machine: selectorMachine,
     });
     const face = resolvePermissionModeFace({
       modeOptions: selectorOptions.modeOptions,
@@ -2317,7 +2340,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     formData.agentType,
     formData.cliType,
     formData.runtimeOverrides,
-    machine,
+    selectorMachine,
     mode,
     t,
   ]);
@@ -2379,6 +2402,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
           return;
         }
         setAuthRequired(false);
+        setRefreshedCapability(response.capability);
         setManuallyTested(true);
         if (requiresBuiltinVerification) {
           setVerifiedBuiltinContext(builtinVerificationContext);
@@ -2451,6 +2475,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         );
       }
       setAuthRequired(false);
+      setRefreshedCapability(response.capability);
       setTestedCustomKey(probedKey);
     } catch (error) {
       // Any failed verification invalidates the prior tested key for the same

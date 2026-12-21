@@ -2422,6 +2422,62 @@ describe('AgentConfigDialog', () => {
     );
   });
 
+  it('renders refreshed title and permission selectors without a machine prop update', async () => {
+    const mode: AgentConfigDialogMode = { kind: 'edit', config: createBuiltinConfig() };
+    let finishProbe!: (response: Awaited<ReturnType<RefreshCapabilities>>) => void;
+    const onRefreshCapabilities: RefreshCapabilities = () =>
+      new Promise((resolve) => {
+        finishProbe = resolve;
+      });
+    const capability =
+      createTitleConfigMachine().acpCapabilities![getAcpCapabilityCacheKey(kimiConfigId)]!;
+    const refreshedCapability = {
+      ...capability,
+      configOptions: [
+        ...capability.configOptions!,
+        {
+          id: 'permission_mode',
+          name: 'Permission',
+          category: '_permission',
+          type: 'select' as const,
+          currentValue: 'ask',
+          options: [
+            { value: 'ask', name: 'Ask' },
+            { value: 'full-access', name: 'Full Access' },
+          ],
+        },
+      ],
+    };
+
+    await renderDialog(
+      mode,
+      createMachine('Workstation'),
+      undefined,
+      undefined,
+      onRefreshCapabilities
+    );
+    await act(async () => {
+      document.body
+        .querySelector<HTMLButtonElement>('button[aria-label="Test agent capabilities"]')!
+        .click();
+    });
+    await act(async () => {
+      finishProbe({
+        type: 'machine/acp-capabilities-refresh_response',
+        machineId,
+        configId: kimiConfigId,
+        cliType: 'builtin',
+        agentType: 'kimi',
+        success: true,
+        capability: refreshedCapability,
+      });
+    });
+
+    expect(document.body.textContent).toContain('Title generation');
+    expect(document.body.textContent).toContain('Default permission');
+    expect(document.body.textContent).toContain('Kimi K2');
+  });
+
   it('saves a normalized title reasoning effort after the title model changes', async () => {
     const onSubmit = vi.fn(async () => {});
     const config = createBuiltinConfig({
