@@ -134,6 +134,7 @@ import {
   parseAskUserQuestionPermissionMeta,
   SESSION_FILE_MAX_COUNT,
   LOCAL_WORKTREE_BASE_WARNING_SOURCES,
+  SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
   formatGitRefLabel,
   type LocalWorktreeBaseWarningSource,
 } from '@lody/shared';
@@ -6266,6 +6267,17 @@ function agentWarningCopy(
   t: TFunction
 ): { label: string; guidance?: string } {
   switch (source) {
+    case SESSION_WORKSPACE_RESUME_WARNING_SOURCE:
+      return {
+        label: t(
+          'sessions.systemNotices.agentWarning.workspaceResumeDegraded',
+          'Continued without fully preparing the workspace'
+        ),
+        guidance: t(
+          'sessions.systemNotices.agentWarning.workspaceResumeDegradedGuidance',
+          "Lody could not prepare this conversation's repositories, so the agent continued in the directory it last used. Some repositories or branches may be missing or out of date."
+        ),
+      };
     case 'sessionCancelFailed':
       return {
         label: t('sessions.systemNotices.agentWarning.stopRequestFailed', 'Stop request failed'),

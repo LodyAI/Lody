@@ -3681,6 +3681,8 @@
   "sessions.systemNotices.agentWarning.title": "Предупреждение агента",
   "sessions.systemNotices.agentWarning.stopRequestFailed": "Ошибка запроса на остановку",
   "sessions.systemNotices.agentWarning.stopRequestFailedGuidance": "Агент не смог обработать запрос на остановку. Lody продолжит попытки завершить задачу.",
+  "sessions.systemNotices.agentWarning.workspaceResumeDegraded": "Продолжено без полной подготовки рабочего пространства",
+  "sessions.systemNotices.agentWarning.workspaceResumeDegradedGuidance": "Lody не удалось подготовить репозитории этого разговора, поэтому агент продолжил работу в последнем использованном каталоге. Некоторые репозитории или ветки могут отсутствовать или быть устаревшими.",
   "sessions.systemNotices.agentWarning.stopTimedOut": "Остановка заняла слишком много времени",
   "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "Если время ожидания остановки истекло, Lody пытается принудительно завершить задачу. Если после возобновления сессия снова зависает, проверьте, какие действия уже выполнены, и продолжите в новой сессии.",
   "sessions.systemNotices.agentWarning.stopTerminationFailed": "Не удалось остановить задачу",

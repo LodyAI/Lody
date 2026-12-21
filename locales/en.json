@@ -3832,6 +3832,8 @@
   "sessions.systemNotices.agentWarning.title": "Agent warning",
   "sessions.systemNotices.agentWarning.stopRequestFailed": "Stop request failed",
   "sessions.systemNotices.agentWarning.stopRequestFailedGuidance": "The agent could not process the Stop request. Lody will keep trying to end the task.",
+  "sessions.systemNotices.agentWarning.workspaceResumeDegraded": "Continued without fully preparing the workspace",
+  "sessions.systemNotices.agentWarning.workspaceResumeDegradedGuidance": "Lody could not prepare this conversation's repositories, so the agent continued in the directory it last used. Some repositories or branches may be missing or out of date.",
   "sessions.systemNotices.agentWarning.stopTimedOut": "Stopping took too long",
   "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "When Stop times out, Lody tries to force the task to end. If the session keeps getting stuck after you resume it, check what already ran and continue in a new session.",
   "sessions.systemNotices.agentWarning.stopTerminationFailed": "Could not stop the task",

@@ -25,6 +25,7 @@ import {
 import { GitCredentialContextError } from '@/lib/git-credential-broker';
 import { applyNonOwnerShellEnv } from '@/lib/non-owner-shell-env';
 import path from 'node:path';
+import fs from 'node:fs';
 import {
   ensureCredentialHelperAtPath,
   getCredentialHelperPath,
@@ -66,10 +67,15 @@ import {
   getServerNow,
   type ExecutionApprovalItem,
   type WorktreeSetupScriptConfig,
+  SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
 } from '@lody/shared';
 import { Logger } from '@/utils/logger';
 import { SessionConfig, SessionOutputEvent, SessionErrorEvent, SessionExitEvent } from './types';
-import { recordIncompleteStartCleanup, type SessionStartStage } from './session-start-stage';
+import {
+  isTransientSessionStartError,
+  recordIncompleteStartCleanup,
+  type SessionStartStage,
+} from './session-start-stage';
 import { LoroDocumentManager } from '../lib/loro/doc';
 import {
   AgentClient,
@@ -2196,7 +2202,81 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return null;
   }
 
+  /**
+   * Resuming an existing conversation never stops on its repositories: a failed checkout,
+   * branch restore, submodule or setup script becomes a warning, and the agent continues in
+   * the directory it last used (or its own default directory when that is gone).
+   * Authorization, cancellation and temporary OS exhaustion still fail the start.
+   */
   private async prepareSessionWorkdir(
+    config: SessionConfig,
+    credentials: SessionCredentials = nativeSessionCredentials,
+    signal?: AbortSignal
+  ): Promise<{ workdir: string | undefined; branchName?: string }> {
+    if (!config.resume) return await this.prepareSessionWorkdirStrict(config, credentials, signal);
+    const authorize = config.authorizeExecutionInputs;
+    const authorizationFailures = new Set<unknown>();
+    if (authorize)
+      config.authorizeExecutionInputs = async (input) => {
+        try {
+          await authorize(input);
+        } catch (error) {
+          authorizationFailures.add(error);
+          throw error;
+        }
+      };
+    try {
+      return await this.prepareSessionWorkdirStrict(config, credentials, signal);
+    } catch (error) {
+      // Temporary OS exhaustion keeps its own bounded start retry.
+      if (
+        authorizationFailures.has(error) ||
+        signal?.aborted ||
+        isTransientSessionStartError(error)
+      )
+        throw error;
+      const workdir = this.findResumeFallbackWorkdir(config);
+      this.logger.warn(
+        `[${config.sessionId}] Resuming without completing workspace preparation (workdir=${workdir ?? 'default'}): ${formatErrorWithCauses(error)}`
+      );
+      this.emit('onAgentWarning', config.sessionId!, {
+        source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
+        message: formatErrorMessage(error),
+      });
+      return { workdir };
+    } finally {
+      if (authorize) config.authorizeExecutionInputs = authorize;
+    }
+  }
+
+  /** The directory this conversation last worked in, if it is still a directory. */
+  private findResumeFallbackWorkdir(config: SessionConfig): string | undefined {
+    const candidates: Array<() => string | undefined> = [
+      () =>
+        config.projectRun
+          ? path.join(
+              projectGroupDirectory(config.projectRun),
+              'worktrees',
+              config.parentSessionId ?? config.sessionId!
+            )
+          : undefined,
+      () =>
+        this.resolveSessionWorktreeTarget(config)?.manager.getWorktreeHostPath(config.sessionId!),
+      () => config.workdir,
+    ];
+    for (const candidate of candidates) {
+      try {
+        const directory = candidate();
+        if (directory && fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory())
+          return directory;
+      } catch {
+        // An unresolvable candidate only removes that fallback.
+      }
+    }
+    return undefined;
+  }
+
+  private async prepareSessionWorkdirStrict(
     config: SessionConfig,
     credentials: SessionCredentials = nativeSessionCredentials,
     signal?: AbortSignal

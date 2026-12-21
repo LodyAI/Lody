@@ -3679,6 +3679,8 @@
   "sessions.systemNotices.agentWarning.title": "Avertissement de l’agent",
   "sessions.systemNotices.agentWarning.stopRequestFailed": "Échec de la demande d’arrêt",
   "sessions.systemNotices.agentWarning.stopRequestFailedGuidance": "L’agent n’a pas pu traiter la demande d’arrêt. Lody va continuer d’essayer de terminer la tâche.",
+  "sessions.systemNotices.agentWarning.workspaceResumeDegraded": "Poursuite sans préparation complète de l'espace de travail",
+  "sessions.systemNotices.agentWarning.workspaceResumeDegradedGuidance": "Lody n'a pas pu préparer les dépôts de cette conversation ; l'agent a donc continué dans le dernier répertoire utilisé. Certains dépôts ou branches peuvent manquer ou ne pas être à jour.",
   "sessions.systemNotices.agentWarning.stopTimedOut": "L’arrêt a pris trop de temps",
   "sessions.systemNotices.agentWarning.stopTimedOutGuidance": "Si le délai d’arrêt est dépassé, Lody tente de forcer l’arrêt de la tâche. Si la session se bloque de nouveau à la reprise, vérifiez les actions déjà effectuées et poursuivez dans une nouvelle session.",
   "sessions.systemNotices.agentWarning.stopTerminationFailed": "Impossible d’arrêter la tâche",

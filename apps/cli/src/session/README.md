@@ -571,6 +571,13 @@ are described. Classifiers keep using `formatErrorMessage`, whose output does no
 See the
 [decision](../../../../.agents/notes/implemented/bug-fix/2026-10-16-session-start-failure-attribution.md).
 
+A resume never stops on its repositories. When the working directory of an existing
+conversation cannot be prepared (a missing branch, submodule, project folder or failed setup
+script), `prepareSessionWorkdir` emits a `sessionWorkspaceResumeDegraded` agent warning and
+continues in the directory the conversation last used, or the Session's default directory
+when that is gone. Authorization failures, cancellation and temporary OS errors still fail
+the start, and a new Session still fails on any preparation error.
+
 `startWithTransientRetry` in the execution service starts again after a temporary OS
 failure (`EAGAIN`, `EMFILE`, `ENFILE` or `ENOMEM` anywhere in the cause chain), up to three
 attempts with 1- and 3-second delays from `SESSION_START_RETRY_DELAYS_MS`, each jittered

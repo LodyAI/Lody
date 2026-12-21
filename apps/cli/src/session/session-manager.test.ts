@@ -2,10 +2,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   encodeProjectPreparationProgress,
+  SESSION_WORKSPACE_RESUME_WARNING_SOURCE,
   type ACPSessionId,
   type AgentConfigId,
   type AgentConfigMeta,
@@ -1563,6 +1564,89 @@ describe('SessionManager worktree setup', () => {
     expect(warnings).toHaveLength(1);
     expect(runGit(workdir, ['symbolic-ref', '--short', 'HEAD'])).toBe('user/switched-worktree');
     expect(runGit(workdir, ['status', '--porcelain'])).toContain('?? dirty.txt');
+  });
+
+  it('resumes in the last workdir with a warning when its repository can no longer be prepared', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const sessionId = 'resume-degraded-session' as SessionId;
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map<SessionId, FakeSessionDoc>()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const config = createSessionConfig({
+      sessionId,
+      branch: 'main',
+      workdir: sourceDir,
+      project: {
+        kind: 'local',
+        localProjectId: 'local-project-1' as LocalProjectId,
+        branch: 'main',
+        useWorktree: true,
+      },
+    });
+    const workdir = (await createSessionInner(manager, config)).getWorkdir();
+    writeFileSync(path.join(workdir, 'work.txt'), 'keep me\n', 'utf8');
+    // The user moved the project away: its Git storage is gone, the worktree files remain.
+    renameSync(sourceDir, `${sourceDir}-moved`);
+    const warnings: Array<{ message: string; source?: string }> = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+
+    const resumed = await createSessionInner(manager, { ...config, resume: true });
+
+    expect(resumed.getWorkdir()).toBe(workdir);
+    expect(readFileSync(path.join(workdir, 'work.txt'), 'utf8')).toBe('keep me\n');
+    expect(warnings).toEqual([
+      expect.objectContaining({ source: SESSION_WORKSPACE_RESUME_WARNING_SOURCE }),
+    ]);
+    expect(warnings[0]!.message).not.toBe('');
+
+    // A fresh start of the same broken project still fails instead of degrading.
+    await expect(
+      createSessionInner(manager, { ...config, sessionId: 'fresh-broken' as SessionId })
+    ).rejects.toThrow();
+  });
+
+  it('still refuses a resume whose execution inputs are not authorized', async () => {
+    const sourceDir = createLocalRepo(tempHome);
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map<SessionId, FakeSessionDoc>()),
+      {
+        sessionSandboxFactory: async () => createNoopSessionSandbox(),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    const denied = new Error('project access denied');
+    const warnings: unknown[] = [];
+    manager.on('onAgentWarning', (_sessionId, warning) => warnings.push(warning));
+    const config = createSessionConfig({
+      sessionId: 'resume-denied-session' as SessionId,
+      parentSessionId: 'resume-denied-parent' as SessionId,
+      workdir: sourceDir,
+      resume: true,
+      project: {
+        kind: 'local',
+        localProjectId: 'local-project-1' as LocalProjectId,
+        branch: 'main',
+        useWorktree: true,
+      },
+    });
+    config.authorizeExecutionInputs = async () => {
+      throw denied;
+    };
+
+    await expect(createSessionInner(manager, config)).rejects.toBe(denied);
+    expect(warnings).toEqual([]);
   });
 });
 
