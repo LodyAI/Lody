@@ -227,6 +227,14 @@ function SessionBrowserPanelController(props: PanelProps) {
     stop: t('sessions.browser.errors.stopProcessFailed', 'Preview server could not be stopped.'),
     revoke: t('sessions.browser.errors.revokeFailed', 'Sharing could not be stopped.'),
     badAddr: t('sessions.browser.errors.invalidAddress', 'Enter a valid HTTP(S) URL.'),
+    localOnly: t(
+      'sessions.browser.errors.localOnly',
+      'Local preview endpoints are only available on this machine.'
+    ),
+    noTarget: t(
+      'sessions.browser.errors.managedTargetMissing',
+      'Managed preview address did not include a target.'
+    ),
   };
   const withCtrl = async <T,>(fn: () => Promise<T>): Promise<T> => {
     ((ctrl.epoch += 1), (ctrl.inFlight = true));
@@ -283,7 +291,19 @@ function SessionBrowserPanelController(props: PanelProps) {
         ep.capabilities.visualAnnotation !== true
       ) {
         if (ep && !silent) void relEp(ep.endpointId);
-        if (!silent) setErr(ep ? E.badLocal : (res?.message ?? (res ? E.local : E.timeout)));
+        if (!silent) {
+          setErr(
+            ep
+              ? E.badLocal
+              : !res
+                ? E.timeout
+                : res.error === 'session_mismatch'
+                  ? E.localOnly
+                  : res.error === 'internal_error'
+                    ? E.local
+                    : (res.message ?? E.local)
+          );
+        }
         return null;
       }
       ((ctrl.localEp = ep), patch({ localEp: ep }));
@@ -480,7 +500,7 @@ function SessionBrowserPanelController(props: PanelProps) {
         pubReq: opts?.restore ? undefined : { id: ++ctrl.pubSeq, url: next.logicalUrl },
       });
     }
-    if (!next.target) return setErr('Managed preview address did not include a target.');
+    if (!next.target) return setErr(E.noTarget);
     if (!rt || !uid) return setErr(E.noRt);
     const mgd = next as ManagedAddr;
     try {

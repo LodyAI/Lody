@@ -1622,6 +1622,7 @@ export function v3DiffEntryToAllChangesEntry(
       status: 'unavailable',
       path: entry.path,
       reason: 'deleted',
+      messageCode: 'file-missing',
       message: 'File was missing during diff inspection.',
     };
   } else {
@@ -1629,6 +1630,7 @@ export function v3DiffEntryToAllChangesEntry(
       status: 'unavailable',
       path: entry.path,
       reason: 'metadata-only',
+      messageCode: 'diff-unavailable',
       message: 'Diff is unavailable for this file.',
     };
   }

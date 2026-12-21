@@ -15,7 +15,14 @@ export type SessionFileSaveStatus =
   | { readonly kind: 'pending' }
   | { readonly kind: 'saving' }
   | { readonly kind: 'saved'; readonly at: number }
-  | { readonly kind: 'error'; readonly message: string; readonly at: number }
+  | {
+      readonly kind: 'error';
+      /** Lody's own failures; the viewer renders these through i18n. */
+      readonly messageCode?: SessionFileSaveMessageCode;
+      /** English diagnostic text, or the provider's message when uncoded. */
+      readonly message: string;
+      readonly at: number;
+    }
   | { readonly kind: 'conflict_pending'; readonly message?: string; readonly at: number }
   | {
       readonly kind: 'conflict';
@@ -29,7 +36,12 @@ export type SessionFileLiveSyncStatus =
   | { readonly kind: 'pending' }
   | { readonly kind: 'syncing' }
   | { readonly kind: 'synced'; readonly at: number }
-  | { readonly kind: 'delayed'; readonly message: string; readonly at: number };
+  | { readonly kind: 'delayed'; readonly at: number };
+
+export type SessionFileSaveMessageCode =
+  | 'save-unavailable'
+  | 'conflict-resolution-unsupported'
+  | 'conflict-id-missing';
 
 export type UseCodeCollabSaveTextInput = {
   readonly provider: SessionFileProvider | null | undefined;
@@ -206,11 +218,16 @@ export function useCodeCollabSaveText(
       if (result.status === 'unavailable') {
         if (scheduleNewerPending()) return 'retry-later';
         restorePending();
-        commitStatus({
-          kind: 'error',
-          message: result.message ?? `Save failed (${result.reason})`,
-          at: Date.now(),
-        });
+        commitStatus(
+          result.message === undefined
+            ? {
+                kind: 'error',
+                messageCode: 'save-unavailable',
+                message: `Save failed (${result.reason})`,
+                at: Date.now(),
+              }
+            : { kind: 'error', message: result.message, at: Date.now() }
+        );
         return 'blocked';
       }
       savedTextRef.current = result.snapshot.kind === 'text' ? result.snapshot.text : text;
@@ -344,7 +361,6 @@ export function useCodeCollabSaveText(
       if (pendingLiveTextRef.current === null) {
         commitLiveStatus({
           kind: 'delayed',
-          message: 'Realtime sync is delayed; disk save will still retry.',
           at: Date.now(),
         });
       } else {
@@ -516,6 +532,7 @@ export function useCodeCollabSaveText(
       if (!reconciler) {
         commitStatus({
           kind: 'error',
+          messageCode: 'conflict-resolution-unsupported',
           message: 'Conflict resolution is not supported by this provider',
           at: Date.now(),
         });
@@ -531,6 +548,7 @@ export function useCodeCollabSaveText(
       if (!conflictId) {
         commitStatus({
           kind: 'error',
+          messageCode: 'conflict-id-missing',
           message: 'Conflict resolution requires the most recent conflict id',
           at: Date.now(),
         });
