@@ -701,11 +701,14 @@ export function useMachineGitHosts(
 
 function GitHostEditorDialog({
   initialDraft,
+  machineName,
   onClose,
   onTest,
   onSave,
 }: {
   initialDraft: EditorDraft;
+  /** Names the machine in a result the user reads after leaving the dialog. */
+  machineName: string;
   onClose: () => void;
   onTest: (
     input: GitHostUpsertInput,
@@ -822,12 +825,19 @@ function GitHostEditorDialog({
         // The user left while the machine was waking; tell them how it ended.
         if (res.ok) {
           toast.success(
-            t('settings.gitHosts.savedHost', 'Saved {{host}} on this machine.', { host })
+            t('settings.gitHosts.savedHost', 'Saved {{host}} on {{machine}}.', {
+              host,
+              machine: machineName,
+            })
           );
         } else {
-          toast.error(t('settings.gitHosts.saveHostFailed', 'Could not save {{host}}.', { host }), {
-            description: res.error,
-          });
+          toast.error(
+            t('settings.gitHosts.saveHostFailed', 'Could not save {{host}} on {{machine}}.', {
+              host,
+              machine: machineName,
+            }),
+            { description: res.error }
+          );
         }
         return;
       }
@@ -1638,6 +1648,7 @@ function MachineGitHostsSection({ machine }: { machine: MachineViewMeta }) {
       {editorInitial ? (
         <GitHostEditorDialog
           initialDraft={editorInitial}
+          machineName={machine.name || machine.id}
           onClose={() => setEditorInitial(null)}
           onTest={state.testDraft}
           onSave={state.upsertHost}

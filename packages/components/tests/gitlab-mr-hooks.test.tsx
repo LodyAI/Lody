@@ -956,7 +956,7 @@ describe('GitLab M3 hooks and settings behavioral contracts', () => {
     });
     await vi.waitFor(() => expect(saved).toEqual(['https://gitlab.example.test']));
     await vi.waitFor(() =>
-      expect(success).toHaveBeenCalledWith('Saved https://gitlab.example.test on this machine.')
+      expect(success).toHaveBeenCalledWith('Saved https://gitlab.example.test on Laptop.')
     );
   });
 });
