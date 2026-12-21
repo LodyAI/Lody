@@ -27,14 +27,14 @@ diff --git a/dist/index.d.ts b/dist/index.d.ts
 +  readonly gatewayBaseUrl?: string;
 +  readonly routeCandidates?: readonly string[];
 +  readonly expiresAtMs: number;
-+}, owner?: object): void;
++}, owner: object): void;
 +/** Lody: forget the grant `owner` held, e.g. when its token provider closes. */
 +export declare function releaseLodyStreamsRoutes(owner: object): void;
 diff --git a/dist/lody-pilot.js b/dist/lody-pilot.js
 new file mode 100644
 --- /dev/null
 +++ b/dist/lody-pilot.js
-@@ -0,0 +1,876 @@
+@@ -0,0 +1,903 @@
 +// One instance per network generation. ACKs are evidence about writes on a
 +// specific connection, not end-to-end replication or the other peer's state.
 +export class StreamsQuality {
@@ -234,7 +234,7 @@ new file mode 100644
 +    network;
 +    settleTimer;
 +    reportedHttp = false;
-+    proxiedSockets = new Set();
++    proxiedSockets = new Map();
 +    measure;
 +    report;
 +    diagnostic = () => { };
@@ -243,7 +243,9 @@ new file mode 100644
 +        this.report = report;
 +    }
 +    flushDiagnostics = () => { };
-+    reset() {
++    // `keep` names routes the offer still allows: their healthy sockets survive
++    // the selector reset; every other proxied socket closes.
++    reset(keep = () => false) {
 +        this.flushDiagnostics();
 +        this.state?.cancel?.abort();
 +        this.state = undefined;
@@ -251,9 +253,12 @@ new file mode 100644
 +        this.settleTimer = undefined;
 +        this.reportedHttp = false;
 +        // Never renew credentials on a socket after the offer is withdrawn.
-+        for (const socket of this.proxiedSockets)
++        for (const [socket, route] of this.proxiedSockets) {
++            if (keep(route))
++                continue;
 +            socket.close(1000);
-+        this.proxiedSockets.clear();
++            this.proxiedSockets.delete(socket);
++        }
 +    }
 +    configure(gateway, candidates, expires, shardOrigins = new Set(), trial = localTrial) {
 +        if (trial) {
@@ -287,11 +292,13 @@ new file mode 100644
 +        }
 +        if (this.state &&
 +            (this.state.direct !== direct ||
-+                this.state.tokyo !== offersTokyo ||
-+                this.state.three !== three ||
 +                this.state.expires <= Date.now() ||
 +                expires <= Date.now()))
 +            this.reset();
++        else if (this.state &&
++            (this.state.tokyo !== offersTokyo || this.state.three !== three))
++            // A changed offer restarts the race but keeps sockets on routes it still allows.
++            this.reset((route) => (route === 'gcp' ? three : offersTokyo));
 +        if (expires <= Date.now())
 +            return;
 +        if (!this.state) {
@@ -327,14 +334,21 @@ new file mode 100644
 +                    timer = setTimeout(() => {
 +                        // Any alternative already verified on both protocols may win.
 +                        const scores = state.scores ?? {};
-+                        const alternative = (scores.gcp ?? Infinity) < (scores.tokyo ?? Infinity)
-+                            ? 'gcp'
-+                            : 'tokyo';
++                        const verified = {
++                            direct: scores.direct ?? Infinity,
++                            tokyo: scores.tokyo ?? Infinity,
++                            gcp: scores.gcp ?? Infinity,
++                        };
++                        const alternative = verified.gcp < verified.tokyo ? 'gcp' : 'tokyo';
 +                        if (state === this.state &&
 +                            Date.now() < state.expires &&
-+                            state.pending === decision &&
-+                            faster(scores[alternative] ?? Infinity, Math.min(budget, scores.direct ?? Infinity)))
-+                            state.selected = alternative;
++                            state.pending === decision) {
++                            // Three-route cold race: the fastest verified route, as the full race would.
++                            if (state.three)
++                                state.selected = choose(undefined, verified);
++                            else if (faster(verified[alternative], Math.min(budget, verified.direct)))
++                                state.selected = alternative;
++                        }
 +                        resolve();
 +                    }, budget);
 +                }),
@@ -693,7 +707,7 @@ new file mode 100644
 +            const socket = factory(proxied ? target.href : url, init);
 +            if (state) {
 +                if (proxied)
-+                    this.proxiedSockets.add(socket);
++                    this.proxiedSockets.set(socket, route);
 +                // The SDK can signal a timeout, then the browser sends error + close.
 +                // Count one transport failure for the entire socket.
 +                let ended = false;
@@ -803,20 +817,26 @@ new file mode 100644
 +// may hold grants for several workspaces or accounts, and per-user overrides
 +// can differ. Route only through what EVERY live grant for the managed gateway
 +// offers; one grant without a route keeps the whole process on the gateway.
-+// `owner` identifies the grant holder (one token provider); release it on close.
++// A grant for any other gateway offers nothing, so it also keeps the process direct.
++// `owner` identifies the grant holder (one token provider or one read); release it
++// when done. `expiresAtMs` is on the local clock.
 +const offers = new Map();
-+const anyOwner = {};
-+export function configureLodyStreamsRoutes(grant, owner = anyOwner) {
++let nextExpiry = Infinity;
++export function configureLodyStreamsRoutes(grant, owner) {
++  if (typeof owner !== 'object' || owner === null) throw new TypeError('A grant owner is required');
 +  let origin;
 +  try {
 +    origin = new URL(grant?.gatewayBaseUrl).origin;
 +  } catch {
 +    origin = undefined;
 +  }
-+  if (origin && managedGatewayFor(origin) === origin)
++  if (origin)
 +    offers.set(owner, {
 +      origin,
-+      candidates: Array.isArray(grant.routeCandidates) ? grant.routeCandidates : [],
++      candidates:
++        managedGatewayFor(origin) === origin && Array.isArray(grant.routeCandidates)
++          ? grant.routeCandidates
++          : [],
 +      expires: grant.expiresAtMs,
 +    });
 +  else offers.delete(owner);
@@ -832,6 +852,7 @@ new file mode 100644
 +  let origin;
 +  let common;
 +  let expires = Infinity;
++  nextExpiry = Infinity;
 +  for (const [owner, offer] of offers) {
 +    if (!(offer.expires > now)) {
 +      offers.delete(owner);
@@ -839,10 +860,14 @@ new file mode 100644
 +    }
 +    if (origin !== undefined && origin !== offer.origin) common = [];
 +    origin ??= offer.origin;
-+    common = common === undefined ? [...offer.candidates] : common.filter((route) => offer.candidates.includes(route));
++    common =
++      common === undefined
++        ? [...offer.candidates]
++        : common.filter((route) => offer.candidates.includes(route));
 +    expires = Math.min(expires, offer.expires);
 +  }
-+  if (origin === undefined) return streamsRoutes.reset();
++  nextExpiry = expires;
++  if (origin === undefined || managedGatewayFor(origin) !== origin) return streamsRoutes.reset();
 +  if ((common.includes('tokyo') || common.includes('gcp')) && !installed) {
 +    installed = true;
 +    watchNetwork();
@@ -852,6 +877,8 @@ new file mode 100644
 +
 +// Inert until a grant configures the selector: every call then takes the original path.
 +function pilot(target) {
++  // A holder that expired without closing stops constraining at the next request.
++  if (Date.now() >= nextExpiry) void apply();
 +  if (typeof WebSocket !== 'function' || target.username || target.password || target.hash) return;
 +  const ws = target.protocol === 'wss:' && target.pathname === '/ds/ws' && !target.search;
 +  if (

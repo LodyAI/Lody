@@ -172,6 +172,13 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
   const namespace = JSON.stringify([options.endpoint, options.workspaceId]);
   // This provider's live grant in the process-wide Streams route selector.
   const routeOwner = {};
+  // `now` is this provider's (server-calibrated) clock; the selector runs on the
+  // local clock, so hand it the remaining lifetime as a local deadline.
+  const offerRoutes = (grant: CachedLoroStreamsToken, now: number) =>
+    configureLodyStreamsRoutes(
+      { ...grant, expiresAtMs: Date.now() + (grant.expiresAtMs - now) },
+      routeOwner
+    );
   const skew = options.refreshSkewMs ?? LORO_STREAMS_TOKEN_REFRESH_SKEW_MS;
   let credential: string | null | undefined;
   let initialized = false;
@@ -367,15 +374,12 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
         const stored = yield* ports.decrypt(namespace, auth, raw);
         yield* assertCurrent;
         if (!stored) remove(namespace);
-        if (
-          stored &&
-          stored.token !== rejectedToken &&
-          (yield* ports.now) < stored.expiresAtMs - skew
-        ) {
+        const restoredAt = yield* ports.now;
+        if (stored && stored.token !== rejectedToken && restoredAt < stored.expiresAtMs - skew) {
           // No asynchronous step between this fence and memory publication.
           if (!current()) return yield* Effect.fail(superseded());
           cached = stored;
-          configureLodyStreamsRoutes(stored, routeOwner);
+          offerRoutes(stored, restoredAt);
           return stored;
         }
       }
@@ -408,7 +412,7 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
     if (!current()) return yield* Effect.fail(superseded());
     cached = next;
     // The grant, not a build flag, offers alternative routes (as on iOS).
-    configureLodyStreamsRoutes(next, routeOwner);
+    offerRoutes(next, completedAt);
     if (next.token !== rejectedToken) rejectedToken = undefined;
     emit({
       type: 'fetch-success',

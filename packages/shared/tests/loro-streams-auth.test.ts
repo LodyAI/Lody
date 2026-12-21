@@ -18,6 +18,7 @@ import {
   type LoroStreamsTokenProviderEvent,
 } from '../src/loro-streams-auth';
 import { createLoroStreamsWebSocketAuth } from '../src/loro-streams-websocket';
+import { resetTimeSync, syncTime } from '../src/time-sync';
 
 type LocalStorageMock = {
   getItem(key: string): string | null;
@@ -132,6 +133,70 @@ describe('loro streams auth helpers', () => {
     } finally {
       pilot.streamsRoutes.reset();
       provider.close?.();
+    }
+  });
+
+  it('a grant stays live for routing on the local clock when the server clock differs', async () => {
+    const pilot = (await import(
+      /* @vite-ignore */ new URL(
+        '../node_modules/@loro-dev/streams-client/dist/lody-pilot.js',
+        import.meta.url
+      ).href
+    )) as {
+      streamsRoutes: {
+        measure: (base: string) => Promise<number>;
+        refresh(): Promise<void> | undefined;
+        reset(): void;
+      };
+      managedGatewayFor: (origin: string) => string;
+    };
+    const { StreamsClient } = await import('@loro-dev/streams-client');
+    const gateway = pilot.managedGatewayFor('https://write-a.streams-api-x.loro.dev');
+    const tokyo = 'https://tokyo-streams.lody.ai';
+    pilot.streamsRoutes.measure = async (base) => (base === tokyo ? 40 : 400);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.UTC(2027, 0, 5));
+    // This machine's clock runs a minute ahead of the server.
+    await syncTime(async () => Date.now() - 60_000);
+    const provider = (workspaceId: string, routeCandidates?: string[]) =>
+      createLoroStreamsTokenProviderLegacy({
+        endpoint: 'https://convex.example.com/api/loro-streams/token',
+        workspaceId,
+        authToken: 'auth',
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              token: workspaceId,
+              expiresIn: 480,
+              gatewayBaseUrl: gateway,
+              routeCandidates,
+            })
+          ),
+      });
+    const sent: string[] = [];
+    const client = new StreamsClient({
+      url: gateway + '/ds/lody/workspace-a:meta',
+      fetch: async (target) => {
+        sent.push(String(target));
+        return new Response('ok');
+      },
+    });
+    const a = provider('workspace-a');
+    const b = provider('workspace-b', ['tokyo']);
+    try {
+      await a.getToken();
+      // 425 s later A's grant is still valid for 55 s, though the local clock reads past its server-time expiry.
+      vi.setSystemTime(Date.UTC(2027, 0, 5) + 425_000);
+      await b.getToken();
+      await pilot.streamsRoutes.refresh();
+      await client.rawFetch(gateway + '/ds/lody/workspace-a:meta', { method: 'GET' });
+      expect(sent).toEqual([gateway + '/ds/lody/workspace-a:meta']);
+    } finally {
+      a.close?.();
+      b.close?.();
+      resetTimeSync();
+      vi.useRealTimers();
+      pilot.streamsRoutes.reset();
     }
   });
 

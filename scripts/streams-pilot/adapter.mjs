@@ -37,20 +37,26 @@ function watchNetwork() {
 // may hold grants for several workspaces or accounts, and per-user overrides
 // can differ. Route only through what EVERY live grant for the managed gateway
 // offers; one grant without a route keeps the whole process on the gateway.
-// `owner` identifies the grant holder (one token provider); release it on close.
+// A grant for any other gateway offers nothing, so it also keeps the process direct.
+// `owner` identifies the grant holder (one token provider or one read); release it
+// when done. `expiresAtMs` is on the local clock.
 const offers = new Map();
-const anyOwner = {};
-export function configureLodyStreamsRoutes(grant, owner = anyOwner) {
+let nextExpiry = Infinity;
+export function configureLodyStreamsRoutes(grant, owner) {
+  if (typeof owner !== 'object' || owner === null) throw new TypeError('A grant owner is required');
   let origin;
   try {
     origin = new URL(grant?.gatewayBaseUrl).origin;
   } catch {
     origin = undefined;
   }
-  if (origin && managedGatewayFor(origin) === origin)
+  if (origin)
     offers.set(owner, {
       origin,
-      candidates: Array.isArray(grant.routeCandidates) ? grant.routeCandidates : [],
+      candidates:
+        managedGatewayFor(origin) === origin && Array.isArray(grant.routeCandidates)
+          ? grant.routeCandidates
+          : [],
       expires: grant.expiresAtMs,
     });
   else offers.delete(owner);
@@ -66,6 +72,7 @@ function apply() {
   let origin;
   let common;
   let expires = Infinity;
+  nextExpiry = Infinity;
   for (const [owner, offer] of offers) {
     if (!(offer.expires > now)) {
       offers.delete(owner);
@@ -79,7 +86,8 @@ function apply() {
         : common.filter((route) => offer.candidates.includes(route));
     expires = Math.min(expires, offer.expires);
   }
-  if (origin === undefined) return streamsRoutes.reset();
+  nextExpiry = expires;
+  if (origin === undefined || managedGatewayFor(origin) !== origin) return streamsRoutes.reset();
   if ((common.includes('tokyo') || common.includes('gcp')) && !installed) {
     installed = true;
     watchNetwork();
@@ -89,6 +97,8 @@ function apply() {
 
 // Inert until a grant configures the selector: every call then takes the original path.
 function pilot(target) {
+  // A holder that expired without closing stops constraining at the next request.
+  if (Date.now() >= nextExpiry) void apply();
   if (typeof WebSocket !== 'function' || target.username || target.password || target.hash) return;
   const ws = target.protocol === 'wss:' && target.pathname === '/ds/ws' && !target.search;
   if (

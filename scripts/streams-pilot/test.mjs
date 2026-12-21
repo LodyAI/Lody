@@ -11,6 +11,8 @@ const direct = routes.managedGatewayFor('https://write-a.streams-api-x.loro.dev'
 const socketUrl = direct.replace('https:', 'wss:') + '/ds/ws';
 const url = direct + '/ds/lody/test:meta';
 const tokyo = 'https://tokyo-streams.lody.ai';
+// The default holder for single-grant tests; a later grant from it replaces the earlier one.
+const holder = {};
 const grant = (routeCandidates, gatewayBaseUrl = direct) => ({
   gatewayBaseUrl,
   routeCandidates,
@@ -42,7 +44,7 @@ test('only a managed grant listing tokyo routes; other hosts and paths always by
     grant(['tokyo'], 'https://streams.example.test'),
     { ...grant(['tokyo']), expiresAtMs: Date.UTC(2026, 11, 31) },
   ]) {
-    await routes.configureLodyStreamsRoutes(offer);
+    await routes.configureLodyStreamsRoutes(offer, holder);
     await selector.refresh();
     await client.rawFetch(url, { method: 'GET' });
   }
@@ -60,7 +62,7 @@ test('a tokyo grant routes physical I/O, never replays an ambiguous write, and r
   const selector = routes.streamsRoutes;
   selector.measure = async (base) => (base === tokyo ? 40 : 400);
   const client = new StreamsClient({ url, fetch: send });
-  await routes.configureLodyStreamsRoutes(grant(['tokyo']));
+  await routes.configureLodyStreamsRoutes(grant(['tokyo']), holder);
   const capability = await (
     await import(sdk)
   ).probeDsWebSocket(url, {
@@ -96,9 +98,9 @@ test('a tokyo grant routes physical I/O, never replays an ambiguous write, and r
   assert.equal(calls[2][0], url);
 
   // A renewed grant without tokyo withdraws the offer and closes proxied sockets.
-  await routes.configureLodyStreamsRoutes(grant(['tokyo']));
+  await routes.configureLodyStreamsRoutes(grant(['tokyo']), holder);
   await selector.refresh();
-  await routes.configureLodyStreamsRoutes(grant(undefined));
+  await routes.configureLodyStreamsRoutes(grant(undefined), holder);
   assert.equal(closed, true);
   await client.rawFetch(url, { method: 'GET' });
   assert.equal(calls.at(-1)[0], url);
@@ -140,9 +142,48 @@ test('routes only through what every live grant offers, across accounts sharing 
   // Both offered: only the routes they share race.
   await routes.configureLodyStreamsRoutes(live(['tokyo']), a);
   assert.equal(await send(), url.replace(direct, tokyo));
+  // A grant for another gateway offers nothing, so it also keeps the process direct.
+  const other = {};
+  await routes.configureLodyStreamsRoutes(
+    { ...live(['tokyo']), gatewayBaseUrl: 'https://streams.example.test' },
+    other
+  );
+  assert.equal(await send(), url);
+  routes.releaseLodyStreamsRoutes(other);
   routes.releaseLodyStreamsRoutes(a);
   routes.releaseLodyStreamsRoutes(b);
   assert.equal(await send(), url);
+  assert.throws(() => routes.configureLodyStreamsRoutes(live(['tokyo'])), TypeError);
+  selector.reset();
+});
+test('a holder that expires without closing stops constraining at the next request', async (t) => {
+  let now = Date.UTC(2027, 0, 3);
+  t.mock.method(Date, 'now', () => now);
+  const selector = routes.streamsRoutes;
+  selector.reset();
+  selector.measure = async (base) => (base === tokyo ? 40 : 400);
+  const calls = [];
+  const client = new StreamsClient({
+    url,
+    fetch: async (target) => {
+      calls.push(String(target));
+      return new Response('ok');
+    },
+  });
+  const a = {};
+  const b = {};
+  // A is never closed; its grant lasts eight minutes. B's lasts an hour.
+  await routes.configureLodyStreamsRoutes({ ...grant(undefined), expiresAtMs: now + 480_000 }, a);
+  await routes.configureLodyStreamsRoutes({ ...grant(['tokyo']), expiresAtMs: now + 3_600_000 }, b);
+  await client.rawFetch(url, { method: 'GET' });
+  assert.equal(calls.at(-1), url);
+  now += 481_000;
+  // The first request after A expires re-applies B alone and starts its race.
+  await client.rawFetch(url, { method: 'GET' });
+  await selector.refresh();
+  await client.rawFetch(url, { method: 'GET' });
+  assert.equal(calls.at(-1), url.replace(direct, tokyo));
+  routes.releaseLodyStreamsRoutes(b);
   selector.reset();
 });
 test('the capability probe and the first socket share one 900 ms startup budget', async (t) => {
@@ -152,10 +193,10 @@ test('the capability probe and the first socket share one 900 ms startup budget'
   // Tokyo never answers: the race cannot settle before the budget runs out.
   selector.measure = (base) => (base === tokyo ? new Promise(() => {}) : Promise.resolve(30));
   // Not awaited: the race itself never settles.
-  void routes.configureLodyStreamsRoutes({
-    ...grant(['tokyo']),
-    expiresAtMs: Date.UTC(2027, 1, 1) + 600_000,
-  });
+  void routes.configureLodyStreamsRoutes(
+    { ...grant(['tokyo']), expiresAtMs: Date.UTC(2027, 1, 1) + 600_000 },
+    holder
+  );
   let probed = false;
   const probe = routes
     .pilotProbe(async () => new Response(null, { status: 426 }), direct + '/ds/ws')
@@ -191,7 +232,7 @@ test('a grant listing gcp races the GCP endpoint too and can route to it', async
     },
   });
   const offer = { ...grant(['gcp']), expiresAtMs: now + 3_600_000 };
-  await routes.configureLodyStreamsRoutes(offer);
+  await routes.configureLodyStreamsRoutes(offer, holder);
   assert.deepEqual([...measured].sort(), [direct, gcp].sort());
   // The faster GCP wins the first race.
   await client.rawFetch(url, { method: 'GET' });

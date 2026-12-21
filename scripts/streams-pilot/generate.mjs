@@ -158,7 +158,7 @@ try {
       '  readonly gatewayBaseUrl?: string;\n' +
       '  readonly routeCandidates?: readonly string[];\n' +
       '  readonly expiresAtMs: number;\n' +
-      '}, owner?: object): void;\n' +
+      '}, owner: object): void;\n' +
       '/** Lody: forget the grant `owner` held, e.g. when its token provider closes. */\n' +
       'export declare function releaseLodyStreamsRoutes(owner: object): void;\n' +
       marker
