@@ -69,6 +69,129 @@ Installs the Lody daemon for this user, signs in and starts it.
   case "$(uname -s)" in Darwin) os=darwin ;; Linux) os=linux ;; *) echo 'Use the PowerShell installer on Windows; this OS is unsupported.' >&2; exit 1 ;; esac
   case "$(uname -m)" in x86_64|amd64) arch=x64 ;; arm64|aarch64) arch=arm64 ;; *) echo 'Unsupported CPU architecture' >&2; exit 1 ;; esac
   platform=$os-$arch
+  print_missing_lib_help() {
+    missing_lib=$1
+    is_root=false
+    if command -v id >/dev/null 2>&1 && [ "$(id -u 2>/dev/null || echo 1)" = 0 ]; then
+      is_root=true
+    fi
+    pkg_mgr=
+    pkg_name=
+    if command -v apt-get >/dev/null 2>&1; then
+      pkg_mgr=apt-get
+      case "$missing_lib" in
+        libatomic.so.1) pkg_name=libatomic1 ;;
+        libstdc++.so.6) pkg_name=libstdc++6 ;;
+      esac
+    elif command -v dnf >/dev/null 2>&1; then
+      pkg_mgr=dnf
+      case "$missing_lib" in
+        libatomic.so.1) pkg_name=libatomic ;;
+        libstdc++.so.6) pkg_name=libstdc++ ;;
+      esac
+    elif command -v yum >/dev/null 2>&1; then
+      pkg_mgr=yum
+      case "$missing_lib" in
+        libatomic.so.1) pkg_name=libatomic ;;
+        libstdc++.so.6) pkg_name=libstdc++ ;;
+      esac
+    elif command -v zypper >/dev/null 2>&1; then
+      pkg_mgr=zypper
+      case "$missing_lib" in
+        libatomic.so.1) pkg_name=libatomic1 ;;
+        libstdc++.so.6) pkg_name=libstdc++6 ;;
+      esac
+    elif command -v pacman >/dev/null 2>&1; then
+      pkg_mgr=pacman
+      pkg_name=gcc-libs
+    fi
+    echo "Missing required system library: $missing_lib (required by Lody's Node.js runtime)." >&2
+    if [ -n "$pkg_mgr" ] && [ -n "$pkg_name" ]; then
+      case "$pkg_mgr" in
+        apt-get)
+          raw_cmd="apt-get update && apt-get install -y $pkg_name"
+          sudo_cmd="sudo apt-get update && sudo apt-get install -y $pkg_name"
+          ;;
+        dnf|yum|zypper)
+          raw_cmd="$pkg_mgr install -y $pkg_name"
+          sudo_cmd="sudo $raw_cmd"
+          ;;
+        pacman)
+          raw_cmd="pacman -S --needed $pkg_name"
+          sudo_cmd="sudo $raw_cmd"
+          ;;
+      esac
+      if [ "$is_root" = true ]; then
+        echo 'Install it, then re-run the Lody install command:' >&2
+        echo "  $raw_cmd" >&2
+      elif command -v sudo >/dev/null 2>&1; then
+        echo 'Install it, then re-run the Lody install command:' >&2
+        echo "  $sudo_cmd" >&2
+      elif command -v su >/dev/null 2>&1; then
+        echo 'Install it as root, then re-run the Lody install command:' >&2
+        echo "  su -c '$raw_cmd'" >&2
+        echo "If you do not have root access, ask your administrator to install $pkg_name, or install via npm with Node.js 22/24/26:" >&2
+        echo '  npm install -g lody' >&2
+      else
+        echo 'Run as root, then re-run the Lody install command:' >&2
+        echo "  $raw_cmd" >&2
+        echo "If you do not have root access, ask your administrator to install $pkg_name, or install via npm with Node.js 22/24/26:" >&2
+        echo '  npm install -g lody' >&2
+      fi
+    else
+      case "$missing_lib" in
+        libatomic.so.1) pkg_hint='libatomic1 on Debian/Ubuntu, libatomic on RHEL/Fedora' ;;
+        libstdc++.so.6) pkg_hint='libstdc++6 on Debian/Ubuntu, libstdc++ on RHEL/Fedora' ;;
+        *) pkg_hint="$missing_lib" ;;
+      esac
+      echo "Install the system package providing $missing_lib (for example $pkg_hint), then re-run the Lody install command." >&2
+    fi
+  }
+  is_musl_linux() {
+    if command -v ldd >/dev/null 2>&1; then
+      case "$(ldd --version 2>&1 || true)" in
+        *musl*) return 0 ;;
+        *) return 1 ;;
+      esac
+    fi
+    for loader in /lib/ld-musl-*.so.1; do
+      [ -e "$loader" ] || continue
+      case "$arch" in
+        x64) [ -e /lib64/ld-linux-x86-64.so.2 ] || [ -e /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 ] || return 0 ;;
+        arm64) [ -e /lib/ld-linux-aarch64.so.1 ] || [ -e /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 ] || return 0 ;;
+      esac
+    done
+    return 1
+  }
+  check_linux_prerequisites() {
+    if is_musl_linux; then
+      echo 'Unsupported Linux C library (musl detected): the standalone Lody installer requires glibc 2.28 or newer.' >&2
+      echo 'Install via npm with a compatible Node.js runtime instead:' >&2
+      echo '  npm install -g lody' >&2
+      exit 1
+    fi
+  }
+  diagnose_linux_runtime_error() {
+    err_kind=$(awk '
+      /libatomic\.so\.1/ && /cannot open shared object file/ { kind = "libatomic.so.1"; exit }
+      /libstdc\+\+\.so\.6/ && /cannot open shared object file/ { kind = "libstdc++.so.6"; exit }
+      (/GLIBC_[0-9]/ || /GLIBCXX_[0-9]/) && /not found/ { kind = "glibc"; exit }
+      END { if (kind != "") print kind }
+    ' "$1" 2>/dev/null || true)
+    case "$err_kind" in
+      libatomic.so.1|libstdc++.so.6)
+        echo '' >&2
+        print_missing_lib_help "$err_kind"
+        ;;
+      glibc)
+        echo '' >&2
+        echo 'Your Linux system libraries are older than Lody requires (glibc 2.28+ and GLIBCXX_3.4.25+).' >&2
+        echo 'Upgrade the OS or install via npm with a compatible Node.js runtime:' >&2
+        echo '  npm install -g lody' >&2
+        ;;
+    esac
+  }
+  [ "$os" != linux ] || check_linux_prerequisites
   if command -v sha256sum >/dev/null 2>&1; then hash_tool=sha256sum
   elif command -v shasum >/dev/null 2>&1; then hash_tool=shasum
   elif command -v openssl >/dev/null 2>&1; then hash_tool=openssl
@@ -125,7 +248,16 @@ Installs the Lody daemon for this user, signs in and starts it.
   fetch "$release_base/node.gz" "$tmp/node.gz" 536870912
   # The verified capsule independently checks this Node archive against embedded
   # compressed and extracted identities before installing it in the digest cache.
-  "$tmp/daemon" __sea-install-node "$tmp/node.gz"
+  status=0
+  "$tmp/daemon" __sea-install-node "$tmp/node.gz" 2>"$tmp/daemon.err" || status=$?
+  if [ "$status" -ne 0 ]; then
+    cat "$tmp/daemon.err" >&2
+    [ "$os" != linux ] || diagnose_linux_runtime_error "$tmp/daemon.err"
+    exit "$status"
+  fi
+  if [ -s "$tmp/daemon.err" ]; then
+    cat "$tmp/daemon.err" >&2
+  fi
   if [ "$uninstall" = true ]; then
     # shellcheck disable=SC2086 # fixed option words
     set -- uninstall $uninstall_flags
