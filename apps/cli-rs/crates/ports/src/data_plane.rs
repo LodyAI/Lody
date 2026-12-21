@@ -984,6 +984,8 @@ pub struct MachineSessionLifecycleScan {
 pub struct MachinePrPollSessionMeta {
     pub session_id: SessionId,
     pub owner_user_id: UserId,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
     pub linked_pull_requests: Vec<SessionPullRequestLink>,
     pub unlinked_pr_keys: std::collections::BTreeSet<String>,
     pub pr_link_raw_keys: Vec<String>,

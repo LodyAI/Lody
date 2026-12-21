@@ -76,6 +76,7 @@ fn is_snapshot_meta_field(field: &str) -> bool {
             | "latestUserMsgId"
             | "lastHandledUserMsgId"
             | "project"
+            | "parentSessionId"
             | "pullRequests"
             | "linkedPullRequests"
     ) || field.starts_with("prLink:")
@@ -572,16 +573,32 @@ pub(crate) fn list_session_meta_snapshots_paged(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
 ) -> PortResult<Vec<SessionMetaSnapshot>> {
-    stream_session_meta_rooms_paged(
+    let mut parent_by_session = BTreeMap::new();
+    let mut links_by_session = BTreeMap::new();
+    let mut snapshots: Vec<SessionMetaSnapshot> = stream_session_meta_rooms_paged(
         hub,
         workspace_id,
         false,
         None,
         is_snapshot_meta_field,
         |sid, _is_active, fields, out: &mut Vec<SessionMetaSnapshot>| {
-            out.push(meta_fields_to_snapshot(workspace_id, sid, fields));
+            let snapshot = meta_fields_to_snapshot(workspace_id, sid, fields);
+            if let Some(parent) = non_empty_trimmed_str(fields.get("parentSessionId")) {
+                parent_by_session.insert(sid.to_owned(), parent);
+            }
+            links_by_session.insert(sid.to_owned(), snapshot.linked_pull_requests.clone());
+            out.push(snapshot);
         },
-    )
+    )?;
+    for snapshot in &mut snapshots {
+        if snapshot.linked_pull_requests.is_empty()
+            && let Some(parent) = parent_by_session.get(&snapshot.session_id.0)
+            && let Some(links) = links_by_session.get(parent)
+        {
+            snapshot.linked_pull_requests = links.clone();
+        }
+    }
+    Ok(snapshots)
 }
 
 /// Streams slim PR-polling projections for active, non-archived sessions owned by `machine_id`.
@@ -624,6 +641,7 @@ fn append_pr_session(
     }
 
     let linked_pull_requests = resolve_session_pull_request_links(fields);
+    let parent_session_id = non_empty_trimmed_str(fields.get("parentSessionId"));
     let mut unlinked_pr_keys = BTreeSet::new();
     let mut pr_link_raw_keys = Vec::new();
     for (field, val) in fields {
@@ -640,7 +658,8 @@ fn append_pr_session(
             _ => {}
         }
     }
-    if linked_pull_requests.is_empty() && pr_link_raw_keys.is_empty() {
+    if linked_pull_requests.is_empty() && pr_link_raw_keys.is_empty() && parent_session_id.is_none()
+    {
         return;
     }
     let owner_user_id = UserId(
@@ -649,6 +668,7 @@ fn append_pr_session(
     out.push(MachinePrPollSessionMeta {
         session_id: SessionId(sid.to_string()),
         owner_user_id,
+        parent_session_id,
         linked_pull_requests,
         unlinked_pr_keys,
         pr_link_raw_keys,

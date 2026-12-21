@@ -77,7 +77,8 @@ owner Session while the enablement, progress, and delivery target stay its own.
   reports no check.
 - Lody never pushes local work. Local uncommitted or unpushed changes in the
   Session's workspace do not stop delivery, because they may come from submodule
-  updates or belong to a different checkout than the linked pull request.
+  updates or belong to a different checkout than the linked pull request. Legacy
+  workspace-blocked merge requests still wait for a PR observation after the block.
 - Turning delivery off takes effect after any delivery pass already running, so the
   status line it cleared does not reappear, and withdraws a request not yet sent.
 - Session Stop blocks pending requests under the existing rule; only the user

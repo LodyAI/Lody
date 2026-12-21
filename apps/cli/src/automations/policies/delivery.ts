@@ -101,6 +101,8 @@ export type DeliveryStep = DeliveryStepDecision['step'];
 type DeliveryLastStepBase = {
   eventId: string;
   blockedSince?: number;
+  /** Legacy timestamp of a workspace-pending deferral before workspace state stopped blocking delivery. */
+  workspacePendingAt?: number;
 };
 
 export type DeliveryLastStep = DeliveryLastStepBase &
@@ -328,6 +330,7 @@ export function decideDelivery(input: {
 
   const last = progress.lastStep;
   const lastUrl = lastStepPrUrl(last) ?? progress.prUrl;
+  const lastPr = lookupPr(lastUrl);
   if (last && input.lastStep?.state === 'outstanding') {
     const nextLast: DeliveryLastStep = { ...last };
     if (nextLast.blockedSince !== undefined) delete nextLast.blockedSince;
@@ -338,6 +341,13 @@ export function decideDelivery(input: {
     return emit(lastUrl, { state: 'stalled', reason: 'stopped' });
   if (input.lastStep?.state === 'blocked') {
     if (last && input.lastStep.reason === 'guard:delivery_workspace_unpushed') {
+      if (
+        last.step === 'merge' &&
+        last.workspacePendingAt !== undefined &&
+        (!lastPr || lastPr.observedAt <= last.workspacePendingAt)
+      ) {
+        return emit(lastUrl, { state: 'ci' });
+      }
       return emit(lastUrl, stepStatusPayload(last));
     }
     if (last && input.lastStep.reason === 'guard:delivery_ci_pending') {
@@ -985,6 +995,17 @@ export function deliveryStepCurrent(
         pr.checks === 'failed'
       ) {
         return { value: 'no', reason: 'delivery_pr_changed' };
+      }
+      const workspaceBlockedAt =
+        step.workspacePendingAt ??
+        ledger
+          .eventReceipts(DELIVERY_EVENT_SOURCE, eventId)
+          .find(
+            (receipt) =>
+              receipt.state === 'blocked' && receipt.reason === 'guard:delivery_workspace_unpushed'
+          )?.updatedAt;
+      if (workspaceBlockedAt !== undefined && pr.observedAt <= workspaceBlockedAt) {
+        return { value: 'unknown', reason: 'delivery_ci_pending' };
       }
       if (pr.mergeability !== 'clean' || pr.checks === 'pending') {
         return { value: 'unknown', reason: 'delivery_ci_pending' };

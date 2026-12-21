@@ -1,7 +1,7 @@
 use crate::hub::{LoroEngineHub, map_v2_err, value_to_wire, wire_to_value};
 use crate::session_loro::{
     list_session_meta_snapshots_paged, meta_fields_to_snapshot, read_session_meta_fields,
-    write_session_meta_entry,
+    resolve_session_pull_request_links, write_session_meta_entry,
 };
 use lody_ports::{
     DataPlaneRoom, EnginePort, EpochKeyMaterial, MachineSignTurnRequest, MachineSignedTurnIntent,
@@ -235,11 +235,18 @@ impl EnginePort for RepoEngineClient {
         let Some(fields) = read_session_meta_fields(&self.hub, workspace_id, &session_id.0)? else {
             return Ok(None);
         };
-        Ok(Some(meta_fields_to_snapshot(
-            workspace_id,
-            &session_id.0,
-            &fields,
-        )))
+        let mut snapshot = meta_fields_to_snapshot(workspace_id, &session_id.0, &fields);
+        if snapshot.linked_pull_requests.is_empty()
+            && let Some(parent) = fields
+                .get("parentSessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|parent| !parent.is_empty())
+            && let Some(parent_fields) = read_session_meta_fields(&self.hub, workspace_id, parent)?
+        {
+            snapshot.linked_pull_requests = resolve_session_pull_request_links(&parent_fields);
+        }
+        Ok(Some(snapshot))
     }
 
     fn list_session_metas(

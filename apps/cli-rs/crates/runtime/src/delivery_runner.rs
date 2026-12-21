@@ -218,11 +218,16 @@ pub(crate) fn check_delivery_step_guard(
         .and_then(|p| p.last_step.as_ref())
         .and_then(|s| s.pr_url.as_deref())
         .and_then(|url| read_pull_request_snapshot(store, scope, &sid.0, url));
+    let legacy_blocked_at = (receipt.state == AutomationReceiptState::Blocked
+        && receipt.reason.as_deref()
+            == Some(lody_kernel::DELIVERY_LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON))
+    .then_some(receipt.updated_at);
     Ok(Some(delivery_step_current(
         progress.as_ref(),
         options.as_ref(),
         event_id,
         pr.as_ref(),
+        legacy_blocked_at,
     )))
 }
 

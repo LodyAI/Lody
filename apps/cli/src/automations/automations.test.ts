@@ -31,6 +31,7 @@ import {
 } from './policies/session';
 import {
   advanceDelivery,
+  deliveryCheckpointId,
   deliveryStepCurrent,
   reconcileDeliveryProgressOnConfigure,
   readDeliveryProgress,
@@ -2784,6 +2785,69 @@ describe('Auto delivery', () => {
       expect(resumed.step).toBeUndefined();
       expect(resumed.status).toMatchObject({ state: 'pr', prUrl });
       expect(ledger.receipt(receipt.id)?.retryAt).toBe(104);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('keeps a legacy workspace-blocked merge waiting for a fresh observation', () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head = 'e'.repeat(40);
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 100);
+      const first = advanceDelivery({ ledger, meta: linked, options: opts, now: 101 });
+      expect(first.step?.step).toBe('merge');
+      const receipt = required(deliver(ledger, 102)[0]);
+      ledger.update(
+        receipt.id,
+        'accepted',
+        { state: 'blocked', reason: 'guard:delivery_workspace_unpushed', retryAt: 20_000 },
+        105
+      );
+      const progress = required(readDeliveryProgress(ledger, 'session'));
+      ledger.observe(
+        deliveryCheckpointId('session'),
+        {
+          revision: 'legacy-workspace-pending',
+          observedAt: 105,
+          data: {
+            ...progress,
+            lastStep: { ...progress.lastStep, workspacePendingAt: 105 },
+          },
+        },
+        []
+      );
+
+      const stale = advanceDelivery({ ledger, meta: linked, options: opts, now: 106 });
+      expect(stale.status).toEqual({ state: 'ci', prUrl });
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
+      expect(ledger.receipt(receipt.id)?.retryAt).toBe(20_000);
+
+      // The blocked receipt timestamp alone still requires a fresh observation after upgrade.
+      ledger.observe(
+        deliveryCheckpointId('session'),
+        { revision: 'legacy-without-progress-timestamp', observedAt: 106, data: progress },
+        []
+      );
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
+
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 110);
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'yes',
+        reason: 'delivery_current',
+      });
+      expect(advanceDelivery({ ledger, meta: linked, options: opts, now: 111 }).status).toEqual({
+        state: 'merge',
+        prUrl,
+      });
+      expect(ledger.receipt(receipt.id)?.retryAt).toBe(111);
     } finally {
       ledger.close();
     }

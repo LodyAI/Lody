@@ -2415,16 +2415,27 @@ async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_p
             _: &str,
         ) -> PortResult<Option<Vec<lody_ports::MachinePrPollSessionMeta>>> {
             self.pr_scan_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Some(vec![lody_ports::MachinePrPollSessionMeta {
-                session_id: SessionId("s-pr-1".to_string()),
-                owner_user_id: lody_ports::UserId("u1".to_string()),
-                linked_pull_requests: vec![lody_ports::SessionPullRequestLink {
-                    url: "https://github.com/LodyAI/Lody/pull/42".to_string(),
-                    status: "open".to_string(),
-                }],
-                unlinked_pr_keys: std::collections::BTreeSet::new(),
-                pr_link_raw_keys: Vec::new(),
-            }]))
+            Ok(Some(vec![
+                lody_ports::MachinePrPollSessionMeta {
+                    session_id: SessionId("s-pr-1".to_string()),
+                    owner_user_id: lody_ports::UserId("u1".to_string()),
+                    parent_session_id: None,
+                    linked_pull_requests: vec![lody_ports::SessionPullRequestLink {
+                        url: "https://github.com/LodyAI/Lody/pull/42".to_string(),
+                        status: "open".to_string(),
+                    }],
+                    unlinked_pr_keys: std::collections::BTreeSet::new(),
+                    pr_link_raw_keys: Vec::new(),
+                },
+                lody_ports::MachinePrPollSessionMeta {
+                    session_id: SessionId("s-pr-child".to_string()),
+                    owner_user_id: lody_ports::UserId("u1".to_string()),
+                    parent_session_id: Some("s-pr-1".to_string()),
+                    linked_pull_requests: Vec::new(),
+                    unlinked_pr_keys: std::collections::BTreeSet::new(),
+                    pr_link_raw_keys: Vec::new(),
+                },
+            ]))
         }
         fn roost_read_raw_entries(&self, _: &WorkspaceId, _: &str) -> PortResult<Vec<Value>> {
             Ok(Vec::new())
@@ -2483,11 +2494,159 @@ async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_p
 
     let targets =
         crate::collect_workspace_pr_poll_targets(&runtime, &WorkspaceId("ws_pr".into())).await;
-    assert_eq!(targets.len(), 1);
-    assert_eq!(targets[0].pr_url, "https://github.com/LodyAI/Lody/pull/42");
+    assert_eq!(targets.len(), 2);
+    assert!(
+        targets
+            .iter()
+            .all(|target| target.pr_url == "https://github.com/LodyAI/Lody/pull/42")
+    );
+    assert!(targets.iter().any(|target| target.session_id.0 == "s-pr-1"));
+    assert!(
+        targets
+            .iter()
+            .any(|target| target.session_id.0 == "s-pr-child")
+    );
     assert_eq!(dp.pr_scan_calls.load(Ordering::SeqCst), 1);
     assert_eq!(dp.read_meta_fields_calls.load(Ordering::SeqCst), 0);
     assert_eq!(engine.list_metas_calls.load(Ordering::SeqCst), 0);
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivery_on_child_tab_uses_owner_pr_instead_of_creating_one() {
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_kernel::{delivery_checkpoint_id, pull_request_checkpoint_id};
+    use lody_ports::{AutomationStorePort, SessionPullRequestLink};
+    use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("m_child_delivery".to_string());
+    let ws = WorkspaceId("ws_child_delivery".to_string());
+    let owner = SessionId("owner-delivery".to_string());
+    let child = SessionId("child-delivery".to_string());
+    let uid = lody_ports::UserId("u_child_delivery".to_string());
+    let pr_url = "https://github.com/org/repo/pull/7".to_string();
+    let head = "a".repeat(40);
+
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    let snapshot = |session_id: &SessionId, linked_pull_requests: Vec<SessionPullRequestLink>| {
+        SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: session_id.clone(),
+            root_session_id: session_id.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: lody_ports::SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests,
+        }
+    };
+    engine
+        .upsert_session_meta(&snapshot(
+            &owner,
+            vec![SessionPullRequestLink {
+                url: pr_url.clone(),
+                status: "open".to_string(),
+            }],
+        ))
+        .unwrap();
+    engine
+        .upsert_session_meta(&snapshot(&child, Vec::new()))
+        .unwrap();
+    let mut parent_patch = BTreeMap::new();
+    parent_patch.insert("parentSessionId".to_string(), json!(owner.0));
+    DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, &child.0, &parent_patch)
+        .unwrap();
+
+    let store = Arc::new(SqliteAutomationStore::new(
+        SqliteDataLayout::with_machine_id(temp.path(), mid.0.clone()),
+    ));
+    let scope = lody_ports::AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+    store
+        .configure_session_settings(
+            &scope,
+            &child,
+            &uid,
+            &json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true } }),
+            1_000,
+        )
+        .unwrap();
+    store
+        .write_source_checkpoint(
+            &scope,
+            &pull_request_checkpoint_id(&child.0, &pr_url),
+            &json!({
+                "v": 1,
+                "revision": "rev_failed",
+                "observedAt": 1_000,
+                "data": {
+                    "provider": "github",
+                    "prUrl": pr_url,
+                    "repoFullName": "org/repo",
+                    "prNumber": 7,
+                    "status": "open",
+                    "headSha": head,
+                    "checks": "failed",
+                    "mergeability": "clean"
+                }
+            }),
+        )
+        .unwrap();
+
+    let runtime = crate::DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid)),
+            default_cwd: temp.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::new(NoopHistory),
+            inbox: Arc::new(NoopInbox),
+            projects: Arc::new(NoopProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::clone(&store) as Arc<dyn AutomationStorePort>,
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(NoopDiff),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(NoopAcp),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(NoopWorktree),
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    );
+
+    let next = crate::delivery_runner::advance_workspace_delivery(&runtime, &ws, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(next, Some(2_000 + 15_000));
+    let progress = store
+        .read_source_checkpoint(&scope, &delivery_checkpoint_id(&child.0))
+        .unwrap()
+        .expect("delivery progress");
+    assert_eq!(progress["data"]["lastStep"]["step"], "fix_ci");
     runtime.shutdown().await;
 }
 

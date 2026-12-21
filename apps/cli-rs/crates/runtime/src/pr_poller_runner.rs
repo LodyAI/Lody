@@ -115,6 +115,35 @@ pub async fn resolve_ambient_github_token(runtime: &DaemonRuntime) -> Option<Str
     token
 }
 
+fn inherit_parent_pull_requests(sessions: &mut [MachinePrPollSessionMeta]) {
+    let parent_prs: HashMap<String, (Vec<lody_ports::SessionPullRequestLink>, Vec<String>)> =
+        sessions
+            .iter()
+            .map(|session| {
+                (
+                    session.session_id.0.clone(),
+                    (
+                        session.linked_pull_requests.clone(),
+                        session.pr_link_raw_keys.clone(),
+                    ),
+                )
+            })
+            .collect();
+    for session in sessions {
+        if !session.linked_pull_requests.is_empty() {
+            continue;
+        }
+        let Some(parent) = session.parent_session_id.as_deref() else {
+            continue;
+        };
+        let Some((links, raw_keys)) = parent_prs.get(parent) else {
+            continue;
+        };
+        session.linked_pull_requests = links.clone();
+        session.pr_link_raw_keys = raw_keys.clone();
+    }
+}
+
 fn is_pr_unlinked_in_raw_meta(raw: &serde_json::Map<String, Value>, key: &str) -> bool {
     raw.get(&format!("prLink:{key}"))
         .and_then(|v| v.get("k"))
@@ -238,7 +267,8 @@ pub async fn collect_workspace_pr_poll_targets(
         })
         .await
         {
-            Ok(Ok(Some(pr_sessions))) => {
+            Ok(Ok(Some(mut pr_sessions))) => {
+                inherit_parent_pull_requests(&mut pr_sessions);
                 for sess in pr_sessions {
                     let is_active_demand = active_pr_sessions.contains(&sess.session_id);
                     append_session_pr_targets(
@@ -278,6 +308,7 @@ pub async fn collect_workspace_pr_poll_targets(
         return Vec::new();
     }
 
+    let mut sessions = Vec::new();
     for m in metas {
         if m.deleted
             || m.status == SessionRunStatus::Archived
@@ -286,7 +317,6 @@ pub async fn collect_workspace_pr_poll_targets(
             continue;
         }
         let sid = m.session_id.clone();
-        let is_active_demand = active_pr_sessions.contains(&sid);
         let raw_meta = dp.as_ref().and_then(|plane| {
             plane
                 .read_session_meta_fields_map(workspace_id, &sid.0)
@@ -295,7 +325,14 @@ pub async fn collect_workspace_pr_poll_targets(
         });
         let mut unlinked_pr_keys = std::collections::BTreeSet::new();
         let mut pr_link_raw_keys = Vec::new();
+        let mut parent_session_id = None;
         if let Some(ref raw) = raw_meta {
+            parent_session_id = raw
+                .get("parentSessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|parent| !parent.is_empty())
+                .map(ToOwned::to_owned);
             for (field, val) in raw {
                 let Some(raw_key) = field.strip_prefix("prLink:") else {
                     continue;
@@ -311,16 +348,22 @@ pub async fn collect_workspace_pr_poll_targets(
                 }
             }
         }
+        sessions.push(MachinePrPollSessionMeta {
+            session_id: sid,
+            owner_user_id: m.owner_user_id,
+            parent_session_id,
+            linked_pull_requests: m.linked_pull_requests,
+            unlinked_pr_keys,
+            pr_link_raw_keys,
+        });
+    }
+    inherit_parent_pull_requests(&mut sessions);
+    for sess in sessions {
+        let is_active_demand = active_pr_sessions.contains(&sess.session_id);
         append_session_pr_targets(
             runtime,
             workspace_id,
-            MachinePrPollSessionMeta {
-                session_id: sid,
-                owner_user_id: m.owner_user_id,
-                linked_pull_requests: m.linked_pull_requests,
-                unlinked_pr_keys,
-                pr_link_raw_keys,
-            },
+            sess,
             is_active_demand,
             &mut cached_token,
             &mut targets,
