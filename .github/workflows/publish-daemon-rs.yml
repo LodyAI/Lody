@@ -1,6 +1,8 @@
 name: Publish experimental Rust daemon
 # Nightly only. The nightly pipeline calls this workflow without anything depending on it, and every
 # job here sets continue-on-error, so a Rust daemon failure never blocks or fails a nightly release.
+# There is no manual dispatch: the channel pointer only moves forward, so a hand-typed version could
+# park it ahead of every real nightly.
 on:
   workflow_call:
     inputs:
@@ -8,16 +10,6 @@ on:
         required: true
         type: string
       version:
-        required: true
-        type: string
-  workflow_dispatch:
-    inputs:
-      source-sha:
-        description: Full SHA of the current main commit to build.
-        required: true
-        type: string
-      version:
-        description: Existing nightly version to publish, for example 0.124.0-nightly.1.
         required: true
         type: string
 permissions:
@@ -97,14 +89,6 @@ jobs:
           private-key: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
           owner: loro-dev
           permission-contents: read
-      - name: Configure git credentials for loro-dev repositories
-        env:
-          LORO_GIT_TOKEN: ${{ steps.loro-app-token.outputs.token || secrets.LORO_REPO_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -n "$LORO_GIT_TOKEN" ]; then
-            git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
-          fi
       - name: Set up Rust
         run: |
           set -euo pipefail
@@ -124,6 +108,24 @@ jobs:
         with:
           workspaces: apps/cli-rs
           key: daemon-rs-${{ matrix.platform }}
+      - name: Fetch Rust dependencies
+        # The loro-dev token reaches git config for this step only, so build scripts in the steps
+        # after it cannot read it.
+        env:
+          LORO_GIT_TOKEN: ${{ steps.loro-app-token.outputs.token || secrets.LORO_REPO_TOKEN }}
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+        run: |
+          set -euo pipefail
+          remove_git_credentials() {
+            while IFS= read -r key; do
+              [ -n "$key" ] && git config --global --unset-all "$key" || true
+            done < <(git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' || true)
+          }
+          trap remove_git_credentials EXIT
+          if [ -n "$LORO_GIT_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
+          fi
+          cargo fetch --locked --manifest-path apps/cli-rs/Cargo.toml
       - name: Build embedded JavaScript payloads
         run: corepack pnpm --dir apps/cli run build:rust-assets
       - name: Build the single-file daemon (no signing credentials)

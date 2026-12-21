@@ -264,7 +264,8 @@ compatibility. Only `publish-daemon-sea.yml` pins Node `26.13.0` for SEA packagi
 `publish-daemon-rs.yml` is the experimental Rust daemon publisher, nightly only. Nightly calls
 it with the same admitted SHA and version and uses the `cloud-nightly` environment and R2
 credentials of `publish-daemon-sea.yml`. No job depends on it and all its jobs set
-`continue-on-error`, so it can never block or fail a Nightly release. See
+`continue-on-error`, so it can never block or fail a Nightly release. It has no manual
+dispatch, because the channel pointer only moves forward. See
 [the Rust daemon notes](../apps/cli/SEA.md#experimental-rust-daemon).
 
 Create `cloud-staging` and `cloud-nightly` restricted to `main`, and

@@ -149,6 +149,7 @@ uses) or checks the glibc floor on Linux, then freezes `lody.gz` and the strict 
 without a service, autostart or PATH change.
 
 The nightly pipeline calls this workflow, but no job waits for it and every job sets
-`continue-on-error`, so a failure never blocks or fails a release. The manifest version is the
-nightly version; the binary still reports its Cargo version. Rationale and limits:
+`continue-on-error`, so a failure never blocks or fails a release. It has no manual dispatch,
+because the channel pointer only moves forward. The manifest version is the nightly version; the
+binary still reports its Cargo version. Rationale and limits:
 [the decision](../../.agents/notes/implemented/feature/2026-12-21-rust-daemon-installer.md).
