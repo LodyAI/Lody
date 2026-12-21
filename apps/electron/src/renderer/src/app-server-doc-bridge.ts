@@ -2,7 +2,6 @@ import {
   METHOD_CLIENT_EXECUTE,
   METHOD_CLIENT_SUBSCRIBE_EVENTS,
   METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
-  METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE,
   METHOD_DOC_BRIDGE_CLOSE,
   METHOD_DOC_BRIDGE_OPEN,
   METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES
@@ -235,22 +234,15 @@ export class AppServerDocBridgeAdapter {
       throw new Error('app_server_doc_bridge_inactive')
     }
 
-    let totalBytes = 0
     for (const update of list) {
       const view = toUint8ArrayView(update)
-      totalBytes += view.byteLength
-      this.client.sendBinary('doc_local_update', view, {
+      const receipt = await this.client.sendBinaryWithAck<unknown>('doc_local_update', view, {
         streamKey: params.docId,
         ...(params.workspaceId ? { workspaceId: params.workspaceId } : {})
       })
-    }
-
-    const receipt = await this.client.request<unknown>(METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, {
-      docId: params.docId,
-      ...(params.workspaceId ? { workspaceId: params.workspaceId } : {}),
-      expectedBytes: totalBytes
-    })
-    if (receipt && typeof receipt === 'object' && !Array.isArray(receipt)) {
+      if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
+        throw new Error('doc_bridge_missing_receipt')
+      }
       const record = receipt as Record<string, unknown>
       if (record.ok === false || record.committed === false) {
         const reason =
@@ -261,20 +253,26 @@ export class AppServerDocBridgeAdapter {
               : 'doc_bridge_commit_rejected'
         throw new Error(reason)
       }
-      if (typeof record.updateCount === 'number' && record.updateCount !== list.length) {
+      if (typeof record.appliedBytes !== 'number') {
+        throw new Error('doc_bridge_missing_receipt')
+      }
+      if (record.appliedBytes !== view.byteLength) {
         throw new Error(
-          `doc_bridge_commit_count_mismatch: expected ${list.length}, got ${record.updateCount}`
+          `doc_bridge_commit_bytes_mismatch: expected ${view.byteLength}, got ${record.appliedBytes}`
         )
       }
-      const reportedBytes =
-        typeof record.appliedBytes === 'number'
-          ? record.appliedBytes
-          : typeof record.byteLength === 'number'
-            ? record.byteLength
-            : undefined
-      if (reportedBytes !== undefined && reportedBytes !== totalBytes) {
+      if (typeof record.docId === 'string' && record.docId !== params.docId) {
         throw new Error(
-          `doc_bridge_commit_bytes_mismatch: expected ${totalBytes}, got ${reportedBytes}`
+          `doc_bridge_commit_doc_mismatch: expected ${params.docId}, got ${record.docId}`
+        )
+      }
+      if (
+        params.workspaceId &&
+        typeof record.workspaceId === 'string' &&
+        record.workspaceId !== params.workspaceId
+      ) {
+        throw new Error(
+          `doc_bridge_commit_workspace_mismatch: expected ${params.workspaceId}, got ${record.workspaceId}`
         )
       }
     }
@@ -425,7 +423,7 @@ export function createAppServerIpcRouter(options: {
   readonly fallbackIpc: RendererIpcFallback
   readonly getCutoverState: () => AppServerCutoverRoutingState
 }): RendererIpcFallback {
-  const mainWorkspaces = new Set<string>()
+  const workspaceDocOwners = new Map<string, 'main' | 'app-server'>()
   const activeDocSessions = new Map<string, () => Promise<void>>()
   const docChannelListeners = new Set<(payload: unknown) => void>()
 
@@ -437,12 +435,9 @@ export function createAppServerIpcRouter(options: {
 
   return {
     get nativeWorkspaceMeta(): boolean {
-      const cutover = options.getCutoverState()
-      const bridgeHandlesMetaOrToday =
-        cutover.enabled &&
-        options.docBridge.isBridgeActive &&
-        (cutover.modules.workspaceMeta || cutover.modules.todayBridge)
-      return Boolean(bridgeHandlesMetaOrToday || options.fallbackIpc.nativeWorkspaceMeta)
+      // Metadata, Flock, Roost, and Today helpers still rely on Electron Main's
+      // native IPC. Report unavailable unless Main exposes native workspace meta.
+      return Boolean(options.fallbackIpc.nativeWorkspaceMeta)
     },
     async invoke(channel: string, ...args: unknown[]): Promise<unknown> {
       const cutover = options.getCutoverState()
@@ -452,11 +447,13 @@ export function createAppServerIpcRouter(options: {
       }
 
       if (channel === 'nativeWorkspaceMeta.available') {
+        if (!options.fallbackIpc.nativeWorkspaceMeta) {
+          return false
+        }
         const workspaceId = extractWorkspaceIdArg(args[0])
         if (!workspaceId) {
           return await options.fallbackIpc.invoke(channel, ...args)
         }
-        mainWorkspaces.delete(workspaceId)
         const { reply } = await options.docBridge.executeCommand<{
           reply: { data: { workspaceId: string; activeWorkspace: string | null } }
         }>({ domain: 'workspace', action: 'status', workspace_id: workspaceId })
@@ -464,12 +461,11 @@ export function createAppServerIpcRouter(options: {
           throw new Error('app_server_workspace_mismatch')
         }
         const available = await options.fallbackIpc.invoke(channel, ...args)
-        if (
-          options.fallbackIpc.nativeWorkspaceMeta &&
-          reply.data.activeWorkspace !== workspaceId &&
-          available === true
-        ) {
-          mainWorkspaces.add(workspaceId)
+        if (available === true && !workspaceDocOwners.has(workspaceId)) {
+          workspaceDocOwners.set(
+            workspaceId,
+            reply.data.activeWorkspace === workspaceId ? 'app-server' : 'main'
+          )
         }
         return available
       }
@@ -483,7 +479,12 @@ export function createAppServerIpcRouter(options: {
         }
         const workspaceId = extractWorkspaceIdArg(input)
         const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
-        if (!workspaceId || !docId || mainWorkspaces.has(workspaceId)) {
+        if (!workspaceId || !docId) {
+          return await options.fallbackIpc.invoke(channel, ...args)
+        }
+        const owner = workspaceDocOwners.get(workspaceId)
+        if (owner !== 'app-server') {
+          if (owner === undefined) workspaceDocOwners.set(workspaceId, 'main')
           return await options.fallbackIpc.invoke(channel, ...args)
         }
         const queuedUpdates: Uint8Array[] = []
@@ -532,7 +533,12 @@ export function createAppServerIpcRouter(options: {
         }
         const workspaceId = extractWorkspaceIdArg(input)
         const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
-        if (!workspaceId || !docId || !input.updates || mainWorkspaces.has(workspaceId)) {
+        if (!workspaceId || !docId || !input.updates) {
+          return await options.fallbackIpc.invoke(channel, ...args)
+        }
+        const owner = workspaceDocOwners.get(workspaceId)
+        if (owner !== 'app-server') {
+          if (owner === undefined) workspaceDocOwners.set(workspaceId, 'main')
           return await options.fallbackIpc.invoke(channel, ...args)
         }
         await options.docBridge.applyLocalUpdate({ workspaceId, docId }, input.updates)
