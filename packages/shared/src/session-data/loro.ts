@@ -182,7 +182,11 @@ const latestRunStep = (items: unknown): SubagentRunItem[] => {
   return [];
 };
 
-// A single assistant reply can contain tens of thousands of tool/text items.
+// A synchronous WASM range cannot be interrupted. Keep both the range and
+// the time budget small to leave room for input, layout and paint.
+const DISPLAY_RANGE_SIZE = 16;
+const DISPLAY_SLICE_MS = 2;
+
 // A microtask alone would keep input and paint blocked.
 const yieldDisplay = (): Promise<void> => {
   const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
@@ -258,8 +262,8 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
     next: unknown[]
   ) => {
     let started = performance.now();
-    for (let from = 0; from < next.length; from += 32) {
-      const end = Math.min(next.length, from + 32);
+    for (let from = 0; from < next.length; from += DISPLAY_RANGE_SIZE) {
+      const end = Math.min(next.length, from + DISPLAY_RANGE_SIZE);
       let start = from;
       const copy = (until: number) => {
         if (until <= start) return;
@@ -274,7 +278,7 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
         start = i + 1;
       }
       copy(end);
-      if (end < next.length && performance.now() - started >= 4) {
+      if (end < next.length && performance.now() - started >= DISPLAY_SLICE_MS) {
         await yieldDisplay();
         if (displayLists.get(key) !== entry) return;
         if (doc.opCount() !== displayOpCount) {
