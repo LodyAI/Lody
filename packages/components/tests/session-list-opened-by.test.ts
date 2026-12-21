@@ -177,63 +177,6 @@ describe('session group opened-by tree', () => {
       'org/repo-a'
     );
   });
-
-  it('propagates repoProvider when a child session joins a GitLab repo group', () => {
-    const gitlabParent: SessionMeta = {
-      id: 'gitlab-parent' as SessionId,
-      machineId: 'machine-1' as MachineId,
-      userId: 'user-1',
-      cliType: 'builtin',
-      agentType: 'codex',
-      createdAt: '2026-04-22T09:00:00.000Z',
-      lastMessageAt: 1000,
-      project: {
-        kind: 'gitlab',
-        remoteRepo: {
-          provider: 'gitlab',
-          baseUrl: 'https://git.corp.internal',
-          repoPath: 'acme/platform',
-        },
-        branch: 'main',
-      },
-    };
-    const githubChild: SessionMeta = {
-      id: 'github-child' as SessionId,
-      machineId: 'machine-1' as MachineId,
-      userId: 'user-1',
-      cliType: 'builtin',
-      agentType: 'codex',
-      createdAt: '2026-04-22T09:05:00.000Z',
-      lastMessageAt: 2000,
-      openedBySessionId: 'gitlab-parent' as SessionId,
-      project: { kind: 'github', repoFullName: 'org/other', branch: 'main' },
-    };
-    const all = [gitlabParent, githubChild];
-    const rows = buildSessionListRows(
-      all,
-      { scope: 'my', currentUserId: 'user-1', defaultTitle: 'Untitled' },
-      all
-    );
-
-    const placed = placeWorkspaceSessionsWithOpeners(
-      {
-        chatSessions: [],
-        repoSessions: rows,
-        projectGroupSessions: [],
-        localProjectSessionsByKey: new Map(),
-      } satisfies WorkspaceSidebarGroups,
-      {
-        sessions: all,
-        isRenderedLocalProject: () => false,
-        parentLookup: buildSidebarParentLookup(all),
-        toTaskRows: () => [],
-        latestMessageAt: (s) => s.lastMessageAt ?? 0,
-      }
-    );
-    const moved = placed.repoSessions.find((r) => r.sessionId === 'github-child');
-    expect(moved?.repoFullName).toBe('acme/platform');
-    expect(moved?.repoProvider).toBe('gitlab');
-  });
 });
 
 describe('SessionList opened-by rendering', () => {

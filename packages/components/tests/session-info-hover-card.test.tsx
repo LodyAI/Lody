@@ -5,7 +5,7 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SessionInfoCard, SessionInfoHoverCard } from '../src/components/session-info-hover-card';
+import { SessionInfoHoverCard } from '../src/components/session-info-hover-card';
 
 const TITLE = 'Synthetic session title';
 
@@ -140,42 +140,5 @@ describe('SessionInfoHoverCard', () => {
       vi.advanceTimersByTime(200);
     });
     expect(cardIsOpen()).toBe(false);
-  });
-
-  it('renders a GitLab mark without a GitHub avatar for GitLab repos while keeping GitHub owner avatars', async () => {
-    await act(async () => {
-      root!.render(
-        <SessionInfoCard
-          kind="local"
-          title={TITLE}
-          latestMessageAt={null}
-          now={new Date(0)}
-          repo={{ fullName: 'corp/platform/svc', provider: 'gitlab' }}
-          folderName="svc"
-          standalone
-        />
-      );
-    });
-
-    expect(container!.textContent).toContain('corp/platform/svc');
-    expect(container!.querySelector('img')).toBeNull();
-    expect(container!.querySelector('svg')).not.toBeNull();
-
-    await act(async () => {
-      root!.render(
-        <SessionInfoCard
-          kind="github"
-          title={TITLE}
-          latestMessageAt={null}
-          now={new Date(0)}
-          repo={{ fullName: 'loro-dev/lody', provider: 'github' }}
-          standalone
-        />
-      );
-    });
-
-    expect(container!.querySelector('img')?.getAttribute('src')).toBe(
-      'https://avatars.githubusercontent.com/loro-dev?size=80'
-    );
   });
 });

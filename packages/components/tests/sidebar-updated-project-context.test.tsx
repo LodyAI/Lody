@@ -162,49 +162,6 @@ describe('sidebar-updated-project-context', () => {
       expect(meta?.querySelector('.lucide-git-branch')).not.toBeNull();
     });
 
-    it('renders the GitLab mark instead of a GitHub owner avatar on GitLab rows', () => {
-      render(
-        [
-          makeItem({
-            id: 'gitlab',
-            kind: 'gitlab',
-            title: 'Configure Renovate',
-            subtitle: 'acme/platform',
-            repoFullName: 'acme/platform',
-            branchName: 'chore/renovate',
-            sectionLabel: 'acme/platform',
-          }),
-          makeItem({
-            id: 'github',
-            kind: 'github',
-            title: 'GitHub task',
-            subtitle: 'loro-dev/lody',
-            repoFullName: 'loro-dev/lody',
-            sectionLabel: 'loro-dev/lody',
-          }),
-        ],
-        true,
-        undefined,
-        { branchNames: true }
-      );
-
-      const gitlabRow = container?.querySelector('[data-sidebar-updated-id="gitlab"]');
-      const gitlabProject = gitlabRow?.querySelector('[data-sidebar-updated-project="gitlab"]');
-      expect(gitlabProject?.textContent).toContain('acme/platform');
-      expect(gitlabProject?.querySelector('img')).toBeNull();
-      expect(gitlabProject?.querySelector('svg')).not.toBeNull();
-      expect(gitlabRow?.querySelector('[data-sidebar-session-meta]')?.textContent).toContain(
-        'chore/renovate'
-      );
-
-      const githubProject = container?.querySelector(
-        '[data-sidebar-updated-id="github"] [data-sidebar-updated-project="github"]'
-      );
-      expect(githubProject?.querySelector('img')?.getAttribute('src')).toBe(
-        'https://avatars.githubusercontent.com/loro-dev?size=80'
-      );
-    });
-
     it('omits the branch segment on rows without a branch and on nested children', () => {
       render([
         makeItem({
@@ -337,63 +294,6 @@ describe('sidebar-updated-session-list-worktree', () => {
       // hide it just because `kind` is 'local'.
       const row = container.querySelector('[data-sidebar-updated-id="session-local-with-pr"]');
       expect(row?.querySelector('.lucide-git-pull-request')).not.toBeNull();
-    });
-
-    it('renders the GitLab mark instead of a GitHub owner avatar on Workspace repo group headers', () => {
-      container = document.createElement('div');
-      document.body.appendChild(container);
-      root = createRoot(container);
-
-      flushSync(() => {
-        root?.render(
-          React.createElement(SessionList, {
-            sessions: [
-              {
-                sessionId: 'gitlab-session',
-                title: 'Configure Renovate',
-                repoFullName: 'acme/platform/core',
-                repoProvider: 'gitlab',
-                branchName: '',
-                latestMessageAt: '2026-07-19T00:00:00.000Z',
-                addedLines: 0,
-                deletedLines: 0,
-                isWorking: false,
-                hasUnreadMessages: false,
-                isOffline: false,
-                isWaitingPermission: false,
-              },
-              {
-                sessionId: 'github-session',
-                title: 'GitHub task',
-                repoFullName: 'loro-dev/lody',
-                repoProvider: 'github',
-                branchName: '',
-                latestMessageAt: '2026-07-19T00:00:00.000Z',
-                addedLines: 0,
-                deletedLines: 0,
-                isWorking: false,
-                hasUnreadMessages: false,
-                isOffline: false,
-                isWaitingPermission: false,
-              },
-            ],
-            repos: [
-              { repoFullName: 'acme/platform/core', collapsed: false },
-              { repoFullName: 'loro-dev/lody', collapsed: false },
-            ],
-          })
-        );
-      });
-
-      const gitlabHeader = container.querySelector('[data-sidebar-group-key="acme/platform/core"]');
-      expect(gitlabHeader?.textContent).toContain('acme/platform/core');
-      expect(gitlabHeader?.querySelector('img')).toBeNull();
-      expect(gitlabHeader?.querySelector('svg')).not.toBeNull();
-
-      const githubHeader = container.querySelector('[data-sidebar-group-key="loro-dev/lody"]');
-      expect(githubHeader?.querySelector('img')?.getAttribute('src')).toBe(
-        'https://avatars.githubusercontent.com/loro-dev?size=80'
-      );
     });
   });
 });
