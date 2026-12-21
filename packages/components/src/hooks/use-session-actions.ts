@@ -1902,7 +1902,14 @@ export function useSessionActions(): SessionActions {
       const preferred: SessionId[] = [];
       for (const write of writes) {
         if (write.type !== 'session') continue;
-        (write.access === 'manage' ? managed : preferred).push(write.sessionId as SessionId);
+        if (write.access === 'prefer') preferred.push(write.sessionId as SessionId);
+        if (
+          write.access === 'manage' ||
+          'settledAt' in write.patch ||
+          'snoozedUntil' in write.patch
+        ) {
+          managed.push(write.sessionId as SessionId);
+        }
       }
       if (managed.length > 0) await assertCanManageSessions(managed);
       if (preferred.length > 0) await assertReadablePreferences(preferred);

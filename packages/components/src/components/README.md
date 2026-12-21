@@ -92,7 +92,7 @@ carry it, and the Workspace branch/time line collapses entirely when the
 branch switch is off. In the Project (Workspace) view a third switch, `Hide
 Empty Projects` (`sidebarHideEmptyProjectsAtom`, on by default), renders only
 while that view is active: on, a project is listed only while it has Session
-rows after pinned-tree separation and opener placement, and an emptied machine
+rows after per-conversation section placement and opener placement, and an emptied machine
 section is hidden unless it still holds a multi-repository project with
 conversations; off, every registered project under each machine stays listed.
 The selection lives in `selectVisibleLocalProjectSections`
@@ -107,6 +107,8 @@ On desktop, hovering a section header or focusing its **…** button reveals the
 section menu (`sidebar-section-menu.tsx`). Its **Mark all as read** uses the same
 receipts, restricted to the section after filtering and before collapse or preview
 limits. Project, repository and pin section menus keep their existing actions.
+Each organize mode ends with Settled even at zero. The hover shortcut is Settle on active rows and Archive in Settled. Partition conversations before building each section’s tree.
+
 In every organize mode, **Settled → Archive** targets manageable conversations in
 that section, either all or those settled strictly more than 30 or 7 days ago.
 The archive path checks each conversation's current settlement and Tab activity
@@ -132,7 +134,7 @@ state and keyboard handling.
 
 In the Project (Workspace) view the Details group adds a third switch, `Hide
 Empty Projects` (`sidebarHideEmptyProjectsAtom`, on by default). On, a project
-is listed only while it has Session rows after pinned-tree separation and opener
+is listed only while it has Session rows after per-conversation section placement and opener
 placement, and an emptied machine section is hidden unless it still holds a
 multi-repository project with conversations; off, every registered project under
 each machine stays listed. The

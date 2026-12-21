@@ -1050,7 +1050,7 @@
     },
     {
       "name": "pinned-sections-deleted-section-and-hidden-counts",
-      "description": "Default section first, then sections by key; keyed rows by key, unkeyed by activity; a row naming a deleted section shows in the default one; an opened row follows its pinned opener; scope-hidden counts fold unknown sections into the default.",
+      "description": "Default section first, then sections by key; keyed rows by key, unkeyed by activity; a deleted section releases its row to Focus; an opened row has its own placement; deleted sections do not count toward the default.",
       "input": {
         "sessions": [
           {
@@ -1218,18 +1218,6 @@
             "name": null,
             "rows": [
               {
-                "id": "pin-in-deleted",
-                "tier": "pinned",
-                "children": [],
-                "activityAt": 1795215600000,
-                "unread": false,
-                "snoozedUntil": null,
-                "woken": false,
-                "idle": false,
-                "canManage": true,
-                "canPrefer": true
-              },
-              {
                 "id": "pin-keyed",
                 "tier": "pinned",
                 "children": [],
@@ -1266,7 +1254,7 @@
                 "canPrefer": true
               }
             ],
-            "hiddenCount": 2
+            "hiddenCount": 1
           },
           {
             "sectionId": "work",
@@ -1275,20 +1263,7 @@
               {
                 "id": "pin-in-work",
                 "tier": "pinned",
-                "children": [
-                  {
-                    "id": "opened-by-pin",
-                    "tier": "pinned",
-                    "children": [],
-                    "activityAt": 1795215600000,
-                    "unread": false,
-                    "snoozedUntil": null,
-                    "woken": false,
-                    "idle": false,
-                    "canManage": true,
-                    "canPrefer": true
-                  }
-                ],
+                "children": [],
                 "activityAt": 1795215600000,
                 "unread": false,
                 "snoozedUntil": null,
@@ -1303,24 +1278,23 @@
           {
             "sectionId": "home",
             "name": "Home",
-            "rows": [
-              {
-                "id": "pin-snoozed",
-                "tier": "pinned",
-                "children": [],
-                "activityAt": 1795215600000,
-                "unread": false,
-                "snoozedUntil": null,
-                "woken": false,
-                "idle": false,
-                "canManage": true,
-                "canPrefer": true
-              }
-            ],
+            "rows": [],
             "hiddenCount": 0
           }
         ],
         "focus": [
+          {
+            "id": "pin-in-deleted",
+            "tier": "focus",
+            "children": [],
+            "activityAt": 1795215600000,
+            "unread": false,
+            "snoozedUntil": null,
+            "woken": false,
+            "idle": false,
+            "canManage": true,
+            "canPrefer": true
+          },
           {
             "id": "unpinned-focus",
             "tier": "focus",
@@ -1334,7 +1308,32 @@
             "canPrefer": true
           }
         ],
-        "later": [],
+        "later": [
+          {
+            "id": "opened-by-pin",
+            "tier": "later",
+            "children": [],
+            "activityAt": 1795215600000,
+            "unread": false,
+            "snoozedUntil": 1795222800000,
+            "woken": false,
+            "idle": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "pin-snoozed",
+            "tier": "later",
+            "children": [],
+            "activityAt": 1795215600000,
+            "unread": false,
+            "snoozedUntil": 1795233600000,
+            "woken": false,
+            "idle": false,
+            "canManage": true,
+            "canPrefer": true
+          }
+        ],
         "settled": [],
         "canManageSections": true,
         "nextChangeAt": 1795222800000
@@ -1427,11 +1426,24 @@
             "hiddenCount": 0
           }
         ],
-        "focus": [],
+        "focus": [
+          {
+            "id": "opened-by-held",
+            "tier": "focus",
+            "children": [],
+            "activityAt": 1795215600000,
+            "unread": false,
+            "snoozedUntil": null,
+            "woken": false,
+            "idle": false,
+            "canManage": true,
+            "canPrefer": true
+          }
+        ],
         "later": [],
         "settled": [],
         "canManageSections": true,
-        "nextChangeAt": null
+        "nextChangeAt": 1795820400000
       }
     },
     {
@@ -1522,8 +1534,8 @@
       }
     },
     {
-      "name": "pinned-root-carries-opened-rows-at-any-depth",
-      "description": "A row opened by a row the pinned root opened follows the root into its section and nests under it, like the direct child.",
+      "name": "pinned-root-leaves-opened-rows-independent",
+      "description": "A child in Focus remains a root there with its own child when its parent is placed elsewhere.",
       "input": {
         "sessions": [
           {
@@ -1634,32 +1646,7 @@
               {
                 "id": "root",
                 "tier": "pinned",
-                "children": [
-                  {
-                    "id": "child",
-                    "tier": "pinned",
-                    "children": [],
-                    "activityAt": 1795215600000,
-                    "unread": false,
-                    "snoozedUntil": null,
-                    "woken": false,
-                    "idle": false,
-                    "canManage": true,
-                    "canPrefer": true
-                  },
-                  {
-                    "id": "grandchild",
-                    "tier": "pinned",
-                    "children": [],
-                    "activityAt": 1795215600000,
-                    "unread": false,
-                    "snoozedUntil": null,
-                    "woken": false,
-                    "idle": false,
-                    "canManage": true,
-                    "canPrefer": true
-                  }
-                ],
+                "children": [],
                 "activityAt": 1795215600000,
                 "unread": false,
                 "snoozedUntil": null,
@@ -1672,11 +1659,37 @@
             "hiddenCount": 0
           }
         ],
-        "focus": [],
+        "focus": [
+          {
+            "id": "child",
+            "tier": "focus",
+            "children": [
+              {
+                "id": "grandchild",
+                "tier": "focus",
+                "children": [],
+                "activityAt": 1795215600000,
+                "unread": false,
+                "snoozedUntil": null,
+                "woken": false,
+                "idle": false,
+                "canManage": true,
+                "canPrefer": true
+              }
+            ],
+            "activityAt": 1795215600000,
+            "unread": false,
+            "snoozedUntil": null,
+            "woken": false,
+            "idle": false,
+            "canManage": true,
+            "canPrefer": true
+          }
+        ],
         "later": [],
         "settled": [],
         "canManageSections": true,
-        "nextChangeAt": null
+        "nextChangeAt": 1795820400000
       }
     },
     {

@@ -7815,7 +7815,7 @@
   "chat.mobileHome.status.moveUp": "上移",
   "chat.mobileHome.status.moveDown": "下移",
   "chat.mobileHome.filters.view.byStatus": "分組：狀態",
-  "chat.mobileHome.status.deleteSectionDescription": "確定要刪除「{{name}}」嗎？其中的對話仍會保持釘選，並移至「已釘選」。",
+  "chat.mobileHome.status.deleteSectionDescription": "確定要刪除「{{name}}」嗎？其中的對話將移回「進行中」。",
   "settings.account.cliAuth.signInGroup": "登入時自動建立",
   "settings.account.cliAuth.signInGroupHelper": "電腦登入時自動建立了 {{count}} 個 Token",
   "settings.account.cliAuth.signInGroupHelper_one": "電腦登入時自動建立了 {{count}} 個 Token",

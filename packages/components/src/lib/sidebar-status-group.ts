@@ -93,14 +93,25 @@ export function buildLocalizedSnoozePresets(
   }));
 }
 
+export function isDefaultSessionPin(session: Pick<SessionMeta, 'isPinned' | 'pinSectionId'>) {
+  return session.isPinned === true && !session.pinSectionId;
+}
+
 export function resolveSessionStatusGroup(
   session: Pick<
     SessionMeta,
-    'lastMessageAt' | 'createdAt' | 'status' | 'snoozedUntil' | 'settledAt' | 'focusRestoredAt'
+    | 'lastMessageAt'
+    | 'createdAt'
+    | 'status'
+    | 'snoozedUntil'
+    | 'settledAt'
+    | 'focusRestoredAt'
+    | 'isPinned'
+    | 'pinSectionId'
   >,
   nowMs: number = getServerNow()
-): StatusViewTier {
-  return statusViewTier(
+): StatusViewTier | 'named' {
+  const tier = statusViewTier(
     {
       activityAt: session.lastMessageAt ?? (Date.parse(session.createdAt ?? '') || 0),
       isWorking: session.status?.type === 'running' || session.status?.type === 'initializing',
@@ -111,6 +122,7 @@ export function resolveSessionStatusGroup(
     },
     nowMs
   );
+  return tier === 'focus' && session.isPinned && session.pinSectionId ? 'named' : tier;
 }
 
 export function formatStatusGroupLabel(group: StatusViewTier, t: SimpleTranslator): string {

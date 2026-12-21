@@ -2283,7 +2283,7 @@ describe('useSessionActions', () => {
     expect(tree.metaRepo.getSession(tree.archivedOpened.id)?.snoozedUntil).toBeUndefined();
   });
 
-  it('restores opened sub-conversations when the parent row is dragged into Focus', async () => {
+  it('preserves child state when only the parent is dragged into Focus', async () => {
     const tree = createOpenedSubTree('drag-focus');
     tree.metaRepo.setMeta(getSessionRoomId(tree.openedSession.id), {
       ...tree.openedSession,
@@ -2312,11 +2312,10 @@ describe('useSessionActions', () => {
     expect(isPinOrderKey(root?.orderKey)).toBe(true);
     expect(root?.settledAt).toBeUndefined();
     expect(root?.focusRestoredAt).toBeGreaterThan(0);
-    // The dropped parent's opened sub-conversations restore without order keys.
+    expect(tree.metaRepo.getSession(tree.openedSession.id)?.snoozedUntil).toBeGreaterThan(0);
     for (const session of [tree.openedSession, tree.openedFromTabSession]) {
       const meta = tree.metaRepo.getSession(session.id);
-      expect(meta?.focusRestoredAt).toBeGreaterThan(0);
-      expect(meta?.snoozedUntil).toBeUndefined();
+      expect(meta?.focusRestoredAt).toBeUndefined();
       expect(meta?.orderKey).toBeUndefined();
     }
     // Contained Tabs are never status targets.

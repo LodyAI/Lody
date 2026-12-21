@@ -3623,6 +3623,35 @@ describe('Focus orderKey placement during CLI session creation', () => {
     ]);
   });
 
+  it.each([
+    ['work', 'work'],
+    [undefined, undefined],
+  ])('copies only a named section from the opener (%s)', async (section, expected) => {
+    const opener = makeSessionMeta('33333333-0000-4000-8000-000000000002', {
+      isPinned: true,
+      pinSectionId: section,
+    });
+    const { manager } = await createFocusOrderFixture([opener]);
+    const child = await prepareSessionInput(
+      auth,
+      workspace,
+      manager,
+      'Child',
+      {
+        sessionId: 'child-section' as SessionId,
+        currentSessionId: opener.id,
+        workspaceMetaPrewriteSatisfied: true,
+        cloudMachineWakeSatisfied: true,
+        bypassSessionQuota: true,
+        historyBackend: 'loro',
+      },
+      { inheritSessionDefaults: false, mcpServerIds: [] }
+    );
+    expect(child.meta.pinSectionId).toBe(expected);
+    expect(Boolean(child.meta.isPinned)).toBe(Boolean(expected));
+    expect(child.meta.orderKey).toBeUndefined();
+  });
+
   it('omits orderKey for opened-by sub-conversations, explicit parentConversationId children, and child Tabs', async () => {
     const parentTop = makeSessionMeta('22222222-0000-4000-8000-000000000001', {
       orderKey: '7F0001',

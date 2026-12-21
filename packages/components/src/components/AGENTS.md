@@ -74,8 +74,8 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 - Never hide a Session through nesting: missing, cross-section, cycling, or
   deeper-than-one-level openers render top-level. In Workspace mode,
   `placeWorkspaceSessionsWithOpeners` first moves a Session whose opener renders in
-  another group into that group. Before splitting desktop sections, pinned openers bring
-  their visible opened-by descendants into Pinned without changing descendant pin flags. `MAX_VISIBLE_SESSIONS` /
+  another group into that group. Partition each conversation by its own section before
+  nesting. Only default pins show a pin icon and Unpin. `MAX_VISIBLE_SESSIONS` /
   `UPDATED_BUCKET_PREVIEW_MAX` count top-level rows. Every list passes `rootRank` for
   latest-activity sorting; rank an opener by its freshest opened Session.
 - Collapse state uses `sidebarCollapsedOpenedBySessionsAtom`, default expanded. Keep

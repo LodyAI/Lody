@@ -7577,7 +7577,7 @@
   "chat.mobileHome.status.moveUp": "Monter",
   "chat.mobileHome.status.moveDown": "Descendre",
   "chat.mobileHome.filters.view.byStatus": "Grouper : Statut",
-  "chat.mobileHome.status.deleteSectionDescription": "Supprimer « {{name}} » ? Ses conversations restent épinglées et sont déplacées vers Épinglées.",
+  "chat.mobileHome.status.deleteSectionDescription": "Supprimer « {{name}} » ? Ses conversations reviennent dans Focus.",
   "settings.account.cliAuth.signInGroup": "Créés à la connexion",
   "settings.account.cliAuth.signInGroupHelper": "{{count}} tokens créés automatiquement lors de la connexion d’ordinateurs",
   "settings.account.cliAuth.signInGroupHelper_one": "{{count}} token créé automatiquement lors de la connexion d’un ordinateur",

@@ -33,6 +33,7 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import {
   Archive,
+  CheckCircle2,
   Trash2,
   ChevronDown,
   GitBranch,
@@ -105,6 +106,7 @@ import {
   SessionRowAuthorAvatar,
   SessionRowLeadingSlot,
   SessionRowMenuButton,
+  SidebarRowActionButton,
   SidebarRowArchiveButton,
   SidebarRowEndSlot,
   SessionMergeablePill,
@@ -727,6 +729,7 @@ export type SessionListProps = {
   onArchiveRepoChats?: (sessionIds: string[]) => void;
   onMarkSectionRead?: MarkSectionRead;
   onArchiveSession?: (sessionId: string) => void;
+  onSettleSession?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, nextTitle: string) => void | Promise<void>;
   /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
@@ -1101,6 +1104,7 @@ type SessionGroupSectionProps = {
   onArchiveRepoChats?: (sessionIds: string[]) => void;
   onMarkSectionRead?: MarkSectionRead;
   onArchiveSession?: (sessionId: string) => void;
+  onSettleSession?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, nextTitle: string) => void | Promise<void>;
   /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
@@ -1158,6 +1162,7 @@ type SessionGroupRowProps = Pick<
   | 'onSelectSession'
   | 'onNavigateSessionTab'
   | 'onArchiveSession'
+  | 'onSettleSession'
   | 'onMarkSessionUnread'
   | 'onRenameSession'
   | 'onSetSessionParentConversation'
@@ -1250,6 +1255,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
   onSelectSession,
   onNavigateSessionTab,
   onArchiveSession,
+  onSettleSession,
   onMarkSessionUnread,
   onRenameSession,
   onSetSessionParentConversation,
@@ -1769,7 +1775,13 @@ const SessionGroupRow = memo(function SessionGroupRow({
             }
             menu={hasMenuActions ? <SessionRowMenuButton label={moreActionsLabel} /> : undefined}
             archive={
-              showInlineArchive ? (
+              showInlineArchive && onSettleSession ? (
+                <SidebarRowActionButton
+                  label={t('sessions.contextMenu.settle', 'Settle')}
+                  icon={<CheckCircle2 size={14} aria-hidden="true" />}
+                  onConfirm={() => onSettleSession(session.sessionId)}
+                />
+              ) : showInlineArchive ? (
                 <SidebarRowArchiveButton
                   label={archiveTooltipLabel}
                   confirmLabel={archiveConfirmLabel}
@@ -2267,6 +2279,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   onArchiveRepoChats,
   onMarkSectionRead,
   onArchiveSession,
+  onSettleSession,
   onMarkSessionUnread,
   onRenameSession,
   onSetSessionParentConversation,
@@ -2695,6 +2708,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 onSelectSession={onSelectSession}
                 onNavigateSessionTab={onNavigateSessionTab}
                 onArchiveSession={onArchiveSession}
+                onSettleSession={onSettleSession}
                 onMarkSessionUnread={onMarkSessionUnread}
                 onRenameSession={onRenameSession}
                 onSetSessionParentConversation={onSetSessionParentConversation}
@@ -2924,6 +2938,7 @@ export const SessionList = memo(function SessionList({
   onToggleRepoCollapsed,
   onToggleChatsCollapsed,
   onArchiveSession,
+  onSettleSession,
   onMarkSessionUnread,
   onRenameSession,
   onSetSessionParentConversation,
@@ -3124,6 +3139,7 @@ export const SessionList = memo(function SessionList({
                     onArchiveRepoChats={onArchiveRepoChats}
                     onMarkSectionRead={onMarkSectionRead}
                     onArchiveSession={onArchiveSession}
+                    onSettleSession={onSettleSession}
                     onMarkSessionUnread={onMarkSessionUnread}
                     onRenameSession={onRenameSession}
                     onSetSessionParentConversation={onSetSessionParentConversation}
@@ -3171,6 +3187,7 @@ export const SessionList = memo(function SessionList({
                   onToggleRepoCollapsed={onToggleRepoCollapsed}
                   onToggleChatsCollapsed={onToggleChatsCollapsed}
                   onArchiveSession={onArchiveSession}
+                  onSettleSession={onSettleSession}
                   onMarkSessionUnread={onMarkSessionUnread}
                   onRenameSession={onRenameSession}
                   onSetSessionParentConversation={onSetSessionParentConversation}

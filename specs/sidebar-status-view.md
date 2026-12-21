@@ -85,7 +85,7 @@ and what can wait or has settled.
   each row names its project or workspace context.
 - Its rows offer the same actions as Settled in the Status view: **Move to
   Focus**, Later, pin, and Archive in the hover or swipe slot.
-- The Pinned area is unaffected: settling a pinned conversation unpins it.
+- Keep one Settled header even at zero. Settling removes any previous section placement.
 - Conversations that are merely quiet stay in their groups with the idle mark.
 
 ### Entry points and actions
@@ -95,14 +95,9 @@ and what can wait or has settled.
   - **Snooze / Later** submenu with quick presets (In 1 hour, In 3 hours,
     Tomorrow morning 9:00, Next week Monday 9:00, Custom date/time) and
     **Move to Focus** when already snoozed.
-  - **Settle** when in Focus, Later, or a custom pin section, or **Move to Focus**
+  - **Settle** on every active row, or **Move to Focus**
     when in Settled.
-- On desktop, Focus, Later, and pinned rows in custom pin sections reveal a
-  one-click **Settle** action on hover in the slot other organize modes give to
-  Archive; Settled rows and the default **Pinned** section keep Archive there.
-  Settling a pinned conversation unpins it (clearing `pinSectionId` while
-  retaining `orderKey`) and moves it into **Settled**. A Later row's wake-up
-  countdown parks at the row's right edge in neutral ink.
+- In every grouping, desktop hover and phone swipe offer **Settle** on writable active rows, including Pinned and named sections. Only Settled offers the **Archive** shortcut. Archive remains available in the context menu.
 - Snoozing or settling a conversation only considers its visible opened
   sub-conversations rendered in the same Status partition (e.g. when the
   conversation is in Focus, only visible Focus sub-conversations; when it has
@@ -111,9 +106,7 @@ and what can wait or has settled.
   all active opened sub-conversations — apply to this conversation only, or to
   the whole opened-session tree. Contained Tabs follow their owner's bucket and
   are never written separately, matching the sub-conversation summary the
-  Archive confirmation already shows. Dragging a row into Focus restores its
-  opened sub-conversations with it without asking; only the dropped row gains
-  an `orderKey`.
+  Archive confirmation already shows. Dragging into Focus restores only the dropped row.
 - Sending a message in a snoozed or settled conversation clears its
   `snoozedUntil` / `settledAt` state so it returns to Focus.
 - Dragging a row in Focus materializes real `orderKey`s for any expired-snooze
@@ -149,8 +142,7 @@ All three ship this; the design, its limits and what was verified are in the
   status actions.
 - The phone WebView matches the desktop sidebar: the menu offers Settle on any
   pinned row (settling unpins it, and Undo restores the pin); the trailing swipe
-  offers Settle in custom pin sections while the default Pinned section keeps
-  Archive; the menu offers **Set/Change parent conversation…** and **Detach as
+  offers Settle in every active section and Archive in Settled. The menu offers **Set/Change parent conversation…** and **Detach as
   standalone** on root conversations; a folded parent row aggregates its hidden
   children's status (`Waiting > Working > Failed > Unread`) with counts in its
   title and screen-reader label; and a nested row can be dragged on its own.
@@ -162,10 +154,7 @@ All three ship this; the design, its limits and what was verified are in the
   working or waiting for approval from its synced status, so a snoozed or settled
   conversation waiting for approval can sit in a different tier there, and a
   quiet running conversation can show the idle mark, for a short time.
-- The native clients run the shared modules at a pinned commit. The explicit-only
-  Settled tier, the idle mark, the single parent rule and the Settled section in
-  other groupings reach them when that pin and their lists are updated; until
-  then they still settle conversations quiet for seven days.
+- The native clients use the same versioned layout and command vectors.
 
 ## Data ownership and ordering
 

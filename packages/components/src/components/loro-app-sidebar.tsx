@@ -550,6 +550,7 @@ import {
 } from '@/hooks/use-remove-local-project';
 import {
   Archive,
+  CheckCircle2,
   ChevronDown,
   Clock3,
   Folder,
@@ -581,6 +582,7 @@ import {
   SessionRowLeadingSlot,
   SessionRowMenuButton,
   SessionRowWorktreeIndicator,
+  SidebarRowActionButton,
   SidebarRowArchiveButton,
   SidebarRowEndSlot,
   SidebarSectionHeader,
@@ -609,7 +611,6 @@ import type { SessionSendState } from '@/lib/session-send-status';
 import {
   buildOpenedBySessionTree,
   countOpenedByTreeRoots,
-  getPinnedSessionTreeIds,
   buildSidebarParentLookup,
   hasOpenedByTreeNesting,
   normalizeSessionRowId,
@@ -680,6 +681,12 @@ type PendingSessionShare = {
 
 const DOCS_LINK_FALLBACK_ORIGIN = 'https://lody.ai';
 const SIDEBAR_RELATIVE_TIME_REFRESH_MS = 30_000;
+// A deleted section or a previously settled pin can leave a legacy flag in
+// metadata. Rows that the layout placed elsewhere must not offer Unpin.
+function withoutSectionFlag<T extends { isPinned?: boolean }>(row: T): T {
+  return row.isPinned ? { ...row, isPinned: false } : row;
+}
+
 const getSessionListRowId = (row: SessionListRow) => row.sessionId;
 const EMPTY_SESSION_SHARING_BY_ID: ReadonlyMap<string, SessionSharingState> = new Map();
 
@@ -777,6 +784,7 @@ type LocalProjectSessionItemProps = {
   workspaceSlug: string | null;
   onNavigate: (sessionId: string, tabSessionId?: string) => void;
   onArchive: (sessionId: string) => void;
+  onSettle?: (sessionId: string) => void;
   onMarkUnread?: (sessionId: string) => void;
   onRename?: (sessionId: string, nextTitle: string) => void | Promise<void>;
   onSetParentConversation?: (
@@ -822,6 +830,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
   isSelected,
   onNavigate,
   onArchive,
+  onSettle,
   onMarkUnread,
   onRename,
   onSetParentConversation,
@@ -1052,7 +1061,13 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
               hasContextMenuActions ? <SessionRowMenuButton label={moreActionsLabel} /> : undefined
             }
             archive={
-              showInlineArchive ? (
+              showInlineArchive && onSettle ? (
+                <SidebarRowActionButton
+                  label={t('sessions.contextMenu.settle', 'Settle')}
+                  icon={<CheckCircle2 size={14} aria-hidden="true" />}
+                  onConfirm={() => onSettle(session.id)}
+                />
+              ) : showInlineArchive ? (
                 <SidebarRowArchiveButton
                   label={archiveTooltipLabel}
                   confirmLabel={archiveConfirmLabel}
@@ -1323,6 +1338,7 @@ export type LocalProjectItemProps = {
   onMarkSectionRead?: MarkSectionRead;
   onNavigateSession: (sessionId: string, tabSessionId?: string) => void;
   onArchive: (sessionId: string) => void;
+  onSettle?: (sessionId: string) => void;
   onMarkSessionUnread?: (sessionId: string) => void;
   onRenameSession?: (sessionId: string, nextTitle: string) => void | Promise<void>;
   onSetSessionParentConversation?: (
@@ -1426,6 +1442,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
   onMarkSectionRead,
   onNavigateSession,
   onArchive,
+  onSettle,
   onMarkSessionUnread,
   onRenameSession,
   onSetSessionParentConversation,
@@ -1894,6 +1911,7 @@ export const LocalProjectItem = memo(function LocalProjectItem({
                   workspaceSlug={null}
                   onNavigate={onNavigateSession}
                   onArchive={onArchive}
+                  onSettle={onSettle}
                   onMarkUnread={onMarkSessionUnread}
                   onRename={onRenameSession}
                   onSetParentConversation={onSetSessionParentConversation}
@@ -3509,6 +3527,15 @@ export function LoroAppSidebar({
     [markSessionRead, postHog]
   );
   const handleMarkAllRead = useCallback(() => handleMarkRead(), [handleMarkRead]);
+  const handleSettleSession = useCallback(
+    (sessionId: string) => {
+      void settleSessionWithConfirmation(sessionId as SessionId).catch((error) => {
+        toast.error(error instanceof Error ? error.message : String(error));
+      });
+    },
+    [settleSessionWithConfirmation]
+  );
+
   const statusViewWritable = useStatusViewWritable(workspaceRole);
   // The shared Status view's input: presence, permissions and activity come from
   // the sidebar's rows, placement from each conversation's own metadata.
@@ -3531,17 +3558,9 @@ export function LoroAppSidebar({
       }),
     [allSidebarItems, sessionById, statusViewWritable, historyOnlySessionIds]
   );
-  const pinnedSessionIds = useMemo(
-    () => statusViewPinnedIds(statusViewSessions),
-    [statusViewSessions]
-  );
-  const pinnedItems = useMemo(
-    () => sortUpdatedItems(allSidebarItems.filter((item) => pinnedSessionIds.has(item.id))),
-    [allSidebarItems, pinnedSessionIds]
-  );
   // The My-Tasks scope drops teammates' conversations before the pinned area
   // is built, so a section holding only them would render as a bare header.
-  // Count what the scope hides by the section their pinned root names.
+  // Count what the scope hides by each conversation’s section.
   const scopeHiddenCounts = useMemo(() => {
     if ((taskOwnerFilter === null && taskMachineFilter === null) || sessionsListLoading) {
       return undefined;
@@ -3560,30 +3579,11 @@ export function LoroAppSidebar({
       if (!visibleLocalProjectMap.has(`${session.machineId}:${project.localProjectId}`)) continue;
       listed.set(session.id, session);
     }
-    const getOpenedBySessionId = (session: SessionMeta) =>
-      resolveSidebarLogicalParentRowId(session, parentLookup);
-    const unscopedPinnedIds = getPinnedSessionTreeIds([...listed.values()], {
-      getId: (session) => session.id,
-      getOpenedBySessionId,
-      isPinned: (session) => Boolean(session.isPinned),
-    });
+    const shown = new Set(statusViewSessions.map((session) => session.id));
     const counts: Record<string, number> = {};
-    for (const id of unscopedPinnedIds) {
-      if (pinnedSessionIds.has(id)) continue;
-      // A hidden row counts under its pinned root's section, matching where
-      // the unscoped tree would place it.
-      let root = listed.get(id);
-      const seen = new Set<string>();
-      while (root && !root.isPinned) {
-        const opener = getOpenedBySessionId(root);
-        if (!opener || seen.has(opener)) {
-          root = undefined;
-          break;
-        }
-        seen.add(opener);
-        root = listed.get(opener);
-      }
-      const key = root?.pinSectionId ?? '';
+    for (const session of listed.values()) {
+      if (!session.isPinned || shown.has(session.id)) continue;
+      const key = session.pinSectionId ?? '';
       counts[key] = (counts[key] ?? 0) + 1;
     }
     return Object.keys(counts).length > 0 ? counts : undefined;
@@ -3594,8 +3594,7 @@ export function LoroAppSidebar({
     sessions,
     visibleLocalProjectMap,
     workspaceHistoryReadable,
-    parentLookup,
-    pinnedSessionIds,
+    statusViewSessions,
   ]);
   // The layout clock advances on the refresh tick and at each scheduled tier
   // change, not on every session update: every row reads it as `now`, so a
@@ -3623,6 +3622,14 @@ export function LoroAppSidebar({
       scopeHiddenCounts,
       statusClockMs,
     ]
+  );
+  const pinnedSessionIds = useMemo(
+    () => statusViewPinnedIds(statusViewSessions, statusViewInput),
+    [statusViewSessions, statusViewInput]
+  );
+  const pinnedItems = useMemo(
+    () => sortUpdatedItems(allSidebarItems.filter((item) => pinnedSessionIds.has(item.id))),
+    [allSidebarItems, pinnedSessionIds]
   );
   const statusLayout = useMemo(() => buildStatusViewLayout(statusViewInput), [statusViewInput]);
   const statusNextChangeAt = statusLayout.nextChangeAt;
@@ -3784,7 +3791,7 @@ export function LoroAppSidebar({
   );
 
   const updatedItems = useMemo(
-    () => allSidebarItems.filter((item) => !pinnedSessionIds.has(item.id)),
+    () => allSidebarItems.filter((item) => !pinnedSessionIds.has(item.id)).map(withoutSectionFlag),
     [allSidebarItems, pinnedSessionIds]
   );
 
@@ -3873,15 +3880,24 @@ export function LoroAppSidebar({
   );
 
   const naturalProjectGroupSessions = useMemo(
-    () => projectGroupTasks.filter((task) => !workspaceExcludedIds.has(task.sessionId)),
+    () =>
+      projectGroupTasks
+        .filter((task) => !workspaceExcludedIds.has(task.sessionId))
+        .map(withoutSectionFlag),
     [projectGroupTasks, workspaceExcludedIds]
   );
   const naturalWorkspaceChatSessions = useMemo(
-    () => chatSessions.filter((task) => !workspaceExcludedIds.has(task.sessionId)),
+    () =>
+      chatSessions
+        .filter((task) => !workspaceExcludedIds.has(task.sessionId))
+        .map(withoutSectionFlag),
     [chatSessions, workspaceExcludedIds]
   );
   const naturalWorkspaceRepoSessions = useMemo(
-    () => repoSessions.filter((task) => !workspaceExcludedIds.has(task.sessionId)),
+    () =>
+      repoSessions
+        .filter((task) => !workspaceExcludedIds.has(task.sessionId))
+        .map(withoutSectionFlag),
     [repoSessions, workspaceExcludedIds]
   );
   const naturalWorkspaceLocalProjectSessionsByKey = useMemo(() => {
@@ -3889,7 +3905,9 @@ export function LoroAppSidebar({
     for (const [projectKey, sessionsForProject] of localProjectSessionsByKey) {
       map.set(
         projectKey,
-        sessionsForProject.filter((session) => !workspaceExcludedIds.has(session.id))
+        sessionsForProject
+          .filter((session) => !workspaceExcludedIds.has(session.id))
+          .map(withoutSectionFlag)
       );
     }
     return map;
@@ -4334,6 +4352,7 @@ export function LoroAppSidebar({
         onSelectSession={handleNavigateToSession}
         onNavigateSessionTab={handleNavigateToSession}
         onArchiveSession={handleArchiveSession}
+        onSettleSession={statusViewWritable ? handleSettleSession : undefined}
         onMarkSessionUnread={handleMarkSessionUnread}
         onRenameSession={handleRenameSession}
         onSetSessionParentConversation={handleSetSessionParentConversation}
@@ -4584,6 +4603,7 @@ export function LoroAppSidebar({
                               onMarkSectionRead={handleMarkRead}
                               onNavigateSession={handleNavigateToSession}
                               onArchive={handleArchiveSession}
+                              onSettle={statusViewWritable ? handleSettleSession : undefined}
                               onMarkSessionUnread={handleMarkSessionUnread}
                               onRenameSession={handleRenameSession}
                               onSetSessionParentConversation={handleSetSessionParentConversation}
@@ -4937,6 +4957,7 @@ export function LoroAppSidebar({
       onSelectSession={handleNavigateToSession}
       onNavigateSessionTab={handleNavigateToSession}
       onArchiveSession={handleArchiveSession}
+      onSettleSession={statusViewWritable ? handleSettleSession : undefined}
       onMarkSessionUnread={handleMarkSessionUnread}
       onRenameSession={handleRenameSession}
       onSetSessionParentConversation={handleSetSessionParentConversation}
@@ -4991,6 +5012,7 @@ export function LoroAppSidebar({
       onSelectSession: handleNavigateToSession,
       onNavigateSessionTab: handleNavigateToSession,
       onArchiveSession: handleArchiveSession,
+      onSettleSession: statusViewWritable ? handleSettleSession : undefined,
       onMarkSessionUnread: handleMarkSessionUnread,
       onRenameSession: handleRenameSession,
       onSetSessionParentConversation: handleSetSessionParentConversation,
@@ -5010,6 +5032,8 @@ export function LoroAppSidebar({
       githubWorktreesHeader,
       githubWorktreesSectionCollapsed,
       handleArchiveSession,
+      statusViewWritable,
+      handleSettleSession,
       handleMarkSessionUnread,
       handleCopySessionUrl,
       handleRenameSession,
@@ -5060,15 +5084,6 @@ export function LoroAppSidebar({
       });
     },
     [snoozeSessionWithConfirmation]
-  );
-
-  const handleSettleSession = useCallback(
-    (sessionId: string) => {
-      void settleSessionWithConfirmation(sessionId as SessionId).catch((error) => {
-        toast.error(error instanceof Error ? error.message : String(error));
-      });
-    },
-    [settleSessionWithConfirmation]
   );
 
   const handleMoveSessionToFocus = useCallback(
