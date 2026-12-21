@@ -253,7 +253,10 @@ import {
   isAcpPlanModeConfigOption,
   resolveSessionPullRequestLinkList,
 } from '@lody/shared';
-import { encryptedRemoteEditAndResendAvailable } from '../../lib/encrypted-machine-controls';
+import {
+  encryptedRemoteEditAndResendAvailable,
+  encryptedRemoteSteerAvailable,
+} from '../../lib/encrypted-machine-controls';
 import type { SessionTurnAgentOverride } from '../../lib/session-agent-switch';
 import { useSessionAgentSwitch } from '@/hooks/use-session-agent-switch';
 import { useIsMobile } from '../../hooks/use-mobile';
@@ -3277,8 +3280,18 @@ export const SessionChatInterface = memo(
     const steerCapability = effectiveAgentConfigId
       ? sessionMachine?.acpCapabilities?.[getAcpCapabilityCacheKey(effectiveAgentConfigId)]
       : undefined;
+    // Encrypted remote machines cannot take ordinary RPC, but `session/steer`
+    // rides the signed feature channel once this host has encrypted RPC ready
+    // and the machine advertises `e2eeRemoteControl`.
+    const steerRpcReason = encryptedRemoteSteerAvailable({
+      contentMode: runtime?.contentMode,
+      protectedRpcAvailable: runtime?.protectedRpcAvailable,
+      machine: sessionMachine,
+    })
+      ? undefined
+      : rpcReason;
     const nativeSteerSupport =
-      !switchesCommittedAgent && !rpcReason
+      !switchesCommittedAgent && !steerRpcReason
         ? resolveNativeSteerSupport(capabilityAuthority, steerCapability)
         : 'unknown';
     const nativeSteerAvailable = nativeSteerSupport === 'supported';
