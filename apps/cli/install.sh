@@ -163,15 +163,6 @@ Installs the Lody daemon for this user, signs in and starts it.
     done
     return 1
   }
-  find_ldconfig() {
-    if command -v ldconfig >/dev/null 2>&1; then
-      command -v ldconfig
-    elif [ -x /sbin/ldconfig ]; then
-      echo /sbin/ldconfig
-    elif [ -x /usr/sbin/ldconfig ]; then
-      echo /usr/sbin/ldconfig
-    fi
-  }
   check_linux_prerequisites() {
     if is_musl_linux; then
       echo 'Unsupported Linux C library (musl detected): the standalone Lody installer requires glibc 2.28 or newer.' >&2
@@ -179,33 +170,12 @@ Installs the Lody daemon for this user, signs in and starts it.
       echo '  npm install -g lody' >&2
       exit 1
     fi
-    # Respect custom LD_LIBRARY_PATH; the runtime error handler still diagnoses missing libs if execution fails.
-    [ -z "${LD_LIBRARY_PATH:-}" ] || return 0
-    ldconfig_bin=$(find_ldconfig)
-    [ -n "$ldconfig_bin" ] || return 0
-    ld_status=$("$ldconfig_bin" -p 2>/dev/null | awk '
-      NR == 1 { seen = 1 }
-      $1 == "libatomic.so.1" { atomic = 1 }
-      $1 == "libstdc++.so.6" { stdcpp = 1 }
-      END {
-        if (!seen) print "empty"
-        else if (!atomic) print "libatomic.so.1"
-        else if (!stdcpp) print "libstdc++.so.6"
-        else print "ok"
-      }
-    ')
-    case "$ld_status" in
-      libatomic.so.1|libstdc++.so.6)
-        print_missing_lib_help "$ld_status"
-        exit 1
-        ;;
-    esac
   }
   diagnose_linux_runtime_error() {
     err_kind=$(awk '
       /libatomic\.so\.1/ && /cannot open shared object file/ { kind = "libatomic.so.1"; exit }
       /libstdc\+\+\.so\.6/ && /cannot open shared object file/ { kind = "libstdc++.so.6"; exit }
-      /GLIBC_[0-9]/ || /GLIBCXX_[0-9]/ { kind = "glibc"; exit }
+      (/GLIBC_[0-9]/ || /GLIBCXX_[0-9]/) && /not found/ { kind = "glibc"; exit }
       END { if (kind != "") print kind }
     ' "$1" 2>/dev/null || true)
     case "$err_kind" in
