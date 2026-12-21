@@ -75,6 +75,14 @@ pub(crate) struct ResolvedV3Session {
     pub(crate) e2ee_requires_exclusive_current: bool,
 }
 
+impl ResolvedV3Session {
+    /// Uploads, receipts and their conflict handles belong to one machine admission.
+    fn bind_e2ee_save_authority(&mut self, genesis: &[u8; 32], generation: &str) {
+        self.principal_key
+            .push_str(&format!(":{}:{}", hex::encode(genesis), generation));
+    }
+}
+
 /// An authorized session file root.
 pub(super) struct ResolvedCodeCollabSession {
     owner_session_id: String,
@@ -1607,10 +1615,7 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
                     ));
                 }
             };
-        // A later admission of the same device cannot resume an old upload or read its receipt.
-        resolved
-            .principal_key
-            .push_str(&format!(":{}:{}", hex::encode(genesis), generation));
+        resolved.bind_e2ee_save_authority(genesis, generation);
         self.execute_remote_save(
             resolved,
             req,

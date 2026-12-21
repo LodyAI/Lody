@@ -53,6 +53,11 @@ enum HandleSource {
     ConflictDisk,
 }
 
+enum FileReadAuthority<'a> {
+    Host(&'a VerifiedPrincipal),
+    Streams { expires_at_ms: u64 },
+}
+
 #[derive(Debug, Clone)]
 struct FileHandleRecord {
     principal_key: String,
@@ -69,7 +74,6 @@ struct FileHandleRecord {
     raw_bytes: u64,
     #[allow(dead_code)]
     kind: CodeCollabV3FileKind,
-    #[allow(dead_code)]
     source: HandleSource,
     last_used_ms: i64,
 }
@@ -1144,9 +1148,7 @@ impl RuntimeCodeCollabRpc {
             }
         };
 
-        self.execute_v3_read_resolved(&resolved, req, budget, None, |code| {
-            self.make_v3_error_for_caller(ctx.caller, code)
-        })
+        self.execute_v3_read_resolved(resolved, req, budget, FileReadAuthority::Host(ctx.caller))
     }
 
     /// Executes `code-collab/v3-read` for a verified plain-Streams `sessionRead` caller (including Guest).
@@ -1177,19 +1179,27 @@ impl RuntimeCodeCollabRpc {
             }
         };
 
-        self.execute_v3_read_resolved(&resolved, req, budget, Some(caller.expires_at_ms), |code| {
-            self.make_v3_streams_error(code)
-        })
+        self.execute_v3_read_resolved(
+            resolved,
+            req,
+            budget,
+            FileReadAuthority::Streams {
+                expires_at_ms: caller.expires_at_ms,
+            },
+        )
     }
 
     fn execute_v3_read_resolved(
         &self,
-        resolved: &ResolvedV3Session,
+        mut resolved: ResolvedV3Session,
         req: &CodeCollabV3ReadRequest,
         budget: CodeCollabV3MessageBudget,
-        streams_expiry_ms: Option<u64>,
-        make_err: impl Fn(CodeCollabV3ErrorCode) -> CodeCollabV3RichErrorResponse,
+        authority: FileReadAuthority<'_>,
     ) -> PortResult<CodeCollabV3ReadResponse> {
+        let make_err = |code| match authority {
+            FileReadAuthority::Host(caller) => self.make_v3_error_for_caller(caller, code),
+            FileReadAuthority::Streams { .. } => self.make_v3_streams_error(code),
+        };
         let Ok(files) = self.files() else {
             return Ok(CodeCollabV3ReadResponse::Error(make_err(
                 CodeCollabV3ErrorCode::Unavailable,
@@ -1211,6 +1221,23 @@ impl RuntimeCodeCollabRpc {
             )));
         };
 
+        let streams_expiry_ms = match authority {
+            FileReadAuthority::Streams { expires_at_ms } => Some(expires_at_ms),
+            FileReadAuthority::Host(VerifiedPrincipal::EncryptedMember { .. })
+                if handle.source == HandleSource::ConflictDisk =>
+            {
+                let trust = self.runtime.e2ee_gateway().trust_port();
+                let Some(state) = trust.workspace_trust(&resolved.workspace_id)? else {
+                    return Ok(CodeCollabV3ReadResponse::Error(make_err(
+                        CodeCollabV3ErrorCode::PermissionDenied,
+                    )));
+                };
+                resolved.bind_e2ee_save_authority(&state.genesis, &state.generation);
+                None
+            }
+            FileReadAuthority::Host(_) => None,
+        };
+        let resolved = &resolved;
         if handle.principal_key != resolved.principal_key
             || handle.host_instance != req.host_instance
             || handle.capability_generation != req.capability_generation

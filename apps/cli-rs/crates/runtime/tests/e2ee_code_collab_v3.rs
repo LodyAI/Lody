@@ -24,7 +24,7 @@ use lody_runtime::e2ee_gateway::{
     InMemoryE2eeWorkspaceTrust, InMemoryRealtimeJournalStore, JournaledRpc, RealtimeJournal,
     RealtimeJournalRequest, RealtimeRequestKey,
 };
-use lody_runtime::{DaemonDependencies, DaemonRuntime};
+use lody_runtime::{DaemonDependencies, DaemonRuntime, E2eeWorkspaceTrustPort};
 use lody_worktree::GitWorktreeManager;
 use loro_e2ee_core::ProtocolProfile;
 use loro_e2ee_core::content::CONTENT_NONCE_BYTES;
@@ -926,8 +926,33 @@ async fn encrypted_save_stages_bounded_blocks_and_reconciles_without_overwriting
         .await
         .unwrap();
     assert_eq!(conflict["status"], "conflict", "{conflict}");
+    let disk = &conflict["diskRef"];
+    assert!(disk["handle"].is_string(), "{conflict}");
+    let read_conflict = || {
+        h.call_feature(
+            &h.owner,
+            "code-collab/v3-read",
+            route(json!({
+                "handle": disk["handle"], "offset": 0, "length": disk["rawBytes"]
+            })),
+        )
+    };
+    let comparison = read_conflict().await.unwrap();
+    assert_eq!(
+        comparison["blocks"][0]["data"],
+        STANDARD.encode(b"external edit"),
+        "{comparison}"
+    );
     let receipt = save(json!({"op":"status"})).await.unwrap();
     assert_eq!(receipt["status"], "conflict", "{receipt}");
+
+    let mut next = h.trust.workspace_trust(&h.ws).unwrap().unwrap();
+    next.generation = "ab".repeat(32);
+    h.trust.set_workspace_trust(next);
+    let denied = read_conflict().await.unwrap();
+    assert_eq!(denied["code"], "permission_denied", "{denied}");
+    let unknown = save(json!({"op":"status"})).await.unwrap();
+    assert_eq!(unknown["status"], "unknown", "{unknown}");
     assert_eq!(fs::read(&path).unwrap(), b"external edit");
 }
 
