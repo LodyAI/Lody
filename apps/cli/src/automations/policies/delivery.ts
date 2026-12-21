@@ -840,13 +840,18 @@ export function advanceDelivery(input: {
   if (decision.progress.lastStep) {
     const stepEventId = decision.progress.lastStep.eventId;
     for (const receipt of ledger.eventReceipts(DELIVERY_EVENT_SOURCE, stepEventId)) {
-      if (
+      const legacyWorkspaceBlock =
+        (receipt.state === 'blocked' || receipt.state === 'waiting') &&
+        receipt.reason === LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON;
+      const resumableGuard =
         receipt.state === 'blocked' &&
         (receipt.reason === LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON ||
-          receipt.reason === 'guard:delivery_ci_pending') &&
-        (receipt.retryAt ?? 0) > now &&
-        deliveryStepCurrent(ledger, meta.id, stepEventId).value !== 'unknown'
-      ) {
+          receipt.reason === 'guard:delivery_ci_pending');
+      if (!legacyWorkspaceBlock && !resumableGuard) continue;
+      // Persist the legacy block timestamp even when the receipt is already due, before
+      // authorization can replace its reason without evaluating the delivery guard.
+      const current = deliveryStepCurrent(ledger, meta.id, stepEventId);
+      if (resumableGuard && (receipt.retryAt ?? 0) > now && current.value !== 'unknown') {
         ledger.update(receipt.id, 'blocked', { retryAt: now }, now);
       }
     }

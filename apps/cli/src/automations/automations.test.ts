@@ -2869,6 +2869,55 @@ describe('Auto delivery', () => {
     }
   });
 
+  it('persists legacy merge freshness before a due receipt reason is replaced', () => {
+    const opts = { fixCi: true, resolveConflicts: true, merge: true };
+    const ledger = enabled(opts);
+    try {
+      const head = 'f'.repeat(40);
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 100);
+      const first = advanceDelivery({ ledger, meta: linked, options: opts, now: 101 });
+      expect(first.step?.step).toBe('merge');
+      const receipt = required(deliver(ledger, 102)[0]);
+      ledger.update(
+        receipt.id,
+        'accepted',
+        { state: 'blocked', reason: 'guard:delivery_workspace_unpushed', retryAt: 100 },
+        105
+      );
+
+      advanceDelivery({ ledger, meta: linked, options: opts, now: 106 });
+      expect(readDeliveryProgress(ledger, 'session')?.lastStep).toMatchObject({
+        workspacePendingAt: 105,
+      });
+
+      // Authorization replaces the due receipt's reason before the guard can run.
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'target_stopped', retryAt: 0 },
+        107
+      );
+      ledger.update(
+        receipt.id,
+        'blocked',
+        { state: 'blocked', reason: 'guard:delivery_ci_pending', retryAt: 0 },
+        108
+      );
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'unknown',
+        reason: 'delivery_ci_pending',
+      });
+
+      observePullRequests(ledger, linked, 'owner/project', [pr(head, 's', 'c')], 110);
+      expect(deliveryStepCurrent(ledger, 'session', receipt.event.id)).toEqual({
+        value: 'yes',
+        reason: 'delivery_current',
+      });
+    } finally {
+      ledger.close();
+    }
+  });
+
   it('acts immediately on an already-observed new head after a superseded step', () => {
     const ledger = enabled({ fixCi: true, resolveConflicts: true, merge: false });
     try {

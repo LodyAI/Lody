@@ -415,12 +415,14 @@ pub(crate) async fn advance_workspace_delivery(
                 let mut prs = HashMap::new();
                 let mut seen = HashSet::new();
                 let mut all_unfinished = Vec::new();
-                let linked_pull_requests = rt_clone
+                let linked_pull_requests = match rt_clone
                     .deps
                     .engine
                     .read_effective_linked_pull_requests(&ws_clone, &sid)
-                    .unwrap_or_else(|_| Some(meta.linked_pull_requests.clone()))
-                    .unwrap_or_default();
+                {
+                    Ok(Some(links)) => links,
+                    Ok(None) | Err(_) => continue,
+                };
                 for linked in &linked_pull_requests {
                     let key = linked.url.trim().to_ascii_lowercase();
                     if key.is_empty() || !seen.insert(key) {

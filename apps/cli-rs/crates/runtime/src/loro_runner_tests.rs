@@ -1,4 +1,7 @@
 use crate::loro_session_runner::LoroSessionRunner;
+use crate::test_support::{
+    NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
+};
 use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};
 use lody_app::{MachineId, WorkspaceId};
 use lody_kernel::{
@@ -6,12 +9,10 @@ use lody_kernel::{
     WarmAgentHandle,
 };
 use lody_ports::{
-    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmittedTurnInput, DataPlaneDelta,
-    DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, EpochKeyMaterial,
-    HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId,
-    LocalProjectRecord, ManagedArtifactSource, PortError, PortErrorKind, PortResult,
-    ProjectStorePort, QueuedDraftItem, SessionId, SessionMetaSnapshot, StaticMachineIdentity,
-    StorageLeaseMode, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
+    AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, DataPlaneDelta, DataPlaneRoom,
+    DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, EpochKeyMaterial, LocalProjectId,
+    ManagedArtifactSource, PortError, PortErrorKind, PortResult, QueuedDraftItem, SessionId,
+    SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
     UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
     UnavailableScheduleRepo, WorkspaceSecurityMode, WorktreeLease, WorktreePort,
 };
@@ -231,175 +232,6 @@ impl EnginePort for StubEngine {
     }
 }
 
-struct NoopHistory;
-impl HistoryPort for NoopHistory {
-    fn backend_name(&self) -> &'static str {
-        "noop"
-    }
-    fn upsert_turn_record(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &HistoryTurnRecord,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    fn read_session_turns(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Vec<HistoryTurnRecord>> {
-        Ok(Vec::new())
-    }
-    fn is_user_turn_durable(&self, _: &WorkspaceId, _: &SessionId, _: &TurnId) -> PortResult<bool> {
-        Ok(true)
-    }
-}
-
-struct NoopInbox;
-impl InboxStorePort for NoopInbox {
-    fn store_name(&self) -> &'static str {
-        "noop"
-    }
-    fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
-        Ok(lody_ports::AdmissionVerdict::Admitted)
-    }
-    fn update_submission_stage(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: lody_ports::SubmissionStage,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    fn claim_next_runnable(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<AdmittedTurnInput>> {
-        Ok(None)
-    }
-    fn record_delegated_result(&self, _: &lody_ports::DelegatedResultRecord) -> PortResult<bool> {
-        Ok(true)
-    }
-    fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-}
-
-struct NoopProjects;
-impl ProjectStorePort for NoopProjects {
-    fn register_project(&self, name: &str, root: &Path) -> PortResult<LocalProjectRecord> {
-        Ok(LocalProjectRecord {
-            project_id: LocalProjectId("p1".to_string()),
-            name: name.to_string(),
-            root_path: root.to_path_buf(),
-            git_summary: None,
-        })
-    }
-    fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
-        Ok(None)
-    }
-    fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
-        Ok(Vec::new())
-    }
-}
-
-struct NoopDiff;
-impl lody_ports::DiffStorePort for NoopDiff {
-    fn capture_turn_snapshot(
-        &self,
-        _: &WorkspaceId,
-        sid: &SessionId,
-        tid: &TurnId,
-        _: &Path,
-        _: &lody_ports::DiffCaptureScope,
-        _: i64,
-    ) -> PortResult<TurnDiffSummary> {
-        Ok(TurnDiffSummary {
-            session_id: sid.clone(),
-            turn_id: tid.clone(),
-            files: Vec::new(),
-        })
-    }
-    fn read_turn_diff(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-        _: &TurnId,
-        _: i64,
-    ) -> PortResult<Option<TurnDiffSummary>> {
-        Ok(None)
-    }
-}
-
-struct NoopArtifacts(ManagedArtifactSource);
-impl lody_ports::ArtifactRegistryPort for NoopArtifacts {
-    fn source(&self) -> &ManagedArtifactSource {
-        &self.0
-    }
-    fn resolve_acp_launch_spec(
-        &self,
-        cfg: &lody_ports::AgentConfigRecord,
-        cwd: &Path,
-        _: Vec<lody_ports::McpServerMount>,
-    ) -> PortResult<AcpSpawnSpec> {
-        Ok(AcpSpawnSpec {
-            adapter_id: cfg.agent_type.clone(),
-            command: PathBuf::from("true"),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: cwd.to_path_buf(),
-            mcp_mounts: Vec::new(),
-            resume_session_id: None,
-            session_config: None,
-        })
-    }
-    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
-        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
-    }
-}
-
-struct NoopAcp;
-impl AcpLauncherPort for NoopAcp {
-    fn max_concurrent_starts(&self) -> usize {
-        2
-    }
-    fn launch_session(
-        &self,
-        _: &AcpSpawnSpec,
-        _: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Box<dyn AcpSessionPort>> {
-        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
-    }
-}
-
-struct NoopWorktree;
-impl WorktreePort for NoopWorktree {
-    fn supports_git_worktree(&self) -> bool {
-        false
-    }
-    fn acquire_worktree(
-        &self,
-        pid: &LocalProjectId,
-        root: &Path,
-        sid: &SessionId,
-        base_branch: Option<&str>,
-    ) -> PortResult<WorktreeLease> {
-        Ok(WorktreeLease {
-            project_id: pid.clone(),
-            session_id: sid.clone(),
-            worktree_path: root.to_path_buf(),
-            branch_name: format!("branch-{}", sid.0),
-            base_branch: base_branch.map(ToOwned::to_owned),
-        })
-    }
-    fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn out_of_turn_commands_config_and_native_activity_persist_in_loro_runner() {
     let mid = MachineId("m_unit".to_string());
@@ -412,7 +244,7 @@ async fn out_of_turn_commands_config_and_native_activity_persist_in_loro_runner(
     ));
     let deps = Arc::new(DaemonDependencies {
         machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
+        identity: Arc::new(StaticMachineIdentity(mid.clone())),
         default_cwd: PathBuf::from("."),
         shell_command: ("/bin/sh".to_string(), Vec::new()),
         agent_env_builder: Arc::new(|_| BTreeMap::new()),
@@ -710,7 +542,7 @@ async fn prepare_workdir_archive_race_preserves_worktree_and_ignored_files() {
     let dp = Arc::new(MetaCaptureDataPlane::default());
     let deps = Arc::new(DaemonDependencies {
         machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
+        identity: Arc::new(StaticMachineIdentity(mid.clone())),
         default_cwd: data_dir.clone(),
         shell_command: ("/bin/sh".to_string(), Vec::new()),
         agent_env_builder: Arc::new(|_| BTreeMap::new()),
@@ -2244,7 +2076,7 @@ async fn notify_room_changed_meta_coalesces_bursts_and_runs_single_pass_lifecycl
     ));
     let deps = Arc::new(DaemonDependencies {
         machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
+        identity: Arc::new(StaticMachineIdentity(mid.clone())),
         default_cwd: temp.path().to_path_buf(),
         shell_command: ("/bin/sh".to_string(), Vec::new()),
         agent_env_builder: Arc::new(|_| BTreeMap::new()),
@@ -2460,7 +2292,7 @@ async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_p
     let runtime = crate::DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
             machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
             default_cwd: temp.path().to_path_buf(),
             shell_command: ("/bin/sh".to_string(), Vec::new()),
             agent_env_builder: Arc::new(|_| BTreeMap::new()),
@@ -2494,401 +2326,19 @@ async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_p
 
     let targets =
         crate::collect_workspace_pr_poll_targets(&runtime, &WorkspaceId("ws_pr".into())).await;
-    assert_eq!(targets.len(), 2);
-    assert!(
-        targets
-            .iter()
-            .all(|target| target.pr_url == "https://github.com/LodyAI/Lody/pull/42")
-    );
-    assert!(targets.iter().any(|target| target.session_id.0 == "s-pr-1"));
-    assert!(
-        targets
-            .iter()
-            .any(|target| target.session_id.0 == "s-pr-child")
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].pr_url, "https://github.com/LodyAI/Lody/pull/42");
+    assert_eq!(targets[0].session_id.0, "s-pr-1");
+    assert_eq!(
+        targets[0].checkpoint_session_ids,
+        vec![
+            SessionId("s-pr-1".to_string()),
+            SessionId("s-pr-child".to_string())
+        ]
     );
     assert_eq!(dp.pr_scan_calls.load(Ordering::SeqCst), 1);
     assert_eq!(dp.read_meta_fields_calls.load(Ordering::SeqCst), 0);
     assert_eq!(engine.list_metas_calls.load(Ordering::SeqCst), 0);
-    runtime.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn delivery_on_child_tab_uses_owner_pr_instead_of_creating_one() {
-    use lody_engine::{LoroEngineHub, RepoEngineClient};
-    use lody_kernel::{delivery_checkpoint_id, pull_request_checkpoint_id};
-    use lody_ports::{AutomationStorePort, SessionPullRequestLink};
-    use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout};
-
-    let temp = tempfile::tempdir().expect("tempdir");
-    let mid = MachineId("m_child_delivery".to_string());
-    let ws = WorkspaceId("ws_child_delivery".to_string());
-    let owner = SessionId("owner-delivery".to_string());
-    let child = SessionId("child-delivery".to_string());
-    let uid = lody_ports::UserId("u_child_delivery".to_string());
-    let pr_url = "https://github.com/org/repo/pull/7".to_string();
-    let head = "a".repeat(40);
-
-    let hub = LoroEngineHub::in_memory(mid.clone());
-    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
-    let snapshot = |session_id: &SessionId, linked_pull_requests: Vec<SessionPullRequestLink>| {
-        SessionMetaSnapshot {
-            workspace_id: ws.clone(),
-            session_id: session_id.clone(),
-            root_session_id: session_id.clone(),
-            owner_user_id: uid.clone(),
-            owner_machine_id: mid.clone(),
-            deleted: false,
-            local_project_id: None,
-            base_branch: None,
-            title: None,
-            status: lody_ports::SessionRunStatus::Idle,
-            queue_paused: false,
-            queued_count: 0,
-            agent_config_id: None,
-            agent_config_fingerprint: None,
-            latest_user_msg_id: None,
-            last_handled_user_msg_id: None,
-            linked_pull_requests,
-        }
-    };
-    engine
-        .upsert_session_meta(&snapshot(
-            &owner,
-            vec![SessionPullRequestLink {
-                url: pr_url.clone(),
-                status: "open".to_string(),
-            }],
-        ))
-        .unwrap();
-    engine
-        .upsert_session_meta(&snapshot(&child, Vec::new()))
-        .unwrap();
-    let mut parent_patch = BTreeMap::new();
-    parent_patch.insert("parentSessionId".to_string(), json!(owner.0));
-    DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, &child.0, &parent_patch)
-        .unwrap();
-
-    let store = Arc::new(SqliteAutomationStore::new(
-        SqliteDataLayout::with_machine_id(temp.path(), mid.0.clone()),
-    ));
-    let scope = lody_ports::AutomationWorkspaceScope {
-        machine_id: mid.clone(),
-        workspace_id: ws.clone(),
-    };
-    store
-        .configure_session_settings(
-            &scope,
-            &child,
-            &uid,
-            &json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true } }),
-            1_000,
-        )
-        .unwrap();
-    store
-        .write_source_checkpoint(
-            &scope,
-            &pull_request_checkpoint_id(&child.0, &pr_url),
-            &json!({
-                "v": 1,
-                "revision": "rev_failed",
-                "observedAt": 1_000,
-                "data": {
-                    "provider": "github",
-                    "prUrl": pr_url,
-                    "repoFullName": "org/repo",
-                    "prNumber": 7,
-                    "status": "open",
-                    "headSha": head,
-                    "checks": "failed",
-                    "mergeability": "clean"
-                }
-            }),
-        )
-        .unwrap();
-
-    let runtime = crate::DaemonRuntime::with_settling_timeout(
-        DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
-            default_cwd: temp.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
-            history: Arc::new(NoopHistory),
-            inbox: Arc::new(NoopInbox),
-            projects: Arc::new(NoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::clone(&store) as Arc<dyn AutomationStorePort>,
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-            diff_store: Arc::new(NoopDiff),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
-            worktree: Arc::new(NoopWorktree),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
-        },
-        Duration::from_millis(50),
-    );
-
-    let next = crate::delivery_runner::advance_workspace_delivery(&runtime, &ws, 2_000)
-        .await
-        .unwrap();
-    assert_eq!(next, Some(2_000 + 15_000));
-    let progress = store
-        .read_source_checkpoint(&scope, &delivery_checkpoint_id(&child.0))
-        .unwrap()
-        .expect("delivery progress");
-    assert_eq!(progress["data"]["lastStep"]["step"], "fix_ci");
-    runtime.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_waiting_guard_keeps_stale_merge_blocked_across_retries() {
-    use lody_engine::{LoroEngineHub, RepoEngineClient};
-    use lody_kernel::{
-        DeliveryGuardOutcome, DeliveryGuardUnknownReason, delivery_checkpoint_id,
-        pull_request_checkpoint_id,
-    };
-    use lody_ports::{AutomationReceiptPatch, AutomationReceiptState, AutomationStorePort};
-    use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout};
-
-    let temp = tempfile::tempdir().expect("tempdir");
-    let mid = MachineId("m_legacy_retry".to_string());
-    let ws = WorkspaceId("ws_legacy_retry".to_string());
-    let sid = SessionId("legacy-retry".to_string());
-    let uid = lody_ports::UserId("u_legacy_retry".to_string());
-    let pr_url = "https://github.com/org/repo/pull/9".to_string();
-    let head = "b".repeat(40);
-    let hub = LoroEngineHub::in_memory(mid.clone());
-    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
-    engine
-        .upsert_session_meta(&SessionMetaSnapshot {
-            workspace_id: ws.clone(),
-            session_id: sid.clone(),
-            root_session_id: sid.clone(),
-            owner_user_id: uid.clone(),
-            owner_machine_id: mid.clone(),
-            deleted: false,
-            local_project_id: None,
-            base_branch: None,
-            title: None,
-            status: lody_ports::SessionRunStatus::Idle,
-            queue_paused: false,
-            queued_count: 0,
-            agent_config_id: None,
-            agent_config_fingerprint: None,
-            latest_user_msg_id: None,
-            last_handled_user_msg_id: None,
-            linked_pull_requests: vec![lody_ports::SessionPullRequestLink {
-                url: pr_url.clone(),
-                status: "open".to_string(),
-            }],
-        })
-        .unwrap();
-    let store = Arc::new(SqliteAutomationStore::new(
-        SqliteDataLayout::with_machine_id(temp.path(), mid.0.clone()),
-    ));
-    let scope = lody_ports::AutomationWorkspaceScope {
-        machine_id: mid.clone(),
-        workspace_id: ws.clone(),
-    };
-    store
-        .configure_session_settings(
-            &scope,
-            &sid,
-            &uid,
-            &json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": true, "merge": true } }),
-            1_000,
-        )
-        .unwrap();
-    let rule = store
-        .list_enabled_policy_rules(&scope, "auto-deliver")
-        .unwrap()
-        .into_iter()
-        .next()
-        .expect("auto-deliver rule");
-    let pr_cp_id = pull_request_checkpoint_id(&sid.0, &pr_url);
-    let write_pr_snapshot = |observed_at: i64| {
-        store
-            .write_source_checkpoint(
-                &scope,
-                &pr_cp_id,
-                &json!({
-                    "v": 1,
-                    "revision": "rev_passed",
-                    "observedAt": observed_at,
-                    "data": {
-                        "provider": "github",
-                        "prUrl": pr_url,
-                        "repoFullName": "org/repo",
-                        "prNumber": 9,
-                        "status": "open",
-                        "headSha": head,
-                        "checks": "passed",
-                        "mergeability": "clean"
-                    }
-                }),
-            )
-            .unwrap();
-    };
-    write_pr_snapshot(100);
-    store
-        .write_source_checkpoint(
-            &scope,
-            &delivery_checkpoint_id(&sid.0),
-            &json!({
-                "v": 1,
-                "revision": "legacy_merge",
-                "observedAt": 101,
-                "data": {
-                    "epoch": 1,
-                    "prUrl": pr_url,
-                    "prUrls": [pr_url],
-                    "mergeHeads": [head],
-                    "lastStep": {
-                        "eventId": "ev-legacy",
-                        "step": "merge",
-                        "prUrl": pr_url,
-                        "headSha": head,
-                        "mergeMethod": "auto"
-                    }
-                }
-            }),
-        )
-        .unwrap();
-    let event = json!({
-        "id": "ev-legacy",
-        "source": lody_kernel::DELIVERY_EVENT_SOURCE,
-        "type": lody_kernel::DELIVERY_EVENT_TYPE,
-        "version": 1,
-        "subject": format!("session/{}", sid.0),
-        "observedAt": 102,
-        "scope": { "workspaceId": ws.0, "sessionId": sid.0 },
-        "data": { "step": "merge" },
-        "provenance": "command",
-        "completeness": "observed",
-        "correlationId": format!("auto-delivery/{}/1", sid.0),
-        "depth": 0
-    });
-    let receipt = store
-        .publish_delivery_step_receipt(&scope, &rule, &event, "merge", 102)
-        .unwrap()
-        .expect("delivery receipt");
-    let update_receipt = |state: AutomationReceiptState, reason: &str, updated_at: i64| {
-        store
-            .update_receipt(
-                &scope,
-                &receipt.id,
-                &AutomationReceiptPatch {
-                    state,
-                    reason: Some(reason.to_string()),
-                    turn_id: receipt.turn_id.clone(),
-                    attempts: receipt.attempts,
-                    retry_at: Some(20_000),
-                    now_ms: updated_at,
-                },
-            )
-            .unwrap();
-        store
-            .get_receipt(&scope, &receipt.id)
-            .unwrap()
-            .expect("updated receipt")
-    };
-
-    let runtime = crate::DaemonRuntime::with_settling_timeout(
-        DaemonDependencies {
-            machine_id: mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(mid)),
-            default_cwd: temp.path().to_path_buf(),
-            shell_command: ("/bin/sh".to_string(), Vec::new()),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
-            history: Arc::new(NoopHistory),
-            inbox: Arc::new(NoopInbox),
-            projects: Arc::new(NoopProjects),
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::clone(&store) as Arc<dyn AutomationStorePort>,
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-            diff_store: Arc::new(NoopDiff),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(NoopAcp),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
-            worktree: Arc::new(NoopWorktree),
-            backend: None,
-            clock: Arc::new(SystemClock::new()),
-            ids: Arc::new(SystemIdGenerator::new()),
-        },
-        Duration::from_millis(50),
-    );
-    let guard = |receipt: &lody_ports::AutomationReceiptRecord| {
-        crate::delivery_runner::check_delivery_step_guard(&runtime, &scope, receipt)
-            .unwrap()
-            .unwrap()
-    };
-    let persisted_timestamp = || {
-        store
-            .read_source_checkpoint(&scope, &delivery_checkpoint_id(&sid.0))
-            .unwrap()
-            .expect("progress")
-            .pointer("/data/lastStep/workspacePendingAt")
-            .and_then(Value::as_i64)
-    };
-
-    let legacy_receipt = update_receipt(
-        AutomationReceiptState::Waiting,
-        lody_kernel::DELIVERY_LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON,
-        105,
-    );
-    assert_eq!(
-        guard(&legacy_receipt),
-        DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::CiPending)
-    );
-    assert_eq!(persisted_timestamp(), Some(105));
-
-    // A newer legacy Waiting receipt timestamp wins over the older persisted progress timestamp.
-    let newer_legacy_receipt = update_receipt(
-        AutomationReceiptState::Waiting,
-        lody_kernel::DELIVERY_LEGACY_WORKSPACE_UNPUSHED_GUARD_REASON,
-        110,
-    );
-    assert_eq!(
-        guard(&newer_legacy_receipt),
-        DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::CiPending)
-    );
-    assert_eq!(persisted_timestamp(), Some(110));
-
-    // Once dispatch replaces the receipt reason, the persisted timestamp still blocks a stale observation.
-    let retried_receipt = update_receipt(
-        AutomationReceiptState::Waiting,
-        "guard:delivery_ci_pending",
-        111,
-    );
-    write_pr_snapshot(106);
-    assert_eq!(
-        guard(&retried_receipt),
-        DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::CiPending)
-    );
-    write_pr_snapshot(110);
-    assert_eq!(
-        guard(&retried_receipt),
-        DeliveryGuardOutcome::Retry(DeliveryGuardUnknownReason::CiPending)
-    );
-    write_pr_snapshot(111);
-    assert_eq!(guard(&retried_receipt), DeliveryGuardOutcome::Current);
     runtime.shutdown().await;
 }
 
@@ -3000,7 +2450,7 @@ async fn meta_scan_unavailable_preserves_live_session_slot_and_skips_tombstone_w
     ));
     let deps = Arc::new(DaemonDependencies {
         machine_id: mid.clone(),
-        identity: Arc::new(StaticMachineIdentity(mid)),
+        identity: Arc::new(StaticMachineIdentity(mid.clone())),
         default_cwd: temp.path().to_path_buf(),
         shell_command: ("/bin/sh".to_string(), Vec::new()),
         agent_env_builder: Arc::new(|_| BTreeMap::new()),

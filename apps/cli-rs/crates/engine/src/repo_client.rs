@@ -263,7 +263,7 @@ impl EnginePort for RepoEngineClient {
             return Ok(Some(Vec::new()));
         };
         let Some(parent_fields) = read_session_meta_fields(&self.hub, workspace_id, parent)? else {
-            return Ok(Some(Vec::new()));
+            return Ok(None);
         };
         Ok(Some(resolve_session_pull_request_links(&parent_fields)))
     }
