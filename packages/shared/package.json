@@ -23,6 +23,7 @@
     "./e2ee-device-notes": "./src/e2ee-device-notes.ts",
     "./e2ee-ipc-error": "./src/e2ee-ipc-error.ts",
     "./e2ee-local-pairing": "./src/e2ee-local-pairing.ts",
+    "./meta-peer-lease": "./src/meta-peer-lease.ts",
     "./workspace-streams-persistence": "./src/workspace-streams-persistence.ts",
     "./streams-attribution": "./src/streams-attribution.ts",
     "./streams-crdt-factory": "./src/streams-crdt-factory.ts",
