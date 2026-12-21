@@ -1217,7 +1217,9 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
                 lody_backend::PairingEvent::Admitted => printer.on_admitted(),
             },
         ));
-        let _ = printer.finish();
+        printer
+            .finish()
+            .log_debug_if_err("e2ee_wiring.pair_printer_finish");
         result
     }
 
