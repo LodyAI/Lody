@@ -29,7 +29,7 @@ import {
   buildAcpSelectorOptions,
   type AcpSelectorOptions,
 } from '@/components/shared/acp-selector-options';
-import { localizeBuiltinGrokSelectorOptions } from '@/lib/grok-acp-selector-i18n';
+import { localizeAcpSelectorOptions } from '@/lib/acp-selector-i18n';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { buildAgentRoleRunConfigSummary, createAgentRoleFormValue } from '@/lib/agent-role-form';
 import { AGENT_ROLE_UNAVAILABLE_REASON_KEYS } from '@/lib/composer-agent-roles';
@@ -107,10 +107,7 @@ export function AgentRolesSetting() {
           availability: resolve(bound),
           runConfig: target.runConfig,
           agentConfig,
-          selectorOptions:
-            agentConfig?.cliType === 'builtin' && agentConfig.agentType.toLowerCase() === 'grok'
-              ? localizeBuiltinGrokSelectorOptions(options, t)
-              : options,
+          selectorOptions: localizeAcpSelectorOptions(options, t, agentConfig),
         };
       });
       const allMachines =

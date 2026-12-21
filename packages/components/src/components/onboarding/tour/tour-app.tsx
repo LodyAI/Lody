@@ -41,6 +41,7 @@ const TerminalDock = lazy(() =>
   }))
 );
 import { buildAcpSelectorOptions } from '@/components/shared/acp-selector-options';
+import { localizeAcpSelectorOptions } from '@/lib/acp-selector-i18n';
 import { StableSessionContext } from '@/hooks/useStableSession';
 import { cn } from '@lody/views/lib/cn';
 import {
@@ -531,15 +532,14 @@ function TourWindow({
     return tourSidePanelOptions(t).filter((panel) => !open.has(panel.id));
   }, [sidePanelTabs, t]);
 
-  const selectorOptions = useMemo(
-    () =>
-      buildAcpSelectorOptions({
-        configId: session.agentConfigId!,
-        cliType: session.cliType,
-        agentType: session.agentType,
-      }),
-    [session.agentConfigId, session.agentType, session.cliType]
-  );
+  const selectorOptions = useMemo(() => {
+    const target = {
+      configId: session.agentConfigId!,
+      cliType: session.cliType,
+      agentType: session.agentType,
+    };
+    return localizeAcpSelectorOptions(buildAcpSelectorOptions(target), t, target);
+  }, [session.agentConfigId, session.agentType, session.cliType, t]);
   const [modeId, setModeId] = useState<string | null>(
     () => selectorOptions.modeOptions[0]?.value ?? null
   );

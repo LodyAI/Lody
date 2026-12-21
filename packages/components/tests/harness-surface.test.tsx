@@ -1219,7 +1219,7 @@ describe('harness permissions and plugins pages', () => {
     });
 
     const text = container.textContent ?? '';
-    for (const tab of ['服务商', '模型', '插件', '权限', '设备', '支持']) {
+    for (const tab of ['提供方', '模型', '插件', '权限', '设备', '支持']) {
       expect(text).toContain(tab);
     }
     expect(text).toContain('订阅账号');
