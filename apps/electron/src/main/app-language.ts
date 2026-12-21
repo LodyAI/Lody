@@ -55,13 +55,34 @@ function readStoredLanguage(): SupportedLanguage | null {
   return persisted
 }
 
+/** Language lookups must never block startup: any failure falls back to English. */
+function readSystemLanguages(): { preferred: string[]; locale: string | null } {
+  try {
+    return {
+      preferred: app.getPreferredSystemLanguages?.() ?? [],
+      locale: appIsReady() ? (app.getLocale?.() ?? null) : null
+    }
+  } catch {
+    return { preferred: [], locale: null }
+  }
+}
+
+function appIsReady(): boolean {
+  try {
+    return app.isReady?.() ?? false
+  } catch {
+    return false
+  }
+}
+
 function initialize(): Promise<void> {
   if (initialized) return Promise.resolve()
   initialized = true
+  const system = readSystemLanguages()
   const language = resolveStartupLanguage({
     stored: readStoredLanguage(),
-    preferredSystemLanguages: app.getPreferredSystemLanguages(),
-    systemLocale: app.isReady() ? app.getLocale() : null
+    preferredSystemLanguages: system.preferred,
+    systemLocale: system.locale
   })
   return translator.setLanguage(language)
 }
@@ -71,8 +92,12 @@ function initialize(): Promise<void> {
  * this after `app.whenReady()`; a renderer's explicit choice later replaces it.
  */
 export async function prepareAppLanguage(): Promise<void> {
-  await initialize()
-  await translator.loaded()
+  try {
+    await initialize()
+    await translator.loaded()
+  } catch (error) {
+    console.warn('[i18n] Failed to prepare the app language; using English:', error)
+  }
 }
 
 /** The renderer's chosen product language; persisted for the next launch. */
@@ -91,7 +116,7 @@ export function setAppLanguage(locale: string): SupportedLanguage {
 }
 
 export function getAppLanguage(): SupportedLanguage {
-  if (!initialized && app.isReady()) void initialize()
+  if (!initialized && appIsReady()) void initialize().catch(() => {})
   return translator.getLanguage()
 }
 
