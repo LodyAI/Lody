@@ -1,25 +1,23 @@
-# Lody Streams opt-in routing
+# Lody Streams grant-driven routing
 
-Opt-in routing has no fixed end date. The Tokyo instance is retained, its scheduled destruction is cancelled and the old DNS cleanup task is paused. The existing grant lifetime and probe refresh intervals still apply. The node terminates TLS and must be trusted with bearer credentials. See `docs/tokyo-relay.md` in Loro Streams for DNS, certificates, firewall, alarms and retirement. Older binaries keep their original cutoff until rebuilt and installed.
+The backend decides. A Streams grant (`/api/loro-streams/token` or the E2EE content grant) carries `routeCandidates: ["tokyo"]` only for users in the backend's indexed `streamsRouteAllowlist` (see the private backend runbook). Clients route only while their latest grant for the managed gateway lists `tokyo`; a renewed grant without it withdraws the offer and closes proxied sockets. There is no build flag. The Tokyo instance is retained; the node terminates TLS and must be trusted with bearer credentials. See `docs/tokyo-relay.md` in Loro Streams for DNS, certificates, firewall, alarms and retirement.
 
-| Client | How to opt in |
-| --- | --- |
-| iOS WebView | Use `buildDataRuntime(output, undefined, { gateway })` with the gateway origin supplied by the production backend. Omit the third argument to disable routing. |
-| Android WebView | Set `LODY_STREAMS_PILOT=1` and `LODY_LORO_STREAMS_WS_ENABLED=1` on the production-backend Gradle build. The native CSP, StreamAccess and JS guard still enforce the granted workspace. |
-| Electron Cloud, Capacitor | Set `LODY_STREAMS_PILOT=1` at production build time. Cloud Electron forwards it to the embedded JS CLI. Local desktop and staging builds do not enable it. |
-| Standalone JS CLI | Set `LODY_STREAMS_PILOT=1` when starting a Node 22+ process using the patched SDK. |
-| Other Vite consumers of this workspace's Streams JS SDK | Define `import.meta.env.VITE_LODY_STREAMS_PILOT` as the string `1` and allow HTTPS and WSS to the two explicit alternatives in CSP. A separate private web deployment needs its own integration. |
-| Rust CLI, UniFFI, N-API | Build with the isolated overlays below. A JS build flag cannot change a precompiled native binary. |
+| Client                                                             | How the grant reaches the selector                                                                                                                                                                |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| iOS WebView                                                        | The data runtime passes `routeCandidates` from each grant to `streamsRoutes.configure` on production backends.                                                                                    |
+| Android WebView                                                    | Not yet grant-driven: still the `LODY_STREAMS_PILOT=1` Gradle build until lody-android follows the same contract.                                                                                 |
+| Electron Cloud renderer, embedded and standalone JS CLI, Capacitor | `makeLoroStreamsTokenProvider` hands every fetched or restored grant to `configureLodyStreamsRoutes`, exported by the patched SDK. The Cloud renderer CSP always permits `tokyo-streams.lody.ai`. |
+| Other consumers of this workspace's Streams JS SDK                 | Call `configureLodyStreamsRoutes(grant)` with each grant and allow HTTPS and WSS to `tokyo-streams.lody.ai` in CSP. A separate private web deployment needs its own integration.                  |
+| Rust CLI, UniFFI, N-API                                            | Build with the isolated overlays below. They are not grant-driven.                                                                                                                                |
 
 ## Selection
 
-Keep the logical Cloudflare gateway supplied by the grant. Alternatives are `tokyo-streams.lody.ai` (Go relay → Hong Kong) and `streams-api.loro.dev` (Hong Kong). No changes to grant minting, queue keys or storage. Only recognized Lody endpoints use the pilot. No telemetry is uploaded.
+Keep the logical Cloudflare gateway supplied by the grant. Grant-driven clients race it against `tokyo-streams.lody.ai` (Go relay → Hong Kong), as iOS production does. The three-route mode that also races `streams-api.loro.dev` and scores write ACKs remains only in the iOS local trial and the Rust overlays. No changes to queue keys or storage. Only recognized Lody endpoints are routed. No telemetry is uploaded.
 
-- Anonymous GET /readyz and WSS /ds/ws probes run concurrently. Check the body and negotiated protocol. Score the slower setup time, failures, recent variability and actual write receipts. This does not measure raw packet loss or peer convergence.
-- Demand-driven refresh, normally 60 s, with a 3.5 s timeout. Keep five recent rounds. Direct Hong Kong normally needs two wins. Failures and repeat slow ACKs can override probe preferences. Unknown writes are never replayed by this layer.
+- Anonymous GET /readyz and WSS /ds/ws probes run concurrently. Check the body and negotiated protocol. A route must be clearly faster (candidate + 50 ms < current × 80%) to switch.
+- Demand-driven refresh, normally 60 s, with a 3.5 s timeout. A transport failure on the selected route falls back to the gateway. Unknown writes are never replayed by this layer.
 - JS uses the iOS selector. Wait up to 900 ms on cold WS startup. Keep healthy sockets, use the new choice on new requests and reconnects. Online and connection changes trigger a fresh race where supported. Node checks interfaces locally every five seconds. No address is sent to diagnostics.
-- Rust uses the same routes with independent scoring. It starts on the original gateway and probes in the background. The default IPv4 source address is checked locally during activity. A change discards old samples. A change invisible to the OS hint relies on normal probes and failures. Two consecutive ACKs of at least 1.5 s or a transport failure quarantine a route for a minute. A live socket checks every five seconds and rejoins on a different route after pending requests settle.
-- Disable by removing the opt-in, rebuilding and restarting. For Rust return to the normal build. Account for installed clients that still probe the node. Remove stale DNS and wait for cached answers to expire before releasing the IP. No Convex change is needed.
+- Disable for a user by removing their allowlist row; clients stop routing at their next grant renewal. Account for installed clients that still probe the node. Remove stale DNS and wait for cached answers to expire before releasing the IP.
 
 ## Verification from the Lody root
 

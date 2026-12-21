@@ -85,6 +85,56 @@ describe('loro streams auth helpers', () => {
     await expect(provider.getToken()).rejects.toThrow('session unavailable');
   });
 
+  it('routes Streams I/O through tokyo only while the latest grant lists it', async () => {
+    // The SDK patch keeps one selector per process; the provider configures it per grant.
+    const pilot = (await import(
+      /* @vite-ignore */ new URL(
+        '../node_modules/@loro-dev/streams-client/dist/lody-pilot.js',
+        import.meta.url
+      ).href
+    )) as {
+      streamsRoutes: { measure: (base: string) => Promise<number>; reset(): void };
+      managedGatewayFor: (origin: string) => string;
+    };
+    const { StreamsClient } = await import('@loro-dev/streams-client');
+    const gateway = pilot.managedGatewayFor('https://write-a.streams-api-x.loro.dev');
+    const tokyo = 'https://tokyo-streams.lody.ai';
+    pilot.streamsRoutes.measure = async (base) => (base === tokyo ? 40 : 400);
+    let routeCandidates: string[] | undefined = ['tokyo'];
+    const provider = createLoroStreamsTokenProviderLegacy({
+      endpoint: 'https://convex.example.com/api/loro-streams/token',
+      workspaceId: 'workspace-1',
+      authToken: 'auth',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ token: 'jwt', expiresIn: 900, gatewayBaseUrl: gateway, routeCandidates })
+        ),
+    });
+    const sent: string[] = [];
+    const client = new StreamsClient({
+      url: gateway + '/ds/lody/workspace-1:meta',
+      fetch: async (target) => {
+        sent.push(String(target));
+        return new Response('ok');
+      },
+    });
+    try {
+      await provider.getToken();
+      await vi.waitFor(async () => {
+        await client.rawFetch(gateway + '/ds/lody/workspace-1:meta', { method: 'GET' });
+        expect(sent.at(-1)).toBe(tokyo + '/ds/lody/workspace-1:meta');
+      });
+      routeCandidates = undefined;
+      provider.invalidate();
+      await provider.getToken();
+      await client.rawFetch(gateway + '/ds/lody/workspace-1:meta', { method: 'GET' });
+      expect(sent.at(-1)).toBe(gateway + '/ds/lody/workspace-1:meta');
+    } finally {
+      pilot.streamsRoutes.reset();
+      provider.close?.();
+    }
+  });
+
   it('manual invalidate clears a permanent auth rejection so callers can retry', async () => {
     const fetchImpl = vi
       .fn()

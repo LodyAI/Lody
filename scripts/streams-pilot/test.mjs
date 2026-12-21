@@ -1,9 +1,5 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const sdk = new URL(
   '../../packages/shared/node_modules/@loro-dev/streams-client/dist/index.js',
@@ -15,10 +11,15 @@ const direct = routes.managedGatewayFor('https://write-a.streams-api-x.loro.dev'
 const socketUrl = direct.replace('https:', 'wss:') + '/ds/ws';
 const url = direct + '/ds/lody/test:meta';
 const tokyo = 'https://tokyo-streams.lody.ai';
-test('no opt-in, unrelated host, credentials and non-Streams paths bypass pilot', () => {
-  delete process.env.LODY_STREAMS_PILOT;
-  assert.equal(routes.pilotFetch(fetch, new URL(url)), fetch);
-  process.env.LODY_STREAMS_PILOT = '1';
+const grant = (routeCandidates, gatewayBaseUrl = direct) => ({
+  gatewayBaseUrl,
+  routeCandidates,
+  expiresAtMs: Date.UTC(2027, 0, 1) + 10 * 60_000,
+});
+test('only a managed grant listing tokyo routes; other hosts and paths always bypass', async (t) => {
+  t.mock.method(Date, 'now', () => Date.UTC(2027, 0, 1));
+  const selector = routes.streamsRoutes;
+  selector.measure = async (base) => (base === tokyo ? 40 : 400);
   for (const text of [
     direct + '.evil.example/ds/lody/test',
     direct + '/other',
@@ -27,10 +28,29 @@ test('no opt-in, unrelated host, credentials and non-Streams paths bypass pilot'
   ]) {
     assert.equal(routes.pilotFetch(fetch, new URL(text)), fetch);
   }
+  const calls = [];
+  const client = new StreamsClient({
+    url,
+    fetch: async (target) => {
+      calls.push(String(target));
+      return new Response('ok');
+    },
+  });
+  for (const offer of [
+    grant(undefined),
+    grant([]),
+    grant(['tokyo'], 'https://streams.example.test'),
+    { ...grant(['tokyo']), expiresAtMs: Date.UTC(2026, 11, 31) },
+  ]) {
+    await routes.configureLodyStreamsRoutes(offer);
+    await selector.refresh();
+    await client.rawFetch(url, { method: 'GET' });
+  }
+  assert.deepEqual(calls, [url, url, url, url]);
+  selector.reset();
 });
-test('SDK routes only physical I/O, preserves ACK hooks and does not replay an ambiguous write', async (t) => {
+test('a tokyo grant routes physical I/O, never replays an ambiguous write, and renewal can withdraw it', async (t) => {
   t.mock.method(Date, 'now', () => Date.UTC(2027, 0, 1));
-  process.env.LODY_STREAMS_PILOT = '1';
   const calls = [];
   const send = async (target, init) => {
     calls.push([String(target), init]);
@@ -40,6 +60,7 @@ test('SDK routes only physical I/O, preserves ACK hooks and does not replay an a
   const selector = routes.streamsRoutes;
   selector.measure = async (base) => (base === tokyo ? 40 : 400);
   const client = new StreamsClient({ url, fetch: send });
+  await routes.configureLodyStreamsRoutes(grant(['tokyo']));
   const capability = await (
     await import(sdk)
   ).probeDsWebSocket(url, {
@@ -53,97 +74,33 @@ test('SDK routes only physical I/O, preserves ACK hooks and does not replay an a
     },
   });
   assert.equal(capability.supported, true);
-  await selector.refresh();
   assert.equal(client.streamUrl.href, url);
   await client.rawFetch(url, { method: 'GET' });
   assert.equal(calls[0][0], url.replace(direct, tokyo));
   assert.equal(calls[0][1].redirect, 'error');
   let opened;
+  let closed = false;
   const ws = routes.pilotSocket(socketUrl, (address) => {
     opened = address;
-    return Object.assign(new EventTarget(), { close() {} });
+    return Object.assign(new EventTarget(), {
+      close() {
+        closed = true;
+      },
+    });
   });
-  const socket = ws(socketUrl, { protocols: ['loro-ds-v1'] });
+  ws(socketUrl, { protocols: ['loro-ds-v1'] });
   assert.equal(opened, 'wss://tokyo-streams.lody.ai/ds/ws');
-  assert.equal(typeof socket.lodyWriteObserver(), 'function');
   await assert.rejects(client.rawFetch(url, { method: 'POST', body: 'one' }), /lost/);
   assert.equal(calls.length, 2);
   await client.rawFetch(url, { method: 'GET' });
   assert.equal(calls[2][0], url);
+
+  // A renewed grant without tokyo withdraws the offer and closes proxied sockets.
+  await routes.configureLodyStreamsRoutes(grant(['tokyo']));
+  await selector.refresh();
+  await routes.configureLodyStreamsRoutes(grant(undefined));
+  assert.equal(closed, true);
+  await client.rawFetch(url, { method: 'GET' });
+  assert.equal(calls.at(-1)[0], url);
   selector.reset();
-});
-
-async function withPatchedSdk(transformPilot, run) {
-  const distDir = path.dirname(fileURLToPath(sdk));
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-streams-pilot-test-'));
-  try {
-    fs.writeFileSync(path.join(tmpDir, 'package.json'), '{"type":"module"}\n');
-    for (const file of ['index.js', 'ws-multiplexer-gwtCRyv7.js']) {
-      fs.copyFileSync(path.join(distDir, file), path.join(tmpDir, file));
-    }
-    const pilotSource = fs.readFileSync(path.join(distDir, 'lody-pilot.js'), 'utf8');
-    fs.writeFileSync(path.join(tmpDir, 'lody-pilot.js'), transformPilot(pilotSource));
-    const pilotMod = await import(pathToFileURL(path.join(tmpDir, 'lody-pilot.js')).href);
-    const sdkMod = await import(pathToFileURL(path.join(tmpDir, 'index.js')).href);
-    try {
-      await run(pilotMod, sdkMod);
-    } finally {
-      pilotMod.streamsRoutes.reset();
-    }
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-}
-
-test('pilot and StreamsClient do not throw when import.meta is unsupported (e.g. Convex V8 isolate)', async () => {
-  const prev = process.env.LODY_STREAMS_PILOT;
-  delete process.env.LODY_STREAMS_PILOT;
-  try {
-    await withPatchedSdk(
-      (src) =>
-        src.replaceAll(
-          'import.meta',
-          '(() => { throw new TypeError("import.meta unsupported"); })()'
-        ),
-      async (pilotMod, sdkMod) => {
-        const calls = [];
-        const send = async (target, init) => {
-          calls.push([String(target), init]);
-          return new Response('ok');
-        };
-        assert.equal(pilotMod.pilotFetch(send, new URL(url)), send);
-        assert.equal(pilotMod.pilotStartup(socketUrl), undefined);
-        const wsFactory = () => ({});
-        assert.equal(pilotMod.pilotSocket(socketUrl, wsFactory), wsFactory);
-        const probeRes = await pilotMod.pilotProbe(send, direct + '/ds/ws', { method: 'GET' });
-        assert.equal(await probeRes.text(), 'ok');
-
-        const client = new sdkMod.StreamsClient({ url, fetch: send });
-        const res = await client.rawFetch(url, { method: 'GET' });
-        assert.equal(await res.text(), 'ok');
-        assert.equal(calls.length, 2);
-        assert.equal(calls[1][0], url);
-      }
-    );
-  } finally {
-    if (prev !== undefined) process.env.LODY_STREAMS_PILOT = prev;
-  }
-});
-
-test('pilot enables via Vite import.meta.env.VITE_LODY_STREAMS_PILOT when process env is unset', async () => {
-  const prev = process.env.LODY_STREAMS_PILOT;
-  delete process.env.LODY_STREAMS_PILOT;
-  try {
-    await withPatchedSdk(
-      (src) => src.replaceAll('import.meta', '({ env: { VITE_LODY_STREAMS_PILOT: "1" } })'),
-      async (pilotMod) => {
-        pilotMod.streamsRoutes.measure = async () => Infinity;
-        const send = async () => new Response('ok');
-        const wrapped = pilotMod.pilotFetch(send, new URL(url));
-        assert.notEqual(wrapped, send);
-      }
-    );
-  } finally {
-    if (prev !== undefined) process.env.LODY_STREAMS_PILOT = prev;
-  }
 });

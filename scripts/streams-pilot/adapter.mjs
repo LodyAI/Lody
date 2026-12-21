@@ -33,16 +33,26 @@ function watchNetwork() {
   timer.unref?.();
 }
 
-function vitePilotEnabled() {
+// The grant decides, as on iOS: route only while the latest grant for the
+// managed gateway lists `tokyo`. A grant without it withdraws the offer.
+export function configureLodyStreamsRoutes(grant) {
+  let origin;
   try {
-    return import.meta.env?.VITE_LODY_STREAMS_PILOT === '1';
+    origin = new URL(grant?.gatewayBaseUrl).origin;
   } catch {
-    return false;
+    return;
   }
+  if (managedGatewayFor(origin) !== origin) return;
+  const candidates = Array.isArray(grant.routeCandidates) ? grant.routeCandidates : undefined;
+  if (candidates?.includes('tokyo') && !installed) {
+    installed = true;
+    watchNetwork();
+  }
+  return streamsRoutes.configure(origin, candidates, grant.expiresAtMs, shards, null);
 }
 
+// Inert until a grant configures the selector: every call then takes the original path.
 function pilot(target) {
-  if (globalThis.process?.env?.LODY_STREAMS_PILOT !== '1' && !vitePilotEnabled()) return;
   if (typeof WebSocket !== 'function' || target.username || target.password || target.hash) return;
   const ws = target.protocol === 'wss:' && target.pathname === '/ds/ws' && !target.search;
   if (
@@ -54,13 +64,8 @@ function pilot(target) {
   )
     return;
   const origin = target.origin.replace(/^wss:/, 'https:');
-  const trialGateway = managedGatewayFor(origin);
-  if (!trialGateway || (origin !== trialGateway && !shards.has(origin))) return;
-  if (!installed) {
-    installed = true;
-    watchNetwork();
-    streamsRoutes.configure(trialGateway, undefined, Infinity, shards, { gateway: trialGateway });
-  }
+  const gateway = managedGatewayFor(origin);
+  if (!gateway || (origin !== gateway && !shards.has(origin))) return;
   return streamsRoutes;
 }
 

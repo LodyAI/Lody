@@ -10,6 +10,7 @@ import {
   Scope,
   Semaphore,
 } from 'effect';
+import { configureLodyStreamsRoutes } from '@loro-dev/streams-client';
 import {
   LORO_STREAMS_TOKEN_REFRESH_SKEW_MS,
   LoroStreamsTokenAuthError,
@@ -349,6 +350,7 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
         expiresAtMs: started + parsed.data.expiresIn * 1000,
         gatewayBaseUrl: parsed.data.gatewayBaseUrl,
         shardHostSuffix: parsed.data.shardHostSuffix,
+        ...(parsed.data.routeCandidates ? { routeCandidates: parsed.data.routeCandidates } : {}),
       } satisfies CachedLoroStreamsToken;
     });
     if (hydrate) {
@@ -371,6 +373,7 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
           // No asynchronous step between this fence and memory publication.
           if (!current()) return yield* Effect.fail(superseded());
           cached = stored;
+          configureLodyStreamsRoutes(stored);
           return stored;
         }
       }
@@ -402,6 +405,8 @@ export const makeLoroStreamsTokenProvider = Effect.fnUntraced(function* (
     yield* assertCurrent;
     if (!current()) return yield* Effect.fail(superseded());
     cached = next;
+    // The grant, not a build flag, offers alternative routes (as on iOS).
+    configureLodyStreamsRoutes(next);
     if (next.token !== rejectedToken) rejectedToken = undefined;
     emit({
       type: 'fetch-success',
