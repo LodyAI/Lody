@@ -12,6 +12,15 @@ shards.add('https://presence.streams-api-x.loro.dev');
 for (let i = 1; i <= 32; i++)
   shards.add('https://presence-' + String(i).padStart(2, '0') + '.streams-api-x.loro.dev');
 
+// Renderer and Capacitor remember the last route so the next start skips the
+// startup wait. Node has no persistent store here and keeps the wait.
+try {
+  const store = globalThis.window?.localStorage;
+  if (store) streamsRoutes.memory = store;
+} catch {
+  /* Storage blocked: keep the startup wait. */
+}
+
 let installed = false;
 function watchNetwork() {
   const changed = () => streamsRoutes.online();

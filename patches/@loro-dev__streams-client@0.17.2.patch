@@ -34,7 +34,7 @@ diff --git a/dist/lody-pilot.js b/dist/lody-pilot.js
 new file mode 100644
 --- /dev/null
 +++ b/dist/lody-pilot.js
-@@ -0,0 +1,898 @@
+@@ -0,0 +1,1013 @@
 +// One instance per network generation. ACKs are evidence about writes on a
 +// specific connection, not end-to-end replication or the other peer's state.
 +export class StreamsQuality {
@@ -208,6 +208,7 @@ new file mode 100644
 +        socket?.close();
 +    }
 +}
++const rememberedFor = 24 * 60 * 60_000;
 +// A timeout is evidence even when the next probe is fast. Compare the same
 +// operation across paths, never an authenticated request against a handshake.
 +function rank(samples, route) {
@@ -236,6 +237,9 @@ new file mode 100644
 +    reportedHttp = false;
 +    proxiedSockets = new Set();
 +    measure;
++    memory;
++    // Local-trial timing of the first socket after a fresh selection.
++    startupAt;
 +    report;
 +    diagnostic = () => { };
 +    constructor(measure = probe, report = () => { }) {
@@ -254,6 +258,42 @@ new file mode 100644
 +        for (const socket of this.proxiedSockets)
 +            socket.close(1000);
 +        this.proxiedSockets.clear();
++    }
++    memoryKey(state) {
++        const offer = (state.tokyo ? 't' : '') + (state.three ? 'g' : '');
++        const transport = this.network?.transport ?? 'unknown';
++        return `lody.streamsRoute.v1:${state.direct}:${offer}:${transport}`;
++    }
++    recall(state) {
++        try {
++            const raw = this.memory?.getItem(this.memoryKey(state));
++            if (!raw)
++                return;
++            const { route, at } = JSON.parse(raw);
++            const age = Date.now() - Number(at);
++            if (!(age >= 0 && age < rememberedFor))
++                return;
++            if (route === 'direct')
++                return route;
++            if (route === 'tokyo' && state.tokyo)
++                return route;
++            if (route === 'gcp' && state.three)
++                return route;
++        }
++        catch {
++            // A broken or unavailable store only costs the startup wait.
++        }
++    }
++    remember() {
++        const state = this.state;
++        if (!state || !this.memory)
++            return;
++        try {
++            this.memory.setItem(this.memoryKey(state), JSON.stringify({ route: state.selected, at: Date.now() }));
++        }
++        catch {
++            // Optional cache.
++        }
 +    }
 +    configure(gateway, candidates, expires, shardOrigins = new Set(), trial = localTrial) {
 +        if (trial) {
@@ -295,6 +335,7 @@ new file mode 100644
 +        if (expires <= Date.now())
 +            return;
 +        if (!this.state) {
++            const warm = this.recall({ direct, tokyo: offersTokyo, three });
 +            this.state = {
 +                direct,
 +                expires,
@@ -302,11 +343,13 @@ new file mode 100644
 +                origins: new Set(),
 +                samples: [],
 +                quality: new StreamsQuality(),
-+                selected: 'direct',
++                selected: warm ?? 'direct',
 +                tokyo: offersTokyo,
 +                three,
 +                next: 0,
++                warm,
 +            };
++            this.startupAt = performance.now();
 +        }
 +        this.state.origins = new Set([direct, ...shardOrigins].filter((origin) => /^https:\/\/[a-z0-9.-]+\.loro\.dev$/u.test(origin)));
 +        this.state.expires = expires;
@@ -318,7 +361,14 @@ new file mode 100644
 +        const state = this.state;
 +        if (!state || state.next || state.pending !== decision)
 +            return;
++        // A remembered route starts at once; the race continues in the background.
++        if (state.warm) {
++            if (localTrial)
++                this.report('startup_wait_0_memory');
++            return;
++        }
 +        const budget = 900;
++        const waitStart = performance.now();
 +        let timer;
 +        try {
 +            await Promise.race([
@@ -349,6 +399,8 @@ new file mode 100644
 +        }
 +        finally {
 +            clearTimeout(timer);
++            if (localTrial)
++                this.report(`startup_wait_${Math.round(performance.now() - waitStart)}_cold`);
 +        }
 +    }
 +    // Treat online/resume as a hint, never as proof of reachability. Keep live
@@ -377,7 +429,49 @@ new file mode 100644
 +        // Initial snapshot is not a handoff. The grant already starts a cold probe.
 +        if (initial && path.foreground && path.available)
 +            return;
++        // Background and foreground on the same network keep the selection.
++        if (previous &&
++            previous.transport === path.transport &&
++            previous.available === path.available &&
++            previous.constrained === path.constrained &&
++            previous.expensive === path.expensive)
++            return path.foreground ? this.resume() : this.pause();
 +        this.scheduleChange();
++    }
++    // Drop an in-flight race, whose probes the OS may starve, and the receipts of
++    // sockets it suspends, but keep the selection and race history.
++    pause() {
++        clearTimeout(this.settleTimer);
++        this.settleTimer = undefined;
++        this.flushDiagnostics();
++        const state = this.state;
++        if (!state)
++            return;
++        state.cancel?.abort();
++        this.state = {
++            ...state,
++            scores: undefined,
++            pending: undefined,
++            startup: undefined,
++            cancel: undefined,
++            quality: new StreamsQuality(),
++        };
++    }
++    // Back in the foreground on the same network: keep using the selection and
++    // re-race in the background, with the usual margin for switching.
++    resume() {
++        if (this.settleTimer)
++            return;
++        const state = this.state;
++        if (!state || !this.canProbe())
++            return;
++        state.next = 1;
++        if (!this.network)
++            return this.refresh();
++        this.settleTimer = setTimeout(() => {
++            this.settleTimer = undefined;
++            void this.refresh();
++        }, 400);
 +    }
 +    online() {
 +        // WebKit's online event can precede or follow the native callback.
@@ -425,9 +519,7 @@ new file mode 100644
 +        if (this.active === active)
 +            return;
 +        this.active = active;
-+        if (this.network)
-+            return this.scheduleChange();
-+        return this.pathChanged();
++        return active ? this.resume() : this.pause();
 +    }
 +    refresh() {
 +        const state = this.state;
@@ -458,6 +550,7 @@ new file mode 100644
 +            return scores[route];
 +        };
 +        const coldTrial = state.three && !state.next;
++        const warm = !state.next ? state.warm : undefined;
 +        const primary = Promise.all([
 +            score('direct', state.direct),
 +            state.tokyo ? score('tokyo', tokyo) : Infinity,
@@ -495,6 +588,13 @@ new file mode 100644
 +                    startup: undefined,
 +                    cancel: undefined,
 +                };
++            this.remember();
++            // A remembered route that is down now must not hold the first
++            // connection until the SDK's own connect timeout.
++            if (warm && warm !== 'direct' && !Number.isFinite(raw[warm]))
++                for (const socket of this.proxiedSockets)
++                    if (socket.readyState === 0 /* CONNECTING */)
++                        socket.close();
 +            this.report(selected);
 +            if (state.three)
 +                this.record(selected, 'selected');
@@ -586,6 +686,7 @@ new file mode 100644
 +            // Re-measure within a minute even when the last race is still recent.
 +            next: Math.min(fresh ? state.next : Infinity, Date.now() + retry),
 +        };
++        this.remember();
 +        if (state.three)
 +            this.record(fallback, 'fallback');
 +        this.report('fallback');
@@ -747,6 +848,11 @@ new file mode 100644
 +                    socket.addEventListener('open', () => {
 +                        if (this.state === state)
 +                            this.report(route + '_ws_open');
++                        if (this.startupAt === undefined)
++                            return;
++                        const ms = Math.round(performance.now() - this.startupAt);
++                        this.startupAt = undefined;
++                        this.report(`startup_ws_open_${ms}_${route}_${state.warm ? 'memory' : 'cold'}`);
 +                    });
 +                socket.addEventListener('error', () => end('disconnect'));
 +                socket.addEventListener('close', ({ code }) => {
@@ -784,6 +890,15 @@ new file mode 100644
 +shards.add('https://presence.streams-api-x.loro.dev');
 +for (let i = 1; i <= 32; i++)
 +  shards.add('https://presence-' + String(i).padStart(2, '0') + '.streams-api-x.loro.dev');
++
++// Renderer and Capacitor remember the last route so the next start skips the
++// startup wait. Node has no persistent store here and keeps the wait.
++try {
++  const store = globalThis.window?.localStorage;
++  if (store) streamsRoutes.memory = store;
++} catch {
++  /* Storage blocked: keep the startup wait. */
++}
 +
 +let installed = false;
 +function watchNetwork() {
