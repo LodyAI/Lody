@@ -941,6 +941,20 @@ jobs:
       version: ${{ needs.prepare.outputs.version }}
       target-environment: cloud-nightly
     secrets: inherit
+  # Experimental and independent: no job waits for it and its jobs set continue-on-error, so a Rust
+  # daemon failure cannot hold back, gate or fail the release.
+  publish-daemon-rs:
+    permissions:
+      contents: read
+    needs:
+      - candidate
+      - prepare
+    if: needs.prepare.outputs.publish == 'true'
+    uses: ./.github/workflows/publish-daemon-rs.yml
+    with:
+      source-sha: ${{ needs.candidate.outputs.private-sha }}
+      version: ${{ needs.prepare.outputs.version }}
+    secrets: inherit
   tag-release:
     needs:
       - candidate
